@@ -274,6 +274,28 @@ const placeholderRune = "\U0010EEEE"
 // the combining marks Kitty documents for virtual placements.
 var kittyPlaceholderMarks = [...]rune{'\u0305', '\u030d', '\u030e', '\u0310', '\u0312', '\u033d'}
 
+// VirtualKittyPlaceholderRow returns one inline row of Kitty placeholder
+// cells. The image id is encoded as the foreground colour and the row index as
+// a combining mark, following the Unicode placeholder protocol.
+func VirtualKittyPlaceholderRow(placement KittyPlacement, row int, columns int) string {
+	if !placement.IsVirtual() || row < 0 || row >= len(kittyPlaceholderMarks) || columns <= 0 {
+		return ""
+	}
+	var builder strings.Builder
+	builder.WriteString("\x1b[38;2;")
+	builder.WriteString(uintToString((placement.ID >> 16) & 0xFF))
+	builder.WriteByte(';')
+	builder.WriteString(uintToString((placement.ID >> 8) & 0xFF))
+	builder.WriteByte(';')
+	builder.WriteString(uintToString(placement.ID & 0xFF))
+	builder.WriteByte('m')
+	builder.WriteString(placeholderRune)
+	builder.WriteRune(kittyPlaceholderMarks[row])
+	builder.WriteString(strings.Repeat(placeholderRune, max(columns-1, 0)))
+	builder.WriteString("\x1b[39m")
+	return builder.String()
+}
+
 // WriteVirtualKittyPlaceholders paints the placeholder grid for a virtual
 // placement. The image id travels as a 24-bit foreground colour and Kitty
 // inherits the first placeholder across the rest of each row.

@@ -9,8 +9,11 @@ import (
 )
 
 type MCPServerContribution struct {
-	Name              string
-	PluginID          string
+	Name     string
+	PluginID string
+	// RemotePluginID is the canonical catalog identity when it differs from the
+	// local executor installation key.
+	RemotePluginID    string
 	PluginDisplayName string
 	PluginRoot        string
 	Config            map[string]any

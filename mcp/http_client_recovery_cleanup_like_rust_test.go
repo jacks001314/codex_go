@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -255,5 +256,194 @@ func TestHTTPMCPAbandonedSessionDeleteIsCoordinated(t *testing.T) {
 	}
 	if got := deleteCount.Load(); got != 1 {
 		t.Fatalf("DELETE count = %d, want 1", got)
+	}
+}
+
+func TestHTTPMCPShutdownWinsRecoveryHandshakeLikeRust(t *testing.T) {
+	initializedStarted := make(chan struct{})
+	initializedRelease := make(chan struct{})
+	callErr := make(chan error, 1)
+	closeErr := make(chan error, 1)
+	transcript := &recoveryCleanupTranscript{}
+	var initializedOnce sync.Once
+	var initializeCount atomic.Int64
+	var toolsListCount atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			transcript.add("delete:" + r.Header.Get(mcpHTTPSessionIDHeader))
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		var request struct {
+			ID     int64  `json:"id"`
+			Method string `json:"method"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("Decode() error = %v", err)
+			return
+		}
+		transcript.add(request.Method)
+		switch request.Method {
+		case "initialize":
+			sessionID := "original-session"
+			if initializeCount.Add(1) == 2 {
+				sessionID = "recovered-session"
+			}
+			w.Header().Set(mcpHTTPSessionIDHeader, sessionID)
+			writeHTTPMCPResponse(t, w, request.ID, map[string]any{
+				"protocolVersion": defaultMCPProtocol,
+				"capabilities":    map[string]any{},
+				"serverInfo":      map[string]string{"name": "helper", "version": "test"},
+			})
+		case "notifications/initialized":
+			if initializeCount.Load() == 2 {
+				initializedOnce.Do(func() { close(initializedStarted) })
+				<-initializedRelease
+			}
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			if toolsListCount.Add(1) == 2 {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("session expired"))
+				return
+			}
+			writeHTTPMCPResponse(t, w, request.ID, map[string]any{"tools": []any{}})
+		default:
+			writeHTTPMCPError(t, w, request.ID, -32601, "not found")
+		}
+	}))
+	defer server.Close()
+
+	client := newMCPHTTPClient(&ServerConfig{URL: server.URL, Enabled: true})
+	if err := client.Call("tools/list", map[string]any{}, &struct {
+		Tools []MCPToolInfo `json:"tools"`
+	}{}); err != nil {
+		t.Fatalf("initial Call() error = %v", err)
+	}
+	go func() {
+		callErr <- client.Call("tools/list", map[string]any{}, &struct {
+			Tools []MCPToolInfo `json:"tools"`
+		}{})
+	}()
+	select {
+	case <-initializedStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("notifications/initialized did not start")
+	}
+	go func() {
+		closeErr <- client.Close()
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for !client.closeRequested.Load() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if !client.closeRequested.Load() {
+		t.Fatal("Close() did not publish shutdown request")
+	}
+	select {
+	case err := <-closeErr:
+		t.Fatalf("Close() returned during blocked handshake: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(initializedRelease)
+
+	select {
+	case err := <-callErr:
+		if err == nil || !strings.Contains(err.Error(), "shut down") {
+			t.Fatalf("Call() error = %v, want shut down", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Call() did not return after shutdown")
+	}
+	select {
+	case err := <-closeErr:
+		if err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close() did not return")
+	}
+
+	got := strings.Join(transcript.snapshot(), ",")
+	want := "initialize,notifications/initialized,tools/list,tools/list,initialize,notifications/initialized,delete:recovered-session"
+	if got != want {
+		t.Fatalf("request sequence = %q, want %q", got, want)
+	}
+	if err := client.Call("tools/list", map[string]any{}, nil); !errors.Is(err, errHTTPMCPClientShutDown) {
+		t.Fatalf("Call() after Close error = %v, want %v", err, errHTTPMCPClientShutDown)
+	}
+	if after := strings.Join(transcript.snapshot(), ","); after != want {
+		t.Fatalf("request sequence after closed Call = %q, want unchanged %q", after, want)
+	}
+}
+
+func TestHTTPMCPHandshakeCleanupRefreshesRejectedOAuthLikeRust(t *testing.T) {
+	var deleteAuth []string
+	var refreshCount atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/.well-known/oauth-authorization-server/mcp":
+			writeJSON(t, w, map[string]any{
+				"authorization_endpoint": "http://" + r.Host + "/authorize",
+				"token_endpoint":         "http://" + r.Host + "/token",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/token":
+			refreshCount.Add(1)
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("ParseForm() error = %v", err)
+				return
+			}
+			if got := r.Form.Get("refresh_token"); got != "refresh-old" {
+				t.Errorf("refresh_token = %q, want refresh-old", got)
+			}
+			writeJSON(t, w, map[string]any{
+				"access_token":  "oauth-new",
+				"refresh_token": "refresh-new",
+				"token_type":    "Bearer",
+				"expires_in":    3600,
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/mcp":
+			deleteAuth = append(deleteAuth, r.Header.Get("Authorization"))
+			if len(deleteAuth) == 1 {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	home := t.TempDir()
+	endpoint := server.URL + "/mcp"
+	expiresAt := time.Now().Add(time.Hour).UnixMilli()
+	if err := NewOAuthStoreWithMode(home, OAuthCredentialsStoreFile).Save(&OAuthTokenSet{
+		ServerName:      "docs",
+		ServerURL:       endpoint,
+		ClientID:        "client-1",
+		AccessToken:     "oauth-old",
+		RefreshToken:    "refresh-old",
+		ExpiresAtMillis: &expiresAt,
+	}); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	client := newMCPHTTPClient(&ServerConfig{
+		URL:                       endpoint,
+		OAuthClientID:             "client-1",
+		OAuthServerName:           "docs",
+		CodexHome:                 home,
+		OAuthCredentialsStoreMode: OAuthCredentialsStoreFile,
+		Enabled:                   true,
+	})
+	client.trackHandshakeSession("abandoned-session")
+	if err := client.cleanupAbandonedHandshakeSession(context.Background(), "abandoned-session"); err != nil {
+		t.Fatalf("cleanupAbandonedHandshakeSession() error = %v", err)
+	}
+	if got := strings.Join(deleteAuth, ","); got != "Bearer oauth-old,Bearer oauth-new" {
+		t.Fatalf("DELETE Authorization sequence = %q", got)
+	}
+	if got := refreshCount.Load(); got != 1 {
+		t.Fatalf("OAuth refresh count = %d, want 1", got)
 	}
 }

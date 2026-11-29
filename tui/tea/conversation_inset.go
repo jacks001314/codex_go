@@ -60,12 +60,15 @@ func (m *Model) renderConversationInset(rect ConversationRect) string {
 		return body
 	}
 	previous := m.conversationInset
+	previousRendering := m.conversationInsetRendering
 	previousOriginX, previousOriginY := m.insetRenderOriginX, m.insetRenderOriginY
 	m.conversationInset = nil
+	m.conversationInsetRendering = true
 	m.insetRenderOriginX, m.insetRenderOriginY = x, y
 	m.applyLayoutSize(width, height)
 	body := m.viewString()
 	m.conversationInset = previous
+	m.conversationInsetRendering = previousRendering
 	m.insetRenderOriginX, m.insetRenderOriginY = previousOriginX, previousOriginY
 	m.applyLayoutSize(fullWidth, fullHeight)
 
@@ -103,6 +106,11 @@ func (m *Model) offsetConversationPointerRows(x, y int) {
 		if *row >= 0 {
 			*row += y
 		}
+	}
+	if m.sidebarRestoreRow >= 0 {
+		m.sidebarRestoreRow += y
+		m.sidebarRestoreStart += x
+		m.sidebarRestoreEnd += x
 	}
 	// The composer caret and its text origin were measured inside the inset,
 	// so both axes move with the conversation; the terminal cursor and the

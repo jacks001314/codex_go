@@ -29,6 +29,38 @@ func TestUnwrapMarkdownFencesPreservesCodeFence(t *testing.T) {
 	}
 }
 
+func TestUnwrapMarkdownFencesSharesBlockquoteFenceRulesLikeRust(t *testing.T) {
+	tests := []struct {
+		name   string
+		source string
+		want   string
+	}{
+		{
+			name:   "blockquoted markdown table",
+			source: "> ```markdown\n> | A | B |\n> |---|---|\n> | 1 | 2 |\n> ```\n",
+			want:   "> | A | B |\n> |---|---|\n> | 1 | 2 |\n",
+		},
+		{
+			name:   "quoted marker does not close unquoted fence",
+			source: "```markdown\n> ```\n| A | B |\n|---|---|\n```\n",
+			want:   "> ```\n| A | B |\n|---|---|\n",
+		},
+		{
+			name:   "unquoted marker does not close quoted fence",
+			source: "> ```markdown\n```\n> | A | B |\n> |---|---|\n> ```\n",
+			want:   "```\n> | A | B |\n> |---|---|\n",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if got := UnwrapMarkdownFences(test.source); got != test.want {
+				t.Fatalf("UnwrapMarkdownFences() = %q, want %q", got, test.want)
+			}
+		})
+	}
+}
+
 func TestRenderWithThemeUnwrapsTableFence(t *testing.T) {
 	source := "```markdown\n| A | B |\n|---|---|\n| 1 | 2 |\n```"
 	rendered, err := RenderWithThemeCwd(source, 60, "", "")

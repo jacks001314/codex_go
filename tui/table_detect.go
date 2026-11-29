@@ -85,14 +85,84 @@ const (
 	FenceOther
 )
 
-type FenceTracker struct {
-	state *fenceState
+// Fence describes an opening fenced-code-block marker. It is shared by the
+// streaming scanner and Markdown fence unwrapper so both apply the same
+// indentation and blockquote rules.
+type Fence struct {
+	marker      rune
+	length      int
+	blockquoted bool
+	kind        FenceKind
 }
 
-type fenceState struct {
-	marker rune
-	length int
-	kind   FenceKind
+// OpenFence parses an opening fence. CommonMark permits up to three leading
+// spaces; a leading tab reaches the indented-code column and is not a fence.
+func OpenFence(rawLine string) (Fence, bool) {
+	line, ok := stripFenceIndent(rawLine)
+	if !ok {
+		return Fence{}, false
+	}
+	blockquoted := strings.HasPrefix(strings.TrimLeft(line, " \t"), ">")
+	text := StripBlockquotePrefix(line)
+	marker, length, ok := ParseFenceMarker(text)
+	if !ok {
+		return Fence{}, false
+	}
+	kind := FenceOther
+	if IsMarkdownFenceInfo(text, length) {
+		kind = FenceMarkdown
+	}
+	return Fence{
+		marker:      marker,
+		length:      length,
+		blockquoted: blockquoted,
+		kind:        kind,
+	}, true
+}
+
+// Closes reports whether rawLine closes the same fence context. A quoted
+// opener requires a quoted closer; an unquoted opener ignores quoted markers.
+func (f Fence) Closes(rawLine string) bool {
+	line, ok := stripFenceIndent(rawLine)
+	if !ok {
+		return false
+	}
+	lineIsBlockquoted := strings.HasPrefix(strings.TrimLeft(line, " \t"), ">")
+	if lineIsBlockquoted != f.blockquoted {
+		return false
+	}
+	text := line
+	if f.blockquoted {
+		text = StripBlockquotePrefix(line)
+	}
+	marker, length, ok := ParseFenceMarker(text)
+	return ok && marker == f.marker && length >= f.length && strings.TrimSpace(text[length:]) == ""
+}
+
+// Kind returns the content kind declared by the fence info string.
+func (f Fence) Kind() FenceKind {
+	return f.kind
+}
+
+// Blockquoted reports whether the opening marker was inside a blockquote.
+func (f Fence) Blockquoted() bool {
+	return f.blockquoted
+}
+
+func stripFenceIndent(rawLine string) (string, bool) {
+	line := strings.TrimSuffix(rawLine, "\n")
+	leadingSpaces := 0
+	for leadingSpaces < len(line) && line[leadingSpaces] == ' ' {
+		leadingSpaces++
+	}
+	if leadingSpaces >= 4 || (leadingSpaces < len(line) && line[leadingSpaces] == '\t') {
+		return "", false
+	}
+	return line[leadingSpaces:], true
+}
+
+type FenceTracker struct {
+	state *Fence
 }
 
 func NewFenceTracker() *FenceTracker {
@@ -100,36 +170,23 @@ func NewFenceTracker() *FenceTracker {
 }
 
 func (t *FenceTracker) Advance(rawLine string) {
-	leadingSpaces := 0
-	for leadingSpaces < len(rawLine) && rawLine[leadingSpaces] == ' ' {
-		leadingSpaces++
-	}
-	if leadingSpaces > 3 {
-		return
-	}
-	fenceScanText := StripBlockquotePrefix(rawLine[leadingSpaces:])
-	marker, length, ok := ParseFenceMarker(fenceScanText)
-	if !ok {
-		return
-	}
 	if t.state != nil {
-		if marker == t.state.marker && length >= t.state.length && strings.TrimSpace(fenceScanText[length:]) == "" {
+		if t.state.Closes(rawLine) {
 			t.state = nil
 		}
 		return
 	}
-	kind := FenceOther
-	if IsMarkdownFenceInfo(fenceScanText, length) {
-		kind = FenceMarkdown
+	fence, ok := OpenFence(rawLine)
+	if ok {
+		t.state = &fence
 	}
-	t.state = &fenceState{marker: marker, length: length, kind: kind}
 }
 
 func (t *FenceTracker) Kind() FenceKind {
 	if t == nil || t.state == nil {
 		return FenceOutside
 	}
-	return t.state.kind
+	return t.state.Kind()
 }
 
 func ParseFenceMarker(line string) (rune, int, bool) {

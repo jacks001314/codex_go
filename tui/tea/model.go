@@ -2410,6 +2410,11 @@ type Model struct {
 	// (Rust #46565: ExecCell::add_call and activity-group reasoning).
 	activeExecCell             *execcell.ExecCell
 	activeExecCellMessageIndex int
+	// pendingBackgroundCommands retains the committed group that owns each
+	// unfinished unified-exec startup. The process can finish after the turn
+	// flushes activeExecCell, so its late result must replace that group's
+	// original transcript row rather than append a second cell (Rust #64015).
+	pendingBackgroundCommands map[string]*backgroundCommandDisplayState
 	// readOnlyThread marks a conversation opened read-only because another app
 	// owns it (Rust #43253).
 	readOnlyThread bool
@@ -2506,6 +2511,9 @@ type Model struct {
 	// conversationInset, when set, restricts the conversation pane to a
 	// sub-rectangle of the viewport (Rust #58718).
 	conversationInset *ConversationRect
+	// conversationInsetRendering stays true while viewString paints the
+	// caller-owned rectangle after temporarily clearing conversationInset.
+	conversationInsetRendering bool
 	// insetRenderOriginX/Y record where the inset frame's origin lands in
 	// viewport coordinates while its body is painted, so absolutely positioned
 	// graphics (transcript previews) are drawn inside the rectangle.
@@ -3417,7 +3425,14 @@ type Model struct {
 	sidebarChooserOpen    bool
 	sidebarChooserParent  string
 	sidebarChooserFocused bool
-	sidebarChoice         int
+	// sidebarHidden retains the pane's semantic content while removing its
+	// layout and focus. A collapsed header can restore this exact content.
+	sidebarHidden bool
+	sidebarChoice int
+	// sidebarChooserPainted records the semantic row map and selection the
+	// terminal last displayed. Keyboard activation compares it with the live
+	// chooser so an async refresh cannot retarget Enter before the next frame.
+	sidebarChooserPainted sidebarChooserPaintedInputState
 	// sidebarChoices caches the saved side chats from the last discovery, and
 	// sidebarPrompts the latest user prompt per visible chat (Rust #60319).
 	sidebarChoices        []SideChatChoice
@@ -3501,6 +3516,13 @@ type Model struct {
 	// sidebarAddHover highlights the trailing "+" while the pointer is on it
 	// (Rust #60319 hover target for the add button).
 	sidebarAddHover bool
+	// sidebarHideHover/sidebarRestoreHover highlight visibility controls.
+	sidebarHideHover    bool
+	sidebarRestoreHover bool
+	// sidebarRestore* records the exact collapsed-header hit target.
+	sidebarRestoreRow   int
+	sidebarRestoreStart int
+	sidebarRestoreEnd   int
 	// sidebarTabStripTop is the painted screen row of the sidebar tab strip, or
 	// -1 when nothing paints one (Rust #59928 sidebar_tab_strip.rs hit). The
 	// strip owns the pane's first row, so the renderer records where that row
@@ -3511,6 +3533,9 @@ type Model struct {
 	// add button or a chooser row only when the release lands on the same
 	// painted target, so a drag never fires the control it started on.
 	sidebarPress *sidebarPress
+	// shortcutHUDArea is the last full-frame guide area. Pointer routing uses
+	// the same rectangle the renderer painted, so the guide owns covered cells.
+	shortcutHUDArea shortcutHUDRect
 	// sideDividerHover accents the pane divider while the pointer is over it
 	// (Rust app/link_hover.rs PointerShape::Resize -> side_pane::paint_divider).
 	sideDividerHover           bool
@@ -3887,8 +3912,14 @@ type toolCallDisplayState struct {
 	Input        string
 	MessageIndex int
 	StartedAt    time.Time
+	ExecSource   execcell.ExecCommandSource
 	Completed    bool
 	PlanUpdate   bool
+}
+
+type backgroundCommandDisplayState struct {
+	Cell         execcell.ExecCell
+	MessageIndex int
 }
 
 type mcpToolCallDisplayState struct {
@@ -5675,6 +5706,16 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			m.pendingKeyChordStarted = time.Time{}
 			m.clearLeaderChord()
 			pasted := string(msg.Runes)
+			// Rust #64054 routes Paste to focused sidebar content before any
+			// composer/dashboard paste handler. A document Find editor owns its
+			// pasted query; other focused sidebar states consume it unchanged.
+			if m.sidebarChooserFocused && m.sidebarDocumentVisible() {
+				m.pasteSidebarDocumentFind(m.sidebarDocumentActiveTab(), pasted)
+				return m, nil
+			}
+			if m.sidebarChooserFocused && m.sidebarChooserVisible() {
+				return m, nil
+			}
 			// Rust #45262: an active Ctrl+R search owns pastes. Empty or
 			// sanitized-empty pastes are consumed without changing the match.
 			if m.historySearch != nil && m.historySearch.Active && m.modal == nil {
@@ -6157,7 +6198,23 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			}
 			return m, nil
 		}
-		m.clearLeaderChord()
+		if m.shortcutHUDContains(msg) && !isMouseWheel(msg.Button) &&
+			(m.leaderChordPending || m.pendingKeyChordPrefix != "" || m.quickDialMenu) {
+			if msg.Action == mousemsg.MouseActionPress {
+				m.pendingKeyChordPrefix = ""
+				m.pendingKeyChordStarted = time.Time{}
+				m.quickDialMenu = false
+				m.clearLeaderChord()
+			}
+			m.sidebarPress = nil
+			return m, nil
+		}
+		if m.shouldDismissShortcutForMouse(msg) {
+			m.pendingKeyChordPrefix = ""
+			m.pendingKeyChordStarted = time.Time{}
+			m.quickDialMenu = false
+			m.clearLeaderChord()
+		}
 		if handled, cmd := m.handleSidePaneMouse(msg); handled {
 			return m, cmd
 		}
@@ -6281,6 +6338,8 @@ func (m *Model) View() bubbletea.View {
 		return bubbletea.NewView("")
 	}
 	content := m.frameOutput()
+	m.suppressPetForTerminalSurface()
+	content = m.preserveVirtualPetPlaceholders(content)
 	content = m.pointerShapeOutput() + content
 	v := bubbletea.NewView(content)
 	if m.composerCaretVisible && m.composerCaretRow >= 0 && m.composerCaretRow < strings.Count(v.Content, "\n")+1 {
@@ -6302,6 +6361,38 @@ func (m *Model) View() bubbletea.View {
 	v.KeyboardEnhancements.ReportAlternateKeys = true
 	return v
 }
+
+// preserveVirtualPetPlaceholders changes only the frame handed to Bubble Tea's
+// fullscreen renderer. The logical view remains ordinary text for selection,
+// click geometry, snapshots, and scrollback. Keeping real placeholder cells in
+// the renderer buffer prevents its clear-to-end-of-line optimization from
+// erasing the visible tmux frame before the following image pass replaces it.
+func (m *Model) preserveVirtualPetPlaceholders(content string) string {
+	if m == nil || !m.ownedScreen || m.petRuntime == nil || m.forkInProgress ||
+		m.shortcutHUDArea.width > 0 || m.shortcutHUDArea.height > 0 {
+		return content
+	}
+	area, imageID, ok := m.petRuntime.pendingVirtualDraw()
+	if !ok {
+		return content
+	}
+	lines := strings.Split(content, "\n")
+	startX := int(area.x)
+	endX := startX + int(area.columns)
+	for row := 0; row < int(area.rows); row++ {
+		y := int(area.y) + row
+		if y < 0 || y >= len(lines) {
+			continue
+		}
+		line := padANSIWidth(lines[y], endX)
+		prefix := ansi.Cut(line, 0, startX)
+		suffix := ansi.Cut(line, endX, max(ansi.StringWidth(line), endX))
+		placeholder := pets.VirtualKittyPlaceholderRow(pets.VirtualKittyPlacement(imageID), row, int(area.columns))
+		lines[y] = prefix + placeholder + suffix
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m *Model) ViewContent() string {
 	return m.frameOutput()
 }
@@ -6322,6 +6413,9 @@ func (m *Model) viewString() string {
 	if m == nil {
 		return ""
 	}
+	if !m.sidePaneRendering {
+		m.shortcutHUDArea = shortcutHUDRect{}
+	}
 	m.composerCaretVisible = false
 	if inset := m.conversationInset; inset != nil && m.conversationInsetApplies() {
 		return m.renderConversationInset(*inset)
@@ -6329,6 +6423,9 @@ func (m *Model) viewString() string {
 	defer m.publishTranscriptImages()
 	m.transcriptContentTopRow = -1
 	m.sidebarTabStripTop = -1
+	m.sidebarRestoreRow = -1
+	m.sidebarRestoreStart = -1
+	m.sidebarRestoreEnd = -1
 	m.composerTopRow = -1
 	m.composerTextTopRow = -1
 	m.followControlRow = -1
@@ -6392,9 +6489,13 @@ func (m *Model) viewString() string {
 	m.composerPromptWidth = codextui.DisplayWidth(m.composer.Prompt)
 
 	statusLine := m.statusLineContent()
-	// Rust's bottom pane owns no header rows: the transcript starts at the top
-	// of the viewport and the status line sits below the composer.
+	// A collapsed sidebar owns one restore row above the transcript. Otherwise
+	// Rust's bottom pane owns no header rows.
+	restoreHeader := m.renderSidebarRestoreHeader()
 	m.transcriptContentTopRow = 0
+	if restoreHeader != "" {
+		m.transcriptContentTopRow = 1
+	}
 	m.locateInlineMarkdownImageRequests()
 	m.requestVisibleInlineMarkdownImage()
 	// Rust #58992: with `tui_workspace`, the parent conversation stays visible
@@ -6403,14 +6504,17 @@ func (m *Model) viewString() string {
 	// it.
 	if panes, ok := m.renderSideWorkspace(m.width, m.sideWorkspaceHeight()); ok {
 		m.transcriptImageFrameRows = strings.Count(panes, "\n") + 1
-		return panes
+		return m.overlayKeyChordHUD(panes)
 	}
 	transcript := m.transcript.View()
 	transcript = m.applyPinnedPromptHeader(transcript, 0)
 	sections := []string{}
+	if restoreHeader != "" {
+		sections = append(sections, restoreHeader)
+	}
 	transcriptIndex := -1
 	if transcript != "" {
-		transcriptIndex = 0
+		transcriptIndex = len(sections)
 		sections = append(sections, transcript)
 	}
 	composerIndex := -1
@@ -6667,6 +6771,9 @@ func (m *Model) passiveFooterHintText() string {
 		}
 		return ""
 	}
+	if hint := m.streamingInterruptHint(); hint != "" {
+		return hint
+	}
 	return footerHelpText
 }
 
@@ -6684,7 +6791,48 @@ func (m *Model) passiveFooterHintSegments() []string {
 	if hint := m.passiveFooterHintText(); hint != "" {
 		segments = append(segments, hint)
 	}
+	if !m.composerIsEmpty() {
+		if hint := m.streamingInterruptHint(); hint != "" {
+			segments = append(segments, hint)
+		}
+	}
 	return segments
+}
+
+// streamingInterruptHint keeps the configured interrupt affordance visible in
+// the passive composer footer while an assistant stream owns and hides the
+// status row (Rust #64018). A pending steer owns the footer instead, and an
+// offline stream cannot accept an interrupt. Escape remains the first Vim
+// insert transition, so the user must press it twice; /agents and /subagents
+// reserve Escape for their composer command interaction.
+func (m *Model) streamingInterruptHint() string {
+	if m == nil || !m.isTaskRunning() || !m.statusIndicatorHidden || m.appServerDisconnected ||
+		len(m.pendingSteers) > 0 || strings.TrimSpace(m.Transcript.activeAssistantDeltaItemID) == "" {
+		return ""
+	}
+	binding := m.interruptHintBinding()
+	if binding == "" {
+		return ""
+	}
+	if strings.EqualFold(binding, "esc") && m.composerIsAgentCommand() {
+		return ""
+	}
+	if strings.EqualFold(binding, "esc") && m.vimMode && m.vimInsert {
+		return binding + " twice to interrupt"
+	}
+	return binding + " to interrupt"
+}
+
+func (m *Model) composerIsAgentCommand() bool {
+	if m == nil || m.composerPrefix != composerPrefixNone {
+		return false
+	}
+	line := m.composerText()
+	if before, _, ok := strings.Cut(line, "\n"); ok {
+		line = before
+	}
+	name, _, _, ok := parseSlashArgumentName(line)
+	return ok && (name == "agents" || name == "subagents")
 }
 
 // passiveFooterHintSegmentsWithSide appends the side conversation context
@@ -10243,6 +10391,13 @@ func (m *Model) applyItemCompleted(item *protocol.ThreadItem) bubbletea.Cmd {
 				return m.deliverVoiceSpeech(item.ID, speech)
 			}
 			m.mergeAssistantFinalForItem(item.ID, item.Text)
+			// Legacy/unphased messages may finish before their turn. Go commits
+			// stream deltas immediately, so item completion is the drained-queue
+			// boundary where Rust #64018 restores the working row. A declared final
+			// answer continues to own the surface until turn completion.
+			if strings.TrimSpace(item.Phase) == "" && m.isTaskRunning() && !m.appServerDisconnected {
+				m.ensureStatusIndicator()
+			}
 		}
 	case "plan":
 		m.completeProposedPlan(item)
@@ -10952,16 +11107,16 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		Parsed:  parsedCommandsForExecCellItem(item),
 		Source:  execCommandSourceForItem(item),
 	}
+	state.ExecSource = call.Source
 	inProgress := commandExecutionInProgress(item.Status)
 	if inProgress {
 		// Rust command_lifecycle.rs ensures the status indicator while a
 		// command runs, even after a streamed answer hid it.
 		m.ensureStatusIndicator()
-		// Rust keeps unified-exec commands that have no parsed actions out of
-		// the transcript (command_lifecycle.rs is_standard_tool_call): the
-		// status row owns the live progress and the background-terminal footer
-		// instead of a duplicate "Running" cell.
-		if execcell.IsUnifiedExecSource(call.Source) && !execcell.IsStandardToolCall(call.Parsed) {
+		// A startup command can outlive its turn, so Rust #64015 commits its
+		// launch even when command parsing produced Unknown. A wait interaction
+		// still belongs only to the status row unless it has a standard action.
+		if call.Source == execcell.ExecSourceUnifiedExecInteraction && !execcell.IsStandardToolCall(call.Parsed) {
 			return
 		}
 		started := state.StartedAt
@@ -10991,6 +11146,9 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 	// exploring group or opens a new cell. Exploring cells stay open so adjacent
 	// read/list/search commands render as one cell (Rust #46565).
 	if !inProgress && m.completeActiveExecCall(call) {
+		return
+	}
+	if !inProgress && m.completePendingBackgroundCommand(call, state) {
 		return
 	}
 	if inProgress && m.addCallToActiveExecCell(call) {
@@ -11048,6 +11206,9 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		cell.ActivityDisclosure(width),
 		cell.ActivityIDs(),
 	)
+	if inProgress && call.Source == execcell.ExecSourceUnifiedExecStartup {
+		m.rememberPendingBackgroundCommandCell(cell, state.MessageIndex)
+	}
 	if state.Completed {
 		m.Transcript.needsFinalMessageSeparator = true
 	}
@@ -11173,8 +11334,66 @@ func (m *Model) flushActiveExecCell() {
 	if m == nil {
 		return
 	}
+	if m.activeExecCell != nil && m.activeExecCellMessageIndex >= 0 {
+		m.rememberPendingBackgroundCommandCell(*m.activeExecCell, m.activeExecCellMessageIndex)
+	}
 	m.activeExecCell = nil
 	m.activeExecCellMessageIndex = -1
+}
+
+func (m *Model) rememberPendingBackgroundCommandCell(cell execcell.ExecCell, messageIndex int) {
+	if m == nil || messageIndex < 0 {
+		return
+	}
+	record := &backgroundCommandDisplayState{Cell: cell, MessageIndex: messageIndex}
+	for _, call := range cell.Calls {
+		if call.Source != execcell.ExecSourceUnifiedExecStartup || call.Output != nil || strings.TrimSpace(call.CallID) == "" {
+			continue
+		}
+		if m.pendingBackgroundCommands == nil {
+			m.pendingBackgroundCommands = map[string]*backgroundCommandDisplayState{}
+		}
+		m.pendingBackgroundCommands[call.CallID] = record
+	}
+}
+
+func (m *Model) completePendingBackgroundCommand(call execcell.ExecCall, state *toolCallDisplayState) bool {
+	if m == nil || call.Output == nil || call.Duration == nil || strings.TrimSpace(call.CallID) == "" {
+		return false
+	}
+	record := m.pendingBackgroundCommands[call.CallID]
+	if record == nil || !record.Cell.CompleteCall(call.CallID, *call.Output, *call.Duration) {
+		return false
+	}
+	index := historyMessageIndexWithActivity(m.State.Messages, call.CallID)
+	width := m.transcriptWidth()
+	record.MessageIndex = m.upsertHistoryMessageWithActivity(
+		index,
+		m.execCellDisplayLines(record.Cell, width),
+		record.Cell.RawLines(),
+		record.Cell.TranscriptLinesWithReasoning(width, m.renderActivityReasoning),
+		record.Cell.ActivityDisclosure(width),
+		record.Cell.ActivityIDs(),
+	)
+	state.MessageIndex = record.MessageIndex
+	delete(m.pendingBackgroundCommands, call.CallID)
+	m.Transcript.needsFinalMessageSeparator = true
+	return true
+}
+
+func historyMessageIndexWithActivity(messages []codextui.Message, activityID string) int {
+	activityID = strings.TrimSpace(activityID)
+	if activityID == "" {
+		return -1
+	}
+	for index := len(messages) - 1; index >= 0; index-- {
+		for _, id := range messages[index].ActivityIDs {
+			if strings.TrimSpace(id) == activityID {
+				return index
+			}
+		}
+	}
+	return -1
 }
 
 // flushComputerActivityGroup ends a computer-activity group (Rust #43576): the
@@ -11623,6 +11842,9 @@ func (m *Model) execCellDisplayLines(cell execcell.ExecCell, width int) []string
 	if m != nil && !m.noAltScreen {
 		return cell.CompactDisplayLinesWithTheme(width, themeID)
 	}
+	if m != nil && m.noAltScreen {
+		return cell.ScrollbackDisplayLinesWithTheme(width, themeID)
+	}
 	return cell.DisplayLinesWithTheme(width, themeID)
 }
 
@@ -11706,6 +11928,12 @@ func (m *Model) markActiveToolCallsFailed(message string) {
 			continue
 		}
 		seen[state] = true
+		// Unified-exec startup processes survive turn completion, failure, and
+		// interruption. Their own item/completed event supplies the authoritative
+		// output and exit status, potentially after this turn has gone idle.
+		if state.ExecSource == execcell.ExecSourceUnifiedExecStartup {
+			continue
+		}
 		m.renderToolCallFailure(state, message)
 	}
 }
@@ -13944,6 +14172,9 @@ func (m *Model) transcriptHeightForLayout() int {
 	// ChatWidget::desired_height, so its transcript grows only to the rendered
 	// content height and leaves the remaining physical rows untouched.
 	rows := max(m.height-m.bottomReservedRows(), 0)
+	if m.sidebarRestoreAvailable() {
+		rows = max(rows-1, 0)
+	}
 	if m.ownedScreen {
 		return rows
 	}
@@ -15278,9 +15509,12 @@ func (m *Model) appendAssistantDelta(itemID string, delta string) {
 		m.Transcript.activeAssistantDeltaTurnID = m.currentTurnID
 	}
 	m.markSafetyBufferingAgentMessageStarted()
-	// Rust streaming.rs sync_active_stream_tail hides the status row while the
-	// assistant tail streams; the transcript itself owns that surface.
-	m.hideStatusIndicator()
+	// Leading whitespace is retained for Markdown indentation, but it has no
+	// visible stream surface of its own and therefore must not hide Working
+	// (Rust #64018 StreamCore::has_text).
+	if strings.TrimSpace(delta) != "" {
+		m.hideStatusIndicator()
+	}
 	m.Transcript.appendAssistantDelta(m.State, itemID, delta, m.width)
 }
 

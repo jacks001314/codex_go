@@ -163,7 +163,7 @@ func (m *Model) sidebarDocumentActiveTab() *sidebarDocumentTab {
 
 // sidebarDocumentVisible reports whether a preview owns the sidebar pane.
 func (m *Model) sidebarDocumentVisible() bool {
-	if m == nil || !m.sideWorkspaceEnabled() {
+	if m == nil || m.sidebarHidden || !m.sideWorkspaceEnabled() {
 		return false
 	}
 	return m.sidebarDocumentActiveTab() != nil
@@ -873,7 +873,10 @@ func (m *Model) updateSidebarDocumentKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd
 		m.beginSidebarDocumentFind(tab)
 		return true, nil
 	}
-	action := sidebarChooserListAction(msg)
+	action := m.sidebarDocumentPagerAction(msg)
+	if action == "" {
+		action = sidebarChooserListAction(msg)
+	}
 	if action == "" {
 		switch msg.Type {
 		case keymsg.KeyTab:
@@ -961,6 +964,24 @@ func (m *Model) updateSidebarDocumentKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd
 		return true, nil
 	}
 	return false, nil
+}
+
+// sidebarDocumentPagerAction resolves the configured pager context used by a
+// document reader. List bindings remain a compatibility fallback for the
+// chooser-owned path surface.
+func (m *Model) sidebarDocumentPagerAction(msg keymsg.KeyMsg) string {
+	if m == nil {
+		return ""
+	}
+	spec := keySpecFromKeyMsg(msg)
+	for _, action := range []string{
+		"scroll_up", "scroll_down", "page_up", "page_down", "half_page_up", "half_page_down", "jump_top", "jump_bottom",
+	} {
+		if m.keyMatches("pager", action, spec) {
+			return action
+		}
+	}
+	return ""
 }
 
 // sidebarDocumentViewportHeight is the row count the preview scrolls in.

@@ -188,6 +188,26 @@ func (m *Model) updateSidebarReaderKey(msg keymsg.KeyMsg) (bubbletea.Cmd, bool) 
 		m.beginSidebarReaderFind()
 		return nil, true
 	}
+	if action := m.sidebarDocumentPagerAction(msg); action != "" {
+		switch action {
+		case "scroll_up":
+			return m.scrollSidebarReader(-1), true
+		case "scroll_down":
+			return m.scrollSidebarReader(1), true
+		case "page_up":
+			return m.scrollSidebarReader(-page), true
+		case "page_down":
+			return m.scrollSidebarReader(page), true
+		case "half_page_up":
+			return m.scrollSidebarReader(-max(page/2, 1)), true
+		case "half_page_down":
+			return m.scrollSidebarReader(max(page/2, 1)), true
+		case "jump_top":
+			return m.scrollSidebarReader(-m.activeSide.SideViewMax), true
+		case "jump_bottom":
+			return m.scrollSidebarReader(m.activeSide.SideViewMax), true
+		}
+	}
 	switch msg.Type {
 	case keymsg.KeyEsc:
 		// Rust ends the transcript selection before the reader leaves.
@@ -598,13 +618,13 @@ func (m *Model) scrollSidebarReader(delta int) bubbletea.Cmd {
 // keymap still advertises the key Escape uses.
 func (m *Model) watchOnlyReaderHeading() string {
 	back := ""
-	if m != nil {
+	if m != nil && m.sidebarReaderFocused && !m.sidebarReaderFind.active() && !m.sidebarReaderSelection.active {
 		back = strings.TrimSpace(m.sidebarChooserListHint("cancel"))
 	}
-	if back == "" {
-		back = "esc"
+	if back != "" {
+		return back + " back to agents · Watch only"
 	}
-	return back + " back to agents · Watch only"
+	return "Watch only"
 }
 
 // escapeWatchOnlyReader mirrors Rust #62157's reader cancel action: Esc drops

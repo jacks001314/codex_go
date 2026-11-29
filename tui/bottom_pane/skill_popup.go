@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"codex_go/tui"
+	"codex_go/utils"
 )
 
 // Rust parity: codex-rs/tui/src/bottom_pane/skill_popup.rs.
@@ -146,7 +147,16 @@ type skillPopupMatch struct {
 	Index        int
 	DisplayMatch bool
 	Score        int
+	Tier         skillPopupMatchTier
 }
+
+type skillPopupMatchTier int
+
+const (
+	skillPopupMatchExact skillPopupMatchTier = iota
+	skillPopupMatchPrefix
+	skillPopupMatchFuzzy
+)
 
 func (p *SkillPopup) filteredItems() []int {
 	matches := p.filtered()
@@ -162,14 +172,15 @@ func (p *SkillPopup) filtered() []skillPopupMatch {
 		return nil
 	}
 	filter := strings.TrimSpace(p.Query)
+	foldedFilter := utils.FoldForMatch(filter)
 	out := []skillPopupMatch{}
 	for idx, mention := range p.Mentions {
 		if filter == "" {
-			out = append(out, skillPopupMatch{Index: idx, DisplayMatch: true})
+			out = append(out, skillPopupMatch{Index: idx, DisplayMatch: true, Tier: skillPopupMatchFuzzy})
 			continue
 		}
 		if score, ok := fuzzySkillScore(mention.DisplayName, filter); ok {
-			out = append(out, skillPopupMatch{Index: idx, DisplayMatch: true, Score: score})
+			out = append(out, skillPopupMatch{Index: idx, DisplayMatch: true, Score: score, Tier: mentionMatchTier(mention, foldedFilter)})
 			continue
 		}
 		bestScore := 0
@@ -184,7 +195,7 @@ func (p *SkillPopup) filtered() []skillPopupMatch {
 			}
 		}
 		if bestOK {
-			out = append(out, skillPopupMatch{Index: idx, DisplayMatch: false, Score: bestScore})
+			out = append(out, skillPopupMatch{Index: idx, DisplayMatch: false, Score: bestScore, Tier: mentionMatchTier(mention, foldedFilter)})
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool {
@@ -195,6 +206,9 @@ func (p *SkillPopup) filtered() []skillPopupMatch {
 				return a.SortRank < b.SortRank
 			}
 		} else {
+			if out[i].Tier != out[j].Tier {
+				return out[i].Tier < out[j].Tier
+			}
 			if out[i].DisplayMatch != out[j].DisplayMatch {
 				return out[i].DisplayMatch
 			}
@@ -208,6 +222,19 @@ func (p *SkillPopup) filtered() []skillPopupMatch {
 		return a.DisplayName < b.DisplayName
 	})
 	return out
+}
+
+func mentionMatchTier(mention MentionItem, foldedFilter string) skillPopupMatchTier {
+	displayName := utils.FoldForMatch(strings.TrimSpace(mention.DisplayName))
+	insertName := utils.FoldForMatch(strings.TrimPrefix(strings.TrimSpace(mention.InsertText), "$"))
+	switch {
+	case displayName == foldedFilter || insertName == foldedFilter:
+		return skillPopupMatchExact
+	case strings.HasPrefix(displayName, foldedFilter) || strings.HasPrefix(insertName, foldedFilter):
+		return skillPopupMatchPrefix
+	default:
+		return skillPopupMatchFuzzy
+	}
 }
 
 func mentionDescription(mention MentionItem) string {

@@ -128,7 +128,7 @@ func (m *Model) sidePaneLayout(width int) (leftWidth int, rightWidth int, sideFo
 	}
 	chooser := m.sidebarChooserVisible()
 	document := m.sidebarDocumentVisible()
-	if !m.sideWorkspaceEnabled() || (m.activeSide == nil && !chooser && !document) {
+	if !m.sideWorkspaceEnabled() || m.sidebarHidden || (m.activeSide == nil && !chooser && !document) {
 		return 0, 0, false, false
 	}
 	if m.transcriptUnavailableForPanes() {
@@ -641,10 +641,10 @@ func sidePaneFrameFor(height int) sidePaneFrame {
 // composer and no status line, so the transcript owns the column below the
 // reader's heading row.
 func watchOnlySidePaneFrame(height int) sidePaneFrame {
-	if height <= 0 {
+	if height <= 1 {
 		return sidePaneFrame{transcript: 1}
 	}
-	return sidePaneFrame{transcript: height - 1}
+	return sidePaneFrame{transcript: height - 2, hint: 1}
 }
 
 // composeWatchOnlySidePane paints a read-only subagent transcript without the
@@ -670,21 +670,61 @@ func (m *Model) composeWatchOnlySidePane(content string, width int, height int, 
 		}
 		rows = append(rows, line)
 	}
+	footer := m.sidebarWatchOnlyReaderFooter(width)
 	if m.sidebarReaderFind.active() && height > 1 {
 		// Rust paints the Find bar in the row the hints normally use, at the
 		// bottom of the reader column.
 		for len(rows) < height-1 {
 			rows = append(rows, "")
 		}
-		rows = append(rows, "\x1b[2m"+m.sidebarReaderFind.barLine(width)+"\x1b[0m")
+		footer = m.sidebarReaderFind.barLine(width)
 	}
-	for len(rows) < height {
+	for len(rows) < max(height-1, 0) {
 		rows = append(rows, "")
+	}
+	if height > 1 {
+		rows = append(rows, "\x1b[2m"+footer+"\x1b[0m")
 	}
 	if len(rows) > height {
 		rows = rows[:height]
 	}
 	return rows, clamped, maxFirst
+}
+
+func (m *Model) sidebarWatchOnlyReaderFooter(width int) string {
+	if m == nil {
+		return ""
+	}
+	if !m.sidebarReaderFocused {
+		return fitSidebarChooserHints([]string{m.sidebarFocusHintText(false)}, width)
+	}
+	up := m.sidebarDocumentSingleKeyHint("pager", "scroll_up")
+	down := m.sidebarDocumentSingleKeyHint("pager", "scroll_down")
+	hints := make([]string, 0, 3)
+	if up != "" && down != "" {
+		hints = append(hints, up+"/"+down+" read")
+	}
+	if find := m.sidebarDocumentSingleKeyHint("pager", "find"); find != "" {
+		hints = append(hints, find+" find")
+	} else if find := m.sidebarDocumentSingleKeyHint("global", "find_transcript"); find != "" {
+		hints = append(hints, find+" find")
+	}
+	if selectHint := m.sidebarDocumentKeyHint("global", "select_transcript"); selectHint != "" {
+		hints = append(hints, selectHint+" select")
+	}
+	return fitSidebarChooserHints(hints, width)
+}
+
+func (m *Model) sidebarDocumentSingleKeyHint(context string, action string) string {
+	bindings, _, _ := codextui.ResolvedKeymapBindings(m.keymapConfig, context, action)
+	for _, binding := range bindings {
+		binding = strings.TrimSpace(binding)
+		if binding == "" || strings.Contains(binding, " ") {
+			continue
+		}
+		return codextui.KeybindingDisplayLabel(binding)
+	}
+	return ""
 }
 
 // composeSidePane builds exactly `height` rows: the windowed transcript, the

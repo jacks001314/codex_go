@@ -119,9 +119,10 @@ func sidebarDividerColumn(t *testing.T, model *Model) int {
 		t.Fatal("no side workspace frame")
 	}
 	line := strings.Split(rendered, "\n")[0]
-	column := strings.Index(ansi.Strip(line), sideWorkspaceDivider)
-	if column < 0 {
+	plain := ansi.Strip(line)
+	byteIndex := strings.Index(plain, sideWorkspaceDivider)
+	if byteIndex < 0 {
 		t.Fatalf("no divider in frame row %q", ansi.Strip(line))
 	}
-	return column
+	return ansi.StringWidth(plain[:byteIndex])
 }

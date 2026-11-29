@@ -5,6 +5,7 @@ import (
 
 	bubbletea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 
 	codextui "codex_go/tui"
 	"codex_go/tui/keymsg"
@@ -110,6 +111,34 @@ func (m *Model) cancelSidebarDocumentFind(tab *sidebarDocumentTab) {
 	}
 	tab.Find = sidebarDocumentFind{}
 	m.refreshTranscript()
+}
+
+// pasteSidebarDocumentFind mirrors TranscriptView::paste_search. Paste only
+// edits an active query editor, normalizes terminal newlines, and truncates at
+// the last complete grapheme that fits the 4 KiB query limit.
+func (m *Model) pasteSidebarDocumentFind(tab *sidebarDocumentTab, text string) bool {
+	if m == nil || tab == nil || !tab.Find.editing {
+		return false
+	}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\r", "\n")
+	remaining := max(mainFindQueryBytes-len(tab.Find.query), 0)
+	accepted := ""
+	graphemes := uniseg.NewGraphemes(normalized)
+	for graphemes.Next() {
+		cluster := graphemes.Str()
+		if len(accepted)+len(cluster) > remaining {
+			break
+		}
+		accepted += cluster
+	}
+	if accepted != "" {
+		tab.Find.query += accepted
+		tab.Find.exhausted = false
+		m.refreshSidebarDocumentFindMatches(tab, true)
+		m.refreshTranscript()
+	}
+	tab.Find.truncated = len(accepted) < len(normalized)
+	return true
 }
 
 // refreshSidebarDocumentFindMatches rescans the rendered rows. resetSelection

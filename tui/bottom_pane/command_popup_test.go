@@ -278,8 +278,8 @@ func TestSlashCommandHelpersMatchRustGatingAndAliases(t *testing.T) {
 		t.Fatalf("service tier should be hidden when disabled")
 	}
 	flags.ServiceTierCommandsEnabled = true
-	if !HasSlashCommandPrefix("mdl", flags, nil) {
-		t.Fatalf("expected fuzzy slash command prefix to match model")
+	if HasSlashCommandPrefix("mdl", flags, nil) {
+		t.Fatalf("fuzzy-only slash command token must not match model")
 	}
 	if !HasSlashCommandPrefix("key", flags, nil) {
 		t.Fatalf("expected canonical key prefix to match keymap")

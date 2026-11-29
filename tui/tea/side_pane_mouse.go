@@ -88,6 +88,10 @@ func (m *Model) selectSidebarTab(index int) bubbletea.Cmd {
 }
 
 func (m *Model) handleSidePaneMouse(msg mousemsg.MouseMsg) (bool, bubbletea.Cmd) {
+	if m.shortcutHUDContains(msg) {
+		m.sidebarPress = nil
+		return false, nil
+	}
 	if msg.Action == mousemsg.MouseActionPress && msg.Button == mousemsg.MouseButtonLeft && msg.Ctrl {
 		// Rust #62159 opens a link painted in the unfocused pane, so the
 		// reader's links win before the sidebar treats the press as focus.
@@ -99,7 +103,28 @@ func (m *Model) handleSidePaneMouse(msg mousemsg.MouseMsg) (bool, bubbletea.Cmd)
 		return true, cmd
 	}
 	if msg.Action == mousemsg.MouseActionMotion {
+		hover := msg.Y == m.sidebarRestoreRow && msg.X >= m.sidebarRestoreStart && msg.X < m.sidebarRestoreEnd
+		if hover != m.sidebarRestoreHover {
+			m.sidebarRestoreHover = hover
+			return true, nil
+		}
+	}
+	if msg.Action == mousemsg.MouseActionMotion {
 		m.updateSidebarChooserHover(msg)
+	}
+	// Rust dbb9b2e31e: the full-path body is a focus surface even while the
+	// chooser is parked. Check it before the generic sidebar press capture,
+	// which deliberately consumes every press inside a painted panel.
+	if m != nil && msg.Action == mousemsg.MouseActionPress && msg.Button == mousemsg.MouseButtonLeft &&
+		!msg.Shift && !msg.Alt && !msg.Ctrl && m.sidebarChooserVisible() &&
+		m.sidebarShowingFilePath && !m.sidebarChooserFocused && m.sidebarPointInPane(msg.X, msg.Y) {
+		row := msg.Y - max(m.sidebarTabStripTop, 0)
+		_, bodyHeight, bodyTop := sidebarFilePathBody(m.sidebarTabStripWidth(), m.sidebarChooserPanelHeight())
+		if row >= bodyTop && row < bodyTop+bodyHeight {
+			m.sidebarChooserFocused = true
+			m.refreshTranscript()
+			return true, nil
+		}
 	}
 	// Rust #61922 side_focus::handle_sidebar_input owns both halves of a
 	// sidebar click, so the press is captured here before any pane treats the

@@ -82,7 +82,9 @@ func (s *TableHoldbackScanner) Scan(source string, completedSourceLen int) {
 	if completedSourceLen > len(source) {
 		completedSourceLen = len(source)
 	}
-	if s.sourceOffset < completedSourceLen || (holdbackStart >= 0 && holdbackStart < completedSourceLen) {
+	// A new block can start exactly at the next delta, implicitly ending a
+	// quoted fence, so equality must reset the incremental state too.
+	if s.sourceOffset <= completedSourceLen || (holdbackStart >= 0 && holdbackStart < completedSourceLen) {
 		s.Reset()
 		s.sourceOffset = completedSourceLen
 	}

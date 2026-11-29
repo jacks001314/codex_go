@@ -124,7 +124,8 @@ func TestSidebarTabStripMouseSelectsVisibleTabLikeRust(t *testing.T) {
 		t.Fatalf("press on the second tab left thread %q, want side-2", model.State.ThreadID)
 	}
 
-	handled, cmd = clickSidebarPane(t, model, mousemsg.MouseButtonLeft, base+right-2, 0)
+	window := model.sidebarTabStripWindowWidth(right)
+	handled, cmd = clickSidebarPane(t, model, mousemsg.MouseButtonLeft, base+window.addStart+1, 0)
 	if !handled {
 		t.Fatal("press on the + button was not handled")
 	}

@@ -18,8 +18,8 @@ import (
 const transcriptImageCacheEntries = 32
 
 // tmuxTranscriptImageSlots is the pane's transcript image share of the 256-id
-// window; the last two ids belong to the ambient pet and picker preview.
-const tmuxTranscriptImageSlots = 254
+// window; the last three ids belong to two ambient frames and the picker.
+const tmuxTranscriptImageSlots = int(pets.FirstPetPaneSlot)
 
 // transcriptImagePlan reserves rows below one rendered message for a local
 // image preview (Rust transcript_image::ImagePlacement before encoding).

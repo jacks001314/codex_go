@@ -1,6 +1,7 @@
 package tea
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -272,7 +273,7 @@ func (m *Model) sidebarParentThreadID() string {
 
 // sidebarChooserVisible reports whether the chooser panel is painted.
 func (m *Model) sidebarChooserVisible() bool {
-	if m == nil || !m.sidebarChooserOpen || !m.sideWorkspaceEnabled() {
+	if m == nil || m.sidebarHidden || !m.sidebarChooserOpen || !m.sideWorkspaceEnabled() {
 		return false
 	}
 	// A preview replaces the list while it owns the pane; the chooser stays
@@ -298,6 +299,7 @@ func (m *Model) openSidebarChooser() bubbletea.Cmd {
 		return cmd
 	}
 	m.sidebarChooserOpen = true
+	m.sidebarHidden = false
 	m.sidebarChooserParent = parentThreadID
 	m.sidebarChooserFocused = true
 	m.sidebarDocumentActive = ""
@@ -306,6 +308,7 @@ func (m *Model) openSidebarChooser() bubbletea.Cmd {
 	m.sidebarFilePathScroll = 0
 	m.sidebarTabHover = -1
 	m.sidebarAddHover = false
+	m.sidebarHideHover = false
 	m.sidebarChooserHover = -1
 	// Rust #60319 App::show(Chooser): the selection starts on the chat that is
 	// already showing, falling back to the new-chat row.
@@ -529,6 +532,9 @@ func (m *Model) updateSidebarChooserKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd)
 		}
 		return true, m.backToSelectedSideChat(keySpecFromKeyMsg(msg))
 	case "accept":
+		if !m.sidebarChooserKeyOpenValid() {
+			return true, nil
+		}
 		// Rust #60319 guard_chooser_key: a held activation key must not reach
 		// the view the chooser just opened.
 		m.armSelectExitGuard(keySpecFromKeyMsg(msg))
@@ -546,6 +552,133 @@ func (m *Model) updateSidebarChooserKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd)
 		return true, m.closeSidebarChooser()
 	}
 	return false, nil
+}
+
+type sidebarChooserSelectionKind uint8
+
+const (
+	sidebarChooserSelectionNew sidebarChooserSelectionKind = iota
+	sidebarChooserSelectionChat
+	sidebarChooserSelectionRetry
+	sidebarChooserSelectionAgent
+	sidebarChooserSelectionFile
+)
+
+// sidebarChooserSelection is the stable meaning of one numeric chooser index.
+// Chat and agent rows use their thread IDs; files use Rust's inventory offset.
+type sidebarChooserSelection struct {
+	kind   sidebarChooserSelectionKind
+	value  string
+	offset int
+}
+
+type sidebarChooserPaintedInputState struct {
+	valid     bool
+	revision  string
+	selection sidebarChooserSelection
+}
+
+func (m *Model) sidebarChooserSelection(index int) sidebarChooserSelection {
+	if choice, ok := m.sidebarChooserChat(index); ok {
+		return sidebarChooserSelection{kind: sidebarChooserSelectionChat, value: choice.ThreadID}
+	}
+	if m.sidebarChooserIsRetryRow(index, m.sidebarChooserChoices()) {
+		return sidebarChooserSelection{kind: sidebarChooserSelectionRetry}
+	}
+	if agent, ok := m.sidebarChooserAgent(index); ok {
+		return sidebarChooserSelection{kind: sidebarChooserSelectionAgent, value: agent.ThreadID}
+	}
+	if offset, ok := m.sidebarChooserFileOffset(index); ok {
+		return sidebarChooserSelection{kind: sidebarChooserSelectionFile, offset: offset}
+	}
+	return sidebarChooserSelection{kind: sidebarChooserSelectionNew}
+}
+
+// sidebarChooserInputRevision identifies the row-to-target mapping without
+// including the keyboard choice. Fast navigation is safe within one mapping;
+// async inventory changes are not.
+func (m *Model) sidebarChooserInputRevision() string {
+	var revision strings.Builder
+	for _, choice := range m.sidebarChooserChoices() {
+		fmt.Fprintf(&revision, "c%d:%s;", len(choice.ThreadID), choice.ThreadID)
+	}
+	if m.sidebarChooserRetryVisible(m.sidebarChooserChoices()) {
+		revision.WriteString("r;")
+	}
+	for _, agent := range m.sidebarAgentRows() {
+		fmt.Fprintf(&revision, "a%d:%s:%t;", len(agent.ThreadID), agent.ThreadID, agent.Selectable)
+	}
+	for _, file := range m.sidebarFiles {
+		fmt.Fprintf(&revision, "f%d:%s;", len(file.Path), file.Path)
+	}
+	return revision.String()
+}
+
+// sidebarTabInputRevision identifies the semantic target painted in every tab
+// strip cell. It is captured for all sidebar pointer presses, not only chooser
+// rows, matching Rust SidebarInputState::revision.
+func (m *Model) sidebarTabInputRevision() string {
+	if m == nil {
+		return ""
+	}
+	parent := m.sidebarParentThreadID()
+	var revision strings.Builder
+	for _, tab := range m.sidebarTabsFor(parent) {
+		id := ""
+		if tab != nil {
+			id = strings.TrimSpace(tab.SideThreadID)
+		}
+		fmt.Fprintf(&revision, "c%d:%s;", len(id), id)
+	}
+	for _, document := range m.sidebarDocumentsFor(parent) {
+		id := ""
+		if document != nil {
+			id = document.ID
+		}
+		fmt.Fprintf(&revision, "d%d:%s;", len(id), id)
+	}
+	return revision.String()
+}
+
+func (m *Model) sidebarSelectedTabInput() string {
+	if m == nil {
+		return ""
+	}
+	if document := m.sidebarDocumentActiveTab(); document != nil {
+		return "d:" + document.ID
+	}
+	if m.activeSide != nil {
+		return "c:" + strings.TrimSpace(m.activeSide.SideThreadID)
+	}
+	return ""
+}
+
+func (m *Model) recordSidebarChooserPaintedInput() {
+	if m == nil {
+		return
+	}
+	m.sidebarChooserPainted = sidebarChooserPaintedInputState{
+		valid:     true,
+		revision:  m.sidebarChooserInputRevision(),
+		selection: m.sidebarChooserSelection(m.sidebarChooserClampedChoice()),
+	}
+}
+
+// sidebarChooserKeyOpenValid validates a keyboard Open against the visible
+// frame before resolving the live row to a target (Rust #64054).
+func (m *Model) sidebarChooserKeyOpenValid() bool {
+	if m == nil {
+		return false
+	}
+	if m.sidebarChooserScroll.wheelScrolled && !m.sidebarChooserSelectionVisible() {
+		return false
+	}
+	current := m.sidebarChooserSelection(m.sidebarChooserClampedChoice())
+	painted := m.sidebarChooserPainted
+	if painted.valid && painted.revision != m.sidebarChooserInputRevision() && painted.selection != current {
+		return false
+	}
+	return true
 }
 
 // moveSidebarChooserChoice moves the chooser selection for the sidebar_up and
@@ -612,7 +745,7 @@ func (m *Model) backToSelectedSideChat(activation string) bubbletea.Cmd {
 // transcript whether or not it currently owns the composer (Rust
 // #59784/#59928 paint the Inactive state too).
 func (m *Model) sidebarTabStripVisible() bool {
-	if m == nil || !m.sideWorkspaceEnabled() {
+	if m == nil || m.sidebarHidden || !m.sideWorkspaceEnabled() {
 		return false
 	}
 	if m.sidebarChooserVisible() {
@@ -645,6 +778,8 @@ type sidebarTabStripWindow struct {
 	rightArrow bool
 	addStart   int
 	addWidth   int
+	hideStart  int
+	hideWidth  int
 }
 
 // total is the number of tab cells in the strip, chats first.
@@ -705,7 +840,7 @@ func sidebarTabStripWindowForTabs(tabs []*activeSideConversation, docs []*sideba
 	if selectedIndex >= 0 && count > 0 && selectedIndex+1 > count {
 		first = selectedIndex + 1 - count
 	}
-	available, addWidth := sidebarTabStripSpace(width)
+	available, addWidth, hideWidth := sidebarTabStripSpace(width)
 	end := min(first+count, total)
 	return sidebarTabStripWindow{
 		tabs:       tabs,
@@ -720,6 +855,8 @@ func sidebarTabStripWindowForTabs(tabs []*activeSideConversation, docs []*sideba
 		rightArrow: gutter > 0 && end < total,
 		addStart:   available,
 		addWidth:   addWidth,
+		hideStart:  available + addWidth,
+		hideWidth:  hideWidth,
 	}
 }
 
@@ -793,6 +930,10 @@ func (w sidebarTabStripWindow) addAt(column int) bool {
 	return w.addStart >= 0 && column >= w.addStart && column < w.addStart+w.addWidth
 }
 
+func (w sidebarTabStripWindow) hideAt(column int) bool {
+	return w.hideStart >= 0 && column >= w.hideStart && column < w.hideStart+w.hideWidth
+}
+
 // sidebarTabStripWindowWidth is the strip window the model paints at a width.
 func (m *Model) sidebarTabStripWindowWidth(width int) sidebarTabStripWindow {
 	if m == nil {
@@ -839,11 +980,13 @@ func (m *Model) hoverSidebarTab(column int) bool {
 	window := m.sidebarTabStripWindow()
 	index := window.tabAt(column)
 	add := window.addAt(column)
-	if index == m.sidebarTabHover && add == m.sidebarAddHover {
+	hide := window.hideAt(column)
+	if index == m.sidebarTabHover && add == m.sidebarAddHover && hide == m.sidebarHideHover {
 		return false
 	}
 	m.sidebarTabHover = index
 	m.sidebarAddHover = add
+	m.sidebarHideHover = hide
 	return true
 }
 
@@ -869,20 +1012,21 @@ func sidebarTabLabels(tabCount int, cloud bool) []string {
 // sidebarTabStripSpace is the strip's horizontal budget, mirroring Rust
 // sidebar_tab_strip.rs TabStrip::targets: the last column of the row stays
 // blank, the add button reserves up to three more, and the tabs share the rest.
-func sidebarTabStripSpace(width int) (int, int) {
+func sidebarTabStripSpace(width int) (int, int, int) {
 	if width <= 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	inner := width - 1
-	addWidth := min(inner, len(sidebarAddLabel))
+	hideWidth := min(inner, 3)
+	addWidth := min(inner-hideWidth, len(sidebarAddLabel))
 	if addWidth < 0 {
 		addWidth = 0
 	}
-	available := inner - addWidth
+	available := inner - addWidth - hideWidth
 	if available < 0 {
 		available = 0
 	}
-	return available, addWidth
+	return available, addWidth, hideWidth
 }
 
 // sidebarTabGeometry mirrors Rust TabStrip::strip_targets: the cell keeps the
@@ -890,7 +1034,7 @@ func sidebarTabStripSpace(width int) (int, int) {
 // part of the budget, and an overflowing strip reserves both arrow gutters so
 // the cells do not shift while the user steps through them.
 func sidebarTabGeometry(width int, tabCount int) (tabWidth int, count int, gutter int) {
-	available, _ := sidebarTabStripSpace(width)
+	available, _, _ := sidebarTabStripSpace(width)
 	if available <= 0 || tabCount <= 0 {
 		return 0, 0, 0
 	}
@@ -946,6 +1090,9 @@ func (m *Model) acceptSidebarChooser() bubbletea.Cmd {
 		return m.requestSideChatDiscovery(true)
 	case m.sidebarChooserAgentSelected():
 		agent, _ := m.sidebarChooserAgent(m.sidebarChoice)
+		if !agent.Selectable {
+			return nil
+		}
 		// Rust side_focus opens the agent's conversation through the shared
 		// thread switch, leaving the pane on the row it came from.
 		return batchSideCommands(m.closeSidebarChooser(), m.switchToSidebarAgent(agent.ThreadID))
@@ -1103,6 +1250,13 @@ func (m *Model) renderSidebarTabStrip(width int) string {
 	}
 	addCell := padSidebarCell(sidebarAddLabel, window.addWidth)
 	builder.WriteString(paintSidebarCell(addCell, addSpec, level))
+	column += window.addWidth
+	writeSpaces(window.hideStart - column)
+	hideSpec := codextui.SecondaryTextStyle(level)
+	if m.sidebarHideHover {
+		hideSpec = styles.hover
+	}
+	builder.WriteString(paintSidebarCell(padSidebarCell(" › ", window.hideWidth), hideSpec, level))
 	return codextui.TruncateWithEllipsis(builder.String(), width)
 }
 
@@ -1260,6 +1414,7 @@ func (m *Model) renderSidebarChooser(width int, height int) string {
 	if m == nil || width <= 0 {
 		return ""
 	}
+	m.recordSidebarChooserPaintedInput()
 	return joinSidebarChooserRows(m.sidebarChooserRows(width, height), width)
 }
 
@@ -1407,6 +1562,11 @@ func (m *Model) paintSidebarChooserBody(width int, height int, rows sidebarChoic
 		index := visible.index
 		marker, fill, subtitle := m.sidebarChooserRowStyle(index, level)
 		if agent, ok := m.sidebarChooserAgent(index); ok {
+			if !agent.Selectable {
+				marker = " "
+				fill = codextui.StyleSpec{Dim: true}
+				subtitle = fill
+			}
 			m.paintSidebarAgentRow(agent, marker, rows.wide, bodyWidth, visible.rows, paintFilledAt, fill, subtitle, level)
 			continue
 		}
@@ -1646,8 +1806,12 @@ func (m *Model) sidebarChooserFooter(width int) string {
 // sidebarChooserFooterHint is one clickable footer hint: the painted text and
 // the chooser action its keys run (Rust sidebar_chooser::footer actions).
 type sidebarChooserFooterHint struct {
-	text   string
-	action string
+	text        string
+	key         string
+	label       string
+	action      string
+	button      bool
+	beforeFocus bool
 }
 
 // sidebarChooserFooterTarget is a painted footer hint's column span, the area
@@ -1666,47 +1830,87 @@ func (m *Model) sidebarChooserFooterHints() []sidebarChooserFooterHint {
 	}
 	if m.sidebarShowingFilePath {
 		hints := make([]sidebarChooserFooterHint, 0, 2)
-		if key := m.sidebarChooserListHint("cancel"); key != "" {
-			hints = append(hints, sidebarChooserFooterHint{text: key + " back", action: "back"})
-		}
+		hints = append(hints, sidebarChooserFooterHint{
+			key: m.sidebarChooserListHint("cancel"), label: "back", action: "back", button: true, beforeFocus: true,
+		})
 		if key := m.sidebarChooserListHint("move_down"); key != "" {
-			hints = append(hints, sidebarChooserFooterHint{text: key + " scroll"})
+			hints = append(hints, sidebarChooserFooterHint{key: key, label: "scroll"})
 		}
-		return hints
+		return m.sidebarFocusedFooterHints(hints)
 	}
 	available := m.sidebarChatCreationAvailable()
 	fileSelected := m.sidebarChooserSelectedFile()
 	visible := m.sidebarChooserSelectionVisible()
 	hints := make([]sidebarChooserFooterHint, 0, 4)
-	_, agentSelected := m.sidebarChooserSelectedAgent()
-	if visible && (available || fileSelected || agentSelected) && (!fileSelected || m.sidebarFilePreviewUnavailable == "") {
-		if key := m.sidebarChooserListHint("accept"); key != "" {
-			hints = append(hints, sidebarChooserFooterHint{
-				text:   key + " " + m.sidebarChooserAcceptLabel(),
-				action: "open",
-			})
-		}
-	}
-	if key := m.sidebarChooserListHint("cancel"); key != "" {
+	agent, agentSelected := m.sidebarChooserSelectedAgent()
+	agentDisabled := agentSelected && !agent.Selectable
+	agentSelected = agentSelected && agent.Selectable
+	if visible && !agentDisabled && (available || fileSelected || agentSelected) && (!fileSelected || m.sidebarFilePreviewUnavailable == "") {
 		hints = append(hints, sidebarChooserFooterHint{
-			text:   key + " " + m.sidebarChooserCancelLabel(),
-			action: "back",
+			key: m.sidebarChooserListHint("accept"), label: m.sidebarChooserAcceptLabel(), action: "open", button: true,
 		})
 	}
-	if fileSelected && visible && m.sidebarChooserFilePathKeyAvailable() {
-		hints = append(hints, sidebarChooserFooterHint{text: "p path", action: "path"})
+	hints = append(hints, sidebarChooserFooterHint{
+		key: m.sidebarChooserListHint("cancel"), label: m.sidebarChooserCancelLabel(), action: "back", button: true, beforeFocus: true,
+	})
+	if fileSelected && visible {
+		key := ""
+		if m.sidebarChooserFilePathKeyAvailable() {
+			key = "p"
+		}
+		hints = append(hints, sidebarChooserFooterHint{key: key, label: "path", action: "path", button: true})
 	}
 	if available || len(m.sidebarFiles) > 0 || len(m.sidebarAgentRows()) > 0 {
 		up := m.sidebarChooserListHint("move_up")
 		down := m.sidebarChooserListHint("move_down")
 		if up != "" && down != "" {
-			hints = append(hints, sidebarChooserFooterHint{text: up + "/" + down + " move"})
+			hints = append(hints, sidebarChooserFooterHint{key: up + "/" + down, label: "move"})
 		}
 	}
-	if key := m.sidebarChooserHideHint(); key != "" {
-		hints = append(hints, sidebarChooserFooterHint{text: key + " hide pane", action: "hide"})
+	hints = append(hints, sidebarChooserFooterHint{
+		key: m.sidebarChooserHideHint(), label: "hide pane", action: "hide", button: true,
+	})
+	return m.sidebarFocusedFooterHints(hints)
+}
+
+// sidebarFocusedFooterHints removes keyboard-only actions from an unfocused
+// pane while retaining clickable buttons. Back precedes the focus cue; other
+// mouse controls follow it, matching Rust footer_hint::HintFocus.
+func (m *Model) sidebarFocusedFooterHints(hints []sidebarChooserFooterHint) []sidebarChooserFooterHint {
+	active := m.sidebarHintFocus(m.sidebarChooserFocused) == sidebarHintsActive
+	if active {
+		for index := range hints {
+			hints[index].text = sidebarChooserHintText(hints[index], true)
+		}
+		return hints
 	}
-	return hints
+	before := make([]sidebarChooserFooterHint, 0, len(hints))
+	after := make([]sidebarChooserFooterHint, 0, len(hints))
+	for _, hint := range hints {
+		if !hint.button {
+			continue
+		}
+		hint.text = sidebarChooserHintText(hint, false)
+		if hint.beforeFocus {
+			before = append(before, hint)
+		} else {
+			after = append(after, hint)
+		}
+	}
+	if focus := m.sidebarFocusHintText(false); focus != "" {
+		before = append(before, sidebarChooserFooterHint{text: focus})
+	}
+	return append(before, after...)
+}
+
+func sidebarChooserHintText(hint sidebarChooserFooterHint, active bool) string {
+	if hint.text != "" {
+		return hint.text
+	}
+	if active && hint.key != "" {
+		return hint.key + " " + hint.label
+	}
+	return hint.label
 }
 
 // sidebarChooserFooterTargets is the painted footer's clickable spans at the
@@ -2429,8 +2633,8 @@ func (m *Model) sidebarChooserAgentSelected() bool {
 	if m == nil {
 		return false
 	}
-	_, ok := m.sidebarChooserAgent(m.sidebarChoice)
-	return ok
+	agent, ok := m.sidebarChooserAgent(m.sidebarChoice)
+	return ok && agent.Selectable
 }
 
 func (m *Model) sidebarChooserFileStart() int {
@@ -2615,6 +2819,9 @@ func (m *Model) sidebarChooserChoiceAtRow(row int) (int, bool) {
 			continue
 		}
 		if _, file := m.sidebarChooserFile(visible.index); file && m.sidebarFilePreviewUnavailable != "" {
+			return 0, false
+		}
+		if agent, ok := m.sidebarChooserAgent(visible.index); ok && !agent.Selectable {
 			return 0, false
 		}
 		if visible.index == 0 && !m.sidebarChatCreationAvailable() {

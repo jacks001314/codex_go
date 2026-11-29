@@ -38,7 +38,8 @@ func (v *View) renderLines(termWidth, termHeight int, styled bool) []string {
 	lines := make([]string, 0, termHeight)
 	// header
 	grouping := "Group: " + v.State.Grouping.DisplayLabel()
-	if key, ok := v.shortcutHint(ShortcutHintToggleGrouping, "g"); ok && key != "" {
+	if key, ok := v.shortcutHint(ShortcutHintToggleGrouping, "g"); ok && key != "" &&
+		v.headerHintsActive() && !v.taskActionsBlocked() && v.editingAllowsHint(key, "toggle_grouping") {
 		grouping += "  " + key
 	}
 	lines = append(lines, renderLine(inset, []span{
@@ -121,8 +122,11 @@ func (v *View) renderLines(termWidth, termHeight int, styled bool) []string {
 		}
 		lines = append(lines, renderLine(inset, prompt, maxWidth, styled))
 	} else {
-		searchHint := "Search unavailable"
-		if key, ok := v.shortcutHint(ShortcutHintSearch, "f3"); ok && key != "" {
+		searchHint := "Search tasks"
+		if v.HintMode == HintModeActive {
+			searchHint = "Search unavailable"
+		}
+		if key, ok := v.shortcutHint(ShortcutHintSearch, "f3"); v.HintMode == HintModeActive && ok && key != "" {
 			searchHint = "Search tasks \u00b7 " + key
 		}
 		lines = append(lines, renderLine(inset, []span{{text: searchHint, style: spanDim}}, maxWidth, styled))
@@ -150,7 +154,7 @@ func (v *View) renderLines(termWidth, termHeight int, styled bool) []string {
 		for _, row := range footerRows {
 			lines = append(lines, renderLine(inset, row, maxWidth, styled))
 		}
-	} else if v.Notice != "" {
+	} else if v.Notice != "" && v.HintMode == HintModeActive {
 		lines = append(lines, renderLine(inset, []span{{text: v.Notice, style: spanDim}}, maxWidth, styled))
 		for range max(len(footerRows)-1, 0) {
 			lines = append(lines, "")
@@ -294,7 +298,10 @@ func (v *View) statusFilterTabSpans(width int) []span {
 		width = 1
 	}
 	labels := v.StatusFilterLabels()
-	hint := strings.TrimSpace(v.FilterHint)
+	hint := ""
+	if v.headerHintsActive() && !v.metadataEditing() {
+		hint = strings.TrimSpace(v.FilterHint)
+	}
 	hintWidth := runewidth.StringWidth(hint)
 	tabWidth := width
 	if hint != "" && width >= 80 && hintWidth+2 < width {
@@ -416,6 +423,18 @@ func truncateToWidthWithEllipsis(value string, width int) string {
 // footerHints returns each footer hint as its own span group, in Rust's order
 // (agents_overview_render.rs).
 func (v *View) footerHints() [][]span {
+	if v == nil || v.HintMode == HintModeInactive {
+		return nil
+	}
+	if v.HintMode == HintModeFocusable {
+		if key := strings.TrimSpace(v.FocusHint); key != "" {
+			return [][]span{{
+				{text: key, style: spanBold},
+				{text: " focus Command Center", style: spanDim},
+			}}
+		}
+		return nil
+	}
 	if v != nil && v.State.Help {
 		return [][]span{
 			{{text: "esc", style: spanBold}, {text: " back", style: spanDim}},
@@ -431,27 +450,116 @@ func (v *View) footerHints() [][]span {
 	}
 	// Rust #45255: Enter opens the selected task; Right only opens when the
 	// list owns the keys, which the footer no longer advertises.
-	openHint := "enter"
-	hints := [][]span{
-		{{text: "\u2191\u2193", style: spanBold}, {text: " navigate", style: spanDim}},
-		{{text: openHint, style: spanBold}, {text: " open", style: spanDim}},
+	hints := make([][]span, 0, 6)
+	if !v.metadataEditing() {
+		hints = append(hints, []span{{text: "\u2191\u2193", style: spanBold}, {text: " navigate", style: spanDim}})
+	}
+	openHint, openOK := v.shortcutHint(ShortcutHintAccept, "enter")
+	if openOK && v.editingAllowsHint(openHint, "accept") {
+		label := " open"
+		if v.State.Renaming {
+			label = " rename"
+		}
+		hints = append(hints, []span{{text: openHint, style: spanBold}, {text: label, style: spanDim}})
 	}
 	if binding, ok := v.shortcutHint(ShortcutHintNewTask, "n"); ok {
-		hints = append(hints, []span{{text: binding, style: spanBold}, {text: " new", style: spanDim}})
+		if !v.metadataEditing() {
+			hints = append(hints, []span{{text: binding, style: spanBold}, {text: " new", style: spanDim}})
+		}
 	}
 	// Rust #45255: Esc only cancels metadata editing, so the list stays open and
 	// the hint appears only while editing; quitting is always advertised.
-	if v != nil && (v.State.Searching || v.State.Renaming) {
-		hints = append(hints, []span{{text: "esc", style: spanBold}, {text: " cancel", style: spanDim}})
+	if v.metadataEditing() {
+		if cancel, ok := v.shortcutHint(ShortcutHintCancel, "esc"); ok && v.editingAllowsHint(cancel, "cancel") {
+			hints = append(hints, []span{{text: cancel, style: spanBold}, {text: " cancel", style: spanDim}})
+		}
 	}
 	// Rust #63208 advertises the sort toggle only while searching and while no
 	// rename or connection notice owns the keyboard.
 	if v != nil && v.State.Searching && !v.State.Renaming && strings.TrimSpace(v.Notice) == "" {
 		hints = append(hints, []span{{text: "Tab", style: spanBold}, {text: " sort (" + v.State.SearchSort.Label() + ")", style: spanDim}})
 	}
-	hints = append(hints, []span{{text: "?", style: spanBold}, {text: " help", style: spanDim}})
+	if !v.metadataEditing() {
+		hints = append(hints, []span{{text: "?", style: spanBold}, {text: " help", style: spanDim}})
+	}
 	hints = append(hints, []span{{text: "ctrl-c", style: spanBold}, {text: " quit", style: spanDim}})
 	return hints
+}
+
+func (v *View) headerHintsActive() bool {
+	return v != nil && v.HintMode == HintModeActive && !v.State.Help
+}
+
+func (v *View) taskActionsBlocked() bool {
+	return v != nil && (v.State.CreatingWorktree || strings.TrimSpace(v.Notice) != "")
+}
+
+func (v *View) metadataEditing() bool {
+	return v != nil && (v.State.Searching || v.State.Renaming)
+}
+
+// editingAllowsHint mirrors Rust 1d05b9851c: search owns printable text and
+// Backspace; rename additionally owns configured editor bindings.
+func (v *View) editingAllowsHint(binding string, action string) bool {
+	if v != nil {
+		if available, ok := v.hintAllowed[action]; ok {
+			return available
+		}
+	}
+	if !v.metadataEditing() {
+		return true
+	}
+	binding = strings.TrimSpace(binding)
+	if binding == "" {
+		return false
+	}
+	if action == "cancel" {
+		return true
+	}
+	plain := isPlainTextBinding(binding)
+	if action == "accept" {
+		return !plain
+	}
+	if v.State.Renaming {
+		return !isRenameEditorBinding(binding, v.State.VimEnabled, v.State.VimInsert)
+	}
+	return !plain && binding != "backspace"
+}
+
+func isPlainTextBinding(binding string) bool {
+	parts := strings.Fields(strings.ToLower(strings.TrimSpace(binding)))
+	if len(parts) != 1 {
+		return false
+	}
+	key := parts[0]
+	if strings.Contains(key, "ctrl-") || strings.Contains(key, "ctrl+") ||
+		strings.Contains(key, "alt-") || strings.Contains(key, "alt+") ||
+		strings.Contains(key, "super-") || strings.Contains(key, "super+") ||
+		strings.HasPrefix(key, "leader ") {
+		return false
+	}
+	key = strings.TrimPrefix(key, "shift-")
+	return len([]rune(key)) == 1 || key == "space"
+}
+
+func isRenameEditorBinding(binding string, vimEnabled bool, vimInsert bool) bool {
+	if isPlainTextBinding(binding) || binding == "backspace" || binding == "delete" {
+		return true
+	}
+	for _, editorBinding := range []string{
+		"left", "ctrl-b", "right", "ctrl-f", "up", "ctrl-p", "down", "ctrl-n",
+		"alt-b", "alt-left", "ctrl-left", "alt-f", "alt-right", "ctrl-right",
+		"home", "ctrl-a", "super-left", "end", "ctrl-e", "super-right",
+		"shift-backspace", "ctrl-h", "shift-delete", "ctrl-d", "alt-backspace",
+		"ctrl-backspace", "ctrl-shift-backspace", "ctrl-w", "ctrl-alt-h", "alt-delete",
+		"ctrl-delete", "ctrl-shift-delete", "alt-d", "ctrl-u", "super-backspace",
+		"ctrl-k", "ctrl-y",
+	} {
+		if binding == editorBinding {
+			return true
+		}
+	}
+	return vimEnabled && !vimInsert
 }
 
 // footerHintRows packs the footer hints into display rows, choosing the

@@ -161,9 +161,17 @@ func (m *Model) applySessionResumeLookup(msg SessionResumeLookupMsg) bubbletea.C
 	if m == nil {
 		return nil
 	}
-	if msg.Err == nil {
-		m.sessionItems = mergeSessionPickerItems(m.sessionItems, msg.Items)
+	if msg.Err != nil {
+		message := strings.TrimSpace(msg.Err.Error())
+		if m.isCloudBackend(m.backendID) && strings.Contains(message, "Open this cloud conversation before reading its transcript.") {
+			message = "Run /resume without an ID and select the Cloud chat from the picker."
+		}
+		m.notice = message
+		m.addErrorHistoryMessage(message)
+		m.refreshTranscript()
+		return nil
 	}
+	m.sessionItems = mergeSessionPickerItems(m.sessionItems, msg.Items)
 	if strings.TrimSpace(msg.Notice) != "" {
 		m.sessionPickerLoadNotice = strings.TrimSpace(msg.Notice)
 	}

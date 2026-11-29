@@ -45,12 +45,15 @@ func FilterCommandPopupItems(items []CommandPopupItem, query string) []CommandPo
 	exact := []CommandPopupItem{}
 	prefix := []CommandPopupItem{}
 	for _, item := range items {
-		nameLower := strings.ToLower(strings.TrimSpace(item.Name))
-		switch {
-		case nameLower == query:
+		match, ok := MatchCommandName(item.Name, query)
+		if !ok {
+			continue
+		}
+		switch match {
+		case CommandMatchExact:
 			item.MatchIndices = commandPopupMatchIndices(query)
 			exact = append(exact, item)
-		case strings.HasPrefix(nameLower, query):
+		case CommandMatchPrefix:
 			item.MatchIndices = commandPopupMatchIndices(query)
 			prefix = append(prefix, item)
 		}
@@ -96,18 +99,9 @@ func NewCommandPopup(flags CommandPopupFlags, serviceTierCommands []ServiceTierC
 		AllowElevateSandbox:         flags.WindowsDegradedSandboxActive,
 		SideConversationActive:      flags.SideConversationActive,
 	}
-	// Rust #50756: build the full command list and mark side-unavailable commands
-	// as disabled rows instead of hiding them, so a search can explain why a
-	// known command cannot run here.
-	popupBuiltinFlags := builtinFlags
-	popupBuiltinFlags.SideConversationActive = false
-	commands := CommandsForInput(popupBuiltinFlags, serviceTierCommands)
+	commands := CommandsForPopup(builtinFlags, serviceTierCommands)
 	items := make([]CommandPopupItem, 0, len(commands))
 	for _, command := range commands {
-		if command.Kind == SlashCommandItemBuiltin &&
-			(strings.HasPrefix(command.CommandText(), "debug") || command.Command == codextui.CommandApps) {
-			continue
-		}
 		item := commandPopupItemFromSlashCommand(command)
 		if flags.SideConversationActive && !command.AvailableInSideConversation() {
 			item.Unavailable = true

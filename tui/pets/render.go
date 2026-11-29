@@ -12,10 +12,11 @@ const (
 )
 
 const (
-	// AmbientPetPaneSlot and PickerPetPaneSlot are the last two ids of a tmux
-	// pane's 256-id image window, which keeps them apart from transcript
-	// images (Rust #59580).
-	AmbientPetPaneSlot uint32 = 254
+	// FirstPetPaneSlot begins the last three ids of a tmux pane's 256-id
+	// image window. Two slots alternate ambient frames and the final slot owns
+	// the picker preview, keeping all three apart from transcript images.
+	FirstPetPaneSlot   uint32 = 253
+	AmbientPetPaneSlot        = FirstPetPaneSlot
 	PickerPetPaneSlot  uint32 = 255
 )
 
@@ -32,6 +33,10 @@ type PetImageRenderState struct {
 	// LastKittyID is the id of the last Kitty drawing, which may differ from
 	// the caller's id inside a tmux pane.
 	LastKittyID *uint32
+	// SpareKittyID is the previously visible ambient frame. It remains alive
+	// until a later draw has moved the pane's placeholder cells to the other
+	// slot, at which point it is safe to delete.
+	SpareKittyID *uint32
 }
 
 type SixelClearArea struct {
@@ -56,11 +61,11 @@ func RenderPetImage(writer io.Writer, state *PetImageRenderState, imageID uint32
 	if state == nil {
 		state = &PetImageRenderState{}
 	}
-	effectiveID := imageID
-	placement := CursorKittyPlacement(imageID)
-	if options.PaneBase != nil {
-		effectiveID = *options.PaneBase + paneSlot
-		placement = VirtualKittyPlacement(effectiveID)
+	if state.SpareKittyID != nil {
+		if _, err := io.WriteString(writer, KittyDeleteImage(*state.SpareKittyID, env)); err != nil {
+			return err
+		}
+		state.SpareKittyID = nil
 	}
 	if request == nil {
 		if state.LastKittyID != nil {
@@ -80,22 +85,41 @@ func RenderPetImage(writer io.Writer, state *PetImageRenderState, imageID uint32
 		return nil
 	}
 
-	currentID := (*uint32)(nil)
-	if isKittyProtocol(request.Protocol) {
-		id := effectiveID
-		currentID = &id
+	effectiveID := imageID
+	virtual := options.PaneBase != nil
+	if virtual {
+		effectiveID = *options.PaneBase + paneSlot
 	}
-	// Rust replaces the previous image in the same slot before drawing again.
-	deleteID := currentID
-	if state.LastKittyID != nil {
-		deleteID = state.LastKittyID
-	}
-	if deleteID != nil {
-		if _, err := io.WriteString(writer, KittyDeleteImage(*deleteID, env)); err != nil {
-			return err
+	kitty := isKittyProtocol(request.Protocol)
+	rotatingAmbient := kitty && imageID == AmbientPetImageID && virtual && state.LastKittyID != nil &&
+		*state.LastKittyID >= effectiveID && *state.LastKittyID <= effectiveID+1
+	if rotatingAmbient {
+		previous := *state.LastKittyID
+		state.SpareKittyID = &previous
+		if previous == effectiveID {
+			effectiveID++
+		}
+	} else {
+		deleteID := state.LastKittyID
+		if deleteID == nil && kitty {
+			id := effectiveID
+			deleteID = &id
+		}
+		if deleteID != nil {
+			if _, err := io.WriteString(writer, KittyDeleteImage(*deleteID, env)); err != nil {
+				return err
+			}
 		}
 	}
-	state.LastKittyID = currentID
+	state.LastKittyID = nil
+	if kitty {
+		id := effectiveID
+		state.LastKittyID = &id
+	}
+	placement := CursorKittyPlacement(effectiveID)
+	if virtual {
+		placement = VirtualKittyPlacement(effectiveID)
+	}
 
 	payload, err := requestPayload(*request, placement, env)
 	if err != nil {

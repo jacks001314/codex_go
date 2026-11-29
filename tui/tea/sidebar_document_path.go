@@ -248,6 +248,12 @@ func (m *Model) sidebarDocumentPathFooterLine(width int, tab *sidebarDocumentTab
 	if feedback := m.sidebarDocumentPathFeedbackHint(tab); feedback != "" {
 		hints = append(hints, feedback)
 	}
+	if m.sidebarHintFocus(m.sidebarChooserFocused) != sidebarHintsActive {
+		if focus := m.sidebarFocusHintText(false); focus != "" {
+			hints = append(hints, focus)
+		}
+		return fitSidebarChooserHints(hints, width)
+	}
 	hints = append(hints, "p/"+esc+" hide path", "c copy path")
 	return fitSidebarChooserHints(hints, width)
 }
@@ -283,8 +289,8 @@ func (m *Model) sidebarDocumentReaderHints(tab *sidebarDocumentTab) []string {
 			hints = append(hints, key+" close")
 		}
 	}
-	up := m.sidebarChooserListHint("move_up")
-	down := m.sidebarChooserListHint("move_down")
+	up := m.sidebarDocumentKeyHint("pager", "scroll_up")
+	down := m.sidebarDocumentKeyHint("pager", "scroll_down")
 	if up != "" && down != "" {
 		hints = append(hints, up+"/"+down+" read")
 	}
@@ -322,6 +328,19 @@ func (m *Model) sidebarDocumentFooterRows(width int, height int, tab *sidebarDoc
 		return nil
 	}
 	bodyWidth := max(width-2, 1)
+	if m.sidebarHintFocus(m.sidebarChooserFocused) != sidebarHintsActive {
+		if tab.Find.active() {
+			line := "Find"
+			if tab.Find.query != "" {
+				line = "Find: " + tab.Find.query
+			}
+			return []string{codextui.TruncateToWidth(line, bodyWidth)}
+		}
+		if focus := m.sidebarFocusHintText(false); focus != "" {
+			return []string{fitSidebarChooserHints([]string{focus}, bodyWidth)}
+		}
+		return nil
+	}
 	if tab.Find.active() {
 		return []string{tab.Find.barLine(bodyWidth)}
 	}

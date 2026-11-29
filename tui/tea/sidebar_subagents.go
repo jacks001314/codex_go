@@ -87,6 +87,10 @@ type sidebarAgent struct {
 	nickname  string
 	role      string
 	phase     sidebarAgentPhase
+	// confirmed means the backend thread inventory established this member's
+	// ancestry. Live transcript activity may register a provisional row first,
+	// but that row cannot be opened yet (Rust Overview::confirmed_members).
+	confirmed bool
 	// restored marks a phase seeded from a discovery read rather than observed
 	// live, so a later read may refresh it (Rust restored_outcomes).
 	restored bool
@@ -109,10 +113,11 @@ func (t *sidebarAgentTree) isMember(threadID string) bool {
 
 // sidebarAgentRow is one painted Subagents row (Rust sidebar_chooser::AgentRow).
 type sidebarAgentRow struct {
-	ThreadID string
-	Name     string
-	Symbol   string
-	Status   string
+	ThreadID   string
+	Name       string
+	Symbol     string
+	Status     string
+	Selectable bool
 }
 
 // ensureSidebarAgentTrees lazily allocates the per-root spawn trees.
@@ -361,6 +366,7 @@ func (m *Model) mergeSidebarAgentEntries(root string, entries []codextui.AgentTh
 			}
 			if parent == root || tree.isMember(parent) {
 				if m.registerSidebarAgent(parent, entry.ThreadID) {
+					tree.agents[entry.ThreadID].confirmed = true
 					m.setSidebarAgentIdentity(root, entry.ThreadID, entry.AgentPath, entry.AgentNickname, entry.AgentRole)
 					m.seedSidebarAgentDiscovery(root, entry)
 				}
@@ -423,11 +429,16 @@ func (m *Model) sidebarAgentRows() []sidebarAgentRow {
 	rows := make([]sidebarAgentRow, 0, len(members))
 	for _, agent := range members {
 		symbol, status := agent.phase.label()
+		selectable := agent.confirmed && agent.phase != sidebarAgentStarting
+		if !selectable && agent.phase != sidebarAgentStarting {
+			status = "Transcript unavailable"
+		}
 		rows = append(rows, sidebarAgentRow{
-			ThreadID: agent.threadID,
-			Name:     sidebarAgentDisplayName(agent),
-			Symbol:   symbol,
-			Status:   status,
+			ThreadID:   agent.threadID,
+			Name:       sidebarAgentDisplayName(agent),
+			Symbol:     symbol,
+			Status:     status,
+			Selectable: selectable,
 		})
 	}
 	return rows

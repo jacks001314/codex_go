@@ -9,9 +9,8 @@ import (
 
 // TestUnifiedExecUnknownActionsMatchRustCommandCell covers the live and
 // completed rendering of an exec_command whose shell alias the executor parsed
-// as Unknown. Rust keeps the command out of the transcript while it runs (the
-// status row owns the progress) and then renders "Ran <cmd>"; Go must not fall
-// back to re-parsing the raw text and paint an "Exploring / List" cell.
+// as Unknown. Rust #64015 keeps the startup visible so a late exit can update
+// that original row; Go must not re-parse the raw text as Exploring / List.
 func TestUnifiedExecUnknownActionsMatchRustCommandCell(t *testing.T) {
 	model := exploringModel()
 	unknown := []protocol.CommandAction{{Type: "unknown", Command: "ls"}}
@@ -24,6 +23,9 @@ func TestUnifiedExecUnknownActionsMatchRustCommandCell(t *testing.T) {
 	view := model.viewString()
 	if strings.Contains(view, "Exploring") || strings.Contains(view, "List ls") {
 		t.Fatalf("unified-exec unknown command painted a live exploring cell:\n%s", view)
+	}
+	if !strings.Contains(view, "Running ls") {
+		t.Fatalf("unified-exec startup command should be visible while running:\n%s", view)
 	}
 
 	exitCode := 0

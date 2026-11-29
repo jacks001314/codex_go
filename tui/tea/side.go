@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	bubbletea "charm.land/bubbletea/v2"
 
 	"codex_go/protocol"
 	codextui "codex_go/tui"
+	execcell "codex_go/tui/exec_cell"
 )
 
 const (
@@ -150,6 +152,10 @@ func (m *Model) focusSidebarContent() bubbletea.Cmd {
 	if m == nil || m.State == nil || !m.sideWorkspaceEnabled() {
 		return nil
 	}
+	if m.sidebarHidden {
+		m.suppressCurrentViewKeyUntilRelease()
+		return m.restoreSidebar()
+	}
 	if m.sidebarDocumentVisible() {
 		m.sidebarChooserFocused = true
 		m.refreshTranscript()
@@ -206,6 +212,9 @@ func (m *Model) focusSidebarContent() bubbletea.Cmd {
 func (m *Model) hideFocusedSidePane() bubbletea.Cmd {
 	if m == nil || m.State == nil || !m.sideWorkspaceEnabled() {
 		return nil
+	}
+	if m.sidebarRetainedContent() {
+		return m.hideSidebar()
 	}
 	if m.sidebarDocumentVisible() {
 		// Rust side_focus hides the whole pane; the chooser behind the preview
@@ -538,6 +547,7 @@ func (m *Model) activateRetainedSideConversation(side *activeSideConversation, u
 	if m == nil || m.State == nil || side == nil {
 		return nil
 	}
+	m.sidebarHidden = false
 	if side.WatchOnly {
 		m.retainSideConversation(side)
 		m.activeSide = side
@@ -1368,13 +1378,24 @@ func (m *Model) applyInactiveThreadTurnInterrupted(msg TurnInterruptedMsg) bool 
 
 func applyThreadEventToSideSnapshot(messages []codextui.Message, event protocol.ThreadEvent) []codextui.Message {
 	switch event.Type {
+	case "item.started":
+		if event.Item != nil && isCommandExecutionItem(event.Item) &&
+			execCommandSourceForItem(event.Item) == execcell.ExecSourceUnifiedExecStartup {
+			return upsertSideSnapshotCommand(messages, event.Item, true)
+		}
 	case "item.delta":
 		if event.Delta != nil && event.Delta.Text != "" {
 			return appendAssistantDeltaToMessages(messages, event.Delta.Text)
 		}
 	case "item.completed":
-		if event.Item != nil && event.Item.Type == "agent_message" {
-			return mergeAssistantFinalToMessages(messages, event.Item.Text)
+		if event.Item != nil {
+			if isCommandExecutionItem(event.Item) &&
+				execCommandSourceForItem(event.Item) == execcell.ExecSourceUnifiedExecStartup {
+				return upsertSideSnapshotCommand(messages, event.Item, false)
+			}
+			if event.Item.Type == "agent_message" {
+				return mergeAssistantFinalToMessages(messages, event.Item.Text)
+			}
 		}
 	case "turn.failed", "error":
 		message := "Unknown error"
@@ -1384,6 +1405,51 @@ func applyThreadEventToSideSnapshot(messages []codextui.Message, event protocol.
 		return append(messages, codextui.Message{Role: codextui.RoleSystem, Text: "Error: " + message})
 	}
 	return messages
+}
+
+// upsertSideSnapshotCommand keeps a parked side conversation's background
+// launch and late result on the same transcript row (Rust #64015). The message
+// activity id is the stable owner after later assistant output has been added.
+func upsertSideSnapshotCommand(messages []codextui.Message, item *protocol.ThreadItem, inProgress bool) []codextui.Message {
+	if item == nil || strings.TrimSpace(item.Command) == "" {
+		return messages
+	}
+	callID := firstNonEmpty(strings.TrimSpace(item.CallID), strings.TrimSpace(item.ID))
+	call := execcell.ExecCall{
+		CallID:  callID,
+		Command: shellScriptCommandForDisplay(item.Command),
+		Parsed:  parsedCommandsForExecCellItem(item),
+		Source:  execcell.ExecSourceUnifiedExecStartup,
+	}
+	if inProgress {
+		started := time.Now()
+		call.StartTime = &started
+	} else {
+		exitCode := 0
+		if item.ExitCode != nil {
+			exitCode = *item.ExitCode
+		} else if strings.EqualFold(strings.TrimSpace(item.Status), "failed") || strings.EqualFold(strings.TrimSpace(item.Status), "declined") {
+			exitCode = 1
+		}
+		output := ""
+		if item.AggregatedOutput != nil {
+			output = *item.AggregatedOutput
+		}
+		duration := time.Duration(0)
+		call.Output = &execcell.CommandOutput{ExitCode: exitCode, AggregatedOutput: output, FormattedOutput: output}
+		call.Duration = &duration
+	}
+	cell := execcell.NewExecCell(call, false)
+	message := historyMessageFromCell(cell, 80)
+	for index := len(messages) - 1; index >= 0; index-- {
+		for _, activityID := range messages[index].ActivityIDs {
+			if activityID == callID {
+				messages[index] = message
+				return messages
+			}
+		}
+	}
+	return append(messages, message)
 }
 
 func (s SideParentStatus) label(parentIsMain bool) string {

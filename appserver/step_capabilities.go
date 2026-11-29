@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"codex_go/config"
 	execserverclient "codex_go/execserver"
 	"codex_go/features"
 	"codex_go/plugin"
@@ -18,14 +19,17 @@ import (
 // step begins, so model-visible skills and the skills tools observe the same
 // roots for the step that is already running (Rust #50050).
 type runtimeStepCapabilitySnapshot struct {
-	mu                 sync.RWMutex
-	roots              []SelectedCapabilityRoot
-	disabledPluginIDs  []string
-	pluginCapabilities []plugin.CapabilitySummary
-	pluginSkillRoots   []plugin.EnabledSkillRoot
-	sandboxContexts    map[string]*execserverclient.FileSystemSandboxContext
-	discoveryV2Cache   *runtimeCapabilityDiscoveryV2Cache
-	discoveryV2        *[]execserverclient.ExecutorCapabilityDiscoveryV2Snapshot
+	mu                  sync.RWMutex
+	roots               []SelectedCapabilityRoot
+	disabledPluginIDs   []string
+	pluginCapabilities  []plugin.CapabilitySummary
+	pluginCatalogConfig plugin.PluginCatalogConfig
+	threadPluginConfig  plugin.PluginsConfigToml
+	pluginInstallations map[string]bool
+	pluginSkillRoots    []plugin.EnabledSkillRoot
+	sandboxContexts     map[string]*execserverclient.FileSystemSandboxContext
+	discoveryV2Cache    *runtimeCapabilityDiscoveryV2Cache
+	discoveryV2         *[]execserverclient.ExecutorCapabilityDiscoveryV2Snapshot
 	// executorPluginsEnabled is nil until the snapshot is refreshed, so callers
 	// can distinguish "not captured" from an explicit feature-off value.
 	executorPluginsEnabled *bool
@@ -70,6 +74,9 @@ func (s *runtimeStepCapabilitySnapshot) refreshContext(ctx context.Context, rout
 	var sandboxContexts map[string]*execserverclient.FileSystemSandboxContext
 	var discoveryV2 *[]execserverclient.ExecutorCapabilityDiscoveryV2Snapshot
 	var executorPluginsEnabled *bool
+	var catalogConfig plugin.PluginCatalogConfig
+	var threadPluginConfig plugin.PluginsConfigToml
+	var pluginInstallations map[string]bool
 	if router != nil && router.services.Plugins != nil {
 		capabilities = cloneRuntimePluginCapabilities(router.services.Plugins.EnabledCapabilities())
 		capabilities = filterCanonicalDisabledConnectors(capabilities, router.canonicalDisabledConnectorIDs(disabled))
@@ -95,7 +102,13 @@ func (s *runtimeStepCapabilitySnapshot) refreshContext(ctx context.Context, rout
 			router.recordExecutorPluginCatalog(threadID, executorCatalog)
 			merged := plugin.MergePluginCatalogs(executorCatalog, router.services.Plugins.CloudPluginCatalog())
 			policy := plugin.PluginsConfigTomlFromValues(cfg.Values)
-			capabilities = plugin.MergeCapabilitySummaries(capabilities, merged.CapabilitySummaries(policy.Plugins))
+			catalogConfig = router.pluginCatalogConfigForStep(cfg, params, policy)
+			disabled = disabledPluginIDsForCatalog(merged, catalogConfig, policy, disabled)
+			pluginInstallations = enabledExecutorPluginInstallations(merged, catalogConfig, policy, disabled)
+			capabilities = plugin.MergeCapabilitySummaries(capabilities, merged.CapabilitySummariesWithConfig(catalogConfig, policy))
+			threadPluginConfig = policy
+			capabilities = filterDisabledPluginCapabilities(disabled, capabilities)
+			capabilities = filterCanonicalDisabledConnectors(capabilities, executorCatalogDisabledConnectorIDs(merged, disabled))
 		}
 		enabled := cfg == nil || features.Enabled(cfg.FeatureSettings(), "plugins")
 		executorPluginsEnabled = &enabled
@@ -105,11 +118,158 @@ func (s *runtimeStepCapabilitySnapshot) refreshContext(ctx context.Context, rout
 	s.roots = roots
 	s.disabledPluginIDs = disabled
 	s.pluginCapabilities = capabilities
+	s.pluginCatalogConfig = catalogConfig
+	s.threadPluginConfig = threadPluginConfig
+	s.pluginInstallations = pluginInstallations
 	s.pluginSkillRoots = skillRoots
 	s.sandboxContexts = sandboxContexts
 	s.discoveryV2 = discoveryV2
 	s.executorPluginsEnabled = executorPluginsEnabled
 	s.mu.Unlock()
+}
+
+func enabledExecutorPluginInstallations(catalog *plugin.PluginCatalog, config plugin.PluginCatalogConfig, thread plugin.PluginsConfigToml, disabled []string) map[string]bool {
+	if catalog == nil {
+		return nil
+	}
+	blocked := map[string]bool{}
+	for _, id := range disabled {
+		if id = strings.TrimSpace(id); id != "" {
+			blocked[id] = true
+		}
+	}
+	out := map[string]bool{}
+	for _, entry := range catalog.Entries {
+		allowedByCatalog := entry.IsAllowedBy(config, thread)
+		identity := strings.TrimSpace(entry.ID.AsString())
+		for _, location := range entry.Locations {
+			if location.Kind != plugin.PluginSourceExecutor {
+				continue
+			}
+			enabled := config.InstallationEnablement(location.EnvironmentID, location.PluginID, thread, allowedByCatalog) == plugin.PluginEnabled
+			if blocked[strings.TrimSpace(location.PluginID)] || blocked[identity] {
+				enabled = false
+			}
+			out[executorPluginInstallationKey(location.EnvironmentID, location.PluginID)] = enabled
+		}
+	}
+	return out
+}
+
+func disabledPluginIDsForCatalog(catalog *plugin.PluginCatalog, config plugin.PluginCatalogConfig, thread plugin.PluginsConfigToml, explicit []string) []string {
+	out := append([]string(nil), explicit...)
+	seen := map[string]bool{}
+	for _, id := range out {
+		seen[strings.TrimSpace(id)] = true
+	}
+	if catalog == nil {
+		return out
+	}
+	for _, entry := range catalog.Entries {
+		allowedByCatalog := entry.IsAllowedBy(config, thread)
+		for _, location := range entry.Locations {
+			if location.Kind != plugin.PluginSourceExecutor ||
+				config.InstallationEnablement(location.EnvironmentID, location.PluginID, thread, allowedByCatalog) != plugin.PluginDisabledForThread {
+				continue
+			}
+			id := strings.TrimSpace(location.PluginID)
+			if id != "" && !seen[id] {
+				seen[id] = true
+				out = append(out, id)
+			}
+		}
+	}
+	return out
+}
+
+func executorPluginInstallationKey(environmentID string, pluginID string) string {
+	return strings.TrimSpace(environmentID) + "\x00" + strings.TrimSpace(pluginID)
+}
+
+func (r *RuntimeRouter) pluginCatalogConfigForStep(cfg *config.Config, params *turn.TurnStartParams, thread plugin.PluginsConfigToml) plugin.PluginCatalogConfig {
+	executors := map[string]plugin.EnvironmentPluginsConfig{}
+	if params != nil {
+		for _, selection := range params.Environments {
+			state, err := environmentConfigStateFromAnyMap(selection)
+			if err != nil || state.Kind != EnvironmentConfigReady || state.Config == nil {
+				continue
+			}
+			executors[selectionEnvironmentID(selection)] = cloneEnvironmentPluginsConfig(state.Config.Plugins)
+		}
+	}
+	combined := clonePluginCatalogValues(cfg.Values, executors)
+	policy := plugin.NewMarketplacePolicy(nil)
+	if cfg.Requirements != nil {
+		policy = plugin.NewMarketplacePolicy(cfg.Requirements.Marketplaces)
+	}
+	home := ""
+	if r != nil && r.services.Config != nil {
+		home = r.services.Config.CodexHome()
+	}
+	filtered, _ := policy.FilterPluginConfig(home, combined)
+	allowed := map[string]bool{}
+	if table, ok := filtered["plugins"].(map[string]any); ok {
+		for id := range table {
+			if id != plugin.PluginsDefaultConfigKey {
+				allowed[id] = true
+			}
+		}
+	}
+	return plugin.NewPluginCatalogConfig(thread, executors, allowed)
+}
+
+func clonePluginCatalogValues(values map[string]any, executors map[string]plugin.EnvironmentPluginsConfig) map[string]any {
+	out := make(map[string]any, len(values)+1)
+	for key, value := range values {
+		out[key] = value
+	}
+	plugins := map[string]any{}
+	if existing, ok := values["plugins"].(map[string]any); ok {
+		for id, value := range existing {
+			plugins[id] = value
+		}
+	}
+	for _, settings := range executors {
+		for id := range settings.Plugins {
+			if _, exists := plugins[id]; !exists {
+				plugins[id] = map[string]any{}
+			}
+		}
+	}
+	out["plugins"] = plugins
+	return out
+}
+
+func executorCatalogDisabledConnectorIDs(catalog *plugin.PluginCatalog, disabled []string) map[string]struct{} {
+	if catalog == nil || len(disabled) == 0 {
+		return nil
+	}
+	blockedPlugins := map[string]bool{}
+	for _, id := range disabled {
+		blockedPlugins[strings.TrimSpace(id)] = true
+	}
+	connectors := map[string]struct{}{}
+	seenConnectors := map[string]bool{}
+	for _, entry := range catalog.Entries {
+		ownerDisabled := blockedPlugins[strings.TrimSpace(entry.ID.AsString())]
+		for _, location := range entry.Locations {
+			if location.Kind == plugin.PluginSourceExecutor && blockedPlugins[strings.TrimSpace(location.PluginID)] {
+				ownerDisabled = true
+				break
+			}
+		}
+		for _, connectorID := range entry.ConnectorIDs {
+			connectorID = strings.TrimSpace(connectorID)
+			if connectorID == "" || seenConnectors[connectorID] {
+				continue
+			}
+			seenConnectors[connectorID] = true
+			if ownerDisabled {
+				connectors[connectorID] = struct{}{}
+			}
+		}
+	}
+	return connectors
 }
 
 func (s *runtimeStepCapabilitySnapshot) view() ([]SelectedCapabilityRoot, []string, []plugin.CapabilitySummary, []plugin.EnabledSkillRoot) {
@@ -144,6 +304,16 @@ func (s *runtimeStepCapabilitySnapshot) disabledPluginIDsSnapshot() []string {
 	return disabled
 }
 
+func (s *runtimeStepCapabilitySnapshot) executorPluginEnabled(environmentID string, pluginID string) bool {
+	if s == nil {
+		return true
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	enabled, known := s.pluginInstallations[executorPluginInstallationKey(environmentID, pluginID)]
+	return !known || enabled
+}
+
 // executorPluginCatalog projects the step's V2 discovery snapshots. A nil
 // result means no V2 inventory was supplied (legacy discovery); an empty
 // catalog is a complete empty inventory (Rust #55301).
@@ -158,6 +328,27 @@ func (s *runtimeStepCapabilitySnapshot) executorPluginCatalog() *plugin.PluginCa
 		return nil
 	}
 	return plugin.CatalogFromExecutorSnapshots(*snapshots)
+}
+
+func (s *runtimeStepCapabilitySnapshot) executorPluginCatalogConfig() (plugin.PluginCatalogConfig, plugin.PluginsConfigToml) {
+	if s == nil {
+		return plugin.PluginCatalogConfig{}, plugin.PluginsConfigToml{}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.pluginCatalogConfig.Clone(), clonePluginsConfigToml(s.threadPluginConfig)
+}
+
+func clonePluginsConfigToml(config plugin.PluginsConfigToml) plugin.PluginsConfigToml {
+	out := plugin.PluginsConfigToml{Plugins: map[string]plugin.PluginConfig{}}
+	if config.Default != nil {
+		value := *config.Default
+		out.Default = &value
+	}
+	for id, setting := range config.Plugins {
+		out.Plugins[id] = setting
+	}
+	return out
 }
 
 func (s *runtimeStepCapabilitySnapshot) executorSandboxContexts() map[string]*execserverclient.FileSystemSandboxContext {

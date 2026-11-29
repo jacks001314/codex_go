@@ -1,6 +1,7 @@
 package tea
 
 import (
+	"fmt"
 	"testing"
 
 	bubbletea "charm.land/bubbletea/v2"
@@ -100,6 +101,56 @@ func TestSidebarTabActivationRequiresMatchingPressAndReleaseLikeRust(t *testing.
 	}
 	if model.sidebarPress != nil {
 		t.Fatal("matching click kept the captured press")
+	}
+}
+
+// Rust SidebarInputState carries the tab revision and selected tab in every
+// pointer capture. If an async refresh retargets a painted strip cell between
+// press and release, the release must not activate the replacement tab.
+func TestSidebarTabReleaseRejectsRetargetedStripCellLikeRust(t *testing.T) {
+	model, _ := newSidebarTabsModel(t)
+	first := &activeSideConversation{ParentThreadID: "parent-a", SideThreadID: "side-1"}
+	second := &activeSideConversation{ParentThreadID: "parent-a", SideThreadID: "side-2"}
+	replacement := &activeSideConversation{ParentThreadID: "parent-a", SideThreadID: "side-3"}
+	model.registerSidebarTab(first)
+	model.registerSidebarTab(second)
+	if cmd := model.activateRetainedSideConversation(first, ""); cmd != nil {
+		runTeaCmd(t, model, cmd)
+	}
+	_ = model.viewString()
+
+	left, right, _, ok := model.sidePaneLayout(model.width)
+	if !ok || right <= 0 {
+		t.Fatalf("split layout unavailable: right=%d ok=%t", right, ok)
+	}
+	base := left + sideWorkspaceDividerWidth
+	tabWidth, count := sidebarTabLayout(sidebarTabLabels(2, false), right)
+	if count < 2 || tabWidth <= 0 {
+		t.Fatalf("strip fits %d tabs of %d columns, want 2", count, tabWidth)
+	}
+	secondColumn := base + tabWidth + 1
+	press := mousemsg.MouseMsg{
+		Action: mousemsg.MouseActionPress,
+		Button: mousemsg.MouseButtonLeft,
+		X:      secondColumn,
+		Y:      model.sidebarTabStripTop,
+	}
+	handled, cmd := model.handleSidePaneMouse(press)
+	if !handled || model.sidebarPress == nil {
+		t.Fatalf("press handled=%t capture=%#v", handled, model.sidebarPress)
+	}
+	runTeaCmd(t, model, cmd)
+
+	model.sidebarTabs["parent-a"][1] = replacement
+	release := press
+	release.Action = mousemsg.MouseActionRelease
+	handled, cmd = model.handleSidePaneMouse(release)
+	if !handled {
+		t.Fatal("retargeted release was not consumed")
+	}
+	runTeaCmd(t, model, cmd)
+	if model.State.ThreadID != "side-1" || model.activeSide != first {
+		t.Fatalf("retargeted release activated thread=%q side=%#v", model.State.ThreadID, model.activeSide)
 	}
 }
 
@@ -242,5 +293,113 @@ func TestSidebarChooserFooterHintsAreClickableLikeRust(t *testing.T) {
 	}
 	if model.State.ThreadID != "side-1" {
 		t.Fatalf("open hint left thread %q, want side-1", model.State.ThreadID)
+	}
+}
+
+// Rust captures ChooserScroll in SidebarInputState. A footer press cannot be
+// released after the chooser viewport changed, even when the selected target
+// and footer coordinates themselves are unchanged.
+func TestSidebarChooserFooterReleaseRejectsChangedScrollLikeRust(t *testing.T) {
+	model, _ := newSidebarTabsModel(t)
+	files := make([]SideChatChoice, 0, 30)
+	for index := 0; index < cap(files); index++ {
+		files = append(files, SideChatChoice{
+			ThreadID: fmt.Sprintf("saved-%02d", index),
+			Name:     "Saved chat",
+		})
+	}
+	opened := ""
+	model.onOpenSideChat = func(_, sideThreadID string) (AgentThreadSwitchResponse, error) {
+		opened = sideThreadID
+		return AgentThreadSwitchResponse{Status: "idle"}, nil
+	}
+	model.sidebarChooserOpen = true
+	model.sidebarChooserParent = "parent-a"
+	model.sidebarChooserFocused = true
+	model.sidebarChoices = files
+	model.transcript.Height = 14
+	model.sidebarChoice = 8
+	_ = model.viewString()
+
+	left, _, _, ok := model.sidePaneLayout(model.width)
+	if !ok {
+		t.Fatal("split layout unavailable")
+	}
+	base := left + sideWorkspaceDividerWidth
+	footerRow := model.sidebarChooserPanelHeight() - 1
+	width := sidebarChooserBodyWidth(model.sidebarTabStripWidth())
+	targets := model.sidebarChooserFooterTargets(width)
+	start, end := -1, -1
+	for _, target := range targets {
+		if target.action == "open" {
+			start, end = target.start, target.end
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("footer has no open target: %+v", targets)
+	}
+	press := mousemsg.MouseMsg{
+		Action: mousemsg.MouseActionPress,
+		Button: mousemsg.MouseButtonLeft,
+		X:      base + (start+end)/2,
+		Y:      footerRow,
+	}
+	handled, cmd := model.handleSidePaneMouse(press)
+	if !handled || model.sidebarPress == nil {
+		t.Fatalf("press handled=%t capture=%#v", handled, model.sidebarPress)
+	}
+	runTeaCmd(t, model, cmd)
+	before := model.sidebarChooserScroll
+	model.wheelScrollSidebarChooser(1)
+	if model.sidebarChooserScroll == before {
+		t.Fatalf("wheel left scroll unchanged: %#v", before)
+	}
+
+	release := press
+	release.Action = mousemsg.MouseActionRelease
+	handled, cmd = model.handleSidePaneMouse(release)
+	if !handled {
+		t.Fatal("release after scroll was not consumed")
+	}
+	runTeaCmd(t, model, cmd)
+	if opened != "" {
+		t.Fatalf("release after scroll opened %q", opened)
+	}
+}
+
+func TestSidebarInputStateTracksChooserPathPresentationLikeRust(t *testing.T) {
+	model, _ := newSidebarTabsModel(t)
+	model.sidebarChooserOpen = true
+	model.sidebarChooserParent = "parent-a"
+	model.sidebarChooserFocused = false
+	model.sidebarChoices = []SideChatChoice{{ThreadID: "saved-a", Name: "Saved A"}}
+	model.sidebarChoice = 1
+	base := model.sidebarInputStateFor()
+	if base.chooserSelection != (sidebarChooserSelection{kind: sidebarChooserSelectionChat, value: "saved-a"}) {
+		t.Fatalf("parked chooser selection = %#v", base.chooserSelection)
+	}
+
+	model.sidebarShowingFilePath = true
+	model.sidebarFilePathScroll = 3
+	path := model.sidebarInputStateFor()
+	if path == base || !path.showingFilePath || path.filePathScroll != 3 {
+		t.Fatalf("path input state = %#v, base = %#v", path, base)
+	}
+}
+
+func TestSidebarInputStateRetainsChooserStateBehindDocumentLikeRust(t *testing.T) {
+	model, _ := newSidebarTabsModel(t)
+	model.sidebarChoices = []SideChatChoice{{ThreadID: "saved-a", Name: "Saved A"}}
+	model.sidebarChoice = 1
+	model.sidebarChooserScroll = sidebarChooserScroll{top: 2, wheelScrolled: true}
+	openDocumentTabAt(t, model, SidebarDocumentView{Path: "/workspace/main.go", Text: "package main\n"})
+
+	state := model.sidebarInputStateFor()
+	if state.chooserSelection != (sidebarChooserSelection{kind: sidebarChooserSelectionChat, value: "saved-a"}) {
+		t.Fatalf("document input state chooser selection = %#v", state.chooserSelection)
+	}
+	if state.chooserScroll != (sidebarChooserScroll{top: 2, wheelScrolled: true}) {
+		t.Fatalf("document input state chooser scroll = %#v", state.chooserScroll)
 	}
 }

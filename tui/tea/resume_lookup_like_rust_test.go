@@ -1,6 +1,7 @@
 package tea
 
 import (
+	"errors"
 	"testing"
 
 	bubbletea "charm.land/bubbletea/v2"
@@ -48,5 +49,56 @@ func TestResumeByIdOrNameListsFromBackendLikeRust(t *testing.T) {
 	}
 	if len(responses) == 0 || responses[len(responses)-1].Picker == nil || responses[len(responses)-1].Picker.Value != "thread-auth" {
 		t.Fatalf("resume response missing: %#v", responses)
+	}
+}
+
+func TestResumeLookupErrorStaysInCurrentChatLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.SetThreadID("thread-current")
+	model := NewModel(state, Options{
+		Width:             80,
+		Height:            24,
+		DisablePasteBurst: true,
+	})
+
+	model.applySessionResumeLookup(SessionResumeLookupMsg{
+		Query: "thread-unreadable",
+		Err:   errors.New("thread/read failed: rollout is unreadable"),
+	})
+
+	if state.ThreadID != "thread-current" {
+		t.Fatalf("active thread = %q, want thread-current", state.ThreadID)
+	}
+	if !modelHistoryContains(model, "thread/read failed: rollout is unreadable") {
+		t.Fatalf("lookup error missing from current chat: %#v", state.Messages)
+	}
+	if modelHistoryContains(model, "No saved chat found") {
+		t.Fatalf("lookup error was misreported as a missing chat: %#v", state.Messages)
+	}
+}
+
+func TestCloudResumeLookupDirectsUnopenedChatToPickerLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.SetThreadID("thread-current")
+	backend := codextui.NewBackendID()
+	model := NewModel(state, Options{
+		Width:               80,
+		Height:              24,
+		DisablePasteBurst:   true,
+		BackendID:           backend,
+		ServerOwnedSettings: true,
+	})
+
+	model.applySessionResumeLookup(SessionResumeLookupMsg{
+		Query: "thread-cloud",
+		Err:   errors.New("thread/read failed: Open this cloud conversation before reading its transcript."),
+	})
+
+	want := "Run /resume without an ID and select the Cloud chat from the picker."
+	if !modelHistoryContains(model, want) {
+		t.Fatalf("picker guidance missing from current chat: %#v", state.Messages)
+	}
+	if modelHistoryContains(model, "thread/read failed") {
+		t.Fatalf("raw unopened-cloud error leaked into chat: %#v", state.Messages)
 	}
 }

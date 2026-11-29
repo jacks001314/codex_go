@@ -49,6 +49,10 @@ type executorManifestHooks struct {
 // plugin inventories. Non-inline hook declarations are intentionally ignored:
 // executor manifests cannot yet be trusted enough to read arbitrary files.
 func executorPluginHookSources(snapshots []execserverclient.ExecutorCapabilityDiscoveryV2Snapshot, lookup func(server string, tool string) *mcp.RuntimeToolInfo) []executorPluginHookSource {
+	return executorPluginHookSourcesWithPolicy(snapshots, lookup, nil)
+}
+
+func executorPluginHookSourcesWithPolicy(snapshots []execserverclient.ExecutorCapabilityDiscoveryV2Snapshot, lookup func(server string, tool string) *mcp.RuntimeToolInfo, enabled func(environmentID string, pluginID string) bool) []executorPluginHookSource {
 	var sources []executorPluginHookSource
 	for _, snapshot := range snapshots {
 		if snapshot.Response == nil {
@@ -57,6 +61,9 @@ func executorPluginHookSources(snapshots []execserverclient.ExecutorCapabilityDi
 		for _, plugin := range snapshot.Response.Plugins {
 			pluginID := strings.TrimSpace(plugin.ID)
 			if pluginID == "" {
+				continue
+			}
+			if enabled != nil && !enabled(snapshot.EnvironmentID, pluginID) {
 				continue
 			}
 			hookFiles, ok := inlineExecutorPluginHooks(plugin.Files.Manifest.Contents)
@@ -321,7 +328,11 @@ func (r *RuntimeRouter) runExecutorCleanupHooks(ctx context.Context, snapshots [
 		return
 	}
 	lookup := r.executorHookToolLookup(threadID)
-	sources := executorPluginHookSources(snapshots, lookup)
+	var enabled func(environmentID string, pluginID string) bool
+	if snapshot := r.activeStepCapabilitySnapshot(threadID); snapshot != nil {
+		enabled = snapshot.executorPluginEnabled
+	}
+	sources := executorPluginHookSourcesWithPolicy(snapshots, lookup, enabled)
 	targets := executorCleanupTargets(sources)
 	if len(targets) == 0 {
 		return

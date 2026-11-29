@@ -13038,7 +13038,9 @@ func filterDisabledPluginCapabilities(disabled []string, capabilities []plugin.C
 	}
 	filtered := make([]plugin.CapabilitySummary, 0, len(capabilities))
 	for _, capability := range capabilities {
-		if _, ok := blocked[strings.TrimSpace(capability.ConfigName)]; ok {
+		_, configBlocked := blocked[strings.TrimSpace(capability.ConfigName)]
+		_, identityBlocked := blocked[strings.TrimSpace(capability.RemotePluginID)]
+		if configBlocked || identityBlocked {
 			continue
 		}
 		filtered = append(filtered, capability)
@@ -13147,7 +13149,7 @@ func (r *RuntimeRouter) selectedCapabilitySkillEntriesForRuntimeSnapshotWithSand
 	// reopening host paths or falling back to legacy per-root discovery.
 	if snapshot != nil && snapshot.executorCapabilityDiscoveryV2Enabled() {
 		discoveryV2 := snapshot.executorCapabilityDiscoveryV2()
-		entries := skillEntriesFromDiscoveryV2(discoveryV2, snapshot.disabledPluginIDsSnapshot())
+		entries := skillEntriesFromDiscoveryV2WithPolicy(discoveryV2, snapshot.disabledPluginIDsSnapshot(), snapshot.executorPluginEnabled)
 		// Rust #56530: a failed or missing executor inventory makes the
 		// projected skill catalog partial.
 		partial := false
@@ -13395,6 +13397,10 @@ func applyExecutorSkillDisplayPaths(entries []SkillsListEntry, selectedRootID st
 // retain plugin attribution and remote identity; top-level environment skills
 // use the synthetic `skills` root. Disabled plugins never contribute entries.
 func skillEntriesFromDiscoveryV2(snapshots []execserver.ExecutorCapabilityDiscoveryV2Snapshot, disabledPluginIDs []string) []SkillsListEntry {
+	return skillEntriesFromDiscoveryV2WithPolicy(snapshots, disabledPluginIDs, nil)
+}
+
+func skillEntriesFromDiscoveryV2WithPolicy(snapshots []execserver.ExecutorCapabilityDiscoveryV2Snapshot, disabledPluginIDs []string, enabled func(environmentID string, pluginID string) bool) []SkillsListEntry {
 	if len(snapshots) == 0 {
 		return nil
 	}
@@ -13451,6 +13457,9 @@ func skillEntriesFromDiscoveryV2(snapshots []execserver.ExecutorCapabilityDiscov
 				continue
 			}
 			if _, blocked := disabled[pluginID]; blocked {
+				continue
+			}
+			if enabled != nil && !enabled(snapshot.EnvironmentID, pluginID) {
 				continue
 			}
 			remotePluginID := ""

@@ -227,8 +227,48 @@ func (m *Model) navigateSidebarChooser(action string) {
 	}
 	rows := m.sidebarChoiceRowsFor(m.sidebarTabStripWidth(), m.sidebarChooserPanelHeight())
 	choice, scroll := rows.navigate(m.sidebarChooserScroll, m.sidebarChooserClampedChoice(), action)
+	choice = m.sidebarChooserSelectableChoice(choice, action)
+	if choice == 0 {
+		scroll = sidebarChooserScroll{}
+	} else {
+		scroll.wheelScrolled = false
+		scroll.top = rows.top(scroll, choice)
+	}
 	m.sidebarChoice = choice
 	m.sidebarChooserScroll = scroll
+}
+
+// sidebarChooserSelectableChoice skips provisional and Starting subagent rows
+// after the geometric navigation step, matching Rust navigate's selectable
+// filter and wrap direction.
+func (m *Model) sidebarChooserSelectableChoice(choice int, action string) int {
+	last := m.sidebarChooserChoiceCount() - 1
+	if last < 0 {
+		return 0
+	}
+	selectable := func(index int) bool {
+		agent, ok := m.sidebarChooserAgent(index)
+		return !ok || agent.Selectable
+	}
+	if action == "move_down" || action == "page_down" {
+		for index := choice; index <= last; index++ {
+			if selectable(index) {
+				return index
+			}
+		}
+		for index := choice - 1; index >= 0; index-- {
+			if selectable(index) {
+				return index
+			}
+		}
+		return 0
+	}
+	for index := min(choice, last); index >= 0; index-- {
+		if selectable(index) {
+			return index
+		}
+	}
+	return 0
 }
 
 // sidebarChooserSelectionVisible reports whether the selection is inside the

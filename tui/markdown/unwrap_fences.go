@@ -24,7 +24,7 @@ func UnwrapMarkdownFences(source string) string {
 	)
 	type activeFence struct {
 		kind          activeKind
-		fence         fenceMeta
+		fence         codextui.Fence
 		openStart     int
 		openEnd       int
 		contentRanges [][2]int
@@ -46,15 +46,15 @@ func UnwrapMarkdownFences(source string) string {
 			a := active
 			if a.kind == activePassthrough {
 				pushRange(lineStart, offset)
-				if !isCloseMarkdownFence(line, a.fence) {
+				if !a.fence.Closes(line) {
 					active = a
 				} else {
 					active = nil
 				}
 				continue
 			}
-			if isCloseMarkdownFence(line, a.fence) {
-				if markdownFenceContainsTable(rangesText(source, a.contentRanges), a.fence.blockquoted) {
+			if a.fence.Closes(line) {
+				if markdownFenceContainsTable(rangesText(source, a.contentRanges), a.fence.Blockquoted()) {
 					for _, r := range a.contentRanges {
 						pushRange(r[0], r[1])
 					}
@@ -73,9 +73,9 @@ func UnwrapMarkdownFences(source string) string {
 			continue
 		}
 
-		fence, isMarkdown, ok := parseOpenMarkdownFence(line)
+		fence, ok := codextui.OpenFence(line)
 		if ok {
-			if isMarkdown {
+			if fence.Kind() == codextui.FenceMarkdown {
 				active = &activeFence{kind: activeMarkdown, fence: fence, openStart: lineStart, openEnd: offset}
 			} else {
 				pushRange(lineStart, offset)
@@ -93,46 +93,6 @@ func UnwrapMarkdownFences(source string) string {
 		}
 	}
 	return out.String()
-}
-
-type fenceMeta struct {
-	marker      byte
-	length      int
-	blockquoted bool
-}
-
-func parseOpenMarkdownFence(line string) (fenceMeta, bool, bool) {
-	trimmed, ok := stripMarkdownFenceIndent(line)
-	if !ok {
-		return fenceMeta{}, false, false
-	}
-	blockquoted := strings.HasPrefix(strings.TrimLeft(trimmed, " \t"), ">")
-	scan := codextui.StripBlockquotePrefix(trimmed)
-	marker, length, ok := codextui.ParseFenceMarker(scan)
-	if !ok {
-		return fenceMeta{}, false, false
-	}
-	isMarkdown := codextui.IsMarkdownFenceInfo(scan, length)
-	return fenceMeta{marker: byte(marker), length: length, blockquoted: blockquoted}, isMarkdown, true
-}
-
-func isCloseMarkdownFence(line string, fence fenceMeta) bool {
-	trimmed, ok := stripMarkdownFenceIndent(line)
-	if !ok {
-		return false
-	}
-	scan := trimmed
-	if fence.blockquoted {
-		if !strings.HasPrefix(strings.TrimLeft(trimmed, " \t"), ">") {
-			return false
-		}
-		scan = codextui.StripBlockquotePrefix(trimmed)
-	}
-	marker, length, ok := codextui.ParseFenceMarker(scan)
-	if !ok {
-		return false
-	}
-	return byte(marker) == fence.marker && length >= fence.length && strings.TrimSpace(scan[length:]) == ""
 }
 
 func markdownFenceContainsTable(content string, blockquoted bool) bool {
@@ -158,31 +118,6 @@ func markdownFenceContainsTable(content string, blockquoted bool) bool {
 		hasPrevious = true
 	}
 	return false
-}
-
-// stripMarkdownFenceIndent strips a trailing newline and up to 3 leading spaces
-// (or tabs counting 4 columns), returning the remaining line. It returns false
-// for indented code lines (4+ leading spaces) per CommonMark.
-func stripMarkdownFenceIndent(line string) (string, bool) {
-	withoutNewline := strings.TrimSuffix(line, "\n")
-	byteIdx := 0
-	column := 0
-	for byteIdx < len(withoutNewline) {
-		switch withoutNewline[byteIdx] {
-		case ' ':
-			byteIdx++
-			column++
-		case '\t':
-			byteIdx++
-			column += 4
-		default:
-			return withoutNewline[byteIdx:], true
-		}
-		if column >= 4 {
-			return "", false
-		}
-	}
-	return "", true
 }
 
 func rangesText(source string, ranges [][2]int) string {

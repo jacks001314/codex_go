@@ -20,9 +20,11 @@ const (
 	sidebarTargetTabCell sidebarTargetKind = iota + 1
 	sidebarTargetTabClose
 	sidebarTargetTabAdd
+	sidebarTargetTabHide
 	sidebarTargetTabOverflow
 	sidebarTargetChooserRow
 	sidebarTargetFooter
+	sidebarTargetRestore
 )
 
 // sidebarSpan is the painted column or row range of a target, which is what
@@ -49,6 +51,20 @@ type sidebarInputState struct {
 	chooserOpen bool
 	document    string
 	showingSide bool
+	hidden      bool
+	// tabRevision and selectedTab bind every strip cell to the semantic tab
+	// mapping and selection that painted it. Rust carries these in the full
+	// SidebarInputState even when the chooser is not focused.
+	tabRevision     string
+	selectedTab     string
+	chooserScroll   sidebarChooserScroll
+	showingFilePath bool
+	filePathScroll  int
+	// chooserRevision and chooserSelection bind a pointer target to the live
+	// row map that produced it. Rust SidebarInputState carries the same chooser
+	// revision and semantic choice across press and release.
+	chooserRevision  string
+	chooserSelection sidebarChooserSelection
 }
 
 // sidebarPress is the captured down event Rust keeps in App::sidebar_press.
@@ -65,7 +81,17 @@ func (m *Model) sidebarInputStateFor() sidebarInputState {
 		return state
 	}
 	state.parent = m.sidebarParentThreadID()
+	state.hidden = m.sidebarHidden
+	state.tabRevision = m.sidebarTabInputRevision()
+	state.selectedTab = m.sidebarSelectedTabInput()
 	state.chooserOpen = m.sidebarChooserVisible() && m.sidebarChooserFocused
+	// Rust retains chooser choice/presentation in SidebarPane while another
+	// content type is visible, and SidebarInputState snapshots it unconditionally.
+	state.chooserRevision = m.sidebarChooserInputRevision()
+	state.chooserSelection = m.sidebarChooserSelection(m.sidebarChooserClampedChoice())
+	state.chooserScroll = m.sidebarChooserScroll
+	state.showingFilePath = m.sidebarShowingFilePath
+	state.filePathScroll = m.sidebarFilePathScroll
 	state.document = m.sidebarDocumentActive
 	if m.activeSide != nil {
 		state.showingSide = m.activeSide.ShowingSide
@@ -89,6 +115,13 @@ func (m *Model) sidebarPointInPane(x int, y int) bool {
 // cell itself (Rust sidebar_tab_strip::TabStrip::targets).
 func (m *Model) sidebarTabStripTargetAt(column int) (sidebarTarget, bool) {
 	window := m.sidebarTabStripWindow()
+	if window.hideAt(column) {
+		return sidebarTarget{
+			kind:  sidebarTargetTabHide,
+			index: -1,
+			span:  sidebarSpan{start: window.hideStart, end: window.hideStart + window.hideWidth},
+		}, true
+	}
 	if window.addAt(column) {
 		return sidebarTarget{
 			kind:  sidebarTargetTabAdd,
@@ -137,14 +170,23 @@ func (m *Model) sidebarTargetAt(msg mousemsg.MouseMsg) (sidebarTarget, bool) {
 		}
 		return sidebarTarget{}, false
 	}
-	if m.sidebarChooserVisible() && m.sidebarChooserFocused && m.sidebarPointInPane(msg.X, msg.Y) {
+	if msg.Y == m.sidebarRestoreRow && msg.X >= m.sidebarRestoreStart && msg.X < m.sidebarRestoreEnd {
+		return sidebarTarget{
+			kind:  sidebarTargetRestore,
+			index: -1,
+			span:  sidebarSpan{start: m.sidebarRestoreStart, end: m.sidebarRestoreEnd},
+		}, true
+	}
+	if m.sidebarChooserVisible() && m.sidebarPointInPane(msg.X, msg.Y) {
 		if row := msg.Y - max(m.sidebarTabStripTop, 0); row >= 0 {
-			if index, ok := m.sidebarChooserChoiceAtRow(row); ok {
-				return sidebarTarget{
-					kind:  sidebarTargetChooserRow,
-					index: index,
-					span:  sidebarSpan{start: msg.Y, end: msg.Y + 1},
-				}, true
+			if m.sidebarChooserFocused {
+				if index, ok := m.sidebarChooserChoiceAtRow(row); ok {
+					return sidebarTarget{
+						kind:  sidebarTargetChooserRow,
+						index: index,
+						span:  sidebarSpan{start: msg.Y, end: msg.Y + 1},
+					}, true
+				}
 			}
 			if column, ok := m.sidebarStripColumn(msg.X); ok {
 				if target, hit := m.sidebarChooserFooterTargetAt(row, column); hit {
@@ -173,8 +215,9 @@ func (m *Model) handleSidebarPressMouse(msg mousemsg.MouseMsg) (bool, bubbletea.
 	previous := m.sidebarPress
 	m.sidebarPress = nil
 	overStrip := m.sidebarTabStripTop >= 0 && m.sidebarTabStripVisible() && msg.Y == m.sidebarTabStripTop
-	overChooser := m.sidebarChooserVisible() && m.sidebarChooserFocused && m.sidebarPointInPane(msg.X, msg.Y)
-	if !overStrip && !overChooser && previous == nil {
+	overRestore := msg.Y == m.sidebarRestoreRow && msg.X >= m.sidebarRestoreStart && msg.X < m.sidebarRestoreEnd
+	overChooser := m.sidebarChooserVisible() && m.sidebarPointInPane(msg.X, msg.Y)
+	if !overStrip && !overRestore && !overChooser && previous == nil {
 		// Rust side_focus.rs moves the chooser's focus back to the main
 		// composer when a press lands outside the panel; the list stays open
 		// and keeps its selection.
@@ -218,6 +261,16 @@ func (m *Model) activateSidebarTarget(press sidebarPress) bubbletea.Cmd {
 			return nil
 		}
 		return m.openSidebarChooser()
+	case sidebarTargetTabHide:
+		if press.button != mousemsg.MouseButtonLeft {
+			return nil
+		}
+		return m.hideSidebar()
+	case sidebarTargetRestore:
+		if press.button != mousemsg.MouseButtonLeft {
+			return nil
+		}
+		return m.restoreSidebar()
 	case sidebarTargetChooserRow:
 		if press.button != mousemsg.MouseButtonLeft {
 			return nil
@@ -232,6 +285,13 @@ func (m *Model) activateSidebarTarget(press sidebarPress) bubbletea.Cmd {
 		case "open", "retry":
 			return m.acceptSidebarChooser()
 		case "back":
+			if m.sidebarShowingFilePath {
+				m.sidebarShowingFilePath = false
+				m.sidebarFilePathScroll = 0
+				m.sidebarChooserFocused = true
+				m.refreshTranscript()
+				return nil
+			}
 			m.cancelSideChatOpen()
 			return m.closeSidebarChooser()
 		case "path":

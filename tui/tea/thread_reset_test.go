@@ -6,12 +6,16 @@ import (
 	"codex_go/protocol"
 	codextui "codex_go/tui"
 	chatwidget "codex_go/tui/chatwidget"
+	execcell "codex_go/tui/exec_cell"
 )
 
 // seedThreadScopedState fills every transcript-scoped field the thread reset
 // must clear (Rust #43994).
 func seedThreadScopedState(model *Model) {
 	model.toolCalls["call-1"] = &toolCallDisplayState{ID: "call-1", ToolName: "exec"}
+	model.pendingBackgroundCommands = map[string]*backgroundCommandDisplayState{"background-1": {MessageIndex: 0}}
+	model.activeExecCell = &execcell.ExecCell{}
+	model.activeExecCellMessageIndex = 0
 	model.mcpToolCalls["mcp-1"] = &mcpToolCallDisplayState{ID: "mcp-1"}
 	model.startedThreadIDs["thread-a"] = true
 	model.completedThreadIDs["thread-a"] = true
@@ -35,6 +39,9 @@ func assertThreadScopedStateCleared(t *testing.T, model *Model) {
 	t.Helper()
 	if len(model.toolCalls) != 0 {
 		t.Fatalf("toolCalls = %#v, want cleared", model.toolCalls)
+	}
+	if len(model.pendingBackgroundCommands) != 0 || model.activeExecCell != nil || model.activeExecCellMessageIndex != -1 {
+		t.Fatalf("background exec state = %#v / %#v / %d, want cleared", model.pendingBackgroundCommands, model.activeExecCell, model.activeExecCellMessageIndex)
 	}
 	if len(model.mcpToolCalls) != 0 {
 		t.Fatalf("mcpToolCalls = %#v, want cleared", model.mcpToolCalls)

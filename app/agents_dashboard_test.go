@@ -6,9 +6,11 @@ import (
 	"testing"
 
 	bubbletea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"codex_go/appserver"
 	"codex_go/session"
+	codextui "codex_go/tui"
 	agentsoverview "codex_go/tui/agents_overview"
 	"codex_go/tui/keymsg"
 )
@@ -371,6 +373,59 @@ func TestAgentsDashboardSearchAndGrouping(t *testing.T) {
 	model.Update(keyRunes('z'))
 	if model.view.State.Grouping != agentsoverview.GroupingDirectory || model.view.State.Searching || model.view.State.Input != "" {
 		t.Fatalf("browsing mutated the view state: %#v", model.view.State)
+	}
+}
+
+// Rust 1d05b9851c applies the same editor ownership rules to the standalone
+// Command Center as the in-session workspace.
+func TestAgentsDashboardEditingHintsAndKeysMatchOwnershipLikeRust(t *testing.T) {
+	config := codextui.NewKeymapConfig()
+	if err := config.Set("list", "accept", []string{"x"}); err != nil {
+		t.Fatalf("configure accept: %v", err)
+	}
+	if err := config.Set("agents", "toggle_grouping", []string{"ctrl-a"}); err != nil {
+		t.Fatalf("configure grouping: %v", err)
+	}
+	model := newAgentsDashboardModel(context.Background(), newFakeDashboardSource(), config)
+	model.view.ApplyRefresh(newFakeDashboardSource().rows, "")
+	if view := ansi.Strip(model.ViewContent()); !strings.Contains(view, "x open") {
+		t.Fatalf("browsing footer did not use configured accept:\n%s", view)
+	}
+	opened := newAgentsDashboardModel(context.Background(), newFakeDashboardSource(), config)
+	opened.view.ApplyRefresh(newFakeDashboardSource().rows, "")
+	_, openCmd := opened.Update(keyRunes('x'))
+	if !opened.done || openCmd == nil {
+		t.Fatal("configured printable accept did not open the selected standalone task")
+	}
+
+	model.Update(keyRunes('/'))
+	search := ansi.Strip(model.ViewContent())
+	groupKey := codextui.KeybindingDisplayLabel("ctrl-a")
+	if !strings.Contains(search, "Group: Project  "+groupKey) {
+		t.Fatalf("search hid the available grouping binding:\n%s", search)
+	}
+	if strings.Contains(search, "x open") {
+		t.Fatalf("search advertised printable accept:\n%s", search)
+	}
+	model.Update(keyRunes('x'))
+	if got := model.view.State.Search; got != "x" {
+		t.Fatalf("search text after printable accept = %q, want x", got)
+	}
+	model.Update(keyPress(keymsg.KeyCtrlA))
+	if got := model.view.State.Grouping; got != agentsoverview.GroupingDirectory {
+		t.Fatalf("ctrl-a grouping = %v, want directory", got)
+	}
+
+	model.Update(keyPress(keymsg.KeyEsc))
+	model.Update(keyRunes('r'))
+	model.view.SetInputCursor(len([]rune(model.view.State.Input)))
+	rename := ansi.Strip(model.ViewContent())
+	if strings.Contains(rename, "Group: Directory  "+groupKey) || strings.Contains(rename, "x rename") {
+		t.Fatalf("rename advertised editor-owned bindings:\n%s", rename)
+	}
+	model.Update(keyPress(keymsg.KeyCtrlA))
+	if model.view.State.Grouping != agentsoverview.GroupingDirectory || model.view.State.InputCursor != 0 {
+		t.Fatalf("rename ctrl-a changed grouping/cursor: grouping=%v cursor=%d", model.view.State.Grouping, model.view.State.InputCursor)
 	}
 }
 

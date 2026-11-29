@@ -501,6 +501,7 @@ type View struct {
 	ExitOnCancel bool
 	Completion   Completion
 	hints        map[string]string
+	hintAllowed  map[string]bool
 	// KeyChordHints replaces the normal footer and notice while a configured
 	// multi-stroke binding is pending (Rust #46838 key_chord_hint).
 	KeyChordHints []KeyChordHint
@@ -523,6 +524,10 @@ type View struct {
 	DockOpen bool
 	// DockFocused marks the docked center as the input owner.
 	DockFocused bool
+	// HintMode reflects whether the Command Center owns keyboard input.
+	HintMode HintMode
+	// FocusHint is the resolved binding advertised by HintModeFocusable.
+	FocusHint string
 	// pageHeight is the visible list height from the last render. PageUp and
 	// PageDown move by this many displayed rows (Rust #46837).
 	pageHeight int
@@ -889,6 +894,8 @@ func (v *View) titleSpan(threadID string, title string, fallback spanStyle) span
 // AgentsKeymap::primary_hint / #39142).
 const (
 	ShortcutHintSearch         = "search"
+	ShortcutHintAccept         = "accept"
+	ShortcutHintCancel         = "cancel"
 	ShortcutHintNewTask        = "new_task"
 	ShortcutHintNewWorktree    = "new_worktree"
 	ShortcutHintToggleGrouping = "toggle_grouping"
@@ -907,6 +914,19 @@ const (
 	ShortcutHintPreviousGroup = "previous_group"
 )
 
+// HintMode controls which Command Center shortcuts are truthful for the pane
+// that currently owns keyboard input (Rust 1d05b9851c HintFocus).
+type HintMode int
+
+const (
+	// HintModeActive advertises actions owned by the Command Center.
+	HintModeActive HintMode = iota
+	// HintModeFocusable advertises only the binding that returns focus.
+	HintModeFocusable
+	// HintModeInactive suppresses Command Center shortcuts entirely.
+	HintModeInactive
+)
+
 // SetShortcutHint overrides the displayed key for one dashboard action. An
 // empty binding hides the hint entirely (Rust unbind); nil/absent falls back
 // to the default binding.
@@ -918,6 +938,18 @@ func (v *View) SetShortcutHint(action string, binding string) {
 		v.hints = map[string]string{}
 	}
 	v.hints[action] = binding
+}
+
+// SetShortcutAvailable records whether the action's displayed binding is
+// currently reachable after focus and editor key ownership are considered.
+func (v *View) SetShortcutAvailable(action string, available bool) {
+	if v == nil {
+		return
+	}
+	if v.hintAllowed == nil {
+		v.hintAllowed = map[string]bool{}
+	}
+	v.hintAllowed[action] = available
 }
 
 func (v *View) shortcutHint(action string, fallback string) (string, bool) {

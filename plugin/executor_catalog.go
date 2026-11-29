@@ -41,19 +41,28 @@ func CatalogFromExecutorSnapshots(snapshots []execserver.ExecutorCapabilityDisco
 // declarations; additional installations remain in the catalog for
 // attribution and future surfaces.
 func (c *PluginCatalog) MCPServerContributions(configured map[string]PluginConfig) []MCPServerContribution {
+	thread := PluginsConfigToml{Plugins: configured}
+	return c.MCPServerContributionsWithConfig(NewPluginCatalogConfig(thread, nil, nil), thread)
+}
+
+// MCPServerContributionsWithConfig projects the first enabled executor
+// installation for each catalog entry.
+func (c *PluginCatalog) MCPServerContributionsWithConfig(config PluginCatalogConfig, thread PluginsConfigToml) []MCPServerContribution {
 	if c == nil {
 		return nil
 	}
 	out := []MCPServerContribution{}
 	order := 0
 	for _, entry := range c.Entries {
-		if !entry.IsEnabled(configured) || len(entry.MCPServers) == 0 {
+		allowedByCatalog := entry.IsAllowedBy(config, thread)
+		if !allowedByCatalog || len(entry.MCPServers) == 0 {
 			continue
 		}
 		var location *PluginSourceLocation
 		for index := range entry.Locations {
-			if entry.Locations[index].Kind == PluginSourceExecutor {
-				location = &entry.Locations[index]
+			candidate := &entry.Locations[index]
+			if candidate.Kind == PluginSourceExecutor && config.InstallationEnablement(candidate.EnvironmentID, candidate.PluginID, thread, allowedByCatalog) == PluginEnabled {
+				location = candidate
 				break
 			}
 		}
@@ -78,6 +87,7 @@ func (c *PluginCatalog) MCPServerContributions(configured map[string]PluginConfi
 			out = append(out, MCPServerContribution{
 				Name:              name,
 				PluginID:          location.PluginID,
+				RemotePluginID:    entry.ID.RemotePluginID,
 				PluginDisplayName: entry.DisplayName,
 				PluginRoot:        location.Root,
 				Config:            config,
@@ -92,20 +102,36 @@ func (c *PluginCatalog) MCPServerContributions(configured map[string]PluginConfi
 // snapshots, carrying the executor package key and remote identity together
 // (Rust #55301).
 func (c *PluginCatalog) CapabilitySummaries(configured map[string]PluginConfig) []CapabilitySummary {
+	thread := PluginsConfigToml{Plugins: configured}
+	return c.CapabilitySummariesWithConfig(NewPluginCatalogConfig(thread, nil, nil), thread)
+}
+
+// CapabilitySummariesWithConfig projects entries allowed by the combined
+// thread/executor configuration and attributes them to the first enabled copy.
+func (c *PluginCatalog) CapabilitySummariesWithConfig(config PluginCatalogConfig, thread PluginsConfigToml) []CapabilitySummary {
 	if c == nil {
 		return nil
 	}
 	out := make([]CapabilitySummary, 0, len(c.Entries))
 	for _, entry := range c.Entries {
-		if !entry.IsEnabled(configured) {
+		allowedByCatalog := entry.IsAllowedBy(config, thread)
+		if !allowedByCatalog {
 			continue
 		}
 		configName := ""
+		hasExecutorInstallation := false
 		for _, location := range entry.Locations {
-			if location.Kind == PluginSourceExecutor && strings.TrimSpace(location.PluginID) != "" {
+			if location.Kind == PluginSourceExecutor {
+				hasExecutorInstallation = true
+			}
+			if location.Kind == PluginSourceExecutor && strings.TrimSpace(location.PluginID) != "" &&
+				config.InstallationEnablement(location.EnvironmentID, location.PluginID, thread, allowedByCatalog) == PluginEnabled {
 				configName = location.PluginID
 				break
 			}
+		}
+		if hasExecutorInstallation && configName == "" {
+			continue
 		}
 		if configName == "" {
 			configName = entry.ID.AsString()

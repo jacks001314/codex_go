@@ -36,6 +36,8 @@ var mcpStreamableHTTPRetryDelays = []time.Duration{250 * time.Millisecond, time.
 // verification proof (Rust #44346).
 var errMCPToolContinuationNotRestarted = errors.New("MCP tool continuation failed; the tool was not restarted")
 
+var errHTTPMCPClientShutDown = errors.New("MCP client is shut down")
+
 // tokenHasExpired reports whether a stored access token is past its expiry
 // boundary. Rust #43947 uses the real expiry here (not the refresh-skew buffer)
 // so a failed proactive refresh stays an ordinary error while the token is
@@ -157,6 +159,11 @@ type httpClient struct {
 	mu             sync.Mutex
 	capabilitiesMu sync.Mutex
 	closed         bool
+	// closeRequested is published before Close waits for an in-flight call to
+	// release mu. Recovery can therefore reject and clean up a newly allocated
+	// session instead of committing it after shutdown has started (Rust
+	// #64011).
+	closeRequested atomic.Bool
 	nextID         atomic.Int64
 	initialized    bool
 	// startupComplete mirrors `initialized` without the mutex so connection
@@ -705,6 +712,7 @@ func (c *httpClient) Close() error {
 	if c == nil {
 		return nil
 	}
+	c.closeRequested.Store(true)
 	c.mu.Lock()
 	sessionID := strings.TrimSpace(c.sessionID)
 	c.sessionID = ""
@@ -725,6 +733,9 @@ func (c *httpClient) Close() error {
 
 func (c *httpClient) isClosed() bool {
 	if c == nil {
+		return true
+	}
+	if c.closeRequested.Load() {
 		return true
 	}
 	c.mu.Lock()
@@ -922,16 +933,25 @@ func (c *httpClient) CallWithOptionsContext(ctx context.Context, options *httpCl
 	if c == nil {
 		return errors.New("HTTP MCP client is nil")
 	}
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closeRequested.Load() || c.closed {
+		return errHTTPMCPClientShutDown
+	}
 	c.applyCallOptions(options)
 	if !c.initialized {
 		if err := c.reinitialize(ctx); err != nil {
 			return err
 		}
+	}
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
 	}
 	submittedProof, err := c.callWithTransientRetries(ctx, options, method, params, out)
 	if err == nil || !isMCPHTTPSessionInvalidError(err) || strings.TrimSpace(c.sessionID) == "" {
@@ -947,6 +967,9 @@ func (c *httpClient) CallWithOptionsContext(ctx context.Context, options *httpCl
 	if resetErr := c.reinitialize(ctx); resetErr != nil {
 		return resetErr
 	}
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
+	}
 	_, err = c.callWithTransientRetries(ctx, options, method, params, out)
 	return err
 }
@@ -960,16 +983,25 @@ func (c *httpClient) CallStream(ctx context.Context, options *httpClientCallOpti
 	if c == nil {
 		return errors.New("HTTP MCP client is nil")
 	}
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closeRequested.Load() || c.closed {
+		return errHTTPMCPClientShutDown
+	}
 	c.applyCallOptions(options)
 	if !c.initialized {
 		if err := c.reinitialize(ctx); err != nil {
 			return err
 		}
+	}
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
 	}
 	response, requestID, err := c.doRPC(ctx, method, params, c.sessionID, true)
 	if err != nil {
@@ -1120,6 +1152,9 @@ func (c *httpClient) notifyInitialized(ctx context.Context, sessionID string) er
 }
 
 func (c *httpClient) reinitialize(ctx context.Context) error {
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
+	}
 	c.initialized = false
 	c.startupComplete.Store(false)
 	c.sessionID = ""
@@ -1136,6 +1171,10 @@ func (c *httpClient) reinitialize(ctx context.Context) error {
 		if c.protocolMode == MCPProtocol20260728 {
 			sessionID, err = c.discover(ctx)
 			if err == nil {
+				if c.closeRequested.Load() {
+					_ = c.cleanupAbandonedHandshakeSession(ctx, sessionID)
+					return errHTTPMCPClientShutDown
+				}
 				c.sessionID = sessionID
 				c.completeHandshakeSession(sessionID)
 				c.initialized = true
@@ -1156,6 +1195,11 @@ func (c *httpClient) reinitialize(ctx context.Context) error {
 			c.sessionID = sessionID
 			err = c.notifyInitialized(ctx, sessionID)
 			if err == nil {
+				if c.closeRequested.Load() {
+					c.sessionID = ""
+					_ = c.cleanupAbandonedHandshakeSession(ctx, sessionID)
+					return errHTTPMCPClientShutDown
+				}
 				c.completeHandshakeSession(sessionID)
 				c.initialized = true
 				c.startupComplete.Store(true)

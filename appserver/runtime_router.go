@@ -14890,7 +14890,11 @@ func (r *RuntimeRouter) runtimeMCPConfigForThread(contributionContext mcp.MCPSer
 				r.recordExecutorPluginCatalog(threadID, executorCatalog)
 				policy := plugin.PluginsConfigTomlFromValues(values)
 				merged := plugin.MergePluginCatalogs(executorCatalog, r.services.Plugins.CloudPluginCatalog())
-				contributions = merged.MCPServerContributions(policy.Plugins)
+				catalogConfig, capturedPolicy := snapshot.executorPluginCatalogConfig()
+				if len(capturedPolicy.Plugins) == 0 && capturedPolicy.Default == nil {
+					capturedPolicy = policy
+				}
+				contributions = merged.MCPServerContributionsWithConfig(catalogConfig, capturedPolicy)
 			}
 		}
 	}
@@ -15116,7 +15120,9 @@ func filterMCPContributionsByDisabledIDs(disabled []string, contributions []plug
 	}
 	filtered := make([]plugin.MCPServerContribution, 0, len(contributions))
 	for _, contribution := range contributions {
-		if _, ok := blocked[strings.TrimSpace(contribution.PluginID)]; ok {
+		_, localBlocked := blocked[strings.TrimSpace(contribution.PluginID)]
+		_, identityBlocked := blocked[strings.TrimSpace(contribution.RemotePluginID)]
+		if localBlocked || identityBlocked {
 			continue
 		}
 		filtered = append(filtered, contribution)

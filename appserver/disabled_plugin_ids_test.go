@@ -91,6 +91,17 @@ func TestRuntimeRouterDisabledPluginMCPContributionsFilteredLikeRust(t *testing.
 	}
 }
 
+func TestDisabledPluginMCPContributionsMatchRemoteIdentityLikeRust(t *testing.T) {
+	contributions := []plugin.MCPServerContribution{
+		{Name: "calendar", PluginID: "calendar@market", RemotePluginID: "plugin_calendar"},
+		{Name: "notes", PluginID: "notes@market", RemotePluginID: "plugin_notes"},
+	}
+	filtered := filterMCPContributionsByDisabledIDs([]string{"plugin_calendar"}, contributions)
+	if len(filtered) != 1 || filtered[0].Name != "notes" {
+		t.Fatalf("filtered contributions = %#v, want only notes", filtered)
+	}
+}
+
 // TestDisabledPluginCapabilitiesFilteredLikeRust covers the app-tool half of
 // #44655: a disabled plugin's capability (and the connectors only it
 // contributes) is dropped, while connectors shared with an enabled plugin
@@ -110,6 +121,17 @@ func TestDisabledPluginCapabilitiesFilteredLikeRust(t *testing.T) {
 	// "shared" survives because the enabled plugin still contributes it.
 	if !reflect.DeepEqual(filtered[0].AppConnectors, []string{"shared", "b-only"}) {
 		t.Fatalf("enabled connectors = %#v", filtered[0].AppConnectors)
+	}
+}
+
+func TestDisabledPluginCapabilitiesMatchRemoteIdentityLikeRust(t *testing.T) {
+	capabilities := []plugin.CapabilitySummary{
+		{ConfigName: "calendar@market", RemotePluginID: "plugin_calendar"},
+		{ConfigName: "notes@market", RemotePluginID: "plugin_notes"},
+	}
+	filtered := filterDisabledPluginCapabilities([]string{"plugin_calendar"}, capabilities)
+	if len(filtered) != 1 || filtered[0].RemotePluginID != "plugin_notes" {
+		t.Fatalf("filtered capabilities = %#v, want only plugin_notes", filtered)
 	}
 }
 

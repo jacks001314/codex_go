@@ -17,6 +17,7 @@ import (
 	mentionsv2 "codex_go/tui/bottom_pane/mentions_v2"
 	chatwidget "codex_go/tui/chatwidget"
 	"codex_go/tui/keymsg"
+	"codex_go/utils"
 )
 
 const skillPopupMaxRows = 8
@@ -787,13 +788,13 @@ const (
 	skillPopupTierFuzzy
 )
 
-func (item skillPopupItem) matchTier(lowercaseQuery string) skillPopupMatchTier {
-	displayName := strings.ToLower(strings.TrimSpace(item.DisplayName))
-	insertName := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(item.Name), "$"))
+func (item skillPopupItem) matchTier(foldedQuery string) skillPopupMatchTier {
+	displayName := utils.FoldForMatch(strings.TrimSpace(item.DisplayName))
+	insertName := utils.FoldForMatch(strings.TrimPrefix(strings.TrimSpace(item.Name), "$"))
 	switch {
-	case displayName == lowercaseQuery || insertName == lowercaseQuery:
+	case displayName == foldedQuery || insertName == foldedQuery:
 		return skillPopupTierExact
-	case strings.HasPrefix(displayName, lowercaseQuery) || strings.HasPrefix(insertName, lowercaseQuery):
+	case strings.HasPrefix(displayName, foldedQuery) || strings.HasPrefix(insertName, foldedQuery):
 		return skillPopupTierPrefix
 	default:
 		return skillPopupTierFuzzy
@@ -804,7 +805,7 @@ func (item skillPopupItem) matchTier(lowercaseQuery string) skillPopupMatchTier 
 // match tiers stay ahead of usage preferences, and confirmed selections rank
 // within a tier.
 func filterSkillPopupItems(items []skillPopupItem, query string, frequencies map[string]int, pluginRoots []string) []skillPopupItem {
-	query = strings.ToLower(strings.TrimSpace(query))
+	query = strings.TrimSpace(query)
 	if query == "" {
 		out := append([]skillPopupItem(nil), items...)
 		sortSkillPopupItems(out, "", frequencies, pluginRoots)
@@ -813,13 +814,13 @@ func filterSkillPopupItems(items []skillPopupItem, query string, frequencies map
 	out := []skillPopupItem{}
 	for _, item := range items {
 		for _, value := range []string{item.Name, item.DisplayName, item.Description} {
-			if strings.Contains(strings.ToLower(strings.TrimSpace(value)), query) {
+			if _, _, ok := utils.FuzzyMatch(strings.TrimSpace(value), query); ok {
 				out = append(out, item)
 				break
 			}
 		}
 	}
-	sortSkillPopupItems(out, query, frequencies, pluginRoots)
+	sortSkillPopupItems(out, utils.FoldForMatch(query), frequencies, pluginRoots)
 	return out
 }
 

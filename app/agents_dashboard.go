@@ -1009,7 +1009,85 @@ func newAgentsDashboardModel(ctx context.Context, source agentsDashboardSource, 
 	// Rust #49106: the standalone command center pages history the same way the
 	// in-session dashboard does.
 	model.view.SetHistoryPaging(true)
+	model.syncShortcutHints()
 	return model
+}
+
+func (m *agentsDashboardModel) syncShortcutHints() {
+	if m == nil || m.view == nil {
+		return
+	}
+	for _, item := range []struct {
+		viewAction string
+		context    string
+		action     string
+	}{
+		{agentsoverview.ShortcutHintAccept, "list", "accept"},
+		{agentsoverview.ShortcutHintCancel, "list", "cancel"},
+		{agentsoverview.ShortcutHintSearch, "agents", "search"},
+		{agentsoverview.ShortcutHintNewTask, "agents", "new_task"},
+		{agentsoverview.ShortcutHintToggleGrouping, "agents", "toggle_grouping"},
+		{agentsoverview.ShortcutHintRename, "agents", "rename"},
+		{agentsoverview.ShortcutHintStop, "agents", "stop"},
+		{agentsoverview.ShortcutHintArchive, "agents", "archive"},
+		{agentsoverview.ShortcutHintDelete, "agents", "delete"},
+	} {
+		bindings, _, _ := codextui.ResolvedKeymapBindings(m.keymap, item.context, item.action)
+		binding := ""
+		if len(bindings) > 0 {
+			binding = codextui.KeybindingDisplayLabel(bindings[0])
+		}
+		m.view.SetShortcutHint(item.viewAction, binding)
+		available := len(bindings) > 0
+		if available && (m.view.State.Searching || m.view.State.Renaming) {
+			available = m.editingAllowsBinding(item.action, bindings[0])
+		}
+		m.view.SetShortcutAvailable(item.viewAction, available)
+	}
+}
+
+func (m *agentsDashboardModel) editingAllowsBinding(action string, binding string) bool {
+	binding = strings.TrimSpace(binding)
+	if binding == "" || m == nil || m.view == nil {
+		return false
+	}
+	plain := agentsDashboardPlainTextBinding(binding)
+	if action == "cancel" {
+		return true
+	}
+	if action == "accept" {
+		return !plain
+	}
+	if m.view.State.Renaming {
+		return !m.renameEditorOwnsBinding(binding)
+	}
+	return !plain && binding != "backspace"
+}
+
+func agentsDashboardPlainTextBinding(binding string) bool {
+	parts := strings.Fields(strings.ToLower(strings.TrimSpace(binding)))
+	if len(parts) != 1 {
+		return false
+	}
+	key := parts[0]
+	if strings.Contains(key, "ctrl-") || strings.Contains(key, "alt-") || strings.Contains(key, "super-") {
+		return false
+	}
+	key = strings.TrimPrefix(key, "shift-")
+	return len([]rune(key)) == 1 || key == "space"
+}
+
+func (m *agentsDashboardModel) renameEditorOwnsBinding(binding string) bool {
+	context := "editor"
+	if m.view.State.VimEnabled && !m.view.State.VimInsert {
+		context = "vim_normal"
+	}
+	for _, action := range codextui.KeymapActions(codextui.KeymapActionFilter{}) {
+		if action.Context == context && codextui.KeymapActionHasBinding(m.keymap, context, action.Action, binding) {
+			return true
+		}
+	}
+	return agentsDashboardPlainTextBinding(binding)
 }
 
 // refreshWorkspaceGroups retries only completed/unavailable probes on a
@@ -1185,6 +1263,9 @@ func (m *agentsDashboardModel) handleKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 		}
 		return nil
 	}
+	keySpec := codextea.KeySpecFromKeyMsg(msg)
+	listAccept := codextui.KeymapActionHasBinding(m.keymap, "list", "accept", keySpec)
+	listCancel := codextui.KeymapActionHasBinding(m.keymap, "list", "cancel", keySpec)
 	switch msg.String() {
 	case "up", "k":
 		m.view.MoveSelection(false)
@@ -1229,6 +1310,31 @@ func (m *agentsDashboardModel) handleKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 		m.closeWorkspaceGroups()
 		return bubbletea.Quit
 	}
+	if listCancel && msg.String() != "esc" {
+		if action := m.view.Cancel(); action == agentsoverview.ActionExit {
+			m.done = true
+			m.closeWorkspaceGroups()
+			return bubbletea.Quit
+		}
+		return nil
+	}
+	if listAccept && msg.String() != "enter" &&
+		(!m.view.State.Searching || !agentsDashboardPlainTextBinding(keySpec)) &&
+		(!m.view.State.Renaming || !agentsDashboardPlainTextBinding(keySpec)) {
+		name := strings.TrimSpace(m.view.State.Input)
+		switch action := m.view.Activate(); action {
+		case agentsoverview.ActionRenameThread:
+			return m.renameCmd(name)
+		case agentsoverview.ActionOpenThread:
+			m.done = true
+			m.result = &agentsDashboardResult{OpenedThreadID: m.view.SelectedThreadID()}
+			m.closeWorkspaceGroups()
+			return bubbletea.Quit
+		case agentsoverview.ActionShowMore:
+			m.view.NextBatch()
+		}
+		return nil
+	}
 	// Rust #45255: while the search or rename field owns the editor, plain
 	// characters edit it instead of triggering a dashboard shortcut.
 	if m.view.State.Searching || m.view.State.Renaming {
@@ -1236,8 +1342,16 @@ func (m *agentsDashboardModel) handleKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 			for _, r := range msg.Runes {
 				m.view.TypeChar(r)
 			}
+			return nil
 		}
-		return nil
+		if m.view.State.Renaming {
+			if keySpec := codextea.KeySpecFromKeyMsg(msg); keySpec == "ctrl-a" {
+				m.view.SetInputCursor(0)
+				return nil
+			} else if m.renameEditorOwnsBinding(keySpec) {
+				return nil
+			}
+		}
 	}
 	if msg.String() == "?" {
 		m.view.ToggleHelp()
@@ -1422,6 +1536,7 @@ func (m *agentsDashboardModel) viewString() string {
 		return ""
 	}
 	m.view.FilterHint = m.filterHint()
+	m.syncShortcutHints()
 	lines := m.view.RenderStyled(m.width, m.height)
 	if m.pendingLifecycle != "" {
 		verb := "Archive"

@@ -55,8 +55,11 @@ func TestCollabAgentToolCallRendersRustLifecycleWithoutRawPayloads(t *testing.T)
 			name:      "wait-completed-empty",
 			item:      protocol.CollabToolCallItem("wait-empty", "wait", "/root", nil, nil, nil, "completed"),
 			completed: true,
-			want:      "• Finished waiting\n  └ No agents completed yet",
+			want:      "• Waited",
 		},
+		{name: "wait-empty-started", item: protocol.CollabToolCallItem("wait-empty-started", "wait", "/root", nil, nil, nil, "inProgress"), want: "• Waiting"},
+		{name: "wait-empty-failed", item: protocol.CollabToolCallItem("wait-empty-failed", "wait", "/root", nil, nil, nil, "failed"), completed: true, want: "• Failed to wait"},
+		{name: "wait-empty-interrupted", item: protocol.CollabToolCallItem("wait-empty-interrupted", "wait", "/root", nil, nil, nil, "interrupted"), completed: true, want: "• Interrupted"},
 		{
 			name:      "close",
 			item:      protocol.CollabToolCallItem("close", "close_agent", "/root", receivers, nil, nil, "completed"),

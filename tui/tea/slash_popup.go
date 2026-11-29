@@ -91,6 +91,10 @@ func (m *Model) refreshSlashPopup() {
 		scrollTop = m.slashPopup.ScrollTop
 	}
 	items := filterSlashPopupItems(m.slashPopupCatalog(), query)
+	if query != "" && len(items) == 0 {
+		m.slashPopup = slashCommandPopup{}
+		return
+	}
 	// Rust #50756: default to the first selectable (non-disabled) row.
 	selected := firstSelectableSlashPopupIndex(items)
 	if sameQuery {
@@ -190,11 +194,14 @@ func filterSlashPopupItems(items []slashCommandPopupItem, query string) []slashC
 	exact := []slashCommandPopupItem{}
 	prefix := []slashCommandPopupItem{}
 	for _, item := range items {
-		name := strings.ToLower(strings.TrimSpace(item.Name))
-		switch {
-		case name == query:
+		match, ok := bottompane.MatchCommandName(item.Name, query)
+		if !ok {
+			continue
+		}
+		switch match {
+		case bottompane.CommandMatchExact:
 			exact = append(exact, item)
-		case strings.HasPrefix(name, query):
+		case bottompane.CommandMatchPrefix:
 			prefix = append(prefix, item)
 		}
 	}
@@ -247,12 +254,9 @@ func (m *Model) slashPopupCatalog() []slashCommandPopupItem {
 	if daybreakVisible {
 		flags.DaybreakCommandDescription = &daybreakDescription
 	}
-	commands := bottompane.CommandsForInput(flags, m.serviceTierCommands)
+	commands := bottompane.CommandsForPopup(flags, m.serviceTierCommands)
 	items := make([]slashCommandPopupItem, 0, len(commands))
 	for _, command := range commands {
-		if command.Kind == bottompane.SlashCommandItemBuiltin && slashPopupHiddenCommand(command.Name) {
-			continue
-		}
 		item := slashPopupItemFromCommand(command)
 		if sideConversationActive && !command.AvailableInSideConversation() {
 			item.Unavailable = true

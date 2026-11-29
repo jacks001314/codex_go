@@ -7,6 +7,7 @@ import (
 
 	codexconfig "codex_go/config"
 	"codex_go/execpolicy"
+	"codex_go/plugin"
 	"codex_go/sandbox"
 )
 
@@ -55,6 +56,9 @@ type EnvironmentConfig struct {
 	// mcp_policy (#39335): additional allowlists over the configured and
 	// plugin-provided MCP servers.
 	McpPolicy *codexconfig.EnvironmentMCPPolicy
+	// Plugins contains executor-local activation preferences. Naming a plugin
+	// lists this installation; a default alone does not list any plugin.
+	Plugins plugin.EnvironmentPluginsConfig
 	// PermissionProfile is the resolved profile (nil only for legacy thread
 	// configs that could not resolve a profile).
 	PermissionProfile *sandbox.PermissionProfile
@@ -251,6 +255,13 @@ func environmentConfigFromAny(value any) (*EnvironmentConfig, error) {
 	if config.ExecPolicy != nil && config.ExecPolicy.HasAllowRules() {
 		return nil, fmt.Errorf("environment command policy cannot contain allow rules")
 	}
+	if raw, present := object["plugins"]; present {
+		plugins, err := environmentPluginsConfigFromAny(raw)
+		if err != nil {
+			return nil, err
+		}
+		config.Plugins = plugins
+	}
 	for _, key := range []string{"mcp_policy", "mcpPolicy"} {
 		raw, present := object[key]
 		if !present || raw == nil {
@@ -300,6 +311,70 @@ func environmentConfigFromAny(value any) (*EnvironmentConfig, error) {
 		config.SelectedCapabilityRoots = roots
 	}
 	return config, nil
+}
+
+func environmentPluginsConfigFromAny(value any) (plugin.EnvironmentPluginsConfig, error) {
+	if value == nil {
+		return plugin.EnvironmentPluginsConfig{}, nil
+	}
+	table, ok := value.(map[string]any)
+	if !ok {
+		return plugin.EnvironmentPluginsConfig{}, fmt.Errorf("environment plugins must be an object")
+	}
+	out := plugin.EnvironmentPluginsConfig{}
+	for id, raw := range table {
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			if id != plugin.PluginsDefaultConfigKey {
+				if out.InvalidPluginIDs == nil {
+					out.InvalidPluginIDs = map[string]bool{}
+				}
+				out.InvalidPluginIDs[id] = true
+				continue
+			}
+			return plugin.EnvironmentPluginsConfig{}, fmt.Errorf("environment plugin default must be an object")
+		}
+		if id == plugin.PluginsDefaultConfigKey {
+			enabled, present := boolValueFromAny(entry["enabled"])
+			if !present {
+				enabled = true
+			}
+			out.Default = &plugin.PluginsDefaultConfig{Enabled: enabled}
+			continue
+		}
+		invalid := false
+		for key := range entry {
+			if key != "enabled" {
+				invalid = true
+			}
+		}
+		var setting plugin.EnvironmentPluginConfig
+		if rawEnabled, present := entry["enabled"]; present {
+			enabled, valid := boolValueFromAny(rawEnabled)
+			if !valid {
+				invalid = true
+			} else {
+				setting.Enabled = &enabled
+			}
+		}
+		if invalid {
+			if out.InvalidPluginIDs == nil {
+				out.InvalidPluginIDs = map[string]bool{}
+			}
+			out.InvalidPluginIDs[id] = true
+			continue
+		}
+		if out.Plugins == nil {
+			out.Plugins = map[string]plugin.EnvironmentPluginConfig{}
+		}
+		out.Plugins[id] = setting
+	}
+	return out, nil
+}
+
+func boolValueFromAny(value any) (bool, bool) {
+	valueBool, ok := value.(bool)
+	return valueBool, ok
 }
 
 // environmentExecPolicyFromAny parses the environment attachment's exec_policy
@@ -398,8 +473,26 @@ func environmentConfigToAny(config *EnvironmentConfig) map[string]any {
 	if policy := config.McpPolicy.ToMap(); policy != nil {
 		out["mcp_policy"] = policy
 	}
+	if plugins := environmentPluginsConfigToAny(config.Plugins); len(plugins) > 0 {
+		out["plugins"] = plugins
+	}
 	if config.ActivePermissionProfile != "" {
 		out["permission_profile_id"] = config.ActivePermissionProfile
+	}
+	return out
+}
+
+func environmentPluginsConfigToAny(config plugin.EnvironmentPluginsConfig) map[string]any {
+	out := map[string]any{}
+	if config.Default != nil {
+		out[plugin.PluginsDefaultConfigKey] = map[string]any{"enabled": config.Default.Enabled}
+	}
+	for id, setting := range config.Plugins {
+		entry := map[string]any{}
+		if setting.Enabled != nil {
+			entry["enabled"] = *setting.Enabled
+		}
+		out[id] = entry
 	}
 	return out
 }
@@ -488,12 +581,38 @@ func cloneEnvironmentConfig(config *EnvironmentConfig) *EnvironmentConfig {
 	}
 	clone.ExecPolicy = config.ExecPolicy.Clone()
 	clone.McpPolicy = config.McpPolicy.Clone()
+	clone.Plugins = cloneEnvironmentPluginsConfig(config.Plugins)
 	if config.PermissionProfile != nil {
 		profile := *config.PermissionProfile
 		clone.PermissionProfile = &profile
 	}
 	clone.SelectedCapabilityRoots = cloneSelectedCapabilityRoots(config.SelectedCapabilityRoots)
 	return &clone
+}
+
+func cloneEnvironmentPluginsConfig(config plugin.EnvironmentPluginsConfig) plugin.EnvironmentPluginsConfig {
+	cloned := plugin.EnvironmentPluginsConfig{}
+	if config.Default != nil {
+		value := *config.Default
+		cloned.Default = &value
+	}
+	if config.Plugins != nil {
+		cloned.Plugins = make(map[string]plugin.EnvironmentPluginConfig, len(config.Plugins))
+		for id, setting := range config.Plugins {
+			if setting.Enabled != nil {
+				value := *setting.Enabled
+				setting.Enabled = &value
+			}
+			cloned.Plugins[id] = setting
+		}
+	}
+	if config.InvalidPluginIDs != nil {
+		cloned.InvalidPluginIDs = make(map[string]bool, len(config.InvalidPluginIDs))
+		for id, invalid := range config.InvalidPluginIDs {
+			cloned.InvalidPluginIDs[id] = invalid
+		}
+	}
+	return cloned
 }
 
 // environmentConfigPermissionProfile returns the resolved profile of a ready
@@ -513,12 +632,13 @@ func (config *EnvironmentConfig) String() string {
 		return "<nil>"
 	}
 	return fmt.Sprintf(
-		"EnvironmentConfig{environment_hooks: %d handlers, allow_login_shell: %t, workspace_roots: %v, permission_profile_id: %q, shell_environment_policy: <redacted>, exec_policy: %v, mcp_policy: %v, selected_capability_roots: %v}",
+		"EnvironmentConfig{environment_hooks: %d handlers, allow_login_shell: %t, workspace_roots: %v, permission_profile_id: %q, shell_environment_policy: <redacted>, exec_policy: %v, plugins: %d, mcp_policy: %v, selected_capability_roots: %v}",
 		config.EnvironmentHooks.HandlerCount(),
 		config.AllowLoginShell,
 		config.WorkspaceRoots,
 		config.ActivePermissionProfile,
 		config.ExecPolicy,
+		len(config.Plugins.Plugins),
 		config.McpPolicy,
 		config.SelectedCapabilityRoots,
 	)

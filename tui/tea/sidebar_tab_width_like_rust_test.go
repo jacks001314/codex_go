@@ -11,8 +11,8 @@ import (
 )
 
 // Rust #59928 sidebar_tab_strip.rs: the tab cell is pinned to " Side chat "
-// (11 columns), the add button reserves min(width-1, 3) columns before the
-// blank last column, a longer label is clipped at its cell edge instead of
+// (11 columns), the add and hide controls each reserve up to three columns
+// before the blank last column, a longer label is clipped at its cell edge instead of
 // widening the cell or running into the neighbour, and the last column of the
 // cell is the close glyph (sidebar_chooser::close_cell).
 func TestSidebarTabStripUsesFixedRustTabWidthLikeRust(t *testing.T) {
@@ -35,7 +35,7 @@ func TestSidebarTabStripUsesFixedRustTabWidthLikeRust(t *testing.T) {
 	labels := sidebarTabLabels(len(tabs), false)
 	stride := sidebarTabWidth + sidebarTabGap
 	for _, width := range []int{23, 60, 120, 124} {
-		available := width - 1 - min(width-1, len(sidebarAddLabel))
+		available, _, _ := sidebarTabStripSpace(width)
 		overflow := len(labels) > max((available+sidebarTabGap)/stride, 1)
 		gutter := 0
 		if overflow && available >= 7 {
@@ -61,7 +61,7 @@ func TestSidebarTabStripUsesFixedRustTabWidthLikeRust(t *testing.T) {
 
 	width := model.sidebarTabStripWidth()
 	window := model.sidebarTabStripWindowWidth(width)
-	available := width - 1 - min(width-1, len(sidebarAddLabel))
+	available, addWidth, hideWidth := sidebarTabStripSpace(width)
 	space := available - 2*window.gutter
 	if want := (space + sidebarTabGap) / (window.tabWidth + sidebarTabGap); window.count != want {
 		t.Fatalf("strip window fits %d tabs, want %d", window.count, want)
@@ -84,14 +84,17 @@ func TestSidebarTabStripUsesFixedRustTabWidthLikeRust(t *testing.T) {
 	if window.addStart != available {
 		t.Fatalf("strip add button starts at %d, want %d", window.addStart, available)
 	}
+	if window.hideStart != available+addWidth || window.hideWidth != hideWidth {
+		t.Fatalf("strip hide target starts at %d width %d, want %d/%d", window.hideStart, window.hideWidth, available+addWidth, hideWidth)
+	}
 
 	strip := ansi.Strip(model.renderSidebarTabStrip(width))
-	// The row ends with the add button plus the reserved blank last column.
+	// The row ends with add and hide controls plus the reserved blank last column.
 	if got := ansi.StringWidth(strip); got != width-1 {
 		t.Fatalf("strip width = %d, want %d (one reserved column): %q", got, width-1, strip)
 	}
-	if !strings.HasSuffix(strip, " + ") {
-		t.Fatalf("strip does not end with the add button: %q", strip)
+	if !strings.HasSuffix(strip, " +  › ") {
+		t.Fatalf("strip does not end with add and hide buttons: %q", strip)
 	}
 	// The visible window keeps the selected tab in view, and its last label is
 	// wider than a cell so the clipping path is really exercised.

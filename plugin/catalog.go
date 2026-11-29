@@ -136,6 +136,29 @@ func (e PluginCatalogEntry) IsEnabled(configured map[string]PluginConfig) bool {
 	return true
 }
 
+// IsAllowedBy reports whether at least one executor installation is listed by
+// the combined thread/executor catalog configuration. Cloud membership remains
+// independently available.
+func (e PluginCatalogEntry) IsAllowedBy(config PluginCatalogConfig, thread PluginsConfigToml) bool {
+	if e.Disabled {
+		return false
+	}
+	for _, location := range e.Locations {
+		if location.Kind == PluginSourceCloud {
+			return true
+		}
+	}
+	if len(e.Locations) == 0 {
+		return false
+	}
+	for _, location := range e.Locations {
+		if location.Kind != PluginSourceExecutor || !config.Includes(location.EnvironmentID, location.PluginID) {
+			return false
+		}
+	}
+	return true
+}
+
 // MergePluginCatalogs merges executor installations into the cloud catalog by
 // canonical identity (Rust #55301). Cloud metadata and enablement win for
 // remote plugins; installations attach only when versions match. Executor-local

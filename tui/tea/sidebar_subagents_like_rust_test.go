@@ -160,8 +160,9 @@ func TestSidebarChooserNarrowAgentRowsLikeRust(t *testing.T) {
 }
 
 // Rust App::observe_sidebar_agent_event: a spawn tool call registers the child
-// and its status, and a later completion keeps the outcome through repeated
-// idle status updates.
+// provisionally. Until backend discovery confirms its ancestry the chooser
+// reports the transcript unavailable; a later completion still keeps its
+// outcome through repeated idle status updates.
 func TestSidebarAgentLiveSpawnAndOutcomeLikeRust(t *testing.T) {
 	model, _ := newSidebarTabsModel(t)
 	receivers := []string{"agent-child"}
@@ -173,7 +174,7 @@ func TestSidebarAgentLiveSpawnAndOutcomeLikeRust(t *testing.T) {
 		AgentsStates:      &states,
 	})
 	rows := model.sidebarAgentRows()
-	if len(rows) != 1 || rows[0].ThreadID != "agent-child" || rows[0].Status != "Running" {
+	if len(rows) != 1 || rows[0].ThreadID != "agent-child" || rows[0].Status != "Transcript unavailable" || rows[0].Selectable {
 		t.Fatalf("spawn did not register a running agent: %+v", rows)
 	}
 
@@ -189,7 +190,7 @@ func TestSidebarAgentLiveSpawnAndOutcomeLikeRust(t *testing.T) {
 		AgentThreadID: "agent-child",
 		AgentPath:     "/root/reviewer",
 	})
-	if rows := model.sidebarAgentRows(); rows[0].Status != "Completed" {
+	if rows := model.sidebarAgentRows(); rows[0].Status != "Transcript unavailable" {
 		t.Fatalf("late spawn activity cleared the outcome: %+v", rows[0])
 	}
 	if rows := model.sidebarAgentRows(); rows[0].Name != "reviewer" {

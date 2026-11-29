@@ -41,6 +41,7 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 	if len(receivers) > 0 && strings.TrimSpace(receivers[0]) != "" {
 		label = collabAgentLabel(receivers[0], resolve)
 	}
+	waitWithoutTargets := false
 	line := ""
 	switch tool {
 	case "spawnAgent", "spawn_agent":
@@ -60,6 +61,20 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 			line = "• Resuming " + label
 		}
 	case "wait", "wait_agent":
+		waitWithoutTargets = len(receivers) == 0 && (item.AgentsStates == nil || len(*item.AgentsStates) == 0)
+		if waitWithoutTargets {
+			switch strings.ToLower(strings.ReplaceAll(strings.TrimSpace(item.Status), "_", "")) {
+			case "failed":
+				line = "• Failed to wait"
+			case "interrupted":
+				line = "• Interrupted"
+			case "completed":
+				line = "• Waited"
+			default:
+				line = "• Waiting"
+			}
+			break
+		}
 		if completed {
 			line = "• Finished waiting"
 		} else if len(receivers) == 1 {
@@ -81,7 +96,7 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 	if prompt != "" && completed && (tool == "spawnAgent" || tool == "spawn_agent" || tool == "sendInput" || tool == "send_input") {
 		lines = append(lines, "  └ "+prompt)
 	}
-	if completed && (tool == "wait" || tool == "wait_agent") {
+	if completed && (tool == "wait" || tool == "wait_agent") && !waitWithoutTargets {
 		states := map[string]protocol.CollabAgentState{}
 		if item.AgentsStates != nil {
 			for key, state := range *item.AgentsStates {

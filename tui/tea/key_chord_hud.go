@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	codextui "codex_go/tui"
+	mousemsg "codex_go/tui/mousemsg"
 )
 
 // rustKeyChordHUD mirrors Rust #60637's shared floating guide: after a short
@@ -361,6 +362,10 @@ func (m *Model) overlayKeyChordHUD(view string) string {
 	if m == nil || view == "" {
 		return view
 	}
+	if m.sidePaneRendering {
+		return view
+	}
+	m.shortcutHUDArea = shortcutHUDRect{}
 	lines := strings.Split(view, "\n")
 	// Rust reserves one bottom row and two right columns for the panel.
 	avail := len(lines) - 1
@@ -389,6 +394,7 @@ func (m *Model) overlayKeyChordHUD(view string) string {
 	}
 	start := len(lines) - 1 - len(hudLines)
 	keep := viewWidth - 2 - panelWidth
+	m.shortcutHUDArea = shortcutHUDRect{x: keep, y: start, width: panelWidth, height: len(hudLines)}
 	for index, hudLine := range hudLines {
 		row := start + index
 		if row < 0 || row >= len(lines) {
@@ -405,4 +411,31 @@ func (m *Model) overlayKeyChordHUD(view string) string {
 		lines[row] = left + right + "  "
 	}
 	return strings.Join(lines, "\n")
+}
+
+type shortcutHUDRect struct {
+	x      int
+	y      int
+	width  int
+	height int
+}
+
+func (m *Model) shortcutHUDContains(msg mousemsg.MouseMsg) bool {
+	if m == nil || m.shortcutHUDArea.width <= 0 || m.shortcutHUDArea.height <= 0 {
+		return false
+	}
+	area := m.shortcutHUDArea
+	return msg.X >= area.x && msg.X < area.x+area.width && msg.Y >= area.y && msg.Y < area.y+area.height
+}
+
+func isMouseWheel(button mousemsg.MouseButton) bool {
+	return button == mousemsg.MouseButtonWheelUp || button == mousemsg.MouseButtonWheelDown ||
+		button == mousemsg.MouseButtonWheelLeft || button == mousemsg.MouseButtonWheelRight
+}
+
+func (m *Model) shouldDismissShortcutForMouse(msg mousemsg.MouseMsg) bool {
+	if msg.Action == mousemsg.MouseActionMotion {
+		return false
+	}
+	return !isMouseWheel(msg.Button) || !m.leaderChordPending
 }

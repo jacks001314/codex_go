@@ -287,7 +287,22 @@ func (m *Model) applyAgentsOverviewKeymapHints() {
 		bindings, _, _ := codextui.ResolvedKeymapBindings(m.keymapConfig, context, action)
 		binding := ""
 		if len(bindings) > 0 {
-			binding = bindings[0]
+			binding = codextui.KeybindingDisplayLabel(bindings[0])
+		}
+		m.agentsOverview.SetShortcutHint(hint.action, binding)
+	}
+	for _, hint := range []struct {
+		action string
+		key    string
+	}{
+		{action: agentsoverview.ShortcutHintAccept, key: "list.accept"},
+		{action: agentsoverview.ShortcutHintCancel, key: "list.cancel"},
+	} {
+		context, action, _ := strings.Cut(hint.key, ".")
+		bindings, _, _ := codextui.ResolvedKeymapBindings(m.keymapConfig, context, action)
+		binding := ""
+		if len(bindings) > 0 {
+			binding = codextui.KeybindingDisplayLabel(bindings[0])
 		}
 		m.agentsOverview.SetShortcutHint(hint.action, binding)
 	}
@@ -750,7 +765,18 @@ func (m *Model) updateAgentsOverviewKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 	}
 	selectedBefore := m.agentsOverview.Selected
 	keySpec := keySpecFromKeyMsg(msg)
+	listAccept := m.keyMatches("list", "accept", keySpec)
+	listCancel := m.keyMatches("list", "cancel", keySpec)
 	if m.agentsOverview.State.Renaming {
+		// Rust handles list cancel and a non-printable accept before rename
+		// editor bindings; printable accept keys still edit the name.
+		if listCancel && !(keySpec == "esc" && m.agentsOverview.State.VimEnabled && m.agentsOverview.State.VimInsert) {
+			m.agentsOverview.Cancel()
+			return nil
+		}
+		if listAccept && !agentsOverviewPlainTextBinding(keySpec) {
+			return m.activateAgentsOverviewSelection()
+		}
 		if m.renameKey(msg, keySpec) {
 			return nil
 		}
@@ -805,6 +831,18 @@ func (m *Model) updateAgentsOverviewKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 			m.agentsOverview.Backspace()
 		}
 	}
+	if listCancel && msg.String() != "esc" {
+		if action := m.agentsOverview.Cancel(); action == agentsoverview.ActionExit {
+			m.closeAgentsOverview()
+			m.notice = ""
+		}
+		return nil
+	}
+	if listAccept && msg.String() != "enter" &&
+		(!m.agentsOverview.State.Searching || !agentsOverviewPlainTextBinding(keySpec)) &&
+		(!m.agentsOverview.State.Renaming || !agentsOverviewPlainTextBinding(keySpec)) {
+		return m.activateAgentsOverviewSelection()
+	}
 	// Rust #45255: while the search or rename field owns the editor, plain
 	// characters edit it instead of triggering a dashboard shortcut.
 	if m.agentsOverview.State.Searching || m.agentsOverview.State.Renaming {
@@ -822,8 +860,8 @@ func (m *Model) updateAgentsOverviewKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 			for _, r := range msg.Runes {
 				m.agentsOverview.TypeChar(r)
 			}
+			return nil
 		}
-		return nil
 	}
 	if msg.String() == "?" {
 		m.agentsOverview.ToggleHelp()
@@ -1080,6 +1118,9 @@ func (m *Model) renameKey(msg keymsg.KeyMsg, keySpec string) bool {
 	case "home":
 		m.agentsOverview.SetInputCursor(0)
 		return true
+	case "ctrl-a":
+		m.agentsOverview.SetInputCursor(0)
+		return true
 	case "end":
 		m.agentsOverview.SetInputCursor(len([]rune(state.Input)))
 		return true
@@ -1088,8 +1129,11 @@ func (m *Model) renameKey(msg keymsg.KeyMsg, keySpec string) bool {
 		for _, r := range msg.Runes {
 			m.agentsOverview.TypeChar(r)
 		}
+		return true
 	}
-	return true
+	// A non-text key that the rename editor does not own remains available to
+	// Command Center actions (Rust 1d05b9851c rename_editor_owns_key).
+	return m.agentsOverviewRenameEditorOwnsBinding(keySpec)
 }
 
 // forkAgentsOverviewSelection forks the selected conversation and opens the new
@@ -1825,6 +1869,114 @@ func (m *Model) syncAgentsOverviewRenderState() {
 	// per task.
 	m.agentsOverview.DockOpen = m.agentsOverviewDockOpen()
 	m.agentsOverview.DockFocused = m.agentsOverviewDockOpen() && m.agentsOverviewDockFocus == agentsOverviewDockCenter
+	m.agentsOverview.HintMode = agentsoverview.HintModeActive
+	m.agentsOverview.FocusHint = ""
+	if m.agentsOverview.DockOpen && !m.agentsOverview.DockFocused {
+		m.agentsOverview.HintMode = agentsoverview.HintModeInactive
+		if hint := m.agentsOverviewFocusHint(); hint != "" {
+			m.agentsOverview.HintMode = agentsoverview.HintModeFocusable
+			m.agentsOverview.FocusHint = hint
+		}
+	}
+	m.syncAgentsOverviewHintAvailability()
+}
+
+func (m *Model) agentsOverviewFocusHint() string {
+	if m == nil {
+		return ""
+	}
+	bindings, _, custom := codextui.ResolvedKeymapBindings(m.keymapConfig, "global", "open_agents")
+	if custom {
+		for _, binding := range bindings {
+			if completion, ok := codextui.LeaderSpecCompletion(binding); ok {
+				prefixes, err := codextui.LeaderKeybindings(m.keymapConfig)
+				if err == nil && len(prefixes) > 0 {
+					return codextui.KeybindingDisplayLabel(prefixes[0] + " " + completion)
+				}
+				continue
+			}
+			if strings.TrimSpace(binding) != "" {
+				return codextui.KeybindingDisplayLabel(binding)
+			}
+		}
+		return ""
+	}
+	prefixes, err := codextui.LeaderKeybindings(m.keymapConfig)
+	if err != nil || len(prefixes) == 0 {
+		return ""
+	}
+	prefix := prefixes[0]
+	actions, _, ok := m.leaderBindingsFor(prefix, nil)
+	if !ok || actions["a"] != "global.open_agents" {
+		return ""
+	}
+	return codextui.KeybindingDisplayLabel(prefix + " a")
+}
+
+func (m *Model) syncAgentsOverviewHintAvailability() {
+	if m == nil || m.agentsOverview == nil {
+		return
+	}
+	for _, item := range []struct {
+		viewAction string
+		context    string
+		action     string
+	}{
+		{agentsoverview.ShortcutHintAccept, "list", "accept"},
+		{agentsoverview.ShortcutHintCancel, "list", "cancel"},
+		{agentsoverview.ShortcutHintToggleGrouping, "agents", "toggle_grouping"},
+	} {
+		bindings, _, _ := codextui.ResolvedKeymapBindings(m.keymapConfig, item.context, item.action)
+		available := len(bindings) > 0
+		if available && (m.agentsOverview.State.Searching || m.agentsOverview.State.Renaming) {
+			available = m.agentsOverviewEditingAllowsBinding(item.action, bindings[0])
+		}
+		m.agentsOverview.SetShortcutAvailable(item.viewAction, available)
+	}
+}
+
+func (m *Model) agentsOverviewEditingAllowsBinding(action string, binding string) bool {
+	binding = strings.TrimSpace(binding)
+	if binding == "" || m == nil || m.agentsOverview == nil {
+		return false
+	}
+	plain := agentsOverviewPlainTextBinding(binding)
+	if action == "cancel" {
+		return true
+	}
+	if action == "accept" {
+		return !plain
+	}
+	if m.agentsOverview.State.Renaming {
+		return !m.agentsOverviewRenameEditorOwnsBinding(binding)
+	}
+	return !plain && binding != "backspace"
+}
+
+func agentsOverviewPlainTextBinding(binding string) bool {
+	parts := strings.Fields(strings.ToLower(strings.TrimSpace(binding)))
+	if len(parts) != 1 {
+		return false
+	}
+	key := parts[0]
+	if strings.Contains(key, "ctrl-") || strings.Contains(key, "alt-") || strings.Contains(key, "super-") {
+		return false
+	}
+	key = strings.TrimPrefix(key, "shift-")
+	return len([]rune(key)) == 1 || key == "space"
+}
+
+func (m *Model) agentsOverviewRenameEditorOwnsBinding(binding string) bool {
+	context := "editor"
+	if m.agentsOverview.State.VimEnabled && !m.agentsOverview.State.VimInsert {
+		context = "vim_normal"
+	}
+	for _, action := range codextui.KeymapActions(codextui.KeymapActionFilter{}) {
+		if action.Context == context && codextui.KeymapActionHasBinding(m.keymapConfig, context, action.Action, binding) {
+			return true
+		}
+	}
+	return agentsOverviewPlainTextBinding(binding)
 }
 
 // agentsOverviewFilterKeyAvailable reports whether key is free to drive the

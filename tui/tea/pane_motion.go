@@ -32,7 +32,7 @@ type paneMotionState struct {
 func (m *Model) sideWorkspaceOpen() bool {
 	// A zoomed document keeps the split and fills it (Rust #61889), so only a
 	// conversation zoom closes the workspace.
-	if m == nil || !m.sideWorkspaceEnabled() || m.transcriptUnavailableForPanes() ||
+	if m == nil || !m.sideWorkspaceEnabled() || m.sidebarHidden || m.transcriptUnavailableForPanes() ||
 		(m.sideZoomed && !m.sidebarDocumentVisible()) {
 		return false
 	}

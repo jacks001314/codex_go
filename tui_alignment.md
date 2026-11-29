@@ -1751,3 +1751,393 @@ endpoint.
    `tui/...` packages pass with Tea at 43.395s; `go vet -p 1 ./...` also exits
    zero. Focused gofmt and diff checks pass; the latter emits only the existing
    line-ending notice. A final Codex Go 1.1.1 build is run after this record.
+49. **Background commands remain visible and accept late results after their
+   launching turn ends** - upstream Rust commit `ad07f04e47` commits every
+   unified-exec startup, keeps the process alive across turn teardown, and
+   replaces its original transcript member when the exit arrives later. Go
+   previously hid Unknown startup actions, marked an exploring startup failed
+   on interruption, and appended a second completion row after the active
+   `ExecCell` had been flushed.
+   - `update/plan_2026_11_29_ad07f04e47.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, and the visibility,
+   late-result, side-snapshot, native-scrollback, clear, and thread-reset
+   contracts. No pull, reset, clean, commit, or push was performed.
+   - failure-first Tea coverage observed no history row for an Unknown startup,
+   an interrupted exploring startup rewritten as exit status 1, and no parked
+   side launch. The first lifecycle correction exposed the deeper ownership
+   gap: a later exploring completion still appended a second row after the
+   interruption notice.
+   - startup events now always commit a row; only nonstandard unified-exec
+   interactions remain status-only. Each unfinished startup retains the
+   committed `ExecCell` group by call/activity ID when the active group flushes.
+   Its own completion replaces the matching row and group member after later
+   assistant output, completion metadata, or interruption notices.
+   - ordinary turn failure and interruption no longer synthesize failures for
+   unified-exec startup processes. Parked side snapshots likewise replace the
+   activity row by ID. Native terminal scrollback says `Started`, while an
+   owned repaintable transcript retains `Running`.
+   - stale-index safety is explicit: if the original transcript was cleared,
+   the result appends without overwriting new content. A real thread reset
+   clears retained background-command groups and active exec state, while
+   side-pane snapshots keep their own rows until reopened.
+   - the new core cases pass 20 consecutive runs, race-enabled cases pass five
+   runs, and unified-exec plus thread-reset cases pass ten runs. Complete
+   `tui/exec_cell`, Tea (66.828s), and all `tui/...` packages pass, with Tea at
+   67.408s in the full TUI gate. Full-repository `go vet -p 1 ./...` also
+   passes; focused formatting/diff/Rust patch checks and the final required
+   build complete the delivery gate.
+50. **Streaming output keeps an interrupt affordance without inventing one for
+   non-interruptible states** - upstream Rust commit `58b14699ec` moves the
+   configured interrupt shortcut into the passive composer footer while the
+   assistant stream hides Working, keeps whitespace-only output from hiding
+   the row, and restores Working after an unphased message finishes before its
+   turn. Go previously hid Working for every nonempty delta, left only the
+   ordinary shortcut/queue footer, and kept an unphased completion hidden.
+   - `update/plan_2026_11_29_58b14699ec.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, target commit, dirty-worktree boundary, and the whitespace,
+   footer, Vim, slash-command, pending/offline, phase, and narrow-width
+   contracts. No pull, reset, clean, commit, or push was performed.
+   - failure-first tests observed all four material gaps: whitespace hid the
+   row, empty/drafted/Vim footers omitted interrupt guidance, and unphased
+   completion did not restore Working.
+   - Go now keeps whitespace in transcript source but hides Working only for
+   visible text. The footer reads the resolved `chat.interrupt_turn` binding
+   and displays it only when a running online assistant stream owns the hidden
+   status surface and no steer is pending. A draft keeps queue guidance first;
+   the existing whole-hint width fitter therefore drops interrupt first on a
+   one-row narrow footer.
+   - Vim insert reports `esc twice to interrupt`, Vim normal reports one Esc,
+   and `/agents`/`/subagents` suppress only an Escape interrupt hint. Go has no
+   paced stream-line queue, so unphased item completion is its equivalent
+   drained boundary and restores Working; explicit final-answer behavior is
+   intentionally unchanged.
+   - core cases pass 20 consecutive runs, race-enabled cases pass ten, and the
+   related Working/status/partial-answer/phase/streaming set passes ten runs.
+   Complete Tea (49.562s), all `tui/...` packages (Tea 58.146s), and full-repo
+   `go vet -p 1 ./...` pass. Formatting, diff/Rust patch checks, and the final
+   required build complete the delivery gate.
+51. **Targetless subagent waits now report their real lifecycle status** -
+   upstream Rust commit `5148e3d642` distinguishes a wait with no receiver IDs
+   and no agent states from a wait over known agents. Go previously painted
+   `Waiting for agents` at start and `Finished waiting` plus `No agents
+   completed yet` for every terminal outcome.
+   - `update/plan_2026_11_29_5148e3d642.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, target commit, dirty-worktree boundary, and the precise empty
+   receiver/state predicate. No pull, reset, clean, commit, or push was
+   performed.
+   - failure-first evidence is preserved in the replaced unit and live Tea
+   expectations: completed targetless waits used the generic finished title
+   and an invented empty-state child, while failure and interruption were
+   indistinguishable from success.
+   - the shared history-cell renderer now maps targetless `inProgress`,
+   `completed`, `failed`, and `interrupted` states to `Waiting`, `Waited`,
+   `Failed to wait`, and `Interrupted`, respectively. This branch emits no
+   detail line; waits with receiver IDs or agent states keep their existing
+   summaries and sorted state details.
+   - Tea integration covers every terminal title and the real start/completion
+   event path. Rust appends one history cell for each live notification, so Go
+   deliberately retains `Waiting` followed by `Waited` rather than replacing
+   the start row. The tests also reject all three obsolete targetless phrases.
+   - focused history-cell and Tea regressions pass 20 consecutive runs, and
+   the race-enabled targetless-wait cases pass ten. Complete history-cell and
+   Tea packages pass (Tea `59.287s`); all `tui/...` packages pass with Tea at
+   `60.456s`. Full-repository `go vet -p 1 ./...` passes. Focused formatting,
+   Go/Rust patch checks, and the final required build complete the delivery
+   gate.
+52. **Command Center shortcut hints now match the pane and editor that own
+   input** - upstream Rust commit `1d05b9851c` stops advertising dashboard
+   actions while the conversation is focused or a search/rename editor owns
+   those keys. Go previously left active header/footer hints visible in an
+   unfocused dock, swallowed every non-text search action, and treated all
+   rename keys as editor input.
+   - `update/plan_2026_11_29_1d05b9851c.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, focus/input
+   contract, failure evidence, implementation scope, and gates. No pull,
+   reset, clean, commit, or push was performed.
+   - failure-first Tea regressions observed action hints instead of a focus
+   binding in the unfocused dock, a printable custom `x open` during search,
+   swallowed `ctrl-a` grouping, and a rename cursor that ignored editor-owned
+   `ctrl-a`. Standalone initially ignored the custom accept hint entirely.
+   - the shared view now has active/focusable/inactive hint state. Tea resolves
+   the real `global.open_agents` binding, including the implicit leader chord,
+   and an unfocused dock renders only `focus Command Center`; active hints
+   return with center focus.
+   - header grouping/filter and footer accept/cancel/action hints are gated by
+   help, lifecycle blocking, editing state, and real key ownership. Search
+   consumes printable input but lets non-printable actions through. Rename
+   preserves list accept/cancel precedence, Vim insert Escape, editor bindings,
+   and non-editor agent actions.
+   - both the in-session and standalone hosts now resolve and execute custom
+   list accept/cancel bindings. A printable accept opens while browsing but
+   edits search/rename text, so rendered guidance and runtime behavior cannot
+   diverge.
+   - focused Tea/standalone contracts pass 20 consecutive runs and their
+   race-enabled forms pass five. Complete agents_overview (`0.875s`), Tea
+   (`44.034s`), and app (`50.928s`) packages pass; all `tui/...` packages pass
+   with Tea at `48.904s`. Full-repository vet, focused gofmt, Go/Rust diff
+   checks, and the final required build close the delivery gate.
+53. **Sidebar shortcut hints now follow the pane that actually owns input** -
+   upstream Rust commit `dbb9b2e31e` hides keyboard-only chooser, document,
+   path, and watch-reader actions while the conversation is focused. Go
+   previously advertised those inactive actions, did not focus the full-path
+   body on a plain click, and gave watch-only readers no pager footer.
+   - `update/plan_2026_11_29_dbb9b2e31e.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, failure evidence,
+   focus/button/pager contracts, implementation, and validation. The historic
+   `parity.json` baseline remains unchanged; no repository-wide parity claim,
+   pull, reset, clean, commit, or push was made.
+   - failure-first tests caught all four material gaps: unfocused chooser
+   actions displaced the focus cue, a full-path body click stayed parked,
+   unfocused document/path panes advertised owned keys, and watch-only readers
+   had neither a focus-aware footer nor direct configured pager hints.
+   - sidebar footers now model active, focusable, and inactive ownership. They
+   resolve the configured focus-sidebar binding (including the implicit leader
+   chord), hide keyboard-only hints when parked, and keep valid mouse buttons
+   clickable. A missing button key produces a label-only target rather than an
+   invented shortcut; Back/status controls retain narrow-pane priority.
+   - document navigation and labels prefer configured pager bindings. A
+   watch-only reader reserves a footer row, uses the first usable single-key
+   pager binding, and shows read/find/select only while focused. Its Escape
+   heading is likewise limited to active reading mode.
+   - full-path Back returns to the chooser without closing it. A plain primary
+   press in the path body focuses the sidebar before generic press capture,
+   while modified and middle presses remain inert.
+   - the focused cases pass 20 consecutive runs, the expanded sidebar suite
+   passes in `1.820s`, and five race-enabled runs pass in `12.174s`. Complete
+   Tea passes in `56.514s`; all `tui/...` packages pass with Tea at `57.532s`.
+   Full-repository vet, focused formatting/diff checks, the Rust patch check,
+   and the final required build complete the delivery gate.
+54. **Executor plugin settings now preserve installation scope while thread
+   choices remain global** - upstream Rust commit `963d4f5717` lets every
+   selected executor list and enable or disable its own plugin installations.
+   Go previously had no `EnvironmentConfig.plugins` carrier and applied one
+   thread-wide map to every V2 catalog location, so executor-only opt-ins were
+   invisible and one opt-out could suppress every copy.
+   - `update/plan_2026_11_30_963d4f5717.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, historical parity
+   baseline, failure evidence, full precedence/mixed-source contract, and
+   validation. No pull, reset, clean, commit, or push was performed.
+   - failure-first tests could not compile because Go lacked executor plugin
+   configuration, installation-level enablement states, and a combined catalog
+   policy. The existing code also picked the first executor MCP location
+   without consulting the attachment that owned it.
+   - a named executor entry now lists only that installation and inherits its
+   local default; `_default` alone lists nothing. Thread explicit/default
+   settings win across environments, while executor opt-outs and invalid
+   entries stay installation-scoped. Marketplace filtering covers the combined
+   ID set without letting executors reintroduce a filtered thread ID.
+   - cloud membership can authorize an unlisted executor copy; executor-only
+   logical plugins retain the upstream all-location listing rule. MCP uses the
+   first enabled copy, and V2 skills plus cleanup hooks consume the same frozen
+   per-step installation map.
+   - thread configuration and `disabledPluginIds` suppress local and remote
+   identities. Executor connector metadata augments canonical Apps exclusion:
+   a disabled secondary does not erase a shared connector owned first by an
+   enabled plugin, but still hides its unique connector.
+   - focused plugin and appserver cases pass 20 runs, including remote identity
+   MCP and canonical connector ownership; their race-enabled forms pass five.
+   Complete plugin (`3.104s`) and appserver (`278.019s`) pass.
+   Full-repository vet, focused formatting/diff checks, the Rust patch check,
+   and the final required build complete the delivery gate.
+55. **Sidebar pointer routing now treats the shortcut HUD as a full-frame input
+   owner** - upstream Rust commit `2a3f7da445` extracts sidebar hit testing and
+   press tracking into `sidebar_input.rs` while preserving ordering, painted
+   state, and matching press/release semantics. Static inspection showed the
+   move itself was mostly structural, but dynamic mapping found one Go gap:
+   the split workspace painted the HUD recursively inside its focused sub-pane
+   and did not protect the covered sidebar cells from pointer routing.
+   - `update/plan_2026_11_30_2a3f7da445.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, historical parity
+   baseline, five observable contracts, failure evidence, implementation, and
+   validation. No pull, reset, clean, commit, or push was performed.
+   - failure-first coverage observed a HUD right edge at column 97 rather than
+   the terminal-frame edge at 118. The earlier event probe also captured a
+   chooser row under the guide, proving that visual ownership and pointer
+   ownership could diverge.
+   - recursive focused-pane rendering now omits the guide. The completed split
+   frame receives one right-aligned overlay and publishes its exact cell
+   rectangle. Every outer frame clears that rectangle first, so a hidden HUD
+   cannot leave an invisible input shield.
+   - non-wheel pointer events inside the guide cancel its pending chord/menu
+   on press and never reach sidebar controls. Wheel events skip the sidebar but
+   remain available to later generic scrolling, matching Rust's event order.
+   - the new HUD routing and stale-area cases pass 20 runs; the expanded
+   press/row/footer/document/subagent/HUD matrix passes 20 runs, and five
+   race-enabled runs pass. Broad Sidebar/KeyChordHUD/QuickDial coverage also
+   passes. Complete Tea passes in `43.896s`; all TUI packages pass with Tea at
+   `43.829s`. A wider race selector exposed only the pre-existing unsynchronized
+   `SidebarDocument*Primary` test-fixture polling; the exact changed-path race
+   set passes five times in `2.916s`. Full-repository vet, formatting, patch,
+   and final build gates close the batch.
+56. **Sidebar chooser actions now resolve only the row the user actually saw**
+   - upstream Rust commit `57a49fc013` separates chooser decoding from action
+   execution and validates visibility, painted state, and agent selectability
+   before resolving an Open target. Go previously let Enter open a
+   wheel-hidden selection, let async refresh retarget a painted numeric index,
+   treated provisional/Starting subagents as selectable, and let focused
+   chooser paste edit the parent composer.
+   - `update/plan_2026_11_30_57a49fc013.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, historical parity
+   baseline, exact observable contracts, failure evidence, implementation, and
+   gates. No pull, reset, clean, commit, or push was performed.
+   - failure-first tests observed a hidden New chat row starting a conversation,
+   painted `saved-a` becoming `saved-b` before keyboard or pointer activation,
+   Down selecting an unconfirmed agent, and bracketed paste changing the
+   hidden parent draft to `keep draft injected`.
+   - every painted chooser frame now records a semantic selection and row-map
+   revision. Keyboard Open rejects hidden or genuinely retargeted selections,
+   but still permits fast navigation before repaint and unrelated revisions
+   that preserve the selected target. Invalid Open installs no held-key guard.
+   - press/release capture carries the full semantic input state: chooser row
+   mapping and scroll, file-path visibility/scroll, ordered chat/document tab
+   IDs, and the selected tab. A refresh cannot reuse terminal coordinates for
+   a different row, footer, or tab. Failure-first coverage observed a replaced
+   second tab incorrectly activating `side-3`, and an Open-footer release
+   opening `saved-07` after the viewport had scrolled.
+   Agent rows now
+   distinguish live provisional membership from backend-confirmed ancestry;
+   provisional and Starting rows stay visible and dim but are skipped by
+   navigation and expose neither pointer nor footer Open actions.
+   - focused sidebar paste is routed before any composer handler. The chooser
+   consumes it; a document Find editor receives normalized, 4 KiB-bounded,
+   grapheme-safe pasted text and refreshes its matches, while other document
+   states consume it unchanged. A parked chooser remains unhandled so the
+   visible main composer still owns paste. Failure-first coverage caught the
+   document query remaining empty after the initial ownership fix.
+   - new contracts pass 20 runs and their exact race forms pass five, including
+   tab/footer-retarget capture, document Find paste, newline normalization,
+   and truncation boundaries. The expanded chooser/agent/press/HUD/file/footer/mouse
+   matrix passes 20 runs in
+   `3.841s`. Complete Tea passes after the final fix in `44.332s`; all
+   `tui/...` packages pass with Tea at `43.681s`. Full-repository vet, focused
+   gofmt, Go/Rust diff checks, and the final required build complete the
+   delivery gate. A first race link
+   was blocked by a 168.5 GiB regenerable Go cache exhausting C:; after
+   `go clean -cache`, the unchanged exact race set passed.
+57. **The sidebar can be hidden and restored without forgetting what it held**
+   - upstream Rust commit `06023b038f` adds a trailing `›` to the expanded tab
+   strip and a right-aligned `‹` above the collapsed conversation. Go previously
+   had neither pointer target and its keyboard hide path represented hiding as
+   closing/deactivating content.
+   - `update/plan_2026_11_30_06023b038f.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, historical parity
+   baseline, six observable contracts, failure-first evidence, implementation,
+   and gates. No pull, reset, clean, commit, or push was performed.
+   - failure-first coverage first observed an expanded strip with only `+`.
+   Stronger cases then found a double-offset inset target, an unreserved restore
+   row, identical hidden/visible pointer snapshots, and no restore target at the
+   upstream 99-column boundary. Static comparison corrected the inset premise:
+   Rust suppresses sidebar restore inside a caller-owned conversation rect.
+   - the strip now budgets and paints `+` followed by `›`; hover and hit testing
+   use the same spans. A matched primary click sets explicit hidden state,
+   returns chat focus to its parent, and retains the exact side chat, document,
+   watch reader, or chooser. The keyboard hide test now asserts the same retained
+   object instead of expecting `activeSide` to disappear.
+   - `‹` owns one row above the transcript, so viewport height, disclosure hit
+   rows, and image geometry remain aligned. It appears for hidden content and
+   for retained visible content that cannot form the 100-column split. It is
+   absent on inline screens, caller insets, overlays, modal/query/completion and
+   full-screen transcript surfaces, offline state, review/external-writer mode,
+   external editor, and sandbox setup.
+   - chooser selection and wheel scroll, document tab/Find/reading position,
+   side-chat identity, and parent/child transcript anchors survive the round
+   trip. Pointer capture includes hidden state; middle clicks and stale releases
+   stay inert, while both controls expose hover feedback.
+   - old tab geometry now reserves both trailing controls. The pane-motion test
+   helper measures terminal columns rather than UTF-8 byte offsets because the
+   new `›` precedes the divider.
+   - focused visibility contracts pass 20 runs and five race-enabled runs;
+   keyboard hide passes 20 runs, and the full Sidebar regression set passes.
+   Complete Tea passes in `43.668s`; full-repository vet and focused gofmt pass.
+   Two initial full-TUI attempts each exposed a different suite-order timing case; the
+   exact agents-navigation and transcript-disclosure tests both pass ten runs,
+   so they are retained as independent flake evidence rather than folded into
+   this product change. A third all-TUI run passes completely with Tea at
+   `44.363s`; Go/Rust patch checks, unchanged historical `parity.json`, matching
+   local/origin baselines, and the final Codex Go 1.1.1 build close the delivery
+   gate.
+58. **Unicode skill matching and slash popup activation now share their exact
+   upstream contracts** - upstream Rust commit `f79875c21b` case-folds both
+   sides of fuzzy comparisons and removes fuzzy-only slash activation. Go
+   previously missed final sigma and long s, ranked only its surviving skill
+   result, and opened an empty command popup for `/ſtatus` or `/zzz`.
+   - `update/plan_2026_11_30_f79875c21b.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, historical parity
+   baseline, five observable contracts, failure evidence, implementation, and
+   validation. No pull, reset, clean, commit, or push was performed.
+   - `utils.FoldForMatch` and `utils.FuzzyMatch` reproduce Rust's simple fold
+   then lowercase algorithm, original-rune indices, prefix/window scoring,
+   `İ` expansion, sigma equivalence, long-s equivalence, and deliberate
+   non-expansion of `ß` to `ss`.
+   - both bottom-pane and Tea skill lists use that matcher. Folded exact and
+   prefix tiers precede fuzzy results before usage, display-source, score,
+   plugin rank, and name tie-breaks, so `tool-ος` correctly precedes
+   `tool-οστ` for `tool-οσ`.
+   - `CommandsForPopup` is now the single feature-gated popup inventory, with
+   debug/apps exclusion and side-unavailable retention applied once.
+   `MatchCommandName` supplies the exact-or-prefix rule to activation and both
+   renderers. A non-empty query without a match closes the Tea popup, leaving
+   Up/Down available for `/ſtatus\nexample` textarea navigation.
+   - focused contracts pass 20 runs in each affected package and five combined
+   race-enabled runs. Complete Tea passes in `43.789s`; all `tui/...` packages
+   pass with Tea at `44.121s`; full-repository vet passes. A complete repository
+   test run hit only the unrelated daemon manual-update timing case once; its
+   exact test passed ten consecutive isolated runs in `0.810s`. Formatting,
+   Go/Rust patch checks, unchanged `parity.json`, and the final required build
+   close the batch.
+59. **Streaming fence tracking now keeps quoted and unquoted code contexts
+   separate** - upstream Rust commit `cc6d3e5867` fixes a quoted marker inside
+   an unquoted fence prematurely exposing code to prose preview and table
+   detection, and resets incremental fence state at an exact completed-block
+   boundary.
+   - `update/plan_2026_11_30_cc6d3e5867.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, the target commit, dirty-worktree boundary, historical parity
+   baseline, six observable contracts, failure evidence, implementation, and
+   validation. No pull, reset, clean, baseline update, commit, or push was
+   performed.
+   - failure-first tests observed both quote directions closing early, a
+   leading tab opening `FenceOther`, an exact completed boundary retaining the
+   old quoted fence, and unfinished `let x = 1;` leaking into prose preview
+   after a quoted marker appeared inside an unquoted Rust fence.
+   - `tui.Fence` is now the canonical opener/closer value for the streaming
+   tracker and Markdown unwrapper. It records quote identity and content kind,
+   rejects four-space/tab-indented markers, and requires matching quote context,
+   marker, minimum length, and empty closer suffix.
+   - the table scanner resets on `sourceOffset <= completedSourceLen`, so a new
+   top-level block starting exactly at the next delta implicitly ends stale
+   quoted-fence state. Controller coverage fixes table-shaped code inside an
+   unquoted fence and restores preview/table handling after adjacent quoted and
+   unquoted fences.
+   - seven focused contracts pass 20 runs and five race-enabled runs. Complete
+   affected packages pass; Tea passes in `43.808s`, and every `tui/...` package
+   passes with Tea at `43.708s`. Full-repository tests also pass, including Tea
+   at `44.036s`; full-repository vet passes. Final formatting, patch, baseline,
+   and packaged-build gates pass; the unchanged `parity.json` and matching
+   local/origin baselines are recorded in the plan.
+60. **Tmux Kitty pet animation now swaps frames without exposing the terminal
+   underneath** - upstream Rust commit `9e51c745e2` alternates the ambient pet
+   across two pane image IDs, defers deletion until its replacement is visible,
+   and preserves virtual-placement cells through the fullscreen text pass. Go
+   previously deleted and replaced one ID in place, reserved only two terminal
+   pane slots, and let Bubble Tea clear the visible placeholder row before the
+   next image pass.
+   - `update/plan_2026_11_30_9e51c745e2.md` freezes Go `4ac2a6f3c1`, Rust
+   `57b493a648`, target commit, dirty-worktree boundary, historical parity
+   baseline, six observable contracts, failure evidence, implementation, and
+   validation.
+   - ambient tmux draws rotate pane slots 253 and 254. The old image survives
+   the replacement payload and placeholder paint, then becomes deletable on
+   the next frame; hide/disable deletes both IDs. Picker preview remains at
+   255, and transcript images stop before 253. Direct Kitty and Sixel paths are
+   unchanged.
+   - owned fullscreen tmux frames with a following pet pass receive the exact
+   Kitty Unicode placeholder cells in the renderer-only buffer. Logical view
+   text, click/selection geometry, snapshots, and scrollback remain clean.
+   A real Bubble Tea/ultraviolet diff-renderer regression proves the text pass
+   no longer clears the visible pet cell before the image pass.
+   - fork progress and shortcut-HUD frames suppress the pending pet pass and
+   reserve no invisible cells, so their text remains visible. The focused Tea
+   and pets contracts pass 20 runs and five race-enabled runs; complete pets,
+   Tea, all TUI, and repository suites pass. Full-repository vet, formatting,
+   Go/Rust patch and baseline checks, and the final required build close the
+   delivery gate.

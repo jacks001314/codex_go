@@ -5452,15 +5452,20 @@ func TestModelRendersCanonicalMultiAgentLifecycleWithoutCiphertext(t *testing.T)
 	model := NewModel(codextui.NewState(nil), Options{})
 	receivers := []string{}
 	prompt := "gAAAA-hidden"
-	model.applyItemStarted(&protocol.ThreadItem{ID: "wait", Type: "collab_tool_call", Tool: "wait", ReceiverThreadIDs: &receivers, Prompt: &prompt}, 0)
-	model.applyItemCompleted(&protocol.ThreadItem{ID: "wait", Type: "collab_tool_call", Tool: "wait", ReceiverThreadIDs: &receivers})
+	model.applyItemStarted(&protocol.ThreadItem{ID: "wait", Type: "collab_tool_call", Tool: "wait", ReceiverThreadIDs: &receivers, Prompt: &prompt, Status: "inProgress"}, 0)
+	model.applyItemCompleted(&protocol.ThreadItem{ID: "wait", Type: "collab_tool_call", Tool: "wait", ReceiverThreadIDs: &receivers, Status: "completed"})
 	activity := &protocol.ThreadItem{ID: "spawn", Type: "sub_agent_activity", ActivityKind: "started", AgentPath: "/root/worker"}
 	model.applyItemStarted(activity, 0)
 	model.applyItemCompleted(activity)
 	view := utils.StripANSI(model.viewString())
-	for _, want := range []string{"Waiting for agents", "Finished waiting", "No agents completed yet"} {
+	for _, want := range []string{"Waiting", "Waited"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("multi-agent view missing %q:\n%s", want, view)
+		}
+	}
+	for _, unwanted := range []string{"Waiting for agents", "Finished waiting", "No agents completed yet"} {
+		if strings.Contains(view, unwanted) {
+			t.Fatalf("multi-agent view retained obsolete empty-wait text %q:\n%s", unwanted, view)
 		}
 	}
 	if got := strings.Count(view, "Started `/root/worker`"); got != 2 {

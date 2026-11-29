@@ -56,8 +56,9 @@ func TestSidebarSubagentReaderEscapeReturnsToListLikeRust(t *testing.T) {
 	}
 }
 
-// Rust paint_agent_reader: the reader advertises where Escape goes above the
-// transcript instead of leaving the back hint to the transcript footer.
+// Rust paint_agent_reader: an unfocused reader advertises how to focus the
+// pane. Once focused, it advertises where Escape goes above the transcript and
+// exposes the reader actions in the footer.
 func TestSidebarSubagentReaderPaintsBackHintLikeRust(t *testing.T) {
 	model, _ := newSidebarSubagentPaneModel(t)
 	runTeaCmd(t, model, model.switchToSidebarAgent("agent-1"))
@@ -70,11 +71,25 @@ func TestSidebarSubagentReaderPaintsBackHintLikeRust(t *testing.T) {
 	if len(rows) != 12 {
 		t.Fatalf("pane rows = %d, want 12", len(rows))
 	}
-	if !strings.Contains(rows[0], "back to agents") || !strings.Contains(rows[0], "Watch only") {
-		t.Fatalf("reader heading = %q, want the Esc back hint", rows[0])
+	if strings.Contains(rows[0], "back to agents") || !strings.Contains(rows[0], "Watch only") {
+		t.Fatalf("unfocused reader heading = %q, want only Watch only", rows[0])
+	}
+	if !strings.Contains(rows[len(rows)-1], "focus sidebar") {
+		t.Fatalf("unfocused reader footer = %q, want the pane-focus hint", rows[len(rows)-1])
 	}
 	if !strings.Contains(strings.Join(rows[1:], "\n"), "agent transcript for agent-1") {
 		t.Fatalf("heading replaced the transcript rows:\n%s", strings.Join(rows, "\n"))
+	}
+
+	if !model.focusSidebarReader() {
+		t.Fatal("reader did not take focus")
+	}
+	rows, _, _ = model.renderPassiveSidePane(side, true, 60, 12)
+	if !strings.Contains(rows[0], "esc back to agents") || !strings.Contains(rows[0], "Watch only") {
+		t.Fatalf("focused reader heading = %q, want the resolved Esc back hint", rows[0])
+	}
+	if !strings.Contains(rows[len(rows)-1], "read") || !strings.Contains(rows[len(rows)-1], "find") {
+		t.Fatalf("focused reader footer = %q, want read/find hints", rows[len(rows)-1])
 	}
 }
 

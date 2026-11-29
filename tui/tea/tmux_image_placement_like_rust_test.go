@@ -72,7 +72,8 @@ func TestTranscriptImagesUsePaneIdsAndVirtualPlacementsLikeRust(t *testing.T) {
 	}
 }
 
-// The last two ids of a pane window belong to the pet and the picker preview.
+// The last three ids of a pane window belong to two ambient frames and the
+// picker preview.
 func TestTranscriptImagesCapPaneSlotsLikeRust(t *testing.T) {
 	imageData := &transcript_image.TranscriptImage{
 		Protocol:   pets.ImageProtocolKitty,
@@ -91,11 +92,12 @@ func TestTranscriptImagesCapPaneSlotsLikeRust(t *testing.T) {
 	runtime.setTmuxBase(&base)
 	runtime.setFrame(plans, 0, 0, 400, 80, 400, true)
 	runtime.beforeWrite()
-	if len(runtime.pending) != tmuxTranscriptImageSlots {
-		t.Fatalf("pending placements = %d, want %d", len(runtime.pending), tmuxTranscriptImageSlots)
+	const wantSlots = 253
+	if len(runtime.pending) != wantSlots {
+		t.Fatalf("pending placements = %d, want %d", len(runtime.pending), wantSlots)
 	}
-	if got := runtime.pending[len(runtime.pending)-1].id; got != base+tmuxTranscriptImageSlots-1 {
-		t.Fatalf("last id = %#x", got)
+	if got, want := runtime.pending[len(runtime.pending)-1].id, base+wantSlots-1; got != want {
+		t.Fatalf("last id = %#x, want %#x", got, want)
 	}
 }
 

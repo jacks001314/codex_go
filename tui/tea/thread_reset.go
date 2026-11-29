@@ -66,6 +66,9 @@ func (m *Model) resetThreadScopedState() {
 	// The model carries its own tool-call display maps (shadowing the embedded
 	// TranscriptComponent's copies), so clear both.
 	m.toolCalls = map[string]*toolCallDisplayState{}
+	m.pendingBackgroundCommands = nil
+	m.activeExecCell = nil
+	m.activeExecCellMessageIndex = -1
 	m.pendingApprovalDecisions = nil
 	m.mcpToolCalls = map[string]*mcpToolCallDisplayState{}
 	m.Transcript.toolCalls = map[string]*toolCallDisplayState{}

@@ -59,7 +59,7 @@ func newWorkspacePaneModel(t *testing.T) (*Model, *activeSideConversation) {
 }
 
 func TestWorkspacePaneFocusAndHideLikeRust(t *testing.T) {
-	model, _ := newWorkspacePaneModel(t)
+	model, side := newWorkspacePaneModel(t)
 	if model.State.ThreadID != "side" {
 		t.Fatalf("initial thread = %q, want the focused side pane", model.State.ThreadID)
 	}
@@ -75,8 +75,8 @@ func TestWorkspacePaneFocusAndHideLikeRust(t *testing.T) {
 	}
 
 	model.hideFocusedSidePane()
-	if model.activeSide != nil {
-		t.Fatal("hide_pane left the pane visible")
+	if model.activeSide == nil || !model.sidebarHidden || model.activeSide.ShowingSide {
+		t.Fatalf("hide_pane did not retain hidden content: hidden=%t side=%#v", model.sidebarHidden, model.activeSide)
 	}
 	if model.State.ThreadID != "parent" {
 		t.Fatalf("hide_pane left thread = %q, want parent", model.State.ThreadID)
@@ -86,7 +86,7 @@ func TestWorkspacePaneFocusAndHideLikeRust(t *testing.T) {
 	}
 
 	model.focusSidebarContent()
-	if model.activeSide == nil || !model.activeSide.ShowingSide || model.State.ThreadID != "side" {
+	if model.sidebarHidden || model.activeSide == nil || model.activeSide != side || !model.activeSide.ShowingSide || model.State.ThreadID != "side" {
 		t.Fatalf("focus_sidebar_content did not reopen the hidden pane: thread=%q side=%#v", model.State.ThreadID, model.activeSide)
 	}
 }

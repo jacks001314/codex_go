@@ -118,19 +118,19 @@ func TestWorkingRowShowsUnifiedExecFooterLikeRust(t *testing.T) {
 	}
 }
 
-// TestUnifiedExecCommandKeepsStatusRowOnlyLikeRust mirrors
-// command_lifecycle.rs: a unified-exec startup command with no parsed actions
-// never becomes a transcript cell, so the status row (with the background
-// terminal footer) is the only live surface.
-func TestUnifiedExecCommandKeepsStatusRowOnlyLikeRust(t *testing.T) {
+// TestUnifiedExecCommandShowsLaunchAndStatusRowLikeRust mirrors Rust #64015:
+// every unified-exec startup is committed to the transcript so a late result
+// has an original row to update, while the status row still owns the
+// background-terminal summary.
+func TestUnifiedExecCommandShowsLaunchAndStatusRowLikeRust(t *testing.T) {
 	model := newRunningStatusModel(t)
 	item := protocol.CommandExecutionItem("call-1", `powershell -NoProfile -Command "Start-Sleep -Seconds 8"`, "", nil, "in_progress")
 	item.Metadata = map[string]any{"source": "unifiedExecStartup"}
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(item)})
 
 	view := strings.ToLower(model.viewString())
-	if strings.Contains(view, "running powershell") {
-		t.Fatalf("unified exec startup rendered a duplicate running cell:\n%s", view)
+	if !strings.Contains(view, "running powershell") {
+		t.Fatalf("unified exec startup launch is missing:\n%s", view)
 	}
 	if got := model.renderWorkingIndicator(); !strings.Contains(got, "Working") {
 		t.Fatalf("working row = %q, want visible", got)

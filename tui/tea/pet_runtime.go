@@ -191,6 +191,32 @@ func (r *petRuntime) storeDrawRequest(request *pets.AmbientPetDraw) {
 	r.request = request
 }
 
+// pendingVirtualDraw snapshots the tmux placeholder area that the image pass
+// will paint after the current text frame. Direct-terminal pets and hidden
+// surfaces return false because their text pass has no placeholders to retain.
+func (r *petRuntime) pendingVirtualDraw() (petDrawArea, uint32, bool) {
+	if r == nil {
+		return petDrawArea{}, 0, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.request == nil || r.paneBase == nil || r.clearNext {
+		return petDrawArea{}, 0, false
+	}
+	area := petDrawAreaOf(r.request)
+	if !area.set || area.columns == 0 || area.rows == 0 {
+		return petDrawArea{}, 0, false
+	}
+	imageID := *r.paneBase + pets.AmbientPetPaneSlot
+	if r.renderState.LastKittyID != nil {
+		previous := *r.renderState.LastKittyID
+		if previous >= imageID && previous <= imageID+1 && previous == imageID {
+			imageID++
+		}
+	}
+	return area, imageID, true
+}
+
 func (r *petRuntime) computeDrawRequestLocked(area pets.Rect, composerBottomY uint16, now time.Time) *pets.AmbientPetDraw {
 	if r.ambient == nil || !r.ambient.Support.Supported() {
 		return nil
@@ -391,11 +417,21 @@ func (m *Model) petSurfaceActive() bool {
 	if m == nil {
 		return true
 	}
-	return m.modal != nil ||
+	return m.forkInProgress ||
+		m.modal != nil ||
 		m.overlay != nil ||
 		m.slashPopup.Active ||
 		m.skillPopup.Active ||
 		m.mentionPopup != nil
+}
+
+func (m *Model) suppressPetForTerminalSurface() {
+	if m == nil || m.petRuntime == nil {
+		return
+	}
+	if m.shortcutHUDArea.width > 0 || m.shortcutHUDArea.height > 0 {
+		m.petRuntime.hide()
+	}
 }
 
 // petComposerBottomY returns the bottom edge (exclusive) of the composer

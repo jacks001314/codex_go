@@ -67,7 +67,7 @@ func TestRenderPetImageUsesPaneImageBaseLikeRust(t *testing.T) {
 	if state.LastKittyID == nil || *state.LastKittyID != paneID {
 		t.Fatalf("last kitty id = %v, want %d", state.LastKittyID, paneID)
 	}
-	if !strings.Contains(text, "\x1b[38;2;128;3;254m") || !strings.Contains(text, "\x1b[4;3H") {
+	if !strings.Contains(text, "\x1b[38;2;128;3;253m") || !strings.Contains(text, "\x1b[4;3H") {
 		t.Fatalf("placeholder grid missing: %q", text)
 	}
 	if got, want := strings.Count(text, placeholderRune), int(request.Columns)*int(request.Rows); got != want {

@@ -3,6 +3,8 @@ package bottompane
 import (
 	"sort"
 	"strings"
+
+	"codex_go/utils"
 )
 
 // Rust parity: codex-rs/tui/src/bottom_pane/skills_toggle_view.rs.
@@ -353,29 +355,8 @@ func MatchSkill(filter string, displayName string, skillName string) (int, bool)
 }
 
 func fuzzySkillScore(value string, filter string) (int, bool) {
-	valueLower := strings.ToLower(value)
-	filterLower := strings.ToLower(strings.TrimSpace(filter))
-	if filterLower == "" {
-		return 0, true
-	}
-	if strings.HasPrefix(valueLower, filterLower) {
-		return 0, true
-	}
-	if idx := strings.Index(valueLower, filterLower); idx > 0 {
-		return len(valueLower) + idx, true
-	}
-	score := 0
-	cursor := 0
-	for idx, r := range valueLower {
-		if cursor < len(filterLower) && byte(r) == filterLower[cursor] {
-			score += idx
-			cursor++
-		}
-	}
-	if cursor == len(filterLower) {
-		return score + len(valueLower), true
-	}
-	return 0, false
+	_, score, ok := utils.FuzzyMatch(value, strings.TrimSpace(filter))
+	return score, ok
 }
 
 func truncateSkillDescription(value string, width int) string {

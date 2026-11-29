@@ -125,7 +125,7 @@ func (c ExecCell) ShouldFlush() bool {
 
 func (c *ExecCell) MarkFailed() {
 	for i := range c.Calls {
-		if c.Calls[i].Output != nil {
+		if c.Calls[i].Output != nil || c.Calls[i].Source == ExecSourceUnifiedExecStartup {
 			continue
 		}
 		var elapsed time.Duration

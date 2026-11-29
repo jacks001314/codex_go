@@ -163,6 +163,23 @@ func CommandsForInput(flags BuiltinCommandFlags, serviceTierCommands []ServiceTi
 	return filtered
 }
 
+// CommandsForPopup returns the catalog shared by popup activation and
+// rendering. Side-unavailable commands remain present so the popup can explain
+// why they cannot run, while debug and apps commands stay hidden.
+func CommandsForPopup(flags BuiltinCommandFlags, serviceTierCommands []ServiceTierCommand) []SlashCommandItem {
+	flags.SideConversationActive = false
+	commands := CommandsForInput(flags, serviceTierCommands)
+	out := make([]SlashCommandItem, 0, len(commands))
+	for _, command := range commands {
+		if command.Kind == SlashCommandItemBuiltin &&
+			(strings.HasPrefix(command.CommandText(), "debug") || command.Command == codextui.CommandApps) {
+			continue
+		}
+		out = append(out, command)
+	}
+	return out
+}
+
 func FindBuiltinCommand(name string, flags BuiltinCommandFlags) (SlashCommandItem, bool) {
 	name = normalizeSlashCommandName(name)
 	if repeatedGoalAlias(name) {
@@ -230,20 +247,33 @@ func FindSlashCommand(name string, flags BuiltinCommandFlags, serviceTierCommand
 
 func HasSlashCommandPrefix(name string, flags BuiltinCommandFlags, serviceTierCommands []ServiceTierCommand) bool {
 	name = normalizeSlashCommandName(name)
-	// Rust #50756: a side conversation can describe a known command as unavailable
-	// in the popup even though dispatch still rejects it, so the prefix check runs
-	// over the unfiltered command set (`/arch` keeps the popup open for `/archive`).
-	flags.SideConversationActive = false
-	for _, command := range CommandsForInput(flags, serviceTierCommands) {
-		commandText := command.CommandText()
-		if command.IsAlias && commandText != "quit" && commandText != "btw" {
-			continue
-		}
-		if fuzzyCommandMatch(commandText, name) {
+	for _, command := range CommandsForPopup(flags, serviceTierCommands) {
+		if _, ok := MatchCommandName(command.CommandText(), name); ok {
 			return true
 		}
 	}
 	return false
+}
+
+type CommandMatch int
+
+const (
+	CommandMatchExact CommandMatch = iota
+	CommandMatchPrefix
+)
+
+// MatchCommandName applies the exact-or-prefix rule shared by popup activation
+// and filtering. lowercaseFilter must already be normalized to lowercase.
+func MatchCommandName(command string, lowercaseFilter string) (CommandMatch, bool) {
+	name := strings.ToLower(strings.TrimSpace(command))
+	switch {
+	case name == lowercaseFilter:
+		return CommandMatchExact, true
+	case strings.HasPrefix(name, lowercaseFilter):
+		return CommandMatchPrefix, true
+	default:
+		return 0, false
+	}
 }
 
 func appendBuiltinFrameIfAvailable(out []SlashCommandItem, frame codextui.SlashCommandFrame, isAlias bool, flags BuiltinCommandFlags) []SlashCommandItem {
@@ -346,21 +376,6 @@ func repeatedGoalAlias(name string) bool {
 		}
 	}
 	return true
-}
-
-func fuzzyCommandMatch(command string, query string) bool {
-	command = strings.ToLower(strings.TrimSpace(command))
-	query = strings.ToLower(strings.TrimSpace(query))
-	if query == "" {
-		return true
-	}
-	cursor := 0
-	for _, r := range command {
-		if cursor < len(query) && byte(r) == query[cursor] {
-			cursor++
-		}
-	}
-	return cursor == len(query)
 }
 
 // rustSlashCommandOrder is the upstream popup presentation order: the order of the

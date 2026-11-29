@@ -99,6 +99,25 @@ func (c ExecCell) DisplayLinesWithTheme(width int, themeID string) []string {
 	return c.commandDisplayLinesWithTheme(width, themeID)
 }
 
+// ScrollbackDisplayLinesWithTheme renders a permanent terminal-owned row.
+// Rust #64015 labels an unfinished unified-exec launch "Started" because the
+// terminal cannot repaint text it has already committed to native scrollback.
+func (c ExecCell) ScrollbackDisplayLinesWithTheme(width int, themeID string) []string {
+	if c.IsExploringCell() || len(c.Calls) != 1 || c.Calls[0].Source != ExecSourceUnifiedExecStartup || c.Calls[0].Output != nil {
+		return c.DisplayLinesWithTheme(width, themeID)
+	}
+	return commandCallDisplayLinesStyledModeTitle(
+		width,
+		c.Calls[0],
+		themeID,
+		strings.TrimSpace(themeID) != "",
+		false,
+		c.AnimationsEnabled,
+		time.Now(),
+		"Started",
+	)
+}
+
 // CompactDisplayLinesWithTheme renders the owned alternate-screen transcript.
 // Rust's exec_cell::compact keeps the command header on one row: the first
 // source line (plus " …" when the command has more lines) is clipped to the
@@ -361,6 +380,10 @@ func commandCallDisplayLinesStyled(width int, call ExecCall, themeID string, sty
 }
 
 func commandCallDisplayLinesStyledMode(width int, call ExecCall, themeID string, styled bool, compact bool, animationsEnabled bool, now time.Time) []string {
+	return commandCallDisplayLinesStyledModeTitle(width, call, themeID, styled, compact, animationsEnabled, now, "Running")
+}
+
+func commandCallDisplayLinesStyledModeTitle(width int, call ExecCall, themeID string, styled bool, compact bool, animationsEnabled bool, now time.Time, runningTitle string) []string {
 	width = max(width, 1)
 	success := call.Output != nil && call.Output.ExitCode == 0
 	// Rust #54433: a nonzero exit is a neutral compact outcome, so the marker
@@ -394,7 +417,7 @@ func commandCallDisplayLinesStyledMode(width int, call ExecCall, themeID string,
 			bullet = ansiWrap(ansiDim, bullet)
 		}
 	}
-	title := "Running"
+	title := runningTitle
 	switch {
 	case nonzeroExit:
 		title = "Exited (status " + tui.FormatInt(int64(call.Output.ExitCode)) + ")"
