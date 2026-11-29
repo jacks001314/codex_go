@@ -36,6 +36,14 @@ func pluginGuidanceForModel(modelInfo *model.ModelInfo) (intro string, usage str
 	return intro, usage, recommendationsIntro
 }
 
+// PluginGuidanceForModel resolves the generic plugin wording used by clients
+// that prepare turns outside RuntimeRouter, such as the embedded TUI.
+func PluginGuidanceForModel(modelInfo *model.ModelInfo) (intro string, usage string, catalog bool) {
+	intro, usage, _ = pluginGuidanceForModel(modelInfo)
+	catalog = intro != contextfrag.PluginGuidanceIntroDefault || usage != contextfrag.PluginGuidanceUsageDefault
+	return intro, usage, catalog
+}
+
 func pluginWordingOverride(value *string, bundled string, maxBytes int) string {
 	if value == nil {
 		return bundled

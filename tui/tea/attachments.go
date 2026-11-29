@@ -125,6 +125,7 @@ func cloneSubmitRequest(request SubmitRequest) SubmitRequest {
 		CollaborationMode:          cloneCollaborationMode(request.CollaborationMode),
 		InternalInputItems:         cloneAnySlice(request.InternalInputItems),
 		TurnTrigger:                request.TurnTrigger,
+		HistoryInitialization:      request.HistoryInitialization,
 		AdditionalContext:          cloneAnyMap(request.AdditionalContext),
 		ResponsesAPIClientMetadata: cloneStringMapTea(request.ResponsesAPIClientMetadata),
 		LiteralInput:               request.LiteralInput,

@@ -67,6 +67,12 @@ func (s *PluginService) ReloadConfig() error {
 	}
 	marketplaces := configuredMarketplacesFromConfig(values, installRoot, now)
 	plugins := configuredPluginsFromConfig(values, manifests)
+	// Config entries commonly carry only enabled/installed state. Enrich them
+	// from their configured marketplace before publishing runtime capabilities,
+	// otherwise local managed plugins lose their execution root and skills.
+	loadedPlugins, _ := loadMarketplacePlugins(marketplaces, manifests)
+	plugins = mergePluginDetails(plugins, loadedPlugins, PluginsConfigTomlFromValues(values))
+	plugins = s.preferActiveConfiguredPluginRoots(plugins)
 	// #52220: the activation policy comes from the same config values, so
 	// details discovered from a marketplace but absent from the configured
 	// table obey `plugins._default` exactly like configured ones.
@@ -80,6 +86,9 @@ func (s *PluginService) ReloadConfig() error {
 		}
 	}
 	for _, detail := range plugins {
+		if !detail.Summary.Installed {
+			continue
+		}
 		if detail.Summary.ID != "" {
 			s.plugins[detail.Summary.ID] = cloneDetail(detail)
 		}
@@ -458,6 +467,56 @@ func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []
 		out = append(out, detail)
 	}
 	return out
+}
+
+func (s *PluginService) preferActiveConfiguredPluginRoots(details []PluginDetail) []PluginDetail {
+	if s == nil || len(details) == 0 {
+		return details
+	}
+	store, err := NewPluginStore(s.CodexHome())
+	if err != nil {
+		return details
+	}
+	out := make([]PluginDetail, 0, len(details))
+	for _, detail := range details {
+		pluginID, parseErr := ParsePluginId(detail.Summary.ID)
+		root, ok := store.ActivePluginRoot(pluginID)
+		if parseErr == nil && ok {
+			manifest := readPluginManifestForRoot(root, s.manifests)
+			if manifest == nil && marketplacePluginHasSkills(root) {
+				manifest = &pluginManifestFile{
+					Name:         detail.Summary.Name,
+					Version:      filepath.Base(root),
+					ManifestPath: filepath.Join(root, ".codex-plugin", "plugin.json"),
+					SkillsPath:   filepath.Join(root, "skills"),
+				}
+			}
+			if manifest != nil {
+				cached := marketplacePluginDetailFromManifest(
+					detail.Summary.Name,
+					detail.Summary.MarketplaceName,
+					detail.MarketplaceRoot,
+					firstNonEmptyStringPointer(detail.MarketplacePath),
+					root,
+					marketplaceManifestPlugin{Name: detail.Summary.Name},
+					manifest,
+				)
+				cached.Summary.ID = detail.Summary.ID
+				cached.Summary.Installed = detail.Summary.Installed
+				cached.Summary.Enabled = detail.Summary.Enabled
+				detail = cached
+			}
+		}
+		out = append(out, detail)
+	}
+	return out
+}
+
+func firstNonEmptyStringPointer(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 func pluginDetailConfigPath(detail *PluginDetail) string {

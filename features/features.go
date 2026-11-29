@@ -45,10 +45,9 @@ var Registry = []Spec{
 		ExperimentalName:            "Analytics plan history",
 		ExperimentalMenuDescription: "Preview five-hour and weekly allowance history for consumer accounts in /analytics.",
 	},
-	// Rust #63780: fetching Statsig decisions is an opt-in, under-development
-	// capability. Go distributions do not bundle a client SDK key, so the
-	// runtime remains disabled unless a host supplies the corresponding
-	// integration.
+	// Rust #63780/#64001: fetching Statsig decisions is an opt-in,
+	// under-development capability. Release builds may bundle the public client
+	// SDK key; empty-key local builds remain inert even when this is enabled.
 	{Key: "statsig_gates", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #59447 restores the flag to stable/default-on: eligible interactive
 	// launches auto-start the shared daemon unless this setting or --no-daemon

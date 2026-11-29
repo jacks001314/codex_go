@@ -59,10 +59,17 @@ func shortcutOverlayGroupsFor(m *Model) [3]shortcutOverlayGroup {
 		{Key: "alt+,", Action: "Less reasoning", Keys: []string{"alt-,"}},
 		{Key: "alt+.", Action: "More reasoning", Keys: []string{"alt-."}},
 		{Key: "f8", Action: "Voice", Keys: []string{"f8"}},
-		{Key: "alt+\u2190 / alt+\u2192", Action: "Subagents (empty prompt)", Keys: []string{"alt-left", "alt-right"}},
-		{Key: "f4", Action: "Inspect activity", Keys: []string{"f4"}},
-		{Key: PlainKey(keymsg.KeyCtrlC).Label(), Action: "Quit", Keys: []string{"ctrl-c"}},
 	}}
+	if m != nil && m.agentsNavigationAvailable() {
+		session.Entries = append(session.Entries, shortcutOverlayEntry{
+			Key: PlainKey(keymsg.KeyLeft).Label(), Action: "Agents (empty prompt)", Keys: []string{"left"},
+		})
+	}
+	session.Entries = append(session.Entries,
+		shortcutOverlayEntry{Key: "alt+\u2190 / alt+\u2192", Action: "Subagents (empty prompt)", Keys: []string{"alt-left", "alt-right"}},
+		shortcutOverlayEntry{Key: "f4", Action: "Inspect activity", Keys: []string{"f4"}},
+		shortcutOverlayEntry{Key: PlainKey(keymsg.KeyCtrlC).Label(), Action: "Quit", Keys: []string{"ctrl-c"}},
+	)
 	transcript := shortcutOverlayGroup{Title: "Transcript (open first)", Entries: []shortcutOverlayEntry{
 		{Key: "ctrl+t", Action: "Open transcript", Keys: []string{"ctrl-t"}},
 		{Key: "f3", Action: "Find text", Keys: []string{"f3"}},
@@ -288,7 +295,22 @@ func (m *Model) renderShortcutOverlay() string {
 // with the guide, so the diagram can clip itself to the terminal instead of
 // pushing the composer off screen.
 func (m *Model) shortcutOverlaySiblingRows() int {
-	return m.bottomReservedRowsExceptVoiceFor(true, 0)
+	rows := m.bottomReservedRowsExceptVoiceFor(true, 0)
+	if m != nil && m.ownedScreen {
+		// OwnedTranscript keeps a small readable transcript window above the
+		// guide. On a 16-row screen Rust leaves five rows (startup header plus
+		// padding), then lets the guide clip to its heading/summary/footer. It
+		// preserves one additional transcript row at each tested owned viewport
+		// step (20 and 24 rows) before expanding the guide.
+		rows += minStatusLineTranscriptRows + 1
+		if m.height > 16 {
+			rows++
+		}
+		if m.height > 20 {
+			rows++
+		}
+	}
+	return rows
 }
 
 // shortcutOverlayFooterLine paints the guide's `/keymap customize` entry point.

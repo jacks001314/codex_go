@@ -67,6 +67,27 @@ func TestStatusRowFrameCadenceLikeRust(t *testing.T) {
 	}
 }
 
+// TestStatusRowStaticFrameTracksDisplayedSecondLikeRust mirrors #64256:
+// reduced motion still redraws exactly when the displayed elapsed second
+// changes, independent of decorative animation frames.
+func TestStatusRowStaticFrameTracksDisplayedSecondLikeRust(t *testing.T) {
+	now := time.Unix(1_500, 0)
+	animationsOff := false
+	model := NewModel(codextui.NewState(nil), Options{
+		Width:             100,
+		Height:            30,
+		AnimationsEnabled: &animationsOff,
+	})
+	model.now = func() time.Time { return now }
+	model.State.SetStatus("running")
+	model.syncTaskRunningTimer()
+	model.statusTimer.ResetAt(250*time.Millisecond, now)
+
+	if got, want := model.statusRowFrameInterval(), 750*time.Millisecond; got != want {
+		t.Fatalf("reduced-motion next displayed-second frame = %v, want %v", got, want)
+	}
+}
+
 // TestStatusRowOwnerPrecedenceLikeRust exercises status_controls::set_status:
 // compaction overrides every caller, and each dedicated owner beats the
 // streaming reasoning summary.

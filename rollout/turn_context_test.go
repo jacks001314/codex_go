@@ -106,15 +106,24 @@ func TestTurnContextSettingsKeepsAnAbsentAccessProgramAbsent(t *testing.T) {
 // omits `summary` entirely, which is how newer Rust readers accept the field's
 // future removal.
 func TestTurnContextRecordOmitsRemovedFieldsAndWritesSummaryPlaceholder(t *testing.T) {
+	realtimeActive := false
+	disabledPluginIDs := []string{}
 	payload, err := json.Marshal(TurnContextRecord{
 		TurnID:             "turn-1",
+		RootTurnID:         "turn-root",
+		DisabledPluginIDs:  &disabledPluginIDs,
 		CWD:                "/work",
 		ApprovalPolicy:     "never",
-		SandboxPolicy:      "read-only",
-		Effort:             "high",
+		ApprovalsReviewer:  "user",
+		SandboxPolicy:      map[string]any{"type": "read-only"},
+		PermissionProfile:  json.RawMessage(`{"type":"managed"}`),
 		Model:              "gpt-5.4",
 		CompHash:           "hash-a",
+		CollaborationMode:  json.RawMessage(`{"mode":"default"}`),
+		MultiAgentVersion:  "v2",
+		RealtimeActive:     &realtimeActive,
 		CyberAccessProgram: "daybreak_blue",
+		Effort:             "high",
 		Summary:            TurnContextSummaryPlaceholder,
 	})
 	if err != nil {
@@ -131,6 +140,19 @@ func TestTurnContextRecordOmitsRemovedFieldsAndWritesSummaryPlaceholder(t *testi
 	}
 	if got := values["summary"]; got != "none" {
 		t.Fatalf("summary = %#v, want the %q placeholder: %s", got, TurnContextSummaryPlaceholder, payload)
+	}
+	for key, want := range map[string]any{
+		"approvals_reviewer":  "user",
+		"multi_agent_version": "v2",
+		"realtime_active":     false,
+	} {
+		if got := values[key]; got != want {
+			t.Fatalf("%s = %#v, want %#v: %s", key, got, want, payload)
+		}
+	}
+	disabled, ok := values["disabled_plugin_ids"].([]any)
+	if !ok || len(disabled) != 0 {
+		t.Fatalf("disabled_plugin_ids = %#v, want an observed empty list: %s", values["disabled_plugin_ids"], payload)
 	}
 
 	// A record written without `summary` still resolves its settings.

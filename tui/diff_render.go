@@ -227,7 +227,10 @@ func renderWrappedDiffLine(lineNumber int, lineType DiffLineType, text string, w
 		sign = "-"
 	}
 	num := leftPadInt(lineNumber, numberWidth)
-	gutterDisplay := numberWidth + 3 // number + space + sign + space
+	// Rust's first-row prefix is the line number, one separator, then the sign;
+	// the file content starts immediately after that sign. Continuations reserve
+	// the same number + separator + sign width.
+	gutterDisplay := numberWidth + 2
 	subjectWidth := width - gutterDisplay
 	if subjectWidth < 1 {
 		subjectWidth = 1
@@ -301,7 +304,6 @@ func buildDiffPrefix(lineType DiffLineType, num string, sign string, light bool,
 		default:
 			sb.WriteString(" ")
 		}
-		sb.WriteString(" ")
 		return sb.String()
 	}
 	// Dark theme: dim line number with no tinted cell.
@@ -316,7 +318,6 @@ func buildDiffPrefix(lineType DiffLineType, num string, sign string, light bool,
 		sb.WriteString(sign)
 		sb.WriteString(ansiReset)
 	}
-	sb.WriteString(" ")
 	return sb.String()
 }
 

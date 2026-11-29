@@ -13,6 +13,7 @@ package tea
 //     its waiting/visible phase is live (#44879),
 //   - the retry activity spinner advances once per animation frame,
 //   - empty_state_animation.rs re-arms only while a blossom replay runs.
+//   - effort_status_line.rs advances a one-shot Max/Ultra footer transition.
 func (m *Model) frameDemandActive() bool {
 	if m == nil || m.animEngine == nil {
 		return false
@@ -27,6 +28,9 @@ func (m *Model) frameDemandActive() bool {
 		return true
 	}
 	if !m.welcomeBlossom.replayStartedAt.IsZero() && m.welcomeBlossomEligible() {
+		return true
+	}
+	if m.reasoningEffortTransition != nil && m.reasoningEffortTransitionVisible() {
 		return true
 	}
 	return false

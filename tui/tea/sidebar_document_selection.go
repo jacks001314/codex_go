@@ -158,16 +158,24 @@ func (m *Model) sidebarDocumentSelectionText(tab *sidebarDocumentTab) string {
 	if m == nil || tab == nil || !tab.Selection.active {
 		return ""
 	}
-	lines := m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth())
 	startRow, startCol, endRow, endCol := tab.Selection.normalized()
 	startRow = max(startRow, 0)
-	endRow = min(endRow, len(lines)-1)
+	endRow = min(endRow, m.sidebarDocumentLineCount(tab, m.sidebarDocumentBodyWidth())-1)
 	if endRow < startRow {
 		return ""
 	}
 	out := make([]string, 0, endRow-startRow+1)
 	for row := startRow; row <= endRow; row++ {
-		plain := ansi.Strip(lines[row])
+		line := ""
+		if tab.Diff && !tab.Loading {
+			line = tab.diffLine(row)
+		} else {
+			lines := m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth())
+			if row < len(lines) {
+				line = lines[row]
+			}
+		}
+		plain := ansi.Strip(line)
 		from, to := 0, codextui.DisplayWidth(plain)
 		if row == startRow {
 			from = startCol

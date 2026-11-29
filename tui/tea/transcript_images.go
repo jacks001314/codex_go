@@ -4,16 +4,18 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	codextui "codex_go/tui"
+	"codex_go/tui/markdown"
 	"codex_go/tui/pets"
 	"codex_go/tui/transcript_image"
 )
 
-const transcriptImageCacheEntries = 24
+const transcriptImageCacheEntries = 32
 
 // tmuxTranscriptImageSlots is the pane's transcript image share of the 256-id
 // window; the last two ids belong to the ambient pet and picker preview.
@@ -26,6 +28,9 @@ type transcriptImagePlan struct {
 	contentRow int
 	columns    int
 	rows       int
+	// leftInset positions an inline Markdown preview after its logical line
+	// prefix. Zero keeps the historical full-message placement behavior.
+	leftInset int
 	// leftAligned pins a generated preview to the body's first column; inspected
 	// previews stay centered (Rust transcript_view::layout image_left_aligned).
 	leftAligned bool
@@ -52,7 +57,23 @@ type transcriptImageCacheEntry struct {
 	image   *transcript_image.TranscriptImage
 	size    int64
 	modTime time.Time
+	exists  bool
 }
+
+type inlineMarkdownImageRequest struct {
+	key          transcriptImageCacheKey
+	messageIndex int
+	itemID       string
+	messageText  string
+	contentRow   int
+}
+
+type inlineMarkdownImageLoadedMsg struct {
+	request inlineMarkdownImageRequest
+	entry   transcriptImageCacheEntry
+}
+
+var loadInlineMarkdownImage = transcript_image.LoadGenerated
 
 // transcriptImageFileState fingerprints one local preview file. The layout
 // cache is keyed by message revision, but deleting or replacing an image does
@@ -77,16 +98,23 @@ func readTranscriptImageFileState(path string) transcriptImageFileState {
 	return state
 }
 
-func transcriptImageFilesForMessages(messages []codextui.Message) []transcriptImageFileState {
+func transcriptImageFilesForMessages(messages []codextui.Message, cwd string) []transcriptImageFileState {
 	var files []transcriptImageFileState
 	seen := map[string]bool{}
 	for _, message := range messages {
-		path := strings.TrimSpace(message.ImagePath)
-		if path == "" || seen[path] {
-			continue
+		paths := []string{strings.TrimSpace(message.ImagePath)}
+		if message.Role == codextui.RoleAssistant {
+			for _, image := range markdown.LocalMarkdownImages(message.Text, cwd) {
+				paths = append(paths, image.Path)
+			}
 		}
-		seen[path] = true
-		files = append(files, readTranscriptImageFileState(path))
+		for _, path := range paths {
+			if path == "" || seen[path] {
+				continue
+			}
+			seen[path] = true
+			files = append(files, readTranscriptImageFileState(path))
+		}
 	}
 	return files
 }
@@ -108,22 +136,14 @@ func (c *transcriptImageCache) load(path string, width int, protocol pets.ImageP
 	if c == nil || strings.TrimSpace(path) == "" || width <= 0 || protocol == "" {
 		return nil
 	}
-	key := transcriptImageCacheKey{
-		path:       path,
-		width:      width,
-		protocol:   protocol,
-		cellWidth:  cell.Width,
-		cellHeight: cell.Height,
-		generated:  generated,
-		virtual:    virtual,
+	key := newTranscriptImageCacheKey(path, width, protocol, cell, generated, virtual)
+	if imageData, cached := c.lookup(key); cached {
+		return imageData
 	}
-	info, err := os.Stat(path)
+	info, err := os.Stat(key.path)
 	if err != nil || !info.Mode().IsRegular() {
-		delete(c.entries, key)
+		c.store(key, transcriptImageCacheEntry{})
 		return nil
-	}
-	if entry, ok := c.entries[key]; ok && entry.size == info.Size() && entry.modTime.Equal(info.ModTime()) {
-		return entry.image
 	}
 	var imageData *transcript_image.TranscriptImage
 	if generated {
@@ -132,20 +152,55 @@ func (c *transcriptImageCache) load(path string, width int, protocol pets.ImageP
 		imageData, err = transcript_image.Load(path, width, protocol, cell)
 	}
 	if err != nil || imageData == nil {
-		delete(c.entries, key)
+		c.store(key, transcriptImageCacheEntry{size: info.Size(), modTime: info.ModTime(), exists: true})
 		return nil
 	}
+	c.store(key, transcriptImageCacheEntry{image: imageData, size: info.Size(), modTime: info.ModTime(), exists: true})
+	return imageData
+}
+
+func newTranscriptImageCacheKey(path string, width int, protocol pets.ImageProtocol, cell transcript_image.CellSize, generated bool, virtual bool) transcriptImageCacheKey {
+	return transcriptImageCacheKey{
+		path:       path,
+		width:      width,
+		protocol:   protocol,
+		cellWidth:  cell.Width,
+		cellHeight: cell.Height,
+		generated:  generated,
+		virtual:    virtual,
+	}
+}
+
+func (c *transcriptImageCache) lookup(key transcriptImageCacheKey) (*transcript_image.TranscriptImage, bool) {
+	if c == nil || strings.TrimSpace(key.path) == "" || key.width <= 0 || key.protocol == "" {
+		return nil, true
+	}
+	info, err := os.Stat(key.path)
+	if err != nil || !info.Mode().IsRegular() {
+		if entry, ok := c.entries[key]; ok && !entry.exists {
+			return nil, true
+		}
+		return nil, false
+	}
+	if entry, ok := c.entries[key]; ok && entry.exists && entry.size == info.Size() && entry.modTime.Equal(info.ModTime()) {
+		return entry.image, true
+	}
+	return nil, false
+}
+
+func (c *transcriptImageCache) store(key transcriptImageCacheKey, entry transcriptImageCacheEntry) {
 	if c.entries == nil {
 		c.entries = map[transcriptImageCacheKey]transcriptImageCacheEntry{}
 	}
-	c.entries[key] = transcriptImageCacheEntry{image: imageData, size: info.Size(), modTime: info.ModTime()}
-	c.order = append(c.order, key)
+	if _, exists := c.entries[key]; !exists {
+		c.order = append(c.order, key)
+	}
+	c.entries[key] = entry
 	for len(c.order) > transcriptImageCacheEntries {
 		oldest := c.order[0]
 		c.order = c.order[1:]
 		delete(c.entries, oldest)
 	}
-	return imageData
 }
 
 type transcriptImageDrawKey struct {
@@ -426,7 +481,7 @@ func (r *transcriptImageRuntime) targetsLocked() []drawnTranscriptImage {
 			continue
 		}
 		visibleStart := max(plan.contentRow, r.offset)
-		x := r.left
+		x := r.left + max(plan.leftInset, 0)
 		if !plan.leftAligned {
 			x = r.left + max((r.width-plan.columns)/2, 0)
 		}
@@ -536,11 +591,154 @@ func (m *Model) transcriptImagePreview(message codextui.Message, width int, expa
 	if len(normalizeActivityIDs(message.ActivityIDs)) > 0 && !expanded {
 		return nil
 	}
+	if message.InlineMarkdownImage {
+		key := newTranscriptImageCacheKey(message.ImagePath, width, protocol, m.transcriptImageCell, true, m.tmuxImageBase() != nil)
+		if imageData, cached := m.transcriptImageCache.lookup(key); cached {
+			if imageData == nil || int(imageData.Columns)+2 > width {
+				return nil
+			}
+			return imageData
+		}
+		request := inlineMarkdownImageRequest{
+			key:          key,
+			messageIndex: message.InlineMarkdownMessage - 1,
+			itemID:       message.ItemID,
+			messageText:  message.Text,
+		}
+		m.recordInlineMarkdownImageRequest(request)
+		return nil
+	}
 	imageData := m.transcriptImageCache.load(message.ImagePath, width, protocol, m.transcriptImageCell, message.ImageGenerated, m.tmuxImageBase() != nil)
 	if imageData == nil || int(imageData.Columns)+2 > width {
 		return nil
 	}
 	return imageData
+}
+
+func (m *Model) recordInlineMarkdownImageRequest(request inlineMarkdownImageRequest) {
+	if m == nil || request.messageIndex < 0 {
+		return
+	}
+	for _, existing := range m.markdownImageRequests {
+		if existing == request {
+			return
+		}
+	}
+	requests := m.markdownImageRequests[:0]
+	for _, existing := range m.markdownImageRequests {
+		if existing.messageIndex == request.messageIndex && existing.key.path == request.key.path {
+			continue
+		}
+		requests = append(requests, existing)
+	}
+	m.markdownImageRequests = append(requests, request)
+}
+
+func (m *Model) requestVisibleInlineMarkdownImage() {
+	if m == nil || m.markdownImageLoading != nil || !m.frames.attached() || m.transcriptContentTopRow < 0 ||
+		m.State == nil || m.transcriptImageProtocol() == "" {
+		return
+	}
+	top := m.transcript.YOffset
+	bottom := top + max(m.transcript.Height, 1)
+	for _, request := range m.markdownImageRequests {
+		if request.messageIndex < 0 || request.messageIndex >= len(m.transcriptMessageRanges) || request.messageIndex >= len(m.State.Messages) {
+			continue
+		}
+		span := m.transcriptMessageRanges[request.messageIndex]
+		row := span[0] + request.contentRow
+		if row < top || row >= bottom {
+			continue
+		}
+		message := m.State.Messages[request.messageIndex]
+		if message.ItemID != request.itemID || message.Text != request.messageText {
+			continue
+		}
+		if active := strings.TrimSpace(m.Transcript.activeAssistantDeltaItemID); active != "" && strings.TrimSpace(message.ItemID) == active {
+			continue
+		}
+		if request.messageIndex == len(m.State.Messages)-1 && strings.EqualFold(strings.TrimSpace(m.State.Status), "running") {
+			continue
+		}
+		key := request.key
+		m.markdownImageLoading = &key
+		go func() {
+			m.frames.sendMsg(loadInlineMarkdownImageRequest(request))
+		}()
+		return
+	}
+}
+
+func (m *Model) retainCurrentInlineMarkdownImageRequests() {
+	if m == nil || m.State == nil || len(m.markdownImageRequests) == 0 {
+		return
+	}
+	requests := m.markdownImageRequests[:0]
+	for _, request := range m.markdownImageRequests {
+		if request.messageIndex < 0 || request.messageIndex >= len(m.State.Messages) {
+			continue
+		}
+		message := m.State.Messages[request.messageIndex]
+		if message.ItemID == request.itemID && message.Text == request.messageText {
+			requests = append(requests, request)
+		}
+	}
+	m.markdownImageRequests = requests
+}
+
+func (m *Model) locateInlineMarkdownImageRequests() {
+	if m == nil || len(m.markdownImageRequests) == 0 {
+		return
+	}
+	for index := range m.markdownImageRequests {
+		request := &m.markdownImageRequests[index]
+		if request.messageIndex < 0 || request.messageIndex >= len(m.transcriptMessageRanges) {
+			continue
+		}
+		span := m.transcriptMessageRanges[request.messageIndex]
+		label := filepath.Base(request.key.path)
+		for row := max(span[0], 0); row < min(span[1], len(m.transcript.lines)); row++ {
+			if strings.Contains(m.transcript.lines[row], label) {
+				request.contentRow = row - span[0]
+				break
+			}
+		}
+	}
+}
+
+func loadInlineMarkdownImageRequest(request inlineMarkdownImageRequest) inlineMarkdownImageLoadedMsg {
+	key := request.key
+	entry := transcriptImageCacheEntry{}
+	info, err := os.Stat(key.path)
+	if err == nil && info.Mode().IsRegular() {
+		entry.size = info.Size()
+		entry.modTime = info.ModTime()
+		entry.exists = true
+		cell := transcript_image.CellSize{Width: key.cellWidth, Height: key.cellHeight}
+		entry.image, err = loadInlineMarkdownImage(key.path, key.width, key.protocol, cell, key.virtual)
+		if err != nil {
+			entry.image = nil
+		}
+	}
+	return inlineMarkdownImageLoadedMsg{request: request, entry: entry}
+}
+
+func (m *Model) applyInlineMarkdownImageLoaded(message inlineMarkdownImageLoadedMsg) {
+	if m == nil || m.markdownImageLoading == nil || *m.markdownImageLoading != message.request.key {
+		return
+	}
+	m.markdownImageLoading = nil
+	m.transcriptImageCache.store(message.request.key, message.entry)
+	requests := m.markdownImageRequests[:0]
+	for _, request := range m.markdownImageRequests {
+		if request.key != message.request.key {
+			requests = append(requests, request)
+		}
+	}
+	m.markdownImageRequests = requests
+	m.transcriptMessages.revisionValid = false
+	m.transcriptMessages.layout = transcriptLayoutCacheEntry{}
+	m.refreshTranscript()
 }
 
 func (m *Model) transcriptImageResolver(width int, revealViewed bool) func(codextui.Message, bool) *transcript_image.TranscriptImage {

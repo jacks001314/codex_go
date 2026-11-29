@@ -89,3 +89,20 @@
    代码里没有 `go:embed` 依赖它们。
 2. macOS 无 Touch ID 硬件，Secure Enclave 端到端签名仍缺真机证据；该机 arm64 未测，且存在 13.0→12.0 链接警告。
 3. 六个原生平台的 SQLite 矩阵只观测到 3 个 amd64 单元；GitHub Actions 仍受账户计费限制。
+
+## 2026-11-29 核心生命周期增量（Rust `181d051417..57b493a648`）
+
+- hosted worker 的显式 `threadSource=subagent` 与继承 root session ID 共同决定
+  `SubagentStart`/`SubagentStop`；仅继承 session ID 的普通 host fork 仍是 root 生命周期。
+- `SubagentStart` 附加上下文进入首轮模型 `Instructions`；终止时使用 worker rollout 作为
+  `agent_transcript_path`，即时 parent rollout 作为 `transcript_path`，并携带最终 assistant
+  消息。
+- Stop 阻塞反馈转换为 XML-safe `<hook_prompt>` 用户输入，第二次调用携带
+  `stop_hook_active=true`。普通完成以及 Responses Lite 被中断后排空并保留 final answer
+  的完成路径都经过同一 CompletionHook 判定。
+- Rust `57b493a648` 只修复 move 前保存 privacy bool 的所有权顺序；Go 的
+  `WithToolResults` 同时返回 enriched body 与非消费布尔值，且 WebSocket 写路径不记录
+  payload，因此产品行为等价。回归明确覆盖普通帧非 private、附加 connector result 的帧
+  private，以及 canonical payload 不含私有 result body。
+- 详细静态契约、实现路径与验证命令见
+  `update/plan_2026_11_29_181d051417_57b493a648.md`。

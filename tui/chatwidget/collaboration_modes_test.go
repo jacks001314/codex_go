@@ -73,13 +73,21 @@ func TestInitialCollaborationMaskAppliesModelOverride(t *testing.T) {
 }
 
 func TestPlanCollaborationInstructionsMatchRustTemplate(t *testing.T) {
-	instructions := strings.ReplaceAll(CollaborationModeInstructions(CollaborationModeKindPlan), "\r\n", "\n") + "\n"
+	instructions := strings.ReplaceAll(CollaborationModeInstructions(CollaborationModeKindPlan), "\r\n", "\n")
 	if got := fmt.Sprintf("%X", sha256.Sum256([]byte(instructions))); got != "D6D46C2D460A9D91ADA2167605A8DFC56EFDE6B2AB61E101444C736C6FD6960A" {
 		t.Fatalf("plan collaboration instructions hash = %s", got)
 	}
 	for _, want := range []string{"## Plan Mode vs update_plan tool", "## Execution vs. mutation in Plan Mode", "## PHASE 3", "<proposed_plan>"} {
 		if !strings.Contains(instructions, want) {
 			t.Fatalf("plan collaboration instructions missing %q", want)
+		}
+	}
+}
+
+func TestCollaborationModeInstructionsPreserveTemplateTrailingNewlineLikeRust(t *testing.T) {
+	for _, kind := range []CollaborationModeKind{CollaborationModeKindDefault, CollaborationModeKindPlan} {
+		if instructions := CollaborationModeInstructions(kind); !strings.HasSuffix(instructions, "\n") {
+			t.Fatalf("%s instructions do not retain trailing newline: %q", kind, instructions)
 		}
 	}
 }

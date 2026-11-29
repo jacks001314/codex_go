@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"codex_go/appserver"
 	"codex_go/doctor"
+	"codex_go/shell"
 )
 
 // tuiClientName is the app-server client identity of the interactive TUI. Rust
@@ -15,6 +17,27 @@ import (
 // (codex-rs/tui/src/lib.rs and app_server_connection.rs), and the app-server
 // derives the session originator from that name.
 const tuiClientName = "codex-tui"
+
+func interactiveTUIUserAgent() string {
+	osName, osVersion := doctor.OSUserAgentInfo()
+	arch := runtime.GOARCH
+	switch arch {
+	case "amd64":
+		arch = "x86_64"
+	case "arm64":
+		arch = "aarch64"
+	}
+	return fmt.Sprintf("%s/%s (%s %s; %s) %s (%s; %s)",
+		tuiClientName,
+		doctor.Version(),
+		osName,
+		osVersion,
+		arch,
+		shell.UserAgent(),
+		tuiClientName,
+		doctor.Version(),
+	)
+}
 
 // initializeLocalTUIConnection performs the app-server initialize handshake for
 // an in-process TUI connection before any other RPC. In-process flows still

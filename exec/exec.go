@@ -33,6 +33,7 @@ import (
 	contextfrag "codex_go/context"
 	"codex_go/doctor"
 	"codex_go/eventmap"
+	"codex_go/execpolicy"
 	"codex_go/execserver"
 	"codex_go/features"
 	"codex_go/install"
@@ -63,7 +64,17 @@ type Request struct {
 	Input                  []turn.TurnUserInput
 	CollaborationMode      map[string]any
 	AdditionalInstructions string
-	AdditionalInputItems   []any
+	// HostSkillsInstructions is the marker-free available-skills catalog body.
+	// Exec renders it at the Rust world-state position before permissions while
+	// also retaining the body for the rollout baseline.
+	HostSkillsInstructions string
+	// PluginInstructions is the marker-free generic plugin guidance. Exec renders
+	// it after collaboration mode, matching Rust world-state ordering.
+	// PluginInstructionsCatalog reports whether model-catalog wording contributed
+	// to that body.
+	PluginInstructions        string
+	PluginInstructionsCatalog bool
+	AdditionalInputItems      []any
 	// AllowedTools, when non-nil, restricts the model-visible tools. An empty
 	// list disables every tool, as used by the hidden structured title turn.
 	AllowedTools *[]string
@@ -77,6 +88,14 @@ type Request struct {
 	// "exec"; the embedded TUI overrides it with "user" and the goal runtime
 	// with "goal". Empty keeps the exec default.
 	TurnTrigger string
+	// OmitTurnTrigger prevents the standalone exec default from being applied.
+	// Temporary system threads such as automatic title generation do not carry
+	// a turn trigger in Rust.
+	OmitTurnTrigger bool
+	// HistoryInitialization overrides the reconstruction provenance inferred
+	// from the exec subcommand. Embedded hosts use this when their transport
+	// reuses `resume` for a newly created in-memory thread.
+	HistoryInitialization string
 	// PromptCacheKey selects the Responses prompt_cache_key body field for this
 	// run and its child agents (Rust StartThreadOptions.prompt_cache_key,
 	// #55587). The zero value keeps the session-derived key,
@@ -96,6 +115,7 @@ type Request struct {
 	// Empty falls back to CODEX_INTERNAL_ORIGINATOR_OVERRIDE and then the
 	// standalone CLI originator.
 	Originator        string
+	UserAgent         string
 	SteerMailbox      *turn.SteerMailbox
 	OnTurnStarted     func(threadID string, turnID string)
 	OnSteerCommitted  func(count int)
@@ -403,6 +423,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		managedWorktreeBound = true
 	}
 	turnID := deterministicTurnID(identityPrompt)
+	turnStartedAt := time.Now().UTC()
 	installationID := ""
 	if codexHome := strings.TrimSpace(r.CodexHome); codexHome != "" {
 		installationID, _ = install.ResolveInstallationID(codexHome)
@@ -505,6 +526,14 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		streamCollector.Warning(warning)
 	}
 	emitStartupBwrapWarning(req, permissionProfile, streamCollector)
+	multiAgentTools, err := r.multiAgentToolsForRun(ctx, req, cfg, threadID, turnID, agent)
+	if err != nil {
+		kind := execInProcessErrorKind(err)
+		_ = eventSink.Emit(protocol.ErrorEventWithKind(err.Error(), kind))
+		_ = eventSink.Emit(protocol.TurnFailedWithKind(err.Error(), kind))
+		return nil, err
+	}
+	defer closeExecMultiAgentTools(multiAgentTools)
 	if interrupt := execSamplingInterrupt(req); interrupt != nil {
 		interrupt.BindTurn(turnID)
 		if scoped, ok := req.subagent.Controller.(*execAgentController); ok && scoped != nil {
@@ -520,7 +549,13 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		return nil, err
 	}
 	compactedThisTurn := false
-	if err := r.persistSessionTurnStart(req, threadID, turnID, prompt, requestInputs, resumeContext, modelID, providerID, approvalPolicy, approvalsReviewer); err != nil {
+	turnContextOptions := execTurnContextOptions{
+		ModelInfo:          modelInfo,
+		ReasoningEffort:    reasoningEffort,
+		PermissionProfile:  permissionProfile,
+		CyberAccessProgram: cyberAccessProgram,
+	}
+	if err := r.persistSessionTaskStarted(req, threadID, turnID, prompt, requestInputs, resumeContext, modelID, providerID, serviceTier, reasoningEffort, effectiveReasoningSummary(cfg), stringConfigValue(cfg, "personality"), approvalPolicy, approvalsReviewer, turnContextOptions); err != nil {
 		return nil, err
 	}
 	if resumeContext != nil && resumeContext.Record != nil {
@@ -533,8 +568,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		}
 	}
 	if execSamplingInterrupt(req).Requested() {
-		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled)
-		_ = eventSink.Emit(protocol.TurnFailedWithKind(context.Canceled.Error(), execInProcessErrorKind(context.Canceled)))
+		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled, cfg.AgentInterruptMessageEnabled())
 		return nil, context.Canceled
 	}
 	liveItems := r.openExecLiveThreadItems(req, threadID, turnID)
@@ -545,12 +579,36 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		defer liveItems.Close()
 	}
 	runPrompt := prompt
-	execStartupItems := execStartupInputItems(req, permissionProfile, sandbox.PermissionPromptProfileOptions{
+	execPolicy := execPolicyForRun(r.CodexHome, cfg)
+	approvedCommandPrefixes := execPolicy.AllowedPrefixes()
+	if execModelIgnoresAllowPrefixRules(cfg, modelID) {
+		approvedCommandPrefixes = nil
+	}
+	permissionPromptOptions := sandbox.PermissionPromptProfileOptions{
 		ApprovalPolicy:                 approvalPolicy,
+		ApprovalsReviewer:              approvalsReviewer,
+		ApprovedCommandPrefixes:        approvedCommandPrefixes,
 		ExecPermissionApprovalsEnabled: features.Enabled(cfg.FeatureSettings(), "exec_permission_approvals"),
 		RequestPermissionsToolEnabled:  features.Enabled(cfg.FeatureSettings(), "request_permissions_tool"),
-	}, r.now(), cfg.IncludeEnvironmentContextTime(), features.Enabled(cfg.FeatureSettings(), "utc_environment_date"))
+	}
+	execStartupItems, err := execStartupInputItems(req, permissionProfile, permissionPromptOptions, r.now(), cfg.IncludeEnvironmentContextTime(), features.Enabled(cfg.FeatureSettings(), "utc_environment_date"))
+	if err != nil {
+		_ = eventSink.Emit(protocol.ErrorEvent(err.Error()))
+		_ = eventSink.Emit(protocol.TurnFailed(err.Error()))
+		return nil, err
+	}
+	execStartupItems = mergeExecContextInstructions(req, execStartupItems)
 	historyInputItems := resumeInputItemsWithPolicy(resumeContext, execModelTruncationPolicy(&modelInfo))
+	currentPrefixItems := append(append([]any(nil), execStartupItems...), req.AdditionalInputItems...)
+	if modelInfo.UseResponsesLite {
+		currentPrefixItems = append(currentPrefixItems, developerMessageInputItem(instructions))
+	}
+	// Request preparation splits the merged world-state message back into its
+	// component developer fragments. Include the raw dynamic fragment identity
+	// so a failed turn's split rollout item is recognized on the next turn.
+	if item := developerMessageInputItem(execHostSkillsFragment(req)); item != nil {
+		currentPrefixItems = append(currentPrefixItems, item)
+	}
 	if resumeContext != nil {
 		// Rust #43795: a resumed session re-establishes the selected effort.
 		r.setReasoningEffortPinState(threadID, reasoningoverride.Pin{})
@@ -564,18 +622,24 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if len(overrideItems) > 0 {
 		req.AdditionalInputItems = append(append([]any(nil), req.AdditionalInputItems...), overrideItems...)
 	}
-	inputItems := make([]any, 0, len(execStartupItems)+len(historyInputItems)+len(req.AdditionalInputItems)+1)
-	// Additional instructions are developer messages, not the base prompt.
-	// Keeping them separate preserves the model's base instructions and matches
-	// Rust's order: base, additional developer instructions, permissions,
-	// environment context, then the user turn.
-	if item := developerMessageInputItem(req.AdditionalInstructions); item != nil {
-		inputItems = append(inputItems, item)
+	usageHint := execMultiAgentV2UsageHint(req, multiAgentTools)
+	modeHint := execMultiAgentV2ModeHint(requestReasoningEffort, &modelInfo, multiAgentTools)
+	if usageHint != "" {
+		currentPrefixItems = append(currentPrefixItems, developerMessageInputItem(usageHint))
 	}
-	inputItems = append(inputItems, execStartupItems...)
-	inputItems = append(inputItems, historyInputItems...)
-	// Configuration updates follow the accepted input in the request, matching
-	// the app-server ordering.
+	if modeHint != "" {
+		currentPrefixItems = append(currentPrefixItems, developerMessageInputItem("<multi_agent_mode>"+modeHint+"</multi_agent_mode>"))
+	}
+	historyInputItems = removeExecStartupDuplicates(currentPrefixItems, historyInputItems)
+	if modelInfo.UseResponsesLite {
+		historyInputItems = removeExecHistoricalToolDeclarations(historyInputItems)
+		historyInputItems = removeExecDeveloperMessageText(historyInputItems, instructions)
+	}
+	inputItems := make([]any, 0, len(execStartupItems)+len(historyInputItems)+len(req.AdditionalInputItems)+1)
+	// Additional tools define the current request prefix. Keep them ahead of
+	// startup/history so Responses request preparation inserts the selected
+	// model's base developer message at the front, matching Rust on resumed
+	// turns as well as fresh turns.
 	var postPromptInputItems []any
 	for _, item := range req.AdditionalInputItems {
 		if isExecConfigurationUpdateItem(item) {
@@ -584,6 +648,14 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		}
 		inputItems = append(inputItems, item)
 	}
+	// Additional instructions are developer messages, not the base prompt.
+	// Keeping them separate preserves the model's base instructions and matches
+	// Rust's order: base, additional developer instructions, permissions,
+	// environment context, then the user turn.
+	inputItems = append(inputItems, execStartupItems...)
+	inputItems = append(inputItems, historyInputItems...)
+	// Configuration updates follow the accepted input in the request, matching
+	// the app-server ordering.
 	if len(requestInputs) > 0 {
 		if item := userMessageInputItemFromTurnInputs(prompt, requestInputs, requestCWD(req)); item != nil {
 			inputItems = append(inputItems, item)
@@ -623,16 +695,15 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		}
 	}
 	subagentHeader, subagentKind := execReviewSubagentMetadata(req)
-	multiAgentTools, err := r.multiAgentToolsForRun(ctx, req, cfg, threadID, turnID, agent)
-	if err != nil {
-		kind := execInProcessErrorKind(err)
-		_ = eventSink.Emit(protocol.ErrorEventWithKind(err.Error(), kind))
-		_ = eventSink.Emit(protocol.TurnFailedWithKind(err.Error(), kind))
-		return nil, err
+	if usageHint != "" {
+		inputItems = insertExecDeveloperItemsBeforeUser(inputItems, developerMessageInputItem(usageHint))
 	}
-	defer closeExecMultiAgentTools(multiAgentTools)
-	if usageHint := execMultiAgentV2UsageHint(req, multiAgentTools); usageHint != "" {
-		instructions = strings.Join(nonEmptyStrings([]string{instructions, usageHint}), "\n\n")
+	if modeHint != "" {
+		inputItems = insertExecDeveloperItemsBeforeUser(inputItems, developerMessageInputItem("<multi_agent_mode>"+modeHint+"</multi_agent_mode>"))
+	}
+	var workspaces map[string]codexapi.ClientWorkspaceMetadata
+	if execThreadSource(req) != "thread_title" {
+		workspaces = execWorkspaceMetadata(ctx, requestCWD(req))
 	}
 	agentWaitDefault, agentWaitMin, agentWaitMax, agentHideSpawnMetadata, agentExposeSpawnOverrides := execAgentWaitConfigFromTools(multiAgentTools)
 	clientMetadata := turn.BuildResponsesClientMetadata(&turn.ResponsesClientMetadataOptions{
@@ -643,17 +714,27 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		// Rust's conversation window identity is `{thread_id}:{window_number}`,
 		// zero-based, so an exec thread starts in window 0.
 		WindowID:                   turn.ConversationWindowID(threadID, 0),
+		WindowNumber:               uint64Pointer(0),
+		ContextWindowID:            protocol.NewContextWindowID().String(),
 		RequestKind:                codexapi.ClientRequestTurn,
+		AgentName:                  "/root",
+		RootTurnID:                 turnID,
 		SubagentHeader:             subagentHeader,
 		SubagentKind:               subagentKind,
 		ParentThreadID:             execParentThreadID(req),
 		ThreadSource:               execThreadSource(req),
 		TurnTrigger:                execTurnTrigger(req),
-		CodexVersion:               execHumanVersion(),
+		Sandbox:                    sandbox.PlatformSandboxType().MetricTag(),
+		SandboxMode:                sandboxPermissionProfile(permissionProfile).LegacySandboxPolicyLabel(requestCWD(req)),
 		Model:                      modelID,
 		ReasoningEffort:            reasoningEffort,
+		AutoReviewEnabled:          boolPointer(approvalsReviewer == string(config.ApprovalsReviewerAutoReview)),
 		NodeReplAutoReviewRequired: &nodeReplAutoReviewRequired,
 		NodeReplDisabled:           &nodeReplDisabled,
+		AnalyticsEnabled:           boolPointer(cfg.AnalyticsEnabled(true)),
+		HistoryInitialization:      execHistoryInitialization(req),
+		StartedAtMS:                turnStartedAt.UnixMilli(),
+		Workspaces:                 workspaces,
 		Extra:                      turn.MergeClientMetadata(cfg.ResponsesAPIClientMetadata(), req.ResponsesAPIClientMetadata),
 		UseResponsesLite:           useResponsesLite,
 	})
@@ -664,7 +745,6 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	}
 	// Rust's turn task starts its end-to-end timer here and records the turn's
 	// session metrics when the task ends.
-	turnStartedAt := time.Now().UTC()
 	runConfig := &agentRunConfig{
 		Config:                            cfg,
 		Prompt:                            runPrompt,
@@ -686,6 +766,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		SessionID:                         execSessionID(req, threadID),
 		TurnID:                            turnID,
 		Originator:                        originator,
+		UserAgent:                         strings.TrimSpace(req.UserAgent),
 		PreviousResponseID:                resumePreviousResponseID(resumeContext),
 		ParallelToolCalls:                 parallelToolCalls,
 		ReasoningEffort:                   requestReasoningEffort,
@@ -702,6 +783,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		ClientMetadata:                    clientMetadata,
 		OutputSchema:                      outputSchema,
 		ApprovalPolicy:                    approvalPolicy,
+		ExecPolicy:                        execPolicy,
 		StreamEvents:                      streamCollector,
 		PermissionProfileID:               sandboxPermissionProfileID(permissionProfile),
 		PermissionProfile:                 sandboxPermissionProfile(permissionProfile),
@@ -738,10 +820,52 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		SamplingFollowUp:                  r.execAutoCompactFallbackFollowUp(cfg, modelID),
 		SamplingCompaction:                r.execMidTurnSamplingCompaction(cfg, modelID, providerID, cyberAccessProgram, agent, req, threadID, turnID, prompt, requestInputs, resumeContext, eventSink, execStartupItems, req.AdditionalInputItems, liveItems),
 	}
+	var persistTurnOnce sync.Once
+	var persistTurnErr error
+	persistTurnInput := func(input []any) error {
+		persistTurnOnce.Do(func() {
+			var definitions []any
+			var deferred map[string]string
+			if runConfig.ToolRouter != nil {
+				definitions = model.ResponsesToolsFromSpecs(runConfig.ToolRouter.ModelVisibleSpecs())
+				deferred = runConfig.ToolRouter.DeferredToolNamespaces()
+			}
+			persistTurnErr = r.persistSessionTurnInput(req, threadID, turnID, prompt, requestInputs, resumeContext, modelID, providerID, serviceTier, requestReasoningEffort, effectiveReasoningSummary(cfg), stringConfigValue(cfg, "personality"), approvalPolicy, approvalsReviewer, turnContextOptions, execWorldStateOptions{
+				Config:                 cfg,
+				EnvironmentTime:        r.now(),
+				Instructions:           instructions,
+				ModelInfo:              modelInfo,
+				PermissionProfile:      permissionProfile,
+				PermissionOptions:      permissionPromptOptions,
+				CollaborationMode:      req.CollaborationMode,
+				MultiAgentUsageHint:    execMultiAgentV2UsageHint(req, multiAgentTools),
+				MultiAgentModeHint:     execMultiAgentV2ModeHint(requestReasoningEffort, &modelInfo, multiAgentTools),
+				HostSkills:             req.HostSkillsInstructions,
+				PluginInstructions:     req.PluginInstructions,
+				PluginCatalog:          req.PluginInstructionsCatalog,
+				ToolDefinitions:        definitions,
+				DeferredToolNamespaces: deferred,
+			}, input)
+		})
+		return persistTurnErr
+	}
+	if _, ok := agent.(*model.ResponsesAgentRunner); ok {
+		runConfig.OnInputPrepared = persistTurnInput
+	} else if err := persistTurnInput(nil); err != nil {
+		return nil, err
+	}
 	turnResult, err := r.runAgentTurn(ctx, req, agent, runConfig)
+	if persistErr := persistTurnInput(nil); persistErr != nil && err == nil {
+		err = persistErr
+	}
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			_ = r.persistInterruptedSession(threadID, turnID, err)
+		cancelled := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+		if cancelled {
+			if turnResult != nil && turnResult.Response != nil {
+				tokenUsage := execTokenUsageForResult(resumeContext, turnResult, modelID, cfg)
+				_, _ = r.persistSessionResult(req, threadID, turnID, prompt, requestInputs, turnResult, resumeContext, tokenUsage, streamCollector, false)
+			}
+			_ = r.persistInterruptedSession(threadID, turnID, err, cfg.AgentInterruptMessageEnabled())
 		} else {
 			_ = r.persistFailedSession(threadID, turnID, err)
 		}
@@ -749,9 +873,11 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 			_ = r.persistExecContextWindowExceeded(resumeContext.Record)
 		}
 		r.emitTurnE2EDuration(turnStartedAt)
-		kind := execInProcessErrorKind(err)
-		_ = eventSink.Emit(protocol.ErrorEventWithKind(err.Error(), kind))
-		_ = eventSink.Emit(protocol.TurnFailedWithKind(err.Error(), kind))
+		if !cancelled {
+			kind := execInProcessErrorKind(err)
+			_ = eventSink.Emit(protocol.ErrorEventWithKind(err.Error(), kind))
+			_ = eventSink.Emit(protocol.TurnFailedWithKind(err.Error(), kind))
+		}
 		return nil, err
 	}
 	if err := eventSink.Err(); err != nil {
@@ -759,15 +885,14 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	}
 	if turnResult.SamplingInterrupted && turnResult.Response == nil {
 		// The checkpoint is already durable; no post-compaction sample ran.
-		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled)
-		_ = eventSink.Emit(protocol.TurnFailedWithKind(context.Canceled.Error(), execInProcessErrorKind(context.Canceled)))
+		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled, cfg.AgentInterruptMessageEnabled())
 		return nil, context.Canceled
 	}
 	r.emitTurnMetrics(turnResult, threadID, modelID, false, runConfig.ToolRouter)
 	r.emitTurnE2EDuration(turnStartedAt)
 	lastMessage, hasLastMessage := finalMessageForRequest(req, turnResult)
 	tokenUsage := execTokenUsageForResult(resumeContext, turnResult, modelID, cfg)
-	sessionPath, err := r.persistSession(req, threadID, turnID, prompt, requestInputs, turnResult, resumeContext, tokenUsage)
+	sessionPath, err := r.persistSession(req, threadID, turnID, prompt, requestInputs, turnResult, resumeContext, tokenUsage, streamCollector)
 	if err != nil {
 		return nil, err
 	}
@@ -776,8 +901,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	}
 
 	if turnResult.SamplingInterrupted {
-		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled)
-		_ = eventSink.Emit(protocol.TurnFailedWithKind(context.Canceled.Error(), execInProcessErrorKind(context.Canceled)))
+		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled, cfg.AgentInterruptMessageEnabled())
 		return nil, context.Canceled
 	}
 	if req.Exec.LastMessageFile != "" {
@@ -820,6 +944,122 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		Events:      events,
 		TokenUsage:  tokenUsage,
 	}, nil
+}
+
+// removeExecStartupDuplicates keeps the current turn's startup context and
+// removes byte-equivalent copies replayed from durable history. A failed first
+// turn still persists its startup response items, so the next turn must not
+// send the same developer/environment prefix twice. Changed context remains in
+// history because only exact canonical JSON matches are removed.
+func removeExecStartupDuplicates(startupItems []any, historyItems []any) []any {
+	if len(startupItems) == 0 || len(historyItems) == 0 {
+		return historyItems
+	}
+	seen := make(map[string]int, len(startupItems))
+	for _, item := range startupItems {
+		if key := execInputItemIdentity(item); key != "" {
+			seen[key]++
+		}
+	}
+	out := make([]any, 0, len(historyItems))
+	for _, item := range historyItems {
+		key := execInputItemIdentity(item)
+		if key != "" && seen[key] > 0 {
+			seen[key]--
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func removeExecHistoricalToolDeclarations(items []any) []any {
+	out := make([]any, 0, len(items))
+	for _, item := range items {
+		encoded, err := json.Marshal(item)
+		if err == nil {
+			var object map[string]any
+			if json.Unmarshal(encoded, &object) == nil && execStringFromAny(object["type"]) == "additional_tools" {
+				continue
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func removeExecDeveloperMessageText(items []any, text string) []any {
+	want := strings.TrimSpace(text)
+	if want == "" {
+		return items
+	}
+	out := make([]any, 0, len(items))
+	for _, item := range items {
+		encoded, err := json.Marshal(item)
+		var object map[string]any
+		if err == nil && json.Unmarshal(encoded, &object) == nil {
+			if execStringFromAny(object["type"]) == "message" && execStringFromAny(object["role"]) == "developer" && strings.TrimSpace(execTextFromInputItemContent(object["content"])) == want {
+				continue
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func execInputItemIdentity(item any) string {
+	encoded, err := json.Marshal(item)
+	if err != nil || len(encoded) == 0 || string(encoded) == "null" {
+		return ""
+	}
+	var normalized any
+	if err := json.Unmarshal(encoded, &normalized); err != nil {
+		return ""
+	}
+	// Response-item IDs are regenerated when the current world-state prefix is
+	// rebuilt. They identify the same logical item for protocol bookkeeping, so
+	// compare the model-visible payload rather than the transient top-level ID.
+	if object, ok := normalized.(map[string]any); ok {
+		delete(object, "id")
+		normalizeExecStartupIdentity(object)
+	}
+	encoded, err = json.Marshal(normalized)
+	if err != nil || len(encoded) == 0 || string(encoded) == "null" {
+		return ""
+	}
+	return string(encoded)
+}
+
+func normalizeExecStartupIdentity(object map[string]any) {
+	if object == nil || execStringFromAny(object["type"]) != "message" || execStringFromAny(object["role"]) != "developer" {
+		return
+	}
+	// These fields annotate retention/content classification inside the harness;
+	// provider request preparation strips them from the model-visible message.
+	delete(object, "metadata")
+	delete(object, "internal_chat_message_metadata_passthrough")
+	content, ok := object["content"].([]any)
+	if !ok || len(content) != 1 {
+		return
+	}
+	part, ok := content[0].(map[string]any)
+	if !ok {
+		return
+	}
+	text, _ := part["text"].(string)
+	if marker := strings.Index(text, "<tools>\nDeferred tool namespaces:"); marker >= 0 && strings.HasSuffix(strings.TrimSpace(text), "</tools>") {
+		part["text"] = strings.TrimSpace(text[:marker])
+	}
+}
+
+func execHostSkillsFragment(req *Request) string {
+	if req == nil {
+		return ""
+	}
+	if body := req.HostSkillsInstructions; strings.TrimSpace(body) != "" {
+		return prompt.SkillsInstructionsOpenTag + body + prompt.SkillsInstructionsCloseTag
+	}
+	return req.AdditionalInstructions
 }
 
 func validateExecWorkingDirectory(cwd string) error {
@@ -1011,10 +1251,11 @@ func execReviewSubagentMetadata(req *Request) (string, string) {
 }
 
 type agentRunConfig struct {
-	Config       *config.Config
-	Prompt       string
-	Instructions string
-	InputItems   []any
+	Config          *config.Config
+	Prompt          string
+	Instructions    string
+	OnInputPrepared func(input []any) error
+	InputItems      []any
 	// ToolRouter is the per-run tool router the turn dispatches through. It is
 	// filled while the turn runs, so the turn's metrics can read each MCP call's
 	// connector metadata after the fact (Router.MCPConnectorInfo).
@@ -1043,6 +1284,7 @@ type agentRunConfig struct {
 	SessionID                         string
 	TurnID                            string
 	Originator                        string
+	UserAgent                         string
 	PreviousResponseID                string
 	ParallelToolCalls                 bool
 	ReasoningEffort                   string
@@ -1057,6 +1299,7 @@ type agentRunConfig struct {
 	ClientMetadata                    map[string]string
 	OutputSchema                      any
 	ApprovalPolicy                    sandbox.AskForApproval
+	ExecPolicy                        *execpolicy.Policy
 	StreamEvents                      *execStreamEventCollector
 	PermissionProfileID               string
 	PermissionProfile                 *sandbox.PermissionProfile
@@ -1125,6 +1368,12 @@ type execStreamEventCollector struct {
 	live       *session.LiveThreadItems
 	liveTurnID string
 	liveNow    func() time.Time
+	// nestedCommandItems captures code-mode's inner unified-exec lifecycle for
+	// the durable rollout. The live overlay deduplicates model-history items by
+	// call id, so these display-only items are kept separately until commit.
+	nestedCommandItems        []session.Item
+	nestedCommandOuterCallIDs map[string]struct{}
+	nestedCommandArgv         map[string][]string
 }
 
 func (c *execStreamEventCollector) Handle(event *model.ResponsesStreamEvent) {
@@ -1320,9 +1569,102 @@ func (c *execStreamEventCollector) ToolCompleted(_ context.Context, execution *t
 		c.emitInternal(protocol.ItemCompleted(item))
 	}
 	c.recordExecCommandDisplay(execution.Invocation)
+	c.recordNestedCommandExecution(execution)
 	for _, event := range eventsFromToolExecution(execution) {
 		c.emit(event)
 	}
+}
+
+func (c *execStreamEventCollector) recordNestedCommandExecution(execution *turn.ToolExecutionResult) {
+	if c == nil || execution == nil || execution.Invocation == nil || execution.Output == nil ||
+		strings.TrimSpace(execution.Invocation.Source) != "code_mode" {
+		return
+	}
+	outerCallID := strings.TrimSpace(execStringFromAny(execution.Invocation.Context[tool.CodeModeOutputCallIDContextKey]))
+	if outerCallID == "" {
+		return
+	}
+	var item protocol.ThreadItem
+	var command []string
+	switch {
+	case isWriteStdinExecution(execution):
+		if _, running := intFromAny(execution.Output.Data["process_id"]); running {
+			c.recordNestedCommandOuterCallID(outerCallID)
+			return
+		}
+		if _, exited := intFromAny(execution.Output.Data["exit_code"]); !exited {
+			return
+		}
+		item = commandExecutionProtocolItemFromOutput(execution.Output, commandExecutionStatusFromOutput(execution.Output))
+		command = c.nestedCommandArgvForOutput(execution.Output)
+	case isCommandExecution(execution):
+		c.recordNestedCommandOuterCallID(outerCallID)
+		command = execShellResolvedCommand(execution.Invocation, c.allowLoginShell)
+		c.recordNestedCommandArgv(firstNonEmpty(execStringFromAny(execution.Output.Data["event_call_id"]), execution.Invocation.CallID), command)
+		if _, running := intFromAny(execution.Output.Data["process_id"]); running {
+			return
+		}
+		item = commandExecutionProtocolItem(execution, commandExecutionStatusFromOutput(execution.Output))
+	default:
+		return
+	}
+	c.recordNestedCommandOuterCallID(outerCallID)
+	if len(command) == 0 && strings.TrimSpace(item.Command) != "" {
+		command = []string{strings.TrimSpace(item.Command)}
+	}
+	createdAt := execution.FinishedAt
+	if createdAt.IsZero() {
+		createdAt = c.liveTime()
+	}
+	status := firstNonEmpty(item.Status, commandExecutionStatusFromOutput(execution.Output))
+	data := map[string]any{
+		"command":          command,
+		"aggregatedOutput": commandExecutionAggregatedOutput(execution.Output),
+		"source":           "unifiedExecStartup",
+		"status":           status,
+	}
+	if item.ExitCode != nil {
+		data["exitCode"] = *item.ExitCode
+	}
+	c.nestedCommandItems = append(c.nestedCommandItems, session.Item{
+		ID:        firstNonEmpty(item.ID, "command-execution"),
+		Type:      "commandExecution",
+		Text:      commandExecutionAggregatedOutput(execution.Output),
+		Data:      data,
+		CreatedAt: createdAt,
+		Metadata: addTimingMetadata(map[string]any{
+			"turnId":      c.liveTurnID,
+			"outerCallId": outerCallID,
+		}, execution.StartedAt, execution.FinishedAt),
+	})
+}
+
+func (c *execStreamEventCollector) recordNestedCommandArgv(callID string, command []string) {
+	if c == nil || strings.TrimSpace(callID) == "" || len(command) == 0 {
+		return
+	}
+	if c.nestedCommandArgv == nil {
+		c.nestedCommandArgv = map[string][]string{}
+	}
+	c.nestedCommandArgv[strings.TrimSpace(callID)] = append([]string(nil), command...)
+}
+
+func (c *execStreamEventCollector) nestedCommandArgvForOutput(output *tool.Output) []string {
+	if c == nil || output == nil {
+		return nil
+	}
+	callID := firstNonEmpty(execStringFromAny(output.Data["event_call_id"]), output.CallID)
+	return append([]string(nil), c.nestedCommandArgv[strings.TrimSpace(callID)]...)
+}
+
+func (c *execStreamEventCollector) recordNestedCommandOuterCallID(callID string) {
+	if c == nil || strings.TrimSpace(callID) == "" {
+		return
+	}
+	if c.nestedCommandOuterCallIDs == nil {
+		c.nestedCommandOuterCallIDs = map[string]struct{}{}
+	}
+	c.nestedCommandOuterCallIDs[strings.TrimSpace(callID)] = struct{}{}
 }
 
 // CompletedResponseItem keeps the live overlay in step with Rust's
@@ -1734,6 +2076,9 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		return nil, err
 	}
 	run.ToolRouter = router
+	if run.Config == nil || features.Enabled(run.Config.FeatureSettings(), "deferred_tool_world_state") {
+		run.InputItems = appendExecDeferredToolsContext(run.InputItems, router.DeferredToolNamespaces())
+	}
 	if run.StreamEvents != nil {
 		if responsesAgent, ok := agent.(*model.ResponsesAgentRunner); ok && responsesAgent != nil {
 			responsesAgent = responsesAgent.WithStreamHandler(run.StreamEvents.Handle)
@@ -1782,6 +2127,7 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		// carry that intent (Rust's `turn_context.config.ephemeral`).
 		Ephemeral:                    req.Exec.Ephemeral,
 		Originator:                   run.Originator,
+		UserAgent:                    run.UserAgent,
 		PreviousResponseID:           run.PreviousResponseID,
 		ParallelToolCalls:            run.ParallelToolCalls,
 		ReasoningEffort:              run.ReasoningEffort,
@@ -1806,6 +2152,7 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		OnWarning:                    run.StreamEvents.Warning,
 		OnAssistantMessage:           run.StreamEvents.AssistantMessage,
 		OnCompletedResponseItem:      run.StreamEvents.CompletedResponseItem,
+		OnInputPrepared:              run.OnInputPrepared,
 		OnSteerCommitted:             run.OnSteerCommitted,
 		SamplingFollowUp:             run.SamplingFollowUp,
 		SamplingCompaction:           run.SamplingCompaction,
@@ -1932,7 +2279,10 @@ func (r *Runner) toolRouterForRequest(req *Request, run *agentRunConfig) (*tool.
 			// Rust's ExecPolicyManager loads operator rules for every session,
 			// including the in-process exec/TUI lanes; the app-server builds the
 			// same merge per turn.
-			options.Shell.Validation.ExecPolicy = execPolicyForRun(r.CodexHome, run.Config)
+			options.Shell.Validation.ExecPolicy = run.ExecPolicy
+			if options.Shell.Validation.ExecPolicy == nil {
+				options.Shell.Validation.ExecPolicy = execPolicyForRun(r.CodexHome, run.Config)
+			}
 			// Cyber-specialized models and models listed in
 			// auto_review.ignore_rules never reuse allow prefix rules.
 			options.Shell.Validation.IgnorePrefixRules = execModelIgnoresAllowPrefixRules(run.Config, run.Model)
@@ -3016,15 +3366,19 @@ func execStartupInputItems(
 	now time.Time,
 	includeEnvironmentContextTime bool,
 	utcDate bool,
-) []any {
+) ([]any, error) {
 	items := make([]any, 0, 2)
 	if item := developerMessageInputItem(execPermissionsInstructions(req, permissions, promptOptions)); item != nil {
 		items = append(items, item)
 	}
-	if item := model.UserMessageInputItem(execEnvironmentContext(req, permissions, now, includeEnvironmentContextTime, utcDate)); item != nil {
+	environmentContext, err := execEnvironmentContext(req, permissions, now, includeEnvironmentContextTime, utcDate)
+	if err != nil {
+		return nil, err
+	}
+	if item := model.UserMessageInputItem(environmentContext); item != nil {
 		items = append(items, item)
 	}
-	return items
+	return items, nil
 }
 
 func developerMessageInputItem(text string) any {
@@ -3040,6 +3394,117 @@ func developerMessageInputItem(text string) any {
 			"text": text,
 		}},
 	}
+}
+
+func mergeExecContextInstructions(req *Request, startup []any) []any {
+	var beforePermissions, afterPermissions []string
+	if req != nil {
+		beforePermissions = appendExecContextPart(beforePermissions, req.AdditionalInstructions)
+		if body := req.HostSkillsInstructions; strings.TrimSpace(body) != "" {
+			beforePermissions = append(beforePermissions, prompt.SkillsInstructionsOpenTag+body+prompt.SkillsInstructionsCloseTag)
+		}
+		if instructions := execCollaborationInstructions(req.CollaborationMode); instructions != "" {
+			afterPermissions = append(afterPermissions, "<collaboration_mode>"+instructions+"</collaboration_mode>")
+		}
+		if body := req.PluginInstructions; strings.TrimSpace(body) != "" {
+			afterPermissions = append(afterPermissions, "<plugins_instructions>"+body+"</plugins_instructions>")
+		}
+	}
+	permissions := ""
+	rest := startup
+	if len(startup) > 0 {
+		if text, ok := developerMessageText(startup[0]); ok {
+			permissions = text
+			rest = startup[1:]
+		}
+	}
+	parts := append(beforePermissions, permissions)
+	parts = append(parts, afterPermissions...)
+	combined := strings.Join(nonEmptyExecContextParts(parts), "")
+	if combined == "" {
+		return startup
+	}
+	out := make([]any, 0, len(rest)+1)
+	out = append(out, developerMessageInputItem(combined))
+	out = append(out, rest...)
+	return out
+}
+
+func appendExecContextPart(parts []string, value string) []string {
+	if strings.TrimSpace(value) == "" {
+		return parts
+	}
+	return append(parts, strings.TrimSpace(value))
+}
+
+func nonEmptyExecContextParts(parts []string) []string {
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if strings.TrimSpace(part) != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func execCollaborationInstructions(collaboration map[string]any) string {
+	if settings, ok := collaboration["settings"].(map[string]any); ok {
+		return strings.TrimSpace(execStringFromAny(settings["developer_instructions"]))
+	}
+	return ""
+}
+
+func appendExecDeferredToolsContext(items []any, namespaces map[string]string) []any {
+	rendered := contextfrag.Render(contextfrag.DeferredToolsStateFragment(namespaces, nil, false))
+	if rendered == nil || strings.TrimSpace(rendered.Content) == "" {
+		return items
+	}
+	out := append([]any(nil), items...)
+	for i, item := range out {
+		if text, ok := developerMessageText(item); ok {
+			out[i] = developerMessageInputItem(text + rendered.Content)
+			return out
+		}
+	}
+	return insertExecDeveloperItemsBeforeUser(out, developerMessageInputItem(rendered.Content))
+}
+
+func developerMessageText(item any) (string, bool) {
+	message, ok := item.(map[string]any)
+	if !ok || message["type"] != "message" || message["role"] != "developer" {
+		return "", false
+	}
+	content, ok := message["content"].([]map[string]any)
+	if !ok || len(content) != 1 || content[0]["type"] != "input_text" {
+		return "", false
+	}
+	text, ok := content[0]["text"].(string)
+	return text, ok
+}
+
+func insertExecDeveloperItemsBeforeUser(items []any, additions ...any) []any {
+	insertAt := len(items)
+	for i, item := range items {
+		message, ok := item.(map[string]any)
+		if ok && message["type"] == "message" && message["role"] == "user" {
+			insertAt = i
+			break
+		}
+	}
+	valid := additions[:0]
+	for _, addition := range additions {
+		if addition != nil {
+			valid = append(valid, addition)
+		}
+	}
+	if len(valid) == 0 {
+		return items
+	}
+	out := make([]any, 0, len(items)+len(valid))
+	out = append(out, items[:insertAt]...)
+	out = append(out, valid...)
+	out = append(out, items[insertAt:]...)
+	return out
 }
 
 // execPermissionsInstructions ports Rust's permissions instructions fragment
@@ -3069,8 +3534,12 @@ func execPermissionsInstructions(
 // writes nothing for a None value, so with the flag off both elements disappear
 // entirely instead of rendering as empty elements. An unset flag is true
 // (core/src/config/mod.rs:4161).
-func execEnvironmentContext(req *Request, permissions *config.SandboxPermissionProfileResolution, now time.Time, includeEnvironmentContextTime bool, utcDate bool) string {
+func execEnvironmentContext(req *Request, permissions *config.SandboxPermissionProfileResolution, now time.Time, includeEnvironmentContextTime bool, utcDate bool) (string, error) {
 	cwd := absoluteRequestCWD(req)
+	filesystem, err := execFileSystemContext(req, permissions)
+	if err != nil {
+		return "", fmt.Errorf("render exec filesystem context: %w", err)
+	}
 	shell := defaultEnvironmentShellName()
 	if now.IsZero() {
 		now = time.Now()
@@ -3080,10 +3549,7 @@ func execEnvironmentContext(req *Request, permissions *config.SandboxPermissionP
 	fmt.Fprintf(&b, "  <cwd>%s</cwd>\n", xmlEscape(cwd))
 	fmt.Fprintf(&b, "  <shell>%s</shell>\n", xmlEscape(shell))
 	if includeEnvironmentContextTime {
-		timezone := now.Location().String()
-		if timezone == "" {
-			timezone = time.Local.String()
-		}
+		timezone := execEnvironmentTimezoneName(now)
 		if utcDate {
 			fmt.Fprintf(&b, "  <current_date_utc>%s</current_date_utc>\n", xmlEscape(now.UTC().Format("2006-01-02")))
 		} else {
@@ -3091,9 +3557,9 @@ func execEnvironmentContext(req *Request, permissions *config.SandboxPermissionP
 		}
 		fmt.Fprintf(&b, "  <timezone>%s</timezone>\n", xmlEscape(timezone))
 	}
-	fmt.Fprintf(&b, "  <filesystem><workspace_roots><root>%s</root></workspace_roots>%s</filesystem>\n", xmlEscape(cwd), execPermissionProfileXML(permissions))
+	fmt.Fprintf(&b, "  %s\n", filesystem)
 	b.WriteString("</environment_context>")
-	return b.String()
+	return b.String(), nil
 }
 
 func absoluteRequestCWD(req *Request) string {
@@ -3118,19 +3584,17 @@ func defaultEnvironmentShellName() string {
 	return "bash"
 }
 
-func execPermissionProfileXML(permissions *config.SandboxPermissionProfileResolution) string {
-	if permissions != nil && permissions.Profile != nil && permissions.Profile.Disabled {
-		return `<permission_profile type="disabled"><file_system type="unrestricted" /></permission_profile>`
+func execFileSystemContext(req *Request, permissions *config.SandboxPermissionProfileResolution) (string, error) {
+	cwd := absoluteRequestCWD(req)
+	profile := sandboxPermissionProfile(permissions)
+	roots := []string(nil)
+	if permissions != nil {
+		roots = append(roots, permissions.WorkspaceRoots...)
 	}
-	mode := sandboxPermissionProfileID(permissions)
-	if mode == "" {
-		mode = "default"
+	if len(roots) == 0 {
+		roots = []string{cwd}
 	}
-	network := "restricted"
-	if permissions == nil || permissions.Profile == nil || permissions.Profile.AllowsNetwork() {
-		network = "enabled"
-	}
-	return fmt.Sprintf(`<permission_profile type="%s" network="%s" />`, xmlEscape(mode), xmlEscape(network))
+	return sandbox.RenderFileSystemContext(profile, cwd, roots)
 }
 
 func xmlEscape(value string) string {
@@ -3202,9 +3666,11 @@ func baseInstructionsForRequest(req *Request, cfg *config.Config) (string, error
 		return "", err
 	}
 	if strings.TrimSpace(instructions) == "" {
-		// Rust falls back to ModelInfo::base_instructions. The generic embedded
-		// prompt is the exact fallback for models without a catalog override.
-		return model.BaseInstructions, nil
+		// Rust falls back to the selected ModelInfo's instructions, which may be
+		// a model-specific model_messages.instructions_template. ModelInstructions
+		// retains the generic embedded prompt as the catalog's final fallback.
+		modelInfo := execModelInfo(effectiveModel(req, cfg), cfg)
+		return modelInfo.ModelInstructions(""), nil
 	}
 	return instructions, nil
 }
@@ -3234,7 +3700,29 @@ func newThreadID() string {
 }
 
 func deterministicTurnID(prompt string) string {
-	return "turn-" + uuid.NewString()
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
+}
+
+func uint64Pointer(value uint64) *uint64 { return &value }
+
+func boolPointer(value bool) *bool { return &value }
+
+func execHistoryInitialization(req *Request) string {
+	if req != nil {
+		if initialization := strings.TrimSpace(req.HistoryInitialization); initialization != "" {
+			return initialization
+		}
+	}
+	if req != nil && req.Exec.Subcommand == "resume" {
+		return string(session.HistoryInitializationColdResume)
+	}
+	if req != nil && req.Exec.Subcommand == "fork" {
+		return string(session.HistoryInitializationColdFork)
+	}
+	return string(session.HistoryInitializationNew)
 }
 
 func mergedOverrides(root, exec []string) []string {
@@ -3535,6 +4023,23 @@ func finalMessageForAgentResult(result *turn.AgentLoopResult) (string, bool) {
 		}
 	}
 	return finalMessageFromAgentResponse(result.Response)
+}
+
+// finalMessageForExecTurn mirrors Rust's task_complete projection for Plan
+// mode: a pure proposed-plan response remains in model history but is not a
+// final agent message. Any visible prose outside the tags remains the final
+// message.
+func finalMessageForExecTurn(req *Request, result *turn.AgentLoopResult) (string, bool) {
+	message, ok := finalMessageForAgentResult(result)
+	if !ok || !execRequestPlanMode(req) {
+		return message, ok
+	}
+	visible, _, proposedPlan := splitExecProposedPlanText(message)
+	if !proposedPlan {
+		return message, true
+	}
+	visible = strings.TrimSpace(visible)
+	return visible, visible != ""
 }
 
 func finalMessageForRequest(req *Request, result *turn.AgentLoopResult) (string, bool) {
@@ -4371,8 +4876,12 @@ func (c *execStreamEventCollector) recordExecCommandDisplay(invocation *tool.Inv
 // script; runtime-only rewrites (UTF-8 prefix, sandbox wrapper, snapshot replay)
 // stay out of it, exactly like Rust's ExecCommandBegin.
 func execShellDisplayCommand(invocation *tool.Invocation, allowLoginShell bool) string {
+	return shell.ShlexJoin(execShellResolvedCommand(invocation, allowLoginShell))
+}
+
+func execShellResolvedCommand(invocation *tool.Invocation, allowLoginShell bool) []string {
 	if invocation == nil {
-		return ""
+		return nil
 	}
 	var payload struct {
 		Cmd     string `json:"cmd"`
@@ -4396,14 +4905,14 @@ func execShellDisplayCommand(invocation *tool.Invocation, allowLoginShell bool) 
 			}
 		}
 		if len(tokens) > 0 {
-			return shell.ShlexJoin(tokens)
+			return tokens
 		}
 	}
 	if strings.TrimSpace(script) == "" {
 		script = payload.Cmd
 	}
 	if strings.TrimSpace(script) == "" {
-		return ""
+		return nil
 	}
 	resolved, err := tool.ResolveCommand(&tool.ExecCommandArgs{
 		Cmd:   script,
@@ -4411,9 +4920,9 @@ func execShellDisplayCommand(invocation *tool.Invocation, allowLoginShell bool) 
 		Login: payload.Login,
 	}, tool.NewDefaultShell(), allowLoginShell)
 	if err != nil || resolved == nil || len(resolved.Command) == 0 {
-		return ""
+		return nil
 	}
-	return shell.ShlexJoin(resolved.Command)
+	return append([]string(nil), resolved.Command...)
 }
 
 // execJSONCommandExecutionEvent describes one item event whose payload is a
@@ -5233,7 +5742,14 @@ func todoItemFromPlanFields(step string, status string) (protocol.TodoItem, bool
 	}, true
 }
 
-func (r *Runner) persistSession(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, result *turn.AgentLoopResult, resumeContext *execResumeContext, tokenUsage *protocol.ThreadTokenUsage) (string, error) {
+func (r *Runner) persistSession(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, result *turn.AgentLoopResult, resumeContext *execResumeContext, tokenUsage *protocol.ThreadTokenUsage, streamCollector *execStreamEventCollector) (string, error) {
+	return r.persistSessionResult(req, threadID, turnID, userPrompt, userInputs, result, resumeContext, tokenUsage, streamCollector, true)
+}
+
+// persistSessionResult saves the completed response portion of a turn. A
+// cancelled approval uses complete=false so the response items and usage are
+// durable before persistInterruptedSession appends the turn_aborted boundary.
+func (r *Runner) persistSessionResult(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, result *turn.AgentLoopResult, resumeContext *execResumeContext, tokenUsage *protocol.ThreadTokenUsage, streamCollector *execStreamEventCollector, complete bool) (string, error) {
 	if req.Exec.Ephemeral {
 		return "", nil
 	}
@@ -5259,6 +5775,8 @@ func (r *Runner) persistSession(req *Request, threadID string, turnID string, us
 		CodexHome: r.CodexHome,
 		ThreadID:  threadID,
 	}, execRequestPlanMode(req))...)
+	items = mergeCodeModeNestedCommandSessionItems(items, streamCollector)
+	items = suppressCodeModeOuterLifecycleWhenNested(items, streamCollector)
 	delta := execMissingSessionItems(record.Items, items)
 	record.Items = append(record.Items, delta...)
 	if strings.TrimSpace(record.SessionID) == "" {
@@ -5288,23 +5806,97 @@ func (r *Runner) persistSession(req *Request, threadID string, turnID string, us
 	}
 	record.Metadata.Extra["server_reasoning_included"] = execServerReasoningIncluded(record.Metadata.Model, result.ReasoningIncluded)
 	record.Metadata.Extra = execTokenUsageMetadata(record.Metadata.Extra, tokenUsage)
-	execCompleteTurnSnapshot(&record.Metadata, turnID, now)
+	if complete {
+		execCompleteTurnSnapshot(&record.Metadata, turnID, now)
+	}
 	record.UpdatedAt = now
 	record.RecencyAt = now
 	if err := store.Save(record); err != nil {
 		return "", err
 	}
-	if err := r.appendExecRollout(record.ID, delta, record, now); err != nil {
+	if err := r.appendExecRolloutWithTokenUsage(record, turnID, delta, result, tokenUsage, now); err != nil {
 		return "", fmt.Errorf("append exec rollout: %w", err)
 	}
-	if err := r.appendExecTurnComplete(record, turnID, now); err != nil {
-		return "", fmt.Errorf("complete exec rollout turn: %w", err)
+	if complete {
+		lastMessage, hasLastMessage := finalMessageForExecTurn(req, result)
+		if err := r.appendExecTurnComplete(record, turnID, lastMessage, hasLastMessage, now); err != nil {
+			return "", fmt.Errorf("complete exec rollout turn: %w", err)
+		}
 	}
 	path, err := store.Path(record.ID)
 	if err != nil {
 		return "", err
 	}
 	return path, nil
+}
+
+func mergeCodeModeNestedCommandSessionItems(items []session.Item, streamCollector *execStreamEventCollector) []session.Item {
+	if streamCollector == nil || len(streamCollector.nestedCommandItems) == 0 {
+		return items
+	}
+	remaining := append([]session.Item(nil), streamCollector.nestedCommandItems...)
+	merged := make([]session.Item, 0, len(items)+len(remaining))
+	for index := range items {
+		if sessionItemIsToolOutput(&items[index]) {
+			outerCallID := strings.TrimSpace(items[index].CallID)
+			kept := remaining[:0]
+			for nestedIndex := range remaining {
+				if strings.TrimSpace(execStringFromAny(remaining[nestedIndex].Metadata["outerCallId"])) == outerCallID && outerCallID != "" {
+					merged = append(merged, remaining[nestedIndex])
+					continue
+				}
+				kept = append(kept, remaining[nestedIndex])
+			}
+			remaining = kept
+		}
+		merged = append(merged, items[index])
+	}
+	return append(merged, remaining...)
+}
+
+func sessionItemIsToolOutput(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Type)) {
+	case "function_call_output", "custom_tool_call_output", "tool_search_output", "tool_output":
+		return true
+	default:
+		return false
+	}
+}
+
+func suppressCodeModeOuterLifecycleWhenNested(items []session.Item, streamCollector *execStreamEventCollector) []session.Item {
+	if streamCollector == nil || (len(streamCollector.nestedCommandItems) == 0 && len(streamCollector.nestedCommandOuterCallIDs) == 0) {
+		return items
+	}
+	nestedOuterCallIDs := map[string]struct{}{}
+	for callID := range streamCollector.nestedCommandOuterCallIDs {
+		if callID = strings.TrimSpace(callID); callID != "" {
+			nestedOuterCallIDs[callID] = struct{}{}
+		}
+	}
+	for _, item := range streamCollector.nestedCommandItems {
+		if callID := strings.TrimSpace(execStringFromAny(item.Metadata["outerCallId"])); callID != "" {
+			nestedOuterCallIDs[callID] = struct{}{}
+		}
+	}
+	if len(nestedOuterCallIDs) == 0 {
+		return items
+	}
+	for index := range items {
+		if _, ok := nestedOuterCallIDs[strings.TrimSpace(items[index].CallID)]; !ok {
+			continue
+		}
+		if items[index].Name == tool.CodeModeExecToolName || items[index].Type == "tool_output" {
+			items[index].Metadata = cloneExecAnyMap(items[index].Metadata)
+			if items[index].Metadata == nil {
+				items[index].Metadata = map[string]any{}
+			}
+			items[index].Metadata["responseOnly"] = true
+		}
+	}
+	return items
 }
 
 func execCompleteTurnSnapshot(metadata *session.Metadata, turnID string, now time.Time) {
@@ -5347,7 +5939,31 @@ func execSessionItemIdentity(item *session.Item) string {
 	return strings.Join([]string{strings.TrimSpace(item.ID), strings.TrimSpace(item.Type), strings.TrimSpace(item.Role), turnID, strings.TrimSpace(item.Text)}, "\x00")
 }
 
-func (r *Runner) persistSessionTurnStart(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, modelID string, providerID string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string) error {
+type execTurnContextOptions struct {
+	ModelInfo          model.ModelInfo
+	ReasoningEffort    string
+	PermissionProfile  *config.SandboxPermissionProfileResolution
+	CyberAccessProgram string
+}
+
+type execWorldStateOptions struct {
+	Config                 *config.Config
+	EnvironmentTime        time.Time
+	Instructions           string
+	ModelInfo              model.ModelInfo
+	PermissionProfile      *config.SandboxPermissionProfileResolution
+	PermissionOptions      sandbox.PermissionPromptProfileOptions
+	CollaborationMode      map[string]any
+	MultiAgentUsageHint    string
+	MultiAgentModeHint     string
+	HostSkills             string
+	PluginInstructions     string
+	PluginCatalog          bool
+	ToolDefinitions        []any
+	DeferredToolNamespaces map[string]string
+}
+
+func (r *Runner) persistSessionTaskStarted(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, modelID string, providerID string, serviceTier string, reasoningEffort string, reasoningSummary string, personality string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string, contextOptions execTurnContextOptions) error {
 	if r == nil || req == nil || req.Exec.Ephemeral {
 		return nil
 	}
@@ -5362,15 +5978,12 @@ func (r *Runner) persistSessionTurnStart(req *Request, threadID string, turnID s
 		record = &session.Record{ID: session.ThreadID(threadID), CreatedAt: now}
 	}
 	priorItems := append([]session.Item(nil), record.Items...)
-	resumed := resumeContext != nil && resumeContext.Record != nil
 	var itemMetadata map[string]any
-	if resumed {
+	if resumeContext != nil && resumeContext.Record != nil {
 		itemMetadata = map[string]any{"resumed": true}
 	}
-	items := execAdditionalInputSessionItems(turnID, req.AdditionalInputItems, now, itemMetadata)
-	items = append(items, sessionItemsForTurn(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil)...)
-	delta := execMissingSessionItems(record.Items, items)
-	record.Items = append(record.Items, delta...)
+	turnItems := sessionItemsForTurn(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil)
+	record.Items = append(record.Items, execMissingSessionItems(record.Items, turnItems)...)
 	if strings.TrimSpace(record.SessionID) == "" {
 		record.SessionID = execSessionID(req, threadID)
 	}
@@ -5440,21 +6053,277 @@ func (r *Runner) persistSessionTurnStart(req *Request, threadID string, turnID s
 			return err
 		}
 	}
-	// Rust #63515: an explicit CLI choice is saved on the resulting thread so a
-	// later resume inherits it instead of the process default.
-	if execApprovalPolicyExplicitByCLI(req) || execApprovalsReviewerExplicitByCLI(req) {
-		if err := recorder.AppendThreadSettingsAppliedSnapshot(threadID, rollout.ThreadSettingsApplied{
-			ApprovalPolicy:    string(approvalPolicy),
-			ApprovalsReviewer: approvalsReviewer,
-			CWD:               requestCWD(req),
-		}, now); err != nil {
+	// Rust commits a resumed thread's settings update before the next task
+	// boundary. Fresh threads do not have a resume/update boundary, so their
+	// first snapshot remains next to turn_context in persistSessionTurnInput.
+	if execResumeHasDurableHistory(resumeContext) {
+		settings, settingsErr := execThreadSettingsApplied(req, modelID, providerID, serviceTier, reasoningEffort, reasoningSummary, personality, approvalPolicy, approvalsReviewer, contextOptions)
+		if settingsErr != nil {
+			return settingsErr
+		}
+		if err := recorder.AppendThreadSettingsAppliedSnapshot(threadID, settings, now); err != nil {
 			return err
 		}
 	}
-	if err := recorder.AppendTurnStarted(turnID, now); err != nil {
+	return recorder.AppendTurnStarted(turnID, now)
+}
+
+func (r *Runner) persistSessionTurnInput(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, modelID string, providerID string, serviceTier string, reasoningEffort string, reasoningSummary string, personality string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string, contextOptions execTurnContextOptions, worldOptions execWorldStateOptions, preparedInput []any) error {
+	if r == nil || req == nil || req.Exec.Ephemeral {
+		return nil
+	}
+	now := r.now().UTC()
+	store := r.sessionStore()
+	record, err := store.Read(session.ThreadID(threadID), true, true)
+	if err != nil {
 		return err
 	}
-	return rollout.AppendSessionItems(recorder, delta, now)
+	var itemMetadata map[string]any
+	if resumeContext != nil && resumeContext.Record != nil {
+		itemMetadata = map[string]any{"resumed": true}
+	}
+	var startupItems []session.Item
+	if !execResumeHasDurableHistory(resumeContext) {
+		startupItems = execPreparedStartupSessionItems(turnID, preparedInput, now, itemMetadata)
+	}
+	turnItems := sessionItemsForTurn(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil)
+	if preparedInput != nil {
+		turnItems = append(turnItems, execAdditionalInputSessionItems(turnID, req.AdditionalInputItems, now, itemMetadata)...)
+	}
+	items := append(append([]session.Item(nil), startupItems...), turnItems...)
+	delta := execMissingSessionItems(record.Items, items)
+	record.Items = append(record.Items, delta...)
+	worldState, stateErr := execInitialWorldState(req, modelID, now, worldOptions)
+	if stateErr != nil {
+		return stateErr
+	}
+	writeFullWorldState := len(record.Metadata.WorldState) == 0
+	var worldStatePatch json.RawMessage
+	if !writeFullWorldState {
+		worldStatePatch, stateErr = session.WorldStateMergePatch(record.Metadata.WorldState, worldState)
+		if stateErr != nil {
+			return fmt.Errorf("diff exec world state: %w", stateErr)
+		}
+	}
+	record.Metadata.WorldState = worldState
+	record.UpdatedAt = now
+	record.RecencyAt = now
+	if err := store.Save(record); err != nil {
+		return err
+	}
+	path, err := rollout.FindThreadPath(r.CodexHome, threadID, false)
+	if err != nil {
+		return err
+	}
+	recorder, err := rollout.Resume(path)
+	if err != nil {
+		return err
+	}
+	defer recorder.Close()
+	if len(startupItems) > 0 {
+		if err := rollout.AppendSessionItems(recorder, startupItems, now); err != nil {
+			return err
+		}
+	}
+	if writeFullWorldState {
+		if err := recorder.AppendWorldState(record.Metadata.WorldState, now); err != nil {
+			return err
+		}
+	} else if len(worldStatePatch) > 0 {
+		if err := recorder.AppendWorldStatePatch(worldStatePatch, now); err != nil {
+			return err
+		}
+	}
+	turnContext, err := execTurnContextRecord(req, turnID, modelID, approvalPolicy, approvalsReviewer, contextOptions)
+	if err != nil {
+		return err
+	}
+	if err := recorder.AppendTurnContext(turnContext, now); err != nil {
+		return err
+	}
+	if !execResumeHasDurableHistory(resumeContext) {
+		settings, err := execThreadSettingsApplied(req, modelID, providerID, serviceTier, reasoningEffort, reasoningSummary, personality, approvalPolicy, approvalsReviewer, contextOptions)
+		if err != nil {
+			return err
+		}
+		if err := recorder.AppendThreadSettingsAppliedSnapshot(threadID, settings, now); err != nil {
+			return err
+		}
+	}
+	return rollout.AppendSessionItems(recorder, turnItems, now)
+}
+
+func execResumeHasDurableHistory(resumeContext *execResumeContext) bool {
+	if resumeContext == nil || resumeContext.Record == nil {
+		return false
+	}
+	record := resumeContext.Record
+	return len(record.Items) > 0 || len(record.Metadata.RolloutTurns) > 0
+}
+
+func execThreadSettingsApplied(req *Request, modelID string, providerID string, serviceTier string, reasoningEffort string, reasoningSummary string, personality string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string, options execTurnContextOptions) (rollout.ThreadSettingsApplied, error) {
+	profile := sandboxPermissionProfile(options.PermissionProfile)
+	if profile == nil {
+		fallback := sandbox.ReadOnlyPermissionProfile()
+		profile = &fallback
+	}
+	profileJSON, err := sandbox.RuntimePermissionProfileJSON(*profile)
+	if err != nil {
+		return rollout.ThreadSettingsApplied{}, fmt.Errorf("encode thread settings permission profile: %w", err)
+	}
+	cwd := requestCWD(req)
+	roots := []string{cwd}
+	if options.PermissionProfile != nil && len(options.PermissionProfile.WorkspaceRoots) > 0 {
+		roots = append([]string(nil), options.PermissionProfile.WorkspaceRoots...)
+	}
+	disabledPluginIDs := []string{}
+	requestedReviewer := strings.TrimSpace(approvalsReviewer)
+	tier := firstNonEmpty(strings.TrimSpace(serviceTier), model.ServiceTierDefaultRequestValue)
+	settings := rollout.ThreadSettingsApplied{
+		Model:                      strings.TrimSpace(modelID),
+		ModelProviderID:            strings.TrimSpace(providerID),
+		ServiceTier:                &tier,
+		ApprovalPolicy:             string(approvalPolicy),
+		ApprovalsReviewer:          requestedReviewer,
+		RequestedApprovalsReviewer: &requestedReviewer,
+		PermissionProfile:          json.RawMessage(profileJSON),
+		CWD:                        cwd,
+		RuntimeWorkspaceRoots:      &roots,
+		CollaborationMode:          execTurnContextCollaborationMode(req, modelID, reasoningEffort),
+		DisabledPluginIDs:          &disabledPluginIDs,
+	}
+	if value := strings.TrimSpace(reasoningEffort); value != "" {
+		settings.ReasoningEffort = &value
+	}
+	if value := strings.TrimSpace(reasoningSummary); value != "" {
+		settings.ReasoningSummary = &value
+	}
+	if value := strings.TrimSpace(personality); value != "" {
+		settings.Personality = &value
+	}
+	if active := execActivePermissionProfile(options.PermissionProfile); len(active) > 0 {
+		settings.ActivePermissionProfile = active
+	}
+	return settings, nil
+}
+
+func execActivePermissionProfile(resolution *config.SandboxPermissionProfileResolution) json.RawMessage {
+	if resolution == nil {
+		return nil
+	}
+	id := strings.TrimSpace(resolution.ID)
+	switch id {
+	case "", string(sandbox.SandboxReadOnly), string(sandbox.SandboxWorkspaceWrite), string(sandbox.SandboxDangerFullAccess):
+		return nil
+	}
+	encoded, err := json.Marshal(&sandbox.ActivePermissionProfile{ID: id})
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+func execTurnContextRecord(req *Request, turnID string, modelID string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string, options execTurnContextOptions) (rollout.TurnContextRecord, error) {
+	profile := sandboxPermissionProfile(options.PermissionProfile)
+	if profile == nil {
+		fallback := sandbox.ReadOnlyPermissionProfile()
+		profile = &fallback
+	}
+	profileJSON, err := sandbox.RuntimePermissionProfileJSON(*profile)
+	if err != nil {
+		return rollout.TurnContextRecord{}, fmt.Errorf("encode turn context permission profile: %w", err)
+	}
+	disabledPluginIDs := []string{}
+	realtimeActive := false
+	context := rollout.TurnContextRecord{
+		TurnID:             strings.TrimSpace(turnID),
+		RootTurnID:         strings.TrimSpace(turnID),
+		DisabledPluginIDs:  &disabledPluginIDs,
+		CWD:                requestCWD(req),
+		ApprovalPolicy:     string(approvalPolicy),
+		ApprovalsReviewer:  strings.TrimSpace(approvalsReviewer),
+		SandboxPolicy:      execTurnContextSandboxPolicy(profile.LegacySandboxPolicy()),
+		PermissionProfile:  json.RawMessage(profileJSON),
+		Model:              strings.TrimSpace(modelID),
+		CompHash:           strings.TrimSpace(options.ModelInfo.CompHash),
+		MultiAgentVersion:  execMultiAgentVersionForRequest(req),
+		RealtimeActive:     &realtimeActive,
+		CyberAccessProgram: strings.TrimSpace(options.CyberAccessProgram),
+		Effort:             strings.TrimSpace(options.ReasoningEffort),
+		Summary:            rollout.TurnContextSummaryPlaceholder,
+	}
+	if mode := execTurnContextCollaborationMode(req, modelID, options.ReasoningEffort); len(mode) > 0 {
+		context.CollaborationMode = mode
+	}
+	return context, nil
+}
+
+func execTurnContextSandboxPolicy(policy *sandbox.SandboxPolicy) any {
+	if policy == nil {
+		return map[string]any{"type": "read-only"}
+	}
+	switch policy.Kind {
+	case sandbox.SandboxDangerFullAccess:
+		return map[string]any{"type": "danger-full-access"}
+	case sandbox.SandboxReadOnly:
+		result := map[string]any{"type": "read-only"}
+		if policy.NetworkAccess {
+			result["network_access"] = true
+		}
+		return result
+	case sandbox.SandboxWorkspaceWrite:
+		result := map[string]any{
+			"type":                   "workspace-write",
+			"network_access":         policy.NetworkAccess,
+			"exclude_tmpdir_env_var": policy.ExcludeTmpdirEnvVar,
+			"exclude_slash_tmp":      policy.ExcludeSlashTmp,
+		}
+		if len(policy.WritableRoots) > 0 {
+			result["writable_roots"] = append([]string(nil), policy.WritableRoots...)
+		}
+		return result
+	case "external-sandbox":
+		networkAccess := policy.ExternalNetwork
+		if networkAccess == "" {
+			networkAccess = sandbox.NetworkRestricted
+		}
+		return map[string]any{"type": "external-sandbox", "network_access": networkAccess}
+	default:
+		return map[string]any{"type": string(policy.Kind)}
+	}
+}
+
+func execTurnContextCollaborationMode(req *Request, modelID string, reasoningEffort string) json.RawMessage {
+	if req == nil || req.CollaborationMode == nil {
+		return nil
+	}
+	mode := cloneAnyMap(req.CollaborationMode)
+	settings, _ := mode["settings"].(map[string]any)
+	if settings == nil {
+		settings = map[string]any{}
+		mode["settings"] = settings
+	}
+	settings["model"] = strings.TrimSpace(modelID)
+	if effort := strings.TrimSpace(reasoningEffort); effort != "" {
+		settings["reasoning_effort"] = effort
+	}
+	encoded, err := json.Marshal(mode)
+	if err != nil {
+		return nil
+	}
+	return encoded
+}
+
+func cloneAnyMap(values map[string]any) map[string]any {
+	cloned := make(map[string]any, len(values))
+	for key, value := range values {
+		if nested, ok := value.(map[string]any); ok {
+			cloned[key] = cloneAnyMap(nested)
+			continue
+		}
+		cloned[key] = value
+	}
+	return cloned
 }
 
 func execStartTurnSnapshot(metadata *session.Metadata, turnID string, now time.Time) {
@@ -5492,15 +6361,26 @@ func execPersistedHistoryMode(existing *session.Record, fresh bool) string {
 		return "paginated"
 	}
 	if existing != nil {
-		switch strings.TrimSpace(existing.Metadata.HistoryMode) {
+		historyMode := strings.TrimSpace(existing.Metadata.HistoryMode)
+		switch historyMode {
 		case "legacy", "paginated":
 			return existing.Metadata.HistoryMode
+		}
+		if historyMode != "" {
+			return "legacy"
+		}
+		// The embedded TUI reserves and saves its thread before the first user
+		// turn reaches exec. That placeholder is still a new Rust thread and uses
+		// paginated history; only a record with durable history and no declared
+		// mode is a legacy import.
+		if len(existing.Items) == 0 && len(existing.Metadata.RolloutTurns) == 0 {
+			return "paginated"
 		}
 	}
 	return "legacy"
 }
 
-func (r *Runner) persistInterruptedSession(threadID string, turnID string, cause error) error {
+func (r *Runner) persistInterruptedSession(threadID string, turnID string, cause error, interruptMessage bool) error {
 	if r == nil || strings.TrimSpace(threadID) == "" || strings.TrimSpace(turnID) == "" {
 		return nil
 	}
@@ -5526,6 +6406,11 @@ func (r *Runner) persistInterruptedSession(threadID string, turnID string, cause
 	}
 	record.UpdatedAt = now
 	record.RecencyAt = now
+	var marker session.Item
+	if interruptMessage {
+		marker = execInterruptedTurnMarker(turnID, now)
+		record.Items = append(record.Items, execMissingSessionItems(record.Items, []session.Item{marker})...)
+	}
 	if err := store.Save(record); err != nil {
 		return err
 	}
@@ -5538,7 +6423,39 @@ func (r *Runner) persistInterruptedSession(threadID string, turnID string, cause
 		return err
 	}
 	defer recorder.Close()
+	// Rust emits a final rate-limit observation even when sampling is stopped
+	// before a complete response can report usage.
+	if err := recorder.AppendTokenCount(nil, execEmptyRateLimitSnapshot(), now); err != nil {
+		return err
+	}
+	if interruptMessage {
+		if err := rollout.AppendSessionItems(recorder, []session.Item{marker}, now); err != nil {
+			return err
+		}
+	}
 	return recorder.AppendTurnAborted(turnID, "interrupted", now, 0)
+}
+
+func execInterruptedTurnMarker(turnID string, now time.Time) session.Item {
+	const guidance = "The previous turn was interrupted on purpose. Any running unified exec processes may still be running in the background. If any tools/commands were aborted, they may have partially executed."
+	text := "<turn_aborted>\n" + guidance + "\n</turn_aborted>"
+	return session.Item{
+		ID:        "turn-aborted-" + safeSessionItemID(turnID),
+		Type:      "message",
+		Role:      "developer",
+		Text:      text,
+		Content:   []session.ContentPart{{Type: "input_text", Text: text}},
+		CreatedAt: now,
+		Metadata:  map[string]any{"kind": "turn_aborted", "turnId": turnID},
+	}
+}
+
+func execEmptyRateLimitSnapshot() map[string]any {
+	return map[string]any{
+		"limit_id": "codex", "limit_name": nil, "primary": nil, "secondary": nil,
+		"credits": nil, "individual_limit": nil, "spend_control_reached": nil,
+		"plan_type": nil, "rate_limit_reached_type": nil,
+	}
 }
 
 func (r *Runner) persistFailedSession(threadID string, turnID string, cause error) error {
@@ -5552,6 +6469,8 @@ func (r *Runner) persistFailedSession(threadID string, turnID string, cause erro
 	}
 	now := r.now().UTC()
 	completedAt := now.Unix()
+	codexErrorInfo := execCodexErrorInfo(cause)
+	rootTurnID := turnID
 	found := false
 	for i := range record.Metadata.RolloutTurns {
 		if record.Metadata.RolloutTurns[i].ID != turnID {
@@ -5560,11 +6479,15 @@ func (r *Runner) persistFailedSession(threadID string, turnID string, cause erro
 		record.Metadata.RolloutTurns[i].Status = "failed"
 		record.Metadata.RolloutTurns[i].CompletedAt = &completedAt
 		record.Metadata.RolloutTurns[i].ErrorMessage = cause.Error()
+		record.Metadata.RolloutTurns[i].CodexErrorInfo = codexErrorInfo
+		if value := strings.TrimSpace(record.Metadata.RolloutTurns[i].RootTurnID); value != "" {
+			rootTurnID = value
+		}
 		found = true
 		break
 	}
 	if !found {
-		record.Metadata.RolloutTurns = append(record.Metadata.RolloutTurns, session.TurnSnapshot{ID: turnID, Status: "failed", CompletedAt: &completedAt, ErrorMessage: cause.Error()})
+		record.Metadata.RolloutTurns = append(record.Metadata.RolloutTurns, session.TurnSnapshot{ID: turnID, RootTurnID: rootTurnID, Status: "failed", CompletedAt: &completedAt, ErrorMessage: cause.Error(), CodexErrorInfo: codexErrorInfo})
 	}
 	record.UpdatedAt = now
 	record.RecencyAt = now
@@ -5580,10 +6503,18 @@ func (r *Runner) persistFailedSession(threadID string, turnID string, cause erro
 		return err
 	}
 	defer recorder.Close()
-	if err := recorder.AppendTurnError(cause.Error(), now); err != nil {
-		return err
+	return recorder.AppendTurnCompleteWithError(rootTurnID, turnID, rollout.TurnCompleteError{
+		Message: cause.Error(), CodexErrorInfo: codexErrorInfo,
+	}, now, execTurnDurationMS(record, turnID, now))
+}
+
+func execCodexErrorInfo(err error) any {
+	var responsesErr *model.ResponsesAPIError
+	if errors.As(err, &responsesErr) && responsesErr != nil {
+		status := responsesErr.StatusCode
+		return map[string]any{"http_connection_failed": map[string]any{"http_status_code": status}}
 	}
-	return recorder.AppendTurnComplete(turnID, now, execTurnDurationMS(record, turnID, now))
+	return nil
 }
 
 func execTokenUsageForResult(resumeContext *execResumeContext, result *turn.AgentLoopResult, modelID string, cfg *config.Config) *protocol.ThreadTokenUsage {
@@ -6701,7 +7632,122 @@ func (r *Runner) appendExecRollout(threadID session.ThreadID, items []session.It
 	return rollout.AppendSessionItems(recorder, items, now)
 }
 
-func (r *Runner) appendExecTurnComplete(record *session.Record, turnID string, now time.Time) error {
+// appendExecRolloutWithTokenUsage records each response at the same boundary as
+// Rust: sampled response items, the durable usage observation, tool results,
+// then the client-facing token count. This matters when a turn samples again
+// after a tool call; writing all usage at turn end moves the first observation
+// past the final assistant message.
+func (r *Runner) appendExecRolloutWithTokenUsage(record *session.Record, turnID string, items []session.Item, result *turn.AgentLoopResult, threadUsage *protocol.ThreadTokenUsage, now time.Time) error {
+	if r == nil || record == nil {
+		return nil
+	}
+	path, err := rollout.FindThreadPath(r.CodexHome, string(record.ID), false)
+	if err != nil {
+		path, err = rollout.FindThreadPath(r.CodexHome, string(record.ID), true)
+	}
+	var recorder *rollout.Recorder
+	if err == nil {
+		recorder, err = rollout.Resume(path)
+	} else {
+		recorder, err = r.newExecRolloutRecorder(record, now)
+	}
+	if err != nil {
+		return err
+	}
+	defer recorder.Close()
+
+	if result == nil || threadUsage == nil {
+		return rollout.AppendSessionItems(recorder, items, now)
+	}
+	responses := result.ModelResponses()
+	if len(responses) == 0 {
+		return rollout.AppendSessionItems(recorder, items, now)
+	}
+	responseByCallID := map[string]string{}
+	for i := range items {
+		if callID := strings.TrimSpace(items[i].CallID); callID != "" {
+			if responseID := execSessionItemResponseID(&items[i]); responseID != "" {
+				responseByCallID[callID] = responseID
+			}
+		}
+	}
+	groups := make(map[string][]session.Item, len(responses))
+	prefix := []session.Item{}
+	for i := range items {
+		responseID := execSessionItemResponseID(&items[i])
+		if responseID == "" {
+			responseID = responseByCallID[strings.TrimSpace(execStringFromAny(items[i].Metadata["outerCallId"]))]
+		}
+		if responseID == "" {
+			prefix = append(prefix, items[i])
+			continue
+		}
+		groups[responseID] = append(groups[responseID], items[i])
+	}
+
+	baseline := threadUsage.Total
+	turnTotal := protocol.Usage{}
+	for _, response := range responses {
+		if response != nil {
+			addProtocolUsage(&turnTotal, protocolUsageFromAgentUsage(response.Usage))
+		}
+	}
+	subtractProtocolUsage(&baseline, turnTotal)
+	turnUsage := protocol.Usage{}
+	for _, response := range responses {
+		if response == nil {
+			continue
+		}
+		responseID := strings.TrimSpace(response.ResponseID)
+		responseItems := groups[responseID]
+		var sampled, results []session.Item
+		for i := range responseItems {
+			if sessionItemIsToolOutput(&responseItems[i]) || strings.EqualFold(strings.TrimSpace(responseItems[i].Type), "commandExecution") {
+				results = append(results, responseItems[i])
+			} else {
+				sampled = append(sampled, responseItems[i])
+			}
+		}
+		if len(prefix) > 0 {
+			sampled = append(prefix, sampled...)
+			prefix = nil
+		}
+		if err := rollout.AppendSessionItems(recorder, sampled, now); err != nil {
+			return err
+		}
+		usage := protocolUsageFromAgentUsage(response.Usage)
+		addProtocolUsage(&turnUsage, usage)
+		threadAtResponse := baseline
+		addProtocolUsage(&threadAtResponse, turnUsage)
+		if err := recorder.AppendTokenUsageRecord(execTokenUsageRecord(record, turnID, responseID, usage, turnUsage, threadAtResponse), now); err != nil {
+			return err
+		}
+		if err := rollout.AppendSessionItems(recorder, results, now); err != nil {
+			return err
+		}
+		if err := recorder.AppendTokenCount(execTokenCountInfo(record, response, usage, threadAtResponse, threadUsage), execResponseRateLimitSnapshot(response), now); err != nil {
+			return err
+		}
+	}
+	return rollout.AppendSessionItems(recorder, prefix, now)
+}
+
+func execSessionItemResponseID(item *session.Item) string {
+	if item == nil {
+		return ""
+	}
+	return firstNonEmpty(strings.TrimSpace(item.ResponseID), strings.TrimSpace(execStringFromAny(item.Metadata["responseId"])), strings.TrimSpace(execStringFromAny(item.Metadata["response_id"])))
+}
+
+func execTokenUsageRecord(record *session.Record, turnID string, responseID string, usage protocol.Usage, turnUsage protocol.Usage, threadUsage protocol.Usage) rollout.TokenUsageRecord {
+	return rollout.TokenUsageRecord{ThreadID: string(record.ID), TurnID: turnID, SessionID: firstNonEmpty(record.SessionID, string(record.ID)), RootTurnID: turnID, ResponseID: responseID, Usage: execProtocolUsageMetadata(usage), TurnTokenUsage: execProtocolUsageMetadata(turnUsage), ThreadTokenUsage: execProtocolUsageMetadata(threadUsage)}
+}
+
+func execTokenCountInfo(record *session.Record, response *model.AgentResponse, usage protocol.Usage, threadAtResponse protocol.Usage, threadUsage *protocol.ThreadTokenUsage) map[string]any {
+	return map[string]any{"total_token_usage": execProtocolUsageMetadata(threadAtResponse), "last_token_usage": execProtocolUsageMetadata(usage), "last_usage_includes_reasoning": execServerReasoningIncluded(record.Metadata.Model, response.ReasoningIncluded), "model_context_window": execContextWindowMetadataValue(threadUsage.ModelContextWindow)}
+}
+
+func (r *Runner) appendExecTurnComplete(record *session.Record, turnID string, lastMessage string, hasLastMessage bool, now time.Time) error {
 	if r == nil || record == nil || strings.TrimSpace(turnID) == "" {
 		return nil
 	}
@@ -6714,7 +7760,140 @@ func (r *Runner) appendExecTurnComplete(record *session.Record, turnID string, n
 		return err
 	}
 	defer recorder.Close()
-	return recorder.AppendTurnComplete(turnID, now, execTurnDurationMS(record, turnID, now))
+	if hasLastMessage {
+		return recorder.AppendTurnCompleteWithRootAndLastMessage(turnID, turnID, lastMessage, now, execTurnDurationMS(record, turnID, now))
+	}
+	return recorder.AppendTurnCompleteWithRoot(turnID, turnID, now, execTurnDurationMS(record, turnID, now))
+}
+
+// appendExecTokenUsageRecords persists Rust-shaped per-response usage after
+// the response items and before the turn-complete marker. Turn usage grows
+// across responses, while thread usage starts at the pre-turn total.
+func (r *Runner) appendExecTokenUsageRecords(record *session.Record, turnID string, result *turn.AgentLoopResult, threadUsage *protocol.ThreadTokenUsage, now time.Time) error {
+	if r == nil || record == nil || result == nil || threadUsage == nil || strings.TrimSpace(turnID) == "" {
+		return nil
+	}
+	responses := result.ModelResponses()
+	if len(responses) == 0 {
+		return nil
+	}
+	path, err := rollout.FindThreadPath(r.CodexHome, string(record.ID), false)
+	if err != nil {
+		return err
+	}
+	recorder, err := rollout.Resume(path)
+	if err != nil {
+		return err
+	}
+	defer recorder.Close()
+
+	baseline := threadUsage.Total
+	turnUsage := protocol.Usage{}
+	turnTotal := protocol.Usage{}
+	for _, response := range responses {
+		if response != nil {
+			addProtocolUsage(&turnTotal, protocolUsageFromAgentUsage(response.Usage))
+		}
+	}
+	subtractProtocolUsage(&baseline, turnTotal)
+	for _, response := range responses {
+		if response == nil {
+			continue
+		}
+		usage := protocolUsageFromAgentUsage(response.Usage)
+		addProtocolUsage(&turnUsage, usage)
+		threadAtResponse := baseline
+		addProtocolUsage(&threadAtResponse, turnUsage)
+		usageRecord := rollout.TokenUsageRecord{
+			ThreadID:         string(record.ID),
+			TurnID:           turnID,
+			SessionID:        firstNonEmpty(record.SessionID, string(record.ID)),
+			RootTurnID:       turnID,
+			ResponseID:       strings.TrimSpace(response.ResponseID),
+			Usage:            execProtocolUsageMetadata(usage),
+			TurnTokenUsage:   execProtocolUsageMetadata(turnUsage),
+			ThreadTokenUsage: execProtocolUsageMetadata(threadAtResponse),
+		}
+		if err := recorder.AppendTokenUsageRecord(usageRecord, now); err != nil {
+			return err
+		}
+		info := map[string]any{
+			"total_token_usage":             execProtocolUsageMetadata(threadAtResponse),
+			"last_token_usage":              execProtocolUsageMetadata(usage),
+			"last_usage_includes_reasoning": execServerReasoningIncluded(record.Metadata.Model, response.ReasoningIncluded),
+			"model_context_window":          execContextWindowMetadataValue(threadUsage.ModelContextWindow),
+		}
+		if err := recorder.AppendTokenCount(info, execResponseRateLimitSnapshot(response), now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func execResponseRateLimitSnapshot(response *model.AgentResponse) map[string]any {
+	if response == nil || len(response.RateLimits) == 0 {
+		return nil
+	}
+	snapshot := response.RateLimits[0]
+	for i := range response.RateLimits {
+		if response.RateLimits[i].LimitID == "codex" {
+			snapshot = response.RateLimits[i]
+			break
+		}
+	}
+	return map[string]any{
+		"limit_id":                execNilIfEmpty(snapshot.LimitID),
+		"limit_name":              execNilIfEmpty(snapshot.LimitName),
+		"normal_model_slug":       nil,
+		"primary":                 execResponseRateLimitWindow(snapshot.Primary),
+		"secondary":               execResponseRateLimitWindow(snapshot.Secondary),
+		"credits":                 execResponseCreditsSnapshot(snapshot.Credits),
+		"individual_limit":        nil,
+		"spend_control_reached":   nil,
+		"plan_type":               execNilIfEmpty(snapshot.PlanType),
+		"rate_limit_reached_type": execNilIfEmpty(snapshot.RateLimitReachedType),
+	}
+}
+
+func execResponseRateLimitWindow(window *model.ResponsesRateLimitWindow) any {
+	if window == nil {
+		return nil
+	}
+	return map[string]any{
+		"used_percent":   window.UsedPercent,
+		"window_minutes": window.WindowDurationMins,
+		"resets_at":      window.ResetsAt,
+	}
+}
+
+func execResponseCreditsSnapshot(credits *model.ResponsesCreditsSnapshot) any {
+	if credits == nil {
+		return nil
+	}
+	return map[string]any{
+		"has_credits": credits.HasCredits,
+		"unlimited":   credits.Unlimited,
+		"balance":     credits.Balance,
+	}
+}
+
+func execNilIfEmpty(value string) any {
+	if strings.TrimSpace(value) == "" {
+		return nil
+	}
+	return value
+}
+
+func subtractProtocolUsage(total *protocol.Usage, usage protocol.Usage) {
+	if total == nil {
+		return
+	}
+	total.InputTokens -= usage.InputTokens
+	total.CachedInputTokens -= usage.CachedInputTokens
+	total.CacheWriteInputTokens -= usage.CacheWriteInputTokens
+	total.OutputTokens -= usage.OutputTokens
+	total.ReasoningOutputTokens -= usage.ReasoningOutputTokens
+	total.TotalTokens -= usage.TotalTokens
 }
 
 func execTurnDurationMS(record *session.Record, turnID string, completedAt time.Time) int64 {
@@ -6880,6 +8059,51 @@ func execAdditionalInputSessionItems(turnID string, inputItems []any, createdAt 
 			Data:      map[string]any{"kind": execSkillInstructionsKind},
 			Metadata:  metadata,
 		})
+	}
+	return items
+}
+
+func execPreparedStartupSessionItems(turnID string, inputItems []any, createdAt time.Time, extraMetadata map[string]any) []session.Item {
+	items := make([]session.Item, 0, len(inputItems))
+	for index, input := range inputItems {
+		raw, ok := input.(map[string]any)
+		if !ok {
+			encoded, err := json.Marshal(input)
+			if err != nil || json.Unmarshal(encoded, &raw) != nil {
+				continue
+			}
+		}
+		itemType := strings.TrimSpace(execStringFromAny(raw["type"]))
+		role := strings.TrimSpace(execStringFromAny(raw["role"]))
+		isDeveloperContext := itemType == "message" && role == "developer"
+		isEnvironmentContext := itemType == "message" && role == "user" && strings.HasPrefix(strings.TrimSpace(execTextFromInputItemContent(raw["content"])), "<environment_context>")
+		if itemType != "additional_tools" && !isDeveloperContext && !isEnvironmentContext {
+			continue
+		}
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			continue
+		}
+		metadata := sessionMetadata(turnID, extraMetadata)
+		metadata["rawResponseItem"] = raw
+		if isEnvironmentContext {
+			metadata["responseOnly"] = true
+		}
+		item := session.Item{
+			ID:        firstNonEmpty(execStringFromAny(raw["id"]), fmt.Sprintf("startup-%s-%d", safeSessionItemID(turnID), index+1)),
+			Type:      itemType,
+			Role:      role,
+			Raw:       encoded,
+			CreatedAt: createdAt,
+			Metadata:  metadata,
+		}
+		if itemType == "additional_tools" {
+			item.Data = map[string]any{"tools": raw["tools"]}
+		} else {
+			item.Text = execTextFromInputItemContent(raw["content"])
+			item.Content = []session.ContentPart{{Type: "input_text", Text: item.Text}}
+		}
+		items = append(items, item)
 	}
 	return items
 }
@@ -7324,6 +8548,7 @@ func execSessionItemsForCollaborationMode(turnID string, item session.Item, plan
 	if !ok {
 		return []session.Item{item}
 	}
+	original := item
 	out := make([]session.Item, 0, 2)
 	if strings.TrimSpace(visible) != "" {
 		item.Text = visible
@@ -7338,6 +8563,14 @@ func execSessionItemsForCollaborationMode(turnID string, item session.Item, plan
 		ResponseID: item.ResponseID,
 		Metadata:   cloneExecAnyMap(item.Metadata),
 	})
+	if strings.TrimSpace(visible) == "" {
+		original.Metadata = cloneExecAnyMap(original.Metadata)
+		if original.Metadata == nil {
+			original.Metadata = map[string]any{}
+		}
+		original.Metadata["responseOnly"] = true
+		out = append(out, original)
+	}
 	return out
 }
 
@@ -7427,6 +8660,7 @@ func sessionItemsForToolExecution(turnID string, suffix string, execution *turn.
 	if item, ok := sessionItemForToolCall(turnID, suffix, execution, createdAt, extraMetadata); ok {
 		items = append(items, item)
 	}
+	items = append(items, codeModeNestedCommandSessionItems(turnID, suffix, execution, createdAt, extraMetadata)...)
 	if item, ok := sessionItemForToolOutput(turnID, suffix, execution, createdAt, extraMetadata); ok {
 		items = append(items, item)
 	}
@@ -7443,6 +8677,13 @@ func sessionItemForToolCall(turnID string, suffix string, execution *turn.ToolEx
 	metadata["payloadKind"] = string(execution.Invocation.Payload.Kind)
 	metadata["source"] = execution.Invocation.Source
 	metadata["callId"] = callID
+	if execution.Invocation.ToolName.Namespace == "" &&
+		(execution.Invocation.ToolName.Name == tool.CodeModeExecToolName || execution.Invocation.ToolName.Name == tool.DefaultApplyPatchToolName) {
+		// Rust keeps the raw Responses call for model history, but apply_patch's
+		// thread projection comes exclusively from the completed FileChange.
+		// Projecting the call too creates an empty duplicate FileChange.
+		metadata["responseOnly"] = true
+	}
 	return session.Item{
 		ID:        "tool-call-" + suffix + "-" + safeSessionItemID(callID),
 		Type:      toolSessionItemType(execution.Invocation.Payload.Kind),
@@ -7469,6 +8710,9 @@ func sessionItemForToolOutput(turnID string, suffix string, execution *turn.Tool
 	outputMetadata["payloadKind"] = string(execution.Invocation.Payload.Kind)
 	outputMetadata["success"] = execution.Output.Success
 	outputMetadata["callId"] = callID
+	if execution.Invocation.ToolName.Namespace == "" && execution.Invocation.ToolName.Name == tool.CodeModeExecToolName {
+		outputMetadata["responseOnly"] = true
+	}
 	if strings.TrimSpace(execution.Output.Error) != "" {
 		outputMetadata["error"] = execution.Output.Error
 	}
@@ -7489,6 +8733,58 @@ func sessionItemForToolOutput(turnID string, suffix string, execution *turn.Tool
 		execution.Invocation.Payload.Kind == tool.PayloadCustom
 	session.ApplyHistoryTruncationBudget(&item, execution.Invocation.Truncation, functionOrCustom)
 	return item, true
+}
+
+// codeModeNestedCommandSessionItems keeps the outer code-mode exec exchange in
+// model history while projecting the commands it ran into the paginated UI
+// history. Rust records the outer custom_tool_call/output as ResponseItems and
+// the nested unified-exec commands as CommandExecution item_completed events;
+// it does not expose the outer exec cell as a DynamicToolCall lifecycle item.
+func codeModeNestedCommandSessionItems(turnID string, suffix string, execution *turn.ToolExecutionResult, createdAt time.Time, extraMetadata map[string]any) []session.Item {
+	if execution == nil || execution.Invocation == nil || execution.Output == nil ||
+		execution.Invocation.ToolName.Namespace != "" || execution.Invocation.ToolName.Name != tool.CodeModeExecToolName {
+		return nil
+	}
+	commands, _ := execution.Output.Data["nested_commands"].([]string)
+	outputs, _ := execution.Output.Data["nested_outputs"].([]string)
+	exitCodes, _ := execution.Output.Data["nested_exit_codes"].([]int)
+	items := make([]session.Item, 0, len(commands))
+	for index, command := range commands {
+		command = strings.TrimSpace(command)
+		if command == "" {
+			continue
+		}
+		output := ""
+		if index < len(outputs) {
+			output = outputs[index]
+		}
+		var exitCode any
+		status := "completed"
+		if index < len(exitCodes) {
+			exitCode = exitCodes[index]
+			if exitCodes[index] != 0 {
+				status = "failed"
+			}
+		}
+		data := map[string]any{
+			"command":          shell.SplitCommandLine(command),
+			"aggregatedOutput": output,
+			"source":           "unifiedExecStartup",
+			"status":           status,
+		}
+		if exitCode != nil {
+			data["exitCode"] = exitCode
+		}
+		items = append(items, session.Item{
+			ID:        fmt.Sprintf("nested-command-%s-%s-%d", suffix, safeSessionItemID(execution.Invocation.CallID), index+1),
+			Type:      "commandExecution",
+			Text:      output,
+			Data:      data,
+			CreatedAt: createdAt,
+			Metadata:  sessionMetadata(turnID, extraMetadata),
+		})
+	}
+	return items
 }
 
 func newToolOutputResponseItemID(kind tool.PayloadKind) string {
@@ -7593,6 +8889,11 @@ func sessionItemFromAgentItem(turnID string, fallbackID string, responseID strin
 	metadata := addTimingProfileMetadata(sessionMetadata(turnID, extraMetadata), timingProfile)
 	if item.Name != "" {
 		metadata["toolName"] = item.Name
+	}
+	if item.Name == tool.DefaultApplyPatchToolName && isToolSessionItemType(item.Type) {
+		// The raw apply_patch call stays in model history. Its public thread
+		// lifecycle is emitted from the validated execution result only.
+		metadata["responseOnly"] = true
 	}
 	for key, value := range item.Data {
 		metadata[key] = value

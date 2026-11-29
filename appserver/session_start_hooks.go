@@ -58,16 +58,18 @@ func validPendingSessionStartSource(source SessionStartSource) bool {
 }
 
 // lifecycleSubagentHookContext mirrors Rust #64310. Native thread-spawn
-// children use SubagentStart/SubagentStop. Hosted workers can retain the
-// host's session source while inheriting the root session ID, so that identity
-// split is enough to classify them on this host-owned runtime.
+// children use SubagentStart/SubagentStop. A hosted worker is identified by
+// the host's explicit subagent thread source plus an inherited session ID;
+// session identity alone is insufficient because ordinary host forks can also
+// inherit a session ID.
 func lifecycleSubagentHookContext(record *session.Record) *SubagentHookContext {
 	if record == nil || senderSessionSourceIsInternal(record) {
 		return nil
 	}
 	threadID := strings.TrimSpace(string(record.ID))
 	sessionID := strings.TrimSpace(record.SessionID)
-	hostedWorker := sessionID != "" && sessionID != threadID
+	threadSource := strings.ToLower(strings.NewReplacer("_", "", "-", "", "/", "", ":", "", " ", "").Replace(strings.TrimSpace(record.Metadata.ThreadSource)))
+	hostedWorker := threadSource == "subagent" && sessionID != "" && sessionID != threadID
 	if !runtimeRecordIsThreadSpawn(record) && !hostedWorker {
 		return nil
 	}

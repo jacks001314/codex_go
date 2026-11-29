@@ -234,13 +234,13 @@ type modalState struct {
 	modelPicker             *codextui.ModelPicker
 	// modelPickerLoading marks Rust #63553's model loading view: the picker
 	// opened before the provider's catalog arrived.
-	modelPickerLoading bool
-	modelReasoning          *codextui.ModelReasoningPicker
-	planReasoningScope      *codextui.PlanReasoningScopePicker
-	sessionPicker           *codextui.SessionPickerState
-	sessionPickerNotice     string
-	sessionAction           *codextui.SessionSelection
-	exitAfterSessionAction  bool
+	modelPickerLoading     bool
+	modelReasoning         *codextui.ModelReasoningPicker
+	planReasoningScope     *codextui.PlanReasoningScopePicker
+	sessionPicker          *codextui.SessionPickerState
+	sessionPickerNotice    string
+	sessionAction          *codextui.SessionSelection
+	exitAfterSessionAction bool
 	// unarchivePrompt hosts the archived-conversation confirmation and
 	// retrySelection is the resume/fork to retry after unarchiving (Rust
 	// unarchive_prompt.rs + session_start.rs).
@@ -412,6 +412,14 @@ func (m *Model) openModal(message ModalRequestMsg) {
 	if len(options) == 0 {
 		options = []ModalOption{{ID: "ok", Label: "OK", Shortcut: "enter"}}
 	}
+	columnWidth := message.ColumnWidth
+	descriptionLayout := message.DescriptionLayout
+	if message.Kind == ModalKindPicker {
+		// Rust SelectionViewParams::picker() gives every panel picker stable
+		// all-row columns and hides descriptions below a 24-column right pane.
+		columnWidth = bottompane.NewColumnWidthConfig(bottompane.ColumnWidthAutoAllRows, nil)
+		descriptionLayout = bottompane.NewHideWhenNarrowDescriptionLayout(24)
+	}
 	m.replaceModal(&modalState{
 		id:                strings.TrimSpace(message.ID),
 		serverRequestID:   strings.TrimSpace(message.ServerRequestID),
@@ -422,8 +430,8 @@ func (m *Model) openModal(message ModalRequestMsg) {
 		footerNote:        strings.TrimSpace(message.FooterNote),
 		footerHint:        strings.TrimSpace(message.FooterHint),
 		reopenOnCancel:    message.ReopenOnCancel,
-		columnWidth:       message.ColumnWidth,
-		descriptionLayout: message.DescriptionLayout,
+		columnWidth:       columnWidth,
+		descriptionLayout: descriptionLayout,
 	})
 	m.quickDialMenu = false
 	m.notice = ""
@@ -1429,6 +1437,14 @@ func (m *Model) respondModal(cancelled bool) bubbletea.Cmd {
 		}
 		return m.applyTranscriptExportModalOption(response.OptionID)
 	}
+	if modal.kind == ModalKindGeneric && modal.id == chatwidget.PlanImplementationViewID {
+		m.modal = nil
+		if cancelled {
+			m.notice = ""
+			return nil
+		}
+		return m.applyPlanImplementationModalOption(response.OptionID)
+	}
 	if modal.kind == ModalKindGeneric && modal.id == chatwidget.VoicePickerViewID {
 		m.modal = nil
 		if cancelled {
@@ -2206,6 +2222,12 @@ func (m *Model) renderModal() string {
 	// listLayout covers every view Rust builds through ListSelectionView: inline
 	// pickers, centered confirmations, and pickers whose kind usually floats.
 	listLayout := m.modal.selectionView || m.modal.confirmationView || m.modal.inlinePicker
+	if m.modal.kind == ModalKindPicker && !m.ownedScreen {
+		// SelectionViewParams::picker uses PickerSurface::Panel, whose content
+		// starts one row below the shaded panel edge. OwnedTranscript already
+		// supplies that row as the bottom pane's shared top inset.
+		builder.WriteString("\n")
+	}
 	builder.WriteString("  ")
 	builder.WriteString(title)
 	builder.WriteString("\n")
@@ -2270,17 +2292,39 @@ func (m *Model) renderModal() string {
 	prefixRows := modalLineCount(builder.String())
 	suffixRows := modalLineCount(footerNote) + modalLineCount(footer)
 	optionBudget := m.modalOptionBudget(prefixRows, suffixRows)
+	if listLayout && m.modal.descriptionLayout.Mode != bottompane.SelectionDescriptionHideWhenNarrow {
+		// MAX_POPUP_ROWS limits selectable items, but wrapped rows consume more
+		// terminal lines. Shrink the item window until its visual rows, including
+		// both scroll indicators, fit beside the header and footer.
+		visualBudget := max(m.height-prefixRows-suffixRows, 1)
+		if m.ownedScreen && m.modal.kind == ModalKindPicker {
+			// An owned-screen picker can reuse the transcript pane's boundary row;
+			// Rust gives the result viewport that extra visual line.
+			visualBudget++
+		}
+		optionBudget = m.fitModalListOptionBudget(optionBudget, visualBudget)
+		if m.ownedScreen && m.modal.kind == ModalKindPicker && len(m.modal.options) > optionBudget {
+			m.modal.optionScrollTop = max(m.modal.selected+1-optionBudget, 0)
+		}
+	}
 
 	// A modal whose picker hides narrow descriptions renders through the
 	// responsive option renderer (Rust #46691 replaced stacking with hiding).
 	if m.modal.descriptionLayout.Mode == bottompane.SelectionDescriptionHideWhenNarrow {
-		builder.WriteString(m.renderResponsiveModalOptions(optionBudget))
+		if listLayout {
+			builder.WriteString("\n")
+		}
+		visualBudget := max(m.height-prefixRows-suffixRows-1, 1)
+		if m.ownedScreen && m.modal.kind == ModalKindPicker {
+			visualBudget++
+		}
+		builder.WriteString(m.renderResponsiveModalOptions(modalMaxOptionRows, visualBudget))
 		builder.WriteString("\n")
 		if footerNote != "" {
 			builder.WriteString(footerNote)
 			builder.WriteString("\n")
 		}
-		builder.WriteString(footer)
+		builder.WriteString("  " + footer)
 		return strings.TrimRight(builder.String(), "\n")
 	}
 	start, visible, above, below := modalOptionWindow(
@@ -2292,6 +2336,12 @@ func (m *Model) renderModal() string {
 	m.modal.optionScrollTop = start
 	m.modal.optionVisibleRows = visible
 	overflow := len(m.modal.options) > optionBudget
+	if listLayout {
+		// ListSelectionView always keeps the header gap before the result
+		// viewport. Overflow adds its blank/painted upper indicator after that;
+		// it does not replace the gap (selection_picker_layout).
+		builder.WriteString("\n")
+	}
 	if overflow {
 		// Rust reserves one indicator row above and below the result list
 		// (selection_picker_layout) and paints the arrow when the window is
@@ -2302,8 +2352,8 @@ func (m *Model) renderModal() string {
 			builder.WriteString("\n")
 		}
 	} else if listLayout {
-		// Header gap + the list's blank "above" indicator row.
-		builder.WriteString("\n\n")
+		// The list keeps a blank upper indicator even when every item fits.
+		builder.WriteString("\n")
 	}
 	// Rust's list rows pair the numbered label with a description column
 	// (selection_row_layout): the name column is padded, there is no dash, and
@@ -2444,7 +2494,7 @@ func annotationWrappedText(text string, width int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *Model) renderResponsiveModalOptions(optionBudget int) string {
+func (m *Model) renderResponsiveModalOptions(itemBudget int, visualBudget int) string {
 	if m == nil || m.modal == nil {
 		return ""
 	}
@@ -2455,7 +2505,9 @@ func (m *Model) renderResponsiveModalOptions(optionBudget int) string {
 			enabledCount++
 		}
 	}
-	numberWidth := len(fmt.Sprintf("%d", max(enabledCount, 1)))
+	// Rust auto_number_shortcuts numbers only the digit shortcuts 1-9; a larger
+	// catalog must not widen the gutter for every visible single-digit row.
+	numberWidth := len(fmt.Sprintf("%d", min(max(enabledCount, 1), 9)))
 	rows := make([]bottompane.GenericDisplayRow, 0, len(m.modal.options))
 	for index, option := range m.modal.options {
 		prefix := ""
@@ -2486,13 +2538,14 @@ func (m *Model) renderResponsiveModalOptions(optionBudget int) string {
 			IsDisabled:     option.Disabled,
 		})
 	}
-	width := m.width - 4
+	width := m.width
 	if width <= 0 {
-		width = max(m.width, 1)
+		width = 1
 	}
 	// Wrapped descriptions can render more lines than options, so shrink the
 	// option budget until the rendered rows plus their overflow indicators fit.
-	budget := optionBudget
+	budget := min(max(itemBudget, 1), len(rows))
+	initialBudget := budget
 	var (
 		start   int
 		visible int
@@ -2501,6 +2554,12 @@ func (m *Model) renderResponsiveModalOptions(optionBudget int) string {
 		lines   []string
 	)
 	for {
+		ownedPicker := m.ownedScreen && m.modal.kind == ModalKindPicker
+		if budget < initialBudget && m.modal.selected+1 < len(rows) && !ownedPicker {
+			m.modal.optionScrollTop = max(m.modal.selected+2-budget, 0)
+		} else if budget < initialBudget && ownedPicker {
+			m.modal.optionScrollTop = max(m.modal.selected+1-budget, 0)
+		}
 		start, visible, above, below = modalOptionWindow(
 			len(rows),
 			m.modal.selected,
@@ -2533,11 +2592,12 @@ func (m *Model) renderResponsiveModalOptions(optionBudget int) string {
 		if below {
 			indicatorRows++
 		}
-		overflowRows := len(lines) + indicatorRows - budget
-		if overflowRows <= 0 || visible <= 1 {
+		if len(lines)+indicatorRows <= visualBudget || visible <= 1 {
 			break
 		}
-		budget = max(budget-overflowRows, 1)
+		// A single item can occupy several wrapped rows, so subtracting the
+		// visual overflow from an item count can skip the largest fitting window.
+		budget--
 	}
 	m.modal.optionScrollTop = start
 	m.modal.optionVisibleRows = visible
@@ -2558,8 +2618,121 @@ func (m *Model) renderResponsiveModalOptions(optionBudget int) string {
 			marker = "\u2193"
 		}
 		lines = append(lines, marker)
+	} else {
+		// ListSelectionView owns blank above/below indicator rows even when the
+		// complete result set fits, keeping header/footer spacing stable.
+		lines = append([]string{""}, lines...)
+		lines = append(lines, "")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// fitModalListOptionBudget converts the item-count cap into a window whose
+// wrapped visual rows fit the terminal. Rust measures ListSelectionView rows
+// before selection_picker_layout allocates its result area.
+func (m *Model) fitModalListOptionBudget(itemBudget int, visualBudget int) int {
+	if m == nil || m.modal == nil || len(m.modal.options) == 0 {
+		return max(itemBudget, 1)
+	}
+	itemBudget = min(max(itemBudget, 1), len(m.modal.options))
+	initialBudget := itemBudget
+	ownedPicker := m.ownedScreen && m.modal.kind == ModalKindPicker
+	if ownedPicker && len(m.modal.options) > itemBudget {
+		// OwnedTranscript anchors the current item at the bottom of the result
+		// window before measuring wrapped rows, leaving the extra row above it.
+		m.modal.optionScrollTop = max(m.modal.selected+1-itemBudget, 0)
+	}
+	for itemBudget > 1 {
+		if itemBudget < initialBudget && m.modal.selected+1 < len(m.modal.options) && !ownedPicker {
+			// When wrapping, Rust's clipped result area keeps one row after the
+			// selected item instead of pinning selection to the bottom edge in an
+			// inline pane. An owned pane keeps the selected item at the bottom and
+			// spends the extra visual row above it.
+			m.modal.optionScrollTop = max(m.modal.selected+2-itemBudget, 0)
+		} else if itemBudget < initialBudget && ownedPicker {
+			m.modal.optionScrollTop = max(m.modal.selected+1-itemBudget, 0)
+		}
+		start, visible, _, _ := modalOptionWindow(
+			len(m.modal.options),
+			m.modal.selected,
+			m.modal.optionScrollTop,
+			itemBudget,
+		)
+		rows := m.measureModalListWindow(start, visible)
+		if len(m.modal.options) > visible {
+			rows += 2
+		}
+		if rows <= visualBudget {
+			break
+		}
+		itemBudget--
+	}
+	return itemBudget
+}
+
+func (m *Model) measureModalListWindow(start int, visible int) int {
+	if m == nil || m.modal == nil || visible <= 0 {
+		return 0
+	}
+	enabledOrdinal := make([]int, len(m.modal.options))
+	enabledTotal := 0
+	for index, option := range m.modal.options {
+		if option.Disabled {
+			continue
+		}
+		enabledTotal++
+		enabledOrdinal[index] = enabledTotal
+	}
+	numberWidth := len(strconv.Itoa(max(enabledTotal, 1)))
+	selectionLabel := func(option ModalOption) string {
+		label := option.Label
+		if strings.TrimSpace(option.DisabledReason) != "" {
+			label += " (disabled)"
+		}
+		return label
+	}
+	end := min(start+visible, len(m.modal.options))
+	nameWidth := 0
+	for index := start; index < end; index++ {
+		nameWidth = max(nameWidth, codextui.DisplayWidth(selectionLabel(m.modal.options[index])))
+	}
+	rows := 0
+	for index := start; index < end; index++ {
+		option := m.modal.options[index]
+		prefix := codextui.SelectionPrefix(index == m.modal.selected) + strings.Repeat(" ", numberWidth+2)
+		if ordinal := enabledOrdinal[index]; ordinal > 0 {
+			prefix = codextui.SelectionPrefix(index == m.modal.selected) + strconv.Itoa(ordinal) + ". "
+		}
+		check := ""
+		if m.modal.statusLineSetup != nil || m.modal.terminalTitleSetup != nil {
+			check = "[ ] "
+			if setupOptionSelected(m.modal, option.ID) {
+				check = "[x] "
+			}
+		}
+		label := selectionLabel(option)
+		line := m.modalOptionIndent() + prefix + check + label
+		description := option.Description
+		if option.DisabledReason != "" {
+			reason := strings.TrimSpace(option.DisabledReason)
+			if description != "" {
+				description += " (disabled: " + reason + ")"
+			} else {
+				description = "disabled: " + reason
+			}
+		}
+		if description == "" || strings.Contains(description, "\n") {
+			rows += max(modalLineCount(description), 1)
+			continue
+		}
+		gap := max(nameWidth-codextui.DisplayWidth(label), 0) + 2
+		descStart := codextui.DisplayWidth(line) + gap
+		rows += len(codextui.WrapLines([]string{description}, codextui.WrapOptions{
+			Width:      max(m.width-descStart, 8),
+			BreakWords: true,
+		}))
+	}
+	return rows
 }
 
 func (m *Model) renderSessionPickerModal() string {

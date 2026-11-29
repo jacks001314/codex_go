@@ -56,6 +56,7 @@ type execMultiAgentTools struct {
 	rootHint                  *string
 	subagentHint              *string
 	disableNativeTools        bool
+	multiAgentModeHint        *string
 	usageHintText             *string
 	// toolOverrides carries the model catalog's per-tool Multi-Agent V2
 	// overrides (Rust #46505).
@@ -185,6 +186,9 @@ func execThreadSource(req *Request) string {
 // embedded TUI and goal runtime override the trigger (Request.TurnTrigger).
 func execTurnTrigger(req *Request) string {
 	if req != nil {
+		if req.OmitTurnTrigger {
+			return ""
+		}
 		if trigger := strings.TrimSpace(req.TurnTrigger); trigger != "" {
 			return trigger
 		}
@@ -320,6 +324,7 @@ func (r *Runner) multiAgentToolsForRun(ctx context.Context, req *Request, cfg *c
 		options.exposeSpawnModelOverrides = v2Config.ExposeSpawnAgentModelOverrides
 		options.omitUpdatePlan = !cfg.UpdatePlanEnabled()
 		options.disableNativeTools = v2Config.DisableNativeTools
+		options.multiAgentModeHint = v2Config.MultiAgentModeHintText
 		options.rootHint = v2Config.RootAgentUsageHintText
 		options.subagentHint = v2Config.SubagentUsageHintText
 		options.usageHintText = v2Config.UsageHintText
@@ -472,6 +477,35 @@ func execMultiAgentV2UsageHint(req *Request, options *execMultiAgentTools) strin
 		SubagentUsageHintText:          options.subagentHint,
 		OmitBundledRole:                options.disableNativeTools,
 	})
+}
+
+func execMultiAgentV2ModeHint(reasoningEffort string, info *model.ModelInfo, options *execMultiAgentTools) string {
+	if options == nil || options.version != agent.VersionV2 {
+		return ""
+	}
+	if hint := options.multiAgentModeHint; hint != nil {
+		return strings.TrimSpace(*hint)
+	}
+	proactive := strings.EqualFold(strings.TrimSpace(reasoningEffort), "ultra")
+	var mode *model.MultiAgentModeMessages
+	if !options.disableNativeTools && info != nil && info.ModelMessages != nil && info.ModelMessages.MultiAgent != nil {
+		mode = info.ModelMessages.MultiAgent.Mode
+	}
+	if mode != nil {
+		if mode.HintText != nil {
+			return strings.TrimSpace(*mode.HintText)
+		}
+		if proactive && mode.Proactive != nil {
+			return strings.TrimSpace(*mode.Proactive)
+		}
+		if !proactive && mode.Explicit != nil {
+			return strings.TrimSpace(*mode.Explicit)
+		}
+	}
+	if proactive {
+		return agent.MultiAgentV2ProactiveModeHint
+	}
+	return agent.MultiAgentV2ExplicitRequestOnlyModeHint
 }
 
 func closeExecMultiAgentTools(options *execMultiAgentTools) {

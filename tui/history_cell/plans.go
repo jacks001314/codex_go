@@ -75,10 +75,11 @@ func (c PlanUpdateCell) RawLines() []string {
 }
 
 type ProposedPlanCell struct {
-	PlanMarkdown string
+	PlanMarkdown   string
+	renderMarkdown bool
 	// ThemeID and CWD select the themed Markdown renderer. When ThemeID is set
-	// the plan renders as Markdown on the shaded plan surface (Rust #54315);
-	// otherwise the cell keeps the plain fallback.
+	// it selects the configured style; an empty ThemeID still uses the default
+	// Markdown style. The plain constructor keeps the raw fallback.
 	ThemeID string
 	CWD     string
 }
@@ -90,7 +91,7 @@ func NewProposedPlan(planMarkdown string) ProposedPlanCell {
 // NewProposedPlanWithTheme builds a proposed-plan cell that renders its
 // Markdown through the TUI theme inside the shaded plan surface.
 func NewProposedPlanWithTheme(planMarkdown string, themeID string, cwd string) ProposedPlanCell {
-	return ProposedPlanCell{PlanMarkdown: planMarkdown, ThemeID: strings.TrimSpace(themeID), CWD: cwd}
+	return ProposedPlanCell{PlanMarkdown: planMarkdown, renderMarkdown: true, ThemeID: strings.TrimSpace(themeID), CWD: cwd}
 }
 
 func (c ProposedPlanCell) DisplayLines(width int) []string {
@@ -122,7 +123,7 @@ func (c ProposedPlanCell) DisplayLines(width int) []string {
 // bullet like Rust's ProposedPlanCell. It reports false when the themed
 // renderer is unavailable so the caller keeps the plain fallback.
 func (c ProposedPlanCell) renderedBody(width int) ([]string, bool) {
-	if strings.TrimSpace(c.ThemeID) == "" || strings.TrimSpace(c.PlanMarkdown) == "" {
+	if !c.renderMarkdown || strings.TrimSpace(c.PlanMarkdown) == "" {
 		return nil, false
 	}
 	rendered, err := markdown.RenderProposedPlanWithThemeCwd(c.PlanMarkdown, max(width-4, 1), c.ThemeID, c.CWD)

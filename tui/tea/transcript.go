@@ -575,6 +575,17 @@ func (t *TranscriptComponent) finishAssistantPreambleBeforeTool(state *codextui.
 	t.activeAssistantDeltaTurnID = ""
 }
 
+// finishAssistantStream closes the live reply identity at a terminal turn
+// boundary. Final item completion can arrive before turn completion, so it
+// must keep the identity until the turn itself settles.
+func (t *TranscriptComponent) finishAssistantStream() {
+	if t == nil {
+		return
+	}
+	t.activeAssistantDeltaItemID = ""
+	t.activeAssistantDeltaTurnID = ""
+}
+
 func interruptedAgentMessageKey(turnID string, itemID string) string {
 	turnID = strings.TrimSpace(turnID)
 	itemID = strings.TrimSpace(itemID)

@@ -91,11 +91,16 @@ func (m *Model) followControlLabel(width int) string {
 	return ""
 }
 
-// composerTipLine returns the contextual discovery tip painted in an unused
-// composer-gap row (Rust app/composer_hints.rs, #46739). It changes with the
-// conversation state, never on a timer, and honors tui.show_tooltips.
+// composerTipLine returns the usage notice painted in an unused composer-gap
+// row (Rust app/composer_hints.rs). Ordinary discovery tips belong to retained
+// turn/startup content; the owned transcript gap is reserved for a real quota
+// warning or navigation/copy feedback.
 func (m *Model) composerTipLine() string {
-	if m == nil || !m.showTooltips || !m.composerIsEmpty() || len(m.attachments) > 0 || m.isTaskRunning() {
+	// Composer-gap tips are an owned-screen affordance. In terminal transcript
+	// mode the gap is retained scrollback, so repainting a contextual hint there
+	// leaves duplicate or partially overwritten rows instead of Rust's stable
+	// inline transcript.
+	if m == nil || !m.ownedScreen || !m.showTooltips || !m.composerIsEmpty() || len(m.attachments) > 0 || m.isTaskRunning() {
 		return ""
 	}
 	if m.modal != nil || m.overlay != nil || m.shortcutOverlay || m.warningsView != nil ||
@@ -105,29 +110,11 @@ func (m *Model) composerTipLine() string {
 	if m.backtrack.Primed || m.backtrack.OverlayPreviewActive || !m.transcript.AtBottom() {
 		return ""
 	}
-	count := 0
-	if m.State != nil {
-		for _, message := range m.State.Messages {
-			if message.Role == codextui.RoleUser {
-				count++
-			}
-		}
+	if !m.usageNoticeApplies() {
+		return ""
 	}
-	if count == 0 {
-		return "Tip: @ mentions files, skills, and plugins"
-	}
-	switch count % 3 {
-	case 0:
-		return "Tip: drag to select text · " + displayKeyBinding("ctrl-c") + " copies"
-	case 1:
-		bindings, _, _ := codextui.ResolvedKeymapBindings(m.keymapConfig, "global", "find_transcript")
-		if len(bindings) == 0 {
-			return ""
-		}
-		return "Tip: " + displayKeyBinding(bindings[0]) + " searches this conversation"
-	default:
-		return "Tip: /copy copies the last response"
-	}
+	notice, _ := m.usageNoticeLine(max(m.width-2, 1))
+	return notice
 }
 
 // renderComposerTip paints the tip right-aligned in the gap row above the

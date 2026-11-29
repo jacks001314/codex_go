@@ -36,7 +36,7 @@ func TestCommandPopupServiceTierCommandUsesCatalogNameAndDescription(t *testing.
 		[]ServiceTierCommand{{
 			ID:          "priority",
 			Name:        "fast",
-			Description: "Fastest inference with increased plan usage",
+			Description: "1.5x speed, increased usage",
 		}},
 	)
 	popup.OnComposerTextChange("/fa")
@@ -45,7 +45,7 @@ func TestCommandPopupServiceTierCommandUsesCatalogNameAndDescription(t *testing.
 	if !ok || selected.Kind != SlashCommandItemServiceTier || selected.Name != "fast" {
 		t.Fatalf("selected = %#v ok=%v, want service tier fast", selected, ok)
 	}
-	if selected.Description != "Fastest inference with increased plan usage" {
+	if selected.Description != "1.5x speed, increased usage" {
 		t.Fatalf("description = %q", selected.Description)
 	}
 }

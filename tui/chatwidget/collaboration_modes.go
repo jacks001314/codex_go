@@ -35,9 +35,9 @@ var collaborationModePlanInstructions string
 
 func CollaborationModeInstructions(kind CollaborationModeKind) string {
 	if NormalizeCollaborationModeKind(string(kind)) == CollaborationModeKindPlan {
-		return strings.TrimSpace(collaborationModePlanInstructions)
+		return collaborationModePlanInstructions
 	}
-	return strings.TrimSpace(collaborationModeDefaultInstructions)
+	return collaborationModeDefaultInstructions
 }
 
 // DefaultInstructions returns the Default-mode developer instructions
@@ -353,9 +353,8 @@ func cloneCollaborationModeKindPtr(value *CollaborationModeKind) *CollaborationM
 }
 
 func stringPtrIfTrimmedNotEmptyChatwidget(value string) *string {
-	trimmed := strings.TrimSpace(value)
-	if trimmed == "" {
+	if strings.TrimSpace(value) == "" {
 		return nil
 	}
-	return &trimmed
+	return &value
 }

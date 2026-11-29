@@ -13,7 +13,7 @@ import (
 	"codex_go/tui/keymsg"
 )
 
-// Rust parity: codex-rs/tui/src/chatwidget/status_surfaces.rs (through #54114).
+// Rust parity: codex-rs/tui/src/chatwidget/status_surfaces.rs (through #64221).
 //
 // The program status reports the displayed thread's actual state independently
 // of terminal-title settings. Replays never produce an unseen result, and a
@@ -76,8 +76,7 @@ func (m *Model) desiredProgramStatus() codextui.ProgramStatus {
 	if kind, ok := m.programStatusBlockedKind(); ok {
 		return codextui.BlockedProgramStatus(kind)
 	}
-	if m.isTaskRunning() ||
-		m.isUserTurnPendingOrRunning() ||
+	if m.isUserTurnPendingOrRunning() ||
 		len(m.pendingSteers) > 0 ||
 		(m.programStatusAfterTurn.State == codextui.ProgramStatusDone && m.goalIsActive()) {
 		return codextui.ProgramStatus{State: codextui.ProgramStatusWorking}

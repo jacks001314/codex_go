@@ -43,6 +43,7 @@ import (
 	codextui "codex_go/tui"
 	bottompane "codex_go/tui/bottom_pane"
 	chatwidget "codex_go/tui/chatwidget"
+	"codex_go/tui/history_cell"
 	idecontext "codex_go/tui/ide_context"
 	codextea "codex_go/tui/tea"
 	"codex_go/turn"
@@ -55,6 +56,37 @@ func useLocalExecRunner(t *testing.T) {
 	t.Cleanup(func() {
 		newCodexExecRunner = previous
 	})
+}
+
+func TestInteractiveCollaborationModePayloadIncludesDefaultInstructionsLikeRust(t *testing.T) {
+	mode := chatwidget.NewCollaborationMode(chatwidget.CollaborationModeKindDefault, "gpt-5.6-sol", "medium", "")
+	payload := interactiveCollaborationModePayload(&mode)
+	settings, ok := payload["settings"].(map[string]any)
+	if !ok {
+		t.Fatalf("settings = %#v", payload["settings"])
+	}
+	if settings["model"] != "gpt-5.6-sol" || settings["reasoning_effort"] != "medium" ||
+		settings["developer_instructions"] != appserver.CollaborationModeDefaultInstructions() {
+		t.Fatalf("default collaboration mode payload = %#v", payload)
+	}
+}
+
+func TestInteractiveCollaborationModeInstructionsPreserveFragmentBytesLikeRust(t *testing.T) {
+	instructions := "collaborate with the user\n"
+	mode := chatwidget.NewCollaborationMode(chatwidget.CollaborationModeKindDefault, "gpt-5.6-sol", "medium", instructions)
+	if got := interactiveCollaborationModeInstructions(&mode); got != "<collaboration_mode>"+instructions+"</collaboration_mode>" {
+		t.Fatalf("interactiveCollaborationModeInstructions() = %q", got)
+	}
+	payload := interactiveCollaborationModePayload(&mode)
+	settings, _ := payload["settings"].(map[string]any)
+	if got := settings["developer_instructions"]; got != instructions {
+		t.Fatalf("developer_instructions = %q, want %q", got, instructions)
+	}
+	fallback := chatwidget.NewCollaborationMode(chatwidget.CollaborationModeKindDefault, "gpt-5.6-sol", "medium", "")
+	wantFallback := "<collaboration_mode>" + appserver.CollaborationModeDefaultInstructions() + "</collaboration_mode>"
+	if got := interactiveCollaborationModeInstructions(&fallback); got != wantFallback {
+		t.Fatalf("default fallback instructions = %q, want %q", got, wantFallback)
+	}
 }
 
 // useEmbeddedLaunch pins the shared background server off for tests that
@@ -1106,6 +1138,9 @@ func TestInteractiveStartLocalTUIThreadReservesDisplayedSession(t *testing.T) {
 	if record.Metadata.Model != state.Model || record.Metadata.CWD != state.CWD || record.Metadata.Source != string(appserver.SessionSourceCli) || state.ThreadID != threadID {
 		t.Fatalf("reserved session = record %#v state thread %q", record.Metadata, state.ThreadID)
 	}
+	if record.Metadata.HistoryMode != string(appserver.ThreadHistoryPaginated) {
+		t.Fatalf("reserved session history mode = %q, want paginated", record.Metadata.HistoryMode)
+	}
 	if card := state.RenderStatusCardWidth(100); !strings.Contains(card, "Session:") || !strings.Contains(card, threadID) {
 		t.Fatalf("status card missing reserved session:\n%s", card)
 	}
@@ -1390,7 +1425,8 @@ func TestInteractiveTurnCommandUsesPlanModeReasoningOverride(t *testing.T) {
 		t.Fatalf("captured collaboration mode = %#v", captured.CollaborationMode)
 	}
 	settings, _ := captured.CollaborationMode["settings"].(map[string]any)
-	if settings["reasoning_effort"] != "high" || !strings.Contains(captured.AdditionalInstructions, "# Plan Mode (Conversational)") || !strings.Contains(captured.AdditionalInstructions, "## Finalization rule") {
+	planInstructions := stringFromAny(settings["developer_instructions"])
+	if settings["reasoning_effort"] != "high" || !strings.Contains(planInstructions, "# Plan Mode (Conversational)") || !strings.Contains(planInstructions, "## Finalization rule") || strings.TrimSpace(captured.AdditionalInstructions) != "" {
 		t.Fatalf("captured plan settings=%#v instructions=%q", settings, captured.AdditionalInstructions)
 	}
 	if state.ReasoningEffort != "medium" {
@@ -1699,17 +1735,23 @@ func TestInteractiveLocalSkillContextInjectsExplicitRepoSkill(t *testing.T) {
 	}
 
 	request := codextea.SubmitRequest{Prompt: "$repo-helper"}
-	instructions, inputItems, err := interactiveLocalSkillContextForRequest(&cli.RootOptions{}, request, interactiveSubmitInputs(request), cwd)
+	instructions, snapshotBody, inputItems, pluginsAvailable, err := interactiveLocalSkillContextForRequest(&cli.RootOptions{}, request, interactiveSubmitInputs(request), cwd)
 	if err != nil {
 		t.Fatalf("interactiveLocalSkillContextForRequest() error = %v", err)
 	}
-	for _, want := range []string{promptctx.SkillsInstructionsOpenTag, "repo-helper", "Repo helper", "### How to use skills", "must read its `SKILL.md` completely"} {
+	if pluginsAvailable {
+		t.Fatal("repo-only skill unexpectedly reports plugin availability")
+	}
+	for _, want := range []string{promptctx.SkillsInstructionsOpenTag, "repo-helper", "Repo helper", "### How to use skills", "read its `SKILL.md` completely"} {
 		if !strings.Contains(instructions, want) {
 			t.Fatalf("instructions missing %q:\n%s", want, instructions)
 		}
 	}
 	if strings.Contains(instructions, "hidden-skill") {
 		t.Fatalf("instructions missing repo skill:\n%s", instructions)
+	}
+	if !strings.HasPrefix(snapshotBody, "\n## Skills\n") || strings.Contains(snapshotBody, promptctx.SkillsInstructionsOpenTag) || strings.Contains(snapshotBody, promptctx.SkillsInstructionsCloseTag) {
+		t.Fatalf("host skills snapshot body = %q", snapshotBody)
 	}
 	if len(inputItems) != 1 {
 		t.Fatalf("inputItems = %#v", inputItems)
@@ -1718,6 +1760,98 @@ func TestInteractiveLocalSkillContextInjectsExplicitRepoSkill(t *testing.T) {
 		!interactiveInputItemContainsText(inputItems[0], "Use repo context.") ||
 		!interactiveInputItemContainsText(inputItems[0], skillPath) {
 		t.Fatalf("skill input item = %#v", inputItems[0])
+	}
+}
+
+func TestInteractiveLocalSkillContextIncludesPluginSkillsWithHostAliases(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	cwd := t.TempDir()
+	pluginRoot := filepath.Join(t.TempDir(), "plugins", "cache", "marketplace-with-a-long-name", "documents", "26.1123.11515")
+	skillsRoot := filepath.Join(pluginRoot, "skills")
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		dir := filepath.Join(skillsRoot, name)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s) error = %v", name, err)
+		}
+		contents := fmt.Sprintf("---\nname: %s\ndescription: %s helper\n---\nUse %s.\n", name, name, name)
+		if err := os.WriteFile(filepath.Join(dir, appserver.SkillFilename), []byte(contents), 0o600); err != nil {
+			t.Fatalf("WriteFile(%s) error = %v", name, err)
+		}
+	}
+
+	instructions, _, _, pluginsAvailable, err := interactiveLocalSkillContextForRequestWithPluginRoots(
+		&cli.RootOptions{}, codextea.SubmitRequest{}, nil, cwd,
+		[]plugin.EnabledSkillRoot{{
+			PluginID:        "documents@marketplace",
+			PluginNamespace: "documents",
+			Root:            skillsRoot,
+		}}, true,
+	)
+	if err != nil {
+		t.Fatalf("interactiveLocalSkillContextForRequestWithPluginRoots() error = %v", err)
+	}
+	if !pluginsAvailable {
+		t.Fatal("plugin skills did not report plugin availability")
+	}
+	for _, want := range []string{"### Skill roots", "documents:alpha", "documents:beta", "documents:gamma", "(file: r"} {
+		if !strings.Contains(instructions, want) {
+			t.Fatalf("instructions missing %q:\n%s", want, instructions)
+		}
+	}
+	absoluteSkillPrefix := "(file: " + strings.ReplaceAll(skillsRoot, "\\", "/") + "/"
+	if strings.Contains(instructions, absoluteSkillPrefix) {
+		t.Fatalf("plugin skill locators were not aliased:\n%s", instructions)
+	}
+	systemAlias := "- `r0` = `" + strings.ReplaceAll(filepath.Join(os.Getenv("CODEX_HOME"), "skills", ".system"), "\\", "/") + "`"
+	if !strings.Contains(instructions, systemAlias) {
+		t.Fatalf("system root was not assigned the first alias %q:\n%s", systemAlias, instructions)
+	}
+
+	withoutUsage, _, _, _, err := interactiveLocalSkillContextForRequestWithPluginRoots(
+		&cli.RootOptions{}, codextea.SubmitRequest{}, nil, cwd,
+		[]plugin.EnabledSkillRoot{{PluginID: "documents@marketplace", PluginNamespace: "documents", Root: skillsRoot}}, false,
+	)
+	if err != nil {
+		t.Fatalf("interactiveLocalSkillContextForRequestWithPluginRoots(without usage) error = %v", err)
+	}
+	if strings.Contains(withoutUsage, "### How to use skills") {
+		t.Fatalf("model-disabled usage instructions were still rendered:\n%s", withoutUsage)
+	}
+}
+
+func TestInteractivePluginServiceReloadsManagedMarketplaceAfterPolicy(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	marketplaceRoot := filepath.Join(t.TempDir(), "managed-marketplace")
+	pluginRoot := filepath.Join(marketplaceRoot, "plugins", "documents")
+	skillDir := filepath.Join(pluginRoot, "skills", "documents")
+	if err := os.MkdirAll(filepath.Join(marketplaceRoot, ".agents", "plugins"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(marketplace) error = %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(pluginRoot, ".codex-plugin"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(plugin) error = %v", err)
+	}
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll(skill) error = %v", err)
+	}
+	marketplace := `{"name":"managed-test","plugins":[{"name":"documents","source":{"source":"local","path":"./plugins/documents"}}]}`
+	if err := os.WriteFile(filepath.Join(marketplaceRoot, ".agents", "plugins", "marketplace.json"), []byte(marketplace), 0o600); err != nil {
+		t.Fatalf("WriteFile(marketplace) error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginRoot, ".codex-plugin", "plugin.json"), []byte(`{"name":"documents","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatalf("WriteFile(plugin) error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, appserver.SkillFilename), []byte("---\nname: documents\ndescription: Document helper\n---\nUse documents.\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile(skill) error = %v", err)
+	}
+	configBody := fmt.Sprintf("[marketplaces.managed-test]\nsource_type = \"local\"\nsource = %q\n\n[plugins.\"documents@managed-test\"]\nenabled = true\n", filepath.ToSlash(marketplaceRoot))
+	if err := os.WriteFile(config.ConfigPath(home), []byte(configBody), 0o600); err != nil {
+		t.Fatalf("WriteFile(config) error = %v", err)
+	}
+
+	roots := interactivePluginService().EnabledSkillRoots()
+	if len(roots) != 1 || roots[0].PluginID != "documents@managed-test" || filepath.Clean(roots[0].Root) != filepath.Clean(filepath.Join(pluginRoot, "skills")) {
+		t.Fatalf("EnabledSkillRoots() = %#v", roots)
 	}
 }
 
@@ -1786,8 +1920,8 @@ func TestInteractiveTurnCommandInterruptCancelsRunningContext(t *testing.T) {
 	for message := range stream.Messages {
 		if interrupted, ok := message.(codextea.TurnInterruptedMsg); ok {
 			sawInterrupted = true
-			if !errors.Is(interrupted.Err, context.Canceled) {
-				t.Fatalf("stream interrupt err = %v, want canceled", interrupted.Err)
+			if interrupted.Err != nil {
+				t.Fatalf("stream interrupt err = %v, want neutral interruption", interrupted.Err)
 			}
 		}
 	}
@@ -1868,7 +2002,7 @@ func TestInteractiveStreamEventWriterMapsProposedPlanLifecycle(t *testing.T) {
 
 func TestInteractiveApprovalBrokerApprovesAndCachesSession(t *testing.T) {
 	broker := newInteractiveApprovalBroker()
-	sent := make(chan bubbletea.Msg, 1)
+	sent := make(chan bubbletea.Msg, 2)
 	result := make(chan struct {
 		decision tool.ShellApprovalDecision
 		err      error
@@ -1896,7 +2030,11 @@ func TestInteractiveApprovalBrokerApprovesAndCachesSession(t *testing.T) {
 	if !ok {
 		t.Fatalf("message = %T, want ApprovalRequestMsg", message)
 	}
-	if approval.ID == "" || !strings.Contains(approval.Body, "needs network") || approval.Command != "go test ./..." {
+	if approval.ID == "" || approval.Title != "Would you like to run the following command?" ||
+		!strings.Contains(approval.Body, "Environment: local") ||
+		!strings.Contains(approval.Body, "Reason: command requested escalated sandbox permissions") ||
+		strings.Contains(approval.Body, "needs network") || strings.Contains(approval.Body, `D:\repo`) ||
+		strings.Contains(approval.Body, "require_escalated") || approval.Command != "go test ./..." {
 		t.Fatalf("approval message = %#v", approval)
 	}
 	broker.respond(codextea.ModalResponse{ID: approval.ID, Kind: codextea.ModalKindApproval, OptionID: "allow_session"})
@@ -1908,6 +2046,42 @@ func TestInteractiveApprovalBrokerApprovesAndCachesSession(t *testing.T) {
 	decision, err := callback(context.Background(), request)
 	if err != nil || !decision.Approved || !decision.AllowSession {
 		t.Fatalf("cached decision = %#v err=%v", decision, err)
+	}
+}
+
+func TestInteractiveApprovalBrokerReportsAllowOnceDecisionLikeRust(t *testing.T) {
+	broker := newInteractiveApprovalBroker()
+	sent := make(chan bubbletea.Msg, 2)
+	callback := broker.shellApprovalFuncForThread("thread-1", func(message bubbletea.Msg) {
+		sent <- message
+	})
+	result := make(chan tool.ShellApprovalDecision, 1)
+	go func() {
+		decision, _ := callback(context.Background(), &tool.ShellApprovalRequest{
+			Request:    &tool.ShellRequest{Command: []string{"Write-Output", "APPROVAL_TOOL_OK"}, HookCommand: "Write-Output APPROVAL_TOOL_OK"},
+			Invocation: &tool.Invocation{CallID: "call-approval"},
+		})
+		result <- decision
+	}()
+	message := (<-sent).(codextea.ApprovalRequestMsg)
+	broker.respond(codextea.ModalResponse{ID: message.ID, Kind: codextea.ModalKindApproval, OptionID: "allow_once"})
+	if decision := <-result; !decision.Approved || decision.AllowSession {
+		t.Fatalf("allow-once decision = %#v", decision)
+	}
+	var resolutionMessage bubbletea.Msg
+	select {
+	case resolutionMessage = <-sent:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for ApprovalDecisionMsg")
+	}
+	resolution, ok := resolutionMessage.(codextea.ApprovalDecisionMsg)
+	if !ok {
+		t.Fatalf("resolution = %T, want ApprovalDecisionMsg", resolution)
+	}
+	if resolution.ThreadID != "thread-1" || resolution.CallID != "call-approval" ||
+		resolution.CommandDisplay != "Write-Output APPROVAL_TOOL_OK" || resolution.Decision != historycell.ReviewApproved ||
+		!reflect.DeepEqual(resolution.Command, []string{"bash", "-lc", "Write-Output APPROVAL_TOOL_OK"}) {
+		t.Fatalf("resolution = %#v", resolution)
 	}
 }
 
@@ -1933,6 +2107,9 @@ func TestInteractiveApprovalBrokerSessionApprovalIsPerCommand(t *testing.T) {
 	if decision := <-firstResult; !decision.Approved {
 		t.Fatalf("first decision = %#v", decision)
 	}
+	if resolution, ok := (<-sent).(codextea.ApprovalDecisionMsg); !ok || resolution.Decision != historycell.ReviewApprovedForSession {
+		t.Fatalf("first resolution = %#v", resolution)
+	}
 
 	second := &tool.ShellApprovalRequest{Request: &tool.ShellRequest{
 		Command:            []string{"git", "push"},
@@ -1957,6 +2134,9 @@ func TestInteractiveApprovalBrokerSessionApprovalIsPerCommand(t *testing.T) {
 	}
 	if decision := <-secondResult; !decision.Approved {
 		t.Fatalf("second decision = %#v", decision)
+	}
+	if resolution, ok := (<-sent).(codextea.ApprovalDecisionMsg); !ok || resolution.Decision != historycell.ReviewApproved {
+		t.Fatalf("second resolution = %#v", resolution)
 	}
 }
 
@@ -1992,6 +2172,9 @@ func TestInteractiveApprovalBrokerOffersAndCachesCommandPrefix(t *testing.T) {
 	broker.respond(codextea.ModalResponse{ID: message.ID, Kind: codextea.ModalKindApproval, OptionID: "allow_prefix"})
 	if decision := <-result; !decision.Approved {
 		t.Fatalf("prefix decision = %#v", decision)
+	}
+	if resolution, ok := (<-sent).(codextea.ApprovalDecisionMsg); !ok || resolution.Decision != historycell.ReviewApprovedExecpolicyAmendment {
+		t.Fatalf("prefix resolution = %#v", resolution)
 	}
 
 	matching := &tool.ShellApprovalRequest{Request: &tool.ShellRequest{
@@ -2096,9 +2279,10 @@ func TestInteractiveApprovalBrokerAbortsTurnOnCancelLikeRust(t *testing.T) {
 	})
 	result := make(chan tool.ShellApprovalDecision, 1)
 	go func() {
-		decision, _ := callback(context.Background(), &tool.ShellApprovalRequest{Request: &tool.ShellRequest{
-			Command: []string{"git", "push"},
-		}})
+		decision, _ := callback(context.Background(), &tool.ShellApprovalRequest{
+			Request:    &tool.ShellRequest{Command: []string{"git", "push"}, HookCommand: "git push"},
+			Invocation: &tool.Invocation{CallID: "call-approval"},
+		})
 		result <- decision
 	}()
 	message := (<-sent).(codextea.ApprovalRequestMsg)
@@ -2108,6 +2292,15 @@ func TestInteractiveApprovalBrokerAbortsTurnOnCancelLikeRust(t *testing.T) {
 	}
 	if !reflect.DeepEqual(interrupted, []string{"thread-1"}) {
 		t.Fatalf("interrupted = %#v, want the requesting thread", interrupted)
+	}
+	resolution, ok := (<-sent).(codextea.ApprovalDecisionMsg)
+	if !ok {
+		t.Fatalf("resolution = %T, want ApprovalDecisionMsg", resolution)
+	}
+	if resolution.ThreadID != "thread-1" || resolution.CallID != "call-approval" ||
+		resolution.CommandDisplay != "git push" || resolution.Decision != historycell.ReviewAbort ||
+		!reflect.DeepEqual(resolution.Command, []string{"bash", "-lc", "git push"}) {
+		t.Fatalf("resolution = %#v", resolution)
 	}
 }
 
@@ -2262,6 +2455,83 @@ env = { INTERACTIVE_MCP_STARTUP_BLOCK_HELPER = "1" }
 	}
 	if !reflect.DeepEqual(expectedServers, []string{"slow"}) {
 		t.Fatalf("expected servers = %#v, want slow", expectedServers)
+	}
+}
+
+func TestInjectInteractiveNodeReplSplitsHostCuaLikeRust(t *testing.T) {
+	runtime := &mcp.RuntimeConfig{Servers: map[string]mcp.ServerRegistration{
+		"cua_repl": {
+			Name: "cua_repl",
+			Config: mcp.ServerConfig{
+				Command:       "cua-wrapper",
+				Enabled:       true,
+				EnabledTools:  []string{"js", "js_reset", "turn_ended"},
+				OmitToolsFrom: []string{"code_mode", "deferred"},
+				Env: map[string]string{
+					"CUA_REPL_NODE_REPL_PATH":  "node-repl-helper",
+					"NODE_REPL_TOOL_OVERRIDES": "{}",
+				},
+			},
+		},
+	}}
+	injectInteractiveNodeRepl(runtime, nil)
+	node, ok := runtime.Servers["node_repl"]
+	if !ok || !node.Config.Enabled || node.Config.Command != "node-repl-helper" {
+		t.Fatalf("node_repl = %#v, want enabled derived helper", node)
+	}
+	if node.Config.EnabledTools != nil || node.Config.OmitToolsFrom != nil {
+		t.Fatalf("node_repl inherited wrapper filters: %#v", node.Config)
+	}
+	cua := runtime.Servers["cua_repl"]
+	if cua.Config.Enabled || strings.TrimSpace(cua.Config.DisabledReason) == "" {
+		t.Fatalf("cua_repl = %#v, want retained disabled wrapper", cua)
+	}
+}
+
+func TestInjectInteractiveNodeReplRestoresHostRegistrationsAfterOverrideLikeRust(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	configBody := `
+[mcp_servers.cua_repl]
+command = "cua-wrapper"
+enabled = false
+
+[mcp_servers.node_repl]
+command = "node-repl-helper"
+enabled = true
+env = { NODE_REPL_TOOL_OVERRIDES = "{}" }
+`
+	if err := os.WriteFile(config.ConfigPath(home), []byte(configBody), 0o600); err != nil {
+		t.Fatalf("WriteFile config returned error: %v", err)
+	}
+	runtime := &mcp.RuntimeConfig{Servers: map[string]mcp.ServerRegistration{}}
+	injectInteractiveNodeRepl(runtime, &cli.RootOptions{ConfigOverrides: []string{"mcp_servers={}"}})
+
+	node, ok := runtime.Servers["node_repl"]
+	if !ok || !node.Config.Enabled || node.Config.Command != "node-repl-helper" || node.Source != "host" {
+		t.Fatalf("node_repl = %#v, want enabled host registration", node)
+	}
+	if node.Config.Env["NODE_REPL_TOOL_OVERRIDES"] != "{}" {
+		t.Fatalf("node_repl env = %#v, want complete host environment", node.Config.Env)
+	}
+	if got := strings.Join(node.Config.EnabledTools, ","); got != "js,js_add_node_module_dir,js_reset,turn_ended" {
+		t.Fatalf("node_repl enabled tools = %q, want Rust host inventory", got)
+	}
+	cua, ok := runtime.Servers["cua_repl"]
+	if !ok || cua.Config.Enabled || cua.Config.Command != "cua-wrapper" || cua.Source != "host" {
+		t.Fatalf("cua_repl = %#v, want disabled host registration", cua)
+	}
+}
+
+func TestDisabledInteractiveMCPStatusesPreservesHostWrapper(t *testing.T) {
+	statuses := []historycell.McpServerStatus{
+		{Name: "codex_tui"},
+		{Name: "cua_repl", Disabled: true, DisabledReason: "host wrapper"},
+		{Name: "node_repl"},
+	}
+	got := disabledInteractiveMCPStatuses(statuses)
+	if len(got) != 1 || got[0].Name != "cua_repl" || !got[0].Disabled {
+		t.Fatalf("disabled statuses = %#v, want only cua_repl", got)
 	}
 }
 

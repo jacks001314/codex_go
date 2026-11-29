@@ -80,6 +80,18 @@ func runLocalRunnerRequest(ctx context.Context, parsed *cli.Parsed, stdin io.Rea
 	if err != nil {
 		return err
 	}
+	loadedConfig, configErr := config.LoadEffectiveWithOptions(auth.DefaultCodexHome(), &config.EffectiveOptions{
+		RawOverrides:     append(append([]string(nil), parsed.Root.ConfigOverrides...), parsed.Exec.ConfigOverrides...),
+		EnableFeatures:   parsed.Root.EnableFeatures,
+		DisableFeatures:  parsed.Root.DisableFeatures,
+		CWD:              execProjectTrustCWD(parsed),
+		IgnoreUserConfig: parsed.Exec.IgnoreUserConfig,
+	})
+	if configErr != nil {
+		return configErr
+	}
+	statsigRuntime := startStatsigLaunch(ctx, loadedConfig, auth.DefaultCodexHome(), statsigLaunchExec)
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	_, err = runner.RunContext(ctx, &codexexec.Request{
 		Root: parsed.Root,
 		Exec: parsed.Exec,

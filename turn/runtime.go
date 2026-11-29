@@ -522,6 +522,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 					executedToolCalls.InvalidateWireInventoryLoss(original, bounded)
 				}
 			},
+			OnInputPrepared: request.OnInputPrepared,
 		})
 		sampling.CloseAt(r.now())
 		if err != nil {

@@ -927,6 +927,9 @@ func (e *codeModeExecExecutor) execute(ctx context.Context, invocation *Invocati
 		if AsFunctionCallError(remoteErr, &callErr) {
 			return nil, callErr
 		}
+		if errors.Is(remoteErr, context.Canceled) || errors.Is(remoteErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			return nil, remoteErr
+		}
 		return nil, Fatal(fmt.Sprintf("code-mode remote host unavailable: %v", remoteErr))
 	}
 	yieldTimeMS := e.defaultExecYieldTimeMS()
@@ -2522,6 +2525,9 @@ func (e *codeModeWaitExecutor) execute(ctx context.Context, invocation *Invocati
 		var callErr *FunctionCallError
 		if AsFunctionCallError(remoteErr, &callErr) {
 			return nil, callErr
+		}
+		if errors.Is(remoteErr, context.Canceled) || errors.Is(remoteErr, context.DeadlineExceeded) || ctx.Err() != nil {
+			return nil, remoteErr
 		}
 		return nil, Fatal(fmt.Sprintf("code-mode remote host unavailable: %v", remoteErr))
 	}

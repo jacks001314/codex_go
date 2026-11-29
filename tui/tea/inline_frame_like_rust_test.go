@@ -61,6 +61,47 @@ func TestInlineFrameKeepsLastTerminalRowFreeLikeRust(t *testing.T) {
 	}
 }
 
+// TestInlineFrameUsesNaturalContentHeightLikeRust mirrors App::render_chat_frame:
+// a terminal-owned chat asks the terminal for ChatWidget::desired_height rather
+// than stretching the transcript to the bottom of the physical screen. Growing
+// an otherwise identical terminal must therefore leave the frame at the same
+// natural height.
+func TestInlineFrameUsesNaturalContentHeightLikeRust(t *testing.T) {
+	short := inlineFrameModel(t, 120, 24, "never")
+	tall := inlineFrameModel(t, 120, 40, "never")
+
+	shortRows := frameRows(short.viewString())
+	tallRows := frameRows(tall.viewString())
+	if tallRows != shortRows {
+		t.Fatalf("inline frame rows changed with terminal height: 24-row terminal = %d, 40-row terminal = %d", shortRows, tallRows)
+	}
+	if tallRows >= tall.height-1 {
+		t.Fatalf("inline frame rows = %d, want natural content height below the %d-row terminal", tallRows, tall.height)
+	}
+}
+
+func TestInlineBottomPaneKeepsTopInsetLikeRust(t *testing.T) {
+	model := inlineFrameModel(t, 120, 40, "never")
+	model.composer.SetValue("/")
+	model.refreshSlashPopup()
+
+	view := model.viewString()
+	lines := strings.Split(view, "\n")
+	popupRow := -1
+	for row, line := range lines {
+		if strings.Contains(line, "/model") && strings.Contains(line, "choose what model") {
+			popupRow = row
+			break
+		}
+	}
+	if popupRow <= 0 {
+		t.Fatalf("slash popup row = %d, want it below the transcript:\n%s", popupRow, view)
+	}
+	if strings.TrimSpace(lines[popupRow-1]) != "" {
+		t.Fatalf("row above slash popup = %q, want the bottom pane's blank top inset", lines[popupRow-1])
+	}
+}
+
 // TestOwnedFrameStillFillsTerminalLikeRust keeps the alternate-screen layout
 // unchanged: an owned screen repaints from an absolute origin, so its frame is
 // allowed to use every terminal row.

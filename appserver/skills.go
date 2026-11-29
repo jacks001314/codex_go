@@ -250,13 +250,14 @@ type ConfigEntry struct {
 }
 
 type SkillsRoot struct {
-	Path           string
-	Scope          string
-	PluginID       string
-	RemotePluginID string
-	PluginRoot     string
-	AgentPlugin    bool
-	CWDs           []string
+	Path            string
+	Scope           string
+	PluginID        string
+	PluginNamespace string
+	RemotePluginID  string
+	PluginRoot      string
+	AgentPlugin     bool
+	CWDs            []string
 	// FileSystem overrides the service accessor for this root (Rust #59279
 	// HostSkillRoot::repository uses the turn authority, host roots keep host).
 	FileSystem SkillFileSystem
@@ -266,6 +267,7 @@ type SkillsServiceOptions struct {
 	Roots                []string
 	FileSystem           SkillFileSystem
 	RootSpecs            []SkillsRoot
+	PluginRootSpecs      []SkillsRoot
 	Config               *config.ConfigService
 	CodexHome            string
 	HomeDir              string
@@ -398,6 +400,9 @@ func NewSkillsServiceWithOptions(options *SkillsServiceOptions) *SkillsService {
 		roots = append(roots, defaultSkillsRoots(options.CodexHome, options.HomeDir, bundledRoot, bundledEnabled)...)
 		roots = append(roots, skillsRootsFromConfigLayers(options.Config)...)
 	}
+	// Rust resolves configured roots, then enabled plugin roots, then repository
+	// roots. The stable discovery sort below puts system/configured roots first.
+	roots = append(roots, options.PluginRootSpecs...)
 	watchInterval := options.WatchInterval
 	if watchInterval <= 0 {
 		watchInterval = 10 * time.Second
@@ -454,7 +459,7 @@ func (s *SkillsService) List(params *SkillsListParams) (*SkillsListResponse, err
 	roots = append(roots, skillsRootsFromPaths(s.extraRoots, "user")...)
 	roots = append(roots, skillsRootsForCWDs(params.CWDs)...)
 	sort.SliceStable(roots, func(i int, j int) bool {
-		return skillScopeRank(roots[i].Scope) < skillScopeRank(roots[j].Scope)
+		return skillRootDiscoveryRank(roots[i].Scope) < skillRootDiscoveryRank(roots[j].Scope)
 	})
 	roots = dedupeSkillsRoots(roots)
 	if !params.ForceReload {
@@ -470,9 +475,28 @@ func (s *SkillsService) List(params *SkillsListParams) (*SkillsListResponse, err
 		if err != nil {
 			return nil, err
 		}
+		for i := range found {
+			prefixPluginSkillNames(&found[i], root.PluginNamespace)
+		}
 		setSkillRootOrder(found, rootOrder)
 		entries = append(entries, found...)
 		skillErrors = append(skillErrors, foundErrors...)
+	}
+	nextRootOrder := 0
+	rootOrderByScope := map[string]int{}
+	for _, scope := range []string{"system", "admin", "user", "local", "plugin", "repo"} {
+		for i := range entries {
+			if strings.EqualFold(entries[i].Scope, scope) {
+				key := canonicalSkillRootForIdentity(entries[i].Root)
+				order, ok := rootOrderByScope[key]
+				if !ok {
+					order = nextRootOrder
+					nextRootOrder++
+					rootOrderByScope[key] = order
+				}
+				setSkillEntryRootOrder(&entries[i], order)
+			}
+		}
 	}
 	entries = dedupeSkillsByPath(entries)
 	entries = applyConfig(entries, configEntries)
@@ -491,10 +515,17 @@ func (s *SkillsService) List(params *SkillsListParams) (*SkillsListResponse, err
 
 func setSkillRootOrder(entries []SkillsListEntry, order int) {
 	for i := range entries {
-		entries[i].RootOrder = order
-		entries[i].HasRootOrder = true
-		setSkillRootOrder(entries[i].Skills, order)
+		setSkillEntryRootOrder(&entries[i], order)
 	}
+}
+
+func setSkillEntryRootOrder(entry *SkillsListEntry, order int) {
+	if entry == nil {
+		return
+	}
+	entry.RootOrder = order
+	entry.HasRootOrder = true
+	setSkillRootOrder(entry.Skills, order)
 }
 
 func (s *SkillsService) ClearCache() {
@@ -562,7 +593,7 @@ func (s *SkillsService) WatchCWDs(cwds []string) {
 	s.mu.Unlock()
 	roots = append(roots, skillsRootsForCWDs(cwds)...)
 	sort.SliceStable(roots, func(i int, j int) bool {
-		return skillScopeRank(roots[i].Scope) < skillScopeRank(roots[j].Scope)
+		return skillRootDiscoveryRank(roots[i].Scope) < skillRootDiscoveryRank(roots[j].Scope)
 	})
 	s.registerWatchedRoots(dedupeSkillsRoots(roots))
 }
@@ -1471,6 +1502,21 @@ func skillScopeRank(scope string) int {
 		return 3
 	default:
 		return 1
+	}
+}
+
+func skillRootDiscoveryRank(scope string) int {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "system":
+		return 0
+	case "repo", "repository", "project":
+		return 1
+	case "admin", "user", "local":
+		return 2
+	case "plugin":
+		return 3
+	default:
+		return 4
 	}
 }
 

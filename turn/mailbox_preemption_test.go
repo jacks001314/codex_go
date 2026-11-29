@@ -613,6 +613,41 @@ func TestAgentLoopDefersQueueOnlyMailAfterDrainedFinalAnswerLikeRust(t *testing.
 	}
 }
 
+// A drained Responses Lite response that retained the final answer still
+// reaches Rust's TurnCompletionHooks::finish boundary. Stop/SubagentStop must
+// therefore run before the turn accepts that drained answer.
+func TestAgentLoopRunsCompletionHookAfterDrainedFinalAnswerLikeRust(t *testing.T) {
+	mailbox := NewSteerMailbox()
+	agent := &drainedFinalAnswerLoopAgent{deliver: mailDuringResponse(t, mailbox)}
+	loop, executed := newMailboxPreemptionHarness(t, agent, mailbox, false)
+	var active []bool
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "answer now", Model: "gpt-test", ThreadID: "thread-drain-stop", TurnID: "turn-drain-stop",
+		CompletionHook: func(_ context.Context, hookCtx *CompletionHookContext) (*CompletionHookResult, error) {
+			active = append(active, hookCtx.StopHookActive)
+			if len(active) == 1 {
+				return &CompletionHookResult{Continue: []any{queuedUserMessage("continue after stop")}}, nil
+			}
+			return &CompletionHookResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if *executed != 0 {
+		t.Fatalf("buffered tool call executions = %d, want 0", *executed)
+	}
+	if len(active) != 2 || active[0] || !active[1] {
+		t.Fatalf("completion hook active values = %#v, want [false true]", active)
+	}
+	if len(agent.requests) != 2 || !inputItemsContainText(agent.requests[1].InputItems, "continue after stop") {
+		t.Fatalf("sampling requests = %#v, want stop continuation in request 2", agent.requests)
+	}
+	if result.Response == nil || result.Response.ResponseID != "resp-after-steer" {
+		t.Fatalf("result response = %#v, want response after stop continuation", result.Response)
+	}
+}
+
 // User steering received during the drain still reopens the current turn.
 func TestAgentLoopReopensDrainedFinalAnswerForUserSteeringLikeRust(t *testing.T) {
 	mailbox := NewSteerMailbox()

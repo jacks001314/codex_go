@@ -2792,6 +2792,11 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 	if request.ScopeToolResultsForInput != nil {
 		apiRequest.Input = request.ScopeToolResultsForInput(apiRequest.Input)
 	}
+	if request.OnInputPrepared != nil {
+		if err := request.OnInputPrepared(cloneAnySlice(apiRequest.Input)); err != nil {
+			return nil, err
+		}
+	}
 	if request.ToolResultsForInput != nil && r.connectorResultDestinationAllowed() {
 		apiRequest.ToolResults = request.ToolResultsForInput(apiRequest.Input, r.connectorResultAuthOwner())
 	}
@@ -3204,6 +3209,11 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequestWithToolResults(ctx contex
 		return nil, err
 	}
 	httpRequest.Header.Set("Content-Type", "application/json")
+	if request != nil {
+		if userAgent := strings.TrimSpace(request.UserAgent); userAgent != "" && validHTTPHeaderValue(userAgent) {
+			httpRequest.Header.Set("User-Agent", userAgent)
+		}
+	}
 	if strings.TrimSpace(accept) != "" {
 		httpRequest.Header.Set("Accept", accept)
 	}
@@ -4486,9 +4496,9 @@ func responsesLiteInputItems(inputItems []any, tools []any, instructions string,
 	// thread or the payload changes the IDs.
 	prefixItems := []any{responsesLiteAdditionalToolsItem(tools, threadID)}
 	if strings.TrimSpace(instructions) != "" {
-		fragment := contextfrag.BaseInstructionsFragment{Text: strings.TrimSpace(instructions)}
+		fragment := contextfrag.BaseInstructionsFragment{Text: instructions}
 		prefixItems = append(prefixItems, responsesInputMessage{
-			ID:   responsesLiteItemID("msg", []byte(strings.TrimSpace(instructions)), threadID),
+			ID:   responsesLiteItemID("msg", []byte(instructions), threadID),
 			Type: "message",
 			Role: fragment.Role(),
 			Content: []responsesInputContent{{
@@ -4513,8 +4523,7 @@ func responsesLiteInputItems(inputItems []any, tools []any, instructions string,
 // text, and the top-level instructions field is cleared. The returned
 // instruction string is always empty when the item was prepended.
 func prependResponsesBaseInstructions(inputItems []any, instructions string, threadID string) ([]any, string) {
-	instructions = strings.TrimSpace(instructions)
-	if instructions == "" {
+	if strings.TrimSpace(instructions) == "" {
 		return inputItems, instructions
 	}
 	fragment := contextfrag.BaseInstructionsFragment{Text: instructions}
@@ -4963,7 +4972,7 @@ func uniqueNonEmptyResponseValues(values ...string) []string {
 
 func responsesInstructions(request *AgentRequest) string {
 	if request != nil && strings.TrimSpace(request.Instructions) != "" {
-		return strings.TrimSpace(request.Instructions)
+		return request.Instructions
 	}
 	return BaseInstructions
 }

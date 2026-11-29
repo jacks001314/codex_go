@@ -16,6 +16,9 @@ import (
 type ThreadSettingsUpdatedMsg struct {
 	ThreadID string
 	Settings appserver.Settings
+	// Replay identifies a historical notification being reapplied while a
+	// thread is restored. Live app-server notifications leave it ReplayNone.
+	Replay chatwidget.ReplayKind
 }
 
 // applyThreadSettingsUpdated applies the active thread's settings to the TUI
@@ -34,7 +37,7 @@ func (m *Model) applyThreadSettingsUpdated(msg ThreadSettingsUpdatedMsg) bubblet
 	// pending named-profile selection.
 	m.pendingServerProfile = ""
 	previousCWD := strings.TrimSpace(m.sessionCWD)
-	m.applyThreadSettingsValues(msg.Settings)
+	m.applyThreadSettingsValuesWithReplay(msg.Settings, msg.Replay)
 	// Rust #55682: a covering settings update settles the permissions hold so
 	// queued prompts resume once the confirmed profile is in place.
 	cmd := m.settlePermissionPopup()
@@ -66,6 +69,10 @@ func (m *Model) applyReportedCollaborationMode(mode map[string]any) {
 }
 
 func (m *Model) applyThreadSettingsValues(settings appserver.Settings) {
+	m.applyThreadSettingsValuesWithReplay(settings, chatwidget.ReplayThreadSnapshot)
+}
+
+func (m *Model) applyThreadSettingsValuesWithReplay(settings appserver.Settings, replay chatwidget.ReplayKind) {
 	if m == nil || m.State == nil {
 		return
 	}
@@ -108,6 +115,7 @@ func (m *Model) applyThreadSettingsValues(settings appserver.Settings) {
 	if settings.Effort != nil {
 		effort = strings.TrimSpace(*settings.Effort)
 	}
+	m.applyActiveReasoningEffort(effort, replay)
 	if m.State.PlanMode {
 		m.State.PlanModeReasoningEffort = effort
 	} else {

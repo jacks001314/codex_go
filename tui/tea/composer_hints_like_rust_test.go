@@ -30,56 +30,28 @@ func composerGapTipText(t *testing.T, model *Model) string {
 	return ""
 }
 
-// containsNonComposerTip reports a startup or turn tip while ignoring the
-// contextual discovery tips added in #46739.
+// containsNonComposerTip reports a startup or turn tip.
 func containsNonComposerTip(view string) bool {
 	for _, line := range strings.Split(view, "\n") {
 		if !strings.Contains(line, "Tip: ") {
 			continue
 		}
-		switch {
-		case strings.Contains(line, "@ mentions files, skills, and plugins"):
-		case strings.Contains(line, "searches this conversation"):
-		case strings.Contains(line, "/copy copies the last response"):
-		case strings.Contains(line, "drag to select text"):
-		default:
-			return true
-		}
+		return true
 	}
 	return false
 }
 
-// TestComposerHintRotationLikeRust covers #46739's contextual composer tips.
-func TestComposerHintRotationLikeRust(t *testing.T) {
+// TestComposerGapOmitsDiscoveryTipsLikeRust covers Rust app/composer_hints.rs:
+// the owned gap has no generic rotating discovery hint.
+func TestComposerGapOmitsDiscoveryTipsLikeRust(t *testing.T) {
 	model := composerHintTestModel(t, 80, true)
-	if got := composerGapTipText(t, model); got != "Tip: @ mentions files, skills, and plugins" {
-		t.Fatalf("fresh tip = %q", got)
+	if got := composerGapTipText(t, model); got != "" {
+		t.Fatalf("fresh composer-gap tip = %q, want none", got)
 	}
 
 	model.State.AddMessage(codextui.RoleUser, "one")
-	if got := composerGapTipText(t, model); got != "Tip: f3 searches this conversation" {
-		t.Fatalf("one-prompt tip = %q", got)
-	}
-	model.State.AddMessage(codextui.RoleUser, "two")
-	if got := composerGapTipText(t, model); got != "Tip: /copy copies the last response" {
-		t.Fatalf("two-prompt tip = %q", got)
-	}
-	model.State.AddMessage(codextui.RoleUser, "three")
-	if got := composerGapTipText(t, model); got != "Tip: drag to select text · ctrl+c copies" {
-		t.Fatalf("three-prompt tip = %q", got)
-	}
-
-	// The tip is painted in the right side of the unused gap row.
-	view := utils.StripANSI(model.viewString())
-	line := ""
-	for _, candidate := range strings.Split(view, "\n") {
-		if strings.Contains(candidate, "Tip: ") {
-			line = candidate
-			break
-		}
-	}
-	if !strings.HasPrefix(line, " ") {
-		t.Fatalf("tip is not right-aligned in the gap row: %q", line)
+	if got := composerGapTipText(t, model); got != "" {
+		t.Fatalf("post-prompt composer-gap tip = %q, want none", got)
 	}
 }
 
@@ -103,5 +75,10 @@ func TestComposerHintYieldRulesLikeRust(t *testing.T) {
 	running.setStatus("running")
 	if got := composerGapTipText(t, running); got != "" {
 		t.Fatalf("running tip = %q, want none", got)
+	}
+	terminalTranscript := composerHintTestModel(t, 80, true)
+	terminalTranscript.ownedScreen = false
+	if got := composerGapTipText(t, terminalTranscript); got != "" {
+		t.Fatalf("terminal transcript tip = %q, want none", got)
 	}
 }

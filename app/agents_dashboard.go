@@ -951,6 +951,11 @@ type agentsDashboardRenameMsg struct {
 	err error
 }
 
+type agentsDashboardGroupsUpdatedMsg struct {
+	groups       *agentsoverview.WorkspaceGroups
+	subscription *agentsoverview.WorkspaceGroupSubscription
+}
+
 type agentsDashboardLifecycleMsg struct {
 	action   string
 	threadID string
@@ -978,18 +983,24 @@ type agentsDashboardModel struct {
 	pendingLifecycleArmed bool
 	// keymap resolves the dashboard's shortcut bindings (Rust resolves the
 	// command center's keys from the user's keymap).
-	keymap *codextui.KeymapConfig
+	keymap                *codextui.KeymapConfig
+	workspaceGroups       *agentsoverview.WorkspaceGroups
+	workspaceSubscription *agentsoverview.WorkspaceGroupSubscription
 }
 
 func newAgentsDashboardModel(ctx context.Context, source agentsDashboardSource, keymap *codextui.KeymapConfig, worktreesEnabled ...bool) *agentsDashboardModel {
+	groups := agentsoverview.NewWorkspaceGroups()
 	model := &agentsDashboardModel{
-		ctx:    ctx,
-		view:   agentsoverview.New(nil, "", true),
-		source: source,
-		keymap: keymap,
-		width:  100,
-		height: 24,
+		ctx:             ctx,
+		view:            agentsoverview.New(nil, "", true),
+		source:          source,
+		keymap:          keymap,
+		width:           100,
+		height:          24,
+		workspaceGroups: groups,
 	}
+	model.view.SetWorkspaceGroups(groups)
+	model.workspaceSubscription = groups.Subscribe()
 	// Rust #43279: linked checkouts of one repository group together when the
 	// worktrees feature is on and the session is local.
 	if len(worktreesEnabled) > 0 && worktreesEnabled[0] {
@@ -1001,8 +1012,39 @@ func newAgentsDashboardModel(ctx context.Context, source agentsDashboardSource, 
 	return model
 }
 
+// refreshWorkspaceGroups retries only completed/unavailable probes on a
+// Command Center opening. A blocked queued/in-flight path remains retained and
+// cannot be duplicated (Rust afe555b9d3 refresh_workspace_groups).
+func (m *agentsDashboardModel) refreshWorkspaceGroups() {
+	if m != nil && m.workspaceGroups != nil {
+		m.workspaceGroups.RetryCompleted()
+		m.view.RefreshWorkspaceGroups()
+	}
+}
+
 func (m *agentsDashboardModel) Init() bubbletea.Cmd {
 	return m.refreshCmd()
+}
+
+func (m *agentsDashboardModel) waitWorkspaceGroupsCmd() bubbletea.Cmd {
+	if m == nil || m.view == nil || m.workspaceSubscription == nil {
+		return nil
+	}
+	groups := m.workspaceGroups
+	subscription := m.workspaceSubscription
+	return func() bubbletea.Msg {
+		if !subscription.Wait() {
+			return nil
+		}
+		return agentsDashboardGroupsUpdatedMsg{groups: groups, subscription: subscription}
+	}
+}
+
+func (m *agentsDashboardModel) closeWorkspaceGroups() {
+	if m != nil && m.workspaceSubscription != nil {
+		m.workspaceSubscription.Close()
+		m.workspaceSubscription = nil
+	}
 }
 
 func (m *agentsDashboardModel) refreshCmd() bubbletea.Cmd {
@@ -1043,6 +1085,17 @@ func (m *agentsDashboardModel) Update(message bubbletea.Msg) (bubbletea.Model, b
 			m.view.ApplyRefresh(msg.rows, m.view.SelectedThreadID())
 		}
 		m.busy = false
+		if msg.err == nil {
+			return m, m.waitWorkspaceGroupsCmd()
+		}
+		return m, nil
+	case agentsDashboardGroupsUpdatedMsg:
+		if msg.groups != nil && msg.groups == m.workspaceGroups &&
+			msg.subscription != nil && msg.subscription == m.workspaceSubscription &&
+			m.view.WorkspaceGroups() == msg.groups {
+			m.view.RefreshWorkspaceGroups()
+			return m, m.waitWorkspaceGroupsCmd()
+		}
 		return m, nil
 	case agentsDashboardNewSessionMsg:
 		if msg.err != nil {
@@ -1059,6 +1112,7 @@ func (m *agentsDashboardModel) Update(message bubbletea.Msg) (bubbletea.Model, b
 		// the host opens it (no turn is sent).
 		m.done = true
 		m.result = &agentsDashboardResult{OpenedThreadID: strings.TrimSpace(msg.threadID), NewSession: true, CWD: strings.TrimSpace(msg.cwd)}
+		m.closeWorkspaceGroups()
 		return m, bubbletea.Quit
 	case agentsDashboardStopMsg:
 		if msg.err != nil {
@@ -1152,6 +1206,7 @@ func (m *agentsDashboardModel) handleKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 		case agentsoverview.ActionOpenThread:
 			m.done = true
 			m.result = &agentsDashboardResult{OpenedThreadID: m.view.SelectedThreadID()}
+			m.closeWorkspaceGroups()
 			return bubbletea.Quit
 		case agentsoverview.ActionShowMore:
 			// Rust #49106: the row publishes the next retained page.
@@ -1162,6 +1217,7 @@ func (m *agentsDashboardModel) handleKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 		switch action := m.view.Cancel(); action {
 		case agentsoverview.ActionExit:
 			m.done = true
+			m.closeWorkspaceGroups()
 			return bubbletea.Quit
 		}
 	case "backspace":
@@ -1170,6 +1226,7 @@ func (m *agentsDashboardModel) handleKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 		}
 	case "ctrl+c":
 		m.done = true
+		m.closeWorkspaceGroups()
 		return bubbletea.Quit
 	}
 	// Rust #45255: while the search or rename field owns the editor, plain
@@ -1394,10 +1451,12 @@ func runAgentsDashboard(ctx context.Context, source agentsDashboardSource, opts 
 		return nil, errors.New("agents dashboard source is unavailable")
 	}
 	model := newAgentsDashboardModel(ctx, source, keymap, worktreesEnabled)
+	model.refreshWorkspaceGroups()
 	model.noAltScreen = opts != nil && opts.NoAltScreen
 	programOptions := []bubbletea.ProgramOption{bubbletea.WithInput(stdin), bubbletea.WithOutput(stdout)}
 	program := bubbletea.NewProgram(model, programOptions...)
 	result, err := program.Run()
+	model.closeWorkspaceGroups()
 	if err != nil {
 		return nil, err
 	}

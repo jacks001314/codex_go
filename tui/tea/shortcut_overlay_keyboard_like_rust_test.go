@@ -235,6 +235,7 @@ func TestShortcutOverlayKeyboardMarksBoundKeysLikeRust(t *testing.T) {
 
 func TestShortcutOverlayKeyboardResizeHintKeepsFooterLikeRust(t *testing.T) {
 	model := newShortcutKeyboardModel(t, 80, 40, nil)
+	model.ownedScreen = false
 	model.Update(key(keymsg.KeyTab))
 	model.height = model.shortcutOverlaySiblingRows() + 6
 	rendered := plainShortcutOverlayLines(strings.Split(model.renderShortcutOverlay(), "\n"))
@@ -246,5 +247,47 @@ func TestShortcutOverlayKeyboardResizeHintKeepsFooterLikeRust(t *testing.T) {
 	}
 	if !strings.Contains(rendered[len(rendered)-1], "/keymap customize") {
 		t.Fatalf("clipped guide should keep the customize footer: %q", rendered)
+	}
+}
+
+func TestShortcutOverlayTinyOwnedScreenKeepsTranscriptWindowLikeRust(t *testing.T) {
+	model := newShortcutKeyboardModel(t, 48, 16, nil)
+	model.ownedScreen = true
+	rendered := plainShortcutOverlayLines(strings.Split(model.renderShortcutOverlay(), "\n"))
+	if len(rendered) != 5 {
+		t.Fatalf("tiny owned guide rows = %d, want 5:\n%s", len(rendered), strings.Join(rendered, "\n"))
+	}
+	if !strings.Contains(rendered[0], "Keyboard shortcuts") || !strings.Contains(rendered[len(rendered)-2], "resize to see all") || !strings.Contains(rendered[len(rendered)-1], "/keymap customize") {
+		t.Fatalf("tiny owned guide lost required chrome: %q", rendered)
+	}
+}
+
+func TestShortcutOverlayMediumOwnedScreenKeepsTranscriptWindowLikeRust(t *testing.T) {
+	model := newShortcutKeyboardModel(t, 60, 20, nil)
+	model.ownedScreen = true
+	rendered := plainShortcutOverlayLines(strings.Split(model.renderShortcutOverlay(), "\n"))
+	if len(rendered) != 8 {
+		t.Fatalf("medium owned guide rows = %d, want 8:\n%s", len(rendered), strings.Join(rendered, "\n"))
+	}
+	if strings.Contains(strings.Join(rendered, "\n"), "ctrl+j") {
+		t.Fatalf("medium owned guide should clip before the New line row: %q", rendered)
+	}
+	if !strings.Contains(rendered[len(rendered)-2], "resize to see all") || !strings.Contains(rendered[len(rendered)-1], "/keymap customize") {
+		t.Fatalf("medium owned guide lost required clipped chrome: %q", rendered)
+	}
+}
+
+func TestShortcutOverlayLargeOwnedScreenKeepsTranscriptWindowLikeRust(t *testing.T) {
+	model := newShortcutKeyboardModel(t, 80, 24, nil)
+	model.ownedScreen = true
+	rendered := plainShortcutOverlayLines(strings.Split(model.renderShortcutOverlay(), "\n"))
+	if len(rendered) != 11 {
+		t.Fatalf("large owned guide rows = %d, want 11:\n%s", len(rendered), strings.Join(rendered, "\n"))
+	}
+	if strings.Contains(strings.Join(rendered, "\n"), "ctrl+r") {
+		t.Fatalf("large owned guide should clip before the Search history row: %q", rendered)
+	}
+	if !strings.Contains(rendered[len(rendered)-2], "resize to see all") || !strings.Contains(rendered[len(rendered)-1], "/keymap customize") {
+		t.Fatalf("large owned guide lost required clipped chrome: %q", rendered)
 	}
 }

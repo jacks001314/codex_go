@@ -130,8 +130,14 @@ func (m *Model) openModelPicker() bubbletea.Cmd {
 	if m.modal != nil {
 		m.modal.modelPicker = picker
 		m.modal.selected = picker.Selected
+		// Rust's model popup is a ListSelectionView. In addition to its header
+		// spacing, that contract wraps descriptions inside their shared column.
+		m.modal.selectionView = true
 	}
-	return m.fetchModelsForPicker()
+	// Rust opens an already populated ModelCatalog without issuing model/list.
+	// A refresh is reserved for an uncached provider or an explicit invalidation
+	// (account, provider, or project changes), represented by the pending flag.
+	return m.consumeModelCatalogRefresh()
 }
 
 // modelPickerUnavailable mirrors Rust #63553 ModelCatalog::provider_write and
@@ -378,6 +384,12 @@ func (m *Model) modelPickerOptionsFor(provider string) []codextui.ModelPickerOpt
 		return append([]codextui.ModelPickerOption(nil), cached...)
 	}
 	if provider == m.modelPickerProvider {
+		return append([]codextui.ModelPickerOption(nil), m.modelPickerOpts...)
+	}
+	// The startup catalog is stored under the empty provider until the thread
+	// settings arrive. Naming the configured default provider only labels that
+	// same catalog; it does not make the catalog uncached.
+	if m.modelPickerProvider == "" && strings.EqualFold(provider, strings.TrimSpace(m.defaultModelProvider)) {
 		return append([]codextui.ModelPickerOption(nil), m.modelPickerOpts...)
 	}
 	return nil

@@ -40,6 +40,7 @@ import (
 	contextfrag "codex_go/context"
 	"codex_go/execserver"
 	"codex_go/features"
+	"codex_go/filesearch"
 	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/plugin"
@@ -8616,7 +8617,7 @@ func TestRuntimeRouterSDKContractSmoke(t *testing.T) {
 
 func TestRuntimeRouterFuzzyFileSearchSessionUpdateNotifiesRustShape(t *testing.T) {
 	searchRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(searchRoot, "README.md"), []byte("hello"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(searchRoot, "👩‍💻alpha.txt"), []byte("hello"), 0o600); err != nil {
 		t.Fatalf("write search fixture: %v", err)
 	}
 	sink := NewNotificationBuffer()
@@ -8633,7 +8634,7 @@ func TestRuntimeRouterFuzzyFileSearchSessionUpdateNotifiesRustShape(t *testing.T
 
 	update := router.Handle(requestWithParams(t, IntID(2), MethodFuzzyFileSearchUpdate, FuzzyFileSearchSessionUpdateParams{
 		SessionID: "session-1",
-		Query:     "read",
+		Query:     "alp",
 		Limit:     1,
 	}))
 	if update.Error != nil {
@@ -8652,8 +8653,15 @@ func TestRuntimeRouterFuzzyFileSearchSessionUpdateNotifiesRustShape(t *testing.T
 		t.Fatalf("notifications = %#v, want updated and completed", notifications)
 	}
 	updated, ok := notifications[0].Params.(*FuzzyFileSearchSessionUpdatedNotification)
-	if notifications[0].Method != NotificationFuzzyFileSearchSessionUpdated || !ok || updated.SessionID != "session-1" || updated.Query != "read" || len(updated.Files) != 1 {
+	if notifications[0].Method != NotificationFuzzyFileSearchSessionUpdated || !ok || updated.SessionID != "session-1" || updated.Query != "alp" || len(updated.Files) != 1 {
 		t.Fatalf("updated notification = %#v", notifications[0])
+	}
+	file, ok := updated.Files[0].(filesearch.FileMatch)
+	if !ok {
+		t.Fatalf("streaming file = %#v, want filesearch.FileMatch", updated.Files[0])
+	}
+	if got, want := file.Indices, []int{1, 2, 3}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("streaming grapheme indices = %#v, want %#v", got, want)
 	}
 	completed, ok := notifications[1].Params.(*FuzzyFileSearchSessionCompletedNotification)
 	if notifications[1].Method != NotificationFuzzyFileSearchSessionCompleted || !ok || completed.SessionID != "session-1" {

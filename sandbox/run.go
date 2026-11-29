@@ -712,6 +712,38 @@ type rustPermissionFilesystemSpecial struct {
 	Subpath *string `json:"subpath"`
 }
 
+func (p rustPermissionFilesystemSpecial) MarshalJSON() ([]byte, error) {
+	if p.Subpath == nil {
+		return json.Marshal(struct {
+			Kind string `json:"kind"`
+		}{Kind: p.Kind})
+	}
+	return json.Marshal(struct {
+		Kind    string  `json:"kind"`
+		Subpath *string `json:"subpath"`
+	}{Kind: p.Kind, Subpath: p.Subpath})
+}
+
+func (p rustPermissionFilesystemPath) MarshalJSON() ([]byte, error) {
+	switch p.Type {
+	case "special":
+		return json.Marshal(struct {
+			Type  string                          `json:"type"`
+			Value rustPermissionFilesystemSpecial `json:"value"`
+		}{Type: p.Type, Value: p.Value})
+	case "glob_pattern":
+		return json.Marshal(struct {
+			Type    string `json:"type"`
+			Pattern string `json:"pattern"`
+		}{Type: p.Type, Pattern: p.Pattern})
+	default:
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Path string `json:"path"`
+		}{Type: p.Type, Path: p.Path})
+	}
+}
+
 func (r rustPermissionProfileWire) toPermissionProfile() (*PermissionProfile, error) {
 	networkEnabled := r.Network == string(NetworkEnabled)
 	switch r.Type {

@@ -522,6 +522,12 @@ func remoteTUITaskToolsHostForSession(mode ThreadParamsMode, endpoint *appserver
 }
 
 func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoint *appserverdaemon.RemoteAppServerEndpoint, stdin io.Reader, stdout io.Writer, stderr io.Writer) error {
+	launchMode := statsigLaunchLocalTUI
+	if interactiveRemoteEndpointIsExplicitRemote(root) {
+		launchMode = statsigLaunchRemoteTUI
+	}
+	statsigRuntime := startStatsigLaunch(ctx, loadInteractiveStatsigConfig(root), auth.DefaultCodexHome(), launchMode)
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	state := interactiveUIState(root)
 	settings := interactiveTUISettings(root)
 	// Rust #53859: a remote TUI records the same launch observation, tagged with

@@ -295,7 +295,7 @@ func TestTurnRuntimePlanImplementationPromptGateAndContextLabel(t *testing.T) {
 	if state.PlanImplementationPrompt == nil || state.PlanImplementationPrompt.ViewID != PlanImplementationViewID {
 		t.Fatalf("missing plan prompt: %#v", state.PlanImplementationPrompt)
 	}
-	if got := state.PlanImplementationPrompt.Items[1].Description; got != "Fresh thread. Context: 50% used." {
+	if got := state.PlanImplementationPrompt.Items[1].Description; got != "Start a fresh thread (current context: 50% used)" {
 		t.Fatalf("clear-context description = %q", got)
 	}
 	if len(state.Notifications) != 1 || state.Notifications[0].Kind != TurnRuntimeNotificationPlanModePrompt {

@@ -80,6 +80,38 @@ func TestProgramStatusTracksLiveResultsLikeRust(t *testing.T) {
 	}
 }
 
+// TestProgramStatusIgnoresMCPStartupLikeRust mirrors #64221: MCP lifecycle
+// activity is visible in the bottom pane but is not a user turn and therefore
+// must not overwrite terminal Idle or an unread Done result.
+func TestProgramStatusIgnoresMCPStartupLikeRust(t *testing.T) {
+	model := NewModel(nil, Options{})
+	model.Update(MCPStartupUpdateMsg{
+		Name:   "slow",
+		Status: chatwidget.McpStartupStatus{Kind: chatwidget.McpStartupStarting},
+	})
+	if got := model.desiredProgramStatus(); got.State != codextui.ProgramStatusIdle {
+		t.Fatalf("MCP startup status = %#v, want idle", got)
+	}
+
+	model.Update(ThreadEventMsg{Event: protocol.ThreadEvent{Type: "turn.started"}})
+	if got := model.desiredProgramStatus(); got.State != codextui.ProgramStatusWorking {
+		t.Fatalf("turn during MCP startup status = %#v, want working", got)
+	}
+	model.Update(MCPStartupUpdateMsg{
+		Name:   "slow",
+		Status: chatwidget.McpStartupStatus{Kind: chatwidget.McpStartupReady},
+	})
+	model.Update(TurnCompletedMsg{})
+	if got := model.desiredProgramStatus(); got.State != codextui.ProgramStatusDone {
+		t.Fatalf("completed turn status = %#v, want done", got)
+	}
+
+	model.mcpStartupActive = true
+	if got := model.desiredProgramStatus(); got.State != codextui.ProgramStatusDone {
+		t.Fatalf("MCP reload replaced unread result: %#v, want done", got)
+	}
+}
+
 // TestProgramStatusKeepsFollowUpWorkWorkingLikeRust mirrors the queued
 // follow-up rule: work already submitted must not read as a finished turn.
 func TestProgramStatusKeepsFollowUpWorkWorkingLikeRust(t *testing.T) {

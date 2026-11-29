@@ -27,7 +27,7 @@ type localFileLink struct {
 
 var (
 	hashLocationSuffixRE  = regexp.MustCompile(`^L\d+(?:C\d+)?(?:-L\d+(?:C\d+)?)?$`)
-	colonLocationSuffixRE = regexp.MustCompile(`:\d+(?::\d+)?(?:\x{2013}\d+(?::\d+)?)?$`)
+	colonLocationSuffixRE = regexp.MustCompile(`:\d+(?::\d+)?(?:[-\x{2013}]\d+(?::\d+)?)?$`)
 )
 
 // isLocalPathLikeLink reports whether a markdown link destination is a local

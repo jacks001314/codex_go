@@ -1645,6 +1645,31 @@ func TestResponsesLitePrefixItemsUseStableDeterministicIDsLikeRust(t *testing.T)
 	}
 }
 
+func TestResponsesBaseInstructionItemsPreserveTrailingNewlineLikeRust(t *testing.T) {
+	instructions := "model instructions\n"
+	user := map[string]any{"type": "message", "role": "user", "content": []any{}}
+
+	lite := responsesLiteInputItems([]any{user}, nil, instructions, "thread-lite")
+	liteMessage, ok := lite[1].(responsesInputMessage)
+	if !ok || len(liteMessage.Content) != 1 || liteMessage.Content[0].Text != instructions {
+		t.Fatalf("Responses Lite base instructions = %#v, want trailing newline preserved", lite[1])
+	}
+
+	standard, remaining := prependResponsesBaseInstructions([]any{user}, instructions, "thread-standard")
+	standardMessage, ok := standard[0].(responsesInputMessage)
+	if !ok || len(standardMessage.Content) != 1 || standardMessage.Content[0].Text != instructions {
+		t.Fatalf("standard Responses base instructions = %#v, want trailing newline preserved", standard[0])
+	}
+	if remaining != "" {
+		t.Fatalf("remaining top-level instructions = %q, want empty", remaining)
+	}
+
+	request := &AgentRequest{Instructions: instructions}
+	if got := responsesInstructions(request); got != instructions {
+		t.Fatalf("responsesInstructions = %q, want %q", got, instructions)
+	}
+}
+
 func TestResponsesLiteBaseInstructionsMetadataLikeRust(t *testing.T) {
 	for _, test := range []struct {
 		name          string
@@ -2214,6 +2239,31 @@ func TestResponsesAgentRunnerSendsOriginatorHeader(t *testing.T) {
 	}
 	if recordedOriginator != "codex_vscode" {
 		t.Fatalf("originator = %q", recordedOriginator)
+	}
+}
+
+func TestResponsesAgentRunnerUsesRequestUserAgent(t *testing.T) {
+	runner := NewResponsesAgentRunner(&ResponsesAgentOptions{
+		Provider: &APIProvider{Name: OpenAIProviderName, BaseURL: "https://example.test/v1"},
+	})
+	const userAgent = "codex-tui/1.1.1 (Windows 10.0.26300; x86_64) xterm-256color (codex-tui; 1.1.1)"
+	request, err := runner.newResponsesHTTPRequest(context.Background(), &AgentRequest{
+		Model:     "gpt-test",
+		UserAgent: userAgent,
+	}, &responsesAgentRequest{Model: "gpt-test"}, "")
+	if err != nil {
+		t.Fatalf("newResponsesHTTPRequest() error = %v", err)
+	}
+	if got := request.Header.Get("User-Agent"); got != userAgent {
+		t.Fatalf("User-Agent = %q, want %q", got, userAgent)
+	}
+
+	request, err = runner.newResponsesHTTPRequest(context.Background(), &AgentRequest{Model: "gpt-test"}, &responsesAgentRequest{Model: "gpt-test"}, "")
+	if err != nil {
+		t.Fatalf("newResponsesHTTPRequest() without override error = %v", err)
+	}
+	if got := request.Header.Get("User-Agent"); got != "" {
+		t.Fatalf("explicit User-Agent without override = %q, want empty", got)
 	}
 }
 

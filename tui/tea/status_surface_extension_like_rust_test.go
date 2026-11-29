@@ -37,18 +37,21 @@ func installExtensionSurface(t *testing.T, model *Model, tree string) bottompane
 func TestExtensionStatusUsesFooterRowBudgetLikeRust(t *testing.T) {
 	model := extensionSurfaceModel(t, 40, 40, true)
 	installExtensionSurface(t, model, `"one\ntwo\nthree\nfour"`)
-	if got := model.statusLineSectionRows(); got != 4 {
-		t.Fatalf("status rows = %d, want 4", got)
+	if got := model.statusLineSectionRows(); got != 3 {
+		t.Fatalf("status rows = %d, want 3 after reserving one footer-hint row", got)
 	}
 	section := model.renderStatusLineSection("")
 	rows := strings.Split(ansi.Strip(section), "\n")
-	if len(rows) != 4 {
-		t.Fatalf("section rows = %d, want 4:\n%s", len(rows), section)
+	if len(rows) != 3 {
+		t.Fatalf("section rows = %d, want 3:\n%s", len(rows), section)
 	}
-	for index, want := range []string{"one", "two", "three", "four"} {
+	for index, want := range []string{"one", "two"} {
 		if got := strings.TrimSpace(rows[index]); got != want {
 			t.Fatalf("row %d = %q, want %q", index, got, want)
 		}
+	}
+	if got := strings.TrimSpace(rows[2]); got != "three…" {
+		t.Fatalf("last visible extension row = %q, want %q", got, "three…")
 	}
 
 	short := extensionSurfaceModel(t, 40, 8, true)

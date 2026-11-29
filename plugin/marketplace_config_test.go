@@ -48,6 +48,96 @@ func TestResolveConfigMarketplacesEmptyConfig(t *testing.T) {
 	}
 }
 
+func TestReloadConfigEnrichesEnabledPluginFromConfiguredMarketplaceLikeRust(t *testing.T) {
+	home := t.TempDir()
+	marketRoot := t.TempDir()
+	pluginRoot := filepath.Join(marketRoot, "plugins", "documents")
+	manifestPath := filepath.Join(marketRoot, ".agents", "plugins", "marketplace.json")
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pluginRoot, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(pluginRoot, "skills", "documents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marketplace := `{"name":"acme","plugins":[{"name":"documents","source":{"source":"local","path":"./plugins/documents"}}]}`
+	if err := os.WriteFile(manifestPath, []byte(marketplace), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginRoot, ".codex-plugin", "plugin.json"), []byte(`{"name":"documents","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pluginRoot, "skills", "documents", "SKILL.md"), []byte("---\nname: documents\ndescription: Documents\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configBody := "[marketplaces.acme]\nsource_type = \"local\"\nsource = '" + filepath.ToSlash(marketRoot) + "'\n\n[plugins.\"documents@acme\"]\nenabled = true\n"
+	configPath := filepath.Join(home, ConfigTOMLFilename)
+	if err := os.WriteFile(configPath, []byte(configBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewPluginService()
+	service.SetCodexHome(home)
+	roots := service.EnabledSkillRoots()
+	if len(roots) != 1 || roots[0].PluginID != "documents@acme" || filepath.Clean(roots[0].Root) != filepath.Clean(filepath.Join(pluginRoot, "skills")) {
+		t.Fatalf("EnabledSkillRoots() = %#v", roots)
+	}
+}
+
+func TestReloadConfigPrefersInstalledCacheRootLikeRust(t *testing.T) {
+	home := t.TempDir()
+	marketRoot := t.TempDir()
+	marketPluginRoot := filepath.Join(marketRoot, "plugins", "documents")
+	manifestPath := filepath.Join(marketRoot, ".agents", "plugins", "marketplace.json")
+	if err := os.MkdirAll(filepath.Dir(manifestPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(marketPluginRoot, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marketplace := `{"name":"acme","plugins":[{"name":"documents","source":{"source":"local","path":"./plugins/documents"}}]}`
+	if err := os.WriteFile(manifestPath, []byte(marketplace), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(marketPluginRoot, ".codex-plugin", "plugin.json"), []byte(`{"name":"documents","version":"source"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewPluginStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginID, err := ParsePluginId("documents@acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cachedRoot := store.PluginRoot(pluginID, "1.2.3")
+	if err := os.MkdirAll(filepath.Join(cachedRoot, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(cachedRoot, "skills", "documents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cachedRoot, ".codex-plugin", "plugin.json"), []byte(`{"name":"documents","version":"1.2.3"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cachedRoot, "skills", "documents", "SKILL.md"), []byte("---\nname: documents\ndescription: Documents\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	configBody := "[marketplaces.acme]\nsource_type = \"local\"\nsource = '" + filepath.ToSlash(marketRoot) + "'\n\n[plugins.\"documents@acme\"]\nenabled = true\n"
+	if err := os.WriteFile(filepath.Join(home, ConfigTOMLFilename), []byte(configBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	service := NewPluginService()
+	service.SetCodexHome(home)
+	roots := service.EnabledSkillRoots()
+	if len(roots) != 1 || filepath.Clean(roots[0].Root) != filepath.Clean(filepath.Join(cachedRoot, "skills")) {
+		t.Fatalf("EnabledSkillRoots() = %#v, want cached root %q", roots, cachedRoot)
+	}
+}
+
 // #52220: `plugins._default.enabled` supplies the activation default for an
 // installed plugin whose entry omits `enabled`, an explicit setting overrides
 // it, and the reserved key never becomes a plugin (Rust

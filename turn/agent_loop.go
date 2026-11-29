@@ -43,6 +43,27 @@ type SamplingFollowUpContext struct {
 
 type SamplingFollowUp func(*SamplingFollowUpContext) []any
 
+// CompletionHookContext describes a response that has reached the turn's
+// completion boundary. The hook runs after ordinary follow-up and mailbox
+// input have been exhausted, matching Rust's Stop/SubagentStop placement.
+type CompletionHookContext struct {
+	Response       *model.AgentResponse
+	Iteration      int
+	Model          string
+	PermissionMode string
+	StopHookActive bool
+}
+
+// CompletionHookResult controls whether a terminal response is accepted or
+// sampled again with hook-supplied user input.
+type CompletionHookResult struct {
+	Continue   []any
+	ShouldStop bool
+}
+
+// CompletionHook runs Stop/SubagentStop at the final sampling boundary.
+type CompletionHook func(context.Context, *CompletionHookContext) (*CompletionHookResult, error)
+
 // SamplingSettlement settles one completed response's accounting before its
 // tool calls are dispatched (Rust #61577/#61958: the terminal response is
 // billed before `SessionBudgetExceeded` can fail the turn). An error is
@@ -160,6 +181,7 @@ type AgentLoopRequest struct {
 	// preparing this turn's requests carry that intent (Rust #51517).
 	Ephemeral  bool
 	Originator string
+	UserAgent  string
 	// RequiredCyberAccessPrograms is the host-installed per-thread requirement
 	// (Rust #59754): every model request must send one of these programs.
 	RequiredCyberAccessPrograms []string
@@ -234,6 +256,9 @@ type AgentLoopRequest struct {
 	// OnModelRequest observes each sampling request attempt (Rust #55144).
 	// Output is diagnostic only and cannot veto the request or alter context.
 	OnModelRequest ModelRequestHook
+	// OnInputPrepared receives the first sampling request after its prompt and
+	// harness-owned declaration prefix have been assembled.
+	OnInputPrepared func(input []any) error
 	// Tracer, when set, opens the turn loop's spans (Rust's per-turn
 	// instrumentation).
 	Tracer SpanTracer
@@ -261,6 +286,7 @@ type AgentLoopRequest struct {
 	// root-agent turn (Rust #57201, default-off feature).
 	CriticalPathTiming bool
 	SamplingFollowUp   SamplingFollowUp
+	CompletionHook     CompletionHook
 	SamplingSettlement SamplingSettlement
 	SamplingCompaction SamplingCompaction
 	// SamplingCheckpoint returns the highest persisted history identity visible
@@ -500,6 +526,28 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 	postPromptAppended := false
 	previousResponseID := strings.TrimSpace(request.PreviousResponseID)
 	clientMetadata := transformClientMetadata(request.ClientMetadata, request.ClientMetadataTransform)
+	stopHookActive := false
+	continueFromCompletionHook := func(hookCtx context.Context, response *model.AgentResponse, iteration int, stepModel string, permissionMode string) (bool, error) {
+		if request.CompletionHook == nil {
+			return false, nil
+		}
+		completion, err := request.CompletionHook(hookCtx, &CompletionHookContext{
+			Response:       response,
+			Iteration:      iteration,
+			Model:          stepModel,
+			PermissionMode: permissionMode,
+			StopHookActive: stopHookActive,
+		})
+		if err != nil {
+			return false, err
+		}
+		if completion == nil || len(completion.Continue) == 0 || completion.ShouldStop {
+			return false, nil
+		}
+		result.InputItems = append(result.InputItems, completion.Continue...)
+		stopHookActive = true
+		return true, nil
+	}
 	for iteration := 0; ; iteration++ {
 		if request.SamplingInterrupt.Requested() {
 			result.SamplingInterrupted = true
@@ -751,6 +799,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			TurnID:                       request.TurnID,
 			Ephemeral:                    request.Ephemeral,
 			Originator:                   request.Originator,
+			UserAgent:                    request.UserAgent,
 			Store:                        request.Store,
 			PreviousResponseID:           previousResponseID,
 			PreviousResponseFromPrewarm:  iteration == 0 && request.PreviousResponseFromPrewarm,
@@ -774,6 +823,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			SamplingKind:                model.SamplingKindSampling,
 			RequestID:                   uuid.NewString(),
 			OnModelRequest:              bridgeModelRequestHook(request.OnModelRequest, request.ThreadID, request.TurnID, request.CWD),
+			OnInputPrepared:             request.OnInputPrepared,
 			RequiredCyberAccessPrograms: append([]string(nil), request.RequiredCyberAccessPrograms...),
 			ClientMetadata:              cloneStringMap(clientMetadata),
 			ToolResultsForInput: func(input []any, owner string) []model.ToolResultAttachment {
@@ -946,6 +996,13 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 					endSamplingRequestSpan()
 					continue
 				}
+			}
+			if continueSampling, completionErr := continueFromCompletionHook(stepCtx, response, iteration, stepModel, stepHookPermissionMode); completionErr != nil {
+				endSamplingRequestSpan()
+				return nil, completionErr
+			} else if continueSampling {
+				endSamplingRequestSpan()
+				continue
 			}
 			result.Response = response
 			profile := timing.CompleteProfile(l.now())
@@ -1166,6 +1223,13 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			}
 		}
 		if len(toolItems) == 0 {
+			if continueSampling, completionErr := continueFromCompletionHook(stepCtx, response, iteration, stepModel, stepHookPermissionMode); completionErr != nil {
+				endSamplingRequestSpan()
+				return nil, completionErr
+			} else if continueSampling {
+				endSamplingRequestSpan()
+				continue
+			}
 			profile := timing.CompleteProfile(l.now())
 			result.TimingProfile = &profile
 			endSamplingRequestSpan()
@@ -1193,7 +1257,15 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 		endSamplingRequestSpan()
 		if err != nil {
-			return nil, err
+			// The completed model response and its usage remain part of the
+			// turn when a tool is cancelled. In particular, cancelling an
+			// approval aborts the turn only after Rust has recorded the tool call
+			// and token usage. Let the host persist that partial result before it
+			// records the interruption boundary.
+			if errors.Is(err, context.Canceled) || errors.Is(err, tool.ErrToolCancelled) {
+				l.abortPendingToolItems(result, toolItems, "aborted by user")
+			}
+			return result, err
 		}
 		result.ToolExecutions = append(result.ToolExecutions, executions...)
 		for i := range executions {

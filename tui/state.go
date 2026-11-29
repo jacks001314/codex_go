@@ -7,6 +7,8 @@ import (
 
 	"codex_go/eventmap"
 	"codex_go/protocol"
+
+	"github.com/rivo/uniseg"
 )
 
 type MessageRole string
@@ -40,6 +42,12 @@ type Message struct {
 	Role    MessageRole
 	Text    string
 	RawText string
+	// InlineMarkdownImage marks a transient copy used to resolve one local
+	// Markdown image. It is never persisted in conversation state.
+	InlineMarkdownImage bool
+	// InlineMarkdownMessage is the one-based source message index for that
+	// transient image request. Zero means the message is not an inline request.
+	InlineMarkdownMessage int
 	// Phase records the completed agent-message phase (for example
 	// "commentary") when the transcript knows it. Title suggestions omit
 	// commentary messages, matching Rust #40495.
@@ -512,11 +520,6 @@ func (s *State) RenderWelcome() string {
 // card title and usage block (Rust #48754 status/format.rs).
 const statusCardIndent = "  "
 
-// statusCardMaxWidth keeps the Go card's existing upper bound; the former
-// 44-column lower bound is gone so narrow terminals wrap instead of truncating
-// (Rust #48754).
-const statusCardMaxWidth = 100
-
 // RenderStatusCard mirrors the information density of the Rust CLI's /status
 // panel while keeping RenderStatusLine compact for the footer.
 func (s *State) RenderStatusCard() string {
@@ -526,9 +529,6 @@ func (s *State) RenderStatusCard() string {
 func (s *State) RenderStatusCardWidth(width int) string {
 	if width < 1 {
 		return ""
-	}
-	if width > statusCardMaxWidth {
-		width = statusCardMaxWidth
 	}
 	if s == nil {
 		s = NewState(nil)
@@ -824,19 +824,12 @@ func wrapStatusRow(row string, availableWidth int, continuation string) []string
 		}
 		remaining := token.word
 		if current != "" {
-			// Fill the rest of this line with as much of the word as fits,
-			// matching textwrap's handling of over-long words.
-			room := availableWidth - DisplayWidth(indent) - DisplayWidth(current) - DisplayWidth(space)
-			if piece, rest := splitStatusTextPrefix(remaining, room); room > 0 && piece != "" && rest != "" {
-				lines = append(lines, indent+current+space+piece)
-				indent = continuation
-				current = ""
-				remaining = rest
-			} else {
-				lines = append(lines, indent+current)
-				indent = continuation
-				current = ""
-			}
+			// textwrap moves a word that has a legal boundary before it to the
+			// next line before hard-splitting it. This matters for Windows drive
+			// paths: Unicode line breaking separates `D:` from the leading slash.
+			lines = append(lines, indent+current)
+			indent = continuation
+			current = ""
 		}
 		for {
 			limit := availableWidth - DisplayWidth(indent)
@@ -869,28 +862,34 @@ type statusRowToken struct {
 	word  string
 }
 
-// splitStatusRowTokens splits a row on ASCII spaces, keeping the whitespace that
-// precedes each word so the original spacing survives on unwrapped lines.
+// splitStatusRowTokens uses Unicode line-break opportunities, matching
+// textwrap's default WordSeparator::UnicodeBreakProperties. Whitespace is kept
+// with the following token so it can be discarded at a wrap point. Boundaries
+// after hyphens are joined again to mirror WordSplitter::NoHyphenation.
 func splitStatusRowTokens(row string) []statusRowToken {
 	out := []statusRowToken{}
-	space := ""
-	var word strings.Builder
-	flushWord := func() {
-		if word.Len() > 0 {
-			out = append(out, statusRowToken{space: space, word: word.String()})
-			word.Reset()
-			space = ""
-		}
-	}
-	for _, r := range row {
-		if r == ' ' {
-			flushWord()
-			space += " "
+	pendingSpace := ""
+	pendingWord := ""
+	rest := row
+	state := -1
+	for rest != "" {
+		segment, remainder, _, nextState := uniseg.FirstLineSegmentInString(rest, state)
+		rest = remainder
+		state = nextState
+		pendingWord += segment
+		if rest != "" && (strings.HasSuffix(pendingWord, "-") || strings.HasSuffix(pendingWord, "\u00ad")) {
 			continue
 		}
-		word.WriteRune(r)
+		word := strings.TrimRight(pendingWord, " ")
+		trailingSpace := pendingWord[len(word):]
+		if word == "" {
+			pendingSpace += trailingSpace
+		} else {
+			out = append(out, statusRowToken{space: pendingSpace, word: word})
+			pendingSpace = trailingSpace
+		}
+		pendingWord = ""
 	}
-	flushWord()
 	return out
 }
 

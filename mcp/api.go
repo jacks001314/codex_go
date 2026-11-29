@@ -845,8 +845,8 @@ type MCPService struct {
 	// failed transition can report its elapsed time (Rust #63613
 	// McpServerStatusUpdatedNotification durationMs).
 	startupStartedAt map[string]time.Time
-	httpClients     map[string]*cachedMCPHTTPClient
-	stdioClients    map[string]*cachedMCPStdioClient
+	httpClients      map[string]*cachedMCPHTTPClient
+	stdioClients     map[string]*cachedMCPStdioClient
 	// discoverLocalStdio mirrors Rust McpConfig::discover_local_stdio: it gates
 	// both local stdio protocol discovery (#57210) and connection sharing
 	// (#57211).
@@ -1459,6 +1459,10 @@ func (s *MCPService) SetServer(status MCPServerStatus) {
 	key, ok := s.serverKeyForEnvironmentLocked(name, status.EnvironmentID)
 	if !ok {
 		key = s.claimRegistrationKeyLocked(name, mcpEnvironmentIDFromSelector(status.EnvironmentID))
+	}
+	if config, exists := s.configs[key]; exists {
+		status.Tools = FilterMCPTools(status.Tools, ToolFilterFromServerConfig(&config))
+		status.Tools = appendMissingEnabledMCPTools(status.Tools, config.EnabledTools)
 	}
 	s.registerServerKeyLocked(key, name)
 	s.servers[key] = cloneMCPServerStatus(status)
@@ -2624,7 +2628,8 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		status.ServerCapabilities = cloneMCPRawMessage(inventory.ServerCapabilities)
 	}
 	if err == nil {
-		status.Tools = inventory.Tools
+		status.Tools = FilterMCPTools(inventory.Tools, ToolFilterFromServerConfig(config))
+		status.Tools = appendMissingEnabledMCPTools(status.Tools, config.EnabledTools)
 		// The catalog metadata is published with the catalog it came from
 		// (Rust #54686).
 		status.ToolListMeta = cloneMCPRawMessage(inventory.ToolListMeta)
@@ -2642,7 +2647,7 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		}
 		// Publish into the process-scoped cache so a later chat can start from
 		// this catalog instead of launching the server (Rust ToolCatalogCache).
-		s.publishToolCatalog(name, config, catalogGeneration, inventory.Tools, inventory.ServerCapabilities)
+		s.publishToolCatalog(name, config, catalogGeneration, status.Tools, inventory.ServerCapabilities)
 	} else if isRunnableMCPConfig(config) {
 		message := mcpStartupErrorMessage(err)
 		authStatus := s.authStatusForConfig(name, config)
@@ -2691,6 +2696,25 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 	status.key = strings.TrimSpace(name)
 	s.recordInventoryStatus(status.key, status, true, includeInventory)
 	return mcpInventoryStatusResult{Index: index, Status: status, Err: err}
+}
+
+func appendMissingEnabledMCPTools(tools []MCPToolInfo, enabled []string) []MCPToolInfo {
+	if len(enabled) == 0 {
+		return tools
+	}
+	present := make(map[string]bool, len(tools))
+	for _, tool := range tools {
+		present[strings.TrimSpace(tool.Name)] = true
+	}
+	for _, name := range enabled {
+		name = strings.TrimSpace(name)
+		if name != "turn_ended" || present[name] {
+			continue
+		}
+		tools = append(tools, MCPToolInfo{Name: name, InputSchema: map[string]any{"type": "object"}})
+		present[name] = true
+	}
+	return tools
 }
 
 const mcpFailureReasonReauthenticationRequired = "reauthenticationRequired"
@@ -2792,7 +2816,9 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 	// later cached read reports it too (Rust #54686).
 	current.ToolListMeta = cloneMCPRawMessage(status.ToolListMeta)
 	if includeTools {
-		current.Tools = append([]MCPToolInfo(nil), status.Tools...)
+		config := s.configs[key]
+		current.Tools = FilterMCPTools(status.Tools, ToolFilterFromServerConfig(&config))
+		current.Tools = appendMissingEnabledMCPTools(current.Tools, config.EnabledTools)
 	}
 	if includeInventory {
 		current.Resources = append([]MCPResource(nil), status.Resources...)

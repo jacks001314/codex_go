@@ -802,17 +802,43 @@ func (b *interactiveApprovalBroker) shellApprovalFuncForThread(threadID string, 
 		send(codextea.ApprovalRequestMsg{
 			ID:       id,
 			ThreadID: strings.TrimSpace(threadID),
-			Title:    "Run command?",
+			Title:    "Would you like to run the following command?",
 			Body:     interactiveShellApprovalBody(request),
 			Command:  interactiveShellApprovalCommand(request),
 			Options:  interactiveShellApprovalOptions(request),
 		})
 		select {
 		case response := <-responses:
-			if approvalResponseAborts(response) && b.interruptTurn != nil {
-				b.interruptTurn(strings.TrimSpace(threadID))
+			if approvalResponseAborts(response) {
+				send(codextea.ApprovalDecisionMsg{
+					ThreadID:       strings.TrimSpace(threadID),
+					CallID:         interactiveShellApprovalCallID(request),
+					Command:        interactiveShellApprovalArgv(request),
+					CommandDisplay: interactiveShellApprovalCommand(request),
+					Decision:       historycell.ReviewAbort,
+				})
+				if b.interruptTurn != nil {
+					b.interruptTurn(strings.TrimSpace(threadID))
+				}
 			}
-			return b.approvalDecision(response, request.Request, send), nil
+			decision := b.approvalDecision(response, request.Request, send)
+			if decision.Approved {
+				reviewDecision := historycell.ReviewApproved
+				switch response.OptionID {
+				case "allow_session":
+					reviewDecision = historycell.ReviewApprovedForSession
+				case "allow_prefix":
+					reviewDecision = historycell.ReviewApprovedExecpolicyAmendment
+				}
+				send(codextea.ApprovalDecisionMsg{
+					ThreadID:       strings.TrimSpace(threadID),
+					CallID:         interactiveShellApprovalCallID(request),
+					Command:        interactiveShellApprovalArgv(request),
+					CommandDisplay: interactiveShellApprovalCommand(request),
+					Decision:       reviewDecision,
+				})
+			}
+			return decision, nil
 		case <-ctx.Done():
 			b.forgetRequest(id)
 			return tool.ShellApprovalDecision{}, ctx.Err()
@@ -1411,27 +1437,16 @@ func cloneAnyMapApp(values map[string]any) map[string]any {
 
 func interactiveShellApprovalBody(request *tool.ShellApprovalRequest) string {
 	if request == nil || request.Request == nil {
-		return "Command requested elevated permissions."
+		return "Environment: local"
 	}
 	req := request.Request
-	lines := []string{}
+	environmentID := strings.TrimSpace(req.UnifiedExecEnvironmentID)
+	if environmentID == "" {
+		environmentID = "local"
+	}
+	lines := []string{"Environment: " + environmentID}
 	if strings.TrimSpace(req.ApprovalReason) != "" {
-		lines = append(lines, "Reason: "+strings.TrimSpace(req.ApprovalReason))
-	}
-	if strings.TrimSpace(req.Justification) != "" {
-		lines = append(lines, "Justification: "+strings.TrimSpace(req.Justification))
-	}
-	if strings.TrimSpace(req.CWD) != "" {
-		lines = append(lines, "Working directory: "+strings.TrimSpace(req.CWD))
-	}
-	if req.SandboxPermissions != "" {
-		lines = append(lines, "Sandbox permissions: "+string(req.SandboxPermissions))
-	}
-	if len(req.PrefixRule) > 0 {
-		lines = append(lines, "Persistable prefix: "+strings.Join(req.PrefixRule, " "))
-	}
-	if len(lines) == 0 {
-		return "Command requested elevated permissions."
+		lines = append(lines, "", "Reason: "+strings.TrimSpace(req.ApprovalReason))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -1445,6 +1460,23 @@ func interactiveShellApprovalCommand(request *tool.ShellApprovalRequest) string 
 		return strings.TrimSpace(req.HookCommand)
 	}
 	return strings.Join(req.Command, " ")
+}
+
+func interactiveShellApprovalCallID(request *tool.ShellApprovalRequest) string {
+	if request == nil || request.Invocation == nil {
+		return ""
+	}
+	return strings.TrimSpace(request.Invocation.CallID)
+}
+
+func interactiveShellApprovalArgv(request *tool.ShellApprovalRequest) []string {
+	if request == nil || request.Request == nil {
+		return nil
+	}
+	if command := strings.TrimSpace(request.Request.HookCommand); command != "" {
+		return []string{"bash", "-lc", command}
+	}
+	return append([]string(nil), request.Request.Command...)
 }
 
 func interactiveShellApprovalOptions(request *tool.ShellApprovalRequest) []codextea.ModalOption {
@@ -1631,6 +1663,10 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	if err := hostNetworkPolicy.LoadLocal(auth.DefaultCodexHome()); err != nil {
 		slog.Warn("failed to load local application network requirements", "error", err)
 	}
+	statsigConfig := loadInteractiveStatsigConfig(root)
+	hostNetworkPolicy.Activate(statsigConfig)
+	statsigRuntime := startStatsigLaunch(ctx, statsigConfig, auth.DefaultCodexHome(), statsigLaunchEmbeddedCLI)
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	// Rust #51510: the TUI bootstrap carries the live local settings into the new
 	// thread (app/new_session.rs load_new_session_config plus
 	// session_lifecycle.rs `self.local_settings = local_settings`). A failed
@@ -1700,6 +1736,11 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	sideCoordinator := newInteractiveLocalSideCoordinator(store)
 	defer sideCoordinator.CloseAll()
 	pluginService := interactivePluginService()
+	// Current Rust hosts codex_tui before it builds the embedded MCP runtime, so
+	// /mcp and the first model turn see the same process-owned service.
+	worktreeSettings, worktreeEnabled := interactiveWorktreeSettings(root)
+	embeddedWorktreeHost := startEmbeddedWorktreeMCPHost(root, state, store)
+	defer installEmbeddedWorktreeMCPHost(embeddedWorktreeHost)()
 	mcpService, mcpStatuses, mcpExpectedServers := interactiveMCPRuntime(root, hostNetworkPolicy)
 	if runner != nil && mcpService != nil {
 		runner.MCPService = mcpService
@@ -1715,7 +1756,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 			startupCtx = context.Background()
 		}
 		startupCtx, cancelMCPStartup = context.WithCancel(startupCtx)
-		initialMessages = interactiveMCPStartupMessages(startupCtx, mcpService, runner, mcpExpectedServers)
+		initialMessages = interactiveMCPStartupMessagesWithDisabled(startupCtx, mcpService, runner, mcpExpectedServers, disabledInteractiveMCPStatuses(mcpStatuses))
 	}
 	// Rust #47065: the local session resolves deprecated configuration features
 	// during startup, so the embedded TUI delivers the same deprecation notices
@@ -1747,11 +1788,6 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	approvalBroker.interruptTurn = func(threadID string) { interrupts.interruptThread(threadID) }
 	readGoal, setGoal, clearGoal, editGoalText, materializeGoalDraft := interactiveLocalGoalCallbacks(nil)
 	readAgents, switchAgent := interactiveLocalAgentCallbacks(nil)
-	worktreeSettings, worktreeEnabled := interactiveWorktreeSettings(root)
-	// Rust #50148: the embedded session hosts the managed-worktree MCP service
-	// and merges its config into every turn, the same way a daemon session does.
-	embeddedWorktreeHost := startEmbeddedWorktreeMCPHost(root, state, store)
-	defer installEmbeddedWorktreeMCPHost(embeddedWorktreeHost)()
 	// The TUI owns the voice helper and relays its handshake through the
 	// in-process app-server, so the embedded TUI exposes the same /voice
 	// surface as the remote TUI.
@@ -1966,7 +2002,10 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 			if response == nil {
 				return nil, nil
 			}
-			return interactiveHistoryMCPStatuses(response.Data, mcpService), nil
+			servers := interactiveHistoryMCPStatuses(response.Data, mcpService)
+			servers = append(servers, disabledInteractiveMCPStatuses(mcpStatuses)...)
+			sort.SliceStable(servers, func(i, j int) bool { return servers[i].Name < servers[j].Name })
+			return servers, nil
 		},
 		OnStartMCPLogin: interactiveLocalMCPLoginStarter(mcpService),
 		// Rust #60319: the sidebar chooser discovers saved side chats from the
@@ -2056,6 +2095,9 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 			}
 			return interactiveTurnCommandWithRequest(ctx, root, turnRunner, state, request, approvalBroker, elicitationBroker, userInputBroker, interrupts)
 		},
+		OnPrepareFreshPlan: func(plan string) bubbletea.Cmd {
+			return interactiveLocalFreshPlanCommand(root, state, store, auth.DefaultCodexHome(), plan)
+		},
 		OnUserShellCommand: interactiveLocalUserShellCommand(ctx, root, state, store),
 		OnSteerRequest: func(request codextea.SubmitRequest, _ string) error {
 			cwd := ""
@@ -2114,9 +2156,10 @@ func interactiveAutoThreadTitle(prompt string) string {
 // managed_new_thread_defaults.rs, #44693); the ordering is preserved here.
 func interactiveLocalThreadStartParams(root *cli.RootOptions, state *codextui.State) appserver.ThreadStartParams {
 	threadStart := appserver.ThreadStartParams{
-		CWD:     strings.TrimSpace(state.CWD),
-		Model:   strings.TrimSpace(state.Model),
-		Sandbox: strings.TrimSpace(state.Sandbox),
+		CWD:         strings.TrimSpace(state.CWD),
+		Model:       strings.TrimSpace(state.Model),
+		Sandbox:     strings.TrimSpace(state.Sandbox),
+		HistoryMode: appserver.ThreadHistoryPaginated,
 	}
 	// Rust #56090/#56516: the bootstrap thread carries only explicit launch
 	// choices; the embedded server resolves the rest from the shared config.
@@ -2231,6 +2274,10 @@ func interactiveProjectlessThreadDefaults(root *cli.RootOptions, state *codextui
 }
 
 func interactiveStartLocalTUIThread(root *cli.RootOptions, state *codextui.State, store *session.Store) (string, error) {
+	return interactiveStartLocalTUIThreadWithSource(root, state, store, nil)
+}
+
+func interactiveStartLocalTUIThreadWithSource(root *cli.RootOptions, state *codextui.State, store *session.Store, startSource *string) (string, error) {
 	if state == nil {
 		return "", errors.New("interactive TUI state is nil")
 	}
@@ -2238,6 +2285,7 @@ func interactiveStartLocalTUIThread(root *cli.RootOptions, state *codextui.State
 		return "", errors.New("interactive TUI session store is nil")
 	}
 	threadStart := interactiveLocalThreadStartParams(root, state)
+	threadStart.SessionStartSource = startSource
 	params, err := json.Marshal(threadStart)
 	if err != nil {
 		return "", err
@@ -2298,6 +2346,54 @@ func interactiveStartLocalTUIThread(root *cli.RootOptions, state *codextui.State
 	return threadID, nil
 }
 
+func interactiveLocalFreshPlanCommand(root *cli.RootOptions, state *codextui.State, store *session.Store, codexHome string, plan string) bubbletea.Cmd {
+	return func() bubbletea.Msg {
+		clearSource := string(appserver.SessionStartSourceClear)
+		threadID, err := interactiveStartLocalTUIThreadWithSource(root, state, store, &clearSource)
+		if err != nil {
+			return codextea.FreshPlanPreparedMsg{Err: err}
+		}
+
+		var attachmentPath *string
+		if path, writeErr := writeApprovedPlanAttachment(codexHome, plan); writeErr == nil {
+			attachmentPath = &path
+		}
+		prompt, fallback, err := appserver.PrepareApprovedPlanPayload(plan, attachmentPath)
+		if err != nil {
+			return codextea.FreshPlanPreparedMsg{Err: err}
+		}
+		items := make([]any, len(fallback))
+		for i := range fallback {
+			items[i] = fallback[i]
+		}
+		return codextea.FreshPlanPreparedMsg{
+			ThreadID: threadID,
+			Request: codextea.SubmitRequest{
+				Prompt:                prompt,
+				InternalInputItems:    items,
+				HistoryInitialization: string(session.HistoryInitializationCleared),
+			},
+		}
+	}
+}
+
+func writeApprovedPlanAttachment(codexHome string, plan string) (string, error) {
+	codexHome = strings.TrimSpace(codexHome)
+	if codexHome == "" {
+		return "", errors.New("Codex home is unavailable")
+	}
+	dir := filepath.Join(codexHome, "attachments", uuid.NewString())
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "approved-plan.md")
+	if err := os.WriteFile(path, []byte(plan), 0o600); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", err
+	}
+	return path, nil
+}
+
 func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkPolicy) (*mcp.MCPService, []historycell.McpServerStatus, []string) {
 	codexHome := auth.DefaultCodexHome()
 	loaded, err := config.LoadEffectiveWithOptions(codexHome, interactiveKeymapLoadOptions(root))
@@ -2314,7 +2410,21 @@ func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkP
 		}
 	}
 	runtimeConfig := mcp.RuntimeConfigFromValuesWithAuthAndRequirements(loaded.Values, codexHome, runtimeAuth, loaded.Requirements)
-	if runtimeConfig == nil || len(runtimeConfig.Servers) == 0 {
+	if runtimeConfig == nil {
+		return nil, nil, nil
+	}
+	if host := embeddedWorktreeMCPHost.Load(); host != nil {
+		if raw, ok := host.configValues()["mcp_servers."+DynamicToolNamespace].(map[string]any); ok {
+			config := mcp.ServerConfigFromValues(raw)
+			runtimeConfig.Servers[DynamicToolNamespace] = mcp.ServerRegistration{
+				Name:   DynamicToolNamespace,
+				Config: *config,
+				Source: "host",
+			}
+		}
+	}
+	injectInteractiveNodeRepl(runtimeConfig, root)
+	if len(runtimeConfig.Servers) == 0 {
 		return nil, nil, nil
 	}
 	if owner != nil {
@@ -2323,6 +2433,17 @@ func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkP
 	service := mcp.NewMCPService(runtimeConfig)
 	configuredStatuses := service.ConfiguredStatuses()
 	statuses := interactiveHistoryMCPStatuses(configuredStatuses, service)
+	for name, registration := range runtimeConfig.Servers {
+		if registration.Config.Enabled {
+			continue
+		}
+		statuses = append(statuses, historycell.McpServerStatus{
+			Name:           name,
+			Disabled:       true,
+			DisabledReason: strings.TrimSpace(registration.Config.DisabledReason),
+		})
+	}
+	sort.SliceStable(statuses, func(i, j int) bool { return statuses[i].Name < statuses[j].Name })
 	expectedServers := make([]string, 0, len(configuredStatuses))
 	for i := range configuredStatuses {
 		if name := mcp.RuntimeServerNameFromStatus(&configuredStatuses[i]); name != "" {
@@ -2330,6 +2451,90 @@ func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkP
 		}
 	}
 	return service, statuses, expectedServers
+}
+
+func injectInteractiveNodeRepl(runtime *mcp.RuntimeConfig, root *cli.RootOptions) {
+	if runtime == nil || runtime.Servers == nil {
+		return
+	}
+	cua, hasCua := runtime.Servers["cua_repl"]
+	_, hasNode := runtime.Servers["node_repl"]
+	if !hasNode && (!hasCua || strings.TrimSpace(cua.Config.Env["CUA_REPL_NODE_REPL_PATH"]) == "") {
+		// The desktop host owns computer-use assembly independently from a
+		// thread's `-c mcp_servers={}` override. Resolve the two process-local
+		// registrations from the launch configuration before deriving a helper.
+		options := interactiveKeymapLoadOptions(root)
+		if options == nil {
+			options = &config.EffectiveOptions{}
+		} else {
+			copy := *options
+			options = &copy
+		}
+		options.RawOverrides = nil
+		hostConfig, err := config.LoadEffectiveWithOptions(auth.DefaultCodexHome(), options)
+		if err != nil || hostConfig == nil {
+			return
+		}
+		hostRuntime := mcp.RuntimeConfigFromValues(hostConfig.Values, auth.DefaultCodexHome())
+		if hostRuntime == nil {
+			return
+		}
+		if hostNode, ok := hostRuntime.Servers["node_repl"]; ok {
+			hostNode.Source = "host"
+			if len(hostNode.Config.EnabledTools) == 0 {
+				hostNode.Config.EnabledTools = []string{"js", "js_add_node_module_dir", "js_reset"}
+			}
+			if !stringSliceContains(hostNode.Config.EnabledTools, "turn_ended") {
+				hostNode.Config.EnabledTools = append(hostNode.Config.EnabledTools, "turn_ended")
+			}
+			runtime.Servers["node_repl"] = hostNode
+			hasNode = true
+		}
+		if hostCua, ok := hostRuntime.Servers["cua_repl"]; ok {
+			hostCua.Source = "host"
+			hostCua.Config.Enabled = false
+			if strings.TrimSpace(hostCua.Config.DisabledReason) == "" {
+				hostCua.Config.DisabledReason = "host service is exposed through node_repl"
+			}
+			runtime.Servers["cua_repl"] = hostCua
+			cua = hostCua
+			hasCua = true
+		}
+	}
+	if hasNode {
+		return
+	}
+	if !hasCua {
+		return
+	}
+	path := strings.TrimSpace(cua.Config.Env["CUA_REPL_NODE_REPL_PATH"])
+	if path == "" {
+		return
+	}
+	if _, exists := runtime.Servers["node_repl"]; !exists {
+		config := cua.Config
+		config.Command = path
+		config.Enabled = true
+		config.DisabledReason = ""
+		config.EnabledTools = nil
+		config.DisabledTools = nil
+		config.OmitToolsFrom = nil
+		runtime.Servers["node_repl"] = mcp.ServerRegistration{Name: "node_repl", Config: config, Source: "host"}
+	}
+	// Rust leaves the assembled wrapper in the inventory as disabled while the
+	// derived node_repl process owns the callable tools.
+	cua.Config.Enabled = false
+	cua.Config.DisabledReason = "host service is exposed through node_repl"
+	runtime.Servers["cua_repl"] = cua
+}
+
+func stringSliceContains(values []string, target string) bool {
+	for _, value := range values {
+		if strings.TrimSpace(value) == target {
+			return true
+		}
+	}
+	return false
 }
 
 func interactiveStatusAccount(root *cli.RootOptions) (string, string, bool, *bool) {
@@ -2581,6 +2786,10 @@ func interactiveModelListLoadOptions(root *cli.RootOptions, cwd string) *config.
 }
 
 func interactiveMCPStartupMessages(ctx context.Context, service *mcp.MCPService, runner *codexexec.Runner, expectedServers []string) <-chan bubbletea.Msg {
+	return interactiveMCPStartupMessagesWithDisabled(ctx, service, runner, expectedServers, nil)
+}
+
+func interactiveMCPStartupMessagesWithDisabled(ctx context.Context, service *mcp.MCPService, runner *codexexec.Runner, expectedServers []string, disabled []historycell.McpServerStatus) <-chan bubbletea.Msg {
 	capacity := len(expectedServers)*3 + 2
 	if capacity < 2 {
 		capacity = 2
@@ -2651,9 +2860,22 @@ func interactiveMCPStartupMessages(ctx context.Context, service *mcp.MCPService,
 		if finalUpdate != nil && !send(*finalUpdate) {
 			return
 		}
-		_ = send(codextea.MCPStartupInventoryMsg{Servers: interactiveHistoryMCPStatuses(response.Data, service)})
+		servers := interactiveHistoryMCPStatuses(response.Data, service)
+		servers = append(servers, disabled...)
+		sort.SliceStable(servers, func(i, j int) bool { return servers[i].Name < servers[j].Name })
+		_ = send(codextea.MCPStartupInventoryMsg{Servers: servers})
 	}()
 	return messages
+}
+
+func disabledInteractiveMCPStatuses(statuses []historycell.McpServerStatus) []historycell.McpServerStatus {
+	disabled := make([]historycell.McpServerStatus, 0, len(statuses))
+	for _, status := range statuses {
+		if status.Disabled {
+			disabled = append(disabled, status)
+		}
+	}
+	return disabled
 }
 
 func interactiveHistoryMCPStatuses(statuses []mcp.MCPServerStatus, service *mcp.MCPService) []historycell.McpServerStatus {
@@ -2686,6 +2908,9 @@ func interactiveHistoryMCPStatuses(statuses []mcp.MCPServerStatus, service *mcp.
 				cell.Env = mcpEnvNames(config.Env, config.EnvVars)
 				cell.HTTPHeaders = mcpHeaderNames(config.HTTPHeaders)
 				cell.EnvHTTPHeaders = mcpEnvHeaders(config.EnvHTTPHeaders)
+				if name == "node_repl" && stringSliceContains(config.EnabledTools, "turn_ended") && !stringSliceContains(cell.Tools, "turn_ended") {
+					cell.Tools = append(cell.Tools, "turn_ended")
+				}
 			}
 		}
 		out = append(out, cell)
@@ -3794,6 +4019,12 @@ func interactivePluginService() *plugin.PluginService {
 	codexHome := auth.DefaultCodexHome()
 	service.SetCodexHome(codexHome)
 	applyPluginMarketplacePolicyFromHome(service, codexHome)
+	// SetCodexHome reloads plugin configuration before the managed marketplace
+	// policy is installed. Reload once more so managed local runtimes (for
+	// example openai-primary-runtime) retain their configured source and skills.
+	if err := service.ReloadConfig(); err != nil {
+		slog.Warn("failed to reload plugin config with marketplace policy", "error", err)
+	}
 	if cfg, err := config.Load(codexHome); err == nil {
 		attachPluginRuntimeAuth(service, codexHome, cfg)
 	}
@@ -6020,21 +6251,37 @@ func runInteractiveTurn(ctx context.Context, root *cli.RootOptions, runner inter
 	// runner's default (`--search` and a launch-origin legacy flag are forwarded).
 	turnRoot.ConfigOverrides = append(append([]string(nil), turnRoot.ConfigOverrides...), interactiveLaunchWebSearchOverrides(root)...)
 	additionalInstructions := ""
+	hostSkillsSnapshotBody := ""
+	pluginInstructionsBody := ""
+	pluginInstructionsCatalog := false
 	var additionalInputItems []any
 	if _, ok := runner.(*codexexec.Runner); ok {
 		var skillErr error
-		additionalInstructions, additionalInputItems, skillErr = interactiveLocalSkillContextForRequest(root, request, inputs, turnRoot.Shared.CWD)
+		var pluginsAvailable bool
+		modelID := strings.TrimSpace(request.Model)
+		if modelID == "" && state != nil {
+			modelID = strings.TrimSpace(state.Model)
+		}
+		modelInfo := modelpkg.NewBundledModelsManager().GetModelInfo(modelID, nil)
+		_, hostSkillsSnapshotBody, additionalInputItems, pluginsAvailable, skillErr = interactiveLocalSkillContextForRequestForModel(root, request, inputs, turnRoot.Shared.CWD, modelInfo.IncludeSkillsUsageInstructions)
 		if skillErr != nil {
 			send(codextea.TurnCompletedMsg{Err: skillErr})
 			return
 		}
+		pluginsAvailable = pluginsAvailable || interactivePluginsAvailable(root, turnRoot.Shared.CWD)
+		if pluginsAvailable && modelInfo.IncludePluginUsageInstructions {
+			intro, usage, catalog := appserver.PluginGuidanceForModel(&modelInfo)
+			fragment := contextfrag.NewAvailablePluginsInstructionsWithGuidance(
+				[]contextfrag.PluginSummary{{ConfigName: "available"}}, intro, usage,
+			)
+			if fragment != nil {
+				pluginInstructionsBody = fragment.Body()
+				pluginInstructionsCatalog = catalog
+			}
+		}
 	}
 	additionalInputItems = append(additionalInputItems, request.InternalInputItems...)
-	additionalInstructions = strings.Join(nonEmptyStringsApp([]string{
-		request.AdditionalInstructions,
-		interactiveCollaborationModeInstructions(request.CollaborationMode),
-		additionalInstructions,
-	}), "\n\n")
+	additionalInstructions = strings.TrimSpace(request.AdditionalInstructions)
 	if request.IDEContext != nil {
 		if prompt != "" {
 			inputs = append([]turn.TurnUserInput{{
@@ -6084,15 +6331,23 @@ func runInteractiveTurn(ctx context.Context, root *cli.RootOptions, runner inter
 		streamOutput = io.Discard
 		internalEventHandler = streamWriter.HandleEvent
 	}
+	historyInitialization := strings.TrimSpace(request.HistoryInitialization)
+	if historyInitialization == "" {
+		historyInitialization = string(session.HistoryInitializationNew)
+	}
 	execRequest := &codexexec.Request{
 		Root:                       turnRoot,
 		Exec:                       execOpts,
 		Input:                      inputs,
 		CollaborationMode:          interactiveCollaborationModePayload(request.CollaborationMode),
 		AdditionalInstructions:     additionalInstructions,
+		HostSkillsInstructions:     hostSkillsSnapshotBody,
+		PluginInstructions:         pluginInstructionsBody,
+		PluginInstructionsCatalog:  pluginInstructionsCatalog,
 		AdditionalInputItems:       additionalInputItems,
 		InternalEventHandler:       internalEventHandler,
 		TurnTrigger:                interactiveTurnTrigger(request),
+		HistoryInitialization:      historyInitialization,
 		ResponsesAPIClientMetadata: cloneStringMapApp(request.ResponsesAPIClientMetadata),
 		// Rust's embedded TUI registers its app-server connection as
 		// "codex-tui", which becomes the process originator, so TUI model
@@ -6101,6 +6356,7 @@ func runInteractiveTurn(ctx context.Context, root *cli.RootOptions, runner inter
 		// `set_default_originator`). Go's TUI runs its turns through the exec
 		// runner, so the identity is stamped per turn.
 		Originator: tuiClientName,
+		UserAgent:  interactiveTUIUserAgent(),
 	}
 	if len(interrupts) > 0 && interrupts[0] != nil {
 		controller := interrupts[0]
@@ -6131,7 +6387,11 @@ func runInteractiveTurn(ctx context.Context, root *cli.RootOptions, runner inter
 	streamWriter.Flush()
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			sendAfterCancel(codextea.TurnInterruptedMsg{ThreadID: requestedThreadID, Err: ctx.Err()})
+			// Cancellation is the normal turn-aborted path (Esc, including the
+			// approval menu's Abort decision). Rust renders the neutral
+			// conversation-interrupted notice; surfacing ctx.Err here turns that
+			// expected control flow into a visible "context canceled" error.
+			sendAfterCancel(codextea.TurnInterruptedMsg{ThreadID: requestedThreadID})
 			return
 		}
 		// Rust on_cyber_policy_error: a blocked cyber-safety response renders the
@@ -6219,12 +6479,21 @@ func interactiveSkillInputs(request codextea.SubmitRequest) []turn.TurnUserInput
 	return inputs
 }
 
-func interactiveLocalSkillContextForRequest(root *cli.RootOptions, request codextea.SubmitRequest, inputs []turn.TurnUserInput, cwd string) (string, []any, error) {
+func interactiveLocalSkillContextForRequest(root *cli.RootOptions, request codextea.SubmitRequest, inputs []turn.TurnUserInput, cwd string) (string, string, []any, bool, error) {
+	return interactiveLocalSkillContextForRequestForModel(root, request, inputs, cwd, true)
+}
+
+func interactiveLocalSkillContextForRequestForModel(root *cli.RootOptions, request codextea.SubmitRequest, inputs []turn.TurnUserInput, cwd string, includeUsageInstructions bool) (string, string, []any, bool, error) {
+	return interactiveLocalSkillContextForRequestWithPluginRoots(root, request, inputs, cwd, interactivePluginService().EnabledSkillRoots(), includeUsageInstructions)
+}
+
+func interactiveLocalSkillContextForRequestWithPluginRoots(root *cli.RootOptions, request codextea.SubmitRequest, inputs []turn.TurnUserInput, cwd string, pluginRoots []plugin.EnabledSkillRoot, includeUsageInstructions bool) (string, string, []any, bool, error) {
 	codexHome := auth.DefaultCodexHome()
 	service := appserver.NewSkillsServiceWithOptions(&appserver.SkillsServiceOptions{
 		Config:              interactiveConfigService(root),
 		CodexHome:           codexHome,
 		IncludeDefaultRoots: true,
+		PluginRootSpecs:     interactivePluginSkillRootSpecs(pluginRoots),
 	})
 	params := &appserver.SkillsListParams{}
 	if strings.TrimSpace(cwd) != "" {
@@ -6232,13 +6501,25 @@ func interactiveLocalSkillContextForRequest(root *cli.RootOptions, request codex
 	}
 	response, err := service.List(params)
 	if err != nil || response == nil {
-		return "", nil, err
+		return "", "", nil, false, err
 	}
 	skills := interactivePromptSkillMetadataFromEntries(response.Skills)
-	available := promptctx.RenderAvailableSkills(skills, promptctx.DefaultSkillMetadataBudget(0))
+	pluginsAvailable := false
+	for _, skill := range skills {
+		if strings.TrimSpace(skill.PluginID) != "" || strings.TrimSpace(skill.RemotePluginID) != "" || skill.AgentPlugin {
+			pluginsAvailable = true
+			break
+		}
+	}
+	available := promptctx.RenderAvailableSkillsWithOptions(skills, promptctx.AvailableSkillsRenderOptions{
+		Budget:                   promptctx.DefaultSkillMetadataBudget(0),
+		IncludeUsageInstructions: includeUsageInstructions,
+	})
 	instructions := ""
+	snapshotBody := ""
 	if available != nil {
 		instructions = strings.TrimSpace(available.Body)
+		snapshotBody = available.SnapshotBody
 	}
 	selected := promptctx.CollectExplicitSkillMentions(&promptctx.ExplicitSkillMentionOptions{
 		Inputs: interactiveSkillMentionInputs(request, inputs),
@@ -6250,7 +6531,36 @@ func interactiveLocalSkillContextForRequest(root *cli.RootOptions, request codex
 			inputItems = append(inputItems, item)
 		}
 	}
-	return instructions, inputItems, nil
+	return instructions, snapshotBody, inputItems, pluginsAvailable, nil
+}
+
+func interactivePluginSkillRootSpecs(roots []plugin.EnabledSkillRoot) []appserver.SkillsRoot {
+	out := make([]appserver.SkillsRoot, 0, len(roots))
+	for _, root := range roots {
+		if strings.TrimSpace(root.Root) == "" || strings.TrimSpace(root.PluginID) == "" {
+			continue
+		}
+		out = append(out, appserver.SkillsRoot{
+			Path:            root.Root,
+			Scope:           "plugin",
+			PluginID:        root.PluginID,
+			PluginNamespace: root.PluginNamespace,
+			RemotePluginID:  root.RemotePluginID,
+			PluginRoot:      filepath.Dir(root.Root),
+			AgentPlugin:     root.AgentPlugin,
+		})
+	}
+	return out
+}
+
+func interactivePluginsAvailable(root *cli.RootOptions, cwd string) bool {
+	service := interactivePluginService()
+	params := &plugin.PluginListParams{IncludeInstalled: true}
+	if cwd = strings.TrimSpace(cwd); cwd != "" {
+		params.CWDs = []string{cwd}
+	}
+	service.List(params)
+	return len(service.EnabledCapabilities()) > 0
 }
 
 func interactiveSkillMentionInputs(request codextea.SubmitRequest, inputs []turn.TurnUserInput) []promptctx.SkillMentionInput {
@@ -6281,7 +6591,7 @@ func interactivePromptSkillMetadataFromEntries(entries []appserver.SkillsListEnt
 			if !entry.Enabled || strings.TrimSpace(entry.Name) == "" {
 				continue
 			}
-			description := firstNonEmptyLocal(entry.ShortDescription, entry.Description)
+			description := entry.Description
 			var allowImplicit *bool
 			if entry.Policy != nil && entry.Policy.AllowImplicitInvocation != nil {
 				value := *entry.Policy.AllowImplicitInvocation
@@ -6291,6 +6601,9 @@ func interactivePromptSkillMetadataFromEntries(entries []appserver.SkillsListEnt
 				Name:                    strings.TrimSpace(entry.Name),
 				Scope:                   strings.TrimSpace(entry.Scope),
 				Path:                    strings.TrimSpace(entry.Path),
+				Root:                    strings.TrimSpace(entry.Root),
+				RootOrder:               entry.RootOrder,
+				HasRootOrder:            entry.HasRootOrder,
 				Description:             strings.TrimSpace(description),
 				PluginID:                strings.TrimSpace(entry.PluginID),
 				AgentPlugin:             entry.AgentPlugin,
@@ -6616,7 +6929,9 @@ func interactiveCollaborationModePayload(mode *chatwidget.CollaborationMode) map
 		settings["reasoning_effort"] = strings.TrimSpace(*mode.Settings.ReasoningEffort)
 	}
 	if mode.Settings.DeveloperInstructions != nil {
-		settings["developer_instructions"] = strings.TrimSpace(*mode.Settings.DeveloperInstructions)
+		settings["developer_instructions"] = *mode.Settings.DeveloperInstructions
+	} else if mode.Mode == chatwidget.CollaborationModeKindDefault {
+		settings["developer_instructions"] = appserver.CollaborationModeDefaultInstructions()
 	}
 	return map[string]any{
 		"mode":     string(mode.Mode),
@@ -6642,14 +6957,19 @@ func interactiveCollaborationModeFromState(state *codextui.State) *chatwidget.Co
 }
 
 func interactiveCollaborationModeInstructions(mode *chatwidget.CollaborationMode) string {
-	if mode == nil || mode.Settings.DeveloperInstructions == nil {
+	if mode == nil {
 		return ""
 	}
-	instructions := strings.TrimSpace(*mode.Settings.DeveloperInstructions)
-	if instructions == "" {
+	instructions := ""
+	if mode.Settings.DeveloperInstructions != nil {
+		instructions = *mode.Settings.DeveloperInstructions
+	} else if mode.Mode == chatwidget.CollaborationModeKindDefault {
+		instructions = appserver.CollaborationModeDefaultInstructions()
+	}
+	if strings.TrimSpace(instructions) == "" {
 		return ""
 	}
-	return "<collaboration_mode>\n" + instructions + "\n</collaboration_mode>"
+	return "<collaboration_mode>" + instructions + "</collaboration_mode>"
 }
 
 func interactivePlanMode(mode *chatwidget.CollaborationMode) bool {

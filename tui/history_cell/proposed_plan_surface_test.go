@@ -53,3 +53,14 @@ func TestProposedPlanCellRendersShadedMarkdownLikeRust(t *testing.T) {
 	}
 	t.Fatalf("plain plan lost its raw fallback: %#v", plain)
 }
+
+func TestProposedPlanCellRendersMarkdownWithDefaultThemeLikeRust(t *testing.T) {
+	cell := NewProposedPlanWithTheme("- PLAN_STEP_62\n", "", "")
+	display := strings.Join(cell.DisplayLines(80), "\n")
+	if !strings.Contains(display, "• PLAN_STEP_62") {
+		t.Fatalf("default-theme proposed plan did not render Markdown:\n%s", display)
+	}
+	if strings.Contains(display, "  - PLAN_STEP_62") {
+		t.Fatalf("default-theme proposed plan leaked raw Markdown:\n%s", display)
+	}
+}

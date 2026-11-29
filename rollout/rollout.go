@@ -822,7 +822,9 @@ func (r *Recorder) AppendThreadSettingsAppliedWithWorkspaceRoots(threadID, appro
 // resumed or forked thread restore the permissions the thread acknowledged
 // instead of a stale TurnContext (Rust #57227).
 type ThreadSettingsApplied struct {
-	ApprovalPolicy string
+	Model           string
+	ModelProviderID string
+	ApprovalPolicy  string
 	// ApprovalsReviewer is the effective reviewer after managed requirements;
 	// RequestedApprovalsReviewer keeps the explicit choice so removing a
 	// requirement can restore it on resume (Rust #59272).
@@ -832,10 +834,12 @@ type ThreadSettingsApplied struct {
 	ActivePermissionProfile    json.RawMessage
 	CWD                        string
 	ServiceTier                *string
+	ReasoningEffort            *string
 	ReasoningSummary           *string
 	Personality                *string
 	CollaborationMode          json.RawMessage
 	RuntimeWorkspaceRoots      *[]string
+	DisabledPluginIDs          *[]string
 	// GuardianRetention is the recorder policy resolved at startup (Rust
 	// #62827). Fixed-mode snapshots and older rollouts omit it.
 	GuardianRetention *retainedctx.GuardianRetentionPolicy
@@ -865,12 +869,20 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 		roots = &copied
 	}
 	serviceTier := cloneStringPtr(settings.ServiceTier)
+	reasoningEffort := cloneStringPtr(settings.ReasoningEffort)
 	reasoningSummary := cloneStringPtr(settings.ReasoningSummary)
 	personality := cloneStringPtr(settings.Personality)
 	guardianRetention := settings.GuardianRetention.Clone()
-	if approvalPolicy == "" && approvalsReviewer == "" && cwd == "" && len(collaborationMode) == 0 &&
+	var disabledPluginIDs *[]string
+	if settings.DisabledPluginIDs != nil {
+		copied := append([]string{}, (*settings.DisabledPluginIDs)...)
+		disabledPluginIDs = &copied
+	}
+	if strings.TrimSpace(settings.Model) == "" && strings.TrimSpace(settings.ModelProviderID) == "" &&
+		approvalPolicy == "" && approvalsReviewer == "" && cwd == "" && len(collaborationMode) == 0 &&
 		roots == nil && permissionProfile == nil && activePermissionProfile == nil &&
-		serviceTier == nil && reasoningSummary == nil && personality == nil && guardianRetention == nil {
+		serviceTier == nil && reasoningEffort == nil && reasoningSummary == nil && personality == nil &&
+		disabledPluginIDs == nil && guardianRetention == nil {
 		return errors.New("thread settings require an approval policy or cwd")
 	}
 	if now.IsZero() {
@@ -880,6 +892,8 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 		Type           string `json:"type"`
 		ThreadID       string `json:"thread_id,omitempty"`
 		ThreadSettings struct {
+			Model                      string                               `json:"model"`
+			ModelProviderID            string                               `json:"model_provider_id"`
 			ApprovalPolicy             string                               `json:"approval_policy"`
 			ApprovalsReviewer          string                               `json:"approvals_reviewer,omitempty"`
 			RequestedApprovalsReviewer *string                              `json:"requested_approvals_reviewer,omitempty"`
@@ -887,16 +901,20 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 			ActivePermissionProfile    json.RawMessage                      `json:"active_permission_profile,omitempty"`
 			CWD                        string                               `json:"cwd,omitempty"`
 			ServiceTier                *string                              `json:"service_tier,omitempty"`
+			ReasoningEffort            *string                              `json:"reasoning_effort,omitempty"`
 			ReasoningSummary           *string                              `json:"reasoning_summary,omitempty"`
 			Personality                *string                              `json:"personality,omitempty"`
 			CollaborationMode          json.RawMessage                      `json:"collaboration_mode,omitempty"`
 			RuntimeWorkspaceRoots      *[]string                            `json:"runtime_workspace_roots,omitempty"`
+			DisabledPluginIDs          *[]string                            `json:"disabled_plugin_ids,omitempty"`
 			GuardianRetention          *retainedctx.GuardianRetentionPolicy `json:"guardian_retention,omitempty"`
 		} `json:"thread_settings"`
 	}{
 		Type:     "thread_settings_applied",
 		ThreadID: threadID,
 		ThreadSettings: struct {
+			Model                      string                               `json:"model"`
+			ModelProviderID            string                               `json:"model_provider_id"`
 			ApprovalPolicy             string                               `json:"approval_policy"`
 			ApprovalsReviewer          string                               `json:"approvals_reviewer,omitempty"`
 			RequestedApprovalsReviewer *string                              `json:"requested_approvals_reviewer,omitempty"`
@@ -904,12 +922,16 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 			ActivePermissionProfile    json.RawMessage                      `json:"active_permission_profile,omitempty"`
 			CWD                        string                               `json:"cwd,omitempty"`
 			ServiceTier                *string                              `json:"service_tier,omitempty"`
+			ReasoningEffort            *string                              `json:"reasoning_effort,omitempty"`
 			ReasoningSummary           *string                              `json:"reasoning_summary,omitempty"`
 			Personality                *string                              `json:"personality,omitempty"`
 			CollaborationMode          json.RawMessage                      `json:"collaboration_mode,omitempty"`
 			RuntimeWorkspaceRoots      *[]string                            `json:"runtime_workspace_roots,omitempty"`
+			DisabledPluginIDs          *[]string                            `json:"disabled_plugin_ids,omitempty"`
 			GuardianRetention          *retainedctx.GuardianRetentionPolicy `json:"guardian_retention,omitempty"`
 		}{
+			Model:                      strings.TrimSpace(settings.Model),
+			ModelProviderID:            strings.TrimSpace(settings.ModelProviderID),
 			ApprovalPolicy:             approvalPolicy,
 			ApprovalsReviewer:          approvalsReviewer,
 			RequestedApprovalsReviewer: requestedApprovalsReviewer,
@@ -917,10 +939,12 @@ func (r *Recorder) AppendThreadSettingsAppliedSnapshot(threadID string, settings
 			ActivePermissionProfile:    activePermissionProfile,
 			CWD:                        cwd,
 			ServiceTier:                serviceTier,
+			ReasoningEffort:            reasoningEffort,
 			ReasoningSummary:           reasoningSummary,
 			Personality:                personality,
 			CollaborationMode:          collaborationMode,
 			RuntimeWorkspaceRoots:      roots,
+			DisabledPluginIDs:          disabledPluginIDs,
 			GuardianRetention:          guardianRetention,
 		},
 	})
@@ -937,25 +961,34 @@ func ThreadSettingsAppliedEqual(left, right ThreadSettingsApplied) bool {
 	left = normalizeThreadSettingsApplied(left)
 	right = normalizeThreadSettingsApplied(right)
 	return left.ApprovalPolicy == right.ApprovalPolicy &&
+		left.Model == right.Model &&
+		left.ModelProviderID == right.ModelProviderID &&
 		left.ApprovalsReviewer == right.ApprovalsReviewer &&
+		stringPtrsEqual(left.RequestedApprovalsReviewer, right.RequestedApprovalsReviewer) &&
 		left.CWD == right.CWD &&
 		rawJSONEqual(left.PermissionProfile, right.PermissionProfile) &&
 		rawJSONEqual(left.ActivePermissionProfile, right.ActivePermissionProfile) &&
 		stringPtrsEqual(left.ServiceTier, right.ServiceTier) &&
+		stringPtrsEqual(left.ReasoningEffort, right.ReasoningEffort) &&
 		stringPtrsEqual(left.ReasoningSummary, right.ReasoningSummary) &&
 		stringPtrsEqual(left.Personality, right.Personality) &&
 		rawJSONEqual(left.CollaborationMode, right.CollaborationMode) &&
 		stringSlicesPtrEqual(left.RuntimeWorkspaceRoots, right.RuntimeWorkspaceRoots) &&
+		stringSlicesPtrEqual(left.DisabledPluginIDs, right.DisabledPluginIDs) &&
 		left.GuardianRetention.Equal(right.GuardianRetention)
 }
 
 func normalizeThreadSettingsApplied(settings ThreadSettingsApplied) ThreadSettingsApplied {
 	settings.ApprovalPolicy = strings.TrimSpace(settings.ApprovalPolicy)
+	settings.Model = strings.TrimSpace(settings.Model)
+	settings.ModelProviderID = strings.TrimSpace(settings.ModelProviderID)
 	settings.ApprovalsReviewer = strings.TrimSpace(settings.ApprovalsReviewer)
+	settings.RequestedApprovalsReviewer = cloneTrimmedStringPtr(settings.RequestedApprovalsReviewer)
 	settings.CWD = strings.TrimSpace(settings.CWD)
 	settings.PermissionProfile = cloneRawJSON(settings.PermissionProfile)
 	settings.ActivePermissionProfile = cloneRawJSON(settings.ActivePermissionProfile)
 	settings.ServiceTier = cloneTrimmedStringPtr(settings.ServiceTier)
+	settings.ReasoningEffort = cloneTrimmedStringPtr(settings.ReasoningEffort)
 	settings.ReasoningSummary = cloneTrimmedStringPtr(settings.ReasoningSummary)
 	settings.Personality = cloneTrimmedStringPtr(settings.Personality)
 	settings.GuardianRetention = settings.GuardianRetention.Clone()
@@ -964,6 +997,10 @@ func normalizeThreadSettingsApplied(settings ThreadSettingsApplied) ThreadSettin
 		roots := make([]string, len(*settings.RuntimeWorkspaceRoots))
 		copy(roots, *settings.RuntimeWorkspaceRoots)
 		settings.RuntimeWorkspaceRoots = &roots
+	}
+	if settings.DisabledPluginIDs != nil {
+		values := append([]string{}, (*settings.DisabledPluginIDs)...)
+		settings.DisabledPluginIDs = &values
 	}
 	return settings
 }
@@ -1147,22 +1184,30 @@ type TurnContextRecord struct {
 	// override (Rust #59481). Nil inherits the thread defaults; a non-nil empty
 	// slice records that the turn cleared direct-only routing.
 	DirectOnlyToolNamespaces *[]string `json:"direct_only_tool_namespaces,omitempty"`
-	CWD                      string    `json:"cwd,omitempty"`
-	ApprovalPolicy           string    `json:"approval_policy,omitempty"`
-	SandboxPolicy            any       `json:"sandbox_policy,omitempty"`
+	// DisabledPluginIDs distinguishes an observed empty selection from older
+	// histories that did not capture plugin selection at all.
+	DisabledPluginIDs *[]string `json:"disabled_plugin_ids,omitempty"`
+	CWD               string    `json:"cwd,omitempty"`
+	ApprovalPolicy    string    `json:"approval_policy,omitempty"`
+	ApprovalsReviewer string    `json:"approvals_reviewer,omitempty"`
+	SandboxPolicy     any       `json:"sandbox_policy,omitempty"`
 	// PermissionProfile is the turn's unnamed runtime permission profile
 	// (Rust TurnContextItem::permission_profile, #53419). It lets a cold resume
 	// restore the profile the turn actually ran with instead of the current
 	// configured default.
-	PermissionProfile json.RawMessage `json:"permission_profile,omitempty"`
-	Effort            string          `json:"effort,omitempty"`
-	Model             string          `json:"model,omitempty"`
-	CompHash          string          `json:"comp_hash,omitempty"`
+	PermissionProfile       json.RawMessage `json:"permission_profile,omitempty"`
+	ActivePermissionProfile json.RawMessage `json:"active_permission_profile,omitempty"`
+	Model                   string          `json:"model,omitempty"`
+	CompHash                string          `json:"comp_hash,omitempty"`
+	CollaborationMode       json.RawMessage `json:"collaboration_mode,omitempty"`
+	MultiAgentVersion       string          `json:"multi_agent_version,omitempty"`
+	RealtimeActive          *bool           `json:"realtime_active,omitempty"`
 	// CyberAccessProgram is the turn's selected cyber access program (Rust
 	// TurnContextItem::cyber_access_program, core snake_case). It is persisted so
 	// resume/fork replay can rebuild the model/program pair the turn used
 	// (Rust #48224).
 	CyberAccessProgram string `json:"cyber_access_program,omitempty"`
+	Effort             string `json:"effort,omitempty"`
 	// Summary is the compatibility placeholder described by
 	// TurnContextSummaryPlaceholder. Rectified fields that Rust removed from
 	// `TurnContextItem` (#51492) — `personality` (Go-only field, removed here),
@@ -1195,6 +1240,17 @@ func (r *Recorder) AppendTurnContext(record TurnContextRecord, now time.Time) er
 // compacted replacement histories write this immediately after the Compacted
 // item and before the replacement TurnContext (#51117).
 func (r *Recorder) AppendWorldState(state json.RawMessage, now time.Time) error {
+	return r.appendWorldState(state, true, now)
+}
+
+// AppendWorldStatePatch persists an RFC 7386 update to the current world-state
+// baseline. Rust writes one before the matching turn context whenever a later
+// real user turn changes model-visible comparison state.
+func (r *Recorder) AppendWorldStatePatch(state json.RawMessage, now time.Time) error {
+	return r.appendWorldState(state, false, now)
+}
+
+func (r *Recorder) appendWorldState(state json.RawMessage, full bool, now time.Time) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -1205,7 +1261,7 @@ func (r *Recorder) AppendWorldState(state json.RawMessage, now time.Time) error 
 		Full  bool            `json:"full"`
 		State json.RawMessage `json:"state"`
 	}{
-		Full:  true,
+		Full:  full,
 		State: state,
 	})
 	if err != nil {
@@ -1229,6 +1285,31 @@ func (r *Recorder) AppendTokenUsageRecord(record TokenUsageRecord, now time.Time
 	}
 	return r.AppendLine(Line{
 		Type:      "token_usage_record",
+		Timestamp: now.UTC().Format(time.RFC3339Nano),
+		Payload:   payload,
+	})
+}
+
+// AppendTokenCount persists the accumulated usage and latest rate-limit
+// snapshot emitted after a completed response.
+func (r *Recorder) AppendTokenCount(info map[string]any, rateLimits map[string]any, now time.Time) error {
+	payload, err := json.Marshal(struct {
+		Type       string         `json:"type"`
+		Info       map[string]any `json:"info"`
+		RateLimits map[string]any `json:"rate_limits"`
+	}{
+		Type:       "token_count",
+		Info:       info,
+		RateLimits: rateLimits,
+	})
+	if err != nil {
+		return err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return r.AppendLine(Line{
+		Type:      "event_msg",
 		Timestamp: now.UTC().Format(time.RFC3339Nano),
 		Payload:   payload,
 	})
@@ -1418,10 +1499,34 @@ func (r *Recorder) AppendTurnComplete(turnID string, completedAt time.Time, dura
 	return r.AppendTurnCompleteWithRoot("", turnID, completedAt, durationMS)
 }
 
+// TurnCompleteError is the structured error embedded in a failed task_complete
+// event. Rust persists terminal turn failures on task_complete instead of
+// writing a standalone error event before an otherwise successful completion.
+type TurnCompleteError struct {
+	Message        string `json:"message"`
+	CodexErrorInfo any    `json:"codex_error_info,omitempty"`
+}
+
+// AppendTurnCompleteWithError persists a failed turn with its error attached to
+// the terminal task_complete event.
+func (r *Recorder) AppendTurnCompleteWithError(rootTurnID string, turnID string, turnError TurnCompleteError, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, nil, &turnError, completedAt, durationMS)
+}
+
 // AppendTurnCompleteWithRoot persists completion together with the turn's
 // resolved causal root (Rust #51415). An empty root is omitted, matching older
 // rollout writers and Rust's absent `root_turn_id`.
 func (r *Recorder) AppendTurnCompleteWithRoot(rootTurnID string, turnID string, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, nil, nil, completedAt, durationMS)
+}
+
+// AppendTurnCompleteWithRootAndLastMessage persists a successful turn together
+// with the final assistant text exposed by Rust's task_complete event.
+func (r *Recorder) AppendTurnCompleteWithRootAndLastMessage(rootTurnID string, turnID string, lastMessage string, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, &lastMessage, nil, completedAt, durationMS)
+}
+
+func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1430,15 +1535,19 @@ func (r *Recorder) AppendTurnCompleteWithRoot(rootTurnID string, turnID string, 
 		completedAt = time.Now().UTC()
 	}
 	payload, err := json.Marshal(struct {
-		Type        string `json:"type"`
-		RootTurnID  string `json:"root_turn_id,omitempty"`
-		TurnID      string `json:"turn_id"`
-		CompletedAt int64  `json:"completed_at"`
-		DurationMS  int64  `json:"duration_ms"`
+		Type        string             `json:"type"`
+		RootTurnID  string             `json:"root_turn_id,omitempty"`
+		TurnID      string             `json:"turn_id"`
+		LastMessage *string            `json:"last_agent_message"`
+		Error       *TurnCompleteError `json:"error,omitempty"`
+		CompletedAt int64              `json:"completed_at"`
+		DurationMS  int64              `json:"duration_ms"`
 	}{
 		Type:        "task_complete",
 		RootTurnID:  strings.TrimSpace(rootTurnID),
 		TurnID:      turnID,
+		LastMessage: lastMessage,
+		Error:       turnError,
 		CompletedAt: completedAt.UTC().Unix(),
 		DurationMS:  durationMS,
 	})

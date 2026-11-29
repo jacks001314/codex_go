@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func gitWorktreeFixture(t *testing.T) (primary string, linked string) {
@@ -52,6 +53,20 @@ func runOverviewGit(t *testing.T, dir string, args ...string) {
 	}
 }
 
+func waitForWorkspaceGroups(t *testing.T, view *View, ready func() bool) {
+	t.Helper()
+	subscription := view.WorkspaceGroups().Subscribe()
+	defer subscription.Close()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ready() {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for background workspace groups")
+		}
+		waitWorkspaceGroupUpdate(t, subscription)
+		view.RefreshWorkspaceGroups()
+	}
+}
+
 func TestLinkedWorktreeRowsGroupTogetherWhenEnabled(t *testing.T) {
 	primary, linked := gitWorktreeFixture(t)
 	rows := []Row{
@@ -61,6 +76,9 @@ func TestLinkedWorktreeRowsGroupTogetherWhenEnabled(t *testing.T) {
 
 	grouped := New(rows, "", false)
 	grouped.SetWorktreesEnabled(true)
+	waitForWorkspaceGroups(t, grouped, func() bool {
+		return grouped.projectGroupAt(0).equal(grouped.projectGroupAt(1))
+	})
 	if !grouped.projectGroupAt(0).equal(grouped.projectGroupAt(1)) {
 		t.Fatalf("linked checkouts should share a project group: %#v vs %#v",
 			grouped.projectGroupAt(0), grouped.projectGroupAt(1))
@@ -100,6 +118,9 @@ func TestApplyRefreshPreservesWorktreesGrouping(t *testing.T) {
 		{ThreadID: "primary", CWD: filepath.Join(primary, "pkg"), Group: GroupReady},
 		{ThreadID: "linked", CWD: filepath.Join(linked, "pkg"), Group: GroupReady},
 	}, "")
+	waitForWorkspaceGroups(t, view, func() bool {
+		return view.projectGroupAt(0).equal(view.projectGroupAt(1))
+	})
 	if !view.projectGroupAt(0).equal(view.projectGroupAt(1)) {
 		t.Fatal("ApplyRefresh dropped the linked-checkout grouping")
 	}

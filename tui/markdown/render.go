@@ -27,6 +27,7 @@ const defaultWidth = 80
 const (
 	codeBlockStartMarker = "\uE020"
 	codeBlockEndMarker   = "\uE021"
+	localLinkBreakMarker = "\uE022"
 )
 
 type sourceCodeBlock struct {
@@ -363,6 +364,7 @@ func renderWithStyleSpacing(text string, width int, themeID string, cwd string, 
 	out = annotateWebLinkLabels(out, webLinks)
 	out = annotateThreadLinkLabels(out, threadLinks)
 	out = annotateLocalFileLinks(out, localLinks, cwd)
+	out = restoreLocalLinkLabelBreaks(out)
 	out = restoreURLPlaceholders(out, urlPlaceholders, linkSGR)
 	if uniformLists {
 		out = strings.ReplaceAll(applyUniformListSpacing(out), codexListParagraphBreakSentinel, "")
@@ -823,7 +825,7 @@ func restoreURLPlaceholders(rendered string, placeholders map[string]string, lin
 
 // markdownLinkRE matches simple markdown link spans "[label](dest)" (with an
 // optional title) that are not necessarily preceded by "!" (image syntax).
-var markdownLinkRE = regexp.MustCompile(`\[([^\]\n]*)\]\(([^()\s]+)(?:\s+[^)]*)?\)`)
+var markdownLinkRE = regexp.MustCompile(`\[([^\]]*)\]\(([^()\s]+)(?:\s+[^)]*)?\)`)
 
 // rewriteLocalFileLinks rewrites the label of every local file link in the
 // source to the resolved target path before markdown rendering, so the
@@ -873,28 +875,33 @@ func rewriteLinksWithInfo(source string, cwd string) (string, []localFileLink, [
 		}
 		dest := source[m[4]:m[5]]
 		label := source[m[2]:m[3]]
-		if isLocalPathLikeLink(dest) {
-			// Rust #50695: a local file link keeps its non-blank label next to the
-			// formatted destination as "label (target)" — the label text and its
-			// inline formatting are the author's, so they are re-emitted verbatim
-			// and re-parsed as markdown. An empty or whitespace-only label shows
-			// only the destination, and a destination whose local file URL cannot
-			// be parsed falls back to the original destination text.
-			display, ok := renderLocalLinkTarget(dest, cwd)
-			if !ok {
-				display = dest
-			}
+		if display, ok := localFileLinkDisplay(dest, cwd); ok {
+			// Rust #50695/#64230: keep the author's label and formatting. When
+			// its plain text is the displayed target, the label itself becomes
+			// the target; otherwise append the target so anchors and normalized
+			// paths remain visible. Bare relative destinations stay verbatim,
+			// while explicit local paths use the formatted local-path display.
 			showLabel := strings.TrimSpace(label) != ""
+			labelMatchesDisplay := showLabel && stripInlineMarkdown(label) == display
 			sb.WriteString(source[cursor:m[0]])
 			if showLabel {
+				// Glamour flattens hard breaks inside link labels into spaces. Keep a
+				// private marker through layout so the authored row break can be
+				// restored after hyperlink annotation.
+				label = strings.ReplaceAll(label, "\\\r\n", localLinkBreakMarker+"\n")
+				label = strings.ReplaceAll(label, "\\\n", localLinkBreakMarker+"\n")
 				sb.WriteString(label)
-				sb.WriteString(" (")
+				if !labelMatchesDisplay {
+					sb.WriteString(" (")
+				}
 			}
-			sb.WriteString("`")
-			sb.WriteString(display)
-			sb.WriteString("`")
-			if showLabel {
-				sb.WriteString(")")
+			if !labelMatchesDisplay {
+				sb.WriteString("`")
+				sb.WriteString(display)
+				sb.WriteString("`")
+				if showLabel {
+					sb.WriteString(")")
+				}
 			}
 			cursor = m[1]
 			links = append(links, localFileLink{Display: display, Dest: dest})
@@ -926,6 +933,29 @@ func rewriteLinksWithInfo(source string, cwd string) (string, []localFileLink, [
 	return sb.String(), links, webLinks, threadLinks
 }
 
+// localFileLinkDisplay returns the same target text Rust compares with a link
+// label. Explicit local paths are normalized for display; bare relative file
+// destinations are kept verbatim so authored anchors such as #L12 remain
+// visible when their labels differ.
+func localFileLinkDisplay(destination string, cwd string) (string, bool) {
+	if isLocalPathLikeLink(destination) {
+		display, ok := renderLocalLinkTarget(destination, cwd)
+		if !ok {
+			return destination, true
+		}
+		return display, true
+	}
+	if _, ok := SidebarFileLinkForDestination(destination); ok {
+		return destination, true
+	}
+	return "", false
+}
+
+func restoreLocalLinkLabelBreaks(rendered string) string {
+	rendered = strings.ReplaceAll(rendered, localLinkBreakMarker+" ", "\n")
+	return strings.ReplaceAll(rendered, localLinkBreakMarker, "\n")
+}
+
 // annotateWebLinkLabels wraps the rendered label of each markdown web link in an
 // OSC-8 hyperlink to its destination (Rust mark_buffer_hyperlinks).
 func annotateWebLinkLabels(rendered string, webLinks []webFileLink) string {
@@ -955,19 +985,54 @@ func annotateLocalFileLinks(rendered string, links []localFileLink, cwd string) 
 	lines := strings.Split(strings.ReplaceAll(rendered, "\r\n", "\n"), "\n")
 	for i, line := range lines {
 		for _, link := range links {
-			if link.Display == "" || !strings.Contains(line, link.Display) {
+			if link.Display == "" {
 				continue
 			}
 			fileURL := localLinkFileURL(link.Dest, cwd)
 			if fileURL == "" {
 				continue
 			}
-			line = strings.ReplaceAll(line, link.Display, osc8FileLink(fileURL, link.Display))
+			var annotated bool
+			line, annotated = annotateVisibleLocalFileLink(line, link.Display, fileURL)
+			if !annotated {
+				continue
+			}
 		}
 		lines[i] = line
 	}
 	annotateWrappedLocalFileLinks(lines, links, cwd)
 	return strings.Join(lines, "\n")
+}
+
+// annotateVisibleLocalFileLink wraps one visible occurrence while preserving
+// any SGR sequences inside it. Matching file labels can contain inline code or
+// emphasis, so their visible text is not necessarily contiguous in the raw
+// rendered row.
+func annotateVisibleLocalFileLink(line string, display string, fileURL string) (string, bool) {
+	plain := utils.StripANSI(line)
+	start := strings.Index(plain, display)
+	if start < 0 {
+		return line, false
+	}
+	rawStart, ok := rawIndexForVisible(line, start)
+	if !ok {
+		return line, false
+	}
+	// Keep the style already active at the first visible byte outside the
+	// hyperlink, matching the renderer's existing SGR/OSC ordering. Later
+	// inline-style changes remain inside the linked range.
+	for rawStart < len(line) && strings.HasPrefix(line[rawStart:], "\x1b[") {
+		loc := ansiControlRE.FindStringIndex(line[rawStart:])
+		if loc == nil || loc[0] != 0 {
+			break
+		}
+		rawStart += loc[1]
+	}
+	rawEnd, ok := rawIndexForVisible(line, start+len(display))
+	if !ok {
+		return line, false
+	}
+	return line[:rawStart] + osc8FileLink(fileURL, line[rawStart:rawEnd]) + line[rawEnd:], true
 }
 
 // annotateWrappedLocalFileLinks links a display path that the wrapper split

@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 type MatchType string
@@ -64,11 +67,24 @@ type Results struct {
 	TotalMatchCount int         `json:"total_match_count"`
 }
 
+// IndexUnit selects the coordinate system used for fuzzy-match offsets.
+type IndexUnit int
+
+const (
+	// IndexUnitNone omits match offsets.
+	IndexUnitNone IndexUnit = iota
+	// IndexUnitGrapheme returns one offset per matched extended grapheme cluster.
+	IndexUnitGrapheme
+	// IndexUnitScalar returns every Unicode scalar in each matched grapheme.
+	IndexUnitScalar
+)
+
 type Options struct {
-	Limit          int
-	Exclude        []string
-	ComputeIndices bool
-	IncludeHidden  bool
+	Limit   int
+	Exclude []string
+	// IndexUnit controls whether and how Run returns match offsets.
+	IndexUnit     IndexUnit
+	IncludeHidden bool
 }
 
 func DefaultOptions() Options {
@@ -148,7 +164,7 @@ func Run(ctx context.Context, pattern string, roots []string, options Options) (
 				}
 				return nil
 			}
-			score, indices, ok := Score(pattern, relative)
+			score, scalarIndices, ok := Score(pattern, relative)
 			if !ok {
 				return nil
 			}
@@ -157,7 +173,11 @@ func Run(ctx context.Context, pattern string, roots []string, options Options) (
 			if entry.IsDir() {
 				matchType = MatchDirectory
 			}
-			if options.ComputeIndices {
+			if options.IndexUnit != IndexUnitNone {
+				indices := scalarIndices
+				if options.IndexUnit == IndexUnitGrapheme {
+					indices = scalarIndicesToGrapheme(relative, indices)
+				}
 				matches = append(matches, FileMatch{Score: score, Path: relative, MatchType: matchType, Root: ownerRoot, Indices: indices})
 				return nil
 			}
@@ -169,7 +189,7 @@ func Run(ctx context.Context, pattern string, roots []string, options Options) (
 		}
 	}
 	if !strings.ContainsAny(pattern, "/\\") {
-		promoteBasenameMatches(pattern, matches)
+		promoteBasenameMatches(pattern, matches, options.IndexUnit)
 	}
 	sort.SliceStable(matches, func(i int, j int) bool {
 		if matches[i].Score != matches[j].Score {
@@ -205,18 +225,25 @@ func Score(pattern string, candidate string) (int, []int, bool) {
 	if pattern == "" {
 		return 0, nil, false
 	}
-	indices := make([]int, 0, len(pattern))
+	patternRunes := []rune(pattern)
+	candidateRunes := []rune(candidateLower)
+	indices := make([]int, 0, len(patternRunes))
 	searchFrom := 0
 	score := 0
 	lastIndex := -1
-	for _, ch := range pattern {
-		found := strings.IndexRune(candidateLower[searchFrom:], ch)
-		if found < 0 {
+	for _, ch := range patternRunes {
+		index := -1
+		for i := searchFrom; i < len(candidateRunes); i++ {
+			if candidateRunes[i] == ch {
+				index = i
+				break
+			}
+		}
+		if index < 0 {
 			return 0, nil, false
 		}
-		index := searchFrom + found
 		indices = append(indices, index)
-		if index == 0 || candidateLower[index-1] == '/' || candidateLower[index-1] == '-' || candidateLower[index-1] == '_' || candidateLower[index-1] == '.' {
+		if index == 0 || candidateRunes[index-1] == '/' || candidateRunes[index-1] == '-' || candidateRunes[index-1] == '_' || candidateRunes[index-1] == '.' {
 			score += 15
 		} else {
 			score += 5
@@ -228,7 +255,7 @@ func Score(pattern string, candidate string) (int, []int, bool) {
 		searchFrom = index + 1
 	}
 	score -= len(candidateLower) / 8
-	return score, indices, true
+	return score, expandMatchedGraphemes(candidate, indices), true
 }
 
 // fileNameMatchBonus separates promoted filename matches from scores that only
@@ -240,7 +267,7 @@ const fileNameMatchBonus = 1 << 16
 // before the result limit is applied. Exact filenames rank first, then the
 // strongest exact directory name, then any other matching filename; remaining
 // directory matches keep their path-ordered scores.
-func promoteBasenameMatches(pattern string, matches []FileMatch) {
+func promoteBasenameMatches(pattern string, matches []FileMatch, indexUnit IndexUnit) {
 	needleLen := len([]rune(pattern))
 	exactDirectoryFound := false
 	for i := range matches {
@@ -259,7 +286,10 @@ func promoteBasenameMatches(pattern string, matches []FileMatch) {
 			}
 			match.Score = bonus + nameScore
 			if match.Indices != nil {
-				match.Indices = offsetIndices(nameIndices, len(match.Path)-len(name))
+				if indexUnit == IndexUnitGrapheme {
+					nameIndices = scalarIndicesToGrapheme(name, nameIndices)
+				}
+				match.Indices = offsetIndices(nameIndices, indexOffset(match.Path, name, indexUnit))
 			}
 		case exact && !exactDirectoryFound:
 			// Keep the strongest exact folder; later folders with the same name
@@ -268,6 +298,106 @@ func promoteBasenameMatches(pattern string, matches []FileMatch) {
 			match.Score = 2*fileNameMatchBonus + match.Score
 		}
 	}
+}
+
+func indexOffset(path string, name string, unit IndexUnit) int {
+	prefix := strings.TrimSuffix(path, name)
+	if unit == IndexUnitGrapheme {
+		return graphemeCount(prefix)
+	}
+	return utf8.RuneCountInString(prefix)
+}
+
+func graphemeCount(text string) int {
+	count := 0
+	graphemes := uniseg.NewGraphemes(text)
+	for graphemes.Next() {
+		count++
+	}
+	return count
+}
+
+func expandMatchedGraphemes(text string, indices []int) []int {
+	if len(indices) == 0 {
+		return indices
+	}
+	matched := make(map[int]bool, len(indices))
+	for _, index := range indices {
+		matched[index] = true
+	}
+	out := make([]int, 0, len(indices))
+	scalarStart := 0
+	graphemes := uniseg.NewGraphemes(text)
+	for graphemes.Next() {
+		scalarEnd := scalarStart + utf8.RuneCountInString(graphemes.Str())
+		graphemeMatched := false
+		for index := scalarStart; index < scalarEnd; index++ {
+			if matched[index] {
+				graphemeMatched = true
+				break
+			}
+		}
+		if graphemeMatched {
+			for index := scalarStart; index < scalarEnd; index++ {
+				out = append(out, index)
+			}
+		}
+		scalarStart = scalarEnd
+	}
+	return out
+}
+
+func scalarIndicesToGrapheme(text string, indices []int) []int {
+	if len(indices) == 0 {
+		return indices
+	}
+	matched := make(map[int]bool, len(indices))
+	for _, index := range indices {
+		matched[index] = true
+	}
+	out := make([]int, 0, len(indices))
+	scalarStart := 0
+	graphemeIndex := 0
+	graphemes := uniseg.NewGraphemes(text)
+	for graphemes.Next() {
+		scalarEnd := scalarStart + utf8.RuneCountInString(graphemes.Str())
+		for index := scalarStart; index < scalarEnd; index++ {
+			if matched[index] {
+				out = append(out, graphemeIndex)
+				break
+			}
+		}
+		scalarStart = scalarEnd
+		graphemeIndex++
+	}
+	return out
+}
+
+// GraphemeIndicesToScalar expands grapheme offsets into all Unicode scalar
+// offsets in each matched grapheme.
+func GraphemeIndicesToScalar(text string, indices []int) []int {
+	if len(indices) == 0 {
+		return indices
+	}
+	matched := make(map[int]bool, len(indices))
+	for _, index := range indices {
+		matched[index] = true
+	}
+	out := make([]int, 0, len(indices))
+	scalarStart := 0
+	graphemeIndex := 0
+	graphemes := uniseg.NewGraphemes(text)
+	for graphemes.Next() {
+		scalarEnd := scalarStart + utf8.RuneCountInString(graphemes.Str())
+		if matched[graphemeIndex] {
+			for index := scalarStart; index < scalarEnd; index++ {
+				out = append(out, index)
+			}
+		}
+		scalarStart = scalarEnd
+		graphemeIndex++
+	}
+	return out
 }
 
 func offsetIndices(indices []int, offset int) []int {

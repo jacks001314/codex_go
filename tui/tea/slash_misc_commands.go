@@ -34,9 +34,9 @@ func (m *Model) applyStatusCommand() bubbletea.Cmd {
 	snapshot.ModelDisplayName = m.modelDisplayName(m.State.Model)
 	snapshot.RateLimits = append([]codextui.RateLimitStatus(nil), m.State.RateLimits...)
 	snapshot.RateLimitsRefreshing = refreshing
-	// Rust #48754: the status card is borderless and wraps, so the old
-	// 44-column floor is gone; keep the two-column gutter at every width.
-	cardWidth := max(1, m.width-2)
+	// Rust #48754: the borderless status cell receives the full transcript
+	// width; its own field formatter paints the two-column indent.
+	cardWidth := max(1, m.width)
 	card := snapshot.RenderStatusCardWidth(cardWidth)
 	messageIndex := len(m.State.Messages)
 	history := statusHistoryText(card)

@@ -40,6 +40,11 @@ func TestRenderAvailableSkillsOrdersAndFilters(t *testing.T) {
 	if strings.Contains(available.Body, "hidden-skill") {
 		t.Fatalf("Body = %q", available.Body)
 	}
+	if !strings.HasPrefix(available.SnapshotBody, "\n## Skills\n") ||
+		strings.Contains(available.SnapshotBody, SkillsInstructionsOpenTag) ||
+		strings.Contains(available.SnapshotBody, SkillsInstructionsCloseTag) {
+		t.Fatalf("SnapshotBody = %q", available.SnapshotBody)
+	}
 }
 
 func TestSkillAliasesFollowRootDiscoveryOrderLikeRust(t *testing.T) {

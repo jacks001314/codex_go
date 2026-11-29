@@ -231,6 +231,29 @@ func TestBuildCommandRunPlanCanonicalProfileWinsOverStaleJSONLikeRust(t *testing
 	}
 }
 
+func TestRuntimePermissionProfileJSONUsesRustTaggedPathShapes(t *testing.T) {
+	readOnly, err := RuntimePermissionProfileJSON(ReadOnlyPermissionProfile())
+	if err != nil {
+		t.Fatalf("RuntimePermissionProfileJSON(read-only) error = %v", err)
+	}
+	wantReadOnly := `{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"}]},"network":"restricted"}`
+	if readOnly != wantReadOnly {
+		t.Fatalf("read-only profile = %s, want %s", readOnly, wantReadOnly)
+	}
+
+	profile, err := ParseRuntimePermissionProfileJSON(`{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"glob_pattern","pattern":"**/*.env"},"access":"deny"}]},"network":"restricted"}`)
+	if err != nil {
+		t.Fatalf("ParseRuntimePermissionProfileJSON() error = %v", err)
+	}
+	encoded, err := RuntimePermissionProfileJSON(*profile)
+	if err != nil {
+		t.Fatalf("RuntimePermissionProfileJSON() error = %v", err)
+	}
+	if strings.Contains(encoded, `"path":""`) || strings.Contains(encoded, `"pattern":""`) || strings.Contains(encoded, `"subpath":null`) {
+		t.Fatalf("tagged path leaked inactive variant fields: %s", encoded)
+	}
+}
+
 func TestPermissionProfileAdditionalGrantsPreserveCanonicalEntriesLikeRust(t *testing.T) {
 	canonical := `{"type":"managed","file_system":{"type":"restricted","entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"glob_pattern","pattern":"**/*.env"},"access":"deny"}]},"network":"restricted"}`
 	profile, err := ParseRuntimePermissionProfileJSON(canonical)

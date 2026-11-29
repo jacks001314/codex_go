@@ -53,17 +53,17 @@ func TestCreateDiffSummaryRendersAllLinesLikeRust(t *testing.T) {
 
 func TestRenderFileChangeAddDeleteAndUpdate(t *testing.T) {
 	add := RenderFileChange(NewAddFileChange("first\nsecond\n"), 40, "dark", "")
-	if len(add) != 2 || !strings.Contains(utils.StripANSI(add[0]), "1 + first") || !strings.Contains(utils.StripANSI(add[1]), "2 + second") {
+	if len(add) != 2 || !strings.Contains(utils.StripANSI(add[0]), "1 +first") || !strings.Contains(utils.StripANSI(add[1]), "2 +second") {
 		t.Fatalf("add render = %#v", add)
 	}
 	del := RenderFileChange(NewDeleteFileChange("gone\n"), 40, "dark", "")
-	if len(del) != 1 || !strings.Contains(utils.StripANSI(del[0]), "1 - gone") {
+	if len(del) != 1 || !strings.Contains(utils.StripANSI(del[0]), "1 -gone") {
 		t.Fatalf("delete render = %#v", del)
 	}
 	diff := "@@ -10,2 +20,3 @@\n context\n-old\n+new\n+new2\n"
 	update := RenderFileChange(NewUpdateFileChange(diff, ""), 40, "dark", "")
 	joined := utils.StripANSI(strings.Join(update, "\n"))
-	for _, want := range []string{"@@ -10,2 +20,3 @@", "20   context", "11 - old", "21 + new", "22 + new2"} {
+	for _, want := range []string{"@@ -10,2 +20,3 @@", "20  context", "11 -old", "21 +new", "22 +new2"} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("update render missing %q:\n%s", want, joined)
 		}

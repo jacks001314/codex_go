@@ -73,7 +73,7 @@ func TestDiffCommandPassesSessionProfileLikeRust(t *testing.T) {
 	if received != "trusted" {
 		t.Fatalf("reader profile = %q, want trusted", received)
 	}
-	if model.overlay == nil {
-		t.Fatal("/diff did not open its pager")
+	if model.overlay == nil && model.sidebarDocumentActiveTab() == nil {
+		t.Fatal("/diff did not open a reader surface")
 	}
 }

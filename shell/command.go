@@ -827,6 +827,12 @@ func lastNonFlagOperand(args []string, flagsWithValues map[string]bool) string {
 }
 
 func nonFlagOperands(args []string, flagsWithValues map[string]bool) []string {
+	return positionalOperands(args, func(arg string) bool {
+		return flagsWithValues[arg]
+	})
+}
+
+func positionalOperands(args []string, takesValue func(string) bool) []string {
 	operands := make([]string, 0, len(args))
 	afterDoubleDash := false
 	for index := 0; index < len(args); index++ {
@@ -842,10 +848,13 @@ func nonFlagOperands(args []string, flagsWithValues map[string]bool) []string {
 		if strings.HasPrefix(arg, "--") && strings.Contains(arg, "=") {
 			continue
 		}
-		if strings.HasPrefix(arg, "-") {
-			if flagsWithValues[arg] && index+1 < len(args) {
+		if takesValue(arg) {
+			if index+1 < len(args) {
 				index++
 			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") {
 			continue
 		}
 		operands = append(operands, arg)

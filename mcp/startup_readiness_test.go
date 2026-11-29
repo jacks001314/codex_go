@@ -61,6 +61,19 @@ func TestCatalogStartupReadinessAcceptsFilteredVisibleCachedCatalog(t *testing.T
 	}
 }
 
+func TestAppendMissingEnabledMCPToolsIncludesHiddenHostToolLikeRust(t *testing.T) {
+	tools := appendMissingEnabledMCPTools(
+		[]MCPToolInfo{{Name: "js"}, {Name: "js_reset"}},
+		[]string{"js", "js_reset", "turn_ended"},
+	)
+	if len(tools) != 3 || tools[2].Name != "turn_ended" {
+		t.Fatalf("tools = %#v, want hidden enabled turn_ended appended", tools)
+	}
+	if tools[2].InputSchema["type"] != "object" {
+		t.Fatalf("turn_ended input schema = %#v, want object", tools[2].InputSchema)
+	}
+}
+
 func TestCatalogStartupReadinessRequiresEligibleCachedCatalog(t *testing.T) {
 	tests := []struct {
 		name   string

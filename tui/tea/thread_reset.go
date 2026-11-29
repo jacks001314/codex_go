@@ -44,6 +44,9 @@ func (m *Model) resetThreadScopedState() {
 	// thread this TUI attaches to is that fresh connection.
 	m.appServerDisconnected = false
 	m.statusLineExtension = nil
+	m.reasoningEffortObserved = false
+	m.reasoningEffortTier = reasoningEffortNone
+	m.reasoningEffortTransition = nil
 	// Rust ChatWidget::set_current_cwd/session_flow clear the cached project
 	// root whenever the transcript switches threads.
 	m.invalidateStatusProjectRootCache()
@@ -63,6 +66,7 @@ func (m *Model) resetThreadScopedState() {
 	// The model carries its own tool-call display maps (shadowing the embedded
 	// TranscriptComponent's copies), so clear both.
 	m.toolCalls = map[string]*toolCallDisplayState{}
+	m.pendingApprovalDecisions = nil
 	m.mcpToolCalls = map[string]*mcpToolCallDisplayState{}
 	m.Transcript.toolCalls = map[string]*toolCallDisplayState{}
 	m.Transcript.mcpToolCalls = map[string]*mcpToolCallDisplayState{}
@@ -85,6 +89,9 @@ func (m *Model) resetThreadScopedState() {
 	m.Transcript.needsFinalMessageSeparator = false
 	m.Transcript.activeAssistantDeltaItemID = ""
 	m.renderedFileChanges = map[string]bool{}
+	m.activeProposedPlans = map[string]*proposedPlanDisplayState{}
+	m.latestProposedPlan = ""
+	m.sawProposedPlanThisTurn = false
 	m.retryMessageIndex = -1
 	m.retryActivityActive = false
 	m.retryActivityMessage = ""

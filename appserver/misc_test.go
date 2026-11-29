@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -125,6 +126,28 @@ func TestFuzzyFileSearch(t *testing.T) {
 	}
 	if len(response.Files) != 1 || response.Files[0].Path != "README.md" {
 		t.Fatalf("unexpected files: %#v", response.Files)
+	}
+}
+
+func TestFuzzyFileSearchReturnsGraphemeOffsetsLikeRust(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "e\u0301")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(parent, "👩‍💻target.txt"), nil, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	service := NewMiscService()
+	response, err := service.FuzzyFileSearch(context.Background(), &FuzzyFileSearchParams{Query: "e👩t", CWD: dir})
+	if err != nil {
+		t.Fatalf("FuzzyFileSearch() error = %v", err)
+	}
+	if len(response.Files) != 1 {
+		t.Fatalf("files = %#v, want one", response.Files)
+	}
+	if got, want := response.Files[0].Indices, []int{0, 2, 3}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("protocol grapheme indices = %#v, want %#v", got, want)
 	}
 }
 

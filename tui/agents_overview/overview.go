@@ -17,7 +17,6 @@ import (
 
 	"github.com/rivo/uniseg"
 
-	"codex_go/gitutil"
 	bottompane "codex_go/tui/bottom_pane"
 )
 
@@ -551,6 +550,9 @@ type View struct {
 	// directoryGroupKeys carries the canonical directory identity per row for
 	// the Directory grouping (Rust #56308 directory_group_keys).
 	directoryGroupKeys []string
+	// workspaceGroups retains background local identity probes across row
+	// refreshes. Hosts may retain and reattach it across Command Center opens.
+	workspaceGroups *WorkspaceGroups
 
 	// selectionAfterRemoval is a one-shot successor chosen before a removal
 	// invalidates the displayed rows (Rust #50505 selection_after_removal). It
@@ -661,29 +663,14 @@ type projectGroup struct {
 	heading     string
 }
 
-func projectGroupForRow(row Row, worktreesEnabled bool) projectGroup {
-	if worktreesEnabled {
-		if identity, ok := gitutil.RepositoryIdentityForCWD(row.CWD); ok {
-			return projectGroup{
-				commonDir:   identity.CommonDir,
-				relativeCWD: identity.RelativeCWD,
-				heading:     filepath.Join(identity.PrimaryRoot, identity.RelativeCWD),
-			}
-		}
-	}
-	return projectGroup{commonDir: row.CWD, heading: row.CWD}
-}
-
 func (v *View) recomputeProjectGroups() {
 	if v == nil {
 		return
 	}
-	v.projectGroups = make([]projectGroup, len(v.Rows))
-	v.directoryGroupKeys = make([]string, len(v.Rows))
-	for i := range v.Rows {
-		v.projectGroups[i] = projectGroupForRow(v.Rows[i], v.worktreesEnabled)
-		v.directoryGroupKeys[i] = directoryGroupKey(v.Rows[i].CWD, v.worktreesEnabled)
+	if v.workspaceGroups == nil {
+		v.workspaceGroups = NewWorkspaceGroups()
 	}
+	v.projectGroups, v.directoryGroupKeys = v.workspaceGroups.snapshot(v.Rows, v.worktreesEnabled)
 }
 
 // directoryGroupKey resolves a row's Directory-grouping identity. With linked
@@ -749,6 +736,40 @@ func (v *View) SetWorktreesEnabled(enabled bool) {
 	}
 	v.worktreesEnabled = enabled
 	v.recomputeProjectGroups()
+}
+
+// SetWorkspaceGroups attaches retained background grouping state. Hosts use it
+// to preserve in-flight lookups across refreshes and Command Center reopens.
+func (v *View) SetWorkspaceGroups(groups *WorkspaceGroups) {
+	if v == nil {
+		return
+	}
+	if groups == nil {
+		groups = NewWorkspaceGroups()
+	}
+	v.workspaceGroups = groups
+	v.recomputeProjectGroups()
+}
+
+// WorkspaceGroups returns the retained background grouping state.
+func (v *View) WorkspaceGroups() *WorkspaceGroups {
+	if v == nil {
+		return nil
+	}
+	return v.workspaceGroups
+}
+
+// RefreshWorkspaceGroups applies all identities completed since the last
+// snapshot. Selection is stored by row identity and remains on the same task.
+func (v *View) RefreshWorkspaceGroups() {
+	if v == nil {
+		return
+	}
+	selected := v.SelectedThreadID()
+	v.recomputeProjectGroups()
+	if selected != "" {
+		v.SelectThread(selected)
+	}
 }
 
 // SetRowModel patches a listed task's model in place (Rust #44957: a
@@ -934,9 +955,10 @@ func New(rows []Row, selectedThreadID string, exitOnCancel bool) *View {
 		}
 	}
 	view := &View{
-		Rows:         append([]Row(nil), rows...),
-		Selected:     selected,
-		ExitOnCancel: exitOnCancel,
+		Rows:            append([]Row(nil), rows...),
+		Selected:        selected,
+		ExitOnCancel:    exitOnCancel,
+		workspaceGroups: NewWorkspaceGroups(),
 	}
 	view.recomputeProjectGroups()
 	view.fitSelection()
@@ -2138,6 +2160,7 @@ func (v *View) ApplyRefresh(rows []Row, selectedThreadID string) {
 	view := New(rows, selected, v.ExitOnCancel)
 	view.State = v.State
 	view.worktreesEnabled = v.worktreesEnabled
+	view.workspaceGroups = v.workspaceGroups
 	view.usageLines = v.usageLines
 	// Rust #42428: the shared composer, its focus and its Vim state are
 	// retained across refreshes and reconnects instead of being rebuilt.

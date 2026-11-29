@@ -42,6 +42,9 @@ type DynamicToolOptions struct {
 	// `Features` into dynamic_tools::execute). Nil falls back to the launch
 	// configuration; an unresolvable state skips the Daybreak override.
 	FeatureSettings map[string]bool
+	// Request overrides the app-server transport. The embedded TUI uses this
+	// hook to execute the same task tools against its in-process app server.
+	Request func(ctx context.Context, method appserver.Method, params any, target any) error
 }
 
 // ExecuteDynamicTool runs one codex_tui dynamic tool call (Rust
@@ -80,6 +83,9 @@ func (e *dynamicToolExecutor) sleep(duration time.Duration) {
 }
 
 func (e *dynamicToolExecutor) request(method appserver.Method, params any, target any) error {
+	if e.options.Request != nil {
+		return e.options.Request(e.ctx, method, params, target)
+	}
 	return remoteSessionRequest(e.ctx, e.client, method, params, target)
 }
 

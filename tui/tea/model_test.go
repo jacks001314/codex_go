@@ -161,6 +161,23 @@ func TestModelStatusCommandAddsRustStyleHistoryCell(t *testing.T) {
 	}
 }
 
+func TestModelStatusCommandUsesFullTerminalWidthLikeRust(t *testing.T) {
+	const directory = `D:\qax\reagent\dev\codex_go\.tmp-tui-align\runs\gpt56sol-alt-ui-60x20-matrix1\slash-status\go\workspace`
+	const sessionID = "01a2214c-b921-7e5b-8630-dbb8e9f46589"
+	state := codextui.NewState(&codextui.Options{CWD: directory})
+	state.SetThreadID(sessionID)
+	model := NewModel(state, Options{Width: 60, Height: 20})
+
+	model.applyStatusCommand()
+	raw := state.Messages[0].RawText
+	if !strings.Contains(raw, "  Directory:           D:\n") {
+		t.Fatalf("60-column status did not wrap at the drive boundary:\n%s", raw)
+	}
+	if !strings.Contains(raw, "  Session:             "+sessionID+"\n") {
+		t.Fatalf("60-column status wrapped a 36-column session id:\n%s", raw)
+	}
+}
+
 func TestModelViewSeparatesWideTerminalRegions(t *testing.T) {
 	state := codextui.NewState(&codextui.Options{
 		Model:          "gpt-test",
@@ -447,6 +464,30 @@ func TestModelSlashEditorIsUnrecognizedLikeRust(t *testing.T) {
 	want := codextui.UnrecognizedSlashCommandMessage("/editor")
 	if !strings.Contains(modelMessageText(model), want) {
 		t.Fatalf("/editor transcript missing %q: %q", want, modelMessageText(model))
+	}
+	if got := model.ComposerValue(); got != "/editor" {
+		t.Fatalf("composer value = %q, want unknown command preserved", got)
+	}
+	if len(model.inputHistory) != 0 {
+		t.Fatalf("unknown command entered local recall: %#v", model.inputHistory)
+	}
+}
+
+func TestUnknownSlashDuringRunningTurnPreservesDraftLikeRust(t *testing.T) {
+	model := NewModel(nil, Options{})
+	model.setStatus("running")
+	typeText(t, model, "/does-not-exist")
+
+	model.Update(key(keymsg.KeyEnter))
+
+	if got := model.ComposerValue(); got != "/does-not-exist" {
+		t.Fatalf("composer value = %q, want unknown command preserved", got)
+	}
+	if want := codextui.UnrecognizedSlashCommandMessage("/does-not-exist"); !strings.Contains(modelMessageText(model), want) {
+		t.Fatalf("transcript missing %q: %q", want, modelMessageText(model))
+	}
+	if len(model.inputHistory) != 0 {
+		t.Fatalf("unknown command entered local recall: %#v", model.inputHistory)
 	}
 }
 
@@ -1079,8 +1120,227 @@ func TestModelTurnInterruptedNoticeLikeRust(t *testing.T) {
 	if strings.Contains(view, "tell the model what to do differently") {
 		t.Fatalf("interrupted notice must not tell the user what to do differently:\n%s", view)
 	}
+	if strings.Contains(view, "Interrupted current turn.") {
+		t.Fatalf("interrupted turn duplicated its transcript outcome in the footer:\n%s", view)
+	}
 	if countRole(state.Messages, codextui.RoleHistory) != 1 {
 		t.Fatalf("history messages after interrupt = %#v, want one", state.Messages)
+	}
+}
+
+func TestModelApprovalAbortReplacesPendingCommandLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"call-approval",
+		"Write-Output APPROVAL_TOOL_OK",
+		"",
+		nil,
+		"in_progress",
+	))})
+
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:       "thread-1",
+		CallID:         "outer-code-call",
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewAbort,
+	})
+	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
+
+	view := model.viewString()
+	if !strings.Contains(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") {
+		t.Fatalf("approval cancellation row missing:\n%s", view)
+	}
+	if strings.Contains(view, "Exited (status 1)") || strings.Contains(view, "\u2514 Interrupted current turn.") {
+		t.Fatalf("approval cancellation was rewritten as a command failure:\n%s", view)
+	}
+	if !strings.Contains(view, "Conversation interrupted - use /feedback if something went wrong") {
+		t.Fatalf("turn interruption notice missing:\n%s", view)
+	}
+}
+
+func TestModelApprovalAllowOnceKeepsCommandLifecycleLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:       "thread-1",
+		CallID:         "outer-code-call",
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewApproved,
+	})
+	exitCode := 0
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"nested-command", "Write-Output APPROVAL_TOOL_OK", "APPROVAL_TOOL_OK", &exitCode, "completed",
+	))})
+
+	view := model.viewString()
+	for _, want := range []string{
+		"You approved codex to run Write-Output APPROVAL_TOOL_OK this time",
+		"Ran Write-Output APPROVAL_TOOL_OK",
+		"APPROVAL_TOOL_OK",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("approved command lifecycle missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestModelApprovalAbortBeforeCommandActivitySuppressesFailureLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:       "provisional-thread",
+		CallID:         "outer-code-call",
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewAbort,
+	})
+	command := "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nWrite-Output APPROVAL_TOOL_OK"
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"nested-command", command, "", nil, "in_progress",
+	))})
+	exitCode := 1
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"nested-command", command, "Approval denied before running command.", &exitCode, "failed",
+	))})
+	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
+
+	view := model.viewString()
+	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 {
+		t.Fatalf("approval cancellation row missing or duplicated:\n%s", view)
+	}
+	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
+		t.Fatalf("late denied command was not normalized like Rust:\n%s", view)
+	}
+	if strings.Contains(view, "try { [Console]::OutputEncoding") || strings.Contains(view, "Approval denied before running command.") {
+		t.Fatalf("late command lifecycle leaked its internal command or diagnostic:\n%s", view)
+	}
+}
+
+func TestModelApprovalAbortAfterDeniedCommandReplacesFailureLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	command := "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nWrite-Output APPROVAL_TOOL_OK"
+	exitCode := 1
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"nested-command", command, "Approval denied before running command.", &exitCode, "failed",
+	))})
+
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:       "thread-1",
+		CallID:         "outer-code-call",
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewAbort,
+	})
+	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
+
+	view := model.viewString()
+	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 {
+		t.Fatalf("approval cancellation row missing or duplicated:\n%s", view)
+	}
+	if strings.Contains(view, "try { [Console]::OutputEncoding") || strings.Contains(view, "Approval denied before running command.") || strings.Contains(view, "+ Show details") {
+		t.Fatalf("completed denial leaked its internal command or diagnostic:\n%s", view)
+	}
+	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
+		t.Fatalf("completed denied command was not normalized like Rust:\n%s", view)
+	}
+}
+
+func TestModelApprovalAbortNormalizesOuterToolOutputLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.ToolCallItemWithCallID(
+		"tool-item", "outer-code-call", "exec_command", `{"cmd":"Write-Output APPROVAL_TOOL_OK"}`,
+	))})
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:       "thread-1",
+		CallID:         "outer-code-call",
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewAbort,
+	})
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.ToolOutputItemWithCallID(
+		"tool-output", "outer-code-call", "exec_command", "Approval denied before running command.", false, map[string]any{
+			"exit_code":    1,
+			"stderr":       "Approval denied before running command.",
+			"command":      []string{"pwsh", "-NoProfile", "-Command", "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {} Write-Output APPROVAL_TOOL_OK"},
+			"hook_command": "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {} Write-Output APPROVAL_TOOL_OK",
+		},
+	))})
+
+	view := model.viewString()
+	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
+		t.Fatalf("denied outer tool output was not normalized like Rust:\n%s", view)
+	}
+	if strings.Contains(view, "Approval denied before running command.") || strings.Contains(view, "try { [Console]::OutputEncoding") || strings.Contains(view, "+ Show details") {
+		t.Fatalf("denied outer tool output leaked its internal diagnostic:\n%s", view)
+	}
+}
+
+func TestModelApprovalAbortIgnoresInvisibleOuterToolStateLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	outer := &toolCallDisplayState{CallID: "outer-code-call", ToolName: "exec", MessageIndex: -1}
+	model.registerToolCallState(outer, outer.CallID)
+
+	model.Update(ApprovalDecisionMsg{
+		CallID:         outer.CallID,
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewAbort,
+	})
+	command := "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {} Write-Output APPROVAL_TOOL_OK"
+	exitCode := 1
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"nested-command", command, "Approval denied before running command.", &exitCode, "failed",
+	))})
+
+	view := model.viewString()
+	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 ||
+		!strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") ||
+		!strings.Contains(view, "(no output)") || strings.Contains(view, "Approval denied before running command.") {
+		t.Fatalf("outer tool state prevented cancellation rendering:\n%s", view)
+	}
+}
+
+func TestModelApprovalAbortIgnoresOuterStatePointingAtNestedActivityLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"nested-command", "Write-Output APPROVAL_TOOL_OK", "", nil, "in_progress",
+	))})
+	outer := &toolCallDisplayState{CallID: "outer-code-call", ToolName: "exec", MessageIndex: 0}
+	model.registerToolCallState(outer, outer.CallID)
+
+	model.Update(ApprovalDecisionMsg{
+		CallID:         outer.CallID,
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewAbort,
+	})
+	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
+
+	view := model.viewString()
+	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 || strings.Contains(view, "Exited (status 1)") {
+		t.Fatalf("outer state activity alias prevented cancellation rendering:\n%s", view)
 	}
 }
 
@@ -2083,6 +2343,9 @@ func TestModelRendersSuccessfulFileChangeLifecycleOnce(t *testing.T) {
 	if got := strings.Count(view, "Added quicksort.java"); got != 1 {
 		t.Fatalf("successful file change rendered %d times, want 1:\n%s", got, view)
 	}
+	if !strings.Contains(view, "+ Show details") {
+		t.Fatalf("identified file change missing disclosure control:\n%s", view)
+	}
 }
 
 func TestModelRendersCompletedOnlyFileChange(t *testing.T) {
@@ -2092,8 +2355,8 @@ func TestModelRendersCompletedOnlyFileChange(t *testing.T) {
 
 	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.FileChangeItem("patch-1", changes, "completed"))})
 
-	if view := utils.StripANSI(model.viewString()); strings.Count(view, "Added quicksort.java") != 1 {
-		t.Fatalf("completed-only file change missing or duplicated:\n%s", view)
+	if view := utils.StripANSI(model.viewString()); strings.Count(view, "Added quicksort.java") != 1 || !strings.Contains(view, "+ Show details") {
+		t.Fatalf("completed-only file change missing summary or disclosure control:\n%s", view)
 	}
 }
 
@@ -2680,6 +2943,13 @@ func TestModelDedupesRepeatedTurnErrors(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("error history count = %d, want 1; messages=%#v", count, state.Messages)
+	}
+	if model.notice != "" {
+		t.Fatalf("terminal turn error left transient notice %q", model.notice)
+	}
+	view := utils.StripANSI(model.viewString())
+	if !strings.Contains(view, "› Ask Codex to do anything") {
+		t.Fatalf("composer was not restored after terminal turn error:\n%s", view)
 	}
 }
 
@@ -4582,6 +4852,10 @@ func TestModelSlashCommands(t *testing.T) {
 	if want := codextui.UnrecognizedSlashCommandMessage("/approval"); !strings.Contains(modelMessageText(model), want) {
 		t.Fatalf("/approval transcript missing %q: %q", want, modelMessageText(model))
 	}
+	if got := model.ComposerValue(); got != "/approval always" {
+		t.Fatalf("unknown /approval draft = %q, want preserved", got)
+	}
+	model.composer.SetValue("")
 
 	typeText(t, model, "/clear")
 	model.Update(key(keymsg.KeyEnter))

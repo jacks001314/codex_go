@@ -92,8 +92,10 @@ if [ "$TARGET_GOOS" = linux ]; then
   BWRAP_SHA=$(tr -d ' \t\r\n' < "$BWRAP_SHA_FILE" 2>/dev/null || true)
   [ -n "$BWRAP_SHA" ] && BWRAP_DIGEST_FLAG="-X codex_go/sandbox/linuxsandbox.bundledBwrapSHA256=$BWRAP_SHA"
 fi
+STATSIG_CLIENT_KEY_FLAG=""
+[ -n "${CODEX_BUNDLED_STATSIG_CLIENT_KEY:-}" ] && STATSIG_CLIENT_KEY_FLAG="-X codex_go/statsig.BundledClientKey=$CODEX_BUNDLED_STATSIG_CLIENT_KEY"
 
-set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION $BWRAP_DIGEST_FLAG" -o "$OUTPUT"
+set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION $STATSIG_CLIENT_KEY_FLAG $BWRAP_DIGEST_FLAG" -o "$OUTPUT"
 [ "$RACE" -eq 1 ] && set -- "$@" -race
 [ "$REBUILD" -eq 1 ] && set -- "$@" -a
 set -- "$@" ./cmd/codex
@@ -105,7 +107,7 @@ if [ "$TARGET_GOOS" = windows ]; then
   RESOURCES_DIR=$(dirname -- "$OUTPUT")/codex-resources
   mkdir -p "$RESOURCES_DIR"
   for HELPER in codex-command-runner codex-windows-sandbox-setup codex-windows-sandbox-service; do
-    set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION" -o "$RESOURCES_DIR/$HELPER.exe"
+    set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION $STATSIG_CLIENT_KEY_FLAG" -o "$RESOURCES_DIR/$HELPER.exe"
     [ "$RACE" -eq 1 ] && set -- "$@" -race
     [ "$REBUILD" -eq 1 ] && set -- "$@" -a
     set -- "$@" "./cmd/$HELPER"
@@ -114,7 +116,7 @@ if [ "$TARGET_GOOS" = windows ]; then
   done
 fi
 HOST_OUTPUT=$(dirname -- "$OUTPUT")/codex-code-mode-host$EXT
-set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION" -o "$HOST_OUTPUT"
+set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION $STATSIG_CLIENT_KEY_FLAG" -o "$HOST_OUTPUT"
 [ "$RACE" -eq 1 ] && set -- "$@" -race
 [ "$REBUILD" -eq 1 ] && set -- "$@" -a
 set -- "$@" ./cmd/codex-code-mode-host
@@ -124,7 +126,7 @@ echo "==> Built $HOST_OUTPUT"
 # The standalone executor ships beside the CLI (Rust #57837). A managed daemon
 # resolves it from the package layout, so a package without it is incomplete.
 EXEC_SERVER_OUTPUT=$(dirname -- "$OUTPUT")/codex-exec-server$EXT
-set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION" -o "$EXEC_SERVER_OUTPUT"
+set -- build -trimpath -buildvcs=false -ldflags "-s -w -X codex_go/doctor.buildVersion=$VERSION -X codex_go/appserver.buildVersion=$VERSION -X codex_go/mcp.buildVersion=$VERSION $STATSIG_CLIENT_KEY_FLAG" -o "$EXEC_SERVER_OUTPUT"
 [ "$RACE" -eq 1 ] && set -- "$@" -race
 [ "$REBUILD" -eq 1 ] && set -- "$@" -a
 set -- "$@" ./cmd/codex-exec-server

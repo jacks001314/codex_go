@@ -94,6 +94,9 @@ func TestAppendTurnTerminalCarriesRoot(t *testing.T) {
 	if err := recorder.AppendTurnCompleteWithRoot("root-turn", "completed-turn", now, 1000); err != nil {
 		t.Fatal(err)
 	}
+	if err := recorder.AppendTurnCompleteWithRootAndLastMessage("root-turn", "message-turn", "final answer", now, 1000); err != nil {
+		t.Fatal(err)
+	}
 	if err := recorder.AppendTurnComplete("legacy-completed", now, 1000); err != nil {
 		t.Fatal(err)
 	}
@@ -124,6 +127,9 @@ func TestAppendTurnTerminalCarriesRoot(t *testing.T) {
 	}
 	if got := payloads["completed-turn"]["root_turn_id"]; got != "root-turn" {
 		t.Fatalf("task_complete root = %#v", got)
+	}
+	if got := payloads["message-turn"]["last_agent_message"]; got != "final answer" {
+		t.Fatalf("task_complete last message = %#v", got)
 	}
 	if got := payloads["aborted-turn"]["root_turn_id"]; got != "root-turn" {
 		t.Fatalf("turn_aborted root = %#v", got)

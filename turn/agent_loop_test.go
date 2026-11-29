@@ -161,6 +161,38 @@ func TestAgentLoopRunsToolsAndContinuesSampling(t *testing.T) {
 	}
 }
 
+func TestAgentLoopReturnsPartialResultWhenToolIsCancelled(t *testing.T) {
+	agent := &fakeLoopAgent{}
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("echo")}, func(context.Context, *tool.Invocation) (*tool.Output, error) {
+		return nil, context.Canceled
+	})); err != nil {
+		t.Fatalf("register echo: %v", err)
+	}
+	loop := NewAgentLoop(&AgentLoopOptions{
+		Agent:      agent,
+		Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}),
+		MaxTurns:   3,
+	})
+
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{Prompt: "run echo"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Run() error = %v, want context.Canceled", err)
+	}
+	if result == nil || result.Response == nil || result.Response.ResponseID != "resp-tool" {
+		t.Fatalf("partial result = %#v, want completed model response", result)
+	}
+	if result.Usage.InputTokens != 5 || result.Usage.OutputTokens != 3 {
+		t.Fatalf("partial usage = %#v, want first response usage", result.Usage)
+	}
+	if len(result.ToolExecutions) != 1 || result.ToolExecutions[0].Response == nil {
+		t.Fatalf("partial tool executions = %#v, want aborted output", result.ToolExecutions)
+	}
+	if output := result.ToolExecutions[0].Response.Output.Text(); output != "aborted by user" {
+		t.Fatalf("aborted output = %q, want aborted by user", output)
+	}
+}
+
 type completedItemLoopAgent struct{}
 
 func (completedItemLoopAgent) Run(context.Context, *model.AgentRequest) (*model.AgentResponse, error) {
@@ -627,6 +659,41 @@ func TestAgentLoopSamplingFollowUpAfterToolKeepsToolOutput(t *testing.T) {
 	}
 	if !foundOutput {
 		t.Fatalf("tool output missing: %#v", agent.requests[1].InputItems)
+	}
+}
+
+func TestAgentLoopCompletionHookContinuesAtTerminalBoundary(t *testing.T) {
+	agent := &followUpLoopAgent{}
+	loop := NewAgentLoop(&AgentLoopOptions{Agent: agent, MaxTurns: 3})
+	var active []bool
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "do work",
+		CompletionHook: func(_ context.Context, hookCtx *CompletionHookContext) (*CompletionHookResult, error) {
+			active = append(active, hookCtx.StopHookActive)
+			if len(active) == 1 {
+				return &CompletionHookResult{Continue: []any{map[string]any{
+					"type": "message",
+					"role": "user",
+					"content": []map[string]any{{
+						"type": "input_text",
+						"text": `<hook_prompt hook_run_id="stop:1:test">do more</hook_prompt>`,
+					}},
+				}}}, nil
+			}
+			return &CompletionHookResult{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if result.Iterations != 2 || result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("result = %#v", result)
+	}
+	if len(active) != 2 || active[0] || !active[1] {
+		t.Fatalf("stop hook active values = %#v, want [false true]", active)
+	}
+	if len(agent.requests) != 2 || !resultInputItemsHaveText(agent.requests[1].InputItems, `<hook_prompt hook_run_id="stop:1:test">do more</hook_prompt>`) {
+		t.Fatalf("agent requests = %#v", agent.requests)
 	}
 }
 

@@ -47,6 +47,7 @@ type taskToolsMCPConnection struct {
 	register func(threadID string, taskToolsAvailable bool) error
 	// openInCodex shows a workspace file in the TUI sidebar (Rust #63184).
 	openInCodex func(ctx context.Context, threadID string, path string, line int) error
+	execute     func(context.Context, appserver.DynamicToolCallParams) appserver.DynamicToolCallResponse
 }
 
 // taskToolsMCPServer ports Rust DynamicToolMcpServer.
@@ -61,6 +62,9 @@ type taskToolsMCPServer struct {
 	// taskTools is false for the embedded worktree-only server, which keeps
 	// task tools on the dynamic-tools callback transport instead.
 	taskTools bool
+	// sidebarTools exposes open_in_codex only when the session has a document
+	// preview backend. A plain embedded terminal has no such backend.
+	sidebarTools bool
 
 	mu         sync.Mutex
 	connection *taskToolsMCPConnection
@@ -291,7 +295,7 @@ func (h *taskToolsMCPHandler) dispatch(ctx context.Context, method string, param
 // managed-worktree tools when this session hosts them.
 func (s *taskToolsMCPServer) toolList() []map[string]any {
 	tools := make([]map[string]any, 0, 10)
-	if s != nil && s.taskTools {
+	if s != nil && s.taskTools && s.sidebarTools {
 		// Rust #63184: the TUI-hosted server lists the sidebar tool itself; it
 		// is not part of the task-tool namespace specs.
 		tools = append(tools, openInCodexToolSpec())
@@ -405,18 +409,24 @@ func (h *taskToolsMCPHandler) callTool(ctx context.Context, params json.RawMessa
 		}
 	}
 	namespace := taskToolsMCPServerName
-	response := ExecuteDynamicTool(ctx, connection.client, appserver.DynamicToolCallParams{
+	toolParams := appserver.DynamicToolCallParams{
 		ThreadID:  threadID,
 		TurnID:    turnID,
 		CallID:    callID,
 		Namespace: &namespace,
 		Tool:      name,
 		Arguments: arguments,
-	}, DynamicToolOptions{
-		ThreadStartParams:        connection.template,
-		RegisterBackgroundThread: connection.register,
-		OpenInCodex:              connection.openInCodex,
-	})
+	}
+	var response appserver.DynamicToolCallResponse
+	if connection.execute != nil {
+		response = connection.execute(ctx, toolParams)
+	} else {
+		response = ExecuteDynamicTool(ctx, connection.client, toolParams, DynamicToolOptions{
+			ThreadStartParams:        connection.template,
+			RegisterBackgroundThread: connection.register,
+			OpenInCodex:              connection.openInCodex,
+		})
+	}
 	content := make([]map[string]any, 0, len(response.ContentItems))
 	for _, item := range response.ContentItems {
 		switch item.Type {
@@ -530,7 +540,8 @@ type taskToolsMCPHost struct {
 	openInCodex func(ctx context.Context, threadID string, path string, line int) error
 	// worktrees is set for trusted local sessions that may expose the
 	// managed-worktree tools (Rust ToolServices.worktrees).
-	worktrees *managedWorktreeTools
+	worktrees    *managedWorktreeTools
+	closeRuntime func()
 }
 
 // configValues returns the `mcp_servers.codex_tui` thread-config override, or
@@ -565,6 +576,7 @@ func (h *taskToolsMCPHost) attach(client *remoteAppServerTUIClient, template app
 		}
 		h.server = started
 		server = started
+		server.sidebarTools = h.openInCodex != nil
 	}
 	h.mu.Unlock()
 	// Rust DynamicToolMcpServer::start drops the web_search override from the
@@ -615,5 +627,12 @@ func (h *taskToolsMCPHost) close() {
 	h.mu.Unlock()
 	if server != nil {
 		server.close()
+	}
+	h.mu.Lock()
+	closeRuntime := h.closeRuntime
+	h.closeRuntime = nil
+	h.mu.Unlock()
+	if closeRuntime != nil {
+		closeRuntime()
 	}
 }

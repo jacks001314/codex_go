@@ -57,6 +57,9 @@ func TestDirectoryGroupingCanonicalizesAliasesLikeRust(t *testing.T) {
 	view := New(rows, "", false)
 	view.SetWorktreesEnabled(true)
 	view.State.Grouping = GroupingDirectory
+	waitForWorkspaceGroups(t, view, func() bool {
+		return view.sameGroup(GroupingDirectory, 0, 1)
+	})
 
 	if !view.sameGroup(GroupingDirectory, 0, 1) {
 		t.Fatalf("aliases %q and %q did not group together", base, alias)

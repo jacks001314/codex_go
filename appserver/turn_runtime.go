@@ -1880,7 +1880,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	runConfig, err := r.appTurnConfig(ctx, threadID, turnID, connectionID, params, startedAtMS, runtime)
 	if err != nil {
 		if ctx.Err() != nil {
-			r.persistRuntimeTurnPrompt(threadID, turnID, params, startedAt)
+			r.persistRuntimeTurnInitialInput(threadID, turnID, params, startedAt)
 		}
 		r.clearActiveRuntimeTurn(threadID, turnID)
 		r.finishTurnWithError(threadID, turnID, startedAtMS, err)
@@ -1929,7 +1929,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			if !claimedAt.IsZero() {
 				createdAt = claimedAt
 			}
-			r.persistRuntimeTurnPrompt(threadID, turnID, filtered, createdAt)
+			r.persistRuntimeTurnSubmission(threadID, turnID, filtered, createdAt)
 		}
 		r.clearActiveRuntimeTurn(threadID, turnID)
 		r.finishTurnWithErrorAnalytics(threadID, turnID, startedAtMS, errUnsupportedUploadedAudio, &turnCompletionAnalyticsContext{
@@ -2019,7 +2019,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if turnStartUsesStructuredUserInput(params) {
 		preparedUserItem, preparedUserNotice = r.preparedUserMessageInputItem(turnID, params)
 	}
-	promptPersisted = r.persistRuntimeTurnInitialInput(threadID, turnID, params, startedAt)
+	promptPersisted = r.persistRuntimeTurnInitialPrompt(threadID, turnID, params, startedAt)
 	// Rust records an accepted inter-agent communication as soon as the turn
 	// takes it, so the rollout carries the delivery boundary before the first
 	// sampling request.
@@ -2165,6 +2165,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			r.notify(NotificationWarning, &WarningNotification{ThreadID: stringPtrIfNotEmpty(threadID), Message: message})
 		},
 		SamplingFollowUp:         samplingFollowUp,
+		CompletionHook:           r.turnStopHookCallback(params, runConfig),
 		SamplingSettlement:       r.rolloutBudgetSettlement(threadID, turnID),
 		SamplingCompaction:       samplingCompaction,
 		SettleBeforeToolDispatch: responseProcessMode == config.ResponseProcessModeAfterCompleteResponse,
@@ -2297,8 +2298,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if runConfig.ExtraSessionItems != nil {
 		items = append(items, runConfig.ExtraSessionItems()...)
 	}
-	items = append(items, r.drainPendingUnifiedExecItems(threadID, turnID)...)
 	items = append(items, r.sessionItemsForTurn(turnID, params, result, startedAt, planIdentities)...)
+	items = interleavePendingUnifiedExecItems(items, r.drainPendingUnifiedExecItems(threadID, turnID))
 	items = r.prepareFileBackedToolAudioForTurn(params, items)
 	if promptPersisted {
 		items = withoutRuntimeUserPromptItem(items, turnID)
@@ -3871,7 +3872,15 @@ func (r *RuntimeRouter) runtimeUnifiedExecEventSink(threadID string, turnID stri
 			if analytics, ok := r.takeUnifiedExecAnalytics(threadID, turnID, callID); ok {
 				r.emitCommandExecutionAnalyticsEvent(context.Background(), analytics.ConnectionID, threadID, turnID, &item, analytics.RunConfig)
 			}
-			r.enqueuePendingUnifiedExecItem(threadID, turnID, unifiedExecSessionItem(turnID, item, event))
+			persisted := unifiedExecSessionItem(turnID, item, event)
+			r.enqueuePendingUnifiedExecItem(threadID, turnID, persisted)
+			// A foreground Code Mode child command is part of the enclosing exec
+			// result. Persist its completion before returning from the event sink,
+			// because the unified-exec collector releases that outer result as soon
+			// as this callback returns. Other commands keep the non-blocking queue.
+			if strings.Contains(callID, "-nested-") {
+				r.persistPendingUnifiedExecItemsDuringTurn(threadID, turnID)
+			}
 			// A background process can finish after its originating turn has
 			// already drained the pending queue. Persist that late completion on
 			// the watcher path; foreground completions remain owned by turn
@@ -4063,6 +4072,69 @@ func (r *RuntimeRouter) drainPendingUnifiedExecItems(threadID string, turnID str
 	return pending
 }
 
+// interleavePendingUnifiedExecItems places a Code Mode child command between
+// its enclosing custom tool call and output, matching Rust's recorder order.
+// Commands without an enclosing output stay at the batch boundary where the
+// caller drained them (for example, a background completion).
+func interleavePendingUnifiedExecItems(items []session.Item, pending []session.Item) []session.Item {
+	if len(pending) == 0 {
+		return items
+	}
+	remaining := append([]session.Item(nil), pending...)
+	combined := make([]session.Item, 0, len(items)+len(pending))
+	for i := range items {
+		if runtimeSessionItemIsToolOutput(&items[i]) && strings.TrimSpace(items[i].CallID) != "" {
+			outerCallID := strings.TrimSpace(items[i].CallID)
+			kept := remaining[:0]
+			for j := range remaining {
+				if pendingUnifiedExecOuterCallID(&remaining[j]) == outerCallID {
+					combined = append(combined, remaining[j])
+					continue
+				}
+				kept = append(kept, remaining[j])
+			}
+			remaining = kept
+		}
+		combined = append(combined, items[i])
+	}
+	return append(combined, remaining...)
+}
+
+func pendingUnifiedExecOuterCallID(item *session.Item) string {
+	if item == nil {
+		return ""
+	}
+	if item.Metadata != nil {
+		if value := strings.TrimSpace(stringFromAny(item.Metadata["outerCallId"])); value != "" {
+			return value
+		}
+		if value := strings.TrimSpace(stringFromAny(item.Metadata["outer_call_id"])); value != "" {
+			return value
+		}
+	}
+	callID := strings.TrimSpace(item.CallID)
+	if index := strings.LastIndex(callID, "-nested-"); index > 0 {
+		return callID[:index]
+	}
+	id := strings.TrimSpace(item.ID)
+	if index := strings.LastIndex(id, "-nested-"); index > 0 {
+		return id[:index]
+	}
+	return ""
+}
+
+func runtimeSessionItemIsToolOutput(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Type)) {
+	case "function_call_output", "custom_tool_call_output", "tool_search_output", "tool_output":
+		return true
+	default:
+		return false
+	}
+}
+
 func (r *RuntimeRouter) persistPendingUnifiedExecItemsAfterTurn(threadID string, turnID string) {
 	if r == nil || !r.hasRuntimeThreadStore() {
 		r.clearPendingUnifiedExecItems(threadID, turnID)
@@ -4075,6 +4147,29 @@ func (r *RuntimeRouter) persistPendingUnifiedExecItemsAfterTurn(threadID string,
 		return
 	}
 	if _, err := r.runtimeAppendItems(session.ThreadID(threadID), items); err != nil {
+		return
+	}
+	createdAt := items[0].CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	_ = r.appendRuntimeRollout(threadID, items, createdAt)
+}
+
+func (r *RuntimeRouter) persistPendingUnifiedExecItemsDuringTurn(threadID string, turnID string) {
+	if r == nil || !r.hasRuntimeThreadStore() {
+		return
+	}
+	r.unifiedExecPersistMu.Lock()
+	defer r.unifiedExecPersistMu.Unlock()
+	items := r.drainPendingUnifiedExecItems(threadID, turnID)
+	if len(items) == 0 {
+		return
+	}
+	if _, err := r.runtimeAppendItems(session.ThreadID(threadID), items); err != nil {
+		for i := range items {
+			r.enqueuePendingUnifiedExecItem(threadID, turnID, items[i])
+		}
 		return
 	}
 	createdAt := items[0].CreatedAt
@@ -4470,12 +4565,12 @@ func (r *RuntimeRouter) persistPendingRuntimeTurnInput(threadID, turnID string) 
 	if startedAtMS > 0 {
 		createdAt = time.UnixMilli(startedAtMS).UTC()
 	}
-	return r.persistRuntimeTurnPrompt(threadID, turnID, pending, createdAt)
+	return r.persistRuntimeTurnSubmission(threadID, turnID, pending, createdAt)
 }
 
 // persistRuntimeTurnInitialInput claims and records the parked submission. A
-// false result means cleanup already owns the input or there was no accepted
-// user item to record.
+// false result means cleanup already owns the input or the accepted
+// submission contained no durable prompt or context item.
 func (r *RuntimeRouter) claimRuntimeTurnInitialInput(threadID, turnID string) (*turn.TurnStartParams, time.Time, bool) {
 	if r == nil || r.threads == nil {
 		return nil, time.Time{}, false
@@ -4500,6 +4595,23 @@ func (r *RuntimeRouter) persistRuntimeTurnInitialInput(threadID, turnID string, 
 	if !claimedAt.IsZero() {
 		createdAt = claimedAt
 	}
+	return r.persistRuntimeTurnSubmission(threadID, turnID, fallback, createdAt)
+}
+
+// persistRuntimeTurnInitialPrompt lets normal startup reclaim the parked
+// submission without writing its additional context ahead of runConfig's
+// session items. Cancellation and abort cleanup use
+// persistRuntimeTurnInitialInput instead so a detached startup cannot lose a
+// context-only submission.
+func (r *RuntimeRouter) persistRuntimeTurnInitialPrompt(threadID, turnID string, fallback *turn.TurnStartParams, createdAt time.Time) bool {
+	pending, claimedAt, owns := r.claimRuntimeTurnInitialInput(threadID, turnID)
+	if !owns || pending == nil {
+		return false
+	}
+	fallback = pending
+	if !claimedAt.IsZero() {
+		createdAt = claimedAt
+	}
 	return r.persistRuntimeTurnPrompt(threadID, turnID, fallback, createdAt)
 }
 
@@ -4511,7 +4623,7 @@ func (r *RuntimeRouter) persistCapturedRuntimeTurnInput(active *activeRuntimeTur
 	if active.StartedAtMS > 0 {
 		createdAt = time.UnixMilli(active.StartedAtMS).UTC()
 	}
-	return r.persistRuntimeTurnPrompt(active.ThreadID, active.TurnID, active.PendingInitialInput, createdAt)
+	return r.persistRuntimeTurnSubmission(active.ThreadID, active.TurnID, active.PendingInitialInput, createdAt)
 }
 
 func (r *RuntimeRouter) updateActiveRuntimeTurnAnalytics(threadID string, turnID string, connectionID string, runConfig *appTurnRunConfig) {
@@ -4821,6 +4933,89 @@ func (r *RuntimeRouter) persistRuntimeTurnPrompt(threadID string, turnID string,
 	})
 	r.emitTurnItemCompletedLifecycle(threadID, turnID, threadItem, params.UserInputExtensionData)
 	return true
+}
+
+// persistRuntimeTurnSubmission records every durable part of an accepted
+// submission owned by suspension/abort cleanup. Additional context is written
+// first, matching its position ahead of the user prompt in normal turn history.
+func (r *RuntimeRouter) persistRuntimeTurnSubmission(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) bool {
+	contextPersisted := r.persistRuntimeTurnAdditionalContext(threadID, turnID, params, createdAt)
+	promptPersisted := r.persistRuntimeTurnPrompt(threadID, turnID, params, createdAt)
+	return contextPersisted || promptPersisted
+}
+
+// persistRuntimeTurnAdditionalContext makes a parked context-only submission
+// recoverable when cancellation wins before normal startup appends runConfig's
+// session items. The record-ID check also covers the race where appTurnConfig
+// already updated the in-memory context store but had not persisted its output.
+func (r *RuntimeRouter) persistRuntimeTurnAdditionalContext(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) bool {
+	if r == nil || params == nil || params.AdditionalContext == nil || !r.hasRuntimeThreadStore() {
+		return false
+	}
+	cfg, err := r.loadEffectiveConfigForTurn(params)
+	if err != nil {
+		cfg = nil
+	}
+	toolOutputs := additionalContextToolOutputsEnabled(cfg)
+	r.additionalContextMu.Lock()
+	stored := make(map[string]storedAdditionalContext, len(r.additionalContext[threadID]))
+	for key, value := range r.additionalContext[threadID] {
+		stored[key] = value
+	}
+	r.additionalContextMu.Unlock()
+	if !storedAdditionalContextMatches(params.AdditionalContext, stored, toolOutputs) {
+		r.mergeAdditionalContext(threadID, params.AdditionalContext, toolOutputs)
+		r.additionalContextMu.Lock()
+		stored = make(map[string]storedAdditionalContext, len(r.additionalContext[threadID]))
+		for key, value := range r.additionalContext[threadID] {
+			stored[key] = value
+		}
+		r.additionalContextMu.Unlock()
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
+	if err != nil || record == nil {
+		return false
+	}
+	existing := make(map[string]struct{}, len(record.Items))
+	for _, item := range record.Items {
+		if id := strings.TrimSpace(item.ID); id != "" {
+			existing[id] = struct{}{}
+		}
+	}
+	outputs := make([]additionalContextToolOutput, 0, len(params.AdditionalContext))
+	for _, key := range sortedStoredAdditionalContextKeys(stored) {
+		if _, submitted := params.AdditionalContext[key]; !submitted {
+			continue
+		}
+		output, ok := storedAdditionalContextOutput(key, stored[key])
+		if !ok {
+			continue
+		}
+		outputs = append(outputs, output)
+	}
+	items := additionalContextSessionItems(turnID, outputs, createdAt)
+	if len(items) == 0 {
+		return false
+	}
+	// Seal each stable context item before updating the thread store. If a
+	// flush has an uncertain outcome, a retry recognizes the item ID already
+	// present in the rollout and continues without duplicating it.
+	for i := range items {
+		if err := r.sealRealtimeInput(threadID, items[i]); err != nil {
+			return false
+		}
+	}
+	missing := make([]session.Item, 0, len(items))
+	for i := range items {
+		if _, alreadyPersisted := existing[items[i].ID]; !alreadyPersisted {
+			missing = append(missing, items[i])
+		}
+	}
+	if len(missing) == 0 {
+		return true
+	}
+	_, err = r.runtimeAppendItems(session.ThreadID(threadID), missing)
+	return err == nil
 }
 
 func (r *RuntimeRouter) appendRuntimeTurnStarted(threadID string, turnID string, rootTurnID string, startedAt time.Time) error {
@@ -16118,8 +16313,8 @@ func appToolOutputIsDynamic(output *tool.Output) bool {
 	return false
 }
 
-const explicitRequestOnlyMultiAgentModeText = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work."
-const proactiveMultiAgentModeText = "Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit user request before spawning sub-agents no longer applies. This mode remains active until a later multi-agent mode developer message changes it. User requests override this hint.\n\nIf at any point you can parallelize work by delegating tasks to another agent (no matter if you are root or subagent), you should do so using collaboration tools if it could save time or improve quality."
+const explicitRequestOnlyMultiAgentModeText = agent.MultiAgentV2ExplicitRequestOnlyModeHint
+const proactiveMultiAgentModeText = agent.MultiAgentV2ProactiveModeHint
 
 type personalityWorldStateSnapshot struct {
 	Model       string  `json:"model"`

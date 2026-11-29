@@ -34,6 +34,11 @@ type agentsOverviewSearchMsg struct {
 	err       error
 }
 
+type agentsOverviewGroupsUpdatedMsg struct {
+	groups       *agentsoverview.WorkspaceGroups
+	subscription *agentsoverview.WorkspaceGroupSubscription
+}
+
 // AgentsOverviewNewWorktreeFunc creates a managed worktree from the selected
 // project's default branch and starts a blank session in it (Rust #45276
 // new_agents_overview_worktree). The returned snapshot is the dashboard's
@@ -154,6 +159,13 @@ func (m *Model) applyAgentsCommand() bubbletea.Cmd {
 	m.agentsOverviewPendingDraft = nil
 	m.agentsOverviewPendingDraftShellMode = nil
 	m.agentsOverview = agentsoverview.New(nil, "", false)
+	if m.agentsOverviewWorkspaceGroups == nil {
+		m.agentsOverviewWorkspaceGroups = agentsoverview.NewWorkspaceGroups()
+	}
+	// Rust afe555b9d3 retries completed/unavailable identities on each reopen,
+	// while nil queued/in-flight entries remain deduplicated.
+	m.agentsOverviewWorkspaceGroups.RetryCompleted()
+	m.agentsOverview.SetWorkspaceGroups(m.agentsOverviewWorkspaceGroups)
 	// The inventory poll chain restarts with this dashboard (Rust #62858).
 	m.agentsOverviewPolling = false
 	// Rust #60271: Escape returns to the chat only when one exists; an initial
@@ -170,6 +182,11 @@ func (m *Model) applyAgentsCommand() bubbletea.Cmd {
 	// this session (App::agents_overview holds the state across opens).
 	m.agentsOverview.State.Grouping = m.agentsOverviewGrouping
 	m.agentsOverview.SetWorktreesEnabled(m.agentsOverviewWorktreesEnabled())
+	if m.agentsOverviewWorkspaceSubscription != nil {
+		m.agentsOverviewWorkspaceSubscription.Close()
+	}
+	m.agentsOverviewWorkspaceSubscription = m.agentsOverviewWorkspaceGroups.Subscribe()
+	m.startAgentsOverviewGroupsWaiter()
 	m.wireAgentsOverviewThemeColors(m.agentsOverview)
 	// Rust #44424: hidden tasks stay hidden across dashboard close/reopen.
 	m.agentsOverview.SetHiddenThreads(m.agentsOverviewHidden)
@@ -196,6 +213,34 @@ func (m *Model) applyAgentsCommand() bubbletea.Cmd {
 	}
 	m.applyAgentsOverviewKeymapHints()
 	return m.refreshAgentsOverviewCmd()
+}
+
+// startAgentsOverviewGroupsWaiter uses the Program's asynchronous message
+// sender, just like Rust's AppEventSender. Detached unit-test models have no
+// sender and therefore never acquire a command that can block a test helper.
+func (m *Model) startAgentsOverviewGroupsWaiter() {
+	if m == nil || m.agentsOverview == nil || m.agentsOverviewWorkspaceSubscription == nil || !m.frames.attached() {
+		return
+	}
+	groups := m.agentsOverviewWorkspaceGroups
+	subscription := m.agentsOverviewWorkspaceSubscription
+	go func() {
+		if subscription.Wait() {
+			m.frames.sendMsg(agentsOverviewGroupsUpdatedMsg{groups: groups, subscription: subscription})
+		}
+	}()
+}
+
+func (m *Model) applyAgentsOverviewGroupsUpdated(message agentsOverviewGroupsUpdatedMsg) bubbletea.Cmd {
+	if m == nil || m.agentsOverview == nil ||
+		message.groups == nil || message.groups != m.agentsOverviewWorkspaceGroups ||
+		message.subscription == nil || message.subscription != m.agentsOverviewWorkspaceSubscription ||
+		m.agentsOverview.WorkspaceGroups() != message.groups {
+		return nil
+	}
+	m.agentsOverview.RefreshWorkspaceGroups()
+	m.startAgentsOverviewGroupsWaiter()
+	return nil
 }
 
 // agentsOverviewWorktreesEnabled groups linked checkouts in the dashboard when
@@ -1698,6 +1743,10 @@ func (m *Model) closeAgentsOverview() {
 		m.snapshotClosingAgentsOverviewDock()
 	}
 	m.agentsOverview = nil
+	if m.agentsOverviewWorkspaceSubscription != nil {
+		m.agentsOverviewWorkspaceSubscription.Close()
+		m.agentsOverviewWorkspaceSubscription = nil
+	}
 	m.agentsOverviewDockFocus = ""
 	m.agentsOverviewOpening = ""
 	m.agentsOverviewPolling = false

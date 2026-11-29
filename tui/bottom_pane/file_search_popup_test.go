@@ -146,3 +146,18 @@ func TestFileSearchPopupPreservesDistinguishingFilenamesLikeRust(t *testing.T) {
 		}
 	}
 }
+
+func TestHighlightFileSearchMatchKeepsUnicodeGraphemesWholeLikeRust(t *testing.T) {
+	path := "e\u0301/👩‍💻target.txt"
+	got := highlightFileSearchMatch(path, []int{0, 3})
+	for _, want := range []string{"\x1b[1me\u0301\x1b[22m", "\x1b[1m👩‍💻\x1b[22m"} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("highlight = %q, missing whole grapheme %q", got, want)
+		}
+	}
+	for _, split := range []string{"e\x1b[22m\u0301", "👩\x1b", "\u200d\x1b", "\x1b[1m\u200d"} {
+		if strings.Contains(got, split) {
+			t.Fatalf("highlight split grapheme: %q", got)
+		}
+	}
+}

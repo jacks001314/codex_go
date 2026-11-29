@@ -13,13 +13,38 @@ import (
 func TestStatusLineWrapsWithinRowBudgetLikeRust(t *testing.T) {
 	inline := NewModel(codextui.NewState(nil), Options{Width: 30, Height: 24})
 	inline.width, inline.height, inline.ownedScreen = 30, 24, false
+	if got := inline.statusLineRowBudget(); got != 1 {
+		t.Fatalf("inline status budget with passive hints = %d, want 1", got)
+	}
+	inline.composer.SetValue("/")
+	inline.slashPopup.Active = true
 	if got := inline.statusLineRowBudget(); got != 2 {
-		t.Fatalf("inline status budget = %d, want 2", got)
+		t.Fatalf("inline status budget with popup hiding passive hints = %d, want 2", got)
 	}
 	fullscreen := NewModel(codextui.NewState(nil), Options{Width: 30, Height: 40})
 	fullscreen.width, fullscreen.height, fullscreen.ownedScreen = 30, 40, true
-	if got := fullscreen.statusLineRowBudget(); got != 4 {
-		t.Fatalf("fullscreen status budget = %d, want 4", got)
+	if got := fullscreen.statusLineRowBudget(); got != 3 {
+		t.Fatalf("fullscreen status budget with one reserved hint row = %d, want 3", got)
+	}
+	tinyOwned := NewModel(codextui.NewState(nil), Options{Width: 48, Height: 16})
+	tinyOwned.width, tinyOwned.height, tinyOwned.ownedScreen = 48, 16, true
+	if got := tinyOwned.statusLineRowBudget(); got != 2 {
+		t.Fatalf("tiny fullscreen status budget with one reserved hint row = %d, want 2", got)
+	}
+	mediumOwned := NewModel(codextui.NewState(nil), Options{Width: 60, Height: 20})
+	mediumOwned.width, mediumOwned.height, mediumOwned.ownedScreen = 60, 20, true
+	if got := mediumOwned.statusLineRowBudget(); got != 2 {
+		t.Fatalf("medium fullscreen status budget with one reserved hint row = %d, want 2", got)
+	}
+	wideHelp := NewModel(codextui.NewState(nil), Options{Width: 120, Height: 30})
+	wideHelp.width, wideHelp.height, wideHelp.ownedScreen, wideHelp.shortcutOverlay = 120, 30, true, true
+	if got := wideHelp.statusLineRowBudget(); got != 2 {
+		t.Fatalf("wide fullscreen help status budget = %d, want 2", got)
+	}
+	tallWideHelp := NewModel(codextui.NewState(nil), Options{Width: 160, Height: 40})
+	tallWideHelp.width, tallWideHelp.height, tallWideHelp.ownedScreen, tallWideHelp.shortcutOverlay = 160, 40, true, true
+	if got := tallWideHelp.statusLineRowBudget(); got != 2 {
+		t.Fatalf("tall wide fullscreen help status budget = %d, want capped 2", got)
 	}
 	short := NewModel(codextui.NewState(nil), Options{Width: 30, Height: 8})
 	short.width, short.height, short.ownedScreen = 30, 8, true

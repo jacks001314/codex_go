@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -17,13 +18,17 @@ import (
 // The camelCase struct tags only remain for legacy Go stores written before
 // the wire alignment; the keys actually written are the section IDs below.
 type WorldState struct {
-	AppsInstructions       json.RawMessage `json:"appsInstructions,omitempty"`
-	Model                  json.RawMessage `json:"model,omitempty"`
-	Personality            json.RawMessage `json:"personality,omitempty"`
-	ContextWindowGuidance  json.RawMessage `json:"contextWindowGuidance,omitempty"`
-	CollaborationMode      json.RawMessage `json:"collaborationMode,omitempty"`
-	PersistentMode         json.RawMessage `json:"persistentMode,omitempty"`
-	PermissionInstructions json.RawMessage `json:"permissionInstructions,omitempty"`
+	AgentsMD                     json.RawMessage `json:"agentsMD,omitempty"`
+	AppsInstructions             json.RawMessage `json:"appsInstructions,omitempty"`
+	EnvironmentsInstructions     json.RawMessage `json:"environmentsInstructions,omitempty"`
+	GitAttribution               json.RawMessage `json:"gitAttribution,omitempty"`
+	ManagedDeveloperInstructions json.RawMessage `json:"managedDeveloperInstructions,omitempty"`
+	Model                        json.RawMessage `json:"model,omitempty"`
+	Personality                  json.RawMessage `json:"personality,omitempty"`
+	ContextWindowGuidance        json.RawMessage `json:"contextWindowGuidance,omitempty"`
+	CollaborationMode            json.RawMessage `json:"collaborationMode,omitempty"`
+	PersistentMode               json.RawMessage `json:"persistentMode,omitempty"`
+	PermissionInstructions       json.RawMessage `json:"permissionInstructions,omitempty"`
 	// ApprovedCommandPrefixes carries the compact permissions world-state
 	// section (Rust CompactPermissionsState, section id
 	// `approved_command_prefixes`): the approved prefix set used when the full
@@ -66,9 +71,8 @@ type WorldState struct {
 	// (Rust section id `plugins_instructions`): the hash of the generic wording
 	// the model has seen and whether it came from the catalog (Rust #58894).
 	PluginsInstructions json.RawMessage `json:"pluginsInstructions,omitempty"`
-	// extra keeps sections Go does not model so writing the state back does not
-	// erase snapshots that only Rust understands (`agents_md`,
-	// `managed_developer_instructions`, `git_attribution`, ...).
+	// extra keeps future sections Go does not model so writing the state back
+	// does not erase snapshots that only a newer Rust build understands.
 	extra map[string]json.RawMessage
 }
 
@@ -80,7 +84,11 @@ var worldStateSectionIDs = []struct {
 	decodeOnly bool
 	field      func(*WorldState) *json.RawMessage
 }{
+	{"agents_md", "agentsMD", false, func(s *WorldState) *json.RawMessage { return &s.AgentsMD }},
 	{"apps_instructions", "appsInstructions", false, func(s *WorldState) *json.RawMessage { return &s.AppsInstructions }},
+	{"environments_instructions", "environmentsInstructions", false, func(s *WorldState) *json.RawMessage { return &s.EnvironmentsInstructions }},
+	{"git_attribution", "gitAttribution", false, func(s *WorldState) *json.RawMessage { return &s.GitAttribution }},
+	{"managed_developer_instructions", "managedDeveloperInstructions", false, func(s *WorldState) *json.RawMessage { return &s.ManagedDeveloperInstructions }},
 	{"model", "model", false, func(s *WorldState) *json.RawMessage { return &s.Model }},
 	{"personality", "personality", false, func(s *WorldState) *json.RawMessage { return &s.Personality }},
 	{"context_window_guidance", "contextWindowGuidance", false, func(s *WorldState) *json.RawMessage { return &s.ContextWindowGuidance }},
@@ -162,4 +170,55 @@ func EncodeWorldState(state *WorldState) (json.RawMessage, error) {
 		sections[section.id] = value
 	}
 	return json.Marshal(sections)
+}
+
+// WorldStateMergePatch returns the RFC 7386 merge patch that advances the
+// previous world-state snapshot to current. A nil patch means the snapshots
+// are equal. Rust persists this patch before the matching turn context so a
+// resumed thread reconstructs the latest model-visible comparison baseline.
+func WorldStateMergePatch(previous json.RawMessage, current json.RawMessage) (json.RawMessage, error) {
+	var before map[string]any
+	if err := json.Unmarshal(previous, &before); err != nil {
+		return nil, err
+	}
+	var after map[string]any
+	if err := json.Unmarshal(current, &after); err != nil {
+		return nil, err
+	}
+	patch, changed := worldStateObjectMergePatch(before, after)
+	if !changed {
+		return nil, nil
+	}
+	return json.Marshal(patch)
+}
+
+func worldStateObjectMergePatch(previous map[string]any, current map[string]any) (map[string]any, bool) {
+	patch := make(map[string]any)
+	for key := range previous {
+		if _, ok := current[key]; !ok {
+			patch[key] = nil
+		}
+	}
+	for key, value := range current {
+		before, ok := previous[key]
+		if !ok {
+			patch[key] = value
+			continue
+		}
+		beforeObject, beforeIsObject := before.(map[string]any)
+		afterObject, afterIsObject := value.(map[string]any)
+		if beforeIsObject && afterIsObject {
+			nested, changed := worldStateObjectMergePatch(beforeObject, afterObject)
+			if changed {
+				patch[key] = nested
+			}
+			continue
+		}
+		beforeJSON, errBefore := json.Marshal(before)
+		afterJSON, errAfter := json.Marshal(value)
+		if errBefore != nil || errAfter != nil || !bytes.Equal(beforeJSON, afterJSON) {
+			patch[key] = value
+		}
+	}
+	return patch, len(patch) > 0
 }

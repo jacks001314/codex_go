@@ -188,9 +188,23 @@ func WrapStyledStatusRows(status string, width int, maxRows int) []string {
 	if strings.TrimSpace(ansi.Strip(status)) == "" || width < 1 || maxRows < 1 {
 		return nil
 	}
+	// Rust deliberately skips native wrapping when the viewport is only one
+	// row tall. Paint the original logical line and fit it at the edge so later
+	// segments (for example the current directory) remain visible up to the
+	// actual viewport width instead of being discarded with wrapped rows.
+	if maxRows == 1 {
+		line := strings.SplitN(status, "\n", 2)[0]
+		if tui.DisplayWidth(ansi.Strip(line)) > width {
+			line = ansi.Truncate(line, max(width-1, 0), "") + "\u2026"
+		}
+		return []string{line}
+	}
 	var rows []string
 	for _, line := range strings.Split(status, "\n") {
-		rows = append(rows, strings.Split(ansi.Wrap(line, width, ""), "\n")...)
+		// Rust's Unicode line breaking admits a boundary after a Windows drive
+		// colon. Supplying ':' as an ANSI-safe breakpoint keeps `D:` on the
+		// current row before the remaining over-long path wraps.
+		rows = append(rows, strings.Split(ansi.Wrap(line, width, ":"), "\n")...)
 	}
 	if len(rows) > maxRows {
 		rows = rows[:maxRows]

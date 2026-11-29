@@ -163,9 +163,15 @@ func TestWebsocketToolResultsFrameBypassesPayloadTracingLikeRust(t *testing.T) {
 	if strings.Contains(string(message), "tool_result") {
 		t.Fatalf("canonical payload carried connector results: %s", message)
 	}
-	enriched, ok := WithToolResults(string(message), request.ToolResults)
-	if !ok {
-		t.Fatal("WithToolResults reported no enrichment for the websocket frame")
+
+	plain, private := WithToolResults(string(message), nil)
+	if private || plain != "" {
+		t.Fatalf("ordinary websocket frame = %q/private=%v, want no private enrichment", plain, private)
+	}
+
+	enriched, private := WithToolResults(string(message), request.ToolResults)
+	if !private {
+		t.Fatal("enriched websocket frame was not classified as private")
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal([]byte(enriched), &decoded); err != nil {

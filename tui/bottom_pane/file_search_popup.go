@@ -3,9 +3,12 @@ package bottompane
 import (
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
 	"codex_go/filesearch"
 	"codex_go/tui"
+
+	"github.com/rivo/uniseg"
 )
 
 // Rust parity: codex-rs/tui/src/bottom_pane/file_search_popup.rs.
@@ -175,15 +178,27 @@ func highlightFileSearchMatch(text string, indices []int) string {
 	}
 	var out strings.Builder
 	bold := false
-	for index, r := range []rune(text) {
-		if matched[index] && !bold {
+	scalarStart := 0
+	graphemes := uniseg.NewGraphemes(text)
+	for graphemes.Next() {
+		grapheme := graphemes.Str()
+		scalarEnd := scalarStart + utf8.RuneCountInString(grapheme)
+		graphemeMatched := false
+		for index := scalarStart; index < scalarEnd; index++ {
+			if matched[index] {
+				graphemeMatched = true
+				break
+			}
+		}
+		if graphemeMatched && !bold {
 			out.WriteString("\x1b[1m")
 			bold = true
-		} else if !matched[index] && bold {
+		} else if !graphemeMatched && bold {
 			out.WriteString("\x1b[22m")
 			bold = false
 		}
-		out.WriteRune(r)
+		out.WriteString(grapheme)
+		scalarStart = scalarEnd
 	}
 	if bold {
 		out.WriteString("\x1b[22m")

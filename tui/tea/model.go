@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"charm.land/bubbles/v2/textarea"
 	bubbletea "charm.land/bubbletea/v2"
@@ -104,6 +106,10 @@ type SubmitRequest struct {
 	// `TurnStartParams::turn_trigger`). The interactive TUI defaults to "user";
 	// goal continuations request "goal" (#46569).
 	TurnTrigger string
+	// HistoryInitialization overrides how the embedded runner classifies the
+	// thread's starting history. A plan implemented after clearing context uses
+	// "cleared", matching Rust's ThreadStartSource::Clear.
+	HistoryInitialization string
 	// AdditionalContext carries Rust's turn/start `additionalContext` entries
 	// ("<name>": {"kind": ..., "value": ...}). A remote or daemon-backed host
 	// cannot receive InternalInputItems, so the goal runtime's continuation
@@ -182,6 +188,11 @@ func probeTerminalColorsForTUI(input io.Reader, output io.Writer) io.Reader {
 }
 
 type SubmitRequestFunc func(request SubmitRequest) bubbletea.Cmd
+
+// FreshPlanPrepareFunc creates a fresh thread and prepares an approved plan
+// before the TUI clears the old transcript. The returned command must produce
+// FreshPlanPreparedMsg.
+type FreshPlanPrepareFunc func(plan string) bubbletea.Cmd
 
 // UserShellCommandFunc runs one `!` shell command for a conversation. The
 // returned command performs the host call and reports acceptance or failure
@@ -760,12 +771,30 @@ type TurnInterruptedMsg struct {
 	Err      error
 }
 
+// ApprovalDecisionMsg reports the resolved decision for a command approval.
+// CallID identifies the pending command row that the decision replaces.
+type ApprovalDecisionMsg struct {
+	ThreadID       string
+	CallID         string
+	Command        []string
+	CommandDisplay string
+	Decision       historycell.ReviewDecision
+}
+
 // NewSessionStartFailedMsg reports that a replacement thread could not be
 // started before any thread existed (Rust #42671): the submitted message goes
 // back to the composer and the active thread stays untouched.
 type NewSessionStartFailedMsg struct {
 	ErrorMessage string
 	Request      SubmitRequest
+}
+
+// FreshPlanPreparedMsg reports the host-side result of creating a clear-source
+// thread and preparing its approved-plan handoff.
+type FreshPlanPreparedMsg struct {
+	ThreadID string
+	Request  SubmitRequest
+	Err      error
 }
 
 // AppServerDisconnectMsg reports that the TUI's app-server connection failed at
@@ -1070,6 +1099,9 @@ type DiffResultMsg struct {
 	Text      string
 	IsGitRepo bool
 	Err       error
+	// Sidebar routes the result to the synchronously opened Diff document tab.
+	// A result without it keeps the narrow/full-screen pager fallback.
+	Sidebar bool
 }
 
 type DebugConfigResultMsg struct {
@@ -1429,6 +1461,7 @@ type Options struct {
 	CollapseTurnDetails       *bool
 	OnSubmit                  SubmitFunc
 	OnSubmitRequest           SubmitRequestFunc
+	OnPrepareFreshPlan        FreshPlanPrepareFunc
 	OnUserShellCommand        UserShellCommandFunc
 	OnSteerRequest            SteerRequestFunc
 	OnInterrupt               InterruptFunc
@@ -2346,6 +2379,8 @@ type Model struct {
 	// agentsOverviewGrouping is the live Command Center grouping kept across
 	// dashboard opens (Rust #50786 AgentsOverviewState::grouping).
 	agentsOverviewGrouping              agentsoverview.Grouping
+	agentsOverviewWorkspaceGroups       *agentsoverview.WorkspaceGroups
+	agentsOverviewWorkspaceSubscription *agentsoverview.WorkspaceGroupSubscription
 	agentsOverviewDrafts                map[string]string
 	agentsOverviewDraftShellModes       map[string]bool
 	agentsOverviewPendingDraftShellMode *bool
@@ -2436,6 +2471,10 @@ type Model struct {
 	transcriptImageCache transcriptImageCache
 	transcriptImageCell  transcript_image.CellSize
 	transcriptImagePlans []transcriptImagePlan
+	// markdownImageLoading bounds local Markdown decoding to one background
+	// request. Loaded misses are cached too, so a failed preview never spins.
+	markdownImageLoading  *transcriptImageCacheKey
+	markdownImageRequests []inlineMarkdownImageRequest
 	// transcriptImageFrameRows is the row count of the last composed View. The
 	// graphics writer anchors it to the bottom of the inline terminal.
 	transcriptImageFrameRows int
@@ -2933,6 +2972,7 @@ type Model struct {
 	petLoadPending             string
 	onSubmit                   SubmitFunc
 	onSubmitRequest            SubmitRequestFunc
+	onPrepareFreshPlan         FreshPlanPrepareFunc
 	onUserShellCommand         UserShellCommandFunc
 	onSteerRequest             SteerRequestFunc
 	onInterrupt                InterruptFunc
@@ -2956,9 +2996,15 @@ type Model struct {
 	animationsEnabled   bool
 	// effects holds the per-effect preferences (Rust `TuiEffects`); each is
 	// subordinate to animationsEnabled.
-	effects             EffectsSettings
-	statusLineUseColors bool
-	questionEscBack     bool
+	effects EffectsSettings
+	// reasoningEffort* mirrors Rust ChatComposer's active effort tier and its
+	// one-shot native status-line transition. Replayed settings replace the
+	// baseline; only live Max/Ultra changes retain the outgoing footer.
+	reasoningEffortObserved   bool
+	reasoningEffortTier       reasoningEffortTier
+	reasoningEffortTransition *reasoningEffortStatusTransition
+	statusLineUseColors       bool
+	questionEscBack           bool
 	// asyncQuestions retains pending async questions with their drafts
 	// (Rust #42891 bottom_pane.questions).
 	asyncQuestions bottompane.AsyncQuestions
@@ -3641,19 +3687,22 @@ type Model struct {
 	// pendingSteersThreadID is the thread that owns pendingSteers. Steers for
 	// other threads are parked in threadPendingSteers, mirroring Rust #42451's
 	// per-thread ThreadInputState snapshots.
-	pendingSteersThreadID string
-	threadPendingSteers   map[string][]pendingSteerSubmission
-	rejectedSteers        []queuedSubmission
-	editorActive          bool
-	toolCalls             map[string]*toolCallDisplayState
-	mcpToolCalls          map[string]*mcpToolCallDisplayState
-	webSearches           map[string]*webSearchDisplayState
-	renderedFileChanges   map[string]bool
-	activeProposedPlans   map[string]*proposedPlanDisplayState
-	startedThreadIDs      map[string]bool
-	completedThreadIDs    map[string]bool
-	pendingThreadName     bool
-	taskStartedAt         time.Time
+	pendingSteersThreadID    string
+	threadPendingSteers      map[string][]pendingSteerSubmission
+	rejectedSteers           []queuedSubmission
+	editorActive             bool
+	toolCalls                map[string]*toolCallDisplayState
+	pendingApprovalDecisions []ApprovalDecisionMsg
+	mcpToolCalls             map[string]*mcpToolCallDisplayState
+	webSearches              map[string]*webSearchDisplayState
+	renderedFileChanges      map[string]bool
+	activeProposedPlans      map[string]*proposedPlanDisplayState
+	latestProposedPlan       string
+	sawProposedPlanThisTurn  bool
+	startedThreadIDs         map[string]bool
+	completedThreadIDs       map[string]bool
+	pendingThreadName        bool
+	taskStartedAt            time.Time
 	// statusIndicatorHidden mirrors Rust bottom_pane::hide_status_indicator: a
 	// streamed assistant tail owns the surface, so the inline working row is
 	// removed until tool activity or commentary completion re-shows it.
@@ -4023,6 +4072,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		tuiPet:                             normalizePetIDTea(options.TUIPet),
 		onSubmit:                           options.OnSubmit,
 		onSubmitRequest:                    options.OnSubmitRequest,
+		onPrepareFreshPlan:                 options.OnPrepareFreshPlan,
 		onUserShellCommand:                 options.OnUserShellCommand,
 		onSteerRequest:                     options.OnSteerRequest,
 		onInterrupt:                        options.OnInterrupt,
@@ -4296,6 +4346,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		model.statusControls.TerminalTitleConfigured = true
 		model.statusControls.TerminalTitleIDs = append([]string(nil), options.TerminalTitleItems...)
 	}
+	model.setReasoningEffortBaseline(state.EffectiveReasoningEffort())
 	// Seed the animation phase without emitting output, so ordinary updates do
 	// not have to treat the first frame as a title change. Init writes the
 	// initial static title once the program starts.
@@ -4847,6 +4898,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		m.frames.requestAnim(m.animEngine.FrameDelay())
 		return m, nil
+	case inlineMarkdownImageLoadedMsg:
+		m.applyInlineMarkdownImageLoaded(msg)
+		return m, nil
 	case petLoadMsg:
 		return m, m.applyPetLoad(msg)
 	case petTickMsg:
@@ -4956,6 +5010,8 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case NewSessionStartFailedMsg:
 		m.applyNewSessionStartFailed(msg)
 		return m, m.refreshStatusControlsCmd()
+	case FreshPlanPreparedMsg:
+		return m, m.applyFreshPlanPrepared(msg)
 	case backendSwitchResultMsg:
 		return m, m.applyBackendSwitchResult(msg)
 	case TurnCompletedMsg:
@@ -5016,6 +5072,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		m.applyTurnInterrupted(msg)
 		return m, bubbletea.Batch(m.refreshStatusControlsCmd(), m.submitNextQueued(), m.noteRecapTurnFinished(appserver.TurnStatusInterrupted), m.refreshThreadUsageAfterTurn())
+	case ApprovalDecisionMsg:
+		m.applyApprovalDecision(msg)
+		return m, nil
 	case ClipboardWriteResultMsg:
 		if handled, cmd := m.applySidebarDocumentPathCopyResult(msg); handled {
 			return m, cmd
@@ -5373,6 +5432,8 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, nil
 	case agentsOverviewListMsg:
 		return m, m.applyAgentsOverviewList(msg)
+	case agentsOverviewGroupsUpdatedMsg:
+		return m, m.applyAgentsOverviewGroupsUpdated(msg)
 	case agentsOverviewSearchMsg:
 		m.applyAgentsOverviewSearch(msg)
 		return m, nil
@@ -6334,6 +6395,8 @@ func (m *Model) viewString() string {
 	// Rust's bottom pane owns no header rows: the transcript starts at the top
 	// of the viewport and the status line sits below the composer.
 	m.transcriptContentTopRow = 0
+	m.locateInlineMarkdownImageRequests()
+	m.requestVisibleInlineMarkdownImage()
 	// Rust #58992: with `tui_workspace`, the parent conversation stays visible
 	// beside its side conversation. Each column paints its own bottom pane, so
 	// the split frame is complete on its own and nothing may be appended below
@@ -6357,6 +6420,10 @@ func (m *Model) viewString() string {
 	hudIndex := -1
 	warningBodyIndex := -1
 	statusIndex := -1
+	// Rust wraps the entire bottom pane in a one-row top inset. The row stays
+	// present when a popup, shortcut guide, or picker replaces the ordinary
+	// composer stack; in owned mode it may also carry the follow control.
+	sections = append(sections, m.renderFollowControlRow())
 	if bottom := m.renderBottomPane(); bottom != "" {
 		previewIndex = len(sections)
 		sections = append(sections, m.bottomStyle.Render(bottom))
@@ -6412,11 +6479,6 @@ func (m *Model) viewString() string {
 		// padding row above and below the prompt. The row above the block stays
 		// blank (Rust #47954 moved startup tips into the transcript), and a
 		// suggestion popup sits directly on the composer instead of using it.
-		// The overlay already ends with its own blank row, so the composer's
-		// shaded padding row is the single gap Rust paints above the prompt.
-		if m.popupRowCount() == 0 && overlay == "" {
-			sections = append(sections, m.renderFollowControlRow())
-		}
 		composer := m.renderComposerWindow()
 		composerStripRows := 0
 		if strip, tiles := m.composerThumbnailStrip(m.width); strip != "" {
@@ -6766,9 +6828,9 @@ func (m *Model) shouldRenderFooterHintRow(statusLine string, footerLine string) 
 	return m.height > reserved
 }
 
-// statusLineRowBudget mirrors Rust #60680/#60681: status content may use up to
-// four rows on the owned screen and two inline, but yields rows to the draft
-// when the terminal is short.
+// statusLineRowBudget mirrors FooterLayout: status content and passive hints
+// share a two-row inline cap (up to four rows on an owned screen), and the
+// first visible hint row is reserved before status wrapping is measured.
 func (m *Model) statusLineRowBudget() int {
 	limit := 2
 	if m != nil && m.ownedScreen {
@@ -6777,17 +6839,58 @@ func (m *Model) statusLineRowBudget() int {
 	if m == nil || m.height <= 0 {
 		return max(limit, 1)
 	}
+	hintRows := m.footerHintRowsForLayout()
+	limit = max(limit-min(hintRows, 1), 1)
 	// Use the voice-free composer block here: the strip's own fit check reads
 	// the bottom-row reservation, which includes the status rows this budget
 	// decides. Including the strip would make the two measurements recurse.
-	remaining := m.height - m.composerSectionRowsExceptVoice() - m.footerHintRowBudget() - 1
+	remaining := m.height - m.composerSectionRowsExceptVoice() - hintRows - 1
 	budget := min(limit, max(remaining, 1))
-	// Rust #60681 prioritizes draft space: extra status rows are only spent
-	// while the transcript keeps a usable window.
+	if m.ownedScreen && m.height <= 20 && hintRows > 0 {
+		// On short owned screens, the composer and its passive hint leave two
+		// native status rows. Taller screens retain the ordinary three-row
+		// allocation after reserving the hint from the four-row cap.
+		budget = min(budget, 2)
+	}
+	if budget > 1 && m.shortcutOverlay {
+		// FooterLayout reserves one basic status row before shortening the
+		// shortcut guide. On short owned screens the guide consumes every other
+		// available row; a 30-row viewport can keep two wrapped status rows after
+		// painting the complete guide.
+		budget = min(budget, max(1, m.height/30+1))
+	}
+	if m.ownedScreen && m.slashPopup.Active {
+		budget = min(budget, 3)
+	}
+	// Rust #60681 prioritizes transcript space. Ordinary owned status surfaces
+	// keep at least four transcript rows, while command popups measure and clip
+	// their own body around a three-row native status cap.
 	if budget > 1 && remaining-budget < minStatusLineTranscriptRows {
-		budget = 1
+		if !(m.ownedScreen && m.slashPopup.Active) {
+			budget = 1
+		}
 	}
 	return budget
+}
+
+// footerHintRowsForLayout measures the rows FooterLayout allocates beside the
+// status surface without consulting statusLineContent, avoiding a recursive
+// status-budget calculation.
+func (m *Model) footerHintRowsForLayout() int {
+	if m == nil || m.composerSurfaceSuppressed() {
+		return 0
+	}
+	line, alreadyStyled := m.footerHelpLine()
+	if strings.TrimSpace(line) == "" {
+		return 0
+	}
+	if !alreadyStyled {
+		segments := m.passiveFooterHintSegmentsWithSide()
+		if len(segments) > 0 && strings.Join(segments, " \u00b7 ") == line {
+			return len(renderFooterHintRows(segments, max(m.width-2, 1), m.footerHintRowBudget()))
+		}
+	}
+	return 1
 }
 
 // statusLineContent returns the status content painted below the composer.
@@ -6795,6 +6898,7 @@ func (m *Model) statusLineContent() string {
 	if m == nil {
 		return ""
 	}
+	m.syncReasoningEffortFromState()
 	// Rust #61219: a thread viewed without a live attachment (saved history,
 	// an external-writer snapshot, or a closed/unavailable conversation) hides
 	// the status line and context usage. Token-usage notifications can arrive
@@ -6863,6 +6967,7 @@ func (m *Model) renderStatusLineSection(status string) string {
 	if len(rows) == 0 {
 		return ""
 	}
+	m.startReasoningEffortStatusTransition()
 	for index, row := range rows {
 		rows[index] = "  " + row
 	}
@@ -7886,6 +7991,18 @@ func (m *Model) submitComposerWithSource(source SubmitSource) bubbletea.Cmd {
 	// Rust submits the expanded paste text, not the placeholder: pending_pastes
 	// are spliced back in and the surviving element ranges move with them.
 	input, textElements = m.expandPendingPastesForSubmission(input, textElements)
+	if invocation, ok := codextui.ParseCommand(input); ok && slashInvocationDispatchable(invocation) && invocation.Command == codextui.CommandUnknown {
+		// Rust validates unknown slash names before consuming the draft. The
+		// information cell is committed, but the original composer contents,
+		// attachments, mentions, pending pastes, cursor, and recall history stay
+		// untouched so the user can correct the command in place.
+		m.slashPopup = slashCommandPopup{}
+		m.skillPopup = skillPopupState{}
+		m.addInfoHistoryMessage(codextui.UnrecognizedSlashCommandMessage(invocation.Name))
+		m.notice = ""
+		m.refreshTranscript()
+		return nil
+	}
 	m.resetComposer()
 	m.composerElements = nil
 	m.resetVimEditHistory()
@@ -7945,6 +8062,14 @@ func (m *Model) submitRunningSlashCommand() (bubbletea.Cmd, bool) {
 	invocation, ok := codextui.ParseCommand(input)
 	if !ok || !slashInvocationDispatchable(invocation) {
 		return nil, false
+	}
+	if invocation.Command == codextui.CommandUnknown {
+		m.slashPopup = slashCommandPopup{}
+		m.skillPopup = skillPopupState{}
+		m.addInfoHistoryMessage(codextui.UnrecognizedSlashCommandMessage(invocation.Name))
+		m.notice = ""
+		m.refreshTranscript()
+		return nil, true
 	}
 	// Rust #58767: /fork and /review validate the thread state before the
 	// composer draft is consumed, so a rejection keeps the draft and its
@@ -9232,6 +9357,7 @@ func (m *Model) captureTurnElapsed() {
 }
 
 func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
+	m.Transcript.finishAssistantStream()
 	if message.Err != nil || message.Failed {
 		m.flushGeneratedImages(m.currentTurnID)
 	}
@@ -9272,6 +9398,9 @@ func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
 		}
 		m.clearCurrentThreadAfterFailure(errorMessage)
 		m.addTurnErrorHistoryMessage(errorMessage)
+		// Rust retains terminal turn failures in transcript history only. The
+		// composer footer must not repeat the same error as a transient notice.
+		m.notice = ""
 		m.flushDeferredSubAgentActivity()
 		m.refreshTranscript()
 		m.appendQuestionDrafts(questionDrafts)
@@ -9331,6 +9460,8 @@ func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
 	m.notice = ""
 	m.refreshTranscript()
 	m.appendQuestionDrafts(questionDrafts)
+	planPrompt := m.maybeOpenPlanImplementationPrompt()
+	m.sawProposedPlanThisTurn = false
 	if len(m.queued) > 0 || len(m.rejectedSteers) > 0 {
 		return nil
 	}
@@ -9346,7 +9477,7 @@ func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
 	if strings.TrimSpace(response) == "" {
 		response = m.lastAssistantNotificationResponse()
 	}
-	return bubbletea.Batch(m.queueNotification(chatwidget.AgentTurnCompleteNotification(response)), m.refreshThreadUsageAfterTurn())
+	return bubbletea.Batch(planPrompt, m.queueNotification(chatwidget.AgentTurnCompleteNotification(response)), m.refreshThreadUsageAfterTurn())
 }
 
 func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
@@ -9356,6 +9487,7 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	if m == nil {
 		return
 	}
+	m.Transcript.finishAssistantStream()
 	questionDrafts := m.takeQuestionDrafts()
 	m.clearSafetyBuffering()
 	// Rust finalizes the pending start alongside the interrupted turn
@@ -9375,7 +9507,10 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	if message.Err != nil {
 		text = "Interrupted current turn: " + message.Err.Error()
 	}
-	m.notice = text
+	// The transcript history cell is the user-visible interruption result.
+	// Keep the diagnostic text for unfinished tool/activity state, but do not
+	// duplicate it as a transient footer notice after the composer is restored.
+	m.notice = ""
 	m.markActiveToolCallsFailed(text)
 	m.clearCurrentThreadAfterFailure(text)
 	// Rust #48830 (1cc7e23612) input_restore.rs::on_interrupted_turn: the
@@ -9391,6 +9526,189 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	m.flushDeferredSubAgentActivity()
 	m.refreshTranscript()
 	m.appendQuestionDrafts(questionDrafts)
+}
+
+// applyApprovalDecision replaces the exact pending command activity with the
+// decision cell Rust renders from ReviewDecision. Marking the matched display
+// state complete also prevents the later turn interruption from rewriting the
+// cancelled request as a failed command.
+func (m *Model) applyApprovalDecision(message ApprovalDecisionMsg) {
+	if m == nil || m.State == nil {
+		return
+	}
+	// The message arrives on the requesting turn's private stream. Do not gate
+	// it on the stamped thread ID: a fresh local session replaces its provisional
+	// ID when the first turn starts, while the in-flight approval keeps the ID
+	// captured before that handoff.
+	m.pendingApprovalDecisions = append(m.pendingApprovalDecisions, message)
+	if message.Decision != historycell.ReviewAbort {
+		m.applyHistoryCell(historycell.NewApprovalDecisionCell(
+			historycell.NewCommandApprovalSubject(message.Command),
+			message.Decision,
+			historycell.ApprovalActorUser,
+		))
+		return
+	}
+	if state := m.completedApprovalToolCallState(message.CallID, message.CommandDisplay); state != nil {
+		m.normalizeDeniedApprovalActivity(state, message)
+		m.applyHistoryCell(historycell.NewApprovalDecisionCell(
+			historycell.NewCommandApprovalSubject(message.Command),
+			message.Decision,
+			historycell.ApprovalActorUser,
+		))
+		return
+	}
+	state := m.approvalToolCallState(message.CallID, message.CommandDisplay)
+	if state != nil {
+		if m.replaceApprovalActivity(state, message) {
+			return
+		}
+		if owner := m.approvalActivityOwner(state.MessageIndex); owner != nil && m.replaceApprovalActivity(owner, message) {
+			state.Completed = true
+			return
+		}
+		// A code-mode outer call can share the nested command's message index.
+		// Retire the non-owning outer state, then resolve the visible command by
+		// its exact display text.
+		state.Completed = true
+		if nested := m.approvalToolCallState("", message.CommandDisplay); nested != nil && m.replaceApprovalActivity(nested, message) {
+			return
+		}
+	}
+	m.applyHistoryCell(historycell.NewApprovalDecisionCell(
+		historycell.NewCommandApprovalSubject(message.Command),
+		message.Decision,
+		historycell.ApprovalActorUser,
+	))
+}
+
+func (m *Model) approvalActivityOwner(messageIndex int) *toolCallDisplayState {
+	if m == nil || m.State == nil || messageIndex < 0 || messageIndex >= len(m.State.Messages) {
+		return nil
+	}
+	ids := normalizeActivityIDs(m.State.Messages[messageIndex].ActivityIDs)
+	if len(ids) != 1 {
+		return nil
+	}
+	owner := m.toolCalls[ids[0]]
+	if owner == nil || owner.MessageIndex != messageIndex {
+		return nil
+	}
+	return owner
+}
+
+func (m *Model) replaceApprovalActivity(state *toolCallDisplayState, message ApprovalDecisionMsg) bool {
+	if m == nil || m.State == nil || state == nil || state.Completed || state.MessageIndex < 0 || state.MessageIndex >= len(m.State.Messages) {
+		return false
+	}
+	entry := m.State.Messages[state.MessageIndex]
+	activityIDs := normalizeActivityIDs(entry.ActivityIDs)
+	if len(activityIDs) != 1 || (activityIDs[0] != strings.TrimSpace(state.CallID) && activityIDs[0] != strings.TrimSpace(state.ID)) {
+		return false
+	}
+	cell := historycell.NewApprovalDecisionCell(
+		historycell.NewCommandApprovalSubject(message.Command),
+		message.Decision,
+		historycell.ApprovalActorUser,
+	)
+	m.State.Messages[state.MessageIndex] = historyMessageFromCell(cell, m.transcriptWidth())
+	m.State.BumpMessagesRevision()
+	state.Completed = true
+	if m.activeExecCellMessageIndex == state.MessageIndex {
+		m.flushActiveExecCell()
+	}
+	m.refreshTranscript()
+	return true
+}
+
+// approvalToolCallState first resolves the originating call alias. Code-mode
+// approvals use the outer tool call ID while the visible command activity has
+// a nested execution ID, so an exact, unique command match is the safe fallback.
+func (m *Model) approvalToolCallState(callID string, command string) *toolCallDisplayState {
+	if m == nil {
+		return nil
+	}
+	if state := m.toolCalls[strings.TrimSpace(callID)]; state != nil && !state.Completed && state.MessageIndex >= 0 {
+		return state
+	}
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return nil
+	}
+	var match *toolCallDisplayState
+	seen := map[*toolCallDisplayState]bool{}
+	for _, state := range m.toolCalls {
+		if state == nil || seen[state] || state.Completed || !approvalCommandsMatch(state.Input, command) {
+			continue
+		}
+		seen[state] = true
+		if match != nil {
+			return nil
+		}
+		match = state
+	}
+	return match
+}
+
+func (m *Model) completedApprovalToolCallState(callID string, command string) *toolCallDisplayState {
+	if m == nil {
+		return nil
+	}
+	if state := m.toolCalls[strings.TrimSpace(callID)]; state != nil && state.Completed && state.MessageIndex >= 0 {
+		return state
+	}
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return nil
+	}
+	var match *toolCallDisplayState
+	seen := map[*toolCallDisplayState]bool{}
+	for _, state := range m.toolCalls {
+		if state == nil || seen[state] || !state.Completed || !approvalCommandsMatch(state.Input, command) {
+			continue
+		}
+		seen[state] = true
+		if match != nil {
+			return nil
+		}
+		match = state
+	}
+	return match
+}
+
+func (m *Model) normalizeDeniedApprovalActivity(state *toolCallDisplayState, message ApprovalDecisionMsg) {
+	if m == nil || m.State == nil || state == nil || state.MessageIndex < 0 || state.MessageIndex >= len(m.State.Messages) {
+		return
+	}
+	call := execcell.ExecCall{
+		CallID:  firstNonEmpty(state.CallID, state.ID),
+		Command: append([]string(nil), message.Command...),
+		Output: &execcell.CommandOutput{
+			ExitCode: 1,
+		},
+		Source: execcell.ExecSourceAgent,
+	}
+	cell := execcell.NewExecCell(call, m.progressEffectsEnabled())
+	m.State.Messages[state.MessageIndex] = historyMessageFromCell(cell, m.transcriptWidth())
+	m.State.BumpMessagesRevision()
+	m.refreshTranscript()
+}
+
+func approvalCommandsMatch(actual string, approved string) bool {
+	actual = strings.TrimSpace(actual)
+	approved = strings.TrimSpace(approved)
+	if actual == "" || approved == "" {
+		return false
+	}
+	if actual == approved || !strings.HasSuffix(actual, approved) {
+		return actual == approved
+	}
+	prefix := strings.TrimSuffix(actual, approved)
+	if prefix == "" {
+		return true
+	}
+	last, _ := utf8.DecodeLastRuneInString(prefix)
+	return unicode.IsSpace(last)
 }
 
 func (m *Model) interruptRunningTask() bubbletea.Cmd {
@@ -9450,6 +9768,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 			cmd = bubbletea.Batch(cmd, m.prepareGoalSet(objective))
 		}
 	case "turn.started":
+		m.pendingApprovalDecisions = nil
 		// Rust sidebar_agent_status::observe marks the acting thread Running; the
 		// app server's turn notifications omit the thread id, so the displayed
 		// thread supplies it.
@@ -9548,6 +9867,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 	case "item.plan.delta":
 		m.applyProposedPlanDelta(event.Delta)
 	case "turn.completed":
+		m.Transcript.finishAssistantStream()
 		m.flushGeneratedImages(firstNonEmpty(event.TurnID, m.currentTurnID))
 		// Rust sidebar_agent_status::observe keeps explicit outcomes visible in
 		// the chooser when a watched subagent's turn finishes.
@@ -9603,6 +9923,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		m.turnTips.observeTurnCompleted(firstNonEmpty(event.ThreadID, m.State.ThreadID), strings.TrimSpace(event.TurnID), true, m.turnFinalAnswerSeen)
 	case "turn.failed", "error":
 		if event.Type == "turn.failed" {
+			m.Transcript.finishAssistantStream()
 			m.flushGeneratedImages(firstNonEmpty(event.TurnID, m.currentTurnID))
 		}
 		questionDrafts = m.takeQuestionDrafts()
@@ -9626,6 +9947,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		// CyberPolicyErrorMsg that renders the Daybreak-aware cell, so the
 		// generic error cell must not be added here.
 		if event.Error != nil && strings.EqualFold(strings.TrimSpace(event.Error.Kind), "cyberPolicy") {
+			m.Transcript.finishAssistantStream()
 			m.setStatus("error")
 			m.clearRetryActivity()
 			m.clearCompactionActivity()
@@ -9640,6 +9962,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		// through TurnCompletedMsg.Err, so only app-server transports render it
 		// here.
 		if !m.embeddedRunner() && chatwidget.IsBioPolicyError(message) {
+			m.Transcript.finishAssistantStream()
 			m.setStatus("error")
 			m.clearRetryActivity()
 			m.clearCompactionActivity()
@@ -9651,13 +9974,16 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 			m.refreshTranscript()
 			return cmd
 		}
+		m.Transcript.finishAssistantStream()
 		m.setStatus("error")
 		m.clearRetryActivity()
 		m.clearCompactionActivity()
 		m.markActiveToolCallsFailed(message)
 		m.clearCurrentThreadAfterFailure(message)
 		m.addTurnErrorHistoryMessage(message)
-		m.notice = message
+		// A terminal error already owns a transcript cell; keeping it as the
+		// footer notice duplicates the failure below the restored composer.
+		m.notice = ""
 	case "turn.moderation_metadata":
 		if event.Metadata != nil {
 			cmd = bubbletea.Batch(cmd, m.applyTurnModerationMetadata(TurnModerationMetadataMsg{
@@ -10276,7 +10602,11 @@ func (m *Model) renderFileChangeItem(item *protocol.ThreadItem, completed bool) 
 			m.Transcript.needsFinalMessageSeparator = true
 			return
 		}
-		m.applyHistoryCell(historycell.NewPatchEventWithTheme(changes, m.State.CWD, m.activeTUITheme()))
+		cell := historycell.NewPatchEventWithTheme(changes, m.State.CWD, m.activeTUITheme())
+		if id != "" {
+			cell = cell.WithActivityID(id)
+		}
+		m.applyHistoryCell(cell)
 		if id != "" {
 			if m.renderedFileChanges == nil {
 				m.renderedFileChanges = map[string]bool{}
@@ -10416,6 +10746,10 @@ func (m *Model) completeProposedPlan(item *protocol.ThreadItem) {
 		state.Text.Reset()
 		state.Text.WriteString(item.Text)
 	}
+	if plan := strings.TrimSpace(state.Text.String()); plan != "" {
+		m.latestProposedPlan = plan
+		m.sawProposedPlanThisTurn = true
+	}
 	m.renderProposedPlanState(state)
 	delete(m.activeProposedPlans, strings.TrimSpace(item.ID))
 }
@@ -10518,6 +10852,10 @@ func (m *Model) completeToolOutput(item *protocol.ThreadItem) {
 		state.CallID = callID
 	}
 	m.registerToolCallState(state, toolCallAliasesFromItem(item)...)
+	if decision, ok := m.deniedApprovalDecisionForToolOutput(state, item); ok {
+		state.Input = `{"cmd":` + strconv.Quote(decision.CommandDisplay) + `}`
+		item = cloneDeniedApprovalToolOutput(item)
+	}
 	if state.PlanUpdate || isPlanUpdateToolName(state.ToolName) || metadataBool(item.Metadata, "planUpdate") {
 		state.PlanUpdate = true
 		if !m.renderPlanUpdateToolCall(state) {
@@ -10532,10 +10870,58 @@ func (m *Model) completeToolOutput(item *protocol.ThreadItem) {
 	m.renderToolCallState(state, item)
 }
 
+func (m *Model) deniedApprovalDecisionForToolOutput(state *toolCallDisplayState, item *protocol.ThreadItem) (ApprovalDecisionMsg, bool) {
+	if m == nil || state == nil || item == nil || strings.TrimSpace(commandOutputText(item)) != "Approval denied before running command." {
+		return ApprovalDecisionMsg{}, false
+	}
+	for index := len(m.pendingApprovalDecisions) - 1; index >= 0; index-- {
+		decision := m.pendingApprovalDecisions[index]
+		if decision.Decision != historycell.ReviewAbort || strings.TrimSpace(decision.CommandDisplay) == "" {
+			continue
+		}
+		if callID := strings.TrimSpace(decision.CallID); callID != "" &&
+			callID != strings.TrimSpace(state.CallID) && callID != strings.TrimSpace(state.ID) &&
+			len(m.pendingApprovalDecisions) != 1 {
+			continue
+		}
+		return decision, true
+	}
+	return ApprovalDecisionMsg{}, false
+}
+
+func cloneDeniedApprovalToolOutput(item *protocol.ThreadItem) *protocol.ThreadItem {
+	clone := *item
+	clone.Output = ""
+	clone.Metadata = make(map[string]any, len(item.Metadata)+1)
+	for key, value := range item.Metadata {
+		clone.Metadata[key] = value
+	}
+	delete(clone.Metadata, "stdout")
+	delete(clone.Metadata, "stderr")
+	delete(clone.Metadata, "hook_response")
+	delete(clone.Metadata, "command")
+	delete(clone.Metadata, "hook_command")
+	clone.Metadata["exit_code"] = 1
+	return &clone
+}
+
+func commandOutputText(item *protocol.ThreadItem) string {
+	if item == nil {
+		return ""
+	}
+	return firstNonEmpty(
+		metadataString(item.Metadata, "hook_response"),
+		combinedShellOutput(metadataString(item.Metadata, "stdout"), metadataString(item.Metadata, "stderr")),
+		shellOutputFromBody(item.Output),
+		strings.TrimRight(item.Output, "\r\n"),
+	)
+}
+
 func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 	if m == nil || item == nil || strings.TrimSpace(item.Command) == "" {
 		return
 	}
+	item, deniedApproval := m.normalizeDeniedApprovalItem(item)
 	state := m.toolCallStateForItem(item, true)
 	if state == nil {
 		return
@@ -10547,6 +10933,13 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		state.StartedAt = m.currentTime()
 	}
 	m.registerToolCallState(state, toolCallAliasesFromItem(item)...)
+	if !deniedApproval && m.consumePendingApprovalDecision(item) {
+		state.Completed = true
+		return
+	}
+	if state.Completed && !deniedApproval {
+		return
+	}
 
 	width := m.transcriptWidth()
 	call := execcell.ExecCall{
@@ -10654,6 +11047,55 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 	if state.Completed {
 		m.Transcript.needsFinalMessageSeparator = true
 	}
+}
+
+func (m *Model) normalizeDeniedApprovalItem(item *protocol.ThreadItem) (*protocol.ThreadItem, bool) {
+	if m == nil || item == nil || item.AggregatedOutput == nil ||
+		strings.TrimSpace(*item.AggregatedOutput) != "Approval denied before running command." {
+		return item, false
+	}
+	for index := len(m.pendingApprovalDecisions) - 1; index >= 0; index-- {
+		decision := m.pendingApprovalDecisions[index]
+		if decision.Decision != historycell.ReviewAbort || strings.TrimSpace(decision.CommandDisplay) == "" {
+			continue
+		}
+		if !approvalCommandsMatch(item.Command, decision.CommandDisplay) && len(m.pendingApprovalDecisions) != 1 {
+			continue
+		}
+		clone := *item
+		clone.Command = decision.CommandDisplay
+		empty := ""
+		clone.AggregatedOutput = &empty
+		return &clone, true
+	}
+	return item, false
+}
+
+func (m *Model) consumePendingApprovalDecision(item *protocol.ThreadItem) bool {
+	if m == nil || item == nil || len(m.pendingApprovalDecisions) == 0 {
+		return false
+	}
+	aliases := toolCallAliasesFromItem(item)
+	for _, decision := range m.pendingApprovalDecisions {
+		if decision.Decision != historycell.ReviewAbort {
+			continue
+		}
+		matched := false
+		for _, alias := range aliases {
+			if strings.TrimSpace(alias) != "" && strings.TrimSpace(alias) == strings.TrimSpace(decision.CallID) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			matched = approvalCommandsMatch(item.Command, decision.CommandDisplay)
+		}
+		if !matched {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // addCallToActiveExecCell folds one started call into the open exploring group
@@ -11805,12 +12247,7 @@ func commandOutputForToolOutput(item *protocol.ThreadItem) (*execcell.CommandOut
 	} else if code, ok := shellExitCodeFromBody(item.Output); ok {
 		exitCode = code
 	}
-	text := firstNonEmpty(
-		metadataString(item.Metadata, "hook_response"),
-		combinedShellOutput(metadataString(item.Metadata, "stdout"), metadataString(item.Metadata, "stderr")),
-		shellOutputFromBody(item.Output),
-		strings.TrimRight(item.Output, "\r\n"),
-	)
+	text := commandOutputText(item)
 	output := &execcell.CommandOutput{
 		ExitCode:         exitCode,
 		AggregatedOutput: text,
@@ -13498,22 +13935,19 @@ func (m *Model) applyLayoutSize(width int, height int) {
 // exceeds the terminal height; otherwise the renderer overflows the screen and
 // the terminal auto-scrolls the frame.
 func (m *Model) transcriptHeightForLayout() int {
-	// Rust fills the terminal: the transcript takes whatever the bottom pane
-	// leaves, and the bottom pane is measured by bottomReservedRows. On short
-	// terminals the transcript may collapse to zero rows so the composer and
-	// its hints stay on screen.
+	// An owned screen fills the terminal: the transcript takes whatever the
+	// bottom pane leaves. A terminal-owned chat instead asks the terminal for
+	// ChatWidget::desired_height, so its transcript grows only to the rendered
+	// content height and leaves the remaining physical rows untouched.
 	rows := max(m.height-m.bottomReservedRows(), 0)
-	// Inline mode has no alternate screen to repaint: every row is padded to
-	// the full width, so a frame that reaches the last row leaves the terminal
-	// cursor wrapped past the margin and the next downward move scrolls the
-	// screen. Bubble Tea's relative cursor model cannot see that scroll, so it
-	// repaints rows one line off and finalized output is printed twice. Keep
-	// the frame one row shorter than the terminal, which is also the room the
-	// inline viewport reserves at startup.
-	if !m.ownedScreen && rows > 0 {
-		rows--
+	if m.ownedScreen {
+		return rows
 	}
-	return rows
+	// Inline mode has no alternate screen to repaint. Keep the frame one row
+	// shorter than the terminal when content is tall; otherwise Bubble Tea can
+	// wrap the cursor past the margin and duplicate finalized output.
+	rows = max(rows-1, 0)
+	return min(rows, len(m.transcript.lines))
 }
 
 // bottomReservedRows returns the rows the bottom sections occupy below the
@@ -13552,6 +13986,7 @@ func (m *Model) bottomReservedRowsExceptVoiceFor(shortcutOverlayVisible bool, sh
 	if bottom := m.renderBottomPane(); bottom != "" {
 		rows += sectionHeight(bottom)
 	}
+	rows++ // ChatWidget's one-row inset above the entire bottom pane.
 	if modal := m.renderModal(); modal != "" {
 		return rows + sectionHeight(modal)
 	}
@@ -13565,11 +14000,7 @@ func (m *Model) bottomReservedRowsExceptVoiceFor(shortcutOverlayVisible bool, sh
 		rows += sectionHeight(hook)
 	}
 	rows += shortcutOverlayRows
-	popupRows := m.popupRowCount()
-	rows += popupRows
-	if popupRows == 0 && !shortcutOverlayVisible {
-		rows++ // blank gap row above the composer
-	}
+	rows += m.popupRowCount()
 	rows += m.composerSectionRowsExceptVoice() // shaded block: content + two pad rows
 	rows += m.statusLineSectionRows()
 	return rows + m.trailingBottomRowsExceptVoice()
@@ -13740,6 +14171,7 @@ func (m *Model) refreshTranscript() {
 	if m == nil {
 		return
 	}
+	m.retainCurrentInlineMarkdownImageRequests()
 	// Rust cancels a hidden preview's PRIMARY claim on idle draws, before the
 	// frame that stops painting it.
 	m.cancelHiddenSidebarDocumentPrimary()
@@ -13825,6 +14257,15 @@ func (m *Model) refreshTranscript() {
 	} else if m.recapTailSpacingNeeded() {
 		rows = append(rows, "")
 		extraKey += "recap"
+	}
+	// Rust's owned TranscriptView follows the latest row with one empty tail
+	// row while the plan implementation picker owns the bottom pane. Keeping
+	// that row inside the transcript (in addition to the bottom-pane inset)
+	// advances an overflowing viewport past the previous turn's completion
+	// footer instead of leaving stale metadata above the picker.
+	if m.ownedScreen && m.modal != nil && m.modal.inlinePicker && m.modal.id == chatwidget.PlanImplementationViewID {
+		rows = append(rows, "")
+		extraKey += "plan-picker-tail"
 	}
 	layoutChanged := !layoutReused || !m.lastTranscriptLayoutGenerationSet || generation != m.lastTranscriptLayoutGeneration
 	extraChanged := !m.lastTranscriptExtraKeySet || extraKey != m.lastTranscriptExtraKey
@@ -14491,10 +14932,13 @@ func (m *Model) applyDiffCommand() bubbletea.Cmd {
 	}
 	requestID := m.nextDiffRequest()
 	m.pendingDiffRequestID = requestID
-	m.notice = "Computing diff..."
-	m.refreshTranscript()
 	cwd := strings.TrimSpace(m.sessionCWD)
 	threadID := m.currentThreadID()
+	sidebar := m.openSidebarDiff(requestID, threadID, cwd)
+	if !sidebar {
+		m.notice = "Computing diff..."
+		m.refreshTranscript()
+	}
 	profile := m.diffPermissionProfileID()
 	return func() bubbletea.Msg {
 		text, isGitRepo, err := reader(cwd, profile)
@@ -14505,6 +14949,7 @@ func (m *Model) applyDiffCommand() bubbletea.Cmd {
 			Text:      text,
 			IsGitRepo: isGitRepo,
 			Err:       err,
+			Sidebar:   sidebar,
 		}
 	}
 }
@@ -14521,7 +14966,13 @@ func (m *Model) nextDiffRequest() uint64 {
 }
 
 func (m *Model) applyDiffResult(msg DiffResultMsg) bubbletea.Cmd {
-	if m == nil || m.pendingDiffRequestID != msg.RequestID {
+	if m == nil {
+		return nil
+	}
+	if msg.Sidebar {
+		return m.applySidebarDiffResult(msg)
+	}
+	if m.pendingDiffRequestID != msg.RequestID {
 		return nil
 	}
 	// Rust #63400: an asynchronous diff only opens when the thread and the
@@ -15345,6 +15796,10 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 				writeLines = rows
 			}
 		}
+		var inlinePlans []transcriptImagePlan
+		if resolveImage != nil && message.Role == codextui.RoleAssistant {
+			writeLines, inlinePlans = replaceInlineMarkdownImageLabels(message, i, writeLines, width, cwd, resolveImage)
+		}
 		if !first {
 			if grouped {
 				// Rust #56280: the previous prompt's trailing surface row is
@@ -15354,9 +15809,14 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 				outRows = append(outRows, "")
 			}
 		}
+		messageRow := line
 		appendTranscriptRows(&outRows, writeLines)
 		ranges[i] = [2]int{line, line + len(writeLines)}
 		line += len(writeLines)
+		for _, plan := range inlinePlans {
+			plan.contentRow += messageRow
+			plans = append(plans, plan)
+		}
 		previousVisibleUserPrompt = isGroupableUserPrompt(message)
 		groupable[i] = previousVisibleUserPrompt
 		if resolveImage != nil {
@@ -15406,7 +15866,7 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 		cache.messagesRevision = state.MessagesRevision
 		cache.messagesState = state
 		cache.revisionValid = true
-		cache.imageFiles = transcriptImageFilesForMessages(state.Messages)
+		cache.imageFiles = transcriptImageFilesForMessages(state.Messages, cwd)
 		cache.layout = transcriptLayoutCacheEntry{
 			valid:              true,
 			variant:            cacheVariant,
@@ -15433,6 +15893,82 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 		state.MessagesChangedFrom = len(state.Messages)
 	}
 	return content, ranges, plans, outRows, generation, false
+}
+
+// replaceInlineMarkdownImageLabels substitutes successfully resolved local
+// image labels with blank presentation rows. The original message text remains
+// unchanged for raw/copy/search surfaces; only the rich transcript projection
+// receives these rows and placement plans.
+func replaceInlineMarkdownImageLabels(message codextui.Message, messageIndex int, lines []string, width int, cwd string, resolveImage func(codextui.Message, bool) *transcript_image.TranscriptImage) ([]string, []transcriptImagePlan) {
+	images := markdown.LocalMarkdownImages(message.Text, cwd)
+	if len(images) == 0 || len(lines) == 0 {
+		return lines, nil
+	}
+	out := append([]string(nil), lines...)
+	var plans []transcriptImagePlan
+	searchFrom := 0
+	for _, image := range images {
+		previewMessage := message
+		previewMessage.ImagePath = image.Path
+		previewMessage.ImageGenerated = true
+		previewMessage.InlineMarkdownImage = true
+		previewMessage.InlineMarkdownMessage = messageIndex + 1
+		preview := resolveImage(previewMessage, true)
+		if preview == nil || preview.Rows == 0 || preview.Columns == 0 || int(preview.Columns)+2 > width {
+			continue
+		}
+		for row := searchFrom; row < len(out); row++ {
+			plain := utils.StripANSI(out[row])
+			label := strings.Join(strings.Fields(image.Alt), " ")
+			if label == "" {
+				label = image.Destination
+				if rendered := "/" + image.Destination; strings.Contains(plain, rendered) {
+					label = rendered
+				}
+			} else if rendered := "Image: " + label; strings.Contains(plain, rendered) {
+				label = rendered
+			}
+			start := strings.Index(plain, label)
+			if start < 0 {
+				continue
+			}
+			end := start + len(label)
+			for _, target := range []string{" → /" + image.Destination, " → " + image.Destination} {
+				if strings.HasPrefix(plain[end:], target) {
+					end += len(target)
+					break
+				}
+			}
+			startColumn := codextui.DisplayWidth(plain[:start])
+			endColumn := codextui.DisplayWidth(plain[:end])
+			lineWidth := codextui.DisplayWidth(plain)
+			before := strings.TrimRight(ansi.Cut(out[row], 0, startColumn), " ")
+			after := strings.TrimSpace(ansi.Cut(out[row], endColumn, lineWidth))
+			replacement := make([]string, 0, int(preview.Rows)+2)
+			if strings.TrimSpace(utils.StripANSI(before)) != "" {
+				replacement = append(replacement, before)
+			}
+			imageRow := len(replacement)
+			for range int(preview.Rows) {
+				replacement = append(replacement, "")
+			}
+			if after != "" {
+				replacement = append(replacement, "  "+after)
+			}
+			out = append(out[:row], append(replacement, out[row+1:]...)...)
+			plans = append(plans, transcriptImagePlan{
+				image:       preview,
+				contentRow:  row + imageRow,
+				columns:     int(preview.Columns),
+				rows:        int(preview.Rows),
+				leftInset:   2,
+				leftAligned: true,
+			})
+			searchFrom = row + imageRow + int(preview.Rows)
+			break
+		}
+	}
+	return out, plans
 }
 
 // isGroupableUserPrompt reports whether a message is an ordinary visible user

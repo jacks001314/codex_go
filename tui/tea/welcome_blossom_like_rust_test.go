@@ -62,6 +62,9 @@ func TestWelcomeBlossomEligibilityLikeRust(t *testing.T) {
 		{name: "welcome effect off", animations: true, effects: effectsOff, width: 100, height: 40},
 		{name: "animations off", animations: false, effects: DefaultEffectsSettings(), width: 100, height: 40},
 		{name: "narrow screen", animations: true, effects: DefaultEffectsSettings(), width: 40, height: 12},
+		{name: "terminal transcript mode", animations: true, effects: DefaultEffectsSettings(), width: 100, height: 40, mutate: func(model *Model) {
+			model.ownedScreen = false
+		}},
 		{name: "typing", animations: true, effects: DefaultEffectsSettings(), width: 100, height: 40, mutate: func(model *Model) {
 			typeText(t, model, "x")
 		}},

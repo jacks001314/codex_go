@@ -147,6 +147,10 @@ func (m *Model) refreshComposerPrompt() {
 	if m == nil {
 		return
 	}
+	if m.composerPrefix == composerPrefixNone && m.reasoningEffortTier == reasoningEffortUltra {
+		m.composer.Prompt = "» "
+		return
+	}
 	m.composer.Prompt = m.composerPrefix.prompt()
 }
 

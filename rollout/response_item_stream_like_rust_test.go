@@ -45,6 +45,8 @@ func TestPaginatedRolloutWritesRustResponseItemStream(t *testing.T) {
 	if completed := completedItemCountFromRollout(t, path); completed != len(items) {
 		t.Fatalf("item_completed events = %d, want %d", completed, len(items))
 	}
+	assertAssistantCompletionPrecedesResponseItem(t, path, "msg_1")
+	assertReasoningCompletionPrecedesResponseItem(t, path, "rs_1")
 
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -59,6 +61,85 @@ func TestPaginatedRolloutWritesRustResponseItemStream(t *testing.T) {
 				t.Fatalf("response_item row leaked %q: %s", legacy, row)
 			}
 		}
+	}
+}
+
+func assertAssistantCompletionPrecedesResponseItem(t *testing.T, path string, itemID string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedIndex := -1
+	responseIndex := -1
+	for index, row := range strings.Split(string(data), "\n") {
+		if !strings.Contains(row, itemID) {
+			continue
+		}
+		if strings.Contains(row, `"type":"item_completed"`) && strings.Contains(row, `"type":"AgentMessage"`) {
+			completedIndex = index
+		}
+		if strings.Contains(row, `"type":"response_item"`) && strings.Contains(row, `"role":"assistant"`) {
+			responseIndex = index
+		}
+	}
+	if completedIndex < 0 || responseIndex < 0 || completedIndex >= responseIndex {
+		t.Fatalf("assistant rollout order for %q = completed %d, response %d; want item_completed before response_item", itemID, completedIndex, responseIndex)
+	}
+}
+
+func assertReasoningCompletionPrecedesResponseItem(t *testing.T, path string, itemID string) {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completedIndex := -1
+	responseIndex := -1
+	for index, row := range strings.Split(string(data), "\n") {
+		if !strings.Contains(row, itemID) {
+			continue
+		}
+		if strings.Contains(row, `"type":"item_completed"`) && strings.Contains(row, `"type":"Reasoning"`) {
+			completedIndex = index
+		}
+		if strings.Contains(row, `"type":"response_item"`) && strings.Contains(row, `"type":"reasoning"`) {
+			responseIndex = index
+		}
+	}
+	if completedIndex < 0 || responseIndex < 0 || completedIndex >= responseIndex {
+		t.Fatalf("reasoning rollout order for %q = completed %d, response %d; want item_completed before response_item", itemID, completedIndex, responseIndex)
+	}
+}
+
+func TestPaginatedResponseOnlyUserContextOmitsDisplayEventLikeRust(t *testing.T) {
+	home := t.TempDir()
+	now := time.Date(2026, 11, 16, 1, 2, 3, 0, time.UTC)
+	recorder, err := NewRecorder(&CreateParams{
+		CodexHome: home, ThreadID: "thread-response-only", SessionID: "thread-response-only",
+		HistoryMode: "paginated", CWD: home, ModelProvider: "openai", Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := session.Item{
+		ID: "environment", Type: "message", Role: "user", Text: "<environment_context />", CreatedAt: now,
+		Content:  []session.ContentPart{{Type: "input_text", Text: "<environment_context />"}},
+		Metadata: map[string]any{"turnId": "turn-1", "responseOnly": true},
+	}
+	if err := AppendSessionItems(recorder, []session.Item{item}, now); err != nil {
+		t.Fatal(err)
+	}
+	path := recorder.Path()
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+	responseTypes := responseItemTypesFromRollout(t, path)
+	if len(responseTypes) != 1 || responseTypes[0] != "message/user" {
+		t.Fatalf("response items = %v, want one user message", responseTypes)
+	}
+	if completed := completedItemCountFromRollout(t, path); completed != 0 {
+		t.Fatalf("item_completed events = %d, want none", completed)
 	}
 }
 

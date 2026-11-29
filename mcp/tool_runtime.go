@@ -15,6 +15,9 @@ const (
 	MaxAgentPluginMCPNamespaceDescriptionBytes = 1000
 	// MaxMCPNamespaceDescriptionBytes mirrors Rust's general tool-spec bound.
 	MaxMCPNamespaceDescriptionBytes = 512 * 1024
+	// NodeReplNamespaceDescription mirrors the instructions Rust publishes for
+	// the process-owned node_repl namespace.
+	NodeReplNamespaceDescription = "Use `js` for `node_repl` execution with persistent, redeclarable top-level bindings, `js_reset` to clear bindings, and `js_add_node_module_dir` to add package directories."
 )
 
 // BoundedMCPNamespaceDescription bounds a non-agent-plugin namespace
@@ -165,10 +168,11 @@ func RuntimeToolsFromStatuses(statuses []MCPServerStatus) []RuntimeToolInfo {
 				continue
 			}
 			runtimeTool := RuntimeToolInfo{
-				ServerName:    runtimeServerName,
-				AgentPlugin:   status.PluginID != nil,
-				HostOwnedApps: status.hostOwnedApps,
-				Meta:          cloneJSONValue(toolInfo.Meta),
+				ServerName:           runtimeServerName,
+				NamespaceDescription: runtimeNamespaceDescription(serverName),
+				AgentPlugin:          status.PluginID != nil,
+				HostOwnedApps:        status.hostOwnedApps,
+				Meta:                 cloneJSONValue(toolInfo.Meta),
 				Tool: RuntimeTool{
 					Name:         toolName,
 					Title:        strings.TrimSpace(toolInfo.Title),
@@ -201,6 +205,13 @@ func RuntimeToolsFromStatuses(statuses []MCPServerStatus) []RuntimeToolInfo {
 		}
 	}
 	return NormalizeRuntimeToolsForModel(out)
+}
+
+func runtimeNamespaceDescription(serverName string) string {
+	if serverName == "node_repl" {
+		return NodeReplNamespaceDescription
+	}
+	return ""
 }
 
 const (

@@ -612,6 +612,7 @@ func (m *Model) setProviderFooterText(text string) {
 		return
 	}
 	m.statusLineExtension = &line
+	m.reasoningEffortTransition = nil
 }
 
 // statuslineProviderReadFailureCopy mirrors Rust's ReadIssue to footer mapping:

@@ -417,25 +417,37 @@ func isPathish(value string) bool {
 }
 
 func parseFdQueryAndPath(tail []string) (string, string) {
-	argsNoConnector := trimAtDisplayConnector(tail)
-	candidates := skipFlagValues(argsNoConnector, []string{"-t", "--type", "-e", "--extension", "-E", "--exclude", "--search-path"})
-	nonFlags := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		if !strings.HasPrefix(candidate, "-") {
-			nonFlags = append(nonFlags, candidate)
-		}
-	}
-	switch len(nonFlags) {
+	args := trimAtDisplayConnector(tail)
+	operands := positionalOperands(args, fdOptionTakesValue)
+	switch len(operands) {
 	case 0:
 		return "", ""
 	case 1:
-		if isPathish(nonFlags[0]) {
-			return "", shortDisplayPath(nonFlags[0])
+		if isPathish(operands[0]) {
+			return "", shortDisplayPath(operands[0])
 		}
-		return nonFlags[0], ""
+		return operands[0], ""
 	default:
-		return nonFlags[0], shortDisplayPath(nonFlags[1])
+		return operands[0], shortDisplayPath(operands[1])
 	}
+}
+
+func fdOptionTakesValue(arg string) bool {
+	if long, ok := strings.CutPrefix(arg, "--"); ok {
+		switch long {
+		case "type", "extension", "exclude",
+			"max-depth", "maxdepth", "min-depth", "mindepth",
+			"exact-depth", "search-path":
+			return true
+		}
+		return false
+	}
+	short, ok := strings.CutPrefix(arg, "-")
+	if !ok {
+		return false
+	}
+	short = strings.TrimLeft(short, "HIusigFalLp01q")
+	return short == "d" || short == "t" || short == "e" || short == "E"
 }
 
 func parseFindQueryAndPath(tail []string) (string, string) {

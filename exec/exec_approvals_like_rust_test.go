@@ -51,8 +51,8 @@ func TestExecExplicitCLIApprovalsPersistOnThreadLikeRust(t *testing.T) {
 		t.Fatalf("saved reviewer = %q, want user", settings.ApprovalsReviewer)
 	}
 
-	// Without an explicit choice nothing is saved, so a resume keeps whatever
-	// the thread already had.
+	// Every ordinary turn now records the complete effective snapshot, matching
+	// current Rust rather than relying on turn_context reconstruction alone.
 	result, err = runner.Run(Request{Exec: cli.ExecOptions{Prompt: "again"}}, strings.NewReader(""), &stdout, &stderr)
 	if err != nil {
 		t.Fatalf("second Run returned error: %v", err)
@@ -65,8 +65,28 @@ func TestExecExplicitCLIApprovalsPersistOnThreadLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load returned error: %v", err)
 	}
-	if _, ok := rollout.LatestPersistedResumeSettings(result.ThreadID, lines); ok {
-		t.Fatal("a run without an explicit approval choice saved thread settings")
+	settings, ok = rollout.LatestPersistedResumeSettings(result.ThreadID, lines)
+	if !ok || settings.ApprovalPolicy == "" || settings.ApprovalsReviewer == "" {
+		t.Fatalf("ordinary turn did not preserve effective approvals: %#v, %v", settings, ok)
+	}
+	var applied int
+	for _, line := range lines {
+		if line.Type == "event_msg" && strings.Contains(string(line.Payload), `"type":"thread_settings_applied"`) {
+			applied++
+		}
+	}
+	if applied != 1 {
+		t.Fatalf("ordinary turn settings snapshots = %d, want 1", applied)
+	}
+	full, ok := rollout.LatestPersistedOwnedThreadSettingsApplied(result.ThreadID, lines)
+	if !ok {
+		t.Fatal("ordinary turn recorded no owned settings snapshot")
+	}
+	if full.Model == "" || full.ModelProviderID == "" || full.ServiceTier == nil ||
+		full.PermissionProfile == nil || full.RuntimeWorkspaceRoots == nil ||
+		full.ReasoningEffort == nil ||
+		full.DisabledPluginIDs == nil {
+		t.Fatalf("ordinary turn snapshot is incomplete: %#v", full)
 	}
 }
 

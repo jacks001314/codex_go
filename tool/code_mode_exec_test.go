@@ -888,6 +888,28 @@ func TestCodeModeRemoteFailureNeverFallsBackInProcess(t *testing.T) {
 	}
 }
 
+func TestCodeModeRemoteCancellationPreservesContextError(t *testing.T) {
+	registry := NewRegistry()
+	remote := &recordingCodeModeRemoteSession{err: context.Canceled}
+	exec, wait := NewCodeModeExecutorsWithProvider(registry, &recordingCodeModeRemoteProvider{session: remote}, false)
+
+	output, err := exec.Execute(context.Background(), &Invocation{
+		CallID:  "remote-cancel",
+		Payload: Payload{Kind: PayloadCustom, Input: `text("never")`},
+	})
+	if output != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("exec output = %#v, error = %v, want context.Canceled", output, err)
+	}
+
+	output, err = wait.Execute(context.Background(), &Invocation{
+		CallID:  "remote-wait-cancel",
+		Payload: Payload{Kind: PayloadFunction, Arguments: `{"cell_id":"remote-cell"}`},
+	})
+	if output != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("wait output = %#v, error = %v, want context.Canceled", output, err)
+	}
+}
+
 // TestCodeModeRemoteHostDurationFeedsTheOverheadHeader mirrors Rust #46288: the
 // code-mode host's own measurement drives the overhead breakdown, and the
 // default header is kept when overhead reporting is off.

@@ -47,6 +47,9 @@ func (m *Model) sidebarDocumentPathActionsAvailable(tab *sidebarDocumentTab) boo
 	if m == nil || tab == nil {
 		return false
 	}
+	if tab.Diff {
+		return false
+	}
 	if !tab.Loading && tab.View.Err == "" {
 		return tab.Link < 0 && !tab.Selection.active && !tab.Find.active()
 	}

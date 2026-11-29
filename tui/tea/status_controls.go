@@ -911,6 +911,7 @@ func (m *Model) renderStatusHeader() string {
 	if m == nil {
 		return ""
 	}
+	m.syncReasoningEffortFromState()
 	result := m.refreshStatusControls()
 	base := ""
 	if result.StatusLineRendered {
@@ -934,6 +935,7 @@ func (m *Model) renderStatusHeader() string {
 		}
 		base = result.StatusLine.RenderStyled(threadColor, accent, false)
 	}
+	base = m.renderReasoningEffortStatusTransition(base)
 	base = m.attachPlanModeStatusIndicator(base)
 	if threadID := strings.TrimSpace(m.State.ThreadID); threadID != "" && strings.TrimSpace(base) != "" {
 		if m.paneStatusStyled == nil {

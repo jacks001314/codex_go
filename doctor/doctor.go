@@ -322,6 +322,23 @@ func Version() string {
 	return "0.0.0"
 }
 
+// OSUserAgentInfo returns the operating-system name and version used by Codex
+// HTTP user agents. The values mirror Rust's os_info display fields.
+func OSUserAgentInfo() (string, string) {
+	_, osType, osVersion := doctorOSIdentity()
+	switch osType {
+	case "windows":
+		osType = "Windows"
+	case "darwin":
+		osType = "Mac OS"
+	case "linux":
+		osType = "Linux"
+	case "freebsd":
+		osType = "FreeBSD"
+	}
+	return osType, osVersion
+}
+
 func NewCheck(id string, category string, status CheckStatus, summary string) *DoctorCheck {
 	return &DoctorCheck{ID: id, Category: category, Status: status, Summary: summary}
 }

@@ -69,6 +69,7 @@ func TestModelPickerRefreshFallsBackToDefaultLikeRust(t *testing.T) {
 		},
 	})
 	m.modelPickerOpts = []codextui.ModelPickerOption{{ID: "gpt-stale", Label: "Stale"}}
+	m.modelCatalogRefreshPending = true
 	cmd := m.openModelPicker()
 	if cmd == nil {
 		t.Fatal("openModelPicker did not return a fetch command")
@@ -77,6 +78,55 @@ func TestModelPickerRefreshFallsBackToDefaultLikeRust(t *testing.T) {
 	m = updated.(*Model)
 	if m.State.Model != "gpt-fresh" {
 		t.Fatalf("default model after refresh = %q, want gpt-fresh", m.State.Model)
+	}
+}
+
+func TestModelPickerUsesCachedCatalogWithoutRefreshLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.Provider = "hlp"
+	requests := 0
+	m := NewModel(state, Options{
+		OnListModels: func(cwd string, provider string, includeHidden bool) ([]codextui.ModelPickerOption, error) {
+			requests++
+			return nil, nil
+		},
+	})
+	m.modelPickerProvider = "hlp"
+	m.modelPickerOpts = []codextui.ModelPickerOption{{ID: "gpt-5.6-sol", Label: "GPT-5.6 Sol"}}
+	m.rememberModelPickerOptions("hlp", m.modelPickerOpts)
+
+	if cmd := m.openModelPicker(); cmd != nil {
+		t.Fatal("cached model picker unexpectedly requested a catalog refresh")
+	}
+	if requests != 0 {
+		t.Fatalf("catalog requests = %d, want 0", requests)
+	}
+	if m.modal == nil || m.modal.modelPicker == nil || len(m.modal.modelPicker.Options) != 1 {
+		t.Fatalf("cached picker did not open: %#v", m.modal)
+	}
+}
+
+func TestModelPickerUsesStartupCatalogForDefaultProviderLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.Provider = "hlp"
+	requests := 0
+	m := NewModel(state, Options{
+		DefaultModelProvider: "hlp",
+		ModelPickerOptions:   []codextui.ModelPickerOption{{ID: "gpt-5.6-sol", Label: "GPT-5.6 Sol"}},
+		OnListModels: func(cwd string, provider string, includeHidden bool) ([]codextui.ModelPickerOption, error) {
+			requests++
+			return nil, nil
+		},
+	})
+
+	if cmd := m.openModelPicker(); cmd != nil {
+		t.Fatal("default provider startup catalog unexpectedly requested a refresh")
+	}
+	if requests != 0 {
+		t.Fatalf("catalog requests = %d, want 0", requests)
+	}
+	if m.modal == nil || m.modal.modelPicker == nil || len(m.modal.modelPicker.Options) != 1 {
+		t.Fatalf("startup catalog picker did not open: %#v", m.modal)
 	}
 }
 

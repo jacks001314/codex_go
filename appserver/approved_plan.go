@@ -102,6 +102,14 @@ func prepareApprovedPlanPayload(markdown string, attachmentPath *string) (string
 	return "Implement the plan.", items, nil
 }
 
+// PrepareApprovedPlanPayload prepares the first prompt and any fallback
+// context for a plan approved in another thread. Embedded hosts use the same
+// contract as thread/prepareApprovedPlan when they create the fresh thread
+// directly instead of routing through the app-server transport.
+func PrepareApprovedPlanPayload(markdown string, attachmentPath *string) (string, []map[string]any, error) {
+	return prepareApprovedPlanPayload(markdown, attachmentPath)
+}
+
 // readableApprovedPlanAttachment reports whether path is a regular, non-symlink
 // file whose bytes are exactly markdown (Rust's readable_path).
 func readableApprovedPlanAttachment(path string, markdown string) (string, bool) {

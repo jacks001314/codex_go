@@ -11,6 +11,7 @@ import (
 
 	"codex_go/appserver"
 	"codex_go/features"
+	"codex_go/filesearch"
 	"codex_go/plugin"
 	codextui "codex_go/tui"
 	mentionsv2 "codex_go/tui/bottom_pane/mentions_v2"
@@ -372,7 +373,12 @@ func (m *Model) applyMentionFileSearchResult(message MentionFileSearchResultMsg)
 		m.mentionPopup.SetFileMatches(message.Query, nil)
 		return
 	}
-	m.mentionPopup.SetFileMatches(message.Query, message.Matches)
+	matches := make([]filesearch.FileMatch, len(message.Matches))
+	for i, match := range message.Matches {
+		matches[i] = match
+		matches[i].Indices = filesearch.GraphemeIndicesToScalar(match.Path, match.Indices)
+	}
+	m.mentionPopup.SetFileMatches(message.Query, matches)
 }
 
 func (m *Model) applySkillsInventoryResult(message SkillsInventoryResultMsg) {

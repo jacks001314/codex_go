@@ -49,6 +49,7 @@ import (
 	"codex_go/sandbox/windowssandbox"
 	"codex_go/skillprovider"
 	"codex_go/state"
+	"codex_go/statsig"
 )
 
 const (
@@ -400,6 +401,11 @@ func runSandbox(ctx context.Context, opts *cli.SandboxOptions, dispatchPaths *cl
 	if err != nil {
 		return err
 	}
+	var statsigRuntime *statsig.Runtime
+	if strings.TrimSpace(opts.SandboxStateJSON) == "" && sandboxIncludesManagedRequirements(opts) {
+		statsigRuntime = startStatsigLaunch(ctx, runConfig.Config, auth.DefaultCodexHome(), statsigLaunchSandbox)
+	}
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	runReq.UseLegacyLandlock = runConfig.UseLegacyLandlock
 	runReq.AllowedSymlinkedCodexHome = runConfig.AllowedSymlinkedCodexHome
 	resolved := runConfig.PermissionProfile
@@ -709,6 +715,7 @@ func featureEnablementFromRoot(root *cli.RootOptions, cfg *config.Config) map[st
 }
 
 type sandboxRunConfig struct {
+	Config            *config.Config
 	PermissionProfile *config.SandboxPermissionProfileResolution
 	EnvPolicy         *codexexec.EnvPolicy
 	UseLegacyLandlock bool
@@ -769,6 +776,7 @@ func loadSandboxRunConfigForRunContext(ctx context.Context, opts *cli.SandboxOpt
 		return nil, err
 	}
 	return &sandboxRunConfig{
+		Config:                    loaded,
 		PermissionProfile:         resolved,
 		EnvPolicy:                 sandboxEnvPolicyFromConfig(loaded, opts.CWD),
 		UseLegacyLandlock:         loaded.FeatureSettings()["use_legacy_landlock"],
@@ -1067,6 +1075,8 @@ func runExecServer(ctx context.Context, opts *cli.ExecServerOptions, root *cli.R
 		return err
 	}
 	publishApplicationNetworkPolicy(loadedConfig)
+	statsigRuntime := startStatsigLaunch(ctx, loadedConfig, codexHome, statsigLaunchExecServer)
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	listenURL := opts.Listen
 	if !opts.ListenSet {
 		listenURL = execserver.DefaultListenURL
@@ -1244,6 +1254,11 @@ func runExecServerRemote(ctx context.Context, opts *cli.ExecServerOptions, rootC
 		return err
 	}
 	publishApplicationNetworkPolicy(loadedConfig)
+	var statsigRuntime *statsig.Runtime
+	if !opts.ForwardBound {
+		statsigRuntime = startStatsigLaunch(ctx, loadedConfig, codexHome, statsigLaunchRemoteExecutor)
+	}
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	if chatGPTTokenAuth != nil {
 		headers, err := execServerRemoteAuthHeaders(chatGPTTokenAuth)
 		if err != nil {
@@ -2030,6 +2045,8 @@ func runAppServer(ctx context.Context, opts cli.AppServerOptions, root *cli.Root
 	}
 	networkOwner.Activate(loadedConfig)
 	runtimeOptions.EmbeddedNetworkPolicy = networkOwner
+	statsigRuntime := startStatsigLaunch(ctx, loadedConfig, codexHome, statsigLaunchAppServer)
+	defer finishStatsigHost(context.Background(), statsigRuntime)
 	// Rust Config.cwd is the app-server startup directory: the `--cd` override
 	// when present, otherwise the process working directory.
 	if root != nil {

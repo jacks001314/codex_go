@@ -113,7 +113,12 @@ func (o AvailableSkillsRenderOptions) grantContext() skillGrantContext {
 }
 
 type AvailableSkills struct {
-	Body           string
+	Body string
+	// SnapshotBody is the catalog contribution without the surrounding
+	// <skills_instructions> markers. Rust stores this structured body in the
+	// host_skills world-state snapshot and applies the markers only when it
+	// renders the contribution into model context.
+	SnapshotBody   string
 	SkillRootLines []string
 	SkillLines     []string
 	Report         *SkillRenderReport
@@ -337,6 +342,7 @@ func RenderAvailableSkillsWithOptions(skills []InstructionsSkillMetadata, option
 	warning := skillRenderWarningWithPolicy(selected.report, budget, false)
 	return &AvailableSkills{
 		Body:             renderAvailableSkillsBodyWithPolicy(selected.rootLines, selected.skillLines, options.IncludeUsageInstructions, policy),
+		SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(selected.rootLines, selected.skillLines, options.IncludeUsageInstructions, policy),
 		SkillRootLines:   selected.rootLines,
 		SkillLines:       selected.skillLines,
 		Report:           selected.report,
@@ -366,6 +372,7 @@ func RenderExtensionAvailableSkillsWithOptions(skills []InstructionsSkillMetadat
 	warning := skillRenderWarningWithPolicy(report, budget, false)
 	return &AvailableSkills{
 		Body:             renderAvailableSkillsBodyWithPolicy(nil, skillLines, options.IncludeUsageInstructions, policy),
+		SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(nil, skillLines, options.IncludeUsageInstructions, policy),
 		SkillLines:       skillLines,
 		Report:           report,
 		WarningMessage:   warning,
@@ -424,6 +431,7 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 	executorWarning := skillRenderWarningWithPolicy(selected.executorReport, budget, false)
 	return &AvailableSkills{
 			Body:             renderAvailableSkillsBodyWithPolicy(selected.hostSkillRootLines, selected.hostSkillLines, options.IncludeUsageInstructions, policy),
+			SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(selected.hostSkillRootLines, selected.hostSkillLines, options.IncludeUsageInstructions, policy),
 			SkillRootLines:   selected.hostSkillRootLines,
 			SkillLines:       selected.hostSkillLines,
 			Report:           selected.hostReport,
@@ -432,6 +440,7 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 			OmitDescriptions: policy.omitDescriptions,
 		}, &AvailableSkills{
 			Body:             renderAvailableSkillsBodyWithPolicy(nil, selected.executorSkillLines, options.IncludeUsageInstructions, policy),
+			SnapshotBody:     renderAvailableSkillsSnapshotBodyWithPolicy(nil, selected.executorSkillLines, options.IncludeUsageInstructions, policy),
 			SkillLines:       selected.executorSkillLines,
 			Report:           selected.executorReport,
 			WarningMessage:   executorWarning,
@@ -639,16 +648,16 @@ func orderedSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, polic
 			locatorKind = "file"
 		}
 		lines = append(lines, skillRenderLine{
-			name:         skill.Name,
-			description:  policy.description(truncateSkillDescription(skill.Description)),
-			path:         skillRenderLocator(skill),
-			locatorKind:  locatorKind,
-			root:         cleanSkillAliasRoot(skill.Root),
-			scope:        skill.Scope,
-			rootOrder:    skill.RootOrder,
-			hasRootOrder: skill.HasRootOrder,
-			id:           skillCatalogEntryID(skill),
-			mainPrompt:   firstNonEmptyString(skill.LocatorPath, skill.Path),
+			name:          skill.Name,
+			description:   policy.description(truncateSkillDescription(skill.Description)),
+			path:          skillRenderLocator(skill),
+			locatorKind:   locatorKind,
+			root:          cleanSkillAliasRoot(skill.Root),
+			scope:         skill.Scope,
+			rootOrder:     skill.RootOrder,
+			hasRootOrder:  skill.HasRootOrder,
+			id:            skillCatalogEntryID(skill),
+			mainPrompt:    firstNonEmptyString(skill.LocatorPath, skill.Path),
 			authorityKind: skill.AuthorityKind,
 			environmentID: skill.EnvironmentID,
 		})
@@ -1207,6 +1216,11 @@ func renderAvailableSkillsBody(skillRootLines []string, skillLines []string, inc
 }
 
 func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []string, includeUsageInstructions bool, policy skillCatalogPolicy) string {
+	body := renderAvailableSkillsSnapshotBodyWithPolicy(skillRootLines, skillLines, includeUsageInstructions, policy)
+	return "\n" + SkillsInstructionsOpenTag + body + SkillsInstructionsCloseTag + "\n"
+}
+
+func renderAvailableSkillsSnapshotBodyWithPolicy(skillRootLines []string, skillLines []string, includeUsageInstructions bool, policy skillCatalogPolicy) string {
 	intro := SkillsIntroWithAbsolutePaths
 	howToUse := SkillsHowToUseWithAbsolutePaths
 	if len(skillRootLines) > 0 {
@@ -1220,9 +1234,7 @@ func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []s
 
 	var builder strings.Builder
 	builder.WriteString("\n")
-	builder.WriteString(SkillsInstructionsOpenTag)
-	builder.WriteString("\n")
-	builder.WriteString("\n## Skills\n")
+	builder.WriteString("## Skills\n")
 	builder.WriteString(intro)
 	builder.WriteString("\n")
 	if len(skillRootLines) > 0 {
@@ -1239,8 +1251,6 @@ func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []s
 		builder.WriteString("\n### How to use skills\n")
 		builder.WriteString(howToUse)
 	}
-	builder.WriteString("\n")
-	builder.WriteString(SkillsInstructionsCloseTag)
 	builder.WriteString("\n")
 	return builder.String()
 }

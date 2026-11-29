@@ -1,12 +1,18 @@
 package exec
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"codex_go/auth"
+	"codex_go/cli"
 	"codex_go/config"
 	"codex_go/execpolicy"
+	"codex_go/model"
+	"codex_go/sandbox"
 )
 
 func writeExecPolicyRules(t *testing.T, home string, body string) {
@@ -45,6 +51,33 @@ prefix_rule(pattern = ["curl"], decision = "forbidden")`)
 	}
 	if got := execPolicyTestDecision(t, policy, []string{"curl", "-O", "https://example.com"}); got != execpolicy.DecisionForbidden {
 		t.Fatalf("curl decision = %q, want forbidden", got)
+	}
+}
+
+func TestRunUsesExecPolicyPrefixesInPermissionsPromptLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	writeExecPolicyRules(t, home, `prefix_rule(pattern = ["git", "status"], decision = "allow")`)
+	agent := &staticResponseAgent{response: &model.AgentResponse{
+		Message: "ok",
+		Items:   []model.AgentItem{{ID: "message-1", Type: "agent_message", Text: "ok"}},
+	}}
+	runner := NewRunner(home)
+	runner.Agent = agent
+	var stdout, stderr bytes.Buffer
+	_, err := runner.Run(Request{
+		Exec: cli.ExecOptions{
+			Prompt: "inspect status",
+			Shared: cli.SharedOptions{ApprovalPolicy: string(sandbox.ApprovalOnRequest)},
+		},
+	}, strings.NewReader(""), &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+	}
+	if agent.request == nil || !agentRequestInputItemsContainText(agent.request, `- ["git", "status"]`) {
+		t.Fatalf("permissions prompt omitted approved prefix: %#v", agent.request)
 	}
 }
 

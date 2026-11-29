@@ -42,7 +42,7 @@ func ServiceTierCommandsFromIDs(ids []string) []ServiceTierCommand {
 		commands = append(commands, ServiceTierCommand{
 			ID:          id,
 			Name:        name,
-			Description: "Fastest inference with increased plan usage",
+			Description: "1.5x speed, increased usage",
 		})
 	}
 	return commands

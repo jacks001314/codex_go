@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -109,9 +110,42 @@ func TestStateRenderStatusCardWrapsLongValuesLikeRust(t *testing.T) {
 	}
 }
 
+// TestStateRenderStatusCardWrapsWindowsDrivePathLikeRust pins textwrap's
+// Unicode line-break handling at a Windows drive boundary. At the 120-column
+// width used by the real TUI parity harness, Rust keeps "D:" on the field row
+// and gives the following path segment the full continuation-line width.
+func TestStateRenderStatusCardWrapsWindowsDrivePathLikeRust(t *testing.T) {
+	const directory = `D:\qax\reagent\dev\codex_go\.tmp-tui-align\runs\gpt56sol-local-ui-matrix5\slash-status\go\workspace`
+	state := NewState(&Options{CWD: directory})
+	card := state.RenderStatusCardWidth(120)
+
+	const valueOffset = 23
+	continuation := strings.Repeat(" ", valueOffset)
+	prefix := renderStatusField("Directory", "", 18)
+	remainder := strings.TrimPrefix(directory, "D:")
+	want := []string{
+		prefix + "D:",
+		continuation + remainder,
+	}
+	lines := strings.Split(card, "\n")
+	start := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, prefix) {
+			start = i
+			break
+		}
+	}
+	if start < 0 || start+len(want) > len(lines) {
+		t.Fatalf("status card missing complete Directory row:\n%s", card)
+	}
+	if got := lines[start : start+len(want)]; !slices.Equal(got, want) {
+		t.Fatalf("Directory rows = %#v, want %#v", got, want)
+	}
+}
+
 // TestStateRenderStatusCardWideLayoutStable guards the Go-specific width policy
 // from Rust #48754: the 44-column floor is gone so narrow terminals wrap, while
-// the upper bound and the wide-terminal value column are unchanged.
+// the wide-terminal value column is unchanged.
 func TestStateRenderStatusCardWideLayoutStable(t *testing.T) {
 	state := NewState(&Options{
 		Model:           "gpt-5.1-codex-max",
@@ -123,9 +157,6 @@ func TestStateRenderStatusCardWideLayoutStable(t *testing.T) {
 	})
 	state.SetThreadID("thread-1")
 	wide := state.RenderStatusCardWidth(100)
-	if state.RenderStatusCardWidth(101) != wide || state.RenderStatusCardWidth(200) != wide {
-		t.Fatalf("wide terminals must render the same card as width 100")
-	}
 	if state.RenderStatusCardWidth(43) == state.RenderStatusCardWidth(44) {
 		t.Fatalf("removing the 44-column floor must only affect widths below 44")
 	}

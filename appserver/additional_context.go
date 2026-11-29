@@ -55,6 +55,7 @@ type additionalContextToolOutput struct {
 	kind       turn.AdditionalContextKind
 	itemID     string
 	toolOutput bool
+	role       string
 	rendered   string
 }
 
@@ -104,20 +105,7 @@ func (r *RuntimeRouter) mergeAdditionalContext(threadID string, values map[strin
 			// that deduplication leaves unchanged and entries whose rendered
 			// fragment is dropped.
 			recordAdditionalContextMetrics(entry)
-			if toolOutputs && entry.Kind == turn.AdditionalContextUntrusted {
-				name := derivedAdditionalContextToolName(key)
-				if entry.Name != nil {
-					name = *entry.Name
-				}
-				next[key] = storedAdditionalContext{
-					toolOutput: true,
-					name:       name,
-					kind:       entry.Kind,
-					value:      truncateAdditionalContextValue(entry.Value),
-				}
-				continue
-			}
-			next[key] = storedAdditionalContext{kind: entry.Kind, value: entry.Value}
+			next[key] = storedAdditionalContextFromEntry(key, entry, toolOutputs)
 		}
 	}
 
@@ -181,6 +169,37 @@ func (r *RuntimeRouter) mergeAdditionalContext(threadID string, values map[strin
 		})
 	}
 	return developer, items, persisted
+}
+
+func storedAdditionalContextFromEntry(key string, entry turn.AdditionalContextEntry, toolOutputs bool) storedAdditionalContext {
+	if toolOutputs && entry.Kind == turn.AdditionalContextUntrusted {
+		name := derivedAdditionalContextToolName(key)
+		if entry.Name != nil {
+			name = *entry.Name
+		}
+		return storedAdditionalContext{
+			toolOutput: true,
+			name:       name,
+			kind:       entry.Kind,
+			value:      truncateAdditionalContextValue(entry.Value),
+		}
+	}
+	return storedAdditionalContext{kind: entry.Kind, value: entry.Value}
+}
+
+// storedAdditionalContextMatches reports whether startup already applied this
+// exact submitted replacement. It deliberately has no metric side effects.
+func storedAdditionalContextMatches(values map[string]turn.AdditionalContextEntry, stored map[string]storedAdditionalContext, toolOutputs bool) bool {
+	if len(values) != len(stored) {
+		return false
+	}
+	for key, entry := range values {
+		current, ok := stored[key]
+		if !ok || strings.TrimSpace(current.itemID) == "" || !current.equal(storedAdditionalContextFromEntry(key, entry, toolOutputs)) {
+			return false
+		}
+	}
+	return true
 }
 
 // hookEncryptedContextInputItems renders the ciphertext a synchronous MCP
@@ -299,28 +318,36 @@ func additionalContextSessionItems(turnID string, outputs []additionalContextToo
 			if strings.TrimSpace(output.rendered) == "" {
 				continue
 			}
+			role := strings.TrimSpace(output.role)
+			if role == "" {
+				role = "user"
+			}
 			content := []map[string]any{{"type": "input_text", "text": output.rendered}}
 			payload, _ := json.Marshal(map[string]any{
+				"id":      id,
 				"type":    "message",
-				"role":    "user",
+				"role":    role,
 				"content": content,
 			})
 			items = append(items, session.Item{
 				ID:        id,
 				Type:      "message",
-				Role:      "user",
+				Role:      role,
 				Text:      output.rendered,
 				CreatedAt: createdAt,
 				Data: map[string]any{
-					"role":    "user",
+					"role":    role,
 					"content": content,
 				},
-				Metadata: appTurnMetadata(turnID, nil),
-				Raw:      payload,
+				Metadata:       appTurnMetadata(turnID, nil),
+				Raw:            payload,
+				ResponseItemID: id,
 			})
 			continue
 		}
-		payload, _ := json.Marshal(additionalContextToolOutputModelItem(output.name, output.value))
+		modelItem := additionalContextToolOutputModelItem(output.name, output.value)
+		modelItem["id"] = id
+		payload, _ := json.Marshal(modelItem)
 		items = append(items, session.Item{
 			ID:        id,
 			Type:      "function_call_output",
@@ -334,11 +361,44 @@ func additionalContextSessionItems(turnID string, outputs []additionalContextToo
 				"output":           output.value,
 				"harness_metadata": json.RawMessage(harnessMetadata),
 			},
-			Metadata: appTurnMetadata(turnID, nil),
-			Raw:      payload,
+			Metadata:       appTurnMetadata(turnID, nil),
+			Raw:            payload,
+			ResponseItemID: id,
 		})
 	}
 	return items
+}
+
+// storedAdditionalContextOutput rebuilds the durable response item represented
+// by one store entry. Suspension cleanup uses this even when startup already
+// computed the in-memory context diff but was cancelled before its session
+// items were appended (Rust #64002).
+func storedAdditionalContextOutput(key string, stored storedAdditionalContext) (additionalContextToolOutput, bool) {
+	if strings.TrimSpace(key) == "" || strings.TrimSpace(stored.itemID) == "" {
+		return additionalContextToolOutput{}, false
+	}
+	output := additionalContextToolOutput{
+		key:        key,
+		name:       stored.name,
+		value:      stored.value,
+		kind:       stored.kind,
+		itemID:     stored.itemID,
+		toolOutput: stored.toolOutput,
+	}
+	if stored.toolOutput {
+		return output, true
+	}
+	role := contextfrag.RoleUser
+	if stored.kind == turn.AdditionalContextApplication {
+		role = contextfrag.RoleDeveloper
+	}
+	rendered := contextfrag.Render(contextfrag.NewAdditionalContextFragment(role, key, stored.value))
+	if rendered == nil || strings.TrimSpace(rendered.Content) == "" {
+		return additionalContextToolOutput{}, false
+	}
+	output.role = string(rendered.Role)
+	output.rendered = rendered.Content
+	return output, true
 }
 
 // forgetAdditionalContext drops a thread's deduplication state when its

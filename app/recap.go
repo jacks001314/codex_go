@@ -17,6 +17,7 @@ import (
 	"codex_go/config"
 	codexexec "codex_go/exec"
 	"codex_go/sandbox"
+	"codex_go/session"
 	codextea "codex_go/tui/tea"
 	"codex_go/turn"
 )
@@ -123,8 +124,10 @@ func interactiveLocalStructuredGenerator(root *cli.RootOptions, runner *codexexe
 				OutputSchema:     schemaPath,
 				Color:            "never",
 			},
-			TurnTrigger: threadSource,
-			Originator:  tuiClientName,
+			HistoryInitialization: string(session.HistoryInitializationNew),
+			OmitTurnTrigger:       true,
+			Originator:            tuiClientName,
+			UserAgent:             interactiveTUIUserAgent(),
 		}, strings.NewReader(""), io.Discard, io.Discard)
 		if err != nil {
 			return "", err

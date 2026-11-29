@@ -21,13 +21,23 @@ func TestLatestPersistedOwnedThreadSettingsAppliedSupportsCheckpointComparisonLi
 	}
 	path := recorder.Path()
 	roots := []string{"/repo", "/extra"}
+	disabledPluginIDs := []string{"disabled.example"}
+	serviceTier := "default"
+	reasoningEffort := "medium"
+	requestedReviewer := "user"
 	settings := ThreadSettingsApplied{
-		ApprovalPolicy:          "  on-request ",
-		ApprovalsReviewer:       "user",
-		CWD:                     "/repo",
-		CollaborationMode:       json.RawMessage(`{"mode":"plan"}`),
-		RuntimeWorkspaceRoots:   &roots,
-		ActivePermissionProfile: json.RawMessage(`{"id":"profile"}`),
+		Model:                      " gpt-5.6-sol ",
+		ModelProviderID:            " hlp ",
+		ApprovalPolicy:             "  on-request ",
+		ApprovalsReviewer:          "user",
+		RequestedApprovalsReviewer: &requestedReviewer,
+		CWD:                        "/repo",
+		ServiceTier:                &serviceTier,
+		ReasoningEffort:            &reasoningEffort,
+		CollaborationMode:          json.RawMessage(`{"mode":"plan"}`),
+		RuntimeWorkspaceRoots:      &roots,
+		DisabledPluginIDs:          &disabledPluginIDs,
+		ActivePermissionProfile:    json.RawMessage(`{"id":"profile"}`),
 	}
 	now := time.Now()
 	if err := recorder.AppendThreadSettingsAppliedSnapshot("thread-owner", settings, now); err != nil {
@@ -49,6 +59,11 @@ func TestLatestPersistedOwnedThreadSettingsAppliedSupportsCheckpointComparisonLi
 	}
 	if persisted.CollaborationMode == nil {
 		t.Fatalf("persisted collaboration mode = %s", persisted.CollaborationMode)
+	}
+	if persisted.Model != "gpt-5.6-sol" || persisted.ModelProviderID != "hlp" ||
+		persisted.ReasoningEffort == nil || *persisted.ReasoningEffort != "medium" ||
+		persisted.DisabledPluginIDs == nil || len(*persisted.DisabledPluginIDs) != 1 {
+		t.Fatalf("persisted complete snapshot = %#v", persisted)
 	}
 	if !ThreadSettingsAppliedEqual(persisted, settings) {
 		t.Fatalf("persisted snapshot = %#v, want an equal snapshot", persisted)

@@ -14,6 +14,9 @@ func TestDecodeWorldStateReadsRustSectionIDsLikeRust(t *testing.T) {
 	raw := json.RawMessage(`{
 		"agents_md": {},
 		"apps_instructions": false,
+		"environments_instructions": false,
+		"git_attribution": false,
+		"managed_developer_instructions": {},
 		"collaboration_mode": {"mode": "default", "model": "test-model", "instructions": "90f8f6675171813762488f76c60b062fc8adeaec"},
 		"model": "test-model",
 		"model_catalog": "ea1a55de2973a50e2e404222c5499c24df5591ed",
@@ -28,6 +31,11 @@ func TestDecodeWorldStateReadsRustSectionIDsLikeRust(t *testing.T) {
 	}
 	if string(state.AppsInstructions) != "false" {
 		t.Fatalf("AppsInstructions = %s", state.AppsInstructions)
+	}
+	if string(state.AgentsMD) != "{}" || string(state.EnvironmentsInstructions) != "false" ||
+		string(state.GitAttribution) != "false" || string(state.ManagedDeveloperInstructions) != "{}" {
+		t.Fatalf("new Rust sections = agents_md:%s environments_instructions:%s git_attribution:%s managed:%s",
+			state.AgentsMD, state.EnvironmentsInstructions, state.GitAttribution, state.ManagedDeveloperInstructions)
 	}
 	var collaborationMode struct {
 		Mode         string `json:"mode"`
@@ -68,6 +76,9 @@ func TestEncodeWorldStateWritesRustSectionIDsAndKeepsUnknownLikeRust(t *testing.
 		t.Fatal(err)
 	}
 	state.PluginsInstructions = json.RawMessage(`{"instructions":"d3f660b06d428f262fffddce3d2b11f390d8b1da","catalog":false}`)
+	state.EnvironmentsInstructions = json.RawMessage(`false`)
+	state.GitAttribution = json.RawMessage(`false`)
+	state.ManagedDeveloperInstructions = json.RawMessage(`{}`)
 
 	encoded, err := EncodeWorldState(state)
 	if err != nil {
@@ -77,7 +88,7 @@ func TestEncodeWorldStateWritesRustSectionIDsAndKeepsUnknownLikeRust(t *testing.
 	if err := json.Unmarshal(encoded, &sections); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"agents_md", "collaboration_mode", "model", "plugins_instructions"} {
+	for _, key := range []string{"agents_md", "collaboration_mode", "environments_instructions", "git_attribution", "managed_developer_instructions", "model", "plugins_instructions"} {
 		if _, ok := sections[key]; !ok {
 			t.Fatalf("encoded world state dropped %q: %s", key, encoded)
 		}

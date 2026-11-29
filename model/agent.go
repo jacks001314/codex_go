@@ -50,6 +50,9 @@ type AgentRequest struct {
 	// preparation decodes and re-encodes images through the sanitizer.
 	SafeImageDecoder bool
 	ProviderID       string
+	// UserAgent overrides the transport default for this request. Interactive
+	// clients use it to preserve their process and terminal identity.
+	UserAgent string
 	// Endpoint selects the Responses-compatible backend route. The zero value
 	// is the standard /responses route; Guardian callers may opt into /guardian.
 	Endpoint ResponsesEndpoint
@@ -126,6 +129,10 @@ type AgentRequest struct {
 	// lifecycle (Rust #61562). The Responses runner pairs the hooks per attempt;
 	// other runners leave it unused.
 	OnModelRequest ModelRequestHook
+	// OnInputPrepared observes the complete model-visible input immediately
+	// before the provider runner receives it. Hosts use it to durably record the
+	// first request's harness-authored prefix in the same order as Rust.
+	OnInputPrepared func(input []any) error
 	// modelRequestHooks carries the per-Run hook state shared by retries.
 	modelRequestHooks *modelRequestHooks
 	ClientMetadata    map[string]string

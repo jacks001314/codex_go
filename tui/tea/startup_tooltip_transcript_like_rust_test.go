@@ -40,3 +40,26 @@ func TestStartupTooltipLinesKeepLinksLikeRust(t *testing.T) {
 		t.Fatalf("tip leaked Markdown link syntax:\n%q", joined)
 	}
 }
+
+// TestStartupTooltipLinesHardWrapBareURLLikeRust covers a narrow startup
+// viewport where the Markdown renderer keeps the URL atomic but the final
+// transcript surface must still fit it to the content width.
+func TestStartupTooltipLinesHardWrapBareURLLikeRust(t *testing.T) {
+	template := "Use the desktop app. Install it from https://chatgpt.com/codex?app-landing-page=true and run codex app."
+	lines := renderStartupTooltipLines(template, 48, nil, "", t.TempDir())
+	if len(lines) != 4 {
+		t.Fatalf("lines = %#v, want four Rust-shaped rows", lines)
+	}
+	for index, line := range lines {
+		if index != 2 && !strings.HasPrefix(line, "  ") {
+			t.Fatalf("line %d = %q, want two-column indent", index, line)
+		}
+		if width := codextui.DisplayWidth(utils.StripANSI(line)); width > 48 {
+			t.Fatalf("line width = %d, want <= 48: %q", width, line)
+		}
+	}
+	plain := utils.StripANSI(strings.Join(lines, "\n"))
+	if !strings.Contains(plain, "page=tru\ne") {
+		t.Fatalf("bare URL did not wrap at Rust's viewport edge:\n%s", plain)
+	}
+}

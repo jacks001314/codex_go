@@ -126,7 +126,17 @@ func (m *Model) refreshSidebarDocumentFindMatches(tab *sidebarDocumentTab, reset
 		return
 	}
 	folded := strings.ToLower(f.query)
-	for row, line := range m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth()) {
+	lineCount := m.sidebarDocumentLineCount(tab, m.sidebarDocumentBodyWidth())
+	for row := 0; row < lineCount; row++ {
+		line := ""
+		if tab.Diff && !tab.Loading {
+			line = tab.diffLine(row)
+		} else {
+			lines := m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth())
+			if row < len(lines) {
+				line = lines[row]
+			}
+		}
 		if strings.Contains(strings.ToLower(ansi.Strip(line)), folded) {
 			f.matches = append(f.matches, row)
 		}

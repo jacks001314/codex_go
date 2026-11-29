@@ -49,13 +49,22 @@ func (m *Model) sidebarDocumentStamp(path string) string {
 // At most one sweep is armed, so a load that arrives mid-sweep cannot stack a
 // second timer chain.
 func (m *Model) sidebarDocumentWatchCmd() bubbletea.Cmd {
-	if m == nil || m.sidebarDocumentWatchScheduled || len(m.sidebarDocumentTabs()) == 0 {
+	if m == nil || m.sidebarDocumentWatchScheduled || !m.sidebarDocumentHasWatchableTab() {
 		return nil
 	}
 	m.sidebarDocumentWatchScheduled = true
 	return bubbletea.Tick(sidebarDocumentWatchInterval, func(time.Time) bubbletea.Msg {
 		return sidebarDocumentWatchTickMsg{}
 	})
+}
+
+func (m *Model) sidebarDocumentHasWatchableTab() bool {
+	for _, tab := range m.sidebarDocumentTabs() {
+		if tab != nil && !tab.Diff {
+			return true
+		}
+	}
+	return false
 }
 
 // applySidebarDocumentWatchTick re-reads every preview whose file changed since
@@ -89,7 +98,7 @@ func (m *Model) sidebarDocumentReloadChangedCmds() []bubbletea.Cmd {
 	}
 	cmds := make([]bubbletea.Cmd, 0, 2)
 	for _, tab := range m.sidebarDocumentTabs() {
-		if tab == nil || tab.Snapshot || tab.AwaitingOpen || tab.Loading || strings.TrimSpace(tab.Path) == "" {
+		if tab == nil || tab.Diff || tab.Snapshot || tab.AwaitingOpen || tab.Loading || strings.TrimSpace(tab.Path) == "" {
 			continue
 		}
 		stamp := m.sidebarDocumentStamp(tab.Path)

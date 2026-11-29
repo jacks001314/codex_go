@@ -313,7 +313,7 @@ func TestMentionRenderPreservesGraphemesWhenTruncatedLikeRust(t *testing.T) {
 		DisplayName:  path,
 		MentionType:  MentionTypeFile,
 		Selection:    FileSelection(path),
-		MatchIndices: []int{0, 1},
+		MatchIndices: []int{0, 1, 2, 3},
 	}
 	pluginLine := styledPrimaryText(plugin)
 	if !strings.Contains(pluginLine, "👩‍💻") || !strings.Contains(pluginLine, ansiBold) {
@@ -335,11 +335,27 @@ func TestMentionRenderPreservesGraphemesWhenTruncatedLikeRust(t *testing.T) {
 	}
 }
 
-func TestFileMatchIndicesConvertRunesToGraphemesLikeRust(t *testing.T) {
+func TestFileMatchIndicesStayScalarLikeRust(t *testing.T) {
 	path := "👩‍💻abcdef/f"
 	row := FileMatchToRow(filesearch.FileMatch{Path: path, MatchType: filesearch.MatchFile, Indices: []int{0, 1, 3}})
-	if !reflect.DeepEqual(row.MatchIndices, []int{0, 1}) {
-		t.Fatalf("grapheme match indices = %#v", row.MatchIndices)
+	if !reflect.DeepEqual(row.MatchIndices, []int{0, 1, 3}) {
+		t.Fatalf("scalar match indices = %#v", row.MatchIndices)
+	}
+}
+
+func TestMentionParentPathHighlightAfterJoinedEmojiLikeRust(t *testing.T) {
+	path := "👩‍💻notes/report_beta.rs"
+	row := FileMatchToRow(filesearch.FileMatch{
+		Path:      path,
+		MatchType: filesearch.MatchFile,
+		Indices:   []int{3, 4, 5, 6, 7, 8},
+	})
+	styled := styledSecondaryText(row)
+	if !strings.Contains(styled, ansiBold+"notes/"+ansiReset) {
+		t.Fatalf("parent path highlight = %q, want bold notes/", styled)
+	}
+	if strings.Contains(styled, ansiBold+"👩‍💻") {
+		t.Fatalf("joined emoji unexpectedly highlighted: %q", styled)
 	}
 }
 

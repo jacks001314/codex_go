@@ -1,7 +1,6 @@
 package mentionsv2
 
 import (
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -268,7 +267,7 @@ func styledPrimaryText(row SearchResult) string {
 		}
 		return text
 	}
-	return applyMatchEmphasis(text, row.MatchIndices, matchIndexScalar, mentionNameSGR(row))
+	return applyMatchEmphasis(text, row.MatchIndices, mentionNameSGR(row))
 }
 
 func styledSecondaryText(row SearchResult) string {
@@ -277,7 +276,7 @@ func styledSecondaryText(row SearchResult) string {
 		if path == "" {
 			return ""
 		}
-		styled := applyMatchEmphasis(path, row.MatchIndices, matchIndexGrapheme, ansiDim)
+		styled := applyMatchEmphasis(path, row.MatchIndices, ansiDim)
 		if row.Description != "" {
 			return styled + "  " + ansiDim + row.Description + ansiReset
 		}
@@ -318,17 +317,9 @@ func styledTag(mentionType MentionType, tag string) string {
 	return style + tag + ansiReset
 }
 
-type matchIndexUnit int
-
-const (
-	matchIndexScalar matchIndexUnit = iota
-	matchIndexGrapheme
-)
-
-// applyMatchEmphasis styles whole grapheme clusters (Rust #61726). Names carry
-// scalar match indices while parent paths carry grapheme match indices, so a
-// multi-codepoint emoji is never split when only part of it matches.
-func applyMatchEmphasis(text string, indices []int, unit matchIndexUnit, baseSGR string) string {
+// applyMatchEmphasis consumes scalar match offsets but styles whole grapheme
+// clusters, so a multi-codepoint emoji is never split.
+func applyMatchEmphasis(text string, indices []int, baseSGR string) string {
 	if text == "" {
 		return ""
 	}
@@ -348,13 +339,8 @@ func applyMatchEmphasis(text string, indices []int, unit matchIndexUnit, baseSGR
 	iterator := uniseg.NewGraphemes(text)
 	for iterator.Next() {
 		grapheme := iterator.Str()
-		switch unit {
-		case matchIndexGrapheme:
-			indexEnd++
-		default:
-			// A grapheme may hold several scalars; scalar indices count each rune.
-			indexEnd += utf8.RuneCountInString(grapheme)
-		}
+		// A grapheme may hold several scalars; scalar indices count each rune.
+		indexEnd += utf8.RuneCountInString(grapheme)
 		matched := false
 		for nextIndex < len(indices) && indices[nextIndex] < indexEnd {
 			matched = true
@@ -375,37 +361,6 @@ func applyMatchEmphasis(text string, indices []int, unit matchIndexUnit, baseSGR
 	}
 	closeStyle()
 	return out.String()
-}
-
-// runeIndicesToGraphemeIndices converts the rune offsets produced by Go's fuzzy
-// file search into the grapheme offsets Rust's path renderer expects.
-func runeIndicesToGraphemeIndices(text string, indices []int) []int {
-	if len(indices) == 0 {
-		return nil
-	}
-	runeToGrapheme := make(map[int]int)
-	graphemeIndex := 0
-	runeIndex := 0
-	iterator := uniseg.NewGraphemes(text)
-	for iterator.Next() {
-		for range iterator.Runes() {
-			runeToGrapheme[runeIndex] = graphemeIndex
-			runeIndex++
-		}
-		graphemeIndex++
-	}
-	converted := make([]int, 0, len(indices))
-	seen := make(map[int]bool, len(indices))
-	for _, index := range indices {
-		grapheme, ok := runeToGrapheme[index]
-		if !ok || seen[grapheme] {
-			continue
-		}
-		seen[grapheme] = true
-		converted = append(converted, grapheme)
-	}
-	sort.Ints(converted)
-	return converted
 }
 
 func primaryText(row SearchResult) string {

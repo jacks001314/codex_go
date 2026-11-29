@@ -43,6 +43,23 @@ func (r *frameRequester) attached() bool {
 	return r.send != nil
 }
 
+// sendMsg delivers an asynchronous result through the Program event loop.
+// Callers use the return value to avoid starting work whose result cannot be
+// observed by a detached model.
+func (r *frameRequester) sendMsg(msg bubbletea.Msg) bool {
+	if r == nil || msg == nil {
+		return false
+	}
+	r.mu.Lock()
+	send := r.send
+	r.mu.Unlock()
+	if send == nil {
+		return false
+	}
+	send(msg)
+	return true
+}
+
 // requestAnim schedules one frame after delay. A request that is later than the
 // pending deadline is coalesced away, matching FrameScheduler::run.
 func (r *frameRequester) requestAnim(delay time.Duration) {

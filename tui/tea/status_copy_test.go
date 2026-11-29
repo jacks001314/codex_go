@@ -73,10 +73,10 @@ func TestModelCopyReturnsToResponseAfterOtherCommandLikeRust(t *testing.T) {
 	}
 
 	// Any command other than /copy returns /copy to the assistant response.
-	typeText(t, model, "/help")
+	typeText(t, model, "/pwd")
 	model.Update(key(keymsg.KeyEnter))
 	if model.statusCopyTargets != nil {
-		t.Fatal("/help did not clear status copy targets")
+		t.Fatal("/pwd did not clear status copy targets")
 	}
 	typeText(t, model, "/copy")
 	model.Update(key(keymsg.KeyEnter))

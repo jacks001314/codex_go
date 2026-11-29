@@ -85,7 +85,12 @@ if ($GOOS -eq "linux") {
         if ($BwrapSha) { $BwrapDigestFlag = "-X codex_go/sandbox/linuxsandbox.bundledBwrapSHA256=$BwrapSha" }
     }
 }
-$ldflags = "-s -w -X codex_go/doctor.buildVersion=$ResolvedVersion -X codex_go/appserver.buildVersion=$ResolvedVersion -X codex_go/mcp.buildVersion=$ResolvedVersion $BwrapDigestFlag"
+$StatsigClientKeyFlag = ""
+$StatsigClientKey = $env:CODEX_BUNDLED_STATSIG_CLIENT_KEY
+if (-not [string]::IsNullOrWhiteSpace($StatsigClientKey)) {
+    $StatsigClientKeyFlag = "-X codex_go/statsig.BundledClientKey=$($StatsigClientKey.Trim())"
+}
+$ldflags = "-s -w -X codex_go/doctor.buildVersion=$ResolvedVersion -X codex_go/appserver.buildVersion=$ResolvedVersion -X codex_go/mcp.buildVersion=$ResolvedVersion $StatsigClientKeyFlag $BwrapDigestFlag"
 $arguments = @("build", "-trimpath", "-buildvcs=false", "-ldflags", $ldflags, "-o", $Output)
 if ($Race) { $arguments += "-race" }
 if ($Rebuild) { $arguments += "-a" }

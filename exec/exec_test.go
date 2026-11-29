@@ -28,6 +28,7 @@ import (
 	contextfrag "codex_go/context"
 	"codex_go/mcp"
 	"codex_go/model"
+	promptctx "codex_go/prompt"
 	"codex_go/protocol"
 	"codex_go/review"
 	"codex_go/rollout"
@@ -291,6 +292,911 @@ func TestRunPersistedHistoryModeUsesPaginatedForFreshPersistentThread(t *testing
 	}
 }
 
+func TestRunPersistsRustShapedTurnContextBeforeUserInput(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	if err := os.WriteFile(config.ConfigPath(home), []byte("model = \"gpt-5.6-sol\"\napproval_policy = \"never\"\nmodel_reasoning_effort = \"medium\"\n[features]\nmulti_agent_v2 = true\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile config returned error: %v", err)
+	}
+	runner := NewRunner(home)
+	runner.Agent = &staticResponseAgent{response: &model.AgentResponse{
+		Message: "ok",
+		Items:   []model.AgentItem{{ID: "msg-1", Type: "agent_message", Text: "ok"}},
+		Usage:   model.AgentUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+	}}
+	runner.Now = fixedExecTime
+	req := Request{
+		Exec: cli.ExecOptions{Prompt: "hello", JSON: true},
+		CollaborationMode: map[string]any{
+			"mode": "default",
+			"settings": map[string]any{
+				"model":                  "gpt-5.6-sol",
+				"reasoning_effort":       "medium",
+				"developer_instructions": "default instructions",
+			},
+		},
+	}
+	var stdout, stderr bytes.Buffer
+	result, err := runner.Run(req, strings.NewReader(""), &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+	}
+	path, err := rollout.FindThreadPath(home, result.ThreadID, false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load = %v, parse errors = %d", err, parseErrors)
+	}
+	contextIndex, settingsIndex, userIndex := -1, -1, -1
+	var contextRecord rollout.TurnContextRecord
+	for index := range lines {
+		if len(lines[index].TurnContext) > 0 {
+			contextIndex = index
+			if err := json.Unmarshal(lines[index].TurnContext, &contextRecord); err != nil {
+				t.Fatalf("Unmarshal turn context error = %v", err)
+			}
+		}
+		if lines[index].Type == "event_msg" && strings.Contains(string(lines[index].Payload), `"type":"thread_settings_applied"`) {
+			settingsIndex = index
+		}
+		if lines[index].Type == "item" && strings.Contains(string(lines[index].Item), `"role":"user"`) {
+			userIndex = index
+			break
+		}
+	}
+	if contextIndex < 0 || settingsIndex <= contextIndex || userIndex <= settingsIndex {
+		t.Fatalf("turn context/settings/user indexes = %d/%d/%d; lines = %#v", contextIndex, settingsIndex, userIndex, lines)
+	}
+	if contextRecord.TurnID == "" || contextRecord.RootTurnID != contextRecord.TurnID ||
+		contextRecord.CWD == "" || contextRecord.ApprovalPolicy != "never" ||
+		contextRecord.ApprovalsReviewer != "user" || contextRecord.Model != "gpt-5.6-sol" ||
+		contextRecord.Effort != "medium" || contextRecord.MultiAgentVersion != "v2" ||
+		contextRecord.RealtimeActive == nil || *contextRecord.RealtimeActive ||
+		contextRecord.DisabledPluginIDs == nil || len(*contextRecord.DisabledPluginIDs) != 0 ||
+		len(contextRecord.PermissionProfile) == 0 || len(contextRecord.CollaborationMode) == 0 ||
+		contextRecord.Summary != rollout.TurnContextSummaryPlaceholder {
+		t.Fatalf("turn context = %#v", contextRecord)
+	}
+	settings, ok := rollout.LatestPersistedOwnedThreadSettingsApplied(result.ThreadID, lines)
+	if !ok {
+		t.Fatal("turn recorded no owned thread settings")
+	}
+	if settings.Model != "gpt-5.6-sol" || settings.ModelProviderID == "" ||
+		settings.ServiceTier == nil || *settings.ServiceTier != "default" ||
+		settings.ApprovalPolicy != "never" || settings.ApprovalsReviewer != "user" ||
+		settings.RequestedApprovalsReviewer == nil || *settings.RequestedApprovalsReviewer != "user" ||
+		len(settings.PermissionProfile) == 0 || settings.CWD == "" ||
+		settings.RuntimeWorkspaceRoots == nil || len(*settings.RuntimeWorkspaceRoots) != 1 ||
+		settings.ReasoningEffort == nil || *settings.ReasoningEffort != "medium" ||
+		len(settings.CollaborationMode) == 0 || settings.DisabledPluginIDs == nil ||
+		len(*settings.DisabledPluginIDs) != 0 {
+		t.Fatalf("thread settings = %#v", settings)
+	}
+}
+
+func TestRunPersistsPreparedStartupPrefixBeforeTurnContextLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	if err := os.WriteFile(config.ConfigPath(home), []byte("model = \"gpt-5.6-sol\"\napproval_policy = \"never\"\n"), 0o600); err != nil {
+		t.Fatalf("WriteFile config returned error: %v", err)
+	}
+	var requestInput []any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []any `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("Decode request returned error: %v", err)
+		}
+		requestInput = body.Input
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeExecResponseSSE(w, `{"type":"response.created","response":{"id":"resp-1"}}`)
+		writeExecResponseSSE(w, `{"type":"response.output_item.done","item":{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`)
+		writeExecResponseSSE(w, `{"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+	}))
+	defer server.Close()
+
+	runner := NewRunner(home)
+	runner.Agent = model.NewResponsesAgentRunner(&model.ResponsesAgentOptions{Provider: &model.APIProvider{BaseURL: server.URL + "/v1"}})
+	var stdout, stderr bytes.Buffer
+	result, err := runner.Run(Request{Exec: cli.ExecOptions{Prompt: "hello", JSON: true}}, strings.NewReader(""), &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+	}
+	path, err := rollout.FindThreadPath(home, result.ThreadID, false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load = %v, parse errors = %d", err, parseErrors)
+	}
+	var persisted []any
+	contextIndex, worldStateIndex, lastStartupIndex, promptUserIndex, usageIndex, countIndex, completeIndex := -1, -1, -1, -1, -1, -1, -1
+	var worldState map[string]json.RawMessage
+	for index := range lines {
+		if lines[index].Type == "item" {
+			var item map[string]any
+			if json.Unmarshal(lines[index].Item, &item) == nil {
+				text := execTextFromInputItemContent(item["content"])
+				isEnvironment := item["role"] == "user" && strings.HasPrefix(strings.TrimSpace(text), "<environment_context>")
+				if item["type"] == "additional_tools" || item["role"] == "developer" || isEnvironment {
+					persisted = append(persisted, item)
+					lastStartupIndex = index
+				}
+				if item["role"] == "user" && !isEnvironment {
+					promptUserIndex = index
+				}
+			}
+		}
+		if lines[index].Type == "turn_context" {
+			contextIndex = index
+		}
+		if lines[index].Type == "world_state" {
+			worldStateIndex = index
+			var checkpoint struct {
+				Full  bool                       `json:"full"`
+				State map[string]json.RawMessage `json:"state"`
+			}
+			if err := json.Unmarshal(lines[index].WorldState, &checkpoint); err != nil {
+				t.Fatalf("Unmarshal world state error = %v", err)
+			}
+			if !checkpoint.Full {
+				t.Fatalf("world state checkpoint is not full: %s", lines[index].WorldState)
+			}
+			worldState = checkpoint.State
+		}
+		if lines[index].Type == "token_usage_record" {
+			usageIndex = index
+		}
+		if lines[index].Type == "event_msg" && strings.Contains(string(lines[index].Payload), `"type":"token_count"`) {
+			countIndex = index
+		}
+		if lines[index].Type == "event_msg" && strings.Contains(string(lines[index].Payload), `"type":"task_complete"`) {
+			completeIndex = index
+		}
+	}
+	var expected []any
+	for _, item := range requestInput {
+		object, _ := item.(map[string]any)
+		text := execTextFromInputItemContent(object["content"])
+		isEnvironment := object["role"] == "user" && strings.HasPrefix(strings.TrimSpace(text), "<environment_context>")
+		if object["type"] == "additional_tools" || object["role"] == "developer" || isEnvironment {
+			expected = append(expected, object)
+		}
+	}
+	if !reflect.DeepEqual(persisted, expected) {
+		t.Fatalf("persisted startup prefix = %#v, want request prefix %#v", persisted, expected)
+	}
+	if len(persisted) == 0 || worldStateIndex <= lastStartupIndex || contextIndex != worldStateIndex+1 || promptUserIndex <= contextIndex {
+		t.Fatalf("startup/world-state/context/user order invalid: prefix=%d last=%d world=%d context=%d user=%d", len(persisted), lastStartupIndex, worldStateIndex, contextIndex, promptUserIndex)
+	}
+	wantSections := []string{
+		"agents_md", "apps_instructions", "collaboration_mode", "context_window_guidance", "environments",
+		"environments_instructions", "git_attribution", "managed_developer_instructions", "model", "model_catalog",
+		"multi_agent_mode", "multi_agent_usage_hint", "permissions", "persistent_mode", "plugins_instructions", "realtime",
+		"skills", "top_level_tools",
+	}
+	for _, section := range wantSections {
+		if _, ok := worldState[section]; !ok {
+			t.Fatalf("world state missing %q: %s", section, lines[worldStateIndex].WorldState)
+		}
+	}
+	if len(worldState) != len(wantSections) {
+		t.Fatalf("world state section count = %d, want %d: %s", len(worldState), len(wantSections), lines[worldStateIndex].WorldState)
+	}
+	var modelState struct {
+		Model        string `json:"model"`
+		Instructions string `json:"instructions"`
+	}
+	if err := json.Unmarshal(worldState["model"], &modelState); err != nil {
+		t.Fatalf("Unmarshal model world state error = %v", err)
+	}
+	selectedModelInfo := model.NewBundledModelsManager().GetModelInfo("gpt-5.6-sol", nil)
+	if modelState.Model != "gpt-5.6-sol" || modelState.Instructions != session.BaseInstructionsHash(selectedModelInfo.ModelInstructions("")) {
+		t.Fatalf("model world state = %#v", modelState)
+	}
+	var environmentState execEnvironmentWorldState
+	if err := json.Unmarshal(worldState["environments"], &environmentState); err != nil {
+		t.Fatalf("Unmarshal environment world state error = %v", err)
+	}
+	if environmentState.Environments["local"].Status != "available" || environmentState.Environments["local"].CWD == "" || environmentState.Filesystem == "" {
+		t.Fatalf("environment world state = %#v", environmentState)
+	}
+	var permissions struct {
+		Instructions            string     `json:"instructions"`
+		ApprovedCommandPrefixes [][]string `json:"approved_command_prefixes"`
+	}
+	if err := json.Unmarshal(worldState["permissions"], &permissions); err != nil || permissions.Instructions == "" || permissions.ApprovedCommandPrefixes == nil {
+		t.Fatalf("permissions world state = %#v, error = %v", permissions, err)
+	}
+	usageRecords := rollout.TokenUsageRecords(lines)
+	if len(usageRecords) != 1 || usageRecords[0].ThreadID != result.ThreadID ||
+		usageRecords[0].TurnID == "" || usageRecords[0].RootTurnID != usageRecords[0].TurnID ||
+		usageRecords[0].ResponseID != "resp-1" || usageIndex <= promptUserIndex || countIndex <= usageIndex || completeIndex != countIndex+1 {
+		t.Fatalf("token usage record/order = %#v at %d/%d before task complete %d", usageRecords, usageIndex, countIndex, completeIndex)
+	}
+	wantUsage := protocol.Usage{InputTokens: 1, OutputTokens: 1, TotalTokens: 2}
+	if got := execProtocolUsageFromAny(usageRecords[0].Usage); got != wantUsage {
+		t.Fatalf("response token usage = %#v, want %#v", got, wantUsage)
+	}
+	if got := execProtocolUsageFromAny(usageRecords[0].TurnTokenUsage); got != wantUsage {
+		t.Fatalf("turn token usage = %#v, want %#v", got, wantUsage)
+	}
+	if got := execProtocolUsageFromAny(usageRecords[0].ThreadTokenUsage); got != wantUsage {
+		t.Fatalf("thread token usage = %#v, want %#v", got, wantUsage)
+	}
+}
+
+func TestExecInitialWorldStateStoresMarkerFreeHostSkillsBodyLikeRust(t *testing.T) {
+	body := "\n## Skills\n### Available skills\n- helper: Helps. (file: skills/helper/SKILL.md)\n"
+	raw, err := execInitialWorldState(&Request{}, "gpt-5.6-sol", fixedExecTime(), execWorldStateOptions{
+		Instructions: model.BaseInstructions,
+		HostSkills:   body,
+	})
+	if err != nil {
+		t.Fatalf("execInitialWorldState() error = %v", err)
+	}
+	state, err := session.DecodeWorldState(raw)
+	if err != nil {
+		t.Fatalf("DecodeWorldState() error = %v", err)
+	}
+	var snapshot struct {
+		Body                string `json:"body"`
+		IncludeInstructions bool   `json:"includeInstructions"`
+	}
+	if err := json.Unmarshal(state.HostSkillsCatalog, &snapshot); err != nil {
+		t.Fatalf("Unmarshal host skills snapshot error = %v", err)
+	}
+	if snapshot.Body != body || !snapshot.IncludeInstructions ||
+		strings.Contains(snapshot.Body, promptctx.SkillsInstructionsOpenTag) ||
+		strings.Contains(snapshot.Body, promptctx.SkillsInstructionsCloseTag) {
+		t.Fatalf("host skills snapshot = %#v", snapshot)
+	}
+}
+
+func TestExecInitialWorldStateStoresPluginInstructionsHashLikeRust(t *testing.T) {
+	body := contextfrag.PluginBundledGuidanceBody()
+	raw, err := execInitialWorldState(&Request{}, "gpt-5.6-sol", fixedExecTime(), execWorldStateOptions{
+		Instructions:       model.BaseInstructions,
+		PluginInstructions: body,
+	})
+	if err != nil {
+		t.Fatalf("execInitialWorldState() error = %v", err)
+	}
+	state, err := session.DecodeWorldState(raw)
+	if err != nil {
+		t.Fatalf("DecodeWorldState() error = %v", err)
+	}
+	var snapshot struct {
+		Instructions string `json:"instructions"`
+		Catalog      bool   `json:"catalog"`
+	}
+	if err := json.Unmarshal(state.PluginsInstructions, &snapshot); err != nil {
+		t.Fatalf("Unmarshal plugin instructions snapshot error = %v", err)
+	}
+	if snapshot.Instructions != "d3f660b06d428f262fffddce3d2b11f390d8b1da" || snapshot.Catalog {
+		t.Fatalf("plugin instructions snapshot = %#v", snapshot)
+	}
+}
+
+func TestExecInitialWorldStateKeepsEnvironmentClockLocationLikeRust(t *testing.T) {
+	local := time.FixedZone("Asia/Hong_Kong", 8*60*60)
+	environmentTime := time.Date(2026, 11, 28, 2, 30, 0, 0, local)
+	raw, err := execInitialWorldState(&Request{}, "gpt-5.6-sol", environmentTime.UTC(), execWorldStateOptions{
+		Instructions:    model.BaseInstructions,
+		EnvironmentTime: environmentTime,
+	})
+	if err != nil {
+		t.Fatalf("execInitialWorldState() error = %v", err)
+	}
+	state, err := session.DecodeWorldState(raw)
+	if err != nil {
+		t.Fatalf("DecodeWorldState() error = %v", err)
+	}
+	var snapshot execEnvironmentWorldState
+	if err := json.Unmarshal(state.Environments, &snapshot); err != nil {
+		t.Fatalf("Unmarshal environment snapshot error = %v", err)
+	}
+	if snapshot.CurrentDate != "2026-11-28" || snapshot.Timezone != "Asia/Hong_Kong" {
+		t.Fatalf("environment snapshot = %#v", snapshot)
+	}
+}
+
+func TestExecInitialWorldStateSnapshotsApprovedPrefixesOutsideInstructionsHashLikeRust(t *testing.T) {
+	baseOptions := execWorldStateOptions{
+		Instructions: model.BaseInstructions,
+		PermissionOptions: sandbox.PermissionPromptProfileOptions{
+			ApprovalPolicy: sandbox.ApprovalOnRequest,
+		},
+	}
+	withoutPrefixes, err := execInitialWorldState(&Request{}, "gpt-5.6-sol", fixedExecTime(), baseOptions)
+	if err != nil {
+		t.Fatalf("execInitialWorldState() without prefixes error = %v", err)
+	}
+	baseOptions.PermissionOptions.ApprovedCommandPrefixes = [][]string{{"go", "test"}, {"git", "status"}, {"go", "test"}}
+	withPrefixes, err := execInitialWorldState(&Request{}, "gpt-5.6-sol", fixedExecTime(), baseOptions)
+	if err != nil {
+		t.Fatalf("execInitialWorldState() with prefixes error = %v", err)
+	}
+
+	decode := func(raw json.RawMessage) struct {
+		Instructions            string     `json:"instructions"`
+		ApprovedCommandPrefixes [][]string `json:"approved_command_prefixes"`
+	} {
+		t.Helper()
+		state, decodeErr := session.DecodeWorldState(raw)
+		if decodeErr != nil {
+			t.Fatalf("DecodeWorldState() error = %v", decodeErr)
+		}
+		var snapshot struct {
+			Instructions            string     `json:"instructions"`
+			ApprovedCommandPrefixes [][]string `json:"approved_command_prefixes"`
+		}
+		if decodeErr := json.Unmarshal(state.PermissionInstructions, &snapshot); decodeErr != nil {
+			t.Fatalf("Unmarshal permissions snapshot error = %v", decodeErr)
+		}
+		return snapshot
+	}
+	without := decode(withoutPrefixes)
+	with := decode(withPrefixes)
+	if with.Instructions != without.Instructions {
+		t.Fatalf("permissions hash changed with approved prefixes: without=%q with=%q", without.Instructions, with.Instructions)
+	}
+	want := [][]string{{"git", "status"}, {"go", "test"}}
+	if !reflect.DeepEqual(with.ApprovedCommandPrefixes, want) {
+		t.Fatalf("approved prefixes = %#v, want %#v", with.ApprovedCommandPrefixes, want)
+	}
+}
+
+func TestExecEnvironmentAndWorldStateShareRustFilesystemContext(t *testing.T) {
+	cwd := t.TempDir()
+	profile := sandbox.ReadOnlyPermissionProfile()
+	permissions := &config.SandboxPermissionProfileResolution{
+		Profile:        &profile,
+		WorkspaceRoots: []string{cwd},
+	}
+	req := &Request{Exec: cli.ExecOptions{Shared: cli.SharedOptions{CWD: cwd}}}
+	filesystem, err := execFileSystemContext(req, permissions)
+	if err != nil {
+		t.Fatalf("execFileSystemContext() error = %v", err)
+	}
+	for _, want := range []string{
+		`<permission_profile type="managed">`,
+		`<file_system type="restricted">`,
+		`<entry access="read"><special>:root</special></entry>`,
+	} {
+		if !strings.Contains(filesystem, want) {
+			t.Fatalf("filesystem context = %q, want %q", filesystem, want)
+		}
+	}
+	if strings.Contains(filesystem, `permission_profile type="read-only"`) || strings.Contains(filesystem, `network="restricted"`) {
+		t.Fatalf("filesystem context kept legacy permission XML: %q", filesystem)
+	}
+
+	environmentContext, err := execEnvironmentContext(req, permissions, fixedExecTime(), true, false)
+	if err != nil {
+		t.Fatalf("execEnvironmentContext() error = %v", err)
+	}
+	snapshot, err := execEnvironmentWorldStateSnapshot(req, permissions, fixedExecTime(), nil)
+	if err != nil {
+		t.Fatalf("execEnvironmentWorldStateSnapshot() error = %v", err)
+	}
+	if snapshot.Filesystem != filesystem {
+		t.Fatalf("world-state filesystem = %q, want %q", snapshot.Filesystem, filesystem)
+	}
+	if !strings.Contains(environmentContext, "  "+filesystem+"\n") {
+		t.Fatalf("environment context = %q, want shared filesystem %q", environmentContext, filesystem)
+	}
+}
+
+func TestExecCollaborationWorldStatePreservesRenderedTrailingNewlineLikeRust(t *testing.T) {
+	instructions := "collaborate with the user\n"
+	raw := execCollaborationWorldState("gpt-5.6-sol", map[string]any{
+		"mode": "default",
+		"settings": map[string]any{
+			"model":                  "gpt-5.6-sol",
+			"developer_instructions": instructions,
+		},
+	})
+	var snapshot struct {
+		Mode         string `json:"mode"`
+		Model        string `json:"model"`
+		Instructions string `json:"instructions"`
+	}
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatalf("Unmarshal collaboration snapshot error = %v", err)
+	}
+	want := session.TextWorldStateFragmentHash(contextfrag.RoleDeveloper, "<collaboration_mode>"+instructions+"</collaboration_mode>")
+	if snapshot.Mode != "default" || snapshot.Model != "gpt-5.6-sol" || snapshot.Instructions != want {
+		t.Fatalf("collaboration snapshot = %#v, want hash %q", snapshot, want)
+	}
+}
+
+func TestRunResumeDoesNotRepeatFullWorldStateLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeExecResponseSSE(w, `{"type":"response.created","response":{"id":"resp-1"}}`)
+		writeExecResponseSSE(w, `{"type":"response.output_item.done","item":{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`)
+		writeExecResponseSSE(w, `{"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+	}))
+	defer server.Close()
+	runner := NewRunner(home)
+	runner.Agent = model.NewResponsesAgentRunner(&model.ResponsesAgentOptions{Provider: &model.APIProvider{BaseURL: server.URL + "/v1"}})
+	run := func(request Request) *Result {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		result, err := runner.Run(request, strings.NewReader(""), &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+		}
+		return result
+	}
+	first := run(Request{Exec: cli.ExecOptions{Prompt: "hello", JSON: true}})
+	run(Request{Exec: cli.ExecOptions{Subcommand: "resume", Resume: cli.ExecResumeOptions{SessionID: first.ThreadID, Prompt: "again"}, JSON: true}})
+	path, err := rollout.FindThreadPath(home, first.ThreadID, false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load = %v, parse errors = %d", err, parseErrors)
+	}
+	fullCount := 0
+	for _, line := range lines {
+		if line.Type == "world_state" {
+			var item struct {
+				Full bool `json:"full"`
+			}
+			if err := json.Unmarshal(line.WorldState, &item); err != nil {
+				t.Fatalf("Unmarshal world state error = %v", err)
+			}
+			if item.Full {
+				fullCount++
+			}
+		}
+	}
+	if fullCount != 1 {
+		t.Fatalf("full world-state checkpoints = %d, want one", fullCount)
+	}
+	var taskStartedIndexes, settingsIndexes []int
+	startupItemsByTurn := map[string]int{}
+	for index, line := range lines {
+		if line.Type == "event_msg" && strings.Contains(string(line.Payload), `"type":"task_started"`) {
+			taskStartedIndexes = append(taskStartedIndexes, index)
+		}
+		if line.Type == "event_msg" && strings.Contains(string(line.Payload), `"type":"thread_settings_applied"`) {
+			settingsIndexes = append(settingsIndexes, index)
+		}
+		if line.Type == "item" {
+			var item map[string]any
+			if json.Unmarshal(line.Item, &item) == nil {
+				metadata, _ := item["metadata"].(map[string]any)
+				turnID := strings.TrimSpace(execStringFromAny(metadata["turnId"]))
+				text := execTextFromInputItemContent(item["content"])
+				if item["type"] == "additional_tools" || item["role"] == "developer" ||
+					(item["role"] == "user" && strings.HasPrefix(strings.TrimSpace(text), "<environment_context>")) {
+					startupItemsByTurn[turnID]++
+				}
+			}
+		}
+	}
+	if len(taskStartedIndexes) != 2 || len(settingsIndexes) != 2 {
+		t.Fatalf("task/settings indexes = %#v/%#v, want two of each", taskStartedIndexes, settingsIndexes)
+	}
+	if settingsIndexes[0] <= taskStartedIndexes[0] || settingsIndexes[0] >= taskStartedIndexes[1] {
+		t.Fatalf("fresh settings index = %d, want after first task and before second", settingsIndexes[0])
+	}
+	if settingsIndexes[1] <= settingsIndexes[0] || settingsIndexes[1] >= taskStartedIndexes[1] {
+		t.Fatalf("resume settings/task indexes = %d/%d, want resume settings before second task", settingsIndexes[1], taskStartedIndexes[1])
+	}
+	var startupCounts []int
+	for _, count := range startupItemsByTurn {
+		startupCounts = append(startupCounts, count)
+	}
+	if len(startupCounts) != 1 || startupCounts[0] < 2 {
+		t.Fatalf("startup items by turn = %#v, want only the fresh turn", startupItemsByTurn)
+	}
+}
+
+func TestRunResumeAfterFailedTurnKeepsStartupPrefixOnceLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	fixedNow := time.Date(2026, 11, 28, 12, 34, 56, 0, time.FixedZone("HKT", 8*60*60))
+	additionalTools := map[string]any{
+		"id": "tools-current", "type": "additional_tools", "role": "developer", "tools": []any{},
+	}
+	firstAgent := &recordingFailingAgent{err: &model.ResponsesAPIError{
+		StatusCode: http.StatusUnauthorized,
+		Body:       `{"error":{"message":"Invalid API key provided."}}`,
+		URL:        "https://example.test/v1/responses",
+	}}
+	runner := NewRunner(home)
+	runner.Now = func() time.Time { return fixedNow }
+	runner.Agent = firstAgent
+	firstRequest := Request{
+		Root:                   cli.RootOptions{Shared: cli.SharedOptions{Model: "gpt-5.6-sol"}},
+		Exec:                   cli.ExecOptions{Prompt: "first prompt", JSON: true},
+		AdditionalInstructions: "base developer context",
+		HostSkillsInstructions: "\nskill catalog\n",
+		CollaborationMode: map[string]any{
+			"settings": map[string]any{"developer_instructions": "collaboration context"},
+		},
+		AdditionalInputItems: []any{additionalTools},
+	}
+	var firstStdout, firstStderr bytes.Buffer
+	_, err := runner.RunContext(context.Background(), &firstRequest, strings.NewReader(""), &firstStdout, &firstStderr)
+	if !errors.Is(err, firstAgent.err) {
+		t.Fatalf("first RunContext error = %v, want %v", err, firstAgent.err)
+	}
+	if firstAgent.request == nil {
+		t.Fatal("first failed turn did not reach the agent")
+	}
+	var started protocol.ThreadEvent
+	if err := json.Unmarshal(bytes.Split(bytes.TrimSpace(firstStdout.Bytes()), []byte("\n"))[0], &started); err != nil {
+		t.Fatalf("decode first thread.started: %v", err)
+	}
+	if strings.TrimSpace(started.ThreadID) == "" {
+		t.Fatalf("thread.started = %#v", started)
+	}
+
+	secondAgent := &collectingAgent{message: "second completed"}
+	runner.Agent = secondAgent
+	secondTools := cloneExecAnyMap(additionalTools)
+	secondTools["id"] = "tools-next-turn"
+	secondRequest := Request{
+		Root: cli.RootOptions{Shared: cli.SharedOptions{Model: "gpt-5.6-sol"}},
+		Exec: cli.ExecOptions{
+			Subcommand: "resume",
+			Resume:     cli.ExecResumeOptions{SessionID: started.ThreadID, Prompt: "second prompt"},
+			JSON:       true,
+		},
+		AdditionalInstructions: "base developer context",
+		HostSkillsInstructions: "\nskill catalog\n",
+		CollaborationMode: map[string]any{
+			"settings": map[string]any{"developer_instructions": "collaboration context"},
+		},
+		AdditionalInputItems: []any{secondTools},
+	}
+	var secondStdout, secondStderr bytes.Buffer
+	if _, err := runner.RunContext(context.Background(), &secondRequest, strings.NewReader(""), &secondStdout, &secondStderr); err != nil {
+		t.Fatalf("resume RunContext returned error: %v stderr=%q", err, secondStderr.String())
+	}
+	var mainRequest *model.AgentRequest
+	for index := range secondAgent.requests {
+		candidate := &secondAgent.requests[index]
+		if candidate.Prompt == "second prompt" {
+			mainRequest = candidate
+			break
+		}
+	}
+	if mainRequest == nil {
+		t.Fatalf("resume did not reach the agent with the second prompt: %#v", secondAgent.requests)
+	}
+
+	counts := map[string]int{"second_user": 1}
+	for _, value := range mainRequest.InputItems {
+		encoded, marshalErr := json.Marshal(value)
+		if marshalErr != nil {
+			t.Fatalf("marshal input item: %v", marshalErr)
+		}
+		var item map[string]any
+		if err := json.Unmarshal(encoded, &item); err != nil {
+			t.Fatalf("decode input item: %v", err)
+		}
+		itemType := execStringFromAny(item["type"])
+		role := execStringFromAny(item["role"])
+		text := execTextFromInputItemContent(item["content"])
+		if itemType == "additional_tools" {
+			counts["additional_tools"]++
+		}
+		if role == "developer" && strings.Contains(text, "base developer context") {
+			counts["developer_context"]++
+		}
+		if role == "developer" && strings.Contains(text, "<skills_instructions>") {
+			counts["skills"]++
+		}
+		if role == "developer" && strings.Contains(text, "<permissions instructions>") {
+			counts["permissions"]++
+		}
+		if role == "developer" && strings.Contains(text, "collaboration context") {
+			counts["collaboration"]++
+		}
+		if role == "user" && strings.HasPrefix(strings.TrimSpace(text), "<environment_context>") {
+			counts["environment"]++
+		}
+		if role == "user" && strings.Contains(text, "first prompt") {
+			counts["first_user"]++
+		}
+	}
+	want := map[string]int{
+		"additional_tools":  1,
+		"developer_context": 1,
+		"skills":            1,
+		"permissions":       1,
+		"collaboration":     1,
+		"environment":       1,
+		"first_user":        1,
+		"second_user":       1,
+	}
+	if !reflect.DeepEqual(counts, want) {
+		t.Fatalf("resume input counts = %#v, want %#v\nitems=%#v", counts, want, mainRequest.InputItems)
+	}
+}
+
+func TestRunResumePersistsWorldStatePatchBeforeTurnContextLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		writeExecResponseSSE(w, `{"type":"response.created","response":{"id":"resp-1"}}`)
+		writeExecResponseSSE(w, `{"type":"response.output_item.done","item":{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}}`)
+		writeExecResponseSSE(w, `{"type":"response.completed","response":{"id":"resp-1","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`)
+	}))
+	defer server.Close()
+	runner := NewRunner(home)
+	runner.Agent = model.NewResponsesAgentRunner(&model.ResponsesAgentOptions{Provider: &model.APIProvider{BaseURL: server.URL + "/v1"}})
+	run := func(request Request) *Result {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		result, err := runner.Run(request, strings.NewReader(""), &stdout, &stderr)
+		if err != nil {
+			t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+		}
+		return result
+	}
+	first := run(Request{
+		Root: cli.RootOptions{Shared: cli.SharedOptions{Model: "gpt-5.6-sol"}},
+		Exec: cli.ExecOptions{Prompt: "hello", JSON: true},
+	})
+	run(Request{
+		Root: cli.RootOptions{Shared: cli.SharedOptions{Model: "gpt-6-astra"}},
+		Exec: cli.ExecOptions{Subcommand: "resume", Resume: cli.ExecResumeOptions{SessionID: first.ThreadID, Prompt: "again"}, JSON: true},
+	})
+
+	path, err := rollout.FindThreadPath(home, first.ThreadID, false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load = %v, parse errors = %d", err, parseErrors)
+	}
+	var worldIndexes, contextIndexes []int
+	var worldItems []struct {
+		Full  bool                       `json:"full"`
+		State map[string]json.RawMessage `json:"state"`
+	}
+	for index, line := range lines {
+		switch line.Type {
+		case "world_state":
+			worldIndexes = append(worldIndexes, index)
+			var item struct {
+				Full  bool                       `json:"full"`
+				State map[string]json.RawMessage `json:"state"`
+			}
+			if err := json.Unmarshal(line.WorldState, &item); err != nil {
+				t.Fatalf("Unmarshal world state error = %v", err)
+			}
+			worldItems = append(worldItems, item)
+		case "turn_context":
+			contextIndexes = append(contextIndexes, index)
+		}
+	}
+	if len(worldItems) != 2 || !worldItems[0].Full || worldItems[1].Full {
+		t.Fatalf("world-state items = %#v, want full then patch", worldItems)
+	}
+	if len(contextIndexes) != 2 || worldIndexes[0] >= contextIndexes[0] || worldIndexes[1] >= contextIndexes[1] || worldIndexes[1] <= contextIndexes[0] {
+		t.Fatalf("world/context indexes = %#v/%#v, want each world state before its turn context", worldIndexes, contextIndexes)
+	}
+	var modelPatch struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(worldItems[1].State["model"], &modelPatch); err != nil || modelPatch.Model != "gpt-6-astra" {
+		t.Fatalf("model patch = %#v, error = %v", modelPatch, err)
+	}
+	record := loadSessionRecord(t, home, first.ThreadID)
+	latest, err := session.DecodeWorldState(record.Metadata.WorldState)
+	if err != nil {
+		t.Fatalf("DecodeWorldState() error = %v", err)
+	}
+	var latestModel struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(latest.Model, &latestModel); err != nil || latestModel.Model != "gpt-6-astra" {
+		t.Fatalf("latest model baseline = %#v, error = %v", latestModel, err)
+	}
+}
+
+func TestAppendExecTokenUsageRecordsAccumulatesAndPrecedesTurnComplete(t *testing.T) {
+	home := t.TempDir()
+	runner := NewRunner(home)
+	now := fixedExecTime()
+	record := &session.Record{
+		ID:        "thread-usage",
+		SessionID: "session-usage",
+		CreatedAt: now,
+		UpdatedAt: now,
+		RecencyAt: now,
+		Metadata: session.Metadata{
+			CWD:           t.TempDir(),
+			Model:         "gpt-5.6-sol",
+			ModelProvider: "hlp",
+			HistoryMode:   "paginated",
+		},
+	}
+	if err := runner.createExecRollout(record, now); err != nil {
+		t.Fatalf("createExecRollout error = %v", err)
+	}
+	first := &model.AgentResponse{
+		ResponseID: "resp-1",
+		Usage: model.AgentUsage{
+			InputTokens: 10, CachedInputTokens: 4, OutputTokens: 2, ReasoningOutputTokens: 1, TotalTokens: 12,
+		},
+	}
+	second := &model.AgentResponse{
+		ResponseID: "resp-2",
+		Usage: model.AgentUsage{
+			InputTokens: 20, CachedInputTokens: 5, CacheWriteInputTokens: 3, OutputTokens: 4, ReasoningOutputTokens: 2, TotalTokens: 24,
+		},
+		ReasoningIncluded: boolPointer(true),
+		RateLimits: []model.ResponsesRateLimitSnapshot{{
+			LimitID: "codex",
+			Primary: &model.ResponsesRateLimitWindow{UsedPercent: 12.5},
+		}},
+	}
+	result := &turn.AgentLoopResult{
+		Response:  second,
+		Responses: []*model.AgentResponse{first, second},
+		Usage: model.AgentUsage{
+			InputTokens: 30, CachedInputTokens: 9, CacheWriteInputTokens: 3, OutputTokens: 6, ReasoningOutputTokens: 3, TotalTokens: 36,
+		},
+	}
+	threadUsage := &protocol.ThreadTokenUsage{Total: protocol.Usage{
+		InputTokens: 130, CachedInputTokens: 39, CacheWriteInputTokens: 13, OutputTokens: 56, ReasoningOutputTokens: 8, TotalTokens: 186,
+	}}
+	if err := runner.appendExecTokenUsageRecords(record, "turn-usage", result, threadUsage, now); err != nil {
+		t.Fatalf("appendExecTokenUsageRecords error = %v", err)
+	}
+	if err := runner.appendExecTurnComplete(record, "turn-usage", "", false, now); err != nil {
+		t.Fatalf("appendExecTurnComplete error = %v", err)
+	}
+	path, err := rollout.FindThreadPath(home, string(record.ID), false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load = %v, parse errors = %d", err, parseErrors)
+	}
+	records := rollout.TokenUsageRecords(lines)
+	if len(records) != 2 {
+		t.Fatalf("token usage records = %#v, want two", records)
+	}
+	assertUsage := func(label string, got map[string]any, want protocol.Usage) {
+		t.Helper()
+		if parsed := execProtocolUsageFromAny(got); parsed != want {
+			t.Fatalf("%s = %#v, want %#v", label, parsed, want)
+		}
+	}
+	assertUsage("first usage", records[0].Usage, protocolUsageFromAgentUsage(first.Usage))
+	assertUsage("first turn usage", records[0].TurnTokenUsage, protocolUsageFromAgentUsage(first.Usage))
+	assertUsage("first thread usage", records[0].ThreadTokenUsage, protocol.Usage{
+		InputTokens: 110, CachedInputTokens: 34, CacheWriteInputTokens: 10, OutputTokens: 52, ReasoningOutputTokens: 6, TotalTokens: 162,
+	})
+	assertUsage("second turn usage", records[1].TurnTokenUsage, protocolUsageFromAgentUsage(result.Usage))
+	assertUsage("second thread usage", records[1].ThreadTokenUsage, threadUsage.Total)
+	if records[0].ThreadID != "thread-usage" || records[0].TurnID != "turn-usage" ||
+		records[0].SessionID != "session-usage" || records[0].RootTurnID != "turn-usage" ||
+		records[0].ResponseID != "resp-1" || records[1].ResponseID != "resp-2" {
+		t.Fatalf("token usage attribution = %#v", records)
+	}
+	usageIndex, countIndex, completeIndex := -1, -1, -1
+	countLines := []rollout.Line{}
+	for index := range lines {
+		if lines[index].Type == "token_usage_record" {
+			usageIndex = index
+		}
+		if lines[index].Type == "event_msg" && strings.Contains(string(lines[index].Payload), `"type":"token_count"`) {
+			countIndex = index
+			countLines = append(countLines, lines[index])
+		}
+		if lines[index].Type == "event_msg" && strings.Contains(string(lines[index].Payload), `"type":"task_complete"`) {
+			completeIndex = index
+		}
+	}
+	if len(countLines) != 2 || usageIndex < 0 || countIndex <= usageIndex || completeIndex != countIndex+1 {
+		t.Fatalf("usage/count/turn-complete indexes = %d/%d/%d; count lines=%d lines=%#v", usageIndex, countIndex, completeIndex, len(countLines), lines)
+	}
+	var countPayload struct {
+		Info       map[string]any `json:"info"`
+		RateLimits map[string]any `json:"rate_limits"`
+	}
+	if err := json.Unmarshal(countLines[1].Payload, &countPayload); err != nil {
+		t.Fatalf("Unmarshal token count error = %v", err)
+	}
+	assertUsage("token count total", countPayload.Info["total_token_usage"].(map[string]any), threadUsage.Total)
+	assertUsage("token count last", countPayload.Info["last_token_usage"].(map[string]any), protocolUsageFromAgentUsage(second.Usage))
+	if countPayload.Info["last_usage_includes_reasoning"] != true || countPayload.RateLimits["limit_id"] != "codex" {
+		t.Fatalf("token count info/rate limits = %#v / %#v", countPayload.Info, countPayload.RateLimits)
+	}
+}
+
+func TestAppendExecRolloutInterleavesResponseUsageLikeRust(t *testing.T) {
+	home := t.TempDir()
+	runner := NewRunner(home)
+	now := fixedExecTime()
+	record := &session.Record{
+		ID: "thread-response-usage", SessionID: "session-response-usage", CreatedAt: now, UpdatedAt: now, RecencyAt: now,
+		Metadata: session.Metadata{CWD: t.TempDir(), Model: "gpt-5.6-sol", ModelProvider: "hlp", HistoryMode: "paginated"},
+	}
+	if err := runner.createExecRollout(record, now); err != nil {
+		t.Fatal(err)
+	}
+	responses := []*model.AgentResponse{
+		{ResponseID: "resp-tool", Usage: model.AgentUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12}},
+		{ResponseID: "resp-answer", Usage: model.AgentUsage{InputTokens: 20, OutputTokens: 4, TotalTokens: 24}},
+	}
+	items := []session.Item{
+		{ID: "tool-call", Type: "custom_tool_call", Name: "exec", CallID: "call-1", ResponseID: "resp-tool", Raw: json.RawMessage(`{"id":"tool-call","type":"custom_tool_call","call_id":"call-1","name":"exec","input":"text(r);"}`), Metadata: map[string]any{"turnId": "turn-1"}},
+		{ID: "nested-command", Type: "commandExecution", Metadata: map[string]any{"turnId": "turn-1", "outerCallId": "call-1"}},
+		{ID: "tool-output", Type: "custom_tool_call_output", CallID: "call-1", Text: "ok", Raw: json.RawMessage(`{"type":"custom_tool_call_output","call_id":"call-1","output":"ok"}`), Metadata: map[string]any{"turnId": "turn-1", "responseId": "resp-tool"}},
+		{ID: "answer", Type: "agent_message", Role: "assistant", Text: "done", ResponseID: "resp-answer", Raw: json.RawMessage(`{"id":"answer","type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}`), Metadata: map[string]any{"turnId": "turn-1"}},
+	}
+	result := &turn.AgentLoopResult{Response: responses[1], Responses: responses}
+	threadUsage := &protocol.ThreadTokenUsage{Total: protocol.Usage{InputTokens: 30, OutputTokens: 6, TotalTokens: 36}}
+	if err := runner.appendExecRolloutWithTokenUsage(record, "turn-1", items, result, threadUsage, now); err != nil {
+		t.Fatal(err)
+	}
+	path, err := rollout.FindThreadPath(home, string(record.ID), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load() error = %v, parse errors = %d", err, parseErrors)
+	}
+	var got []string
+	for i := range lines {
+		switch lines[i].Type {
+		case "token_usage_record":
+			got = append(got, "token_usage_record")
+		case "response_item", "event_msg":
+			var payload struct {
+				Type string `json:"type"`
+				Item struct {
+					Type string `json:"type"`
+				} `json:"item"`
+			}
+			if json.Unmarshal(lines[i].Payload, &payload) == nil {
+				if payload.Type == "item_completed" {
+					got = append(got, payload.Item.Type)
+				} else if payload.Type == "custom_tool_call" || payload.Type == "custom_tool_call_output" || payload.Type == "message" || payload.Type == "token_count" {
+					got = append(got, payload.Type)
+				}
+			}
+		}
+	}
+	want := []string{"token_usage_record", "CommandExecution", "DynamicToolCall", "token_count", "AgentMessage", "token_usage_record", "token_count"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("rollout order = %#v, want %#v", got, want)
+	}
+}
+
 func TestRunResumePersistsExistingHistoryMode(t *testing.T) {
 	home := t.TempDir()
 	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
@@ -333,7 +1239,11 @@ func TestExecPersistedHistoryModeMatchesRust(t *testing.T) {
 	if got := execPersistedHistoryMode(nil, true); got != "paginated" {
 		t.Fatalf("fresh session history mode = %q, want paginated (Rust #38774)", got)
 	}
-	if got := execPersistedHistoryMode(&session.Record{}, false); got != "legacy" {
+	if got := execPersistedHistoryMode(&session.Record{}, false); got != "paginated" {
+		t.Fatalf("reserved empty thread history mode = %q, want paginated", got)
+	}
+	legacy := &session.Record{Items: []session.Item{{ID: "old", Type: "message", Role: "user", Text: "history"}}}
+	if got := execPersistedHistoryMode(legacy, false); got != "legacy" {
 		t.Fatalf("legacy-imported session history mode = %q, want legacy preserved", got)
 	}
 	if got := execPersistedHistoryMode(&session.Record{Metadata: session.Metadata{HistoryMode: "paginated"}}, false); got != "paginated" {
@@ -341,6 +1251,66 @@ func TestExecPersistedHistoryModeMatchesRust(t *testing.T) {
 	}
 	if got := execPersistedHistoryMode(&session.Record{Metadata: session.Metadata{HistoryMode: "all"}}, false); got != "legacy" {
 		t.Fatalf("invalid history mode = %q, want legacy fallback", got)
+	}
+}
+
+func TestExecResumeHasDurableHistoryDistinguishesReservedThreadLikeRust(t *testing.T) {
+	if execResumeHasDurableHistory(nil) {
+		t.Fatal("nil resume reported durable history")
+	}
+	reserved := &execResumeContext{Record: &session.Record{Metadata: session.Metadata{HistoryMode: "paginated"}}}
+	if execResumeHasDurableHistory(reserved) {
+		t.Fatal("reserved empty embedded-TUI thread reported durable history")
+	}
+	withItems := &execResumeContext{Record: &session.Record{Items: []session.Item{{Type: "message", Role: "user", Text: "history"}}}}
+	if !execResumeHasDurableHistory(withItems) {
+		t.Fatal("resume with persisted items did not report durable history")
+	}
+	withTurns := &execResumeContext{Record: &session.Record{Metadata: session.Metadata{RolloutTurns: []session.TurnSnapshot{{ID: "turn-1", Status: "completed"}}}}}
+	if !execResumeHasDurableHistory(withTurns) {
+		t.Fatal("resume with persisted turn did not report durable history")
+	}
+}
+
+func TestRemoveExecStartupDuplicatesKeepsCurrentPrefixOnceLikeRust(t *testing.T) {
+	additionalTools := map[string]any{
+		"id": "current-tools", "type": "additional_tools", "role": "developer", "tools": []any{},
+	}
+	developer := map[string]any{
+		"id": "current-developer", "type": "message", "role": "developer",
+		"content": []any{map[string]any{"type": "input_text", "text": "current context"}},
+	}
+	environment := map[string]any{
+		"type": "message", "role": "user",
+		"content": []any{map[string]any{"type": "input_text", "text": "<environment_context>same</environment_context>"}},
+	}
+	user := map[string]any{
+		"type": "message", "role": "user",
+		"content": []any{map[string]any{"type": "input_text", "text": "first prompt"}},
+	}
+	changed := map[string]any{
+		"type": "message", "role": "developer",
+		"content": []any{map[string]any{"type": "input_text", "text": "older changed context"}},
+	}
+
+	historicalTools := cloneExecAnyMap(additionalTools)
+	historicalTools["id"] = "historical-tools"
+	historicalDeveloper := cloneExecAnyMap(developer)
+	historicalDeveloper["id"] = "historical-developer"
+	historicalDeveloper = appendExecDeferredToolsContext([]any{historicalDeveloper}, map[string]string{"mcp__node_repl": "runtime"})[0].(map[string]any)
+	got := removeExecStartupDuplicates(
+		[]any{additionalTools, developer, environment},
+		[]any{historicalTools, historicalDeveloper, environment, user, changed},
+	)
+	want := []any{user, changed}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("deduplicated history = %#v, want %#v", got, want)
+	}
+	if got := removeExecHistoricalToolDeclarations([]any{historicalTools, user}); !reflect.DeepEqual(got, []any{user}) {
+		t.Fatalf("history without tool declarations = %#v, want user item", got)
+	}
+	if got := removeExecDeveloperMessageText([]any{historicalDeveloper, user}, "current context"); !reflect.DeepEqual(got, []any{user}) {
+		t.Fatalf("history without base developer = %#v, want user item", got)
 	}
 }
 
@@ -1054,6 +2024,24 @@ func TestRunHumanRecoversFinalMessageFromAgentItemsLikeRust(t *testing.T) {
 	}
 }
 
+func TestFinalMessageForExecTurnOmitsPureProposedPlanLikeRust(t *testing.T) {
+	plan := "<proposed_plan>\n# Plan\n- Verify\n</proposed_plan>\n"
+	result := &turn.AgentLoopResult{Response: &model.AgentResponse{Message: plan}}
+	request := &Request{CollaborationMode: map[string]any{"mode": "plan"}}
+
+	if message, ok := finalMessageForExecTurn(request, result); ok || message != "" {
+		t.Fatalf("pure plan final message = %q, %v; want empty, false", message, ok)
+	}
+	result.Response.Message = "Plan notes.\n" + plan
+	if message, ok := finalMessageForExecTurn(request, result); !ok || message != "Plan notes." {
+		t.Fatalf("visible plan final message = %q, %v; want %q, true", message, ok, "Plan notes.")
+	}
+	request.CollaborationMode = map[string]any{"mode": "default"}
+	if message, ok := finalMessageForExecTurn(request, result); !ok || message != result.Response.Message {
+		t.Fatalf("default-mode final message = %q, %v; want original, true", message, ok)
+	}
+}
+
 func TestRunHumanMissingFinalMessageWritesEmptyLastMessageLikeRust(t *testing.T) {
 	home := t.TempDir()
 	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
@@ -1321,15 +2309,48 @@ func TestRunIncludesAdditionalInstructionsAndInputItems(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run returned error: %v", err)
 	}
-	if !strings.Contains(agent.request.Instructions, "You are a coding agent running in the Codex CLI") ||
-		strings.Contains(agent.request.Instructions, "## Skills") {
-		t.Fatal("base instructions were replaced or polluted by additional instructions")
+	defaultModel := model.NewBundledModelsManager().GetDefaultModel("", true, model.RefreshOffline)
+	defaultModelInfo := model.NewBundledModelsManager().GetModelInfo(defaultModel, nil)
+	wantInstructions := defaultModelInfo.ModelInstructions("")
+	wantOpening := strings.SplitN(wantInstructions, "\n", 2)[0]
+	if !strings.HasPrefix(agent.request.Instructions, wantOpening) || strings.Contains(agent.request.Instructions, "- imagegen: Generate images") {
+		t.Fatalf("base instructions were replaced or polluted by additional instructions: default model=%q request model=%q got prefix=%q want opening=%q", defaultModel, agent.request.Model, agent.request.Instructions[:min(len(agent.request.Instructions), 120)], wantOpening)
 	}
 	if !agentRequestInputItemsContainText(agent.request, "## Skills\n- imagegen") {
 		t.Fatalf("additional developer instructions missing from input items")
 	}
 	if !agentRequestInputItemsContainText(agent.request, "<name>imagegen</name>") {
 		t.Fatalf("selected skill item missing from input items")
+	}
+}
+
+func TestBaseInstructionsForRequestUsesSelectedModelInstructionsLikeRust(t *testing.T) {
+	req := &Request{Exec: cli.ExecOptions{Shared: cli.SharedOptions{Model: "gpt-5.6-sol"}}}
+
+	got, err := baseInstructionsForRequest(req, nil)
+	if err != nil {
+		t.Fatalf("baseInstructionsForRequest returned error: %v", err)
+	}
+	modelInfo := model.NewBundledModelsManager().GetModelInfo("gpt-5.6-sol", nil)
+	want := modelInfo.ModelInstructions("")
+	if got != want {
+		t.Fatalf("base instructions do not match selected model instructions\ngot prefix:  %q\nwant prefix: %q", got[:min(len(got), 120)], want[:min(len(want), 120)])
+	}
+	if got == model.BaseInstructions {
+		t.Fatal("gpt-5.6-sol unexpectedly used the generic base-instructions fallback")
+	}
+}
+
+func TestBaseInstructionsForRequestKeepsExplicitInstructionsOverrideLikeRust(t *testing.T) {
+	cfg := &config.Config{Values: map[string]any{"instructions": "explicit instructions"}}
+	req := &Request{Exec: cli.ExecOptions{Shared: cli.SharedOptions{Model: "gpt-5.6-sol"}}}
+
+	got, err := baseInstructionsForRequest(req, cfg)
+	if err != nil {
+		t.Fatalf("baseInstructionsForRequest returned error: %v", err)
+	}
+	if got != "explicit instructions" {
+		t.Fatalf("base instructions = %q, want explicit override", got)
 	}
 }
 
@@ -1863,6 +2884,21 @@ too_long = "` + strings.Repeat("x", 513) + `"
 	if turnMetadata["misalignment_override"] != `{"timestamp":1}` {
 		t.Fatalf("per-turn metadata = %#v", turnMetadata)
 	}
+	for _, key := range []string{
+		"agent_name", "window_number", "context_window_id", "root_turn_id",
+		"sandbox", "sandbox_mode", "history_initialization",
+		"turn_started_at_unix_ms", "analytics_enabled", "auto_review_enabled",
+	} {
+		if _, ok := turnMetadata[key]; !ok {
+			t.Fatalf("turn metadata missing %q: %#v", key, turnMetadata)
+		}
+	}
+	if turnMetadata["agent_name"] != "/root" || turnMetadata["root_turn_id"] != turnMetadata["turn_id"] {
+		t.Fatalf("root turn metadata = %#v", turnMetadata)
+	}
+	if _, ok := turnMetadata["codex_version"]; ok {
+		t.Fatalf("turn metadata should not include codex_version: %#v", turnMetadata)
+	}
 	if agent.request.ClientMetadata["workspace_kind"] != "" {
 		t.Fatalf("workspace_kind should not be top-level client metadata: %#v", agent.request.ClientMetadata)
 	}
@@ -1907,6 +2943,12 @@ func TestRunAttributesTurnTriggerLikeRust(t *testing.T) {
 				t.Fatalf("turn_trigger = %#v, want %q", turnMetadata["turn_trigger"], testCase.want)
 			}
 		})
+	}
+}
+
+func TestExecTurnTriggerCanBeExplicitlyOmittedLikeRust(t *testing.T) {
+	if got := execTurnTrigger(&Request{OmitTurnTrigger: true}); got != "" {
+		t.Fatalf("execTurnTrigger = %q, want omitted", got)
 	}
 }
 
@@ -3512,6 +4554,80 @@ func TestExecMultiAgentV2UsageHintOmitsWaitAgentGuidanceWhenDisabledLikeRust(t *
 	}
 }
 
+func TestExecMultiAgentV2ModeHintMatchesRust(t *testing.T) {
+	options := &execMultiAgentTools{version: agent.VersionV2}
+	if got := execMultiAgentV2ModeHint("medium", nil, options); got != agent.MultiAgentV2ExplicitRequestOnlyModeHint {
+		t.Fatalf("medium mode hint = %q", got)
+	}
+	if got := execMultiAgentV2ModeHint("ultra", nil, options); got != agent.MultiAgentV2ProactiveModeHint {
+		t.Fatalf("ultra mode hint = %q", got)
+	}
+	override := "custom mode"
+	options.multiAgentModeHint = &override
+	if got := execMultiAgentV2ModeHint("medium", nil, options); got != override {
+		t.Fatalf("configured mode hint = %q, want %q", got, override)
+	}
+}
+
+func TestInsertExecDeveloperItemsBeforeEnvironmentContextLikeRust(t *testing.T) {
+	permissions := developerMessageInputItem("permissions")
+	environment := model.UserMessageInputItem("environment")
+	items := insertExecDeveloperItemsBeforeUser([]any{permissions, environment}, developerMessageInputItem("root"), developerMessageInputItem("mode"))
+	if len(items) != 4 {
+		t.Fatalf("items = %#v", items)
+	}
+	for index, want := range []string{"permissions", "root", "mode", "environment"} {
+		if !agentRequestInputItemsContainText(&model.AgentRequest{InputItems: []any{items[index]}}, want) {
+			t.Fatalf("item %d = %#v, want %q", index, items[index], want)
+		}
+	}
+}
+
+func TestMergeExecContextInstructionsUsesRustWorldStateOrder(t *testing.T) {
+	startup := []any{developerMessageInputItem("<permissions instructions>permissions</permissions instructions>"), model.UserMessageInputItem("environment")}
+	items := mergeExecContextInstructions(&Request{
+		AdditionalInstructions: "policy",
+		HostSkillsInstructions: "\nskills\n",
+		PluginInstructions:     "\nplugins\n",
+		CollaborationMode: map[string]any{
+			"settings": map[string]any{"developer_instructions": "collaboration"},
+		},
+	}, startup)
+	if len(items) != 2 {
+		t.Fatalf("items = %#v, want two messages", items)
+	}
+	text, ok := developerMessageText(items[0])
+	want := "policy<skills_instructions>\nskills\n</skills_instructions>" +
+		"<permissions instructions>permissions</permissions instructions>" +
+		"<collaboration_mode>collaboration</collaboration_mode>" +
+		"<plugins_instructions>\nplugins\n</plugins_instructions>"
+	if !ok || text != want {
+		t.Fatalf("merged developer message = %q, %v", text, ok)
+	}
+}
+
+func TestAppendExecDeferredToolsContextUsesRustWorldStateOrder(t *testing.T) {
+	items := []any{
+		developerMessageInputItem("<plugins_instructions>plugins</plugins_instructions>"),
+		model.UserMessageInputItem("environment"),
+	}
+	got := appendExecDeferredToolsContext(items, map[string]string{
+		"mcp__node_repl": mcp.NodeReplNamespaceDescription,
+		"mcp__codex_tui": "",
+	})
+	text, ok := developerMessageText(got[0])
+	if !ok {
+		t.Fatalf("developer message = %#v", got[0])
+	}
+	wantSuffix := "<tools>\nDeferred tool namespaces:\n- mcp__codex_tui\n- mcp__node_repl: " + mcp.NodeReplNamespaceDescription + "\n</tools>"
+	if !strings.HasSuffix(text, wantSuffix) {
+		t.Fatalf("developer message = %q, want tools suffix %q", text, wantSuffix)
+	}
+	if len(got) != 2 || !agentRequestInputItemsContainText(&model.AgentRequest{InputItems: []any{got[1]}}, "environment") {
+		t.Fatalf("items = %#v, want environment after developer context", got)
+	}
+}
+
 func TestExecMultiAgentV2UsageHintOmitsUpdatePlanGuidanceLikeRust(t *testing.T) {
 	configured := "## Plan tool\nConfigured root guidance."
 	options := &execMultiAgentTools{
@@ -4651,8 +5767,18 @@ func TestRunExecutesToolLoopWithInjectedRouter(t *testing.T) {
 	if result.LastMessage != "done" || strings.TrimSpace(stdout.String()) != "done" {
 		t.Fatalf("result=%#v stdout=%q", result, stdout.String())
 	}
-	if len(agent.requests) != 2 || len(agent.requests[1].InputItems) != 6 {
+	if len(agent.requests) != 2 {
 		t.Fatalf("agent requests = %#v", agent.requests)
+	}
+	secondInputs := agent.requests[1].InputItems
+	if len(secondInputs) < 2 {
+		t.Fatalf("second agent inputs = %#v, want appended call and output", secondInputs)
+	}
+	if _, ok := secondInputs[len(secondInputs)-2].(*model.AgentItem); !ok {
+		t.Fatalf("second agent appended call = %#v, want *model.AgentItem", secondInputs[len(secondInputs)-2])
+	}
+	if _, ok := secondInputs[len(secondInputs)-1].(*turn.ToolResponseItem); !ok {
+		t.Fatalf("second agent appended output = %#v, want *turn.ToolResponseItem", secondInputs[len(secondInputs)-1])
 	}
 	if !agentRequestToolsContainPlainFunction(&agent.requests[0], "echo") ||
 		!agentRequestToolsContainPlainFunction(&agent.requests[1], "echo") ||
@@ -4857,24 +5983,44 @@ func TestExecSessionItemsSplitProposedPlanInPlanMode(t *testing.T) {
 			Items: []model.AgentItem{{
 				ID:   "msg-plan",
 				Type: "agent_message",
-				Text: "Intro\n<proposed_plan>\n- Step 1\n</proposed_plan>\nOutro",
+				Text: "<proposed_plan>\n- Step 1\n</proposed_plan>\n",
 			}},
 		}},
 	}
 	result.Response = result.Responses[0]
 
 	items := sessionItemsForTurnWithMode("turn-plan", "make a plan", nil, result, createdAt, nil, nil, true)
-	agent := execSessionItemByID(items, "msg-plan")
-	if agent == nil || agent.Text != "Intro\nOutro" || len(agent.Content) != 1 || agent.Content[0].Text != "Intro\nOutro" {
-		t.Fatalf("visible agent item = %#v", agent)
+	for index := range items {
+		if items[index].Type != "agent_message" {
+			continue
+		}
+		responseOnly, _ := items[index].Metadata["responseOnly"].(bool)
+		if !responseOnly {
+			t.Fatalf("pure proposed plan produced a display agent item = %#v", items[index])
+		}
 	}
 	planIndex := execSessionItemIndexByType(items, "plan")
 	if planIndex < 0 || items[planIndex].Text != "- Step 1\n" || items[planIndex].ResponseID != "resp-plan" {
 		t.Fatalf("plan items = %#v", items)
 	}
+	responseOnlyIndex := -1
+	for index := range items {
+		responseOnly, _ := items[index].Metadata["responseOnly"].(bool)
+		if responseOnly {
+			responseOnlyIndex = index
+			break
+		}
+	}
+	if responseOnlyIndex < 0 || items[responseOnlyIndex].Text != "<proposed_plan>\n- Step 1\n</proposed_plan>" {
+		t.Fatalf("model-visible plan response = %#v", items)
+	}
+	if responseOnlyIndex < planIndex {
+		t.Fatalf("response-only item index = %d, want after plan index %d", responseOnlyIndex, planIndex)
+	}
 	for _, item := range items {
-		if strings.Contains(item.Text, "proposed_plan") {
-			t.Fatalf("persisted item leaked plan tags: %#v", item)
+		responseOnly, _ := item.Metadata["responseOnly"].(bool)
+		if !responseOnly && strings.Contains(item.Text, "proposed_plan") {
+			t.Fatalf("display-facing item leaked plan tags: %#v", item)
 		}
 	}
 }
@@ -5715,6 +6861,224 @@ func TestCodeModeDoesNotExposeNestedCommandsAsTopLevelEvents(t *testing.T) {
 	}
 	if events := eventsFromToolExecution(execution); len(events) != 0 {
 		t.Fatalf("nested command events = %#v, want none", events)
+	}
+}
+
+func TestCodeModeSessionItemsKeepOuterExchangeResponseOnlyAndPersistNestedCommandsLikeRust(t *testing.T) {
+	now := time.Date(2026, 11, 28, 1, 2, 3, 0, time.UTC)
+	execution := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "code-call",
+			ToolName: tool.PlainName(tool.CodeModeExecToolName),
+			Payload:  tool.Payload{Kind: tool.PayloadCustom, Input: `text("done")`},
+		},
+		Output: &tool.Output{
+			CallID:   "code-call",
+			ToolName: tool.PlainName(tool.CodeModeExecToolName),
+			Success:  true,
+			Body:     "done",
+			Data: map[string]any{
+				"nested_commands":   []string{"Write-Output APPROVAL_TOOL_OK"},
+				"nested_outputs":    []string{"APPROVAL_TOOL_OK\r\n"},
+				"nested_exit_codes": []int{0},
+			},
+			CompletedAt: now,
+		},
+	}
+
+	items := sessionItemsForToolExecution("turn-1", "1", execution, now, nil)
+	if len(items) != 3 {
+		t.Fatalf("session items = %#v, want outer call, nested command, outer output", items)
+	}
+	for _, index := range []int{0, 2} {
+		if responseOnly, _ := items[index].Metadata["responseOnly"].(bool); !responseOnly {
+			t.Fatalf("outer item %d metadata = %#v, want responseOnly", index, items[index].Metadata)
+		}
+	}
+	command := items[1]
+	if command.Type != "commandExecution" || command.Text != "APPROVAL_TOOL_OK\r\n" || command.Data["status"] != "completed" || command.Data["exitCode"] != 0 {
+		t.Fatalf("nested command item = %#v", command)
+	}
+	if got := command.Data["command"]; !reflect.DeepEqual(got, []string{"Write-Output", "APPROVAL_TOOL_OK"}) {
+		t.Fatalf("nested command argv = %#v", got)
+	}
+}
+
+func TestApplyPatchCallIsResponseOnlyAndOutputProjectsOneFileChangeLikeRust(t *testing.T) {
+	now := time.Date(2026, 11, 28, 1, 2, 3, 0, time.UTC)
+	call := sessionItemFromAgentItem("turn-1", "assistant-1", "response-1", &model.AgentItem{
+		ID: "ctc-patch", Type: "custom_tool_call", Name: tool.DefaultApplyPatchToolName, CallID: "patch-call",
+		Input: "*** Begin Patch\n*** Add File: aligned.txt\n+aligned\n*** End Patch",
+	}, nil, now, nil, nil)
+	if responseOnly, _ := call.Metadata["responseOnly"].(bool); !responseOnly {
+		t.Fatalf("model apply_patch call metadata = %#v, want responseOnly", call.Metadata)
+	}
+	execution := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "patch-call",
+			ToolName: tool.PlainName(tool.DefaultApplyPatchToolName),
+			Payload:  tool.Payload{Kind: tool.PayloadCustom, Input: "*** Begin Patch\n*** Add File: aligned.txt\n+aligned\n*** End Patch"},
+		},
+		Output: &tool.Output{
+			CallID: "patch-call", ToolName: tool.PlainName(tool.DefaultApplyPatchToolName), Success: true,
+			Data: map[string]any{
+				"fileChange": true,
+				"status":     "completed",
+				"changes":    []map[string]any{{"path": "aligned.txt", "kind": map[string]any{"type": "add"}}},
+			},
+		},
+	}
+
+	items := sessionItemsForToolExecution("turn-1", "1", execution, now, nil)
+	if len(items) != 2 {
+		t.Fatalf("execution session items = %#v, want call and output", items)
+	}
+	if responseOnly, _ := items[0].Metadata["responseOnly"].(bool); !responseOnly {
+		t.Fatalf("apply_patch call metadata = %#v, want responseOnly", items[0].Metadata)
+	}
+	if responseOnly, _ := items[1].Metadata["responseOnly"].(bool); responseOnly {
+		t.Fatalf("apply_patch output metadata = %#v, want thread projection", items[1].Metadata)
+	}
+}
+
+func TestCodeModeNestedCommandCollectorPersistsCanonicalCommandLikeRust(t *testing.T) {
+	now := time.Date(2026, 11, 28, 1, 2, 3, 0, time.UTC)
+	exitCode := 0
+	collector := &execStreamEventCollector{liveTurnID: "turn-1", liveNow: func() time.Time { return now }}
+	execution := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "nested-command",
+			ToolName: tool.PlainName(tool.DefaultExecCommandToolName),
+			Source:   "code_mode",
+			Context:  map[string]any{tool.CodeModeOutputCallIDContextKey: "code-call"},
+			Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"cmd":"Write-Output APPROVAL_TOOL_OK"}`},
+		},
+		Output: &tool.Output{
+			Success: true,
+			Body:    "APPROVAL_TOOL_OK\r\n",
+			Data: map[string]any{
+				"exit_code": 0,
+				"stdout":    "APPROVAL_TOOL_OK\r\n",
+			},
+		},
+		StartedAt:  now.Add(-time.Second),
+		FinishedAt: now,
+	}
+	collector.recordNestedCommandExecution(execution)
+	if len(collector.nestedCommandItems) != 1 {
+		t.Fatalf("nested command items = %#v", collector.nestedCommandItems)
+	}
+	item := collector.nestedCommandItems[0]
+	if item.Type != "commandExecution" || item.Text != "APPROVAL_TOOL_OK\r\n" || item.Data["status"] != "completed" || item.Data["exitCode"] != exitCode {
+		t.Fatalf("nested command item = %#v", item)
+	}
+	gotCommand, _ := item.Data["command"].([]string)
+	if len(gotCommand) < 2 || !reflect.DeepEqual(gotCommand[len(gotCommand)-2:], []string{"-Command", "Write-Output APPROVAL_TOOL_OK"}) {
+		t.Fatalf("nested command argv = %#v, want resolved shell argv", item.Data["command"])
+	}
+	if got := item.Metadata["outerCallId"]; got != "code-call" {
+		t.Fatalf("outer call id = %#v", got)
+	}
+	outer := []session.Item{
+		{Type: "custom_tool_call", Name: tool.CodeModeExecToolName, CallID: "code-call"},
+		{Type: "tool_output", CallID: "code-call"},
+		{ID: "assistant", Type: "agent_message", Role: "assistant"},
+	}
+	merged := mergeCodeModeNestedCommandSessionItems(outer, collector)
+	wantOrder := []string{"custom_tool_call", "commandExecution", "tool_output", "agent_message"}
+	if len(merged) != len(wantOrder) {
+		t.Fatalf("merged items = %#v, want %d items", merged, len(wantOrder))
+	}
+	for index := range wantOrder {
+		if merged[index].Type != wantOrder[index] {
+			t.Fatalf("merged item %d type = %q, want %q", index, merged[index].Type, wantOrder[index])
+		}
+	}
+	outer = suppressCodeModeOuterLifecycleWhenNested(outer, collector)
+	for index := range outer[:2] {
+		if responseOnly, _ := outer[index].Metadata["responseOnly"].(bool); !responseOnly {
+			t.Fatalf("outer item %d metadata = %#v, want responseOnly", index, outer[index].Metadata)
+		}
+	}
+}
+
+func TestCodeModeNestedBackgroundCommandCompletesOnlyAfterWriteStdinLikeRust(t *testing.T) {
+	now := time.Date(2026, 11, 28, 1, 2, 3, 0, time.UTC)
+	collector := &execStreamEventCollector{liveTurnID: "turn-1", liveNow: func() time.Time { return now }}
+	running := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "nested-start",
+			ToolName: tool.PlainName(tool.DefaultExecCommandToolName),
+			Source:   "code_mode",
+			Context:  map[string]any{tool.CodeModeOutputCallIDContextKey: "outer-start"},
+			Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"cmd":"sleep then print"}`},
+		},
+		Output: &tool.Output{Success: true, Data: map[string]any{
+			"process_id":    42,
+			"event_call_id": "nested-start",
+			"hook_command":  "sleep then print",
+		}},
+		StartedAt:  now.Add(-10 * time.Second),
+		FinishedAt: now,
+	}
+	collector.recordNestedCommandExecution(running)
+	if len(collector.nestedCommandItems) != 0 {
+		t.Fatalf("running command items = %#v, want no completed command", collector.nestedCommandItems)
+	}
+	if _, ok := collector.nestedCommandOuterCallIDs["outer-start"]; !ok {
+		t.Fatalf("running command outer calls = %#v, want outer-start", collector.nestedCommandOuterCallIDs)
+	}
+
+	completed := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "nested-poll",
+			ToolName: tool.PlainName(tool.DefaultWriteStdinToolName),
+			Source:   "code_mode",
+			Context:  map[string]any{tool.CodeModeOutputCallIDContextKey: "outer-poll"},
+		},
+		Output: &tool.Output{Success: true, Data: map[string]any{
+			"exit_code":     0,
+			"event_call_id": "nested-start",
+			"hook_command":  "sleep then print",
+			"hook_response": "done\n",
+		}},
+		StartedAt:  now,
+		FinishedAt: now.Add(2 * time.Second),
+	}
+	collector.recordNestedCommandExecution(completed)
+	if len(collector.nestedCommandItems) != 1 {
+		t.Fatalf("completed command items = %#v, want one command", collector.nestedCommandItems)
+	}
+	item := collector.nestedCommandItems[0]
+	if item.ID != "nested-start" || item.Text != "done\n" || item.Data["status"] != "completed" || item.Metadata["outerCallId"] != "outer-poll" {
+		t.Fatalf("completed background command item = %#v", item)
+	}
+	gotCommand, _ := item.Data["command"].([]string)
+	if len(gotCommand) < 2 || !reflect.DeepEqual(gotCommand[len(gotCommand)-2:], []string{"-Command", "sleep then print"}) {
+		t.Fatalf("completed background command argv = %#v, want startup argv", item.Data["command"])
+	}
+
+	outer := []session.Item{
+		{Type: "custom_tool_call", Name: tool.CodeModeExecToolName, CallID: "outer-start"},
+		{Type: "tool_output", CallID: "outer-start"},
+		{Type: "custom_tool_call", Name: tool.CodeModeExecToolName, CallID: "outer-poll"},
+		{Type: "tool_output", CallID: "outer-poll"},
+	}
+	merged := mergeCodeModeNestedCommandSessionItems(outer, collector)
+	wantOrder := []string{"custom_tool_call", "tool_output", "custom_tool_call", "commandExecution", "tool_output"}
+	if len(merged) != len(wantOrder) {
+		t.Fatalf("merged background items = %#v, want %d items", merged, len(wantOrder))
+	}
+	for index := range wantOrder {
+		if merged[index].Type != wantOrder[index] {
+			t.Fatalf("merged background item %d type = %q, want %q", index, merged[index].Type, wantOrder[index])
+		}
+	}
+	outer = suppressCodeModeOuterLifecycleWhenNested(outer, collector)
+	for index := range outer {
+		if responseOnly, _ := outer[index].Metadata["responseOnly"].(bool); !responseOnly {
+			t.Fatalf("outer background item %d metadata = %#v, want responseOnly", index, outer[index].Metadata)
+		}
 	}
 }
 
@@ -6668,7 +8032,8 @@ func TestRunPersistsNewThreadBeforeInterruptedTurnCompletes(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("interrupted thread was not persisted: %v", readErr)
 	}
-	if record.Metadata.CWD == "" || len(record.Items) != 1 || record.Items[0].Role != "user" || record.Items[0].Text != "interrupt me" {
+	if record.Metadata.CWD == "" || len(record.Items) != 2 || record.Items[0].Role != "user" || record.Items[0].Text != "interrupt me" ||
+		record.Items[1].Role != "developer" || !strings.Contains(record.Items[1].Text, "<turn_aborted>") {
 		t.Fatalf("interrupted record = %#v", record)
 	}
 	if len(record.Metadata.RolloutTurns) != 1 || record.Metadata.RolloutTurns[0].Status != "interrupted" || record.Metadata.RolloutTurns[0].CompletedAt == nil {
@@ -6683,13 +8048,99 @@ func TestRunPersistsNewThreadBeforeInterruptedTurnCompletes(t *testing.T) {
 		t.Fatalf("Load interrupted rollout error: %v", rolloutErr)
 	}
 	foundAborted := false
+	foundTokenCount := false
 	for i := range lines {
 		if lines[i].Type == "event_msg" && strings.Contains(string(lines[i].Payload), `"type":"turn_aborted"`) {
 			foundAborted = true
 		}
+		if lines[i].Type == "event_msg" && strings.Contains(string(lines[i].Payload), `"type":"token_count"`) {
+			foundTokenCount = true
+		}
 	}
 	if !foundAborted {
 		t.Fatalf("interrupted rollout missing turn_aborted: %#v", lines)
+	}
+	rawRollout, readRolloutErr := os.ReadFile(rolloutPath)
+	foundMarker := readRolloutErr == nil && bytes.Contains(rawRollout, []byte(`turn_aborted`)) && bytes.Contains(rawRollout, []byte(`"role":"developer"`))
+	if !foundTokenCount || !foundMarker {
+		t.Fatalf("interrupted rollout missing token count or marker: %#v", lines)
+	}
+	if output := stdout.String(); strings.Contains(output, `"type":"turn.failed"`) || strings.Contains(output, `"message":"context canceled"`) {
+		t.Fatalf("interrupted stdout contains cancellation failure events: %s", output)
+	}
+}
+
+func TestRunPersistsProviderFailureOnTaskCompleteLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	providerErr := &model.ResponsesAPIError{
+		StatusCode: http.StatusUnauthorized,
+		Body:       `{"error":{"message":"Invalid API key provided."}}`,
+		URL:        "https://example.test/v1/responses",
+	}
+	runner := NewRunner(home)
+	runner.Agent = &failingAgent{err: providerErr}
+	var stdout, stderr bytes.Buffer
+	_, err := runner.RunContext(context.Background(), &Request{Exec: cli.ExecOptions{Prompt: "fail", JSON: true}}, strings.NewReader(""), &stdout, &stderr)
+	if !errors.Is(err, providerErr) {
+		t.Fatalf("RunContext error = %v, want provider error", err)
+	}
+	var started protocol.ThreadEvent
+	if err := json.Unmarshal(bytes.Split(bytes.TrimSpace(stdout.Bytes()), []byte("\n"))[0], &started); err != nil {
+		t.Fatalf("decode thread.started: %v", err)
+	}
+	record, readErr := session.NewStore(filepath.Join(home, "sessions")).Read(session.ThreadID(started.ThreadID), true, true)
+	if readErr != nil {
+		t.Fatalf("read failed thread: %v", readErr)
+	}
+	if len(record.Metadata.RolloutTurns) != 1 {
+		t.Fatalf("turn snapshots = %#v", record.Metadata.RolloutTurns)
+	}
+	snapshot := record.Metadata.RolloutTurns[0]
+	info, ok := snapshot.CodexErrorInfo.(map[string]any)
+	if snapshot.Status != "failed" || snapshot.ErrorMessage != providerErr.Error() || !ok {
+		t.Fatalf("failed turn snapshot = %#v", snapshot)
+	}
+	httpFailure, ok := info["http_connection_failed"].(map[string]any)
+	status, statusOK := httpFailure["http_status_code"].(float64)
+	if !ok || !statusOK || int(status) != http.StatusUnauthorized {
+		t.Fatalf("codex error info = %#v", snapshot.CodexErrorInfo)
+	}
+	rolloutPath, findErr := rollout.FindThreadPath(home, started.ThreadID, false)
+	if findErr != nil {
+		t.Fatalf("find failed rollout: %v", findErr)
+	}
+	lines, _, loadErr := rollout.Load(rolloutPath)
+	if loadErr != nil {
+		t.Fatalf("load failed rollout: %v", loadErr)
+	}
+	var terminal []map[string]any
+	for i := range lines {
+		if lines[i].Type != "event_msg" {
+			continue
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(lines[i].Payload, &payload); err != nil {
+			t.Fatalf("decode event %d: %v", i, err)
+		}
+		switch payload["type"] {
+		case "error":
+			t.Fatalf("failed rollout contains standalone error event: %#v", payload)
+		case "task_complete":
+			terminal = append(terminal, payload)
+		}
+	}
+	if len(terminal) != 1 {
+		t.Fatalf("task_complete events = %#v", terminal)
+	}
+	turnError, ok := terminal[0]["error"].(map[string]any)
+	if !ok || turnError["message"] != providerErr.Error() {
+		t.Fatalf("task_complete error = %#v", terminal[0]["error"])
+	}
+	if terminal[0]["root_turn_id"] != terminal[0]["turn_id"] || terminal[0]["last_agent_message"] != nil {
+		t.Fatalf("task_complete identity = %#v", terminal[0])
 	}
 }
 
@@ -7271,6 +8722,39 @@ func (a *failingAgent) Run(ctx context.Context, request *model.AgentRequest) (*m
 	if a == nil || a.err == nil {
 		return nil, errors.New("agent failed")
 	}
+	return nil, a.err
+}
+
+type recordingFailingAgent struct {
+	err     error
+	request *model.AgentRequest
+}
+
+type collectingAgent struct {
+	message  string
+	requests []model.AgentRequest
+}
+
+func (a *collectingAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a.requests = append(a.requests, *request)
+	return &model.AgentResponse{
+		Message: a.message,
+		Items: []model.AgentItem{{
+			ID: "collected-item", Type: "agent_message", Text: a.message,
+		}},
+		Usage: model.AgentUsage{InputTokens: 1, OutputTokens: 1},
+		Model: request.Model, ProviderID: request.ProviderID,
+	}, nil
+}
+
+func (a *recordingFailingAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	a.request = request
 	return nil, a.err
 }
 

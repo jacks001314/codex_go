@@ -32,9 +32,9 @@ func NewPlanImplementationView(config PlanImplementationConfig) SelectionView {
 	} else if strings.TrimSpace(config.PlanMarkdown) == "" {
 		clearDisabled = PlanImplementationNoPlanBlock
 	}
-	clearDescription := "Fresh thread with this plan."
+	clearDescription := "Fresh thread with this plan"
 	if strings.TrimSpace(config.ClearContextUsageLabel) != "" {
-		clearDescription = "Fresh thread. Context: " + strings.TrimSpace(config.ClearContextUsageLabel) + "."
+		clearDescription = "Start a fresh thread (current context: " + strings.TrimSpace(config.ClearContextUsageLabel) + ")"
 	}
 	return SelectionView{
 		ViewID:      PlanImplementationViewID,
@@ -45,7 +45,7 @@ func NewPlanImplementationView(config PlanImplementationConfig) SelectionView {
 			{
 				ID:              "implement",
 				Name:            "Yes, implement this plan",
-				Description:     "Switch to Default and start coding.",
+				Description:     "Switch to Default and start coding",
 				Disabled:        implementDisabled != "",
 				DisabledReason:  implementDisabled,
 				Action:          PlanImplementationActionImplement,
@@ -63,7 +63,7 @@ func NewPlanImplementationView(config PlanImplementationConfig) SelectionView {
 			{
 				ID:              "stay",
 				Name:            "No, stay in Plan mode",
-				Description:     "Continue planning with the model.",
+				Description:     "Continue planning with the model",
 				Action:          PlanImplementationActionStay,
 				DismissOnSelect: true,
 			},

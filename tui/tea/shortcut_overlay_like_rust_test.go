@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	codextui "codex_go/tui"
+	agentsoverview "codex_go/tui/agents_overview"
 	"codex_go/tui/keymsg"
 )
 
@@ -59,6 +60,23 @@ func TestShortcutOverlayLikeRust(t *testing.T) {
 	}
 	if got := model.composer.Value(); got != "x" {
 		t.Fatalf("dismissing key should still reach the composer, got %q", got)
+	}
+}
+
+func TestShortcutOverlayShowsAvailableAgentsNavigationLikeRust(t *testing.T) {
+	model := NewModel(codextui.NewState(nil), Options{
+		Width:  120,
+		Height: 40,
+		OnAgentsOverviewRefresh: func(string) ([]agentsoverview.Row, error) {
+			return nil, nil
+		},
+	})
+	model.localDaemonSession = true
+	model.Update(keyRunes('?'))
+
+	view := plainView(model.viewString())
+	if !strings.Contains(view, PlainKey(keymsg.KeyLeft).Label()+"              Agents (empty prompt)") {
+		t.Fatalf("shortcut overlay omitted available agents navigation:\n%s", view)
 	}
 }
 

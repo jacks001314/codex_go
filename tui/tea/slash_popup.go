@@ -133,7 +133,20 @@ func (m *Model) slashPopupRows() int {
 	if len(m.slashPopup.Items) == 0 {
 		return 1 // "no matches"
 	}
-	return min(len(m.slashPopup.Items), slashPopupMaxRows)
+	return len(m.slashPopupRenderedLines())
+}
+
+func (m *Model) slashPopupMeasuredRows() int {
+	if m == nil || !m.slashPopup.Active || len(m.slashPopup.Items) == 0 {
+		return 0
+	}
+	return bottompane.MeasureGenericRowsHeight(
+		m.slashPopupDisplayRows(),
+		m.slashPopupScrollState(),
+		slashPopupMaxRows,
+		firstPositive(m.width, defaultWidth),
+		slashPopupColumnWidth,
+	)
 }
 
 func slashPopupQuery(text string) (string, bool) {
@@ -527,24 +540,88 @@ func (m *Model) renderSlashPopup() string {
 	if m == nil || !m.slashPopup.Active {
 		return ""
 	}
-	width := firstPositive(m.width, defaultWidth)
 	if len(m.slashPopup.Items) == 0 {
 		return lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("  no matches")
 	}
-	visible := popupVisibleRange(len(m.slashPopup.Items), m.slashPopup.Selected, m.slashPopup.ScrollTop, slashPopupMaxRows)
-	// Rust renders the popup with ColumnWidthMode::AutoAllRows so scrolling does
-	// not shift the description column (bottom_pane/command_popup.rs:27-31 and
-	// selection_popup_common.rs:155-170).
-	nameWidth := slashPopupNameWidth(m.slashPopup.Items, width)
-
-	lines := []string{}
-	for idx := visible.start; idx < visible.end; idx++ {
-		item := m.slashPopup.Items[idx]
-		selected := idx == m.slashPopup.Selected
-		line := slashPopupRenderLine(item, selected, nameWidth, width)
-		lines = append(lines, line)
-	}
+	lines := m.slashPopupRenderedLines()
 	return lipgloss.JoinVertical(lipgloss.Left, lines...)
+}
+
+func (m *Model) slashPopupRenderedLines() []string {
+	if m == nil || !m.slashPopup.Active || len(m.slashPopup.Items) == 0 {
+		return nil
+	}
+	width := firstPositive(m.width, defaultWidth)
+	lines := bottompane.RenderGenericRows(
+		m.slashPopupDisplayRows(),
+		m.slashPopupScrollState(),
+		slashPopupMaxRows,
+		"no matches",
+		width,
+		slashPopupColumnWidth,
+	)
+	if budget := m.slashPopupVisualRowBudget(); len(lines) > budget {
+		lines = lines[:budget]
+	}
+	return lines
+}
+
+// slashPopupVisualRowBudget returns the actual popup paint area left above the
+// composer stack. Rust's row renderer clips at that area; letting an over-tall
+// string reach the terminal instead scrolls away the selected first rows.
+func (m *Model) slashPopupVisualRowBudget() int {
+	if m == nil || m.height <= 0 {
+		return slashPopupMaxRows
+	}
+	reserved := 1 // ChatWidget's inset above the entire bottom pane.
+	if bottom := m.renderBottomPane(); bottom != "" {
+		reserved += sectionHeight(bottom)
+	}
+	if working := m.renderWorkingIndicator(); working != "" {
+		reserved += sectionHeight(working)
+	}
+	if hook := m.renderHookStatus(m.currentTime()); hook != "" && !m.statusRowVisible() {
+		reserved += sectionHeight(hook)
+	}
+	reserved += m.composerSectionRowsExceptVoice()
+	reserved += m.voiceStripRows(m.width)
+	reserved += m.statusLineSectionRows()
+	reserved += m.trailingBottomRowsExceptVoice()
+	budget := max(m.height-reserved, 1)
+	if m.ownedScreen {
+		// Rust's owned popup rectangle reuses the bottom-pane inset row as its
+		// first paint row and allocates one more row before the composer; the
+		// terminal-transcript layout keeps both rows separate.
+		budget += 2
+	}
+	return budget
+}
+
+var slashPopupColumnWidth = bottompane.NewColumnWidthConfig(bottompane.ColumnWidthAutoAllRows, nil).WithFullWidthSelection()
+
+func (m *Model) slashPopupScrollState() bottompane.ScrollState {
+	return bottompane.ScrollState{
+		SelectedIdx:  m.slashPopup.Selected,
+		ScrollTop:    m.slashPopup.ScrollTop,
+		HasSelection: m.slashPopup.Selected >= 0,
+	}
+}
+
+func (m *Model) slashPopupDisplayRows() []bottompane.GenericDisplayRow {
+	rows := make([]bottompane.GenericDisplayRow, 0, len(m.slashPopup.Items))
+	for index, item := range m.slashPopup.Items {
+		row := bottompane.GenericDisplayRow{
+			Name:        "/" + item.Name,
+			NamePrefix:  codextui.SelectionPrefix(index == m.slashPopup.Selected && !item.Unavailable),
+			Description: item.Description,
+			IsDisabled:  item.Unavailable,
+		}
+		if item.Unavailable {
+			row.DisabledReason = firstNonEmpty(item.DisabledReason, slashPopupDisabledReasonSideConversation)
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 type slashPopupRange struct {

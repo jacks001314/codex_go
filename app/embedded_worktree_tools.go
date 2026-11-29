@@ -1,11 +1,17 @@
 package app
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
+	"codex_go/appserver"
 	"codex_go/auth"
 	"codex_go/cli"
 	"codex_go/config"
@@ -15,28 +21,81 @@ import (
 
 // Rust parity: codex-rs/tui/src/app_server_session.rs (#50148).
 //
-// The embedded TUI runs its app server in process, so its turns never pass
-// through an AppServerSession request handle. It still hosts the managed
-// worktree MCP service: the service talks to the in-process router and its
-// config is merged into every turn's overrides.
+// The embedded TUI runs its app server in process, so it hosts the same full
+// codex_tui MCP service locally and merges its config into every turn.
 
-// embeddedWorktreeMCPHost is the worktree MCP service of the running embedded
+// embeddedWorktreeMCPHost is the codex_tui MCP service of the running embedded
 // TUI. One process hosts one interactive session, and the turn builder reads
 // this host when it assembles the per-turn configuration overrides.
 var embeddedWorktreeMCPHost atomic.Pointer[taskToolsMCPHost]
 
-// startEmbeddedWorktreeMCPHost builds and starts the worktree-only MCP server,
+// startEmbeddedWorktreeMCPHost builds and starts the embedded codex_tui server,
 // or returns nil when the session must not advertise the tools.
 func startEmbeddedWorktreeMCPHost(root *cli.RootOptions, state *codextui.State, store *session.Store) *taskToolsMCPHost {
 	tools := interactiveEmbeddedWorktreeTools(root, state, store)
 	if tools == nil {
 		return nil
 	}
-	server, err := startManagedWorktreeMCPServer(tools)
+	router := appserver.NewDefaultRuntimeRouter(store, auth.DefaultCodexHome())
+	template := interactiveLocalThreadStartParams(root, state)
+	host := &taskToolsMCPHost{worktrees: tools, closeRuntime: func() { _ = router.Close() }}
+	connection := &taskToolsMCPConnection{
+		template: template,
+		execute: func(ctx context.Context, params appserver.DynamicToolCallParams) appserver.DynamicToolCallResponse {
+			return ExecuteDynamicTool(ctx, nil, params, DynamicToolOptions{
+				ThreadStartParams: template,
+				Request:           embeddedDynamicToolRequest(router),
+			})
+		},
+	}
+	server, err := startTaskToolsMCPServer(connection, tools)
 	if err != nil {
+		_ = router.Close()
 		return nil
 	}
-	return &taskToolsMCPHost{server: server, worktrees: tools}
+	host.server = server
+	return host
+}
+
+func embeddedDynamicToolRequest(router *appserver.RuntimeRouter) func(context.Context, appserver.Method, any, any) error {
+	return func(ctx context.Context, method appserver.Method, params any, target any) error {
+		if router == nil {
+			return errors.New("embedded task-tools app server is unavailable")
+		}
+		encoded, err := json.Marshal(params)
+		if err != nil {
+			return fmt.Errorf("encode %s params: %w", method, err)
+		}
+		response := router.HandleContext(ctx, &appserver.Request{
+			JSONRPC: "2.0",
+			ID:      appserver.IntID(1),
+			Method:  method,
+			Params:  encoded,
+		})
+		if response.Error != nil {
+			return errors.New(response.Error.Message)
+		}
+		if target == nil || response.Result == nil {
+			return nil
+		}
+		destination := reflect.ValueOf(target)
+		if destination.Kind() != reflect.Pointer || destination.IsNil() {
+			return errors.New("embedded task-tools response target must be a non-nil pointer")
+		}
+		result := reflect.ValueOf(response.Result)
+		if result.IsValid() && result.Type().AssignableTo(destination.Elem().Type()) {
+			destination.Elem().Set(result)
+			return nil
+		}
+		encodedResult, err := json.Marshal(response.Result)
+		if err != nil {
+			return fmt.Errorf("encode %s result: %w", method, err)
+		}
+		if err := json.Unmarshal(encodedResult, target); err != nil {
+			return fmt.Errorf("decode %s result: %w", method, err)
+		}
+		return nil
+	}
 }
 
 // installEmbeddedWorktreeMCPHost publishes the host for the session's turns and

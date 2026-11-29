@@ -65,8 +65,8 @@ func TestAdditionalContextToolOutputProvenanceLikeRust(t *testing.T) {
 			t.Fatalf("replayed %s = %#v, want %#v", key, replayedItem[key], modelItem[key])
 		}
 	}
-	if _, present := replayedItem["id"]; present {
-		t.Fatalf("replayed payload added an id: %#v", replayedItem)
+	if replayedItem["id"] != items[0].ID {
+		t.Fatalf("replayed stable id = %#v, want %q: %#v", replayedItem["id"], items[0].ID, replayedItem)
 	}
 
 	home := t.TempDir()

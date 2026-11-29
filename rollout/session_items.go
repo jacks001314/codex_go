@@ -54,6 +54,7 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 	}
 	for i := range items {
 		if recorder.IsPaginated() {
+			var deferredModelResponse *Line
 			// Additional-context tool outputs keep their ResponseItem shape and
 			// provenance instead of being rewritten as DynamicToolCall items.
 			if payload, metadata, ok := additionalContextToolOutputRolloutItem(&items[i]); ok {
@@ -138,9 +139,22 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 					ItemID:       items[i].ID,
 					TurnID:       sessionItemTurnID(&items[i], i),
 				}
-				if err := recorder.AppendLine(line); err != nil {
+				if (assistantMessageSessionItem(&items[i]) || reasoningSessionItem(&items[i])) && !responseOnlySessionItem(&items[i]) {
+					// Rust records the display-facing AgentMessage or Reasoning
+					// completion before committing the same item to model-visible
+					// history.
+					deferredModelResponse = &line
+				} else if err := recorder.AppendLine(line); err != nil {
 					return fmt.Errorf("append paginated response item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
 				}
+			}
+			if responseOnlySessionItem(&items[i]) {
+				if deferredModelResponse != nil {
+					if err := recorder.AppendLine(*deferredModelResponse); err != nil {
+						return fmt.Errorf("append paginated response item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
+					}
+				}
+				continue
 			}
 			raw, turnID, err := CoreTurnItemJSONFromSessionItem(&items[i])
 			if err != nil {
@@ -166,6 +180,11 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 			if err := recorder.AppendItemCompleted(raw, turnID, startedAt, completedAt); err != nil {
 				return fmt.Errorf("append paginated completed item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
 			}
+			if deferredModelResponse != nil {
+				if err := recorder.AppendLine(*deferredModelResponse); err != nil {
+					return fmt.Errorf("append paginated response item %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
+				}
+			}
 			continue
 		}
 		item := ItemFromSessionItem(&items[i])
@@ -185,6 +204,28 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 		}
 	}
 	return nil
+}
+
+func assistantMessageSessionItem(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Role))
+	itemType := strings.ToLower(strings.TrimSpace(item.Type))
+	return itemType == "agent_message" || itemType == "assistant_message" ||
+		(role == "assistant" && (itemType == "" || itemType == "message"))
+}
+
+func reasoningSessionItem(item *session.Item) bool {
+	return item != nil && strings.EqualFold(strings.TrimSpace(item.Type), "reasoning")
+}
+
+func responseOnlySessionItem(item *session.Item) bool {
+	if item == nil || item.Metadata == nil {
+		return false
+	}
+	value, _ := item.Metadata["responseOnly"].(bool)
+	return value
 }
 
 // modelVisibleResponseItemRolloutPayload renders the Responses API payload of a
@@ -825,16 +866,22 @@ func LatestPersistedOwnedThreadSettingsApplied(threadID string, lines []Line) (T
 			continue
 		}
 		return ThreadSettingsApplied{
-			ApprovalPolicy:          snapshot.ApprovalPolicy,
-			ApprovalsReviewer:       snapshot.ApprovalsReviewer,
-			PermissionProfile:       snapshot.PermissionProfile,
-			ActivePermissionProfile: snapshot.ActivePermissionProfile,
-			CWD:                     snapshot.CWD,
-			ServiceTier:             cloneStringPtr(snapshot.ServiceTier),
-			ReasoningSummary:        cloneStringPtr(snapshot.ReasoningSummary),
-			Personality:             cloneStringPtr(snapshot.Personality),
-			CollaborationMode:       snapshot.CollaborationMode,
-			RuntimeWorkspaceRoots:   snapshot.RuntimeWorkspaceRoots,
+			Model:                      snapshot.Model,
+			ModelProviderID:            snapshot.ModelProviderID,
+			ApprovalPolicy:             snapshot.ApprovalPolicy,
+			ApprovalsReviewer:          snapshot.ApprovalsReviewer,
+			RequestedApprovalsReviewer: cloneStringPtr(snapshot.RequestedApprovalsReviewer),
+			PermissionProfile:          snapshot.PermissionProfile,
+			ActivePermissionProfile:    snapshot.ActivePermissionProfile,
+			CWD:                        snapshot.CWD,
+			ServiceTier:                cloneStringPtr(snapshot.ServiceTier),
+			ReasoningEffort:            cloneStringPtr(snapshot.ReasoningEffort),
+			ReasoningSummary:           cloneStringPtr(snapshot.ReasoningSummary),
+			Personality:                cloneStringPtr(snapshot.Personality),
+			CollaborationMode:          snapshot.CollaborationMode,
+			RuntimeWorkspaceRoots:      snapshot.RuntimeWorkspaceRoots,
+			DisabledPluginIDs:          snapshot.DisabledPluginIDs,
+			GuardianRetention:          snapshot.GuardianRetention.Clone(),
 		}, true
 	}
 	return ThreadSettingsApplied{}, false
@@ -1055,6 +1102,8 @@ func activePermissionProfileFromTurnContext(raw json.RawMessage) json.RawMessage
 }
 
 type persistedThreadSettingsEvent struct {
+	Model                      string
+	ModelProviderID            string
 	ThreadID                   string
 	CWD                        string
 	RuntimeWorkspaceRoots      *[]string
@@ -1064,10 +1113,12 @@ type persistedThreadSettingsEvent struct {
 	PermissionProfile          json.RawMessage
 	ActivePermissionProfile    json.RawMessage
 	ServiceTier                *string
+	ReasoningEffort            *string
 	ReasoningSummary           *string
 	Personality                *string
 	CollaborationMode          json.RawMessage
 	GuardianRetention          *retainedctx.GuardianRetentionPolicy
+	DisabledPluginIDs          *[]string
 }
 
 func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettingsEvent, bool) {
@@ -1075,6 +1126,8 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 		Type           string `json:"type"`
 		ThreadID       string `json:"thread_id"`
 		ThreadSettings struct {
+			Model                      string                               `json:"model"`
+			ModelProviderID            string                               `json:"model_provider_id"`
 			ApprovalPolicy             string                               `json:"approval_policy"`
 			ApprovalsReviewer          string                               `json:"approvals_reviewer"`
 			RequestedApprovalsReviewer *string                              `json:"requested_approvals_reviewer"`
@@ -1082,11 +1135,13 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 			ActivePermissionProfile    json.RawMessage                      `json:"active_permission_profile"`
 			CWD                        string                               `json:"cwd"`
 			ServiceTier                *string                              `json:"service_tier"`
+			ReasoningEffort            *string                              `json:"reasoning_effort"`
 			ReasoningSummary           *string                              `json:"reasoning_summary"`
 			Personality                *string                              `json:"personality"`
 			CollaborationMode          json.RawMessage                      `json:"collaboration_mode"`
 			RuntimeWorkspaceRoots      *[]string                            `json:"runtime_workspace_roots"`
 			GuardianRetention          *retainedctx.GuardianRetentionPolicy `json:"guardian_retention"`
+			DisabledPluginIDs          *[]string                            `json:"disabled_plugin_ids"`
 		} `json:"thread_settings"`
 	}
 	if len(raw) == 0 {
@@ -1100,7 +1155,14 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 		copied := append([]string{}, (*event.ThreadSettings.RuntimeWorkspaceRoots)...)
 		roots = &copied
 	}
+	var disabledPluginIDs *[]string
+	if event.ThreadSettings.DisabledPluginIDs != nil {
+		copied := append([]string{}, (*event.ThreadSettings.DisabledPluginIDs)...)
+		disabledPluginIDs = &copied
+	}
 	return persistedThreadSettingsEvent{
+		Model:                      strings.TrimSpace(event.ThreadSettings.Model),
+		ModelProviderID:            strings.TrimSpace(event.ThreadSettings.ModelProviderID),
 		ThreadID:                   strings.TrimSpace(event.ThreadID),
 		CWD:                        strings.TrimSpace(event.ThreadSettings.CWD),
 		RuntimeWorkspaceRoots:      roots,
@@ -1110,10 +1172,12 @@ func threadSettingsSnapshotFromEvent(raw json.RawMessage) (persistedThreadSettin
 		PermissionProfile:          cloneRawJSON(event.ThreadSettings.PermissionProfile),
 		ActivePermissionProfile:    cloneRawJSON(event.ThreadSettings.ActivePermissionProfile),
 		ServiceTier:                cloneTrimmedStringPtr(event.ThreadSettings.ServiceTier),
+		ReasoningEffort:            cloneTrimmedStringPtr(event.ThreadSettings.ReasoningEffort),
 		ReasoningSummary:           cloneTrimmedStringPtr(event.ThreadSettings.ReasoningSummary),
 		Personality:                cloneTrimmedStringPtr(event.ThreadSettings.Personality),
 		CollaborationMode:          cloneRawJSON(event.ThreadSettings.CollaborationMode),
 		GuardianRetention:          event.ThreadSettings.GuardianRetention.Clone(),
+		DisabledPluginIDs:          disabledPluginIDs,
 	}, true
 }
 

@@ -59,7 +59,11 @@ func (m *Model) welcomeBlossomEligible() bool {
 	if m == nil {
 		return false
 	}
-	if !m.fullscreenTranscript || !m.animationsEnabled || !m.effects.Welcome {
+	// Rust's empty-state animation belongs to the owned fullscreen surface.
+	// Terminal transcript mode (--no-alt-screen) appends stable rows to the
+	// user's scrollback and must not repaint a blossom into that retained
+	// history.
+	if !m.ownedScreen || !m.fullscreenTranscript || !m.animationsEnabled || !m.effects.Welcome {
 		return false
 	}
 	if m.welcomeBlossom.dismissed {

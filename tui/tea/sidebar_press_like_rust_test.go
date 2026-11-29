@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	bubbletea "charm.land/bubbletea/v2"
+	codextui "codex_go/tui"
 	mousemsg "codex_go/tui/mousemsg"
 )
 
@@ -99,6 +100,58 @@ func TestSidebarTabActivationRequiresMatchingPressAndReleaseLikeRust(t *testing.
 	}
 	if model.sidebarPress != nil {
 		t.Fatal("matching click kept the captured press")
+	}
+}
+
+// Rust b420c7ca54: some terminals report focus gained between the two halves
+// of one click. The top-level event route must keep App::sidebar_press so the
+// release on a tab's close target can still open the discard confirmation.
+func TestSidebarCloseClickSurvivesTerminalFocusGainLikeRust(t *testing.T) {
+	model, side := newWorkspacePaneModel(t)
+	model.registerSidebarTab(side)
+	side.SideMessages = []codextui.Message{{Role: codextui.RoleUser, Text: "draft a plan"}}
+	_ = model.viewString()
+
+	left, _, _, ok := model.sidePaneLayout(model.width)
+	if !ok {
+		t.Fatal("split layout unavailable")
+	}
+	window := model.sidebarTabStripWindowWidth(model.sidebarTabStripWidth())
+	closeColumn := left + sideWorkspaceDividerWidth + window.tabWidth - 2
+	press := mousemsg.MouseMsg{
+		Action: mousemsg.MouseActionPress,
+		Button: mousemsg.MouseButtonLeft,
+		X:      closeColumn,
+		Y:      model.sidebarTabStripTop,
+	}
+	release := press
+	release.Action = mousemsg.MouseActionRelease
+
+	updated, cmd := model.Update(press)
+	model = updated.(*Model)
+	runTeaCmd(t, model, cmd)
+	if model.sidebarPress == nil {
+		t.Fatal("mouse press did not capture the sidebar close target")
+	}
+
+	updated, cmd = model.Update(bubbletea.FocusMsg{})
+	model = updated.(*Model)
+	runTeaCmd(t, model, cmd)
+	if model.sidebarPress == nil {
+		t.Fatal("terminal focus gain cleared the captured sidebar press")
+	}
+
+	updated, cmd = model.Update(release)
+	model = updated.(*Model)
+	runTeaCmd(t, model, cmd)
+	if model.sidebarPress != nil {
+		t.Fatal("mouse release kept the captured sidebar press")
+	}
+	if model.modal == nil || model.modal.id != sideTabCloseModalID {
+		t.Fatalf("release after focus gain did not open the close confirmation: %#v", model.modal)
+	}
+	if model.pendingSideTabCloseThreadID != side.SideThreadID {
+		t.Fatalf("pending close target = %q, want %q", model.pendingSideTabCloseThreadID, side.SideThreadID)
 	}
 }
 

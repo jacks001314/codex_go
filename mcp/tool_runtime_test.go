@@ -281,6 +281,29 @@ func TestRuntimeToolsFromStatusesMatchesRustMCPInventory(t *testing.T) {
 	}
 }
 
+func TestRuntimeToolsFromStatusesAddsNodeReplNamespaceDescriptionLikeRust(t *testing.T) {
+	statuses := []MCPServerStatus{{
+		Name:  "node_repl",
+		State: MCPServerReady,
+		Tools: []MCPToolInfo{
+			{Name: "js"},
+			{Name: "js_reset"},
+			{Name: "js_add_node_module_dir"},
+			{Name: "turn_ended"},
+		},
+	}}
+
+	tools := RuntimeToolsFromStatuses(statuses)
+	if len(tools) != len(statuses[0].Tools) {
+		t.Fatalf("tools = %#v, want %d node_repl tools", tools, len(statuses[0].Tools))
+	}
+	for _, runtimeTool := range tools {
+		if runtimeTool.NamespaceDescription != NodeReplNamespaceDescription {
+			t.Errorf("%s namespace description = %q, want %q", runtimeTool.Tool.Name, runtimeTool.NamespaceDescription, NodeReplNamespaceDescription)
+		}
+	}
+}
+
 func TestRuntimeToolNamespaceDescriptionPreservedInCatalogPublishLikeRust(t *testing.T) {
 	// Rust #38623 keeps MCP namespace descriptions when publishing tool
 	// definitions to the process-scoped catalog cache so lazily started

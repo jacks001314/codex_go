@@ -116,6 +116,18 @@ type sidebarDocumentTab struct {
 	// AwaitingOpen marks a model request this backend cannot permission-check
 	// itself (Rust State::AwaitingOpen), so the pane asks before reading it.
 	AwaitingOpen bool
+	// Diff marks the synthetic read-only document used by /diff. DiffPending is
+	// the only asynchronous request allowed to replace its content.
+	Diff        bool
+	DiffPending uint64
+	DiffThread  string
+	DiffCWD     string
+	// DiffPinnedBottom preserves the last hunk when refresh adds its footer or
+	// the replacement patch grows.
+	DiffPinnedBottom bool
+	diffChunks       []sidebarDiffChunk
+	diffLines        int
+	diffCache        sidebarDiffChunkCache
 
 	renderWidth int
 	renderLines []string
@@ -456,7 +468,7 @@ func sidebarDocumentWebLinkSpans(lines []string) []sidebarDocumentWebLinkSpan {
 // carries, in document order (Rust `document_links`). Source previews have no
 // reader links, so they select nothing.
 func (m *Model) sidebarDocumentLinks(tab *sidebarDocumentTab) []markdown.SidebarFileLink {
-	if tab == nil || tab.Loading || tab.View.Err != "" || tab.View.Code || tab.View.Image != nil {
+	if tab == nil || tab.Diff || tab.Loading || tab.View.Err != "" || tab.View.Code || tab.View.Image != nil {
 		return nil
 	}
 	return markdown.SidebarFileLinks(tab.View.Text)
@@ -467,7 +479,7 @@ func (m *Model) sidebarDocumentLinks(tab *sidebarDocumentTab) []markdown.Sidebar
 // spans. The local search walks forward because the renderer paints the label
 // and then the resolved destination.
 func (m *Model) sidebarDocumentLinkTargets(tab *sidebarDocumentTab) []sidebarDocumentLinkTarget {
-	if tab == nil {
+	if tab == nil || tab.Diff {
 		return nil
 	}
 	lines := m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth())
@@ -574,7 +586,7 @@ func (m *Model) sidebarDocumentPointerRow(tab *sidebarDocumentTab, y int, height
 		return 0, false
 	}
 	row := tab.Scroll + (y - 1)
-	if row < 0 || row >= len(m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth())) {
+	if row < 0 || row >= m.sidebarDocumentLineCount(tab, m.sidebarDocumentBodyWidth()) {
 		return 0, false
 	}
 	return row, true
@@ -898,11 +910,17 @@ func (m *Model) updateSidebarDocumentKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd
 		return true, nil
 	case "jump_top":
 		tab.Scroll = 0
+		if tab.Diff {
+			tab.DiffPinnedBottom = false
+		}
 		tab.readScroll = 0
 		m.refreshTranscript()
 		return true, nil
 	case "jump_bottom":
 		tab.Scroll = m.sidebarDocumentMaxScroll(tab)
+		if tab.Diff {
+			tab.DiffPinnedBottom = true
+		}
 		tab.readScroll = tab.Scroll
 		m.refreshTranscript()
 		return true, nil
@@ -958,6 +976,9 @@ func (m *Model) scrollSidebarDocument(tab *sidebarDocumentTab, delta int) {
 		return
 	}
 	tab.Scroll = clampModalInt(tab.Scroll+delta, 0, m.sidebarDocumentMaxScroll(tab))
+	if tab.Diff {
+		tab.DiffPinnedBottom = tab.Scroll >= m.sidebarDocumentMaxScroll(tab)
+	}
 	tab.readScroll = tab.Scroll
 	m.refreshTranscript()
 }
@@ -966,8 +987,14 @@ func (m *Model) sidebarDocumentMaxScroll(tab *sidebarDocumentTab) int {
 	if m == nil || tab == nil {
 		return 0
 	}
-	lines := m.sidebarDocumentLines(tab, m.sidebarDocumentBodyWidth())
-	return max(len(lines)-m.sidebarDocumentViewportHeight(), 0)
+	return max(m.sidebarDocumentLineCount(tab, m.sidebarDocumentBodyWidth())-m.sidebarDocumentViewportHeight(), 0)
+}
+
+func (m *Model) sidebarDocumentLineCount(tab *sidebarDocumentTab, width int) int {
+	if tab != nil && tab.Diff && !tab.Loading {
+		return max(tab.diffLines, 1)
+	}
+	return len(m.sidebarDocumentLines(tab, width))
 }
 
 // sidebarDocumentBodyWidth is the preview's text column count inside the pane.
@@ -1001,6 +1028,11 @@ func (m *Model) buildSidebarDocumentLines(tab *sidebarDocumentTab, width int) []
 	}
 	if view.Err != "" {
 		return sidebarDocumentOpenErrorLines(tab, view, width)
+	}
+	if tab.Diff {
+		// Diff rows are addressed through diffLine so a generic document helper
+		// cannot accidentally materialize a large off-screen patch.
+		return nil
 	}
 	if view.Image != nil {
 		return []string{view.Image.Label}
@@ -1253,6 +1285,9 @@ func (m *Model) sidebarDocumentTitle(tab *sidebarDocumentTab, width int) string 
 	if tab == nil || width <= 0 {
 		return ""
 	}
+	if tab.Diff {
+		return codextui.TruncateToWidth("Diff", width)
+	}
 	documents := m.sidebarDocumentsFor(tab.Parent)
 	path := tab.Path
 	parts := splitSidebarDocumentPath(path)
@@ -1332,6 +1367,9 @@ func (m *Model) renderSidebarDocument(width int, height int) string {
 		return m.renderSidebarDocumentPath(rows, width, height, tab)
 	}
 	footerRows := m.sidebarDocumentFooterRows(width, height, tab)
+	if tab.Diff && tab.DiffPending != 0 && !tab.Loading && height > len(footerRows)+1 {
+		footerRows = append([]string{m.sidebarDocumentDimText("Refreshing…")}, footerRows...)
+	}
 	contentHeight := max(height-1-len(footerRows), 0)
 	bodyWidth := max(width-2, 1)
 	if tab.AwaitingOpen {
@@ -1352,8 +1390,11 @@ func (m *Model) renderSidebarDocument(width int, height int) string {
 		}
 		return strings.Join(rows, "\n")
 	}
-	lines := m.sidebarDocumentLines(tab, bodyWidth)
-	tab.Scroll = clampModalInt(tab.Scroll, 0, max(len(lines)-contentHeight, 0))
+	lineCount := m.sidebarDocumentLineCount(tab, bodyWidth)
+	if tab.Diff && tab.DiffPinnedBottom {
+		tab.Scroll = max(lineCount-contentHeight, 0)
+	}
+	tab.Scroll = clampModalInt(tab.Scroll, 0, max(lineCount-contentHeight, 0))
 	targetRow := -1
 	targetColumn := -1
 	if tab.View.Target != nil && !tab.TargetCleared {
@@ -1375,10 +1416,21 @@ func (m *Model) renderSidebarDocument(width int, height int) string {
 		matchRow = match
 	}
 	atTop := tab.Scroll <= 0
-	atBottom := tab.Scroll+contentHeight >= len(lines)
-	for index := 0; index < contentHeight && tab.Scroll+index < len(lines); index++ {
+	atBottom := tab.Scroll+contentHeight >= lineCount
+	if tab.Diff && tab.DiffPending == 0 {
+		tab.DiffPinnedBottom = atBottom
+	}
+	for index := 0; index < contentHeight && tab.Scroll+index < lineCount; index++ {
 		row := tab.Scroll + index
-		line := lines[row]
+		line := ""
+		if tab.Diff && !tab.Loading {
+			line = tab.diffLine(row)
+		} else {
+			lines := m.sidebarDocumentLines(tab, bodyWidth)
+			if row < len(lines) {
+				line = lines[row]
+			}
+		}
 		if row == hoverRow {
 			line = boldSidebarDocumentLink(line, hoverPath)
 		}

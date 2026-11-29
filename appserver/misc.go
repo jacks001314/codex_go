@@ -344,7 +344,7 @@ func (s *MiscService) FuzzyFileSearch(ctx context.Context, params *FuzzyFileSear
 	if len(roots) == 0 {
 		return &FuzzyFileSearchResponse{Files: []filesearch.FileMatch{}}, nil
 	}
-	results, err := filesearch.Run(searchCtx, params.Query, roots, filesearch.Options{Limit: fuzzyFileSearchMatchLimit, ComputeIndices: true, IncludeHidden: true})
+	results, err := filesearch.Run(searchCtx, params.Query, roots, filesearch.Options{Limit: fuzzyFileSearchMatchLimit, IndexUnit: filesearch.IndexUnitGrapheme, IncludeHidden: true})
 	if err != nil {
 		if tokenScoped && errors.Is(err, context.Canceled) {
 			return &FuzzyFileSearchResponse{Files: []filesearch.FileMatch{}}, nil
@@ -452,7 +452,7 @@ func (s *MiscService) FuzzyFileSearchSessionUpdate(ctx context.Context, params *
 		notify := s.finishFuzzyFileSearchSessionUpdate(sessionID, session, generation, cancel)
 		return &FuzzyFileSearchSessionUpdateResponse{Files: []filesearch.FileMatch{}, Notify: notify, SessionID: sessionID, Query: params.Query}, nil
 	}
-	results, err := filesearch.Run(searchCtx, params.Query, roots, filesearch.Options{Limit: fuzzyFileSearchMatchLimit, ComputeIndices: true, IncludeHidden: true})
+	results, err := filesearch.Run(searchCtx, params.Query, roots, filesearch.Options{Limit: fuzzyFileSearchMatchLimit, IndexUnit: filesearch.IndexUnitGrapheme, IncludeHidden: true})
 	notify := s.finishFuzzyFileSearchSessionUpdate(sessionID, session, generation, cancel)
 	if err != nil {
 		if errors.Is(err, context.Canceled) && !notify {

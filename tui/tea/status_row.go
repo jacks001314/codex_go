@@ -47,16 +47,26 @@ func (m *Model) statusRowTickCmd() bubbletea.Cmd {
 }
 
 // statusRowFrameInterval reports Rust's frame cadence for the live status row.
+// A static row targets the next displayed-second boundary instead of waiting a
+// fixed second from the last redraw (#64256). The command chain still checks
+// once per second while the row is hidden or paused so a later task/resume can
+// restart without a separate scheduler owner.
 func (m *Model) statusRowFrameInterval() time.Duration {
 	if m == nil {
 		return statusRowStaticFrame
 	}
-	if m.statusRowVisible() && m.animationsEnabled {
-		// Rust #61731: bidi-sensitive headers skip the shimmer sweep, so the
-		// row only needs the one-second clock tick unless progress animates.
-		header := strings.TrimSpace(m.statusIndicatorState().Header)
-		if m.effects.Progress || (m.effects.Shimmer && !codextui.ContainsRTLOrArabicNumber(header)) {
-			return statusRowAnimatedFrame
+	if m.statusRowVisible() {
+		if m.animationsEnabled {
+			// Rust #61731: bidi-sensitive headers skip the shimmer sweep, so the
+			// row only needs the clock tick unless progress animates.
+			header := strings.TrimSpace(m.statusIndicatorState().Header)
+			if m.effects.Progress || (m.effects.Shimmer && !codextui.ContainsRTLOrArabicNumber(header)) {
+				return statusRowAnimatedFrame
+			}
+		}
+		if !m.statusTimer.Paused {
+			fraction := m.statusTimer.ElapsedAt(m.currentTime()) % statusRowStaticFrame
+			return statusRowStaticFrame - fraction
 		}
 	}
 	return statusRowStaticFrame

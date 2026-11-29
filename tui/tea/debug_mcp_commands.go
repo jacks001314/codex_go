@@ -220,6 +220,15 @@ func cloneMcpServerStatuses(values []historycell.McpServerStatus) []historycell.
 			Tools:             append([]string(nil), values[i].Tools...),
 			Resources:         append([]historycell.McpResource(nil), values[i].Resources...),
 			ResourceTemplates: append([]historycell.McpResourceTemplate(nil), values[i].ResourceTemplates...),
+			Disabled:          values[i].Disabled,
+			DisabledReason:    values[i].DisabledReason,
+			Command:           values[i].Command,
+			Args:              append([]string(nil), values[i].Args...),
+			Cwd:               values[i].Cwd,
+			URL:               values[i].URL,
+			Env:               append([]string(nil), values[i].Env...),
+			HTTPHeaders:       append([]string(nil), values[i].HTTPHeaders...),
+			EnvHTTPHeaders:    cloneStringMapTea(values[i].EnvHTTPHeaders),
 		}
 	}
 	return out

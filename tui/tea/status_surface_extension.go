@@ -26,6 +26,9 @@ func (m *Model) SetExtensionStatusLine(line *bottompane.StatusLine) {
 	} else {
 		copy := *line
 		m.statusLineExtension = &copy
+		// Rust cancels a native effort transition whenever extension content
+		// replaces the footer; it must not reappear if the provider later clears.
+		m.reasoningEffortTransition = nil
 	}
 	m.refreshTranscript()
 }

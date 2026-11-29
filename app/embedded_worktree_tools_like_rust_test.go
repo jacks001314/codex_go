@@ -18,11 +18,11 @@ import (
 	codextea "codex_go/tui/tea"
 )
 
-// Rust #50148: the embedded session hosts a worktree-only MCP service so the
-// in-process runner can call the managed worktree tools.
-func TestEmbeddedWorktreeMCPHostsOnlyWorktreeToolsLikeRust(t *testing.T) {
+// Current Rust starts DynamicToolMcpServer for an embedded session too: the
+// in-process runner sees the complete codex_tui task namespace plus worktrees.
+func TestEmbeddedMCPHostsTaskAndWorktreeToolsLikeRust(t *testing.T) {
 	service := &managedWorktreeTools{now: time.Now, operations: map[string]*managedWorktreeOperation{}}
-	server, err := startManagedWorktreeMCPServer(service)
+	server, err := startTaskToolsMCPServer(&taskToolsMCPConnection{}, service)
 	if err != nil {
 		t.Fatalf("startManagedWorktreeMCPServer: %v", err)
 	}
@@ -34,8 +34,8 @@ func TestEmbeddedWorktreeMCPHostsOnlyWorktreeToolsLikeRust(t *testing.T) {
 		t.Fatalf("worktree-only server config = %#v, want create_worktree", toolsConfig)
 	}
 	for _, taskTool := range []string{"create_thread", "send_message_to_thread", "fork_thread"} {
-		if _, ok := toolsConfig[taskTool]; ok {
-			t.Fatalf("worktree-only server config kept task tool %q", taskTool)
+		if _, ok := toolsConfig[taskTool]; !ok {
+			t.Fatalf("embedded server config is missing task tool %q", taskTool)
 		}
 	}
 
@@ -44,24 +44,42 @@ func TestEmbeddedWorktreeMCPHostsOnlyWorktreeToolsLikeRust(t *testing.T) {
 	for _, raw := range listed["result"].(map[string]any)["tools"].([]any) {
 		names[raw.(map[string]any)["name"].(string)] = true
 	}
-	if len(names) != 3 || !names["create_worktree"] || !names["get_worktree_creation_status"] || !names["list_worktrees"] {
-		t.Fatalf("worktree-only tools/list = %v, want the three managed worktree tools", names)
+	for _, want := range []string{"create_thread", "list_threads", "read_thread", "create_worktree", "get_worktree_creation_status", "list_worktrees"} {
+		if !names[want] {
+			t.Fatalf("embedded tools/list = %v, want %q", names, want)
+		}
 	}
+}
 
-	// Task tools stay on the dynamic-tools callback transport.
+func TestStartEmbeddedMCPCallsLocalTaskToolsLikeRust(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	store := newSessionStore()
+	state := codextui.NewState(nil)
+	state.CWD = t.TempDir()
+	threadID, err := interactiveStartLocalTUIThread(&cli.RootOptions{}, state, store)
+	if err != nil {
+		t.Fatalf("interactiveStartLocalTUIThread: %v", err)
+	}
+	state.SetThreadID(threadID)
+	host := startEmbeddedWorktreeMCPHost(&cli.RootOptions{}, state, store)
+	if host == nil {
+		t.Fatal("startEmbeddedWorktreeMCPHost returned nil")
+	}
+	defer host.close()
+	config := host.configValues()["mcp_servers."+DynamicToolNamespace].(map[string]any)
 	response := taskToolsMCPPost(t, config, map[string]any{
 		"jsonrpc": "2.0",
-		"id":      2,
+		"id":      1,
 		"method":  "tools/call",
 		"params": map[string]any{
-			"name":      "create_thread",
+			"name":      "list_threads",
 			"arguments": map[string]any{},
-			"_meta":     map[string]any{"threadId": "thread-a"},
+			"_meta":     map[string]any{"threadId": threadID},
 		},
 	})
-	errorPayload, ok := response["error"].(map[string]any)
-	if !ok || !strings.Contains(errorPayload["message"].(string), "unknown tool") {
-		t.Fatalf("task tool on the worktree-only server = %#v, want unknown tool", response)
+	result, ok := response["result"].(map[string]any)
+	if !ok || result["isError"] == true {
+		t.Fatalf("embedded list_threads = %#v, want a successful callable result", response)
 	}
 }
 
