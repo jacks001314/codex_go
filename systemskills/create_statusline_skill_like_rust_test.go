@@ -39,7 +39,16 @@ func TestCreateStatuslineSkillBundlesAuthoringAssetsLikeRust(t *testing.T) {
 		}
 	}
 	contract := read("references/statusline.d.ts")
-	for _, want := range []string{"export type Account =", "export type StatuslineState =", "export type UiTree ="} {
+	for _, want := range []string{
+		"export type Account =",
+		"export type StatuslineState =",
+		"export type UiTree =",
+		"export type BoxProps =",
+		"export type BadgeProps =",
+		"maxLines?: number",
+		`"type": "spacer"`,
+		`"type": "code"`,
+	} {
 		if !strings.Contains(contract, want) {
 			t.Fatalf("statusline.d.ts missing %q", want)
 		}

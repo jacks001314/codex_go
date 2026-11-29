@@ -51,9 +51,9 @@ func TestModelVT100TerminalSnapshotMainView(t *testing.T) {
 
 
 
-
+──────────────────────────────────────────────────────────────────────────────────
 › Ask Codex to do anything
-
+──────────────────────────────────────────────────────────────────────────────────
   gpt-5 high · <cwd>
   ? for shortcuts`)
 }

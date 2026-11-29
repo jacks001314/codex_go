@@ -328,6 +328,7 @@ func goTopLevelDirectoriesSnapshot() []string {
 		"skillprovider",
 		"stability",
 		"state",
+		"statsig",
 		"statuslineprovider",
 		"systemskills",
 		"tcptunnel",

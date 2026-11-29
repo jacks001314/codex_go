@@ -34,7 +34,7 @@ const (
 	UITreeMaxNodes = 256
 	// UITreeMaxTextBytes bounds the total UTF-8 content of string leaves.
 	UITreeMaxTextBytes = 16 * 1024
-	// UITreeMaxGap is the largest JavaScript-safe non-negative row gap.
+	// UITreeMaxGap is the largest JavaScript-safe non-negative row/column gap.
 	UITreeMaxGap uint64 = (1 << 53) - 1
 	// UITreeMaxLinkBytes bounds a terminal hyperlink destination.
 	UITreeMaxLinkBytes = 8 * 1024
@@ -50,6 +50,16 @@ const (
 	UINodeLink UINodeKind = "link"
 	// UINodeRow lays its children out horizontally.
 	UINodeRow UINodeKind = "row"
+	// UINodeCol lays its children out vertically.
+	UINodeCol UINodeKind = "col"
+	// UINodeBox selects row or column layout through its direction prop.
+	UINodeBox UINodeKind = "box"
+	// UINodeSpacer shares spare room on its parent's main axis.
+	UINodeSpacer UINodeKind = "spacer"
+	// UINodeBadge is a compact, single-line semantic label.
+	UINodeBadge UINodeKind = "badge"
+	// UINodeCode preserves whitespace and uses the inline-code surface.
+	UINodeCode UINodeKind = "code"
 	// UINodeBold applies the bold modifier to its children.
 	UINodeBold UINodeKind = "bold"
 	// UINodeItalic applies the italic modifier to its children.
@@ -103,6 +113,8 @@ type UINode struct {
 	Title      *string
 	Props      UITextProps
 	Background *UIColor
+	Direction  string
+	BadgeColor UIBadgeColor
 	// Justify groups adjacent bare strings into one item and positions the items
 	// along the row (Rust RowProps::justify). Nil keeps the authored gaps.
 	Justify  *UIRowJustify
@@ -237,7 +249,65 @@ func decodeUINode(data []byte) (*UINode, error) {
 			return nil, err
 		}
 		node.Children = children
-	case UINodeBold, UINodeItalic, UINodeUnderline:
+	case UINodeCol:
+		if !hasProps {
+			return nil, errors.New("ui col node missing props")
+		}
+		gap, err := decodeUIColProps(props)
+		if err != nil {
+			return nil, err
+		}
+		node.Gap = gap
+		children, err := decodeRequiredUIChildren(childrenRaw, hasChildren)
+		if err != nil {
+			return nil, err
+		}
+		node.Children = children
+	case UINodeBox:
+		if !hasProps {
+			return nil, errors.New("ui box node missing props")
+		}
+		direction, gap, background, wrap, justify, err := decodeUIBoxProps(props)
+		if err != nil {
+			return nil, err
+		}
+		node.Direction, node.Gap, node.Background, node.Wrap, node.Justify = direction, gap, background, wrap, justify
+		children, err := decodeRequiredUIChildren(childrenRaw, hasChildren)
+		if err != nil {
+			return nil, err
+		}
+		node.Children = children
+	case UINodeSpacer:
+		if hasProps {
+			return nil, errors.New("ui spacer node props must be absent")
+		}
+		if hasChildren {
+			children, err := decodeUIChildren(childrenRaw)
+			if err != nil || len(children) != 0 {
+				return nil, errors.New("ui spacer children must be absent or empty")
+			}
+		}
+	case UINodeBadge:
+		if err := rejectUnknownProps(props, "color"); err != nil {
+			return nil, err
+		}
+		node.BadgeColor = UIBadgeSecondary
+		if raw, ok := props["color"]; ok {
+			value, present, err := decodeUIStringToken(raw, "color")
+			if err != nil || !present {
+				return nil, errors.New("ui badge color must be a string")
+			}
+			node.BadgeColor, err = parseUIBadgeColor(value)
+			if err != nil {
+				return nil, err
+			}
+		}
+		children, err := decodeRequiredUIChildren(childrenRaw, hasChildren)
+		if err != nil || len(children) != 1 || children[0] == nil || children[0].Kind != UINodeString {
+			return nil, errors.New("ui badge children must contain exactly one string")
+		}
+		node.Children = children
+	case UINodeBold, UINodeItalic, UINodeUnderline, UINodeCode:
 		if hasProps {
 			return nil, fmt.Errorf("ui %s node props must be absent", kind)
 		}
@@ -270,7 +340,7 @@ func decodeUIProps(raw json.RawMessage) (map[string]json.RawMessage, error) {
 
 func decodeUITextProps(props map[string]json.RawMessage) (UITextProps, error) {
 	var out UITextProps
-	if err := rejectUnknownProps(props, "color", "weight", "italic", "underline"); err != nil {
+	if err := rejectUnknownProps(props, "color", "weight", "italic", "underline", "preserveWhitespace", "maxLines"); err != nil {
 		return out, err
 	}
 	if raw, ok := props["color"]; ok {
@@ -311,7 +381,89 @@ func decodeUITextProps(props map[string]json.RawMessage) (UITextProps, error) {
 		copied := value
 		*target = &copied
 	}
+	if raw, ok := props["preserveWhitespace"]; ok {
+		if err := json.Unmarshal(raw, &out.PreserveWhitespace); err != nil {
+			return out, errors.New("ui text prop \"preserveWhitespace\" must be a boolean")
+		}
+	}
+	if raw, ok := props["maxLines"]; ok {
+		value, err := decodeUIPositiveSafeInteger(raw, "maxLines")
+		if err != nil {
+			return out, err
+		}
+		out.MaxLines = &value
+	}
 	return out, nil
+}
+
+func decodeUIPositiveSafeInteger(raw json.RawMessage, name string) (uint64, error) {
+	value, err := decodeUISafeInteger(raw)
+	if err != nil || value == 0 {
+		return 0, fmt.Errorf("%s must be a positive safe integer", name)
+	}
+	return value, nil
+}
+
+func decodeUISafeInteger(raw json.RawMessage) (uint64, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return 0, err
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return 0, errors.New("value must be a non-negative integer")
+	}
+	parsed, err := strconv.ParseUint(number.String(), 10, 64)
+	if err != nil || parsed > UITreeMaxGap {
+		return 0, errors.New("value must be a non-negative JavaScript-safe integer")
+	}
+	return parsed, nil
+}
+
+func decodeUIColProps(props map[string]json.RawMessage) (uint64, error) {
+	if err := rejectUnknownProps(props, "gap"); err != nil {
+		return 0, err
+	}
+	raw, ok := props["gap"]
+	if !ok {
+		return 0, errors.New("ui col node missing props.gap")
+	}
+	return decodeUIRowGap(raw)
+}
+
+func decodeUIBoxProps(props map[string]json.RawMessage) (string, uint64, *UIColor, UIRowWrap, *UIRowJustify, error) {
+	// Keep an omitted direction empty so serialization preserves Rust's
+	// default-column form. Every non-row direction still lays out as a column.
+	direction := ""
+	if raw, ok := props["direction"]; ok {
+		value, present, err := decodeUIStringToken(raw, "direction")
+		if err != nil || !present || (value != "row" && value != "col") {
+			return "", 0, nil, "", nil, errors.New("ui box direction must be row or col")
+		}
+		direction = value
+	}
+	if direction != "row" {
+		if err := rejectUnknownProps(props, "direction", "gap"); err != nil {
+			return "", 0, nil, "", nil, err
+		}
+		gap, err := decodeUIColProps(map[string]json.RawMessage{"gap": props["gap"]})
+		return direction, gap, nil, "", nil, err
+	}
+	rowProps := make(map[string]json.RawMessage, len(props))
+	for key, value := range props {
+		if key != "direction" {
+			rowProps[key] = value
+		}
+	}
+	encoded, _ := json.Marshal(rowProps)
+	gap, background, wrap, justify, err := decodeUIRowProps(encoded, true, rowProps)
+	if justify == nil {
+		start := UIRowJustifyStart
+		justify = &start
+	}
+	return direction, gap, background, wrap, justify, err
 }
 
 func decodeUIStringToken(raw json.RawMessage, name string) (string, bool, error) {
@@ -494,6 +646,9 @@ func decodeRequiredUIChildren(raw json.RawMessage, present bool) ([]*UINode, err
 }
 
 func decodeUIRowGap(raw json.RawMessage) (uint64, error) {
+	if raw == nil {
+		return 0, errors.New("ui row node missing props.gap")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	var value any
@@ -613,6 +768,12 @@ func (n *UINode) MarshalJSON() ([]byte, error) {
 			if n.Props.Underline != nil {
 				props["underline"] = *n.Props.Underline
 			}
+			if n.Props.PreserveWhitespace {
+				props["preserveWhitespace"] = true
+			}
+			if n.Props.MaxLines != nil {
+				props["maxLines"] = *n.Props.MaxLines
+			}
 			encodedProps, _ := json.Marshal(props)
 			out["props"] = encodedProps
 		}
@@ -651,7 +812,39 @@ func (n *UINode) MarshalJSON() ([]byte, error) {
 			return nil, err
 		}
 		out["children"] = children
-	case UINodeBold, UINodeItalic, UINodeUnderline:
+	case UINodeCol, UINodeBox:
+		props := map[string]any{"gap": n.Gap}
+		if n.Kind == UINodeBox && n.Direction != "" {
+			props["direction"] = n.Direction
+		}
+		if n.Direction == "row" {
+			if n.Background != nil {
+				props["background"] = string(*n.Background)
+			}
+			if n.Wrap != "" && n.Wrap != UIRowWrapNowrap {
+				props["wrap"] = string(n.Wrap)
+			}
+			if n.Justify != nil && *n.Justify != UIRowJustifyStart {
+				props["justify"] = string(*n.Justify)
+			}
+		}
+		out["props"], _ = json.Marshal(props)
+		children, err := marshalUIChildren(n.Children)
+		if err != nil {
+			return nil, err
+		}
+		out["children"] = children
+	case UINodeSpacer:
+	case UINodeBadge:
+		if n.BadgeColor != "" && n.BadgeColor != UIBadgeSecondary {
+			out["props"], _ = json.Marshal(map[string]any{"color": n.BadgeColor})
+		}
+		children, err := marshalUIChildren(n.Children)
+		if err != nil {
+			return nil, err
+		}
+		out["children"] = children
+	case UINodeBold, UINodeItalic, UINodeUnderline, UINodeCode:
 		children, err := marshalUIChildren(n.Children)
 		if err != nil {
 			return nil, err

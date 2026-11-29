@@ -61,20 +61,43 @@ const (
 
 // UITextProps carries the optional text styles from the wire tree.
 type UITextProps struct {
-	Color     *UIColor
-	Weight    *UITextWeight
-	Italic    *bool
-	Underline *bool
+	Color              *UIColor
+	Weight             *UITextWeight
+	Italic             *bool
+	Underline          *bool
+	PreserveWhitespace bool
+	MaxLines           *uint64
 }
 
 func (p UITextProps) isZero() bool {
-	return p.Color == nil && p.Weight == nil && p.Italic == nil && p.Underline == nil
+	return p.Color == nil && p.Weight == nil && p.Italic == nil && p.Underline == nil && !p.PreserveWhitespace && p.MaxLines == nil
+}
+
+// UIBadgeColor is the semantic color role of one compact status badge.
+type UIBadgeColor string
+
+const (
+	UIBadgeSecondary UIBadgeColor = "secondary"
+	UIBadgeInfo      UIBadgeColor = "info"
+	UIBadgeSuccess   UIBadgeColor = "success"
+	UIBadgeWarning   UIBadgeColor = "warning"
+	UIBadgeDanger    UIBadgeColor = "danger"
+)
+
+func parseUIBadgeColor(raw string) (UIBadgeColor, error) {
+	switch color := UIBadgeColor(raw); color {
+	case UIBadgeSecondary, UIBadgeInfo, UIBadgeSuccess, UIBadgeWarning, UIBadgeDanger:
+		return color, nil
+	default:
+		return "", fmt.Errorf("ui badge color %q is not supported", raw)
+	}
 }
 
 // UIStyle is the resolved style of one rendered span.
 type UIStyle struct {
 	Foreground UIColor
 	Background UIColor
+	BadgeColor UIBadgeColor
 	Bold       bool
 	Italic     bool
 	Underline  bool
@@ -268,6 +291,11 @@ func uiTreeTerminalColor(themeID string, color UIColor, level StdoutColorLevel) 
 
 func uiStyleSGR(style UIStyle, themeID string, level StdoutColorLevel) string {
 	codes := make([]string, 0, 5)
+	if style.BadgeColor != "" {
+		foreground, background := uiBadgeTerminalColors(style.BadgeColor, themeID, style.Background, level)
+		codes = append(codes, sgrColorCodes(foreground, true, level)...)
+		codes = append(codes, sgrColorCodes(background, false, level)...)
+	}
 	if style.Bold {
 		codes = append(codes, "1")
 	}
@@ -277,14 +305,59 @@ func uiStyleSGR(style UIStyle, themeID string, level StdoutColorLevel) string {
 	if style.Underline {
 		codes = append(codes, "4")
 	}
-	if style.Foreground != "" {
+	if style.Foreground != "" && style.BadgeColor == "" {
 		codes = append(codes, sgrColorCodes(uiTreeTerminalColor(themeID, style.Foreground, level), true, level)...)
 	}
-	if style.Background != "" {
+	if style.Background != "" && style.BadgeColor == "" {
 		codes = append(codes, sgrColorCodes(uiTreeTerminalColor(themeID, style.Background, level), false, level)...)
 	}
 	if len(codes) == 0 {
 		return ""
 	}
 	return "\x1b[" + strings.Join(codes, ";") + "m"
+}
+
+func uiBadgeTerminalColors(role UIBadgeColor, themeID string, parent UIColor, level StdoutColorLevel) (TerminalColor, TerminalColor) {
+	if level == ColorUnknown {
+		return TerminalColor{}, TerminalColor{}
+	}
+	scopes := map[UIBadgeColor][]string{
+		UIBadgeSecondary: {"codex.secondary"},
+		UIBadgeInfo:      {"codex.info", "token.info-token"},
+		UIBadgeSuccess:   {"codex.success", "markup.inserted.diff"},
+		UIBadgeWarning:   {"codex.warning", "token.warn-token", "markup.changed.diff"},
+		UIBadgeDanger:    {"codex.danger", "token.error-token", "markup.deleted.diff"},
+	}
+	foreground, ok := themeScopeForeground(themeID, scopes[role]...)
+	if !ok {
+		fallback := map[UIBadgeColor]UIColor{
+			UIBadgeSecondary: UIColorPrimary,
+			UIBadgeInfo:      UIColorAccent,
+			UIBadgeSuccess:   "status-progress",
+			UIBadgeWarning:   "status-limit",
+			UIBadgeDanger:    UIColorRed,
+		}
+		foreground = uiTreeTerminalColor(themeID, fallback[role], level)
+	}
+	tint, tintOK := TerminalColorRGB(foreground)
+	var surface RGB
+	surfaceOK := false
+	if parent != "" {
+		surface, surfaceOK = TerminalColorRGB(uiTreeTerminalColor(themeID, parent, level))
+	}
+	if !surfaceOK {
+		surface, surfaceOK = DefaultBackgroundRGB()
+	}
+	if !surfaceOK {
+		surface, surfaceOK = TerminalColorRGB(uiTreeTerminalColor(themeID, UIColorSurface, level))
+	}
+	if !tintOK || !surfaceOK {
+		return foreground, TerminalColor{}
+	}
+	background := BestColorForLevel(BlendRGB(tint, surface, 0.15), level)
+	backgroundRGB, ok := TerminalColorRGB(background)
+	if ok {
+		foreground = ReadableColorOn(foreground, &backgroundRGB, level)
+	}
+	return foreground, background
 }

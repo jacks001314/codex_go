@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	codextui "codex_go/tui"
 	"codex_go/tui/bottom_pane"
 )
 
@@ -34,6 +35,14 @@ func firstRowContaining(view string, needle string) int {
 // top padding, with a gap row above the draft, while the status line stays
 // visible below the composer.
 func TestVoiceStripRendersInsideTheComposerLikeRust(t *testing.T) {
+	restoreLevel := codextui.SetStdoutColorLevelForTest(codextui.ColorTrue)
+	defer restoreLevel()
+	restoreColors := codextui.SetDefaultTerminalColorsForTest(&codextui.DefaultColors{
+		FG: codextui.RGBColor{R: 0xee, G: 0xee, B: 0xee},
+		BG: codextui.RGBColor{R: 0x11, G: 0x11, B: 0x11},
+	})
+	defer restoreColors()
+
 	model := voiceComposerModel(t)
 	view := plainView(model.viewString())
 

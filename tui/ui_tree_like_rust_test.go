@@ -64,12 +64,23 @@ func TestUITreeRejectsInvalidGapsAndElements(t *testing.T) {
 		`{"type":"row","props":{"gap":0,"extra":true},"children":[]}`,
 		`{"props":{"gap":0,"gap":1},"children":[],"type":"row"}`,
 		`{"type":"text","props":{"text":"old"},"children":[]}`,
-		`{"type":"spacer"}`,
 		`{"type":"divider"}`,
 		`{"type":"row","key":7,"props":{"gap":0},"children":[]}`,
 	} {
 		if _, err := ParseUITree([]byte(input)); err == nil {
 			t.Fatalf("invalid tree decoded: %s", input)
+		}
+	}
+	for _, input := range []string{
+		`{"type":"spacer","children":[null]}`,
+		`{"type":"spacer","children":["text"]}`,
+		`{"type":"spacer","props":{"minSize":1}}`,
+		`{"type":"badge","children":[]}`,
+		`{"type":"badge","children":["a","b"]}`,
+		`{"type":"badge","children":[null]}`,
+	} {
+		if _, err := ParseUITree([]byte(input)); err == nil {
+			t.Fatalf("invalid new statusline element decoded: %s", input)
 		}
 	}
 	if tree, err := ParseUITree([]byte("null")); err != nil || tree != nil {

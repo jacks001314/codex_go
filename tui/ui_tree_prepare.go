@@ -5,6 +5,7 @@ package tui
 // whitespace across styled leaves and measures every row child before layout.
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -37,10 +38,13 @@ type uiPaint struct {
 	italic        bool
 	underline     bool
 	href          string
+	preserveSpace bool
+	breakWords    bool
+	badgeColor    UIBadgeColor
 }
 
 func (p uiPaint) style() UIStyle {
-	style := UIStyle{Bold: p.bold, Italic: p.italic, Underline: p.underline}
+	style := UIStyle{BadgeColor: p.badgeColor, Bold: p.bold, Italic: p.italic, Underline: p.underline}
 	if p.hasForeground {
 		style.Foreground = p.foreground
 	}
@@ -56,12 +60,28 @@ type preparedUIWidths struct {
 }
 
 type preparedUINode struct {
-	text *preparedUIText
-	row  *preparedUIRow
+	text      *preparedUIText
+	row       *preparedUIRow
+	col       *preparedUICol
+	clamped   *preparedUIClamp
+	spacer    bool
+	stretches bool
 	// empty marks a flex item whose element prepared to nothing, so the row
 	// still spends a gap on it (Rust prepare::NodeKind::Empty).
 	empty  bool
 	widths preparedUIWidths
+}
+
+type preparedUICol struct {
+	children []*preparedUINode
+	gap      uint64
+	spacers  int
+}
+
+type preparedUIClamp struct {
+	content  *preparedUINode
+	maxLines uint64
+	marker   uiPaint
 }
 
 type preparedUIRow struct {
@@ -84,12 +104,14 @@ type preparedUIText struct {
 type uiRun struct {
 	text  string
 	paint uiPaint
+	badge bool
 }
 
 type uiChunk struct {
 	runs          []uiRun
 	widthCells    int
 	trailingSpace *uiPaint
+	badge         bool
 }
 
 type uiInlineText struct {
@@ -112,6 +134,7 @@ func (p UITextProps) applyTo(paint *uiPaint) {
 	if p.Underline != nil {
 		paint.underline = *p.Underline
 	}
+	paint.preserveSpace = paint.preserveSpace || (p.PreserveWhitespace && p.MaxLines == nil)
 }
 
 func prepareUINode(node *UINode, paint uiPaint) *preparedUINode {
@@ -141,11 +164,33 @@ func collectUIInline(items *[]*preparedUINode, inline *uiInlineText, node *UINod
 		inline.pushLeaf(node.Text, paint)
 		return
 	}
-	if node.Kind == UINodeRow {
+	finishInline := func() {
 		if text := prepareUIText(inline); text != nil {
 			*items = append(*items, text)
 		}
 		*inline = uiInlineText{}
+	}
+	if node.Kind == UINodeText && node.Props.MaxLines != nil {
+		finishInline()
+		props := node.Props
+		maxLines := *props.MaxLines
+		props.MaxLines = nil
+		props.PreserveWhitespace = false
+		props.applyTo(&paint)
+		paint.breakWords = true
+		content := &UINode{Kind: UINodeText, Props: props, Children: node.Children}
+		if prepared := prepareUINode(content, paint); prepared != nil {
+			marker := paint
+			marker.href = ""
+			*items = append(*items, &preparedUINode{
+				clamped: &preparedUIClamp{content: prepared, maxLines: maxLines, marker: marker},
+				widths:  preparedUIWidths{minimum: prepared.breakableMinimum(), preferred: prepared.widths.preferred},
+			})
+		}
+		return
+	}
+	if node.Kind == UINodeRow {
+		finishInline()
 		if node.Background != nil {
 			paint.background = *node.Background
 			paint.hasBackground = true
@@ -170,6 +215,41 @@ func collectUIInline(items *[]*preparedUINode, inline *uiInlineText, node *UINod
 		}
 		return
 	}
+	if node.Kind == UINodeCol || (node.Kind == UINodeBox && node.Direction != "row") {
+		finishInline()
+		if col := prepareUICol(flexUIItems(node.Children, paint), node.Gap); col != nil {
+			*items = append(*items, col)
+		}
+		return
+	}
+	if node.Kind == UINodeBox && node.Direction == "row" {
+		finishInline()
+		if node.Background != nil {
+			paint.background = *node.Background
+			paint.hasBackground = true
+		}
+		justify := UIRowJustifyStart
+		if node.Justify != nil {
+			justify = *node.Justify
+		}
+		if row := prepareUIRow(flexUIItems(node.Children, paint), node.Gap, node.Wrap, justify, paint); row != nil {
+			*items = append(*items, row)
+		}
+		return
+	}
+	if node.Kind == UINodeSpacer {
+		finishInline()
+		*items = append(*items, &preparedUINode{empty: true})
+		return
+	}
+	if node.Kind == UINodeBadge {
+		label := ""
+		if len(node.Children) == 1 && node.Children[0] != nil {
+			label = node.Children[0].Text
+		}
+		inline.pushBadge(label, node.BadgeColor, paint)
+		return
+	}
 	switch node.Kind {
 	case UINodeText:
 		node.Props.applyTo(&paint)
@@ -182,10 +262,40 @@ func collectUIInline(items *[]*preparedUINode, inline *uiInlineText, node *UINod
 		paint.italic = true
 	case UINodeUnderline:
 		paint.underline = true
+	case UINodeCode:
+		paint.preserveSpace = true
+		paint.bold = false
 	}
 	for _, child := range node.Children {
 		collectUIInline(items, inline, child, paint)
 	}
+}
+
+func (n *preparedUINode) breakableMinimum() uint64 {
+	if n == nil {
+		return 0
+	}
+	if n.text != nil {
+		var minimum uint64
+		for _, line := range n.text.lines {
+			for _, chunk := range line {
+				if cells := uint64(chunk.minimumCells()); cells > minimum {
+					minimum = cells
+				}
+			}
+		}
+		return minimum
+	}
+	if n.col != nil {
+		var minimum uint64
+		for _, child := range n.col.children {
+			if value := child.breakableMinimum(); value > minimum {
+				minimum = value
+			}
+		}
+		return minimum
+	}
+	return n.widths.minimum
 }
 
 func prepareUIText(inline *uiInlineText) *preparedUINode {
@@ -216,7 +326,7 @@ func prepareUIText(inline *uiInlineText) *preparedUINode {
 func prepareUIRow(children []*preparedUINode, gap uint64, wrap UIRowWrap, justify UIRowJustify, paint uiPaint) *preparedUINode {
 	kept := make([]*preparedUINode, 0, len(children))
 	for _, child := range children {
-		if child == nil || child.isEmpty() {
+		if child == nil {
 			continue
 		}
 		kept = append(kept, child)
@@ -243,9 +353,35 @@ func prepareUIRow(children []*preparedUINode, gap uint64, wrap UIRowWrap, justif
 	}
 	leading := uiPaint{background: paint.background, hasBackground: paint.hasBackground}
 	return &preparedUINode{
-		row:    &preparedUIRow{children: kept, gap: gap, wrap: wrap, justify: justify, paint: paint, leading: leading},
-		widths: widths,
+		row:       &preparedUIRow{children: kept, gap: gap, wrap: wrap, justify: justify, paint: paint, leading: leading},
+		stretches: slices.ContainsFunc(kept, func(child *preparedUINode) bool { return child.stretches || child.spacer }),
+		widths:    widths,
 	}
+}
+
+func prepareUICol(children []*preparedUINode, gap uint64) *preparedUINode {
+	kept := make([]*preparedUINode, 0, len(children))
+	var widths preparedUIWidths
+	spacers := 0
+	for _, child := range children {
+		if child == nil || (child.isEmpty() && !child.spacer) {
+			continue
+		}
+		kept = append(kept, child)
+		if child.widths.minimum > widths.minimum {
+			widths.minimum = child.widths.minimum
+		}
+		if child.widths.preferred > widths.preferred {
+			widths.preferred = child.widths.preferred
+		}
+		if child.spacer {
+			spacers++
+		}
+	}
+	if len(kept) == 0 {
+		return nil
+	}
+	return &preparedUINode{col: &preparedUICol{children: kept, gap: gap, spacers: spacers}, stretches: spacers > 0, widths: widths}
 }
 
 // flexUIItems groups consecutive bare strings into one item so an explicit
@@ -269,6 +405,10 @@ func flexUIItems(children []*UINode, paint uiPaint) []*preparedUINode {
 			continue
 		}
 		flush()
+		if child.Kind == UINodeSpacer {
+			items = append(items, &preparedUINode{spacer: true})
+			continue
+		}
 		if prepared := prepareUINode(child, paint); prepared != nil {
 			items = append(items, prepared)
 			continue
@@ -288,6 +428,10 @@ func (n *preparedUINode) isEmpty() bool {
 
 func (in *uiInlineText) pushLeaf(raw string, paint uiPaint) {
 	text := sanitizeUITreeText(boundedUITreeText(raw))
+	if paint.preserveSpace {
+		in.pushPreservedLeaf(text, paint)
+		return
+	}
 	start := 0
 	for index := 0; index < len(text); {
 		r, size := utf8.DecodeRuneInString(text[index:])
@@ -316,6 +460,28 @@ func (in *uiInlineText) pushLeaf(raw string, paint uiPaint) {
 	}
 }
 
+func (in *uiInlineText) pushPreservedLeaf(text string, paint uiPaint) {
+	for _, r := range text {
+		switch r {
+		case '\n':
+			in.text.lines = append(in.text.lines, buildUIChunks(in.line))
+			in.line = nil
+		case '\t':
+			in.line = append(in.line, uiRun{text: "        ", paint: paint})
+		default:
+			in.line = append(in.line, uiRun{text: string(r), paint: paint})
+		}
+	}
+}
+
+func (in *uiInlineText) pushBadge(raw string, color UIBadgeColor, paint uiPaint) {
+	label := strings.Join(strings.Fields(sanitizeUITreeText(boundedUITreeText(raw))), " ")
+	paint.badgeColor = color
+	paint.bold = false
+	in.pushSpace()
+	in.line = append(in.line, uiRun{text: " " + label + " ", paint: paint, badge: true})
+}
+
 func (in *uiInlineText) pushSpace() {
 	if in.space == nil {
 		return
@@ -340,6 +506,25 @@ type uiGrapheme struct {
 }
 
 func buildUIChunks(runs []uiRun) []uiChunk {
+	var chunks []uiChunk
+	var ordinary []uiRun
+	flush := func() {
+		chunks = append(chunks, buildUIOrdinaryChunks(ordinary)...)
+		ordinary = nil
+	}
+	for _, run := range runs {
+		if !run.badge {
+			ordinary = append(ordinary, run)
+			continue
+		}
+		flush()
+		chunks = append(chunks, uiChunk{runs: []uiRun{run}, widthCells: DisplayWidth(run.text), badge: true})
+	}
+	flush()
+	return chunks
+}
+
+func buildUIOrdinaryChunks(runs []uiRun) []uiChunk {
 	graphemes := buildUIGraphemes(runs)
 	if len(graphemes) == 0 {
 		return nil
@@ -365,6 +550,9 @@ func buildUIChunks(runs []uiRun) []uiChunk {
 			}
 		}
 		chunk.appendGrapheme(grapheme.text, grapheme.paint)
+		if grapheme.paint.breakWords {
+			chunks = appendChunkBreak(chunks, &chunk)
+		}
 		for _, ch := range grapheme.text {
 			wordHyphen = ch == '-' && isUIAlphanumeric(previous)
 			previous = ch
@@ -374,6 +562,10 @@ func buildUIChunks(runs []uiRun) []uiChunk {
 		chunks = append(chunks, chunk)
 	}
 	return chunks
+}
+
+func (chunk uiChunk) minimumCells() int {
+	return chunk.widthCells
 }
 
 func appendChunkBreak(chunks []uiChunk, chunk *uiChunk) []uiChunk {

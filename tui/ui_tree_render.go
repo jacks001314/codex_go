@@ -20,16 +20,36 @@ type uiFragment struct {
 	// isPadding marks the alignment padding in front of a centered or
 	// end-aligned line. It paints the row background but never a link.
 	isPadding bool
+	// maxWidth limits a fragment prefix; zero means no explicit limit.
+	maxWidth int
+	ellipsis bool
 }
 
 func (f uiFragment) width() int {
-	if f.isGap || f.isPadding {
-		return f.gapWidth
+	if f.ellipsis {
+		return 1
 	}
-	return f.textWidth
+	width := f.textWidth
+	if f.isGap || f.isPadding {
+		width = f.gapWidth
+	}
+	if f.maxWidth > 0 && width > f.maxWidth {
+		return f.maxWidth
+	}
+	return width
 }
 
 func (f uiFragment) visit(limit int, draw func(offset int, text string, cells int, paint uiPaint)) int {
+	if f.ellipsis {
+		if limit > 0 {
+			draw(0, "…", 1, f.gapPaint)
+			return 1
+		}
+		return 0
+	}
+	if f.maxWidth > 0 && limit > f.maxWidth {
+		limit = f.maxWidth
+	}
 	if f.isGap || f.isPadding {
 		end := f.gapWidth
 		if end > limit {
@@ -123,6 +143,15 @@ func layoutUINode(node *preparedUINode, width int, limit int, alignContentOnly b
 	if node.text != nil {
 		return node.text.layout(width, limit, visit)
 	}
+	if node.clamped != nil {
+		return layoutUIClamp(node.clamped, width, limit, alignContentOnly, visit)
+	}
+	if node.col != nil {
+		return layoutUICol(node.col, width, limit, alignContentOnly, visit)
+	}
+	if node.spacer || node.empty {
+		return 0
+	}
 	row := node.row
 	if row == nil {
 		return 0
@@ -170,6 +199,100 @@ func layoutUINode(node *preparedUINode, width int, limit int, alignContentOnly b
 	return y
 }
 
+func layoutUIClamp(clamp *preparedUIClamp, width int, limit int, alignContentOnly bool, visit func(y int, fragment uiFragment)) int {
+	if clamp == nil || clamp.content == nil || width <= 0 || limit <= 0 {
+		return 0
+	}
+	height := int(clamp.maxLines)
+	if height > limit {
+		height = limit
+	}
+	if height <= 0 {
+		return 0
+	}
+	rows := make([][]uiFragment, height)
+	total := layoutUINode(clamp.content, width, height+1, alignContentOnly, func(y int, fragment uiFragment) {
+		if y < height {
+			rows[y] = append(rows[y], fragment)
+		}
+	})
+	clipped := total > height
+	for y, fragments := range rows {
+		if !clipped || y+1 < height {
+			for _, fragment := range fragments {
+				visit(y, fragment)
+			}
+			continue
+		}
+		remaining := width - 1
+		for _, fragment := range fragments {
+			if remaining <= 0 {
+				break
+			}
+			prefix := fragment
+			if prefix.width() > remaining {
+				prefix.maxWidth = remaining
+			}
+			visit(y, prefix)
+			remaining -= prefix.width()
+		}
+		visit(y, uiFragment{ellipsis: true, gapPaint: clamp.marker})
+	}
+	if total < height {
+		return total
+	}
+	return height
+}
+
+func layoutUICol(col *preparedUICol, width int, limit int, alignContentOnly bool, visit func(y int, fragment uiFragment)) int {
+	return layoutUIColHeight(col, width, limit, 0, alignContentOnly, visit)
+}
+
+func layoutUIColHeight(col *preparedUICol, width int, limit int, targetHeight int, alignContentOnly bool, visit func(y int, fragment uiFragment)) int {
+	if col == nil || limit <= 0 {
+		return 0
+	}
+	heights := make([]int, len(col.children))
+	contentHeight := 0
+	for index, child := range col.children {
+		if child.spacer {
+			continue
+		}
+		heights[index] = layoutUINode(child, width, limit, alignContentOnly, func(int, uiFragment) {})
+		contentHeight += heights[index]
+	}
+	gap := int(min(col.gap, uint64(limit)))
+	contentHeight += gap * max(len(col.children)-1, 0)
+	remaining := max(min(targetHeight, limit)-contentHeight, 0)
+	spacersRemaining := col.spacers
+	y := 0
+	for index, child := range col.children {
+		if index > 0 {
+			y += min(gap, limit-y)
+		}
+		if y >= limit {
+			return y
+		}
+		if child.spacer {
+			allocated := 0
+			if spacersRemaining > 0 {
+				allocated = remaining / spacersRemaining
+				if remaining%spacersRemaining != 0 {
+					allocated++
+				}
+				remaining -= allocated
+				spacersRemaining--
+			}
+			y += min(allocated, limit-y)
+			continue
+		}
+		y += layoutUINode(child, width, limit-y, alignContentOnly, func(offset int, fragment uiFragment) {
+			visit(y+offset, fragment)
+		})
+	}
+	return y
+}
+
 func layoutUIBand(children []*preparedUINode, width int, limit int, gap int, spare int, row *preparedUIRow, alignContentOnly bool, visit func(y int, fragment uiFragment)) int {
 	if limit <= 0 {
 		return 0
@@ -199,15 +322,57 @@ func layoutUIBand(children []*preparedUINode, width int, limit int, gap int, spa
 		}
 		return (index*between + gaps/2) / gaps
 	}
-	reserved := gap * gaps
+	spacerCount := 0
 	for _, child := range children {
-		reserved += bounded(child.widths.minimum)
+		if child.spacer {
+			spacerCount++
+		}
+	}
+	spacerRemaining := spare
+	if spacerCount > 0 {
+		// Direct spacers absorb both the ordinary inter-item gaps and all spare
+		// columns. This matches CSS flex-grow: no extra gap is painted beside an
+		// element whose entire purpose is to own the flexible band.
+		spacerRemaining += gap * gaps
+		gap = 0
+	}
+	spacerWidths := make([]int, len(children))
+	spacersRemaining := spacerCount
+	for index, child := range children {
+		if !child.spacer || spacersRemaining == 0 {
+			continue
+		}
+		allocated := spacerRemaining / spacersRemaining
+		if spacerRemaining%spacersRemaining != 0 {
+			allocated++
+		}
+		spacerWidths[index] = allocated
+		spacerRemaining -= allocated
+		spacersRemaining--
+	}
+	reserved := gap * gaps
+	for index, child := range children {
+		if child.spacer {
+			reserved += spacerWidths[index]
+		} else {
+			reserved += bounded(child.widths.minimum)
+		}
 	}
 	reserved += share(gaps)
+	bandHeight := 0
+	for _, child := range children {
+		height := layoutUINode(child, width, limit, alignContentOnly, func(int, uiFragment) {})
+		if height > bandHeight {
+			bandHeight = height
+		}
+	}
 	offset := leading
 	ends := make([]int, 0, 4)
 	for index, child := range children {
 		minimum := bounded(child.widths.minimum)
+		if child.spacer {
+			minimum = spacerWidths[index]
+		}
 		reserved -= minimum
 		available := bounded(child.widths.preferred)
 		room := width - (offset + reserved)
@@ -220,6 +385,9 @@ func layoutUIBand(children []*preparedUINode, width int, limit int, gap int, spa
 		if available < minimum {
 			available = minimum
 		}
+		if child.spacer {
+			available = spacerWidths[index]
+		}
 		// Only the child's layout width is clamped; an empty child still
 		// advances the band by the columns it was assigned (Rust
 		// `available.clamp(1, width)`), so its siblings keep their edges.
@@ -230,30 +398,50 @@ func layoutUIBand(children []*preparedUINode, width int, limit int, gap int, spa
 		if childWidth > width {
 			childWidth = width
 		}
-		layoutUINode(child, childWidth, limit, alignContentOnly, func(y int, part uiFragment) {
-			for len(ends) <= y {
-				ends = append(ends, 0)
+		if child.spacer {
+			if available > 0 {
+				start := offset
+				if len(ends) == 0 {
+					ends = append(ends, 0)
+				}
+				if start > ends[0] {
+					visit(0, uiFragment{gapWidth: start - ends[0], gapPaint: row.paint, isGap: true})
+				}
+				visit(0, uiFragment{gapWidth: available, gapPaint: row.leading, isPadding: true})
+				ends[0] = start + available
 			}
-			// The padding is only painted once the line carries visible content,
-			// so an authored blank line stays blank.
-			if part.width() > 0 && ends[y] == 0 && leading > 0 {
-				visit(y, uiFragment{gapWidth: leading, gapPaint: row.leading, isPadding: true})
-				ends[y] = leading
+		} else {
+			layoutChild := func(visitChild func(y int, part uiFragment)) int {
+				if child.col != nil && child.stretches {
+					return layoutUIColHeight(child.col, childWidth, limit, bandHeight, alignContentOnly, visitChild)
+				}
+				return layoutUINode(child, childWidth, limit, alignContentOnly, visitChild)
 			}
-			start := offset
-			if start > width+1 {
-				start = width + 1
-			}
-			if start > ends[y] && (!alignContentOnly || ends[y] > 0 || part.width() > 0) {
-				visit(y, uiFragment{gapWidth: start - ends[y], gapPaint: row.paint, isGap: true})
-				ends[y] = start
-			}
-			// Forward blank lines so ancestors count them toward the height limit.
-			if offset <= width || part.width() == 0 {
-				visit(y, part)
-				ends[y] += part.width()
-			}
-		})
+			layoutChild(func(y int, part uiFragment) {
+				for len(ends) <= y {
+					ends = append(ends, 0)
+				}
+				// The padding is only painted once the line carries visible content,
+				// so an authored blank line stays blank.
+				if part.width() > 0 && ends[y] == 0 && leading > 0 {
+					visit(y, uiFragment{gapWidth: leading, gapPaint: row.leading, isPadding: true})
+					ends[y] = leading
+				}
+				start := offset
+				if start > width+1 {
+					start = width + 1
+				}
+				if start > ends[y] && (!alignContentOnly || ends[y] > 0 || part.width() > 0) {
+					visit(y, uiFragment{gapWidth: start - ends[y], gapPaint: row.paint, isGap: true})
+					ends[y] = start
+				}
+				// Forward blank lines so ancestors count them toward the height limit.
+				if offset <= width || part.width() == 0 {
+					visit(y, part)
+					ends[y] += part.width()
+				}
+			})
+		}
 		nextGap := 0
 		if index < gaps {
 			nextGap = gap + share(index+1) - share(index)
@@ -462,11 +650,16 @@ func uiLineFromDrawCalls(calls []uiDrawCall) UILine {
 		text.WriteString(call.text)
 		appendSpan(call.text, call.paint.style())
 		if call.paint.href != "" && call.cells > 0 {
-			line.Hyperlinks = append(line.Hyperlinks, TerminalHyperlink{
+			link := TerminalHyperlink{
 				Start:       call.column,
 				End:         call.column + call.cells,
 				Destination: call.paint.href,
-			})
+			}
+			if count := len(line.Hyperlinks); count > 0 && line.Hyperlinks[count-1].End == link.Start && line.Hyperlinks[count-1].Destination == link.Destination {
+				line.Hyperlinks[count-1].End = link.End
+			} else {
+				line.Hyperlinks = append(line.Hyperlinks, link)
+			}
 		}
 		column = call.column + call.cells
 	}

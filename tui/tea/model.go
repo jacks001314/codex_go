@@ -7217,15 +7217,19 @@ func (m *Model) renderActivityRegion(content string) string {
 func (m *Model) renderComposerRegion(content string) string {
 	// Rust paints the composer with `user_message_style()` (`chat_composer.rs`
 	// Block::default().style(style).render(composer_rect, buf)): a full-width
-	// shaded block with one blank padding row above and below the prompt, no
-	// border or gutter. The textarea's two-column prompt gutter supplies the
-	// left inset.
+	// shaded block with one padding row above and below the prompt. When the
+	// terminal palette is unknown and a stable gray can be rendered, those rows
+	// become top/bottom borders instead of guessing a background fill. The
+	// textarea's two-column prompt gutter supplies the left inset.
 	width := max(m.width, 1)
-	body := "\n" + content + "\n"
 	if bgSGR, ok := composerSurfaceSGR(); ok {
-		return paintComposerSurface(body, bgSGR, width)
+		return paintComposerSurface("\n"+content+"\n", bgSGR, width)
 	}
-	return lipgloss.NewStyle().Width(width).Render(body)
+	if borderSGR, ok := composerBorderSGR(); ok && strings.TrimSpace(content) != "" {
+		border := borderSGR + strings.Repeat("─", width) + "\x1b[0m"
+		return border + "\n" + lipgloss.NewStyle().Width(width).Render(content) + "\n" + border
+	}
+	return lipgloss.NewStyle().Width(width).Render("\n" + content + "\n")
 }
 
 // annotateComposerHyperlinks wraps visible HTTP(S) URLs in each rendered
