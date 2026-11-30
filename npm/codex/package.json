@@ -12,7 +12,8 @@
   },
   "files": [
     "bin/codex.js",
-    "bin/package-manager.js"
+    "bin/package-manager.js",
+    "NOTICE"
   ],
   "repository": {
     "type": "git",
