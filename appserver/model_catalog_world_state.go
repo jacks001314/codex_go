@@ -34,7 +34,7 @@ func (r *RuntimeRouter) modelCatalogWorldStateInputItem(threadID string, cfg *co
 		return nil, err
 	}
 	version := r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig)
-	if version != agent.VersionV2 {
+	if !version.UsesV2Runtime() {
 		return nil, nil
 	}
 	v2Config, err := cfg.MultiAgentV2Config(agentsConfig.MaxConcurrentThreadsPerSession)

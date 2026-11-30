@@ -17,7 +17,17 @@ type MultiAgentVersion string
 const (
 	VersionV1 MultiAgentVersion = "v1"
 	VersionV2 MultiAgentVersion = "v2"
+	// VersionV3 selects a different tool set on the V2 runtime (Rust #64735).
+	VersionV3 MultiAgentVersion = "v3"
 )
+
+// UsesV2Runtime reports whether the version runs on the path-addressed V2
+// runtime with turn-scoped execution slots (Rust #64731/#64735
+// `MultiAgentVersion::uses_v2_runtime`). V3 selects different tools on that same
+// runtime, so every runtime gate must treat it like V2.
+func (v MultiAgentVersion) UsesV2Runtime() bool {
+	return v == VersionV2 || v == VersionV3
+}
 
 type SessionSource string
 
@@ -94,7 +104,7 @@ func OpStartsTurn(op *Operation) bool {
 }
 
 func IsExecutionLimited(version MultiAgentVersion, source SessionSource) bool {
-	return version == VersionV2 && source == SourceSubAgent
+	return version.UsesV2Runtime() && source == SourceSubAgent
 }
 
 type Residency struct {

@@ -55,7 +55,7 @@ func (r *RuntimeRouter) environmentContextSubagentLines(ctx context.Context, thr
 		return nil
 	}
 	children := r.openThreadSpawnChildren(threadID)
-	if knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion) == agent.VersionV2 {
+	if knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion).UsesV2Runtime() {
 		if r.services.AgentSessionReader != nil {
 			agents, err := r.services.AgentSessionReader.Children(ctx)
 			if err != nil {

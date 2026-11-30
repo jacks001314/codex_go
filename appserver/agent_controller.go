@@ -201,7 +201,7 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 		return nil, recordRuntimeAgentSpawnFailure(c, ctx, err, tool.AgentErrorContextNicknameUnavailable, forkMode)
 	}
 	agentPath := ""
-	if c.version == agent.VersionV2 {
+	if c.version.UsesV2Runtime() {
 		taskName := strings.TrimSpace(args.TaskName)
 		if taskName == "" {
 			taskName = "agent_" + strings.ToLower(safeIdentifier(string(newThreadID())))
@@ -286,7 +286,7 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 		}
 		durabilityWait = time.Since(durabilityStartedAt)
 	}
-	if c.version == agent.VersionV2 && forkTurns != "none" {
+	if c.version.UsesV2Runtime() && forkTurns != "none" {
 		// Rust #51329: partial-history forks are gone. `all` and the legacy
 		// positive-integer spellings both inherit the parent's full history, so the
 		// child keeps the cached prompt prefix and inherits the scrub below.
@@ -363,7 +363,7 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 	}
 	// Rust #50082: a fresh V2 subagent inherits the parent's client-defined
 	// dynamic tools when the disabled-by-default feature is enabled.
-	if c.version == agent.VersionV2 && forkTurns == "none" && len(parentDynamicTools) > 0 && c.multiAgentV2DynamicToolsEnabled() {
+	if c.version.UsesV2Runtime() && forkTurns == "none" && len(parentDynamicTools) > 0 && c.multiAgentV2DynamicToolsEnabled() {
 		record.Metadata.DynamicTools = cloneRawMessages(parentDynamicTools)
 	}
 	record.Metadata.SessionPrefix = session.PrefixForSessionID(string(threadID))
@@ -447,7 +447,7 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 			values := append([]string{}, disabledPluginIDs...)
 			params.DisabledPluginIDs = &values
 		}
-		if c.version == agent.VersionV2 {
+		if c.version.UsesV2Runtime() {
 			// Rust #51402 `tasks/mod.rs`: a turn triggered by an inter-agent
 			// communication records that communication's author as its
 			// initiating agent path.
@@ -509,7 +509,7 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 		telemetry.AgentSpawnPhaseInputAdmission: inputAdmission,
 		telemetry.AgentSpawnPhaseTotal:          time.Since(spawnStartedAt),
 	}
-	if c.version == agent.VersionV2 {
+	if c.version.UsesV2Runtime() {
 		phases[telemetry.AgentSpawnPhaseResidencyReservation] = residencyReservation
 	}
 	if forkContext > 0 {

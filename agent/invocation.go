@@ -211,6 +211,12 @@ type PreparedChildCapabilityRoot struct {
 // child's name, role, and history, and applies the requested child settings;
 // repository instructions are discovered at the destination.
 type PreparedChildContext struct {
+	// MultiAgentVersion is the invoking turn's tool version. The destination
+	// starts the child with this version instead of re-resolving it from its own
+	// configuration (Rust #64735 `PreparedChildContext::multi_agent_version` ->
+	// `StartThreadOptions::inherited_multi_agent_version`), so a V3 parent keeps
+	// the V3 tool set even when the destination resolves the runtime afresh.
+	MultiAgentVersion MultiAgentVersion
 	// ServiceTier captures the asynchronous host selection; nil means no host provider.
 	// The explicit default marker distinguishes a host default from configured fallback.
 	ServiceTier *string

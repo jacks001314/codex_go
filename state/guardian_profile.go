@@ -69,6 +69,12 @@ const (
 // retention drops at least one collected entry.
 const GuardianTranscriptOmissionNotice = "Some conversation entries were omitted."
 
+// GuardianFramedProposedCallNotice is Rust #64729's placeholder for the pending
+// native MAv2 call under review: with native agent history enabled the call is
+// delivered as the current approval request, so the transcript points at that
+// request instead of claiming an omission.
+const GuardianFramedProposedCallNotice = "See the current approval request."
+
 // GuardianBudgetOmissionNotice is Rust's GuardianBudgetOmission fragment
 // (core/src/context/guardian_budget_omission.rs, #44281): the bounded notice the
 // aggregate request budget adds when composed evidence had to be omitted or

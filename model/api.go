@@ -575,6 +575,17 @@ func parseStrategy(value string) RefreshStrategy {
 	}
 }
 
+// appServerMultiAgentVersion projects a model's core multi-agent version onto
+// the app-server enum, which has no V3 member: Rust #64735 reports V3 as `v2`
+// because both selections run on the same runtime.
+func appServerMultiAgentVersion(value string) string {
+	version := strings.TrimSpace(value)
+	if strings.EqualFold(version, "v3") {
+		return "v2"
+	}
+	return version
+}
+
 func summaryFromModel(info ModelInfo, hidden bool) ModelSummary {
 	summary := ModelSummary{
 		ID:                        info.Slug,
@@ -594,7 +605,7 @@ func summaryFromModel(info ModelInfo, hidden bool) ModelSummary {
 		priority:                  info.Priority,
 	}
 	summary.AvailableAccessPrograms = ModelAccessProgramsSummaryFromInfo(info.AvailableAccessPrograms)
-	if version := strings.TrimSpace(info.MultiAgentVersion); version != "" {
+	if version := appServerMultiAgentVersion(info.MultiAgentVersion); version != "" {
 		summary.MultiAgentVersion = &version
 	}
 	if info.DefaultServiceTier != "" {

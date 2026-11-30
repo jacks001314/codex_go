@@ -16923,7 +16923,7 @@ func (r *RuntimeRouter) multiAgentModeInputItemForModel(threadID string, cfg *co
 			}
 		}
 	}
-	v2Enabled := v2Config != nil && version == agent.VersionV2
+	v2Enabled := v2Config != nil && version.UsesV2Runtime()
 	mode := multiAgentModeValue{Kind: "none"}
 	if v2Enabled {
 		if info == nil {
@@ -17026,7 +17026,7 @@ func (r *RuntimeRouter) multiAgentUsageHintInputItemForModel(threadID string, cf
 	if err != nil {
 		return nil, err
 	}
-	if r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig) != agent.VersionV2 {
+	if !r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig).UsesV2Runtime() {
 		return nil, nil
 	}
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)

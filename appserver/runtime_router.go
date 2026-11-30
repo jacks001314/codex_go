@@ -4767,7 +4767,7 @@ func (r *RuntimeRouter) prepareParentOwnedV2ChildResume(request *Request) (*Requ
 	}
 	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
 	if err != nil || record == nil || !runtimeRecordIsThreadSpawn(record) ||
-		!strings.EqualFold(strings.TrimSpace(record.Metadata.MultiAgentVersion), string(agent.VersionV2)) ||
+		!knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion).UsesV2Runtime() ||
 		strings.TrimSpace(string(record.ParentThreadID)) == "" {
 		return request, nil
 	}
@@ -6284,7 +6284,7 @@ func (r *RuntimeRouter) applyRuntimeThreadStatus(thread *Thread) {
 	if err != nil || record == nil || !runtimeRecordIsThreadSpawn(record) {
 		return
 	}
-	canAccept := !strings.EqualFold(strings.TrimSpace(record.Metadata.MultiAgentVersion), string(agent.VersionV2))
+	canAccept := !knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion).UsesV2Runtime()
 	thread.CanAcceptDirectInput = &canAccept
 }
 
@@ -6313,7 +6313,7 @@ func (r *RuntimeRouter) ensureDirectInputAllowed(request *Request, threadID stri
 	if err != nil || record == nil || !runtimeRecordIsThreadSpawn(record) {
 		return nil
 	}
-	if strings.EqualFold(strings.TrimSpace(record.Metadata.MultiAgentVersion), string(agent.VersionV2)) {
+	if knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion).UsesV2Runtime() {
 		return jsonRPCInvalidRequest(directInputToMultiAgentV2SubagentError)
 	}
 	return nil
@@ -8631,22 +8631,28 @@ func (r *RuntimeRouter) runtimeMultiAgentVersionForThread(threadID string, cfg *
 		return ""
 	}
 	settings := cfg.FeatureSettings()
-	// The MultiAgentV2 feature is a hard override in Rust's
-	// `multi_agent_version_override`: it wins even when agents.enabled=false.
-	if features.Enabled(settings, "multi_agent_v2") {
-		return agent.VersionV2
-	}
-	if agentsConfig != nil && agentsConfig.Enabled != nil && !*agentsConfig.Enabled {
-		return ""
-	}
 	modelID := ""
 	if r != nil {
 		if record, recordErr := r.threadRecord(session.ThreadID(strings.TrimSpace(threadID)), true, false); recordErr == nil && record != nil {
 			modelID = strings.TrimSpace(record.Metadata.Model)
 		}
 	}
-	if version, declared := runtimeModelMultiAgentVersion(r, modelID); declared {
-		return version
+	modelVersion, modelDeclared := runtimeModelMultiAgentVersion(r, modelID)
+	// The MultiAgentV2 feature is a hard override in Rust's
+	// `multi_agent_version_override`: it wins even when agents.enabled=false, but
+	// it keeps a more specific V2-runtime selection, because V3 (Rust #64735) runs
+	// on that same runtime with a different tool set.
+	if features.Enabled(settings, "multi_agent_v2") {
+		if modelDeclared && modelVersion.UsesV2Runtime() {
+			return modelVersion
+		}
+		return agent.VersionV2
+	}
+	if agentsConfig != nil && agentsConfig.Enabled != nil && !*agentsConfig.Enabled {
+		return ""
+	}
+	if modelDeclared {
+		return modelVersion
 	}
 	if features.Enabled(settings, "multi_agent") {
 		return agent.VersionV1
@@ -8680,6 +8686,8 @@ func knownRuntimeMultiAgentVersion(version string) agent.MultiAgentVersion {
 		return agent.VersionV1
 	case string(agent.VersionV2):
 		return agent.VersionV2
+	case string(agent.VersionV3):
+		return agent.VersionV3
 	default:
 		return ""
 	}
@@ -8697,7 +8705,7 @@ func runtimeV2SubagentToolsEnabled(r *RuntimeRouter, record *session.Record, cfg
 		modelID = stringConfigValue(cfg, "model")
 	}
 	modelVersion, declared := runtimeModelMultiAgentVersion(r, modelID)
-	return declared && modelVersion == agent.VersionV2
+	return declared && modelVersion.UsesV2Runtime()
 }
 
 // runtimeCollabToolsEnabled mirrors Rust's `collab_tools_enabled`
@@ -8709,7 +8717,7 @@ func runtimeCollabToolsEnabled(version agent.MultiAgentVersion, depthLimited, di
 	switch version {
 	case agent.VersionV1:
 		return !depthLimited
-	case agent.VersionV2:
+	case agent.VersionV2, agent.VersionV3:
 		return !disableNativeTools && subagentToolsEnabled
 	default:
 		return false
@@ -8737,6 +8745,8 @@ func runtimeModelMultiAgentVersion(r *RuntimeRouter, modelID string) (agent.Mult
 		version = strings.TrimSpace(info.MultiAgentVersion)
 	}
 	switch strings.ToLower(version) {
+	case string(agent.VersionV3):
+		return agent.VersionV3, true
 	case string(agent.VersionV2):
 		return agent.VersionV2, true
 	case string(agent.VersionV1):
@@ -20026,7 +20036,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		// only when the native tools are exposed: #53617 gates the tool surface
 		// on `disable_native_tools` while the V2 runtime and its instructions
 		// stay enabled for host-provided tools.
-		if version == agent.VersionV2 {
+		if version.UsesV2Runtime() {
 			resolved, configErr := cfg.MultiAgentV2Config(agentsConfig.MaxConcurrentThreadsPerSession)
 			if configErr != nil {
 				return nil, configErr
@@ -20067,7 +20077,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 			options.AgentExposeSpawnServiceTier = spawnTierConfig != nil && spawnTierConfig.ExposeSpawnAgentServiceTier
 			maxThreads := agentsConfig.MaxConcurrentThreadsPerSession
 			defaults := agent.SpawnDefaults{Model: agentsConfig.DefaultSubagentModel, ReasoningEffort: agentsConfig.DefaultSubagentReasoningEffort}
-			if version == agent.VersionV2 {
+			if version.UsesV2Runtime() {
 				if v2Config == nil {
 					return nil, fmt.Errorf("multi-agent v2 config is unresolved for turn %s", turnID)
 				}

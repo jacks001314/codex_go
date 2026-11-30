@@ -261,6 +261,10 @@ type modelGuardianReviewer struct {
 	// transcriptSelection path.
 	transcriptSnapshot func(threadID string) *guardianReviewTranscriptSnapshot
 	transcriptFormat   func(threadID string) state.GuardianTranscriptFormat
+	// nativeActionFraming reports whether the reviewed turn has native MAv2
+	// history enabled, which makes the pending native call its own approval
+	// request instead of an omitted transcript entry (Rust #64729).
+	nativeActionFraming func(threadID string) bool
 	// feedbackCaptureEnabled gates the bounded failed-review records exported
 	// by log-enabled feedback uploads (#41936): ephemeral threads and disabled
 	// feedback collection retain nothing.
@@ -1693,8 +1697,8 @@ reviewAttempt:
 	}
 	if omittedCallID != "" {
 		// The proposed call is delivered as the planned action, so its history
-		// copy becomes an omission placeholder at the same position.
-		transcriptEntries = state.GuardianTranscriptWithoutProposedCall(transcriptEntries, omittedCallID)
+		// copy becomes a placeholder at the same position.
+		transcriptEntries = r.transcriptWithoutProposedCall(threadID, transcriptEntries, omittedCallID)
 		transcript = state.RenderGuardianTranscript(transcriptEntries, transcriptFormat)
 	}
 	if len(deliveredEvidence) > 0 {
@@ -1795,7 +1799,7 @@ reviewAttempt:
 				selection := r.transcriptSelectionForSnapshot(threadID, transcriptSnapshot, guardianTranscriptBudgetingElastic)
 				entries = selection.Entries
 				if omittedCallID != "" {
-					entries = state.GuardianTranscriptWithoutProposedCall(entries, omittedCallID)
+					entries = r.transcriptWithoutProposedCall(threadID, entries, omittedCallID)
 				}
 				if elasticBudget != nil && len(elasticBudget.SelectedExecToolNames) > 0 {
 					markGuardianSelectedExecResults(entries, elasticBudget.SelectedExecToolNames)
@@ -2794,6 +2798,17 @@ func guardianPromptDelivery(parts []state.GuardianPromptPart) (string, []any) {
 
 const guardianTranscriptOmissionNotice = state.GuardianTranscriptOmissionNotice
 
+// transcriptWithoutProposedCall replaces the reviewed call's history copy with
+// the placeholder this review's transcript policy uses. Rust #64729 frames the
+// pending native MAv2 call as the current approval request whenever native agent
+// history is enabled, so the framing no longer needs its own feature flag.
+func (r *modelGuardianReviewer) transcriptWithoutProposedCall(threadID string, entries []state.GuardianTranscriptEntry, callID string) []state.GuardianTranscriptEntry {
+	if r != nil && r.nativeActionFraming != nil && r.nativeActionFraming(threadID) {
+		return state.GuardianTranscriptWithFramedProposedCall(entries, callID)
+	}
+	return state.GuardianTranscriptWithoutProposedCall(entries, callID)
+}
+
 // guardianNativeToolCallTokenLimit is Rust's hard ceiling for a preserved
 // native MAv2 call: `entry_limits.tool_tokens.min(9_000)` (#57448).
 const guardianNativeToolCallTokenLimit = 9_000
@@ -2813,30 +2828,46 @@ func guardianNativeMultiAgentHistoryEnabled(cfg *config.Config) bool {
 // preserved only when `guardian_native_multi_agent_history` is enabled on an
 // MAv2 turn, and the configured tool namespace falls back to `functions`.
 func (r *RuntimeRouter) guardianNativeMultiAgentNamespace(threadID string) string {
+	namespace, _ := r.guardianNativeAgentHistory(threadID)
+	return namespace
+}
+
+// guardianNativeAgentActionFraming mirrors Rust #64729's flagless framing: the
+// pending native MAv2 call is its own approval request exactly when native agent
+// history is enabled for the turn, so both decisions share one predicate.
+func (r *RuntimeRouter) guardianNativeAgentActionFraming(threadID string) bool {
+	_, enabled := r.guardianNativeAgentHistory(threadID)
+	return enabled
+}
+
+// guardianNativeAgentHistory resolves Rust's `native_agent_history_enabled`: the
+// feature flag plus the OpenAI provider plus a V2-runtime turn, and returns the
+// configured tool namespace for the preserved calls.
+func (r *RuntimeRouter) guardianNativeAgentHistory(threadID string) (string, bool) {
 	if r == nil {
-		return ""
+		return "", false
 	}
 	threadID = strings.TrimSpace(threadID)
 	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{ThreadID: threadID})
 	if err != nil || cfg == nil {
-		return ""
+		return "", false
 	}
 	if !guardianNativeMultiAgentHistoryEnabled(cfg) {
-		return ""
+		return "", false
 	}
 	agentsConfig, agentsErr := cfg.AgentsConfig(r.configBaseDirForAgents())
 	if agentsErr != nil {
 		agentsConfig = nil
 	}
-	if r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig) != agent.VersionV2 {
-		return ""
+	if !r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig).UsesV2Runtime() {
+		return "", false
 	}
 	if v2Config, v2Err := cfg.MultiAgentV2Config(0); v2Err == nil && v2Config != nil {
 		if namespace := strings.TrimSpace(v2Config.ToolNamespace); namespace != "" {
-			return namespace
+			return namespace, true
 		}
 	}
-	return "functions"
+	return "functions", true
 }
 
 // guardianTranscriptBudgeting is the request policy a transcript selection is
@@ -3947,7 +3978,7 @@ func (r *RuntimeRouter) threadUsesMultiAgentV2(threadID string) bool {
 	if err != nil {
 		return false
 	}
-	return r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig) == agent.VersionV2
+	return r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig).UsesV2Runtime()
 }
 
 func (r *RuntimeRouter) handleThreadApproveGuardianDeniedActionRuntime(request *Request) (*ThreadApproveGuardianDeniedActionResponse, error) {
@@ -4392,7 +4423,7 @@ func (r *modelGuardianReviewer) guardianReviewContextChanged(threadID, turnID st
 		selection := r.transcriptSelection(threadID, guardianTranscriptBudgetingFixed)
 		// The proposed call is part of the plan, not a context change, so both
 		// sides of the comparison drop it.
-		fresh := state.GuardianTranscriptWithoutProposedCall(selection.Entries, omittedCallID)
+		fresh := r.transcriptWithoutProposedCall(threadID, selection.Entries, omittedCallID)
 		if !reflect.DeepEqual(entries, fresh) || omissionNote != selection.OmissionNote {
 			return true
 		}

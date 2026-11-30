@@ -542,7 +542,7 @@ var Registry = []Spec{
 	// Rust #63649: frame pending native agent tool calls as Guardian actions.
 	// The Go Guardian carrier already implements the behavior; retain the
 	// under-development, default-off configuration key for surface parity.
-	{Key: "guardian_native_action_framing", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	{Key: "guardian_native_action_framing", Stage: StageRemoved},
 	// Rust (codex-rs/features/src/lib.rs 59ac39addb): pass nested approval
 	// context to Guardian reviews.
 	{Key: "guardian_nested_approval_context", Stage: StageUnderDevelopment, DefaultEnabled: false},

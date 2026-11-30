@@ -187,7 +187,14 @@ func (r *RuntimeRouter) prepareChildContext(ctx context.Context, threadID string
 		}
 		tier = cloneString(&value)
 	}
+	agentsConfig, agentsErr := r.configAgentsConfig(cfg)
+	if agentsErr != nil {
+		agentsConfig = nil
+	}
 	return &agent.PreparedChildContext{
+		// Rust #64735 captures the invoking turn's tool version so the
+		// destination inherits V3 instead of collapsing the child to V2.
+		MultiAgentVersion:            r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig),
 		ServiceTier:                  tier,
 		Originator:                   strings.TrimSpace(params.Originator),
 		UserInstructions:             instructions,
@@ -242,7 +249,7 @@ func (r *RuntimeRouter) inheritedChildDeveloperInstructions(threadID string, cfg
 		if agentsConfig == nil {
 			agentsConfig = &config.AgentsConfig{}
 		}
-		if r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig) == agent.VersionV2 {
+		if r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig).UsesV2Runtime() {
 			if resolved, configErr := cfg.MultiAgentV2Config(agentsConfig.MaxConcurrentThreadsPerSession); configErr == nil && resolved.SubagentDeveloperInstructions != nil {
 				value := *resolved.SubagentDeveloperInstructions
 				return &value
@@ -304,7 +311,7 @@ func (r *RuntimeRouter) inheritedChildDynamicTools(threadID string, cfg *config.
 		return nil
 	}
 	agentsConfig, _ := r.configAgentsConfig(cfg)
-	if r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig) != agent.VersionV2 {
+	if !r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig).UsesV2Runtime() {
 		return nil
 	}
 	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
@@ -425,8 +432,14 @@ func (r *RuntimeRouter) createReservedChild(ctx context.Context, threadID string
 	if agentsErr != nil {
 		return nil, agentsErr
 	}
-	version := r.runtimeMultiAgentVersionForTurn(callerThreadID, cfg, agentsConfig)
-	if version != agent.VersionV2 {
+	// Rust #64735: a host-prepared child inherits the version the preparing turn
+	// captured (`StartThreadOptions::inherited_multi_agent_version`) rather than
+	// the destination's own resolution, which may not see the caller's model.
+	version := created.MultiAgentVersion
+	if !version.UsesV2Runtime() {
+		version = r.runtimeMultiAgentVersionForTurn(callerThreadID, cfg, agentsConfig)
+	}
+	if !version.UsesV2Runtime() {
 		return nil, fmt.Errorf("host child creation requires multi-agent v2")
 	}
 	maxThreads := 0
@@ -523,7 +536,7 @@ func (r *RuntimeRouter) turnInvocationRegistry(threadID string, cfg *config.Conf
 	if err != nil {
 		agentsConfig = nil
 	}
-	if r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig) != agent.VersionV2 {
+	if !r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig).UsesV2Runtime() {
 		return nil
 	}
 	return r.invocationRegistryForThread(threadID)

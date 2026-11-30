@@ -76,7 +76,7 @@ type SpawnAgentArgs struct {
 	// It is honored only when the exposing config enables the argument.
 	ServiceTier *string `json:"service_tier,omitempty"`
 	ForkContext bool    `json:"fork_context,omitempty"`
-	ForkTurns       *string `json:"fork_turns,omitempty"`
+	ForkTurns   *string `json:"fork_turns,omitempty"`
 
 	ResolvedRole          string   `json:"-"`
 	NicknameCandidates    []string `json:"-"`
@@ -414,7 +414,7 @@ func RegisterMultiAgentHandlersWithOptions(registry *tool.Registry, options *Mul
 	if options == nil {
 		options = &MultiAgentHandlerOptions{}
 	}
-	if options.Version == VersionV2 {
+	if options.Version.UsesV2Runtime() {
 		return registerMultiAgentV2Handlers(registry, options)
 	}
 	controller := options.Controller

@@ -317,6 +317,17 @@ func GuardianNativeFunctionCallTokens(native json.RawMessage) int {
 // action, so its history copy becomes an omission placeholder at the same
 // position instead of reaching the reviewer twice.
 func GuardianTranscriptWithoutProposedCall(entries []GuardianTranscriptEntry, callID string) []GuardianTranscriptEntry {
+	return guardianTranscriptProposedCallPlaceholder(entries, callID, GuardianTranscriptOmissionNotice)
+}
+
+// GuardianTranscriptWithFramedProposedCall is the native-agent-history form of
+// the same substitution (Rust #64729): the pending call is the current approval
+// request, so its placeholder names that request instead of an omission.
+func GuardianTranscriptWithFramedProposedCall(entries []GuardianTranscriptEntry, callID string) []GuardianTranscriptEntry {
+	return guardianTranscriptProposedCallPlaceholder(entries, callID, GuardianFramedProposedCallNotice)
+}
+
+func guardianTranscriptProposedCallPlaceholder(entries []GuardianTranscriptEntry, callID string, placeholder string) []GuardianTranscriptEntry {
 	callID = strings.TrimSpace(callID)
 	if callID == "" || len(entries) == 0 {
 		return entries
@@ -337,7 +348,7 @@ func GuardianTranscriptWithoutProposedCall(entries []GuardianTranscriptEntry, ca
 			Index:    entry.Index,
 			Label:    lineRole,
 			LineRole: lineRole,
-			Text:     GuardianTranscriptOmissionNotice,
+			Text:     placeholder,
 		})
 	}
 	return out

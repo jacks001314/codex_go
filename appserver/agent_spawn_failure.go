@@ -114,7 +114,7 @@ func recordRuntimeAgentSpawnFailure(c *runtimeAgentController, ctx context.Conte
 // the spawn would have forked the parent's history and `none` for a fresh
 // child, matching Rust's `SpawnAgentForkMode` mapping.
 func spawnFailureForkMode(version agent.MultiAgentVersion, forkContext bool, forkTurns string) string {
-	if version == agent.VersionV2 {
+	if version.UsesV2Runtime() {
 		if forkTurns != "" && forkTurns != telemetry.AgentSpawnFailureForkModeNone {
 			return telemetry.AgentSpawnFailureForkModeAll
 		}

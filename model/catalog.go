@@ -2220,7 +2220,7 @@ func reasoningSummariesSupport(primary, legacy *bool) bool {
 
 func knownMultiAgentVersion(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
-	case "disabled", "v1", "v2":
+	case "disabled", "v1", "v2", "v3":
 		return strings.ToLower(strings.TrimSpace(value))
 	default:
 		return ""

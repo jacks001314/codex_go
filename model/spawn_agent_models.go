@@ -17,10 +17,14 @@ func ModelPresetShowInPicker(preset ModelPreset) bool {
 }
 
 // ModelPresetSupportsMultiAgentBackend mirrors Rust's
-// `model_supports_multi_agent_backend`: the V2 backend accepts every preset that
-// is not explicitly disabled, and the other backends accept every preset.
+// `model_supports_multi_agent_backend`: the V2 runtime accepts every preset that
+// is not explicitly disabled, and the other backends accept every preset. V3
+// selects a different tool set on that same runtime (Rust #64735), so it takes
+// the V2 arm.
 func ModelPresetSupportsMultiAgentBackend(preset ModelPreset, multiAgentVersion string) bool {
-	if strings.TrimSpace(multiAgentVersion) != "v2" {
+	switch strings.ToLower(strings.TrimSpace(multiAgentVersion)) {
+	case "v2", "v3":
+	default:
 		return true
 	}
 	return !strings.EqualFold(strings.TrimSpace(preset.MultiAgentVersion), "disabled")

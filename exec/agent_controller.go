@@ -313,7 +313,7 @@ func (r *Runner) multiAgentToolsForRun(ctx context.Context, req *Request, cfg *c
 		return nil, err
 	}
 	options.exposeSpawnServiceTier = v2Config.ExposeSpawnAgentServiceTier
-	if version == agent.VersionV2 {
+	if version.UsesV2Runtime() {
 		maxAgents = v2Config.MaxConcurrentThreadsPerSession - 1
 		options.namespace = v2Config.ToolNamespace
 		options.disableWait = !v2Config.WaitAgentEnabled
@@ -392,7 +392,19 @@ func execMultiAgentVersionForRun(req *Request, cfg *config.Config, agentsConfig 
 	if cfg != nil {
 		settings = cfg.FeatureSettings()
 	}
+	// Rust #64735 `multi_agent_version_override(selected)`: the feature enables
+	// the shared runtime, so it keeps a selected V2-runtime version (V3) instead
+	// of forcing V2.
+	modelID := ""
+	if modelsManager == nil {
+		modelsManager = model.NewBundledModelsManager()
+	}
+	modelID = execMultiAgentModelForRun(req, cfg, modelsManager)
+	modelVersion := strings.ToLower(strings.TrimSpace(modelsManager.GetModelInfo(modelID, nil).MultiAgentVersion))
 	if features.Enabled(settings, "multi_agent_v2") {
+		if modelVersion == string(agent.VersionV3) {
+			return agent.VersionV3
+		}
 		return agent.VersionV2
 	}
 	if agentsConfig != nil && agentsConfig.Enabled != nil && !*agentsConfig.Enabled {
@@ -408,11 +420,9 @@ func execMultiAgentVersionForRun(req *Request, cfg *config.Config, agentsConfig 
 			}
 		}
 	}
-	if modelsManager == nil {
-		modelsManager = model.NewBundledModelsManager()
-	}
-	modelID := execMultiAgentModelForRun(req, cfg, modelsManager)
-	switch strings.ToLower(strings.TrimSpace(modelsManager.GetModelInfo(modelID, nil).MultiAgentVersion)) {
+	switch modelVersion {
+	case string(agent.VersionV3):
+		return agent.VersionV3
 	case string(agent.VersionV2):
 		return agent.VersionV2
 	case string(agent.VersionV1):
@@ -447,12 +457,10 @@ func execMultiAgentModelForRun(req *Request, cfg *config.Config, modelsManager m
 }
 
 func knownExecMultiAgentVersion(version agent.MultiAgentVersion) agent.MultiAgentVersion {
-	switch version {
-	case agent.VersionV1, agent.VersionV2:
+	if version == agent.VersionV1 || version.UsesV2Runtime() {
 		return version
-	default:
-		return ""
 	}
+	return ""
 }
 
 func execModelsManagerForAgent(agentRunner model.AgentRunner) model.ModelsManager {
@@ -464,7 +472,7 @@ func execModelsManagerForAgent(agentRunner model.AgentRunner) model.ModelsManage
 }
 
 func execMultiAgentV2UsageHint(req *Request, options *execMultiAgentTools) string {
-	if options == nil || options.version != agent.VersionV2 {
+	if options == nil || !options.version.UsesV2Runtime() {
 		return ""
 	}
 	return agent.MultiAgentV2UsageHint(agent.MultiAgentV2UsageHintOptions{
@@ -480,7 +488,7 @@ func execMultiAgentV2UsageHint(req *Request, options *execMultiAgentTools) strin
 }
 
 func execMultiAgentV2ModeHint(reasoningEffort string, info *model.ModelInfo, options *execMultiAgentTools) string {
-	if options == nil || options.version != agent.VersionV2 {
+	if options == nil || !options.version.UsesV2Runtime() {
 		return ""
 	}
 	if hint := options.multiAgentModeHint; hint != nil {
@@ -971,7 +979,7 @@ func (c *execAgentController) startTask(task *execAgentTask, args *agent.SpawnAg
 	generation := task.generation
 	task.cancel = cancel
 	var samplingInterrupt *turn.SamplingInterrupt
-	if s.interruptAtItemBoundary && s.multiAgentVersion == agent.VersionV2 {
+	if s.interruptAtItemBoundary && s.multiAgentVersion.UsesV2Runtime() {
 		samplingInterrupt = turn.NewSamplingInterrupt("")
 	}
 	task.samplingInterrupt = samplingInterrupt
@@ -1253,7 +1261,7 @@ func (c *execAgentController) deliverCompletion(task *execAgentTask, status agen
 	if s == nil {
 		return
 	}
-	if knownExecMultiAgentVersion(s.multiAgentVersion) != agent.VersionV2 {
+	if !knownExecMultiAgentVersion(s.multiAgentVersion).UsesV2Runtime() {
 		c.notifyMailbox(agent.FormatSubagentNotificationMessage(task.path, status))
 		return
 	}

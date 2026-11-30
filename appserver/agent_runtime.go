@@ -161,6 +161,7 @@ func (r *RuntimeRouter) ensureGuardianReviewerWithAgents(agent model.AgentRunner
 		modelReviewer.transcriptSelection = r.guardianReviewTranscriptSelectionForBudgeting
 		modelReviewer.transcriptSnapshot = r.guardianReviewTranscriptSnapshotForReview
 		modelReviewer.transcriptFormat = r.guardianTranscriptFormatForThread
+		modelReviewer.nativeActionFraming = r.guardianNativeAgentActionFraming
 		modelReviewer.feedbackCaptureEnabled = r.guardianFeedbackCaptureEnabled
 		modelReviewer.persistFeedback = r.persistGuardianReviewFeedback
 		modelReviewer.reviewPlan = r.guardianReviewPlanForTurn
@@ -526,12 +527,12 @@ func (r *RuntimeRouter) guardianRootUserAuthorizationForTurn(threadID, turnID st
 	if err != nil || worker == nil || worker.ParentThreadID == "" {
 		return nil
 	}
-	if knownRuntimeMultiAgentVersion(worker.Metadata.MultiAgentVersion) != agent.VersionV2 {
+	if !knownRuntimeMultiAgentVersion(worker.Metadata.MultiAgentVersion).UsesV2Runtime() {
 		agentsConfig, agentsErr := cfg.AgentsConfig(r.configBaseDirForAgents())
 		if agentsErr != nil {
 			agentsConfig = nil
 		}
-		if r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig) != agent.VersionV2 {
+		if !r.runtimeMultiAgentVersionForTurn(threadID, cfg, agentsConfig).UsesV2Runtime() {
 			return nil
 		}
 	}
