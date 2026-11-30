@@ -530,6 +530,12 @@ type RuntimeRouter struct {
 	// turn that clears this state.
 	agentWakeStateMu sync.Mutex
 	agentWakeStopped map[string]bool
+	// agentTurnFinishMu guards agentTurnFinishing, the interrupted turns whose
+	// terminal notification has not been published yet (Rust #64680 keeps the
+	// ActiveTurn slot occupied through TurnAborted). Agent mail that arrives in
+	// that window must not start a wake turn before the client sees the abort.
+	agentTurnFinishMu  sync.Mutex
+	agentTurnFinishing map[string]string
 	// agentWakeRetryMu guards agentWakeRetry, the threads whose automatic wake
 	// turn admission refused while a workspace pause was active. Ending the
 	// pause retries them (Rust #62537 admission_updates ->
@@ -1545,6 +1551,10 @@ func (r *RuntimeRouter) notifyTurnCompletedOnce(notification *TurnCompletedNotif
 	r.publishThreadReadAttention(notification)
 	r.requireRealtime().CompleteHandoff(notification.ThreadID)
 	r.notify(NotificationTurnCompleted, notification)
+	// Rust #64680: the interrupted turn's slot stays occupied until this
+	// terminal event is published, so mail that arrived during the interruption
+	// cannot start a wake turn ahead of it.
+	r.completeInterruptedTurnFinish(notification.ThreadID, notification.Turn.ID)
 	r.observeTurnCostCompletion(notification.ThreadID, notification.Turn.ID, notification.Turn.Status == TurnStatusInterrupted)
 	return true
 }
@@ -11313,6 +11323,7 @@ func (r *RuntimeRouter) interruptRuntimeTurn(threadID string, turnID string, req
 		}
 	}
 	if r.hasRuntimeThreadStore() && r.activeRuntimeTurnIsReview(threadID, turnID) {
+		marked := r.markInterruptedTurnFinishing(threadID, turnID)
 		if active, ok := r.cancelActiveRuntimeTurn(threadID, turnID); ok {
 			analytics := analyticsContextFromActiveRuntimeTurn(active)
 			if analytics != nil && requestedAtMS != nil {
@@ -11323,6 +11334,8 @@ func (r *RuntimeRouter) interruptRuntimeTurn(threadID string, turnID string, req
 			r.finishReviewRuntimeInterrupted(threadID, turnID, active.StartedAtMS, analytics)
 			active.SamplingInterrupt.Finish()
 			return &turn.TurnInterruptResponse{}, nil
+		} else if marked {
+			r.completeInterruptedTurnFinish(threadID, turnID)
 		}
 	}
 	response, err := r.requireTurns().Interrupt(&turn.TurnInterruptParams{ThreadID: threadID, TurnID: turnID})
@@ -11330,6 +11343,7 @@ func (r *RuntimeRouter) interruptRuntimeTurn(threadID string, turnID string, req
 		return nil, turnInterruptRuntimeError(err)
 	}
 	if r.hasRuntimeThreadStore() {
+		marked := r.markInterruptedTurnFinishing(threadID, turnID)
 		if active, ok := r.cancelActiveRuntimeTurnTracked(threadID, turnID); ok {
 			analytics := analyticsContextFromActiveRuntimeTurn(active)
 			if analytics != nil && requestedAtMS != nil {
@@ -11346,9 +11360,30 @@ func (r *RuntimeRouter) interruptRuntimeTurn(threadID string, turnID string, req
 				defer active.SamplingInterrupt.Finish()
 				r.finishTurnInterruptedAnalytics(threadID, turnID, active.StartedAtMS, analytics, abortReason)
 			}()
+		} else if marked {
+			r.completeInterruptedTurnFinish(threadID, turnID)
 		}
 	}
 	return response, nil
+}
+
+// markInterruptedTurnFinishing records the finish marker only when the named
+// turn is the thread's active turn. A stale or already-consumed turn id leaves
+// no marker behind that could block later wakes.
+func (r *RuntimeRouter) markInterruptedTurnFinishing(threadID string, turnID string) bool {
+	if r == nil || !r.hasRuntimeThreadStore() {
+		return false
+	}
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return false
+	}
+	active := r.threads.ActiveTurn(threadID)
+	if active == nil || active.TurnID != turnID || automaticWakeReservation(active) {
+		return false
+	}
+	r.beginInterruptedTurnFinish(threadID, turnID)
+	return true
 }
 
 func turnInterruptRuntimeError(err error) error {
@@ -14831,6 +14866,10 @@ func (r *RuntimeRouter) configureMCPFromConfigChecked() error {
 	featureConfig.Requirements = requirements
 	featureSettings, _ := featureConfig.FeatureSettingsWithLegacyUsages()
 	appliedRuntimeConfig := r.runtimeMCPConfig(read.Config, r.services.Config.CodexHome(), runtimeAuth, requirements)
+	// Rust #64672 resolves local header-helper environment grants from the
+	// configuration layers, so a project layer cannot widen an administrator's
+	// grant and a revoked grant reaches open threads on reload.
+	appliedRuntimeConfig.ApplyHTTPHeadersHelperEnvGrants(featureConfig.HTTPHeadersHelperEnvGrants())
 	appliedRuntimeConfig, enterpriseProfileFingerprint := r.admitEnterpriseMCPAuthority(read.Config, featureSettings, appliedRuntimeConfig)
 	r.requireMCP().ApplyRuntimeConfig(appliedRuntimeConfig)
 	r.rememberAppliedMCPRuntimeConfig(appliedRuntimeConfig, enterpriseProfileFingerprint)
@@ -18101,6 +18140,7 @@ func (r *RuntimeRouter) managedMCPServiceForThread(threadID string, cfg *config.
 			runtimeAuth = runtimeAuth.WithRuntimeProvider(runtimeauth.ProviderForHarness(codexHome, cfg.Values, cfg.FeatureSettings(), cfg.ChatGPTBaseURL(), "codex-go"))
 		}
 		config := r.runtimeMCPConfigForThread(contributionContext, values, codexHome, runtimeAuth, cfg.Requirements)
+		config.ApplyHTTPHeadersHelperEnvGrants(cfg.HTTPHeadersHelperEnvGrants())
 		if messageBoardMCP {
 			// Rust #58973: start the temporary tree-scoped HTTP MCP board on
 			// first use and expose it through the ordinary MCP configuration.

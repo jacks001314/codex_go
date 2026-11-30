@@ -26,6 +26,9 @@ func TestGuardianPolicyParksAutomaticWakeUntilPermittingRefreshLikeRust(t *testi
 		AutoReview:                &config.AutoReviewRequirements{RequiredOnModels: []string{"gpt-mail-test"}},
 		AllowedApprovalsReviewers: []config.ApprovalsReviewer{config.ApprovalsReviewerUser},
 	}
+	// The parked wake carries recorded plaintext mail, so the decision reaches the
+	// Guardian policy gate instead of being refused for having nothing to read.
+	appendRecordedAgentMail(t, router, "root", "/root/worker", "/root", "report ready")
 	router.services.Config.PublishGuardianPolicyRequirements(blocking)
 
 	if router.wakeRootForRecordedAgentMail("root") {

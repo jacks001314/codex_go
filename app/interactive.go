@@ -2410,6 +2410,9 @@ func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkP
 		}
 	}
 	runtimeConfig := mcp.RuntimeConfigFromValuesWithAuthAndRequirements(loaded.Values, codexHome, runtimeAuth, loaded.Requirements)
+	// Rust #64672 resolves local header-helper environment grants from the
+	// configuration layers, not from the merged server table.
+	runtimeConfig.ApplyHTTPHeadersHelperEnvGrants(loaded.HTTPHeadersHelperEnvGrants())
 	if runtimeConfig == nil {
 		return nil, nil, nil
 	}
@@ -2476,6 +2479,7 @@ func injectInteractiveNodeRepl(runtime *mcp.RuntimeConfig, root *cli.RootOptions
 			return
 		}
 		hostRuntime := mcp.RuntimeConfigFromValues(hostConfig.Values, auth.DefaultCodexHome())
+		hostRuntime.ApplyHTTPHeadersHelperEnvGrants(hostConfig.HTTPHeadersHelperEnvGrants())
 		if hostRuntime == nil {
 			return
 		}
@@ -4541,17 +4545,26 @@ func interactiveBoolMapFromConfigValue(raw any) (map[string]bool, bool) {
 	}
 }
 
+// interactiveKeymapLoadOptions is the layer stack every host-side client
+// preference read uses. Rust #64641 builds the TUI's local settings from the
+// final `ConfigLayerStack` (`LocalSettings::from_layers`) instead of the
+// bootstrap parse, so a managed layer only the final load sees still reaches
+// paste-burst handling and alternate-screen selection. The managed layer is
+// resolved the same way the embedded app server resolves it.
 func interactiveKeymapLoadOptions(root *cli.RootOptions) *config.EffectiveOptions {
+	options := &config.EffectiveOptions{
+		IncludeManagedConfig: true,
+		ManagedConfigPath:    config.AppServerManagedConfigPath(),
+	}
 	if root == nil {
-		return nil
+		return options
 	}
-	return &config.EffectiveOptions{
-		Profile:         root.Shared.Profile,
-		CWD:             root.Shared.CWD,
-		RawOverrides:    append([]string(nil), root.ConfigOverrides...),
-		EnableFeatures:  root.EnableFeatures,
-		DisableFeatures: root.DisableFeatures,
-	}
+	options.Profile = root.Shared.Profile
+	options.CWD = root.Shared.CWD
+	options.RawOverrides = append([]string(nil), root.ConfigOverrides...)
+	options.EnableFeatures = root.EnableFeatures
+	options.DisableFeatures = root.DisableFeatures
+	return options
 }
 
 func interactiveKeymapEditMessage(edit codextui.KeymapEdit) string {

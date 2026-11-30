@@ -26,6 +26,21 @@ var ErrInvalidConfigRequest = errors.New("invalid config request")
 
 const appServerManagedConfigPathEnv = "CODEX_APP_SERVER_MANAGED_CONFIG_PATH"
 
+// AppServerManagedConfigPath returns the managed-configuration override the
+// embedded app server applies (CODEX_APP_SERVER_MANAGED_CONFIG_PATH), or an
+// empty string when no override is set. Client-side readers of the
+// configuration layers reuse it so preferences they resolve locally see the
+// same managed layer as the session they launch (Rust #64641 builds the TUI's
+// client preferences from the final `ConfigLayerStack`, not from a bootstrap
+// parse that never saw the managed layer).
+func AppServerManagedConfigPath() string {
+	override, ok := os.LookupEnv(appServerManagedConfigPathEnv)
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(override)
+}
+
 type ConfigWriteErrorCode string
 
 const (

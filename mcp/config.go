@@ -99,7 +99,16 @@ type ServerConfig struct {
 	HTTPHeaders        map[string]string `json:"http_headers,omitempty"`
 	EnvHTTPHeaders     map[string]string `json:"env_http_headers,omitempty"`
 	HTTPHeadersHelper  string            `json:"http_headers_helper,omitempty"`
-	OAuthClientID      string            `json:"oauth_client_id,omitempty"`
+	// HTTPHeadersHelperEnvVars is the variable list the merged configuration
+	// declares for the helper (Rust #64672 http_headers_helper_env_vars). The
+	// CLI reports the resolved names; launches use HTTPHeadersHelperGrant.
+	HTTPHeadersHelperEnvVars *[]string `json:"http_headers_helper_env_vars,omitempty"`
+	// HTTPHeadersHelperGrant is the resolved launch grant (Rust
+	// McpHttpHeadersHelper::env_vars). Nil keeps shell syntax; a non-nil list,
+	// even an empty one, launches the helper executable directly with exactly the
+	// granted host variables.
+	HTTPHeadersHelperGrant *[]string `json:"-"`
+	OAuthClientID          string    `json:"oauth_client_id,omitempty"`
 	// OAuthClientSecret is the configured secret for a pre-registered
 	// confidential OAuth client (Rust #47891). It is only valid with a client
 	// ID and is used for token exchange/refresh instead of persisting it in the
@@ -376,6 +385,24 @@ type ServerRegistration struct {
 	// host configuration leaves it unset, executor-discovered declarations set
 	// CredentialPolicyExecutorOnly.
 	CredentialPolicy CredentialPolicy
+}
+
+// ApplyHTTPHeadersHelperEnvGrants installs the resolved helper grants on the
+// matching local HTTP servers (Rust #64672 resolve_http_headers_helper_env).
+// Servers without a grant keep shell syntax for their helper.
+func (c *RuntimeConfig) ApplyHTTPHeadersHelperEnvGrants(grants map[string]managedconfig.MCPHelperEnvGrant) {
+	if c == nil {
+		return
+	}
+	for name, grant := range grants {
+		registration, ok := c.Servers[name]
+		if !ok || !grant.DirectExec {
+			continue
+		}
+		envVars := append([]string{}, grant.EnvVars...)
+		registration.Config.HTTPHeadersHelperGrant = &envVars
+		c.Servers[name] = registration
+	}
 }
 
 type RuntimeConfig struct {
@@ -958,6 +985,9 @@ func runtimeServerConfigFromValues(values map[string]any) *ServerConfig {
 		server.HTTPHeaders = runtimeConfigStringMap(values, "http_headers")
 		server.EnvHTTPHeaders = runtimeConfigStringMap(values, "env_http_headers")
 		server.HTTPHeadersHelper = runtimeConfigString(values, "http_headers_helper")
+		if names, ok := runtimeConfigOptionalStringSlice(values, "http_headers_helper_env_vars"); ok {
+			server.HTTPHeadersHelperEnvVars = &names
+		}
 		server.OAuthClientID = runtimeConfigOAuthClientID(values)
 		server.OAuthClientSecret = runtimeConfigOAuthClientSecret(values)
 		server.OAuthTokenEndpointAuthMethod = runtimeConfigOAuthTokenEndpointAuthMethod(values)

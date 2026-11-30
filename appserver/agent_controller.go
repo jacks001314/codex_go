@@ -1698,11 +1698,42 @@ func (r *RuntimeRouter) wakeRootForRecordedAgentMail(threadID string) bool {
 	if err != nil || v2 == nil || v2.DisableNativeTools {
 		return false
 	}
+	// Rust #64680 keeps pending_recorded_mail_sequence as the wake source and
+	// reserve_pending_work_turn refuses a wake whose recorded mail was already
+	// sampled. Without that gate a retried decision - including the retry after
+	// an interrupted turn publishes its terminal event - would start an empty
+	// automatic turn.
+	withHistory, err := r.threadRecord(session.ThreadID(threadID), true, true)
+	if err != nil || !recordHasUnsampledAgentMail(withHistory) {
+		return false
+	}
 	if err := r.startAutomaticWakeTurn(threadID, record, nil); err != nil {
 		r.recordPendingAdmissionWake(threadID, err)
 		return false
 	}
 	return true
+}
+
+// recordHasUnsampledAgentMail reports whether recorded plaintext agent mail is
+// still newer than the highest completed regular-inference checkpoint, which is
+// the recorded-mail half of Rust's reserve_pending_work_turn gate
+// (pending_recorded_mail_sequence > sampled_through(history)). A wake turn always
+// has mail to read, and mail the previous turn already sampled cannot start a
+// second wake.
+func recordHasUnsampledAgentMail(record *session.Record) bool {
+	if record == nil {
+		return false
+	}
+	sampledThrough := session.MaxSampledThroughSequence(record.Items)
+	for i := range record.Items {
+		if record.Items[i].Type != "agent_message" {
+			continue
+		}
+		if sequence := session.ItemHistorySequence(&record.Items[i]); sequence > sampledThrough {
+			return true
+		}
+	}
+	return false
 }
 
 // recordPendingAdmissionWake keeps a thread whose automatic wake a temporary
@@ -1768,6 +1799,12 @@ func (r *RuntimeRouter) runtimeAgentMessageWakeEligible(threadID string, record 
 	if r == nil || record == nil {
 		return false
 	}
+	// Rust #64680 keeps an interrupted turn's slot occupied through
+	// `TurnAborted`; mail recorded in that window must wait for the terminal
+	// event before it can start a wake turn.
+	if r.threadHasFinishingTurn(threadID) {
+		return false
+	}
 	// Rust's SessionSource::is_non_root_agent keeps child agents queue-only.
 	if strings.TrimSpace(string(record.ParentThreadID)) != "" || runtimeRecordIsSubagent(record) {
 		return false
@@ -1782,6 +1819,62 @@ func (r *RuntimeRouter) runtimeAgentMessageWakeEligible(threadID string, record 
 
 	cfg, err := r.effectiveConfigForThreadRecord(threadID, record)
 	return err == nil && cfg != nil && features.Enabled(cfg.FeatureSettings(), "wake_on_agent_messages")
+}
+
+// beginInterruptedTurnFinish records that `turnID` is being interrupted and has
+// not published its terminal notification yet (Rust #64680 ActiveTurn.finishing).
+// Wake decisions consult threadHasFinishingTurn so agent mail arriving during the
+// interruption starts a turn only after TurnAborted is published.
+func (r *RuntimeRouter) beginInterruptedTurnFinish(threadID string, turnID string) {
+	if r == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" || turnID == "" {
+		return
+	}
+	r.agentTurnFinishMu.Lock()
+	defer r.agentTurnFinishMu.Unlock()
+	if r.agentTurnFinishing == nil {
+		r.agentTurnFinishing = map[string]string{}
+	}
+	r.agentTurnFinishing[threadID] = turnID
+}
+
+// completeInterruptedTurnFinish releases the finish marker once the interrupted
+// turn's terminal notification is published. It is a no-op for turns that were
+// never marked.
+func (r *RuntimeRouter) completeInterruptedTurnFinish(threadID string, turnID string) {
+	if r == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" || turnID == "" {
+		return
+	}
+	r.agentTurnFinishMu.Lock()
+	defer r.agentTurnFinishMu.Unlock()
+	if r.agentTurnFinishing[threadID] == turnID {
+		delete(r.agentTurnFinishing, threadID)
+	}
+}
+
+// threadHasFinishingTurn reports whether an interrupted turn on this thread is
+// still publishing its terminal notification.
+func (r *RuntimeRouter) threadHasFinishingTurn(threadID string) bool {
+	if r == nil {
+		return false
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return false
+	}
+	r.agentTurnFinishMu.Lock()
+	defer r.agentTurnFinishMu.Unlock()
+	_, ok := r.agentTurnFinishing[threadID]
+	return ok
 }
 
 // effectiveConfigForThreadRecord resolves the thread's configuration for wake

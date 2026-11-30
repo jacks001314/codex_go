@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -546,28 +547,47 @@ func coreTurnItemIsInProgress(raw json.RawMessage) bool {
 // FirstSessionMeta reads the immutable session header used to resolve
 // paginated rollout lineage. Later session_meta records are metadata updates.
 func FirstSessionMeta(path string) (*SessionMeta, error) {
-	lines, _, err := Load(path)
+	// Rust #64651 reads only the selected rollout's header: the reader stops at
+	// the first metadata record, so the rest of the history - including invalid
+	// bytes written after a valid header - never has to parse.
+	lineReader, err := OpenRolloutLineReader(path)
 	if err != nil {
 		return nil, err
 	}
-	for i := range lines {
-		if lines[i].Type == "session_meta" {
+	defer func() { _ = lineReader.Close() }()
+	for {
+		raw, readErr := lineReader.ReadLine()
+		if readErr != nil {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			return nil, readErr
+		}
+		raw = bytes.TrimRight(raw, "\r\n")
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		var line Line
+		if err := unmarshalLine(raw, &line); err != nil {
+			continue
+		}
+		if line.Type == "session_meta" {
 			var payload struct {
 				HistoryMode string `json:"history_mode"`
 			}
-			if len(lines[i].Payload) > 0 && json.Unmarshal(lines[i].Payload, &payload) == nil {
+			if len(line.Payload) > 0 && json.Unmarshal(line.Payload, &payload) == nil {
 				if err := validateThreadHistoryMode(payload.HistoryMode); err != nil {
 					return nil, &metadataReadError{Reason: "invalid_history_mode", Err: err}
 				}
 			}
 		}
-		if lines[i].Meta != nil {
-			meta := *lines[i].Meta
-			meta.HistoryBase = cloneHistoryPosition(lines[i].Meta.HistoryBase)
-			meta.SubagentHistoryStartOrdinal = cloneUint64Ptr(lines[i].Meta.SubagentHistoryStartOrdinal)
+		if line.Meta != nil {
+			meta := *line.Meta
+			meta.HistoryBase = cloneHistoryPosition(line.Meta.HistoryBase)
+			meta.SubagentHistoryStartOrdinal = cloneUint64Ptr(line.Meta.SubagentHistoryStartOrdinal)
 			return &meta, nil
 		}
-		if lines[i].Type == "item" || lines[i].Type == "inter_agent_communication" {
+		if line.Type == "item" || line.Type == "inter_agent_communication" {
 			return nil, &metadataReadError{
 				Reason: "response_before_metadata",
 				Err:    fmt.Errorf("rollout at %s does not start with session metadata", path),

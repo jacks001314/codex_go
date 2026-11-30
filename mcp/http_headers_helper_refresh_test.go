@@ -18,8 +18,8 @@ func helperGenerationHeaders(generation int) http.Header {
 	return headers
 }
 
-func newHelperRefreshTestTransport(serverURL string, run func(context.Context, string, string) (http.Header, error)) *mcpHTTPHeadersHelperTransport {
-	transport, err := newMCPHTTPHeadersHelperTransport(nil, serverURL, "helper", "")
+func newHelperRefreshTestTransport(serverURL string, run func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error)) *mcpHTTPHeadersHelperTransport {
+	transport, err := newMCPHTTPHeadersHelperTransport(nil, serverURL, mcpHTTPHeadersHelper{command: "helper"}, "")
 	if err != nil {
 		panic(err)
 	}
@@ -45,7 +45,7 @@ func TestMCPHTTPHeadersHelperRefreshesRejectedPostLikeRust(t *testing.T) {
 	}))
 	defer server.Close()
 
-	transport := newHelperRefreshTestTransport(server.URL, func(context.Context, string, string) (http.Header, error) {
+	transport := newHelperRefreshTestTransport(server.URL, func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error) {
 		return helperGenerationHeaders(int(helperCalls.Add(1))), nil
 	})
 	transport.base = server.Client().Transport
@@ -95,7 +95,7 @@ func TestMCPHTTPHeadersHelperDoesNotRetryUnchangedOrFailedRefreshLikeRust(t *tes
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 			}))
 			defer server.Close()
-			transport := newHelperRefreshTestTransport(server.URL, func(context.Context, string, string) (http.Header, error) {
+			transport := newHelperRefreshTestTransport(server.URL, func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error) {
 				return tc.run(int(helperCalls.Add(1)))
 			})
 			transport.base = server.Client().Transport
@@ -129,7 +129,7 @@ func TestMCPHTTPHeadersHelperPreservesExplicitAuthorizationLikeRust(t *testing.T
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer server.Close()
-	transport := newHelperRefreshTestTransport(server.URL, func(context.Context, string, string) (http.Header, error) {
+	transport := newHelperRefreshTestTransport(server.URL, func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error) {
 		headers := helperGenerationHeaders(1)
 		headers.Set("Authorization", "Bearer helper")
 		return headers, nil
@@ -164,7 +164,7 @@ func TestMCPHTTPHeadersHelperSharesConcurrentRefreshesLikeRust(t *testing.T) {
 	defer server.Close()
 
 	var helperCalls atomic.Int32
-	transport := newHelperRefreshTestTransport(server.URL, func(context.Context, string, string) (http.Header, error) {
+	transport := newHelperRefreshTestTransport(server.URL, func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error) {
 		call := int(helperCalls.Add(1))
 		if call == 2 {
 			<-allowRefresh

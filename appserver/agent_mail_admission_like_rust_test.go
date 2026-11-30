@@ -107,7 +107,7 @@ func TestRecordedMailWakeRetriesWhenAdmissionReopensLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PauseTurnAdmission() error = %v", err)
 	}
-	if router.maybeWakeRootAfterRecordedAgentMail("root", recordMailItems(t, "/root/worker", "/root", "report ready")) {
+	if router.maybeWakeRootAfterRecordedAgentMail("root", appendRecordedAgentMail(t, router, "root", "/root/worker", "/root", "report ready")) {
 		t.Fatal("paused admission accepted the recorded-mail wake")
 	}
 	if active := router.threads.ActiveTurn("root"); active != nil {

@@ -4737,7 +4737,14 @@ func (r *RuntimeRouter) interruptRuntimeTurnIfNoPendingInput(threadID string, tu
 		// wake reservation is not one.
 		return nil, false
 	}
-	return r.cancelActiveRuntimeTurn(threadID, turnID)
+	// Rust #64680 keeps the interrupted turn's slot occupied through
+	// TurnAborted. The turn worker's terminal path releases the marker.
+	r.beginInterruptedTurnFinish(threadID, turnID)
+	activeTurn, ok := r.cancelActiveRuntimeTurn(threadID, turnID)
+	if !ok {
+		r.completeInterruptedTurnFinish(threadID, turnID)
+	}
+	return activeTurn, ok
 }
 
 func (r *RuntimeRouter) cancelActiveRuntimeTurnTracked(threadID string, turnID string) (*activeRuntimeTurn, bool) {
@@ -5586,6 +5593,12 @@ func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string,
 	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnInterruptedForTurn(threadID, turnID))
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusInterrupted})
 	r.maybeWakeRootForPendingAgentMessages(threadID)
+	// Rust #64680 re-applies the recorded-mail wake rules once TurnAborted is
+	// published, because mail recorded during the interruption found the slot
+	// occupied and could not start its turn yet.
+	if strings.EqualFold(strings.TrimSpace(reason), turnAbortReasonInterrupted) {
+		r.wakeRootForRecordedAgentMail(threadID)
+	}
 	r.emitTurnCompletionAnalytics(context.Background(), analytics, turnID, TurnStatusInterrupted, startedAtMS, now, durationMS)
 	r.clearActiveDiffTracker(threadID, turnID)
 }
@@ -5613,6 +5626,11 @@ func (r *RuntimeRouter) finishReviewRuntimeInterrupted(threadID string, turnID s
 		Turn:     completedTurnNotificationTurn(turnID, analyticsRootTurnID(analytics, turnID), TurnStatusInterrupted, nil, turnStartedAtSeconds(startedAtMS), &completedAt, &durationMS),
 	})
 	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnInterruptedForTurn(threadID, turnID))
+	// Rust #64680 re-applies the ordinary wake rules once TurnAborted is
+	// published; mail that arrived during the interruption found the slot
+	// occupied and could not start its turn yet.
+	r.maybeWakeRootForPendingAgentMessages(threadID)
+	r.wakeRootForRecordedAgentMail(threadID)
 	r.emitTurnCompletionAnalytics(context.Background(), analytics, turnID, TurnStatusInterrupted, startedAtMS, now, durationMS)
 	r.clearActiveDiffTracker(threadID, turnID)
 }
@@ -14172,6 +14190,7 @@ func (r *RuntimeRouter) runtimeMCPServerConfigsForSkills(cfg *config.Config) map
 		}
 	}
 	runtimeConfig := mcp.RuntimeConfigFromValuesWithAuthRequirementsAndBinding(values, codexHome, runtimeAuth, cfg.Requirements, cfg.CloudConfigBinding())
+	runtimeConfig.ApplyHTTPHeadersHelperEnvGrants(cfg.HTTPHeadersHelperEnvGrants())
 	out := make(map[string]mcp.RuntimeServerConfig, len(runtimeConfig.Servers))
 	for name, registration := range runtimeConfig.Servers {
 		config := registration.Config

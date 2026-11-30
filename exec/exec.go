@@ -2413,6 +2413,9 @@ func (r *Runner) configuredMCPRuntimeForConfig(cfg *config.Config, resolvedAuth 
 		}
 	}
 	runtimeConfig := mcp.RuntimeConfigFromValuesWithAuthRequirementsAndBinding(cfg.Values, r.CodexHome, runtimeAuth, cfg.Requirements, cfg.CloudConfigBinding())
+	// Rust #64672 resolves local header-helper environment grants from the
+	// configuration layers, not from the merged server table.
+	runtimeConfig.ApplyHTTPHeadersHelperEnvGrants(cfg.HTTPHeadersHelperEnvGrants())
 	if runtimeConfig == nil || len(runtimeConfig.Servers) == 0 {
 		return nil, nil, nil
 	}

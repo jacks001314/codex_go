@@ -48,7 +48,7 @@ func TestThreadInjectItemsWakesIdleNativeRootForRecordedMailLikeRust(t *testing.
 func TestRecordedAgentMailWakeBoundariesLikeRust(t *testing.T) {
 	t.Run("wake feature disabled", func(t *testing.T) {
 		router, _ := newRecordedAgentMailWakeRouter(t, false)
-		router.maybeWakeRootAfterRecordedAgentMail("root", recordMailItems(t, "/root/worker", "/root", "queued"))
+		router.maybeWakeRootAfterRecordedAgentMail("root", appendRecordedAgentMail(t, router, "root", "/root/worker", "/root", "queued"))
 		if active := router.threads.ActiveTurn("root"); active != nil {
 			router.cancelActiveRuntimeTurn("root", active.TurnID)
 			t.Fatalf("wake feature disabled but root woke: %#v", active)
@@ -57,7 +57,7 @@ func TestRecordedAgentMailWakeBoundariesLikeRust(t *testing.T) {
 	t.Run("multi-agent v2 disabled", func(t *testing.T) {
 		router, _ := newRecordedAgentMailWakeRouter(t, true)
 		router.services.Config = config.NewConfigService(writeConfig(t, "[features]\nwake_on_agent_messages = true\n"))
-		router.maybeWakeRootAfterRecordedAgentMail("root", recordMailItems(t, "/root/worker", "/root", "queued"))
+		router.maybeWakeRootAfterRecordedAgentMail("root", appendRecordedAgentMail(t, router, "root", "/root/worker", "/root", "queued"))
 		if active := router.threads.ActiveTurn("root"); active != nil {
 			router.cancelActiveRuntimeTurn("root", active.TurnID)
 			t.Fatalf("v1 root woke without multi_agent_v2: %#v", active)
@@ -65,7 +65,7 @@ func TestRecordedAgentMailWakeBoundariesLikeRust(t *testing.T) {
 	})
 	t.Run("child target", func(t *testing.T) {
 		router, _ := newRecordedAgentMailWakeRouter(t, true)
-		router.maybeWakeRootAfterRecordedAgentMail("child", recordMailItems(t, "/root", "/root/worker", "queued"))
+		router.maybeWakeRootAfterRecordedAgentMail("child", appendRecordedAgentMail(t, router, "child", "/root", "/root/worker", "queued"))
 		if active := router.threads.ActiveTurn("root"); active != nil {
 			router.cancelActiveRuntimeTurn("root", active.TurnID)
 			t.Fatalf("child mail woke the root: %#v", active)
@@ -135,15 +135,4 @@ func recordMailBatch(t *testing.T, author, recipient, text string) json.RawMessa
 		t.Fatalf("Marshal(agent_message) error = %v", err)
 	}
 	return raw
-}
-
-func recordMailItems(t *testing.T, author, recipient, text string) []injectedResponseItem {
-	t.Helper()
-	parsed, _, err := injectedSessionItemsForRequest(&ThreadInjectItemsParams{
-		ThreadID: "root", Items: []json.RawMessage{recordMailBatch(t, author, recipient, text)},
-	}, time.Now().UTC(), false)
-	if err != nil {
-		t.Fatalf("injectedSessionItemsForRequest() error = %v", err)
-	}
-	return parsed
 }

@@ -52,8 +52,14 @@ type mcpCLIServer struct {
 	HTTPHeaders       map[string]string `json:"http_headers,omitempty"`
 	EnvHTTPHeaders    map[string]string `json:"env_http_headers,omitempty"`
 	HTTPHeadersHelper string            `json:"-"`
-	OAuthClientID     string            `json:"oauth_client_id,omitempty"`
-	OAuthClientSecret string            `json:"-"`
+	// HTTPHeadersHelperEnvVars is the declared `http_headers_helper_env_vars`
+	// list of the server's own config entry, preserved on write (Rust #64672).
+	HTTPHeadersHelperEnvVars []string `json:"-"`
+	// HelperEnvVars is the resolved grant the configuration layers produce; the
+	// CLI reports these names while the helper command stays redacted.
+	HelperEnvVars     []string `json:"-"`
+	OAuthClientID     string   `json:"oauth_client_id,omitempty"`
+	OAuthClientSecret string   `json:"-"`
 	// OAuthCallbackURL is the registered callback persisted with an existing
 	// OAuth client so its provider keeps the exact redirect it expects
 	// (Rust #40691).
@@ -120,12 +126,13 @@ type mcpStdioTransportJSON struct {
 
 // mcpHTTPTransportJSON spells a streamable HTTP transport the same way.
 type mcpHTTPTransportJSON struct {
-	Type              string            `json:"type"`
-	URL               string            `json:"url"`
-	BearerTokenEnvVar *string           `json:"bearer_token_env_var"`
-	HTTPHeaders       map[string]string `json:"http_headers"`
-	EnvHTTPHeaders    map[string]string `json:"env_http_headers"`
-	HTTPHeadersHelper *string           `json:"http_headers_helper"`
+	Type                     string            `json:"type"`
+	URL                      string            `json:"url"`
+	BearerTokenEnvVar        *string           `json:"bearer_token_env_var"`
+	HTTPHeaders              map[string]string `json:"http_headers"`
+	EnvHTTPHeaders           map[string]string `json:"env_http_headers"`
+	HTTPHeadersHelperEnvVars []string          `json:"http_headers_helper_env_vars"`
+	HTTPHeadersHelper        *string           `json:"http_headers_helper"`
 }
 
 func runMCP(ctx context.Context, opts *cli.MCPOptions, profile string, stdin io.Reader, stdout io.Writer) error {
@@ -271,6 +278,9 @@ func runMCPGet(ctx context.Context, store *mcpCLIStore, opts *cli.MCPOptions, st
 			helperDisplay = "<redacted>"
 		}
 		fmt.Fprintf(stdout, "  http_headers_helper: %s\n", helperDisplay)
+		if strings.TrimSpace(server.HTTPHeadersHelper) != "" {
+			fmt.Fprintf(stdout, "  http_headers_helper_env_vars: %s\n", mcpHelperEnvVarsDisplay(server.HelperEnvVars))
+		}
 	} else {
 		fmt.Fprintf(stdout, "  command: %s\n", server.Command)
 		fmt.Fprintf(stdout, "  args: %s\n", mcpServerArgsDisplay(server))
@@ -682,13 +692,15 @@ func mcpServerTransportJSON(server *mcpCLIServer) any {
 			redacted := "<redacted>"
 			helper = &redacted
 		}
+		envVars := append([]string{}, server.HelperEnvVars...)
 		return mcpHTTPTransportJSON{
-			Type:              "streamable_http",
-			URL:               server.URL,
-			BearerTokenEnvVar: stringPtrIfNotEmptyLocal(server.BearerTokenEnvVar),
-			HTTPHeaders:       cloneStringMap(server.HTTPHeaders),
-			EnvHTTPHeaders:    cloneStringMap(server.EnvHTTPHeaders),
-			HTTPHeadersHelper: helper,
+			Type:                     "streamable_http",
+			URL:                      server.URL,
+			BearerTokenEnvVar:        stringPtrIfNotEmptyLocal(server.BearerTokenEnvVar),
+			HTTPHeaders:              cloneStringMap(server.HTTPHeaders),
+			EnvHTTPHeaders:           cloneStringMap(server.EnvHTTPHeaders),
+			HTTPHeadersHelperEnvVars: envVars,
+			HTTPHeadersHelper:        helper,
 		}
 	}
 	args := make([]string, len(server.Args))
@@ -880,6 +892,15 @@ func mcpServerHeaderDisplay(headers map[string]string, redact bool) string {
 		parts = append(parts, key+"="+value)
 	}
 	return strings.Join(parts, ", ")
+}
+
+// mcpHelperEnvVarsDisplay mirrors Rust's `names.join(", ")` for the helper's
+// effective variable names, with `-` for a revoked or empty grant.
+func mcpHelperEnvVarsDisplay(names []string) string {
+	if len(names) == 0 {
+		return "-"
+	}
+	return strings.Join(names, ", ")
 }
 
 func mcpServerToolListDisplay(tools []string) string {
@@ -1087,7 +1108,25 @@ func (s *mcpCLIStore) Load(overrides []string) (*mcpCLIConfig, error) {
 	publishHostApplicationNetworkPolicy(s.policy, loaded)
 	s.loaded = loaded
 	s.httpClient = policyHTTPClient(loaded, codexnetwork.NewHTTPClient(loaded.RespectSystemProxyEnabled(), 0))
-	return mcpCLIConfigFromValues(loaded.Values), nil
+	return mcpCLIConfigWithHelperEnvGrants(loaded), nil
+}
+
+// mcpCLIConfigWithHelperEnvGrants builds the CLI view and records the resolved
+// helper environment grants (Rust #64672 resolve_http_headers_helper_env): the
+// names come from the configuration layers, so a project layer can neither add
+// nor widen a grant the user or an administrator did not make.
+func mcpCLIConfigWithHelperEnvGrants(loaded *config.Config) *mcpCLIConfig {
+	cfg := mcpCLIConfigFromValues(loaded.Values)
+	grants := loaded.HTTPHeadersHelperEnvGrants()
+	for name, server := range cfg.Servers {
+		grant, ok := grants[name]
+		if !ok || !grant.DirectExec {
+			server.HelperEnvVars = nil
+			continue
+		}
+		server.HelperEnvVars = append([]string{}, grant.EnvVars...)
+	}
+	return cfg
 }
 
 func (s *mcpCLIStore) LoadManaged(ctx context.Context, overrides []string) (*mcpCLIConfig, error) {
@@ -1122,7 +1161,7 @@ func (s *mcpCLIStore) LoadManaged(ctx context.Context, overrides []string) (*mcp
 			return nil, err
 		}
 		if !mcpCLICloudConfigEligibleAuth(snapshot) {
-			return mcpCLIConfigFromValues(bootstrap.Values), nil
+			return mcpCLIConfigWithHelperEnvGrants(bootstrap), nil
 		}
 		authHeaders, err := model.AuthHeadersFromAuth(*snapshot)
 		if err != nil {
@@ -1159,7 +1198,7 @@ func (s *mcpCLIStore) LoadManaged(ctx context.Context, overrides []string) (*mcp
 	publishHostApplicationNetworkPolicy(s.policy, loaded)
 	s.loaded = loaded
 	s.httpClient = policyHTTPClient(loaded, codexnetwork.NewHTTPClient(loaded.RespectSystemProxyEnabled(), 0))
-	return mcpCLIConfigFromValues(loaded.Values), nil
+	return mcpCLIConfigWithHelperEnvGrants(loaded), nil
 }
 
 func (s *mcpCLIStore) activeProfileMCPServerLayer(name string) (*config.Layer, bool) {
@@ -1190,13 +1229,32 @@ func mcpCLIHTTPClientWithTimeout(client *http.Client, timeout time.Duration) *ht
 	return &cloned
 }
 
+// Upsert edits only the named server in the user configuration (Rust #64672
+// ConfigEditsBuilder::set_mcp_server). Loading the user layer alone keeps
+// project and administrator entries - including their helper grants - out of
+// the rewritten table, so adding a server cannot copy or widen them.
 func (s *mcpCLIStore) Upsert(overrides []string, server *mcpCLIServer) error {
-	cfg, err := s.Load(overrides)
+	cfg, err := s.loadUserLayerServers(overrides)
 	if err != nil {
 		return err
 	}
 	cfg.Servers[server.Name] = server
 	return s.write(cfg)
+}
+
+// loadUserLayerServers reads the servers the user configuration defines. Rust's
+// `mcp add` and `mcp remove` edit that document alone.
+func (s *mcpCLIStore) loadUserLayerServers(overrides []string) (*mcpCLIConfig, error) {
+	_ = overrides
+	loaded, err := config.LoadWithOptions(s.codexHome, &config.LoadOptions{
+		Profile:             s.profile,
+		IgnoreProjectConfig: true,
+	})
+	if err != nil {
+		return nil, mcpLoadConfigurationError(err)
+	}
+	s.loaded = loaded
+	return mcpCLIConfigFromValues(loaded.Values), nil
 }
 
 func (s *mcpCLIStore) Remove(overrides []string, name string) (bool, error) {
@@ -1224,7 +1282,7 @@ func (s *mcpCLIStore) loadServersForRemoval(overrides []string) (*mcpCLIConfig, 
 	}
 	// Rust decodes only the mcp_servers table here, so the layer merge must not
 	// run the semantic checks `Config::load` performs on unrelated fields.
-	loaded, err := config.Load(s.codexHome)
+	loaded, err := config.LoadWithOptions(s.codexHome, &config.LoadOptions{Profile: s.profile, IgnoreProjectConfig: true})
 	if err != nil {
 		return nil, fmt.Errorf("failed to load MCP servers from %s\n\nCaused by:\n%s", s.codexHome, mcpIndentedCauses(err))
 	}
@@ -1397,6 +1455,7 @@ func mcpServerFromConfigValue(name string, table map[string]any) *mcpCLIServer {
 		server.HTTPHeaders = stringMapFromAny(table["http_headers"])
 		server.EnvHTTPHeaders = stringMapFromAny(table["env_http_headers"])
 		server.HTTPHeadersHelper = stringFromAny(table["http_headers_helper"])
+		server.HTTPHeadersHelperEnvVars = stringSliceFromAny(table["http_headers_helper_env_vars"])
 		server.OAuthClientID = mcpOAuthClientIDFromConfig(table)
 		server.OAuthClientSecret = mcpOAuthClientSecretFromConfig(table)
 		server.OAuthCallbackURL = mcpOAuthCallbackURLFromConfig(table)
@@ -1485,6 +1544,9 @@ func mcpServerToConfigValue(server *mcpCLIServer) *config.OrderedTable {
 		}
 		if server.HTTPHeadersHelper != "" {
 			value.Set("http_headers_helper", server.HTTPHeadersHelper)
+		}
+		if server.HTTPHeadersHelperEnvVars != nil {
+			value.Set("http_headers_helper_env_vars", stringSliceToAnySlice(server.HTTPHeadersHelperEnvVars))
 		}
 		mcpServerAddSharedOrderedConfigValue(value, server)
 		return value

@@ -141,7 +141,7 @@ func TestDesktopSocketMCPRoundTripLikeRust(t *testing.T) {
 	if !ok {
 		t.Fatalf("base transport = %T, want the headers-helper transport", headerTransport.base)
 	}
-	helperTransport.run = func(context.Context, string, string) (http.Header, error) {
+	helperTransport.run = func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error) {
 		return http.Header{"X-Extra": {"from-helper"}, "Proxy-Authorization": {"Basic test-proxy"}}, nil
 	}
 

@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
 	"sync"
 
@@ -20,12 +23,39 @@ var mcpHTTPHeadersHelperReserved = map[string]bool{
 	"transfer-encoding": true, "upgrade": true,
 }
 
-type mcpHTTPHeadersHelperTransport struct {
-	base    http.RoundTripper
-	origin  string
+// mcpHTTPHeadersHelper is one configured local helper launch (Rust #64672
+// McpHttpHeadersHelper): EnvVars nil keeps shell-command syntax, while a
+// non-nil list - even an empty one after a revocation - launches the helper
+// executable directly with exactly the granted host variables.
+type mcpHTTPHeadersHelper struct {
 	command string
-	cwd     string
-	run     func(context.Context, string, string) (http.Header, error)
+	envVars []string
+	direct  bool
+}
+
+// mcpHTTPHeadersHelperFromConfig builds the launch shape for a server config.
+func mcpHTTPHeadersHelperFromConfig(config *ServerConfig) (mcpHTTPHeadersHelper, bool) {
+	if config == nil {
+		return mcpHTTPHeadersHelper{}, false
+	}
+	command := strings.TrimSpace(config.HTTPHeadersHelper)
+	if command == "" {
+		return mcpHTTPHeadersHelper{}, false
+	}
+	helper := mcpHTTPHeadersHelper{command: command}
+	if config.HTTPHeadersHelperGrant != nil {
+		helper.envVars = append([]string{}, (*config.HTTPHeadersHelperGrant)...)
+		helper.direct = true
+	}
+	return helper, true
+}
+
+type mcpHTTPHeadersHelperTransport struct {
+	base   http.RoundTripper
+	origin string
+	helper mcpHTTPHeadersHelper
+	cwd    string
+	run    func(context.Context, mcpHTTPHeadersHelper, string) (http.Header, error)
 
 	once sync.Once
 	mu   sync.Mutex
@@ -40,21 +70,43 @@ type mcpHTTPHeadersHelperTransport struct {
 	refreshErr  error
 }
 
-func newMCPHTTPHeadersHelperTransport(base http.RoundTripper, serverURL string, command string, cwd string) (*mcpHTTPHeadersHelperTransport, error) {
+func newMCPHTTPHeadersHelperTransport(base http.RoundTripper, serverURL string, helper mcpHTTPHeadersHelper, cwd string) (*mcpHTTPHeadersHelperTransport, error) {
 	parsed, err := url.Parse(strings.TrimSpace(serverURL))
 	if err != nil {
 		return nil, fmt.Errorf("invalid MCP HTTP headers helper URL: %w", err)
 	}
-	if strings.TrimSpace(command) == "" {
+	if strings.TrimSpace(helper.command) == "" {
 		return nil, fmt.Errorf("http_headers_helper must not be empty")
 	}
+	if helper.direct && !mcpHTTPHeadersHelperExecutablePath(helper.command) {
+		return nil, fmt.Errorf("MCP HTTP headers helper with http_headers_helper_env_vars requires %s", mcpHTTPHeadersHelperExecutableRequirement())
+	}
 	return &mcpHTTPHeadersHelperTransport{
-		base:    base,
-		origin:  parsed.Scheme + "://" + parsed.Host,
-		command: command,
-		cwd:     cwd,
-		run:     runMCPHTTPHeadersHelperContext,
+		base:   base,
+		origin: parsed.Scheme + "://" + parsed.Host,
+		helper: helper,
+		cwd:    cwd,
+		run:    runMCPHTTPHeadersHelperContext,
 	}, nil
+}
+
+// mcpHTTPHeadersHelperExecutablePath mirrors Rust is_absolute_helper_executable:
+// a direct launch needs an absolute path, and Windows also needs an .exe suffix.
+func mcpHTTPHeadersHelperExecutablePath(command string) bool {
+	if !filepath.IsAbs(strings.TrimSpace(command)) {
+		return false
+	}
+	if runtime.GOOS != "windows" {
+		return true
+	}
+	return strings.EqualFold(filepath.Ext(command), ".exe")
+}
+
+func mcpHTTPHeadersHelperExecutableRequirement() string {
+	if runtime.GOOS == "windows" {
+		return "an absolute .exe path on Windows"
+	}
+	return "an absolute executable path"
 }
 
 func (t *mcpHTTPHeadersHelperTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -102,7 +154,7 @@ func (t *mcpHTTPHeadersHelperTransport) roundTrip(request *http.Request, headers
 
 func (t *mcpHTTPHeadersHelperTransport) headersForRequest() (http.Header, uint64, error) {
 	t.once.Do(func() {
-		headers, err := t.run(context.Background(), t.command, t.cwd)
+		headers, err := t.run(context.Background(), t.helper, t.cwd)
 		t.mu.Lock()
 		t.headers = headers
 		t.err = err
@@ -125,9 +177,9 @@ func (t *mcpHTTPHeadersHelperTransport) refreshHeaders(ctx context.Context, reje
 		t.refreshDone = make(chan struct{})
 		t.refreshErr = nil
 		done := t.refreshDone
-		command, cwd := t.command, t.cwd
+		helper, cwd := t.helper, t.cwd
 		go func() {
-			headers, err := t.run(context.Background(), command, cwd)
+			headers, err := t.run(context.Background(), helper, cwd)
 			t.mu.Lock()
 			if err == nil && headers != nil {
 				t.headers = headers
@@ -179,16 +231,38 @@ func cloneHTTPHeaderForHelper(header http.Header) http.Header {
 // runMCPHTTPHeadersHelper executes the helper through the shared runner and
 // keeps MCP's reserved-header contract (Rust #61018 keeps that validation in
 // rmcp-client).
-func runMCPHTTPHeadersHelper(command string, cwd string) (http.Header, error) {
-	return runMCPHTTPHeadersHelperContext(context.Background(), command, cwd)
+func runMCPHTTPHeadersHelper(helper mcpHTTPHeadersHelper, cwd string) (http.Header, error) {
+	return runMCPHTTPHeadersHelperContext(context.Background(), helper, cwd)
 }
 
-func runMCPHTTPHeadersHelperContext(ctx context.Context, command string, cwd string) (http.Header, error) {
-	headers, err := headershelper.Run(ctx, command, cwd)
+func runMCPHTTPHeadersHelperContext(ctx context.Context, helper mcpHTTPHeadersHelper, cwd string) (http.Header, error) {
+	env, err := mcpHTTPHeadersHelperEnv(helper)
+	if err != nil {
+		return nil, fmt.Errorf("MCP HTTP headers helper failed: %w", err)
+	}
+	headers, err := headershelper.RunWithOptions(ctx, helper.command, cwd, headershelper.RunOptions{Executable: helper.direct, Env: env})
 	if err != nil {
 		return nil, fmt.Errorf("MCP HTTP headers helper failed: %w", err)
 	}
 	return mcpHTTPHeadersFromHelper(headers)
+}
+
+// mcpHTTPHeadersHelperEnv mirrors Rust's helper environment: the restricted MCP
+// server environment plus exactly the variables the configuration granted. A
+// helper without a grant still runs with the restricted environment instead of
+// inheriting every host variable.
+func mcpHTTPHeadersHelperEnv(helper mcpHTTPHeadersHelper) ([]string, error) {
+	envVars := make([]EnvVar, 0, len(helper.envVars))
+	for _, name := range helper.envVars {
+		envVars = append(envVars, EnvVar{Name: name})
+	}
+	env, err := createEnvForMCPServer(nil, envVars)
+	if err != nil {
+		return nil, err
+	}
+	pairs := envPairs(env)
+	sort.Strings(pairs)
+	return pairs, nil
 }
 
 // parseMCPHTTPHeadersHelperOutput parses one helper response and applies MCP's

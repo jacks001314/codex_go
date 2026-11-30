@@ -545,9 +545,9 @@ func newMCPHTTPClientWithCapabilities(config *ServerConfig, features mcpClientFe
 			client.CheckRedirect = policy
 		}
 	}
-	if config != nil && strings.TrimSpace(config.URL) != "" && strings.TrimSpace(config.HTTPHeadersHelper) != "" {
+	if helper, hasHelper := mcpHTTPHeadersHelperFromConfig(config); hasHelper {
 		cwd, _ := os.Getwd()
-		helperTransport, helperErr := newMCPHTTPHeadersHelperTransport(client.Transport, config.URL, config.HTTPHeadersHelper, cwd)
+		helperTransport, helperErr := newMCPHTTPHeadersHelperTransport(client.Transport, config.URL, helper, cwd)
 		if helperErr == nil {
 			client.Transport = helperTransport
 			client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

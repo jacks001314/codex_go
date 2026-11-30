@@ -697,6 +697,12 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	default:
 		filesystemRequirementsSource = "system"
 	}
+	// Rust #64672 validates each layer's http_headers_helper_env_vars request before
+	// the layers merge, so a project layer cannot grant host environment variables
+	// and a displaced grant is reported at the entry that asked for it.
+	if err := ValidateHTTPHeadersHelperEnvGrants(featureLayers); err != nil {
+		return nil, err
+	}
 	cfg := &Config{
 		Values:                       values,
 		Requirements:                 requirements,
