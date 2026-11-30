@@ -74,6 +74,7 @@ func clipSectionsToHeight(
 	hudIndex *int,
 	previewIndex *int,
 	warningBodyIndex *int,
+	followControlIndex *int,
 ) []string {
 	if height <= 0 || len(sections) == 0 {
 		return sections
@@ -142,7 +143,7 @@ func clipSectionsToHeight(
 		remapped[index] = len(out)
 		out = append(out, section)
 	}
-	for _, index := range []*int{transcriptIndex, composerIndex, statusIndex, footerIndex, workingIndex, hudIndex, previewIndex, warningBodyIndex} {
+	for _, index := range []*int{transcriptIndex, composerIndex, statusIndex, footerIndex, workingIndex, hudIndex, previewIndex, warningBodyIndex, followControlIndex} {
 		if index == nil || *index < 0 {
 			continue
 		}

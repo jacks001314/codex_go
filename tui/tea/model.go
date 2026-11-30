@@ -6524,10 +6524,15 @@ func (m *Model) viewString() string {
 	hudIndex := -1
 	warningBodyIndex := -1
 	statusIndex := -1
+	followControlIndex := -1
 	// Rust wraps the entire bottom pane in a one-row top inset. The row stays
 	// present when a popup, shortcut guide, or picker replaces the ordinary
 	// composer stack; in owned mode it may also carry the follow control.
-	sections = append(sections, m.renderFollowControlRow())
+	followControl := m.renderFollowControlRow()
+	if m.followControlWidth > 0 {
+		followControlIndex = len(sections)
+	}
+	sections = append(sections, followControl)
 	if bottom := m.renderBottomPane(); bottom != "" {
 		previewIndex = len(sections)
 		sections = append(sections, m.bottomStyle.Render(bottom))
@@ -6614,9 +6619,6 @@ func (m *Model) viewString() string {
 		}
 		m.composerRows = m.composerSectionRows()
 		m.composerPromptWidth = codextui.DisplayWidth(m.composer.Prompt)
-		if m.followControlWidth > 0 {
-			m.followControlRow = m.composerTopRow - 1
-		}
 		m.composerTextTopRow = m.composerTopRow + 1 + composerStripRows
 		m.composerTextLeft = 0
 		if m.composerCaretVisible {
@@ -6675,6 +6677,7 @@ func (m *Model) viewString() string {
 			&hudIndex,
 			&previewIndex,
 			&warningBodyIndex,
+			&followControlIndex,
 		)
 	}
 	if m.composerCaretVisible && composerIndex >= 0 && composerIndex < len(sections) {
@@ -6693,6 +6696,14 @@ func (m *Model) viewString() string {
 	sections = m.applyTranscriptSelection(sections, transcriptIndex)
 	sections = m.applyRenderedSelection(sections)
 	sections = m.insertWelcomeBlossom(sections, composerIndex, transcriptIndex)
+	if followControlIndex >= 0 && followControlIndex < len(sections) {
+		m.followControlRow = 0
+		for _, section := range sections[:followControlIndex] {
+			m.followControlRow += sectionHeight(section)
+		}
+	} else {
+		m.followControlRow = -1
+	}
 	rendered := lipgloss.JoinVertical(lipgloss.Left, sections...)
 	m.transcriptImageFrameRows = strings.Count(rendered, "\n") + 1
 	m.publishTranscriptImages()

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	bubbletea "charm.land/bubbletea/v2"
+
 	codextui "codex_go/tui"
 	"codex_go/utils"
 )
@@ -89,6 +91,38 @@ func TestTranscriptFollowControlClickReturnsToLatestLikeRust(t *testing.T) {
 	model.Update(mousemsg.MouseMsg{X: x, Y: y, Action: mousemsg.MouseActionRelease, Button: mousemsg.MouseButtonLeft})
 	if !model.activityFollow || !model.transcript.AtBottom() {
 		t.Fatalf("click did not return to latest: follow=%v offset=%d", model.activityFollow, model.transcript.YOffset)
+	}
+}
+
+// The working indicator sits between the composer gap and the composer. The
+// hit rectangle must therefore come from the row where the control was painted,
+// rather than from the composer's later position in the assembled frame.
+func TestTranscriptFollowControlClickTracksPaintedRowWhileRunningLikeRust(t *testing.T) {
+	model := scrollableTranscript(t)
+	model.State.SetStatus("running")
+	model.activityFollow = false
+	model.transcript.SetYOffset(2)
+	view := utils.StripANSI(model.viewString())
+
+	paintedRow := -1
+	for row, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, "Back to bottom") {
+			paintedRow = row
+			break
+		}
+	}
+	if paintedRow < 0 {
+		t.Fatalf("follow control was not painted while running:\n%s", view)
+	}
+	if model.followControlRow != paintedRow {
+		t.Fatalf("follow control hit row = %d, painted row = %d:\n%s", model.followControlRow, paintedRow, view)
+	}
+
+	x := model.followControlColumn + model.followControlWidth/2
+	model.Update(bubbletea.MouseClickMsg{X: x, Y: paintedRow, Button: bubbletea.MouseLeft})
+	model.Update(bubbletea.MouseReleaseMsg{X: x, Y: paintedRow, Button: bubbletea.MouseLeft})
+	if !model.activityFollow || !model.transcript.AtBottom() {
+		t.Fatalf("click on painted control did not return to latest: follow=%v offset=%d", model.activityFollow, model.transcript.YOffset)
 	}
 }
 
