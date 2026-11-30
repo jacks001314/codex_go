@@ -325,12 +325,20 @@ type CodeModeRemoteOutputTruncation interface {
 }
 
 type CodeModeRemoteDelegate interface {
-	Invoke(context.Context, CodeModeRemoteNestedCall) (json.RawMessage, error)
+	Invoke(context.Context, CodeModeRemoteNestedCall) (CodeModeRemoteResult, error)
 	Notify(context.Context, string, string, string) error
 	// CellClosed releases the callback registration retained for a cell that the
 	// host closed on its own, so a yielded call's delegate does not outlive it
 	// (Rust #44865).
 	CellClosed(cellID string)
+}
+
+// CodeModeRemoteResult is one nested call's JSON value together with the
+// format the host must tag it with, mirroring Rust's
+// `ToolInvocationFuture<CodeModeToolResult>` (Rust #63540).
+type CodeModeRemoteResult struct {
+	Value  json.RawMessage
+	Format CodeModeToolResultFormat
 }
 
 type CodeModeRemoteNestedCall struct {
@@ -1412,27 +1420,27 @@ func (d *codeModeRemoteDelegate) invocationForCell(cellID string, callID string)
 	return d.invocation(callID)
 }
 
-func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemoteNestedCall) (CodeModeRemoteResult, error) {
 	if d == nil || d.exec == nil {
-		return nil, fmt.Errorf("code mode tool registry is unavailable")
+		return CodeModeRemoteResult{}, fmt.Errorf("code mode tool registry is unavailable")
 	}
 	// Rust #44866: a cell can outlive its turn, but a queued nested call whose
 	// originating step context was released must be cancelled rather than
 	// dispatched against the resuming turn's tools and approvals.
 	if d.exec.remoteCellClosed(strings.TrimSpace(call.CellID)) {
-		return nil, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
+		return CodeModeRemoteResult{}, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
 	}
 	parent := d.invocationForCell(call.CellID, call.RuntimeToolCallID)
 	if parent == nil {
-		return nil, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
+		return CodeModeRemoteResult{}, fmt.Errorf("%s", codeModeNestedToolCallCancelled)
 	}
 	registry := d.exec.registryForRemoteCell(call.CellID)
 	if registry == nil {
-		return nil, fmt.Errorf("code mode tool registry is unavailable")
+		return CodeModeRemoteResult{}, fmt.Errorf("code mode tool registry is unavailable")
 	}
 	executor, ok := registry.Lookup(call.ToolName)
 	if !ok {
-		return nil, fmt.Errorf("tool %s not found", call.ToolName.Key())
+		return CodeModeRemoteResult{}, fmt.Errorf("tool %s not found", call.ToolName.Key())
 	}
 	payload := Payload{Kind: call.Kind}
 	if call.Kind == PayloadCustom {
@@ -1487,12 +1495,20 @@ func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemote
 		}
 	}
 	if err != nil {
-		return nil, err
+		return CodeModeRemoteResult{}, err
 	}
 	if failure, failed := codeModeToolFailure(call.ToolName, out); failed {
-		return nil, fmt.Errorf("%s", failure)
+		return CodeModeRemoteResult{}, fmt.Errorf("%s", failure)
 	}
-	return json.Marshal(codeModeToolResult(out))
+	encoded, err := json.Marshal(codeModeToolResult(out))
+	if err != nil {
+		return CodeModeRemoteResult{}, err
+	}
+	result := CodeModeRemoteResult{Value: encoded}
+	if out != nil {
+		result.Format = out.CodeModeResultFormat
+	}
+	return result, nil
 }
 
 func (d *codeModeRemoteDelegate) Notify(_ context.Context, callID string, cellID string, text string) error {
@@ -1613,13 +1629,16 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 		}
 	}()
 	texts := make([]string, 0)
-	originalResults := make([]*sobek.Object, 0)
+	// markedResults holds the objects a nested call returned as an MCP result
+	// format, the Go form of Rust's private result marker: a script copy is a
+	// different object and prints its full JSON.
+	markedResults := make(map[*sobek.Object]struct{})
 	contentItems := make([]map[string]any, 0)
 	commands := make([]string, 0)
 	nestedOutputs := make([]string, 0)
 	exitCodes := make([]int, 0)
 	if err := runtime.Set("text", func(call sobek.FunctionCall) sobek.Value {
-		text := renderCodeModeValue(call.Argument(0), e.sessionOptions.MCPResultDedup, originalResults)
+		text := renderCodeModeValue(call.Argument(0), e.sessionOptions.MCPResultDedup, markedResults)
 		texts = append(texts, text)
 		contentItems = append(contentItems, map[string]any{"type": "input_text", "text": text})
 		if cell != nil {
@@ -1908,10 +1927,10 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 				continue
 			}
 			resolved := runtime.ToValue(result)
-			if object, ok := resolved.(*sobek.Object); ok {
-				// Rust #63540 keeps the result format beside the value. Go tracks
-				// the object identity instead, so a script copy stays ordinary JSON.
-				originalResults = append(originalResults, object)
+			if object, ok := resolved.(*sobek.Object); ok && completed.output != nil && completed.output.CodeModeResultFormat == CodeModeToolResultFormatMCPCallToolResult {
+				// Rust #63540 marks only an MCP call result, so Go records only the
+				// tagged object; a script copy stays ordinary JSON.
+				markedResults[object] = struct{}{}
 			}
 			if err := completed.resolve(resolved); err != nil {
 				return nil, err
@@ -2803,7 +2822,7 @@ func payloadCommand(payload Payload) (string, bool) {
 	return command, command != ""
 }
 
-func renderCodeModeValue(value sobek.Value, dedupeMCPFallback bool, originalResults []*sobek.Object) string {
+func renderCodeModeValue(value sobek.Value, dedupeMCPFallback bool, markedResults map[*sobek.Object]struct{}) string {
 	if sobek.IsUndefined(value) {
 		return "undefined"
 	}
@@ -2815,9 +2834,10 @@ func renderCodeModeValue(value sobek.Value, dedupeMCPFallback bool, originalResu
 	}
 	exported := value.Export()
 	if dedupeMCPFallback {
-		// Only the object a nested tool returned is an original MCP result; a
-		// copy the script built prints both fields like Rust's ordinary JSON.
-		if object, ok := value.(*sobek.Object); ok && codeModeOriginalResult(object, originalResults) {
+		// Only the object a nested tool returned as an MCP call result carries
+		// the marker; a copy the script built, or an MCP-shaped object from any
+		// other tool, prints both fields like Rust's ordinary JSON.
+		if object, ok := value.(*sobek.Object); ok && codeModeMarkedResult(object, markedResults) {
 			if deduped, changed := DedupeMCPTextFallback(exported); changed {
 				exported = deduped
 			}
@@ -2830,15 +2850,11 @@ func renderCodeModeValue(value sobek.Value, dedupeMCPFallback bool, originalResu
 	return value.String()
 }
 
-// codeModeOriginalResult reports whether the value is one the executor resolved
-// from a nested tool result rather than a copy the script created.
-func codeModeOriginalResult(object *sobek.Object, originals []*sobek.Object) bool {
-	for _, original := range originals {
-		if original == object {
-			return true
-		}
-	}
-	return false
+// codeModeMarkedResult reports whether the value is the object a nested call
+// returned with an MCP result format, rather than a copy the script created.
+func codeModeMarkedResult(object *sobek.Object, marked map[*sobek.Object]struct{}) bool {
+	_, ok := marked[object]
+	return ok
 }
 func codeModeIdentifier(value string) string {
 	var b strings.Builder

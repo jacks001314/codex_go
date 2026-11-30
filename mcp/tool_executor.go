@@ -559,6 +559,9 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 		ToolResultMetadata:  e.capturedResultMetadata(response),
 		ResultBodySource:    resultBody,
 		OutputBudgetApplied: true,
+		// Rust #63540: an MCP call result is the one value Code Mode may print
+		// without a text fallback that duplicates structuredContent.
+		CodeModeResultFormat: tool.CodeModeToolResultFormatMCPCallToolResult,
 	}, nil
 }
 

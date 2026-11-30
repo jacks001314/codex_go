@@ -181,6 +181,11 @@ type MCPListServerStatusParams struct {
 	// ServerName limits discovery to one server; combined with ThreadID the
 	// thread's existing MCP connection is reused (Rust #48783).
 	ServerName *string `json:"serverName,omitempty"`
+	// ConnectorID keeps only the tools whose `_meta.connector_id` or
+	// `_meta.connectorId` equals this value. Selected servers with no matching
+	// tools still appear on the page (Rust #64527). A nil value returns every
+	// tool, and the filter repeats on each page when paginating.
+	ConnectorID *string `json:"connectorId,omitempty"`
 
 	// Turn-scoped catalog capture can stop waiting for optional startup after a
 	// shared grace period. Management RPCs leave NonBlockingOptional false.
@@ -2118,7 +2123,36 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 		return nil, err
 	}
 	page = s.populateStatusInventories(params, detail, observer, page, configs, dynamicConfigs, threadID)
+	// Rust #64527: a connector selector narrows each page's tool inventory after
+	// it is materialized, so pagination still walks every selected server.
+	if params != nil && params.ConnectorID != nil {
+		connectorID := *params.ConnectorID
+		for index := range page {
+			page[index].Tools = filterMCPToolsByConnectorID(page[index].Tools, connectorID)
+		}
+	}
 	return &MCPListServerStatusResponse{Data: page, NextCursor: nextCursor, Servers: page}, nil
+}
+
+// filterMCPToolsByConnectorID keeps the tools whose connector metadata matches
+// the requested connector, accepting both the snake_case spelling the Codex
+// Apps server emits and the camelCase one plugins use (Rust #64527).
+func filterMCPToolsByConnectorID(tools []MCPToolInfo, connectorID string) []MCPToolInfo {
+	kept := make([]MCPToolInfo, 0, len(tools))
+	for _, tool := range tools {
+		meta, ok := tool.Meta.(map[string]any)
+		if !ok {
+			continue
+		}
+		if value, ok := meta["connector_id"].(string); ok && value == connectorID {
+			kept = append(kept, tool)
+			continue
+		}
+		if value, ok := meta["connectorId"].(string); ok && value == connectorID {
+			kept = append(kept, tool)
+		}
+	}
+	return kept
 }
 
 // runtimeConnectionStatus derives the thread-runtime connection state for a

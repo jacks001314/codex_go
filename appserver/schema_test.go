@@ -209,8 +209,13 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// app-server-protocol/schema/precomputed/ in that checkout (SHA-256 compared
 		// against the Rust files themselves), so the pins below are recomputed from
 		// those exact bytes. The previous a0d5b0a661 pins described an older anchor.
-		{"stable", stablePrecomputedExports, "8c65ad1122d9b1ad98799a62b80ee1184f7ee8836b5c759a3f8480243e2bad2d"},
-		{"experimental", experimentalPrecomputedExports, "fc59421f2ecfbfda0811bf89847a2440db46b2a962612a2c55ea7be55b92d80f"},
+		// Re-vendored at upstream 39e7013b3f: both artifacts are byte-identical to
+		// app-server-protocol/schema/precomputed/ in that checkout. They had stayed
+		// at the 3f65e9f1 anchor while #64527 added
+		// `ListMcpServerStatusParams.connectorId`, so the pins below are recomputed
+		// from the re-copied bytes.
+		{"stable", stablePrecomputedExports, "9e33b2d282525ca6789464953f2e483a116d34887e7df27de16aa66a623b0396"},
+		{"experimental", experimentalPrecomputedExports, "56addf94293050c4e38eb123f5ca1d2b5ef01a49ac05d02a943e2d0c92846394"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

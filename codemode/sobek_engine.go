@@ -23,6 +23,10 @@ type sobekExecutionState struct {
 	// mcpResultDedup omits an MCP text fallback that duplicates
 	// structuredContent when text() prints the result (Rust #63540).
 	mcpResultDedup bool
+	// markedResults holds the objects a nested call resolved as an MCP result,
+	// the Go form of Rust's private `codex.mcp_result` marker: only a marked
+	// object loses its duplicate fallback, so a copy prints in full.
+	markedResults map[*sobek.Object]struct{}
 }
 
 func (s *sobekExecutionState) requestTermination(cause error) {
@@ -48,6 +52,35 @@ func (s *sobekExecutionState) appendOutput(items *[]ContentItem, item ContentIte
 		return
 	}
 	*items = append(*items, item)
+}
+
+// markMCPResult records that the value was resolved from an MCP call result.
+func (s *sobekExecutionState) markMCPResult(value sobek.Value) {
+	if s == nil {
+		return
+	}
+	object, ok := value.(*sobek.Object)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.markedResults == nil {
+		s.markedResults = map[*sobek.Object]struct{}{}
+	}
+	s.markedResults[object] = struct{}{}
+}
+
+// markedMCPResult reports whether the object is one an MCP call result
+// resolved, rather than a copy the script created.
+func (s *sobekExecutionState) markedMCPResult(object *sobek.Object) bool {
+	if s == nil || object == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, ok := s.markedResults[object]
+	return ok
 }
 
 func (s *sobekExecutionState) cause() error {

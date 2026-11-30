@@ -22,11 +22,12 @@ import (
 )
 
 type recordingRemoteDelegate struct {
-	mu          sync.Mutex
-	calls       []tool.CodeModeRemoteNestedCall
-	notifies    []string
-	notifyCells []string
-	closedCells []string
+	mu           sync.Mutex
+	calls        []tool.CodeModeRemoteNestedCall
+	notifies     []string
+	notifyCells  []string
+	closedCells  []string
+	resultFormat tool.CodeModeToolResultFormat
 }
 
 func TestCodeModeCellIDGenerationMatchesRust(t *testing.T) {
@@ -160,11 +161,11 @@ func withShortHostWaitTimeout(t *testing.T, fn func()) {
 	fn()
 }
 
-func (d *recordingRemoteDelegate) Invoke(_ context.Context, call tool.CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *recordingRemoteDelegate) Invoke(_ context.Context, call tool.CodeModeRemoteNestedCall) (tool.CodeModeRemoteResult, error) {
 	d.mu.Lock()
 	d.calls = append(d.calls, call)
 	d.mu.Unlock()
-	return json.RawMessage(`{"output":"DELEGATE_OK","success":true}`), nil
+	return tool.CodeModeRemoteResult{Value: json.RawMessage(`{"output":"DELEGATE_OK","success":true}`), Format: d.resultFormat}, nil
 }
 
 func (d *recordingRemoteDelegate) Notify(_ context.Context, _, cellID, text string) error {

@@ -120,8 +120,8 @@ func TestGrpcCodeModeSessionProviderEndToEnd(t *testing.T) {
 
 type recordingGrpcDelegate struct{}
 
-func (d *recordingGrpcDelegate) Invoke(context.Context, tool.CodeModeRemoteNestedCall) (json.RawMessage, error) {
-	return json.RawMessage(`{"ok":true}`), nil
+func (d *recordingGrpcDelegate) Invoke(context.Context, tool.CodeModeRemoteNestedCall) (tool.CodeModeRemoteResult, error) {
+	return tool.CodeModeRemoteResult{Value: json.RawMessage(`{"ok":true}`)}, nil
 }
 
 func (d *recordingGrpcDelegate) Notify(context.Context, string, string, string) error { return nil }

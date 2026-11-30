@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"codex_go/tool"
 )
 
 func TestInputAudioJSONShape(t *testing.T) {
@@ -148,7 +150,7 @@ func TestDualWebSocketHelloAndLanes(t *testing.T) {
 	}
 
 	notify := DelegateResponseMessage(1, ResultOK(NotificationDeliveredResponse()))
-	toolResult := DelegateResponseMessage(2, ResultOK(ToolResultResponse(json.RawMessage(`{"ok":true}`))))
+	toolResult := DelegateResponseMessage(2, ResultOK(ToolResultResponse(json.RawMessage(`{"ok":true}`), tool.CodeModeToolResultFormatJSON)))
 	if notify.transportLane() != TransportLaneControl || toolResult.transportLane() != TransportLaneBulk || OperationRequest(1, WaitSessionRequest("s", WaitRequest{CellID: "c"})).transportLane() != TransportLaneControl {
 		t.Fatalf("client lanes: notify=%s result=%s request=%s", notify.transportLane(), toolResult.transportLane(), OperationRequest(1, WaitSessionRequest("s", WaitRequest{CellID: "c"})).transportLane())
 	}

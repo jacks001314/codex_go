@@ -267,6 +267,11 @@ type Output struct {
 	// storage-error placeholder can stay within the result the model would
 	// otherwise have received. It is never serialized.
 	OutputBudgetApplied bool `json:"-"`
+	// CodeModeResultFormat is how Code Mode renders this result when a nested
+	// call returns it (Rust `ToolOutput::code_mode_result`'s
+	// `CodeModeToolResult`). It stays off the wire: the value keeps every field,
+	// and only the printed JSON changes.
+	CodeModeResultFormat CodeModeToolResultFormat `json:"-"`
 }
 
 type Executor interface {

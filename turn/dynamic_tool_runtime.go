@@ -367,6 +367,9 @@ func (e *dynamicToolExecutor) structuredOutput(invocation *tool.Invocation, argu
 		Body:        text,
 		Data:        data,
 		CompletedAt: e.timeNow(),
+		// Rust #63540: a dynamic tool that declares the structured-content
+		// result format returns an MCP call result to Code Mode.
+		CodeModeResultFormat: tool.CodeModeToolResultFormatMCPCallToolResult,
 		ResultBodySource: &tool.ResultBodySource{
 			Content:           []any{map[string]any{"type": "text", "text": text}},
 			StructuredContent: structured,

@@ -208,8 +208,12 @@ func renderSobekText(value sobek.Value, state *sobekExecutionState) (string, boo
 		return "", false
 	}
 	if state.mcpResultDedup {
-		if deduped, ok := dedupeMCPTextFallback(exported); ok {
-			exported = deduped
+		// Rust #63540 consults the value's private marker first: an MCP-shaped
+		// object the script built is ordinary JSON and prints in full.
+		if object, marked := value.(*sobek.Object); marked && state.markedMCPResult(object) {
+			if deduped, ok := dedupeMCPTextFallback(exported); ok {
+				exported = deduped
+			}
 		}
 	}
 	encoded, err := json.Marshal(exported)

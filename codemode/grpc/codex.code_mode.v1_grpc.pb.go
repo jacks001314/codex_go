@@ -40,6 +40,10 @@ const (
 // Hosts stateful JavaScript execution and delegates nested tool calls to the
 // session owner. Large tool inputs and outputs stay off the session event
 // stream so independent HTTP/2 streams can make progress concurrently.
+//
+// Execute (including its stream), Wait, and Terminate reserve NOT_FOUND for an
+// unknown session_id. Clients may retire the session binding on this status.
+// Missing cells use WaitResponse.missing_cell instead.
 type CodeModeHostClient interface {
 	// Optional host-level observation. UNIMPLEMENTED means no collector. Sampling
 	// never opens/closes a session and failures affect only this RPC stream.
@@ -58,6 +62,7 @@ type CodeModeHostClient interface {
 	SubscribeToToolCalls(ctx context.Context, in *SubscribeToToolCallsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ToolCall], error)
 	// Each result receives its own HTTP/2 stream, preventing a large response
 	// from blocking unrelated tool completions or session control events.
+	// NOT_FOUND may identify a missing invocation rather than a missing session.
 	CompleteToolCall(ctx context.Context, in *CompleteToolCallRequest, opts ...grpc.CallOption) (*CompleteToolCallResponse, error)
 	AcknowledgeNotification(ctx context.Context, in *AcknowledgeNotificationRequest, opts ...grpc.CallOption) (*AcknowledgeNotificationResponse, error)
 	// Emits ExecutionStarted immediately, followed by one ExecutionOutcome when
@@ -237,6 +242,10 @@ func (c *codeModeHostClient) Terminate(ctx context.Context, in *TerminateRequest
 // Hosts stateful JavaScript execution and delegates nested tool calls to the
 // session owner. Large tool inputs and outputs stay off the session event
 // stream so independent HTTP/2 streams can make progress concurrently.
+//
+// Execute (including its stream), Wait, and Terminate reserve NOT_FOUND for an
+// unknown session_id. Clients may retire the session binding on this status.
+// Missing cells use WaitResponse.missing_cell instead.
 type CodeModeHostServer interface {
 	// Optional host-level observation. UNIMPLEMENTED means no collector. Sampling
 	// never opens/closes a session and failures affect only this RPC stream.
@@ -255,6 +264,7 @@ type CodeModeHostServer interface {
 	SubscribeToToolCalls(*SubscribeToToolCallsRequest, grpc.ServerStreamingServer[ToolCall]) error
 	// Each result receives its own HTTP/2 stream, preventing a large response
 	// from blocking unrelated tool completions or session control events.
+	// NOT_FOUND may identify a missing invocation rather than a missing session.
 	CompleteToolCall(context.Context, *CompleteToolCallRequest) (*CompleteToolCallResponse, error)
 	AcknowledgeNotification(context.Context, *AcknowledgeNotificationRequest) (*AcknowledgeNotificationResponse, error)
 	// Emits ExecutionStarted immediately, followed by one ExecutionOutcome when

@@ -645,7 +645,9 @@ func (e *stdioHostNestedExecutor) Execute(ctx context.Context, invocation *tool.
 		body = rawBody
 	}
 	errorText, _ := result["error"].(string)
-	return &tool.Output{CallID: invocation.CallID, ToolName: invocation.ToolName, Success: success, Body: body, Error: errorText, Data: result}, nil
+	// Rust #63540: the client's per-call format decides whether this cell may
+	// print the result without a duplicated MCP text fallback.
+	return &tool.Output{CallID: invocation.CallID, ToolName: invocation.ToolName, Success: success, Body: body, Error: errorText, Data: result, CodeModeResultFormat: response.ResultFormat}, nil
 }
 
 func hostToolSpec(name tool.ToolName, definition ProtocolToolDefinition) (tool.Spec, error) {

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"codex_go/tool"
 )
 
 const (
@@ -812,10 +814,14 @@ func NotifyRequest(callID string, cellID CellID, text string) DelegateRequest {
 type DelegateResponse struct {
 	Type   string          `json:"type"`
 	Result json.RawMessage `json:"result,omitempty"`
+	// ResultFormat tags a tool result the way Rust's
+	// `ToolCallSucceeded.result_format` does (Rust #63540). An empty value is an
+	// ordinary JSON result whose text() output keeps every field.
+	ResultFormat tool.CodeModeToolResultFormat `json:"resultFormat,omitempty"`
 }
 
-func ToolResultResponse(result json.RawMessage) DelegateResponse {
-	return DelegateResponse{Type: "tool/result", Result: result}
+func ToolResultResponse(result json.RawMessage, format tool.CodeModeToolResultFormat) DelegateResponse {
+	return DelegateResponse{Type: "tool/result", Result: result, ResultFormat: format}
 }
 
 func NotificationDeliveredResponse() DelegateResponse {

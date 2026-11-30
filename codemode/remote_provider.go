@@ -775,7 +775,7 @@ type codeModeGenerationDelegate struct {
 	generation uint64
 }
 
-func (d *codeModeGenerationDelegate) Invoke(ctx context.Context, call tool.CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *codeModeGenerationDelegate) Invoke(ctx context.Context, call tool.CodeModeRemoteNestedCall) (tool.CodeModeRemoteResult, error) {
 	call.CellID = publicCodeModeCellID(d.generation, call.CellID)
 	return d.delegate.Invoke(ctx, call)
 }
@@ -1253,9 +1253,9 @@ func (c *remoteConnection) handleDelegate(message HostToClient) {
 		if call.ToolName.Namespace != nil {
 			name.Namespace = *call.ToolName.Namespace
 		}
-		var result json.RawMessage
+		var result tool.CodeModeRemoteResult
 		result, err = delegate.Invoke(ctx, tool.CodeModeRemoteNestedCall{CellID: call.CellID.String(), RuntimeToolCallID: call.RuntimeToolCallID, ToolName: name, Kind: kind, Input: call.Input})
-		response = ToolResultResponse(result)
+		response = ToolResultResponse(result.Value, result.Format)
 	case "notification/send":
 		err = delegate.Notify(ctx, message.Request.CallID, message.Request.CellID.String(), message.Request.Text)
 		response = NotificationDeliveredResponse()

@@ -229,9 +229,9 @@ type capacityTestDelegate struct {
 	once    sync.Once
 }
 
-func (d *capacityTestDelegate) Invoke(context.Context, tool.CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *capacityTestDelegate) Invoke(context.Context, tool.CodeModeRemoteNestedCall) (tool.CodeModeRemoteResult, error) {
 	d.once.Do(func() { close(d.invoked) })
-	return json.RawMessage("{}"), nil
+	return tool.CodeModeRemoteResult{Value: json.RawMessage("{}")}, nil
 }
 
 func (d *capacityTestDelegate) Notify(context.Context, string, string, string) error { return nil }
@@ -361,13 +361,13 @@ type blockingCapacityDelegate struct {
 	release chan struct{}
 }
 
-func (d *blockingCapacityDelegate) Invoke(ctx context.Context, _ tool.CodeModeRemoteNestedCall) (json.RawMessage, error) {
+func (d *blockingCapacityDelegate) Invoke(ctx context.Context, _ tool.CodeModeRemoteNestedCall) (tool.CodeModeRemoteResult, error) {
 	d.started <- struct{}{}
 	select {
 	case <-d.release:
-		return json.RawMessage("{\"success\":true,\"output\":\"done\"}"), nil
+		return tool.CodeModeRemoteResult{Value: json.RawMessage("{\"success\":true,\"output\":\"done\"}")}, nil
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return tool.CodeModeRemoteResult{}, ctx.Err()
 	}
 }
 
