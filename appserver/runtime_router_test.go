@@ -25483,7 +25483,7 @@ func waitForServerRequestFromChannel(t *testing.T, requests <-chan *ServerReques
 			t.Fatalf("server request = %+v, want %s", request, method)
 		}
 		return request
-	case <-time.After(2 * time.Second):
+	case <-time.After(asyncTestWaitTimeout):
 		t.Fatalf("timed out waiting for server request %s", method)
 		return nil
 	}
@@ -25491,7 +25491,7 @@ func waitForServerRequestFromChannel(t *testing.T, requests <-chan *ServerReques
 
 func waitForItemStarted(t *testing.T, sink *NotificationBuffer, itemID string) *ItemStartedNotification {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(asyncTestWaitTimeout)
 	var last []*Notification
 	for time.Now().Before(deadline) {
 		last = sink.List()

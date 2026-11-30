@@ -2141,3 +2141,84 @@ endpoint.
    Tea, all TUI, and repository suites pass. Full-repository vet, formatting,
    Go/Rust patch and baseline checks, and the final required build close the
    delivery gate.
+61. **Approval-only command completions now survive restart with their exact
+   terminal status** - upstream Rust commit `6bf1e3e687` moves ownership of a
+   proposed top-level command into the pending approval so rejection and
+   approval failures are recorded before the turn terminates. Go previously
+   emitted only a live decline, lost it from full history, and treated malformed
+   responses as declined.
+   - `update/plan_2026_11_30_6bf1e3e687.md` freezes Go `b0461a0fd0`, Rust
+     `4999d8167b`, target commit, dirty-worktree boundary, historical parity
+     baseline, static drift, failure evidence, implementation, and gates.
+   - failure-first coverage observed zero persisted commands after restart and
+     `declined` for a malformed response. A request-error extension also caught
+     the command core winning the start race and publishing fabricated failure
+     output when completion depended on the approval being the first opener.
+   - terminal resolution now atomically claims the recorded start and dedupe
+     state, persists the command plus turn/lifecycle metadata, then emits
+     `item/completed`. Decline/cancel/deny are `declined`; malformed responses
+     and request failures are `failed`; no process result is invented.
+   - the four terminal cases pass 20 runs and five race-enabled runs. Existing
+     decline/cancel/late-approval/subscriber/interrupt regressions pass. Complete
+     appserver passes after final dedupe hardening in `251.448s`;
+     full-repository vet, formatting, Go/Rust patch checks, and required builds
+     close the batch. `parity.json` remains
+     unchanged, and this focused batch is not committed or pushed.
+62. **Unified-exec launch failures drain before manager shutdown** - upstream
+   Rust commit `c8cb4e36ed` tracks detached failure publication so session
+   shutdown cannot close persistence underneath a command completion. Go's
+   router-owned turn worker already protected cold-restart history, but the
+   reusable unified-exec manager returned from `Close` while a synchronous
+   launch-failure sink was still paused and allowed later failures to publish.
+   - `update/plan_2026_11_30_c8cb4e36ed.md` freezes Go `b0461a0fd0`, Rust
+     `4999d8167b`, target commit, dirty-worktree boundary, static contract,
+     failure-first evidence, implementation, and verification gates.
+   - a manager-owned admission counter now registers each process-creation
+     failure publication, seals new admission at `Close`, and drains writers
+     that entered first. Local snapshot, local start, Windows sandbox start,
+     and remote start all use the same lifetime boundary.
+   - regression coverage proves concurrent closes wait, post-close failures
+     publish nothing, and cold restart retains exactly one failed command in
+     the interrupted turn with no process id, exit code `-1`, zero duration,
+     and diagnostic output.
+   - repeated focused and race runs, the wider unified-exec matrix, complete
+     tool (`139.978s`) and appserver (`253.384s`) suites, full-repository vet,
+     formatting, Go/Rust patch checks, and the required packaged build close
+     the batch. `parity.json` remains unchanged; the batch is not committed or
+     pushed.
+63. **Interrupted command approvals retain one durable terminal item** -
+    upstream Rust commit `30ffdd0619` moves a proposed command through pending
+    review, accepted review, sandbox retry, and execution handoff under one
+    owner. Go previously had no way to distinguish an accepted proposal
+    abandoned before launch from one still awaiting the user, and could lose
+    the live item at interruption or shutdown.
+    - `update/plan_2026_11_30_30ffdd0619.md` freezes Go `b0461a0fd0`, Rust
+      `4999d8167b`, the target commit, dirty-worktree boundary, historical
+      parity baseline, static contract, failure-first evidence, implementation,
+      and verification gates.
+    - failure-first coverage observed an accepted-but-not-launched command end
+      as `declined` instead of `failed`. Static review then caught an initially
+      synchronous fix overpromising the later `005a57e890` ordering contract.
+    - the proposal now owns its original item start from review through sandbox
+      retries. Accepted review changes its interruption status to `failed`;
+      the real launch hands completion to execution. Atomic completion claiming
+      keeps approval resolution, interruption, and tool results from emitting
+      duplicate starts or ends.
+    - ordinary interruption claims remaining owners and launches detached
+      durable publications without waiting on history I/O. Claim and drain
+      admission share one lock sequence, while `Close()` seals admission and
+      drains every registered write before closing persistence. This preserves
+      `30ffdd0619` without importing `005a57e890`'s later requirement that the
+      decline precede `turn/completed`.
+    - cold-restart tests retain exactly one command with the original id and
+      start time: pending interruption is `declined`, accepted-before-launch is
+      `failed`, and neither invents output or an exit code. Sandbox retry keeps
+      one start/end pair; direct shutdown waits for the saved completion.
+    - the final blocking-publication contracts pass 20 runs in `45.208s` and
+      five race-enabled runs in `49.973s`. Related approval/interruption/sandbox
+      regressions pass; complete appserver passes in `413.380s`. Full vet,
+      formatting, Go/Rust patch and HEAD checks pass. The repository-wide run
+      passes product packages and exposes only a Windows temp cleanup flake
+      (isolated 10x pass) plus deliberately unchanged historical parity pins
+      behind current clean Rust HEAD; details and the final build are recorded
+      in the focused plan.

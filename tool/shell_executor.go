@@ -122,6 +122,10 @@ type ShellExecutorOptions struct {
 	GrantedPermissions func(turnID, environmentID string) *sandbox.AdditionalPermissionProfile
 	// WarningSink receives best-effort user-visible launch warnings.
 	WarningSink func(string)
+	// OnLaunch runs immediately before each process launch attempt. App-server
+	// uses it to hand an approved proposal from review to command execution,
+	// including a sandbox retry (Rust #64349).
+	OnLaunch func(*Invocation)
 	// OneShot marks an executor as completion-only (Rust #41393): used when
 	// resumable unified execution is disabled, it runs an `exec_command` to
 	// completion (no PTY/session, no write_stdin), exposes a `timeout_ms`
@@ -164,6 +168,7 @@ type ShellExecutor struct {
 	modelContext             func() (modelSlug string, reasoningEffort string)
 	grantedPermissions       func(turnID, environmentID string) *sandbox.AdditionalPermissionProfile
 	warningSink              func(string)
+	onLaunch                 func(*Invocation)
 	oneShot                  bool
 	allowTTY                 bool
 }
@@ -269,6 +274,7 @@ func NewShellExecutor(options *ShellExecutorOptions) *ShellExecutor {
 	executor.modelContext = options.ModelContext
 	executor.grantedPermissions = options.GrantedPermissions
 	executor.warningSink = options.WarningSink
+	executor.onLaunch = options.OnLaunch
 	executor.oneShot = options.OneShot
 	if options.AllowTTY != nil {
 		executor.allowTTY = *options.AllowTTY
@@ -1138,6 +1144,9 @@ func (e *ShellExecutor) Execute(ctx context.Context, invocation *Invocation) (*O
 		req.UnifiedExecTurnID = e.unifiedExecTurnID
 	}
 	runAttempt := func(attempt *ShellRequest) (*ShellResult, error) {
+		if e.onLaunch != nil {
+			e.onLaunch(invocation)
+		}
 		if useUnifiedExec {
 			return e.unifiedExec.Exec(ctx, attempt, invocation.CallID)
 		}

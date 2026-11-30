@@ -91,6 +91,13 @@ type UnifiedExecManager struct {
 	// spanSink opens the pipeline's lifecycle spans (Rust #45505); nil leaves
 	// the pipeline untraced.
 	spanSink UnifiedExecSpanSink
+	// launchFailureMu guards admission and draining for process-creation
+	// failure events. Close seals admission and waits for every publication
+	// that entered first (Rust #64346 launch_failure_writes).
+	launchFailureMu     sync.Mutex
+	launchFailureCond   *sync.Cond
+	launchFailureWrites int
+	launchFailureClosed bool
 }
 
 // WriteStdinApprovalRequest carries a terminal input review's inputs, mirroring
@@ -470,7 +477,7 @@ func (m *UnifiedExecManager) Exec(ctx context.Context, req *ShellRequest, callID
 		}, launchEnv)
 		if prepareErr != nil {
 			m.releaseProcessID(processID)
-			emitUnifiedExecLaunchFailure(req, callID, prepareErr)
+			m.emitUnifiedExecLaunchFailure(req, callID, prepareErr)
 			return nil, prepareErr
 		}
 		if prepared != nil {
@@ -493,7 +500,7 @@ func (m *UnifiedExecManager) Exec(ctx context.Context, req *ShellRequest, callID
 	openSession.finish(err, ctx)
 	if err != nil {
 		m.releaseProcessID(processID)
-		emitUnifiedExecLaunchFailure(req, callID, err)
+		m.emitUnifiedExecLaunchFailure(req, callID, err)
 		return nil, err
 	}
 	process := &unifiedExecProcess{
@@ -588,7 +595,7 @@ func (m *UnifiedExecManager) execWindowsSandbox(ctx context.Context, req *ShellR
 	openSession.finish(err, ctx)
 	if err != nil {
 		m.releaseProcessID(processID)
-		emitUnifiedExecLaunchFailure(req, callID, err)
+		m.emitUnifiedExecLaunchFailure(req, callID, err)
 		return nil, err
 	}
 	process := &unifiedExecProcess{
@@ -912,7 +919,7 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 		events.Close()
 		_ = client.Close()
 		m.releaseProcessID(processID)
-		emitUnifiedExecLaunchFailure(req, callID, err)
+		m.emitUnifiedExecLaunchFailure(req, callID, err)
 		return nil, err
 	}
 	process := &unifiedExecProcess{
@@ -1041,11 +1048,14 @@ func unifiedExecLaunchContext(ctx context.Context) (context.Context, context.Can
 
 // emitUnifiedExecLaunchFailure publishes the attempt and terminal failure when
 // process creation fails before a unified-exec session exists. No process id is
-// reported; approval rejection paths never reach this helper.
-func emitUnifiedExecLaunchFailure(req *ShellRequest, callID string, cause error) {
-	if req == nil || req.UnifiedExecEventSink == nil || cause == nil {
+// reported; approval rejection paths never reach this helper. An admitted
+// publication survives caller cancellation, while Close seals admission and
+// drains publications already in progress (Rust #64346).
+func (m *UnifiedExecManager) emitUnifiedExecLaunchFailure(req *ShellRequest, callID string, cause error) {
+	if m == nil || req == nil || req.UnifiedExecEventSink == nil || cause == nil || !m.beginLaunchFailureWrite() {
 		return
 	}
+	defer m.endLaunchFailureWrite()
 	startedAt := time.Now()
 	common := UnifiedExecEvent{
 		CallID:      callID,
@@ -1063,6 +1073,48 @@ func emitUnifiedExecLaunchFailure(req *ShellRequest, callID string, cause error)
 	end.Output = cause.Error()
 	end.ExitCode = -1
 	req.UnifiedExecEventSink(end)
+}
+
+func (m *UnifiedExecManager) beginLaunchFailureWrite() bool {
+	if m == nil {
+		return false
+	}
+	m.launchFailureMu.Lock()
+	defer m.launchFailureMu.Unlock()
+	if m.launchFailureClosed {
+		return false
+	}
+	m.launchFailureWrites++
+	return true
+}
+
+func (m *UnifiedExecManager) endLaunchFailureWrite() {
+	if m == nil {
+		return
+	}
+	m.launchFailureMu.Lock()
+	if m.launchFailureWrites > 0 {
+		m.launchFailureWrites--
+	}
+	if m.launchFailureWrites == 0 && m.launchFailureCond != nil {
+		m.launchFailureCond.Broadcast()
+	}
+	m.launchFailureMu.Unlock()
+}
+
+func (m *UnifiedExecManager) closeAndDrainLaunchFailureWrites() {
+	if m == nil {
+		return
+	}
+	m.launchFailureMu.Lock()
+	if m.launchFailureCond == nil {
+		m.launchFailureCond = sync.NewCond(&m.launchFailureMu)
+	}
+	m.launchFailureClosed = true
+	for m.launchFailureWrites > 0 {
+		m.launchFailureCond.Wait()
+	}
+	m.launchFailureMu.Unlock()
 }
 
 func unifiedExecManagedNetworkContext(value *network.ProxyManagedNetworkSandboxContext) *execserver.ManagedNetworkSandboxContext {
@@ -1432,6 +1484,7 @@ func (m *UnifiedExecManager) Close() error {
 	if m == nil {
 		return nil
 	}
+	m.closeAndDrainLaunchFailureWrites()
 	m.mu.Lock()
 	processes := make([]*unifiedExecProcess, 0, len(m.processes))
 	for id, process := range m.processes {

@@ -4706,6 +4706,7 @@ func (r *RuntimeRouter) cancelActiveRuntimeTurn(threadID string, turnID string) 
 	if active.Cancel != nil {
 		active.Cancel()
 	}
+	r.completeAbandonedCommandApprovalsForTurn(threadID, turnID)
 	r.persistCapturedRuntimeTurnInput(active)
 	if r.networkApproval != nil {
 		r.networkApproval.cancelPendingForTurn(threadID, turnID)
@@ -4755,6 +4756,7 @@ func (r *RuntimeRouter) cancelActiveRuntimeTurnTracked(threadID string, turnID s
 		}
 		active.Cancel()
 	}
+	r.completeAbandonedCommandApprovalsForTurn(threadID, turnID)
 	r.persistCapturedRuntimeTurnInput(active)
 	if r.networkApproval != nil {
 		r.networkApproval.cancelPendingForTurn(threadID, turnID)

@@ -487,6 +487,18 @@ type RuntimeRouter struct {
 	// same startedAtMs (Rust #57172 turn timing state).
 	itemStartedTimesMu sync.Mutex
 	itemStartedTimes   map[string]int64
+	// commandApprovalOwners keeps a proposal alive from its first approval
+	// prompt until execution takes over. Interrupting a pending owner declines
+	// it; interrupting an approved owner fails it (Rust #64349).
+	commandApprovalOwners map[string]*commandApprovalOwner
+	// commandApprovalPublicationMu seals and drains abandoned proposal writes
+	// during shutdown. Ordinary interruption publishes those items in the
+	// background; Rust #64349 does not order them before turn/completed (that
+	// stronger ordering arrives in the later #64368 change).
+	commandApprovalPublicationMu     sync.Mutex
+	commandApprovalPublicationCond   *sync.Cond
+	commandApprovalPublicationWrites int
+	commandApprovalPublicationClosed bool
 	// realtimeHistoryRecovery marks threads whose last realtime history write
 	// could not be confirmed (Rust #62299); further frame writes fail closed
 	// until the thread is reloaded and verified.
@@ -1440,6 +1452,31 @@ func (r *RuntimeRouter) notify(method NotificationMethod, params any) {
 	if r.dropDuplicateCommandItemStarted(method, params) || r.dropDuplicateCommandItemCompleted(method, params) {
 		return
 	}
+	r.notifyAfterCommandItemDedupe(method, params)
+}
+
+// notifyClaimedCommandItemCompleted publishes the command completion already
+// claimed by the approval path. The regular notification entry point would
+// correctly identify it as a duplicate, so only this owner bypasses that one
+// check; timestamps, analytics, media filtering, opt-outs, and sink delivery
+// remain identical.
+func (r *RuntimeRouter) notifyClaimedCommandItemCompleted(params *ItemCompletedNotification) {
+	if r == nil || params == nil {
+		return
+	}
+	r.notifyAfterCommandItemDedupe(NotificationItemCompleted, params)
+}
+
+// notifyClaimedCommandItemStarted publishes a command start already claimed by
+// its approval owner. The regular entry point would identify it as a duplicate.
+func (r *RuntimeRouter) notifyClaimedCommandItemStarted(params *ItemStartedNotification) {
+	if r == nil || params == nil {
+		return
+	}
+	r.notifyAfterCommandItemDedupe(NotificationItemStarted, params)
+}
+
+func (r *RuntimeRouter) notifyAfterCommandItemDedupe(method NotificationMethod, params any) {
 	params = r.withItemLifecycleTimestamps(method, params)
 	if r.isInternalMemoryNotification(params) {
 		return
@@ -3274,6 +3311,7 @@ func (r *RuntimeRouter) close() error {
 		if active.TurnID == "" {
 			continue
 		}
+		r.completeAbandonedCommandApprovalsForTurn(active.ThreadID, active.TurnID)
 		if r.networkApproval != nil {
 			r.networkApproval.cancelPendingForTurn(active.ThreadID, active.TurnID)
 			r.networkApproval.clearActiveCallsForTurn(active.ThreadID, active.TurnID)
@@ -3293,6 +3331,10 @@ func (r *RuntimeRouter) close() error {
 	waitCtx, cancelWait := context.WithTimeout(context.Background(), 5*time.Second)
 	waitErr := r.threads.WaitForTurnWorkers(waitCtx)
 	cancelWait()
+	// Rust #64349 keeps a shutdown token on each abandoned approval write. Seal
+	// admission only after turn workers have dropped their remaining owners,
+	// then wait before any history writers below are closed.
+	r.closeAndDrainCommandApprovalPublications()
 	memoryWaitErr := waitForWaitGroup(&r.memoryStartupWG, 5*time.Second)
 	if waitErr == nil {
 		waitErr = memoryWaitErr
@@ -19831,6 +19873,11 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		options.Shell.Validation.IgnorePrefixRules = ignoreAllowPrefixRules
 		if r.serverRequestSinkConfigured() {
 			options.Shell.Approval = r.shellApprovalForTurn(threadID, strings.TrimSpace(turnID), ignoreAllowPrefixRules)
+			options.Shell.OnLaunch = func(invocation *tool.Invocation) {
+				if invocation != nil {
+					r.handoffCommandApprovalItem(threadID, strings.TrimSpace(turnID), invocation.CallID)
+				}
+			}
 			// The shell executor reports the decisions it never had to ask for
 			// (Rust's tool_decision(Approved, Config) for a skipped requirement).
 			options.Shell.DecisionSink = r.sessionTelemetryForThread(threadID)
@@ -21713,7 +21760,7 @@ func (r *RuntimeRouter) shellApprovalForTurn(threadID string, turnID string, ign
 		params.AvailableDecisions = commandExecutionAvailableDecisions(params)
 		// Rust #61841: the approval opens the command item when core has not
 		// announced it yet, so a later turn transition can still close it.
-		openedCommandItem := r.openCommandApprovalItem(threadID, turnID, params)
+		r.openCommandApprovalItem(threadID, turnID, params)
 		userWait := r.startUserWaitTiming(threadID, turnID, userWaitOwner)
 		defer userWait.End()
 		var response CommandExecutionRequestApprovalResponse
@@ -21722,11 +21769,10 @@ func (r *RuntimeRouter) shellApprovalForTurn(threadID string, turnID string, ign
 				// The thread moved to another turn, so this late approval no longer
 				// has a client to answer it. Close the item the approval opened
 				// with `declined` instead of leaving it in progress.
-				if openedCommandItem {
-					r.completeCommandApprovalItemDeclined(threadID, turnID, params)
-				}
+				r.completeCommandApprovalItemDeclined(threadID, turnID, params)
 				return tool.ShellApprovalDecision{}, tool.ErrApprovalTurnTransition
 			}
+			r.completeCommandApprovalItemFailed(threadID, turnID, params)
 			return tool.ShellApprovalDecision{}, err
 		}
 		// The user's answer is the final resolution
@@ -21811,6 +21857,7 @@ func (r *RuntimeRouter) shellApprovalForTurn(threadID string, turnID string, ign
 			r.completeCommandApprovalItemDeclined(threadID, turnID, params)
 			return tool.ShellApprovalDecision{}, nil
 		default:
+			r.completeCommandApprovalItemFailed(threadID, turnID, params)
 			return tool.ShellApprovalDecision{}, nil
 		}
 	}

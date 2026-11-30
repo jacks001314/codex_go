@@ -23,6 +23,9 @@ func (r *RuntimeRouter) handleServerRequestResolvedResponse(request *ServerReque
 		if !decodeServerResponseResult(response.Result, &approvalResponse) {
 			return
 		}
+		if commandExecutionApprovalAccepted(approvalResponse.Decision) {
+			r.approveCommandApprovalItem(params.ThreadID, params.TurnID, params.ItemID)
+		}
 		result := commandExecutionReviewResult(approvalResponse.Decision)
 		subjectKind, subjectName := commandExecutionReviewSubject(params)
 		if subjectKind != telemetry.ReviewSubjectKindNetworkAccess {
@@ -91,6 +94,19 @@ func (r *RuntimeRouter) handleServerRequestResolvedResponse(request *ServerReque
 			StartedAtMS:   params.StartedAtMS,
 			CompletedAtMS: uint64(time.Now().UTC().UnixMilli()),
 		})
+	}
+}
+
+func commandExecutionApprovalAccepted(decision any) bool {
+	switch approvalDecisionString(decision) {
+	case string(CommandExecutionApprovalAccept),
+		string(CommandExecutionApprovalAcceptForSession),
+		string(CommandExecutionApprovalAcceptWithExecpolicyAmendment):
+		return true
+	case string(CommandExecutionApprovalApplyNetworkPolicyAmendment):
+		return commandExecutionApprovalDecisionNetworkAction(decision) == string(NetworkPolicyRuleAllow)
+	default:
+		return false
 	}
 }
 

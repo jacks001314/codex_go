@@ -1942,6 +1942,7 @@ func (r *RuntimeRouter) rejectAutomaticWakeReservation(threadID string, turnID s
 	if active.Cancel != nil {
 		active.Cancel()
 	}
+	r.completeAbandonedCommandApprovalsForTurn(threadID, turnID)
 	if r.networkApproval != nil {
 		r.networkApproval.cancelPendingForTurn(threadID, turnID)
 		r.networkApproval.clearActiveCallsForTurn(threadID, turnID)

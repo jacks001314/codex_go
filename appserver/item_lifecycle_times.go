@@ -108,6 +108,71 @@ func itemLifecycleKey(threadID string, turnID string, itemID string) string {
 	return strings.TrimSpace(threadID) + "\x00" + strings.TrimSpace(turnID) + "\x00" + strings.TrimSpace(itemID)
 }
 
+type commandApprovalOwner struct {
+	params   *CommandExecutionRequestApprovalParams
+	approved bool
+}
+
+// ownCommandApprovalItem records one proposal without duplicating an existing
+// command start. A sandbox retry replaces an execution handoff with a new owner
+// for the same item, while the first observed start timestamp remains canonical.
+func (r *RuntimeRouter) ownCommandApprovalItem(threadID string, turnID string, itemID string, startedAtMS int64, params *CommandExecutionRequestApprovalParams) (bool, bool) {
+	if r == nil || strings.TrimSpace(itemID) == "" || startedAtMS <= 0 || params == nil {
+		return false, false
+	}
+	key := itemLifecycleKey(threadID, turnID, itemID)
+	r.itemStartedTimesMu.Lock()
+	defer r.itemStartedTimesMu.Unlock()
+	if r.completedCommandItems[key] {
+		return false, false
+	}
+	opened := r.itemStartedTimes[key] == 0
+	if opened {
+		if r.itemStartedTimes == nil {
+			r.itemStartedTimes = map[string]int64{}
+		}
+		r.itemStartedTimes[key] = startedAtMS
+	}
+	if r.commandApprovalOwners == nil {
+		r.commandApprovalOwners = map[string]*commandApprovalOwner{}
+	}
+	if r.commandApprovalOwners[key] == nil {
+		r.commandApprovalOwners[key] = &commandApprovalOwner{params: cloneCommandApprovalParams(params)}
+	}
+	return opened, true
+}
+
+func (r *RuntimeRouter) approveCommandApprovalItem(threadID string, turnID string, itemID string) bool {
+	if r == nil || strings.TrimSpace(itemID) == "" {
+		return false
+	}
+	key := itemLifecycleKey(threadID, turnID, itemID)
+	r.itemStartedTimesMu.Lock()
+	defer r.itemStartedTimesMu.Unlock()
+	owner := r.commandApprovalOwners[key]
+	if owner == nil {
+		return false
+	}
+	owner.approved = true
+	return true
+}
+
+// handoffCommandApprovalItem releases an approval-owned proposal immediately
+// before the runner attempts launch. Core completion owns the item from there.
+func (r *RuntimeRouter) handoffCommandApprovalItem(threadID string, turnID string, itemID string) bool {
+	if r == nil || strings.TrimSpace(itemID) == "" {
+		return false
+	}
+	key := itemLifecycleKey(threadID, turnID, itemID)
+	r.itemStartedTimesMu.Lock()
+	defer r.itemStartedTimesMu.Unlock()
+	if r.commandApprovalOwners[key] == nil {
+		return false
+	}
+	delete(r.commandApprovalOwners, key)
+	return true
+}
+
 // rememberItemStartedTime records the start time published on ItemStarted so
 // the matching ItemCompleted reports the same startedAtMs (Rust #57172).
 func (r *RuntimeRouter) rememberItemStartedTime(threadID string, turnID string, payload ThreadItemPayload) {
@@ -144,22 +209,6 @@ func (r *RuntimeRouter) commandItemStartedAtMS(threadID string, turnID string, i
 	return startedAtMS
 }
 
-// markCommandItemCompleted records that the item already reported a terminal
-// status, so a tool result that arrives after a turn-transition cancel cannot
-// publish a second completion for the same item.
-func (r *RuntimeRouter) markCommandItemCompleted(threadID string, turnID string, itemID string) {
-	if r == nil || strings.TrimSpace(itemID) == "" {
-		return
-	}
-	key := itemLifecycleKey(threadID, turnID, itemID)
-	r.itemStartedTimesMu.Lock()
-	if r.completedCommandItems == nil {
-		r.completedCommandItems = map[string]bool{}
-	}
-	r.completedCommandItems[key] = true
-	r.itemStartedTimesMu.Unlock()
-}
-
 // commandItemCompleted reports whether this item already published a terminal
 // status.
 func (r *RuntimeRouter) commandItemCompleted(threadID string, turnID string, itemID string) bool {
@@ -171,6 +220,57 @@ func (r *RuntimeRouter) commandItemCompleted(threadID string, turnID string, ite
 	completed := r.completedCommandItems[key]
 	r.itemStartedTimesMu.Unlock()
 	return completed
+}
+
+// claimCommandItemNotification gives one ordinary command completion ownership
+// of item/completed. It does not consume the start timestamp; the shared
+// lifecycle timestamp hook does that after dedupe succeeds.
+func (r *RuntimeRouter) claimCommandItemNotification(threadID string, turnID string, itemID string) bool {
+	if r == nil || strings.TrimSpace(itemID) == "" {
+		return false
+	}
+	key := itemLifecycleKey(threadID, turnID, itemID)
+	r.itemStartedTimesMu.Lock()
+	defer r.itemStartedTimesMu.Unlock()
+	if r.completedCommandItems[key] {
+		return false
+	}
+	if r.completedCommandItems == nil {
+		r.completedCommandItems = map[string]bool{}
+	}
+	r.completedCommandItems[key] = true
+	delete(r.commandApprovalOwners, key)
+	return true
+}
+
+// claimCommandItemCompletion atomically consumes the recorded start and marks
+// the command complete. Approval resolution and the tool result can race; the
+// winner owns persistence and item/completed, while the loser is suppressed by
+// dropDuplicateCommandItemCompleted.
+func (r *RuntimeRouter) claimCommandItemCompletion(threadID string, turnID string, itemID string, status CommandExecutionStatus) (int64, CommandExecutionStatus, bool) {
+	if r == nil || strings.TrimSpace(itemID) == "" {
+		return 0, status, false
+	}
+	key := itemLifecycleKey(threadID, turnID, itemID)
+	r.itemStartedTimesMu.Lock()
+	defer r.itemStartedTimesMu.Unlock()
+	if r.completedCommandItems[key] {
+		return 0, status, false
+	}
+	startedAtMS := r.itemStartedTimes[key]
+	if startedAtMS == 0 {
+		return 0, status, false
+	}
+	if owner := r.commandApprovalOwners[key]; owner != nil && owner.approved && status == CommandExecutionDeclined {
+		status = CommandExecutionFailed
+	}
+	delete(r.itemStartedTimes, key)
+	delete(r.commandApprovalOwners, key)
+	if r.completedCommandItems == nil {
+		r.completedCommandItems = map[string]bool{}
+	}
+	r.completedCommandItems[key] = true
+	return startedAtMS, status, true
 }
 
 // dropDuplicateCommandItemStarted reports whether a command item already
@@ -204,10 +304,10 @@ func itemPayloadType(payload ThreadItemPayload) string {
 	return strings.TrimSpace(value)
 }
 
-// dropDuplicateCommandItemCompleted reports whether this command item already
-// published its terminal status. A turn transition can complete an
-// approval-opened item before the tool result arrives; that later result must
-// not publish a second item/completed (Rust #61841).
+// dropDuplicateCommandItemCompleted atomically gives the first command
+// completion ownership and drops every later terminal notification. Approval
+// resolution and the core tool result can race; both must agree on the same
+// winner (Rust #61841/#64341).
 func (r *RuntimeRouter) dropDuplicateCommandItemCompleted(method NotificationMethod, params any) bool {
 	if r == nil || method != NotificationItemCompleted {
 		return false
@@ -228,7 +328,7 @@ func (r *RuntimeRouter) dropDuplicateCommandItemCompleted(method NotificationMet
 	if itemPayloadType(payload) != "commandExecution" {
 		return false
 	}
-	return r.commandItemCompleted(threadID, turnID, itemPayloadID(payload))
+	return !r.claimCommandItemNotification(threadID, turnID, itemPayloadID(payload))
 }
 
 func (r *RuntimeRouter) takeItemStartedTime(threadID string, turnID string, itemID string) int64 {
@@ -259,6 +359,11 @@ func (r *RuntimeRouter) clearItemStartedTimesForTurn(threadID string, turnID str
 	for key := range r.completedCommandItems {
 		if strings.HasPrefix(key, prefix) {
 			delete(r.completedCommandItems, key)
+		}
+	}
+	for key := range r.commandApprovalOwners {
+		if strings.HasPrefix(key, prefix) {
+			delete(r.commandApprovalOwners, key)
 		}
 	}
 	r.itemStartedTimesMu.Unlock()
