@@ -32,7 +32,7 @@ func newRunningStatusModel(t *testing.T) *Model {
 // only one in-progress affordance is on screen.
 func TestWorkingRowHidesWhileAssistantStreamsLikeRust(t *testing.T) {
 	model := newRunningStatusModel(t)
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "Working") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "Working") {
 		t.Fatalf("working row at turn start = %q, want visible", got)
 	}
 
@@ -55,7 +55,7 @@ func TestWorkingRowRestoresAfterCommentaryLikeRust(t *testing.T) {
 	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(
 		protocol.AgentMessageItemWithPhase("msg-commentary", "Checking the command.", messagePhaseCommentary),
 	)})
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "Working") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "Working") {
 		t.Fatalf("working row after commentary = %q, want visible", got)
 	}
 }
@@ -87,7 +87,7 @@ func TestWorkingRowRestoresForInFlightCommandLikeRust(t *testing.T) {
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(
 		protocol.CommandExecutionItem("call-1", "go test ./...", "", nil, "in_progress"),
 	)})
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "Working") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "Working") {
 		t.Fatalf("working row while command runs = %q, want visible", got)
 	}
 }
@@ -97,23 +97,23 @@ func TestWorkingRowRestoresForInFlightCommandLikeRust(t *testing.T) {
 // so background terminals stay visible next to the elapsed/interrupt segment.
 func TestWorkingRowShowsUnifiedExecFooterLikeRust(t *testing.T) {
 	model := newRunningStatusModel(t)
-	if got := model.renderWorkingIndicator(); strings.Contains(got, "background terminal") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); strings.Contains(got, "background terminal") {
 		t.Fatalf("working row without background terminals = %q", got)
 	}
 
 	model.commandLifecycle.TrackUnifiedExecProcessBegin("call-1", "proc-1", "powershell -NoProfile -Command \"Start-Sleep -Seconds 8\"")
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "1 background terminal running \u00b7 /ps to view \u00b7 /stop to close") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "1 background terminal running \u00b7 /ps to view \u00b7 /stop to close") {
 		t.Fatalf("working row with one background terminal = %q", got)
 	}
 
 	model.commandLifecycle.TrackUnifiedExecProcessBegin("call-2", "proc-2", "rg foo")
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "2 background terminals running") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "2 background terminals running") {
 		t.Fatalf("working row with two background terminals = %q", got)
 	}
 
 	model.commandLifecycle.TrackUnifiedExecProcessEnd("call-1", "proc-1")
 	model.commandLifecycle.TrackUnifiedExecProcessEnd("call-2", "proc-2")
-	if got := model.renderWorkingIndicator(); strings.Contains(got, "background terminal") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); strings.Contains(got, "background terminal") {
 		t.Fatalf("working row after terminals finished = %q", got)
 	}
 }
@@ -128,14 +128,14 @@ func TestUnifiedExecCommandShowsLaunchAndStatusRowLikeRust(t *testing.T) {
 	item.Metadata = map[string]any{"source": "unifiedExecStartup"}
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(item)})
 
-	view := strings.ToLower(model.viewString())
+	view := strings.ToLower(utilsStripANSI(model.viewString()))
 	if !strings.Contains(view, "running powershell") {
 		t.Fatalf("unified exec startup launch is missing:\n%s", view)
 	}
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "Working") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "Working") {
 		t.Fatalf("working row = %q, want visible", got)
 	}
-	if got := model.renderWorkingIndicator(); !strings.Contains(got, "1 background terminal running") {
+	if got := utilsStripANSI(model.renderWorkingIndicator()); !strings.Contains(got, "1 background terminal running") {
 		t.Fatalf("working row = %q, want the unified exec footer summary", got)
 	}
 }

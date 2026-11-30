@@ -6,6 +6,7 @@ import (
 	"time"
 
 	codextui "codex_go/tui"
+	"codex_go/utils"
 )
 
 func hookStatusTestModel(now *time.Time) (*Model, *codextui.State) {
@@ -22,7 +23,7 @@ func TestFastHookStaysHiddenLikeRust(t *testing.T) {
 	model, state := hookStatusTestModel(&now)
 	model.Update(HookRunMsg{ID: "fast", EventName: "preToolUse", StatusMessage: "checking", Running: true})
 	model.Update(HookRunMsg{ID: "fast", EventName: "preToolUse", Status: "completed"})
-	if view := strings.ToLower(model.viewString()); strings.Contains(view, "checking") || strings.Contains(view, "running hook") {
+	if view := hookStatusView(model); strings.Contains(view, "checking") || strings.Contains(view, "running hook") {
 		t.Fatalf("fast hook was revealed:\n%s", model.viewString())
 	}
 	if got := countRole(state.Messages, codextui.RoleHistory); got != 0 {
@@ -36,7 +37,7 @@ func TestRunningHookIsIndependentOfTurnLikeRust(t *testing.T) {
 	model, state := hookStatusTestModel(&now)
 	model.Update(HookRunMsg{ID: "run", EventName: "preToolUse", StatusMessage: "checking policy", Running: true})
 	now = now.Add(hookStatusRevealDelay)
-	view := strings.ToLower(model.viewString())
+	view := hookStatusView(model)
 	if !strings.Contains(view, "checking policy") {
 		t.Fatalf("idle turn did not render hook activity:\n%s", model.viewString())
 	}
@@ -54,7 +55,7 @@ func TestRunningHookFoldsIntoWorkingRowLikeRust(t *testing.T) {
 	model.syncTaskRunningTimer()
 	model.Update(HookRunMsg{ID: "run", EventName: "preToolUse", StatusMessage: "checking policy", Running: true})
 	now = now.Add(hookStatusRevealDelay)
-	view := strings.ToLower(model.viewString())
+	view := hookStatusView(model)
 	if !strings.Contains(view, "working") || !strings.Contains(view, "checking policy") {
 		t.Fatalf("working row did not include hook activity:\n%s", model.viewString())
 	}
@@ -79,7 +80,7 @@ func TestLongRunningHookReflowsBelowWorkingRowLikeRust(t *testing.T) {
 		Running:       true,
 	})
 	now = now.Add(hookStatusRevealDelay)
-	view := strings.ToLower(model.viewString())
+	view := hookStatusView(model)
 	if !strings.Contains(view, "working") || !strings.Contains(view, "\u2514") || !strings.Contains(view, "checking a delib") {
 		t.Fatalf("reflowed hook activity missing:\n%s", model.viewString())
 	}
@@ -131,4 +132,11 @@ func TestHookContextIsSuppressedLikeRust(t *testing.T) {
 	if got := countRole(state.Messages, codextui.RoleHistory); got != 1 {
 		t.Fatalf("failure history count = %d", got)
 	}
+}
+
+// hookStatusView is the rendered frame with the shimmer styling removed: the
+// working header paints one span per character, so the assertions compare the
+// painted text rather than the escape sequence layout.
+func hookStatusView(model *Model) string {
+	return strings.ToLower(utils.StripANSI(model.viewString()))
 }

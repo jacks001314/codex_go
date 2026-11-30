@@ -6,6 +6,7 @@ import (
 
 	"codex_go/protocol"
 	codextui "codex_go/tui"
+	"codex_go/utils"
 )
 
 // TestPartialAnswerKeepsWorkingStatusLikeRust mirrors Rust #51241's snapshot test
@@ -84,7 +85,7 @@ func TestPartialAnswerKeepsWorkingStatusLikeRust(t *testing.T) {
 			}
 			// Rust's snapshot expects `• Working (0s • esc to interrupt)` to stay
 			// on screen after a partial answer.
-			if indicator := m.renderWorkingIndicator(); indicator == "" || !strings.Contains(indicator, "Working") {
+			if indicator := utils.StripANSI(m.renderWorkingIndicator()); indicator == "" || !strings.Contains(indicator, "Working") {
 				t.Fatalf("working indicator after %q = %q, want a visible Working row", tc.phase, indicator)
 			}
 		})
