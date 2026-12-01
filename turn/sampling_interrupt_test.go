@@ -27,6 +27,8 @@ func TestSamplingInterruptGate(t *testing.T) {
 	}{
 		{false, "v2", "parent", false}, {true, "v1", "parent", false},
 		{true, "v2", "", false}, {true, "disabled", "parent", false}, {true, "v2", "parent", true},
+		// Rust #65008: V3 workers interrupt at item boundaries without opting in.
+		{false, "v3", "", true}, {false, "v3", "parent", true}, {true, "v3", "parent", true},
 	} {
 		if got := SamplingInterruptEnabled(tc.on, tc.version, tc.parent); got != tc.want {
 			t.Fatalf("%+v: %v", tc, got)

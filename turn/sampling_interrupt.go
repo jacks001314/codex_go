@@ -223,9 +223,19 @@ func (s *SamplingInterrupt) BindTurn(turnID string) {
 	}
 }
 
-// SamplingInterruptEnabled mirrors the Rust TurnContext child-only gate.
+// SamplingInterruptEnabled mirrors Rust TurnContext's gate (Rust #65008):
+// every V3 worker registers item-boundary interrupts so a stop can wait for its
+// execution slot to be released, while a V2 child still needs the experiment
+// flag and a parent.
 func SamplingInterruptEnabled(configured bool, version, parentThreadID string) bool {
-	return configured && version == "v2" && parentThreadID != ""
+	switch version {
+	case "v3":
+		return true
+	case "v2":
+		return configured && parentThreadID != ""
+	default:
+		return false
+	}
 }
 
 type itemBoundaryToolsKey struct{}
