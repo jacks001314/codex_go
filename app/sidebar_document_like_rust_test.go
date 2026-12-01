@@ -143,6 +143,8 @@ func TestOpenSidebarDocumentReadsThroughAppServerLikeRust(t *testing.T) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte("package main\n\nfunc main() {}\n")), ""
 		}
@@ -178,6 +180,8 @@ func TestOpenSidebarDocumentKeepsReadFailuresLikeRust(t *testing.T) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return nil, "file not found"
 		}
@@ -211,6 +215,8 @@ func TestOpenSidebarDocumentRejectsWorkspaceChangeLikeRust(t *testing.T) {
 				return previewThreadResult("/workspace/other"), ""
 			}
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte("package main\n")), ""
 		}

@@ -36,15 +36,16 @@ func TestAppServerDaemonUpdateWithoutSelectionIsUnsupportedLikeRust(t *testing.T
 	}
 }
 
-// TestAppServerDaemonUpdateFromCLINeedsASelectedPackage mirrors the Replace
-// guard: copying this CLI's package replaces an existing selection, so a
-// CODEX_HOME without one reports Rust's refusal before anything is staged.
-func TestAppServerDaemonUpdateFromCLINeedsASelectedPackage(t *testing.T) {
+// TestAppServerDaemonUpdateFromCLIRequiresACompletePackage mirrors Rust #65046:
+// `update --from-cli` installs or repairs a missing daemon selection from the
+// running CLI's package, so the refusal a non-packaged CLI reports is its own
+// missing package, before anything is staged.
+func TestAppServerDaemonUpdateFromCLIRequiresACompletePackage(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
 	var stderr bytes.Buffer
 	err := Run(context.Background(), []string{"app-server", "daemon", "update", "--from-cli", "--yes"}, strings.NewReader(""), &bytes.Buffer{}, &stderr)
-	if err == nil || !strings.Contains(err.Error(), "no daemon package is selected; run `codex app-server daemon start` first") {
+	if err == nil || !strings.Contains(err.Error(), "this CLI has no complete local package") {
 		t.Fatalf("daemon update --from-cli error = %v", err)
 	}
 }

@@ -79,6 +79,8 @@ func TestRemoteSidebarImageUsesAuthorizedServerBytesLikeRust(t *testing.T) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult(data), ""
 		}
