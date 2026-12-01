@@ -212,7 +212,7 @@ CREATE TABLE IF NOT EXISTS _sqlx_migrations (
 			if recorded.description != migration.description {
 				return fmt.Errorf("%s migration %d description mismatch", kind, migration.version)
 			}
-			if !rustDatabase && !bytes.Equal(recorded.checksum, migration.checksum[:]) {
+			if !rustDatabase && !migrationChecksumMatches(migration, recorded.checksum) {
 				return fmt.Errorf("%s migration %d checksum mismatch", kind, migration.version)
 			}
 			continue
@@ -397,12 +397,48 @@ func repairLegacyRecencyMigrationVersion(ctx context.Context, db migrationDB, mi
 	if recency == nil {
 		return nil
 	}
+	// SQLx hashes migration SQL byte for byte, so a database created by a build
+	// with CRLF migrations records the other checksum (Rust #65029). Compare in
+	// Go so either line ending is repaired, and keep the stored checksum.
+	var storedChecksum []byte
+	err = db.QueryRowContext(ctx, `
+SELECT checksum
+FROM _sqlx_migrations
+WHERE version = 38
+  AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = 39)`).Scan(&storedChecksum)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !migrationChecksumMatches(*recency, storedChecksum) {
+		return nil
+	}
 	_, err = ExecWrite(ctx, db, `
 UPDATE _sqlx_migrations
 SET version = ?, description = ?
-WHERE version = 38
-  AND checksum = ?
-  AND NOT EXISTS (SELECT 1 FROM _sqlx_migrations WHERE version = ?)`,
-		recency.version, recency.description, recency.checksum[:], recency.version)
+WHERE version = 38`, recency.version, recency.description)
 	return err
+}
+
+// migrationChecksumMatches mirrors Rust #65029's `matches_checksum`. SQLx hashes
+// the raw migration source, and Windows and Linux builds have embedded the same
+// migrations with CRLF and LF respectively, so a database moved between them
+// still validates.
+func migrationChecksumMatches(migration sqliteMigration, stored []byte) bool {
+	if bytes.Equal(stored, migration.checksum[:]) {
+		return true
+	}
+	alternate := oppositeLineEndingChecksum(migration.sql)
+	return bytes.Equal(stored, alternate[:])
+}
+
+// oppositeLineEndingChecksum hashes the migration SQL with the line ending it
+// does not use, matching Rust's `with_opposite_line_endings`.
+func oppositeLineEndingChecksum(sql string) [sha512.Size384]byte {
+	if strings.Contains(sql, "\r\n") {
+		return sha512.Sum384([]byte(strings.ReplaceAll(sql, "\r\n", "\n")))
+	}
+	return sha512.Sum384([]byte(strings.ReplaceAll(sql, "\n", "\r\n")))
 }
