@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -252,6 +253,13 @@ func checkedTarOutputPathForBundle(destination string, entryName string) (string
 		return "", fmt.Errorf("plugin bundle tar entry %q escapes extraction root", entryName)
 	}
 
+	// Rust #64893: on Windows a path component that carries a drive prefix is
+	// reparsed by the filesystem call and replaces the destination instead of
+	// nesting under it, so no component may contain a colon.
+	if runtime.GOOS == "windows" && bundleEntryComponentHasDrivePrefix(entryName) {
+		return "", fmt.Errorf("plugin bundle tar entry %q escapes extraction root", entryName)
+	}
+
 	// Build output path and check for escapes
 	outputPath := filepath.Join(destination, entryName)
 	outputPath = filepath.Clean(outputPath)
@@ -268,6 +276,19 @@ func checkedTarOutputPathForBundle(destination string, entryName string) (string
 	}
 
 	return outputPath, nil
+}
+
+// bundleEntryComponentHasDrivePrefix reports whether any path component of a
+// tar entry name contains a colon, the marker Windows treats as a drive prefix.
+func bundleEntryComponentHasDrivePrefix(entryName string) bool {
+	for _, component := range strings.FieldsFunc(entryName, func(r rune) bool {
+		return r == '\\' || r == '/'
+	}) {
+		if strings.ContainsRune(component, ':') {
+			return true
+		}
+	}
+	return false
 }
 
 // sizeLimitedBuffer is a bytes.Buffer that enforces a maximum size.
