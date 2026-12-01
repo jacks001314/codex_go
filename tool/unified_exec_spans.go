@@ -220,6 +220,11 @@ func unifiedExecOperationCancelled(err error, ctx context.Context) bool {
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
+	// Rust #65036 reports a write whose turn was cancelled as `cancelled`, even
+	// when the call's own context survived (a Code Mode cell outliving its turn).
+	if errors.Is(err, ErrUnifiedExecCancelled) || TurnCancellationRequested(ctx) {
+		return true
+	}
 	return ctx != nil && ctx.Err() != nil
 }
 

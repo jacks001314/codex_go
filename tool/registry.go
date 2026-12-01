@@ -160,9 +160,9 @@ type Invocation struct {
 	// id, so any risk score for that id describes the original action and the
 	// review must be synchronous.
 	HookRewroteInput bool
-	StartedAt  time.Time
-	Context    map[string]any
-	Cancel     context.CancelCauseFunc
+	StartedAt        time.Time
+	Context          map[string]any
+	Cancel           context.CancelCauseFunc
 	// Truncation is the effective model's output-truncation policy for this
 	// call (Rust `ToolCall::truncation_policy`). It bounds a direct call's
 	// response-content budget through ResponseByteBudget; Code Mode calls
@@ -229,9 +229,13 @@ type ResultBodySource struct {
 }
 
 type Output struct {
-	CallID      string         `json:"callId"`
-	ToolName    ToolName       `json:"toolName"`
-	Success     bool           `json:"success"`
+	CallID   string   `json:"callId"`
+	ToolName ToolName `json:"toolName"`
+	Success  bool     `json:"success"`
+	// Aborted marks a handler that finished because its turn was cancelled
+	// (Rust AbortedToolOutput). The dispatcher reports the call as aborted, and
+	// Code Mode surfaces the abort instead of a successful write.
+	Aborted     bool           `json:"-"`
 	Body        string         `json:"body,omitempty"`
 	Data        map[string]any `json:"data,omitempty"`
 	Error       string         `json:"error,omitempty"`

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 const DefaultWriteStdinToolName = "write_stdin"
@@ -112,8 +113,26 @@ func (e *WriteStdinExecutor) Execute(ctx context.Context, invocation *Invocation
 		args.YieldTimeMS = DefaultWriteYieldTimeMS
 	}
 	args.CallID = strings.TrimSpace(invocation.CallID)
+	started := time.Now()
 	result, err := e.manager.WriteStdin(ctx, &args, e.maxOutputTokens)
 	if err != nil {
+		// Rust #65036: a cancelled interaction is an aborted call, not a failed
+		// write, so the model sees how long it waited before the turn stopped.
+		if errors.Is(err, ErrUnifiedExecCancelled) {
+			secs := time.Since(started).Seconds()
+			if secs < 0.1 {
+				secs = 0.1
+			}
+			body := fmt.Sprintf("aborted by user after %.1fs", secs)
+			return &Output{
+				CallID:   invocation.CallID,
+				ToolName: invocation.ToolName,
+				Success:  false,
+				Aborted:  true,
+				Body:     body,
+				Error:    body,
+			}, nil
+		}
 		var approvalErr *UnifiedExecStdinApprovalError
 		if errors.As(err, &approvalErr) {
 			return nil, RespondToModel("write_stdin rejected: " + approvalErr.Message)

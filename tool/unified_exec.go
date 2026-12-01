@@ -54,6 +54,10 @@ var (
 	ErrUnifiedExecUnknownProcess   = errors.New("unknown process id")
 	ErrUnifiedExecProcessLimit     = errors.New("unified exec process limit reached")
 	ErrUnifiedExecStdinClosed      = errors.New("stdin is closed for this session; rerun exec_command with tty=true to keep stdin open")
+	// ErrUnifiedExecCancelled reports a terminal interaction whose turn was
+	// cancelled while its approval was pending (Rust #65036). The executor
+	// publishes it as an aborted call instead of a failed write.
+	ErrUnifiedExecCancelled        = errors.New("terminal interaction cancelled with its turn")
 	startUnifiedExecWindowsSandbox = startUnifiedExecWindowsSandboxCommand
 )
 
@@ -1442,7 +1446,8 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 	defer process.interactions.Add(-1)
 	process.interactionMu.Lock()
 	defer process.interactionMu.Unlock()
-	if args.Chars != "" {
+	hasInput := args.Chars != ""
+	if hasInput {
 		// Rust ProcessEntry::stdin_approval: every non-empty write is reviewed
 		// except a TTY-less interrupt, and the caller's permission comparison
 		// decides whether a review is actually required.
@@ -1474,6 +1479,12 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 				}
 			}
 		}
+		// Rust #65036: a Code Mode callback can outlive its turn while approval
+		// is pending. Cancel before a write can send stale input or consume the
+		// final output of an exited remote process. Empty polls still collect.
+		if ctx.Err() != nil || TurnCancellationRequested(ctx) {
+			return nil, ErrUnifiedExecCancelled
+		}
 		if !process.tty {
 			if args.Chars != unifiedExecInterrupt {
 				return nil, ErrUnifiedExecStdinClosed
@@ -1492,13 +1503,13 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 			time.Sleep(100 * time.Millisecond)
 		}
 	}
-	yield := m.clampWriteYield(args.YieldTimeMS, args.Chars == "")
+	yield := m.clampWriteYield(args.YieldTimeMS, !hasInput)
 	maxOutputTokens := clampShellMaxOutputTokens(args.MaxOutputTokens, policyMaxOutputTokens)
 	result, err = m.collect(ctx, process, yield, maxOutputTokens)
 	if err != nil {
 		return nil, err
 	}
-	if args.Chars != "" || result.ProcessID != nil {
+	if hasInput || result.ProcessID != nil {
 		processID := args.SessionID
 		if result.ProcessID != nil {
 			processID = *result.ProcessID

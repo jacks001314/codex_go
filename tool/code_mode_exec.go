@@ -2768,7 +2768,18 @@ func codeModeContentParts(value any) ([]map[string]any, bool) {
 }
 
 func codeModeToolFailure(name ToolName, output *Output) (string, bool) {
-	if output == nil || !IsShellCommandToolName(name) {
+	if output == nil {
+		return "", false
+	}
+	// Rust #65036: a cell that survives its turn must not treat an aborted
+	// write_stdin as a successful write.
+	if name.Namespace == "" && name.Name == DefaultWriteStdinToolName && output.Aborted {
+		if body := strings.TrimSpace(output.Body); body != "" {
+			return body, true
+		}
+		return "write_stdin aborted with its turn", true
+	}
+	if !IsShellCommandToolName(name) {
 		return "", false
 	}
 	failed := !output.Success

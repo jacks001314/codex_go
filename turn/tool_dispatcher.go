@@ -1075,6 +1075,7 @@ func (d *ToolDispatcher) rejectedInvocationResult(invocation *tool.Invocation, e
 		CallID:      invocation.CallID,
 		ToolName:    invocation.ToolName,
 		Success:     false,
+		Aborted:     true,
 		Body:        message,
 		CompletedAt: finishedAt,
 	}
@@ -1185,6 +1186,9 @@ func (d *ToolDispatcher) executeToolInvocationInner(ctx context.Context, invocat
 	}
 	defer reservation.Release()
 	toolCtx, cancel := context.WithCancelCause(ctx)
+	// Rust StepContext::turn_cancellation: Code Mode cells detach from the step
+	// context, so the turn's own signal must travel as a value for nested calls.
+	toolCtx = tool.WithTurnCancellation(toolCtx, ctx.Done())
 	invocation.Cancel = cancel
 	defer func() {
 		invocation.Cancel = nil
@@ -1440,6 +1444,12 @@ func (d *ToolDispatcher) executeToolInvocationInner(ctx context.Context, invocat
 	}
 	if output == nil {
 		output = &tool.Output{CallID: invocation.CallID, ToolName: invocation.ToolName, Success: true, CompletedAt: d.nowUTC()}
+	}
+	// Rust ToolCallOutcome::Aborted: a handler can finish with an aborted output
+	// instead of a failed one (for example a write_stdin whose turn was
+	// cancelled while approval was pending, #65036).
+	if output.Aborted {
+		aborted = true
 	}
 	// Rust #51556: a finishes_on_cancellation handler whose call was cancelled
 	// reports an aborted outcome even when the handler returned its own terminal
