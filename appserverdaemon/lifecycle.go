@@ -144,19 +144,19 @@ func (r *LifecycleRunner) Bootstrap(options *BootstrapOptions) (*BootstrapOutput
 // stderr.
 func (r *LifecycleRunner) StartWithFeatures(features map[string]bool) (*LifecycleOutput, error) {
 	if err := EnsureNonElevated(); err != nil {
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureOther, StartStagePreflight, err)
 	}
 	daemon := r.daemon()
 	daemon.LogDiagnostics = true
 	lock, err := r.acquireOperationLock()
 	if err != nil {
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureOther, StartStageOperationLock, err)
 	}
 	defer lock.Close()
 	daemon.refreshInstallation()
 	settings, err := daemon.LoadSettings()
 	if err != nil {
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureOther, StartStageLoadSettings, err)
 	}
 	merged := CloneFeatureOverrides(settings.FeatureOverrides)
 	if merged == nil {
@@ -640,7 +640,7 @@ func (r *LifecycleRunner) startWithFeatureOverrides(settings *DaemonSettings, ov
 		if version, err := probeAppServerVersionOnSocket(socketPath, ControlSocketProbeTimeout); err == nil {
 			backend, err := r.runningAppServerBackend(settings)
 			if err != nil {
-				return nil, err
+				return nil, wrapStartErrorAt(StartFailureOther, StartStageCheckRunning, err)
 			}
 			// A reused managed server still applies the saved updater preference
 			// (Rust Daemon::start calls ensure_managed_updater for every backend).
@@ -654,12 +654,12 @@ func (r *LifecycleRunner) startWithFeatureOverrides(settings *DaemonSettings, ov
 	}
 	backend, err := r.runningAppServerBackend(settings)
 	if err != nil {
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureOther, StartStageCheckRunning, err)
 	}
 	if backend != nil {
 		version, err := r.waitUntilReady()
 		if err != nil {
-			return nil, err
+			return nil, wrapStartErrorAt(StartFailureOther, StartStageReadiness, err)
 		}
 		if _, err := ensureManagedUpdater(daemon, settings); err != nil {
 			daemon.Diagnostic("warning: failed to ensure managed updater after app-server start: %v", err)
@@ -672,25 +672,25 @@ func (r *LifecycleRunner) startWithFeatureOverrides(settings *DaemonSettings, ov
 		daemon.Diagnostic("warning: failed to clear stale daemon recovery before start: %v", err)
 	}
 	if err := prepareManagedDaemon(daemon, settings); err != nil {
-		return nil, wrapStartError(StartFailureInstall, err)
+		return nil, wrapStartErrorAt(StartFailureInstall, StartStageInstall, err)
 	}
 	daemon.refreshInstallation()
 	if err := ensureManagedCodexBin(daemon.Paths.ManagedCodexBin); err != nil {
-		return nil, wrapStartError(StartFailureInstall, err)
+		return nil, wrapStartErrorAt(StartFailureInstall, StartStageInstall, err)
 	}
 	if !FeatureOverridesEqual(settings.FeatureOverrides, overrides) {
 		settings.FeatureOverrides = CloneFeatureOverrides(overrides)
 		if err := daemon.SaveSettings(settings); err != nil {
-			return nil, err
+			return nil, wrapStartErrorAt(StartFailureOther, StartStageSaveSettings, err)
 		}
 	}
 	pid, err := startPIDBackend(r.appServerBackend(settings))
 	if err != nil {
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureOther, StartStageBackendStart, err)
 	}
 	version, err := r.waitUntilReady()
 	if err != nil {
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureReadinessTimeout, StartStageReadiness, err)
 	}
 	if _, err := ensureManagedUpdater(daemon, settings); err != nil {
 		daemon.Diagnostic("warning: failed to ensure managed updater after app-server start: %v", err)

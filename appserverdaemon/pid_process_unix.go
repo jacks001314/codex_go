@@ -20,8 +20,9 @@ func startDetachedPIDProcess(backend *PIDBackend) (uint32, string, *ProcessIdent
 	}
 	identity, err := readNativePIDProcessIdentity(pid)
 	if err != nil {
+		staged := pidProcessStageFailure(StartStageProcessIdentity, pid, fmt.Errorf("failed to record pid-managed app-server process %d identity: %w", pid, err))
 		_ = terminatePIDProcess(pid)
-		return 0, "", nil, fmt.Errorf("failed to record pid-managed app-server process %d identity: %w", pid, err)
+		return 0, "", nil, staged
 	}
 	return pid, processStartTime, identity, nil
 }

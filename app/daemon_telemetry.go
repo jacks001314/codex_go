@@ -139,9 +139,11 @@ func recordDaemonStartTelemetry(root *cli.RootOptions, output *appserverdaemon.L
 	tags["initiation_source"] = daemonStartInitiationSource
 	tags["outcome"] = daemonStartOutcome(output, startErr)
 	if startErr != nil {
-		// Rust #59058: failures carry a bounded reason tag so auto-start
-		// regressions can be told apart without parsing diagnostics.
-		tags["failure_reason"] = string(appserverdaemon.StartFailureReasonOf(startErr))
+		// Rust #59058/#65049: failures carry a bounded reason, the startup
+		// stage, and an OS error category without parsing diagnostics.
+		for key, value := range appserverdaemon.StartFailureTagsOf(startErr) {
+			tags[key] = value
+		}
 	}
 	sink.Counter(daemonStartMetric, 1, tags)
 }

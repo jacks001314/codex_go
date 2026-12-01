@@ -268,7 +268,7 @@ func (b *PIDBackend) Start() (*uint32, error) {
 	pid, processStartTime, processIdentity, err := startDetachedPIDProcess(b)
 	if err != nil {
 		_ = os.Remove(b.PIDFile)
-		return nil, wrapStartError(StartFailureSpawn, err)
+		return nil, startPIDStageFailure(err)
 	}
 	record := &PIDRecord{
 		PID:                pid,
@@ -285,15 +285,15 @@ func (b *PIDBackend) Start() (*uint32, error) {
 		}
 		_ = os.Remove(b.PIDFile)
 		if exited {
-			return nil, wrapStartError(StartFailureEarlyChildExit, err)
+			return nil, wrapStartErrorAt(StartFailureEarlyChildExit, StartStagePIDWrite, err)
 		}
-		return nil, err
+		return nil, wrapStartErrorAt(StartFailureOther, StartStagePIDWrite, err)
 	}
 	// A detached updater acknowledges readiness once it serves requests; a
 	// launcher that gave up on it must not leave a half-started backend behind
 	// (Rust PidBackend::finish_updater_start).
 	if err := finishUpdaterStart(b, record); err != nil {
-		return nil, wrapStartError(StartFailureReadinessTimeout, err)
+		return nil, wrapStartErrorAt(StartFailureReadinessTimeout, StartStageReadiness, err)
 	}
 	return &record.PID, nil
 }

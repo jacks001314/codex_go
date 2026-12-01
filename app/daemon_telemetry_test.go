@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"codex_go/appserverdaemon"
@@ -57,14 +58,28 @@ func TestDaemonStartFailureReasonTagsLikeRust(t *testing.T) {
 		t.Fatalf("tags = %#v, want one record", sink.tags)
 	}
 	tags := sink.tags[0]
-	if tags["outcome"] != "failed" || tags["failure_reason"] != "readiness_timeout" {
+	if tags["outcome"] != "failed" || tags["failure_reason"] != "readiness_timeout" ||
+		tags["failure_stage"] != "readiness" || tags["os_error_kind"] != "none" {
 		t.Fatalf("tags = %#v", tags)
+	}
+	if len(sink.names) != 1 || sink.counts[0] != 1 {
+		t.Fatalf("failed attempt emitted names=%v counts=%v, want one counter", sink.names, sink.counts)
 	}
 
 	sink, _ = stubDaemonMetricSink(t)
-	recordDaemonStartTelemetry(nil, nil, errors.New("unclassified"))
+	recordDaemonStartTelemetry(nil, nil, &appserverdaemon.StartError{
+		Reason: appserverdaemon.StartFailureOther,
+		Stage:  appserverdaemon.StartStageBackendStart,
+		Err:    &os.PathError{Op: "exec", Path: "codex", Err: syscall.Errno(0x7fff_fffe)},
+	})
 	if got := sink.tags[0]["failure_reason"]; got != "other" {
 		t.Fatalf("unclassified failure_reason = %q, want other", got)
+	}
+	if got := sink.tags[0]["failure_stage"]; got != "backend_start" {
+		t.Fatalf("failure_stage = %q, want backend_start", got)
+	}
+	if got := sink.tags[0]["os_error_kind"]; got != "other" {
+		t.Fatalf("unknown OS code kind = %q, want other", got)
 	}
 
 	sink, _ = stubDaemonMetricSink(t)
