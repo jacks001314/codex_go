@@ -24,6 +24,7 @@ type previewStubTransport struct {
 	queue    [][]byte
 	requests []previewStubRequest
 	handler  func(method string, params json.RawMessage) (any, string)
+	codes    map[string]int
 }
 
 func (s *previewStubTransport) read(context.Context) ([]byte, error) {
@@ -52,7 +53,11 @@ func (s *previewStubTransport) write(_ context.Context, data []byte) error {
 	frame := map[string]any{"jsonrpc": "2.0", "id": request.ID}
 	result, message := s.handler(request.Method, request.Params)
 	if message != "" {
-		frame["error"] = map[string]any{"code": -32000, "message": message}
+		code := -32000
+		if override, ok := s.codes[request.Method]; ok {
+			code = override
+		}
+		frame["error"] = map[string]any{"code": code, "message": message}
 	} else {
 		frame["result"] = result
 	}
@@ -95,11 +100,19 @@ func previewFileResult(data []byte) map[string]any {
 	return map[string]any{"dataBase64": base64.StdEncoding.EncodeToString(data)}
 }
 
+// previewMetadataResult is the fs/getMetadata answer for stubs whose size is
+// irrelevant: it stays under the remote preview budget (Rust #65022).
+func previewMetadataResult() map[string]any {
+	return map[string]any{"isFile": true, "sizeBytes": 1}
+}
+
 func TestRemotePreviewResolvesRelativePathAndReadsDocumentLikeRust(t *testing.T) {
 	client, transport := newPreviewStubClient(func(method string, _ json.RawMessage) (any, string) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte("hello\nworld\t!")), ""
 		}
@@ -154,6 +167,8 @@ func TestRemotePreviewReadsLargeTextLikeRust(t *testing.T) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte(large)), ""
 		}
@@ -168,11 +183,131 @@ func TestRemotePreviewReadsLargeTextLikeRust(t *testing.T) {
 	}
 }
 
+// TestRemotePreviewRejectsOversizedFilesBeforeReadingLikeRust mirrors Rust
+// #65022 (fs_preview_tests.rs): the remote socket accepts 128 MiB messages, so
+// a preview is rejected from its metadata before fs/readFile when the base64
+// expansion cannot fit.
+func TestRemotePreviewRejectsOversizedFilesBeforeReadingLikeRust(t *testing.T) {
+	limit := uint64(maxRemotePreviewSocketBytes)
+	tests := []struct {
+		name      string
+		size      uint64
+		wantRead  bool
+		wantLabel string
+	}{
+		{name: "image at the limit", size: limit, wantRead: true},
+		{name: "oversized image", size: limit + 1, wantLabel: "96.0 MiB"},
+		{name: "oversized text", size: 256 << 20, wantLabel: "256.0 MiB"},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			client, transport := newPreviewStubClient(func(method string, _ json.RawMessage) (any, string) {
+				switch method {
+				case string(appserver.MethodThreadRead):
+					return previewThreadResult("/workspace/repo"), ""
+				case string(appserver.MethodFSGetMetadata):
+					size := testCase.size
+					return map[string]any{"isFile": true, "sizeBytes": size}, ""
+				case string(appserver.MethodFSReadFile):
+					return previewFileResult([]byte("preview")), ""
+				}
+				return nil, "unexpected method " + method
+			})
+			_, err := readRemotePreviewFile(context.Background(), client, "thread-source", "docs/note.md", "/workspace/repo/docs/note.md")
+			if testCase.wantRead {
+				if err != nil {
+					t.Fatalf("read at the limit: %v", err)
+				}
+				if len(transport.calls(string(appserver.MethodFSReadFile))) != 1 {
+					t.Fatal("a preview at the limit must still read the file")
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "This "+testCase.wantLabel+" file is too large to preview.") {
+				t.Fatalf("error = %v, want the %s size rejection", err, testCase.wantLabel)
+			}
+			if len(transport.calls(string(appserver.MethodFSReadFile))) != 0 {
+				t.Fatal("an oversized preview must be rejected before fs/readFile")
+			}
+			metadata := transport.calls(string(appserver.MethodFSGetMetadata))
+			if len(metadata) != 1 {
+				t.Fatalf("fs/getMetadata calls = %d", len(metadata))
+			}
+			// GetMetadataParams validates a host-absolute path on decode, so read
+			// the wire field directly like the fs/readFile assertion above.
+			var params struct {
+				Path string `json:"path"`
+			}
+			if err := json.Unmarshal(metadata[0].Params, &params); err != nil {
+				t.Fatalf("fs/getMetadata params: %v", err)
+			}
+			if params.Path != "/workspace/repo/docs/note.md" {
+				t.Fatalf("fs/getMetadata path = %q", params.Path)
+			}
+		})
+	}
+}
+
+// TestRemotePreviewKeepsReadingWithoutMetadataSizeLikeRust covers the two
+// compatibility fallbacks in Rust #65022: a server without fs/getMetadata and
+// one that omits sizeBytes both keep the read.
+func TestRemotePreviewKeepsReadingWithoutMetadataSizeLikeRust(t *testing.T) {
+	tests := []struct {
+		name    string
+		code    int
+		handler func(json.RawMessage) (any, string)
+	}{
+		{
+			name: "method not found",
+			code: appserver.JSONRPCMethodNotFoundErrorCode,
+			handler: func(json.RawMessage) (any, string) {
+				return nil, "method not found"
+			},
+		},
+		{
+			name: "size omitted",
+			handler: func(json.RawMessage) (any, string) {
+				return map[string]any{"isFile": true}, ""
+			},
+		},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			client, transport := newPreviewStubClient(func(method string, params json.RawMessage) (any, string) {
+				switch method {
+				case string(appserver.MethodThreadRead):
+					return previewThreadResult("/workspace/repo"), ""
+				case string(appserver.MethodFSGetMetadata):
+					return testCase.handler(params)
+				case string(appserver.MethodFSReadFile):
+					return previewFileResult([]byte("preview")), ""
+				}
+				return nil, "unexpected method " + method
+			})
+			if testCase.code != 0 {
+				transport.codes = map[string]int{string(appserver.MethodFSGetMetadata): testCase.code}
+			}
+			data, err := readRemotePreviewFile(context.Background(), client, "thread-source", "docs/note.md", "/workspace/repo/docs/note.md")
+			if err != nil {
+				t.Fatalf("read: %v", err)
+			}
+			if string(data) != "preview" {
+				t.Fatalf("data = %q", data)
+			}
+			if len(transport.calls(string(appserver.MethodFSReadFile))) != 1 {
+				t.Fatal("the compatibility fallback must keep reading the file")
+			}
+		})
+	}
+}
+
 func TestRemotePreviewRejectsNonUTF8LikeRust(t *testing.T) {
 	client, _ := newPreviewStubClient(func(method string, _ json.RawMessage) (any, string) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte{0xff, 0xfe, 0xfd}), ""
 		}
@@ -189,6 +324,8 @@ func TestRemotePreviewRejectsControlCharactersLikeRust(t *testing.T) {
 		switch method {
 		case string(appserver.MethodThreadRead):
 			return previewThreadResult("/workspace/repo"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte("a\x00b")), ""
 		}
@@ -210,6 +347,8 @@ func TestRemotePreviewRejectsWorkspaceChangeLikeRust(t *testing.T) {
 				return previewThreadResult("/workspace/repo"), ""
 			}
 			return previewThreadResult("/workspace/other"), ""
+		case string(appserver.MethodFSGetMetadata):
+			return previewMetadataResult(), ""
 		case string(appserver.MethodFSReadFile):
 			return previewFileResult([]byte("stale")), ""
 		}

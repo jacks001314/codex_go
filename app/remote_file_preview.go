@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"path"
 	"strings"
 
@@ -29,6 +30,11 @@ const (
 	remotePreviewPosix   = "posix"
 	remotePreviewWindows = "windows"
 )
+
+// maxRemotePreviewSocketBytes mirrors Rust #65022: the socket client accepts
+// 128 MiB messages, so reserve 1 KiB for the JSON-RPC envelope and allow three
+// source bytes per four base64 characters.
+const maxRemotePreviewSocketBytes = ((128 << 20) - 1024) / 4 * 3
 
 // resolveRemoteThreadFile resolves a sidebar path against the source thread's
 // workspace (Rust `resolve_thread_file`).
@@ -148,6 +154,9 @@ func readRemotePreviewFile(ctx context.Context, client *remoteAppServerTUIClient
 	if current != resolvedPath {
 		return nil, errors.New(remotePreviewWorkspaceChanged)
 	}
+	if err := guardRemotePreviewSize(ctx, client, resolvedPath); err != nil {
+		return nil, err
+	}
 	data, err := readRemotePreviewBytes(ctx, client, resolvedPath)
 	if err != nil {
 		return nil, err
@@ -160,6 +169,25 @@ func readRemotePreviewFile(ctx context.Context, client *remoteAppServerTUIClient
 		return nil, errors.New(remotePreviewWorkspaceChanged)
 	}
 	return data, nil
+}
+
+// guardRemotePreviewSize rejects a remote preview whose base64-encoded
+// response could exceed the socket client's message limit (Rust #65022). A
+// server without fs/getMetadata, or one that omits sizeBytes, keeps the read.
+func guardRemotePreviewSize(ctx context.Context, client *remoteAppServerTUIClient, remotePath string) error {
+	var response appserver.GetMetadataResponse
+	err := remoteSessionRequest(ctx, client, appserver.MethodFSGetMetadata, appserver.GetMetadataParams{Path: remotePath}, &response)
+	if err != nil {
+		var rpcErr *remoteRPCError
+		if errors.As(err, &rpcErr) && rpcErr.Code == appserver.JSONRPCMethodNotFoundErrorCode {
+			return nil
+		}
+		return err
+	}
+	if response.SizeBytes == nil || *response.SizeBytes <= maxRemotePreviewSocketBytes {
+		return nil
+	}
+	return fmt.Errorf("This %.1f MiB file is too large to preview.", float64(*response.SizeBytes)/(1<<20))
 }
 
 func readRemotePreviewBytes(ctx context.Context, client *remoteAppServerTUIClient, remotePath string) ([]byte, error) {
