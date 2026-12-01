@@ -3,12 +3,14 @@ package turn
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"codex_go/codexapi"
 	"codex_go/criticalpath"
+	"codex_go/metrics"
 	"codex_go/tooltiming"
 )
 
@@ -347,8 +349,38 @@ func (t *TimingState) TimeToFirstToken() (time.Duration, bool) {
 	return t.firstTokenAt.Sub(t.startedAt), true
 }
 
-func (t *TimingState) BeginSampling(now time.Time) *TimingGuard {
-	return t.beginPhase(phaseSampling, now)
+// SamplingStart reports the wait that preceded one sampling request
+// (Rust #64799 `TurnProfileState::begin_sampling`). The first request reports
+// the turn's pre-first-sampling time; later requests report the idle overhead
+// accumulated since the previous request.
+type SamplingStart struct {
+	IsFirst     bool
+	PreSampling time.Duration
+}
+
+// SamplingDurationMetricSink records the pre-sampling duration histogram
+// (Rust #64799 records it through `SessionTelemetry::record_duration`).
+// telemetry.TurnMetricSink satisfies it.
+type SamplingDurationMetricSink interface {
+	RecordDuration(name string, duration time.Duration, tags map[string]string)
+}
+
+// BeginSampling starts the sampling phase and records the pre-sampling wait
+// when the turn profile is active. sink may be nil, in which case the profile
+// still advances but no metric is exported.
+func (t *TimingState) BeginSampling(now time.Time, sink SamplingDurationMetricSink) *TimingGuard {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	t.mu.Lock()
+	active, report := t.profile.beginSampling(now)
+	t.mu.Unlock()
+	if report != nil && sink != nil {
+		sink.RecordDuration(metrics.TurnPreSamplingDurationMetric, report.PreSampling, map[string]string{
+			"is_first_sampling_request": strconv.FormatBool(report.IsFirst),
+		})
+	}
+	return &TimingGuard{timing: t, phase: phaseSampling, active: active}
 }
 
 // BeginCompaction captures local and remote compaction bookkeeping separately
@@ -432,16 +464,29 @@ func (p *profileState) beginPhase(phase profilePhase, now time.Time) bool {
 		return false
 	}
 	p.advance(now)
-	if phase == phaseSampling {
-		if p.seenSampling {
-			p.betweenSamplingOverhead += p.pendingIdleAfterSampling
-			p.pendingIdleAfterSampling = 0
-		}
-		p.seenSampling = true
-		p.samplingRequestCount++
-	}
 	p.activePhase = phase
 	return true
+}
+
+// beginSampling enters the sampling phase and reports the wait that preceded
+// the request (Rust #64799 `TurnProfileState::begin_sampling`).
+func (p *profileState) beginSampling(now time.Time) (bool, *SamplingStart) {
+	if p.completed != nil || p.startedAt.IsZero() || p.activePhase != "" {
+		return false, nil
+	}
+	p.advance(now)
+	report := &SamplingStart{IsFirst: !p.seenSampling}
+	if report.IsFirst {
+		report.PreSampling = p.beforeFirstSampling
+	} else {
+		report.PreSampling = p.pendingIdleAfterSampling
+		p.betweenSamplingOverhead += p.pendingIdleAfterSampling
+		p.pendingIdleAfterSampling = 0
+	}
+	p.seenSampling = true
+	p.samplingRequestCount++
+	p.activePhase = phaseSampling
+	return true, report
 }
 
 func (p *profileState) endPhase(now time.Time, phase profilePhase) {

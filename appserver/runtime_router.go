@@ -19280,6 +19280,7 @@ func (r *RuntimeRouter) buildTurnRuntimeContext(ctx context.Context, params *tur
 		Agent:                        agent,
 		Router:                       router,
 		ToolRegistrationMetrics:      r.services.TurnMetrics,
+		TurnMetrics:                  r.services.TurnMetrics,
 		ToolMetadataMetrics:          r.services.TurnMetrics,
 		CodeModeMessages:             codeModeMessages,
 		UnifiedImageBudget:           unifiedImageBudgetForTurn,

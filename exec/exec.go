@@ -2091,6 +2091,7 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		AllowedTools:                 req.AllowedTools,
 		Router:                       router,
 		ToolRegistrationMetrics:      r.otelMetricsSink(),
+		TurnMetrics:                  r.otelMetricsSink(),
 		Hooks:                        r.Hooks,
 		SafeImageDecoder:             run.Config != nil && features.Enabled(run.Config.FeatureSettings(), "safe_image_decoder"),
 		SteerMailbox:                 run.SteerMailbox,

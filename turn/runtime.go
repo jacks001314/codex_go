@@ -23,6 +23,10 @@ type RuntimeOptions struct {
 	// before each sampling request (Rust #51868). Transport retries inside the
 	// model client do not produce another sample.
 	ToolRegistrationMetrics ToolRegistrationMetricSink
+	// TurnMetrics receives the per-sampling-request timings, including the
+	// pre-sampling overhead (Rust #64799 records both through the turn's
+	// `SessionTelemetry`). telemetry.TurnMetricSink satisfies it.
+	TurnMetrics SamplingDurationMetricSink
 	// ToolMetadataMetrics receives the `codex.tool_metadata.shed_bytes`
 	// histogram from retention and outgoing-message budgets (Rust #47758).
 	ToolMetadataMetrics model.ToolMetadataMetricSink
@@ -137,6 +141,7 @@ type Runtime struct {
 	agent                        model.AgentRunner
 	router                       *tool.Router
 	toolRegistrationMetrics      ToolRegistrationMetricSink
+	turnMetrics                  SamplingDurationMetricSink
 	turnMetadataIncludesToolInfo bool
 	hooks                        tool.HookRunner
 	steerMailbox                 *SteerMailbox
@@ -435,7 +440,8 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		return NewAgentLoop(&AgentLoopOptions{
 			Agent: r.agent, SteerMailbox: r.steerMailbox, Now: r.now,
 			ExecutedToolCalls: executedToolCalls, ToolRegistrationMetrics: r.toolRegistrationMetrics,
-			MaxTurns: r.maxTurns, DeferMailboxPreemption: r.deferMailboxPreemption,
+			TurnMetrics: r.turnMetrics,
+			MaxTurns:    r.maxTurns, DeferMailboxPreemption: r.deferMailboxPreemption,
 		}).Run(ctx, &loopRequest)
 	}
 	if r.router == nil {
@@ -468,7 +474,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 				return nil, err
 			}
 		}
-		sampling := timing.BeginSampling(r.now())
+		sampling := timing.BeginSampling(r.now(), r.turnMetrics)
 		// Rust #50964: the sampling request compares its full model-visible tool
 		// list against the retained one and counts a change on the turn profile.
 		if tracker, ok := r.agent.(model.InferenceToolTracker); ok && tracker.InferenceToolsChanged(request.ThreadID, tools) {
@@ -633,6 +639,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		SteerMailbox:            r.steerMailbox,
 		ExecutedToolCalls:       executedToolCalls,
 		ToolRegistrationMetrics: r.toolRegistrationMetrics,
+		TurnMetrics:             r.turnMetrics,
 		ToolRegistrationCounts:  r.toolRegistrationCounts,
 		Dispatcher:              dispatcher,
 		MaxTurns:                r.maxTurns,

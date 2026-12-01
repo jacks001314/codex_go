@@ -37,7 +37,7 @@ func TestTimingProfile(t *testing.T) {
 	timing := NewTimingState()
 	start := time.Date(2026, 6, 29, 1, 0, 0, 0, time.UTC)
 	timing.MarkTurnStarted(start)
-	guard := timing.BeginSampling(start.Add(100 * time.Millisecond))
+	guard := timing.BeginSampling(start.Add(100*time.Millisecond), nil)
 	timing.mu.Lock()
 	timing.profile.endPhase(start.Add(400*time.Millisecond), phaseSampling)
 	guard.active = false

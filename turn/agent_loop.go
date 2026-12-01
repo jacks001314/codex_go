@@ -24,7 +24,10 @@ type AgentLoopOptions struct {
 	Now                     func() time.Time
 	ExecutedToolCalls       *ExecutedToolCallRecorder
 	ToolRegistrationMetrics ToolRegistrationMetricSink
-	ToolRegistrationCounts  func() tool.RegistrationCounts
+	// TurnMetrics receives the per-sampling-request timings, including the
+	// pre-sampling overhead (Rust #64799).
+	TurnMetrics            SamplingDurationMetricSink
+	ToolRegistrationCounts func() tool.RegistrationCounts
 	// DeferMailboxPreemption mirrors the `features.defer_mailbox_preemption`
 	// gate (#47913, UnderDevelopment, default off): when set, a response keeps
 	// its remaining tool calls even after a commentary/partial-answer boundary
@@ -134,6 +137,7 @@ type AgentLoop struct {
 	now                     func() time.Time
 	executedToolCalls       *ExecutedToolCallRecorder
 	toolRegistrationMetrics ToolRegistrationMetricSink
+	turnMetrics             SamplingDurationMetricSink
 	toolRegistrationCounts  func() tool.RegistrationCounts
 	deferMailboxPreemption  bool
 }
@@ -491,6 +495,7 @@ func NewAgentLoop(options *AgentLoopOptions) *AgentLoop {
 		now:                     now,
 		executedToolCalls:       options.ExecutedToolCalls,
 		toolRegistrationMetrics: options.ToolRegistrationMetrics,
+		turnMetrics:             options.TurnMetrics,
 		toolRegistrationCounts:  options.ToolRegistrationCounts,
 		deferMailboxPreemption:  options.DeferMailboxPreemption,
 	}
@@ -664,7 +669,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				return nil, err
 			}
 		}
-		sampling := timing.BeginSampling(l.now())
+		sampling := timing.BeginSampling(l.now(), l.turnMetrics)
 		// Rust #50964: before each sampling request the client compares the full
 		// model-visible tool list with the list retained from the previous request
 		// (`ModelClientSession::inference_tools_changed`) and, when it changed, the
