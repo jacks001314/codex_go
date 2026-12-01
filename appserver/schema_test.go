@@ -214,7 +214,13 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// at the 3f65e9f1 anchor while #64527 added
 		// `ListMcpServerStatusParams.connectorId`, so the pins below are recomputed
 		// from the re-copied bytes.
-		{"stable", stablePrecomputedExports, "9e33b2d282525ca6789464953f2e483a116d34887e7df27de16aa66a623b0396"},
+		// Re-vendored at upstream 808f3345e9 (#64735, landed here as the V3
+		// multi-agent selector on the V2 runtime): the stable export changed with
+		// that protocol surface while the experimental export stayed put, so the
+		// stable pin below is recomputed from the re-copied bytes. Both artifacts
+		// are still byte-identical to app-server-protocol/schema/precomputed/ at
+		// ed33bb35af.
+		{"stable", stablePrecomputedExports, "790f8b7def222b71e61240d8b34c102976256efed10f1f1ab40eb411339a0687"},
 		{"experimental", experimentalPrecomputedExports, "56addf94293050c4e38eb123f5ca1d2b5ef01a49ac05d02a943e2d0c92846394"},
 	}
 	for _, test := range tests {
