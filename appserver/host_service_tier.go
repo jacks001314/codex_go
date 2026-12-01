@@ -156,6 +156,11 @@ func (r *RuntimeRouter) waitHostServiceTier(ctx context.Context, receipt *Servic
 	return nil
 }
 
+// hostSharedServiceTierOverrideRejection is Rust #64796's
+// `service_tier_override_rejection` message. Turn starts and active turn
+// settings updates report the same reason.
+const hostSharedServiceTierOverrideRejection = "hosted children with a shared service tier provider cannot override the tier per turn"
+
 // A detached host child may have no parent edge. Session identity, rather than
 // the structural tree alone, determines who can publish shared settings.
 func (r *RuntimeRouter) hostTierChild(threadID string) bool {

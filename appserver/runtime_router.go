@@ -9505,7 +9505,7 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 		return nil, err
 	}
 	if !request.Internal && r.hostTierChild(params.ThreadID) && (params.ServiceTierForTurn != nil || params.ServiceTierSet || params.ServiceTier != nil) {
-		return nil, jsonRPCInvalidRequest("host-owned children cannot override shared service tier per turn")
+		return nil, jsonRPCInvalidRequest(hostSharedServiceTierOverrideRejection)
 	}
 	// Rust #61962: validate the input shape, then capture client local
 	// attachments on the submitting host before the request waits for
@@ -11078,7 +11078,7 @@ func (r *RuntimeRouter) handleTurnSettingsUpdate(request *Request) (*turn.TurnSe
 		return nil, err
 	}
 	if r.hostTierChild(params.ThreadID) && (params.ServiceTierSet || params.ServiceTier != nil) {
-		return nil, jsonRPCInvalidRequest("host-owned children cannot override shared service tier per turn")
+		return nil, jsonRPCInvalidRequest(hostSharedServiceTierOverrideRejection)
 	}
 	if err := params.Validate(); err != nil {
 		return nil, jsonRPCInvalidRequest(err.Error())
