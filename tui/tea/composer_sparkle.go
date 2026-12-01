@@ -40,6 +40,10 @@ type composerSparkleState struct {
 	fresh        bool
 	draftStopped bool
 	visibleSince time.Time
+	// blurred inverts Rust's `Sparkle::terminal_focused` so the zero value keeps
+	// the initial focused state. An unfocused terminal paints no stars
+	// (sparkle.rs render gate, Rust #64752).
+	blurred bool
 }
 
 // isSparkleModel mirrors BottomPane::is_sparkle_model: any alphanumeric
@@ -202,6 +206,12 @@ func (m *Model) sparkleVisibility(now time.Time) float64 {
 // styled textarea output, so the scanner copies SGR/OSC sequences verbatim and
 // only replaces visible space cells with dim braille dots.
 func (m *Model) applyComposerSparkle(content string, now time.Time) string {
+	// Rust #64752 keeps the phase machine running while the terminal is
+	// unfocused but skips the star paint, so blurring an idle composer writes
+	// nothing while a visible starfield is still cleared.
+	if m.sparkle.blurred {
+		return content
+	}
 	visibility := m.sparkleVisibility(now)
 	if visibility <= 0 {
 		return content

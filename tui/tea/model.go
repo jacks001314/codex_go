@@ -4957,6 +4957,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		m.clearLeaderChord()
 		codextui.InvalidateTerminalProgramStatus()
 		m.terminalFocused = true
+		// Rust #64752 redraws on focus gain, so the composer sparkle only has to
+		// resume painting here.
+		m.sparkle.blurred = false
 		m.noteRecapFocusGained()
 		if m.animEngine == nil {
 			return m, nil
@@ -4967,6 +4970,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case bubbletea.BlurMsg:
 		m.clearLeaderChord()
 		m.terminalFocused = false
+		// Rust #64752 keeps an idle focus loss free of terminal output: the star
+		// paint stops only when it had something to clear, and an active blossom
+		// replay is settled so the stored frame becomes the static decoration.
+		m.sparkle.blurred = true
+		m.welcomeBlossom.replayStartedAt = time.Time{}
 		m.focusedConversation = ""
 		m.composerSelection.clear()
 		m.renderedSelection.clear()
