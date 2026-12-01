@@ -5563,6 +5563,11 @@ func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string,
 	if r == nil {
 		return
 	}
+	// Rust #64368/#64960: the declines that stopped this turn must reach
+	// history before TurnAborted is published. The interrupt path claims those
+	// proposals before this call, and a claim registers its history write under
+	// the same lock the abandonment scan takes, so this wait cannot miss one.
+	r.drainCommandApprovalHistoryWrites(threadID, turnID)
 	// Rust 509565820f: interrupting a turn stops active code-mode cells when
 	// the code_mode_interrupt feature is enabled, keeping the session alive.
 	if r.codeModeInterruptEnabledForThread(threadID) {

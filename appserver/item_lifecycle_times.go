@@ -270,6 +270,11 @@ func (r *RuntimeRouter) claimCommandItemCompletion(threadID string, turnID strin
 		r.completedCommandItems = map[string]bool{}
 	}
 	r.completedCommandItems[key] = true
+	// A claimed decline now owes a history write. Registering it under
+	// itemStartedTimesMu keeps the register/claim pair atomic against the
+	// abandonment scan, so an interrupt cannot miss a decline that is already
+	// being recorded (Rust #64368, #64960).
+	r.noteCommandApprovalHistoryPendingLocked(threadID, turnID)
 	return startedAtMS, status, true
 }
 

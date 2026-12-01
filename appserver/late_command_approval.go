@@ -105,6 +105,9 @@ func (r *RuntimeRouter) publishClaimedCommandApprovalItem(threadID string, turnI
 	if _, err := r.runtimeAppendItem(session.ThreadID(threadID), persisted); err == nil {
 		_ = r.appendRuntimeRollout(threadID, []session.Item{persisted}, completedAt)
 	}
+	// The decline is now recorded, so an interrupted turn may publish
+	// TurnAborted even while this completion's notification is still pending.
+	r.endCommandApprovalHistoryWrite(threadID, turnID)
 	r.notifyClaimedCommandItemCompleted(&ItemCompletedNotification{
 		Item:          payload,
 		ThreadID:      threadID,
@@ -166,6 +169,7 @@ func (r *RuntimeRouter) completeAbandonedCommandApprovalsForTurn(threadID string
 			r.completedCommandItems = map[string]bool{}
 		}
 		r.completedCommandItems[key] = true
+		r.noteCommandApprovalHistoryPendingLocked(threadID, turnID)
 	}
 	r.commandApprovalPublicationWrites += len(completions)
 	r.itemStartedTimesMu.Unlock()
@@ -195,6 +199,68 @@ func (r *RuntimeRouter) endCommandApprovalPublication() {
 		r.commandApprovalPublicationCond.Broadcast()
 	}
 	r.commandApprovalPublicationMu.Unlock()
+}
+
+// noteCommandApprovalHistoryPendingLocked registers one declined-or-failed
+// command whose history write must finish before the interrupted turn publishes
+// TurnAborted (Rust #64368, #64960). The caller holds itemStartedTimesMu, the
+// same lock the abandonment scan takes, so a claim made here and a claim made
+// by that scan are serialized.
+func (r *RuntimeRouter) noteCommandApprovalHistoryPendingLocked(threadID string, turnID string) {
+	if r == nil {
+		return
+	}
+	key := itemLifecycleKey(threadID, turnID, "")
+	if key == "" {
+		return
+	}
+	r.commandApprovalHistoryMu.Lock()
+	if r.commandApprovalHistoryPending == nil {
+		r.commandApprovalHistoryPending = map[string]int{}
+	}
+	r.commandApprovalHistoryPending[key]++
+	r.commandApprovalHistoryMu.Unlock()
+}
+
+func (r *RuntimeRouter) endCommandApprovalHistoryWrite(threadID string, turnID string) {
+	if r == nil {
+		return
+	}
+	key := itemLifecycleKey(threadID, turnID, "")
+	if key == "" {
+		return
+	}
+	r.commandApprovalHistoryMu.Lock()
+	if pending := r.commandApprovalHistoryPending[key]; pending > 1 {
+		r.commandApprovalHistoryPending[key] = pending - 1
+	} else if pending == 1 {
+		delete(r.commandApprovalHistoryPending, key)
+		if r.commandApprovalHistoryCond != nil {
+			r.commandApprovalHistoryCond.Broadcast()
+		}
+	}
+	r.commandApprovalHistoryMu.Unlock()
+}
+
+// drainCommandApprovalHistoryWrites waits until every claimed decline for the
+// turn has reached history, so TurnAborted is never published ahead of the
+// declines that stopped the turn.
+func (r *RuntimeRouter) drainCommandApprovalHistoryWrites(threadID string, turnID string) {
+	if r == nil {
+		return
+	}
+	key := itemLifecycleKey(threadID, turnID, "")
+	if key == "" {
+		return
+	}
+	r.commandApprovalHistoryMu.Lock()
+	if r.commandApprovalHistoryCond == nil {
+		r.commandApprovalHistoryCond = sync.NewCond(&r.commandApprovalHistoryMu)
+	}
+	for r.commandApprovalHistoryPending[key] > 0 {
+		r.commandApprovalHistoryCond.Wait()
+	}
+	r.commandApprovalHistoryMu.Unlock()
 }
 
 func (r *RuntimeRouter) closeAndDrainCommandApprovalPublications() {

@@ -492,13 +492,19 @@ type RuntimeRouter struct {
 	// it; interrupting an approved owner fails it (Rust #64349).
 	commandApprovalOwners map[string]*commandApprovalOwner
 	// commandApprovalPublicationMu seals and drains abandoned proposal writes
-	// during shutdown. Ordinary interruption publishes those items in the
-	// background; Rust #64349 does not order them before turn/completed (that
-	// stronger ordering arrives in the later #64368 change).
+	// during shutdown. The per-turn history barrier below carries Rust #64368's
+	// ordering requirement for ordinary interruption.
 	commandApprovalPublicationMu     sync.Mutex
 	commandApprovalPublicationCond   *sync.Cond
 	commandApprovalPublicationWrites int
 	commandApprovalPublicationClosed bool
+	// commandApprovalHistoryMu carries the stronger ordering Rust #64368 and
+	// #64960 require: a declined command's history write finishes before the
+	// interrupted turn publishes TurnAborted. The publication counter above
+	// only seals abandoned writes during shutdown.
+	commandApprovalHistoryMu      sync.Mutex
+	commandApprovalHistoryCond    *sync.Cond
+	commandApprovalHistoryPending map[string]int
 	// realtimeHistoryRecovery marks threads whose last realtime history write
 	// could not be confirmed (Rust #62299); further frame writes fail closed
 	// until the thread is reloaded and verified.
