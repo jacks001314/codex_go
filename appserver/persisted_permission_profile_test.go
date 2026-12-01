@@ -164,8 +164,12 @@ func TestPersistedPermissionProfileRejectsNonPortableSnapshotsLikeRust(t *testin
 		},
 	}
 	grantRecord := &session.Record{Metadata: session.Metadata{Extra: map[string]any{"permission_profile": materialized}}}
-	if profile := persistedPermissionProfileFromRecord(grantRecord, &turn.TurnStartParams{}); profile != nil {
-		t.Fatalf("materialized read grant recovered %#v", profile)
+	// Rust #64829: a read-only profile with restricted network stays restorable
+	// even with materialized reads, because its reads are rebuilt from the
+	// current configuration instead of reused directly.
+	if profile := persistedPermissionProfileFromRecord(grantRecord, &turn.TurnStartParams{}); profile == nil ||
+		profile.SandboxPolicy == nil || profile.SandboxPolicy.Kind != sandbox.SandboxReadOnly {
+		t.Fatalf("materialized read-only profile = %#v, want read-only recovery", profile)
 	}
 }
 
@@ -216,7 +220,7 @@ func stringPointerForPersistedProfileTest(value string) *string {
 }
 
 func TestRestoredCanonicalProfileIncludesCurrentManagedDenials(t *testing.T) {
-	saved, err := sandbox.ParseRuntimePermissionProfileJSON(`{"type":"managed","network":"restricted","file_system":{"type":"restricted","glob_scan_max_depth":2,"entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"}]}}`)
+	saved, err := sandbox.ParseRuntimePermissionProfileJSON(`{"type":"managed","network":"restricted","file_system":{"type":"restricted","glob_scan_max_depth":2,"entries":[{"path":{"type":"special","value":{"kind":"root"}},"access":"read"},{"path":{"type":"glob_pattern","pattern":"/work/**/.env"},"access":"deny"}]}}`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,7 +230,7 @@ func TestRestoredCanonicalProfileIncludesCurrentManagedDenials(t *testing.T) {
 	}
 	denied := filepath.Join(t.TempDir(), "secret")
 	cfg := &config.Config{Requirements: &config.ConfigRequirements{Permissions: map[string]any{"filesystem": map[string]any{"deny_read": []any{denied}}}}}
-	resolution, ok := restoredPermissionProfileResolution(cfg, saved)
+	resolution, ok := restoredPermissionProfileResolution(cfg, t.TempDir(), nil, saved)
 	if !ok {
 		t.Fatal("profile not restored")
 	}

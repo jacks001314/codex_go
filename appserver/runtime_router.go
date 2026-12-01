@@ -22267,7 +22267,7 @@ func threadDefaultSandboxPermissionProfileWithRoots(cfg *config.Config, cwd stri
 		return &config.SandboxPermissionProfileResolution{ID: profileID, Profile: profile, ProfileJSON: params.InheritedPermissionProfileJSON}, nil
 	}
 	if params != nil && params.Permissions == nil {
-		if restored, ok := restoredPermissionProfileResolution(cfg, params.PersistedPermissionProfile); ok {
+		if restored, ok := restoredPermissionProfileResolution(cfg, cwd, workspaceRoots, params.PersistedPermissionProfile); ok {
 			return restored, nil
 		}
 	}

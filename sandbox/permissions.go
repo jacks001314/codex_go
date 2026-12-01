@@ -263,7 +263,10 @@ func (p *PermissionProfile) DeniesReadPath(path string) bool {
 				return true
 			}
 		case "glob_pattern":
-			if ok, _ := doublestar.Match(entry.Path.Pattern, normalized); ok {
+			// Patterns are stored in the host's native spelling, while paths are
+			// compared with forward slashes. Normalize the pattern the same way
+			// so a Windows deny glob matches (Rust's ReadDenyMatcher does this).
+			if ok, _ := doublestar.Match(filepath.ToSlash(entry.Path.Pattern), normalized); ok {
 				return true
 			}
 		}
@@ -271,20 +274,72 @@ func (p *PermissionProfile) DeniesReadPath(path string) bool {
 	return false
 }
 
-// IntersectWithReadOnly returns a read-only permission profile that preserves
-// the original profile's explicit deny-read entries and restricts network
-// access. It returns nil for external-sandbox profiles because those belong to
-// a separate enforcement boundary (Rust #38377).
+// IntersectWithReadOnly downgrades the profile's filesystem grants to
+// read-only access and restricts network access, mirroring Rust's
+// `PermissionProfile::intersect_with_read_only`. A restricted policy keeps its
+// entries with every write downgraded to read, so a scoped read allowlist is
+// preserved instead of widening to full-disk reads. An unrestricted policy
+// intersects to the canonical read-only profile. External enforcement returns
+// nil because it belongs to a separate boundary (Rust #38377).
 func (p *PermissionProfile) IntersectWithReadOnly() *PermissionProfile {
 	if p == nil {
 		return nil
 	}
-	if p.SandboxPolicy != nil && p.SandboxPolicy.Kind == "external-sandbox" {
+	raw, err := RuntimePermissionProfileJSON(*p)
+	if err != nil {
 		return nil
 	}
-	out := ReadOnlyPermissionProfile()
-	out.DeniedReadEntries = append([]FileSystemSandboxEntry(nil), p.DeniedReadEntries...)
-	return &out
+	var wire rustPermissionProfileWire
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		return nil
+	}
+	switch strings.ToLower(strings.TrimSpace(wire.Type)) {
+	case "external":
+		return nil
+	case "disabled":
+		readOnly := ReadOnlyPermissionProfile()
+		return &readOnly
+	case "managed", "":
+	default:
+		return nil
+	}
+	if wire.FileSys == nil || strings.EqualFold(wire.FileSys.Type, "unrestricted") {
+		readOnly := ReadOnlyPermissionProfile()
+		return &readOnly
+	}
+	entries := make([]rustPermissionFilesystemEntry, 0, len(wire.FileSys.Entries))
+	for _, entry := range wire.FileSys.Entries {
+		if strings.EqualFold(entry.Access, string(FileSystemAccessWrite)) {
+			entry.Access = string(FileSystemAccessRead)
+		}
+		entries = append(entries, entry)
+	}
+	intersected := rustPermissionProfileWire{
+		Type: "managed",
+		FileSys: &rustPermissionFilesystem{
+			Type:             "restricted",
+			Entries:          entries,
+			GlobScanMaxDepth: cloneSandboxIntPtr(wire.FileSys.GlobScanMaxDepth),
+		},
+		Network: string(NetworkRestricted),
+	}
+	data, err := json.Marshal(intersected)
+	if err != nil {
+		return nil
+	}
+	profile, err := ParseRuntimePermissionProfileJSON(string(data))
+	if err != nil {
+		return nil
+	}
+	return profile
+}
+
+func cloneSandboxIntPtr(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
 }
 
 func UnsandboxedExecutionAllowed(profile *PermissionProfile) bool {

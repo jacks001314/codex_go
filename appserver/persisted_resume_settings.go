@@ -53,8 +53,12 @@ func (r *Router) latestPersistedResumeSettings(record *session.Record) (persiste
 			settings.ActivePermissionProfile = &active
 		}
 	}
-	if len(persisted.UnnamedPermissionProfile) > 0 && persistedPermissionProfileIsPortable(persisted.UnnamedPermissionProfile) {
-		if profile, err := sandbox.ParseRuntimePermissionProfileJSON(string(persisted.UnnamedPermissionProfile)); err == nil {
+	if len(persisted.UnnamedPermissionProfile) > 0 {
+		profile, err := sandbox.ParseRuntimePermissionProfileJSON(string(persisted.UnnamedPermissionProfile))
+		// Rust #64829: a read-only profile with restricted network is restored
+		// even when it carries materialized read grants; its reads are rebuilt
+		// from the current configuration on the next turn.
+		if err == nil && (persistedPermissionProfileIsPortable(persisted.UnnamedPermissionProfile) || permissionProfileIsReadOnlyRestricted(profile)) {
 			settings.UnnamedPermissionProfile = profile
 			settings.UnnamedPermissionProfileJSON = append(json.RawMessage(nil), persisted.UnnamedPermissionProfile...)
 		}

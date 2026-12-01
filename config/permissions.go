@@ -191,6 +191,31 @@ func (c *Config) PermissionProfileSatisfiesRequirements(profile *sandbox.Permiss
 	return false
 }
 
+// SavedReadOnlyPermissionProfileAllowed reports whether the effective managed
+// requirements admit the built-in read-only profile. A saved read-only profile
+// is restored through the current configuration only while read-only remains
+// selectable (Rust #64829's `permission_profile_is_allowed` gate).
+func (c *Config) SavedReadOnlyPermissionProfileAllowed() bool {
+	if c == nil || c.Requirements == nil {
+		return true
+	}
+	if c.Requirements.AllowedPermissionProfiles != nil {
+		return permissionProfileAllowedByRequirements(
+			c.Requirements.AllowedPermissionProfiles,
+			":"+sandbox.BuiltInPermissionProfileReadOnly,
+		)
+	}
+	if len(c.Requirements.AllowedSandboxModes) == 0 {
+		return true
+	}
+	for _, allowed := range c.Requirements.AllowedSandboxModes {
+		if allowed == sandbox.SandboxReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
 // resolveRequirementDefaultPermissionProfile mirrors Rust's
 // resolve_default_permissions: when a managed allow-list is present, the
 // selected profile falls back to the required default - the requirement's

@@ -992,6 +992,12 @@ func rustPermissionProfileWireFromPermissionProfile(profile *PermissionProfile) 
 		network = string(NetworkEnabled)
 	}
 	policy := profile.LegacySandboxPolicy()
+	if policy.Kind == "external-sandbox" {
+		// Rust's PermissionProfile::External serializes as its own wire type;
+		// treating it as a managed restricted policy would misreport the
+		// enforcement boundary to executors.
+		return rustPermissionProfileWire{Type: "external", Network: network}
+	}
 	if policy.HasFullDiskWriteAccess() && !profile.HasDenyReadEntries() {
 		return rustPermissionProfileWire{
 			Type:    "managed",

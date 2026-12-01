@@ -56,11 +56,14 @@ func persistedPermissionProfileFromRecord(record *session.Record, params *turn.T
 	if err != nil {
 		return nil
 	}
-	if !persistedPermissionProfileIsPortable(encoded) {
-		return nil
-	}
 	profile, err := sandbox.ParseRuntimePermissionProfileJSON(string(encoded))
 	if err != nil {
+		return nil
+	}
+	// Rust #64829: a read-only profile with restricted network stays restorable
+	// even when it carries materialized read grants, because its reads are
+	// rebuilt from the current configuration instead of reused directly.
+	if !persistedPermissionProfileIsPortable(encoded) && !permissionProfileIsReadOnlyRestricted(profile) {
 		return nil
 	}
 	return profile
@@ -141,15 +144,69 @@ func persistedPermissionProfileIsPortable(raw []byte) bool {
 	return true
 }
 
+// permissionProfileIsReadOnlyRestricted reports whether the saved profile
+// denies writes and network access. Such a profile can be rebuilt as read-only
+// from the current configuration when its materialized reads are not reusable
+// (Rust #64829).
+func permissionProfileIsReadOnlyRestricted(profile *sandbox.PermissionProfile) bool {
+	if profile == nil || profile.Disabled {
+		return false
+	}
+	if profile.LegacySandboxPolicy().Kind != sandbox.SandboxReadOnly {
+		return false
+	}
+	return !profile.AllowsNetwork()
+}
+
 // restoredPermissionProfileResolution materializes a saved unnamed profile for
-// the current turn, adding the effective managed deny-read entries so restoring
-// a broader saved profile cannot weaken current policy (Rust #53419).
-func restoredPermissionProfileResolution(cfg *config.Config, saved *sandbox.PermissionProfile) (*config.SandboxPermissionProfileResolution, bool) {
-	if cfg == nil || saved == nil || !cfg.PermissionProfileSatisfiesRequirements(saved) {
+// the current turn. A read-only profile keeps writes disabled and network
+// restricted while its read grants come from the current configuration, so
+// repeated cold resumes cannot fall back to a writable default (Rust #64829).
+// The effective managed deny-read entries are always applied so restoring a
+// saved profile cannot weaken current policy (Rust #53419).
+func restoredPermissionProfileResolution(cfg *config.Config, cwd string, workspaceRoots []string, saved *sandbox.PermissionProfile) (*config.SandboxPermissionProfileResolution, bool) {
+	if cfg == nil || saved == nil {
 		return nil, false
 	}
-	restored := *saved
-	restored.DeniedReadEntries = append([]sandbox.FileSystemSandboxEntry(nil), saved.DeniedReadEntries...)
+	readOnlyRestricted := permissionProfileIsReadOnlyRestricted(saved)
+	if !readOnlyRestricted && !cfg.PermissionProfileSatisfiesRequirements(saved) {
+		return nil, false
+	}
+	if readOnlyRestricted && !cfg.SavedReadOnlyPermissionProfileAllowed() {
+		return nil, false
+	}
+	var restored sandbox.PermissionProfile
+	if readOnlyRestricted {
+		// A configuration that does not materialize a default still restores the
+		// saved read-only restriction; only its read grants fall back to the
+		// canonical read-only profile, as Rust's default `permission_profile`.
+		configured, _ := cfg.ResolveSandboxPermissionProfileWithWorkspaceRoots("", cwd, workspaceRoots)
+		defaultProfile := sandbox.ReadOnlyPermissionProfile()
+		configuredProfile := &defaultProfile
+		if configured != nil && configured.Profile != nil {
+			configuredProfile = configured.Profile
+		}
+		readOnly := configuredProfile.IntersectWithReadOnly()
+		if readOnly == nil {
+			return nil, false
+		}
+		merged, err := sandbox.PreserveDeniedReads(*readOnly, *saved)
+		if err != nil {
+			return nil, false
+		}
+		merged, err = sandbox.PreserveDeniedReads(*merged, *configuredProfile)
+		if err != nil {
+			return nil, false
+		}
+		merged, err = sandbox.WithRuntimeGlobScanMaxDepth(*merged, sandbox.MergeRuntimeGlobScanMaxDepth(*saved, *configuredProfile))
+		if err != nil {
+			return nil, false
+		}
+		restored = *merged
+	} else {
+		restored = *saved
+		restored.DeniedReadEntries = append([]sandbox.FileSystemSandboxEntry(nil), saved.DeniedReadEntries...)
+	}
 	if cfg.Requirements != nil {
 		denials, err := config.FilesystemDenyReadEntriesFromPermissions(cfg.Requirements.Permissions, utils.NativePathConvention())
 		if err != nil {
