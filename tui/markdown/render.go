@@ -988,7 +988,7 @@ func annotateLocalFileLinks(rendered string, links []localFileLink, cwd string) 
 			if link.Display == "" {
 				continue
 			}
-			fileURL := localLinkFileURL(link.Dest, cwd)
+			fileURL := linkHyperlinkDestination(link.Dest, cwd)
 			if fileURL == "" {
 				continue
 			}
@@ -1045,7 +1045,7 @@ func annotateWrappedLocalFileLinks(lines []string, links []localFileLink, cwd st
 			if link.Display == "" {
 				continue
 			}
-			fileURL := localLinkFileURL(link.Dest, cwd)
+			fileURL := linkHyperlinkDestination(link.Dest, cwd)
 			if fileURL == "" {
 				continue
 			}
@@ -1135,6 +1135,16 @@ func commonPrefixLen(left string, right string) int {
 // osc8FileLink wraps text in an OSC-8 hyperlink to an absolute file URL.
 func osc8FileLink(fileURL string, text string) string {
 	return "\x1b]8;;" + fileURL + "\x07" + text + "\x1b]8;;\x07"
+}
+
+// linkHyperlinkDestination returns the OSC-8 destination for one rendered
+// annotation. A web citation keeps its URL (Rust #65052); every other link is
+// a local target that the file reader addresses through a file URL.
+func linkHyperlinkDestination(dest string, cwd string) string {
+	if webURL, ok := codextui.WebDestination(dest); ok {
+		return webURL
+	}
+	return localLinkFileURL(dest, cwd)
 }
 
 // collectCodeRanges returns the byte ranges of fenced/indented code blocks and

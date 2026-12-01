@@ -190,6 +190,13 @@ func parseFileCitationDirective(source string, start int, budget *int) (fileCita
 // splits location suffixes so citation paths stay literal while the ordinary
 // local-link display rules still shorten and hyperlink them.
 func citationDestinationAndDisplay(path string, cwd string) (string, string, bool) {
+	// Rust #65052: HTTP(S) citation paths are web links. They must not be
+	// joined with the working directory, percent-encoded, or split into a
+	// location suffix: percent escapes, queries, and fragments are part of the
+	// address the citation names.
+	if webURL, ok := codextui.WebDestination(path); ok {
+		return webURL, webURL, true
+	}
 	pathText := path
 	locationSuffix := ""
 	if fragmentIndex := strings.LastIndex(pathText, "#"); fragmentIndex >= 0 {

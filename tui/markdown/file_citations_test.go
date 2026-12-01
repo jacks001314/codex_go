@@ -45,6 +45,39 @@ func TestFileCitationDirectiveRendersAsLocalLinkPath(t *testing.T) {
 	}
 }
 
+// TestWebFileCitationsRenderAsWebLinksLikeRust mirrors Rust #65052: an HTTP(S)
+// citation path is a web address, never a local path joined with the working
+// directory, and the rendered target keeps percent escapes, queries,
+// fragments, and colon location spellings intact.
+func TestWebFileCitationsRenderAsWebLinksLikeRust(t *testing.T) {
+	destinations := []string{
+		"https://docs.google.com/spreadsheets/d/example/edit?tab=Q1%20Plan#gid=123",
+		"http://example.com/report%2Ffinal?download=1&name=a%20b#section",
+		"https://example.com/report:10:2-20:4",
+		"https://example.com/report#L10-L20",
+		"https://example.com/report?range=A1:B10",
+	}
+	for _, cwd := range []string{"", "/repo"} {
+		for _, destination := range destinations {
+			source := `:codex-file-citation{path="` + destination + `" purpose="output"}`
+			rendered, err := RenderWithThemeCwd(source, 400, "", cwd)
+			if err != nil {
+				t.Fatalf("RenderWithThemeCwd(%q, cwd %q) error = %v", destination, cwd, err)
+			}
+			clean := utils.StripANSI(rendered)
+			if !strings.Contains(clean, destination) {
+				t.Fatalf("citation %q was not preserved verbatim (cwd %q):\n%s", destination, cwd, clean)
+			}
+			if cwd != "" && strings.Contains(clean, cwd+"/http") {
+				t.Fatalf("citation %q was joined with cwd %q:\n%s", destination, cwd, clean)
+			}
+			if !strings.Contains(rendered, "\x1b]8;;"+destination+"\x07") {
+				t.Fatalf("citation %q is not an OSC-8 web link (cwd %q):\n%q", destination, cwd, rendered)
+			}
+		}
+	}
+}
+
 func TestFileCitationDirectivesStayLiteralInCodeAndHTML(t *testing.T) {
 	citation := `:codex-file-citation{path="/tmp/report.xlsx" purpose="output"}`
 	for i, source := range []string{
