@@ -23914,8 +23914,25 @@ func TestRuntimeRouterNotifyRestoredTokenUsageFromRecord(t *testing.T) {
 	metadataOnlyRouter := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store)})
 	metadataOnlyRouter.SetNotificationSink(metadataOnlySink)
 	metadataOnlyRouter.notifyRestoredTokenUsage(&ThreadResumeResponse{Thread: BuildThread(record, "", false)})
-	if notifications := metadataOnlySink.List(); len(notifications) != 0 {
-		t.Fatalf("metadata-only resume token usage notifications = %+v, want none", notifications)
+	// Rust #65035: a resume that excludes turns still replays the saved usage
+	// for the turn that owned the count.
+	metadataOnlyUsage := waitForTokenUsageUpdated(t, metadataOnlySink, "turn-2")
+	if metadataOnlyUsage.TokenUsage.Total == nil || metadataOnlyUsage.TokenUsage.Total.TotalTokens != 230 ||
+		metadataOnlyUsage.TokenUsage.Last == nil || metadataOnlyUsage.TokenUsage.Last.TotalTokens != 130 {
+		t.Fatalf("metadata-only usage = %+v", metadataOnlyUsage.TokenUsage)
+	}
+
+	// Without a saved owner the count cannot be attributed to any turn.
+	delete(record.Metadata.Extra, "token_usage_turn_id")
+	if err := store.Save(record); err != nil {
+		t.Fatalf("Save(no token usage turn) error = %v", err)
+	}
+	unknownOwnerSink := NewNotificationBuffer()
+	unknownOwnerRouter := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store)})
+	unknownOwnerRouter.SetNotificationSink(unknownOwnerSink)
+	unknownOwnerRouter.notifyRestoredTokenUsage(&ThreadResumeResponse{Thread: BuildThread(record, "", false)})
+	if notifications := unknownOwnerSink.List(); len(notifications) != 0 {
+		t.Fatalf("usage with no known owner notifications = %+v, want none", notifications)
 	}
 
 	record.Metadata.Extra["token_usage_turn_id"] = "stale-tail-turn"

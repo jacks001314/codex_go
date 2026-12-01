@@ -8437,7 +8437,7 @@ func (r *RuntimeRouter) notifyRestoredTokenUsage(result any) {
 	default:
 		return
 	}
-	if thread == nil || len(thread.Turns) == 0 {
+	if thread == nil {
 		return
 	}
 	record, err := r.threadRecord(session.ThreadID(thread.ID), true, true)
@@ -8456,10 +8456,7 @@ func (r *RuntimeRouter) notifyRestoredTokenUsage(result any) {
 	if usage == nil {
 		return
 	}
-	turnID := strings.TrimSpace(stringFromMap(record.Metadata.Extra, "token_usage_turn_id"))
-	if turnID == "" || !threadHasTurnID(thread, turnID) {
-		turnID = latestRestoredTokenUsageTurnID(thread)
-	}
+	turnID := restoredTokenUsageTurnID(record, thread)
 	if turnID == "" {
 		return
 	}
@@ -8468,6 +8465,26 @@ func (r *RuntimeRouter) notifyRestoredTokenUsage(result any) {
 		TurnID:     turnID,
 		TokenUsage: *usage,
 	})
+}
+
+// restoredTokenUsageTurnID names the turn that owns the replayed usage.
+//
+// Rust #65035: a resume that excludes turns still replays saved usage, so the
+// persisted owner is trusted even when the rebuilt thread has no turns. When
+// the owner no longer matches a rebuilt turn, the latest finished turn takes
+// over, which keeps unusual histories on the previous behavior.
+func restoredTokenUsageTurnID(record *session.Record, thread *Thread) string {
+	turnID := ""
+	if record != nil {
+		turnID = strings.TrimSpace(stringFromMap(record.Metadata.Extra, "token_usage_turn_id"))
+	}
+	if len(thread.Turns) == 0 {
+		return turnID
+	}
+	if turnID != "" && threadHasTurnID(thread, turnID) {
+		return turnID
+	}
+	return latestRestoredTokenUsageTurnID(thread)
 }
 
 // serverRequestReplay is one background replay a thread resume started.

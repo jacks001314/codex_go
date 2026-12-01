@@ -1324,28 +1324,66 @@ func applyRolloutTokenUsageMetadata(record *session.Record, lines []Line) {
 	activeTurnID := ""
 	tokenUsageTurnID := ""
 	var tokenUsageInfo map[string]any
+	// Rust #65035: a compaction checkpoint can lead the replayed window, which
+	// leaves the active turn without a TurnStarted event. In that case the
+	// latest saved context of the turn that owns the count names the owner.
+	segmentStartsAtCheckpoint := false
+	segmentStarted := false
+	segmentContextTurnID := ""
 	for i := range lines {
-		if lines[i].Type != "event_msg" || len(lines[i].Payload) == 0 {
+		line := &lines[i]
+		if line.ThreadRolledBack != nil {
+			segmentStarted = false
+			segmentStartsAtCheckpoint = false
+			segmentContextTurnID = ""
 			continue
 		}
-		var payload rolloutEventPayload
-		if err := json.Unmarshal(lines[i].Payload, &payload); err != nil {
-			continue
+		// Rust records the checkpoint as the first item of the active turn; any
+		// other leading item means the window did not cut off TurnStarted.
+		if !segmentStarted {
+			segmentStarted = true
+			segmentStartsAtCheckpoint = line.Type == "compacted"
 		}
-		switch normalizeRolloutEventType(payload.Type) {
-		case "turn_started":
-			activeTurnID = firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
-		case "turn_complete", "turn_aborted":
-			turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
-			if turnID == "" || activeTurnID == "" || activeTurnID == turnID {
-				activeTurnID = ""
+		switch line.Type {
+		case "compacted":
+		case "turn_context":
+			if segmentStartsAtCheckpoint {
+				if turnID := turnIDFromTurnContext(line.TurnContext); turnID != "" {
+					segmentContextTurnID = turnID
+				}
 			}
-		case "token_count":
-			if len(payload.Info) == 0 {
+		case "event_msg":
+			if len(line.Payload) == 0 {
 				continue
 			}
-			tokenUsageInfo = cloneAnyMap(payload.Info)
-			tokenUsageTurnID = activeTurnID
+			var payload rolloutEventPayload
+			if err := json.Unmarshal(line.Payload, &payload); err != nil {
+				continue
+			}
+			switch normalizeRolloutEventType(payload.Type) {
+			case "turn_started":
+				activeTurnID = firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
+				segmentStarted = false
+				segmentStartsAtCheckpoint = false
+				segmentContextTurnID = ""
+			case "turn_complete", "turn_aborted":
+				turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
+				if turnID == "" || activeTurnID == "" || activeTurnID == turnID {
+					activeTurnID = ""
+				}
+				segmentStarted = false
+				segmentStartsAtCheckpoint = false
+				segmentContextTurnID = ""
+			case "token_count":
+				if len(payload.Info) == 0 {
+					continue
+				}
+				tokenUsageInfo = cloneAnyMap(payload.Info)
+				tokenUsageTurnID = activeTurnID
+				if tokenUsageTurnID == "" && segmentStartsAtCheckpoint {
+					tokenUsageTurnID = segmentContextTurnID
+				}
+			}
 		}
 	}
 	if len(tokenUsageInfo) == 0 {
