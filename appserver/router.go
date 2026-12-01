@@ -617,7 +617,18 @@ func appendThreadRolloutRecord(recorder *rollout.Recorder, record *session.Recor
 			if err := recorder.AppendTurnCompleteWithRoot(rootTurnID, group.TurnID, completedAt, durationMS); err != nil {
 				return err
 			}
-		case TurnStatusInterrupted, TurnStatusInProgress:
+		case TurnStatusInProgress, TurnStatusInterrupted:
+			// Rust #64704 closes a turn that never finished with the original
+			// identity and start time and no completion timing; its snapshot
+			// carries no completion time, which separates it from a turn that a
+			// terminal event interrupted.
+			if turnStatusFromSnapshot(snapshot.Status) == TurnStatusInProgress ||
+				(snapshot.CompletedAt == nil && snapshot.DurationMS == nil) {
+				if err := recorder.AppendUnfinishedTurnAborted(rootTurnID, group.TurnID, startedAt); err != nil {
+					return err
+				}
+				continue
+			}
 			var turnError *rollout.TurnAbortedError
 			if message := strings.TrimSpace(snapshot.ErrorMessage); message != "" || snapshot.CodexErrorInfo != nil {
 				turnError = &rollout.TurnAbortedError{Message: message, CodexErrorInfo: snapshot.CodexErrorInfo}

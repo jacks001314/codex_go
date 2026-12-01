@@ -2110,6 +2110,9 @@ func (s *Store) PrepareFork(source *Record, params PrepareForkParams) (*Prepared
 	if len(snapshots) == 0 {
 		snapshots = syntheticForkTurnSnapshots(items, lastTurnID != "")
 	}
+	// Rust #64704: a fork closes the turn that never finished, so the child sees
+	// it as interrupted instead of inheriting a running turn.
+	closeUnfinishedForkTurn(snapshots)
 	paginated := strings.EqualFold(strings.TrimSpace(source.Metadata.HistoryMode), "paginated")
 	var historyBase *HistoryPosition
 	// Rust ForkPersistence::Copied/CopiedDeferred persists the inherited items
@@ -3150,6 +3153,22 @@ func forkTurnSnapshots(snapshots []TurnSnapshot, items []Item) []TurnSnapshot {
 		out = append(out, cloneTurnSnapshot(snapshot))
 	}
 	return out
+}
+
+// closeUnfinishedForkTurn marks the fork's newest turn interrupted when the
+// source left it running, dropping the completion timing no terminal event
+// produced (Rust #64704 `UnfinishedTurn::close`).
+func closeUnfinishedForkTurn(snapshots []TurnSnapshot) {
+	if len(snapshots) == 0 {
+		return
+	}
+	newest := &snapshots[len(snapshots)-1]
+	switch strings.ToLower(strings.TrimSpace(newest.Status)) {
+	case "in_progress", "inprogress":
+		newest.Status = "interrupted"
+		newest.CompletedAt = nil
+		newest.DurationMS = nil
+	}
 }
 
 func syntheticForkTurnSnapshots(items []Item, terminalPrefix bool) []TurnSnapshot {

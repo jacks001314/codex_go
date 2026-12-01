@@ -1665,6 +1665,89 @@ func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID s
 	})
 }
 
+// TurnAbortedEvent is the decoded `turn_aborted` rollout record (Rust
+// TurnAbortedEvent). A fork that closes a turn that never finished omits the
+// completion timing, so CompletedAt and DurationMS stay optional.
+type TurnAbortedEvent struct {
+	TurnID      string
+	RootTurnID  string
+	Reason      string
+	StartedAt   *int64
+	CompletedAt *int64
+	DurationMS  *int64
+	Error       *TurnAbortedError
+}
+
+// TurnAbortedEventFromLine decodes one `turn_aborted` record. It returns nil for
+// any other record, including an `event_msg` line that carries a different
+// payload type.
+func TurnAbortedEventFromLine(line *Line) *TurnAbortedEvent {
+	if line == nil || len(line.Payload) == 0 {
+		return nil
+	}
+	var payload struct {
+		Type        string            `json:"type"`
+		TurnID      string            `json:"turn_id"`
+		RootTurnID  string            `json:"root_turn_id"`
+		Reason      string            `json:"reason"`
+		StartedAt   *int64            `json:"started_at"`
+		CompletedAt *int64            `json:"completed_at"`
+		DurationMS  *int64            `json:"duration_ms"`
+		Error       *TurnAbortedError `json:"error"`
+	}
+	if err := json.Unmarshal(line.Payload, &payload); err != nil {
+		return nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(payload.Type), "turn_aborted") {
+		return nil
+	}
+	return &TurnAbortedEvent{
+		TurnID:      strings.TrimSpace(payload.TurnID),
+		RootTurnID:  strings.TrimSpace(payload.RootTurnID),
+		Reason:      strings.TrimSpace(payload.Reason),
+		StartedAt:   payload.StartedAt,
+		CompletedAt: payload.CompletedAt,
+		DurationMS:  payload.DurationMS,
+		Error:       payload.Error,
+	}
+}
+
+// AppendUnfinishedTurnAborted persists the abort a fork writes for a turn that
+// never finished (Rust #64704 `UnfinishedTurn::close`). The record keeps the
+// original turn identity and start time and omits completion timing, because no
+// turn terminal event produced them.
+func (r *Recorder) AppendUnfinishedTurnAborted(rootTurnID string, turnID string, startedAt time.Time) error {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return nil
+	}
+	payload := struct {
+		Type       string `json:"type"`
+		RootTurnID string `json:"root_turn_id,omitempty"`
+		TurnID     string `json:"turn_id"`
+		Reason     string `json:"reason"`
+		StartedAt  *int64 `json:"started_at,omitempty"`
+	}{
+		Type:       "turn_aborted",
+		RootTurnID: strings.TrimSpace(rootTurnID),
+		TurnID:     turnID,
+		Reason:     "interrupted",
+	}
+	if !startedAt.IsZero() {
+		value := startedAt.UTC().Unix()
+		payload.StartedAt = &value
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return r.AppendLine(Line{
+		Type:      "event_msg",
+		Timestamp: time.Now().UTC().Format(time.RFC3339Nano),
+		Payload:   data,
+	})
+}
+
 // CompactionResumeMetadata is the resume metadata Rust #51402
 // (`551bd409eb`) persists on a compaction checkpoint
 // (`codex_history::CompactionResumeMetadata`): the turn identity that admits
