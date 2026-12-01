@@ -400,6 +400,10 @@ type modelGuardianReviewer struct {
 	// reviewer. Structured fresh-review reasons are therefore not exposed to
 	// contributors, which makes #42807 rust-coupled for the Go architecture.
 	fastDecision func(context.Context, string, string, string)
+	// shadowReview starts the best-effort Guardian V3 shadow comparison for a
+	// review that requires a fresh verdict (Rust #64782). The returned report
+	// finishes the live side of that comparison; nil means no shadow ran.
+	shadowReview func(ctx context.Context, threadID, turnID, itemID string, action state.Action, started time.Time) func(state.ReviewDecision, *state.Assessment)
 	timeout      time.Duration
 	// reviewTimeout, when set, resolves the review's overall budget from the
 	// turn's configuration (Rust #56371). The second result is false when
@@ -1324,7 +1328,17 @@ func (r *modelGuardianReviewer) review(ctx context.Context, threadID, turnID, ta
 	return decision, assessment, message, err
 }
 
-func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, turnID, targetItemID string, action state.Action) (state.ReviewDecision, *state.Assessment, string, error) {
+// startShadowReview launches the Guardian V3 shadow comparison for a fresh
+// review. Preparation and inference are shared; the shadow never publishes
+// evidence, client events, feedback or a decision (Rust #64782).
+func (r *modelGuardianReviewer) startShadowReview(ctx context.Context, threadID, turnID, itemID string, action state.Action, reason state.GuardianReviewReason, started time.Time) func(state.ReviewDecision, *state.Assessment) {
+	if r == nil || r.shadowReview == nil || reason != state.GuardianReviewReasonFreshRequired {
+		return nil
+	}
+	return r.shadowReview(ctx, threadID, turnID, itemID, action, started)
+}
+
+func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, turnID, targetItemID string, action state.Action) (finalDecision state.ReviewDecision, finalAssessment *state.Assessment, finalMessage string, finalErr error) {
 	if r == nil || r.agent == nil {
 		return state.DecisionAborted, nil, "", errors.New("guardian reviewer is unavailable")
 	}
@@ -1501,6 +1515,11 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 		})
 	}
 	reviewStartedAt := time.Now()
+	// Rust #64782: only a review that needs a fresh verdict is shadowed. A
+	// cached score or a fast approval would only duplicate itself.
+	if liveReport := r.startShadowReview(ctx, threadID, turnID, targetItemID, action, reviewReason, reviewStartedAt); liveReport != nil {
+		defer func() { liveReport(finalDecision, finalAssessment) }()
+	}
 	attribution := r.newGuardianReviewAttribution(threadID, turnID, action)
 	feedbackCapture := &guardianReviewFeedbackCapture{}
 	defer func() {
