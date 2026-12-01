@@ -1,6 +1,9 @@
 package applypatch
 
-import "strings"
+import (
+	"errors"
+	"strings"
+)
 
 // applyPatchCommandNames are the executable names exec intercepts (Rust
 // `APPLY_PATCH_COMMANDS`).
@@ -17,6 +20,50 @@ func InterceptsCommand(argv []string, cwd string) bool {
 	}
 	return isExplicitApplyPatchInvocation(argv, cwd)
 }
+
+// InterceptedCommand is one exec command that applies a patch directly instead
+// of running the shell (Rust `MaybeApplyPatch::Body`). Workdir is the `cd`
+// prefix of a shell script and stays unresolved, so the caller joins it with the
+// command's own working directory.
+type InterceptedCommand struct {
+	Patch         string
+	Workdir       string
+	EnvironmentID string
+}
+
+// ParseInterceptedCommand returns the patch an exec command passes to
+// apply_patch, mirroring the interception surface Rust builds on top of
+// `maybe_parse_apply_patch` (#57573, #65077). intercepted is false when the
+// command is not an apply_patch invocation. A non-nil error is the model-visible
+// failure an interception must report instead of running the shell.
+func ParseInterceptedCommand(argv []string, cwd string) (*InterceptedCommand, bool, error) {
+	if isImplicitPatchInvocation(argv, cwd) {
+		return nil, false, errors.New(implicitInvocationMessage)
+	}
+	if len(argv) == 2 && isApplyPatchCommandName(argv[0]) {
+		return parseInterceptedPatchBody(argv[1], "")
+	}
+	script, ok := parseApplyPatchShellScript(argv, cwd)
+	if !ok {
+		return nil, false, nil
+	}
+	heredocBody, workdir, ok := extractApplyPatchHeredocBody(script)
+	if !ok {
+		return nil, false, nil
+	}
+	return parseInterceptedPatchBody(heredocBody, workdir)
+}
+
+func parseInterceptedPatchBody(body string, workdir string) (*InterceptedCommand, bool, error) {
+	action, err := Parse(body)
+	if err != nil {
+		return nil, false, err
+	}
+	return &InterceptedCommand{Patch: body, Workdir: workdir, EnvironmentID: action.EnvironmentID}, true, nil
+}
+
+// implicitInvocationMessage is Rust's ApplyPatchError::ImplicitInvocation text.
+const implicitInvocationMessage = `patch detected without explicit call to apply_patch. Rerun as ["apply_patch", "<patch>"]`
 
 func isImplicitPatchInvocation(argv []string, cwd string) bool {
 	var body string
@@ -44,7 +91,7 @@ func isExplicitApplyPatchInvocation(argv []string, cwd string) bool {
 	if !ok {
 		return false
 	}
-	_, ok = extractApplyPatchHeredocBody(script)
+	_, _, ok = extractApplyPatchHeredocBody(script)
 	return ok
 }
 
@@ -128,24 +175,26 @@ func shellBasename(shell string) string {
 //
 // The heredoc must be the only top-level statement; trailing commands make the
 // script ineligible.
-func extractApplyPatchHeredocBody(script string) (string, bool) {
+func extractApplyPatchHeredocBody(script string) (string, string, bool) {
 	rest := strings.TrimLeft(script, " \t\r\n")
+	workdir := ""
 	if hasShellWordPrefix(rest, "cd") {
 		afterCD := strings.TrimLeft(rest[len("cd"):], " \t")
-		if _, remaining, ok := shellWord(afterCD); ok {
+		if word, remaining, ok := shellWord(afterCD); ok {
 			remaining = strings.TrimLeft(remaining, " \t")
 			if strings.HasPrefix(remaining, "&&") {
+				workdir = word
 				rest = strings.TrimLeft(remaining[len("&&"):], " \t")
 			}
 		}
 	}
 	command, remaining, ok := shellWord(rest)
 	if !ok || !isApplyPatchCommandName(command) {
-		return "", false
+		return "", "", false
 	}
 	remaining = strings.TrimLeft(remaining, " \t")
 	if !strings.HasPrefix(remaining, "<<") {
-		return "", false
+		return "", "", false
 	}
 	stripTabs := strings.HasPrefix(remaining, "<<-")
 	remaining = strings.TrimPrefix(remaining, "<<")
@@ -153,10 +202,10 @@ func extractApplyPatchHeredocBody(script string) (string, bool) {
 	remaining = strings.TrimLeft(remaining, " \t")
 	delimiter, remaining, ok := heredocDelimiter(remaining)
 	if !ok || delimiter == "" {
-		return "", false
+		return "", "", false
 	}
 	if !strings.HasPrefix(remaining, "\n") {
-		return "", false
+		return "", "", false
 	}
 	lines := strings.Split(remaining[1:], "\n")
 	body := make([]string, 0, len(lines))
@@ -168,13 +217,13 @@ func extractApplyPatchHeredocBody(script string) (string, bool) {
 		}
 		if comparison == delimiter {
 			if strings.TrimSpace(strings.Join(lines[index+1:], "\n")) != "" {
-				return "", false
+				return "", "", false
 			}
-			return strings.Join(body, "\n"), true
+			return strings.Join(body, "\n"), workdir, true
 		}
 		body = append(body, candidate)
 	}
-	return "", false
+	return "", "", false
 }
 
 func hasShellWordPrefix(input string, word string) bool {

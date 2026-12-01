@@ -1,6 +1,9 @@
 package applypatch
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func wrappedPatchForInterceptionTest(body string) string {
 	return "*** Begin Patch\n" + body + "\n*** End Patch"
@@ -70,5 +73,47 @@ func TestInterceptsCommandRecognizesCDPrefixLikeRust(t *testing.T) {
 	script := "cd /workspace/repo && apply_patch <<-'PATCH'\n" + patch + "\n\tPATCH"
 	if !InterceptsCommand(bashArgsForInterceptionTest(script), "/workspace") {
 		t.Fatal("cd-prefixed apply_patch heredoc was not intercepted")
+	}
+}
+
+// Rust #65077 parses the intercepted command into its patch body, the `cd`
+// workdir (unresolved), and the patch-level environment id.
+func TestParseInterceptedCommandReportsBodyWorkdirAndEnvironmentLikeRust(t *testing.T) {
+	patch := "*** Begin Patch\n*** Environment ID: env-1\n*** Delete File: target\n*** End Patch"
+	script := "cd repo && apply_patch <<'PATCH'\n" + patch + "\nPATCH"
+	intercepted, ok, err := ParseInterceptedCommand(bashArgsForInterceptionTest(script), "/workspace")
+	if err != nil || !ok || intercepted == nil {
+		t.Fatalf("ParseInterceptedCommand(heredoc) = %#v, %t, %v", intercepted, ok, err)
+	}
+	if intercepted.Patch != patch || intercepted.Workdir != "repo" || intercepted.EnvironmentID != "env-1" {
+		t.Fatalf("intercepted = %#v, want patch %q in workdir repo for env-1", intercepted, patch)
+	}
+
+	intercepted, ok, err = ParseInterceptedCommand([]string{"apply_patch", patch}, "/workspace")
+	if err != nil || !ok || intercepted == nil {
+		t.Fatalf("ParseInterceptedCommand(direct) = %#v, %t, %v", intercepted, ok, err)
+	}
+	if intercepted.Patch != patch || intercepted.Workdir != "" || intercepted.EnvironmentID != "env-1" {
+		t.Fatalf("direct intercepted = %#v, want the patch in the command cwd", intercepted)
+	}
+
+	if intercepted, ok, err := ParseInterceptedCommand([]string{"echo", "apply_patch"}, "/workspace"); ok || err != nil || intercepted != nil {
+		t.Fatalf("ParseInterceptedCommand(unrelated) = %#v, %t, %v, want no interception", intercepted, ok, err)
+	}
+}
+
+// A malformed patch is still an intercepted invocation: exec owns the tool's
+// error surface, and an implicit raw patch is the same rejection Rust reports.
+func TestParseInterceptedCommandRejectsMalformedAndImplicitPatchesLikeRust(t *testing.T) {
+	malformed := "*** Begin Patch\ninvalid patch\n*** End Patch"
+	intercepted, ok, err := ParseInterceptedCommand(bashArgsForInterceptionTest("apply_patch <<'PATCH'\n"+malformed+"\nPATCH"), "/workspace")
+	if intercepted != nil || ok || err == nil {
+		t.Fatalf("ParseInterceptedCommand(malformed) = %#v, %t, %v, want a parse failure", intercepted, ok, err)
+	}
+
+	valid := wrappedPatchForInterceptionTest("*** Delete File: target")
+	intercepted, ok, err = ParseInterceptedCommand(bashArgsForInterceptionTest(valid), "/workspace")
+	if intercepted != nil || ok || err == nil || !strings.Contains(err.Error(), "patch detected without explicit call to apply_patch") {
+		t.Fatalf("ParseInterceptedCommand(implicit) = %#v, %t, %v, want the implicit invocation rejection", intercepted, ok, err)
 	}
 }
