@@ -7044,10 +7044,11 @@ func remoteTurnStartParams(root *cli.RootOptions, state *codextui.State, threadI
 
 // remoteTurnStartParamsForMode mirrors Rust AppServerSession::turn_start
 // (codex-rs/tui/src/app_server_session.rs:1611-1634): the turn identity, inputs,
-// trigger, additional context and cyber program always travel, while cwd,
-// workspace roots, permission settings, model, effort, summary, service tier and
-// collaboration mode are client overrides that only travel when the client owns
-// the conversation settings.
+// trigger, additional context and cyber program always travel, while permission
+// settings, model, effort, summary, service tier and collaboration mode are
+// client overrides that only travel when the client owns the conversation
+// settings. Rust #65084 omits cwd and workspace roots even then: sending the
+// TUI's local directory would reset the thread's selected environments.
 func remoteTurnStartParamsForMode(mode ThreadParamsMode, root *cli.RootOptions, state *codextui.State, threadID string, request codextea.SubmitRequest) (turn.TurnStartParams, error) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
@@ -7124,7 +7125,6 @@ func remoteTurnStartParamsForMode(mode ThreadParamsMode, root *cli.RootOptions, 
 	if requestModel := strings.TrimSpace(request.Model); requestModel != "" {
 		turnModel = requestModel
 	}
-	params.CWD = strings.TrimSpace(shared.CWD)
 	params.Model = turnModel
 	params.ApprovalPolicy = remoteStringAny(shared.ApprovalPolicy)
 	// Rust #46008: the chosen reviewer is part of the turn snapshot, so a

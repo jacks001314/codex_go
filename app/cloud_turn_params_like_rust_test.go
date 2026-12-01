@@ -61,14 +61,20 @@ func TestCloudTurnStartClearsServiceTierWithExplicitNullLikeRust(t *testing.T) {
 	}
 }
 
-// Rust #57267: Embedded and Remote keep the client-owned request shape, so the
-// settings omission above is scoped to the server-owned mode.
+// Rust #57267 keeps the client-owned request shape for Embedded and Remote, but
+// Rust #65084 omits cwd and workspace roots: another client may have changed the
+// thread's workspace, and resending the TUI's local directory would reset it.
 func TestClientOwnedTurnStartKeepsSettingsLikeRust(t *testing.T) {
 	for _, mode := range []ThreadParamsMode{ThreadParamsModeEmbedded, ThreadParamsModeRemote} {
 		body := sendTurnStartAgainstFakeServer(t, mode)
-		for _, key := range []string{"cwd", "model", "effort", "serviceTier", "collaborationMode"} {
+		for _, key := range []string{"cwd", "runtimeWorkspaceRoots"} {
+			if raw, ok := body[key]; ok {
+				t.Fatalf("%s turn/start sent %q = %s, want the thread workspace", mode, key, raw)
+			}
+		}
+		for _, key := range []string{"model", "effort", "serviceTier", "collaborationMode"} {
 			if _, ok := body[key]; !ok {
-				t.Fatalf("%s turn/start omitted %q: %#v", mode, key, body)
+				t.Fatalf("%s turn/start omitted client override %q: %#v", mode, key, body)
 			}
 		}
 		var model string
