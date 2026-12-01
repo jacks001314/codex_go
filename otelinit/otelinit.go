@@ -31,8 +31,9 @@ type Options struct {
 	// not set `analytics.enabled`; metrics export requires analytics.
 	DefaultAnalyticsEnabled bool
 	// NetworkPolicy is the host's published application policy. The OTLP HTTP
-	// export clients enforce it, so a managed policy makes the exports
-	// cancellable and a restricting one disables them (Rust #47408).
+	// export clients enforce it per request and redirect, so a managed policy
+	// makes the exports cancellable and a restricting one admits only its
+	// allowed collectors; raw transports stay guarded (Rust #65070).
 	NetworkPolicy network.NetworkPolicy
 	// SkipGlobalMetricsInstall keeps a short-lived provider from replacing the
 	// process-global metrics client. Rust's TUI daemon telemetry uses the
@@ -61,14 +62,15 @@ func BuildProvider(options Options) (*telemetry.OtelProvider, error) {
 	if metricsExporter.Kind == config.OtelExporterKindStatsig && !analyticsEnabled {
 		metricsExporter = config.OtelExporterKind{Kind: config.OtelExporterKindNone}
 	}
-	// Rust #47408: OTLP log, trace and metric exports are disabled while a
-	// managed application network policy restricts destinations, because an
-	// export endpoint is not necessarily one the policy allows.
-	if options.Config != nil && options.Config.RestrictsApplicationTraffic() {
-		none := config.OtelExporterKind{Kind: config.OtelExporterKindNone}
-		resolved.Exporter = none
-		resolved.TraceExporter = none
-		metricsExporter = none
+	// Rust #65070: an OTLP HTTP collector may itself be an allowed destination,
+	// and its client checks the policy on every request and redirect. Raw
+	// transports carry the SDK guard instead, so they stay configured and fail
+	// each export. A restricting config without a published policy handle has
+	// nothing to guard against, so those transports stay disabled.
+	if options.Config != nil && options.Config.RestrictsApplicationTraffic() && !options.NetworkPolicy.IsScoped() {
+		resolved.Exporter = disableOTLPRawExporter(resolved.Exporter)
+		resolved.TraceExporter = disableOTLPRawExporter(resolved.TraceExporter)
+		metricsExporter = disableOTLPRawExporter(metricsExporter)
 	}
 	runtimeMetrics := false
 	if options.Config != nil {
@@ -136,6 +138,17 @@ func otelExporter(kind config.OtelExporterKind) telemetry.OtelExporter {
 	default:
 		return telemetry.OtelExporter{Kind: telemetry.OtelExporterNone}
 	}
+}
+
+// disableOTLPRawExporter drops one resolved exporter whose transport cannot
+// enforce the application policy per request when no published policy exists to
+// guard it (Rust #65070). OTLP HTTP exporters always stay enabled and reject
+// requests to destinations the policy denies.
+func disableOTLPRawExporter(kind config.OtelExporterKind) config.OtelExporterKind {
+	if kind.Kind != config.OtelExporterKindOtlpGRPC {
+		return kind
+	}
+	return config.OtelExporterKind{Kind: config.OtelExporterKindNone}
 }
 
 // otelHeadersHelperConfig maps `otel.headers_helper` and its refresh cadence

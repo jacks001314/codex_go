@@ -322,7 +322,14 @@ func buildOTLPHTTPClientWithRedirects(tlsOptions *OTLPHTTPTLSConfig, timeout tim
 			return http.ErrUseLastResponse
 		}
 	}
-	if policy := currentOTLPExportPolicy(); policy.IsScoped() {
+	policy := currentOTLPExportPolicy()
+	if policy.IsManaged() {
+		// Rust #65070: bind the exporter to the account active when it was
+		// created. A provider that drains after an account switch keeps its
+		// permits revoked instead of exporting under the new account's policy.
+		policy = policy.ForCurrentAccount()
+	}
+	if policy.IsScoped() {
 		client.Transport = &network.PolicyRoundTripper{Policy: policy, Next: client.Transport}
 	}
 	if tlsOptions == nil {

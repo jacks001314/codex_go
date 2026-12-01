@@ -15,6 +15,8 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+
+	"codex_go/network"
 )
 
 // Rust parity: codex-rs/otel/src/metrics/client.rs's OtlpGrpc branch and
@@ -39,6 +41,10 @@ type OTLPGRPCMetricsExporter struct {
 	conn    *grpc.ClientConn
 	headers map[string]string
 	timeout time.Duration
+	// policy is the application policy captured when the exporter is built.
+	// Rust #65070 keeps the SDK guard for gRPC, which cannot check per-request
+	// destinations the way the OTLP HTTP client does.
+	policy network.NetworkPolicy
 }
 
 // NewOTLPGRPCMetricsExporter builds the gRPC exporter. It returns nil when the
@@ -75,6 +81,7 @@ func NewOTLPGRPCMetricsExporter(options OTLPGRPCMetricsExporterOptions) *OTLPGRP
 		conn:    conn,
 		headers: cloneMetricHeaderMap(options.Headers),
 		timeout: timeout,
+		policy:  currentOTLPExportPolicy(),
 	}
 }
 
@@ -133,12 +140,15 @@ func (e *OTLPGRPCMetricsExporter) Export(ctx context.Context, request OTLPExport
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, e.timeout)
-	defer cancel()
-	if len(e.headers) > 0 {
-		requestCtx = metadata.NewOutgoingContext(requestCtx, metadata.New(e.headers))
-	}
-	_, err = e.client.Export(requestCtx, encoded)
+	_, err = runOTLPRawExport(ctx, e.policy, func(runCtx context.Context) error {
+		requestCtx, cancel := context.WithTimeout(runCtx, e.timeout)
+		defer cancel()
+		if len(e.headers) > 0 {
+			requestCtx = metadata.NewOutgoingContext(requestCtx, metadata.New(e.headers))
+		}
+		_, callErr := e.client.Export(requestCtx, encoded)
+		return callErr
+	})
 	return err
 }
 

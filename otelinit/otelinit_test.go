@@ -1,10 +1,13 @@
 package otelinit
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"codex_go/config"
 	"codex_go/metrics"
+	"codex_go/network"
 	"codex_go/telemetry"
 )
 
@@ -36,17 +39,11 @@ func TestBuildProviderSkipGlobalMetricsInstall(t *testing.T) {
 	}
 }
 
-// Rust parity (#47408): a managed policy that restricts application destinations
-// disables the OTLP log, trace and metric exports.
-func TestBuildProviderDisablesOtlpUnderRestrictedApplicationNetworkPolicy(t *testing.T) {
-	cfg := otlpHTTPConfig()
-	cfg.Requirements = &config.ConfigRequirements{Application: &config.ApplicationRequirements{
-		Network: &config.ApplicationNetworkRequirements{
-			Enabled: true,
-			Domains: map[string]config.NetworkPermission{"allowed.example": config.NetworkAllow},
-		},
-	}}
-	cfg.BindApplicationNetworkPolicy()
+// Rust parity (#65070): a managed policy that restricts application destinations
+// keeps OTLP HTTP exporters, whose client checks each request and redirect, and
+// drops raw transports that cannot inspect destinations.
+func TestBuildProviderKeepsOtlpHTTPAndDropsRawGrpcUnderRestrictedApplicationNetworkPolicy(t *testing.T) {
+	cfg := restrictiveApplicationNetworkPolicyConfig(otlpHTTPConfig())
 	if !cfg.RestrictsApplicationTraffic() {
 		t.Fatal("the bound policy does not restrict traffic")
 	}
@@ -54,12 +51,22 @@ func TestBuildProviderDisablesOtlpUnderRestrictedApplicationNetworkPolicy(t *tes
 	if err != nil {
 		t.Fatalf("BuildProvider() error = %v", err)
 	}
-	if provider == nil {
-		return
+	if provider == nil || provider.Metrics() == nil || !provider.Metrics().Enabled() {
+		t.Fatalf("restricted OTLP/HTTP provider = %#v, want the exporter kept", provider)
 	}
 	defer func() { _ = provider.Shutdown(t.Context()) }()
-	if metrics := provider.Metrics(); metrics != nil && metrics.Enabled() {
-		t.Fatal("a restricted application network policy still exported OTLP metrics")
+
+	// A raw gRPC exporter cannot check individual request destinations, so the
+	// restricted policy leaves it disabled.
+	grpcProvider, err := BuildProvider(Options{Config: restrictiveApplicationNetworkPolicyConfig(otlpGRPCConfig()), ServiceName: "codex-app-server"})
+	if err != nil {
+		t.Fatalf("BuildProvider(grpc) error = %v", err)
+	}
+	if grpcProvider != nil {
+		defer func() { _ = grpcProvider.Shutdown(t.Context()) }()
+		if metrics := grpcProvider.Metrics(); metrics != nil && metrics.Enabled() {
+			t.Fatal("a restricted application network policy still exported raw OTLP/gRPC metrics")
+		}
 	}
 
 	// The same config without the restriction keeps its OTLP pipeline.
@@ -75,6 +82,45 @@ func TestBuildProviderDisablesOtlpUnderRestrictedApplicationNetworkPolicy(t *tes
 	defer func() { _ = allowed.Shutdown(t.Context()) }()
 }
 
+func restrictiveApplicationNetworkPolicyConfig(cfg *config.Config) *config.Config {
+	cfg.Requirements = &config.ConfigRequirements{Application: &config.ApplicationRequirements{
+		Network: &config.ApplicationNetworkRequirements{
+			Enabled: true,
+			Domains: map[string]config.NetworkPermission{"allowed.example": config.NetworkAllow},
+		},
+	}}
+	cfg.BindApplicationNetworkPolicy()
+	return cfg
+}
+
+// Rust parity (#65070): with a published restricting policy, a raw OTLP/gRPC
+// pipeline stays configured and its export fails through the SDK guard instead
+// of reaching the collector.
+func TestBuildProviderKeepsGuardedGrpcUnderPublishedPolicyLikeRust(t *testing.T) {
+	controller := network.NewNetworkPolicyController()
+	policy := controller.Policy()
+	if !controller.Publish(policy.Revision(), network.RestrictedDestinationPolicy([]string{"metrics.test"})) {
+		t.Fatal("the restricted policy was not published")
+	}
+	provider, err := BuildProvider(Options{
+		Config:                  restrictiveApplicationNetworkPolicyConfig(otlpGRPCConfig()),
+		ServiceName:             "codex-app-server",
+		NetworkPolicy:           policy,
+		DefaultAnalyticsEnabled: true,
+	})
+	if err != nil {
+		t.Fatalf("BuildProvider() error = %v", err)
+	}
+	if provider == nil || provider.Metrics() == nil || !provider.Metrics().Enabled() {
+		t.Fatalf("restricted OTLP/gRPC provider = %#v, want the guarded pipeline kept", provider)
+	}
+	defer func() { _ = provider.Shutdown(t.Context()) }()
+	provider.Metrics().Counter("codex.test.guarded_grpc", 1, nil)
+	if err := provider.Metrics().Flush(context.Background()); !errors.Is(err, network.ErrNetworkPolicyUnsupportedTransport) {
+		t.Fatalf("guarded OTLP/gRPC export error = %v, want the SDK guard denial", err)
+	}
+}
+
 func otlpHTTPConfig() *config.Config {
 	return &config.Config{Values: map[string]any{
 		"analytics": map[string]any{"enabled": true},
@@ -84,6 +130,20 @@ func otlpHTTPConfig() *config.Config {
 				"otlp-http": map[string]any{
 					"endpoint": "https://metrics.test/v1/metrics",
 					"protocol": config.OtelHTTPProtocolJSON,
+				},
+			},
+		},
+	}}
+}
+
+func otlpGRPCConfig() *config.Config {
+	return &config.Config{Values: map[string]any{
+		"analytics": map[string]any{"enabled": true},
+		"otel": map[string]any{
+			"environment": "test",
+			"metrics_exporter": map[string]any{
+				"otlp-grpc": map[string]any{
+					"endpoint": "https://metrics.test:4317",
 				},
 			},
 		},

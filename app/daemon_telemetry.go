@@ -62,6 +62,7 @@ func buildDaemonMetricSink(root *cli.RootOptions, analyticsDefaultEnabled bool, 
 		Config:                  loaded,
 		ServiceVersion:          doctor.Version(),
 		DefaultAnalyticsEnabled: analyticsDefaultEnabled,
+		NetworkPolicy:           loaded.NetworkPolicy(),
 		// This provider is short-lived and shut down immediately, so it must not
 		// replace the process-global metrics client (Rust's TUI uses a builder
 		// that does not install one for the same reason).
