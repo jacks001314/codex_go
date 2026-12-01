@@ -73,9 +73,16 @@ func startDetachedPIDProcessLegacy(backend *PIDBackend) (uint32, string, error) 
 	pid := uint32(command.Process.Pid)
 	processStartTime, err := readPIDProcessStartTime(pid)
 	if err != nil {
-		_ = terminatePIDProcess(pid)
-		_ = command.Process.Release()
-		return 0, "", fmt.Errorf("failed to record pid-managed app-server process %d startup: %w", pid, err)
+		// BusyBox ps may reject our arguments. Only a live /proc identity can
+		// substitute for the legacy timestamp, which ps never returns empty
+		// (Rust #65043).
+		if !linuxPIDProcessStartTimeFallback(pid) {
+			staged := pidProcessStageFailure(StartStageProcessIdentity, pid, fmt.Errorf("failed to record pid-managed app-server process %d startup: %w", pid, err))
+			_ = terminatePIDProcess(pid)
+			_ = command.Process.Release()
+			return 0, "", staged
+		}
+		processStartTime = ""
 	}
 	_ = command.Process.Release()
 	return pid, processStartTime, nil

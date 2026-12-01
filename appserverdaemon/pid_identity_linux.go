@@ -34,6 +34,15 @@ func readLinuxProcStat(pid uint32) (string, uint64, error) {
 	return parseLinuxProcStat(data)
 }
 
+// linuxPIDProcessStartTimeFallback reports whether /proc identifies a live
+// process whose legacy `ps` start time cannot be read. BusyBox ps rejects the
+// arguments we use, so a live /proc identity may substitute for the legacy
+// timestamp and the record keeps it empty (Rust #65043).
+func linuxPIDProcessStartTimeFallback(pid uint32) bool {
+	state, _, err := readLinuxProcStat(pid)
+	return err == nil && state != "Z"
+}
+
 // parseLinuxProcStat parses state and starttime (field 22). The comm field can
 // contain spaces and parentheses, so split after its final closing parenthesis.
 func parseLinuxProcStat(data []byte) (string, uint64, error) {

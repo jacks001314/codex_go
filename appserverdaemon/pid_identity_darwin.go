@@ -77,6 +77,11 @@ func matchNativePIDProcessIdentity(identity *ProcessIdentity, pid uint32) (bool,
 	return matched, zombie, true, nil
 }
 
+// linuxPIDProcessStartTimeFallback is Linux-only (Rust #65043).
+func linuxPIDProcessStartTimeFallback(uint32) bool {
+	return false
+}
+
 func readDarwinUniqueID(pid uint32) (uint64, error) {
 	var info darwinProcUniqueInfo
 	size := unsafe.Sizeof(info)
