@@ -10,6 +10,9 @@ import "sync"
 type CatalogTracer interface {
 	// StartCatalogSpan opens one named span and returns its end function.
 	StartCatalogSpan(name string) (end func())
+	// StartCatalogSpanWithAttributes opens one named span carrying attributes
+	// (Rust #65060 records `mcp.has_cursor` on every `mcp.tools.list_page`).
+	StartCatalogSpanWithAttributes(name string, attributes map[string]string) (end func())
 }
 
 var (
@@ -46,4 +49,16 @@ func startCatalogSpan(name string) catalogSpan {
 		return catalogSpan{}
 	}
 	return catalogSpan{end: tracer.StartCatalogSpan(name)}
+}
+
+// startCatalogSpanWithAttributes opens one attribute-carrying catalog span, or
+// returns a handle that ends nothing when tracing is off.
+func startCatalogSpanWithAttributes(name string, attributes map[string]string) catalogSpan {
+	catalogTracerMu.RLock()
+	tracer := catalogTracer
+	catalogTracerMu.RUnlock()
+	if tracer == nil {
+		return catalogSpan{}
+	}
+	return catalogSpan{end: tracer.StartCatalogSpanWithAttributes(name, attributes)}
 }

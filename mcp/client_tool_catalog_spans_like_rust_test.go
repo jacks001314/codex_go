@@ -11,12 +11,20 @@ import (
 )
 
 type recordingCatalogTracer struct {
-	names []string
-	ends  int
+	names      []string
+	attributes []map[string]string
+	ends       int
 }
 
 func (r *recordingCatalogTracer) StartCatalogSpan(name string) func() {
 	r.names = append(r.names, name)
+	r.attributes = append(r.attributes, nil)
+	return func() { r.ends++ }
+}
+
+func (r *recordingCatalogTracer) StartCatalogSpanWithAttributes(name string, attributes map[string]string) func() {
+	r.names = append(r.names, name)
+	r.attributes = append(r.attributes, attributes)
 	return func() { r.ends++ }
 }
 

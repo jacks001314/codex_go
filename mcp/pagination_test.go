@@ -25,6 +25,42 @@ func TestCollectMCPPaginatedPreservesValidPages(t *testing.T) {
 	}
 }
 
+// TestCollectMCPPaginatedRecordsToolsListPageSpansLikeRust mirrors Rust #65060:
+// one `mcp.tools.list_page` span per `tools/list` request, tagged with whether
+// that request carried a cursor, while other paginated methods stay untraced.
+func TestCollectMCPPaginatedRecordsToolsListPageSpansLikeRust(t *testing.T) {
+	tracer := installRecordingCatalogTracer(t)
+	_, err := collectMCPPaginated(context.Background(), "tools/list", time.Second, func(_ context.Context, cursor *string) ([]string, *string, error) {
+		if cursor == nil {
+			next := "second"
+			return []string{"first"}, &next, nil
+		}
+		return []string{"second"}, nil, nil
+	})
+	if err != nil {
+		t.Fatalf("collect tools/list: %v", err)
+	}
+	assertCatalogSpans(t, tracer, []string{"mcp.tools.list_page", "mcp.tools.list_page"})
+	if got := tracer.attributes[0]["mcp.has_cursor"]; got != "false" {
+		t.Fatalf("first page mcp.has_cursor = %q, want false", got)
+	}
+	if got := tracer.attributes[1]["mcp.has_cursor"]; got != "true" {
+		t.Fatalf("second page mcp.has_cursor = %q, want true", got)
+	}
+
+	tracer.names = nil
+	tracer.attributes = nil
+	tracer.ends = 0
+	if _, err := collectMCPPaginated(context.Background(), "resources/list", time.Second, func(_ context.Context, _ *string) ([]string, *string, error) {
+		return []string{"resource"}, nil, nil
+	}); err != nil {
+		t.Fatalf("collect resources/list: %v", err)
+	}
+	if len(tracer.names) != 0 {
+		t.Fatalf("resources/list spans = %v, want none", tracer.names)
+	}
+}
+
 func TestCollectMCPPaginatedRejectsCatalogBounds(t *testing.T) {
 	t.Run("pages", func(t *testing.T) {
 		var requests atomic.Int32

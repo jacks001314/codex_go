@@ -21,6 +21,14 @@ func (t mcpCatalogTracer) StartCatalogSpan(name string) func() {
 	return span.End
 }
 
+func (t mcpCatalogTracer) StartCatalogSpanWithAttributes(name string, attributes map[string]string) func() {
+	if t.tracer == nil {
+		return nil
+	}
+	span := t.tracer.StartSpan(name, attributes)
+	return span.End
+}
+
 // mcpCatalogTracerFor wraps the installed tracer, or reports no tracer so the
 // catalog spans stay no-ops when tracing is off.
 func mcpCatalogTracerFor(tracer *telemetry.Tracer) mcp.CatalogTracer {

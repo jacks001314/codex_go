@@ -66,7 +66,7 @@ func collectMCPPaginatedWithLimitAndMeta[T any](ctx context.Context, method stri
 		if page == maxMCPCatalogPages {
 			return nil, nil, fmt.Errorf("%s exceeded the pagination limit of %d pages", method, maxMCPCatalogPages)
 		}
-		pageItems, pageMeta, nextCursor, err := fetch(overallCtx, cloneMCPPaginationCursor(cursor))
+		pageItems, pageMeta, nextCursor, err := fetchMCPPaginationPage(overallCtx, method, cursor, fetch)
 		if err != nil {
 			if errors.Is(overallCtx.Err(), context.DeadlineExceeded) {
 				return nil, nil, fmt.Errorf("%s pagination timed out after %s", method, timeout)
@@ -92,6 +92,23 @@ func collectMCPPaginatedWithLimitAndMeta[T any](ctx context.Context, method stri
 		seenCursors[*nextCursor] = struct{}{}
 		cursor = cloneMCPPaginationCursor(nextCursor)
 	}
+}
+
+// fetchMCPPaginationPage wraps one page request. Rust #65060 opens
+// `mcp.tools.list_page` around a single `tools/list` page so a retry warning
+// stays tied to the page that triggered it, and records whether the request
+// carried a cursor.
+func fetchMCPPaginationPage[T any](ctx context.Context, method string, cursor *string, fetch mcpPaginationMetaFetch[T]) ([]T, json.RawMessage, *string, error) {
+	if method != "tools/list" {
+		return fetch(ctx, cloneMCPPaginationCursor(cursor))
+	}
+	hasCursor := "false"
+	if cursor != nil {
+		hasCursor = "true"
+	}
+	span := startCatalogSpanWithAttributes("mcp.tools.list_page", map[string]string{"mcp.has_cursor": hasCursor})
+	defer span.End()
+	return fetch(ctx, cloneMCPPaginationCursor(cursor))
 }
 
 func mcpListParamsForCursor(cursor *string) map[string]any {
