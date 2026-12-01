@@ -284,3 +284,34 @@ func TestLocalStartupThreadPermissionsLikeRust(t *testing.T) {
 		t.Fatalf("managed requirements sandbox = %#v, want workspace-write", params.Sandbox)
 	}
 }
+
+// TestProjectlessGranularApprovalIgnoresConfiguredPolicyLikeRust mirrors Rust
+// #65086: a client `approval_policy` is configuration, not an invocation
+// choice, so a projectless bootstrap thread still requests granular approval.
+func TestProjectlessGranularApprovalIgnoresConfiguredPolicyLikeRust(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "config.toml"),
+		[]byte("approval_policy = \"never\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	state := interactiveUIState(&cli.RootOptions{})
+	if state.ApprovalPolicy != "never" {
+		t.Fatalf("state approval policy = %q, want never from config", state.ApprovalPolicy)
+	}
+	state.CWD = t.TempDir()
+
+	params := interactiveLocalThreadStartParams(&cli.RootOptions{}, state)
+	if want := projectlessApprovalPolicyParam(projectlessWorkspaceWriteDefaults()); !reflect.DeepEqual(params.ApprovalPolicy, want) {
+		t.Fatalf("approval policy = %#v, want granular %#v", params.ApprovalPolicy, want)
+	}
+	if params.Sandbox != string(sandbox.SandboxWorkspaceWrite) {
+		t.Fatalf("sandbox = %#v, want workspace-write", params.Sandbox)
+	}
+
+	typed := &cli.RootOptions{Shared: cli.SharedOptions{ApprovalPolicy: "never"}}
+	params = interactiveLocalThreadStartParams(typed, state)
+	if params.ApprovalPolicy != "never" {
+		t.Fatalf("typed approval policy = %#v, want never", params.ApprovalPolicy)
+	}
+}

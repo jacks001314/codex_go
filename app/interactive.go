@@ -2246,11 +2246,6 @@ func interactiveProjectlessThreadDefaults(root *cli.RootOptions, state *codextui
 	if cwd == "" {
 		return ProjectlessFolderDefaults{}, false
 	}
-	// An explicit CLI/TUI selection is an explicit override (Rust
-	// ConfigOverrides.sandbox_mode / approval_policy).
-	if strings.TrimSpace(state.Sandbox) != "" || strings.TrimSpace(state.ApprovalPolicy) != "" {
-		return ProjectlessFolderDefaults{}, false
-	}
 	options := interactiveKeymapLoadOptions(root)
 	if options != nil {
 		// Classify the folder the thread starts in, not the launch cwd.
