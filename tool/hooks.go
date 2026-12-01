@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -210,6 +211,13 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 			if err != nil {
 				return nil, err
 			}
+			// Rust #64810: an identical rewrite preserves normal review behavior,
+			// while a changed payload marks the call so a risk score for its id no
+			// longer describes the action being reviewed.
+			if !sameToolPayload(updated.Payload, current.Payload) {
+				updated.HookRewroteInput = true
+				ctx = WithHookRewroteInput(ctx)
+			}
 			current = updated
 		}
 	}
@@ -339,6 +347,13 @@ func updatedHookInvocation(executor Executor, invocation *Invocation, updatedInp
 	updated := cloneInvocation(invocation)
 	updated.Payload.Arguments = string(data)
 	return updated, nil
+}
+
+func sameToolPayload(left, right Payload) bool {
+	return left.Kind == right.Kind &&
+		left.Arguments == right.Arguments &&
+		left.Input == right.Input &&
+		reflect.DeepEqual(left.Search, right.Search)
 }
 
 func normalizeOutput(invocation *Invocation, output *Output, now func() time.Time) *Output {

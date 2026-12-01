@@ -23248,6 +23248,12 @@ func (r *RuntimeRouter) reviewApprovalWithGuardian(ctx context.Context, threadID
 	if reviewer == nil {
 		return guardianApprovalOutcome{DenyReason: "Auto-approval review is unavailable; the request was denied."}
 	}
+	// Rust #64810: a PreToolUse rewrite keeps the call id, so a retained score
+	// for it describes the original action and the review must run fresh.
+	if tool.HookRewroteInputFromContext(ctx) {
+		r.forgetGuardianServingAssessment(threadID, turnID, itemID)
+		ctx = withGuardianRequireSynchronousReview(ctx)
+	}
 	decision, reason, err := reviewer.Review(ctx, strings.TrimSpace(threadID), strings.TrimSpace(turnID), strings.TrimSpace(itemID), action)
 	reason = strings.TrimSpace(reason)
 	if err != nil {

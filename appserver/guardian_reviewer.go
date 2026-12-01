@@ -137,6 +137,28 @@ func guardianReviewOriginFromContext(ctx context.Context) *guardianReviewOrigin 
 	return origin
 }
 
+type guardianRequireSynchronousReviewKey struct{}
+
+// withGuardianRequireSynchronousReview forces a full review even when a serving
+// assessment is retained for the call (Rust #64810). A PreToolUse hook rewrite
+// keeps the call id, so any score for that id describes the original action;
+// an MCP elicitation without a live tool approval context has no trusted
+// identity either.
+func withGuardianRequireSynchronousReview(ctx context.Context) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, guardianRequireSynchronousReviewKey{}, true)
+}
+
+func guardianRequireSynchronousReviewFromContext(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	required, _ := ctx.Value(guardianRequireSynchronousReviewKey{}).(bool)
+	return required
+}
+
 type guardianReviewedActionRootTurnID struct {
 	turnID string
 	known  bool
@@ -1388,7 +1410,10 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 			return state.DecisionApproved, nil, "initial computer use call", nil
 		}
 	}
-	requiredReview := r.requiredReview != nil && r.requiredReview(threadID, turnID)
+	// Rust #64810: a hook rewrite or an elicitation without a live approval
+	// context cannot reuse a score for the original action.
+	requiredReview := guardianRequireSynchronousReviewFromContext(ctx) ||
+		(r.requiredReview != nil && r.requiredReview(threadID, turnID))
 	reviewReason := state.GuardianReviewReasonPolicy
 	if requiredReview {
 		reviewReason = state.GuardianReviewReasonFreshRequired

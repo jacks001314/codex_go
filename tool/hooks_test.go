@@ -140,6 +140,41 @@ func TestRouterDispatchWithHooksRewritesInput(t *testing.T) {
 	}
 }
 
+// Rust #64810: only a rewrite that changes the payload invalidates an async
+// assessment, so an identical hook result must not mark the call.
+func TestRouterDispatchWithHooksMarksOnlyChangedRewrites(t *testing.T) {
+	for _, testCase := range []struct {
+		name    string
+		input   map[string]any
+		rewrote bool
+	}{
+		{name: "identical payload", input: map[string]any{"command": "echo original"}, rewrote: false},
+		{name: "changed payload", input: map[string]any{"command": "echo rewritten"}, rewrote: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			registry := NewRegistry()
+			var rewrote bool
+			if err := registry.Register(NewExecutorFunc(Spec{Name: PlainName("Bash")}, func(_ context.Context, invocation *Invocation) (*Output, error) {
+				rewrote = invocation.HookRewroteInput
+				return &Output{Success: true, Body: "ok"}, nil
+			})); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+			router := NewRouter(registry)
+			if _, err := router.DispatchWithHooks(context.Background(), &Invocation{
+				CallID:   "call-1",
+				ToolName: PlainName("Bash"),
+				Payload:  Payload{Kind: PayloadFunction, Arguments: `{"command":"echo original"}`},
+			}, &fakeToolHooks{pre: &PreToolUseHookOutcome{UpdatedInput: testCase.input}}); err != nil {
+				t.Fatalf("DispatchWithHooks() error = %v", err)
+			}
+			if rewrote != testCase.rewrote {
+				t.Fatalf("HookRewroteInput = %v, want %v", rewrote, testCase.rewrote)
+			}
+		})
+	}
+}
+
 func TestRouterDispatchWithHooksStartedFiresAfterPreHooksLikeRust(t *testing.T) {
 	registry := NewRegistry()
 	var events []string

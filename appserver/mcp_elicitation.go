@@ -146,7 +146,8 @@ func (h *appserverMCPElicitationHandler) HandleMCPElicitation(ctx context.Contex
 			// Rust #57207: attribute the review to the live tool invocation when
 			// one is known; the elicitation ID is only a display identity.
 			reviewCtx := ctx
-			if liveOK && strings.TrimSpace(liveInvocation.ServerName) == serverName {
+			hasApprovalContext := liveOK && strings.TrimSpace(liveInvocation.ServerName) == serverName
+			if hasApprovalContext {
 				reviewCtx = withGuardianTimingCallID(ctx, originatingCallID)
 				// Only the host's live invocation can identify an enclosing call.
 				// A JS preflight is reviewing the wrapper itself, not a nested action.
@@ -167,6 +168,16 @@ func (h *appserverMCPElicitationHandler) HandleMCPElicitation(ctx context.Contex
 						MCPOwnerPermissions:    true,
 					})
 				}
+			}
+			// Rust #64810: an elicitation without a live approval context has no
+			// trusted call identity, and a sensitive action may differ from the
+			// action that was scored, so both require the synchronous review.
+			sensitiveAction := false
+			if meta, ok := requestMetaMap(request); ok {
+				sensitiveAction, _ = meta["codex_sensitive_action"].(bool)
+			}
+			if !hasApprovalContext || sensitiveAction {
+				reviewCtx = withGuardianRequireSynchronousReview(reviewCtx)
 			}
 			decision, reason, err := h.reviewer.Review(reviewCtx, request.ThreadID, request.TurnID, reviewID, action)
 			if err == nil && decision == state.DecisionAskUser && !strict {

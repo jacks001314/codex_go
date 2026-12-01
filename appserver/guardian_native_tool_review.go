@@ -45,6 +45,14 @@ func (r *RuntimeRouter) nativeToolGuardianReview(threadID, turnID string) tool.G
 		// Rust #62571: a nested Code Mode call inherits its enclosing item's
 		// serving flag, and the tool-side observation is logged before review.
 		r.carryGuardianProbeToCodeModeCall(threadID, turnID, invocation)
+		// Rust #64810 (StepContext::mark_hook_input_rewritten): a PreToolUse
+		// rewrite keeps the call id, so any score retained for it describes the
+		// original action. Discard it after the Code Mode carry and require the
+		// synchronous review.
+		if invocation != nil && invocation.HookRewroteInput {
+			r.forgetGuardianServingAssessment(threadID, turnID, invocation.CallID)
+			ctx = withGuardianRequireSynchronousReview(ctx)
+		}
 		r.logGuardianProbeToolStage(threadID, turnID, invocation)
 		action, err := r.nativeToolGuardianAction(threadID, invocation)
 		if err != nil {

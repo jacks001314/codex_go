@@ -155,6 +155,11 @@ type Invocation struct {
 	// for tools whose registry policy requires native review (Rust #58040). It
 	// is Guardian evidence only: it is never logged or serialized.
 	NativeCall json.RawMessage
+	// HookRewroteInput reports that a PreToolUse hook changed this call's
+	// payload (Rust StepContext::hook_rewrote_input, #64810). The call keeps its
+	// id, so any risk score for that id describes the original action and the
+	// review must be synchronous.
+	HookRewroteInput bool
 	StartedAt  time.Time
 	Context    map[string]any
 	Cancel     context.CancelCauseFunc
