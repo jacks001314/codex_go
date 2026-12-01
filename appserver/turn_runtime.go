@@ -16939,7 +16939,7 @@ func (r *RuntimeRouter) multiAgentModeInputItemForModel(threadID string, cfg *co
 	// Rust only attaches the usage-hint hash to the mode snapshot when the
 	// usage hint itself is part of this window (V2 sessions).
 	if v2Enabled {
-		if hint, ok := r.multiAgentUsageHintForStep(record, cfg, info, v2Config); ok {
+		if hint, ok := r.multiAgentUsageHintForStep(record, cfg, info, v2Config, version); ok {
 			usageHintHash = hint.fingerprint()
 		}
 	}
@@ -17026,7 +17026,8 @@ func (r *RuntimeRouter) multiAgentUsageHintInputItemForModel(threadID string, cf
 	if err != nil {
 		return nil, err
 	}
-	if !r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig).UsesV2Runtime() {
+	version := r.runtimeMultiAgentVersionForThread(threadID, cfg, agentsConfig)
+	if !version.UsesV2Runtime() {
 		return nil, nil
 	}
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
@@ -17037,7 +17038,7 @@ func (r *RuntimeRouter) multiAgentUsageHintInputItemForModel(threadID string, cf
 	if err != nil {
 		return nil, err
 	}
-	role, ok := r.multiAgentUsageHintForStep(record, cfg, info, v2Config)
+	role, ok := r.multiAgentUsageHintForStep(record, cfg, info, v2Config, version)
 	if !ok {
 		return nil, nil
 	}
@@ -17104,6 +17105,23 @@ func (r *RuntimeRouter) multiAgentCatalogRoleInstructionsForModel(cfg *config.Co
 		return nil, nil
 	}
 	return info.ModelMessages.MultiAgent.Role.Root, info.ModelMessages.MultiAgent.Role.Subagent
+}
+
+// multiAgentCatalogRoleInstructionsForVersion mirrors Rust's
+// `ResolvedMultiAgentMessages::for_roles(version, model)` (#64750): a V3 agent
+// tree only inherits a model catalog's role text when that model itself declares
+// V3, so a V2-era catalog never describes the V3 tool set.
+func (r *RuntimeRouter) multiAgentCatalogRoleInstructionsForVersion(cfg *config.Config, info *model.ModelInfo, version agent.MultiAgentVersion) (*string, *string) {
+	if version == agent.VersionV3 {
+		declared := ""
+		if info != nil {
+			declared = strings.TrimSpace(info.MultiAgentVersion)
+		}
+		if knownRuntimeMultiAgentVersion(declared) != agent.VersionV3 {
+			return nil, nil
+		}
+	}
+	return r.multiAgentCatalogRoleInstructionsForModel(cfg, nil, info)
 }
 
 func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtime *turn.Runtime, enabled bool) (any, error) {

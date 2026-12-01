@@ -22,7 +22,7 @@ func TestDisabledNativeToolsKeepsConcurrencyGuidanceLikeRust(t *testing.T) {
 		{name: "catalog", catalog: &catalog},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			role, ok := resolveMultiAgentRoleInstructions(nil, tc.catalog, agent.MultiAgentV2RootUsageHint, v2, false)
+			role, ok := resolveMultiAgentRoleInstructions(nil, tc.catalog, agent.MultiAgentV2RootUsageHint, agent.VersionV2, v2, false)
 			if !ok {
 				t.Fatal("disabled native tools dropped the default role guidance")
 			}
@@ -41,12 +41,12 @@ func TestDisabledNativeToolsKeepsConcurrencyGuidanceLikeRust(t *testing.T) {
 	}
 
 	override := "custom role"
-	role, ok := resolveMultiAgentRoleInstructions(&override, nil, agent.MultiAgentV2RootUsageHint, v2, false)
+	role, ok := resolveMultiAgentRoleInstructions(&override, nil, agent.MultiAgentV2RootUsageHint, agent.VersionV2, v2, false)
 	if want := multiAgentRoleOpenMarker + override + multiAgentRoleCloseMarker; !ok || role.render() != want {
 		t.Fatalf("override role = %q (ok=%v), want %q", role.render(), ok, want)
 	}
 	empty := ""
-	if _, ok := resolveMultiAgentRoleInstructions(&empty, nil, agent.MultiAgentV2RootUsageHint, v2, false); ok {
+	if _, ok := resolveMultiAgentRoleInstructions(&empty, nil, agent.MultiAgentV2RootUsageHint, agent.VersionV2, v2, false); ok {
 		t.Fatal("empty role text must still suppress the guidance")
 	}
 }

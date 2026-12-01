@@ -47,6 +47,10 @@ type SendMessageArgs struct {
 
 	ResolvedThreadID string `json:"-"`
 	ResolvedPath     string `json:"-"`
+	// WakeWorker mirrors Rust #64750's MessageDeliveryMode::WakeWorker: a V3
+	// send_message starts a turn in an idle non-root worker's existing
+	// conversation while still rendering the delivery as ordinary mail.
+	WakeWorker bool `json:"-"`
 }
 
 type FollowupTaskArgs struct {
@@ -100,6 +104,10 @@ type ListAgentsResult struct {
 	Agents []ListedAgent `json:"agents"`
 }
 
+// multiAgentV3SendMessageDescription is Rust #64750's V3 send_message
+// description: the tool resumes an idle worker instead of only queueing mail.
+const multiAgentV3SendMessageDescription = "Send a message to an agent. An idle worker starts a new turn in its existing conversation. Messages to /root follow its wake policy."
+
 type multiAgentV2ToolKind string
 
 const (
@@ -113,6 +121,7 @@ const (
 
 type multiAgentV2ToolExecutor struct {
 	kind                      multiAgentV2ToolKind
+	version                   MultiAgentVersion
 	controller                V2ToolController
 	exposure                  tool.Exposure
 	namespace                 string
@@ -192,8 +201,13 @@ func registerMultiAgentV2Handlers(registry *tool.Registry, options *MultiAgentHa
 	kinds := []multiAgentV2ToolKind{multiAgentV2Spawn}
 	// Rust #47540: disable_direct_message omits send_message and followup_task
 	// while preserving spawning, automatic child results and management tools.
+	// Rust #64750: the V3 tool set is send_message, interrupt_agent and
+	// list_agents, so followup_task disappears with the V3 tree.
 	if !options.DisableDirectMessage {
-		kinds = append(kinds, multiAgentV2Send, multiAgentV2Followup)
+		kinds = append(kinds, multiAgentV2Send)
+		if options.Version != VersionV3 {
+			kinds = append(kinds, multiAgentV2Followup)
+		}
 	}
 	if !options.DisableWaitAgent {
 		kinds = append(kinds, multiAgentV2Wait)
@@ -201,7 +215,7 @@ func registerMultiAgentV2Handlers(registry *tool.Registry, options *MultiAgentHa
 	kinds = append(kinds, multiAgentV2Interrupt, multiAgentV2List)
 	for _, kind := range kinds {
 		if err := registry.Register(&multiAgentV2ToolExecutor{
-			kind: kind, controller: v2, exposure: options.Exposure, namespace: namespace,
+			kind: kind, version: options.Version, controller: v2, exposure: options.Exposure, namespace: namespace,
 			usageHintText: options.UsageHintText,
 			waitMin:       waitMin, waitMax: waitMax, waitDefault: waitDefault, hideSpawnMetadata: options.HideSpawnMetadata,
 			exposeSpawnModelOverrides:      options.ExposeSpawnModelOverrides,
@@ -283,7 +297,14 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 		// `supports_parallel_tool_calls`, so spawning stays serial.
 		spec.Parallel = false
 	case multiAgentV2Send:
-		spec.Description = "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn."
+		if e.version == VersionV3 {
+			// Rust #64750 replaces the catalog description for V3: an idle
+			// worker resumes its conversation, while /root keeps its own wake
+			// policy.
+			spec.Description = multiAgentV3SendMessageDescription
+		} else {
+			spec.Description = "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn."
+		}
 		spec.InputSchema = targetMessageSchema("Relative or canonical task name to message (from spawn_agent).", "Message text to queue on the target agent.")
 	case multiAgentV2Followup:
 		spec.Description = "Send a follow-up task to an existing non-root target agent and trigger a turn if it is idle. If the target is already running, deliver the task promptly at message boundaries while sampling, or after the pending tool call completes."
@@ -497,6 +518,8 @@ func (e *multiAgentV2ToolExecutor) Execute(ctx context.Context, invocation *tool
 		}
 		if err == nil {
 			args.Plaintext = plaintextCollaborationInvocation(invocation)
+			// Rust #64750: a V3 send_message wakes an idle worker.
+			args.WakeWorker = e.version == VersionV3
 			err = e.controller.SendMessage(ctx, &args)
 			activity = map[string]any{
 				"kind":            "interacted",

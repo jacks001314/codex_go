@@ -78,16 +78,19 @@ func (role multiAgentRoleInstructions) fingerprint() string {
 }
 
 // composeMultiAgentRoleBody mirrors the `Composed` branch of Rust's
-// MultiAgentRoleInstructions::body. Rust's bundled role strings end with a
-// newline; the Go constants omit it, so re-add it before the Rust separators.
-func composeMultiAgentRoleBody(base string, omitUpdatePlan bool, maxConcurrency int, waitEnabled, exposeOverrides bool) string {
+// MultiAgentRoleInstructions::body. Rust's V2 bundled role strings end with a
+// newline while the V3 bases do not, and Rust #64750 selects a shorter shared
+// hint for V3, so the separator between the base and the shared text follows the
+// agent tree's version.
+func composeMultiAgentRoleBody(base string, version agent.MultiAgentVersion, omitUpdatePlan bool, maxConcurrency int, waitEnabled, exposeOverrides bool) string {
 	if omitUpdatePlan {
 		base = prompt.WithoutUpdatePlanInstructions(base)
 	}
+	_, shared := agent.MultiAgentRoleHints(version, false)
 	var body strings.Builder
 	body.WriteString(base)
 	body.WriteString("\n")
-	body.WriteString(agent.MultiAgentV2SharedUsageHint)
+	body.WriteString(shared)
 	body.WriteString("\n")
 	body.WriteString("\n")
 	if waitEnabled {
@@ -124,7 +127,7 @@ func rustBundledMultiAgentRole(base string) string {
 // resolveMultiAgentRoleInstructions ports `resolve_usage_hints` for one role:
 // configured text wins and is verbatim; otherwise catalog text (or the bundled
 // default) is composed, and disabled native tools suppress the bundled hint.
-func resolveMultiAgentRoleInstructions(configured *string, catalog *string, bundled string, v2 *config.MultiAgentV2Config, omitUpdatePlan bool) (multiAgentRoleInstructions, bool) {
+func resolveMultiAgentRoleInstructions(configured *string, catalog *string, bundled string, version agent.MultiAgentVersion, v2 *config.MultiAgentV2Config, omitUpdatePlan bool) (multiAgentRoleInstructions, bool) {
 	if configured != nil {
 		if *configured == "" {
 			return multiAgentRoleInstructions{}, false
@@ -156,7 +159,7 @@ func resolveMultiAgentRoleInstructions(configured *string, catalog *string, bund
 		}, true
 	}
 	return multiAgentRoleInstructions{
-		Text: composeMultiAgentRoleBody(base, omitUpdatePlan, maxConcurrency, waitEnabled, exposeOverrides),
+		Text: composeMultiAgentRoleBody(base, version, omitUpdatePlan, maxConcurrency, waitEnabled, exposeOverrides),
 	}, true
 }
 
@@ -278,17 +281,20 @@ func decodeMultiAgentUsageHintSnapshot(raw json.RawMessage) (string, worldStateP
 
 // multiAgentUsageHintForStep resolves the role instructions for the sampling
 // step (Rust `session::multi_agents::usage_hint_text` + `resolve_usage_hints`).
-func (r *RuntimeRouter) multiAgentUsageHintForStep(record *session.Record, cfg *config.Config, info *model.ModelInfo, v2 *config.MultiAgentV2Config) (multiAgentRoleInstructions, bool) {
+func (r *RuntimeRouter) multiAgentUsageHintForStep(record *session.Record, cfg *config.Config, info *model.ModelInfo, v2 *config.MultiAgentV2Config, version agent.MultiAgentVersion) (multiAgentRoleInstructions, bool) {
 	if r == nil || record == nil || cfg == nil || v2 == nil {
 		return multiAgentRoleInstructions{}, false
 	}
 	isSubagent := strings.TrimSpace(record.Metadata.AgentPath) != "" || record.Metadata.AgentDepth > 0
-	rootCatalogHintText, subagentCatalogHintText := r.multiAgentCatalogRoleInstructionsForModel(cfg, nil, info)
+	// Rust #64750 resolves the role text for the tree's version, so a V3 tree
+	// never inherits V2 catalog roles and its bundled bases name the V3 tools.
+	rootCatalogHintText, subagentCatalogHintText := r.multiAgentCatalogRoleInstructionsForVersion(cfg, info, version)
 	omitUpdatePlan := !cfg.UpdatePlanEnabled() && rootCatalogHintText == nil && subagentCatalogHintText == nil
+	bundled, _ := agent.MultiAgentRoleHints(version, isSubagent)
 	if isSubagent {
-		return resolveMultiAgentRoleInstructions(v2.SubagentUsageHintText, subagentCatalogHintText, agent.MultiAgentV2SubagentUsageHint, v2, omitUpdatePlan)
+		return resolveMultiAgentRoleInstructions(v2.SubagentUsageHintText, subagentCatalogHintText, bundled, version, v2, omitUpdatePlan)
 	}
-	return resolveMultiAgentRoleInstructions(v2.RootAgentUsageHintText, rootCatalogHintText, agent.MultiAgentV2RootUsageHint, v2, omitUpdatePlan)
+	return resolveMultiAgentRoleInstructions(v2.RootAgentUsageHintText, rootCatalogHintText, bundled, version, v2, omitUpdatePlan)
 }
 
 func truncateMultiAgentModeText(text string) string {

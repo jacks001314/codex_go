@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"codex_go/agent"
 	"codex_go/config"
 	"codex_go/session"
 	"codex_go/turn"
@@ -17,7 +18,7 @@ import (
 // the markers is preserved.
 func TestMultiAgentRoleSnapshotMatchesRustFragmentHash(t *testing.T) {
 	configured := "Configured root guidance."
-	role, ok := resolveMultiAgentRoleInstructions(&configured, nil, "bundled", nil, false)
+	role, ok := resolveMultiAgentRoleInstructions(&configured, nil, "bundled", agent.VersionV2, nil, false)
 	if !ok {
 		t.Fatal("configured role was dropped")
 	}
@@ -30,13 +31,13 @@ func TestMultiAgentRoleSnapshotMatchesRustFragmentHash(t *testing.T) {
 	}
 
 	alreadyTagged := "<multi_agent_role>Tagged root guidance.</multi_agent_role>"
-	tagged, ok := resolveMultiAgentRoleInstructions(&alreadyTagged, nil, "bundled", nil, false)
+	tagged, ok := resolveMultiAgentRoleInstructions(&alreadyTagged, nil, "bundled", agent.VersionV2, nil, false)
 	if !ok || tagged.render() != alreadyTagged {
 		t.Fatalf("tagged configured role = %q (ok=%v), want it preserved verbatim", tagged.render(), ok)
 	}
 
 	catalog := "Catalog root guidance."
-	catalogRole, ok := resolveMultiAgentRoleInstructions(nil, &catalog, "bundled", nil, false)
+	catalogRole, ok := resolveMultiAgentRoleInstructions(nil, &catalog, "bundled", agent.VersionV2, nil, false)
 	if !ok {
 		t.Fatal("catalog role was dropped")
 	}
@@ -47,7 +48,7 @@ func TestMultiAgentRoleSnapshotMatchesRustFragmentHash(t *testing.T) {
 		t.Fatalf("catalog fingerprint = %q, want %q", got, want)
 	}
 
-	bundled, ok := resolveMultiAgentRoleInstructions(nil, nil, "Bundled root guidance.", nil, false)
+	bundled, ok := resolveMultiAgentRoleInstructions(nil, nil, "Bundled root guidance.", agent.VersionV2, nil, false)
 	if !ok || !strings.HasPrefix(bundled.render(), multiAgentRoleOpenMarker) || !strings.HasSuffix(bundled.render(), multiAgentRoleCloseMarker) {
 		t.Fatalf("bundled role = %#v, want marked text", bundled)
 	}

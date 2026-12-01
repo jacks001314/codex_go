@@ -484,6 +484,7 @@ func execMultiAgentV2UsageHint(req *Request, options *execMultiAgentTools) strin
 		RootUsageHintText:              options.rootHint,
 		SubagentUsageHintText:          options.subagentHint,
 		OmitBundledRole:                options.disableNativeTools,
+		Version:                        options.version,
 	})
 }
 

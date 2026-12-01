@@ -54,6 +54,17 @@ const (
 
 	MultiAgentV2ExplicitRequestOnlyModeHint = "Any earlier instruction enabling proactive multi-agent delegation no longer applies. Do not spawn sub-agents unless the user or applicable AGENTS.md/skill instructions explicitly ask for sub-agents, delegation, or parallel agent work."
 
+	// MultiAgentV3RootUsageHint and MultiAgentV3SubagentUsageHint are Rust
+	// #64750's V3 role bases (`ResolvedMultiAgentMessages::for_roles`): the V3
+	// tree has no followup_task, so the identity text names send_message as the
+	// way to give a worker more input.
+	MultiAgentV3RootUsageHint     = "You are `/root`. Use `spawn_agent` to delegate work. Use `send_message` to give a worker more input, including after it stops."
+	MultiAgentV3SubagentUsageHint = "You are a worker. Use `send_message` to communicate with your parent or other workers. A message to an idle worker resumes its conversation."
+
+	// MultiAgentV3SharedUsageHint replaces the V2 functions.exec guidance for a
+	// V3 tree (Rust #64750 keeps the shared-directory contract in one line).
+	MultiAgentV3SharedUsageHint = "Agents share the working directory and can see each other's edits."
+
 	MultiAgentV2ProactiveModeHint = "Proactive multi-agent delegation is active. Any earlier developer instruction requiring an explicit user request before spawning sub-agents no longer applies. This mode remains active until a later multi-agent mode developer message changes it. User requests override this hint.\n\nIf at any point you can parallelize work by delegating tasks to another agent (no matter if you are root or subagent), you should do so using collaboration tools if it could save time or improve quality."
 )
 
@@ -79,6 +90,26 @@ type MultiAgentV2UsageHintOptions struct {
 	// bundled and model-catalog role guidance is dropped and no usage hint is
 	// rendered, while explicitly configured role text still applies.
 	OmitBundledRole bool
+	// Version selects the role bases and shared guidance of the agent tree
+	// (Rust #64750 `ResolvedMultiAgentMessages::for_roles`). An empty value
+	// keeps the V2 text.
+	Version MultiAgentVersion
+}
+
+// MultiAgentRoleHints returns the bundled role base and the shared guidance that
+// belong to a multi-agent version (Rust `ResolvedMultiAgentMessages::for_roles`
+// plus the version-selected shared text in `MultiAgentRoleInstructions::body`).
+func MultiAgentRoleHints(version MultiAgentVersion, isSubagent bool) (base string, shared string) {
+	if version == VersionV3 {
+		if isSubagent {
+			return MultiAgentV3SubagentUsageHint, MultiAgentV3SharedUsageHint
+		}
+		return MultiAgentV3RootUsageHint, MultiAgentV3SharedUsageHint
+	}
+	if isSubagent {
+		return MultiAgentV2SubagentUsageHint, MultiAgentV2SharedUsageHint
+	}
+	return MultiAgentV2RootUsageHint, MultiAgentV2SharedUsageHint
 }
 
 // MultiAgentV2UsageHint composes the developer-instruction fragment shown to a
@@ -86,10 +117,9 @@ type MultiAgentV2UsageHintOptions struct {
 // identity (Rust's resolve_optional_prompt_text); the shared, wait_agent, and
 // concurrency fragments are appended to the defaults only.
 func MultiAgentV2UsageHint(options MultiAgentV2UsageHintOptions) string {
-	identity := MultiAgentV2RootUsageHint
+	identity, shared := MultiAgentRoleHints(options.Version, options.IsSubagent)
 	configured := false
 	if options.IsSubagent {
-		identity = MultiAgentV2SubagentUsageHint
 		if options.SubagentUsageHintText != nil {
 			identity = strings.TrimSpace(*options.SubagentUsageHintText)
 			configured = true
@@ -115,7 +145,14 @@ func MultiAgentV2UsageHint(options MultiAgentV2UsageHintOptions) string {
 	if options.OmitUpdatePlanInstructions && !configured {
 		identity = prompt.WithoutUpdatePlanInstructions(identity)
 	}
-	parts := []string{identity, MultiAgentV2SharedUsageHint}
+	// Rust composes `{base}\n{shared}\n{wait}{concurrency}` and the V2 bundled
+	// bases already end with a newline, so a V2 body separates the identity from
+	// the shared text with a blank line while V3 uses a single newline.
+	separator := "\n\n"
+	if options.Version == VersionV3 {
+		separator = "\n"
+	}
+	parts := []string{identity + separator + shared}
 	// Rust 92b83e226d (#37189): present wait_agent polling guidance in the
 	// developer instructions only when the tool is enabled.
 	if options.WaitAgentEnabled {

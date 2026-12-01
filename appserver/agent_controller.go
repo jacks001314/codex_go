@@ -1237,10 +1237,43 @@ func (c *runtimeAgentController) SendMessage(ctx context.Context, args *agent.Se
 		if err := c.router.requireSteerMailbox().Enqueue(&turn.SteerEnqueueParams{ThreadID: threadID, TurnID: active.ID, InputItems: []any{item}}); err != nil {
 			return err
 		}
-	} else {
-		c.router.enqueueRuntimeAgentMessage(threadID, item)
+		return nil
 	}
+	// Rust #64750 MessageDeliveryMode::WakeWorker: a V3 message wakes an idle
+	// non-root worker, so the delivery starts a turn in its existing
+	// conversation. The recorded delivery boundary carries trigger_turn=true
+	// while the model still sees ordinary MESSAGE mail, and a message to /root
+	// keeps the root's own wake policy. A waking delivery rides along with the
+	// mail already queued for the worker, so it is appended once by the wake.
+	if args.WakeWorker && path != "/root" {
+		c.startAgentWorkerWake(threadID, item)
+		return nil
+	}
+	c.router.enqueueRuntimeAgentMessage(threadID, item)
 	return nil
+}
+
+// startAgentWorkerWake starts the wake turn a V3 send_message owes an idle
+// worker (Rust #64750). Mail already queued for the worker rides along, the way
+// the follow-up task path delivers it, and this delivery's boundary is the
+// triggering one.
+func (c *runtimeAgentController) startAgentWorkerWake(threadID string, item map[string]any) {
+	if c == nil || c.router == nil {
+		return
+	}
+	queued := c.router.drainRuntimeAgentMessages(threadID)
+	params := turn.TurnStartParams{
+		ThreadID: threadID, CWD: c.cwd, ParentTurnID: c.parentTurnID, RootTurnID: c.rootTurnID,
+		TurnTrigger: c.turnTrigger, CoreCyberAccessProgram: c.cyberAccessProgram,
+		InitiatingAgentPath: c.scopePath, AdditionalInputItems: append(queued, item),
+	}
+	params.AgentCommunicationTriggerTurns = make([]bool, len(queued)+1)
+	params.AgentCommunicationTriggerTurns[len(queued)] = true
+	if _, err := c.router.handleTurnStart(requestWithInternalParams(MethodTurnStart, params)); err != nil {
+		c.router.enqueueRuntimeAgentMessage(threadID, item)
+		c.router.recordPendingAdmissionWake(threadID, err)
+		c.router.notifyRuntimeAgentActivity(c.rootID, fmt.Sprintf("Message to %s failed: %v", threadID, err))
+	}
 }
 
 func (c *runtimeAgentController) FollowupTask(ctx context.Context, args *agent.FollowupTaskArgs) error {
@@ -2481,15 +2514,21 @@ func (r *RuntimeRouter) inheritedMultiAgentRoleBodies(threadID string) []string 
 		return nil
 	}
 	omitUpdatePlan := !cfg.UpdatePlanEnabled()
+	// Rust #64750 resolves the inherited bodies through
+	// `ResolvedMultiAgentMessages::for_roles`, so a V3 fork drops the V3 base
+	// rather than the V2 one.
+	version := r.runtimeMultiAgentVersionForTurn(threadID, cfg, nil)
+	rootBundle, _ := agent.MultiAgentRoleHints(version, false)
+	subagentBundle, _ := agent.MultiAgentRoleHints(version, true)
 	bodies := make([]string, 0, 2)
 	for _, role := range []struct {
 		bundled    string
 		configured *string
 	}{
-		{agent.MultiAgentV2RootUsageHint, nilIfNilV2(v2, true)},
-		{agent.MultiAgentV2SubagentUsageHint, nilIfNilV2(v2, false)},
+		{rootBundle, nilIfNilV2(v2, true)},
+		{subagentBundle, nilIfNilV2(v2, false)},
 	} {
-		instructions, ok := resolveMultiAgentRoleInstructions(role.configured, nil, role.bundled, v2, omitUpdatePlan)
+		instructions, ok := resolveMultiAgentRoleInstructions(role.configured, nil, role.bundled, version, v2, omitUpdatePlan)
 		if !ok || strings.TrimSpace(instructions.Text) == "" {
 			continue
 		}
