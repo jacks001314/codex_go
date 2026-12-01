@@ -64,6 +64,13 @@ func TestStartsWithDecodesEncodedSegmentsLikeRust(t *testing.T) {
 		{"file:///workspace/pri%76ate/file", "file:///workspace/%70rivate", true},
 		{"file:///workspace/%ff/file", "file:///workspace/%FF", true},
 		{"file:///workspace/plugin/%5C..%5Coutside", "file:///workspace/plugin", true},
+		// Rust #65069: a candidate shorter than its base is not contained, and
+		// repeated or trailing separators keep segment boundaries.
+		{"file:///workspace", "file:///workspace/plugin", false},
+		{"file:///workspace//plugin/assets", "file:///workspace/plugin/", true},
+		// The whole path is checked for encoded separators, including a suffix
+		// beyond the matched prefix.
+		{"file:///workspace/plugin/%2Foutside", "file:///workspace/plugin", false},
 	} {
 		value, err := Parse(tc.value)
 		if err != nil {

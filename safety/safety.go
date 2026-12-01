@@ -471,31 +471,75 @@ func (c FileSystemPolicyContext) ResolvePath(path string) (*utils.PathURI, bool)
 	return resolved, true
 }
 
-// CanWritePath reports whether policy grants write access to target when its
-// writable roots are interpreted under the executor path convention. Mirrors
-// Rust #42391 `FileSystemSandboxPolicy::can_write_path(path, context)`.
-func (c FileSystemPolicyContext) CanWritePath(policy *FileSystemPolicy, target *utils.PathURI) bool {
-	if policy == nil || target == nil || c.CWD == nil {
+// FileSystemPolicyMatcher checks several targets against one filesystem policy.
+// It resolves the policy roots and the full-disk decision once, so checking N
+// paths does not repeat the same root work (Rust #65069's PathAccessMatcher).
+type FileSystemPolicyMatcher struct {
+	policy        *FileSystemPolicy
+	context       FileSystemPolicyContext
+	fullDiskWrite bool
+	roots         []*utils.PathURI
+	rootsResolved bool
+}
+
+// PrepareMatcher resolves policy roots lazily and may be reused for every
+// target checked against the same executor context.
+func (c FileSystemPolicyContext) PrepareMatcher(policy *FileSystemPolicy) *FileSystemPolicyMatcher {
+	return &FileSystemPolicyMatcher{
+		policy:        policy,
+		context:       c,
+		fullDiskWrite: policy != nil && policy.FullDiskWrite,
+	}
+}
+
+// CanWritePath reports whether the prepared policy grants write access to
+// target under the executor path convention.
+func (m *FileSystemPolicyMatcher) CanWritePath(target *utils.PathURI) bool {
+	if m == nil || m.policy == nil || target == nil || m.context.CWD == nil {
 		return false
 	}
-	if policy.FullDiskWrite {
+	if m.fullDiskWrite {
 		return true
 	}
-	for _, root := range policy.WritableRoots {
-		rootURI, err := c.CWD.Join(root)
-		if err != nil || rootURI == nil {
-			continue
-		}
-		if c.permitsWrite(rootURI, target) {
-			return true
-		}
-	}
-	for _, rootURI := range c.ExtraWritableRoots {
-		if c.permitsWrite(rootURI, target) {
+	for _, rootURI := range m.resolvedRoots() {
+		if m.context.permitsWrite(rootURI, target) {
 			return true
 		}
 	}
 	return false
+}
+
+func (m *FileSystemPolicyMatcher) resolvedRoots() []*utils.PathURI {
+	if m.rootsResolved {
+		return m.roots
+	}
+	m.rootsResolved = true
+	if m.policy == nil || m.context.CWD == nil {
+		return nil
+	}
+	roots := make([]*utils.PathURI, 0, len(m.policy.WritableRoots)+len(m.context.ExtraWritableRoots))
+	for _, root := range m.policy.WritableRoots {
+		rootURI, err := m.context.CWD.Join(root)
+		if err != nil || rootURI == nil {
+			continue
+		}
+		roots = append(roots, rootURI)
+	}
+	for _, rootURI := range m.context.ExtraWritableRoots {
+		if rootURI == nil {
+			continue
+		}
+		roots = append(roots, rootURI)
+	}
+	m.roots = roots
+	return roots
+}
+
+// CanWritePath reports whether policy grants write access to target when its
+// writable roots are interpreted under the executor path convention. Mirrors
+// Rust #42391 `FileSystemSandboxPolicy::can_write_path(path, context)`.
+func (c FileSystemPolicyContext) CanWritePath(policy *FileSystemPolicy, target *utils.PathURI) bool {
+	return c.PrepareMatcher(policy).CanWritePath(target)
 }
 
 // HasConfiguredWritableRoots mirrors Rust #42391
@@ -506,12 +550,13 @@ func (c FileSystemPolicyContext) HasConfiguredWritableRoots(policy *FileSystemPo
 	if policy == nil || policy.FullDiskWrite {
 		return false
 	}
+	matcher := c.PrepareMatcher(policy)
 	for _, root := range policy.WritableRoots {
 		rootURI, err := c.CWD.Join(root)
 		if err != nil || rootURI == nil {
 			continue
 		}
-		if c.CanWritePath(policy, rootURI) {
+		if matcher.CanWritePath(rootURI) {
 			return true
 		}
 	}
@@ -564,14 +609,15 @@ func WritePatchConstrainedToWritablePathsInContext(action *PatchAction, policy *
 	if policy.FullDiskWrite {
 		return true
 	}
+	matcher := context.PrepareMatcher(policy)
 	for _, change := range action.Changes {
 		target, ok := context.ResolvePath(change.Path)
-		if !ok || !context.CanWritePath(policy, target) {
+		if !ok || !matcher.CanWritePath(target) {
 			return false
 		}
 		if change.Kind == FileUpdate && change.MovePath != "" {
 			moveTarget, ok := context.ResolvePath(change.MovePath)
-			if !ok || !context.CanWritePath(policy, moveTarget) {
+			if !ok || !matcher.CanWritePath(moveTarget) {
 				return false
 			}
 		}

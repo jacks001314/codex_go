@@ -579,38 +579,85 @@ func (u *PathURI) StartsWith(base *PathURI) bool {
 	}
 	uConvention, uOK := u.InferConvention()
 	baseConvention, baseOK := base.InferConvention()
-	if uOK && baseOK && uConvention != baseConvention {
-		return false
-	}
-	segments := nonEmptySegments(u.segments())
-	baseSegments := nonEmptySegments(base.segments())
-	if len(baseSegments) > len(segments) {
+	if uOK != baseOK || (uOK && uConvention != baseConvention) {
 		return false
 	}
 	convention := uConvention
 	if !uOK {
 		convention = ConventionPosix
 	}
-	for i := range baseSegments {
-		decoded, err := url.PathUnescape(segments[i])
-		if err != nil {
+	segments, ok := pathURIContainmentSegments(u.url, convention)
+	if !ok {
+		return false
+	}
+	baseSegments, ok := pathURIContainmentSegments(base.url, convention)
+	if !ok {
+		return false
+	}
+	// Rust #65069 compares the prefix from iterators, so a candidate shorter
+	// than its base fails without decoding either side again.
+	for _, baseSegment := range baseSegments {
+		if len(segments) == 0 {
 			return false
 		}
-		if strings.Contains(decoded, "/") || (convention == ConventionWindows && strings.Contains(decoded, `\`)) {
-			return false
-		}
-		baseDecoded, err := url.PathUnescape(baseSegments[i])
-		if err != nil {
-			return false
-		}
-		if strings.Contains(baseDecoded, "/") || (convention == ConventionWindows && strings.Contains(baseDecoded, `\`)) {
-			return false
-		}
-		if decoded != baseDecoded && (convention != ConventionWindows || !strings.EqualFold(decoded, baseDecoded)) {
+		segment := segments[0]
+		segments = segments[1:]
+		if !pathURIPrefixSegmentEqual(segment, baseSegment, convention) {
 			return false
 		}
 	}
 	return true
+}
+
+// pathURIContainmentSegments returns the non-empty URI path segments of one
+// containment operand. Rust #65069 checks the whole encoded path for native
+// separators, including a suffix beyond the matched prefix, and decodes only
+// when the path carries escapes.
+func pathURIContainmentSegments(value *url.URL, convention PathConvention) ([]string, bool) {
+	if value == nil {
+		return nil, false
+	}
+	escaped := value.EscapedPath()
+	segments := nonEmptySegments(strings.Split(strings.TrimPrefix(escaped, "/"), "/"))
+	needsDecode := strings.ContainsRune(escaped, '%') || (convention == ConventionWindows && strings.ContainsRune(escaped, '\\'))
+	if needsDecode {
+		for _, segment := range segments {
+			decoded, err := url.PathUnescape(segment)
+			if err != nil {
+				return nil, false
+			}
+			if strings.ContainsRune(decoded, '/') || (convention == ConventionWindows && strings.ContainsRune(decoded, '\\')) {
+				return nil, false
+			}
+		}
+	}
+	return segments, true
+}
+
+// pathURIPrefixSegmentEqual compares one URI path segment. Plain POSIX
+// segments compare as bytes; only escaped segments need decoding.
+func pathURIPrefixSegmentEqual(segment string, baseSegment string, convention PathConvention) bool {
+	if segment == baseSegment {
+		return true
+	}
+	if convention == ConventionWindows && strings.EqualFold(segment, baseSegment) {
+		return true
+	}
+	if convention != ConventionWindows && !strings.ContainsRune(segment, '%') && !strings.ContainsRune(baseSegment, '%') {
+		return false
+	}
+	decoded, err := url.PathUnescape(segment)
+	if err != nil {
+		return false
+	}
+	baseDecoded, err := url.PathUnescape(baseSegment)
+	if err != nil {
+		return false
+	}
+	if convention == ConventionWindows {
+		return strings.EqualFold(decoded, baseDecoded)
+	}
+	return decoded == baseDecoded
 }
 
 func (u *PathURI) Join(nativePath string) (*PathURI, error) {
