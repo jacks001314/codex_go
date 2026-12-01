@@ -548,19 +548,20 @@ func TestStdioClientStderrCaptureIsScopedToProcess(t *testing.T) {
 
 func TestStdioClientIgnoresFailureFromSupersededProcess(t *testing.T) {
 	oldCommand := &exec.Cmd{}
-	currentCommand := &exec.Cmd{}
+	oldTransport := &stdioTransport{cmd: oldCommand}
+	currentTransport := &stdioTransport{cmd: &exec.Cmd{}}
 	stdin := &testWriteCloser{}
 	client := &stdioClient{
-		cmd:         currentCommand,
+		transport:   currentTransport,
 		stdin:       stdin,
 		started:     true,
 		initialized: true,
 		pending:     map[int64]*stdioPendingCall{},
 	}
 
-	client.failTransportFor(oldCommand, io.ErrUnexpectedEOF)
+	client.failTransportFor(oldTransport, io.ErrUnexpectedEOF)
 
-	if client.currentCommand() != currentCommand {
+	if client.currentTransport() != currentTransport {
 		t.Fatal("superseded process failure cleared the current command")
 	}
 	if client.stdin != stdin || !client.started || !client.initialized {
@@ -570,10 +571,11 @@ func TestStdioClientIgnoresFailureFromSupersededProcess(t *testing.T) {
 
 func TestStdioClientIgnoresFrameFromSupersededProcess(t *testing.T) {
 	oldCommand := &exec.Cmd{}
-	currentCommand := &exec.Cmd{}
+	oldTransport := &stdioTransport{cmd: oldCommand}
+	currentTransport := &stdioTransport{cmd: &exec.Cmd{}}
 	pending := &stdioPendingCall{ID: 7, Result: make(chan stdioCallResult, 1)}
 	client := &stdioClient{
-		cmd:          currentCommand,
+		transport:    currentTransport,
 		pending:      map[int64]*stdioPendingCall{7: pending},
 		pendingOrder: []int64{7},
 	}
@@ -586,7 +588,7 @@ func TestStdioClientIgnoresFrameFromSupersededProcess(t *testing.T) {
 		t.Fatalf("writeMCPFrame() error = %v", err)
 	}
 
-	client.readLoop(oldCommand, &input)
+	client.readLoop(oldTransport, &input)
 
 	select {
 	case result := <-pending.Result:

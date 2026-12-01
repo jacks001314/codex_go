@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -46,7 +47,7 @@ type stdioClient struct {
 	writeMu          sync.Mutex
 	closed           bool
 	config           *ServerConfig
-	cmd              *exec.Cmd
+	transport        *stdioTransport
 	process          *mcpStdioProcess
 	stdin            io.WriteCloser
 	reader           *bufio.Reader
@@ -105,6 +106,21 @@ type stdioClient struct {
 	// discovery handshake, so the catalog published on it belongs to the modern
 	// protocol generation (Rust #60037).
 	negotiatedModern bool
+}
+
+// stdioTransport is one live connection to a stdio-protocol server. cmd is nil
+// when a launcher hosts the server behind a Unix socket, in which case conn
+// carries the stdio wire protocol.
+type stdioTransport struct {
+	cmd  *exec.Cmd
+	conn net.Conn
+}
+
+func (t *stdioTransport) command() *exec.Cmd {
+	if t == nil {
+		return nil
+	}
+	return t.cmd
 }
 
 // toolCatalog returns the catalog owned by this connection, creating an empty
@@ -528,7 +544,7 @@ func (c *stdioClient) doRequest(ctx context.Context, options *stdioCallOptions, 
 		params = mcpParamsWithConnectionLease(params, leaseID)
 	}
 	params = mcpParamsWithProtocolMetadataForFeatures(params, c.protocolModeSnapshot(), c.clientFeatures())
-	cmd := c.currentCommand()
+	transport := c.currentTransport()
 	id := c.nextRequestID()
 	pending := &stdioPendingCall{
 		ID:      id,
@@ -545,7 +561,7 @@ func (c *stdioClient) doRequest(ctx context.Context, options *stdioCallOptions, 
 		"params":  params,
 	}); err != nil {
 		c.unregisterPending(id)
-		c.failTransportFor(cmd, err)
+		c.failTransportFor(transport, err)
 		return nil, err
 	}
 	select {
@@ -562,17 +578,17 @@ func (c *stdioClient) doRequest(ctx context.Context, options *stdioCallOptions, 
 		if c.isInitialized() {
 			// A ready (possibly shared) connection keeps serving other callers;
 			// only this request is cancelled (Rust #57196).
-			c.cancelRemoteRequest(cmd, id, ctx.Err())
+			c.cancelRemoteRequest(transport, id, ctx.Err())
 			return nil, ctx.Err()
 		}
-		c.failTransportFor(cmd, ctx.Err())
+		c.failTransportFor(transport, ctx.Err())
 		return nil, ctx.Err()
 	}
 }
 
 // cancelRemoteRequest asks the server to stop work for one request without
 // disturbing the connection. A failed write still tears the transport down.
-func (c *stdioClient) cancelRemoteRequest(owner *exec.Cmd, id int64, reason error) {
+func (c *stdioClient) cancelRemoteRequest(owner *stdioTransport, id int64, reason error) {
 	message := "cancelled"
 	if reason != nil {
 		message = reason.Error()
@@ -647,7 +663,7 @@ func (c *stdioClient) cancelPendingForLease(leaseID string) {
 		return
 	}
 	c.mu.Lock()
-	owner := c.cmd
+	owner := c.transport
 	order := append([]int64(nil), c.pendingOrder...)
 	released := make([]*stdioPendingCall, 0, len(order))
 	for _, id := range order {
@@ -687,7 +703,7 @@ func isMCPRemoteError(err error) bool {
 func (c *stdioClient) ensureInitialized(ctx context.Context, options *stdioCallOptions) error {
 	for {
 		c.mu.Lock()
-		if c.started && c.initialized && c.cmd != nil && c.stdin != nil && c.reader != nil {
+		if c.started && c.initialized && c.transport != nil && c.stdin != nil && c.reader != nil {
 			c.mu.Unlock()
 			return nil
 		}
@@ -800,6 +816,9 @@ func (c *stdioClient) startAndInitialize(ctx context.Context, options *stdioCall
 // framing limit is chosen by the launch policy, so a restarted legacy handshake
 // keeps the bounded framing of the original discovery attempt.
 func (c *stdioClient) startProcess(protocolMode MCPProtocolMode, launchEnv map[string]string, messageLimit int64) error {
+	if socket := c.config.parentMCPSocket; socket != nil {
+		return c.startParentSocket(socket, protocolMode, messageLimit)
+	}
 	// Rust create_env_for_mcp_server: a local stdio server receives only the
 	// default variables, the config's env_vars, the custom CA settings, and the
 	// explicit env overrides - never the whole parent environment.
@@ -835,7 +854,7 @@ func (c *stdioClient) startProcess(protocolMode MCPProtocolMode, launchEnv map[s
 		c.mu.Unlock()
 		return err
 	}
-	c.cmd = cmd
+	c.transport = &stdioTransport{cmd: cmd}
 	c.process = process
 	c.stdin = stdin
 	c.reader = bufio.NewReader(stdout)
@@ -854,7 +873,40 @@ func (c *stdioClient) startProcess(protocolMode MCPProtocolMode, launchEnv map[s
 	// Cancellation state belongs to one connection attempt (Rust #44238).
 	c.elicitationCancellations.reset()
 	c.mu.Unlock()
-	go c.readLoop(cmd, stdout)
+	go c.readLoop(c.transport, stdout)
+	return nil
+}
+
+// startParentSocket connects to a launcher-hosted server instead of spawning
+// the declared command. The stdio wire protocol runs over the socket, and the
+// declaration still governs policy because the client is built from it.
+func (c *stdioClient) startParentSocket(socket *parentSocket, protocolMode MCPProtocolMode, messageLimit int64) error {
+	conn, err := socket.connect()
+	if err != nil {
+		return err
+	}
+	transport := &stdioTransport{conn: conn}
+	c.mu.Lock()
+	c.transport = transport
+	c.process = nil
+	c.stdin = conn
+	c.reader = bufio.NewReader(conn)
+	c.stderr = nil
+	c.started = true
+	c.initialized = false
+	// A launcher connection is not a discoverable local helper launch.
+	c.negotiatedModern = false
+	c.startupInputReceived = false
+	c.capabilitiesMu.Lock()
+	c.serverCapabilities = nil
+	c.capabilitiesMu.Unlock()
+	c.protocolMode = protocolMode
+	c.messageLimit = messageLimit
+	c.pending = map[int64]*stdioPendingCall{}
+	c.pendingOrder = nil
+	c.elicitationCancellations.reset()
+	c.mu.Unlock()
+	go c.readLoop(transport, conn)
 	return nil
 }
 
@@ -982,10 +1034,10 @@ func (c *stdioClient) stopProcessForRestart() {
 	}
 	c.mu.Lock()
 	c.stopAuthChangeWatcherLocked()
-	cmd := c.cmd
+	transport := c.transport
 	process := c.process
 	stdin := c.stdin
-	c.cmd = nil
+	c.transport = nil
 	c.process = nil
 	c.stdin = nil
 	c.reader = nil
@@ -996,6 +1048,10 @@ func (c *stdioClient) stopProcessForRestart() {
 	if stdin != nil {
 		_ = stdin.Close()
 	}
+	if transport != nil && transport.conn != nil {
+		_ = transport.conn.Close()
+	}
+	cmd := transport.command()
 	if cmd != nil && cmd.Process != nil {
 		if process != nil {
 			process.terminate(cmd)
@@ -1189,37 +1245,37 @@ func (c *stdioClient) currentStderr() *stdioOutputBuffer {
 	return c.stderr
 }
 
-func (c *stdioClient) currentCommand() *exec.Cmd {
+func (c *stdioClient) currentTransport() *stdioTransport {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.cmd
+	return c.transport
 }
 
-func (c *stdioClient) isCurrentCommand(cmd *exec.Cmd) bool {
-	if c == nil || cmd == nil {
+func (c *stdioClient) isCurrentTransport(transport *stdioTransport) bool {
+	if c == nil || transport == nil {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.cmd == cmd
+	return c.transport == transport
 }
 
-func (c *stdioClient) readLoop(cmd *exec.Cmd, reader io.Reader) {
+func (c *stdioClient) readLoop(transport *stdioTransport, reader io.Reader) {
 	buffered := bufio.NewReader(reader)
 	for {
 		data, err := readMCPFrameWithLimit(buffered, c.messageLimitSnapshot())
 		if err != nil {
-			c.failTransportFor(cmd, err)
+			c.failTransportFor(transport, err)
 			return
 		}
-		if !c.isCurrentCommand(cmd) {
+		if !c.isCurrentTransport(transport) {
 			return
 		}
 		if err := c.handleReadFrame(data); err != nil {
-			c.failTransportFor(cmd, err)
+			c.failTransportFor(transport, err)
 			return
 		}
 	}
@@ -1305,7 +1361,7 @@ func (c *stdioClient) dispatchElicitationRequest(ctx context.Context, serverName
 		c.startupInputReceived = true
 		c.mu.Unlock()
 	}
-	cmd := c.currentCommand()
+	transport := c.currentTransport()
 	requestID := append(json.RawMessage(nil), id...)
 	go func() {
 		result := c.elicitationRequestResult(ctx, serverName, elicitation, method, requestID, params)
@@ -1314,7 +1370,7 @@ func (c *stdioClient) dispatchElicitationRequest(ctx context.Context, serverName
 			"id":      requestID,
 			"result":  result,
 		}); err != nil {
-			c.failTransportFor(cmd, err)
+			c.failTransportFor(transport, err)
 		}
 	}()
 }
@@ -1410,13 +1466,17 @@ func (c *stdioClient) closeLocked() error {
 	if c.stdin != nil {
 		_ = c.stdin.Close()
 	}
-	if c.cmd != nil && c.cmd.Process != nil {
+	if c.transport != nil && c.transport.conn != nil {
+		_ = c.transport.conn.Close()
+	}
+	cmd := c.transport.command()
+	if cmd != nil && cmd.Process != nil {
 		if c.process != nil {
-			c.process.terminate(c.cmd)
+			c.process.terminate(cmd)
 		} else {
-			_ = c.cmd.Process.Kill()
+			_ = cmd.Process.Kill()
 		}
-		waitErr = waitMCPStdioCommand(c.cmd)
+		waitErr = waitMCPStdioCommand(cmd)
 	}
 	if c.process != nil {
 		c.process.release()
@@ -1424,7 +1484,7 @@ func (c *stdioClient) closeLocked() error {
 	if message := strings.TrimSpace(stderr.String()); waitErr != nil && message != "" {
 		waitErr = fmt.Errorf("%w: %s", waitErr, message)
 	}
-	c.cmd = nil
+	c.transport = nil
 	c.process = nil
 	c.stdin = nil
 	c.reader = nil
@@ -1517,22 +1577,22 @@ func (c *stdioClient) pendingCallsLocked() []*stdioPendingCall {
 	return calls
 }
 
-func (c *stdioClient) failTransportFor(owner *exec.Cmd, err error) {
+func (c *stdioClient) failTransportFor(owner *stdioTransport, err error) {
 	if err == nil {
 		err = io.ErrUnexpectedEOF
 	}
 	c.mu.Lock()
-	if owner != nil && c.cmd != owner {
+	if owner != nil && c.transport != owner {
 		c.mu.Unlock()
 		return
 	}
 	pending := c.pendingCallsLocked()
 	c.pending = map[int64]*stdioPendingCall{}
 	c.pendingOrder = nil
-	cmd := c.cmd
+	transport := c.transport
 	process := c.process
 	stdin := c.stdin
-	c.cmd = nil
+	c.transport = nil
 	c.process = nil
 	c.stdin = nil
 	c.reader = nil
@@ -1548,6 +1608,10 @@ func (c *stdioClient) failTransportFor(owner *exec.Cmd, err error) {
 	if stdin != nil {
 		_ = stdin.Close()
 	}
+	if transport != nil && transport.conn != nil {
+		_ = transport.conn.Close()
+	}
+	cmd := transport.command()
 	if cmd != nil && cmd.Process != nil {
 		if process != nil {
 			process.terminate(cmd)

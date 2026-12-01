@@ -1051,6 +1051,11 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 			if strings.TrimSpace(config.CodexHome) == "" {
 				config.CodexHome = runtime.CodexHome
 			}
+			// Rust #64828: a launcher-hosted plugin server keeps its stdio
+			// declaration for policy but connects over the advertised socket.
+			if socket := launcherParentBindings().forRegistration(&registration, name, &config); socket != nil {
+				config.parentMCPSocket = socket
+			}
 			if registration.Config.Required {
 				service.required[key] = true
 			}

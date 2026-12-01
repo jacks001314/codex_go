@@ -123,7 +123,7 @@ func (c *stdioClient) startMCPAuthChangeWatcher() {
 	}
 	if err := c.sendMCPAuthChangeNotification(); err != nil {
 		// Rust fails startup when the initial notification cannot be sent.
-		c.failTransportFor(c.currentCommand(), err)
+		c.failTransportFor(c.currentTransport(), err)
 		return
 	}
 	done := make(chan struct{})
@@ -141,7 +141,7 @@ func (c *stdioClient) startMCPAuthChangeWatcher() {
 	c.authChangeStop = stop
 	c.mu.Unlock()
 
-	cmd := c.currentCommand()
+	transport := c.currentTransport()
 	go func() {
 		changed := c.authChanges.AuthChanged()
 		for {
@@ -156,7 +156,7 @@ func (c *stdioClient) startMCPAuthChangeWatcher() {
 			}
 			if err := c.sendMCPAuthChangeNotification(); err != nil {
 				// Rust closes the connection when a follow-up send fails.
-				c.failTransportFor(cmd, err)
+				c.failTransportFor(transport, err)
 				return
 			}
 			changed = c.authChanges.AuthChanged()

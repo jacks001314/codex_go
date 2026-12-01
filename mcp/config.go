@@ -160,6 +160,9 @@ type ServerConfig struct {
 	RequestAuthProvider *McpRequestAuthProvider `json:"-"`
 	RequestAuthSession  *McpRequestAuthSession  `json:"-"`
 	DisableRedirects    bool                    `json:"-"`
+	// parentMCPSocket is the launcher-provided endpoint for a local plugin
+	// stdio server (Rust #64828). Nil launches the declared command.
+	parentMCPSocket *parentSocket
 	// HTTPClient overrides the runtime's shared HTTP transport for this server.
 	// Executor-discovered HTTP MCP servers use a route-bound client so their
 	// requests originate from the selected executor.
