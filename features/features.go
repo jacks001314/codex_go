@@ -456,10 +456,10 @@ var Registry = []Spec{
 	// stable and enabled by default for eligible onboarding; users can still
 	// opt out with features.bedrock_setup_wizard = false.
 	{Key: "bedrock_setup_wizard", Stage: StageStable, DefaultEnabled: true},
-	// Rust #57857 (codex-rs/features/src/lib.rs): the Google Cloud Vertex AI
-	// setup wizard is stable but disabled by default; users opt in with
-	// features.gcp_setup_wizard = true.
-	{Key: "gcp_setup_wizard", Stage: StageStable, DefaultEnabled: false},
+	// Rust #64795 (codex-rs/features/src/lib.rs): the Google Cloud Vertex AI
+	// setup wizard is stable and enabled by default for eligible onboarding;
+	// users can still opt out with features.gcp_setup_wizard = false.
+	{Key: "gcp_setup_wizard", Stage: StageStable, DefaultEnabled: true},
 	// Rust #60027 (codex-rs/features/src/lib.rs): enables experimental MCP
 	// status line providers. Configured status lines and their picker previews
 	// always stay on the native renderer, so this flag no longer changes them.
@@ -588,10 +588,10 @@ var Registry = []Spec{
 	// is stable and on by default.
 	{Key: "retain_client_tool_outputs", Stage: StageStable, DefaultEnabled: true},
 	{Key: "subagent_default_context_limits", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust (codex-rs/features/src/lib.rs 2497eab251 #60009): the TUI sign-in
-	// wizard that creates and selects custom gateway providers. Stable and
-	// off by default, matching the Rust spec.
-	{Key: "gateway_setup_wizard", Stage: StageStable, DefaultEnabled: false},
+	// Rust #64791 (codex-rs/features/src/lib.rs): the TUI sign-in wizard that
+	// creates and selects custom gateway providers is stable and enabled by
+	// default; users can still opt out with features.gateway_setup_wizard = false.
+	{Key: "gateway_setup_wizard", Stage: StageStable, DefaultEnabled: true},
 }
 
 func preventIdleSleepStage() Stage {
