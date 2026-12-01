@@ -52,11 +52,16 @@ type remoteProjectTrustRead struct {
 	Status TrustStatus
 	// TrustLevel is the resolved saved decision ("trusted", "untrusted", or ""
 	// when the folder has none), mirroring Rust RemoteProjectTrust.trust_level.
-	TrustLevel  string
-	CWD         string
+	TrustLevel string
+	CWD        string
+	// TrustTarget is the path the consent prompt displays. On Windows a folded
+	// trust key can name the worktree instead of the checkout, so the display
+	// target keeps the Git root's original casing (Rust #64777).
 	TrustTarget string
-	Values      map[string]any
-	Layers      []config.Layer
+	// TrustKey is the selected key a decision is saved under.
+	TrustKey string
+	Values   map[string]any
+	Layers   []config.Layer
 }
 
 // remoteProjectTrustInputs is the pure resolution input, split from the
@@ -149,12 +154,14 @@ func resolveRemoteProjectTrust(in remoteProjectTrustInputs) (remoteProjectTrustR
 
 	local := in.Host == remoteTrustHostLocal
 	var projectRootKeys, gitRootKeys []string
+	gitRoot := ""
 	projectless := false
 	if local && len(projectLayers) == 0 && read.CWD != "" {
 		markers := projectRootMarkersForTrust(in.Values)
 		projectRootKeys = config.NormalizedProjectTrustKeys(config.FindProjectRoot(read.CWD, markers))
-		if gitRoot, ok := config.GitRootForTrust(read.CWD); ok {
-			gitRootKeys = config.NormalizedProjectTrustKeys(gitRoot)
+		if root, ok := config.GitRootForTrust(read.CWD); ok {
+			gitRoot = root
+			gitRootKeys = config.NormalizedProjectTrustKeys(root)
 		}
 		// Rust #46328: a folder is projectless only when neither the configured
 		// markers nor the defaults find a project root.
@@ -214,7 +221,24 @@ func resolveRemoteProjectTrust(in remoteProjectTrustInputs) (remoteProjectTrustR
 	if explicitlyUntrusted {
 		trustLevel = "untrusted"
 	}
-	read.TrustTarget = trustTarget
+	trustKey := trustTarget
+	// A folded trust key may name the worktree instead of the main checkout.
+	// Keep the original Git root for display and the selected key for
+	// persistence (Rust #64777).
+	displayTarget := trustTarget
+	if local && read.CWD != "" && trustPathsShareIdentity(trustTarget, read.CWD) {
+		if gitRoot == "" {
+			if root, ok := config.GitRootForTrust(read.CWD); ok {
+				gitRoot = root
+			}
+		}
+		if gitRoot != "" && trustPathsShareIdentity(gitRoot, read.CWD) &&
+			(gitRoot != strings.TrimSpace(read.CWD) || utils.PathsMatchAfterNormalization(read.CWD, trustTarget)) {
+			displayTarget = gitRoot
+		}
+	}
+	read.TrustTarget = displayTarget
+	read.TrustKey = trustKey
 	read.TrustLevel = trustLevel
 
 	projectLayerEnabled := false
@@ -485,6 +509,10 @@ func confirmAndPersistDirectoryTrust(ctx context.Context, client *remoteAppServe
 		confirm = defaultTrustConfirm
 	}
 	target := trustTargetForDecision(read.CWD, read.TrustTarget)
+	persistTarget := strings.TrimSpace(read.TrustKey)
+	if persistTarget == "" {
+		persistTarget = target
+	}
 	trusted, err := confirm(read.CWD, target)
 	if err != nil {
 		return TrustStatusUndecided, err
@@ -492,7 +520,7 @@ func confirmAndPersistDirectoryTrust(ctx context.Context, client *remoteAppServe
 	if !trusted {
 		return TrustStatusDeclined, nil
 	}
-	if err := persistRemoteProjectTrust(ctx, client, target, true); err != nil {
+	if err := persistRemoteProjectTrust(ctx, client, persistTarget, true); err != nil {
 		return TrustStatusUndecided, err
 	}
 	return TrustStatusTrusted, nil
@@ -640,6 +668,23 @@ func trustTargetForDecision(cwd string, trustTarget string) string {
 		target = strings.TrimSpace(cwd)
 	}
 	return target
+}
+
+// trustPathsShareIdentity reports whether two trust paths name the same
+// location, comparing parsed path identities before normalized text so a
+// Windows case-only spelling difference still matches (Rust PathUri equality).
+func trustPathsShareIdentity(left string, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == "" || right == "" {
+		return false
+	}
+	leftKey, leftOK := utils.PathIdentityKey(left)
+	rightKey, rightOK := utils.PathIdentityKey(right)
+	if leftOK && rightOK {
+		return leftKey == rightKey
+	}
+	return utils.PathsMatchAfterNormalization(left, right)
 }
 
 // defaultTrustConfirm renders a simple terminal trust prompt. The TUI renders
