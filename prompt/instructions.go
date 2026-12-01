@@ -409,7 +409,7 @@ type InstructionsSkillMetadata struct {
 	// skill's main prompt (Rust SkillResourceId::environment_id). It is empty
 	// for host, cloud, and custom authorities.
 	EnvironmentID string
-	Dependencies            []InstructionsSkillDependency
+	Dependencies  []InstructionsSkillDependency
 }
 
 type InstructionsSkillDependency struct {
@@ -449,14 +449,28 @@ type ExplicitSkillMentionOptions struct {
 	ConnectorSlugCounts map[string]int
 }
 
+// explicitSkillMentionChoice is one mention's candidate installation. A
+// specific choice came from a path that identified exactly one enabled
+// installation; a default choice came from a name-only or ambiguous mention.
+type explicitSkillMentionChoice struct {
+	skill    InstructionsSkillMetadata
+	specific bool
+}
+
+// CollectExplicitSkillMentions mirrors Rust #64805
+// (`codex-rs/ext/skills/src/selection.rs`). A path that uniquely identifies an
+// enabled installation takes precedence over name-only and ambiguous mentions
+// of the same skill, regardless of mention order. Ambiguous mentions and
+// name-only mentions still use the installation listed first, which is the
+// primary copy of a skill with several installations.
 func CollectExplicitSkillMentions(options *ExplicitSkillMentionOptions) []InstructionsSkillMetadata {
 	if options == nil || len(options.Inputs) == 0 || len(options.Skills) == 0 {
 		return nil
 	}
-	skillNameCounts := BuildInstructionsSkillNameCounts(options.Skills)
-	selected := make([]InstructionsSkillMetadata, 0)
-	seenNames := map[string]bool{}
-	seenPaths := map[string]bool{}
+	// Installations of one skill are not ambiguous with each other, so count
+	// distinct skills rather than catalog rows (Rust merges them into one entry).
+	skillNameCounts := explicitSkillMentionAmbiguityCounts(options.Skills)
+	choices := make([]explicitSkillMentionChoice, 0)
 	blockedPlainNames := map[string]bool{}
 
 	for i := range options.Inputs {
@@ -465,22 +479,7 @@ func CollectExplicitSkillMentions(options *ExplicitSkillMentionOptions) []Instru
 			continue
 		}
 		blockedPlainNames[input.Name] = true
-		paths := skillMentionPathIdentities(input.Path)
-		if len(paths) == 0 || skillMentionPathsSeen(paths, seenPaths) {
-			continue
-		}
-		for _, skill := range options.Skills {
-			if skillMentionPathSeen(skill, seenPaths) || !skillMatchesAnyIdentity(skill, paths) {
-				continue
-			}
-			selected = append(selected, skill)
-			markSkillMentionPaths(skill, seenPaths)
-			for _, path := range paths {
-				seenPaths[path] = true
-			}
-			seenNames[skill.Name] = true
-			break
-		}
+		choices = append(choices, explicitSkillChoicesForMention(options.Skills, skillMentionPathIdentities(input.Path))...)
 	}
 
 	for i := range options.Inputs {
@@ -492,21 +491,12 @@ func CollectExplicitSkillMentions(options *ExplicitSkillMentionOptions) []Instru
 		if mentions.isEmpty() {
 			continue
 		}
-		for _, skill := range options.Skills {
-			if skillMentionPathSeen(skill, seenPaths) {
-				continue
-			}
-			if skillMatchesAnyMentionPath(skill, mentions.skillPaths) {
-				selected = append(selected, skill)
-				markSkillMentionPaths(skill, seenPaths)
-				seenNames[skill.Name] = true
-			}
+		for identity := range mentions.skillPaths {
+			choices = append(choices, explicitSkillChoicesForMention(options.Skills, []string{identity})...)
 		}
-		for _, skill := range options.Skills {
-			if strings.TrimSpace(skill.Name) == "" || blockedPlainNames[skill.Name] || seenNames[skill.Name] {
-				continue
-			}
-			if skillMentionPathSeen(skill, seenPaths) {
+		for index := range options.Skills {
+			skill := options.Skills[index]
+			if strings.TrimSpace(skill.Name) == "" || blockedPlainNames[skill.Name] {
 				continue
 			}
 			if !mentions.plainNames[skill.Name] {
@@ -518,12 +508,117 @@ func CollectExplicitSkillMentions(options *ExplicitSkillMentionOptions) []Instru
 			if options.ConnectorSlugCounts[strings.ToLower(skill.Name)] != 0 {
 				continue
 			}
-			selected = append(selected, skill)
-			markSkillMentionPaths(skill, seenPaths)
-			seenNames[skill.Name] = true
+			choices = append(choices, explicitSkillMentionChoice{skill: skill})
+			break
 		}
 	}
+	return resolveExplicitSkillMentionChoices(choices)
+}
+
+// explicitSkillChoicesForMention resolves one mention path to candidate
+// installations. A path matching exactly one enabled installation is specific;
+// a shared path matches every installation and stays a default choice (Rust's
+// `select_by_path`).
+func explicitSkillChoicesForMention(skills []InstructionsSkillMetadata, identities []string) []explicitSkillMentionChoice {
+	paths := make([]string, 0, len(identities))
+	for _, identity := range identities {
+		if strings.TrimSpace(identity) != "" {
+			paths = append(paths, identity)
+		}
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	matches := make([]InstructionsSkillMetadata, 0, 1)
+	for _, skill := range skills {
+		if skillMatchesAnyIdentity(skill, paths) {
+			matches = append(matches, skill)
+		}
+	}
+	if len(matches) == 0 {
+		return nil
+	}
+	specific := len(matches) == 1
+	choices := make([]explicitSkillMentionChoice, 0, len(matches))
+	for _, skill := range matches {
+		choices = append(choices, explicitSkillMentionChoice{skill: skill, specific: specific})
+	}
+	return choices
+}
+
+// resolveExplicitSkillMentionChoices keeps a default mention only when no
+// mention selected a specific installation of the same skill, then emits each
+// installation at most once.
+func resolveExplicitSkillMentionChoices(choices []explicitSkillMentionChoice) []InstructionsSkillMetadata {
+	chosenSkills := map[string]bool{}
+	for _, choice := range choices {
+		if choice.specific {
+			chosenSkills[explicitSkillMentionGroupKey(choice.skill)] = true
+		}
+	}
+	seen := map[string]bool{}
+	nonSpecificGroups := map[string]bool{}
+	selected := make([]InstructionsSkillMetadata, 0, len(choices))
+	for _, choice := range choices {
+		if !choice.specific {
+			group := explicitSkillMentionGroupKey(choice.skill)
+			// A default mention resolves to one installation of the skill: the
+			// first copy in catalog order, which is the primary installation.
+			if chosenSkills[group] || nonSpecificGroups[group] {
+				continue
+			}
+			nonSpecificGroups[group] = true
+		}
+		key := explicitSkillMentionInstallationKey(choice.skill)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		selected = append(selected, choice.skill)
+	}
 	return selected
+}
+
+// explicitSkillMentionGroupKey groups the installations of one skill the way
+// Rust's catalog merges them: a remote plugin entry owns every local
+// installation of the same skill name. Standalone skills are their own group.
+func explicitSkillMentionGroupKey(skill InstructionsSkillMetadata) string {
+	remotePluginID := strings.TrimSpace(skill.RemotePluginID)
+	if remotePluginID != "" {
+		return "remote\x00" + remotePluginID + "\x00" + skill.Name
+	}
+	return explicitSkillMentionInstallationKey(skill)
+}
+
+// explicitSkillMentionInstallationKey names one installation: Rust's
+// `SkillCatalogEntryKey` (authority, package, environment). Metadata without a
+// catalog identity falls back to its document path.
+func explicitSkillMentionInstallationKey(skill InstructionsSkillMetadata) string {
+	authorityKind := strings.TrimSpace(skill.AuthorityKind)
+	authorityID := strings.TrimSpace(skill.AuthorityID)
+	packageID := strings.TrimSpace(skill.PackageID)
+	environmentID := strings.TrimSpace(skill.EnvironmentID)
+	if authorityKind == "" && packageID == "" && environmentID == "" {
+		packageID = skillPathIdentity(skill.Path)
+	}
+	return authorityKind + "\x00" + authorityID + "\x00" + packageID + "\x00" + environmentID
+}
+
+// explicitSkillMentionAmbiguityCounts counts the distinct skills that carry
+// each name. Several installations of one skill count once, matching the
+// merged catalog Rust builds before selecting mentions.
+func explicitSkillMentionAmbiguityCounts(skills []InstructionsSkillMetadata) map[string]int {
+	counts := make(map[string]int, len(skills))
+	seenGroups := make(map[string]bool, len(skills))
+	for _, skill := range skills {
+		group := explicitSkillMentionGroupKey(skill)
+		if seenGroups[group] {
+			continue
+		}
+		seenGroups[group] = true
+		counts[skill.Name]++
+	}
+	return counts
 }
 
 // skillMentionPaths returns the path identities that identify one skill.
@@ -533,6 +628,7 @@ func CollectExplicitSkillMentions(options *ExplicitSkillMentionOptions) []Instru
 func skillMentionPaths(skill InstructionsSkillMetadata) []string {
 	values := []string{
 		skillPathIdentity(skill.Path),
+		skillPathIdentity(skill.PackageID),
 		skillPathIdentity(skill.LocatorPath),
 	}
 	out := make([]string, 0, len(values))
@@ -569,47 +665,6 @@ func skillMatchesAnyIdentity(skill InstructionsSkillMetadata, identities []strin
 		}
 	}
 	return false
-}
-
-// skillMentionPathsSeen reports whether any candidate identity of one mention was
-// already consumed.
-func skillMentionPathsSeen(identities []string, seen map[string]bool) bool {
-	for _, identity := range identities {
-		if seen[identity] {
-			return true
-		}
-	}
-	return false
-}
-
-func skillMatchesAnyMentionPath(skill InstructionsSkillMetadata, paths map[string]bool) bool {
-	if len(paths) == 0 {
-		return false
-	}
-	for _, candidate := range skillMentionPaths(skill) {
-		if paths[candidate] {
-			return true
-		}
-	}
-	return false
-}
-
-func skillMentionPathSeen(skill InstructionsSkillMetadata, seen map[string]bool) bool {
-	if len(seen) == 0 {
-		return false
-	}
-	for _, candidate := range skillMentionPaths(skill) {
-		if seen[candidate] {
-			return true
-		}
-	}
-	return false
-}
-
-func markSkillMentionPaths(skill InstructionsSkillMetadata, seen map[string]bool) {
-	for _, candidate := range skillMentionPaths(skill) {
-		seen[candidate] = true
-	}
 }
 
 func DetectImplicitSkillInvocationForCommand(skills []InstructionsSkillMetadata, command string, workdir string) *InstructionsSkillMetadata {

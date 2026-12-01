@@ -418,6 +418,73 @@ func TestCollectExplicitSkillMentions(t *testing.T) {
 	}
 }
 
+// TestCollectExplicitSkillMentionsPrefersNamedInstallationLikeRust mirrors
+// Rust #64805 (`merge_catalog_tests.rs`): a path that uniquely identifies one
+// installation wins over an ambiguous link and a name-only mention of the same
+// skill, regardless of mention order.
+func TestCollectExplicitSkillMentionsPrefersNamedInstallationLikeRust(t *testing.T) {
+	sharedPath := "skill://work/matching/SKILL.md"
+	cloud := InstructionsSkillMetadata{
+		Name:           "deploy:work",
+		AuthorityKind:  "cloud",
+		AuthorityID:    "cloud",
+		PackageID:      "skill://cloud/work",
+		Path:           "skill://cloud/work/SKILL.md",
+		LocatorPath:    sharedPath,
+		RemotePluginID: "Plugin_123",
+		Contents:       "cloud body",
+	}
+	executor := InstructionsSkillMetadata{
+		Name:           "deploy:work",
+		AuthorityKind:  "executor",
+		AuthorityID:    "env-1",
+		PackageID:      "skill://work/matching",
+		Path:           sharedPath,
+		LocatorPath:    sharedPath,
+		EnvironmentID:  "env-1",
+		RemotePluginID: "Plugin_123",
+		Contents:       "executor body",
+	}
+	skills := []InstructionsSkillMetadata{cloud, executor}
+	ambiguous := "[$deploy:work](" + sharedPath + ")"
+	specific := "[$deploy:work](skill://work/matching) $deploy:work"
+
+	tests := []struct {
+		name   string
+		inputs []SkillMentionInput
+		want   string
+	}{
+		{name: "ambiguous path uses the primary copy", inputs: []SkillMentionInput{{Type: "text", Text: ambiguous}}, want: "cloud body"},
+		{name: "package link selects the executor copy", inputs: []SkillMentionInput{{Type: "text", Text: specific}}, want: "executor body"},
+		{name: "specific mention wins over an earlier ambiguous link", inputs: []SkillMentionInput{{Type: "text", Text: ambiguous + " " + specific}}, want: "executor body"},
+		{name: "name-only mention uses the primary copy", inputs: []SkillMentionInput{{Type: "text", Text: "$deploy:work"}}, want: "cloud body"},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			selected := CollectExplicitSkillMentions(&ExplicitSkillMentionOptions{Inputs: testCase.inputs, Skills: skills})
+			if len(selected) != 1 || selected[0].Contents != testCase.want {
+				t.Fatalf("CollectExplicitSkillMentions() = %#v, want %q", selected, testCase.want)
+			}
+		})
+	}
+
+	// Distinct executor environments can each be selected in the same turn.
+	secondExecutor := executor
+	secondExecutor.AuthorityID = "env-2"
+	secondExecutor.EnvironmentID = "env-2"
+	secondExecutor.PackageID = "skill://second/matching"
+	secondExecutor.Path = "skill://second/matching/SKILL.md"
+	secondExecutor.LocatorPath = "skill://second/matching/SKILL.md"
+	secondExecutor.Contents = "second executor body"
+	selected := CollectExplicitSkillMentions(&ExplicitSkillMentionOptions{
+		Inputs: []SkillMentionInput{{Type: "text", Text: "[$deploy:work](skill://work/matching) [$deploy:work](skill://second/matching)"}},
+		Skills: append(skills, secondExecutor),
+	})
+	if len(selected) != 2 || selected[0].Contents != "executor body" || selected[1].Contents != "second executor body" {
+		t.Fatalf("distinct executor installations = %#v", selected)
+	}
+}
+
 // TestCollectExplicitSkillMentionsMatchesWindowsPathIdentityLikeRust mirrors
 // Rust #51482 `collect_explicit_skill_mentions_matches_windows_path_identity`:
 // a linked mention resolves the same skill across Windows case and separator
