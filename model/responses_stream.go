@@ -657,6 +657,9 @@ func isResponsesConnectionFailure(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
@@ -675,12 +678,24 @@ func isResponsesConnectionFailure(err error) bool {
 				errors.Is(opErr.Err, syscall.ETIMEDOUT)
 		}
 	}
-	return errors.Is(err, syscall.ECONNREFUSED) ||
+	if errors.Is(err, syscall.ECONNREFUSED) ||
 		errors.Is(err, syscall.ECONNRESET) ||
 		errors.Is(err, syscall.EHOSTUNREACH) ||
 		errors.Is(err, syscall.ENETUNREACH) ||
 		errors.Is(err, syscall.ETIMEDOUT) ||
-		isTLSCertificateError(err)
+		isTLSCertificateError(err) {
+		return true
+	}
+	// A local Responses proxy may serialize a transport failure across a
+	// process boundary and return only its text. Preserve Rust's
+	// TransportError::Connection classification for the canonical Windows
+	// WSAECONNRESET message instead of spending the bounded stream budget and
+	// ending the turn. Keep this deliberately narrow so provider/application
+	// errors containing generic words such as "connection" do not retry
+	// forever.
+	message := strings.ToLower(err.Error())
+	return strings.Contains(message, "existing connection was forcibly closed by the remote host") &&
+		(strings.Contains(message, "wsasend") || strings.Contains(message, "wsarecv"))
 }
 
 func isTLSCertificateError(err error) bool {

@@ -88,6 +88,37 @@ func (s *cloudCatalogRefreshStore) dropThread(threadID string) {
 // mutex wait separate from catalog preparation and refresh work.
 const cloudCatalogRefreshAcquireLockSpanName = "cloud_catalog.refresh.acquire_lock"
 
+// Rust #64917 adds the step-level spans around the same lock: the wrapper that
+// acquires and prepares the catalogs for one model step, the preparation that
+// runs while the lock is held, the refresh work, and the contributor's cloud
+// catalog discovery.
+const (
+	cloudCatalogStepAcquireLockSpanName     = "cloud_catalog.step.acquire_lock"
+	cloudCatalogPrepareLockedSpanName       = "cloud_catalog.prepare_locked"
+	cloudCatalogRefreshSpanName             = "cloud_catalog.refresh"
+	cloudPluginsRefreshCloudCatalogSpanName = "plugins.cloud.refresh_cloud_catalog"
+)
+
+// cloudCatalogSpan opens one cloud-catalog span as a child of the span carried
+// by ctx, falling back to the router's request tracer when the caller has none.
+func (r *RuntimeRouter) cloudCatalogSpan(ctx context.Context, name string) *telemetry.Span {
+	if parent := telemetry.SpanFromContext(ctx); parent != nil {
+		return parent.StartChildSpan(name, nil)
+	}
+	if r != nil {
+		if tracer := r.requestTracer(); tracer != nil {
+			return tracer.StartSpan(name, nil)
+		}
+	}
+	return nil
+}
+
+func endTelemetrySpan(span *telemetry.Span) {
+	if span != nil {
+		span.End()
+	}
+}
+
 // lockCloudCatalogRefresh waits for the per-thread refresh mutex and records the
 // wait in the acquire_lock span, nesting under the caller's span when one is
 // carried by ctx, and marks `acquired` once the lock is held.
@@ -317,19 +348,30 @@ func (r *RuntimeRouter) refreshCloudPluginCatalogForStep(ctx context.Context, cf
 	// Leave the retry flag set while waiting for the lock so cancellation keeps
 	// the startup check for the next discovery.
 	state.queueMCPStartupRetry()
+	// Rust #64917: the step-level lock span covers the wait plus the preparation
+	// that runs while the lock is held; the preparation has its own child span.
+	stepSpan := r.cloudCatalogSpan(ctx, cloudCatalogStepAcquireLockSpanName)
 	r.lockCloudCatalogRefresh(ctx, state)
 	defer state.refreshMu.Unlock()
+	prepareSpan := r.cloudCatalogSpan(ctx, cloudCatalogPrepareLockedSpanName)
 	r.finishCloudCatalogStartup(threadID, state)
+	endTelemetrySpan(prepareSpan)
+	endTelemetrySpan(stepSpan)
 	if state.pluginCatalogComplete(scope) || state.pluginBackoffPending(scope) {
 		return
 	}
 	// Re-arm the check for this discovery. It must survive a cancellation that
 	// returns before the end-of-refresh check below.
 	state.queueMCPStartupRetry()
+	// Rust #64917 traces the refresh work and the contributor discovery it runs.
+	refreshSpan := r.cloudCatalogSpan(ctx, cloudCatalogRefreshSpanName)
+	discoverSpan := r.cloudCatalogSpan(ctx, cloudPluginsRefreshCloudCatalogSpanName)
 	catalog, err := plugin.ListPluginCatalog(ctx, r.services.PluginCatalogProvider, plugin.PluginListQuery{
 		ThreadID: strings.TrimSpace(threadID),
 		TurnID:   strings.TrimSpace(turnID),
 	})
+	endTelemetrySpan(discoverSpan)
+	defer endTelemetrySpan(refreshSpan)
 	if err != nil {
 		if cloudCatalogDiscoveryCanceled(err) {
 			// The pending flag survives for the next lock holder.

@@ -1122,24 +1122,42 @@ func PluginMetadataItems(detail pluginapi.PluginDetail) []SelectionItem {
 }
 
 func PluginDetailDescription(detail pluginapi.PluginDetail) (string, bool) {
-	if detail.Description != nil {
-		if value := strings.TrimSpace(*detail.Description); value != "" {
-			return value, true
-		}
+	// Rust #64891 (plugin_catalog.rs::plugin_detail_description) picks the first
+	// *present* source - the detail description, then the interface long
+	// description, then the short description - and trims it. A source that is
+	// present but blank yields no description, so the popup never borrows a
+	// fallback the plugin did not select for its detail page.
+	candidate := detail.Description
+	if candidate == nil && detail.Summary.Interface != nil {
+		candidate = detail.Summary.Interface.LongDescription
 	}
-	if detail.Summary.Interface != nil {
-		if detail.Summary.Interface.LongDescription != nil {
-			if value := strings.TrimSpace(*detail.Summary.Interface.LongDescription); value != "" {
-				return value, true
-			}
-		}
-		if detail.Summary.Interface.ShortDescription != nil {
-			if value := strings.TrimSpace(*detail.Summary.Interface.ShortDescription); value != "" {
-				return value, true
-			}
-		}
+	if candidate == nil && detail.Summary.Interface != nil {
+		candidate = detail.Summary.Interface.ShortDescription
 	}
-	return "", false
+	if candidate == nil {
+		return "", false
+	}
+	value := strings.TrimSpace(*candidate)
+	if value == "" {
+		return "", false
+	}
+	return value, true
+}
+
+// pluginDetailDescriptionLines splits a plugin description into the lines the
+// popup header renders. Rust #64891 keeps every author line break, normalizes
+// CRLF endings the way `str::lines` does, and drops blank or whitespace-only
+// lines so extra spacing cannot inflate the popup header.
+func pluginDetailDescriptionLines(description string) []string {
+	normalized := strings.ReplaceAll(description, "\r\n", "\n")
+	lines := make([]string, 0, strings.Count(normalized, "\n")+1)
+	for _, line := range strings.Split(normalized, "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		lines = append(lines, line)
+	}
+	return lines
 }
 
 func NewPluginDetailView(detail pluginapi.PluginDetail) SelectionView {
@@ -1156,7 +1174,9 @@ func NewPluginDetailView(detail pluginapi.PluginDetail) SelectionView {
 		header = append(header, "Data shared with this app is subject to the app's terms of service and privacy policy. Learn more: "+PluginCatalogAppsHelpURL)
 	}
 	if description, ok := PluginDetailDescription(detail); ok {
-		header = append(header, description)
+		// Rust #64891 renders each description line separately so the author's
+		// line breaks survive instead of being flattened into one popup line.
+		header = append(header, pluginDetailDescriptionLines(description)...)
 	}
 
 	items := []SelectionItem{{

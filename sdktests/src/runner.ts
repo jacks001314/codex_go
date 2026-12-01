@@ -69,7 +69,8 @@ export async function runParity(args: RunArgs): Promise<ParityRunResult> {
 
   const order = args.order ?? ["rust", "go"];
   try {
-    if (scenario.bwrapFixture) {
+    const bwrapFixturePath = scenario.bwrapFixture ? resolveBwrapFixture() : null;
+    if (bwrapFixturePath) {
       await assertMcpEndpointsReachable(sourceConfig, scenario.name);
     }
     for (const impl of order) {
@@ -97,10 +98,10 @@ export async function runParity(args: RunArgs): Promise<ParityRunResult> {
       if (scenario.localImageFixture) {
         cpSync(path.join(repoRoot, scenario.localImageFixture), path.join(workspace, "image.png"));
       }
-      if (scenario.bwrapFixture) {
+      if (bwrapFixturePath) {
         const bwrapTargetDir = path.join(tmpDir, impl, "test");
         mkdirSync(bwrapTargetDir, { recursive: true });
-        cpSync(path.resolve(repoRoot, "..", "test", "bwrap"), path.join(bwrapTargetDir, "bwrap"));
+        cpSync(bwrapFixturePath, path.join(bwrapTargetDir, "bwrap"));
       }
       let additionalDirectories: string[] | undefined;
       if (scenario.additionalDirectoryMode === "fixture") {
@@ -175,9 +176,18 @@ export async function runParity(args: RunArgs): Promise<ParityRunResult> {
 }
 
 async function assertMcpEndpointsReachable(configPath: string, scenarioName: string): Promise<void> {
-  if (!existsSync(configPath)) return;
+  if (!existsSync(configPath)) {
+    throw new ScenarioPreflightError(
+      `MCP scenario ${scenarioName} needs a Codex config with [mcp_servers.*]; ${configPath} does not exist`,
+    );
+  }
   const text = readFileSync(configPath, "utf8");
   const servers = parseMcpServerUrls(text);
+  if (servers.length === 0) {
+    throw new ScenarioPreflightError(
+      `MCP scenario ${scenarioName} found no enabled [mcp_servers.*] URL in ${configPath}`,
+    );
+  }
   const failures: string[] = [];
   for (const { name, url } of servers) {
     try {
@@ -208,7 +218,7 @@ async function assertMcpEndpointsReachable(configPath: string, scenarioName: str
     }
   }
   if (failures.length > 0) {
-    throw new Error(`MCP server preflight failed for ${scenarioName}: ${failures.join("; ")}`);
+    throw new ScenarioPreflightError(`MCP server preflight failed for ${scenarioName}: ${failures.join("; ")}`);
   }
 }
 
@@ -330,6 +340,26 @@ export class HarnessAbortError extends Error {
     super(message);
     this.name = "HarnessAbortError";
   }
+}
+
+export class ScenarioPreflightError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScenarioPreflightError";
+  }
+}
+
+export function resolveBwrapFixture(overridePath = process.env.SDKTESTS_BWRAP_FIXTURE): string {
+  const candidates = overridePath
+    ? [path.resolve(overridePath)]
+    : [path.join("test", "bwrap"), "bwrap"].map((relative) => path.resolve(repoRoot, "..", relative));
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new ScenarioPreflightError(
+    `bwrap ELF fixture not found; looked for ${candidates.join(", ")}. ` +
+      "Place the prebuilt fixture at the first candidate path or set SDKTESTS_BWRAP_FIXTURE.",
+  );
 }
 
 function throwIfAborted(signal?: AbortSignal): void {

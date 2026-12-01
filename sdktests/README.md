@@ -17,6 +17,12 @@ scenarios. The release build script emits both binaries into the same directory:
 Passing a standalone `codex-go.exe` without `codex-code-mode-host.exe` beside it
 causes Code Mode to fail closed and invalidates tool/resume results.
 
+The Rust binary needs the same treatment: `codex.exe` resolves
+`codex-code-mode-host.exe` next to itself, and a host built from a different
+revision fails at the gRPC handshake ("code-mode host transport failed"). Point
+`--rust` at a bundle that ships both binaries, for example
+`~/.codex/packages/app-server-daemon/releases/<version>-x86_64-pc-windows-msvc/bin/codex.exe`.
+
 Run a minimal live smoke:
 
 ```powershell
@@ -159,6 +165,12 @@ resolves from the fixture workspace). The three scenarios are
 They require the local MCP servers to be reachable; the runner pre-flights
 the `[mcp_servers.*]` URLs from the user config before spending model calls
 and fails fast as an infrastructure failure when a server is down.
+
+The prebuilt ELF fixture is resolved from `<repo>/../test/bwrap` and then
+`<repo>/../bwrap`; set `SDKTESTS_BWRAP_FIXTURE` to point at a copy elsewhere.
+A scenario whose fixture or MCP configuration is missing is recorded as an
+incomplete scenario with that reason, and the rest of the matrix keeps running
+instead of aborting the suite.
 
 ```powershell
 npm --prefix sdktests run test:parity -- --scenario mcp-list-funcs-ida --rust <rust-codex> --go <go-codex.exe> --sdk D:\qax\reagent\dev\git\codex\sdk\typescript

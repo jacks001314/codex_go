@@ -16,6 +16,7 @@ import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { infraRetryDelay, runCLI, type RunCLIOptions, type RunProcessCLIOptions } from "./cli.ts";
 import { HarnessAbortError } from "./runner.ts";
+import { buildSuiteIdentity, createSuiteSummary } from "./suite.ts";
 import { isProcessAlive, waitForProcessExit } from "./process_tree.ts";
 import { readLockOwner } from "./live_lock.ts";
 import { sdktestsRoot } from "./util.ts";
@@ -163,6 +164,41 @@ test("CLI abort cleans the process tree, releases the lock, and resumes an inter
   } finally {
     restoreEnvironment("SDKTESTS_FAKE_MODE_FILE", previousMode);
     restoreEnvironment("SDKTESTS_FAKE_PID_FILE", previousPIDFile);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("suite records a scenario preflight failure without aborting the rest of the matrix", { timeout: 60000 }, async () => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "sdktests-preflight-"));
+  const fixture = createFixture(root);
+  const previousBwrap = process.env.SDKTESTS_BWRAP_FIXTURE;
+  process.env.SDKTESTS_BWRAP_FIXTURE = path.join(root, "missing-bwrap");
+  try {
+    const suiteDir = path.join(fixture.artifactsRoot, "suites", "manual-preflight-suite");
+    createSuiteSummary({
+      suiteDir,
+      identity: buildSuiteIdentity({
+        rustPath: process.execPath,
+        goPath: process.execPath,
+        sdkPath: fixture.sdkPath,
+      }),
+      order: ["rust", "go"],
+      scenarioNames: ["mcp-list-funcs-generic", "persistent-resume"],
+    });
+    const exitCode = await runCLI({
+      ...fixture.runOptions,
+      args: parityResumeArgs(fixture.sdkPath, suiteDir),
+      signal: new AbortController().signal,
+    });
+    assert.equal(exitCode, 2);
+    const summary = readJSON<any>(path.join(suiteDir, "suite-summary.json"));
+    assert.equal(summary.status, "completed");
+    assert.equal(summary.scenarios[0].name, "mcp-list-funcs-generic");
+    assert.equal(summary.scenarios[0].status, "incomplete");
+    assert.match(summary.scenarios[0].error, /bwrap/);
+    assert.equal(summary.scenarios[1].status, "completed");
+  } finally {
+    restoreEnvironment("SDKTESTS_BWRAP_FIXTURE", previousBwrap);
     rmSync(root, { recursive: true, force: true });
   }
 });

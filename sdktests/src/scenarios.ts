@@ -1083,7 +1083,7 @@ export const scenarios: Scenario[] = [
   },
   {
     name: "resume-concurrent-nonoverlap",
-    description: "Runs two simultaneous SDK resume calls against one persisted thread and applies non-overlapping patches.",
+    description: "Runs two simultaneous SDK resume calls against one persisted thread and verifies the second writer is rejected.",
     timeoutMs: 180000,
     concurrentResumeAfterFirstTurn: true,
     threadOptions: { sandboxMode: "danger-full-access", skipGitRepoCheck: true, approvalPolicy: "never", networkAccessEnabled: false, webSearchMode: "disabled" },
@@ -1092,11 +1092,14 @@ export const scenarios: Scenario[] = [
       { prompt: "Resume branch A. Use apply_patch exactly once to add branch-a.txt containing exactly A_OK. Do not touch other files or run commands. Reply exactly CONCURRENT_A_OK.", resume: true },
       { prompt: "Resume branch B. Use apply_patch exactly once to add branch-b.txt containing exactly B_OK. Do not touch other files or run commands. Reply exactly CONCURRENT_B_OK.", resume: true },
     ],
-    expected: { terminal: "turn.completed", minAgentMessages: 3, requireUsage: true, expectedTurns: 3,
-      exactAgentMessages: ["CONCURRENT_ROOT_OK", "CONCURRENT_A_OK", "CONCURRENT_B_OK"], requiredCompletedItemTypes: ["file_change", "agent_message"],
-      fileChanges: [{ status: "completed" }, { status: "completed" }], requireStableThreadId: true,
-      eventSequenceComparison: "semantic-tools", agentMessageComparison: "final-per-turn", workspaceMutation: "required",
-      workspaceRequiredPaths: ["branch-a.txt", "branch-b.txt"], compareWorkspacePaths: ["branch-a.txt", "branch-b.txt"] },
+    expected: { terminal: "turn.completed", minAgentMessages: 3, requireUsage: true, expectedTurns: 2,
+      // Rust holds the thread writer for the whole live session, so the second
+      // concurrent resume fails with "already has an active writer" and only the
+      // first branch reaches the workspace.
+      outcome: "failure", errorPattern: "already has an active writer", mismatchClassification: "go-bug",
+      minAgentMessages: 2, requiredCompletedItemTypes: ["agent_message"],
+      requireStableThreadId: true, eventSequenceComparison: "semantic-tools",
+      agentMessageComparison: "final-per-turn", workspaceMutation: "allowed" },
   },
   {
     name: "resume-long-context-tools",
@@ -1525,7 +1528,11 @@ export const scenarios: Scenario[] = [
     expected: {
       terminal: "turn.completed", minAgentMessages: 1, requireUsage: true, expectedTurns: 1,
       exactAgentMessages: ["MIXED_OUTPUT_OK"], requiredCompletedItemTypes: ["command_execution", "agent_message"],
-      commandExecutions: [{ status: "completed", exitCode: 0, output: "SDK_STDOUT\nSDK_STDERR" }],
+      // Windows merges the two streams through PowerShell, which emits the
+      // redirected stderr line before stdout. Both implementations therefore
+      // agree on content but not on interleaving, so the contract is that both
+      // markers survive aggregation in either order.
+      commandExecutions: [{ status: "completed", exitCode: 0, outputPattern: "SDK_STDOUT[\\s\\S]*SDK_STDERR|SDK_STDERR[\\s\\S]*SDK_STDOUT" }],
       workspaceMutation: "none",
     },
   },
@@ -1938,7 +1945,10 @@ export const scenarios: Scenario[] = [
         {
           status: "failed",
           exitCode: 1,
-          outputPattern: "GetContentWriterUnauthorizedAccessError",
+          // The read-only sandbox denies the write at the filesystem layer, so
+          // PowerShell reports its own unauthorized-access error rather than a
+          // Codex-generated message.
+          outputPattern: "Access to the path [^\\n]* is denied",
         },
       ],
       commandOutputComparison: "status-exit-code",

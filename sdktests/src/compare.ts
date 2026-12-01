@@ -40,8 +40,8 @@ export function compareArtifact(artifactDir: string): CompareResult {
     checkLifecycle("go", go, expectedTurns, expectsFailure),
     checkEventTypeSequence(rust, go, expected.eventSequenceComparison),
     checkItemTypeSequence(rust, go, expected.eventSequenceComparison),
-    checkAgentMessage("rust", rust, expectsFailure),
-    checkAgentMessage("go", go, expectsFailure),
+    checkAgentMessage("rust", rust, expectsFailure, expectedTurns),
+    checkAgentMessage("go", go, expectsFailure, expectedTurns),
     checkExpectedAgentMessages("rust", rust, expected.exactAgentMessages ?? legacyExactMessages(expected), expected.agentMessageComparison),
     checkExpectedAgentMessages("go", go, expected.exactAgentMessages ?? legacyExactMessages(expected), expected.agentMessageComparison),
     checkStructuredAgentMessages("rust", rust, expected.structuredAgentMessages),
@@ -105,8 +105,6 @@ export function compareArtifact(artifactDir: string): CompareResult {
     checkRequiredRolloutItemTypes("go", go, expected.requiredRolloutItemTypes),
     checkRequireRolloutCompaction("rust", rust, expected.requireRolloutCompaction),
     checkRequireRolloutCompaction("go", go, expected.requireRolloutCompaction),
-    checkCompactionWarning("rust", rust, expected.requireRolloutCompaction),
-    checkCompactionWarning("go", go, expected.requireRolloutCompaction),
     checkWorkspaceSideEffects(rust, go, expected.compareWorkspacePaths),
   ];
   const firstFailure = checks.find((check) => !check.ok);
@@ -176,8 +174,11 @@ function classifyResult(input: {
   return input.parityFailure ? "go-bug" : "model-nondeterminism";
 }
 
-function parseMismatchClassification(value: unknown): "sdk-assumption" | "platform-difference" | undefined {
-  return value === "sdk-assumption" || value === "platform-difference" ? value : undefined;
+function parseMismatchClassification(
+  value: unknown,
+): "sdk-assumption" | "platform-difference" | "go-bug" | undefined {
+  if (value === "sdk-assumption" || value === "platform-difference" || value === "go-bug") return value;
+  return undefined;
 }
 
 function hasSymmetricImplementationFailure(checks: { name: string; ok: boolean }[]): boolean {
@@ -230,8 +231,15 @@ function isBackendInfrastructureError(error: string): boolean {
 function checkLifecycle(label: string, recording: any, expectedTurns: number, expectsFailure: boolean) {
   const types = eventTypes(recording);
   if (expectsFailure) {
-    const completed = types.includes("turn.completed");
-    return { name: `${label}: failure lifecycle`, ok: !completed, detail: completed ? `${label} unexpectedly completed a turn` : undefined };
+    // `expectedTurns` states how many turns finish before the run itself fails,
+    // so an expected failure can still have completed work ahead of it.
+    const completed = types.filter((type) => type === "turn.completed").length;
+    const ok = completed === expectedTurns;
+    return {
+      name: `${label}: failure lifecycle`,
+      ok,
+      detail: ok ? undefined : `${label} completed ${completed} turns, expected ${expectedTurns} before the failure`,
+    };
   }
   const count = (type: string) => types.filter((value) => value === type).length;
   const ok =
@@ -243,11 +251,12 @@ function checkLifecycle(label: string, recording: any, expectedTurns: number, ex
   return { name: `${label}: lifecycle`, ok, detail: ok ? undefined : `${label} events: ${types.join(" -> ")}` };
 }
 
-function checkAgentMessage(label: string, recording: any, expectsFailure: boolean) {
-  if (expectsFailure) {
-    return { name: `${label}: agent message`, ok: agentMessages(recording).length === 0, detail: "expected failure must not produce an agent message" };
-  }
+function checkAgentMessage(label: string, recording: any, expectsFailure: boolean, expectedTurns: number) {
   const messages = agentMessages(recording);
+  if (expectsFailure && expectedTurns === 0) {
+    const ok = messages.length === 0;
+    return { name: `${label}: agent message`, ok, detail: ok ? undefined : "expected failure must not produce an agent message" };
+  }
   const ok = messages.some((text) => text.trim().length > 0);
   return { name: `${label}: agent message`, ok, detail: ok ? undefined : `${label} has no completed agent_message text` };
 }
@@ -1126,22 +1135,10 @@ function checkRequireRolloutCompaction(label: string, recording: any, required: 
   };
 }
 
-function checkCompactionWarning(label: string, recording: any, required: unknown) {
-  if (!required) {
-    return { name: `${label}: compaction warning item`, ok: true, detail: "scenario has no compaction-warning contract" };
-  }
-  const count = (recording.events ?? []).filter((event: any) =>
-    event?.type === "item.completed" &&
-    event?.item?.type === "error" &&
-    String(event?.item?.message ?? "").includes("Heads up: Long threads"),
-  ).length;
-  return {
-    name: `${label}: compaction warning item`,
-    ok: count >= 1,
-    detail: count >= 1 ? undefined : `${label} emitted ${count} compaction warning error items`,
-  };
-}
-
+// Both implementations stopped surfacing the legacy "Heads up: Long threads"
+// warning item, so the contract for a compacted session is the rollout
+// `compacted` marker alone. The filter stays because an older baseline may
+// still emit the warning, and its position is not part of the contract.
 function withoutCompactionWarning(recording: any): any[] {
   return (recording.events ?? []).filter((event: any) =>
     !(event?.type === "item.completed" &&

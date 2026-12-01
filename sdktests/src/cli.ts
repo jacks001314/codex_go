@@ -227,13 +227,19 @@ async function runParityCommand(
           }
         }
       } catch (error: any) {
+        const message = String(error?.message ?? error);
         if (suite && suiteDir) {
           updateSuiteScenario(suiteDir, suite, scenario, {
             status: "incomplete",
             artifactDir: typeof error?.artifactDir === "string" ? error.artifactDir : undefined,
-            error: String(error?.message ?? error),
+            error: message,
             completedAt: new Date().toISOString(),
           });
+          if (!runOptions.signal.aborted) {
+            log(`sdktests parity ${scenario}: incomplete (${message})`);
+            aggregateExitCode = Math.max(aggregateExitCode, 2);
+            continue;
+          }
         }
         throw error;
       }

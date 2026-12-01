@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ func TestIsResponsesConnectionFailureClassifiesTransportErrors(t *testing.T) {
 		{"no route", &net.OpError{Op: "dial", Err: syscall.EHOSTUNREACH}, true},
 		{"timeout", &net.OpError{Op: "dial", Err: syscall.ETIMEDOUT}, true},
 		{"read reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},
+		{"windows proxy readfrom reset", &url.Error{Op: "Post", URL: "http://127.0.0.1:40001/v1/responses", Err: &net.OpError{Op: "readfrom", Net: "tcp", Source: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12441}, Addr: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40001}, Err: &os.SyscallError{Syscall: "wsasend", Err: syscall.ECONNRESET}}}, true},
+		{"serialized windows reset", errors.New(`Post "http://127.0.0.1:40001/v1/responses": readfrom tcp 127.0.0.1:12441->127.0.0.1:40001: wsasend: An existing connection was forcibly closed by the remote host.`), true},
 		{"plain refused", syscall.ECONNREFUSED, true},
 		{"http status error", errors.New("500"), false},
 		{"context canceled", context.Canceled, false},
@@ -79,6 +82,63 @@ func TestRunStreamingConnectionFailureKeepsRetryingWithoutBudget(t *testing.T) {
 	}
 	if !reconnecting {
 		t.Fatalf("retry events = %+v, want a Reconnecting event", retryEvents)
+	}
+}
+
+// TestRunStreamingWindowsProxyResetReconnectsLikeRust freezes the Windows
+// loopback-proxy failure reported by net/http when the proxy resets a POST
+// while the request is being written. It must reach the unbounded sampling
+// reconnect lane instead of terminating the turn after the request retries.
+func TestRunStreamingWindowsProxyResetReconnectsLikeRust(t *testing.T) {
+	preempt := make(chan struct{})
+	var attempts int
+	var reconnects int
+	runner := &ResponsesAgentRunner{
+		Provider: &APIProvider{
+			Name:              "OpenAI",
+			RequestMaxRetries: 0,
+			StreamMaxRetries:  1,
+		},
+		HTTPClient: connectionRetryHTTPDoer(func(*http.Request) (*http.Response, error) {
+			attempts++
+			return nil, windowsProxyResetError()
+		}),
+		StreamHandler: func(event *ResponsesStreamEvent) {
+			if event.Kind != ResponsesStreamEventRetrying || event.RetryStatus != "connection_failed" {
+				return
+			}
+			reconnects++
+			close(preempt)
+		},
+	}
+
+	response, err := runner.runStreaming(context.Background(), &AgentRequest{
+		ThreadID: "thread-windows-reset",
+		TurnID:   "turn-windows-reset",
+		Preempt:  preempt,
+	}, &responsesAgentRequest{Stream: true})
+	if err != nil {
+		t.Fatalf("runStreaming() error = %v, want reconnect recovery", err)
+	}
+	if response == nil || !response.Preempted {
+		t.Fatalf("response = %#v, want the test preemption to stop reconnecting", response)
+	}
+	if attempts != 1 || reconnects != 1 {
+		t.Fatalf("attempts = %d, reconnects = %d, want 1 and 1", attempts, reconnects)
+	}
+}
+
+func windowsProxyResetError() error {
+	return &url.Error{
+		Op:  "Post",
+		URL: "http://127.0.0.1:40001/v1/responses",
+		Err: &net.OpError{
+			Op:     "readfrom",
+			Net:    "tcp",
+			Source: &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 12441},
+			Addr:   &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 40001},
+			Err:    &os.SyscallError{Syscall: "wsasend", Err: syscall.ECONNRESET},
+		},
 	}
 }
 

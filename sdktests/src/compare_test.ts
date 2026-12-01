@@ -68,7 +68,7 @@ test("compareArtifact accepts paired command and one final message", () => {
   }
 });
 
-test("compareArtifact enforces both rollout compaction and warning contracts", () => {
+test("compareArtifact requires the rollout compaction marker and tolerates the legacy warning item", () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "sdktests-compare-"));
   try {
     const events = [
@@ -92,7 +92,6 @@ test("compareArtifact enforces both rollout compaction and warning contracts", (
     let result = compareArtifact(root);
     assert.equal(result.status, "pass");
     assert.equal(result.checks.find((check) => check.name === "rust: rollout compaction marker")?.ok, true);
-    assert.equal(result.checks.find((check) => check.name === "rust: compaction warning item")?.ok, true);
 
     const missingMarker = { ...recordingWithCompaction, rolloutJsonl: "" };
     writeArtifact(root, missingMarker, missingMarker, undefined, {
@@ -106,12 +105,12 @@ test("compareArtifact enforces both rollout compaction and warning contracts", (
     assert.equal(result.status, "behavior_mismatch");
     assert.equal(result.checks.find((check) => check.name === "rust: rollout compaction marker")?.ok, false);
 
-    const missingWarning = {
+    const withoutWarning = {
       ...recordingWithCompaction,
       events: events.filter((entry) => !String(entry.item?.message ?? "").includes("Heads up: Long threads")),
       turns: [{ index: 0, events: events.filter((entry) => !String(entry.item?.message ?? "").includes("Heads up: Long threads")) }],
     };
-    writeArtifact(root, missingWarning, missingWarning, undefined, {
+    writeArtifact(root, withoutWarning, withoutWarning, undefined, {
       exactAgentMessages: ["COMPACTION_OK"],
       requireRolloutCompaction: true,
       requireStartedCompletedPairs: [],
@@ -119,8 +118,8 @@ test("compareArtifact enforces both rollout compaction and warning contracts", (
       forbidEmptyCommandExecutions: false,
     });
     result = compareArtifact(root);
-    assert.equal(result.status, "behavior_mismatch");
-    assert.equal(result.checks.find((check) => check.name === "rust: compaction warning item")?.ok, false);
+    assert.equal(result.status, "pass");
+    assert.equal(result.checks.find((check) => check.name === "rust: rollout compaction marker")?.ok, true);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
