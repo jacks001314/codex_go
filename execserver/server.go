@@ -128,6 +128,12 @@ const FileReadChunkSize = fileReadChunkSize
 
 var execServerExitedProcessRetention = 30 * time.Second
 
+// execServerExitOutputGrace mirrors Rust #65017
+// (exec-server/src/local_process.rs): a reported exit waits only briefly for the
+// sandbox denial diagnostics that trailing output can carry. A detached child
+// keeps its output streams open, so the exit cannot wait for them to close.
+const execServerExitOutputGrace = 20 * time.Millisecond
+
 type RequestID struct {
 	value any
 }
@@ -2525,10 +2531,14 @@ func (s *Server) startProcess(ctx context.Context, params *ExecParams) (*ExecRes
 		}()
 		select {
 		case <-drained:
-		case <-time.After(2 * time.Second):
-			_ = stdoutReader.Close()
-			_ = stderrReader.Close()
-			<-drained
+		case <-time.After(execServerExitOutputGrace):
+			// Streams closed but their capture goroutines have not returned yet:
+			// the final chunk is already recorded, so waiting cannot stall. With
+			// streams still open, a descendant owns the pipe: publish the exit and
+			// let the streams close (and report process/closed) on their own.
+			if state.openStreamCount() == 0 {
+				<-drained
+			}
 		}
 		state.finish(err)
 	}()
@@ -4303,6 +4313,13 @@ func (p *processState) finishStream() {
 		p.closeNetworkResources()
 		p.scheduleRetention()
 	}
+}
+
+// openStreamCount reports how many output streams the process still owns.
+func (p *processState) openStreamCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.openStreams
 }
 
 func (p *processState) appendLocked(stream string, data []byte) outputChunk {
