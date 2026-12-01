@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -437,7 +438,15 @@ func fsSandboxCommand(ctx *FileSystemSandboxContext, profile *sandbox.Permission
 	}
 	env := fsHelperEnvironment()
 	helperCommand := fsHelperCommandForExecutable(executable)
-	plan, err := fsSandboxRunPlan(ctx, profile, profileJSON, cwd, workspaceRoots, allowedSymlinkedCodexHome, executable, helperCommand)
+	planProfile, resolvedTmpdir, err := resolveFSHelperRelativeTmpdir(runtime.GOOS, env, ctx, profile, LocalTemporaryDirectories(cwd))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	planProfileJSON := profileJSON
+	if resolvedTmpdir {
+		planProfileJSON = ""
+	}
+	plan, err := fsSandboxRunPlan(ctx, planProfile, planProfileJSON, cwd, workspaceRoots, allowedSymlinkedCodexHome, executable, helperCommand)
 	if err != nil {
 		return nil, nil, nil, requestError(-32602, fmt.Sprintf("failed to prepare fs sandbox: %v", err))
 	}
@@ -490,6 +499,36 @@ func fsSandboxCommand(ctx *FileSystemSandboxContext, profile *sandbox.Permission
 	// runtime selection, not a shell-supplied override (Rust #45550).
 	windowssandbox.ApplyWrapperRuntimeEnv(env)
 	return append([]string{executable}, args...), env, plan, nil
+}
+
+// resolveFSHelperRelativeTmpdir mirrors Rust #64976 (exec-server/src/fs_sandbox.rs).
+// The Linux binder freezes `:tmpdir` into the policy before the helper starts
+// at the filesystem root, so a relative TMPDIR must be resolved against the
+// executor's cwd, exactly as environment/info does. The helper's own launch
+// environment keeps the original TMPDIR for its scratch files.
+func resolveFSHelperRelativeTmpdir(goos string, env map[string]string, ctx *FileSystemSandboxContext, profile *sandbox.PermissionProfile, directories []string) (*sandbox.PermissionProfile, bool, error) {
+	if goos != "linux" || profile == nil {
+		return profile, false, nil
+	}
+	tmpdir := env["TMPDIR"]
+	if tmpdir == "" || filepath.IsAbs(tmpdir) || !sandbox.HasTmpdirEntry(*profile) {
+		return profile, false, nil
+	}
+	if ctx.TemporaryDirectories != nil && !slices.Equal(ctx.TemporaryDirectories, directories) {
+		return nil, false, requestError(-32602, "temporary directories do not match the executor")
+	}
+	if len(directories) == 0 {
+		return nil, false, requestError(-32602, "cannot resolve relative TMPDIR on the executor")
+	}
+	resolved, err := nativeExecServerPath(directories[0], "temporary directory")
+	if err != nil {
+		return nil, false, err
+	}
+	updated, err := sandbox.WithResolvedTmpdir(*profile, resolved)
+	if err != nil {
+		return nil, false, requestError(-32602, fmt.Sprintf("failed to resolve relative TMPDIR: %v", err))
+	}
+	return updated, true, nil
 }
 
 // validateFSHelperPolicyCWD rejects a policy working directory whose absolute
