@@ -95,6 +95,18 @@ func (m *Model) refreshSlashPopup() {
 		m.slashPopup = slashCommandPopup{}
 		return
 	}
+	// Rust #65034: a ranked shutdown command must be named in full or chosen
+	// with explicit navigation, so a stale highlight cannot end the session.
+	if slashPopupShutdownCommandRequiresSelection(items, query) {
+		m.slashPopup = slashCommandPopup{
+			Active:    true,
+			Query:     query,
+			Items:     items,
+			Selected:  -1,
+			ScrollTop: scrollTop,
+		}
+		return
+	}
 	// Rust #50756: default to the first selectable (non-disabled) row.
 	selected := firstSelectableSlashPopupIndex(items)
 	if sameQuery {
@@ -270,7 +282,50 @@ func (m *Model) slashPopupCatalog() []slashCommandPopupItem {
 		}
 		items = append(items, item)
 	}
+	rankSlashPopupItemsByUsage(items, m.commandUsage.frequencies())
 	return items
+}
+
+// slashCommandUsageAliases maps the hidden alias rows in the menu to the
+// command whose dispatches they share (Rust #65034 ALIAS_COMMANDS).
+var slashCommandUsageAliases = [][2]string{{"quit", "exit"}, {"btw", "side"}}
+
+// rankSlashPopupItemsByUsage orders rows by recent dispatches within the
+// existing order, so ties keep the menu's stable order.
+func rankSlashPopupItemsByUsage(items []slashCommandPopupItem, frequencies map[string]int) {
+	if len(items) == 0 || len(frequencies) == 0 {
+		return
+	}
+	counts := make(map[string]int, len(frequencies)+len(slashCommandUsageAliases)*2)
+	for name, count := range frequencies {
+		counts[name] = count
+	}
+	for _, alias := range slashCommandUsageAliases {
+		count := counts[alias[0]] + counts[alias[1]]
+		if count == 0 {
+			continue
+		}
+		counts[alias[0]] = count
+		counts[alias[1]] = count
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		return counts[items[i].Name] > counts[items[j].Name]
+	})
+}
+
+// slashPopupShutdownCommandRequiresSelection reports whether the leading row is
+// a shutdown command that the draft does not name exactly.
+func slashPopupShutdownCommandRequiresSelection(items []slashCommandPopupItem, query string) bool {
+	if len(items) == 0 {
+		return false
+	}
+	name := strings.TrimSpace(items[0].Name)
+	switch strings.ToLower(name) {
+	case "exit", "quit", "logout":
+		return !strings.EqualFold(strings.TrimSpace(query), name)
+	default:
+		return false
+	}
 }
 
 func (m *Model) fastServiceTierCommand() *bottompane.ServiceTierCommand {
@@ -344,6 +399,14 @@ func (m *Model) updateSlashPopupKey(msg keymsg.KeyMsg) (bubbletea.Cmd, bool) {
 		}
 		if cmd, ok := m.dispatchSelectedSlashCommand(); ok {
 			return cmd, true
+		}
+		// Rust #65034 blocks_submit_fallback: a ranked shutdown command without
+		// an explicit selection must not submit the raw draft (and end the
+		// session). A list whose rows are merely unavailable still submits, so
+		// the dispatch layer can explain why the command cannot run there.
+		if len(m.slashPopup.Items) > 0 &&
+			slashPopupShutdownCommandRequiresSelection(m.slashPopup.Items, m.slashPopup.Query) {
+			return nil, true
 		}
 	}
 	return nil, false

@@ -3252,6 +3252,9 @@ type Model struct {
 	rateLimitRecoveryPending       bool
 	codexHome                      string
 	mentionUsage                   *mentionUsage
+	// commandUsage ranks slash-command matches by recent dispatches, stored
+	// separately from `$` selections (Rust #65034).
+	commandUsage                   *mentionUsage
 	modelCatalogOpts               []codextui.ModelPickerOption
 	warnedMissingChatGPTModel      bool
 	nextModelCatalogRequestID      uint64
@@ -4432,6 +4435,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 	model.petCodexHome = strings.TrimSpace(options.CodexHome)
 	model.codexHome = strings.TrimSpace(options.CodexHome)
 	model.mentionUsage = newMentionUsage(model.codexHome, options.HistoryPersistence)
+	model.commandUsage = newSlashCommandUsage(model.codexHome, options.HistoryPersistence)
 	model.petEnv = options.PetEnv
 	model.tmuxImageProbe = probeTmuxImageSupport(model.petEnv)
 	model.petFetch = options.PetFetch
@@ -4601,6 +4605,7 @@ func Run(ctx context.Context, state *codextui.State, options Options, input io.R
 	// before the connection they use is closed.
 	model.cloudTitleSaves.shutdown(3 * time.Second)
 	model.mentionUsage.flush()
+	model.commandUsage.flush()
 	if model.petRuntime != nil {
 		model.petRuntime.clearImmediately()
 	}
@@ -13366,6 +13371,14 @@ func (m *Model) applyCommand(invocation *codextui.CommandInvocation) bubbletea.C
 		m.notice = message
 		m.refreshTranscript()
 		return nil
+	}
+	// Rust #65034 ranks later completions by recent dispatches. The canonical
+	// command name aggregates aliases, so /quit counts toward /exit. Bare /cd
+	// hands the composer to the inline argument dispatcher, and an unrecognized
+	// slash input is not a dispatch, so neither is counted.
+	if invocation.Command != codextui.CommandUnknown &&
+		!(invocation.Command == codextui.CommandCd && strings.TrimSpace(invocation.Args) == "") {
+		m.commandUsage.record(string(invocation.Command))
 	}
 	switch invocation.Command {
 	case codextui.CommandExit:

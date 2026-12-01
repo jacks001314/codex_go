@@ -38,12 +38,24 @@ type mentionUsage struct {
 }
 
 func newMentionUsage(codexHome string, persistence string) *mentionUsage {
+	return newPickerUsageWindow(codexHome, persistence, mentionUsageFileName)
+}
+
+// slashCommandUsageFileName stores dispatched slash commands separately from
+// confirmed `$` selections (Rust #65034 picker_usage.rs).
+const slashCommandUsageFileName = "slash_command_usage.json"
+
+func newSlashCommandUsage(codexHome string, persistence string) *mentionUsage {
+	return newPickerUsageWindow(codexHome, persistence, slashCommandUsageFileName)
+}
+
+func newPickerUsageWindow(codexHome string, persistence string, fileName string) *mentionUsage {
 	usage := &mentionUsage{}
 	codexHome = strings.TrimSpace(codexHome)
 	if codexHome == "" || strings.EqualFold(strings.TrimSpace(persistence), "none") {
 		return usage
 	}
-	usage.path = filepath.Join(codexHome, mentionUsageFileName)
+	usage.path = filepath.Join(codexHome, fileName)
 	usage.persist = true
 	usage.recent = readMentionUsage(usage.path)
 	usage.updates = make(chan string, mentionUsageUpdateBacklog)

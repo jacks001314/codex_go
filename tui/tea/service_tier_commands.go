@@ -57,6 +57,9 @@ func (m *Model) applyServiceTierCommand(command bottompane.ServiceTierCommand) b
 	if id == "" {
 		return nil
 	}
+	// Rust #65034 counts a dispatched service-tier choice like any other
+	// command so it keeps its ranked position in the slash menu.
+	m.commandUsage.record(strings.TrimSpace(command.Name))
 	next := id
 	if strings.TrimSpace(m.State.ServiceTier) == id {
 		next = chatwidget.ServiceTierDefaultRequestValue
