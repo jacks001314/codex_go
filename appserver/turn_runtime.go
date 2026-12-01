@@ -2108,6 +2108,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	}
 	agentRequest := &turn.AgentLoopRequest{
 		SamplingInterrupt:            samplingInterrupt,
+		WorkerSelfStop:               knownRuntimeMultiAgentVersion(runConfig.MultiAgentVersion) == agent.VersionV3,
 		Prompt:                       agentPrompt,
 		Timing:                       timingState,
 		CriticalPathTiming:           criticalPathTiming,

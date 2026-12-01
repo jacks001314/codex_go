@@ -1391,6 +1391,16 @@ func (c *runtimeAgentController) InterruptAgent(ctx context.Context, args *agent
 		return nil, fmt.Errorf("root is not a spawned agent")
 	}
 	if threadID == c.parentID {
+		// Rust #65025: a V3 worker may target itself to stop after its tool
+		// batch. The stop belongs to this sampling attempt, so a send_message
+		// failure in the same batch still reaches the worker.
+		if signal := tool.WorkerSelfStopFromContext(ctx); signal != nil {
+			if err := c.ensureStoppableWorker(); err != nil {
+				return nil, err
+			}
+			signal.RequestStop()
+			return &agent.InterruptAgentResult{PreviousStatus: agent.V2AgentStatusValue(agent.AgentMessageStatus{Kind: agent.AgentMessageStatusRunning})}, nil
+		}
 		return nil, fmt.Errorf("an agent cannot interrupt itself; return your result and let the parent interrupt you if needed")
 	}
 	args.ResolvedThreadID, args.ResolvedPath = threadID, path
@@ -1406,6 +1416,18 @@ func (c *runtimeAgentController) InterruptAgent(ctx context.Context, args *agent
 	c.router.notifyRuntimeAgentActivity(c.rootID, "Wait completed.")
 	c.router.recordSubagentStopAccepted(ctx, c.rootID, c.parentID, threadID, telemetry.SubagentStopActionInterrupt, previous)
 	return &agent.InterruptAgentResult{PreviousStatus: agent.V2AgentStatusValue(previous)}, nil
+}
+
+// ensureStoppableWorker mirrors Rust #65025's `ensure_stoppable_worker`: only a
+// V3 worker may stop itself through interrupt_agent.
+func (c *runtimeAgentController) ensureStoppableWorker() error {
+	if c == nil || c.version != agent.VersionV3 {
+		return fmt.Errorf("stop_agent requires a V3 worker")
+	}
+	if c.parentID == "" || c.rootID == "" || c.parentID == c.rootID {
+		return fmt.Errorf("stop_agent requires a V3 worker")
+	}
+	return nil
 }
 
 func (c *runtimeAgentController) ListAgents(ctx context.Context, args *agent.ListAgentsArgs) ([]agent.LiveAgent, error) {

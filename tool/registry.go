@@ -1464,6 +1464,14 @@ func (r *Router) Dispatch(ctx context.Context, invocation *Invocation) (*Output,
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrToolNotFound, invocation.ToolName.Key())
 	}
+	output, err := r.dispatchResolved(ctx, executor, invocation)
+	ObserveSendFailure(ctx, executor, err)
+	return output, err
+}
+
+// dispatchResolved executes one already-resolved tool. Callers observe a
+// failed trusted send once for the whole attempt (Rust #65025).
+func (r *Router) dispatchResolved(ctx context.Context, executor Executor, invocation *Invocation) (*Output, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}

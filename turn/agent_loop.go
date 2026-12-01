@@ -293,6 +293,11 @@ type AgentLoopRequest struct {
 	CompletionHook     CompletionHook
 	SamplingSettlement SamplingSettlement
 	SamplingCompaction SamplingCompaction
+	// WorkerSelfStop enables Rust #65025's V3 worker self-stop: a worker that
+	// targets itself with interrupt_agent finishes its tool batch and skips the
+	// automatic model follow-up unless a send_message call in that batch failed.
+	// Pending input can still request another model step.
+	WorkerSelfStop bool
 	// SamplingCheckpoint returns the highest persisted history identity visible
 	// before a regular inference request. It is captured before dispatch, so
 	// input appended while the request runs remains pending (Rust #59404).
@@ -715,6 +720,13 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		stepActivity, stopStepActivity := l.dispatcher.BeginStepActivity(l.steerMailbox)
 		if stepActivity != nil {
 			stepCtx = tool.WithStepActivity(stepCtx, stepActivity)
+		}
+		// Rust #65025: the self-stop signal belongs to one sampling attempt, so a
+		// retried or later step cannot inherit an earlier worker's stop.
+		var workerSelfStop *tool.WorkerSelfStop
+		if request.WorkerSelfStop {
+			workerSelfStop = tool.NewWorkerSelfStop()
+			stepCtx = tool.WithWorkerSelfStop(stepCtx, workerSelfStop)
 		}
 		// Rust keeps `run_sampling_request` open until the step's in-flight tool
 		// futures have been drained, so the step's tool spans (mcp.tools.call and
@@ -1292,7 +1304,26 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				result.SamplingFollowUps++
 			}
 		}
+		// Rust #65025: the worker goes idle after this batch unless a send in it
+		// failed. Queued input still opens another model request.
+		if workerSelfStop != nil && workerSelfStop.StopsFollowUp() && !l.hasPendingTurnInput(request) {
+			profile := timing.CompleteProfile(l.now())
+			result.TimingProfile = &profile
+			return result, nil
+		}
 	}
+}
+
+// hasPendingTurnInput mirrors Rust InputQueue::has_pending_input for a V3
+// worker's self-stop: queued user input or accepted mail keeps the turn open.
+func (l *AgentLoop) hasPendingTurnInput(request *AgentLoopRequest) bool {
+	if l == nil || l.steerMailbox == nil || request == nil {
+		return false
+	}
+	if !workBudgetAllowsNewWork(request) {
+		return false
+	}
+	return l.steerMailbox.HasPending(request.ThreadID, request.TurnID)
 }
 
 // mailboxPreemptionEventName mirrors the tracing event name Rust emits when a

@@ -159,7 +159,7 @@ func (r *Router) DispatchWithHooks(ctx context.Context, invocation *Invocation, 
 // executes it, invoking onStarted (when non-nil) after pre-tool hooks complete
 // and before the executor runs (Rust #38568). The callback receives the
 // possibly hook-rewritten invocation, mirroring Rust's tool lifecycle ordering.
-func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation *Invocation, hooks HookRunner, onStarted func(*Invocation)) (*Output, error) {
+func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation *Invocation, hooks HookRunner, onStarted func(*Invocation)) (output *Output, err error) {
 	if hooks == nil {
 		if onStarted != nil {
 			onStarted(invocation)
@@ -176,6 +176,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	if !ok {
 		return nil, fmt.Errorf("%w: %s", ErrToolNotFound, invocation.ToolName.Key())
 	}
+	defer func() { ObserveSendFailure(ctx, executor, err) }()
 	select {
 	case <-ctx.Done():
 		return nil, ErrToolCancelled
@@ -230,7 +231,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	if onStarted != nil {
 		onStarted(current)
 	}
-	output, err := executor.Execute(ctx, current)
+	output, err = executor.Execute(ctx, current)
 	if err != nil {
 		return nil, err
 	}

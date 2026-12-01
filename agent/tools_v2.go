@@ -169,6 +169,12 @@ func (e *multiAgentV2ToolExecutor) NativeReviewRequired() bool {
 	return tool.IsStateChangingMultiAgentTool(tool.NamespacedName(namespace, string(e.kind)), &namespace)
 }
 
+// ObservesSendFailure mirrors Rust #65025's trusted `send_message` check: a
+// failed native send must reach the V3 worker's self-stop signal.
+func (e *multiAgentV2ToolExecutor) ObservesSendFailure() bool {
+	return e != nil && e.kind == multiAgentV2Send
+}
+
 // RequiresGuardianReview mirrors Rust MultiAgentV2ToolOverrides for callers
 // that still query the executor directly.
 func (e *multiAgentV2ToolExecutor) RequiresGuardianReview(*tool.Invocation) bool {

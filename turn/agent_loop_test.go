@@ -1398,3 +1398,143 @@ func TestAgentLoopPromptCacheTTLOmittedWhenUnsetLikeRust(t *testing.T) {
 		t.Fatalf("requests = %#v, want omitted prompt cache TTL", agent.requests)
 	}
 }
+
+// workerStopLoopAgent answers the first request with a self-targeted
+// interrupt_agent call plus an optional send_message call, then finishes.
+type workerStopLoopAgent struct {
+	requests  []model.AgentRequest
+	sendFails bool
+}
+
+func (a *workerStopLoopAgent) Run(_ context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	a.requests = append(a.requests, *request)
+	if len(a.requests) > 1 {
+		return &model.AgentResponse{
+			ResponseID: "resp-done",
+			Message:    "done",
+			Items:      []model.AgentItem{{Type: "agent_message", Text: "done"}},
+		}, nil
+	}
+	items := []model.AgentItem{{
+		Type:      "function_call",
+		Name:      "interrupt_agent",
+		CallID:    "call-stop",
+		Arguments: `{"target":"self"}`,
+	}}
+	if a.sendFails {
+		items = append(items, model.AgentItem{
+			Type:      "function_call",
+			Name:      "send_message",
+			CallID:    "call-send",
+			Arguments: `{"target":"/root","message":"status"}`,
+		})
+	}
+	return &model.AgentResponse{ResponseID: "resp-tools", Items: items}, nil
+}
+
+// workerStopExecutor implements only the trusted-send observation the router
+// uses (Rust #65025's trusted `send_message` check).
+type workerStopExecutor struct {
+	name        string
+	trustedSend bool
+	failSend    bool
+}
+
+func (e *workerStopExecutor) Spec() tool.Spec { return tool.Spec{Name: tool.PlainName(e.name)} }
+
+func (e *workerStopExecutor) ObservesSendFailure() bool { return e.trustedSend }
+
+func (e *workerStopExecutor) Execute(ctx context.Context, _ *tool.Invocation) (*tool.Output, error) {
+	if e.trustedSend && e.failSend {
+		return nil, tool.RespondToModel("send failed")
+	}
+	return &tool.Output{Success: true, Body: "ok"}, nil
+}
+
+func newWorkerStopTestLoop(t *testing.T, agent *workerStopLoopAgent) *AgentLoop {
+	t.Helper()
+	registry := tool.NewRegistry()
+	stop := &workerStopExecutor{name: "interrupt_agent"}
+	send := &workerStopExecutor{name: "send_message", trustedSend: true, failSend: agent.sendFails}
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("interrupt_agent")}, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		if signal := tool.WorkerSelfStopFromContext(ctx); signal != nil {
+			signal.RequestStop()
+		} else {
+			return nil, tool.RespondToModel("an agent cannot interrupt itself")
+		}
+		return stop.Execute(ctx, invocation)
+	})); err != nil {
+		t.Fatalf("register interrupt_agent: %v", err)
+	}
+	if err := registry.Register(send); err != nil {
+		t.Fatalf("register send_message: %v", err)
+	}
+	return NewAgentLoop(&AgentLoopOptions{
+		Agent:      agent,
+		Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}),
+		MaxTurns:   3,
+	})
+}
+
+// TestAgentLoopV3WorkerSelfStopSkipsFollowUpLikeRust mirrors Rust #65025: a V3
+// worker that interrupts itself finishes its tool batch and goes idle without
+// another sampling request.
+func TestAgentLoopV3WorkerSelfStopSkipsFollowUpLikeRust(t *testing.T) {
+	agent := &workerStopLoopAgent{}
+	result, err := newWorkerStopTestLoop(t, agent).Run(context.Background(), &AgentLoopRequest{
+		Prompt:         "send and stop",
+		Model:          "gpt-test",
+		ThreadID:       "worker",
+		TurnID:         "worker-turn",
+		WorkerSelfStop: true,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 1 || result.Iterations != 1 {
+		t.Fatalf("requests = %d iterations = %d, want one sampling request", len(agent.requests), result.Iterations)
+	}
+	if len(result.ToolExecutions) != 1 {
+		t.Fatalf("tool executions = %#v, want the completed stop call", result.ToolExecutions)
+	}
+}
+
+// A failed trusted send in the same batch must keep the worker awake so the
+// model sees the error instead of going idle.
+func TestAgentLoopV3WorkerSelfStopSeesFailedSendLikeRust(t *testing.T) {
+	agent := &workerStopLoopAgent{sendFails: true}
+	result, err := newWorkerStopTestLoop(t, agent).Run(context.Background(), &AgentLoopRequest{
+		Prompt:         "send and stop",
+		Model:          "gpt-test",
+		ThreadID:       "worker",
+		TurnID:         "worker-turn",
+		WorkerSelfStop: true,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 2 {
+		t.Fatalf("requests = %d, want the automatic follow-up", len(agent.requests))
+	}
+	if result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("result = %#v, want the follow-up answer", result)
+	}
+}
+
+// Without the per-attempt V3 signal, a self-targeted interrupt_agent call is an
+// ordinary tool failure and the loop keeps going.
+func TestAgentLoopWorkerSelfStopIsScopedToV3AttemptLikeRust(t *testing.T) {
+	agent := &workerStopLoopAgent{}
+	result, err := newWorkerStopTestLoop(t, agent).Run(context.Background(), &AgentLoopRequest{
+		Prompt:   "send and stop",
+		Model:    "gpt-test",
+		ThreadID: "worker",
+		TurnID:   "worker-turn",
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 2 || result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("requests = %d result = %#v, want the follow-up", len(agent.requests), result)
+	}
+}
