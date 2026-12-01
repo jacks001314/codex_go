@@ -1949,9 +1949,15 @@ reviewAttempt:
 		// fixed image-item budget and the review model's remaining context window.
 		// A missing window is treated as unknown and rejects new images.
 		if imageItemEnd > imageItemStart {
-			promptTokens := guardianInputItemsTokenCount(inputItems)
-			if !guardianAdmitImages(promptTokens, historyTokens, contextWindow, windowKnown) {
-				inputItems = append(inputItems[:imageItemStart:imageItemStart], inputItems[imageItemEnd:]...)
+			if len(admittedImages) > 1 && !guardianAdmitImages(guardianInputItemsTokenCount(inputItems), historyTokens, contextWindow, windowKnown) {
+				// Rust #64811: overflow leaves only the last image in prompt order,
+				// and that image is kept when the reduced prompt now fits.
+				inputItems, admittedImages = guardianRetainLastImageItem(inputItems)
+			}
+			if !guardianAdmitImages(guardianInputItemsTokenCount(inputItems), historyTokens, contextWindow, windowKnown) {
+				// Rust prepare_sync_images: without an image budget every image is
+				// dropped while the text evidence stays.
+				inputItems = guardianDropImageItems(inputItems)
 				admittedLedger = nil
 				admittedImages = nil
 			}
@@ -4352,6 +4358,57 @@ func guardianAdmitImages(promptTokens, historyTokens, contextWindow int64, windo
 		return true
 	}
 	return promptTokens+historyTokens <= contextWindow
+}
+
+// guardianImageItemURL reports the data URL of a Guardian image input item.
+func guardianImageItemURL(item any) (string, bool) {
+	entry, ok := item.(map[string]any)
+	if !ok || entry["type"] != "image" {
+		return "", false
+	}
+	url, _ := entry["image_url"].(string)
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return "", false
+	}
+	return url, true
+}
+
+// guardianRetainLastImageItem drops every image item except the last one in
+// prompt order and returns the retained image's reference, mirroring Rust
+// #64811's fixed-budget retry.
+func guardianRetainLastImageItem(items []any) ([]any, []codexctx.GuardianImageRef) {
+	last := -1
+	for index, item := range items {
+		if _, ok := guardianImageItemURL(item); ok {
+			last = index
+		}
+	}
+	if last < 0 {
+		return items, nil
+	}
+	kept := make([]any, 0, len(items))
+	for index, item := range items {
+		if _, ok := guardianImageItemURL(item); ok && index != last {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	url, _ := guardianImageItemURL(items[last])
+	return kept, []codexctx.GuardianImageRef{{Source: codexctx.GuardianImageSourceInline, Ref: url}}
+}
+
+// guardianDropImageItems removes every image item, mirroring Rust's
+// retain_images(|_, _| false) fallback when no image budget fits.
+func guardianDropImageItems(items []any) []any {
+	kept := make([]any, 0, len(items))
+	for _, item := range items {
+		if _, ok := guardianImageItemURL(item); ok {
+			continue
+		}
+		kept = append(kept, item)
+	}
+	return kept
 }
 
 // guardianReviewRetryDelay mirrors wait_before_guardian_retry's service

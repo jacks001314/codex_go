@@ -73,6 +73,7 @@ func nodeReplReviewImageURLs(output *tool.Output) []string {
 		return nil
 	}
 	var urls []string
+	capturedBytes := 0
 	for _, raw := range rawContent {
 		item, ok := raw.(map[string]any)
 		if !ok {
@@ -85,15 +86,59 @@ func nodeReplReviewImageURLs(output *tool.Output) []string {
 		if nodeReplItemEncrypted(item) {
 			continue
 		}
-		url, _ := item["image_url"].(string)
-		if strings.TrimSpace(url) == "" {
-			url, _ = item["url"].(string)
+		url, imageBytes := nodeReplReviewImageURL(item)
+		if url == "" {
+			continue
 		}
-		if strings.TrimSpace(url) != "" {
-			urls = append(urls, url)
+		// Rust #64811 caps the total captured screenshot bytes at the evidence
+		// retention budget, so one oversized result cannot evict every other
+		// response.
+		if capturedBytes+imageBytes > codexctx.MaxNodeReplRetainedBytes {
+			continue
 		}
+		capturedBytes += imageBytes
+		urls = append(urls, url)
 	}
 	return urls
+}
+
+// nodeReplReviewImageURL normalizes one MCP image content item into the inline
+// data URL the reviewer consumes and reports the bytes it contributes to the
+// retention budget (Rust #64811). The MCP wire shape carries `data` plus
+// `mimeType`; older emitters that already provide `image_url`/`url` are
+// accepted unchanged.
+func nodeReplReviewImageURL(item map[string]any) (string, int) {
+	payload, _ := item["data"].(string)
+	if strings.TrimSpace(payload) != "" {
+		mimeType := nodeReplImageMimeType(item)
+		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(mimeType)), "image/") {
+			return "", 0
+		}
+		if strings.HasPrefix(strings.ToLower(payload), "data:") {
+			return payload, len(payload)
+		}
+		normalized := strings.ToLower(strings.TrimSpace(mimeType))
+		return "data:" + normalized + ";base64," + payload, len(payload) + len("data:;base64,") + len(normalized)
+	}
+	url, _ := item["image_url"].(string)
+	if strings.TrimSpace(url) == "" {
+		url, _ = item["url"].(string)
+	}
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return "", 0
+	}
+	return url, len(url)
+}
+
+func nodeReplImageMimeType(item map[string]any) string {
+	if value, ok := item["mimeType"].(string); ok && strings.TrimSpace(value) != "" {
+		return value
+	}
+	if value, ok := item["mime_type"].(string); ok && strings.TrimSpace(value) != "" {
+		return value
+	}
+	return ""
 }
 
 // recordNodeReplReviewEvidence captures accepted, successful node_repl
@@ -102,24 +147,68 @@ func (r *RuntimeRouter) recordNodeReplReviewEvidence(threadID, turnID string, ex
 	if r == nil || execution == nil || execution.Invocation == nil || execution.Output == nil {
 		return
 	}
-	if execution.Invocation.Source != "code_mode" || !execution.Output.Success {
+	if !execution.Output.Success {
 		return
 	}
 	if !r.nodeReplBackedInvocation(execution.Invocation) {
 		return
 	}
-	if r.nodeReplEvidenceModeForTurn(strings.TrimSpace(threadID), turnID) == codexctx.NodeReplEvidenceDisabled {
+	mode := r.nodeReplEvidenceModeForTurn(strings.TrimSpace(threadID), turnID)
+	if mode == codexctx.NodeReplEvidenceDisabled {
+		return
+	}
+	source := strings.TrimSpace(execution.Invocation.Source)
+	direct := source == "" || source == turn.ToolTraceSourceDirect
+	if !direct && source != tool.InvocationSourceCodeMode {
+		// Rust #64811 never records evidence for DirectPlaintextMessage calls.
+		return
+	}
+	imageURLs := nodeReplReviewImageURLs(execution.Output)
+	if direct {
+		// Rust #64811: an accepted direct node_repl/cua_repl result contributes
+		// its screenshots only when multimodal review evidence is enabled, and
+		// never contributes review text.
+		if mode != codexctx.NodeReplEvidenceMultimodal || len(imageURLs) == 0 {
+			return
+		}
+		evidence := r.nodeReplEvidenceForThread(strings.TrimSpace(threadID))
+		evidence.RecordDirectImages(r.nodeReplEvidenceToolName(execution.Invocation), strings.TrimSpace(execution.Invocation.CallID), imageURLs)
 		return
 	}
 	blocks := nodeReplReviewTextBlocks(execution.Output)
-	imageURLs := nodeReplReviewImageURLs(execution.Output)
 	if len(blocks) == 0 && len(imageURLs) == 0 {
 		return
 	}
 	cellID, _ := execution.Invocation.Context[tool.CodeModeCellIDContextKey].(string)
 	callID := strings.TrimSpace(execution.Invocation.CallID)
 	evidence := r.nodeReplEvidenceForThread(strings.TrimSpace(threadID))
-	evidence.RecordMultimodal(execution.Invocation.ToolName.Name, cellID, callID, blocks, imageURLs)
+	evidence.RecordMultimodal(r.nodeReplEvidenceToolName(execution.Invocation), cellID, callID, blocks, imageURLs)
+}
+
+// nodeReplEvidenceToolName renders Rust's `{server_name}.{tool_name}` evidence
+// provenance. The registry's executor knows the resolved MCP server name; a
+// namespace is the fallback for tools registered without an executor.
+func (r *RuntimeRouter) nodeReplEvidenceToolName(invocation *tool.Invocation) string {
+	if invocation == nil {
+		return ""
+	}
+	server := ""
+	if r != nil && r.services.ToolRouter != nil {
+		if executor, ok := r.services.ToolRouter.Executor(invocation.ToolName); ok && executor != nil {
+			if namer, ok := executor.(interface{ MCPServerName() string }); ok {
+				server = strings.TrimSpace(namer.MCPServerName())
+			}
+		}
+	}
+	if server == "" {
+		namespace := strings.TrimRight(strings.TrimSpace(invocation.ToolName.Namespace), "_")
+		server = strings.TrimPrefix(namespace, mcp.LegacyMCPToolNamePrefix)
+	}
+	name := strings.TrimLeft(strings.TrimSpace(invocation.ToolName.Name), "_")
+	if server == "" {
+		return name
+	}
+	return server + "." + name
 }
 
 // nodeReplEvidenceModeForTurn resolves the reviewed turn's node_repl evidence

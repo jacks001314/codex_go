@@ -2,6 +2,7 @@ package context
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -15,7 +16,11 @@ const (
 	// GUARDIAN_MAX_NODE_REPL_TOOL_RESULT_TOKENS.
 	GuardianMaxNodeReplToolResultTokens = 6000
 
-	maxNodeReplRetainedBytes   = 8 * 1024 * 1024
+	// MaxNodeReplRetainedBytes mirrors Rust
+	// NodeReplReviewEvidence::MAX_RETAINED_BYTES: the total screenshot bytes one
+	// node_repl result may contribute to a review.
+	MaxNodeReplRetainedBytes = 8 * 1024 * 1024
+
 	maxNodeReplRenderedBytes   = 32_000
 	maxNodeReplProvenanceBytes = 128
 	nodeReplResponseOverhead   = 64
@@ -51,9 +56,17 @@ func NodeReplReviewEvidenceModeFor(nodeReplAutoReviewRequired bool, enhancedTran
 // recorded with a monotonically increasing sequence number; a reviewer can
 // request only the results admitted since its last reviewed sequence.
 type NodeReplReviewEvidence struct {
-	mu            sync.Mutex
+	mu           sync.Mutex
+	codeMode     nodeReplReviewEvidenceSet
+	direct       nodeReplReviewEvidenceSet
+	nextSequence uint64
+}
+
+// nodeReplReviewEvidenceSet is one retention budget. Code Mode and direct
+// results keep separate budgets so direct screenshots cannot evict nested
+// transcripts (Rust #64811).
+type nodeReplReviewEvidenceSet struct {
 	responses     []nodeReplReviewResponse
-	nextSequence  uint64
 	retainedBytes int
 }
 
@@ -89,24 +102,47 @@ func (e *NodeReplReviewEvidence) RecordMultimodal(toolName, cellID, callID strin
 	}
 	escaped := strings.ReplaceAll(strings.Join(textBlocks, "\n"), "</", "<\\/")
 	text, _ := GuardianTruncateText(escaped, GuardianMaxNodeReplToolResultTokens)
+	provenance := fmt.Sprintf("tool=%s cell=%s call=%s", boundedProvenance(toolName), boundedProvenance(cellID), boundedProvenance(callID))
+	e.recordResponse(&e.codeMode, provenance, text, imageURLs)
+}
 
+// RecordDirectImages stores screenshots from an accepted direct node_repl or
+// cua_repl call. Direct results contribute no review text and use their own
+// retention budget (Rust #64811).
+func (e *NodeReplReviewEvidence) RecordDirectImages(toolName, callID string, imageURLs []string) {
+	if e == nil || len(imageURLs) == 0 {
+		return
+	}
+	provenance := fmt.Sprintf("tool=%s call=%s", boundedProvenance(toolName), boundedProvenance(callID))
+	e.recordResponse(&e.direct, provenance, "", imageURLs)
+}
+
+func (e *NodeReplReviewEvidence) recordResponse(set *nodeReplReviewEvidenceSet, provenance, text string, imageURLs []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.nextSequence++
 	response := nodeReplReviewResponse{
 		sequence:   e.nextSequence,
-		provenance: fmt.Sprintf("tool=%s cell=%s call=%s", boundedProvenance(toolName), boundedProvenance(cellID), boundedProvenance(callID)),
+		provenance: provenance,
 		text:       text,
 		imageURLs:  append([]string(nil), imageURLs...),
 	}
-	entryBytes := response.retainedBytes()
-	for e.retainedBytes+entryBytes > maxNodeReplRetainedBytes && len(e.responses) > 0 {
-		evicted := e.responses[0]
-		e.responses = e.responses[1:]
-		e.retainedBytes -= evicted.retainedBytes()
+	if response.retainedBytes() > MaxNodeReplRetainedBytes {
+		// Rust #64811 discards screenshots from an oversized response before
+		// evicting other evidence, and drops the response when no text remains.
+		response.imageURLs = nil
+		if response.text == "" {
+			return
+		}
 	}
-	e.retainedBytes += entryBytes
-	e.responses = append(e.responses, response)
+	entryBytes := response.retainedBytes()
+	for set.retainedBytes+entryBytes > MaxNodeReplRetainedBytes && len(set.responses) > 0 {
+		evicted := set.responses[0]
+		set.responses = set.responses[1:]
+		set.retainedBytes -= evicted.retainedBytes()
+	}
+	set.retainedBytes += entryBytes
+	set.responses = append(set.responses, response)
 }
 
 // Clear drops all retained evidence (for example when a thread is rolled back).
@@ -116,8 +152,8 @@ func (e *NodeReplReviewEvidence) Clear() {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.responses = nil
-	e.retainedBytes = 0
+	e.codeMode = nodeReplReviewEvidenceSet{}
+	e.direct = nodeReplReviewEvidenceSet{}
 	e.nextSequence = 0
 }
 
@@ -140,19 +176,21 @@ func (e *NodeReplReviewEvidence) SnapshotSinceWithBudgeting(reviewedSequence uin
 	if e.nextSequence <= reviewedSequence {
 		return nil
 	}
-	responses := make([]nodeReplReviewResponse, 0, len(e.responses))
-	for _, response := range e.responses {
+	responses := make([]nodeReplReviewResponse, 0, len(e.codeMode.responses)+len(e.direct.responses))
+	for _, response := range e.codeMode.responses {
 		if response.sequence > reviewedSequence {
 			responses = append(responses, response)
 		}
 	}
-	firstSequence := e.nextSequence + 1
-	if len(responses) > 0 {
-		firstSequence = responses[0].sequence
+	for _, response := range e.direct.responses {
+		if response.sequence > reviewedSequence {
+			responses = append(responses, response)
+		}
 	}
+	sort.Slice(responses, func(i, j int) bool { return responses[i].sequence < responses[j].sequence })
 	return &NodeReplReviewEvidenceFragment{
 		responses:        responses,
-		omittedResponses: firstSequence - (reviewedSequence + 1),
+		omittedResponses: e.nextSequence - reviewedSequence - uint64(len(responses)),
 		sequence:         e.nextSequence,
 		budgeting:        budgeting,
 	}
@@ -346,9 +384,9 @@ func (f *NodeReplReviewEvidenceFragment) MultimodalInputItemsFiltered(keep func(
 			"type": "text",
 			"text": fmt.Sprintf("[REPL response %d %s]\n", response.sequence, response.provenance),
 		})
-		if response.text == "" {
+		if response.text == "" && len(response.imageURLs) == 0 {
 			items = append(items, map[string]any{"type": "text", "text": "<completed without visible text>\n"})
-		} else {
+		} else if response.text != "" {
 			items = append(items, map[string]any{"type": "text", "text": response.text + "\n"})
 		}
 		for _, url := range response.imageURLs {

@@ -79,3 +79,30 @@ func TestGuardianReviewAdmitsImagesWithinBudgetLikeRust(t *testing.T) {
 		t.Fatalf("images within budget were dropped: %#v", got)
 	}
 }
+
+// Mirrors Rust #64811 prepare_sync_images: when the fixed image budget
+// overflows and more than one image is admitted, only the last image in prompt
+// order survives if the reduced prompt fits.
+func TestGuardianReviewKeepsLastImageOnBudgetOverflowLikeRust(t *testing.T) {
+	evidence := &codexctx.NodeReplReviewEvidence{}
+	first := "data:image/png;base64," + strings.Repeat("A", 80_000)
+	last := "data:image/png;base64,BBBB"
+	evidence.RecordMultimodal("js", "cell-1", "call-1", []string{"first evidence"}, []string{first})
+	evidence.RecordMultimodal("js", "cell-2", "call-2", []string{"second evidence"}, []string{last})
+	reviewer, requests := guardianEvidenceReviewer(evidence)
+	reviewer.syncImageContextWindow = func(_, _ string) (int64, bool) { return 1 << 30, true }
+	action := state.Action{Type: "command", Command: "ls", CWD: "/repo"}
+	if _, _, err := reviewer.Review(context.Background(), "thread-image-overflow", "turn-1", "call-1", action); err != nil {
+		t.Fatalf("Review() error = %v", err)
+	}
+	if len(*requests) != 1 {
+		t.Fatalf("review requests = %d, want 1", len(*requests))
+	}
+	images := imageInputItems((*requests)[0].InputItems)
+	if len(images) != 1 || images[0].(map[string]any)["image_url"] != last {
+		t.Fatalf("overflow images = %#v, want only the last image", images)
+	}
+	if text := textInputItems((*requests)[0].InputItems); !strings.Contains(text, "first evidence") || !strings.Contains(text, "second evidence") {
+		t.Fatalf("overflow evidence text = %q", text)
+	}
+}

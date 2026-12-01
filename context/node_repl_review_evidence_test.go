@@ -1,6 +1,7 @@
 package context
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -174,5 +175,61 @@ func TestNodeReplReviewEvidenceRenderedLayoutsShareSelection(t *testing.T) {
 	}
 	if count := countGuardianImageItems(items); count != 1 {
 		t.Fatalf("multimodal images = %d, want 1 deduplicated reference", count)
+	}
+}
+
+// Mirrors Rust #64811
+// direct_screenshots_keep_response_order_and_have_their_own_retention_budget:
+// direct screenshots interleave with Code Mode evidence in call order, and a
+// direct-only response renders without a text placeholder.
+func TestNodeReplReviewEvidenceDirectScreenshotsLikeRust(t *testing.T) {
+	const responseOverheadBytes = 1_024
+	evidence := &NodeReplReviewEvidence{}
+	first := "data:image/png;base64,YQ=="
+	nested := "data:image/png;base64,Yg=="
+	second := "data:image/png;base64,Yw=="
+	evidence.RecordDirectImages("cua_repl.js", "first", []string{first})
+	evidence.RecordMultimodal("node_repl.js", "cell", "nested", []string{"text"}, []string{nested})
+	evidence.RecordDirectImages("cua_repl.js", "second", []string{second})
+
+	imageURLs := func(fragment *NodeReplReviewEvidenceFragment) []string {
+		if fragment == nil {
+			return nil
+		}
+		var urls []string
+		for _, response := range fragment.responses {
+			urls = append(urls, response.imageURLs...)
+		}
+		return urls
+	}
+	if got := imageURLs(evidence.SnapshotSince(0)); !reflect.DeepEqual(got, []string{first, nested, second}) {
+		t.Fatalf("snapshot images = %#v, want call order", got)
+	}
+	if got := imageURLs(evidence.SnapshotSince(1)); !reflect.DeepEqual(got, []string{nested, second}) {
+		t.Fatalf("incremental snapshot images = %#v", got)
+	}
+
+	directOnly := &NodeReplReviewEvidence{}
+	directOnly.RecordDirectImages("cua_repl.js", "call", []string{first})
+	items := directOnly.SnapshotSince(0).MultimodalInputItems()
+	// Intro, header, image, closing: a direct response contributes no text item.
+	if len(items) != 4 {
+		t.Fatalf("direct multimodal items = %#v", items)
+	}
+	if items[1]["type"] != "text" || items[2]["type"] != "image" || items[2]["image_url"] != first {
+		t.Fatalf("direct multimodal layout = %#v", items)
+	}
+
+	// Direct screenshots have their own retention budget, so they cannot evict
+	// nested Code Mode transcripts.
+	imageBytes := MaxNodeReplRetainedBytes - responseOverheadBytes
+	large := func(fill string) string {
+		return "data:image/png;base64," + strings.Repeat(fill, imageBytes)
+	}
+	evidence.RecordDirectImages("cua_repl.js", "large", []string{large("a")})
+	latest := large("b")
+	evidence.RecordDirectImages("cua_repl.js", "latest", []string{latest})
+	if got := imageURLs(evidence.SnapshotSince(0)); !reflect.DeepEqual(got, []string{nested, latest}) {
+		t.Fatalf("retention snapshot images = %#v, want nested evidence and the newest direct screenshot", got)
 	}
 }
