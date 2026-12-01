@@ -52,7 +52,7 @@ type AuthFlowOptions struct {
 	BedrockAllowed         bool
 	BedrockDiscover        func(context.Context) (*appserver.BedrockDiscoverResponse, error)
 	BedrockSetup           func(context.Context, appserver.BedrockSetupParams) error
-	BedrockLoginAPIKey     func(context.Context, string, string) error
+	BedrockLoginAPIKey     func(context.Context, auth.LoginAccountParams) error
 	BedrockLoginAccessKeys func(context.Context, auth.LoginAccountParams) error
 	BedrockCheckGovCloud   func(context.Context) (bool, error)
 	// GcpAllowed enables the Google Cloud Vertex AI setup wizard. GcpSetup

@@ -577,7 +577,12 @@ func (m *authFlowModel) configureBedrockCmd(credential bedrockCredential, region
 			if m.options.BedrockLoginAPIKey == nil {
 				err = fmt.Errorf("Bedrock API key login is unavailable")
 			} else {
-				err = m.options.BedrockLoginAPIKey(ctx, credential.apiKey, region)
+				err = m.options.BedrockLoginAPIKey(ctx, auth.LoginAccountParams{
+					Type:       auth.AccountAmazonBedrock,
+					APIKey:     credential.apiKey,
+					Region:     region,
+					ProviderID: bedrockRuntimeProviderID(),
+				})
 			}
 		case bedrockCredentialAccessKeys:
 			if m.options.BedrockLoginAccessKeys == nil {
@@ -589,6 +594,7 @@ func (m *authFlowModel) configureBedrockCmd(credential bedrockCredential, region
 					SecretAccessKey: credential.secretAccessKey,
 					SessionToken:    credential.sessionToken,
 					Region:          region,
+					ProviderID:      bedrockRuntimeProviderID(),
 				})
 			}
 		case bedrockCredentialEnvironment:
@@ -596,8 +602,9 @@ func (m *authFlowModel) configureBedrockCmd(credential bedrockCredential, region
 				err = fmt.Errorf("Bedrock environment setup is unavailable")
 			} else {
 				err = m.options.BedrockSetup(ctx, appserver.BedrockSetupParams{
-					Type:   appserver.BedrockSetupTypeEnvironment,
-					Region: region,
+					Type:       appserver.BedrockSetupTypeEnvironment,
+					Region:     region,
+					ProviderID: bedrockRuntimeProviderID(),
 				})
 			}
 		default:
@@ -605,14 +612,24 @@ func (m *authFlowModel) configureBedrockCmd(credential bedrockCredential, region
 				err = fmt.Errorf("Bedrock profile setup is unavailable")
 			} else {
 				err = m.options.BedrockSetup(ctx, appserver.BedrockSetupParams{
-					Type:    appserver.BedrockSetupTypeProfile,
-					Profile: credential.profile,
-					Region:  region,
+					Type:       appserver.BedrockSetupTypeProfile,
+					Profile:    credential.profile,
+					Region:     region,
+					ProviderID: bedrockRuntimeProviderID(),
 				})
 			}
 		}
 		return bedrockConfiguredMsg{err: err}
 	}
+}
+
+// bedrockRuntimeProviderID is the provider onboarding selects for the first
+// thread (Rust #64790): Bedrock onboarding must ask for
+// `amazon-bedrock-runtime` instead of letting the app server default to
+// `amazon-bedrock`.
+func bedrockRuntimeProviderID() *string {
+	providerID := appserver.BedrockProviderIDAmazonBedrockRuntime
+	return &providerID
 }
 
 func (m *authFlowModel) handleBedrockConfigured(message bedrockConfiguredMsg) (bubbletea.Model, bubbletea.Cmd) {

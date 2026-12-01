@@ -138,6 +138,44 @@ func TestBedrockProfileFlowConfiguresAndCompletes(t *testing.T) {
 	if setup.Type != appserver.BedrockSetupTypeProfile || setup.Profile != "engineering" || setup.Region != region {
 		t.Fatalf("setup params = %#v", setup)
 	}
+	if setup.ProviderID == nil || *setup.ProviderID != appserver.BedrockProviderIDAmazonBedrockRuntime {
+		t.Fatalf("setup provider = %v, want %q", setup.ProviderID, appserver.BedrockProviderIDAmazonBedrockRuntime)
+	}
+}
+
+// TestBedrockEnvironmentFlowSelectsRuntimeProviderLikeRust pins Rust #64790:
+// detected environment credentials also ask for `amazon-bedrock-runtime`.
+func TestBedrockEnvironmentFlowSelectsRuntimeProviderLikeRust(t *testing.T) {
+	region := "us-west-2"
+	var setup appserver.BedrockSetupParams
+	model := newAuthFlowModel(context.Background(), AuthFlowOptions{
+		ChatGPTAllowed: true,
+		APIKeyAllowed:  true,
+		BedrockAllowed: true,
+		BedrockDiscover: func(context.Context) (*appserver.BedrockDiscoverResponse, error) {
+			return &appserver.BedrockDiscoverResponse{
+				EnvironmentCredentials: []appserver.BedrockEnvironmentCredential{{Region: &region}},
+			}, nil
+		},
+		BedrockSetup: func(_ context.Context, params appserver.BedrockSetupParams) error {
+			setup = params
+			return nil
+		},
+	})
+	model.bedrock = bedrockTestState(nil, []appserver.BedrockEnvironmentCredential{{Region: &region}})
+	model.state = SignInBedrock
+	updated, command := model.handleBedrockKey(keymsg.KeyMsg{Type: keymsg.KeyEnter})
+	model = updated.(*authFlowModel)
+	if command == nil || model.bedrock.view != bedrockViewConfiguring {
+		t.Fatalf("environment selection state = %#v cmd=%v", model.bedrock, command)
+	}
+	model.Update(command())
+	if setup.Type != appserver.BedrockSetupTypeEnvironment || setup.Region != region {
+		t.Fatalf("setup params = %#v", setup)
+	}
+	if setup.ProviderID == nil || *setup.ProviderID != appserver.BedrockProviderIDAmazonBedrockRuntime {
+		t.Fatalf("environment provider = %v, want %q", setup.ProviderID, appserver.BedrockProviderIDAmazonBedrockRuntime)
+	}
 }
 
 func TestBedrockAccessKeyFlowUsesAccessKeyLogin(t *testing.T) {
@@ -179,10 +217,13 @@ func TestBedrockAccessKeyFlowUsesAccessKeyLogin(t *testing.T) {
 		login.SecretAccessKey != "SECRET" || login.Region != "us-west-2" {
 		t.Fatalf("login params = %#v", login)
 	}
+	if login.ProviderID == nil || *login.ProviderID != appserver.BedrockProviderIDAmazonBedrockRuntime {
+		t.Fatalf("access-key provider = %v, want %q", login.ProviderID, appserver.BedrockProviderIDAmazonBedrockRuntime)
+	}
 }
 
 func TestBedrockAPIKeyFlowAndGovCloudGuidance(t *testing.T) {
-	var apiKey, region string
+	var login auth.LoginAccountParams
 	model := newAuthFlowModel(context.Background(), AuthFlowOptions{
 		ChatGPTAllowed: true,
 		APIKeyAllowed:  true,
@@ -190,8 +231,8 @@ func TestBedrockAPIKeyFlowAndGovCloudGuidance(t *testing.T) {
 		BedrockDiscover: func(context.Context) (*appserver.BedrockDiscoverResponse, error) {
 			return &appserver.BedrockDiscoverResponse{}, nil
 		},
-		BedrockLoginAPIKey: func(_ context.Context, key string, selectedRegion string) error {
-			apiKey, region = key, selectedRegion
+		BedrockLoginAPIKey: func(_ context.Context, params auth.LoginAccountParams) error {
+			login = params
 			return nil
 		},
 		BedrockCheckGovCloud: func(context.Context) (bool, error) { return true, nil },
@@ -213,8 +254,11 @@ func TestBedrockAPIKeyFlowAndGovCloudGuidance(t *testing.T) {
 	model = updated.(*authFlowModel)
 	updated, govCommand := model.Update(command())
 	model = updated.(*authFlowModel)
-	if apiKey != "bedrock-key" || region != "us-gov-west-1" {
-		t.Fatalf("api key login = %q / %q", apiKey, region)
+	if login.Type != auth.AccountAmazonBedrock || login.APIKey != "bedrock-key" || login.Region != "us-gov-west-1" {
+		t.Fatalf("api key login = %#v", login)
+	}
+	if login.ProviderID == nil || *login.ProviderID != appserver.BedrockProviderIDAmazonBedrockRuntime {
+		t.Fatalf("api-key provider = %v, want %q", login.ProviderID, appserver.BedrockProviderIDAmazonBedrockRuntime)
 	}
 	if govCommand == nil {
 		t.Fatal("GovCloud command missing")

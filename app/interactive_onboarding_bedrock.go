@@ -13,7 +13,7 @@ import (
 func interactiveBedrockCallbacks(codexHome string) (
 	func(context.Context) (*appserver.BedrockDiscoverResponse, error),
 	func(context.Context, appserver.BedrockSetupParams) error,
-	func(context.Context, string, string) error,
+	func(context.Context, auth.LoginAccountParams) error,
 	func(context.Context, auth.LoginAccountParams) error,
 	func(context.Context) (bool, error),
 ) {
@@ -57,12 +57,8 @@ func interactiveBedrockCallbacks(codexHome string) (
 		_, err := call(ctx, appserver.MethodBedrockSetup, params)
 		return err
 	}
-	loginAPIKey := func(ctx context.Context, apiKey string, region string) error {
-		_, err := call(ctx, appserver.MethodLoginAccount, auth.LoginAccountParams{
-			Type:   auth.AccountAmazonBedrock,
-			APIKey: apiKey,
-			Region: region,
-		})
+	loginAPIKey := func(ctx context.Context, params auth.LoginAccountParams) error {
+		_, err := call(ctx, appserver.MethodLoginAccount, params)
 		return err
 	}
 	loginAccessKeys := func(ctx context.Context, params auth.LoginAccountParams) error {
