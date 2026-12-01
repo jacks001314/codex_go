@@ -2398,7 +2398,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			if tokenInfo.Total != nil {
 				total = *tokenInfo.Total
 			}
-			r.appendTurnTokenUsageRecords(threadID, turnID, rootTurnID, result, total)
+			r.appendTurnTokenUsageRecords(threadID, turnID, rootTurnID, runConfig.Model, result, total)
 		}
 		r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
 			ThreadID:   threadID,
@@ -7232,7 +7232,9 @@ func tokenUsageFromAgentUsage(usage model.AgentUsage) *TokenUsage {
 // appendTurnTokenUsageRecords mirrors Rust #41912's durable per-response
 // TokenUsageRecord lines. The turn total is cumulative at each response; the
 // thread total starts from the turn baseline and adds the turn's running total.
-func (r *RuntimeRouter) appendTurnTokenUsageRecords(threadID string, turnID string, rootTurnID string, result *turn.AgentLoopResult, threadTotal TokenUsageBreakdown) {
+// Rust #64804 attaches the model that produced each response, with the turn's
+// model as the fallback for a response that does not report one.
+func (r *RuntimeRouter) appendTurnTokenUsageRecords(threadID string, turnID string, rootTurnID string, turnModel string, result *turn.AgentLoopResult, threadTotal TokenUsageBreakdown) {
 	if r == nil || result == nil || len(result.Responses) == 0 {
 		return
 	}
@@ -7253,6 +7255,7 @@ func (r *RuntimeRouter) appendTurnTokenUsageRecords(threadID string, turnID stri
 			SessionID:        strings.TrimSpace(threadID),
 			RootTurnID:       strings.TrimSpace(rootTurnID),
 			ResponseID:       strings.TrimSpace(response.ResponseID),
+			Model:            rollout.TokenUsageModel(response.Model, turnModel),
 			Usage:            tokenUsageRecordMap(response.Usage),
 			TurnTokenUsage:   tokenUsageRecordMap(turnTotal),
 			ThreadTokenUsage: tokenUsageBreakdownRecordMap(&threadAtResponse),

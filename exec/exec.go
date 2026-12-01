@@ -7722,7 +7722,7 @@ func (r *Runner) appendExecRolloutWithTokenUsage(record *session.Record, turnID 
 		addProtocolUsage(&turnUsage, usage)
 		threadAtResponse := baseline
 		addProtocolUsage(&threadAtResponse, turnUsage)
-		if err := recorder.AppendTokenUsageRecord(execTokenUsageRecord(record, turnID, responseID, usage, turnUsage, threadAtResponse), now); err != nil {
+		if err := recorder.AppendTokenUsageRecord(execTokenUsageRecord(record, turnID, responseID, response.Model, usage, turnUsage, threadAtResponse), now); err != nil {
 			return err
 		}
 		if err := rollout.AppendSessionItems(recorder, results, now); err != nil {
@@ -7742,8 +7742,8 @@ func execSessionItemResponseID(item *session.Item) string {
 	return firstNonEmpty(strings.TrimSpace(item.ResponseID), strings.TrimSpace(execStringFromAny(item.Metadata["responseId"])), strings.TrimSpace(execStringFromAny(item.Metadata["response_id"])))
 }
 
-func execTokenUsageRecord(record *session.Record, turnID string, responseID string, usage protocol.Usage, turnUsage protocol.Usage, threadUsage protocol.Usage) rollout.TokenUsageRecord {
-	return rollout.TokenUsageRecord{ThreadID: string(record.ID), TurnID: turnID, SessionID: firstNonEmpty(record.SessionID, string(record.ID)), RootTurnID: turnID, ResponseID: responseID, Usage: execProtocolUsageMetadata(usage), TurnTokenUsage: execProtocolUsageMetadata(turnUsage), ThreadTokenUsage: execProtocolUsageMetadata(threadUsage)}
+func execTokenUsageRecord(record *session.Record, turnID string, responseID string, responseModel string, usage protocol.Usage, turnUsage protocol.Usage, threadUsage protocol.Usage) rollout.TokenUsageRecord {
+	return rollout.TokenUsageRecord{ThreadID: string(record.ID), TurnID: turnID, SessionID: firstNonEmpty(record.SessionID, string(record.ID)), RootTurnID: turnID, ResponseID: responseID, Model: rollout.TokenUsageModel(responseModel, record.Metadata.Model), Usage: execProtocolUsageMetadata(usage), TurnTokenUsage: execProtocolUsageMetadata(turnUsage), ThreadTokenUsage: execProtocolUsageMetadata(threadUsage)}
 }
 
 func execTokenCountInfo(record *session.Record, response *model.AgentResponse, usage protocol.Usage, threadAtResponse protocol.Usage, threadUsage *protocol.ThreadTokenUsage) map[string]any {
@@ -7813,6 +7813,7 @@ func (r *Runner) appendExecTokenUsageRecords(record *session.Record, turnID stri
 			SessionID:        firstNonEmpty(record.SessionID, string(record.ID)),
 			RootTurnID:       turnID,
 			ResponseID:       strings.TrimSpace(response.ResponseID),
+			Model:            rollout.TokenUsageModel(response.Model, record.Metadata.Model),
 			Usage:            execProtocolUsageMetadata(usage),
 			TurnTokenUsage:   execProtocolUsageMetadata(turnUsage),
 			ThreadTokenUsage: execProtocolUsageMetadata(threadAtResponse),

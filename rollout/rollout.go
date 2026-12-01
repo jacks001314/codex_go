@@ -316,14 +316,34 @@ type CompactedEvent struct {
 // completed Responses API usage observation with response, turn, thread,
 // session, and root-turn attribution.
 type TokenUsageRecord struct {
-	ThreadID         string         `json:"thread_id"`
-	TurnID           string         `json:"turn_id"`
-	SessionID        string         `json:"session_id"`
-	RootTurnID       string         `json:"root_turn_id"`
-	ResponseID       string         `json:"response_id"`
+	ThreadID   string `json:"thread_id"`
+	TurnID     string `json:"turn_id"`
+	SessionID  string `json:"session_id"`
+	RootTurnID string `json:"root_turn_id"`
+	ResponseID string `json:"response_id"`
+	// Model is the model that produced this response (Rust #64804). A model can
+	// change between steps of one turn, so the record carries per-response
+	// attribution; compaction records the model selected at turn start. Records
+	// written before the field existed still decode with no attribution.
+	Model            *string        `json:"model,omitempty"`
 	Usage            map[string]any `json:"usage"`
 	TurnTokenUsage   map[string]any `json:"turn_token_usage"`
 	ThreadTokenUsage map[string]any `json:"thread_token_usage"`
+}
+
+// TokenUsageModel resolves the persisted model attribution for one usage record
+// (Rust #64804 state/session.rs `record_token_usage`): the model selected for the
+// sampling step, falling back to the model the turn started with. An unknown
+// model omits the field instead of writing an empty string.
+func TokenUsageModel(samplingModel string, turnModel string) *string {
+	model := strings.TrimSpace(samplingModel)
+	if model == "" {
+		model = strings.TrimSpace(turnModel)
+	}
+	if model == "" {
+		return nil
+	}
+	return &model
 }
 
 type ThreadGoal struct {

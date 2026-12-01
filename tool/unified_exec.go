@@ -486,6 +486,16 @@ func (m *UnifiedExecManager) Exec(ctx context.Context, req *ShellRequest, callID
 		}
 		snapshotReader = reader
 	}
+	// Rust #64753: preparation can be cancelled, so the launch re-checks the
+	// caller's cancellation after preparation and before the shell starts. A
+	// cancelled launch reserves nothing and reports the ordinary abort result.
+	if err := ctx.Err(); err != nil {
+		if snapshotReader != nil {
+			_ = snapshotReader.Close()
+		}
+		m.releaseProcessID(processID)
+		return nil, err
+	}
 	cmd := osexec.Command(command[0], command[1:]...)
 	cmd.Dir = req.CWD
 	cmd.Env = envSlice(launchEnv)
@@ -763,7 +773,13 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 	if req.UnifiedExecProvisioned {
 		connectBudget = execserver.ProvisionedEnvironmentConnectTimeout()
 	}
-	connectCtx, cancel := context.WithTimeout(context.Background(), connectBudget)
+	// Rust #64753: an interrupt that arrives while the command waits for its
+	// executor connection cancels the wait instead of launching afterwards. The
+	// connect budget is otherwise unchanged.
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	connectCtx, cancel := context.WithTimeout(ctx, connectBudget)
 	defer cancel()
 	var client *execserver.Client
 	var err error
@@ -783,6 +799,14 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 		})
 	}
 	if err != nil {
+		m.releaseProcessID(processID)
+		return nil, err
+	}
+	// Rust #64753 (ExecServerError::StartCancelled): the executor connection can
+	// recover after the caller was cancelled. The recovered connection is closed
+	// instead of dispatching a command the interrupted turn cannot reach.
+	if err := ctx.Err(); err != nil {
+		_ = client.Close()
 		m.releaseProcessID(processID)
 		return nil, err
 	}
@@ -898,6 +922,15 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 	managedNetwork := unifiedExecManagedNetworkContext(req.ManagedNetwork)
 	networkProxy := req.RemoteNetworkProxy
 	managedNetwork, networkProxy = trimUnifiedExecTransparentTCP(len(sandboxJSON) > 0, managedNetwork, networkProxy)
+	// Rust #64753: once dispatched the response is preserved, so the final
+	// cancellation check happens immediately before the start request.
+	if err := ctx.Err(); err != nil {
+		openSession.finish(err, ctx)
+		events.Close()
+		_ = client.Close()
+		m.releaseProcessID(processID)
+		return nil, err
+	}
 	startResponse, err := client.Start(startCtx, &execserver.ExecParams{
 		ProcessID:             remoteID,
 		Metadata:              unifiedExecWireMetadata(req, callID),
@@ -1658,6 +1691,11 @@ func (m *UnifiedExecManager) collect(ctx context.Context, process *unifiedExecPr
 	case <-timer.C:
 		stopReason = UnifiedExecStopReasonDeadline
 	case <-ctx.Done():
+		// Rust #64753 preserves the result of a command that already reported
+		// its exit, even when the interrupt arrives in the same window.
+		if process.hasExited() {
+			break
+		}
 	}
 	if err := m.waitForThreadElicitation(ctx, process.threadID); err != nil {
 		return nil, err
