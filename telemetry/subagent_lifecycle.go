@@ -32,6 +32,8 @@ const (
 const (
 	SubagentStopActionClose     = "close"
 	SubagentStopActionInterrupt = "interrupt"
+	// SubagentStopActionStop is Rust #65061's V3 `stop_agent` action.
+	SubagentStopActionStop = "stop"
 )
 
 // SubagentStopPreviousStatusUnknown is Rust's fallback when the target had no

@@ -3616,7 +3616,7 @@ func appCollabToolKind(name string) (CollabAgentTool, bool) {
 		return CollabAgentToolResumeAgent, true
 	case "wait_agent":
 		return CollabAgentToolWait, true
-	case "close_agent", "interrupt_agent":
+	case "close_agent", "interrupt_agent", "stop_agent":
 		return CollabAgentToolCloseAgent, true
 	default:
 		return "", false

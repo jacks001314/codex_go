@@ -1394,18 +1394,23 @@ func (c *runtimeAgentController) InterruptAgent(ctx context.Context, args *agent
 		// Rust #65025: a V3 worker may target itself to stop after its tool
 		// batch. The stop belongs to this sampling attempt, so a send_message
 		// failure in the same batch still reaches the worker.
-		if signal := tool.WorkerSelfStopFromContext(ctx); signal != nil {
+		// Rust #65061 restricts the self target to `stop_agent`; the V2
+		// interrupt_agent tool keeps rejecting a self target.
+		if signal := tool.WorkerSelfStopFromContext(ctx); signal != nil && args.Stop {
 			if err := c.ensureStoppableWorker(); err != nil {
 				return nil, err
 			}
 			signal.RequestStop()
+			c.router.recordSubagentStopAccepted(ctx, c.rootID, c.parentID, threadID, telemetry.SubagentStopActionStop, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusRunning})
 			return &agent.InterruptAgentResult{PreviousStatus: agent.V2AgentStatusValue(agent.AgentMessageStatus{Kind: agent.AgentMessageStatusRunning})}, nil
 		}
 		return nil, fmt.Errorf("an agent cannot interrupt itself; return your result and let the parent interrupt you if needed")
 	}
 	args.ResolvedThreadID, args.ResolvedPath = threadID, path
 	previous := c.status(threadID)
+	interruptedTurnID := ""
 	if active := c.router.activeRuntimeTurnSnapshot(threadID); active != nil {
+		interruptedTurnID = active.ID
 		graceful := c.router.requestAgentSamplingInterrupt(threadID, active.ID)
 		if !graceful {
 			if _, err := c.router.handleTurnInterrupt(requestWithInternalParams(MethodTurnInterrupt, turn.TurnInterruptParams{ThreadID: threadID, TurnID: active.ID})); err != nil {
@@ -1413,13 +1418,26 @@ func (c *runtimeAgentController) InterruptAgent(ctx context.Context, args *agent
 			}
 		}
 	}
+	action := telemetry.SubagentStopActionInterrupt
+	if args.Stop {
+		// Rust #65061: a stop waits for the interrupted turn to release its
+		// execution slot before the caller proceeds (Rust `stop_worker`), while
+		// queued input may immediately reclaim it. The slot clears during the
+		// turn's own teardown, so this only observes the handoff.
+		action = telemetry.SubagentStopActionStop
+		if interruptedTurnID != "" {
+			if err := c.router.threads.WaitTurnEnd(ctx, threadID, interruptedTurnID); err != nil {
+				return nil, err
+			}
+		}
+	}
 	c.router.notifyRuntimeAgentActivity(c.rootID, "Wait completed.")
-	c.router.recordSubagentStopAccepted(ctx, c.rootID, c.parentID, threadID, telemetry.SubagentStopActionInterrupt, previous)
+	c.router.recordSubagentStopAccepted(ctx, c.rootID, c.parentID, threadID, action, previous)
 	return &agent.InterruptAgentResult{PreviousStatus: agent.V2AgentStatusValue(previous)}, nil
 }
 
 // ensureStoppableWorker mirrors Rust #65025's `ensure_stoppable_worker`: only a
-// V3 worker may stop itself through interrupt_agent.
+// V3 worker may stop itself through `stop_agent`.
 func (c *runtimeAgentController) ensureStoppableWorker() error {
 	if c == nil || c.version != agent.VersionV3 {
 		return fmt.Errorf("stop_agent requires a V3 worker")

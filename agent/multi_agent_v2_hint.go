@@ -58,8 +58,8 @@ const (
 	// #64750's V3 role bases (`ResolvedMultiAgentMessages::for_roles`): the V3
 	// tree has no followup_task, so the identity text names send_message as the
 	// way to give a worker more input.
-	MultiAgentV3RootUsageHint     = "You are `/root`. Use `spawn_agent` to delegate work. Use `send_message` to give a worker more input, including after it stops."
-	MultiAgentV3SubagentUsageHint = "You are a worker. Use `send_message` to communicate with your parent or other workers. A message to an idle worker resumes its conversation."
+	MultiAgentV3RootUsageHint     = "You are `/root`. Use `spawn_agent` to delegate work. Use `send_message` to give a worker more input, including after it stops. Use `stop_agent` to stop a worker when its work is no longer needed."
+	MultiAgentV3SubagentUsageHint = "You are a worker. Use `send_message` to communicate with your parent or other workers. Call `stop_agent` with your own canonical path to release your slot. A later message resumes your conversation."
 
 	// MultiAgentV3SharedUsageHint replaces the V2 functions.exec guidance for a
 	// V3 tree (Rust #64750 keeps the shared-directory contract in one line).

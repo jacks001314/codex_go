@@ -19,8 +19,8 @@ func TestMultiAgentRoleHintsFollowTreeVersionLikeRust(t *testing.T) {
 	if subagent != MultiAgentV3SubagentUsageHint || shared != MultiAgentV3SharedUsageHint {
 		t.Fatalf("V3 subagent hints = %q / %q, want the V3 base and shared text", subagent, shared)
 	}
-	if !strings.Contains(subagent, "resumes its conversation") {
-		t.Fatalf("V3 subagent base = %q, want the idle-resume contract", subagent)
+	if !strings.Contains(subagent, "`stop_agent`") || !strings.Contains(subagent, "resumes your conversation") {
+		t.Fatalf("V3 subagent base = %q, want stop_agent and the idle-resume contract", subagent)
 	}
 
 	root, shared = MultiAgentRoleHints(VersionV2, false)

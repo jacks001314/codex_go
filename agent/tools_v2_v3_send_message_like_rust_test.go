@@ -19,15 +19,18 @@ func (c *wakeCapturingSendController) SendMessage(_ context.Context, args *SendM
 	return nil
 }
 
-// Rust #64750: the V3 child-management set is send_message, interrupt_agent and
-// list_agents, so followup_task disappears while V2 keeps it.
+// Rust #64750/#65061: the V3 child-management set is send_message, stop_agent
+// and list_agents, so followup_task disappears and stop_agent replaces
+// interrupt_agent while V2 keeps the original set.
 func TestMultiAgentV3ToolSetDropsFollowupTaskLikeRust(t *testing.T) {
 	for _, test := range []struct {
-		version      MultiAgentVersion
-		wantFollowup bool
+		version       MultiAgentVersion
+		wantFollowup  bool
+		wantInterrupt bool
+		wantStop      bool
 	}{
-		{version: VersionV2, wantFollowup: true},
-		{version: VersionV3, wantFollowup: false},
+		{version: VersionV2, wantFollowup: true, wantInterrupt: true},
+		{version: VersionV3, wantStop: true},
 	} {
 		t.Run(string(test.version), func(t *testing.T) {
 			registry := tool.NewRegistry()
@@ -36,13 +39,19 @@ func TestMultiAgentV3ToolSetDropsFollowupTaskLikeRust(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("RegisterMultiAgentHandlersWithOptions() error = %v", err)
 			}
-			for _, name := range []string{"spawn_agent", "send_message", "wait_agent", "interrupt_agent", "list_agents"} {
+			for _, name := range []string{"spawn_agent", "send_message", "wait_agent", "list_agents"} {
 				if _, ok := registry.Lookup(tool.NamespacedName(MultiAgentV2Namespace, name)); !ok {
 					t.Fatalf("%s.%s must be exposed for %s", MultiAgentV2Namespace, name, test.version)
 				}
 			}
 			if _, ok := registry.Lookup(tool.NamespacedName(MultiAgentV2Namespace, "followup_task")); ok != test.wantFollowup {
 				t.Fatalf("followup_task exposed = %v, want %v for %s", ok, test.wantFollowup, test.version)
+			}
+			if _, ok := registry.Lookup(tool.NamespacedName(MultiAgentV2Namespace, "interrupt_agent")); ok != test.wantInterrupt {
+				t.Fatalf("interrupt_agent exposed = %v, want %v for %s", ok, test.wantInterrupt, test.version)
+			}
+			if _, ok := registry.Lookup(tool.NamespacedName(MultiAgentV2Namespace, "stop_agent")); ok != test.wantStop {
+				t.Fatalf("stop_agent exposed = %v, want %v for %s", ok, test.wantStop, test.version)
 			}
 		})
 	}

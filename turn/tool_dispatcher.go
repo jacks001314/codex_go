@@ -990,7 +990,7 @@ func (d *ToolDispatcher) directPathSupported(invocation *tool.Invocation) bool {
 	// Multi-agent tool namespaces can be overridden by the tool catalog.
 	switch name.Name {
 	case "send_input", "close_agent", "resume_agent",
-		"list_agents", "followup_task", "interrupt_agent", "send_message":
+		"list_agents", "followup_task", "interrupt_agent", "stop_agent", "send_message":
 		return false
 	}
 	return true

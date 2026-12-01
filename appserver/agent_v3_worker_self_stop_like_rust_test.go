@@ -9,8 +9,9 @@ import (
 	"codex_go/tool"
 )
 
-// Rust #65025: only a V3 worker targeting itself records a self-stop on the
-// sampling attempt, and a parent or V2 session keeps the ordinary refusal.
+// Rust #65025/#65061: only a V3 worker targeting itself through `stop_agent`
+// records a self-stop on the sampling attempt, and a parent, a V2 session, or
+// the V2 `interrupt_agent` tool keeps the ordinary refusal.
 func TestRuntimeAgentV3WorkerSelfStopLikeRust(t *testing.T) {
 	router, cwd := newAgentSendRequestTestRouter(t)
 
@@ -20,11 +21,20 @@ func TestRuntimeAgentV3WorkerSelfStopLikeRust(t *testing.T) {
 	}
 	signal := tool.NewWorkerSelfStop()
 	ctx := tool.WithWorkerSelfStop(context.Background(), signal)
-	if _, err := worker.InterruptAgent(ctx, &agent.InterruptAgentArgs{Target: "worker"}); err != nil {
+	if _, err := worker.InterruptAgent(ctx, &agent.InterruptAgentArgs{Target: "worker", Stop: true}); err != nil {
 		t.Fatalf("worker self stop error = %v", err)
 	}
 	if !signal.Requested() || !signal.StopsFollowUp() {
 		t.Fatalf("signal = requested:%v stops:%v, want the attempt's self-stop", signal.Requested(), signal.StopsFollowUp())
+	}
+	// Rust #65061: the V2 interrupt tool never self-stops, so a V3 worker
+	// targeting itself without `stop_agent` keeps the refusal.
+	interruptSignal := tool.NewWorkerSelfStop()
+	if _, err := worker.InterruptAgent(tool.WithWorkerSelfStop(context.Background(), interruptSignal), &agent.InterruptAgentArgs{Target: "worker"}); err == nil || !strings.Contains(err.Error(), "cannot interrupt itself") {
+		t.Fatalf("V3 interrupt_agent self target error = %v, want the ordinary refusal", err)
+	}
+	if interruptSignal.Requested() {
+		t.Fatal("V3 interrupt_agent recorded a self-stop")
 	}
 
 	root, ok := newRuntimeAgentControllerForTurn(router, "root", "root-turn", "root-turn", "delegated", "", cwd, 8, agent.VersionV3, nil).(agent.V2ToolController)
@@ -44,7 +54,7 @@ func TestRuntimeAgentV3WorkerSelfStopLikeRust(t *testing.T) {
 		t.Fatal("V2 runtime controller does not implement V2ToolController")
 	}
 	v2Signal := tool.NewWorkerSelfStop()
-	if _, err := v2Worker.InterruptAgent(tool.WithWorkerSelfStop(context.Background(), v2Signal), &agent.InterruptAgentArgs{Target: "worker"}); err == nil || !strings.Contains(err.Error(), "stop_agent requires a V3 worker") {
+	if _, err := v2Worker.InterruptAgent(tool.WithWorkerSelfStop(context.Background(), v2Signal), &agent.InterruptAgentArgs{Target: "worker", Stop: true}); err == nil || !strings.Contains(err.Error(), "stop_agent requires a V3 worker") {
 		t.Fatalf("V2 self stop error = %v, want the worker-only refusal", err)
 	}
 	if v2Signal.Requested() {

@@ -944,7 +944,7 @@ func bufferedCollabToolCallSummary(item *protocol.ThreadItem) string {
 		return "Resumed an agent"
 	case "wait", "wait_agent":
 		return "Waited for an agent"
-	case "close_agent", "interrupt_agent":
+	case "close_agent", "interrupt_agent", "stop_agent":
 		return "Closed an agent"
 	}
 	text := strings.TrimSpace(item.Text)

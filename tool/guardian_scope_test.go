@@ -15,6 +15,7 @@ func TestIsStateChangingMultiAgentToolLikeRust(t *testing.T) {
 		{name: "send_message", tool: NamespacedName(team, "send_message"), namespace: &team, want: true},
 		{name: "followup_task", tool: NamespacedName(team, "followup_task"), namespace: &team, want: true},
 		{name: "interrupt_agent", tool: NamespacedName(team, "interrupt_agent"), namespace: &team, want: true},
+		{name: "stop_agent", tool: NamespacedName(team, "stop_agent"), namespace: &team, want: true},
 		{name: "wait_agent stays read-only", tool: NamespacedName(team, "wait_agent"), namespace: &team},
 		{name: "list_agents stays read-only", tool: NamespacedName(team, "list_agents"), namespace: &team},
 		{name: "configured namespace mismatch", tool: NamespacedName("other", "send_message"), namespace: &team},

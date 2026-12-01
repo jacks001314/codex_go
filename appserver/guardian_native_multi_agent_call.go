@@ -14,6 +14,7 @@ var guardianNativeMultiAgentFunctionNames = map[string]struct{}{
 	"send_message":    {},
 	"followup_task":   {},
 	"interrupt_agent": {},
+	"stop_agent":      {},
 }
 
 // guardianNativeMultiAgentCall returns the complete stored function call when it

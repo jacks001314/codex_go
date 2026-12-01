@@ -1076,6 +1076,10 @@ func (r *Router) registryHasBaseName(name string) bool {
 func (r *Router) registryExposesChildManagementTools() bool {
 	v1 := []string{"spawn_agent", "send_input", "wait_agent"}
 	v2 := []string{"spawn_agent", "send_message", "followup_task", "wait_agent"}
+	// Rust #65061: a V3 tree replaces both `send_input`/`followup_task` and
+	// `interrupt_agent`, so its child-management set is stop_agent plus the
+	// listing tool.
+	v3 := []string{"stop_agent", "list_agents"}
 	hasAll := func(names []string) bool {
 		for _, name := range names {
 			if !r.registryHasBaseName(name) {
@@ -1084,7 +1088,7 @@ func (r *Router) registryExposesChildManagementTools() bool {
 		}
 		return true
 	}
-	return hasAll(v1) || hasAll(v2)
+	return hasAll(v1) || hasAll(v2) || hasAll(v3)
 }
 
 func cloneCodeModeToolNames(values map[string]CodeModeToolNameMetadata) map[string]CodeModeToolNameMetadata {

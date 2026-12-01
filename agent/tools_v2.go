@@ -76,6 +76,10 @@ type InterruptAgentArgs struct {
 
 	ResolvedThreadID string `json:"-"`
 	ResolvedPath     string `json:"-"`
+	// Stop requests Rust #65061's `stop_agent` semantics: a V3 caller waits for
+	// the interrupted turn to release its execution slot. It is never part of
+	// the tool arguments.
+	Stop bool `json:"-"`
 }
 
 type InterruptAgentResult struct {
@@ -116,6 +120,7 @@ const (
 	multiAgentV2Followup  multiAgentV2ToolKind = "followup_task"
 	multiAgentV2Wait      multiAgentV2ToolKind = "wait_agent"
 	multiAgentV2Interrupt multiAgentV2ToolKind = "interrupt_agent"
+	multiAgentV2Stop      multiAgentV2ToolKind = "stop_agent"
 	multiAgentV2List      multiAgentV2ToolKind = "list_agents"
 )
 
@@ -218,7 +223,14 @@ func registerMultiAgentV2Handlers(registry *tool.Registry, options *MultiAgentHa
 	if !options.DisableWaitAgent {
 		kinds = append(kinds, multiAgentV2Wait)
 	}
-	kinds = append(kinds, multiAgentV2Interrupt, multiAgentV2List)
+	// Rust #65061: V3 exposes `stop_agent` instead of `interrupt_agent`, so the
+	// caller can wait for the stopped worker's slot release.
+	if options.Version == VersionV3 {
+		kinds = append(kinds, multiAgentV2Stop)
+	} else {
+		kinds = append(kinds, multiAgentV2Interrupt)
+	}
+	kinds = append(kinds, multiAgentV2List)
 	for _, kind := range kinds {
 		if err := registry.Register(&multiAgentV2ToolExecutor{
 			kind: kind, version: options.Version, controller: v2, exposure: options.Exposure, namespace: namespace,
@@ -332,6 +344,11 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 		spec.Description = "Interrupt an agent's current turn, if any, and return its previous status. The agent remains available for messages and follow-up tasks."
 		spec.InputSchema = targetSchema("Agent id or canonical task name to interrupt (from spawn_agent).")
 		spec.OutputSchema = previousStatusSchema("The agent status observed before the interrupt request was handled.")
+	case multiAgentV2Stop:
+		// Rust #65061's `create_stop_agent_tool`: the stop tool reports no
+		// structured output; success is an empty body.
+		spec.Description = "Stop a worker's current turn and release its slot. A message resumes the worker. If one is already queued, the worker can reclaim the slot immediately. Target your own path to finish after this batch unless new input is waiting or a send failed."
+		spec.InputSchema = targetSchema("Relative or canonical task name of the worker to stop.")
 	case multiAgentV2List:
 		// Rust #52245: listing agents is read-only and parallel-safe.
 		spec.Parallel = true
@@ -587,6 +604,23 @@ func (e *multiAgentV2ToolExecutor) Execute(ctx context.Context, invocation *tool
 				"agent_thread_id": firstNonEmptyAgentString(args.ResolvedThreadID, args.Target),
 				"agent_path":      firstNonEmptyAgentString(args.ResolvedPath, args.Target),
 			}
+		}
+	case multiAgentV2Stop:
+		var args InterruptAgentArgs
+		if err = invocation.DecodeArguments(&args); err == nil && strings.TrimSpace(args.Target) == "" {
+			err = fmt.Errorf("target is required")
+		}
+		if err == nil {
+			args.Stop = true
+			_, err = e.controller.InterruptAgent(ctx, &args)
+			activity = map[string]any{
+				"kind":            "interrupted",
+				"agent_thread_id": firstNonEmptyAgentString(args.ResolvedThreadID, args.Target),
+				"agent_path":      firstNonEmptyAgentString(args.ResolvedPath, args.Target),
+			}
+			// Rust #65061 returns FunctionToolOutput::from_text(""), so a stop
+			// reports success without a structured result.
+			result = nil
 		}
 	case multiAgentV2List:
 		var args ListAgentsArgs

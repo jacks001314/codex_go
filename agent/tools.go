@@ -398,6 +398,7 @@ var MultiAgentV2ToolNames = []string{
 	"followup_task",
 	"wait_agent",
 	"interrupt_agent",
+	"stop_agent",
 	"list_agents",
 }
 

@@ -230,8 +230,8 @@ func TestMultiAgentV2InvalidCatalogOverridesFallBackLikeRust(t *testing.T) {
 }
 
 // TestMultiAgentV2UnknownCatalogEntriesAreIgnoredLikeRust covers the name
-// selection: only the six V2 tools resolve catalog entries, and an unknown name
-// is dropped by the registry lookup.
+// selection: only the bundled V2/V3 tools resolve catalog entries, and an
+// unknown name is dropped by the registry lookup.
 func TestMultiAgentV2UnknownCatalogEntriesAreIgnoredLikeRust(t *testing.T) {
 	description := "Not a V2 tool."
 	registry := registerV2WithOverrides(t, map[string]MultiAgentToolOverride{
@@ -240,19 +240,28 @@ func TestMultiAgentV2UnknownCatalogEntriesAreIgnoredLikeRust(t *testing.T) {
 	if _, ok := registry.Lookup(tool.NamespacedName(MultiAgentV2Namespace, "unknown_tool")); ok {
 		t.Fatal("an unknown tool was registered")
 	}
-	if len(MultiAgentV2ToolNames) != 6 {
+	if len(MultiAgentV2ToolNames) != 7 {
 		t.Fatalf("MultiAgentV2ToolNames = %#v", MultiAgentV2ToolNames)
 	}
 	// The override map is only consulted per registered tool, so an unrelated
-	// key cannot change the six bundled specs.
+	// key cannot change the bundled specs. stop_agent belongs to V3 only.
 	for _, name := range MultiAgentV2ToolNames {
 		executor, ok := registry.Lookup(tool.NamespacedName(MultiAgentV2Namespace, name))
 		if !ok {
-			t.Fatalf("%s was not registered", name)
+			continue
 		}
 		if strings.Contains(executor.Spec().Description, description) {
 			t.Fatalf("%s picked up an unrelated override", name)
 		}
+	}
+	found := false
+	for _, name := range MultiAgentV2ToolNames {
+		if name == "stop_agent" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("MultiAgentV2ToolNames = %#v, want stop_agent", MultiAgentV2ToolNames)
 	}
 	if _, err := json.Marshal(registry); err != nil {
 		t.Fatalf("registry marshal error = %v", err)

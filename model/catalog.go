@@ -563,6 +563,7 @@ type MultiAgentToolMessages struct {
 	FollowupTask   *ToolMessage `json:"followup_task,omitempty"`
 	WaitAgent      *ToolMessage `json:"wait_agent,omitempty"`
 	InterruptAgent *ToolMessage `json:"interrupt_agent,omitempty"`
+	StopAgent      *ToolMessage `json:"stop_agent,omitempty"`
 	ListAgents     *ToolMessage `json:"list_agents,omitempty"`
 	// Channel tools consume only the description; their parameter schemas are
 	// fixed by the message-board extension (Rust #47670).
@@ -604,6 +605,8 @@ func (m *ModelMessages) MultiAgentToolMessage(toolName string) *ToolMessage {
 		return tools.WaitAgent
 	case "interrupt_agent":
 		return tools.InterruptAgent
+	case "stop_agent":
+		return tools.StopAgent
 	case "list_agents":
 		return tools.ListAgents
 	case "create_channel":

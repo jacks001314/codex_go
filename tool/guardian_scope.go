@@ -15,7 +15,7 @@ func IsStateChangingMultiAgentTool(name ToolName, configuredNamespace *string) b
 		return false
 	}
 	switch name.Name {
-	case "spawn_agent", "send_message", "followup_task", "interrupt_agent":
+	case "spawn_agent", "send_message", "followup_task", "interrupt_agent", "stop_agent":
 		return true
 	default:
 		return false
