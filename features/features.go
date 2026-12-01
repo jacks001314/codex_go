@@ -241,15 +241,11 @@ var Registry = []Spec{
 	// world-state entries by default; promoted to stable and enabled by
 	// default.
 	{Key: "deferred_tool_world_state", Stage: StageStable, DefaultEnabled: true},
-	// Rust (codex-rs/features/src/lib.rs #59633): expose retained command
-	// sessions in incremental world state (under development, disabled).
-	{Key: "command_sessions_world_state", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #64993: removed compatibility flag. World state always tracks
+	// retained command sessions.
+	{Key: "command_sessions_world_state", Stage: StageRemoved},
 	// Rust (codex-rs/features/src/lib.rs #50464): track top-level tool
 	// definitions in world state and emit incremental context updates.
-	// Rust #59633: publish retained unified-exec sessions through incremental
-	// world state so a dropped command handle stays discoverable. Under
-	// development and off by default.
-	{Key: "command_sessions_world_state", Stage: StageUnderDevelopment},
 	{Key: "incremental_tools", Stage: StageStable, DefaultEnabled: true},
 	// Rust #59832/#61426: publish incremental tool declarations on regular Amazon
 	// Bedrock Responses requests by default, independently of the Responses Lite

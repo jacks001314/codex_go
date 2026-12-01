@@ -9,7 +9,6 @@ import (
 
 	"codex_go/config"
 	contextfrag "codex_go/context"
-	"codex_go/features"
 	"codex_go/session"
 )
 
@@ -206,11 +205,14 @@ type commandSessionsSectionResult struct {
 }
 
 // commandSessionsWorldStateSection computes the command_sessions world-state
-// section for one sampling step. force re-renders an unchanged snapshot, which
+// section for one sampling step. Retained sessions are tracked on every turn
+// (Rust #64993; `command_sessions_world_state` is a removed compatibility
+// flag), and a turn without write_stdin keeps reporting them while marking
+// polling unavailable. force re-renders an unchanged snapshot, which
 // compaction needs because the replacement window starts without the earlier
-// fragment. When the feature is disabled the section still publishes an empty
-// snapshot if the model saw sessions before, which clears stale handles after a
-// restart or after the flag is turned off (Rust DisabledCommandSessionsState).
+// fragment. A section with no sessions and no prior section is omitted, while
+// a known-but-emptied snapshot still publishes an update that clears stale
+// handles.
 func (r *RuntimeRouter) commandSessionsWorldStateSection(threadID string, turnID string, cfg *config.Config, writeStdinAvailable bool, createdAt time.Time, force bool) (commandSessionsSectionResult, error) {
 	if r == nil {
 		return commandSessionsSectionResult{}, nil
@@ -228,31 +230,29 @@ func (r *RuntimeRouter) commandSessionsWorldStateSection(threadID string, turnID
 		return commandSessionsSectionResult{}, err
 	}
 	previous, known := decodeCommandSessionsSnapshot(state.CommandSessions)
-	current := newCommandSessionsSnapshot(nil)
-	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "command_sessions_world_state") {
-		if r.services.UnifiedExec != nil {
-			retained := r.services.UnifiedExec.CommandSessions(threadID)
-			sessions := make([]commandSessionSnapshot, 0, len(retained))
-			for _, entry := range retained {
-				status := commandSessionStatusRunning
-				if entry.Exited {
-					status = commandSessionStatusExited
-				}
-				sessions = append(sessions, commandSessionSnapshot{
-					SessionID: entry.SessionID,
-					Status:    status,
-					InUse:     entry.InUse,
-				})
+	sessions := make([]commandSessionSnapshot, 0)
+	if r.services.UnifiedExec != nil {
+		for _, entry := range r.services.UnifiedExec.CommandSessions(threadID) {
+			status := commandSessionStatusRunning
+			if entry.Exited {
+				status = commandSessionStatusExited
 			}
-			kept, omitted := boundedCommandSessions(sessions)
-			current = newCommandSessionsSnapshot(kept)
-			current.Omitted = omitted
+			sessions = append(sessions, commandSessionSnapshot{
+				SessionID: entry.SessionID,
+				Status:    status,
+				InUse:     entry.InUse,
+			})
 		}
-		current.PollingUnavailable = !writeStdinAvailable
 	}
+	kept, omitted := boundedCommandSessions(sessions)
+	current := newCommandSessionsSnapshot(kept)
+	current.Omitted = omitted
+	current.PollingUnavailable = !writeStdinAvailable
 	emit := force
 	if !known {
-		emit = emit || len(current.Sessions) > 0 || current.Omitted > 0 || current.PollingUnavailable
+		// A turn with no retained sessions and no previous section omits the
+		// section entirely (Rust #64993).
+		emit = emit || len(current.Sessions) > 0 || current.Omitted > 0
 	} else if !commandSessionsSnapshotsEqual(previous, current) {
 		emit = true
 	}

@@ -99,6 +99,56 @@ func startCommandSessionsBackgroundProcess(t *testing.T, manager *tool.UnifiedEx
 	return *result.ProcessID
 }
 
+// TestCommandSessionsWorldStateTracksWithoutFlagLikeRust pins Rust #64993:
+// retained sessions are tracked on every turn without the removed
+// `command_sessions_world_state` flag. A turn with no sessions and no prior
+// section omits the section, a turn without write_stdin keeps reporting them
+// and marks polling unavailable, and an emptied snapshot still clears the
+// stale handles.
+func TestCommandSessionsWorldStateTracksWithoutFlagLikeRust(t *testing.T) {
+	const threadID = "thread-command-sessions-no-flag"
+	router, manager := newCommandSessionsTestRouter(t, threadID, false)
+	defer manager.TerminateAll(threadID)
+
+	empty, err := router.commandSessionsWorldStateSection(threadID, "turn-no-flag", router.effectiveConfigForSessionTelemetry(), false, time.Now().UTC(), false)
+	if err != nil {
+		t.Fatalf("empty commandSessionsWorldStateSection() error = %v", err)
+	}
+	if empty.Item != nil {
+		t.Fatalf("section with no sessions and no prior section was published: %#v", commandSessionsText(t, empty.Item))
+	}
+
+	processID := startCommandSessionsBackgroundProcess(t, manager, threadID, 30)
+	published, err := router.commandSessionsWorldStateSection(threadID, "turn-no-flag", router.effectiveConfigForSessionTelemetry(), false, time.Now().UTC(), false)
+	if err != nil {
+		t.Fatalf("commandSessionsWorldStateSection() error = %v", err)
+	}
+	if published.Item == nil {
+		t.Fatal("retained session was not tracked without the feature flag")
+	}
+	text := commandSessionsText(t, published.Item)
+	if !strings.Contains(text, "\n"+strconv.Itoa(processID)+": running\n") {
+		t.Fatalf("command sessions text = %q, missing retained session", text)
+	}
+	if !strings.Contains(text, "write_stdin is unavailable with the current tool set.") {
+		t.Fatalf("command sessions text = %q, missing polling-unavailable notice", text)
+	}
+
+	if !manager.TerminateProcess(threadID, processID) {
+		t.Fatal("terminating the retained session failed")
+	}
+	cleared, err := router.commandSessionsWorldStateSection(threadID, "turn-no-flag", router.effectiveConfigForSessionTelemetry(), false, time.Now().UTC(), false)
+	if err != nil {
+		t.Fatalf("cleared commandSessionsWorldStateSection() error = %v", err)
+	}
+	if cleared.Item == nil {
+		t.Fatal("cleared snapshot did not publish an update")
+	}
+	if got := commandSessionsText(t, cleared.Item); !strings.Contains(got, "None.") {
+		t.Fatalf("cleared command sessions text = %q, want stale handles cleared", got)
+	}
+}
+
 // Rust #59633: a dropped command handle stays visible with its lifecycle state,
 // an unchanged snapshot is not re-appended, and the section reports when
 // write_stdin is unavailable.
