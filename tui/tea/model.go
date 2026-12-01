@@ -537,6 +537,11 @@ type SettingsWriteResult struct {
 	// Rust treats it as the only usable "current" directory there; when it is
 	// empty, Current directory is unavailable for remote resumes.
 	RemoteCWDOverride string
+	// ExplicitCWDOverride is the explicit `--cd` value for a local session.
+	// Rust's effective_resume_cwd_mode selects Current whenever a cwd override
+	// is present, regardless of the saved `tui.resume_cwd` preference (#65030).
+	// `/cd` is not an override: it only changes the remembered Current folder.
+	ExplicitCWDOverride string
 	// MouseScrollSpeed is the configured `tui.mouse_scroll_speed` multiplier for
 	// transcript wheel scrolling (Rust #50209). Nil preserves the current value;
 	// the resolved default is one row per event.
@@ -1580,6 +1585,8 @@ type Options struct {
 	ResumeCWD string
 	// RemoteCWDOverride is the explicit `--cd` for a remote workspace.
 	RemoteCWDOverride string
+	// ExplicitCWDOverride is the explicit `--cd` for a local session.
+	ExplicitCWDOverride string
 	// OnClipboardRead, when set, supplies clipboard text for the fullscreen
 	// right-click paste fallback (#48118). Nil reads the system clipboard.
 	OnClipboardRead func() (string, error)
@@ -2871,6 +2878,7 @@ type Model struct {
 	vimModeDefault                   bool
 	resumeCWD                        string
 	remoteCWDOverride                string
+	explicitCWDOverride              string
 	pendingResumeCWD                 *pendingResumeCWD
 	pendingConfigPanelSave           *configPanelPendingSave
 	// legacyVimEscapeRecovery enables splitting legacy terminals' Alt+character
@@ -4036,6 +4044,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		vimInsert:                    options.StartInVimMode,
 		resumeCWD:                    normalizeResumeCWD(options.ResumeCWD),
 		remoteCWDOverride:            strings.TrimSpace(options.RemoteCWDOverride),
+		explicitCWDOverride:          strings.TrimSpace(options.ExplicitCWDOverride),
 		transcript:                   transcript,
 		activityFollow:               true,
 		followControlRow:             -1,

@@ -133,6 +133,59 @@ func TestResumeCWDResolvedBeforeResumeLikeRust(t *testing.T) {
 	}
 }
 
+// TestResumeCWDAfterWorkingDirectoryChangeLikeRust mirrors Rust #65030: `/cd`
+// only updates the remembered Current directory, so `tui.resume_cwd =
+// "session"` still resumes at the session's recorded directory, while an
+// explicit `--cd` keeps selecting the remembered Current directory regardless
+// of the saved preference.
+func TestResumeCWDAfterWorkingDirectoryChangeLikeRust(t *testing.T) {
+	selection := func() codextui.SessionSelection {
+		return codextui.SessionSelection{
+			Kind:   codextui.SessionSelectionResume,
+			Target: codextui.SessionTarget{ThreadID: "thread-resume", CWD: "/saved"},
+		}
+	}
+	for _, tc := range []struct {
+		name             string
+		mode             string
+		override         string
+		launchCWD        string
+		workingDirectory string
+		wantCWD          string
+	}{
+		{name: "session preference ignores the working directory", mode: "session", launchCWD: "/launch", workingDirectory: "/after-cd", wantCWD: "/saved"},
+		{name: "current preference uses the working directory", mode: "current", launchCWD: "/launch", workingDirectory: "/after-cd", wantCWD: "/after-cd"},
+		{name: "explicit cwd selects current after a directory change", mode: "session", override: "/explicit", launchCWD: "/explicit", workingDirectory: "/after-cd", wantCWD: "/after-cd"},
+		{name: "explicit cwd selects current without a directory change", mode: "session", override: "/explicit", launchCWD: "/explicit", wantCWD: "/explicit"},
+		{name: "explicit cwd skips the ask prompt", mode: "ask", override: "/explicit", launchCWD: "/explicit", wantCWD: "/explicit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			model := NewModel(codextui.NewState(nil), Options{
+				Width:               100,
+				Height:              30,
+				SessionPickerCWD:    tc.launchCWD,
+				ResumeCWD:           tc.mode,
+				ExplicitCWDOverride: tc.override,
+			})
+			if tc.workingDirectory != "" {
+				model.sessionCWD = tc.workingDirectory
+			}
+			var resolved []string
+			model.onResumeSession = func(got codextui.SessionSelection) (SessionResumeResponse, error) {
+				resolved = append(resolved, got.ResumeCWD)
+				return resumeCWDResponse(), nil
+			}
+			decision, notice, complete := model.applySessionSelection(selection())
+			if !complete || decision == nil || model.modal != nil {
+				t.Fatalf("resume incomplete: notice=%q modal=%#v", notice, model.modal)
+			}
+			if len(resolved) != 1 || resolved[0] != tc.wantCWD {
+				t.Fatalf("resume cwds = %#v, want %q", resolved, tc.wantCWD)
+			}
+		})
+	}
+}
+
 func TestResumeCWDCurrentUnavailableForRemoteLikeRust(t *testing.T) {
 	model := NewModel(codextui.NewState(nil), Options{
 		Width:            100,

@@ -1859,12 +1859,16 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		CopyOnSelectClearSelection: settings.CopyOnSelectClearSelection != nil && *settings.CopyOnSelectClearSelection,
 		StartInVimMode:             settings.StartInVimMode != nil && *settings.StartInVimMode,
 		ResumeCWD:                  interactiveResumeCWDValue(settings.ResumeCWD),
-		ShowRawReasoning:           interactiveShowRawAgentReasoning(root),
-		LocalWorktreeOperations:    true,
-		WorktreesEnabled:           worktreeEnabled,
-		WorktreeSettings:           worktreeSettings,
-		OnWorktreeOwnerLookup:      interactiveWorktreeOwnerLookup,
-		OnStartManagedWorktree:     interactiveStartManagedWorktreeHandler(worktreeSettings),
+		// Rust harness_overrides.cwd: an explicit --cd selects the Current
+		// resume directory even when `tui.resume_cwd` says to use the session
+		// directory (#65030).
+		ExplicitCWDOverride:     strings.TrimSpace(root.Shared.CWD),
+		ShowRawReasoning:        interactiveShowRawAgentReasoning(root),
+		LocalWorktreeOperations: true,
+		WorktreesEnabled:        worktreeEnabled,
+		WorktreeSettings:        worktreeSettings,
+		OnWorktreeOwnerLookup:   interactiveWorktreeOwnerLookup,
+		OnStartManagedWorktree:  interactiveStartManagedWorktreeHandler(worktreeSettings),
 		// Every session selection is stamped with the backend this process
 		// talks to; the model needs the same identity or the first `/fork` of a
 		// fresh session is rejected as belonging to another backend (#54681).

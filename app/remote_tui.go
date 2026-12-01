@@ -718,6 +718,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		StartInVimMode:             settings.StartInVimMode != nil && *settings.StartInVimMode,
 		ResumeCWD:                  interactiveResumeCWDValue(settings.ResumeCWD),
 		RemoteCWDOverride:          strings.TrimSpace(root.Shared.CWD),
+		ExplicitCWDOverride:        strings.TrimSpace(root.Shared.CWD),
 		ShowRawReasoning:           showRawReasoning,
 		// Managed worktree operations stay local, so a remote session never
 		// enables them (Rust #43120/#43286, #54175).

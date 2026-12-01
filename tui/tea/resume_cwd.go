@@ -33,21 +33,25 @@ func (m *Model) resolveResumeSelectionCWD(selection codextui.SessionSelection) (
 	}
 	currentCWD := strings.TrimSpace(m.sessionCWD)
 	sessionCWD := strings.TrimSpace(selection.Target.CWD)
+	explicitCWD := strings.TrimSpace(m.explicitCWDOverride)
+	if explicitCWD == "" {
+		explicitCWD = strings.TrimSpace(m.remoteCWDOverride)
+	}
 	if m.remoteAppServer {
 		// Rust makes --cd the effective Current mode for a remote workspace and
 		// otherwise leaves the server-owned saved directory alone.
-		if override := strings.TrimSpace(m.remoteCWDOverride); override != "" {
-			selection.ResumeCWD = override
+		if explicitCWD != "" {
+			selection.ResumeCWD = explicitCWD
 			return selection, false, ""
 		}
-		if normalizeResumeCWD(m.resumeCWD) == "current" {
+		if effectiveResumeCWDMode(m.resumeCWD, explicitCWD) == "current" {
 			return selection, false, "`tui.resume_cwd = \"current\"` requires `--cd` when using a remote workspace"
 		}
 		return selection, false, ""
 	}
-	switch normalizeResumeCWD(m.resumeCWD) {
+	switch effectiveResumeCWDMode(m.resumeCWD, explicitCWD) {
 	case "current":
-		selection.ResumeCWD = firstNonEmpty(currentCWD, sessionCWD)
+		selection.ResumeCWD = firstNonEmpty(currentCWD, explicitCWD, sessionCWD)
 	case "session":
 		if sessionCWD == "" {
 			return selection, false, "failed to determine the working directory recorded for the selected session"
@@ -60,6 +64,16 @@ func (m *Model) resolveResumeSelectionCWD(selection codextui.SessionSelection) (
 		selection.ResumeCWD = firstNonEmpty(sessionCWD, currentCWD)
 	}
 	return selection, false, ""
+}
+
+// effectiveResumeCWDMode mirrors Rust's effective_resume_cwd_mode: an explicit
+// cwd override selects Current regardless of the saved preference, while a
+// `/cd` directory is only the remembered Current folder (#65030).
+func effectiveResumeCWDMode(configured string, explicitCWD string) string {
+	if strings.TrimSpace(explicitCWD) != "" {
+		return "current"
+	}
+	return normalizeResumeCWD(configured)
 }
 
 // openResumeCWDPromptForSelection asks for the directory before resuming.
