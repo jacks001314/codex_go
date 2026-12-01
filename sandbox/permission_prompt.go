@@ -71,7 +71,9 @@ type PermissionPromptPermissionMessages struct {
 	ReadOnly         *string
 	ApprovedPrefixes *string
 	// WritableRoot/WritableRoots replace the bundled writable-root sentence
-	// when it has exactly one `{{ roots }}` placeholder (Rust #56309).
+	// when it has exactly one `{{ roots }}` placeholder (Rust #56309). An empty
+	// override suppresses the sentence; missing or unusable values keep the
+	// bundled wording (Rust #64837).
 	WritableRoot  *string
 	WritableRoots *string
 	// OmittedPaths adds catalog presentation ahead of the harness-owned
@@ -120,17 +122,13 @@ func BuildPermissionPrompt(config *PermissionPromptConfig) string {
 	if config == nil {
 		config = &PermissionPromptConfig{}
 	}
-	writableRoots, deniedReadPaths, deniedReadGlobs, pathsOmitted := boundPermissionPromptPaths(
-		config.WritableRoots,
-		config.DeniedReadPaths,
-		config.DeniedReadGlobs,
-	)
+	roots, deniedReadPaths, deniedReadGlobs, pathsOmitted := boundPermissionPromptPaths(config)
 	text := ""
 	if sandbox := sandboxPromptText(config.SandboxMode, config.NetworkAccess, config.PermissionMessages); sandbox != "" {
 		text = appendPermissionSection(text, sandbox)
 	}
 	text = appendPermissionSection(text, approvalPromptText(config))
-	if roots := writableRootsText(writableRoots, config.PermissionMessages); roots != "" {
+	if roots != "" {
 		text = appendPermissionSection(text, roots)
 	}
 	if denied := deniedReadsText(deniedReadPaths, deniedReadGlobs, config.PermissionMessages); denied != "" {
@@ -170,8 +168,10 @@ const (
 
 // boundPermissionPromptPaths applies the shared display budget, omitting whole
 // entries only. Each entry reserves ten bytes for its label, quoting and
-// separator (Rust #47867).
-func boundPermissionPromptPaths(writableRoots []string, deniedReadPaths []string, deniedReadGlobs []string) ([]string, []string, []string, bool) {
+// separator (Rust #47867). The writable-root sentence is rendered first so an
+// empty catalog override can suppress it and return its share of the budget to
+// the denied-read entries (Rust #64837).
+func boundPermissionPromptPaths(config *PermissionPromptConfig) (string, []string, []string, bool) {
 	remaining := maxPermissionPromptPathBytes - len(permissionPromptOmittedPathsText) - 1
 	omitted := false
 	take := func(values []string) []string {
@@ -186,7 +186,24 @@ func boundPermissionPromptPaths(writableRoots []string, deniedReadPaths []string
 		}
 		return bounded
 	}
-	return take(writableRoots), take(deniedReadPaths), take(deniedReadGlobs), omitted
+	roots := take(config.WritableRoots)
+	rootsText := writableRootsText(roots, config.PermissionMessages)
+	rootsSuppressed := false
+	if len(roots) == 0 {
+		// No root survived the budget: only the sentence the unbounded list would
+		// have selected can explain the missing section, so an override that was
+		// never rendered is not a suppression.
+		rootsSuppressed = writableRootsOverrideOmitsSentence(config.PermissionMessages, len(config.WritableRoots))
+	} else {
+		rootsSuppressed = rootsText == ""
+	}
+	if rootsSuppressed {
+		// A suppressed sentence consumes no paths, so the denied-read entries
+		// start from the full budget and never report omitted roots.
+		remaining = maxPermissionPromptPathBytes - len(permissionPromptOmittedPathsText) - 1
+		omitted = false
+	}
+	return rootsText, take(config.DeniedReadPaths), take(config.DeniedReadGlobs), omitted
 }
 
 // appendPermissionSection ports Rust append_section: a newline is inserted
@@ -448,23 +465,44 @@ func writableRootsText(roots []string, messages *PermissionPromptPermissionMessa
 	}
 	rootsList := strings.Join(wrapped, ", ")
 	fallback := permissionPromptWritableRootsTemplate
-	var override *string
 	if len(wrapped) == 1 {
 		fallback = permissionPromptWritableRootTemplate
 	}
-	if messages != nil {
-		if len(wrapped) == 1 {
-			override = messages.WritableRoot
-		} else {
-			override = messages.WritableRoots
+	if override := selectedWritableRootsMessage(messages, len(wrapped)); override != nil {
+		// Rust #64837: an empty catalog sentence asks for no sentence at all,
+		// unlike a missing or unusable override, which keeps the bundled wording.
+		if *override == "" {
+			return ""
 		}
-	}
-	if override != nil {
 		if rendered, ok := renderWritableRootsOverride(*override, rootsList); ok {
 			return rendered
 		}
 	}
 	return strings.ReplaceAll(fallback, permissionPromptRootsPlaceholder, rootsList)
+}
+
+// selectedWritableRootsMessage returns the catalog writable-root sentence for a
+// root count: singular for one root and plural otherwise (Rust
+// writable_roots_text's template choice).
+func selectedWritableRootsMessage(messages *PermissionPromptPermissionMessages, roots int) *string {
+	if messages == nil {
+		return nil
+	}
+	if roots == 1 {
+		return messages.WritableRoot
+	}
+	return messages.WritableRoots
+}
+
+// writableRootsOverrideOmitsSentence reports whether the catalog sentence the
+// given root count selects is an explicit empty override, which suppresses the
+// writable-root section (Rust #64837). A count of zero selects no sentence.
+func writableRootsOverrideOmitsSentence(messages *PermissionPromptPermissionMessages, roots int) bool {
+	if roots == 0 {
+		return false
+	}
+	override := selectedWritableRootsMessage(messages, roots)
+	return override != nil && *override == ""
 }
 
 // renderWritableRootsOverride validates one catalog writable-root sentence

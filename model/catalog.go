@@ -264,10 +264,14 @@ type PermissionMessages struct {
 	// keeps the bundled template; an empty value suppresses the section.
 	ApprovedPrefixes *string `json:"approved_prefixes,omitempty"`
 	// WritableRoot is the singular writable-root sentence with exactly one
-	// `{{ roots }}` placeholder (Rust #56309).
+	// `{{ roots }}` placeholder. An empty string suppresses the sentence;
+	// missing, null, invalid, or oversized values use the bundled wording
+	// (Rust #56309/#64837).
 	WritableRoot *string `json:"writable_root,omitempty"`
 	// WritableRoots is the plural writable-roots sentence with exactly one
-	// `{{ roots }}` placeholder (Rust #56309).
+	// `{{ roots }}` placeholder. An empty string suppresses the sentence;
+	// missing, null, invalid, or oversized values use the bundled wording
+	// (Rust #56309/#64837).
 	WritableRoots *string `json:"writable_roots,omitempty"`
 	// OmittedPaths is optional presentation before the harness-owned omitted
 	// path warning (Rust #57263).
