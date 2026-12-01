@@ -89,10 +89,9 @@ type GuardianElasticLimitsError string
 func (e GuardianElasticLimitsError) Error() string { return string(e) }
 
 const (
-	GuardianElasticLimitsZeroTokens           GuardianElasticLimitsError = "elastic section token limits must be greater than zero"
-	GuardianElasticLimitsEntryExceedsMinimum  GuardianElasticLimitsError = "min_total_section_tokens must be at least max_section_entry_tokens"
-	GuardianElasticLimitsEntryExceedsDelivery GuardianElasticLimitsError = "max_section_entry_tokens must not exceed the delivered text-part limit"
-	GuardianElasticLimitsMaximumBelowMinimum  GuardianElasticLimitsError = "max_total_section_tokens must be at least min_total_section_tokens"
+	GuardianElasticLimitsZeroTokens          GuardianElasticLimitsError = "elastic section token limits must be greater than zero"
+	GuardianElasticLimitsEntryExceedsMinimum GuardianElasticLimitsError = "min_total_section_tokens must be at least max_section_entry_tokens"
+	GuardianElasticLimitsMaximumBelowMinimum GuardianElasticLimitsError = "max_total_section_tokens must be at least min_total_section_tokens"
 )
 
 // GuardianElasticSectionLimits is the demand-capped minimum allocation and
@@ -107,16 +106,16 @@ type GuardianElasticSectionLimits struct {
 	MaxTotalSectionTokens *int
 }
 
-// NewGuardianElasticSectionLimits validates one limits pair.
+// NewGuardianElasticSectionLimits validates one limits pair. A section must
+// reserve room for at least one capped entry; that entry may span several
+// bounded text parts at delivery, so the entry cap is not limited by the part
+// size (Rust #65071).
 func NewGuardianElasticSectionLimits(minTotalSectionTokens int, maxSectionEntryTokens int) (GuardianElasticSectionLimits, error) {
 	if minTotalSectionTokens <= 0 || maxSectionEntryTokens <= 0 {
 		return GuardianElasticSectionLimits{}, GuardianElasticLimitsZeroTokens
 	}
 	if maxSectionEntryTokens > minTotalSectionTokens {
 		return GuardianElasticSectionLimits{}, GuardianElasticLimitsEntryExceedsMinimum
-	}
-	if maxSectionEntryTokens > GuardianMaxTextPartEstimatedTokens {
-		return GuardianElasticSectionLimits{}, GuardianElasticLimitsEntryExceedsDelivery
 	}
 	return GuardianElasticSectionLimits{
 		MinTotalSectionTokens: minTotalSectionTokens,

@@ -69,3 +69,56 @@ func TestGuardianElasticPromptHonorsSectionLimitsLikeRust(t *testing.T) {
 		t.Fatalf("section costs = %#v, want transcript accounting", costs)
 	}
 }
+
+// TestGuardianElasticLargeEntrySpansBoundedPartsLikeRust mirrors Rust #65071:
+// a section entry cap may exceed the per-part delivery limit, so one large
+// transcript entry is delivered losslessly in several bounded parts.
+func TestGuardianElasticLargeEntrySpansBoundedPartsLikeRust(t *testing.T) {
+	const minimum = 24_000
+	limits, err := NewGuardianElasticSectionLimits(minimum, minimum)
+	if err != nil {
+		t.Fatalf("NewGuardianElasticSectionLimits() error = %v", err)
+	}
+	config := guardianElasticCompleteMinimumBudget(t, GuardianElasticBudgetConfig{Sections: map[GuardianElasticSection]GuardianElasticSectionLimits{
+		GuardianElasticSectionTranscriptTools: limits,
+	}})
+	const units = 3_000
+	text := strings.Repeat("guardian-tool-evidence ", units)
+	parts, costs, err := BuildGuardianElasticPromptPartsWithSectionCosts(
+		Action{Type: "command", Command: "echo hello", CWD: "/workspace"},
+		[]GuardianTranscriptEntry{{Author: "tool", LineRole: "tool shell result", Optional: true, Text: text}},
+		BuildPromptOptions{TranscriptFormat: GuardianTranscriptFormatLine},
+		config,
+		GuardianElasticRequestBudget{MaxInputTokens: GuardianElasticDefaultMaxInputTokens},
+		GuardianBudgetOmissionNotice,
+	)
+	if err != nil {
+		t.Fatalf("BuildGuardianElasticPromptPartsWithSectionCosts() error = %v", err)
+	}
+	if len(parts) < 2 {
+		t.Fatalf("parts = %d, want the entry split across bounded text parts", len(parts))
+	}
+	var rendered strings.Builder
+	for index, part := range parts {
+		if len(part.Text) > GuardianMaxTextPartBytes {
+			t.Fatalf("part %d = %d bytes, want at most %d", index, len(part.Text), GuardianMaxTextPartBytes)
+		}
+		rendered.WriteString(part.Text)
+	}
+	delivered := rendered.String()
+	if strings.Contains(delivered, "<truncated") {
+		t.Fatalf("entry cap truncated the delivered entry:\n%s", delivered)
+	}
+	if count := strings.Count(delivered, "guardian-tool-evidence"); count != units {
+		t.Fatalf("delivered entry units = %d, want %d", count, units)
+	}
+	var transcriptCost *GuardianPromptSectionCost
+	for index := range costs {
+		if costs[index].Section == "conversation_transcript" {
+			transcriptCost = &costs[index]
+		}
+	}
+	if transcriptCost == nil || transcriptCost.TextBytes < len(text) {
+		t.Fatalf("section costs = %#v, want the delivered entry counted", costs)
+	}
+}

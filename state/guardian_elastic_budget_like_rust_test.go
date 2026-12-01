@@ -54,7 +54,6 @@ func TestGuardianElasticSectionConfigValidatesEntryLimitsLikeRust(t *testing.T) 
 		{0, cap},
 		{cap, 0},
 		{cap - 1, cap},
-		{cap + 1, cap + 1},
 	} {
 		invalid := map[string]any{
 			"sections": map[string]any{
@@ -86,7 +85,9 @@ func TestGuardianElasticSectionConfigValidatesEntryLimitsLikeRust(t *testing.T) 
 	if _, err := NewGuardianElasticSectionLimits(cap, cap); err != nil {
 		t.Fatalf("NewGuardianElasticSectionLimits() error = %v", err)
 	}
-	if _, err := NewGuardianElasticSectionLimits(cap+5, cap+1); err != GuardianElasticLimitsEntryExceedsDelivery {
-		t.Fatalf("oversized entry error = %v", err)
+	// Rust #65071: an entry cap may exceed the delivery part size as long as it
+	// fits the section minimum; delivery splits the entry into bounded parts.
+	if _, err := NewGuardianElasticSectionLimits(cap+5, cap+1); err != nil {
+		t.Fatalf("entry cap above the part size error = %v", err)
 	}
 }
