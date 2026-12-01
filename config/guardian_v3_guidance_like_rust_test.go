@@ -121,6 +121,94 @@ func TestGuardianV3GuidanceRejectsBadFieldsLikeRust(t *testing.T) {
 	}
 }
 
+// TestGuardianV3HousekeeperBatchLimitLikeRust mirrors Rust #65027/#65028: the
+// tagged batch_limit table parses a positive tokens or messages limit, defaults
+// to 100,000 estimated tokens when absent, and rejects zero, a partial table, or
+// an unknown mode.
+func TestGuardianV3HousekeeperBatchLimitLikeRust(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want GuardianV3HousekeeperBatchLimit
+	}{
+		{
+			name: "tokens",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = { mode = \"tokens\", limit = 50000 }\n",
+			want: GuardianV3HousekeeperBatchLimit{Mode: "tokens", Limit: 50_000},
+		},
+		{
+			name: "messages",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = { mode = \"messages\", limit = 9 }\n",
+			want: GuardianV3HousekeeperBatchLimit{Mode: "messages", Limit: 9},
+		},
+		{
+			name: "unset keeps the default",
+			body: "",
+			want: GuardianV3HousekeeperBatchLimit{Mode: "tokens", Limit: 100_000},
+		},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(ConfigPath(dir), []byte(testCase.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadEffectiveWithOptions(dir, &EffectiveOptions{StrictConfig: true})
+			if err != nil {
+				t.Fatalf("guardianv3 batch_limit config rejected: %v", err)
+			}
+			if got := cfg.GuardianV3HousekeeperBatchLimit(); got != testCase.want {
+				t.Fatalf("GuardianV3HousekeeperBatchLimit() = %#v, want %#v", got, testCase.want)
+			}
+		})
+	}
+
+	bad := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "zero limit",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = { mode = \"tokens\", limit = 0 }\n",
+			want: "features.guardianv3.housekeeper.batch_limit.limit",
+		},
+		{
+			name: "unknown mode",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = { mode = \"bytes\", limit = 1 }\n",
+			want: "features.guardianv3.housekeeper.batch_limit.mode",
+		},
+		{
+			name: "missing mode",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = { limit = 1 }\n",
+			want: "features.guardianv3.housekeeper.batch_limit.mode",
+		},
+		{
+			name: "missing limit",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = { mode = \"tokens\" }\n",
+			want: "features.guardianv3.housekeeper.batch_limit.limit",
+		},
+		{
+			name: "not a table",
+			body: "[features.guardianv3.housekeeper]\nbatch_limit = 5\n",
+			want: "features.guardianv3.housekeeper.batch_limit",
+		},
+	}
+	for _, testCase := range bad {
+		t.Run(testCase.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(ConfigPath(dir), []byte(testCase.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadEffectiveWithOptions(dir, &EffectiveOptions{StrictConfig: true}); err == nil {
+				t.Fatalf("config %q loaded, want an error", testCase.body)
+			} else if !strings.Contains(err.Error(), testCase.want) {
+				t.Fatalf("error = %v, want it to mention %s", err, testCase.want)
+			}
+		})
+	}
+}
+
 // TestGuardianV3InstructionTokenCapLikeRust checks
 // features.guardianv3.max_instruction_tokens: each custom prompt is trimmed,
 // estimated with the shared token count and rejected above the cap (#62372).

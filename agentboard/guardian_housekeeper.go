@@ -103,9 +103,39 @@ type GuardianHousekeeper struct {
 	batchTimeout time.Duration
 	// maxInputBytes caps one serialized routing request; zero means no cap.
 	maxInputBytes int
+	// batchLimit caps one routing batch (Rust #65027/#65028). The zero value
+	// keeps the default of 100,000 estimated tokens.
+	batchLimit GuardianHousekeeperBatchLimit
+	// modelInputTokens is the routing model's input budget in tokens. It caps
+	// the configured batch limit; zero means the host knows no window.
+	modelInputTokens int
 	// batchSink, when set, owns the conversation history this pass samples.
 	batchSink GuardianRoutingBatchSink
 	stopped   bool
+}
+
+// GuardianHousekeeperBatchLimitMode selects how a routing batch is bounded.
+type GuardianHousekeeperBatchLimitMode string
+
+const (
+	// GuardianHousekeeperBatchTokens caps the estimated tokens in the serialized
+	// channel catalog and new evidence (Rust #65027).
+	GuardianHousekeeperBatchTokens GuardianHousekeeperBatchLimitMode = "tokens"
+	// GuardianHousekeeperBatchMessages caps the new evidence records in one
+	// batch, counting each tool call and each tool result separately (Rust
+	// #65028).
+	GuardianHousekeeperBatchMessages GuardianHousekeeperBatchLimitMode = "messages"
+)
+
+// GuardianHousekeeperDefaultBatchTokens is Rust's routing batch size when
+// housekeeper.batch_limit is unset.
+const GuardianHousekeeperDefaultBatchTokens = 100_000
+
+// GuardianHousekeeperBatchLimit sizes one routing batch. A zero Limit keeps the
+// mode's default: 100,000 estimated tokens, or every pending record.
+type GuardianHousekeeperBatchLimit struct {
+	Mode  GuardianHousekeeperBatchLimitMode
+	Limit int
 }
 
 // NewGuardianHousekeeper binds one routing pass to a Guardian board, its root
@@ -121,19 +151,24 @@ type GuardianHousekeeperOptions struct {
 	// context as the only deadline.
 	BatchTimeout time.Duration
 	// MaxInputBytes caps one serialized routing request (the channel catalog
-	// plus the originals). Zero keeps the whole batch. Rust scales this from
-	// the model's tool-output budget (#62372).
+	// plus the originals) beyond the configured batch limit. Zero keeps the
+	// batch limit as the only byte cap; the host uses it when it has an
+	// explicit request budget to enforce.
 	MaxInputBytes int
-	// InputBudget is the model's truncation policy for the routing request
-	// (Rust TruncationPolicy::byte_budget). It supplies MaxInputBytes when
-	// that field is zero, so a host that only knows the model window can pass
-	// its policy directly.
-	InputBudget utils.TruncationPolicy
+	// ModelInputTokens is the routing model's input budget in tokens (Rust's
+	// HousekeeperSampler::input_limit). It caps the configured batch limit, so
+	// a batch always fits the window that samples it. Zero means the host
+	// knows no window and the batch limit stands alone.
+	ModelInputTokens int
 	// BatchSink, when set, is told whether a routing batch reached the board.
 	// A sampler that keeps a tool-free conversation across batches retains a
 	// batch's history only after every board write and the routing watermark
 	// advanced (Rust #61799), and forgets it when the pass failed.
 	BatchSink GuardianRoutingBatchSink
+	// BatchLimit caps one routing batch. It defaults to 100,000 estimated
+	// tokens; a messages limit keeps whole records and defers the rest to the
+	// next batch (Rust #65027/#65028).
+	BatchLimit GuardianHousekeeperBatchLimit
 }
 
 // GuardianRoutingBatchSink reports the outcome of one routed batch to the
@@ -143,15 +178,6 @@ type GuardianHousekeeperOptions struct {
 type GuardianRoutingBatchSink interface {
 	CommitRoutingBatch()
 	AbandonRoutingBatch(err error)
-}
-
-// guardianRoutingInputBytes resolves the routing input cap from a model
-// truncation policy, mirroring Rust's TruncationPolicy::byte_budget.
-func guardianRoutingInputBytes(policy utils.TruncationPolicy) int {
-	if policy.Limit <= 0 {
-		return 0
-	}
-	return policy.ByteBudget()
 }
 
 // NewGuardianHousekeeperWithOptions binds a routing pass with a batch budget.
@@ -168,18 +194,16 @@ func NewGuardianHousekeeperWithOptions(board AgentMessageBoard, owner string, de
 	if board.Identity() != owner || delivery == nil || delivery.Root() != owner {
 		return nil, errors.New("housekeeper root mismatch")
 	}
-	maxInputBytes := options.MaxInputBytes
-	if maxInputBytes <= 0 {
-		maxInputBytes = guardianRoutingInputBytes(options.InputBudget)
-	}
 	return &GuardianHousekeeper{
-		board:         board,
-		owner:         owner,
-		delivery:      delivery,
-		decide:        decide,
-		batchTimeout:  options.BatchTimeout,
-		maxInputBytes: maxInputBytes,
-		batchSink:     options.BatchSink,
+		board:            board,
+		owner:            owner,
+		delivery:         delivery,
+		decide:           decide,
+		batchTimeout:     options.BatchTimeout,
+		maxInputBytes:    options.MaxInputBytes,
+		modelInputTokens: options.ModelInputTokens,
+		batchLimit:       options.BatchLimit,
+		batchSink:        options.BatchSink,
 	}, nil
 }
 
@@ -201,8 +225,8 @@ func (h *GuardianHousekeeper) AbandonBatch(err error) {
 	h.batchSink.AbandonRoutingBatch(err)
 }
 
-// MaxInputBytes is the resolved serialized-input cap for one routing request
-// (zero means uncapped).
+// MaxInputBytes is the explicit serialized-input cap for one routing request
+// (zero means the batch limit alone sizes the request).
 func (h *GuardianHousekeeper) MaxInputBytes() int {
 	if h == nil {
 		return 0
@@ -239,6 +263,28 @@ func (h *GuardianHousekeeper) RouteNext(ctx context.Context, sources []GuardianR
 	return count, err
 }
 
+// batchBudget resolves one routing batch's token limit and record cap, mirroring
+// Rust's Housekeeper::route_next batch_limit match (#65027/#65028). The default
+// is 100,000 estimated tokens; a messages limit keeps whole records and uses the
+// routing model's input window as the token limit instead.
+func (h *GuardianHousekeeper) batchBudget(pending int) (int, int) {
+	maxSources := pending
+	if h.batchLimit.Mode == GuardianHousekeeperBatchMessages {
+		if h.batchLimit.Limit > 0 && h.batchLimit.Limit < maxSources {
+			maxSources = h.batchLimit.Limit
+		}
+		return h.modelInputTokens, maxSources
+	}
+	tokenLimit := h.batchLimit.Limit
+	if tokenLimit <= 0 {
+		tokenLimit = GuardianHousekeeperDefaultBatchTokens
+	}
+	if h.modelInputTokens > 0 && h.modelInputTokens < tokenLimit {
+		tokenLimit = h.modelInputTokens
+	}
+	return tokenLimit, maxSources
+}
+
 func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianRoutingSource) (int, error) {
 	if len(sources) == 0 {
 		return 0, nil
@@ -247,10 +293,25 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 	if err != nil {
 		return 0, err
 	}
-	if h.maxInputBytes > 0 {
-		// Rust sizes a batch by the model's tool-output budget and stops before
-		// the first original that does not fit, leaving it for the next pass.
-		prefix, err := GuardianRoutingBatchPrefix(catalog, sources, h.maxInputBytes)
+	// Rust #65027/#65028: the configured batch limit bounds a batch, and the
+	// routing model's input window caps that limit. The tool-output budget no
+	// longer sizes routing batches.
+	tokenLimit, maxSources := h.batchBudget(len(sources))
+	byteBudget := 0
+	if tokenLimit > 0 {
+		tokenPolicy := utils.TokensPolicy(tokenLimit)
+		byteBudget = tokenPolicy.ByteBudget()
+	}
+	if h.maxInputBytes > 0 && (byteBudget <= 0 || h.maxInputBytes < byteBudget) {
+		byteBudget = h.maxInputBytes
+	}
+	if maxSources < len(sources) {
+		sources = sources[:maxSources]
+	}
+	if byteBudget > 0 {
+		// A batch keeps whole originals and stops before the first original that
+		// does not fit, leaving it for the next pass.
+		prefix, err := GuardianRoutingBatchPrefix(catalog, sources, byteBudget)
 		if err != nil {
 			return 0, err
 		}

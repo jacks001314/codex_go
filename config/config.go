@@ -1824,6 +1824,33 @@ func validateKnownFeatureFieldsAt(value any, prefix string) error {
 						if _, ok := guardianV3Count(nestedValue, true); !ok {
 							return fmt.Errorf("invalid value for `%s.guardianv3.housekeeper.batch_timeout_ms`: expected a positive integer", prefix)
 						}
+					case "batch_limit":
+						limit, isTable := nestedValue.(map[string]any)
+						if !isTable {
+							return fmt.Errorf("invalid type for `%s.guardianv3.housekeeper.batch_limit`: expected a table", prefix)
+						}
+						for field, fieldValue := range limit {
+							switch field {
+							case "mode":
+								mode, isString := fieldValue.(string)
+								if !isString || (mode != "tokens" && mode != "messages") {
+									return fmt.Errorf("invalid value for `%s.guardianv3.housekeeper.batch_limit.mode`: expected \"tokens\" or \"messages\"", prefix)
+								}
+							case "limit":
+								if _, ok := guardianV3Count(fieldValue, true); !ok {
+									return fmt.Errorf("invalid value for `%s.guardianv3.housekeeper.batch_limit.limit`: expected a positive integer", prefix)
+								}
+							default:
+								return fmt.Errorf("unknown configuration field `%s.guardianv3.housekeeper.batch_limit.%s`", prefix, field)
+							}
+						}
+						// Rust's tagged enum carries both fields, so a partial table is invalid.
+						if _, ok := limit["mode"]; !ok {
+							return fmt.Errorf("missing configuration field `%s.guardianv3.housekeeper.batch_limit.mode`", prefix)
+						}
+						if _, ok := limit["limit"]; !ok {
+							return fmt.Errorf("missing configuration field `%s.guardianv3.housekeeper.batch_limit.limit`", prefix)
+						}
 					default:
 						return fmt.Errorf("unknown configuration field `%s.guardianv3.housekeeper.%s`", prefix, nested)
 					}
@@ -2428,6 +2455,48 @@ func (c *Config) GuardianV3HousekeeperBatchTimeout() time.Duration {
 		return guardianV3DefaultBatchTimeout
 	}
 	return time.Duration(value) * time.Millisecond
+}
+
+// GuardianV3HousekeeperBatchLimit is features.guardianv3.housekeeper.batch_limit
+// (Rust #65027/#65028).
+type GuardianV3HousekeeperBatchLimit struct {
+	// Mode is "tokens" or "messages".
+	Mode  string
+	Limit int
+}
+
+// GuardianV3HousekeeperBatchLimit returns the configured routing batch size.
+// Rust defaults it to 100,000 estimated tokens when the setting is absent.
+func (c *Config) GuardianV3HousekeeperBatchLimit() GuardianV3HousekeeperBatchLimit {
+	defaultLimit := GuardianV3HousekeeperBatchLimit{Mode: "tokens", Limit: 100_000}
+	if c == nil {
+		return defaultLimit
+	}
+	features, ok := c.Values["features"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	guardianV3, ok := features["guardianv3"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	housekeeper, ok := guardianV3["housekeeper"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	table, ok := housekeeper["batch_limit"].(map[string]any)
+	if !ok {
+		return defaultLimit
+	}
+	limit, ok := guardianV3Count(table["limit"], true)
+	if !ok || limit <= 0 {
+		return defaultLimit
+	}
+	mode, _ := table["mode"].(string)
+	if mode != "tokens" && mode != "messages" {
+		return defaultLimit
+	}
+	return GuardianV3HousekeeperBatchLimit{Mode: mode, Limit: int(limit)}
 }
 
 // guardianV3StringSetting reads one string under features.guardianv3.<section>.

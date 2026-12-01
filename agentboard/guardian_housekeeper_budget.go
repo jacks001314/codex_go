@@ -31,7 +31,7 @@ func GuardianRoutingBatchPrefix(catalog map[string]*string, sources []GuardianRo
 		return 0, nil
 	}
 	if byteBudget <= 0 {
-		return 0, errors.New("housekeeper catalog and original exceed the model's tool-output budget")
+		return 0, fmt.Errorf("housekeeper catalog and original exceed the routing input budget of %d bytes", byteBudget)
 	}
 	empty, err := json.Marshal(guardianRoutingInput{Catalog: catalog, Sources: []GuardianRoutingSource{}})
 	if err != nil {

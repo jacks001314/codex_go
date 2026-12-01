@@ -118,6 +118,7 @@ func (s *guardianV3HousekeeperSampler) runWithAccountWatch(ctx context.Context, 
 	done := make(chan sampleResult, 1)
 	go func() {
 		response, err := runner.Run(ctx, &model.AgentRequest{
+			Model:        guardianV3HousekeeperRoutingModel,
 			Instructions: instructions,
 			Prompt:       prompt,
 			ProviderID:   providerID,

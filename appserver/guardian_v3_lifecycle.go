@@ -16,10 +16,17 @@ import (
 	"codex_go/features"
 	"codex_go/model"
 	"codex_go/session"
+	"codex_go/turn"
 	"codex_go/utils"
 )
 
 const guardianV3StopTimeout = 5 * time.Second
+
+// guardianV3HousekeeperRoutingModel is the fixed model the Guardian v3
+// housekeeper routes with (Rust housekeeper_sampler.rs). Its input window caps
+// a routing batch, so the host resolves it instead of reusing the actor's
+// tool-output budget.
+const guardianV3HousekeeperRoutingModel = "gpt-5.6-luna"
 
 // installGuardianV3Host wires one host to the thread lifecycle. It is a no-op
 // for a router without a thread manager.
@@ -80,7 +87,8 @@ func (r *RuntimeRouter) guardianV3RootOptions(cfg *config.Config, root string, s
 	if err != nil {
 		return GuardianV3RootOptions{}, err
 	}
-	decider, sink, err := r.guardianV3Decider(cfg)
+	modelInputTokens := r.guardianV3HousekeeperInputTokens(root)
+	decider, sink, err := r.guardianV3Decider(cfg, modelInputTokens)
 	if err != nil {
 		return GuardianV3RootOptions{}, err
 	}
@@ -92,36 +100,57 @@ func (r *RuntimeRouter) guardianV3RootOptions(cfg *config.Config, root string, s
 		Board: func(ctx context.Context) (agentboard.AgentMessageBoard, error) {
 			return agentboard.NewGuardianLocalBoard(sqliteConfig, root).ReadWrite().Open(ctx, host)
 		},
-		Housekeeper: guardianV3HousekeeperOptions(cfg, sink),
+		Housekeeper: guardianV3HousekeeperOptions(cfg, sink, modelInputTokens),
 		Decider:     decider,
 	}, nil
 }
 
+// guardianV3HousekeeperInputTokens resolves the routing model's effective input
+// window (Rust HousekeeperSampler::input_limit). An unknown window falls back to
+// the Guardian default input ceiling at the catalog's effective percentage, so a
+// batch can never be sized above what the routing model can accept.
+func (r *RuntimeRouter) guardianV3HousekeeperInputTokens(root string) int {
+	window := int64(0)
+	if r != nil {
+		window = r.effectiveModelContextWindowForModel(
+			guardianV3HousekeeperRoutingModel,
+			&turn.TurnStartParams{ThreadID: root},
+		)
+	}
+	if window <= 0 {
+		window = guardianDefaultMaxInputTokens * 95 / 100
+	}
+	return guardianBudgetInt(window)
+}
+
 // guardianV3HousekeeperOptions carries the routing batch budget: the configured
-// batch deadline, the sampler that retains each committed batch, and the model's
-// tool-output budget as the batch-size cap (Rust #62372 sizes a routing batch by
-// the model input window; the host's model budget is the equivalent figure it
-// can resolve here).
-func guardianV3HousekeeperOptions(cfg *config.Config, sink agentboard.GuardianRoutingBatchSink) agentboard.GuardianHousekeeperOptions {
+// batch deadline, the sampler that retains each committed batch, the configured
+// routing batch size, and the routing model's input window that caps it (Rust
+// #65027/#65028).
+func guardianV3HousekeeperOptions(cfg *config.Config, sink agentboard.GuardianRoutingBatchSink, modelInputTokens int) agentboard.GuardianHousekeeperOptions {
 	options := agentboard.GuardianHousekeeperOptions{BatchSink: sink}
+	options.ModelInputTokens = modelInputTokens
 	if cfg == nil {
 		return options
 	}
-	options.BatchTimeout = cfg.GuardianV3HousekeeperBatchTimeout()
-	if limit := cfg.ToolOutputTokenLimit(); limit != nil && *limit > 0 {
-		options.InputBudget = utils.TokensPolicy(*limit)
+	// Rust #65027/#65028: the routing batch size is independent of the model's
+	// tool-output budget; that budget still sizes delivered review evidence but
+	// never a routing batch.
+	if limit := cfg.GuardianV3HousekeeperBatchLimit(); limit.Limit > 0 {
+		options.BatchLimit = agentboard.GuardianHousekeeperBatchLimit{Mode: agentboard.GuardianHousekeeperBatchLimitMode(limit.Mode), Limit: limit.Limit}
 	}
+	options.BatchTimeout = cfg.GuardianV3HousekeeperBatchTimeout()
 	return options
 }
 
 // guardianV3Decider builds the routing decider from the configured guidance and
 // the host sampler. A sampler that retains a tool-free conversation also
 // receives the batch outcome, so its history follows the board's durable state.
-func (r *RuntimeRouter) guardianV3Decider(cfg *config.Config) (agentboard.GuardianRoutingDecider, agentboard.GuardianRoutingBatchSink, error) {
+func (r *RuntimeRouter) guardianV3Decider(cfg *config.Config, modelInputTokens int) (agentboard.GuardianRoutingDecider, agentboard.GuardianRoutingBatchSink, error) {
 	sampler := r.guardianV3Sampler
 	var sink agentboard.GuardianRoutingBatchSink
 	if sampler == nil {
-		housekeeperSampler, err := r.guardianV3HousekeeperSampler(cfg)
+		housekeeperSampler, err := r.guardianV3HousekeeperSampler(cfg, modelInputTokens)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -146,17 +175,14 @@ func (r *RuntimeRouter) guardianV3Decider(cfg *config.Config) (agentboard.Guardi
 // completed batches, evicts whole batches under input pressure, renews the
 // credential per batch and cancels a pass when the owning account changes
 // (Rust #61798/#61799).
-func (r *RuntimeRouter) guardianV3HousekeeperSampler(cfg *config.Config) (*guardianV3HousekeeperSampler, error) {
+func (r *RuntimeRouter) guardianV3HousekeeperSampler(cfg *config.Config, modelInputTokens int) (*guardianV3HousekeeperSampler, error) {
 	if r == nil || cfg == nil {
 		return nil, nil
 	}
 	if _, ok := r.guardianInferenceProvider(); !ok {
 		return nil, nil
 	}
-	options := GuardianV3HousekeeperSamplerOptions{AccountWatch: r.guardianV3AccountWatch()}
-	if limit := cfg.ToolOutputTokenLimit(); limit != nil && *limit > 0 {
-		options.InputLimit = *limit
-	}
+	options := GuardianV3HousekeeperSamplerOptions{AccountWatch: r.guardianV3AccountWatch(), InputLimit: modelInputTokens}
 	return newGuardianV3HousekeeperSampler(func() (model.AgentRunner, string, error) {
 		runner, err := r.guardianInferenceAgent(cfg)
 		if err != nil {
