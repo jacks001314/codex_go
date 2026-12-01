@@ -33,33 +33,26 @@ const (
 
 // PackageRoot returns the managed package root of codexHome (Rust
 // managed_install::package_root). A dedicated package wins as soon as it
-// publishes a selection, and otherwise only the artifacts of an earlier launch
-// decide between the dedicated and the legacy root.
+// publishes a selection or leaves a daemon pid record; legacy logs identify a
+// stopped standalone daemon only while its selection still exists and no
+// dedicated logs were written after migration.
 func PackageRoot(codexHome string) string {
 	dedicated := filepath.Join(codexHome, "packages", daemonPackagesDirname)
-	if pathExistsNoFollow(filepath.Join(dedicated, "current")) {
+	state := filepath.Join(codexHome, StateDirName)
+	if pathExistsNoFollow(filepath.Join(dedicated, "current")) ||
+		pathExistsNoFollow(filepath.Join(state, PIDFileName)) ||
+		pathExistsNoFollow(filepath.Join(state, UpdatePIDFileName)) {
 		return dedicated
 	}
-	state := filepath.Join(codexHome, StateDirName)
-	candidates := []struct {
-		pkg       string
-		artifacts []string
-	}{
-		{
-			daemonPackagesDirname,
-			[]string{PIDFileName, daemonStderrLogName, UpdatePIDFileName, daemonUpdaterStderrLogName},
-		},
-		{
-			legacyPackagesDirname,
-			[]string{LegacyPIDFileName, legacyStderrLogName, LegacyUpdatePIDFileName, legacyUpdaterStderrLogName},
-		},
-	}
-	for _, candidate := range candidates {
-		for _, name := range candidate.artifacts {
-			if pathExistsNoFollow(filepath.Join(state, name)) {
-				return filepath.Join(codexHome, "packages", candidate.pkg)
-			}
-		}
+	standalone := filepath.Join(codexHome, "packages", legacyPackagesDirname)
+	if pathExistsNoFollow(filepath.Join(state, LegacyPIDFileName)) ||
+		pathExistsNoFollow(filepath.Join(state, LegacyUpdatePIDFileName)) ||
+		(pathExistsNoFollow(filepath.Join(standalone, "current")) &&
+			!pathExistsNoFollow(filepath.Join(state, daemonStderrLogName)) &&
+			!pathExistsNoFollow(filepath.Join(state, daemonUpdaterStderrLogName)) &&
+			(pathExistsNoFollow(filepath.Join(state, legacyStderrLogName)) ||
+				pathExistsNoFollow(filepath.Join(state, legacyUpdaterStderrLogName)))) {
+		return standalone
 	}
 	return dedicated
 }

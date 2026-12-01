@@ -31,6 +31,7 @@ func TestDaemonJunctionCanBeCreatedRetargetedAndReplacedLikeRust(t *testing.T) {
 		{"first", true},
 		{"second", false},
 		{"third", true},
+		{"repaired", false},
 	} {
 		release := filepath.Join(root, releasesDirName, testCase.version)
 		if err := os.MkdirAll(release, 0o755); err != nil {
@@ -52,6 +53,12 @@ func TestDaemonJunctionCanBeCreatedRetargetedAndReplacedLikeRust(t *testing.T) {
 		}
 		if got != want {
 			t.Fatalf("current after %s = %q, want %q", testCase.version, got, want)
+		}
+		if testCase.version == "third" {
+			// Rust #65046: a dangling junction must still be replaceable.
+			if err := os.Remove(release); err != nil {
+				t.Fatalf("Remove(%s) error = %v", release, err)
+			}
 		}
 	}
 	if _, err := os.Stat(filepath.Join(filepath.Dir(root), "standalone")); !os.IsNotExist(err) {

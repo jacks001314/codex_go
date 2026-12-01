@@ -132,11 +132,9 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 		if prepareSocketAnswers(daemon) {
 			return nil
 		}
-		if pathExistsNoFollow(filepath.Join(root, "current")) || dedicatedStateArtifactsExist(home) {
+		if pathExistsNoFollow(filepath.Join(root, "current")) {
 			return ensureManagedCodexBin(managedBin)
 		}
-	} else if !pathExistsNoFollow(filepath.Join(previousRoot, "current")) {
-		return errors.New("no daemon package is selected; run `codex app-server daemon start` first")
 	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return fmt.Errorf("failed to create daemon package root %s: %w", root, err)
@@ -152,14 +150,31 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 		return errors.New("app server is running but is not managed by codex app-server daemon")
 	}
 	selected := ManagedCodexBin(home)
-	previousRelease := canonicalPath(filepath.Join(previousRoot, "current"))
-	if mode == daemonInstallMissing {
-		if isRegularFile(selected) {
-			return nil
+	current := filepath.Join(previousRoot, "current")
+	previousRelease := canonicalPath(current)
+	// Two dangling selections can have different targets even though neither
+	// resolves, so the raw link target takes part in the comparison below.
+	previousLink, previousLinkKnown := readLinkTarget(current)
+	installed := isRegularFile(selected)
+	selectionUnchanged := func() bool {
+		link, linkKnown := readLinkTarget(current)
+		return canonicalPath(current) == previousRelease &&
+			linkKnown == previousLinkKnown &&
+			link == previousLink &&
+			isRegularFile(ManagedCodexBin(home)) == installed
+	}
+	if !installed {
+		// Rust #65046: repairing a missing or dangling selection only proceeds
+		// once nothing can still be running from the previous package.
+		if running {
+			return errors.New("stop the daemon with `codex app-server daemon stop` before repairing its package")
 		}
-		if running || pathExistsNoFollow(filepath.Join(root, "current")) {
-			return errors.New("the selected daemon package is incomplete; repair its installation before starting")
+		if previousRoot == root && !previousLinkKnown && pathExistsNoFollow(current) {
+			return fmt.Errorf("cannot replace %s; move the incomplete selection aside before retrying", current)
 		}
+	}
+	if mode != daemonInstallReplace && (previousLinkKnown || installed) {
+		return errors.New("daemon selection changed; retry the command")
 	}
 	source, err := prepareSourcePackage()
 	if err != nil {
@@ -237,7 +252,7 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 	if mode == daemonInstallMissing && isRegularFile(ManagedCodexBin(home)) {
 		return nil
 	}
-	if canonicalPath(filepath.Join(previousRoot, "current")) != previousRelease {
+	if !selectionUnchanged() {
 		return errors.New("daemon selection changed while awaiting confirmation; retry the command")
 	}
 	currentRunning, err := prepareRunningBackend(daemon, settings)
@@ -283,6 +298,59 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 		name = fmt.Sprintf("%s-%s", manifest.Version, manifest.Target)
 	}
 	release := filepath.Join(releases, name)
+	// A pinned copy of this very CLI may have lost its executable. Keep that
+	// directory intact and use a distinct, reusable local release name
+	// (Rust #65046).
+	for mode == daemonInstallReplace && isDirectory(release) &&
+		!pathExistsNoFollow(filepath.Join(release, filepath.FromSlash(manifest.Entrypoint))) {
+		name = fmt.Sprintf("local-%s-%s", alternateReleaseDigest(name), manifest.Target)
+		release = filepath.Join(releases, name)
+	}
+	if !installed {
+		if mode == daemonInstallReplace {
+			if err := EnsureDaemonUpdatesAllowed(home); err != nil {
+				return err
+			}
+		}
+		// Check both pid namespaces under the locks before publishing: even
+		// creating the release can make a dangling selection live again.
+		basePaths := daemon.BackendPaths(settings)
+		for _, names := range [][2]string{
+			{PIDFileName, UpdatePIDFileName},
+			{LegacyPIDFileName, LegacyUpdatePIDFileName},
+		} {
+			paths := basePaths
+			paths.PIDFile = filepath.Join(filepath.Dir(basePaths.PIDFile), names[0])
+			paths.UpdatePIDFile = filepath.Join(filepath.Dir(basePaths.UpdatePIDFile), names[1])
+			for _, path := range []string{paths.PIDFile, paths.UpdatePIDFile} {
+				if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+					return fmt.Errorf("cannot verify daemon PID file %s", path)
+				}
+			}
+			starting, err := NewPIDBackend(paths).IsStartingOrRunning()
+			if err != nil {
+				return err
+			}
+			if starting {
+				return errors.New("the daemon or updater is starting or running; both must be stopped before repairing the package")
+			}
+			starting, err = NewPIDUpdateLoopBackend(paths).IsStartingOrRunning()
+			if err != nil {
+				return err
+			}
+			if starting {
+				return errors.New("the daemon or updater is starting or running; both must be stopped before repairing the package")
+			}
+		}
+		if PackageRoot(home) != previousRoot || !selectionUnchanged() || prepareSocketAnswers(daemon) {
+			return errors.New("daemon selection or socket ownership changed while preparing its package; retry the command")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if err := validateDaemonSelection(root); err != nil {
+			return err
+		}
+	}
 	if pathExistsNoFollow(release) {
 		existing, err := packageTreeDigest(release)
 		if err != nil {
@@ -321,18 +389,15 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 				return err
 			}
 		}
-		if err := validateDaemonSelection(root); err != nil {
-			return err
-		}
 	}
-	if mode == daemonInstallReplace {
+	if mode == daemonInstallReplace && installed {
 		// A replacement may interrupt running work, so the updater and the
 		// backend stop only after the package is staged and validated. A failed
 		// stop restores the updater for the still-selected package.
 		if err := stopDaemonUpdater(daemon, settings); err != nil {
 			return err
 		}
-		if PackageRoot(home) != previousRoot || canonicalPath(filepath.Join(previousRoot, "current")) != previousRelease {
+		if PackageRoot(home) != previousRoot || !selectionUnchanged() {
 			return errors.New("daemon selection changed while preparing its package; retry the command")
 		}
 		if running {
@@ -400,19 +465,6 @@ func prepareSocketAnswers(daemon *Daemon) bool {
 	}
 	_, err := probeAppServerVersionOnSocket(socketPath, ControlSocketProbeTimeout)
 	return err == nil
-}
-
-// dedicatedStateArtifactsExist reports whether a dedicated daemon already
-// wrote its pid records or logs, which means the package it selected is the one
-// the next launch must keep using (Rust prepare_from_package).
-func dedicatedStateArtifactsExist(home string) bool {
-	state := filepath.Join(home, StateDirName)
-	for _, name := range []string{PIDFileName, daemonStderrLogName, UpdatePIDFileName, daemonUpdaterStderrLogName} {
-		if pathExistsNoFollow(filepath.Join(state, name)) {
-			return true
-		}
-	}
-	return false
 }
 
 func readDaemonPackageManifest(root string) ([]byte, *daemonPackageManifest, error) {
@@ -824,4 +876,27 @@ func canonicalPath(path string) string {
 		return ""
 	}
 	return filepath.Clean(absolute)
+}
+
+// readLinkTarget reports the raw final-symlink target of path, including a
+// dangling one, because two dangling selections can have different targets
+// even though neither resolves (Rust #65046).
+func readLinkTarget(path string) (string, bool) {
+	target, err := os.Readlink(path)
+	if err != nil || strings.TrimSpace(target) == "" {
+		return "", false
+	}
+	return filepath.Clean(target), true
+}
+
+func isDirectory(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// alternateReleaseDigest names a reusable fallback release for a pinned
+// directory that lost its executable (Rust #65046).
+func alternateReleaseDigest(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:])
 }

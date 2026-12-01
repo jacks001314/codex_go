@@ -173,7 +173,26 @@ func validateDaemonSelection(root string) error {
 	}
 	resolved, err := resolveFinalPath(current)
 	if err != nil {
-		return fmt.Errorf("failed to resolve the daemon selection %s: %w", current, err)
+		if !errors.Is(err, fs.ErrNotExist) && !os.IsNotExist(err) {
+			return fmt.Errorf("failed to resolve the daemon selection %s: %w", current, err)
+		}
+		// A dangling junction must still point directly into our releases
+		// (Rust #65046).
+		target, linkErr := os.Readlink(current)
+		if linkErr != nil {
+			return fmt.Errorf("failed to resolve the daemon selection %s: %w", current, linkErr)
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(root, target)
+		}
+		if pathExistsNoFollow(target) {
+			return errors.New("refusing to replace an unresolvable daemon release")
+		}
+		parent, parentErr := resolveFinalPath(filepath.Dir(target))
+		if parentErr != nil {
+			return fmt.Errorf("failed to resolve the daemon junction target parent: %w", parentErr)
+		}
+		resolved = filepath.Join(parent, filepath.Base(target))
 	}
 	releases, err := resolveFinalPath(filepath.Join(root, releasesDirName))
 	if err != nil {

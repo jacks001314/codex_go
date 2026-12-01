@@ -95,10 +95,54 @@ func TestPathsForCodexHomeSelectsPIDRecordsLikeRust(t *testing.T) {
 	if paths.ManagedCodexBin != ManagedCodexBin(codexHome) {
 		t.Fatalf("managed bin = %q, want %q", paths.ManagedCodexBin, ManagedCodexBin(codexHome))
 	}
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		t.Fatalf("MkdirAll(state) error = %v", err)
+	}
+	dedicatedRoot := filepath.Join(codexHome, "packages", daemonPackagesDirname)
+	// A CLI install and lock files alone do not prove a previous launch
+	// (Rust #65046).
+	for _, name := range []string{"settings.json", "daemon.lock"} {
+		writeTestFile(t, filepath.Join(state, name))
+	}
+	if got := PackageRoot(codexHome); got != dedicatedRoot {
+		t.Fatalf("PackageRoot() with configuration only = %q, want %q", got, dedicatedRoot)
+	}
+	// A stopped standalone daemon is recognized while its selection exists and
+	// no dedicated log was written after migration.
+	standalone := filepath.Join(codexHome, "packages", legacyPackagesDirname)
+	if err := os.MkdirAll(filepath.Join(standalone, "current"), 0o755); err != nil {
+		t.Fatalf("MkdirAll(standalone/current) error = %v", err)
+	}
 	writeTestFile(t, filepath.Join(state, legacyStderrLogName))
+	if got := PackageRoot(codexHome); got != standalone {
+		t.Fatalf("PackageRoot() with a legacy selection = %q, want %q", got, standalone)
+	}
 	legacyPaths := PathsForCodexHome(codexHome)
 	if legacyPaths.PIDFile != filepath.Join(state, LegacyPIDFileName) || legacyPaths.UpdatePIDFile != filepath.Join(state, LegacyUpdatePIDFileName) {
 		t.Fatalf("legacy pid paths = %q, %q", legacyPaths.PIDFile, legacyPaths.UpdatePIDFile)
+	}
+	// After migration, losing the selection must not reactivate the old CLI.
+	writeTestFile(t, filepath.Join(state, daemonStderrLogName))
+	if got := PackageRoot(codexHome); got != dedicatedRoot {
+		t.Fatalf("PackageRoot() with a dedicated log = %q, want %q", got, dedicatedRoot)
+	}
+	if err := os.Remove(filepath.Join(state, daemonStderrLogName)); err != nil {
+		t.Fatalf("Remove(daemon log) error = %v", err)
+	}
+	if err := os.RemoveAll(standalone); err != nil {
+		t.Fatalf("RemoveAll(standalone) error = %v", err)
+	}
+	if got := PackageRoot(codexHome); got != dedicatedRoot {
+		t.Fatalf("PackageRoot() without a selection = %q, want %q", got, dedicatedRoot)
+	}
+	// A legacy pid record still selects the standalone backend.
+	writeTestFile(t, filepath.Join(state, LegacyPIDFileName))
+	if got := PackageRoot(codexHome); got != standalone {
+		t.Fatalf("PackageRoot() with a legacy pid record = %q, want %q", got, standalone)
+	}
+	writeTestFile(t, filepath.Join(state, PIDFileName))
+	if got := PackageRoot(codexHome); got != dedicatedRoot {
+		t.Fatalf("PackageRoot() with a dedicated pid record = %q, want %q", got, dedicatedRoot)
 	}
 }
 
@@ -110,7 +154,7 @@ func TestEnsureManagedCodexBinReportsRustMessage(t *testing.T) {
 	if err == nil {
 		t.Fatal("EnsureManagedCodexBin( missing ) error = nil")
 	}
-	want := "daemon executable not found at " + missing + "; repair the existing installation, or run `codex app-server daemon start` to install a missing daemon"
+	want := "daemon executable not found at " + missing + "; run `codex app-server daemon update --from-cli` from a complete CLI package to repair and pin the daemon"
 	if err.Error() != want {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
