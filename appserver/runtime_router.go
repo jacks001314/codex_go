@@ -8716,6 +8716,19 @@ func knownRuntimeMultiAgentVersion(version string) agent.MultiAgentVersion {
 	}
 }
 
+// runtimeSubagentModelVersion reports the sub-agent turn's model-declared
+// multi-agent version. The bool is false when the model declares nothing.
+func runtimeSubagentModelVersion(r *RuntimeRouter, record *session.Record, cfg *config.Config) (agent.MultiAgentVersion, bool) {
+	if record == nil {
+		return "", false
+	}
+	modelID := strings.TrimSpace(record.Metadata.Model)
+	if modelID == "" && cfg != nil {
+		modelID = stringConfigValue(cfg, "model")
+	}
+	return runtimeModelMultiAgentVersion(r, modelID)
+}
+
 // runtimeV2SubagentToolsEnabled mirrors Rust's collab_tools_enabled V2 branch
 // for sub-agent threads: the spawn surface stays visible only when the
 // sub-agent's current model declares multi_agent_version v2.
@@ -8723,25 +8736,36 @@ func runtimeV2SubagentToolsEnabled(r *RuntimeRouter, record *session.Record, cfg
 	if record == nil {
 		return true
 	}
-	modelID := strings.TrimSpace(record.Metadata.Model)
-	if modelID == "" && cfg != nil {
-		modelID = stringConfigValue(cfg, "model")
-	}
-	modelVersion, declared := runtimeModelMultiAgentVersion(r, modelID)
+	modelVersion, declared := runtimeSubagentModelVersion(r, record, cfg)
 	return declared && modelVersion.UsesV2Runtime()
+}
+
+// runtimeV3SubagentToolsEnabled mirrors Rust #65076: a V3 worker keeps
+// send_message and stop_agent even when its model does not allow delegation,
+// because sending is the only way it reports a result. Only a model that
+// explicitly disables multi-agent support loses the V3 surface.
+func runtimeV3SubagentToolsEnabled(r *RuntimeRouter, record *session.Record, cfg *config.Config) bool {
+	if record == nil {
+		return true
+	}
+	modelVersion, declared := runtimeSubagentModelVersion(r, record, cfg)
+	return !declared || modelVersion != ""
 }
 
 // runtimeCollabToolsEnabled mirrors Rust's `collab_tools_enabled`
 // (core/src/tools/spec_plan.rs): the V1 surface disappears past the depth
 // limit, V2 ignores max_depth but hides its native tools when
-// `features.multi_agent_v2.disable_native_tools` is set (#53617), and a V2
-// sub-agent additionally needs a model that declares multi_agent_version v2.
-func runtimeCollabToolsEnabled(version agent.MultiAgentVersion, depthLimited, disableNativeTools, subagentToolsEnabled bool) bool {
+// `features.multi_agent_v2.disable_native_tools` is set (#53617). A V2
+// sub-agent additionally needs a model that declares multi_agent_version v2,
+// while a V3 sub-agent only needs a model that does not disable it (#65076).
+func runtimeCollabToolsEnabled(version agent.MultiAgentVersion, depthLimited, disableNativeTools, v2SubagentToolsEnabled, v3SubagentToolsEnabled bool) bool {
 	switch version {
 	case agent.VersionV1:
 		return !depthLimited
-	case agent.VersionV2, agent.VersionV3:
-		return !disableNativeTools && subagentToolsEnabled
+	case agent.VersionV2:
+		return !disableNativeTools && v2SubagentToolsEnabled
+	case agent.VersionV3:
+		return !disableNativeTools && v3SubagentToolsEnabled
 	default:
 		return false
 	}
@@ -8767,7 +8791,12 @@ func runtimeModelMultiAgentVersion(r *RuntimeRouter, modelID string) (agent.Mult
 		info := model.NewBundledModelsManager().GetModelInfo(modelID, nil)
 		version = strings.TrimSpace(info.MultiAgentVersion)
 	}
-	switch strings.ToLower(version) {
+	return parseMultiAgentVersion(version)
+}
+
+// parseMultiAgentVersion maps a model catalog's multi_agent_version value.
+func parseMultiAgentVersion(version string) (agent.MultiAgentVersion, bool) {
+	switch strings.ToLower(strings.TrimSpace(version)) {
 	case string(agent.VersionV3):
 		return agent.VersionV3, true
 	case string(agent.VersionV2):
@@ -8779,6 +8808,31 @@ func runtimeModelMultiAgentVersion(r *RuntimeRouter, modelID string) (agent.Mult
 	default:
 		return "", false
 	}
+}
+
+// configureMultiAgentToolOptions installs the multi-agent tool-plan inputs.
+// Rust #65076: a V3 worker needs its reporting tools checked after policy
+// filtering, omits spawn_agent when the model does not allow delegation, and
+// selects V3 descriptions unless the catalog declares V3.
+func configureMultiAgentToolOptions(options *turn.ToolRegistryOptions, version agent.MultiAgentVersion, nativeToolsDisabled, nonRootAgent bool, catalogVersion agent.MultiAgentVersion, delegationAllowed bool) {
+	if options == nil {
+		return
+	}
+	options.AgentVersion = version
+	options.NonRootAgent = nonRootAgent
+	options.AgentNativeToolsDisabled = nativeToolsDisabled
+	options.AgentCatalogVersion = catalogVersion
+	options.AgentDisableDelegation = version == agent.VersionV3 && !delegationAllowed
+}
+
+// modelDeclaredMultiAgentVersion reports one resolved model's catalog
+// declaration. V3 tool descriptions use it to decide whether the catalog's
+// own overrides apply (Rust #65076).
+func modelDeclaredMultiAgentVersion(info *model.ModelInfo) (agent.MultiAgentVersion, bool) {
+	if info == nil {
+		return "", false
+	}
+	return parseMultiAgentVersion(info.MultiAgentVersion)
 }
 
 // RestoredTokenUsageForRecord exposes the Rust-compatible restored token
@@ -20079,15 +20133,31 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 			depthLimited := agent.ExceedsThreadSpawnDepthLimit(currentDepth+1, maxDepth)
 			// Rust only exposes V2 collaboration tools to sub-agents whose
 			// current model declares multi_agent_version v2
-			// (collab_tools_enabled); root threads are always allowed.
+			// (collab_tools_enabled); root threads are always allowed. A V3
+			// worker keeps its reporting tools unless the model disables
+			// multi-agent support (#65076).
 			subagentToolsEnabled := true
+			v3SubagentToolsEnabled := true
+			delegationAllowed := true
 			if threadRecord != nil && (strings.TrimSpace(threadRecord.Metadata.AgentPath) != "" || threadRecord.Metadata.AgentDepth > 0) {
 				subagentToolsEnabled = runtimeV2SubagentToolsEnabled(r, threadRecord, cfg)
+				v3SubagentToolsEnabled = runtimeV3SubagentToolsEnabled(r, threadRecord, cfg)
+				modelVersion, declared := runtimeSubagentModelVersion(r, threadRecord, cfg)
+				delegationAllowed = declared && modelVersion.UsesV2Runtime()
 			}
 			disableNativeTools := v2Config != nil && v2Config.DisableNativeTools
-			if runtimeCollabToolsEnabled(version, depthLimited, disableNativeTools, subagentToolsEnabled) {
+			if runtimeCollabToolsEnabled(version, depthLimited, disableNativeTools, subagentToolsEnabled, v3SubagentToolsEnabled) {
 				options.EnableAgents = true
 			}
+			// Rust #65076 checks a V3 worker's reporting tools after policy
+			// filtering whenever native tools are enabled, even when the model
+			// hides delegation. The registry needs the turn version and source
+			// either way, so set them here rather than inside EnableAgents.
+			nonRootAgent := r.turnThreadIsSubagent(threadID)
+			// Rust #65076: V3 selects its own tool descriptions unless the
+			// active catalog declares V3 and supplies an override.
+			catalogVersion, _ := modelDeclaredMultiAgentVersion(turnModelInfo)
+			configureMultiAgentToolOptions(options, version, disableNativeTools, nonRootAgent, catalogVersion, delegationAllowed)
 		}
 		if options.EnableAgents {
 			// Rust #63376: `expose_spawn_agent_service_tier` gates the optional
@@ -20142,7 +20212,6 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 				options.DisableDirectMessage = options.DisableDirectMessage || v2Config.DisableDirectMessage
 				defaults.DeveloperInstructions = v2Config.SubagentDeveloperInstructions
 			}
-			options.AgentVersion = version
 			options.AgentGuardianNativeMultiAgentReview = guardianNativeMultiAgentHistoryEnabled(cfg)
 			// Rust's spawn/send-input tools copy the initiating turn's
 			// cyber_access_program into the child's start options (#44893), so the
@@ -20235,9 +20304,6 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	if len(candidates) > 0 && cfg != nil && features.Enabled(cfg.FeatureSettings(), "tool_suggest") {
 		options.PluginInstallCandidates = candidates
 		options.PluginInstallRecommendationContext = true
-		// Rust #45806: install requests are root-only, so a delegated subagent's
-		// call is rejected before it can prompt the user.
-		options.NonRootAgent = r.turnThreadIsSubagent(threadID)
 		options.PluginInstallRuntime = &pluginInstallRuntime{
 			broker:   r.requireServerRequests(),
 			plugins:  r.services.Plugins,

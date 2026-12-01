@@ -1078,8 +1078,9 @@ func (r *Router) registryExposesChildManagementTools() bool {
 	v2 := []string{"spawn_agent", "send_message", "followup_task", "wait_agent"}
 	// Rust #65061: a V3 tree replaces both `send_input`/`followup_task` and
 	// `interrupt_agent`, so its child-management set is stop_agent plus the
-	// listing tool.
-	v3 := []string{"stop_agent", "list_agents"}
+	// listing tool. Rust #65076 keeps send_message in that set because V3
+	// workers report results through it, even with direct messages disabled.
+	v3 := []string{"send_message", "stop_agent", "list_agents"}
 	hasAll := func(names []string) bool {
 		for _, name := range names {
 			if !r.registryHasBaseName(name) {

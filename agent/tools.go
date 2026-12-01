@@ -324,7 +324,15 @@ type MultiAgentHandlerOptions struct {
 	DisableWaitAgent bool
 	// DisableDirectMessage omits the V2 send_message/followup_task tools
 	// (Rust #47540 `features.multi_agent_v2.disable_direct_message`).
-	DisableDirectMessage      bool
+	DisableDirectMessage bool
+	// DisableDelegation omits spawn_agent from a V3 tree whose model does not
+	// allow delegation. The worker still reports results with send_message and
+	// releases its slot with stop_agent (Rust #65076 model_allows_delegation).
+	DisableDelegation bool
+	// CatalogMultiAgentVersion is the multi-agent version the active model
+	// catalog declares. V3 selects its own tool descriptions unless the catalog
+	// declares V3 and supplies an override (Rust #65076).
+	CatalogMultiAgentVersion  MultiAgentVersion
 	WaitDefault               time.Duration
 	WaitMin                   time.Duration
 	WaitMax                   time.Duration

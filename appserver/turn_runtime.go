@@ -3307,6 +3307,13 @@ func (r *RuntimeRouter) deliverRuntimeAgentCompletion(threadID string, status ag
 	if err != nil || record == nil || strings.TrimSpace(record.Metadata.AgentPath) == "" || record.ParentThreadID == "" {
 		return
 	}
+	// Rust #65076: a V3 worker reports successful results with send_message, so
+	// its final answer is not forwarded to the parent automatically. Failures
+	// still are, and V2 keeps the automatic success result.
+	if status.Kind == agent.AgentMessageStatusCompleted &&
+		knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion) == agent.VersionV3 {
+		return
+	}
 	rootID, _ := r.runtimeAgentIdentity(threadID)
 	parentPath := "/root"
 	if parent, parentErr := r.threadRecord(record.ParentThreadID, true, false); parentErr == nil && parent != nil && strings.TrimSpace(parent.Metadata.AgentPath) != "" {

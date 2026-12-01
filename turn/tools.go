@@ -145,9 +145,20 @@ type ToolRegistryOptions struct {
 	// metadata (Guardian review sessions).
 	SuppressActorConfirmationPolicies bool
 
-	AgentController                agent.ToolController
-	AgentExposure                  tool.Exposure
-	AgentVersion                   agent.MultiAgentVersion
+	AgentController agent.ToolController
+	AgentExposure   tool.Exposure
+	AgentVersion    agent.MultiAgentVersion
+	// AgentCatalogVersion is the multi-agent version the active model catalog
+	// declares; V3 selects its own tool descriptions unless the catalog
+	// declares V3 (Rust #65076).
+	AgentCatalogVersion agent.MultiAgentVersion
+	// AgentDisableDelegation omits spawn_agent for a V3 worker whose model does
+	// not allow delegation. Its send_message/stop_agent tools stay required.
+	AgentDisableDelegation bool
+	// AgentNativeToolsDisabled reports that multi_agent_v2.disable_native_tools
+	// removed the native collaboration surface, so a V3 worker has no reporting
+	// tools to require (Rust #65076 checks only when they are enabled).
+	AgentNativeToolsDisabled       bool
 	AgentNamespace                 string
 	AgentUsageHintText             *string
 	AgentWaitDefault               time.Duration
@@ -751,6 +762,8 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			Defaults:                       options.AgentDefaults,
 			DisableWaitAgent:               options.DisableWaitAgent,
 			DisableDirectMessage:           options.DisableDirectMessage,
+			DisableDelegation:              options.AgentDisableDelegation,
+			CatalogMultiAgentVersion:       options.AgentCatalogVersion,
 			ToolOverrides:                  options.AgentToolOverrides,
 			ToolOverrideStore:              options.AgentToolOverrideStore,
 			GuardianNativeMultiAgentReview: options.AgentGuardianNativeMultiAgentReview,
@@ -974,6 +987,9 @@ func BuildToolRouter(options *ToolRegistryOptions) (*tool.Router, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := requireV3WorkerReportingTools(registry, options); err != nil {
+		return nil, err
+	}
 	router := tool.NewRouter(registry)
 	router.SetToolPlan(
 		options.ToolMode,
@@ -981,6 +997,30 @@ func BuildToolRouter(options *ToolRegistryOptions) (*tool.Router, error) {
 		tool.CollectToolNamespacesInfo(registry, router.CodeModeToolNames(), router.ModelVisibleSpecs()),
 	)
 	return router, nil
+}
+
+// requireV3WorkerReportingTools mirrors Rust #65076's post-routing check: a V3
+// worker reports through send_message and releases its slot with stop_agent,
+// so neither may be filtered away by the model's tool policy, including on
+// resume. A worker cannot fall back to a final answer, and it does not need to
+// manage children. Native collaboration tools that are disabled by config are
+// not required because the V3 surface never reaches policy filtering.
+func requireV3WorkerReportingTools(registry *tool.Registry, options *ToolRegistryOptions) error {
+	if options == nil || !options.NonRootAgent || options.AgentVersion != agent.VersionV3 || options.AgentNativeToolsDisabled {
+		return nil
+	}
+	namespace := strings.TrimSpace(options.AgentNamespace)
+	if namespace == "" {
+		namespace = agent.MultiAgentV2Namespace
+	}
+	for _, name := range []string{"send_message", "stop_agent"} {
+		toolName := tool.NamespacedName(namespace, name)
+		spec, ok := registry.Spec(toolName)
+		if !ok || spec.ThirdParty {
+			return fmt.Errorf("V3 worker needs %s. Check the model and tool policy.", toolName.Key())
+		}
+	}
+	return nil
 }
 
 func registerMCPTools(registry *tool.Registry, options *ToolRegistryOptions) error {
