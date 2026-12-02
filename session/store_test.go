@@ -638,6 +638,73 @@ func TestStoreForkUsesExplicitSessionID(t *testing.T) {
 	}
 }
 
+// TestStorePreparedForkCarriesLastInheritedTurnLikeRust mirrors Rust #65111: a
+// prepared fork resolves the boundary turn while preparing history and forwards
+// it to child creation, so the store never has to resolve it twice.
+func TestStorePreparedForkCarriesLastInheritedTurnLikeRust(t *testing.T) {
+	store := NewStore(t.TempDir())
+	now := fixedTime()
+	source := &Record{
+		ID:        "source",
+		SessionID: "session-1",
+		CreatedAt: now,
+		UpdatedAt: now,
+		RecencyAt: now,
+		Metadata: Metadata{RolloutTurns: []TurnSnapshot{
+			{ID: "turn-1", Status: "completed"},
+			{ID: "turn-2", Status: "completed"},
+		}},
+		Items: []Item{
+			{ID: "item-1", Type: "user_message", Role: "user", Text: "one", CreatedAt: now, Metadata: map[string]any{"turnId": "turn-1"}},
+			{ID: "item-2", Type: "agent_message", Role: "assistant", Text: "two", CreatedAt: now, Metadata: map[string]any{"turnId": "turn-2"}},
+		},
+	}
+	if err := store.Save(source); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+
+	prepared, err := store.PrepareFork(source, PrepareForkParams{
+		Boundary: ForkBoundary{Kind: ForkBoundaryThroughTurn, TurnID: "turn-1"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareFork(through turn-1) error = %v", err)
+	}
+	if prepared.LastInheritedTurnID != "turn-1" {
+		t.Fatalf("prepared LastInheritedTurnID = %q, want turn-1", prepared.LastInheritedTurnID)
+	}
+	child, err := store.FinalizePreparedFork(source, prepared, ForkOptions{NewID: "child", Mode: ForkAll, Now: now.Add(time.Hour)})
+	if err != nil {
+		t.Fatalf("FinalizePreparedFork() error = %v", err)
+	}
+	if got := child.Metadata.Extra["last_inherited_turn_id"]; got != "turn-1" {
+		t.Fatalf("child last_inherited_turn_id = %#v, want turn-1", got)
+	}
+	reloaded, err := store.Load("child")
+	if err != nil {
+		t.Fatalf("Load(child) error = %v", err)
+	}
+	if got := reloaded.Metadata.Extra["last_inherited_turn_id"]; got != "turn-1" {
+		t.Fatalf("persisted last_inherited_turn_id = %#v, want turn-1", got)
+	}
+
+	before, err := store.PrepareFork(source, PrepareForkParams{
+		Boundary: ForkBoundary{Kind: ForkBoundaryBeforeTurn, TurnID: "turn-2"},
+	})
+	if err != nil {
+		t.Fatalf("PrepareFork(before turn-2) error = %v", err)
+	}
+	if before.LastInheritedTurnID != "turn-1" {
+		t.Fatalf("before-turn boundary = %q, want turn-1", before.LastInheritedTurnID)
+	}
+	latest, err := store.PrepareFork(source, PrepareForkParams{})
+	if err != nil {
+		t.Fatalf("PrepareFork(latest) error = %v", err)
+	}
+	if latest.LastInheritedTurnID != "turn-2" {
+		t.Fatalf("latest boundary = %q, want turn-2", latest.LastInheritedTurnID)
+	}
+}
+
 func TestStoreForkRecordDoesNotRequirePersistedSource(t *testing.T) {
 	store := NewStore(t.TempDir())
 	source := &Record{

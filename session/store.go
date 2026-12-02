@@ -599,10 +599,14 @@ type heldForkSourceReservation struct{}
 func (heldForkSourceReservation) Release() {}
 
 type PreparedFork struct {
-	SourceID     ThreadID
-	HistoryBase  *HistoryPosition
-	Items        []Item
-	RolloutTurns []TurnSnapshot
+	SourceID    ThreadID
+	HistoryBase *HistoryPosition
+	// LastInheritedTurnID names the last turn included in the inherited prefix
+	// (Rust #65111), so a store creating the child can reuse the boundary the
+	// preparation already resolved instead of resolving it again.
+	LastInheritedTurnID string
+	Items               []Item
+	RolloutTurns        []TurnSnapshot
 	// CopiedHistory records that the child persists its inherited items as its
 	// own rollout prefix (Rust ForkPersistence::Copied/CopiedDeferred).
 	CopiedHistory bool
@@ -2092,6 +2096,9 @@ func (s *Store) finalizePreparedForkLocked(source *Record, prepared *PreparedFor
 	if prepared.HistoryBase != nil {
 		metadata.Extra["history_base"] = historyPositionMetadata(prepared.HistoryBase)
 	}
+	if lastInheritedTurnID := strings.TrimSpace(prepared.LastInheritedTurnID); lastInheritedTurnID != "" {
+		metadata.Extra["last_inherited_turn_id"] = lastInheritedTurnID
+	}
 	record := &Record{
 		ID:             newID,
 		SessionID:      sessionID,
@@ -2205,12 +2212,24 @@ func (s *Store) PrepareFork(source *Record, params PrepareForkParams) (*Prepared
 		}
 	}
 	return &PreparedFork{
-		SourceID:      source.ID,
-		HistoryBase:   historyBase,
-		Items:         items,
-		RolloutTurns:  snapshots,
-		CopiedHistory: params.CopyHistory && paginated,
+		SourceID:            source.ID,
+		HistoryBase:         historyBase,
+		LastInheritedTurnID: lastTurnSnapshotID(snapshots),
+		Items:               items,
+		RolloutTurns:        snapshots,
+		CopiedHistory:       params.CopyHistory && paginated,
 	}, nil
+}
+
+// lastTurnSnapshotID reports the last persisted turn in a prepared prefix, the
+// boundary Rust forwards from PreparedFork to CreateThreadParams (#65111).
+func lastTurnSnapshotID(snapshots []TurnSnapshot) string {
+	for index := len(snapshots) - 1; index >= 0; index-- {
+		if id := strings.TrimSpace(snapshots[index].ID); id != "" {
+			return id
+		}
+	}
+	return ""
 }
 
 func prepareForkParamsFromOptions(options ForkOptions) PrepareForkParams {
