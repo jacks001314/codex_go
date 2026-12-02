@@ -1030,6 +1030,9 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 			service.serverNames[key] = name
 			info := MCPServerInfo{Name: name, Command: firstNonEmptyMCP(registration.Config.Command, registration.Config.URL), Args: append([]string(nil), registration.Config.Args...)}
 			config := cloneServerConfig(&registration.Config)
+			// Rust #65119: a host without a local runtime may not run a
+			// locally configured HTTP headers helper.
+			config.LocalRuntimeUnavailable = runtime.LocalRuntimeAvailable != nil && !*runtime.LocalRuntimeAvailable
 			config.ProtocolMode = effectiveMCPProtocolMode(runtime, name, registration)
 			// Rust #57210: with mcp_connection_sharing enabled, an eligible local
 			// stdio server probes its protocol before falling back to the legacy

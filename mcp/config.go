@@ -89,16 +89,20 @@ func (m McpOAuthRefreshMode) String() string {
 type ServerConfig struct {
 	// appsDiscoveryOwner is trusted runtime identity, never accepted from config JSON.
 	appsDiscoveryOwner string
-	Command            string            `json:"command,omitempty"`
-	Args               []string          `json:"args,omitempty"`
-	Env                map[string]string `json:"env,omitempty"`
-	EnvVars            []EnvVar          `json:"env_vars,omitempty"`
-	CWD                string            `json:"cwd,omitempty"`
-	URL                string            `json:"url,omitempty"`
-	BearerTokenEnvVar  string            `json:"bearer_token_env_var,omitempty"`
-	HTTPHeaders        map[string]string `json:"http_headers,omitempty"`
-	EnvHTTPHeaders     map[string]string `json:"env_http_headers,omitempty"`
-	HTTPHeadersHelper  string            `json:"http_headers_helper,omitempty"`
+	// LocalRuntimeUnavailable records that the host has no local runtime, so a
+	// locally configured http_headers_helper must not run on the host
+	// (Rust #65119). It is runtime state and never parses from config JSON.
+	LocalRuntimeUnavailable bool              `json:"-"`
+	Command                 string            `json:"command,omitempty"`
+	Args                    []string          `json:"args,omitempty"`
+	Env                     map[string]string `json:"env,omitempty"`
+	EnvVars                 []EnvVar          `json:"env_vars,omitempty"`
+	CWD                     string            `json:"cwd,omitempty"`
+	URL                     string            `json:"url,omitempty"`
+	BearerTokenEnvVar       string            `json:"bearer_token_env_var,omitempty"`
+	HTTPHeaders             map[string]string `json:"http_headers,omitempty"`
+	EnvHTTPHeaders          map[string]string `json:"env_http_headers,omitempty"`
+	HTTPHeadersHelper       string            `json:"http_headers_helper,omitempty"`
 	// HTTPHeadersHelperEnvVars is the variable list the merged configuration
 	// declares for the helper (Rust #64672 http_headers_helper_env_vars). The
 	// CLI reports the resolved names; launches use HTTPHeadersHelperGrant.
@@ -300,6 +304,11 @@ func ValidateServerAuth(serverName string, config *ServerConfig) error {
 		if !config.IsLocalEnvironment() {
 			return fmt.Errorf("http_headers_helper is only supported for local MCP servers")
 		}
+		// Rust #65119: ambient HTTP does not grant permission to run a helper
+		// command on a host that has no local runtime.
+		if config.LocalRuntimeUnavailable {
+			return fmt.Errorf("HTTP headers helper for MCP server `%s` requires a local runtime", serverName)
+		}
 	}
 	if config.EffectiveAuth() != ServerAuthChatGPT || config.IsLocalEnvironment() {
 		return nil
@@ -470,6 +479,11 @@ type RuntimeConfig struct {
 	// Rust #59020 freezes it with each prepared MCP call so a later runtime
 	// refresh cannot reinterpret those permissions in another checkout.
 	HostCWD string
+	// LocalRuntimeAvailable reports whether this host configured a local runtime.
+	// A nil value keeps the historical permissive behavior for callers that do
+	// not model a remote-only host (Rust #65119 requires the host to retain a
+	// local runtime before a locally configured http_headers_helper may run).
+	LocalRuntimeAvailable *bool
 	// EnvironmentUseMXC maps an environment id to its effective Windows sandbox
 	// backend (Rust McpConfig::environment_use_mxc, #49781). A missing entry
 	// reports false, so one environment's MXC preference never leaks into

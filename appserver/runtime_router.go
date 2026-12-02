@@ -18228,6 +18228,11 @@ func (r *RuntimeRouter) managedMCPServiceForThread(threadID string, cfg *config.
 		}
 		config := r.runtimeMCPConfigForThread(contributionContext, values, codexHome, runtimeAuth, cfg.Requirements)
 		config.ApplyHTTPHeadersHelperEnvGrants(cfg.HTTPHeadersHelperEnvGrants())
+		// Rust #65119: only a host that retains a local runtime may run a
+		// locally configured HTTP headers helper, even when it exposes only
+		// remote executors for this thread.
+		localRuntimeAvailable := r.localEnvironmentEnabled()
+		config.LocalRuntimeAvailable = &localRuntimeAvailable
 		if messageBoardMCP {
 			// Rust #58973: start the temporary tree-scoped HTTP MCP board on
 			// first use and expose it through the ordinary MCP configuration.
