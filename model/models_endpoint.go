@@ -28,6 +28,11 @@ const modelsCacheFilename = "models_cache.json"
 // #46570), tagged by the authentication mode used for the fetch.
 const remoteModelsFetchUpdateDurationMetric = "codex.remote_models.fetch_update.duration_ms"
 
+// remoteModelsETagHintMetric counts each ETag hint comparison (Rust #65110),
+// tagged by whether the cached ETag matched, differed, or had no comparable
+// baseline for the current endpoint identity.
+const remoteModelsETagHintMetric = "codex.remote_models.etag_hint"
+
 type ModelsEndpoint interface {
 	ListModels(ctx context.Context, etag string) (*ModelsEndpointResponse, error)
 }
@@ -666,8 +671,23 @@ func (m *RemoteModelsManager) RefreshIfNewETag(etag string) {
 	}
 	m.mu.RLock()
 	current := m.etag
+	baseline := m.fetched && strings.TrimSpace(m.identity) != "" && m.fetchedIdentity == m.identity
 	m.mu.RUnlock()
-	if current != "" && current == etag {
+	// Rust #65110: an ETag cached for another endpoint identity is not a
+	// comparable baseline, and every comparison is counted even when the
+	// following refresh fails.
+	result := "no_baseline"
+	matched := false
+	if baseline && current != "" {
+		if current == etag {
+			result = "match"
+			matched = true
+		} else {
+			result = "mismatch"
+		}
+	}
+	metrics.Counter(remoteModelsETagHintMetric, 1, map[string]string{"result": result})
+	if matched {
 		m.renewCacheTTLIfNeeded()
 		return
 	}

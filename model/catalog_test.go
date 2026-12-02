@@ -977,13 +977,19 @@ func TestRemoteModelsManagerRefreshesOnlineAndETag(t *testing.T) {
 			},
 		},
 	}
-	manager := NewRemoteModelsManager(&ModelsResponse{Models: []ModelInfo{{
-		Slug:           "bundled",
-		DisplayName:    "Bundled",
-		Visibility:     VisibilityVisible,
-		SupportedInAPI: true,
-		Priority:       10,
-	}}}, endpoint)
+	// Rust #65110: an ETag hint is only comparable when the cached catalog
+	// belongs to the current endpoint identity, so this manager carries one.
+	manager := NewRemoteModelsManagerWithOptions(&RemoteModelsManagerOptions{
+		ModelCatalog: &ModelsResponse{Models: []ModelInfo{{
+			Slug:           "bundled",
+			DisplayName:    "Bundled",
+			Visibility:     VisibilityVisible,
+			SupportedInAPI: true,
+			Priority:       10,
+		}}},
+		Endpoint: endpoint,
+		Identity: "identity-1",
+	})
 
 	offline := manager.ListModels(RefreshOffline)
 	if len(offline) != 1 || offline[0].Model != "bundled" || endpoint.calls != 0 {
