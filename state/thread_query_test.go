@@ -23,6 +23,14 @@ func TestListThreadRowsByNameFiltersCollectionAndOrdersByRecency(t *testing.T) {
 	insert("older-thread", "Work", "Older work", false, 100)
 	insert("newer-thread", "Work", "Newer work", false, 200)
 	insert("archived-thread", "Work", "Archived work", true, 300)
+	target, err := runtime.GetThreadRow(ctx, "newer-thread")
+	if err != nil || target == nil || target.ID != "newer-thread" || target.Name.String != "Work" {
+		t.Fatalf("GetThreadRow(newer-thread) = %#v, error=%v", target, err)
+	}
+	missingTarget, err := runtime.GetThreadRow(ctx, "missing-thread")
+	if err != nil || missingTarget != nil {
+		t.Fatalf("GetThreadRow(missing-thread) = %#v, error=%v", missingTarget, err)
+	}
 
 	active, err := runtime.ListThreadRowsByName(ctx, "Work", false)
 	if err != nil {

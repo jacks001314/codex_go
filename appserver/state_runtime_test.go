@@ -988,6 +988,20 @@ func TestRouterPaginatedForkPersistsPhysicalHistoryReferenceOnly(t *testing.T) {
 	if err := runtime.ReconcileRollout(ctx, sourcePath, false); err != nil {
 		t.Fatal(err)
 	}
+	// A reference-backed fork must not parse beyond the indexed physical
+	// history boundary. This malformed tail makes any whole-rollout hydration
+	// fail while leaving the reconciled thread-history rows authoritative.
+	file, err := os.OpenFile(sourcePath, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.WriteString("{malformed-unindexed-tail\n"); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	response := router.Handle(requestWithParams(t, IntID(41), MethodThreadFork, ThreadForkParams{
 		ThreadID: "fork-source-sqlite", LastTurnID: "turn-1",

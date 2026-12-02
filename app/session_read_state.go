@@ -29,6 +29,13 @@ func sessionThreadReadStates(ctx context.Context, store *session.Store, threadID
 		return nil
 	}
 	defer runtime.Close()
+	return sessionThreadReadStatesWithRuntime(ctx, runtime, threadIDs)
+}
+
+func sessionThreadReadStatesWithRuntime(ctx context.Context, runtime *state.StateRuntime, threadIDs []string) map[string]state.ThreadReadState {
+	if runtime == nil || len(threadIDs) == 0 {
+		return nil
+	}
 	states, err := runtime.ThreadReadStates(ctx, threadIDs)
 	if err != nil {
 		return nil

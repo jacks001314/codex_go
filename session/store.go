@@ -800,6 +800,76 @@ func (s *Store) Load(threadID ThreadID) (*Record, error) {
 	return s.loadLocked(threadID)
 }
 
+// ReadMetadata reads the canonical record fields that precede the items array
+// without decoding the history payload. Store writes fields in struct order,
+// with Items last, so large legacy snapshots remain a cheap metadata fallback
+// for state-backed operations.
+func (s *Store) ReadMetadata(threadID ThreadID, includeArchived bool) (*Record, error) {
+	if s == nil {
+		return nil, ErrThreadNotFound
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	path, err := s.Path(threadID)
+	if err != nil {
+		return nil, err
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: %s", ErrThreadNotFound, threadID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	decoder := json.NewDecoder(file)
+	token, err := decoder.Token()
+	if err != nil {
+		return nil, err
+	}
+	if delimiter, ok := token.(json.Delim); !ok || delimiter != '{' {
+		return nil, errors.New("session record must be a JSON object")
+	}
+	fields := map[string]json.RawMessage{}
+	for decoder.More() {
+		keyToken, err := decoder.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := keyToken.(string)
+		if !ok {
+			return nil, errors.New("session record contains a non-string field name")
+		}
+		if key == "items" {
+			break
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	var record Record
+	if err := json.Unmarshal(encoded, &record); err != nil {
+		return nil, err
+	}
+	if record.ID == "" {
+		record.ID = threadID
+	}
+	if err := validateThreadID(record.ID); err != nil {
+		return nil, err
+	}
+	if record.Archived && !includeArchived {
+		return nil, fmt.Errorf("%w: %s", ErrThreadArchived, threadID)
+	}
+	normalizeRecordSection(&record)
+	return &record, nil
+}
+
 // Revert replaces a loaded paginated thread's durable history with the prefix
 // before beforeTurnID while preserving the thread ID (Rust #38292/#38440). The
 // materialized history is truncated to the retained prefix and persisted as the
@@ -1909,10 +1979,20 @@ func (s *Store) Fork(sourceID ThreadID, options ForkOptions) (*Record, error) {
 
 func (s *Store) ForkRecord(source *Record, options ForkOptions) (*Record, error) {
 	s.mu.Lock()
-	prepared, err := s.PrepareFork(source, prepareForkParamsFromOptions(options))
-	if err != nil {
-		s.mu.Unlock()
-		return nil, err
+	var prepared *PreparedFork
+	var err error
+	if options.HistoryBaseSet && source != nil && strings.EqualFold(strings.TrimSpace(source.Metadata.HistoryMode), "paginated") {
+		// Rust prepares the physical history boundary in the thread-history
+		// store before it creates a reference-backed child. The source record is
+		// metadata-only on that path; inherited items must not be materialized a
+		// second time in the JSON store.
+		prepared = &PreparedFork{SourceID: source.ID, HistoryBase: cloneHistoryPosition(options.HistoryBase)}
+	} else {
+		prepared, err = s.PrepareFork(source, prepareForkParamsFromOptions(options))
+		if err != nil {
+			s.mu.Unlock()
+			return nil, err
+		}
 	}
 	prepared.WithSourceReservation(heldForkSourceReservation{})
 	record, err := s.finalizePreparedForkLocked(source, prepared, options)

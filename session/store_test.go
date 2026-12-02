@@ -662,6 +662,28 @@ func TestStoreForkRecordDoesNotRequirePersistedSource(t *testing.T) {
 	}
 }
 
+func TestStoreReadMetadataStopsBeforeLargeHistory(t *testing.T) {
+	store := NewStore(t.TempDir())
+	path, err := store.Path("metadata-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"id":"metadata-only","session_id":"root-session","archived":false,"created_at":"2026-12-02T00:00:00Z","updated_at":"2026-12-02T00:00:00Z","recency_at":"2026-12-02T00:00:00Z","metadata":{"history_mode":"paginated","instructions":"keep policy"},"items":[{malformed-history]}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.ReadMetadata("metadata-only", true)
+	if err != nil {
+		t.Fatalf("ReadMetadata() error = %v", err)
+	}
+	if record.SessionID != "root-session" || record.Metadata.Instructions != "keep policy" || record.Metadata.HistoryMode != "paginated" {
+		t.Fatalf("ReadMetadata() = %#v", record)
+	}
+	if _, err := store.Read("metadata-only", true, true); err == nil {
+		t.Fatal("Read() accepted malformed history; metadata test did not exercise the bounded path")
+	}
+}
+
 func TestStoreForkEphemeralDoesNotPersist(t *testing.T) {
 	store := NewStore(t.TempDir())
 	if err := store.Save(&Record{

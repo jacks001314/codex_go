@@ -1689,6 +1689,11 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	state.RequiresOpenAIAuth = requiresOpenAIAuth
 	daemonCLIExecutable, daemonCLIVersion, daemonCLIPackage := interactiveDaemonCLIIdentity()
 	store := newSessionStore()
+	localBackend, err := openInteractiveLocalSessionBackend(ctx, store)
+	if err != nil {
+		return err
+	}
+	defer localBackend.Close()
 	var threadID string
 	if forkedSession != nil {
 		threadID = strings.TrimSpace(string(forkedSession.ID))
@@ -1733,7 +1738,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		structuredRunner.NetworkPolicy = hostNetworkPolicy
 	}
 	localStructuredGenerate := interactiveLocalStructuredGenerator(root, structuredRunner)
-	sideCoordinator := newInteractiveLocalSideCoordinator(store)
+	sideCoordinator := newInteractiveLocalSideCoordinatorWithBackend(store, localBackend)
 	defer sideCoordinator.CloseAll()
 	pluginService := interactivePluginService()
 	// Current Rust hosts codex_tui before it builds the embedded MCP runtime, so
@@ -1756,7 +1761,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 			startupCtx = context.Background()
 		}
 		startupCtx, cancelMCPStartup = context.WithCancel(startupCtx)
-		initialMessages = interactiveMCPStartupMessagesWithDisabled(startupCtx, mcpService, runner, mcpExpectedServers, disabledInteractiveMCPStatuses(mcpStatuses))
+		initialMessages = interactiveMCPStartupMessagesWithGrace(startupCtx, mcpService, runner, mcpExpectedServers, disabledInteractiveMCPStatuses(mcpStatuses), interactiveMCPOptionalStartupGrace(root))
 	}
 	// Rust #47065: the local session resolves deprecated configuration features
 	// during startup, so the embedded TUI delivers the same deprecation notices
@@ -1879,7 +1884,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		// snapshot would run worktree discovery and the state listing before
 		// the first frame.
 		OnListSessionPickerItems: func(scope codextea.SessionPickerScope, cursor string) ([]codextui.SessionSummary, string, string, error) {
-			return interactiveSessionPickerItemsForScope(root, scope, cursor)
+			return interactiveSessionPickerItemsForScopeWithRuntime(root, scope, cursor, localBackend.runtime)
 		},
 		SessionPickerCWD:            interactiveSessionPickerCWD(root),
 		SessionPickerView:           settings.SessionPickerView,
@@ -1904,15 +1909,15 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		OnListCollaborationModes:    interactiveLocalListCollaborationModes(),
 		OnWorkingDirectoryChange:    interactiveWorkingDirectoryChangeHandler(root),
 		OnReloadSettingsForCWD:      interactiveReloadSettingsForCWD(root),
-		OnResumeSession:             interactiveResumeSessionHandler(root),
+		OnResumeSession:             interactiveResumeSessionHandlerWithBackend(root, localBackend),
 		OnUnarchiveThread:           interactiveUnarchiveThreadHandler(),
-		OnSwitchBackendSession:      interactiveBackendSwitchHandler(interactiveResumeSessionHandler(root), codextui.ProcessBackendID()),
+		OnSwitchBackendSession:      interactiveBackendSwitchHandler(interactiveResumeSessionHandlerWithBackend(root, localBackend), codextui.ProcessBackendID()),
 		OnContinueSafetyRecourse:    interactiveContinueSafetyRecourse(root),
 		OnPromptEdit:                interactivePromptEditHandler(root),
 		OnExportTranscript:          interactiveTranscriptExportHandler(interactiveShowRawAgentReasoning(root)),
 		OnLoadTranscriptPreview:     interactiveTranscriptPreviewHandler(),
 		OnReadSessionTranscript:     interactiveSessionTranscriptHandler(interactiveShowRawAgentReasoning(root)),
-		LoadOlderHistory:            interactiveOlderHistoryLoader(store, strings.TrimSpace(root.Shared.CWD)),
+		LoadOlderHistory:            interactiveOlderHistoryLoaderWithBackend(localBackend, interactiveOlderHistoryLoader(store, strings.TrimSpace(root.Shared.CWD))),
 		OnSidebarFiles:              sidebarFileHost.snapshot,
 		OnSidebarDocument:           sidebarDocumentPreviewHost.open,
 		OnAcknowledgeSessionRead:    interactiveSessionReadAcknowledgeHandler(store),
@@ -2172,7 +2177,12 @@ func interactiveLocalThreadStartParams(root *cli.RootOptions, state *codextui.St
 	applyStartupApprovalSelection(&threadStart, selection)
 	applyStartupApprovalsReviewer(&threadStart, overrides)
 	if defaults, ok := interactiveProjectlessThreadDefaults(root, state); ok {
-		threadStart.Sandbox = string(defaults.SandboxMode)
+		// An explicit CLI/TUI sandbox selection is an invocation choice and wins
+		// over the projectless implicit default (Rust carries it in the launch
+		// config overrides, so the default only fills an unset selection).
+		if strings.TrimSpace(state.Sandbox) == "" {
+			threadStart.Sandbox = string(defaults.SandboxMode)
+		}
 		// Rust apply_projectless_approval_policy: only an otherwise-unset
 		// policy adopts the implicit granular default, and only when managed
 		// requirements allow it.
@@ -2453,6 +2463,14 @@ func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkP
 		}
 	}
 	return service, statuses, expectedServers
+}
+
+func interactiveMCPOptionalStartupGrace(root *cli.RootOptions) time.Duration {
+	loaded, err := config.LoadEffectiveWithOptions(auth.DefaultCodexHome(), interactiveKeymapLoadOptions(root))
+	if err != nil || loaded == nil {
+		return config.DefaultMCPOptionalStartupGrace
+	}
+	return loaded.MCPOptionalStartupGrace()
 }
 
 func injectInteractiveNodeRepl(runtime *mcp.RuntimeConfig, root *cli.RootOptions) {
@@ -2793,6 +2811,10 @@ func interactiveMCPStartupMessages(ctx context.Context, service *mcp.MCPService,
 }
 
 func interactiveMCPStartupMessagesWithDisabled(ctx context.Context, service *mcp.MCPService, runner *codexexec.Runner, expectedServers []string, disabled []historycell.McpServerStatus) <-chan bubbletea.Msg {
+	return interactiveMCPStartupMessagesWithGrace(ctx, service, runner, expectedServers, disabled, config.DefaultMCPOptionalStartupGrace)
+}
+
+func interactiveMCPStartupMessagesWithGrace(ctx context.Context, service *mcp.MCPService, runner *codexexec.Runner, expectedServers []string, disabled []historycell.McpServerStatus, optionalStartupGrace time.Duration) <-chan bubbletea.Msg {
 	capacity := len(expectedServers)*3 + 2
 	if capacity < 2 {
 		capacity = 2
@@ -2820,7 +2842,9 @@ func interactiveMCPStartupMessagesWithDisabled(ctx context.Context, service *mcp
 		}
 		var finalUpdate *codextea.MCPStartupUpdateMsg
 		response, err := service.ListStatusCheckedWithObserver(&mcp.MCPListServerStatusParams{
-			Detail: &mcp.MCPServerStatusDetail{Mode: mcp.MCPServerStatusDetailFull},
+			Detail:               &mcp.MCPServerStatusDetail{Mode: mcp.MCPServerStatusDetailFull},
+			NonBlockingOptional:  true,
+			OptionalStartupGrace: optionalStartupGrace,
 		}, func(name string, status mcp.MCPServerStartupState, failureReason *string, startupErr error) {
 			kind := chatwidget.McpStartupStatusKind(status)
 			if kind == "" {
@@ -2866,7 +2890,16 @@ func interactiveMCPStartupMessagesWithDisabled(ctx context.Context, service *mcp
 		servers := interactiveHistoryMCPStatuses(response.Data, service)
 		servers = append(servers, disabled...)
 		sort.SliceStable(servers, func(i, j int) bool { return servers[i].Name < servers[j].Name })
-		_ = send(codextea.MCPStartupInventoryMsg{Servers: servers})
+		if !send(codextea.MCPStartupInventoryMsg{Servers: servers}) {
+			return
+		}
+		// Rust's AppServerSession explicitly finishes the startup round after
+		// its optional-server lag window. Without this message, an optional MCP
+		// server omitted at the grace deadline leaves the TUI's startup header
+		// permanently active even though the inventory request already returned.
+		if len(settledExpected) < len(expectedSet) {
+			_ = send(codextea.MCPStartupFinishAfterLagMsg{})
+		}
 	}()
 	return messages
 }
@@ -4593,6 +4626,10 @@ func interactiveSessionPickerItems(root *cli.RootOptions) []codextui.SessionSumm
 // Cwd filter's single directory or the Repo filter's expanded checkout set.
 // cursor continues a listing whose first page already arrived.
 func interactiveSessionPickerItemsForScope(root *cli.RootOptions, scope codextea.SessionPickerScope, cursor string) ([]codextui.SessionSummary, string, string, error) {
+	return interactiveSessionPickerItemsForScopeWithRuntime(root, scope, cursor, nil)
+}
+
+func interactiveSessionPickerItemsForScopeWithRuntime(root *cli.RootOptions, scope codextea.SessionPickerScope, cursor string, runtime *state.StateRuntime) ([]codextui.SessionSummary, string, string, error) {
 	// Rust #58202: the resume picker includes every provider so chats saved
 	// under a previous provider stay discoverable; fork lookups still filter by
 	// the current provider.
@@ -4618,7 +4655,7 @@ func interactiveSessionPickerItemsForScope(root *cli.RootOptions, scope codextea
 	// serve. Go's JSON store fallback reads every thread file (seconds on a
 	// large home), so it runs only when the database itself is empty: an empty
 	// filtered page is authoritative once the database has rows.
-	items, nextCursor, stateDB := interactiveSessionPickerStateItems(store, options)
+	items, nextCursor, stateDB := interactiveSessionPickerStateItemsWithRuntime(store, options, runtime)
 	if !stateDB && strings.TrimSpace(cursor) == "" {
 		loaded, next, err := codextui.LoadSessionSummaryPage(store, options)
 		if err != nil {
@@ -4629,7 +4666,10 @@ func interactiveSessionPickerItemsForScope(root *cli.RootOptions, scope codextea
 	}
 	// Rust #58264: the picker marks unread sessions from the backend read
 	// receipts, which the embedded state database backs here.
-	states := sessionThreadReadStates(context.Background(), store, sessionThreadIDs(items))
+	states := sessionThreadReadStatesWithRuntime(context.Background(), runtime, sessionThreadIDs(items))
+	if runtime == nil {
+		states = sessionThreadReadStates(context.Background(), store, sessionThreadIDs(items))
+	}
 	for i := range items {
 		value, ok := states[strings.TrimSpace(items[i].ThreadID)]
 		if !ok || value.FirstUnreadTurn == nil {
@@ -4654,6 +4694,10 @@ func interactiveSessionPickerPageSize(scope codextea.SessionPickerScope) int {
 // the size of the session history; the JSON store path is only the fallback
 // for homes whose state database is still empty.
 func interactiveSessionPickerStateItems(store *session.Store, options codextui.SessionSourceOptions) ([]codextui.SessionSummary, string, bool) {
+	return interactiveSessionPickerStateItemsWithRuntime(store, options, nil)
+}
+
+func interactiveSessionPickerStateItemsWithRuntime(store *session.Store, options codextui.SessionSourceOptions, runtime *state.StateRuntime) ([]codextui.SessionSummary, string, bool) {
 	if store == nil {
 		return nil, "", false
 	}
@@ -4665,11 +4709,18 @@ func interactiveSessionPickerStateItems(store *session.Store, options codextui.S
 	if err != nil {
 		return nil, "", false
 	}
-	runtime, err := state.InitStateRuntime(context.Background(), sqliteConfig, "openai")
-	if err != nil {
-		return nil, "", false
+	ownedRuntime := false
+	if runtime == nil {
+		var err error
+		runtime, err = state.InitStateRuntime(context.Background(), sqliteConfig, "openai")
+		if err != nil {
+			return nil, "", false
+		}
+		ownedRuntime = true
 	}
-	defer func() { _ = runtime.Close() }()
+	if ownedRuntime {
+		defer func() { _ = runtime.Close() }()
+	}
 	rows, err := runtime.ListThreadRows(context.Background())
 	if err != nil || len(rows) == 0 {
 		return nil, "", false
@@ -5014,12 +5065,28 @@ func interactiveUnarchiveThreadHandler() func(threadID string) error {
 }
 
 func interactiveResumeSessionHandler(root *cli.RootOptions) codextea.SessionResumeFunc {
+	return interactiveResumeSessionHandlerWithBackend(root, nil)
+}
+
+func interactiveResumeSessionHandlerWithBackend(root *cli.RootOptions, backend *interactiveLocalSessionBackend) codextea.SessionResumeFunc {
 	return func(selection codextui.SessionSelection) (codextea.SessionResumeResponse, error) {
 		// Rust #54681: reject a foreign backend before changing session state.
 		if err := selection.Target.EnsureBackend(codextui.ProcessBackendID()); err != nil {
 			return codextea.SessionResumeResponse{}, err
 		}
+		if backend != nil {
+			response, err := backend.resumeSession(context.Background(), selection)
+			if err == nil {
+				return response, nil
+			}
+			if !errors.Is(err, errInteractivePaginatedHistoryUnavailable) {
+				return codextea.SessionResumeResponse{}, wrapInteractivePaginatedHistoryError(err)
+			}
+		}
 		store := newSessionStore()
+		if backend != nil && backend.store != nil {
+			store = backend.store
+		}
 		threadID := session.ThreadID(strings.TrimSpace(selection.Target.ThreadID))
 		if threadID == "" {
 			return codextea.SessionResumeResponse{}, errors.New("resume requires a thread id")

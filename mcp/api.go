@@ -2456,6 +2456,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 	}
 	resultCh := make(chan mcpInventoryStatusResult, len(servers))
 	pending := make(map[int]string, len(servers))
+	startupDeadlines := make(map[int]time.Time, len(servers))
 	required := map[string]bool{}
 	requiredPlugins := map[string]bool{}
 	if params != nil {
@@ -2555,6 +2556,11 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		}
 		notifyMCPStartupObserver(observer, name, MCPServerStarting, nil, nil)
 		pending[i] = key
+		startupTimeout := config.StartupTimeout
+		if startupTimeout <= 0 {
+			startupTimeout = defaultMCPStartupTimeout
+		}
+		startupDeadlines[i] = time.Now().Add(startupTimeout)
 		if config.Required || required[name] || selectedPluginRequired || (IsCodexAppsMCPServerName(name) && len(servers[i].Tools) == 0) {
 			requiredIndexes[i] = true
 		}
@@ -2569,6 +2575,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		}
 		delete(pending, result.Index)
 		delete(requiredIndexes, result.Index)
+		delete(startupDeadlines, result.Index)
 		servers[result.Index] = result.Status
 		name := result.Status.effectiveName()
 		if result.Err != nil && result.Status.State == MCPServerFailed {
@@ -2581,12 +2588,73 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 			notifyMCPStartupObserver(observer, name, result.Status.State, result.Status.FailureReason, nil)
 		}
 	}
+	timeoutPending := func(index int) {
+		key, ok := pending[index]
+		if !ok {
+			return
+		}
+		config := configs[key]
+		startupTimeout := config.StartupTimeout
+		if startupTimeout <= 0 {
+			startupTimeout = defaultMCPStartupTimeout
+		}
+		message := fmt.Sprintf("MCP server %q startup timed out after %s", servers[index].effectiveName(), startupTimeout)
+		status := cloneMCPServerStatus(servers[index])
+		status.key = key
+		status.State = MCPServerFailed
+		status.Error = &message
+		status.ToolsError = &message
+		status.Tools = nil
+		status.Resources = nil
+		status.ResourceTemplates = nil
+		delete(pending, index)
+		delete(requiredIndexes, index)
+		delete(startupDeadlines, index)
+		servers[index] = status
+		s.recordInventoryStatus(key, status, true, detail.includesInventory())
+		notifyMCPStartupObserver(observer, status.effectiveName(), MCPServerFailed, status.FailureReason, errors.New(message))
+	}
+	nextStartupDeadline := func() time.Time {
+		var next time.Time
+		for index := range pending {
+			deadline := startupDeadlines[index]
+			if next.IsZero() || deadline.Before(next) {
+				next = deadline
+			}
+		}
+		return next
+	}
+	expireStartupDeadlines := func(now time.Time, requiredOnly bool) {
+		for index := range pending {
+			if requiredOnly && !requiredIndexes[index] {
+				continue
+			}
+			if deadline := startupDeadlines[index]; !deadline.After(now) {
+				timeoutPending(index)
+			}
+		}
+	}
 	// Rust #41199: a zero optional_mcp_startup_grace disables the shared grace,
 	// so optional servers wait for their configured startup timeout instead of
 	// being omitted after a fixed window. This is the blocking path.
 	if params == nil || !params.NonBlockingOptional || params.OptionalStartupGrace <= 0 {
 		for len(pending) > 0 {
-			applyResult(<-resultCh)
+			expireStartupDeadlines(time.Now(), false)
+			if len(pending) == 0 {
+				break
+			}
+			timer := time.NewTimer(time.Until(nextStartupDeadline()))
+			select {
+			case result := <-resultCh:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				applyResult(result)
+			case <-timer.C:
+			}
 		}
 		s.recordBindingCatalogTelemetry(servers, threadID)
 		return servers
@@ -2611,6 +2679,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 	}
 	for len(pending) > 0 {
 		now := time.Now()
+		expireStartupDeadlines(now, true)
 		for index, deadline := range optionalDeadlines {
 			if !deadline.After(now) {
 				delete(optionalDeadlines, index)
@@ -2630,6 +2699,15 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 				nextDeadline = deadline
 			}
 		}
+		for index := range pending {
+			if !requiredIndexes[index] {
+				continue
+			}
+			deadline := startupDeadlines[index]
+			if nextDeadline.IsZero() || deadline.Before(nextDeadline) {
+				nextDeadline = deadline
+			}
+		}
 		if nextDeadline.IsZero() {
 			result := <-resultCh
 			applyResult(result)
@@ -2639,7 +2717,10 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		select {
 		case result := <-resultCh:
 			if !timer.Stop() {
-				<-timer.C
+				select {
+				case <-timer.C:
+				default:
+				}
 			}
 			delete(optionalDeadlines, result.Index)
 			applyResult(result)

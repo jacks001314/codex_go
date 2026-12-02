@@ -389,6 +389,58 @@ func (r *Router) readThreadRecordForFork(threadID session.ThreadID, includeArchi
 	return r.readThreadRecord(threadID, includeArchived, includeHistory)
 }
 
+// readPaginatedThreadRecordFromState returns only the metadata needed to
+// prepare a reference-backed fork. Rust's paginated fork path resolves the
+// physical history boundary through thread_history instead of hydrating the
+// complete rollout or legacy JSON snapshot first.
+func (r *Router) readPaginatedThreadRecordFromState(threadID session.ThreadID) (*session.Record, bool, error) {
+	if r == nil || r.state == nil || r.store == nil {
+		return nil, false, nil
+	}
+	row, err := r.state.GetThreadRow(context.Background(), string(threadID))
+	if err != nil {
+		return nil, false, err
+	}
+	if row == nil || !strings.EqualFold(strings.TrimSpace(row.HistoryMode), string(ThreadHistoryPaginated)) {
+		return nil, false, nil
+	}
+	options := session.ListOptions{Archived: row.Archived, Relation: &session.RelationFilter{}}
+	records := RecordsFromStateRows([]state.ThreadListRow{*row}, nil, options)
+	if len(records) != 1 {
+		return nil, false, nil
+	}
+	record := &records[0]
+	if stored, readErr := r.store.ReadMetadata(threadID, true); readErr == nil && stored != nil {
+		stateMetadata := record.Metadata
+		stored.Metadata.CWD = stateMetadata.CWD
+		stored.Metadata.Model = stateMetadata.Model
+		stored.Metadata.ModelProvider = stateMetadata.ModelProvider
+		stored.Metadata.Source = stateMetadata.Source
+		stored.Metadata.ThreadSource = stateMetadata.ThreadSource
+		stored.Metadata.HistoryMode = stateMetadata.HistoryMode
+		stored.Metadata.MemoryMode = stateMetadata.MemoryMode
+		stored.Metadata.SandboxPolicy = stateMetadata.SandboxPolicy
+		stored.Metadata.ApprovalPolicy = stateMetadata.ApprovalPolicy
+		extra := ensureRecordExtra(stored.Metadata.Extra)
+		for key, value := range stateMetadata.Extra {
+			extra[key] = value
+		}
+		stored.Metadata.Extra = extra
+		stored.Archived = record.Archived
+		stored.CreatedAt = record.CreatedAt
+		stored.UpdatedAt = record.UpdatedAt
+		stored.RecencyAt = record.RecencyAt
+		stored.Preview = record.Preview
+		stored.ParentThreadID = record.ParentThreadID
+		stored.AttachedThreadParentID = record.AttachedThreadParentID
+		if strings.TrimSpace(stored.Title) == "" {
+			stored.Title = record.Title
+		}
+		record = stored
+	}
+	return record, true, nil
+}
+
 // appendLiveThreadItemsForFork copies a running turn's completed items into the
 // fork as local items. The suffix cannot join the source record before
 // ForkRecord: a paginated fork's HistoryBase refers to the source's durable
@@ -2828,7 +2880,19 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 			return nil, err
 		}
 	} else {
-		sourceRecord, err = r.readThreadRecordForFork(sourceID, true, true)
+		if !sourceWasLive {
+			var found bool
+			sourceRecord, found, err = r.readPaginatedThreadRecordFromState(sourceID)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				err = nil
+			}
+		}
+		if sourceRecord == nil {
+			sourceRecord, err = r.readThreadRecordForFork(sourceID, true, true)
+		}
 		if err != nil {
 			sourceRecord, err = r.readThreadRecordFromRollout(sourceID, true, true)
 			if err != nil {
@@ -2853,7 +2917,9 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 	if err := validatePaginatedForkParams(sourceRecord, &params); err != nil {
 		return nil, err
 	}
-	r.attachRolloutTurnSnapshots(sourceRecord)
+	if !threadUsesPaginatedHistory(sourceRecord) {
+		r.attachRolloutTurnSnapshots(sourceRecord)
+	}
 	forkOptions := session.ForkOptions{
 		Mode:         mode,
 		LastN:        params.LastN,

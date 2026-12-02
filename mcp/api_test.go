@@ -303,6 +303,45 @@ func TestListStatusCheckedInitializesServersConcurrently(t *testing.T) {
 	}
 }
 
+func TestListStatusCheckedConvergesAtConfiguredStartupTimeoutLikeRust(t *testing.T) {
+	if os.Getenv("MCP_CONCURRENT_FAST_HELPER") == "1" {
+		runMCPHelperServer()
+		return
+	}
+	releaseFile := filepath.Join(t.TempDir(), "never-release")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable() error = %v", err)
+	}
+	service := NewMCPService(&RuntimeConfig{Servers: map[string]ServerRegistration{
+		"blocked": {Config: ServerConfig{
+			Command: executable,
+			Args:    []string{"-test.run=TestListStatusCheckedConvergesAtConfiguredStartupTimeoutLikeRust", "--"},
+			Env: map[string]string{
+				"MCP_CONCURRENT_FAST_HELPER":   "1",
+				"MCP_OPTIONAL_STARTUP_BARRIER": "1",
+				"MCP_CONCURRENT_RELEASE_FILE":  releaseFile,
+			},
+			Enabled: true, StartupTimeout: 75 * time.Millisecond,
+		}},
+	}})
+	defer service.Close()
+
+	started := time.Now()
+	response, err := service.ListStatusChecked(&MCPListServerStatusParams{
+		Detail: &MCPServerStatusDetail{Mode: MCPServerStatusDetailFull},
+	})
+	if err != nil || response == nil {
+		t.Fatalf("ListStatusChecked() response=%#v error=%v", response, err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("blocking MCP startup took %s, want configured-timeout convergence", elapsed)
+	}
+	if len(response.Data) != 1 || response.Data[0].State != MCPServerFailed {
+		t.Fatalf("startup response = %#v, want one failed server", response.Data)
+	}
+}
+
 func TestListStatusCheckedOptionalStartupUsesSharedGraceAndWarmsCache(t *testing.T) {
 	if os.Getenv("MCP_CONCURRENT_FAST_HELPER") == "1" {
 		runMCPHelperServer()

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,17 +19,23 @@ const interactiveSideConnectionID = "local-tui-side"
 type interactiveLocalSideCoordinator struct {
 	mu            sync.Mutex
 	store         *session.Store
+	backend       *interactiveLocalSessionBackend
 	sideByParent  map[string]string
 	parentBySide  map[string]string
 	storageBySide map[string]codextea.SideChatStorage
 }
 
 func newInteractiveLocalSideCoordinator(store *session.Store) *interactiveLocalSideCoordinator {
+	return newInteractiveLocalSideCoordinatorWithBackend(store, nil)
+}
+
+func newInteractiveLocalSideCoordinatorWithBackend(store *session.Store, backend *interactiveLocalSessionBackend) *interactiveLocalSideCoordinator {
 	if store == nil {
 		store = newSessionStore()
 	}
 	return &interactiveLocalSideCoordinator{
 		store:         store,
+		backend:       backend,
 		sideByParent:  map[string]string{},
 		parentBySide:  map[string]string{},
 		storageBySide: map[string]codextea.SideChatStorage{},
@@ -55,7 +62,16 @@ func (c *interactiveLocalSideCoordinator) Start(params codextea.SideStartParams)
 
 	existingInstructions := ""
 	var parentWorkspaceRoots []string
-	if parent, err := c.store.Read(session.ThreadID(parentThreadID), true, true); err == nil && parent != nil {
+	var parent *session.Record
+	if c.backend != nil {
+		parent, _ = c.store.ReadMetadata(session.ThreadID(parentThreadID), true)
+		if parent == nil {
+			parent, _ = c.backend.stateRecord(context.Background(), parentThreadID)
+		}
+	} else {
+		parent, _ = c.store.Read(session.ThreadID(parentThreadID), true, true)
+	}
+	if parent != nil {
 		existingInstructions = parent.Metadata.Instructions
 		parentWorkspaceRoots = stringSliceFromAny(parent.Metadata.Extra["runtime_workspace_roots"])
 	}
@@ -81,8 +97,10 @@ func (c *interactiveLocalSideCoordinator) Start(params codextea.SideStartParams)
 		// temporary side conversation must keep working for paginated parents
 		// that have no indexed rollout yet (Rust sidebar_fork).
 		var router *appserver.Router
-		var closeRouter func()
-		if storage.Attached() {
+		closeRouter := func() {}
+		if c.backend != nil && c.backend.router != nil {
+			router = c.backend.router
+		} else if storage.Attached() {
 			var stateErr error
 			router, closeRouter, stateErr = openLocalSessionRouter(c.store)
 			if stateErr != nil {

@@ -2680,6 +2680,7 @@
     "appserver/agent_controller.go",
     "appserver/router.go",
     "session/store.go",
+    "session/store_test.go",
     "rollout/canonicalize.go",
     "appserver/subagent_copied_history_like_rust_test.go"
    ],
@@ -3683,6 +3684,75 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestResponsesWebsocketHandshakeCarriesSpanTraceLikeRust;TestResponsesWebsocketHandshakeFallsBackToRequestTraceLikeRust"
+  },
+  {
+   "id": "embedded-app-server-session-lifetime",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app_server_session.rs"
+   ],
+   "goPaths": [
+    "app/local_session_backend.go",
+    "app/interactive.go",
+    "app/side_tui.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestInteractiveLocalSideForkUsesStateHistoryLikeRust;TestInteractiveLocalResumePagesStateHistoryLikeRust"
+  },
+  {
+   "id": "embedded-mcp-startup-bounded-convergence",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "codex-mcp/src/rmcp_client.rs",
+    "codex-mcp/src/mcp/mod.rs",
+    "tui/src/app/app_server_events.rs"
+   ],
+   "goPaths": [
+    "mcp/api.go",
+    "mcp/api_test.go",
+    "app/interactive.go",
+    "app/app_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestListStatusCheckedConvergesAtConfiguredStartupTimeoutLikeRust;TestInteractiveMCPRuntimeDoesNotStartConfiguredServersBeforeTUI"
+  },
+  {
+   "id": "paginated-local-resume-history",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app_server_session/history.rs",
+    "tui/src/app/history_pagination.rs"
+   ],
+   "goPaths": [
+    "app/local_history_backend.go",
+    "app/local_history_backend_like_rust_test.go",
+    "state/thread_query.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestInteractiveLocalResumePagesStateHistoryLikeRust;TestListThreadRowsByNameFiltersCollectionAndOrdersByRecency"
+  },
+  {
+   "id": "paginated-side-fork-metadata-only",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/side.rs",
+    "tui/src/app_server_session.rs",
+    "thread-store/src/local/paginated_fork.rs"
+   ],
+   "goPaths": [
+    "app/side_tui.go",
+    "appserver/router.go",
+    "session/store.go",
+    "state/thread_history_fork.go",
+    "app/local_history_backend_like_rust_test.go",
+    "appserver/state_runtime_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestInteractiveLocalSideForkUsesStateHistoryLikeRust;TestRouterPaginatedForkPersistsPhysicalHistoryReferenceOnly;TestStoreReadMetadataStopsBeforeLargeHistory"
   }
  ]
 }

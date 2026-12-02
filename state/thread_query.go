@@ -61,6 +61,30 @@ func (r *StateRuntime) ListThreadRows(ctx context.Context) ([]ThreadListRow, err
 	return r.queryThreadRows(ctx, "", "")
 }
 
+// GetThreadRow returns the indexed metadata for one thread without scanning
+// the complete thread table. Local resume and reference-backed fork paths use
+// this lookup so their cost is independent of the number and size of sessions.
+func (r *StateRuntime) GetThreadRow(ctx context.Context, threadID string) (*ThreadListRow, error) {
+	if r == nil || r.stateDB == nil {
+		return nil, errors.New("state runtime is nil")
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rows, err := r.queryThreadRows(ctx, "WHERE threads.id = ?", "LIMIT 1", threadID)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	return &rows[0], nil
+}
+
 // ListThreadRowsByName returns threads whose stored name or title exactly
 // matches name within one archive collection, ordered by recency. It is the
 // state-DB-only lookup used by local session archive commands before falling

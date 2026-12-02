@@ -110,7 +110,8 @@
     "paginated recorders persist contiguous ordinals and project only after Sync/Close",
     "rollouts use Rust nested layout, archive/name indexes, canonical session headers and compressed JSONL coordinates",
     "reference-backed forks materialize compressed ancestors without copying inherited events",
-    "cold Store reads and appends resolve rollout-only lineage at the frozen byte/ordinal boundary after restart"
+    "cold Store reads and appends resolve rollout-only lineage at the frozen byte/ordinal boundary after restart",
+    "embedded TUI owns one long-lived state runtime/router; metadata-only side forks resolve their physical history boundary without hydrating the parent snapshot (TestInteractiveLocalSideForkUsesStateHistoryLikeRust)"
    ]
   },
   {
@@ -127,7 +128,8 @@
     "rows and byte/ordinal checkpoint commit atomically",
     "SQLite-backed turns/items/search queries traverse bounded lineage with Rust cursor semantics",
     "paginated writers emit ItemStarted for in-progress snapshots and exactly one canonical ItemCompleted terminal event",
-    "resume and fork use SQLite physical positions and remain functional without Go snapshots"
+    "resume and fork use SQLite physical positions and remain functional without Go snapshots",
+    "local /resume hydrates bounded 5-turn/100-item pages from thread_history_1.sqlite and /side remains valid with an unparseable unindexed rollout tail"
    ]
   },
   {
@@ -393,7 +395,8 @@
     "go test ./tui/... ./appserver -count=1",
     "TUI analytics lives in the tui/analytics subpackage (35 .go files), not in the top-level ./tui package; scope TUI rendering/analytics commits against tui/analytics/** as well",
     "TUI remote app-server event targets, approvals, plugins, external-agent import, goals, realtime and connection status success/failure paths are covered",
-    "TestRustTUISnapshotManifestCoversPrioritySurfaces"
+    "TestRustTUISnapshotManifestCoversPrioritySurfaces",
+    "embedded MCP startup uses Rust's optional grace, emits FinishAfterLag for omitted optional servers, and applies a configured hard startup deadline"
    ]
   },
   {

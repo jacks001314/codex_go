@@ -2456,6 +2456,20 @@ env = { INTERACTIVE_MCP_STARTUP_BLOCK_HELPER = "1" }
 	if !reflect.DeepEqual(expectedServers, []string{"slow"}) {
 		t.Fatalf("expected servers = %#v, want slow", expectedServers)
 	}
+
+	start = time.Now()
+	var finishedAfterLag bool
+	for message := range interactiveMCPStartupMessagesWithGrace(context.Background(), service, codexexec.NewLocalRunner(home), expectedServers, nil, 40*time.Millisecond) {
+		if _, ok := message.(codextea.MCPStartupFinishAfterLagMsg); ok {
+			finishedAfterLag = true
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("optional MCP startup grace took %s, want a bounded startup round", elapsed)
+	}
+	if !finishedAfterLag {
+		t.Fatal("optional MCP startup did not finish the TUI round after lag")
+	}
 }
 
 func TestInjectInteractiveNodeReplSplitsHostCuaLikeRust(t *testing.T) {
@@ -4552,7 +4566,8 @@ func TestInteractiveRemoteTurnStartsThreadThenTurnAndStreamsEvents(t *testing.T)
 	if err := json.Unmarshal(turnStart.Params, &turnParams); err != nil {
 		t.Fatalf("unmarshal turn/start params: %v", err)
 	}
-	if turnParams.ThreadID != "thread-remote" || turnParams.Model != "gpt-remote" || turnParams.CWD != `D:\repo` {
+	// Rust #65084: the thread owns its workspace, so turn/start carries no cwd.
+	if turnParams.ThreadID != "thread-remote" || turnParams.Model != "gpt-remote" || turnParams.CWD != "" {
 		t.Fatalf("turn/start params = %+v", turnParams)
 	}
 	if turnParams.Effort == nil || *turnParams.Effort != "high" {

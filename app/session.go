@@ -437,32 +437,11 @@ func localSessionRouterRequest(store *session.Store, method appserver.Method, pa
 // history operations. The state runtime is required for attached-thread
 // filters, so saved side chats can be forked and discovered (#61343).
 func openLocalSessionRouter(store *session.Store) (*appserver.Router, func(), error) {
-	if store == nil {
-		return nil, nil, errors.New("session store is nil")
-	}
-	codexHome := sessionCodexHome(store)
-	sqliteConfig, err := state.SqliteConfigForCodexHome(codexHome)
+	backend, err := openInteractiveLocalSessionBackend(context.Background(), store)
 	if err != nil {
 		return nil, nil, err
 	}
-	runtime, err := state.InitStateRuntime(context.Background(), sqliteConfig, "openai")
-	if err != nil {
-		return nil, nil, err
-	}
-	var router *appserver.Router
-	closeRuntime := func() {
-		if router != nil {
-			_ = router.Close()
-		}
-		_ = runtime.Close()
-	}
-	if err := state.WaitForRolloutBackfill(context.Background(), runtime, codexHome, state.RolloutBackfillOptions{}); err != nil {
-		closeRuntime()
-		return nil, nil, err
-	}
-	router = appserver.NewRouter(store)
-	router.SetStateRuntime(runtime)
-	return router, closeRuntime, nil
+	return backend.router, backend.Close, nil
 }
 
 func loadSessionRuntimeConfig(opts *cli.SessionOptions, root *cli.RootOptions) error {
