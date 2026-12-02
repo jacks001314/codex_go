@@ -3732,7 +3732,7 @@
    ],
    "phase": "P1",
    "status": "complete",
-   "verifier": "TestInteractiveLocalResumePagesStateHistoryLikeRust;TestListThreadRowsByNameFiltersCollectionAndOrdersByRecency"
+   "verifier": "TestInteractiveLocalResumePagesStateHistoryLikeRust;TestListThreadRowsByNameFiltersCollectionAndOrdersByRecency;TestSystemCodexSideResumeParityWithConPTY"
   },
   {
    "id": "paginated-side-fork-metadata-only",
@@ -3752,7 +3752,7 @@
    ],
    "phase": "P1",
    "status": "complete",
-   "verifier": "TestInteractiveLocalSideForkUsesStateHistoryLikeRust;TestRouterPaginatedForkPersistsPhysicalHistoryReferenceOnly;TestStoreReadMetadataStopsBeforeLargeHistory"
+   "verifier": "TestInteractiveLocalSideForkUsesStateHistoryLikeRust;TestRouterPaginatedForkPersistsPhysicalHistoryReferenceOnly;TestStoreReadMetadataStopsBeforeLargeHistory;TestSystemCodexSideResumeParityWithConPTY"
   }
  ]
 }

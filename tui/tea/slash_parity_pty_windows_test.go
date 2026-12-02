@@ -82,10 +82,10 @@ func TestSystemCodexSlashParityWithConPTY(t *testing.T) {
 
 // TestSystemCodexSideResumeParityWithConPTY drives the installed Rust CLI and
 // the freshly built Go CLI through the same rollout-only resume and side-chat
-// flow. The slash picker itself is covered by the bounded local-history tests;
-// this black-box gate starts the selected thread directly so terminal timing
-// cannot make picker keystrokes flaky. It uses a fake API key and never starts
-// a model turn.
+// flow. The Go leg exercises the real `/resume` picker; the Rust vendor binary
+// uses the equivalent `resume <thread-id>` entry point because the npm launcher
+// normally owns Rust's slash-triggered process restart. It uses a fake API key
+// and never starts a model turn.
 func TestSystemCodexSideResumeParityWithConPTY(t *testing.T) {
 	if os.Getenv(slashParityEnv) != "1" {
 		t.Skipf("set %s=1 to run system Codex vs local side/resume parity through ConPTY", slashParityEnv)
@@ -103,10 +103,13 @@ func TestSystemCodexSideResumeParityWithConPTY(t *testing.T) {
 	if systemExe == "" {
 		systemExe = filepath.Join(os.Getenv("APPDATA"), "npm", "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
 	}
-	system := runCodexSideResumePTY(t, systemExe, root, "OpenAI Codex", nil)
-	local := runCodexSideResumePTY(t, localExe, root, "OpenAI Codex", []string{"--no-daemon"})
-	for name, output := range map[string]string{"rust": system, "go": local} {
-		for _, marker := range []string{"side/resume fixture", "Side chat"} {
+	system := runCodexSideResumePTY(t, systemExe, root, "OpenAI Codex", []string{"--no-daemon"}, true)
+	local := runCodexSideResumePTY(t, localExe, root, "OpenAI Codex", []string{"--no-daemon"}, false)
+	for name, output := range map[string]string{
+		"rust": system,
+		"go":   local,
+	} {
+		for _, marker := range []string{"side/resume fixture", "Ask a follow-up question"} {
 			if !strings.Contains(output, marker) {
 				t.Fatalf("%s output missing %q:\n%s", name, marker, output)
 			}
@@ -114,7 +117,7 @@ func TestSystemCodexSideResumeParityWithConPTY(t *testing.T) {
 	}
 }
 
-func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker string, extraArgs []string) string {
+func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker string, extraArgs []string, directResume bool) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Cleanup(func() {
@@ -158,6 +161,12 @@ func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker s
 		t.Fatalf("resize ConPTY for %s: %v", exe, err)
 	}
 	args := append([]string{"--no-alt-screen"}, extraArgs...)
+	if directResume {
+		// The installed npm launcher normally owns the process restart requested
+		// by the Rust `/resume` action. This test executes the vendor binary
+		// directly, so use its equivalent public resume entry point instead.
+		args = append(args, "resume", threadID)
+	}
 	command := terminal.Command(exe, args...)
 	command.Dir = cwd
 	command.Env = append(os.Environ(), "CODEX_HOME="+home, "OPENAI_API_KEY=sk-test", "TERM=xterm-256color")
@@ -187,17 +196,58 @@ func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker s
 		t.Fatalf("%s failed to render (exit=%v): %s", exe, earlyExit, output.String())
 	}
 	// The Rust frame renders its banner before startup/backfill is ready to
-	// dispatch slash commands. Wait for the same post-banner settling window as
-	// the existing slash parity harness.
-	time.Sleep(4 * time.Second)
-	for _, input := range []struct {
-		text  string
-		pause time.Duration
-	}{{"/resume", 500 * time.Millisecond}, {"\r", 2 * time.Second}, {"\r", 4 * time.Second}, {"/side", 500 * time.Millisecond}, {"\r", 3 * time.Second}} {
-		if _, err := terminal.Write([]byte(input.text)); err != nil {
-			t.Fatalf("write to %s: %v", exe, err)
+	// dispatch slash commands. Wait until the settled frame publishes its CWD.
+	ready, earlyExit = waitForGoPTYOutputOrExit(&output, cwd, exited, 30*time.Second)
+	if !ready {
+		_ = command.Process.Kill()
+		t.Fatalf("%s did not finish startup (exit=%v): %s", exe, earlyExit, output.String())
+	}
+	if !directResume {
+		if _, err := terminal.Write([]byte("/resume")); err != nil {
+			t.Fatalf("open resume picker in %s: %v", exe, err)
 		}
-		time.Sleep(input.pause)
+		time.Sleep(500 * time.Millisecond)
+		if _, err := terminal.Write([]byte("\r")); err != nil {
+			t.Fatalf("submit resume command in %s: %v", exe, err)
+		}
+		ready, earlyExit = waitForGoPTYOutputOrExit(&output, "side/resume fixture", exited, 45*time.Second)
+		if !ready {
+			_ = command.Process.Kill()
+			t.Fatalf("%s did not render the resume fixture (exit=%v): %s", exe, earlyExit, output.String())
+		}
+		if _, err := terminal.Write([]byte("\r")); err != nil {
+			t.Fatalf("select resume fixture in %s: %v", exe, err)
+		}
+	}
+	ready, earlyExit = waitForGoPTYOutputOrExit(&output, "side/resume fixture", exited, 45*time.Second)
+	if !ready {
+		_ = command.Process.Kill()
+		t.Fatalf("%s did not resume the fixture (exit=%v): %s", exe, earlyExit, output.String())
+	}
+	// Allow the resumed transcript to settle before entering the next slash
+	// command. The fixture marker may already have appeared in Go's picker.
+	time.Sleep(2 * time.Second)
+	if _, err := terminal.Write([]byte("/side")); err != nil {
+		t.Fatalf("start side chat in %s: %v", exe, err)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if _, err := terminal.Write([]byte("\r")); err != nil {
+		t.Fatalf("submit side-chat command in %s: %v", exe, err)
+	}
+	modelPicker, pickerExit := waitForGoPTYOutputOrExit(&output, "Select Model and Effort", exited, 10*time.Second)
+	if modelPicker {
+		time.Sleep(300 * time.Millisecond)
+		if _, err := terminal.Write([]byte("\r")); err != nil {
+			t.Fatalf("confirm side-chat model in %s: %v", exe, err)
+		}
+	} else if pickerExit != nil {
+		_ = command.Process.Kill()
+		t.Fatalf("%s exited before selecting a side-chat model: %v: %s", exe, pickerExit, output.String())
+	}
+	ready, earlyExit = waitForGoPTYOutputOrExit(&output, "Ask a follow-up question", exited, 30*time.Second)
+	if !ready {
+		_ = command.Process.Kill()
+		t.Fatalf("%s did not start the side chat (exit=%v): %s", exe, earlyExit, output.String())
 	}
 	_ = command.Process.Kill()
 	conPTY, ok := terminal.(gopty.ConPty)
