@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"codex_go/rollout"
+
 	gopty "github.com/aymanbagabas/go-pty"
 )
 
@@ -76,6 +78,145 @@ func TestSystemCodexSlashParityWithConPTY(t *testing.T) {
 	if !strings.Contains(strings.ToLower(local), "gcode") {
 		t.Fatalf("local output missing its identity marker:\n%s", local)
 	}
+}
+
+// TestSystemCodexSideResumeParityWithConPTY drives the installed Rust CLI and
+// the freshly built Go CLI through the same rollout-only resume and side-chat
+// flow. It is opt-in because it launches real terminal processes, but uses a
+// fake API key and never starts a model turn.
+func TestSystemCodexSideResumeParityWithConPTY(t *testing.T) {
+	if os.Getenv(slashParityEnv) != "1" {
+		t.Skipf("set %s=1 to run system Codex vs local side/resume parity through ConPTY", slashParityEnv)
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("get cwd: %v", err)
+	}
+	root := filepath.Clean(filepath.Join(cwd, "..", ".."))
+	localExe := strings.TrimSpace(os.Getenv(slashParityLocalExeEnv))
+	if localExe == "" {
+		localExe = filepath.Join(root, "code.exe")
+	}
+	systemExe := strings.TrimSpace(os.Getenv("CODEX_SYSTEM_EXE"))
+	if systemExe == "" {
+		systemExe = filepath.Join(os.Getenv("APPDATA"), "npm", "node_modules", "@openai", "codex", "node_modules", "@openai", "codex-win32-x64", "vendor", "x86_64-pc-windows-msvc", "bin", "codex.exe")
+	}
+	system := runCodexSideResumePTY(t, systemExe, root, "OpenAI Codex", nil)
+	local := runCodexSideResumePTY(t, localExe, root, "OpenAI Codex", []string{"--no-daemon"})
+	for name, output := range map[string]string{"rust": system, "go": local} {
+		for _, marker := range []string{"side/resume fixture", "Side chat"} {
+			if !strings.Contains(output, marker) {
+				t.Fatalf("%s output missing %q:\n%s", name, marker, output)
+			}
+		}
+	}
+}
+
+func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker string, extraArgs []string) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Cleanup(func() {
+		killCodexProcessesUnderPath(home)
+		time.Sleep(500 * time.Millisecond)
+	})
+	if err := os.WriteFile(filepath.Join(home, "auth.json"), []byte(`{"auth_mode":"apikey","OPENAI_API_KEY":"sk-test"}`), 0o600); err != nil {
+		t.Fatalf("write isolated PTY auth fixture: %v", err)
+	}
+	config := "[projects." + strconv.Quote(cwd) + "]\ntrust_level = \"trusted\"\n"
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
+		t.Fatalf("write isolated PTY trust fixture: %v", err)
+	}
+	const threadID = "019fdb85-0000-7000-8000-000000000003"
+	now := time.Now().UTC().Add(-time.Minute)
+	recorder, err := rollout.NewRecorder(&rollout.CreateParams{
+		CodexHome: home, ThreadID: threadID, SessionID: threadID, Source: "cli",
+		CWD: cwd, ModelProvider: "openai", HistoryMode: "paginated", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("create rollout fixture: %v", err)
+	}
+	if err := recorder.AppendTurnStarted("turn-1", now); err != nil {
+		t.Fatalf("append fixture turn: %v", err)
+	}
+	if err := recorder.AppendItem(rollout.Item{ID: "user-1", Type: "user_message", Text: "side/resume fixture", Data: map[string]any{"turn_id": "turn-1"}}); err != nil {
+		t.Fatalf("append fixture item: %v", err)
+	}
+	if err := recorder.AppendTurnComplete("turn-1", now.Add(time.Second), 1000); err != nil {
+		t.Fatalf("complete fixture turn: %v", err)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("close rollout fixture: %v", err)
+	}
+
+	terminal, err := gopty.New()
+	if err != nil {
+		t.Fatalf("create ConPTY for %s: %v", exe, err)
+	}
+	if err := terminal.Resize(120, 36); err != nil {
+		t.Fatalf("resize ConPTY for %s: %v", exe, err)
+	}
+	args := append([]string{"--no-alt-screen"}, extraArgs...)
+	command := terminal.Command(exe, args...)
+	command.Dir = cwd
+	command.Env = append(os.Environ(), "CODEX_HOME="+home, "OPENAI_API_KEY=sk-test", "TERM=xterm-256color")
+	if err := command.Start(); err != nil {
+		t.Fatalf("spawn %s: %v", exe, err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- command.Wait() }()
+	var output lockedTerminalOutput
+	outputDone := make(chan struct{})
+	go func() {
+		defer close(outputDone)
+		buffer := make([]byte, 4096)
+		for {
+			read, readErr := terminal.Read(buffer)
+			if read > 0 {
+				output.Write(buffer[:read])
+			}
+			if readErr != nil {
+				return
+			}
+		}
+	}()
+	ready, earlyExit := waitForGoPTYOutputOrExit(&output, startupMarker, exited, 15*time.Second)
+	if !ready {
+		_ = command.Process.Kill()
+		t.Fatalf("%s failed to render (exit=%v): %s", exe, earlyExit, output.String())
+	}
+	// The Rust frame renders its banner before startup/backfill is ready to
+	// dispatch slash commands. Wait for the same post-banner settling window as
+	// the existing slash parity harness.
+	time.Sleep(4 * time.Second)
+	for _, input := range []struct {
+		text  string
+		pause time.Duration
+	}{{"/resume\r", time.Second}, {"\r", 3 * time.Second}, {"/side\r", 3 * time.Second}} {
+		if _, err := terminal.Write([]byte(input.text)); err != nil {
+			t.Fatalf("write to %s: %v", exe, err)
+		}
+		time.Sleep(input.pause)
+	}
+	_ = command.Process.Kill()
+	conPTY, ok := terminal.(gopty.ConPty)
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		if ok {
+			_ = conPTY.InputPipe().Close()
+		}
+		t.Fatalf("%s did not stop; output=%q", exe, output.String())
+	}
+	if ok {
+		_ = conPTY.InputPipe().Close()
+		_ = conPTY.OutputPipe().Close()
+	}
+	select {
+	case <-outputDone:
+	case <-time.After(time.Second):
+		t.Fatalf("timed out draining %s", exe)
+	}
+	return output.String()
 }
 
 func runCodexSlashPTY(t *testing.T, exe string, cwd string, startupMarker string, commands []string) string {
