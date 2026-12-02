@@ -1300,6 +1300,13 @@ func authCheck(codexHome string, opts *Options) *DoctorCheck {
 			return check
 		}
 	}
+	// Rust #65142: a process that selected workload identity is authenticated
+	// without any stored credentials, so doctor must not report them missing.
+	if auth.IsWorkloadIdentitySelected() {
+		return NewCheck("auth.credentials", "auth", CheckStatusOK, "authenticated using workload identity").
+			DetailsList(details).
+			Detail("Run codex login status to check the current login.")
+	}
 
 	stored, err := store.Load()
 	if err != nil {

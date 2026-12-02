@@ -411,6 +411,30 @@ func TestAuthCheckNoCredentialsFailsLikeRust(t *testing.T) {
 	}
 }
 
+// TestAuthCheckReportsWorkloadIdentityLikeRust mirrors Rust #65142: a host that
+// selected workload identity is authenticated even with no stored credentials.
+func TestAuthCheckReportsWorkloadIdentityLikeRust(t *testing.T) {
+	clearDoctorAuthEnv(t)
+	unsetEnvForDoctor(t, auth.OpenAIFederationRuleIDEnv)
+	unsetEnvForDoctor(t, auth.OpenAIIdentityTokenFileEnv)
+	check := authCheck(t.TempDir(), &Options{})
+	if check.Status != CheckStatusFail {
+		t.Fatalf("baseline check = %+v, want missing credentials", check)
+	}
+
+	t.Setenv(auth.OpenAIFederationRuleIDEnv, "rule-1")
+	check = authCheck(t.TempDir(), &Options{})
+	if check.Status != CheckStatusOK || check.Summary != "authenticated using workload identity" {
+		t.Fatalf("check = %+v", check)
+	}
+	if check.Remediation != nil {
+		t.Fatalf("remediation = %v, want none", check.Remediation)
+	}
+	if !containsDetail(check, "Run codex login status to check the current login.") {
+		t.Fatalf("details = %#v", check.Details)
+	}
+}
+
 func TestAuthCheckReportsStoredAuthIssuesLikeRust(t *testing.T) {
 	clearDoctorAuthEnv(t)
 	home := t.TempDir()
