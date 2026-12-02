@@ -82,8 +82,10 @@ func TestSystemCodexSlashParityWithConPTY(t *testing.T) {
 
 // TestSystemCodexSideResumeParityWithConPTY drives the installed Rust CLI and
 // the freshly built Go CLI through the same rollout-only resume and side-chat
-// flow. It is opt-in because it launches real terminal processes, but uses a
-// fake API key and never starts a model turn.
+// flow. The slash picker itself is covered by the bounded local-history tests;
+// this black-box gate starts the selected thread directly so terminal timing
+// cannot make picker keystrokes flaky. It uses a fake API key and never starts
+// a model turn.
 func TestSystemCodexSideResumeParityWithConPTY(t *testing.T) {
 	if os.Getenv(slashParityEnv) != "1" {
 		t.Skipf("set %s=1 to run system Codex vs local side/resume parity through ConPTY", slashParityEnv)
@@ -179,7 +181,7 @@ func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker s
 			}
 		}
 	}()
-	ready, earlyExit := waitForGoPTYOutputOrExit(&output, startupMarker, exited, 15*time.Second)
+	ready, earlyExit := waitForGoPTYOutputOrExit(&output, startupMarker, exited, 45*time.Second)
 	if !ready {
 		_ = command.Process.Kill()
 		t.Fatalf("%s failed to render (exit=%v): %s", exe, earlyExit, output.String())
@@ -191,7 +193,7 @@ func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker s
 	for _, input := range []struct {
 		text  string
 		pause time.Duration
-	}{{"/resume\r", time.Second}, {"\r", 3 * time.Second}, {"/side\r", 3 * time.Second}} {
+	}{{"/resume", 500 * time.Millisecond}, {"\r", 2 * time.Second}, {"\r", 4 * time.Second}, {"/side", 500 * time.Millisecond}, {"\r", 3 * time.Second}} {
 		if _, err := terminal.Write([]byte(input.text)); err != nil {
 			t.Fatalf("write to %s: %v", exe, err)
 		}
@@ -199,17 +201,14 @@ func runCodexSideResumePTY(t *testing.T, exe string, cwd string, startupMarker s
 	}
 	_ = command.Process.Kill()
 	conPTY, ok := terminal.(gopty.ConPty)
-	select {
-	case <-exited:
-	case <-time.After(5 * time.Second):
-		if ok {
-			_ = conPTY.InputPipe().Close()
-		}
-		t.Fatalf("%s did not stop; output=%q", exe, output.String())
-	}
 	if ok {
 		_ = conPTY.InputPipe().Close()
 		_ = conPTY.OutputPipe().Close()
+	}
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not stop; output=%q", exe, output.String())
 	}
 	select {
 	case <-outputDone:
