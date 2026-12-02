@@ -59,6 +59,10 @@ type ThreadManager struct {
 
 	liveThreadsMu sync.Mutex
 	liveThreads   map[session.ThreadID]*managedLiveThread
+	// reuseProcessLiveThreads lets daemon connection routers lease the live
+	// persistence handle held by another connection in the same process. Rust
+	// has one process-wide ThreadManager for all daemon connections.
+	reuseProcessLiveThreads bool
 	// retainedHook runs after a live thread is retained, outside liveThreadsMu,
 	// so the runtime can arm its idle lifecycle without re-entering the lock.
 	retainedHook func(string)
@@ -261,7 +265,7 @@ func (m *ThreadManager) RetainLiveThread(store *session.Store, record *session.R
 		m.liveThreadsMu.Unlock()
 		return nil
 	}
-	guard, err := session.OpenLiveThread(store, record, threadUsesPaginatedHistory(record))
+	guard, err := m.openLiveThread(store, record)
 	if err != nil {
 		m.liveThreadsMu.Unlock()
 		return writerOwnershipError(err)
@@ -278,6 +282,33 @@ func (m *ThreadManager) RetainLiveThread(store *session.Store, record *session.R
 		guardianReady(record)
 	}
 	return nil
+}
+
+// EnableProcessLiveThreadReuse gives this manager daemon connection semantics.
+func (m *ThreadManager) EnableProcessLiveThreadReuse() {
+	if m == nil {
+		return
+	}
+	m.liveThreadsMu.Lock()
+	m.reuseProcessLiveThreads = true
+	m.liveThreadsMu.Unlock()
+}
+
+func (m *ThreadManager) openLiveThread(store *session.Store, record *session.Record) (*session.LiveThreadInitGuard, error) {
+	retainWriter := threadUsesPaginatedHistory(record)
+	if m.reuseProcessLiveThreads {
+		return session.OpenLiveThreadWithProcessLease(store, record, retainWriter)
+	}
+	return session.OpenLiveThread(store, record, retainWriter)
+}
+
+func (m *ThreadManager) reusesProcessLiveThreads() bool {
+	if m == nil {
+		return false
+	}
+	m.liveThreadsMu.Lock()
+	defer m.liveThreadsMu.Unlock()
+	return m.reuseProcessLiveThreads
 }
 
 // LiveThreadRetention owns a persistence acquisition until initialization
@@ -316,7 +347,7 @@ func (m *ThreadManager) AcquireLiveThreadRetention(store *session.Store, record 
 	if _, ok := m.liveThreads[record.ID]; ok {
 		return nil, nil
 	}
-	guard, err := session.OpenLiveThread(store, record, threadUsesPaginatedHistory(record))
+	guard, err := m.openLiveThread(store, record)
 	if err != nil {
 		return nil, writerOwnershipError(err)
 	}

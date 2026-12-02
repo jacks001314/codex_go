@@ -101,6 +101,7 @@ func NewWebSocketRouterFactoryWithOptions(codexHome string, storeRoot string, op
 	return func() *RuntimeRouter {
 		router := NewDefaultRuntimeRouterWithOptions(session.NewStore(storeRoot), codexHome, options)
 		router.threads.setSharedEphemeralThreads(sharedEphemeral)
+		router.threads.EnableProcessLiveThreadReuse()
 		// Rust stamps `rpc.transport = "websocket"` on the request span.
 		router.SetRequestTransport("websocket")
 		return router

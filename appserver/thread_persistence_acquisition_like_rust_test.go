@@ -92,6 +92,54 @@ func TestLiveThreadRetentionIsIdempotentForLiveThreadsLikeRust(t *testing.T) {
 	}
 }
 
+// Rust creates one process-wide ThreadManager for every app-server transport
+// connection. A daemon connection that resumes an already loaded thread must
+// attach to the process-owned persistence handle instead of contending with
+// the writer lock held by that same daemon.
+func TestThreadResumeReusesProcessLiveWriterAcrossConnectionsLikeRust(t *testing.T) {
+	root := t.TempDir()
+	record := &session.Record{
+		ID:        "thread-resume-cross-connection",
+		SessionID: "thread-resume-cross-connection",
+		Metadata:  session.Metadata{HistoryMode: string(ThreadHistoryPaginated)},
+	}
+	owner := NewRouter(session.NewStore(root))
+	owner.threadManager().EnableProcessLiveThreadReuse()
+	if err := owner.store.Create(record); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if err := owner.retainLiveThread(record); err != nil {
+		t.Fatalf("owner.retainLiveThread() error = %v", err)
+	}
+
+	attacher := NewRouter(session.NewStore(root))
+	attacher.threadManager().EnableProcessLiveThreadReuse()
+	response := attacher.Handle(requestWithParams(t, IntID(1), MethodThreadResume, ThreadResumeParams{
+		ThreadID: string(record.ID),
+	}))
+	if response.Error != nil {
+		t.Fatalf("cross-connection thread/resume error = %+v", response.Error)
+	}
+	if !attacher.threadManager().HasLiveThread(record.ID) {
+		t.Fatal("attaching connection did not retain the process live thread")
+	}
+
+	if err := owner.Close(); err != nil {
+		t.Fatalf("owner.Close() error = %v", err)
+	}
+	if liveThread := attacher.threadManager().LiveThread(record.ID); liveThread == nil || !liveThread.OwnsWriter() {
+		t.Fatalf("attaching connection lost writer after owner close: %#v", liveThread)
+	}
+	if err := attacher.Close(); err != nil {
+		t.Fatalf("attacher.Close() error = %v", err)
+	}
+	writer, err := session.NewStore(root).AcquireWriter(record.ID)
+	if err != nil {
+		t.Fatalf("writer was not released after the final connection closed: %v", err)
+	}
+	_ = writer.Close()
+}
+
 // Rust #45487 uses the guard for inherited-context thread creation, which Go
 // models as a supplied-history resume.
 func TestThreadResumeHistoryAcquiresPersistenceLikeRust(t *testing.T) {

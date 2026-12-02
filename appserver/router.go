@@ -1946,7 +1946,11 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 		}
 		paginatedResume = found && strings.EqualFold(strings.TrimSpace(mode), string(ThreadHistoryPaginated))
 	}
-	sourceWasLive := r.threadManager().LiveThread(record.ID) != nil
+	// Rust has one process-wide ThreadManager for all app-server connections.
+	// Go uses one Router per connection, so consult the process live-thread
+	// registry as well as this connection's manager.
+	sourceWasLive := r.threadManager().LiveThread(record.ID) != nil ||
+		(r.threadManager().reusesProcessLiveThreads() && r.store != nil && r.store.LiveThread(record.ID) != nil)
 	// Rust #45487: the writer acquired for a cold resume stays owned by this
 	// request until the resume succeeds, so a later failure discards it instead
 	// of leaving persistence acquired for a thread the client never received.

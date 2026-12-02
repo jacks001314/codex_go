@@ -9,12 +9,21 @@ import (
 // shutdown against store operations and owns the optional cross-process writer
 // lock for histories that require a single writer.
 type LiveThread struct {
+	state     *liveThreadState
+	release   bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+type liveThreadState struct {
 	mu          sync.RWMutex
 	store       *Store
 	threadID    ThreadID
 	historyMode string
 	writer      *WriterLock
 	closed      bool
+	refs        int
+	registered  bool
 }
 
 // liveThreadRegistry makes a process-owned writer visible to every Router
@@ -23,8 +32,8 @@ type LiveThread struct {
 // owned by another connection for a cross-process writer conflict.
 var liveThreadRegistry = struct {
 	sync.RWMutex
-	byKey map[string]*LiveThread
-}{byKey: map[string]*LiveThread{}}
+	byKey map[string]*liveThreadState
+}{byKey: map[string]*liveThreadState{}}
 
 func liveThreadKey(store *Store, threadID ThreadID) string {
 	if store == nil {
@@ -34,27 +43,21 @@ func liveThreadKey(store *Store, threadID ThreadID) string {
 }
 
 func registerLiveThread(liveThread *LiveThread) {
-	if liveThread == nil {
+	if liveThread == nil || liveThread.state == nil {
 		return
 	}
-	key := liveThreadKey(liveThread.store, liveThread.threadID)
+	state := liveThread.state
+	key := liveThreadKey(state.store, state.threadID)
 	if key == "" {
 		return
 	}
 	liveThreadRegistry.Lock()
-	liveThreadRegistry.byKey[key] = liveThread
-	liveThreadRegistry.Unlock()
-}
-
-func unregisterLiveThread(liveThread *LiveThread) {
-	if liveThread == nil {
-		return
+	state.mu.Lock()
+	if !state.closed {
+		liveThreadRegistry.byKey[key] = state
+		state.registered = true
 	}
-	key := liveThreadKey(liveThread.store, liveThread.threadID)
-	liveThreadRegistry.Lock()
-	if liveThreadRegistry.byKey[key] == liveThread {
-		delete(liveThreadRegistry.byKey, key)
-	}
+	state.mu.Unlock()
 	liveThreadRegistry.Unlock()
 }
 
@@ -66,9 +69,12 @@ func (s *Store) LiveThread(threadID ThreadID) *LiveThread {
 		return nil
 	}
 	liveThreadRegistry.RLock()
-	liveThread := liveThreadRegistry.byKey[liveThreadKey(s, threadID)]
+	state := liveThreadRegistry.byKey[liveThreadKey(s, threadID)]
 	liveThreadRegistry.RUnlock()
-	return liveThread
+	if state == nil {
+		return nil
+	}
+	return &LiveThread{state: state}
 }
 
 // LiveThreadInitGuard owns a newly opened handle until initialization commits.
@@ -79,6 +85,18 @@ type LiveThreadInitGuard struct {
 }
 
 func OpenLiveThread(store *Store, record *Record, retainWriter bool) (*LiveThreadInitGuard, error) {
+	return openLiveThread(store, record, retainWriter, false)
+}
+
+// OpenLiveThreadWithProcessLease reuses a live handle already owned by this
+// process. Daemon transports use it because Rust serves all connections from
+// one process-wide ThreadManager; standalone routers keep the ordinary
+// competing-writer behavior through OpenLiveThread.
+func OpenLiveThreadWithProcessLease(store *Store, record *Record, retainWriter bool) (*LiveThreadInitGuard, error) {
+	return openLiveThread(store, record, retainWriter, true)
+}
+
+func openLiveThread(store *Store, record *Record, retainWriter bool, reuseProcessLease bool) (*LiveThreadInitGuard, error) {
 	if store == nil {
 		return nil, fmt.Errorf("thread store is nil")
 	}
@@ -88,6 +106,21 @@ func OpenLiveThread(store *Store, record *Record, retainWriter bool) (*LiveThrea
 	if err := validateThreadID(record.ID); err != nil {
 		return nil, err
 	}
+	if reuseProcessLease {
+		key := liveThreadKey(store, record.ID)
+		liveThreadRegistry.Lock()
+		if state := liveThreadRegistry.byKey[key]; state != nil {
+			state.mu.Lock()
+			if !state.closed {
+				state.refs++
+				state.mu.Unlock()
+				liveThreadRegistry.Unlock()
+				return &LiveThreadInitGuard{liveThread: &LiveThread{state: state, release: true}}, nil
+			}
+			state.mu.Unlock()
+		}
+		liveThreadRegistry.Unlock()
+	}
 	var writer *WriterLock
 	var err error
 	if retainWriter {
@@ -96,12 +129,14 @@ func OpenLiveThread(store *Store, record *Record, retainWriter bool) (*LiveThrea
 			return nil, err
 		}
 	}
-	return &LiveThreadInitGuard{liveThread: &LiveThread{
+	state := &liveThreadState{
 		store:       store,
 		threadID:    record.ID,
 		historyMode: record.Metadata.HistoryMode,
 		writer:      writer,
-	}}, nil
+		refs:        1,
+	}
+	return &LiveThreadInitGuard{liveThread: &LiveThread{state: state, release: true}}, nil
 }
 
 func (g *LiveThreadInitGuard) LiveThread() *LiveThread {
@@ -131,105 +166,119 @@ func (g *LiveThreadInitGuard) Discard() error {
 }
 
 func (l *LiveThread) ThreadID() ThreadID {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return ""
 	}
-	return l.threadID
+	return l.state.threadID
 }
 
 func (l *LiveThread) HistoryMode() string {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return ""
 	}
-	return l.historyMode
+	return l.state.historyMode
 }
 
 func (l *LiveThread) OwnsWriter() bool {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return false
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	return !l.closed && l.writer != nil
+	l.state.mu.RLock()
+	defer l.state.mu.RUnlock()
+	return !l.state.closed && l.state.writer != nil
 }
 
 func (l *LiveThread) Read(includeArchived bool, includeHistory bool) (*Record, error) {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return nil, fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	state := l.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
 		return nil, l.closedError()
 	}
-	return l.store.Read(l.threadID, includeArchived, includeHistory)
+	return state.store.Read(state.threadID, includeArchived, includeHistory)
 }
 
 func (l *LiveThread) Save(record *Record) error {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)
 	}
-	if record == nil || record.ID != l.threadID {
-		return fmt.Errorf("%w: live thread %s cannot save record %v", ErrInvalidThreadID, l.threadID, recordThreadID(record))
+	if record == nil || record.ID != l.ThreadID() {
+		return fmt.Errorf("%w: live thread %s cannot save record %v", ErrInvalidThreadID, l.ThreadID(), recordThreadID(record))
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	state := l.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
 		return l.closedError()
 	}
-	return l.store.Save(record)
+	return state.store.Save(record)
 }
 
 func (l *LiveThread) AppendItems(items []Item) (*Record, error) {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return nil, fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	state := l.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
 		return nil, l.closedError()
 	}
 	if len(items) == 0 {
-		return l.store.Read(l.threadID, true, true)
+		return state.store.Read(state.threadID, true, true)
 	}
-	return l.store.AppendItems(l.threadID, items)
+	return state.store.AppendItems(state.threadID, items)
 }
 
 func (l *LiveThread) UpdateMetadata(patch *MetadataPatch, includeArchived bool) (*Record, error) {
-	if l == nil {
+	if l == nil || l.state == nil {
 		return nil, fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)
 	}
-	l.mu.RLock()
-	defer l.mu.RUnlock()
-	if l.closed {
+	state := l.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
 		return nil, l.closedError()
 	}
-	return l.store.UpdateMetadata(l.threadID, patch, includeArchived)
+	return state.store.UpdateMetadata(state.threadID, patch, includeArchived)
 }
 
 func (l *LiveThread) Close() error {
-	if l == nil {
+	if l == nil || l.state == nil || !l.release {
 		return nil
 	}
-	l.mu.Lock()
-	if l.closed {
-		l.mu.Unlock()
-		return nil
-	}
-	l.closed = true
-	writer := l.writer
-	l.writer = nil
-	l.mu.Unlock()
-	var closeErr error
-	if writer != nil {
-		closeErr = writer.Close()
-	}
-	unregisterLiveThread(l)
-	return closeErr
+	l.closeOnce.Do(func() {
+		state := l.state
+		key := liveThreadKey(state.store, state.threadID)
+		var writer *WriterLock
+		liveThreadRegistry.Lock()
+		state.mu.Lock()
+		if state.refs > 0 {
+			state.refs--
+		}
+		if state.refs == 0 && !state.closed {
+			state.closed = true
+			writer = state.writer
+			state.writer = nil
+			if state.registered && liveThreadRegistry.byKey[key] == state {
+				delete(liveThreadRegistry.byKey, key)
+			}
+			state.registered = false
+		}
+		state.mu.Unlock()
+		liveThreadRegistry.Unlock()
+		if writer != nil {
+			l.closeErr = writer.Close()
+		}
+	})
+	return l.closeErr
 }
 
 func (l *LiveThread) closedError() error {
-	return fmt.Errorf("%w: live thread %s is closed", ErrConflict, l.threadID)
+	return fmt.Errorf("%w: live thread %s is closed", ErrConflict, l.ThreadID())
 }
 
 func recordThreadID(record *Record) ThreadID {

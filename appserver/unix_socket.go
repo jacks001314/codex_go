@@ -134,6 +134,7 @@ func ServeUnixSocket(ctx context.Context, options *UnixSocketOptions) error {
 			router = NewUnixSocketRouterWithOptions(codexHome, preparedRuntimeOptions)
 		}
 		router.threads.setSharedEphemeralThreads(sharedEphemeral)
+		router.threads.EnableProcessLiveThreadReuse()
 		return router
 	}
 	// A managed daemon also consumes the previous generation's handoff before it

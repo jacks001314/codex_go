@@ -1578,6 +1578,25 @@
    "verifier": "TestWriterLockRejectsCompetingStoreAndTransfersOwnership;TestTryAcquireForPublicationSkipsLiveWriterAndHoldsCoordination;TestWriterLockCloseDoesNotBlockOnHeldCoordination"
   },
   {
+   "id": "thread-live-writer-cross-connection",
+   "kind": "behavior-contract",
+   "rustPaths": [
+    "app-server/src/lib.rs",
+    "app-server/src/message_processor.rs",
+    "thread-store/src/live_thread.rs"
+   ],
+   "goPaths": [
+    "appserver/router.go",
+    "appserver/thread_manager.go",
+    "appserver/unix_socket.go",
+    "appserver/websocket.go",
+    "session/live_thread.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestThreadResumeReusesProcessLiveWriterAcrossConnectionsLikeRust"
+  },
+  {
    "id": "agent-tree-id",
    "kind": "source-surface",
    "rustPaths": [
