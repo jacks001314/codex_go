@@ -300,6 +300,9 @@ func (s environmentWorldStateSection) renderFull(removals environmentWorldStateR
 // fragment means the model already saw everything in this turn's state.
 func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateSection, known bool, subagents func() string) (environmentWorldStateSection, string) {
 	current := s.normalized()
+	// Rust #65118: the host roster is attached while rendering the first
+	// fragment, and it may be the only content the model needs to see.
+	initial := !known
 	if !known {
 		previous = environmentWorldStateSection{}
 	}
@@ -333,7 +336,7 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 		}
 		updates[id] = environmentWorldStateUpdate{unavailable: true}
 	}
-	if len(updates) == 0 && !turnContextValuesChanged {
+	if !initial && len(updates) == 0 && !turnContextValuesChanged {
 		return current, ""
 	}
 	roster := ""
@@ -354,7 +357,26 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 		filesystem:          current.Filesystem,
 		subagents:           roster,
 	}
+	// An initial update that has nothing to report after the roster read is
+	// dropped instead of emitting an empty <environment_context> (Rust #65118).
+	if rendered.isEmpty() {
+		return current, ""
+	}
 	return current, rendered.body()
+}
+
+// isEmpty mirrors Rust's RenderedEnvironments::is_empty: no environment
+// updates, no turn-context values, and no host roster.
+func (r renderedEnvironmentWorldState) isEmpty() bool {
+	return len(r.updates) == 0 &&
+		r.shellVersion == "" &&
+		!r.shellVersionRemoved &&
+		r.currentDate == "" &&
+		!r.currentDateRemoved &&
+		r.timezone == "" &&
+		r.network == "" &&
+		r.filesystem == "" &&
+		r.subagents == ""
 }
 
 // currentDateBasis keeps the previous clock basis when the date disappeared, so
