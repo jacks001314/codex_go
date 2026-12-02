@@ -117,6 +117,18 @@ func RegisterApplyPatchHandler(registry *Registry, options *ApplyPatchExecutorOp
 	return registry.Register(NewApplyPatchExecutor(options))
 }
 
+// cloneApplyPatchExecutorOptions copies the turn's patch dependencies so an
+// intercepted exec command can prepare one patch without mutating the
+// executor's shared configuration.
+func cloneApplyPatchExecutorOptions(options *ApplyPatchExecutorOptions) *ApplyPatchExecutorOptions {
+	if options == nil {
+		return nil
+	}
+	clone := *options
+	clone.EnvironmentCheck = cloneUnifiedExecEnvironmentCheck(options.EnvironmentCheck)
+	return &clone
+}
+
 func (e *ApplyPatchExecutor) Spec() Spec {
 	spec := applypatch.CreateFreeformTool(e != nil && e.includeEnvironmentID)
 	name := PlainName(DefaultApplyPatchToolName)
@@ -148,6 +160,11 @@ type preparedApplyPatch struct {
 	localFileSystem   bool
 	deniedPath        string
 }
+
+// applyPatchCWDContextKey overrides the patch working directory for one
+// invocation. An intercepted `exec_command` supplies the resolved `cd` prefix,
+// mirroring Rust's `prepare_parsed_patch(args, &patch_cwd, ..)` (#65077).
+const applyPatchCWDContextKey = "apply_patch_cwd"
 
 // ApplyPatchPreparation is the verified patch request shared by live execution
 // and direct Guardian review. ApprovalRequired reports whether the executor
@@ -211,6 +228,9 @@ func (e *ApplyPatchExecutor) prepareApplyPatch(ctx context.Context, invocation *
 	cwd := e.cwd()
 	if resolvedCWD := strings.TrimSpace(fileSystem.CWD()); resolvedCWD != "" {
 		cwd = resolvedCWD
+	}
+	if override := strings.TrimSpace(invocationContextString(invocation, applyPatchCWDContextKey)); override != "" {
+		cwd = override
 	}
 	permissionProfile := e.permissionProfile
 	sandboxPolicy := e.sandboxPolicy

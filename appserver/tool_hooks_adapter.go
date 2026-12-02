@@ -40,19 +40,22 @@ func (a *ToolHookAdapter) RunPreToolUse(ctx context.Context, invocation *tool.In
 	}
 	model, permissionMode := a.attributionFor(invocation)
 	result, err := a.Runner.RunPreToolUse(ctx, &HookPreToolUseRequest{
-		ThreadID:       a.ThreadID,
-		TurnID:         a.TurnID,
-		Subagent:       a.Subagent,
-		CWD:            a.CWD,
-		TranscriptPath: a.TranscriptPath,
-		Model:          model,
-		PermissionMode: permissionMode,
-		ToolName:       payload.ToolName.Name,
-		MatcherAliases: append([]string(nil), payload.ToolName.MatcherAliases...),
-		ToolUseID:      toolUseID,
-		ToolInput:      payload.ToolInput,
-		ToolCWD:        payload.ToolCWD,
-		Hooks:          filterHooksForTargetEnvironments(a.Hooks, payload.TargetEnvironments),
+		ThreadID:           a.ThreadID,
+		TurnID:             a.TurnID,
+		Subagent:           a.Subagent,
+		CWD:                a.CWD,
+		TranscriptPath:     a.TranscriptPath,
+		Model:              model,
+		PermissionMode:     permissionMode,
+		ToolName:           payload.ToolName.Name,
+		MatcherAliases:     append([]string(nil), payload.ToolName.MatcherAliases...),
+		ToolUseID:          toolUseID,
+		ParentToolUseID:    payload.ParentToolUseID,
+		ReviewOnly:         payload.ReviewOnly,
+		ToolTargetIsRemote: payload.ToolTargetIsRemote,
+		ToolInput:          payload.ToolInput,
+		ToolCWD:            payload.ToolCWD,
+		Hooks:              filterHooksForTargetEnvironments(a.Hooks, payload.TargetEnvironments),
 	})
 	if err != nil {
 		return nil, err
@@ -120,20 +123,22 @@ func (a *ToolHookAdapter) RunPostToolUse(ctx context.Context, invocation *tool.I
 	}
 	model, permissionMode := a.attributionFor(invocation)
 	result, err := a.Runner.RunPostToolUse(ctx, &HookPostToolUseRequest{
-		ThreadID:       a.ThreadID,
-		TurnID:         a.TurnID,
-		Subagent:       a.Subagent,
-		CWD:            a.CWD,
-		TranscriptPath: a.TranscriptPath,
-		Model:          model,
-		PermissionMode: permissionMode,
-		ToolName:       payload.ToolName.Name,
-		MatcherAliases: append([]string(nil), payload.ToolName.MatcherAliases...),
-		ToolUseID:      toolUseID,
-		ToolInput:      payload.ToolInput,
-		ToolResponse:   payload.ToolResponse,
-		ToolCWD:        payload.ToolCWD,
-		Hooks:          filterHooksForTargetEnvironments(a.Hooks, payload.TargetEnvironments),
+		ThreadID:           a.ThreadID,
+		TurnID:             a.TurnID,
+		Subagent:           a.Subagent,
+		CWD:                a.CWD,
+		TranscriptPath:     a.TranscriptPath,
+		Model:              model,
+		PermissionMode:     permissionMode,
+		ToolName:           payload.ToolName.Name,
+		MatcherAliases:     append([]string(nil), payload.ToolName.MatcherAliases...),
+		ToolUseID:          toolUseID,
+		ParentToolUseID:    payload.ParentToolUseID,
+		ToolTargetIsRemote: payload.ToolTargetIsRemote,
+		ToolInput:          payload.ToolInput,
+		ToolResponse:       payload.ToolResponse,
+		ToolCWD:            payload.ToolCWD,
+		Hooks:              filterHooksForTargetEnvironments(a.Hooks, payload.TargetEnvironments),
 	})
 	if err != nil {
 		return nil, err

@@ -152,7 +152,16 @@ type HookPreToolUseRequest struct {
 	ToolName       string
 	MatcherAliases []string
 	ToolUseID      string
-	ToolInput      any
+	// ParentToolUseID links a nested tool hook to the outer call, such as the
+	// exec_command that carried an intercepted apply_patch (Rust #65077).
+	ParentToolUseID string
+	// ReviewOnly marks a recorded Guardian review, which may block or rewrite
+	// but never publishes hook-provided context (Rust #65077).
+	ReviewOnly bool
+	// ToolTargetIsRemote reports whether the hook must skip local reads of the
+	// target; nil leaves ownership unknown (Rust #65077).
+	ToolTargetIsRemote *bool
+	ToolInput          any
 	// ToolCWD is the local command's resolved execution directory, used as the
 	// hook input cwd (Rust #57198). Nil keeps the host cwd.
 	ToolCWD *string
@@ -188,8 +197,12 @@ type HookPostToolUseRequest struct {
 	ToolName       string
 	MatcherAliases []string
 	ToolUseID      string
-	ToolInput      any
-	ToolResponse   any
+	// ParentToolUseID mirrors HookPreToolUseRequest.ParentToolUseID.
+	ParentToolUseID string
+	// ToolTargetIsRemote mirrors HookPreToolUseRequest.ToolTargetIsRemote.
+	ToolTargetIsRemote *bool
+	ToolInput          any
+	ToolResponse       any
 	// ToolCWD is the local command's execution directory retained for hook
 	// input (Rust #57203). Nil keeps the host cwd.
 	ToolCWD *string
@@ -624,6 +637,16 @@ func HookInputJSON(request any) (string, error) {
 			"tool_input":      typed.ToolInput,
 			"tool_use_id":     typed.ToolUseID,
 		}
+		if typed.ParentToolUseID != "" {
+			input["parent_tool_use_id"] = typed.ParentToolUseID
+			input["workspace_cwd"] = typed.CWD
+		}
+		if typed.ReviewOnly {
+			input["review_only"] = true
+		}
+		if typed.ToolTargetIsRemote != nil {
+			input["tool_target_is_remote"] = *typed.ToolTargetIsRemote
+		}
 		addSubagentHookInput(input, typed.Subagent)
 	case *HookPermissionRequestRequest:
 		input = map[string]any{
@@ -651,6 +674,13 @@ func HookInputJSON(request any) (string, error) {
 			"tool_input":      typed.ToolInput,
 			"tool_use_id":     typed.ToolUseID,
 			"tool_response":   typed.ToolResponse,
+		}
+		if typed.ParentToolUseID != "" {
+			input["parent_tool_use_id"] = typed.ParentToolUseID
+			input["workspace_cwd"] = typed.CWD
+		}
+		if typed.ToolTargetIsRemote != nil {
+			input["tool_target_is_remote"] = *typed.ToolTargetIsRemote
 		}
 		addSubagentHookInput(input, typed.Subagent)
 	case *HookPreCompactRequest:

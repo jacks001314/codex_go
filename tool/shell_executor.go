@@ -136,6 +136,11 @@ type ShellExecutorOptions struct {
 	// defaults to true; when false the `tty` parameter is omitted from the
 	// tool schema and an explicit `tty: true` call is rejected.
 	AllowTTY *bool
+	// ApplyPatch carries the turn's apply_patch dependencies so an exec command
+	// that submits an apply_patch heredoc applies the patch directly (Rust
+	// `intercept_apply_patch`, #57573/#65077). Nil leaves every command on the
+	// shell path.
+	ApplyPatch *ApplyPatchExecutorOptions
 }
 
 type ShellExecutor struct {
@@ -171,6 +176,7 @@ type ShellExecutor struct {
 	onLaunch                 func(*Invocation)
 	oneShot                  bool
 	allowTTY                 bool
+	applyPatch               *ApplyPatchExecutorOptions
 }
 
 type ShellApprovalDecision struct {
@@ -276,6 +282,7 @@ func NewShellExecutor(options *ShellExecutorOptions) *ShellExecutor {
 	executor.warningSink = options.WarningSink
 	executor.onLaunch = options.OnLaunch
 	executor.oneShot = options.OneShot
+	executor.applyPatch = cloneApplyPatchExecutorOptions(options.ApplyPatch)
 	if options.AllowTTY != nil {
 		executor.allowTTY = *options.AllowTTY
 	}

@@ -18,6 +18,18 @@ type HookToolName struct {
 type PreToolUsePayload struct {
 	ToolName  *HookToolName
 	ToolInput any
+	// ParentToolUseID links a nested tool hook to the outer call that caused
+	// it, such as the exec_command that carried an intercepted apply_patch
+	// (Rust #65077 `parent_tool_use_id`).
+	ParentToolUseID string
+	// ReviewOnly marks a recorded Guardian review, where hooks may block or
+	// rewrite but hook-provided context is never published or executed
+	// (Rust #65077 `review_only`).
+	ReviewOnly bool
+	// ToolTargetIsRemote reports whether the target filesystem is not the
+	// hook process's own. False confirms a command hook shares the target
+	// filesystem; nil leaves ownership unknown (Rust #65077).
+	ToolTargetIsRemote *bool
 	// TargetEnvironments is the internal hook-dispatch scope for one call: the
 	// execution environments the call resolves to before it runs (Rust
 	// `ToolInvocation::environments.hook_ids()`). It is not part of the hook
@@ -64,6 +76,10 @@ type PostToolUsePayload struct {
 	ToolUseID    string
 	ToolInput    any
 	ToolResponse any
+	// ParentToolUseID mirrors PreToolUsePayload.ParentToolUseID.
+	ParentToolUseID string
+	// ToolTargetIsRemote mirrors PreToolUsePayload.ToolTargetIsRemote.
+	ToolTargetIsRemote *bool
 	// TargetEnvironments mirrors PreToolUsePayload.TargetEnvironments. Rust
 	// captures the call's environments before PreToolUse and reuses them after
 	// the tool runs, so an input rewrite cannot retarget the hooks.
@@ -93,6 +109,31 @@ type PostToolUseHookOutcome struct {
 type HookRunner interface {
 	RunPreToolUse(ctx context.Context, invocation *Invocation, payload *PreToolUsePayload) (*PreToolUseHookOutcome, error)
 	RunPostToolUse(ctx context.Context, invocation *Invocation, payload *PostToolUsePayload) (*PostToolUseHookOutcome, error)
+}
+
+// hookRunnerContextKey carries the turn's hook runner to executors that run a
+// nested tool on the invocation's behalf, such as an intercepted apply_patch
+// inside exec_command (Rust #65077 gives the interception the session's hook
+// runtime for the same purpose).
+type hookRunnerContextKey struct{}
+
+// WithHookRunner attaches the hook runner that dispatch is using for this
+// call so a nested tool can run its own pre/post hooks.
+func WithHookRunner(ctx context.Context, runner HookRunner) context.Context {
+	if ctx == nil || runner == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, hookRunnerContextKey{}, runner)
+}
+
+// HookRunnerFromContext returns the hook runner dispatch attached to ctx, or
+// nil when hooks are not configured for this call.
+func HookRunnerFromContext(ctx context.Context) HookRunner {
+	if ctx == nil {
+		return nil
+	}
+	runner, _ := ctx.Value(hookRunnerContextKey{}).(HookRunner)
+	return runner
 }
 
 // runCancellableStep waits for one dispatch step while keeping cancellation
@@ -184,6 +225,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	}
 
 	current := cloneInvocation(invocation)
+	ctx = WithHookRunner(ctx, hooks)
 	// Rust resolves the invocation's environments before PreToolUse and keeps
 	// them for PostToolUse, so hook scoping is stable across input rewrites.
 	targetEnvironments := hookTargetEnvironments(executor, current)
