@@ -576,6 +576,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 	// is the local daemon; every picker target it produces carries this
 	// identity so selections cannot leak into the embedded backend.
 	backendID := codextui.NewBackendID()
+	historyRegistry := &interactiveHistoryRegistry{threads: map[string]*interactiveHistoryState{}}
 	brokers := newRemoteTUIBrokers()
 	interrupts := newRemoteTUIInterruptController(ctx, endpoint)
 	paramsMode := threadParamsModeForEndpoint(endpoint)
@@ -759,9 +760,9 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		WindowsSandboxStartupPrompt: interactiveRemoteWindowsSandboxStartupPrompt(ctx, root, endpoint, settings.PermissionRequirements),
 		OnSessionAction:             interactiveRemoteSessionActionHandler(ctx, endpoint, root, backendID),
 		OnListBackgroundTerminals:   interactiveRemoteListBackgroundTerminals(ctx, endpoint),
-		OnResumeSession:             interactiveRemoteResumeSessionHandler(ctx, endpoint, root, backendID),
+		OnResumeSession:             interactiveRemoteResumeSessionHandlerWithHistory(ctx, endpoint, root, backendID, historyRegistry),
 		OnUnarchiveThread:           interactiveRemoteUnarchiveThreadHandler(ctx, endpoint),
-		OnSwitchBackendSession:      interactiveBackendSwitchHandler(interactiveRemoteResumeSessionHandler(ctx, endpoint, root, backendID), backendID),
+		OnSwitchBackendSession:      interactiveBackendSwitchHandler(interactiveRemoteResumeSessionHandlerWithHistory(ctx, endpoint, root, backendID, historyRegistry), backendID),
 		OnContinueSafetyRecourse:    interactiveRemoteContinueSafetyRecourse(ctx, endpoint, root, state, backendID),
 		OnPromptEdit:                interactiveRemotePromptEditHandler(ctx, endpoint, root, state, taskToolsHost),
 		OnExportTranscript:          interactiveRemoteTranscriptExportHandler(ctx, endpoint, showRawReasoning),
@@ -771,7 +772,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnSaveCloudThreadName:       cloudThreadNameSaver,
 		OnLoadTranscriptPreview:     interactiveRemoteTranscriptPreviewHandler(ctx, endpoint),
 		OnReadSessionTranscript:     interactiveRemoteSessionTranscriptHandler(ctx, endpoint, showRawReasoning),
-		LoadOlderHistory:            interactiveRemoteOlderHistoryLoader(ctx, endpoint),
+		LoadOlderHistory:            interactiveRemoteOlderHistoryLoaderWithRegistry(ctx, endpoint, historyRegistry),
 		OnSidebarFiles:              onSidebarFiles,
 		OnSidebarDocument:           onSidebarDocument,
 		// Rust #63184: a remote backend has no in-process permissions reader,
@@ -2259,6 +2260,10 @@ func interactiveRemoteLogoutHandler(ctx context.Context, endpoint *appserverdaem
 }
 
 func interactiveRemoteResumeSessionHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, backendID codextui.BackendID) codextea.SessionResumeFunc {
+	return interactiveRemoteResumeSessionHandlerWithHistory(ctx, endpoint, root, backendID, &interactiveHistoryRegistry{threads: map[string]*interactiveHistoryState{}})
+}
+
+func interactiveRemoteResumeSessionHandlerWithHistory(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, backendID codextui.BackendID, historyRegistry *interactiveHistoryRegistry) codextea.SessionResumeFunc {
 	return func(selection codextui.SessionSelection) (codextea.SessionResumeResponse, error) {
 		// Rust #54681: a foreign selection is refused before the resume request.
 		if err := selection.Target.EnsureBackend(backendID); err != nil {
@@ -2278,8 +2283,10 @@ func interactiveRemoteResumeSessionHandler(ctx context.Context, endpoint *appser
 		// existing resume behavior.
 		resumeCWD := strings.TrimSpace(selection.ResumeCWD)
 		var metadataThread *appserver.Thread
+		paginatedHistory := false
 		if thread, readErr := remoteTUIReadThread(ctx, client, threadID, false); readErr == nil && thread != nil {
 			metadataThread = thread
+			paginatedHistory = thread.HistoryMode == appserver.ThreadHistoryPaginated
 			parentThreadID := ""
 			if thread.ParentThreadID != nil {
 				parentThreadID = *thread.ParentThreadID
@@ -2299,10 +2306,20 @@ func interactiveRemoteResumeSessionHandler(ctx context.Context, endpoint *appser
 		if err != nil {
 			return codextea.SessionResumeResponse{}, err
 		}
+		resumeParams.ExcludeTurns = paginatedHistory
 		resumed, resumeErr := remoteTUIResumeThreadForNavigation(ctx, client, resumeParams)
 		if resumeErr == nil && resumed != nil && resumed.Thread != nil {
+			olderCursor := ""
+			if paginatedHistory {
+				olderCursor, err = remoteTUIHydrateInitialPaginatedHistory(ctx, client, resumed.Thread, historyRegistry)
+				if err != nil {
+					return codextea.SessionResumeResponse{}, err
+				}
+			}
 			response := remoteTUIResumeResponseFromThread(resumed.Thread)
 			response.ThreadSettings = remoteTUISettingsFromResume(resumed)
+			response.HasOlderHistory = olderCursor != ""
+			response.OlderHistoryCursor = olderCursor
 			return response, nil
 		}
 		providerErr := remoteTUIModelProviderError(resumeErr)
@@ -3024,11 +3041,78 @@ const (
 	remoteTUIConversationUnavailableMessage = "Couldn't load this conversation. Please try again."
 )
 
+func remoteTUIHistoryTurnsPage(ctx context.Context, client *remoteAppServerTUIClient, threadID string, cursor *string, limit int) (*appserver.TurnsPage, error) {
+	var page appserver.TurnsPage
+	err := remoteSessionRequest(ctx, client, appserver.MethodThreadTurnsList, appserver.ThreadTurnsListParams{
+		ThreadID:      strings.TrimSpace(threadID),
+		Cursor:        cursor,
+		Limit:         &limit,
+		SortDirection: appserver.SortDesc,
+		ItemsView:     appserver.TurnItemsNotLoaded,
+	}, &page)
+	return &page, err
+}
+
+func remoteTUIHistoryItemsPage(ctx context.Context, client *remoteAppServerTUIClient, threadID string, cursor string) (*appserver.ThreadItemsListResponse, error) {
+	var position *appserver.ThreadItemsListCursor
+	if cursor = strings.TrimSpace(cursor); cursor != "" {
+		position = &appserver.ThreadItemsListCursor{Opaque: cursor}
+	}
+	limit := interactiveHistoryItemPageLimit
+	var page appserver.ThreadItemsListResponse
+	err := remoteSessionRequest(ctx, client, appserver.MethodThreadItemsList, appserver.ThreadItemsListParams{
+		ThreadID:      strings.TrimSpace(threadID),
+		Cursor:        position,
+		Limit:         &limit,
+		SortDirection: appserver.SortDesc,
+	}, &page)
+	return &page, err
+}
+
+// remoteTUIHydrateInitialPaginatedHistory mirrors Rust's bounded resume
+// hydration: five turn shells plus at most one hundred recent items.
+func remoteTUIHydrateInitialPaginatedHistory(ctx context.Context, client *remoteAppServerTUIClient, thread *appserver.Thread, registry *interactiveHistoryRegistry) (string, error) {
+	if client == nil || thread == nil || strings.TrimSpace(thread.ID) == "" {
+		return "", errors.New("paginated resume history is unavailable")
+	}
+	threadID := strings.TrimSpace(thread.ID)
+	turns, err := remoteTUIHistoryTurnsPage(ctx, client, threadID, nil, interactiveInitialHistoryTurnLimit)
+	if err != nil {
+		return "", err
+	}
+	thread.Turns = nil
+	prependInteractiveTurns(&thread.Turns, turns.Data)
+	state := &interactiveHistoryState{thread: thread, nextTurnCursor: turns.NextCursor}
+	items, err := remoteTUIHistoryItemsPage(ctx, client, threadID, "")
+	if err != nil {
+		return "", err
+	}
+	loadTurns := func(threadID string, cursor *string, limit int) (*appserver.TurnsPage, error) {
+		return remoteTUIHistoryTurnsPage(ctx, client, threadID, cursor, limit)
+	}
+	if _, err := mergeInteractiveHistoryItems(state, threadID, items, loadTurns); err != nil {
+		return "", err
+	}
+	if registry != nil {
+		registry.mu.Lock()
+		registry.threads[threadID] = state
+		registry.mu.Unlock()
+	}
+	if items.NextCursor == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(*items.NextCursor), nil
+}
+
 // interactiveRemoteOlderHistoryLoader pages the summary turns before cursor
 // for a daemon-owned thread (Rust app/history_pagination.rs). The read-only
 // snapshot keeps turn summaries, so older pages reuse the same projection and
 // the "Showing up to N recent prompts" notice stays accurate.
 func interactiveRemoteOlderHistoryLoader(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.OlderHistoryLoadFunc {
+	return interactiveRemoteOlderHistoryLoaderWithRegistry(ctx, endpoint, nil)
+}
+
+func interactiveRemoteOlderHistoryLoaderWithRegistry(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, registry *interactiveHistoryRegistry) codextea.OlderHistoryLoadFunc {
 	return func(threadID string, cursor string) (codextea.OlderHistoryPage, error) {
 		threadID = strings.TrimSpace(threadID)
 		cursor = strings.TrimSpace(cursor)
@@ -3040,6 +3124,32 @@ func interactiveRemoteOlderHistoryLoader(ctx context.Context, endpoint *appserve
 			return codextea.OlderHistoryPage{}, err
 		}
 		defer client.close()
+		if registry != nil {
+			registry.mu.Lock()
+			defer registry.mu.Unlock()
+			if state := registry.threads[threadID]; state != nil {
+				page, err := remoteTUIHistoryItemsPage(ctx, client, threadID, cursor)
+				if err != nil {
+					return codextea.OlderHistoryPage{}, err
+				}
+				loadTurns := func(threadID string, cursor *string, limit int) (*appserver.TurnsPage, error) {
+					return remoteTUIHistoryTurnsPage(ctx, client, threadID, cursor, limit)
+				}
+				turns, err := mergeInteractiveHistoryItems(state, threadID, page, loadTurns)
+				if err != nil {
+					return codextea.OlderHistoryPage{}, err
+				}
+				next := ""
+				if page.NextCursor != nil {
+					next = strings.TrimSpace(*page.NextCursor)
+				}
+				return codextea.OlderHistoryPage{
+					Messages: remoteTUIThreadMessagesFromOlderTurns(turns, reasoningProjectionChatWidget, false),
+					Cursor:   next,
+					HasOlder: next != "",
+				}, nil
+			}
+		}
 		limit := remoteTUIReadOnlyHistoryTurnLimit
 		var page appserver.TurnsPage
 		if err := remoteSessionRequest(ctx, client, appserver.MethodThreadTurnsList, appserver.ThreadTurnsListParams{

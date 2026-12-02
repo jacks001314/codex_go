@@ -17,7 +17,7 @@ type interactiveLocalSessionBackend struct {
 	store   *session.Store
 	router  *appserver.Router
 	runtime *state.StateRuntime
-	history *interactiveLocalHistoryRegistry
+	history *interactiveHistoryRegistry
 
 	closeOnce sync.Once
 }
@@ -41,7 +41,7 @@ func openInteractiveLocalSessionBackend(ctx context.Context, store *session.Stor
 	backend := &interactiveLocalSessionBackend{
 		store:   store,
 		runtime: runtime,
-		history: &interactiveLocalHistoryRegistry{threads: map[string]*interactiveLocalHistoryState{}},
+		history: &interactiveHistoryRegistry{threads: map[string]*interactiveHistoryState{}},
 	}
 	if err := state.WaitForRolloutBackfill(ctx, runtime, codexHome, state.RolloutBackfillOptions{}); err != nil {
 		_ = runtime.Close()

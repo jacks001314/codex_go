@@ -11,6 +11,7 @@ import (
 	"codex_go/auth"
 	"codex_go/cli"
 	"codex_go/config"
+	"codex_go/doctor"
 )
 
 // Local daemon launch policy (Rust tui/src/daemon_startup.rs and
@@ -319,7 +320,34 @@ var daemonAutoStartStart = func(root *cli.RootOptions) (string, error) {
 	if output == nil {
 		return "", errors.New("the shared background server did not report a control socket")
 	}
+	if err := requireCurrentDaemonVersion(output, doctor.Version()); err != nil {
+		return "", err
+	}
 	return strings.TrimSpace(output.SocketPath), nil
+}
+
+// requireCurrentDaemonVersion prevents an updated CLI from silently reusing a
+// pinned daemon from another release. The app-server protocol moves with the
+// CLI; unlike a negotiated remote server, the local managed daemon must be the
+// exact package version selected by this process.
+func requireCurrentDaemonVersion(output *appserverdaemon.LifecycleOutput, cliVersion string) error {
+	cliVersion = strings.TrimSpace(cliVersion)
+	if output == nil || cliVersion == "" {
+		return nil
+	}
+	for label, version := range map[string]*string{
+		"managed daemon":     output.ManagedCodexVersion,
+		"running app server": output.AppServerVersion,
+	} {
+		if version == nil || strings.TrimSpace(*version) == cliVersion {
+			continue
+		}
+		return fmt.Errorf(
+			"%s version %s does not match CLI version %s; run `codex app-server daemon update --from-cli --yes` or use `--no-daemon`",
+			label, strings.TrimSpace(*version), cliVersion,
+		)
+	}
+	return nil
 }
 
 // daemonAutoStartFeatures is the feature set automatic startup hands the

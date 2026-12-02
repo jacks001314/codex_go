@@ -23,17 +23,17 @@ const (
 
 var errInteractivePaginatedHistoryUnavailable = errors.New("paginated history is unavailable")
 
-type interactiveLocalHistoryState struct {
+type interactiveHistoryState struct {
 	thread         *appserver.Thread
 	nextTurnCursor *string
 }
 
-type interactiveLocalHistoryRegistry struct {
+type interactiveHistoryRegistry struct {
 	mu      sync.Mutex
-	threads map[string]*interactiveLocalHistoryState
+	threads map[string]*interactiveHistoryState
 }
 
-func (b *interactiveLocalSessionBackend) historyRegistry() *interactiveLocalHistoryRegistry {
+func (b *interactiveLocalSessionBackend) historyRegistry() *interactiveHistoryRegistry {
 	if b == nil || b.history == nil {
 		return nil
 	}
@@ -122,7 +122,7 @@ func prependInteractiveTurns(current *[]appserver.Turn, newestFirst []appserver.
 	*current = append(older, *current...)
 }
 
-func (b *interactiveLocalSessionBackend) mergeHistoryItems(state *interactiveLocalHistoryState, threadID string, page *appserver.ThreadItemsListResponse) ([]appserver.Turn, error) {
+func mergeInteractiveHistoryItems(state *interactiveHistoryState, threadID string, page *appserver.ThreadItemsListResponse, turnsPage func(string, *string, int) (*appserver.TurnsPage, error)) ([]appserver.Turn, error) {
 	if state == nil || state.thread == nil || page == nil {
 		return nil, errors.New("local history state is unavailable")
 	}
@@ -136,7 +136,7 @@ func (b *interactiveLocalSessionBackend) mergeHistoryItems(state *interactiveLoc
 	}
 	for _, entry := range page.Data {
 		for turnByID(entry.TurnID) == nil && state.nextTurnCursor != nil {
-			turnPage, err := b.turnsPage(threadID, state.nextTurnCursor, interactiveHistoryTurnPageLimit)
+			turnPage, err := turnsPage(threadID, state.nextTurnCursor, interactiveHistoryTurnPageLimit)
 			if err != nil {
 				return nil, err
 			}
@@ -188,6 +188,10 @@ func (b *interactiveLocalSessionBackend) mergeHistoryItems(state *interactiveLoc
 	return ordered, nil
 }
 
+func (b *interactiveLocalSessionBackend) mergeHistoryItems(state *interactiveHistoryState, threadID string, page *appserver.ThreadItemsListResponse) ([]appserver.Turn, error) {
+	return mergeInteractiveHistoryItems(state, threadID, page, b.turnsPage)
+}
+
 func (b *interactiveLocalSessionBackend) resumeSession(ctx context.Context, selection codextui.SessionSelection) (codextea.SessionResumeResponse, error) {
 	threadID := strings.TrimSpace(selection.Target.ThreadID)
 	record, err := b.stateRecord(ctx, threadID)
@@ -208,7 +212,7 @@ func (b *interactiveLocalSessionBackend) resumeSession(ctx context.Context, sele
 	}
 	thread.Turns = nil
 	prependInteractiveTurns(&thread.Turns, turns.Data)
-	state := &interactiveLocalHistoryState{thread: thread, nextTurnCursor: turns.NextCursor}
+	state := &interactiveHistoryState{thread: thread, nextTurnCursor: turns.NextCursor}
 	items, err := b.itemsPage(threadID, "")
 	if err != nil {
 		return codextea.SessionResumeResponse{}, err

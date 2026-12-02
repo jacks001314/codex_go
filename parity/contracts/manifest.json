@@ -3735,6 +3735,22 @@
    "verifier": "TestInteractiveLocalResumePagesStateHistoryLikeRust;TestListThreadRowsByNameFiltersCollectionAndOrdersByRecency;TestSystemCodexSideResumeParityWithConPTY"
   },
   {
+   "id": "paginated-remote-resume-history",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app_server_session/rollout_history.rs",
+    "tui/src/app/history_pagination.rs"
+   ],
+   "goPaths": [
+    "app/remote_tui.go",
+    "app/local_history_backend.go",
+    "app/remote_resume_paginated_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestInteractiveRemoteResumePagesPaginatedHistoryLikeRust"
+  },
+  {
    "id": "paginated-side-fork-metadata-only",
    "kind": "behavioral-contract",
    "rustPaths": [
