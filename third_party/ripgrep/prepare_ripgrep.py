@@ -19,9 +19,11 @@ import argparse
 import hashlib
 import json
 import platform
+import re
 import shutil
 import sys
 import tarfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -29,6 +31,19 @@ ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "cache"
 WORK = ROOT / "work"
 BUILD = ROOT / "build"
+
+# Rust #65127: GitHub release asset URLs can redirect to a cached signature
+# that has already expired. A fresh query on a plain release asset URL avoids
+# the cached redirect.
+GITHUB_RELEASE_ASSET = re.compile(
+    r"https://github\.com/[^/?#]+/[^/?#]+/releases/download/[^/?#]+/[^/?#]+"
+)
+
+
+def fresh_release_asset_url(url: str) -> str:
+    if GITHUB_RELEASE_ASSET.fullmatch(url):
+        return f"{url}?cache_bust={time.time_ns()}"
+    return url
 
 
 def sha256_file(path: Path) -> str:
@@ -65,6 +80,7 @@ def resolve_target(manifest: dict, platform_id: str) -> dict:
 
 
 def verify_download(url: str, destination: Path, digest: str, size: int | None) -> Path:
+    url = fresh_release_asset_url(url)
     if not destination.is_file():
         print(f"==> Downloading {url}")
         destination.parent.mkdir(parents=True, exist_ok=True)

@@ -212,3 +212,31 @@ func TestBuildScriptsStagePreparedBwrap(t *testing.T) {
 		}
 	}
 }
+
+// TestPackagingDownloadsBustStaleGitHubAssetRedirects pins Rust #65127: every
+// plain GitHub release asset download carries a fresh cache-busting query so a
+// cached redirect with an expired signature cannot fail the release.
+func TestPackagingDownloadsBustStaleGitHubAssetRedirects(t *testing.T) {
+	root := repositoryRoot(t)
+	for _, name := range []string{
+		"third_party/bwrap/prepare_bwrap.py",
+		"third_party/ripgrep/prepare_ripgrep.py",
+	} {
+		path := filepath.Join(root, name)
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(content)
+		for _, required := range []string{
+			"GITHUB_RELEASE_ASSET",
+			"fresh_release_asset_url",
+			"{url}?cache_bust={time.time_ns()}",
+			"url = fresh_release_asset_url(url)",
+		} {
+			if !strings.Contains(text, required) {
+				t.Fatalf("%s is missing %q", path, required)
+			}
+		}
+	}
+}
