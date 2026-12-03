@@ -21,7 +21,7 @@ import (
 // submitting host before the turn waits for admission, so deleting the source
 // files while the turn is queued cannot drop the media from the model request.
 func TestTurnStartCapturesLocalAttachmentsBeforeAdmissionLikeRust(t *testing.T) {
-	router, agent, _, store := newAdditionalContextTestRouter(t, "")
+	router, agent, sink, store := newAdditionalContextTestRouter(t, "")
 	dir := t.TempDir()
 	imagePath := filepath.Join(dir, "shot.png")
 	audioPath := filepath.Join(dir, "clip.wav")
@@ -51,6 +51,12 @@ func TestTurnStartCapturesLocalAttachmentsBeforeAdmissionLikeRust(t *testing.T) 
 	if response.Error != nil {
 		t.Fatalf("turn/start error = %+v", response.Error)
 	}
+	// The admitted turn keeps writing its rollout after this test stops reading
+	// the request, so wait for its terminal event before the temp session store
+	// is removed. Otherwise the removal races a late write and Windows reports
+	// "the directory is not empty".
+	turnID := response.Result.(*turn.TurnStartResponse).Turn.ID
+	t.Cleanup(func() { waitForTurnTerminalStatus(t, sink, turnID) })
 	// The submitting host already holds the payloads; the admitted turn must
 	// render from them instead of re-reading these paths.
 	if err := os.Remove(imagePath); err != nil {
