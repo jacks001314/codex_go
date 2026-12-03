@@ -5064,6 +5064,9 @@ func turnAttributionForParams(params *turn.TurnStartParams, turnID string, rootT
 		}
 		return attribution
 	}
+	if clientTurnID := strings.TrimSpace(params.ClientTurnID); clientTurnID != "" {
+		attribution.ClientTurnID = &clientTurnID
+	}
 	if trigger := strings.TrimSpace(params.TurnTrigger); trigger != "" {
 		attribution.TurnTrigger = &trigger
 	}

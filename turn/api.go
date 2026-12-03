@@ -322,6 +322,11 @@ type TurnStartParams struct {
 	ToolOutput          *TurnToolOutput `json:"toolOutput,omitempty"`
 	Prompt              string          `json:"prompt,omitempty"`
 	ClientUserMessageID string          `json:"clientUserMessageId,omitempty"`
+	// ClientTurnID is the caller's opaque ID for the turn this submission starts
+	// (Rust #65369 `TurnStartOptions::client_turn_id`). Rust never puts it on the
+	// app-server wire: the queue extension carries it beside the queued input, so
+	// it stays host-only and reaches the turn through Request.InternalParams.
+	ClientTurnID string `json:"-"`
 	// UserItemUUID is the host-assigned UUID for this input's Responses item
 	// (Rust #57538 TurnInputRequest::user_item_uuid). It is never part of the
 	// app-server wire; in-process hosts set it directly.

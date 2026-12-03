@@ -348,6 +348,10 @@ type QueuedSubmission struct {
 	ID                  string `json:"id"`
 	Input               []any  `json:"input"`
 	ClientUserMessageID string `json:"client_user_message_id"`
+	// ClientTurnID is the opaque client ID for the turn this submission starts
+	// (Rust #65369). Rust keeps it on the queued `UserInput` payload so an edit
+	// or reordering preserves it and dispatch passes it to the started turn.
+	ClientTurnID string `json:"client_turn_id,omitempty"`
 }
 
 type Record struct {
@@ -3185,6 +3189,7 @@ func cloneTurnAttribution(attribution *TurnAttribution) *TurnAttribution {
 		return nil
 	}
 	clone := *attribution
+	clone.ClientTurnID = cloneStringPointer(attribution.ClientTurnID)
 	clone.TurnTrigger = cloneStringPointer(attribution.TurnTrigger)
 	clone.ParentTurnID = cloneStringPointer(attribution.ParentTurnID)
 	clone.InitiatingAgentPath = cloneStringPointer(attribution.InitiatingAgentPath)

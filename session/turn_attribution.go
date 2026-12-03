@@ -13,7 +13,12 @@ import (
 // The field names are the Rust snake_case wire names; every optional field
 // round-trips as absent when it was never recorded.
 type TurnAttribution struct {
-	TurnID              string  `json:"turn_id"`
+	TurnID string `json:"turn_id"`
+	// ClientTurnID is the opaque client ID of the submission that started this
+	// turn (Rust #65369 `TurnAttribution::client_turn_id`). It lets a caller
+	// match the turn Codex started to the turn it submitted, even when the
+	// input waited in a queue or the turn is recovered later.
+	ClientTurnID        *string `json:"client_turn_id,omitempty"`
 	TurnTrigger         *string `json:"turn_trigger,omitempty"`
 	ParentTurnID        *string `json:"parent_turn_id,omitempty"`
 	InitiatingAgentPath *string `json:"initiating_agent_path,omitempty"`
@@ -35,6 +40,14 @@ func (a *TurnAttribution) TurnTriggerValue() string {
 		return ""
 	}
 	return *a.TurnTrigger
+}
+
+// ClientTurnIDValue returns the persisted client turn id, or "" when absent.
+func (a *TurnAttribution) ClientTurnIDValue() string {
+	if a == nil || a.ClientTurnID == nil {
+		return ""
+	}
+	return *a.ClientTurnID
 }
 
 // RootTurnIDValue returns the persisted root turn id, or "" when absent.
@@ -68,6 +81,10 @@ func (a *TurnAttribution) InitiatingAgentPathValue() string {
 // Go keeps the recovered subset separate (Rust #51402 `TurnAttribution::
 // start_options`).
 type TurnStartOptions struct {
+	// ClientTurnID is the caller's opaque ID for a new turn or the recovery of
+	// that same turn (Rust #65369 `TurnStartOptions::client_turn_id`). An empty
+	// value means no client named the turn that starts here.
+	ClientTurnID        string
 	TurnTrigger         string
 	ParentTurnID        string
 	RootTurnID          string
@@ -81,7 +98,10 @@ type TurnStartOptions struct {
 // StartOptions mirrors Rust `TurnAttribution::start_options`: it restores the
 // turn's provenance without changing the thread's execution settings. An absent
 // field stays absent rather than being defaulted (in particular the trigger is
-// never replaced with `retry`).
+// never replaced with `retry`). Like Rust, it deliberately does not carry the
+// client turn id: recovery restores the caller's ID separately, so a
+// continuation that only inherits provenance never claims the previous
+// caller's turn.
 func (a *TurnAttribution) StartOptions() TurnStartOptions {
 	if a == nil {
 		return TurnStartOptions{}
@@ -107,6 +127,7 @@ func (r *Record) RecoveredTurnStartOptions(turnID string) TurnStartOptions {
 	options := TurnStartOptions{}
 	if attribution := r.Metadata.TurnAttribution; attribution != nil && strings.TrimSpace(attribution.TurnID) == turnID {
 		options = attribution.StartOptions()
+		options.ClientTurnID = attribution.ClientTurnIDValue()
 	}
 	rootTurnID, directOnly := contextTurnRoutingForTurn(r.Metadata.TurnContext, turnID)
 	if options.RootTurnID == "" {

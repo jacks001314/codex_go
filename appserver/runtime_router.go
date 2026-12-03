@@ -5549,16 +5549,27 @@ func (r *RuntimeRouter) handleThreadQueueStartRuntime(request *Request) (*Thread
 	// turn_trigger = "queue" (codex-rs/ext/queue/src/service.rs), so the reserved
 	// Responses turn metadata attributes the turn to the queue rather than to
 	// the client that submitted it.
-	startParams, err := json.Marshal(turn.TurnStartParams{ThreadID: threadID, Input: input, TurnTrigger: "queue"})
+	startTurnParams := turn.TurnStartParams{
+		ThreadID:            threadID,
+		Input:               input,
+		TurnTrigger:         "queue",
+		ClientUserMessageID: submission.ClientUserMessageID,
+		ClientTurnID:        submission.ClientTurnID,
+	}
+	startParams, err := json.Marshal(startTurnParams)
 	if err != nil {
 		return nil, err
 	}
 	startRequest := &Request{
-		JSONRPC:  "2.0",
-		ID:       request.ID,
-		Method:   MethodTurnStart,
-		Params:   startParams,
-		Internal: request.Internal,
+		JSONRPC: "2.0",
+		ID:      request.ID,
+		Method:  MethodTurnStart,
+		Params:  startParams,
+		// Rust #65369 keeps the caller's queued turn ID beside the input, so the
+		// started turn carries it; it has no app-server wire field, which is why
+		// the in-process params object travels beside the JSON form.
+		InternalParams: &startTurnParams,
+		Internal:       request.Internal,
 	}
 	response, err := r.handleTurnStart(startRequest)
 	if err != nil {
@@ -5612,7 +5623,13 @@ func (r *RuntimeRouter) maybeDispatchNextQueuedSubmission(threadID string) {
 	r.notify(NotificationThreadQueueChanged, &ThreadIDNotification{ThreadID: threadID})
 	// Rust #40665: the FIFO wakeup is queue dispatch too, so the started turn
 	// carries the same queue trigger as thread/queue/start.
-	_, _ = r.handleTurnStart(requestWithInternalParams(MethodTurnStart, turn.TurnStartParams{ThreadID: threadID, Input: input, TurnTrigger: "queue"}))
+	_, _ = r.handleTurnStart(requestWithInternalParams(MethodTurnStart, turn.TurnStartParams{
+		ThreadID:            threadID,
+		Input:               input,
+		TurnTrigger:         "queue",
+		ClientUserMessageID: submission.ClientUserMessageID,
+		ClientTurnID:        submission.ClientTurnID,
+	}))
 }
 
 // maybeDispatchQueuedSubmissionIfIdle discovers pending queued work when a
