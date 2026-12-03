@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"codex_go/config"
+	"codex_go/mcp"
 	"codex_go/session"
 	"codex_go/turn"
 )
@@ -486,6 +487,46 @@ func (r *RuntimeRouter) GuardianThreadContext(threadID string) (GuardianThreadCo
 	}
 	context, ok := value.(GuardianThreadContext)
 	return context, ok
+}
+
+// mcpToolApprovalStoreExtensionKey stores a host-attached
+// mcp.MCPToolApprovalStore in a thread's host-owned extension data, the Go
+// counterpart of Rust #65348's thread_extension_data lookup for a pinned
+// McpToolApprovalStore.
+const mcpToolApprovalStoreExtensionKey = "mcp.tool_approval_store"
+
+// SetMCPToolApprovalStore attaches a conversation-scoped MCP tool approval store
+// to a thread (Rust #65348: hosts opt in per persistent thread).
+func (r *RuntimeRouter) SetMCPToolApprovalStore(threadID string, store mcp.MCPToolApprovalStore) {
+	if r == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	r.internalHost.threadStore(threadID).Set(mcpToolApprovalStoreExtensionKey, store)
+}
+
+// mcpToolApprovalStoreForThread returns the store pinned to the thread, or nil
+// when the host never attached one.
+func (r *RuntimeRouter) mcpToolApprovalStoreForThread(threadID string) mcp.MCPToolApprovalStore {
+	if r == nil {
+		return nil
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil
+	}
+	value, ok := r.internalHost.threadStore(threadID).Get(mcpToolApprovalStoreExtensionKey)
+	if !ok {
+		return nil
+	}
+	store, ok := value.(mcp.MCPToolApprovalStore)
+	if !ok {
+		return nil
+	}
+	return store
 }
 
 // isInternalSessionThread reports whether threadID belongs to a host-owned

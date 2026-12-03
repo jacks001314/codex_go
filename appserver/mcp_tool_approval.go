@@ -4,7 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"reflect"
 	"strings"
+
+	"github.com/google/uuid"
 
 	"codex_go/apps"
 	"codex_go/config"
@@ -78,6 +81,12 @@ func (r *RuntimeRouter) newAppserverMCPToolApprovalOptions(
 	}
 	return &mcp.ToolApprovalOptions{
 		ApprovalPolicy: approvalPolicy,
+		// Rust #65348: a conversation grant needs the host's store attached to this
+		// thread, the elicitation feature, and (for a granular policy) the
+		// mcp-elicitations grant.
+		ConversationStore:                   r.mcpToolApprovalStoreForThread(threadID),
+		ToolCallMCPElicitationAllowed:       persistent,
+		ApprovalPolicyAllowsMCPElicitations: granularMCPElicitationsAllowed(cfg, nil),
 		// Rust mcp_tool_call.rs builds the app policy from the same config layer
 		// stack the turn uses.
 		AppPolicy: apps.NewAppToolPolicyEvaluatorWithRequirements(
@@ -148,6 +157,23 @@ func (h *appserverMCPToolApprovalHandler) approveMCPToolCall(ctx context.Context
 			// the ordinary user approval prompt below.
 		}
 	}
+	// Rust #65348 reuses a conversation grant only after the permission hooks and
+	// the reviewer policy have run, and only while the thread still pins the store
+	// the grant was recorded against.
+	grant := request.ConversationGrant
+	store := request.ConversationStore
+	if grant != nil {
+		if h.mcpToolApprovalReviewer(request) != state.ReviewerUser {
+			// An auto-review turn re-evaluates the call, so the grant neither
+			// applies nor is saved.
+			grant = nil
+			store = nil
+		} else if err := h.conversationGrantScopeError(store); err != nil {
+			return mcp.MCPToolApprovalOutcome{Decision: mcp.MCPToolApprovalDeny, Message: err.Error()}, nil
+		} else if store.Contains(h.threadID, *grant) {
+			return mcp.MCPToolApprovalOutcome{Decision: mcp.MCPToolApprovalApprove}, nil
+		}
+	}
 	if h.responder == nil {
 		return mcp.MCPToolApprovalOutcome{Decision: mcp.MCPToolApprovalDeny}, nil
 	}
@@ -156,8 +182,13 @@ func (h *appserverMCPToolApprovalHandler) approveMCPToolCall(ctx context.Context
 		request.AllowPersistentApproval,
 		h.persistentApprovalAllowed,
 	)
+	promptOptions.AllowConversationGrant = grant != nil
 	questionID := mcp.MCPToolApprovalQuestionIDPrefix
-	if callID := strings.TrimSpace(request.CallID); callID != "" {
+	if grant != nil {
+		// Rust #65348 gives a grant-capable prompt a fresh id so a resumed
+		// conversation cannot replay an earlier answer.
+		questionID = mcp.MCPConversationGrantQuestionIDPrefix + "-" + uuid.NewString()
+	} else if callID := strings.TrimSpace(request.CallID); callID != "" {
 		questionID += "_" + callID
 	}
 	question := mcp.BuildMCPToolApprovalQuestion(
@@ -171,7 +202,7 @@ func (h *appserverMCPToolApprovalHandler) approveMCPToolCall(ctx context.Context
 	var decision mcp.MCPToolApprovalDecision
 	cancellationReason := mcp.MCPApprovalCancellationReason("")
 	if h.elicitationEnabled {
-		elicitationDecision, elicitationReason, err := h.approveViaElicitation(ctx, request, questionID, question)
+		elicitationDecision, elicitationReason, err := h.approveViaElicitation(ctx, request, questionID, question, grant != nil)
 		if err != nil {
 			// A failed elicitation aborts the call, matching Rust. Rust #54679: a
 			// request that never produced a client answer is an interruption, not
@@ -211,6 +242,17 @@ func (h *appserverMCPToolApprovalHandler) approveMCPToolCall(ctx context.Context
 	// provenance is meaningless, and a rejection has its own message.
 	if decision != mcp.MCPToolApprovalDeny {
 		cancellationReason = ""
+	}
+	// Rust #65348 persists the grant instead of a session-remembered approval; a
+	// failed save stops the call before the MCP handoff.
+	if grant != nil {
+		if decision == mcp.MCPToolApprovalApproveForSession {
+			if err := store.Save(ctx, h.threadID, *grant); err != nil {
+				slog.Warn("failed to save conversation MCP approval", "server", request.Server, "tool", request.Tool, "error", err)
+				return mcp.MCPToolApprovalOutcome{Decision: mcp.MCPToolApprovalDeny, Message: mcp.MCPToolApprovalGrantSaveFailedMessage}, nil
+			}
+		}
+		return mcp.MCPToolApprovalOutcome{Decision: decision, CancellationReason: cancellationReason}, nil
 	}
 	if request.SessionKey == nil {
 		return mcp.MCPToolApprovalOutcome{Decision: decision, CancellationReason: cancellationReason}, nil
@@ -266,6 +308,34 @@ const (
 // the approval values the TUI maps back to accept/session/always/decline/cancel
 // (Rust sends an empty form plus `codex_approval_kind` meta; Go's TUI detects
 // the approval from `response_mode` or that select field, so both are sent).
+// conversationGrantScopeError ports Rust's McpToolApprovalPolicy::current_store:
+// a grant is only usable against the store the thread currently pins. The
+// executor re-checks the grant itself before the MCP handoff, because the actor
+// or the review requirements can change while arguments are prepared.
+func (h *appserverMCPToolApprovalHandler) conversationGrantScopeError(store mcp.MCPToolApprovalStore) error {
+	if h == nil || h.router == nil {
+		return fmt.Errorf("%s", mcp.MCPToolApprovalGrantScopeChangedMessage)
+	}
+	if !sameMCPToolApprovalStore(store, h.router.mcpToolApprovalStoreForThread(h.threadID)) {
+		return fmt.Errorf("%s", mcp.MCPToolApprovalGrantScopeChangedMessage)
+	}
+	return nil
+}
+
+// sameMCPToolApprovalStore reports whether two store handles name the same
+// instance (Rust compares the pinned pointer with the thread's current store).
+// Host stores are pointer implementations, so identity is the pointer value.
+func sameMCPToolApprovalStore(left mcp.MCPToolApprovalStore, right mcp.MCPToolApprovalStore) bool {
+	leftValue, rightValue := reflect.ValueOf(left), reflect.ValueOf(right)
+	if !leftValue.IsValid() || !rightValue.IsValid() {
+		return false
+	}
+	if leftValue.Kind() != reflect.Pointer || rightValue.Kind() != reflect.Pointer {
+		return false
+	}
+	return leftValue.Type() == rightValue.Type() && leftValue.Pointer() == rightValue.Pointer()
+}
+
 // runPermissionRequestHooks runs the turn's PermissionRequest hooks for an MCP
 // tool call with Rust's payload (the canonical hook tool name and the call
 // arguments) and reports whether the hooks decided. A hook denial fails the
@@ -407,6 +477,7 @@ func (h *appserverMCPToolApprovalHandler) approveViaElicitation(
 	request *mcp.MCPToolApprovalRequest,
 	questionID string,
 	question tool.UserInputQuestion,
+	conversationGrant bool,
 ) (mcp.MCPToolApprovalDecision, mcp.MCPApprovalCancellationReason, error) {
 	if h == nil || h.router == nil {
 		return mcp.MCPToolApprovalDeny, mcp.MCPApprovalCancellationInterrupted, nil
@@ -428,6 +499,10 @@ func (h *appserverMCPToolApprovalHandler) approveViaElicitation(
 		"codex_request_type":  mcpToolApprovalRequestType,
 		"codex_approval_kind": mcpToolApprovalKind,
 		"tool_name":           request.Tool,
+	}
+	if conversationGrant {
+		// Rust #65348: the flag is meaningful only beside the MCP tool-call kind.
+		meta[mcp.MCPConversationGrantKey] = true
 	}
 	if request.Arguments != nil {
 		meta["tool_params"] = request.Arguments
