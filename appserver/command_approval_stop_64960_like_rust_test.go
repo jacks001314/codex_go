@@ -197,12 +197,25 @@ func TestStopRecordsEveryDeclinedCommandBeforeTurnAbortedLikeRust(t *testing.T) 
 		t.Fatalf("interrupt took %s", elapsed)
 	}
 
-	declined, err := sink.snapshot()
-	if err != nil {
-		t.Fatalf("history load error = %v", err)
-	}
-	if declined == nil {
-		t.Fatal("turn/completed interrupted arrived before its history snapshot")
+	// The sink captures its history snapshot inside Notify, after the terminal
+	// event reaches the buffer the wait above polls, so wait for that capture to
+	// finish instead of racing it. The snapshot still reflects the store as the
+	// event was delivered, which is the ordering this test pins.
+	deadline := time.Now().Add(3 * time.Second)
+	var declined map[string]bool
+	for {
+		var err error
+		declined, err = sink.snapshot()
+		if err != nil {
+			t.Fatalf("history load error = %v", err)
+		}
+		if declined != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("turn/completed interrupted arrived before its history snapshot")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	for _, callID := range callIDs {
 		if !declined[callID] {
