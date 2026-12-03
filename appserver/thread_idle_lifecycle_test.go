@@ -136,8 +136,17 @@ func TestIdleLifecycleReclaimsEphemeralRootThreadLikeRust(t *testing.T) {
 	retainEphemeralIdleLifecycleThread(t, router, "ephemeral-root")
 	router.scheduleThreadIdleUnload("ephemeral-root")
 	waitForIdleUnload(t, router, "ephemeral-root")
-	if _, ok := router.ephemeralThreadRecord(session.ThreadID("ephemeral-root"), false); ok {
-		t.Fatal("an unloaded ephemeral root kept its in-memory record")
+	// The unload releases the live runtime before it drops the ephemeral record, so
+	// poll for the record instead of racing that hand-off.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, ok := router.ephemeralThreadRecord(session.ThreadID("ephemeral-root"), false); !ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("an unloaded ephemeral root kept its in-memory record")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
