@@ -32,6 +32,11 @@ type ThreadSampleParams struct {
 	// source keeps running (Rust #60620). The source is not stopped, so pending
 	// tool calls may appear as aborted in the copy.
 	AllowInProgressTurn bool `json:"allowInProgressTurn,omitempty"`
+	// Stream asks for provisional assistant text over `thread/sample/textDelta`
+	// before the RPC completes (Rust #65167). The final response stays
+	// authoritative: discard provisional text when it carries no text or the
+	// request fails.
+	Stream bool `json:"stream,omitempty"`
 }
 
 type ThreadSampleResponse struct {
@@ -48,3 +53,14 @@ type ThreadSampleCancelParams struct {
 }
 
 type ThreadSampleCancelResponse struct{}
+
+// ThreadSampleTextDeltaNotification carries provisional sample text. It is
+// delivered only to the connection that issued the `thread/sample` request and
+// echoes that request's id so replies stay attributable.
+type ThreadSampleTextDeltaNotification struct {
+	// RequestID is the id of the `thread/sample` request on this connection.
+	RequestID RequestID `json:"requestId"`
+	// Delta is provisional text; the final RPC response decides whether the
+	// sample is usable.
+	Delta string `json:"delta"`
+}

@@ -250,6 +250,7 @@ const (
 	NotificationThreadEnvironmentDisconnected     NotificationMethod = "thread/environment/disconnected"
 	NotificationThreadSettingsUpdated             NotificationMethod = "thread/settings/updated"
 	NotificationThreadTokenUsageUpdated           NotificationMethod = "thread/tokenUsage/updated"
+	NotificationThreadSampleTextDelta             NotificationMethod = "thread/sample/textDelta"
 	NotificationTurnStarted                       NotificationMethod = "turn/started"
 	NotificationTurnCompleted                     NotificationMethod = "turn/completed"
 	NotificationThreadRealtimeStarted             NotificationMethod = "thread/realtime/started"
@@ -1732,7 +1733,7 @@ type ThreadStartParams struct {
 	// session (Rust #61945). The thread keeps its own id; resume uses the
 	// persisted session and native children keep their controller session.
 	InheritedSessionID *string `json:"inheritedSessionId,omitempty"`
-	ProjectID      *string           `json:"projectId,omitempty"`
+	ProjectID          *string `json:"projectId,omitempty"`
 	// DaybreakEnabled is the initial Daybreak choice for a persistent thread
 	// (Rust #45513). Omitted or null leaves it unset; ephemeral threads reject
 	// an explicit value. It does not select a turn's cyber access program.

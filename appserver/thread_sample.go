@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"codex_go/codexapi"
@@ -213,10 +214,21 @@ func (r *RuntimeRouter) handleThreadSampleRuntime(request *Request) (*ThreadSamp
 		Ephemeral:         true,
 		ClientMetadata:    clientMetadata,
 	}
+	// Rust #65167: an opted-in sample streams provisional assistant text to the
+	// requesting connection while the request is still running. The final RPC
+	// response stays authoritative, so the stream only observes events.
+	deltas := newThreadSampleDeltaStream(r, request, params.Stream)
 	agent := r.requireAgentForTurn(paramsForTurn)
 	sampleContext, cancel := context.WithTimeout(sampleBase, threadSampleTimeout)
 	defer cancel()
+	if deltas.streaming {
+		deltas.cancel = cancel
+		agentRequest.StreamHandler = deltas.handle
+	}
 	response, err := agent.Run(sampleContext, agentRequest)
+	if streamErr := deltas.err(); streamErr != nil {
+		return nil, streamErr
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(sampleContext.Err(), context.Canceled) {
 			return nil, fmt.Errorf("sample canceled")
@@ -389,7 +401,7 @@ func threadSampleResponseText(response *model.AgentResponse) (*string, error) {
 		case "reasoning":
 			continue
 		case "agent_message":
-			if phase, _ := item.Data["phase"].(string); strings.EqualFold(strings.TrimSpace(phase), "commentary") {
+			if threadSampleItemIsCommentary(&item) {
 				continue
 			}
 			if builder.Len()+len(item.Text) > threadSampleMaxOutput {
@@ -405,4 +417,151 @@ func threadSampleResponseText(response *model.AgentResponse) (*string, error) {
 		return nil, nil
 	}
 	return &text, nil
+}
+
+// threadSampleItemIsCommentary reports Rust's MessagePhase::Commentary, which a
+// sample never reports as text.
+func threadSampleItemIsCommentary(item *model.AgentItem) bool {
+	if item == nil || item.Data == nil {
+		return false
+	}
+	phase, _ := item.Data["phase"].(string)
+	return strings.EqualFold(strings.TrimSpace(phase), "commentary")
+}
+
+// threadSampleDeltaStream forwards provisional assistant text to the connection
+// that requested the sample (Rust #65167). Its traversal mirrors the Rust
+// interceptor: commentary and reasoning never stream, and a tool call or other
+// output item closes the text-only window the sample text depends on.
+type threadSampleDeltaStream struct {
+	router       *RuntimeRouter
+	connectionID string
+	requestID    RequestID
+	// cancel stops the sample when the provisional stream overshoots the output
+	// limit, the way Rust's interceptor error drops the upstream stream.
+	cancel context.CancelFunc
+
+	mu             sync.Mutex
+	streaming      bool
+	textOnly       bool
+	inStreamedItem bool
+	streamedItem   string
+	streamedBytes  int
+	failure        error
+}
+
+func newThreadSampleDeltaStream(router *RuntimeRouter, request *Request, streaming bool) *threadSampleDeltaStream {
+	stream := &threadSampleDeltaStream{streaming: streaming && request != nil, textOnly: true}
+	if stream.streaming {
+		stream.router = router
+		stream.connectionID = request.ConnectionID
+		stream.requestID = request.ID
+	}
+	return stream
+}
+
+func (s *threadSampleDeltaStream) handle(event *model.ResponsesStreamEvent) {
+	if s == nil || !s.streaming || event == nil {
+		return
+	}
+	s.mu.Lock()
+	delta := s.observe(event)
+	failed := s.failure != nil
+	s.mu.Unlock()
+	if failed {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		return
+	}
+	if delta == "" || s.router == nil {
+		return
+	}
+	s.router.notifyToConnection(s.connectionID, NotificationThreadSampleTextDelta, &ThreadSampleTextDeltaNotification{
+		RequestID: s.requestID,
+		Delta:     delta,
+	})
+}
+
+func (s *threadSampleDeltaStream) err() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure
+}
+
+// observe applies one stream event and returns the provisional text it
+// releases, which is empty when the event carries no assistant text.
+func (s *threadSampleDeltaStream) observe(event *model.ResponsesStreamEvent) string {
+	prefix, streamed := s.streamedItem, s.inStreamedItem
+	switch event.Kind {
+	case model.ResponsesStreamEventOutputAdded, model.ResponsesStreamEventOutputDone:
+		s.streamedItem, s.inStreamedItem = "", false
+	}
+	delta := ""
+	switch event.Kind {
+	case model.ResponsesStreamEventOutputAdded:
+		if text, ok := threadSampleStreamedMessage(event.Item); ok && s.textOnly {
+			s.inStreamedItem = true
+			delta = text
+		} else if threadSampleStreamedToolCall(event.Item) {
+			s.textOnly = false
+		}
+	case model.ResponsesStreamEventOutputText:
+		if streamed {
+			delta = event.Delta
+		}
+	case model.ResponsesStreamEventOutputDone:
+		switch item := event.Item; {
+		case item == nil:
+			s.textOnly = false
+		case item.Type == "reasoning" || threadSampleItemIsCommentary(item):
+			// Neither reasoning nor commentary reaches the sample text.
+		case item.Type == "agent_message":
+			// A provider can supply the whole message only when its item
+			// finishes, so stream whatever the deltas did not already cover.
+			if s.textOnly && strings.HasPrefix(item.Text, prefix) {
+				delta = item.Text[len(prefix):]
+			}
+		default:
+			s.textOnly = false
+		}
+	}
+	if delta == "" {
+		return ""
+	}
+	s.streamedBytes += len(delta)
+	if s.streamedBytes > threadSampleMaxOutput {
+		if s.failure == nil {
+			s.failure = fmt.Errorf("sample output exceeds limit")
+		}
+		return ""
+	}
+	if s.inStreamedItem {
+		s.streamedItem += delta
+	}
+	return delta
+}
+
+// threadSampleStreamedMessage reports the assistant text an output item added
+// event already carries. Commentary never starts a provisional stream.
+func threadSampleStreamedMessage(item *model.AgentItem) (string, bool) {
+	if item == nil || item.Type != "agent_message" || threadSampleItemIsCommentary(item) {
+		return "", false
+	}
+	return item.Text, true
+}
+
+func threadSampleStreamedToolCall(item *model.AgentItem) bool {
+	if item == nil {
+		return false
+	}
+	switch item.Type {
+	case "function_call", "custom_tool_call", "local_shell_call", "tool_search_call":
+		return true
+	default:
+		return false
+	}
 }
