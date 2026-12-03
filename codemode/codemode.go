@@ -31,6 +31,16 @@ NEWLINE: /\r?\n/
 SOURCE: /[\s\S]+/
 `
 
+// maxMixedModeDeclarationBytes mirrors Rust's MAX_MIXED_MODE_DECLARATION_BYTES
+// (Rust #65223): mixed mode adds exec-only declarations on top of the directly
+// exposed tools, so the aggregate matches the agent-plugin MCP budget and a
+// default-sized 16 KB schema still fits.
+const maxMixedModeDeclarationBytes = 64_000
+
+// omittedExecToolsGuidance mirrors Rust's OMITTED_EXEC_TOOLS_GUIDANCE. It is
+// emitted only when the mixed-mode declaration budget drops a declaration.
+const omittedExecToolsGuidance = "Check `ALL_TOOLS` for the signatures and instructions of exec-only tools omitted here."
+
 // deferredNestedToolsGuidance mirrors Rust's `DEFERRED_NESTED_TOOLS_GUIDANCE`
 // (#50562): it is emitted unconditionally because tool availability can change
 // between calls, so conditioning it on the current catalog would change the
@@ -278,6 +288,14 @@ func BuildExecToolDescriptionWithDeferred(definitions []ToolDefinition, deferred
 // {{ default_exec_yield_time_ms }} and {{ image_helper }} placeholders; empty
 // guidance strings suppress those sections.
 func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageHelper string) string {
+	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, containsToolSearchDefinition(definitions))
+}
+
+// buildExecToolDescription renders the exec description with an already resolved
+// deferred-tool discovery mode. Rust resolves that mode from every nested tool
+// spec (Rust #65223), so mixed mode still appends the tool-search guidance for a
+// search tool whose declaration the description does not carry.
+func buildExecToolDescription(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageHelper string, rankedSearch bool) string {
 	// Rust #50562: the discovery guidance is always present so the `exec`
 	// description stays stable as the deferred-tool catalog changes.
 	template := execDescriptionTemplate
@@ -293,7 +311,7 @@ func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredD
 	// Rust's DeferredToolDiscovery::RankedSearch appends the tool-search guidance
 	// outside code_mode_only, where the enabled search tool's own description is
 	// not rendered below.
-	if !codeModeOnly && containsToolSearchDefinition(definitions) {
+	if !codeModeOnly && rankedSearch {
 		guidance += "\n\n" + tool.CodeModeToolSearchGuidance
 	}
 	sections := make([]string, 0, 4)
@@ -303,20 +321,33 @@ func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredD
 	if guidance != "" {
 		sections = append(sections, guidance)
 	}
-	if !codeModeOnly {
+	// Rust #65223: mixed mode renders the declarations of exec-only tools on top
+	// of the direct tools, which carry their own JavaScript declarations.
+	if !codeModeOnly && len(definitions) == 0 {
 		return strings.Join(sections, "\n\n")
 	}
 
 	// Rust #50536: include the shared MCP TypeScript preamble whenever
 	// code_mode_only is enabled, regardless of the available tools' output
-	// schemas, so the generated declarations always resolve.
+	// schemas, so the generated declarations always resolve. Rust #65223 keeps
+	// it next to the exec-only declarations mixed mode now renders.
 	preamble := mcpTypescriptPreamble
 	if messages != nil && messages.McpTypescriptPreamble != nil {
 		preamble = *messages.McpTypescriptPreamble
 	}
+	sharedTypes := ""
 	if preamble != "" {
-		sections = append(sections, "Shared MCP Types:\n```ts\n"+preamble+"\n```")
+		sharedTypes = "Shared MCP Types:\n```ts\n" + preamble + "\n```"
 	}
+	remainingBytes := maxMixedModeDeclarationBytes - len(omittedExecToolsGuidance) - 2
+	if sharedTypes != "" {
+		remainingBytes -= len(sharedTypes) + 2
+	}
+	if remainingBytes < 0 {
+		remainingBytes = 0
+	}
+	omittedTools := false
+	nestedSections := make([]string, 0, len(definitions))
 
 	definitions = SortDefinitions(definitions)
 	currentNamespace := ""
@@ -326,6 +357,7 @@ func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredD
 			continue
 		}
 		namespace := definition.ToolName.Namespace
+		header := ""
 		if !namespaceInitialized || namespace != currentNamespace {
 			if namespaceDescription, ok := namespaces[namespace]; ok {
 				description := strings.TrimSpace(namespaceDescription.Description)
@@ -334,18 +366,46 @@ func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredD
 					if name == "" {
 						name = namespace
 					}
-					sections = append(sections, "## "+name+"\n"+description)
+					header = "## " + name + "\n" + description
 				}
 			}
-			currentNamespace = namespace
-			namespaceInitialized = true
 		}
 		globalName := NormalizeIdentifier(definition.Name)
 		heading := "### `" + globalName + "`"
 		if globalName != definition.Name {
 			heading += " (`" + definition.Name + "`)"
 		}
-		sections = append(sections, heading+"\n"+strings.TrimSpace(RenderSample(definition)))
+		section := heading + "\n" + strings.TrimSpace(RenderSample(definition))
+		if !codeModeOnly {
+			// Cap the declarations mixed mode adds to direct tools, keeping a
+			// declaration and its namespace instructions together so an
+			// oversized namespace is dropped whole and stays reachable through
+			// ALL_TOOLS.
+			bytes := len(section) + 2
+			if header != "" {
+				bytes += len(header) + 2
+			}
+			if bytes > remainingBytes {
+				omittedTools = true
+				continue
+			}
+			remainingBytes -= bytes
+		}
+		currentNamespace = namespace
+		namespaceInitialized = true
+		if header != "" {
+			nestedSections = append(nestedSections, header)
+		}
+		nestedSections = append(nestedSections, section)
+	}
+	if omittedTools {
+		sections = append(sections, omittedExecToolsGuidance)
+	}
+	if codeModeOnly || len(nestedSections) > 0 {
+		if sharedTypes != "" {
+			sections = append(sections, sharedTypes)
+		}
+		sections = append(sections, nestedSections...)
 	}
 	return strings.Join(sections, "\n\n")
 }
@@ -354,11 +414,18 @@ func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredD
 // Rust's image-helper variant: image detail values stay documented unless the
 // unified image budget hides them (codex-rs ImageDetailVisibility).
 func BuildExecToolDescriptionWithVisibility(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageDetailHidden bool) string {
+	return BuildExecToolDescriptionWithVisibilityAndDiscovery(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageDetailHidden, containsToolSearchDefinition(definitions))
+}
+
+// BuildExecToolDescriptionWithVisibilityAndDiscovery renders the bundled
+// description with both the image-helper variant and the caller's deferred-tool
+// discovery mode.
+func BuildExecToolDescriptionWithVisibilityAndDiscovery(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageDetailHidden bool, rankedSearch bool) string {
 	imageHelper := tool.CodeModeLegacyImageHelperDescription
 	if imageDetailHidden {
 		imageHelper = tool.CodeModeUnifiedImageHelperDescription
 	}
-	return BuildExecToolDescriptionWithOptions(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper)
+	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, rankedSearch)
 }
 
 func containsToolSearchDefinition(definitions []ToolDefinition) bool {

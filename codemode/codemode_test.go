@@ -222,8 +222,14 @@ func TestSharedMCPTypesPreambleStableInCodeModeOnly(t *testing.T) {
 	if !strings.Contains(withTools, "Shared MCP Types:") {
 		t.Fatalf("preamble missing once a deferred MCP tool exists: %q", withTools)
 	}
-	if direct := BuildExecToolDescriptionWithDeferred(plain, nil, nil, false, false); strings.Contains(direct, "Shared MCP Types:") {
-		t.Fatalf("direct mode must not include the MCP preamble: %q", direct)
+	// Rust #65223: mixed mode renders the exec-only declarations, so it carries the
+	// shared types only when it lists at least one.
+	if none := BuildExecToolDescriptionWithDeferred(nil, nil, nil, false, false); strings.Contains(none, "Shared MCP Types:") {
+		t.Fatalf("mixed mode without exec-only tools must not include the MCP preamble: %q", none)
+	}
+	mixed := BuildExecToolDescriptionWithDeferred(plain, nil, nil, false, false)
+	if !strings.Contains(mixed, "Shared MCP Types:") || !strings.Contains(mixed, "### `plain`") {
+		t.Fatalf("mixed mode must describe its exec-only tools: %q", mixed)
 	}
 }
 

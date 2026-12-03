@@ -726,6 +726,10 @@ func (r *Runtime) modelVisibleSpecsForRequest(effectiveToolMode string) []tool.S
 	} else if effectiveToolMode == model.ToolModeCodeModeOnly && codemode.HasExecTool(visibleSpecs) {
 		visibleSpecs = codeModeOnlyVisibleSpecs(visibleSpecs)
 		visibleSpecs = codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget)
+	} else if effectiveToolMode == model.ToolModeCodeMode && codemode.HasExecTool(visibleSpecs) {
+		// Rust #65223: mixed mode describes the exec-only tools too. They are
+		// callable from scripts but carry no direct declaration of their own.
+		visibleSpecs = codeModeExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget, false)
 	}
 	if codemode.HasExecTool(visibleSpecs) {
 		visibleSpecs = augmentCodeModeWinnerSpecs(visibleSpecs, r.router.CodeModeToolSpecs())
@@ -914,12 +918,24 @@ func codeModeOnlyExecPromptSpecs(visibleSpecs []tool.Spec, nestedSpecs []tool.Sp
 }
 
 func codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool) []tool.Spec {
+	return codeModeExecPromptSpecsWithOptions(visibleSpecs, nestedSpecs, indirectPrefixes, messages, defaultYieldTime, imageDetailHidden, true)
+}
+
+// codeModeExecPromptSpecsWithOptions renders the `exec` description for either
+// Code Mode variant. In mixed mode only tools without a direct declaration are
+// listed, because the direct tools carry their own (Rust #65223).
+func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, codeModeOnly bool) []tool.Spec {
 	enabledSpecs := make([]tool.Spec, 0, len(nestedSpecs))
 	deferredSpecs := make([]tool.Spec, 0)
 	namespaces := map[string]codemode.NamespaceDescription{}
 	for _, spec := range nestedSpecs {
 		if tool.IsDeferred(spec.Exposure) {
 			deferredSpecs = append(deferredSpecs, spec)
+			continue
+		}
+		if !codeModeOnly && tool.IsModelVisible(spec.Exposure) {
+			// Rust #65223: direct tools already carry their JavaScript declarations, so
+			// mixed mode only describes the exec-only ones.
 			continue
 		}
 		enabledSpecs = append(enabledSpecs, spec)
@@ -942,15 +958,16 @@ func codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpec
 	if defaultYieldMS <= 0 {
 		defaultYieldMS = 10000
 	}
-	description := codemode.BuildExecToolDescriptionWithVisibility(
+	description := codemode.BuildExecToolDescriptionWithVisibilityAndDiscovery(
 		codemode.CollectPromptDefinitions(enabledSpecs),
 		codemode.CollectPromptDefinitions(deferredSpecs),
 		namespaces,
-		true,
+		codeModeOnly,
 		len(deferredSpecs) > 0,
 		messages,
 		defaultYieldMS,
 		imageDetailHidden,
+		containsCodeModeToolSearch(nestedSpecs),
 	)
 	out := append([]tool.Spec(nil), visibleSpecs...)
 	for index := range out {
@@ -960,6 +977,19 @@ func codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpec
 		}
 	}
 	return out
+}
+
+// containsCodeModeToolSearch reports whether any nested tool renders as the Code
+// Mode tool-search tool. Rust resolves its deferred-tool discovery mode from every
+// nested spec, so mixed mode keeps the search guidance even when the tool itself
+// is directly declared (Rust #65223).
+func containsCodeModeToolSearch(nestedSpecs []tool.Spec) bool {
+	for _, spec := range nestedSpecs {
+		if codemode.NameForToolName(spec.Name) == tool.ToolSearchName {
+			return true
+		}
+	}
+	return false
 }
 
 func codeModeClientMetadataForRequest(metadata map[string]string, router *tool.Router) map[string]string {
