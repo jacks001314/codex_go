@@ -1425,14 +1425,12 @@ func (d *ToolDispatcher) executeToolInvocationInner(ctx context.Context, invocat
 			telemetryTags[tool.RPCErrorCodeTelemetryTag] = strconv.FormatInt(code, 10)
 		}
 		message := callErr.ModelMessage()
+		// Rust `parallel.rs` `failure_response` renders every tool failure as
+		// plain `err.to_string()` text, including a tool whose spec declares an
+		// output schema: the schema constrains a successful body, never the
+		// model-facing error. JSON-encoding this message wrapped it in quotes,
+		// so the model saw `"agent ... not found"` as a quoted payload.
 		body := message
-		if d.router.DeclaresOutputSchema(invocation.ToolName) {
-			encoded, err := json.Marshal(message)
-			if err != nil {
-				return nil, err
-			}
-			body = string(encoded)
-		}
 		output = &tool.Output{
 			CallID:      invocation.CallID,
 			ToolName:    invocation.ToolName,
@@ -1731,6 +1729,34 @@ type FunctionCallOutputContentItem struct {
 	// file references are preserved through tool output and never inlined.
 	FileID string  `json:"file_id,omitempty"`
 	Detail *string `json:"detail,omitempty"`
+}
+
+// MarshalJSON mirrors Rust's FunctionCallOutputContentItem enum, whose variants
+// serialize only their own fields. `InputText` has no `skip_serializing_if`, so
+// `text` is always present: an empty tool-output text must reach the provider as
+// {"type":"input_text","text":""}. Dropping the field left a payload-less part,
+// which a provider answers with HTTP 200 and a stream closed before
+// response.completed (sdktests command-empty-output, four recorded runs).
+func (i FunctionCallOutputContentItem) MarshalJSON() ([]byte, error) {
+	switch i.Type {
+	case "input_text":
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{Type: i.Type, Text: i.Text})
+	case "input_image":
+		// Rust flattens ImageReference into the item, so an inline image keeps its
+		// image_url and a file-backed image keeps its file_id; neither carries a
+		// text field.
+		return json.Marshal(struct {
+			Type     string  `json:"type"`
+			ImageURL string  `json:"image_url,omitempty"`
+			FileID   string  `json:"file_id,omitempty"`
+			Detail   *string `json:"detail,omitempty"`
+		}{Type: i.Type, ImageURL: i.ImageURL, FileID: i.FileID, Detail: i.Detail})
+	}
+	type wireItem FunctionCallOutputContentItem
+	return json.Marshal(wireItem(i))
 }
 
 func FunctionCallOutputContentItemsText(items []FunctionCallOutputContentItem) string {

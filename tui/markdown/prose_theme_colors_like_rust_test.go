@@ -55,9 +55,9 @@ func profileColorSequence(value string) string {
 
 func TestMarkdownProseUsesThemeMarkupColorsLikeRust(t *testing.T) {
 	const theme = "catppuccin-mocha"
-	headingColor := codextui.ThemeScopeForegroundValue(theme, "markup.heading.markdown")
+	headingColor := codextui.ThemeScopeForegroundValue(theme, "markup.heading.1.markdown")
 	if headingColor == "" {
-		t.Fatalf("theme %q styles no heading scope in the Go theme stack", theme)
+		t.Fatalf("theme %q styles no level-one heading scope in the Go theme stack", theme)
 	}
 	lines := proseLines(t, theme)
 	heading := lineContaining(t, lines, "Head")

@@ -1,4 +1,4 @@
-﻿> **已过期，最新口径见 docs/alignment_gap_analysis_2026_11_08.md。**
+> **已过期，最新口径见 docs/alignment_gap_analysis_2026_11_08.md。**
 
 # Go 版 Codex 与 Rust 版 Codex 对齐缺口审计（刷新版）
 
@@ -57,7 +57,7 @@
 | P2 WSL 路径归一化 | **Closed**（本轮闭环） | contract `wsl-update-path-normalization`；`updateCommandAndArgs` 非 Windows 分支对 update 命令/参数做 WSL 归一化（Rust cli/main.rs + wsl_paths.rs） |
 | P2 macOS process-hardening | **Open（平台）** | Go 无 `pre_main_hardening`/`disable_process_dumping` 对应模块；Windows 主机无法验证 darwin 行为 |
 | P2 session-startup-prewarm | **Open（性能）** | Go 仅有 guardian 模型预热；会话级 prewarm 需真实 provider 连接，验证成本高 |
-| P2 rollout-budget 执行逻辑 | **Closed** | `rolloutBudgetForSession`/`rolloutBudgetFollowUp`/`rolloutBudgetExhausted` + `TestRuntimeRouterRolloutBudgetExhaustionSurfacesSessionBudgetExceeded` |
+| P2 rollout-budget 执行逻辑 | **Closed**（本轮闭环） | app-server 闭环（`rolloutBudgetForThread`/`rolloutBudgetFollowUp`/`rolloutBudgetCheck`）；exec 路径已接线 `exec/rollout_budget.go`（解析→计费→提醒→门禁，`exec/exec.go:2189-2191`），settlement 只记账不失败、由 work gate 以 `budget reached` 拒绝（Rust `RolloutBudget::record_usage` + `TurnWork::accept_response`）；`turn/agent_loop.go` 在已接受响应后以 `SamplingError` 失败回合，`exec/exec.go` 失败路径仍发已接受条目事件（Rust 先 item 再 error）；config load 补 `RolloutBudgetConfig()` 解析失败即拒绝，known 字段补齐 `limit_budget`/`reminder_at_context_start`。sdktests `rollout-budget-exhaustion`：Go 事件序列 `turn.started -> item.completed -> error{budget reached} -> turn.failed` 与 Rust 一致，Go 侧检查全 PASS；仅剩 Rust 二进制在 turn.failed 后不退出（worker 135s 硬超时，上游/环境侧） |
 | P2 schema fixtures 生成器 | **部分** | `TestBuildProtocolSchemaMatchesRustStableFixtures` 逐项对照 Rust 检入 fixture；Go 侧 fixture 生成器工具未单独提供 |
 | P2 rmcp-client logging client handler | **Open（结构性）** | Go MCP 客户端无独立日志 handler 组件（事件形状已对齐） |
 | P2 条件工具 `new_context_window` | **Closed** | `tool/handlers.go` ContextWindowHandler |

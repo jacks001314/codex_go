@@ -7,13 +7,15 @@
     "test:smoke": "node --experimental-strip-types src/cli.ts smoke",
     "test:parity": "node --experimental-strip-types src/cli.ts parity",
     "test:unit": "node --experimental-strip-types --test src/*_test.ts",
+    "test:unit:inproc": "node --experimental-strip-types --test --test-isolation=none src/matrix_test.ts src/compare_test.ts src/scenarios_test.ts src/required_classes_test.ts src/suite_test.ts src/util_test.ts src/runner_test.ts",
     "test:raw:fork": "node --experimental-strip-types src/raw_fork_audit.ts",
     "test:raw:rolled-fork": "node --experimental-strip-types src/raw_rolled_fork_audit.ts",
     "test:raw:session-compat": "node --experimental-strip-types src/raw_session_cross_compat.ts",
     "test:raw:requirements": "node --experimental-strip-types src/raw_config_requirements_audit.ts",
     "test:raw:goal": "node --experimental-strip-types src/raw_goal_audit.ts",
     "test:go": "node --experimental-strip-types src/go_only.ts",
-    "report": "node --experimental-strip-types src/cli.ts report"
+    "report": "node --experimental-strip-types src/cli.ts report",
+    "report:matrix": "node --experimental-strip-types src/cli.ts report --all"
   },
   "engines": {
     "node": ">=24"

@@ -1189,14 +1189,6 @@ func (r *Router) TelemetryTags(invocation *Invocation) map[string]string {
 	return out
 }
 
-func (r *Router) DeclaresOutputSchema(name ToolName) bool {
-	if r == nil || r.registry == nil {
-		return false
-	}
-	spec, ok := r.registry.Spec(name)
-	return ok && spec.OutputSchema != nil
-}
-
 // MCPConnectorInfoProvider reports the connector an MCP tool call targets
 // (Rust's approval metadata connector id/name, which mcp_tool_call.rs records on
 // the call's span and in its metric tags).

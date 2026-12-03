@@ -44,7 +44,7 @@ func TestShortcutOverlayLikeRust(t *testing.T) {
 	if model.shortcutOverlay {
 		t.Fatal("esc should close the shortcut overlay")
 	}
-	if view := model.viewString(); strings.Contains(view, "Keyboard shortcuts") {
+	if view := plainView(model.viewString()); strings.Contains(view, "Keyboard shortcuts") {
 		t.Fatalf("overlay still painted after esc:\n%s", view)
 	} else if !strings.Contains(view, "? for shortcuts") {
 		t.Fatalf("passive hint should return after esc:\n%s", view)
@@ -105,6 +105,43 @@ func TestShortcutOverlayStackedOnNarrowWidth(t *testing.T) {
 		if width := codextui.DisplayWidth(ansiSequenceRE.ReplaceAllString(line, "")); width > 60 {
 			t.Fatalf("overlay line width %d exceeds terminal: %q", width, line)
 		}
+	}
+}
+
+// Rust paints shortcut keys and the /keymap entry with the shared UI accent,
+// independent of the active syntax theme's codex.accent token.
+func TestShortcutOverlayUsesSharedAccentLikeRust(t *testing.T) {
+	restoreColors := codextui.SetDefaultTerminalColorsForTest(nil)
+	defer restoreColors()
+	restoreLevel := codextui.SetStdoutColorLevelForTest(codextui.ColorTrue)
+	defer restoreLevel()
+
+	model := NewModel(codextui.NewState(nil), Options{Width: 120, Height: 40})
+	model.Update(keyRunes('?'))
+	accent := accentFooterStyle()
+	if rendered := accent.Render("/"); rendered == "/" {
+		t.Fatal("shared accent style must have a visible foreground")
+	}
+	overlay := strings.Join(model.shortcutOverlayLines(118, -1), "\n")
+	for _, want := range []string{accent.Render("/"), accent.Render("tab"), accent.Render("/keymap")} {
+		if !strings.Contains(overlay, want) {
+			t.Fatalf("shortcut overlay missing shared-accent span %q:\n%s", want, overlay)
+		}
+	}
+	keyStyle := footerKeyHintSGR()
+	if keyStyle == "" {
+		t.Fatal("test requires a visible bold key style")
+	}
+	closeHint := paintFooterText("?", keyStyle) + " / " + paintFooterText("esc", keyStyle) + " close"
+	fullView := model.viewString()
+	if !strings.Contains(fullView, closeHint) {
+		t.Fatalf("shortcut close hint lacks bold keys %q:\n%s", closeHint, fullView)
+	}
+
+	model.shortcutOverlayKeyboard = true
+	keyboard := strings.Join(model.shortcutOverlayLines(118, -1), "\n")
+	if !strings.Contains(keyboard, accent.Render("Base")) {
+		t.Fatalf("keyboard view Base label lacks shared accent:\n%s", keyboard)
 	}
 }
 

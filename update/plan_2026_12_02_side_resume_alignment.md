@@ -35,3 +35,20 @@ These contracts are registered in `parity/contracts/manifest.json` and mapped to
 - Full `app` suite: the side/resume tests pass; one pre-existing remote-turn fixture fails because the runtime now supplies the Default collaboration-mode developer instructions while the fixture expects no collaboration payload.
 - Full `appserver` suite: two unrelated existing/environment-sensitive failures remain (`TestTurnStartCapturesLocalAttachmentsBeforeAdmissionLikeRust` TempDir cleanup race and `TestRuntimeAgentControllerEmitsSubagentInitializationAnalyticsLikeRust` fixed client-metadata expectation).
 - Full parity snapshot gate reports the recorded upstream drift (Rust TUI snapshots 1588 vs frozen 1578); the frozen baseline was not silently changed.
+
+## Follow-up: paginated remote resume
+
+The remote TUI backend now matches Rust's bounded app-server resume contract.
+`interactiveRemoteResumeSessionHandlerWithHistory` reads the thread metadata,
+detects `ThreadHistoryPaginated`, resumes with `excludeTurns`, hydrates the
+bounded five-turn / one-hundred-item window through `thread/turns/list` and
+`thread/items/list`, and returns `HasOlderHistory`/`OlderHistoryCursor`.
+`interactiveRemoteOlderHistoryLoaderWithRegistry` pages older items through the
+same per-thread registry state. Contract `paginated-remote-resume-history` is
+registered in `parity/contracts/manifest.json` and maps to
+`TestInteractiveRemoteResumePagesPaginatedHistoryLikeRust`.
+
+### Remote verification
+
+- `go test ./app` focused paginated-resume and history regressions: pass.
+- `go vet ./app`: pass.

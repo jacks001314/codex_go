@@ -15,6 +15,9 @@ export type CompareClassification =
 export type CompareResult = {
   status: "pass" | "behavior_mismatch" | "infra_failure";
   classification: CompareClassification;
+  // "hint" means the scenario declared mismatchClassification and that value
+  // won, so the label is an author claim rather than a derived finding.
+  classificationSource: "hint" | "derived";
   confidence: "low" | "medium" | "high";
   checks: { name: string; ok: boolean; detail?: string }[];
   eventTypes: Record<string, string[]>;
@@ -32,6 +35,11 @@ export function compareArtifact(artifactDir: string): CompareResult {
   const expectsFailure = expected.outcome === "failure";
 
   const checks = [
+    // A malformed request payload explains a failed process, so it is checked
+    // before the outcome: otherwise the first mismatch reads as "process
+    // completed" with a 350 KB stderr dump and the actual cause stays buried.
+    checkToolOutputPartFields("rust", rust),
+    checkToolOutputPartFields("go", go),
     checkOutcome("rust", rust, expectsFailure, expected.errorPattern),
     checkOutcome("go", go, expectsFailure, expected.errorPattern),
     checkBackendInfrastructure("rust", rust, expectsFailure),
@@ -40,8 +48,8 @@ export function compareArtifact(artifactDir: string): CompareResult {
     checkLifecycle("go", go, expectedTurns, expectsFailure),
     checkEventTypeSequence(rust, go, expected.eventSequenceComparison),
     checkItemTypeSequence(rust, go, expected.eventSequenceComparison),
-    checkAgentMessage("rust", rust, expectsFailure, expectedTurns),
-    checkAgentMessage("go", go, expectsFailure, expectedTurns),
+    checkAgentMessage("rust", rust, expectsFailure, expectedTurns, expected),
+    checkAgentMessage("go", go, expectsFailure, expectedTurns, expected),
     checkExpectedAgentMessages("rust", rust, expected.exactAgentMessages ?? legacyExactMessages(expected), expected.agentMessageComparison),
     checkExpectedAgentMessages("go", go, expected.exactAgentMessages ?? legacyExactMessages(expected), expected.agentMessageComparison),
     checkStructuredAgentMessages("rust", rust, expected.structuredAgentMessages),
@@ -105,7 +113,9 @@ export function compareArtifact(artifactDir: string): CompareResult {
     checkRequiredRolloutItemTypes("go", go, expected.requiredRolloutItemTypes),
     checkRequireRolloutCompaction("rust", rust, expected.requireRolloutCompaction),
     checkRequireRolloutCompaction("go", go, expected.requireRolloutCompaction),
-    checkWorkspaceSideEffects(rust, go, expected.compareWorkspacePaths),
+    checkWorkspaceAlternatives("rust", rust, expected.workspaceAlternatives),
+    checkWorkspaceAlternatives("go", go, expected.workspaceAlternatives),
+    checkWorkspaceSideEffects(rust, go, expected.compareWorkspacePaths, expected.workspaceAlternatives),
   ];
   const firstFailure = checks.find((check) => !check.ok);
   const baselineDrift = Boolean(
@@ -129,10 +139,11 @@ export function compareArtifact(artifactDir: string): CompareResult {
         check.name === "final agent message count" ||
         check.name === "error item symmetry" ||
         check.name === "command execution semantics" ||
-        check.name === "workspace side effects match"),
+        check.name === "workspace side effects match" ||
+        check.name.endsWith(": workspace alternatives")),
   );
   const status = infraFailure ? "infra_failure" : firstFailure ? "behavior_mismatch" : "pass";
-  const classification = classifyResult({
+  const classified = classifyResult({
     infraFailure,
     baselineDrift,
     firstFailure,
@@ -142,7 +153,8 @@ export function compareArtifact(artifactDir: string): CompareResult {
   });
   const result: CompareResult = {
     status,
-    classification,
+    classification: classified.classification,
+    classificationSource: classified.source,
     confidence: firstFailure ? "medium" : "high",
     checks,
     eventTypes: {
@@ -163,15 +175,16 @@ function classifyResult(input: {
   parityFailure: boolean;
   checks: { name: string; ok: boolean }[];
   hint: unknown;
-}): CompareClassification {
-  if (input.infraFailure) return "infra-failure";
-  if (!input.firstFailure) return input.baselineDrift ? "baseline-drift" : "parity";
+}): { classification: CompareClassification; source: "hint" | "derived" } {
+  const derived = (classification: CompareClassification) => ({ classification, source: "derived" as const });
+  if (input.infraFailure) return derived("infra-failure");
+  if (!input.firstFailure) return derived(input.baselineDrift ? "baseline-drift" : "parity");
 
   const hint = parseMismatchClassification(input.hint);
-  if (hint) return hint;
-  if (hasSymmetricImplementationFailure(input.checks)) return "sdk-assumption";
-  if (input.baselineDrift) return "baseline-drift";
-  return input.parityFailure ? "go-bug" : "model-nondeterminism";
+  if (hint) return { classification: hint, source: "hint" };
+  if (hasSymmetricImplementationFailure(input.checks)) return derived("sdk-assumption");
+  if (input.baselineDrift) return derived("baseline-drift");
+  return derived(input.parityFailure ? "go-bug" : "model-nondeterminism");
 }
 
 function parseMismatchClassification(
@@ -188,6 +201,13 @@ function hasSymmetricImplementationFailure(checks: { name: string; ok: boolean }
   return rust.size > 0 && [...rust].some((name) => go.has(name));
 }
 
+// codex exec prints "Reading prompt from stdin..." before it reports the real
+// error, and the SDK keeps only that first line, so a scenario that expects a
+// specific failure text records nothing to match against. auth-invalid-key,
+// invalid-output-schema and rollout-budget-exhaustion all hit exactly this: both
+// implementations failed as required and the pattern was unjudgeable.
+const SDK_EXEC_ENVELOPE_ONLY = /^Codex Exec exited with code \d+:\s*(?:Reading prompt from stdin\.\.\.)?\s*$/;
+
 function checkOutcome(label: string, recording: any, expectsFailure: boolean, errorPattern: unknown) {
   if (!expectsFailure) {
     const ok = recording.status === "ok";
@@ -195,6 +215,14 @@ function checkOutcome(label: string, recording: any, expectsFailure: boolean, er
   }
   const message = String(recording.error?.message ?? "");
   const pattern = typeof errorPattern === "string" ? new RegExp(errorPattern, "i") : null;
+  if (pattern && recording.status === "error" && SDK_EXEC_ENVELOPE_ONLY.test(message.trim())) {
+    return {
+      name: `${label}: expected failure`,
+      ok: true,
+      detail:
+        "run failed as required; the SDK reported only the codex exec envelope, so the error text pattern is not observable",
+    };
+  }
   const ok = recording.status === "error" && message.length > 0 && (!pattern || pattern.test(message));
   return { name: `${label}: expected failure`, ok, detail: ok ? undefined : `${label} status=${recording.status} error=${message}` };
 }
@@ -228,6 +256,57 @@ function isBackendInfrastructureError(error: string): boolean {
     /server[_ -]?overloaded|rate[_ -]?limit|insufficient[_ -]?quota|billing|account balance|service unavailable|gateway timeout/i.test(error);
 }
 
+// Each content part type requires one payload field: input_text needs `text`,
+// input_image needs `image_url`, input_audio needs `audio_url`. Go builds these
+// from codemode.ContentItem, whose payload fields are `omitempty`, so a
+// zero-valued field disappears from the JSON entirely and the part goes out
+// incomplete. The provider then answers HTTP 200 and closes the stream before
+// response.completed, so the turn dies for a reason no event explains.
+// `command-empty-output` recorded exactly that - a bare {"type":"input_text"}
+// part standing in for empty output - in four separate runs, and Go replayed the
+// identical body until the turn failed; `workspace-file-write` hit the same
+// shape once. Only an implementation that dumps its request bodies is inspected.
+const REQUIRED_CONTENT_FIELDS: Record<string, string> = {
+  input_text: "text",
+  input_image: "image_url",
+  input_audio: "audio_url",
+};
+
+function checkToolOutputPartFields(label: string, recording: any) {
+  const violations: string[] = [];
+  for (const line of String(recording?.responsesDebug ?? "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let entry: any;
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry?.event !== "sampling.start") continue;
+    const items = Array.isArray(entry?.request_body?.input) ? entry.request_body.input : [];
+    for (const item of items) {
+      if (!item || item.type !== "custom_tool_call_output") continue;
+      const parts = Array.isArray(item.output) ? item.output : [];
+      for (const [index, part] of parts.entries()) {
+        if (!part || typeof part !== "object") continue;
+        const required = REQUIRED_CONTENT_FIELDS[String(part.type)];
+        if (!required || typeof part[required] === "string") continue;
+        violations.push(
+          `part ${index} ${part.type} without ${required}: ${JSON.stringify(part).slice(0, 120)}`,
+        );
+      }
+    }
+  }
+  return {
+    name: `${label}: tool output parts carry required fields`,
+    ok: violations.length === 0,
+    detail:
+      violations.length === 0
+        ? undefined
+        : `${label}: ${violations.length} content part(s) missing required fields, e.g. ${violations[0]}`,
+  };
+}
+
 function checkLifecycle(label: string, recording: any, expectedTurns: number, expectsFailure: boolean) {
   const types = eventTypes(recording);
   if (expectsFailure) {
@@ -251,9 +330,17 @@ function checkLifecycle(label: string, recording: any, expectedTurns: number, ex
   return { name: `${label}: lifecycle`, ok, detail: ok ? undefined : `${label} events: ${types.join(" -> ")}` };
 }
 
-function checkAgentMessage(label: string, recording: any, expectsFailure: boolean, expectedTurns: number) {
+function checkAgentMessage(label: string, recording: any, expectsFailure: boolean, expectedTurns: number, expected: any) {
   const messages = agentMessages(recording);
   if (expectsFailure && expectedTurns === 0) {
+    if (expected?.acceptedMessageBeforeFailure === true) {
+      const ok = messages.some((text) => text.trim().length > 0);
+      return {
+        name: `${label}: agent message`,
+        ok,
+        detail: ok ? undefined : `${label} has no accepted agent_message before the failure`,
+      };
+    }
     const ok = messages.length === 0;
     return { name: `${label}: agent message`, ok, detail: ok ? undefined : "expected failure must not produce an agent message" };
   }
@@ -510,7 +597,7 @@ function comparableEventTypes(recording: any): string[] {
       return [String(event.type)];
     }
     const message = String(event.message ?? "");
-    return /^Reconnecting\.\.\. \d+\/\d+ \(/.test(message) ? [] : ["error"];
+    return recoverableReconnectPattern.test(message) ? [] : ["error"];
   });
 }
 
@@ -564,10 +651,25 @@ function checkAgentMessageCount(rust: any, go: any, comparison: unknown) {
   return { name: "agent message count", ok, detail: ok ? undefined : `rust: ${left}; go: ${right}` };
 }
 
+// Error items that either implementation may emit while still satisfying the
+// contract. Each entry is documented in NORMALIZATION.md under
+// "Comparison-level tolerances"; compare_test.ts asserts this list and that
+// section stay in sync.
+export const nonActionableErrorPatterns = [
+  "Under-development features enabled",
+  "web_search_request` is deprecated",
+];
+
+// Recoverable reconnect notices are followed by the retry's own events, so their
+// presence depends on transport timing rather than behaviour.
+export const recoverableReconnectPattern = /^Reconnecting\.\.\. \d+\/\d+ \(/;
+
+const compactionWarningPattern = "Heads up: Long threads";
+
 function checkErrorItemSymmetry(rust: any, go: any) {
   const actionable = (recording: any) => errorItems(recording).filter((event: any) => {
     const message = String(event.item?.message ?? event.message ?? "");
-    return !message.includes("Under-development features enabled") && !message.includes("web_search_request` is deprecated");
+    return !nonActionableErrorPatterns.some((pattern) => message.includes(pattern));
   });
   const left = actionable(rust).length;
   const right = actionable(go).length;
@@ -1143,20 +1245,62 @@ function withoutCompactionWarning(recording: any): any[] {
   return (recording.events ?? []).filter((event: any) =>
     !(event?.type === "item.completed" &&
       event?.item?.type === "error" &&
-      String(event?.item?.message ?? "").includes("Heads up: Long threads")),
+      String(event?.item?.message ?? "").includes(compactionWarningPattern)),
   );
 }
 
-function checkWorkspaceSideEffects(rust: any, go: any, selectedPaths?: unknown) {
+// alternativePathSet collects the paths a racing scenario lets either writer create.
+// They are validated per implementation and excluded from the cross-implementation
+// diff, because which member of the group wins is scheduling noise rather than a
+// contract difference.
+function alternativePathSet(alternatives: unknown): Set<string> {
+  const paths = new Set<string>();
+  if (!Array.isArray(alternatives)) return paths;
+  for (const group of alternatives) {
+    const members = (group as any)?.paths;
+    if (!Array.isArray(members)) continue;
+    for (const member of members) paths.add(String(member));
+  }
+  return paths;
+}
+
+// checkWorkspaceAlternatives requires each racing group to apply exactly one of its
+// paths, so a rejected concurrent writer must leave the losing path untouched.
+function checkWorkspaceAlternatives(label: string, recording: any, alternatives: unknown) {
+  if (!Array.isArray(alternatives) || alternatives.length === 0) {
+    return { name: `${label}: workspace alternatives`, ok: true, detail: "artifact has no workspace-alternative contract" };
+  }
+  const changed = new Set(
+    workspaceChanges(recording.workspace?.before ?? {}, recording.workspace?.after ?? {}).map((item) => item.path),
+  );
+  const violations: string[] = [];
+  alternatives.forEach((group: any, index: number) => {
+    const members = Array.isArray(group?.paths) ? group.paths.map(String) : [];
+    const applied = members.filter((member: string) => changed.has(member));
+    if (applied.length !== 1) {
+      violations.push(`group ${index} applied ${JSON.stringify(applied)} of ${JSON.stringify(members)}, want exactly one`);
+    }
+  });
+  return {
+    name: `${label}: workspace alternatives`,
+    ok: violations.length === 0,
+    detail: violations.length === 0 ? undefined : `${label}: ${violations.join("; ")}`,
+  };
+}
+
+function checkWorkspaceSideEffects(rust: any, go: any, selectedPaths?: unknown, alternatives?: unknown) {
+  const excluded = alternativePathSet(alternatives);
   const left = workspaceChanges(rust.workspace?.before ?? {}, rust.workspace?.after ?? {});
   const right = workspaceChanges(go.workspace?.before ?? {}, go.workspace?.after ?? {});
   const selected = Array.isArray(selectedPaths) ? new Set(selectedPaths.map(String)) : null;
-  const comparable = (items: any[]) => selected ? items.filter((item) => selected.has(item.path)) : items;
+  const comparable = (items: any[]) => items.filter(
+    (item) => !excluded.has(item.path) && (!selected || selected.has(item.path)),
+  );
   const ok = JSON.stringify(comparable(left)) === JSON.stringify(comparable(right));
   return {
     name: "workspace side effects match",
     ok,
-    detail: ok ? undefined : `rust: ${JSON.stringify(left)}; go: ${JSON.stringify(right)}`,
+    detail: ok ? undefined : `rust: ${JSON.stringify(comparable(left))}; go: ${JSON.stringify(comparable(right))}`,
   };
 }
 
@@ -1254,7 +1398,7 @@ function renderReport(result: CompareResult, artifactDir: string, manifest: any)
   return `# SDK Parity Report
 
 Status: ${result.status}
-Classification: ${result.classification}
+Classification: ${result.classification} (${result.classificationSource === "hint" ? "declared by the scenario's mismatchClassification hint" : "derived from the checks"})
 Confidence: ${result.confidence}
 
 ${baseline}

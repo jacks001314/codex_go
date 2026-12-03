@@ -7,6 +7,10 @@ export type Scenario = {
   description: string;
   platforms?: PlatformSuite[];
   codexConfig?: Record<string, unknown>;
+  // Environment overrides for this scenario only. Values stay in the scenario
+  // definition (fixtures, never real credentials) and the run manifest records
+  // the variable names only.
+  env?: Record<string, string>;
   optIn?: boolean;
   timeoutMs: number;
   workingDirectoryMode?: "fixture" | "missing";
@@ -42,6 +46,10 @@ export type Scenario = {
     minAgentMessages: number;
     requireUsage: boolean;
     expectedTurns: number;
+    // A turn refused after accepting its response still publishes that
+    // response (Rust records conversation items before TurnWork::accept_response
+    // fails the turn), so an expected failure may carry one accepted message.
+    acceptedMessageBeforeFailure?: boolean;
     exactAgentMessages?: string[];
     structuredAgentMessages?: unknown[];
     agentMessageContracts?: ({ exact: string } | { structured: unknown })[];
@@ -60,9 +68,10 @@ export type Scenario = {
     eventSequenceComparison?: "strict" | "semantic-tools" | "model-selected-tools" | "compaction-tolerant";
     agentMessageComparison?: "strict" | "final-per-turn";
     compareWorkspacePaths?: string[];
+    workspaceAlternatives?: { paths: string[] }[];
     forbiddenCompletedItemTypes?: string[];
     requireStableThreadId?: boolean;
-    workspaceMutation: "none" | "required";
+    workspaceMutation: "none" | "required" | "allowed";
     workspaceChanges?: {
       path: string;
       change: "added" | "removed" | "modified";
@@ -89,7 +98,7 @@ export type Scenario = {
     forbiddenRootRolloutPatterns?: string[];
     forbiddenPublicEventPatterns?: string[];
     finalAgentMessagePatterns?: string[];
-    mismatchClassification?: "sdk-assumption" | "platform-difference";
+    mismatchClassification?: "sdk-assumption" | "platform-difference" | "go-bug";
   };
 };
 
@@ -1092,12 +1101,16 @@ export const scenarios: Scenario[] = [
       { prompt: "Resume branch A. Use apply_patch exactly once to add branch-a.txt containing exactly A_OK. Do not touch other files or run commands. Reply exactly CONCURRENT_A_OK.", resume: true },
       { prompt: "Resume branch B. Use apply_patch exactly once to add branch-b.txt containing exactly B_OK. Do not touch other files or run commands. Reply exactly CONCURRENT_B_OK.", resume: true },
     ],
-    expected: { terminal: "turn.completed", minAgentMessages: 3, requireUsage: true, expectedTurns: 2,
+    expected: { terminal: "turn.completed", requireUsage: true, expectedTurns: 2,
       // Rust holds the thread writer for the whole live session, so the second
       // concurrent resume fails with "already has an active writer" and only the
-      // first branch reaches the workspace.
-      outcome: "failure", errorPattern: "already has an active writer", mismatchClassification: "go-bug",
+      // winning branch reaches the workspace.
+      outcome: "failure", errorPattern: "already has an active writer",
       minAgentMessages: 2, requiredCompletedItemTypes: ["agent_message"],
+      // Which branch wins the lock is a scheduling race in both implementations, so
+      // each side must apply exactly one branch file and the pair stays out of the
+      // cross-implementation diff.
+      workspaceAlternatives: [{ paths: ["branch-a.txt", "branch-b.txt"] }],
       requireStableThreadId: true, eventSequenceComparison: "semantic-tools",
       agentMessageComparison: "final-per-turn", workspaceMutation: "allowed" },
   },
@@ -2045,6 +2058,73 @@ export const scenarios: Scenario[] = [
     },
   },
   {
+    name: "auth-invalid-key",
+    description:
+      "Validates that a rejected API credential ends the turn as a comparable authentication failure instead of a crash or hang. Opt-in because it needs a live provider: it only fires when the shared CODEX_HOME authenticates through the provider whose key it overrides.",
+    optIn: true,
+    timeoutMs: 120000,
+    codexConfig: { web_search: "disabled", suppress_unstable_features_warning: true },
+    env: { OPENAI_API_KEY: "invalid-key-for-auth-failure-lifecycle-test" },
+    threadOptions: {
+      sandboxMode: "read-only",
+      skipGitRepoCheck: true,
+      approvalPolicy: "never",
+      networkAccessEnabled: false,
+      webSearchMode: "disabled",
+    },
+    turns: [
+      {
+        prompt: "Reply with exactly AUTH_PROBE_OK. Do not use tools or send commentary.",
+      },
+    ],
+    expected: {
+      outcome: "failure",
+      errorPattern:
+        "401|unauthori[sz]ed|invalid.?api.?key|incorrect api key|api key.*(invalid|missing)|authentication",
+      terminal: "turn.completed",
+      minAgentMessages: 0,
+      requireUsage: false,
+      expectedTurns: 0,
+      workspaceMutation: "none",
+    },
+  },
+  {
+    name: "invalid-output-schema",
+    description:
+      "Feeds a structurally invalid output schema so the turn ends as a comparable schema error instead of a crash, a silent fallback to free text, or a hang. Opt-in because it needs a live provider to reject the schema: `required` must be an array, so a string is a JSON Schema violation either side has to refuse.",
+    optIn: true,
+    timeoutMs: 120000,
+    codexConfig: { web_search: "disabled", suppress_unstable_features_warning: true },
+    threadOptions: {
+      sandboxMode: "read-only",
+      skipGitRepoCheck: true,
+      approvalPolicy: "never",
+      networkAccessEnabled: false,
+      webSearchMode: "disabled",
+    },
+    turns: [
+      {
+        prompt: "Reply with the single word PROBE. Do not use tools or send commentary.",
+        outputSchema: {
+          type: "object",
+          properties: { probe: { type: "string" } },
+          required: "probe",
+          additionalProperties: false,
+        },
+      },
+    ],
+    expected: {
+      outcome: "failure",
+      errorPattern:
+        "schema|json.?schema|invalid|unexpected|malformed|bad request|400",
+      terminal: "turn.completed",
+      minAgentMessages: 0,
+      requireUsage: false,
+      expectedTurns: 0,
+      workspaceMutation: "none",
+    },
+  },
+  {
     name: "streaming-smoke",
     description: "Single turn, text-only live model call; validates SDK event lifecycle.",
     timeoutMs: 120000,
@@ -2325,7 +2405,7 @@ export const scenarios: Scenario[] = [
   },
   {
     name: "rollout-budget-exhaustion",
-    description: "Enables features.rollout_budget with a token limit the first turn exceeds and verifies both implementations fail the turn once the shared session budget is exhausted (sessionBudgetExceeded surface). Opt-in until validated against the live SDK.",
+    description: "Enables features.rollout_budget with a token limit the first turn exceeds and verifies both implementations fail the turn once the shared session budget is exhausted (sessionBudgetExceeded surface), keeping the accepted final message. Opt-in: validated against the live SDK on the Go side, but the Rust binary does not exit after turn.failed in this environment so the harness hits its hard timeout.",
     optIn: true,
     timeoutMs: 120000,
     codexConfig: {
@@ -2350,7 +2430,11 @@ export const scenarios: Scenario[] = [
       terminal: "turn.completed",
       minAgentMessages: 0,
       requireUsage: false,
-      expectedTurns: 1,
+      // Both implementations fail the turn with budget reached after
+      // accepting the crossing response, so no turn completes but its message
+      // is kept.
+      expectedTurns: 0,
+      acceptedMessageBeforeFailure: true,
       eventSequenceComparison: "semantic-tools",
       commandOutputComparison: "informational",
       workspaceMutation: "none",

@@ -66,6 +66,9 @@ func TestRolloutCompressionPublicationLeavesNoWriterLockLikeRust(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, SessionsSubdir)
 	store := session.NewStore(root)
+	// Rust's WriterLockCoordinator::new(codex_home) keeps thread locks beside
+	// the sessions directory, so these fixtures and the store agree on that root.
+	lockRoot := filepath.Join(home, "thread-writer-locks")
 	cold := time.Now().Add(-8 * 24 * time.Hour)
 
 	idle := filepath.Join(root, "rollout-2025-01-01T00-00-00-idle.jsonl")
@@ -80,7 +83,7 @@ func TestRolloutCompressionPublicationLeavesNoWriterLockLikeRust(t *testing.T) {
 	if measurement.outcome != compressionCompressed {
 		t.Fatalf("idle outcome = %q, want %q", measurement.outcome, compressionCompressed)
 	}
-	lockPath := filepath.Join(root, "thread-writer-locks", "idle.lock")
+	lockPath := filepath.Join(lockRoot, "idle.lock")
 	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
 		t.Fatalf("publication created a thread lock file: %v", err)
 	}
@@ -90,7 +93,7 @@ func TestRolloutCompressionPublicationLeavesNoWriterLockLikeRust(t *testing.T) {
 	if err := os.Chtimes(stale, cold, cold); err != nil {
 		t.Fatalf("Chtimes(stale): %v", err)
 	}
-	staleLock := filepath.Join(root, "thread-writer-locks", "stale.lock")
+	staleLock := filepath.Join(lockRoot, "stale.lock")
 	if err := os.MkdirAll(filepath.Dir(staleLock), 0o700); err != nil {
 		t.Fatalf("MkdirAll(lock dir): %v", err)
 	}

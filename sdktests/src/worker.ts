@@ -47,6 +47,7 @@ try {
     codexPathOverride: input.codexPath,
     env: {
       ...process.env,
+      ...(input.envOverrides ?? {}),
       CODEX_HOME: input.envHome,
       NO_COLOR: "1",
       CODEX_GO_RESPONSES_DEBUG: "1",

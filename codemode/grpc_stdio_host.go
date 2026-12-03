@@ -12,6 +12,7 @@ import (
 	codemodev1 "codex_go/codemode/grpc"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
 )
 
@@ -157,15 +158,34 @@ func ServeGrpcTCPHost(ctx context.Context, listener net.Listener) error {
 
 func newGrpcHostServer(ctx context.Context) (*grpc.Server, *singleConnListener) {
 	ensureGrpcZstdRegistered()
-	server := grpc.NewServer(
-		grpc.MaxRecvMsgSize(ProtocolMaxFrameBytes),
-		grpc.MaxSendMsgSize(ProtocolMaxFrameBytes),
-	)
+	server := grpc.NewServer(grpcHostServerOptions()...)
 	codemodev1.RegisterCodeModeHostServer(server, &grpcStdioHostServer{
 		ctx:     ctx,
 		metrics: newProcessMetricsSampler(defaultProcessMetricsCollector),
 	})
 	return server, &singleConnListener{done: make(chan struct{})}
+}
+
+// grpcHostServerOptions returns the host server options. The Rust host answers
+// HTTP/2 pings and never counts them (tonic/hyper enforce no minimum ping
+// interval), so the Go host must not apply gRPC-Go's default policy: that
+// policy answers a Rust-aligned 30s idle keepalive with GOAWAY too_many_pings
+// after two strikes and kills the transport mid-turn, which surfaces as
+// "code-mode remote host unavailable: ... ENHANCE_YOUR_CALM".
+func grpcHostServerOptions() []grpc.ServerOption {
+	return []grpc.ServerOption{
+		grpc.MaxRecvMsgSize(ProtocolMaxFrameBytes),
+		grpc.MaxSendMsgSize(ProtocolMaxFrameBytes),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
+			// gRPC-Go replaces a zero MinTime with its five-minute default, which
+			// strikes every client keepalive long before the server has been idle
+			// that long. A one-second floor is still 30x below the 30s interval
+			// both implementations ping at, so an aligned client never strikes
+			// while a ping flood is still cut off.
+			MinTime:             time.Second,
+			PermitWithoutStream: true,
+		}),
+	}
 }
 
 // connectionCloseNotifier closes the single-connection listener when gRPC

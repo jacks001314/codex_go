@@ -5306,7 +5306,7 @@ func TestExecAgentControllerV2InterruptMissingTargetReturnsError(t *testing.T) {
 	controller := newExecAgentController(runner, context.Background(), &Request{Exec: cli.ExecOptions{Prompt: "root", Shared: cli.SharedOptions{CWD: t.TempDir()}}}, "thread-root", 1).(*execAgentController)
 	t.Cleanup(controller.shutdown)
 	result, err := controller.InterruptAgent(context.Background(), &agent.InterruptAgentArgs{Target: "/root/missing_worker"})
-	if err == nil || !strings.Contains(err.Error(), "agent /root/missing_worker not found") {
+	if err == nil || !strings.Contains(err.Error(), "live agent path `/root/missing_worker` not found") {
 		t.Fatalf("InterruptAgent() result=%#v error=%v", result, err)
 	}
 }

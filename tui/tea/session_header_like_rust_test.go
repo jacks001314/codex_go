@@ -35,13 +35,14 @@ func assertBorderlessHeader(t *testing.T, message codextui.Message) {
 	if message.Role != codextui.RoleHistory {
 		t.Fatalf("header role = %q, want history", message.Role)
 	}
+	display := utils.StripANSI(message.Text)
 	for _, want := range []string{">_ OpenAI Codex (v1.2.3)", `D:\repo\project`} {
-		if !strings.Contains(message.Text, want) {
+		if !strings.Contains(display, want) {
 			t.Fatalf("display header missing %q: %q", want, message.Text)
 		}
 	}
 	for _, unwanted := range []string{"model:", "\u256d", "╭"} {
-		if strings.Contains(message.Text, unwanted) {
+		if strings.Contains(display, unwanted) {
 			t.Fatalf("borderless display header carries %q: %q", unwanted, message.Text)
 		}
 	}

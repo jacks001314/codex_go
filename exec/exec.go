@@ -46,6 +46,7 @@ import (
 	"codex_go/review"
 	"codex_go/rollout"
 	"codex_go/runtimeauth"
+	"codex_go/runtimeutil"
 	"codex_go/sandbox"
 	"codex_go/session"
 	"codex_go/shell"
@@ -75,6 +76,11 @@ type Request struct {
 	PluginInstructions        string
 	PluginInstructionsCatalog bool
 	AdditionalInputItems      []any
+	// rolloutBudget is the shared `features.rollout_budget` account for this exec
+	// session and every subagent it spawns (Rust RolloutBudget is owned by the
+	// rollout tree). RunContext resolves it once so child requests copied from
+	// this one keep charging the same account.
+	rolloutBudget *runtimeutil.Budget
 	// AllowedTools, when non-nil, restricts the model-visible tools. An empty
 	// list disables every tool, as used by the hidden structured title turn.
 	AllowedTools *[]string
@@ -315,6 +321,11 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	publishApplicationNetworkPolicy(cfg)
 	r.configureOtelProvider(cfg, req)
 	defer r.shutdownOtelProvider(context.Background())
+	// Rust RolloutBudget lives in core, so codex exec enforces the same shared
+	// session budget as the app server instead of leaving the feature inert.
+	if req.rolloutBudget == nil {
+		req.rolloutBudget = execRolloutBudgetFromConfig(cfg)
+	}
 	var managedWorktreeManager *worktree.WorktreeManager
 	managedWorktreeRoot := ""
 	managedWorktreeBound := false
@@ -415,6 +426,26 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	}
 	if resumeContext != nil && resumeContext.Record != nil {
 		threadID = string(resumeContext.Record.ID)
+	}
+	if resumeContext != nil && resumeContext.Record != nil && !req.Exec.Ephemeral {
+		// Rust's in-process app-server acquires the thread writer lock during
+		// thread/resume (and thread/fork for the child) and keeps it until the
+		// thread is unloaded, so a concurrent resume of the same thread fails
+		// with "already has an active writer" before it emits any event. Take
+		// the same cross-process ownership here for the whole run.
+		store := r.sessionStore()
+		writer, writerErr := store.AcquireWriter(resumeContext.Record.ID)
+		if writerErr != nil {
+			return nil, execThreadWriterError(execResumeMethodForRequest(req), writerErr)
+		}
+		defer func() { _ = writer.Close() }()
+		// Rust #49599 re-reads the record after taking ownership so writes a
+		// previous writer committed before the handoff are visible.
+		if fresh, readErr := store.Read(resumeContext.Record.ID, true, true); readErr == nil && fresh != nil {
+			resumeContext.Record = fresh
+			state := r.execResumePermissionState(fresh)
+			resumePermissions = &state
+		}
 	}
 	if managedWorktreeManager != nil && managedWorktreeRoot != "" {
 		if err := managedWorktreeManager.BindThread(managedWorktreeRoot, threadID); err != nil {
@@ -874,6 +905,14 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		}
 		r.emitTurnE2EDuration(turnStartedAt)
 		if !cancelled {
+			// Rust publishes the items of an accepted response before the turn
+			// reports a post-accept failure, so a turn refused by an exhausted
+			// rollout budget still surfaces its final message.
+			if turnResult != nil && turnResult.Response != nil {
+				if emitErr := emitCompletedResponseEvents(eventSink, turnResult); emitErr != nil {
+					return nil, emitErr
+				}
+			}
 			kind := execInProcessErrorKind(err)
 			_ = eventSink.Emit(protocol.ErrorEventWithKind(err.Error(), kind))
 			_ = eventSink.Emit(protocol.TurnFailedWithKind(err.Error(), kind))
@@ -2086,7 +2125,7 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 			agent = responsesAgent
 		}
 	}
-	return turn.NewRuntime(&turn.RuntimeOptions{
+	result, err := turn.NewRuntime(&turn.RuntimeOptions{
 		Agent:                        agent,
 		AllowedTools:                 req.AllowedTools,
 		Router:                       router,
@@ -2155,9 +2194,18 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		OnCompletedResponseItem:      run.StreamEvents.CompletedResponseItem,
 		OnInputPrepared:              run.OnInputPrepared,
 		OnSteerCommitted:             run.OnSteerCommitted,
-		SamplingFollowUp:             run.SamplingFollowUp,
+		SamplingFollowUp:             execComposeSamplingFollowUps(execRolloutBudgetFollowUp(req.rolloutBudget, run.ThreadID), run.SamplingFollowUp),
+		SamplingSettlement:           execRolloutBudgetSettlement(req.rolloutBudget),
+		CheckWorkBudget:              execRolloutBudgetCheck(req.rolloutBudget),
 		SamplingCompaction:           run.SamplingCompaction,
 	})
+	if err == nil && result != nil && result.SamplingError != nil {
+		// Rust #61958: a completed response whose settlement failed keeps its
+		// output and usage while the turn reports the accounting failure - an
+		// exhausted shared rollout budget surfaces SessionBudgetExceeded.
+		err = result.SamplingError
+	}
+	return result, err
 }
 
 // openExecLiveThreadItems starts the fork-visible overlay for a running exec
@@ -3737,13 +3785,30 @@ func mergedOverrides(root, exec []string) []string {
 }
 
 func emitFinalEventsFromAgentResult(sink *execEventSink, result *turn.AgentLoopResult, compactedThisTurn bool) error {
+	if err := emitCompletedResponseEvents(sink, result); err != nil {
+		return err
+	}
+	usage := agentUsageForResult(result)
+	return sink.Emit(protocol.TurnCompleted(protocol.Usage{
+		InputTokens:           usage.InputTokens,
+		CachedInputTokens:     usage.CachedInputTokens,
+		CacheWriteInputTokens: usage.CacheWriteInputTokens,
+		OutputTokens:          usage.OutputTokens,
+		ReasoningOutputTokens: usage.ReasoningOutputTokens,
+	}))
+}
+
+// emitCompletedResponseEvents publishes a settled response's items, tool
+// lifecycles, and turn diff without a terminal event. Rust records conversation
+// items before TurnWork::accept_response fails the turn, so a turn refused after
+// its response was accepted still reports that response.
+func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResult) error {
 	if sink == nil {
 		return errors.New("event sink is nil")
 	}
 	if result == nil || result.Response == nil {
 		return errors.New("agent response is nil")
 	}
-	usage := agentUsageForResult(result)
 	executionIndex := 0
 	todoLists := &execTodoListState{}
 	for _, response := range result.ModelResponses() {
@@ -3820,13 +3885,7 @@ func emitFinalEventsFromAgentResult(sink *execEventSink, result *turn.AgentLoopR
 			return err
 		}
 	}
-	return sink.Emit(protocol.TurnCompleted(protocol.Usage{
-		InputTokens:           usage.InputTokens,
-		CachedInputTokens:     usage.CachedInputTokens,
-		CacheWriteInputTokens: usage.CacheWriteInputTokens,
-		OutputTokens:          usage.OutputTokens,
-		ReasoningOutputTokens: usage.ReasoningOutputTokens,
-	}))
+	return nil
 }
 
 func isToolAgentItemForExecEvents(item *model.AgentItem) bool {
@@ -7391,6 +7450,26 @@ var errExecResumeNoTarget = errors.New("exec resume target not found")
 func execAppServerThreadError(method string, threadID session.ThreadID) error {
 	return fmt.Errorf("%s: %s failed: no rollout found for thread id %s (code %d)",
 		method, method, threadID, execInvalidRequestCode)
+}
+
+// execResumeMethodForRequest names the app-server method whose writer lock an
+// exec run takes: resume continues a thread, fork creates its child.
+func execResumeMethodForRequest(req *Request) string {
+	if req != nil && req.Exec.Subcommand == "fork" {
+		return execThreadForkMethod
+	}
+	return execThreadResumeMethod
+}
+
+// execThreadWriterError renders the writer-lock conflict the way Rust's
+// in-process app-server reports it: the typed request layer prefixes the method
+// and the invalid-request code, and exec adds its own method context.
+func execThreadWriterError(method string, err error) error {
+	if err == nil || !errors.Is(err, session.ErrConflict) {
+		return err
+	}
+	message := strings.TrimPrefix(err.Error(), session.ErrConflict.Error()+": ")
+	return fmt.Errorf("%s: %s failed: %s (code %d)", method, method, message, execInvalidRequestCode)
 }
 
 func (r *Runner) resolveExecResumeRecord(req *Request) (*session.Record, error) {

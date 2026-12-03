@@ -20,6 +20,15 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
+// codeModeHostKeepaliveInterval and codeModeHostKeepaliveTimeout mirror Rust's
+// code-mode host channel (codex-rs/core/src/code_mode_host.rs): a 30s interval
+// with a 10s timeout, pinging while idle. A faster interval is not free - the
+// host counts pings it considers too frequent.
+const (
+	codeModeHostKeepaliveInterval = 30 * time.Second
+	codeModeHostKeepaliveTimeout  = 10 * time.Second
+)
+
 // grpcHostIdleGrace is Rust's HOST_IDLE_GRACE (#63537): a host stays alive
 // this long after its last session lease and operation RPC drain, so nearby
 // sessions can reuse the process before it is released.
@@ -136,10 +145,12 @@ func (p *GrpcProcessProvider) connect(ctx context.Context) (*remoteConnection, e
 			grpc.MaxCallRecvMsgSize(ProtocolMaxFrameBytes),
 			grpc.MaxCallSendMsgSize(ProtocolMaxFrameBytes),
 		),
-		// Rust #52723 uses HTTP/2 keepalives to detect an unresponsive host.
+		// codex-rs/core/src/code_mode_host.rs sends HTTP/2 keepalives every 30s
+		// with a 10s timeout while idle, so an unresponsive host is detected
+		// without pinging faster than the host tolerates.
 		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                10 * time.Second,
-			Timeout:             5 * time.Second,
+			Time:                codeModeHostKeepaliveInterval,
+			Timeout:             codeModeHostKeepaliveTimeout,
 			PermitWithoutStream: true,
 		}),
 	}

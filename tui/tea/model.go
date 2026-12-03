@@ -4079,7 +4079,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		quickDialWriteSlot:                 -1,
 		terminalFocused:                    true,
 		statusStyle:                        lipgloss.NewStyle().Bold(true),
-		footerStyle:                        lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
+		footerStyle:                        secondaryFooterStyle(),
 		bottomStyle:                        lipgloss.NewStyle(),
 		modelPickerOpts:                    codextui.ConstrainServerServiceTierOptions(append([]codextui.ModelPickerOption(nil), options.ModelPickerOptions...), options.ServiceTierRequirements),
 		serviceTierCommands:                serviceTierCommandsForPolicy(options.FeatureSettings, constrainServiceTierCommandsByRequirements(options.ServiceTierRequirements, options.ServiceTierCommands)),
@@ -6906,7 +6906,7 @@ func (m *Model) renderFooterHelpSection(footerLine string, alreadyStyled bool) s
 			rows := renderFooterHintRows(segments, width, m.footerHintRowBudget())
 			lines := make([]string, 0, len(rows))
 			for _, row := range rows {
-				lines = append(lines, m.footerStyle.Render("  "+row))
+				lines = append(lines, renderPassiveFooterLine("  "+row))
 			}
 			return strings.Join(lines, "\n")
 		}
@@ -6915,7 +6915,7 @@ func (m *Model) renderFooterHelpSection(footerLine string, alreadyStyled bool) s
 	if alreadyStyled {
 		return line
 	}
-	return m.footerStyle.Render(line)
+	return renderPassiveFooterLine(line)
 }
 
 // footerHintRowBudget caps passive hint rows. Inline scrollback keeps one row;
@@ -6987,7 +6987,7 @@ func (m *Model) renderSideFooterHintRow(hints []string, label string, width int)
 		return "  " + styledLabel
 	}
 	plain := strings.Join(kept, " \u00b7 ")
-	return "  " + m.footerStyle.Render(plain+" \u00b7 ") + styledLabel
+	return renderPassiveFooterLine("  "+plain+" \u00b7 ") + styledLabel
 }
 
 // shouldRenderFooterHintRow mirrors Rust #60681 and #62174: a non-empty footer
@@ -7152,7 +7152,7 @@ func (m *Model) renderStatusLineSection(status string) string {
 	for index, row := range rows {
 		rows[index] = "  " + row
 	}
-	return m.footerStyle.Render(strings.Join(rows, "\n"))
+	return strings.Join(rows, "\n")
 }
 
 // wrapStatusLineRows wraps styled status content at the full available width.
@@ -7399,16 +7399,12 @@ func (m *Model) renderComposerRegion(content string) string {
 	// Rust paints the composer with `user_message_style()` (`chat_composer.rs`
 	// Block::default().style(style).render(composer_rect, buf)): a full-width
 	// shaded block with one padding row above and below the prompt. When the
-	// terminal palette is unknown and a stable gray can be rendered, those rows
-	// become top/bottom borders instead of guessing a background fill. The
-	// textarea's two-column prompt gutter supplies the left inset.
+	// terminal palette is unknown, Rust leaves the block unstyled, so those
+	// rows stay blank instead of becoming horizontal borders. The textarea's
+	// two-column prompt gutter supplies the left inset.
 	width := max(m.width, 1)
 	if bgSGR, ok := composerSurfaceSGR(); ok {
 		return paintComposerSurface("\n"+content+"\n", bgSGR, width)
-	}
-	if borderSGR, ok := composerBorderSGR(); ok && strings.TrimSpace(content) != "" {
-		border := borderSGR + strings.Repeat("─", width) + "\x1b[0m"
-		return border + "\n" + lipgloss.NewStyle().Width(width).Render(content) + "\n" + border
 	}
 	return lipgloss.NewStyle().Width(width).Render("\n" + content + "\n")
 }
@@ -14803,7 +14799,7 @@ func (m *Model) activeTUITheme() string {
 			return themeID
 		}
 	}
-	return m.tuiTheme
+	return effectiveThemeIDTea(m.tuiTheme)
 }
 
 func (m *Model) updateTranscriptOverlayKey(msg keymsg.KeyMsg) bubbletea.Cmd {

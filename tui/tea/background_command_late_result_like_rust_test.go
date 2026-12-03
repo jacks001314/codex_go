@@ -37,7 +37,7 @@ func TestUnifiedExecUnknownStartupIsVisibleAndLateExitUpdatesOriginalRowLikeRust
 	started := backgroundCommandItem("slow", "sleep 20", "", nil, "in_progress", unknown)
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(started)})
 	row := historyMessageIndexForActivity(state.Messages, "slow")
-	if row < 0 || !strings.Contains(state.Messages[row].Text, "Running sleep 20") {
+	if row < 0 || !strings.Contains(plainView(state.Messages[row].Text), "Running sleep 20") {
 		t.Fatalf("background launch is not visible: row=%d messages=%#v", row, state.Messages)
 	}
 
@@ -58,7 +58,7 @@ func TestUnifiedExecUnknownStartupIsVisibleAndLateExitUpdatesOriginalRowLikeRust
 	if len(state.Messages) != messageCount {
 		t.Fatalf("late result appended a duplicate row: before=%d after=%d messages=%#v", messageCount, len(state.Messages), state.Messages)
 	}
-	text := state.Messages[row].Text
+	text := plainView(state.Messages[row].Text)
 	if !strings.Contains(text, "Exited (status 1) sleep 20") || !strings.Contains(text, "marker") || strings.Contains(text, "Running sleep 20") {
 		t.Fatalf("original row was not completed in place: %q", text)
 	}
@@ -74,7 +74,7 @@ func TestUnifiedExecExploringStartupSurvivesInterruptAndLateExitLikeRust(t *test
 	started := backgroundCommandItem("slow-read", "cat README.md", "", nil, "in_progress", read)
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(started)})
 	row := historyMessageIndexForActivity(state.Messages, "slow-read")
-	if row < 0 || !strings.Contains(state.Messages[row].Text, "Exploring") {
+	if row < 0 || !strings.Contains(plainView(state.Messages[row].Text), "Exploring") {
 		t.Fatalf("exploring background launch is not visible: row=%d messages=%#v", row, state.Messages)
 	}
 
@@ -121,7 +121,7 @@ func TestParkedSideConversationBackgroundCommandLateExitUpdatesOriginalRowLikeRu
 	if len(messages) != messageCount {
 		t.Fatalf("parked late result appended a duplicate row: before=%d after=%d messages=%#v", messageCount, len(messages), messages)
 	}
-	if got := messages[row].Text; !strings.Contains(got, "Ran sleep 20") || !strings.Contains(got, "done") {
+	if got := plainView(messages[row].Text); !strings.Contains(got, "Ran sleep 20") || !strings.Contains(got, "done") {
 		t.Fatalf("parked original row was not completed: %q", got)
 	}
 }
@@ -135,7 +135,11 @@ func TestUnifiedExecStartupUsesStartedInNativeScrollbackLikeRust(t *testing.T) {
 		"scrollback", "sleep 20", "", nil, "in_progress", unknown,
 	))})
 	row := historyMessageIndexForActivity(state.Messages, "scrollback")
-	if row < 0 || !strings.Contains(state.Messages[row].Text, "Started sleep 20") || strings.Contains(state.Messages[row].Text, "Running sleep 20") {
+	if row < 0 {
+		t.Fatalf("native scrollback launch is not visible: %#v", state.Messages)
+	}
+	plain := plainView(state.Messages[row].Text)
+	if !strings.Contains(plain, "Started sleep 20") || strings.Contains(plain, "Running sleep 20") {
 		t.Fatalf("native scrollback launch title = %#v", state.Messages)
 	}
 }
@@ -158,7 +162,7 @@ func TestUnifiedExecLateExitAfterTranscriptClearDoesNotOverwriteAnotherRowLikeRu
 	if state.Messages[0].Role != codextui.RoleAssistant || state.Messages[0].Text != "new transcript" {
 		t.Fatalf("late result overwrote the replacement transcript: %#v", state.Messages)
 	}
-	if len(state.Messages) != 2 || !strings.Contains(state.Messages[1].Text, "Ran sleep 20") {
+	if len(state.Messages) != 2 || !strings.Contains(plainView(state.Messages[1].Text), "Ran sleep 20") {
 		t.Fatalf("late result was not appended after transcript clear: %#v", state.Messages)
 	}
 }

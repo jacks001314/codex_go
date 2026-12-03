@@ -36,6 +36,33 @@ even though the raw event layer normalizes them:
   only where the scenario declares it; otherwise agent prose is compared via
   `agentMessageComparison` (structural, not byte-exact).
 
+## Comparison-level tolerances
+
+Normalization removes volatile *values*; the tolerances below decide which
+*observations* participate in a comparison at all. Every one is a deliberate,
+bounded exclusion with a reason, an example, and the field path or code site it
+applies to. `compare_test.ts` asserts that the patterns listed here match the
+constants in `src/compare.ts`, so a widened filter cannot drift away from this
+document.
+
+| # | Tolerance | Reason | Example | Field path / code site |
+|---|---|---|---|---|
+| 7 | Error items whose message contains `Under-development features enabled` or the string ``web_search_request` is deprecated`` are excluded from error-item symmetry | Both are informational notices that either implementation may print; counting them makes symmetry depend on warning wording rather than behaviour | Rust emits `item.completed{type: error, message: "Under-development features enabled: ..."}`, Go emits none | `events[].item.message` via `checkErrorItemSymmetry`; patterns in `nonActionableErrorPatterns` |
+| 8 | A bare `error` event whose message matches `Reconnecting... N/M (` is dropped from the strict event-type sequence | Recoverable transport retries are timing-dependent; the retry's own events still have to match | `{"type": "error", "message": "Reconnecting... 1/5 (timeout)"}` | `events[].type == "error"` via `comparableEventTypes`, `recoverableReconnectPattern` |
+| 9 | Under `eventSequenceComparison: "compaction-tolerant"`, a completed `error` item containing `Heads up: Long threads` is removed before comparing item and event sequences | Rust places this standalone warning differently across runs; the compaction itself is asserted by `requireRolloutCompaction` | `{"type": "item.completed", "item": {"type": "error", "message": "Heads up: Long threads may be compacted."}}` | `events[].item.type == "error"` via `withoutCompactionWarning` |
+| 10 | Under `eventSequenceComparison: "semantic-tools"`, completed `agent_message`, `error`, `web_search`, and failed `file_change` items are excluded from the tool-sequence comparison | The scenario pins *tool* semantics; agent prose, warnings, and a tool failure the scenario asserts through `fileChanges` are compared elsewhere | Rust `web_search` item with no Go equivalent because the model did not search | `events[].item.type` in `checkItemTypeSequence` |
+| 11 | `commandOutputComparison: "informational"` skips the cross-implementation command semantics check | The scenario lets each model choose commands; per-side lifecycle, uniqueness, and declared `commandExecutions[]` remain contractual | Two models run different searches for the same question | `checkCommandExecutionSemantics` |
+| 12 | `commandOutputComparison: "status-exit-code"` compares only `status` and `exitCode` per command | Output text legitimately differs (ordering, absolute paths); the exit contract is what the scenario pins | `Write-Output A; Write-Output B` vs the same commands reordered | `commandExecutions[].status/exitCode` |
+| 13 | `commandOutputComparison: "unordered"` / `"parallel-prefix-unordered"` sort commands before comparing | Concurrent tool calls complete in nondeterministic order; only the first two are reordered for the parallel variant | Two independent reads finishing in either order | `commandExecutions[]` via `normalizeCommandOrder` |
+| 14 | `agentMessageComparison: "final-per-turn"` compares only the final agent message of each turn | Models may emit several narration messages; the scenario asserts one closing message per turn | Turn emits `WARN` then `DONE`; only `DONE` is compared | `agent_message` items via `finalAgentMessagesByTurn` |
+| 15 | Deprecated singular `exactAgentMessage` is read as a one-entry `exactAgentMessages` array | Older scenarios used the singular key; reading it keeps them comparable instead of silently unasserted | `"exactAgentMessage": "DONE"` | `expected.exactAgentMessage` via `legacyExactMessages` |
+| 16 | `workspaceAlternatives` racing groups are validated per implementation and excluded from the cross-implementation diff | Which concurrent writer wins is scheduling noise; each side must apply exactly one member | Rust writes `branch-a.txt`, Go writes `branch-b.txt` | `workspace.after` via `checkWorkspaceAlternatives` (see README) |
+| 17 | `compareWorkspacePaths` narrows the cross-implementation workspace diff to the listed paths | A scenario that also touches tool caches or unrelated fixture files pins the few paths it is about; per-side outcomes are still asserted by `workspaceChanges` / `workspaceRequiredPaths` | Only `src/app.ts` is diffed while both sides also rewrite a lock file | `workspace.after` via `checkWorkspaceSideEffects` |
+
+Tolerances 11-14 are selected per scenario through `expected.commandOutputComparison`
+and `expected.agentMessageComparison`; a scenario that needs byte-exact output
+simply omits the mode.
+
 ## Comparison modes
 
 `expected.eventSequenceComparison` selects how strictly event sequences are

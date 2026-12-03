@@ -69,6 +69,12 @@ func (r *ThemeScopeResolver) Foreground(scopes ...string) (TerminalColor, bool) 
 		// bat_theme_scopes.go exactly as Rust does; a theme that leaves the
 		// scope unstyled has no foreground to borrow, so the next scope (and
 		// ultimately the caller's fallback) still applies.
+		if colour, ok, known := batThemeMarkupForeground(r.id, scope); known {
+			if ok {
+				return colour, true
+			}
+			continue
+		}
 		if colour, ok, known := batThemeRawInlineForeground(r.id, scope); known {
 			if ok {
 				return colour, true

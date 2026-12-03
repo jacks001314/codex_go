@@ -581,7 +581,7 @@ func TestRuntimeAgentControllerV2InterruptMissingTargetReturnsError(t *testing.T
 		t.Fatal("runtime agent controller does not implement V2ToolController")
 	}
 	result, err := controller.InterruptAgent(context.Background(), &agent.InterruptAgentArgs{Target: "missing"})
-	if err == nil || !strings.Contains(err.Error(), "agent missing not found") {
+	if err == nil || !strings.Contains(err.Error(), "live agent path `/root/missing` not found") {
 		t.Fatalf("InterruptAgent() result=%#v error=%v", result, err)
 	}
 }

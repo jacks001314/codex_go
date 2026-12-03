@@ -6,13 +6,19 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gofrs/flock"
 )
 
 const writerLockDir = "thread-writer-locks"
+
+// writerLockCoordinationFile is Rust's COORDINATION_LOCK_FILE. The stale-lock
+// sweep must never treat the home coordination lock as a thread lock.
+const writerLockCoordinationFile = ".coordination.lock"
 
 // Rust #57360: contention on the coordination lock must not block writer
 // cleanup indefinitely, so acquisition retries and then reports a timeout.
@@ -42,13 +48,28 @@ type PublicationLock struct {
 type writerLockCoordinator struct {
 	directory    string
 	coordination *flock.Flock
+	// cleanup records whether the once-per-coordinator stale-lock sweep ran,
+	// mirroring Rust's cleanup_attempted flag.
+	cleanup atomic.Bool
+}
+
+// writerLockRoot mirrors Rust's WriterLockCoordinator::new(codex_home): thread
+// locks live beside the sessions directory in <codex_home>/thread-writer-locks,
+// not inside it. Custom store roots keep their historical layout so isolated
+// stores (including tests) do not share one lock namespace through the parent
+// directory.
+func writerLockRoot(storeRoot string) string {
+	if filepath.Base(storeRoot) == "sessions" {
+		return filepath.Dir(storeRoot)
+	}
+	return storeRoot
 }
 
 func newWriterLockCoordinator(root string) *writerLockCoordinator {
-	directory := filepath.Join(root, writerLockDir)
+	directory := filepath.Join(writerLockRoot(root), writerLockDir)
 	return &writerLockCoordinator{
 		directory:    directory,
-		coordination: flock.New(filepath.Join(directory, ".coordination.lock")),
+		coordination: flock.New(filepath.Join(directory, writerLockCoordinationFile)),
 	}
 }
 
@@ -112,6 +133,10 @@ func (c *writerLockCoordinator) acquire(threadID ThreadID) (*WriterLock, error) 
 	}
 	defer func() { _ = c.coordination.Unlock() }()
 
+	// Rust sweeps orphaned lock files once per coordinator, inside the same
+	// coordination hold that guards writer handoff.
+	c.cleanupStaleLocks()
+
 	path := filepath.Join(c.directory, string(threadID)+".lock")
 	fileLock := flock.New(path)
 	acquired, err := fileLock.TryLock()
@@ -122,6 +147,44 @@ func (c *writerLockCoordinator) acquire(threadID ThreadID) (*WriterLock, error) 
 		return nil, fmt.Errorf("%w: thread %s already has an active writer", ErrConflict, threadID)
 	}
 	return &WriterLock{coordinator: c, path: path, lock: fileLock}, nil
+}
+
+// cleanupStaleLocks mirrors Rust's remove_stale_thread_locks: the first writer to
+// take coordination in this coordinator removes lock files left behind by
+// processes that exited without releasing, so the directory does not grow without
+// bound. Files a live writer still holds are left in place, and unknown names are
+// skipped so the sweep never deletes something it does not own.
+func (c *writerLockCoordinator) cleanupStaleLocks() {
+	if !c.cleanup.CompareAndSwap(false, true) {
+		return
+	}
+	entries, err := os.ReadDir(c.directory)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if name == writerLockCoordinationFile || !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		if err := validateThreadID(ThreadID(strings.TrimSuffix(name, ".lock"))); err != nil {
+			continue
+		}
+		path := filepath.Join(c.directory, name)
+		probe := flock.New(path, flock.SetFlag(os.O_RDWR))
+		locked, lockErr := probe.TryLock()
+		if lockErr != nil || !locked {
+			_ = probe.Close()
+			continue
+		}
+		if err := probe.Close(); err != nil {
+			continue
+		}
+		_ = os.Remove(path)
+	}
 }
 
 func (c *writerLockCoordinator) tryAcquireForPublication(threadID ThreadID) (*PublicationLock, error) {

@@ -93,7 +93,7 @@ func (m *Model) renderExtensionStatusSection() string {
 	for index := range rows {
 		rows[index].Styled = "  " + rows[index].Styled
 	}
-	return m.footerStyle.Render(joinStatusLineRows(rows))
+	return joinStatusLineRows(rows)
 }
 
 // extensionStatusLineContentWidth is the width left for extension content after

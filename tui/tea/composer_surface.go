@@ -27,20 +27,6 @@ func composerSurfaceSGR() (string, bool) {
 	return sgr, true
 }
 
-// composerBorderSGR resolves the gray border Rust uses when a terminal did not
-// report its default palette. ANSI-16 and unknown terminals cannot represent a
-// stable gray without depending on theme-specific system colors, so they keep
-// the terminal defaults just as terminal_palette::best_color returns Reset.
-func composerBorderSGR() (string, bool) {
-	level := codextui.DetectStdoutColorLevel()
-	color := codextui.BestColorForLevel(codextui.RGB{R: 128, G: 128, B: 128}, level)
-	sgr := codextui.SGRForStyle(codextui.StyleSpec{Foreground: color}, level)
-	if sgr == "" {
-		return "", false
-	}
-	return sgr, true
-}
-
 // paintComposerSurface fills every cell of the composer block with the shade,
 // mirroring Rust's `Block::default().style(style).render(composer_rect, buf)`:
 // ratatui paints the block rectangle first and then draws the composer's spans

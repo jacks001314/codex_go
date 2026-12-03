@@ -738,17 +738,27 @@ func publicRemoteResponseForGeneration(response RuntimeResponse, generation uint
 	items := make([]map[string]any, 0, len(response.ContentItems))
 	for _, item := range response.ContentItems {
 		value := map[string]any{"type": item.Type}
-		if item.Text != "" {
+		if item.Type == "input_text" {
+			// Rust's InputText variant carries no skip_serializing_if, so an empty
+			// tool-output text stays on the wire as {"type":"input_text","text":""}.
+			// Omitting the field leaves a payload-less part: the provider answers
+			// the request with HTTP 200 and then closes the stream before
+			// response.completed, so the turn dies for a reason no event explains
+			// (sdktests command-empty-output).
 			value["text"] = item.Text
-		}
-		if item.ImageURL != "" {
-			value["image_url"] = item.ImageURL
-			if item.Detail != nil {
-				value["detail"] = string(*item.Detail)
+		} else {
+			if item.Text != "" {
+				value["text"] = item.Text
 			}
-		}
-		if item.AudioURL != "" {
-			value["audio_url"] = item.AudioURL
+			if item.ImageURL != "" {
+				value["image_url"] = item.ImageURL
+				if item.Detail != nil {
+					value["detail"] = string(*item.Detail)
+				}
+			}
+			if item.AudioURL != "" {
+				value["audio_url"] = item.AudioURL
+			}
 		}
 		items = append(items, value)
 	}

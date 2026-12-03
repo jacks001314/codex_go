@@ -126,6 +126,7 @@ export async function runParity(args: RunArgs): Promise<ParityRunResult> {
             ? path.join(tmpDir, impl, "missing-workspace")
             : workspace,
         authFilesCopied: homeCopy.copied,
+        envOverrides: scenario.env ?? {},
         sandboxStateCopied,
         additionalDirectories,
         missingWorkingDirectory: path.join(tmpDir, impl, "missing-workspace"),
@@ -443,12 +444,18 @@ function buildManifest(
       name: scenario.name,
       variant: `${scenario.name}/${currentPlatformSuite()}`,
       turnCount: scenario.turns.length,
+      // The timeout budget decides whether a run can fail by timing out, so it
+      // belongs with the recording: a verdict produced under a shorter budget
+      // does not describe the scenario as it is declared now.
+      timeoutMs: scenario.timeoutMs,
       turns: scenario.turns.map((turn: any) => ({
         resume: Boolean(turn.resume),
         outputSchema: turn.outputSchema ?? null,
         includeLocalImage: Boolean(turn.includeLocalImage),
+        timeoutMs: turn.timeoutMs ?? null,
       })),
       expected: scenario.expected,
+      envNames: Object.keys(scenario.env ?? {}).sort(),
       workingDirectoryMode: scenario.workingDirectoryMode ?? "fixture",
       abortBeforeRun: Boolean(scenario.abortBeforeRun),
       additionalDirectoryMode: scenario.additionalDirectoryMode ?? "none",

@@ -98,6 +98,20 @@ func TestStatusLineOneRowTruncatesLogicalLineLikeRust(t *testing.T) {
 	}
 }
 
+// TestStatusLineEllipsisKeepsForegroundLikeRust covers Rust's cell painting:
+// the truncation marker belongs to the final path span and keeps its colour.
+func TestStatusLineEllipsisKeepsForegroundLikeRust(t *testing.T) {
+	const pathColor = "\x1b[38;2;170;223;167m"
+	status := pathColor + "D:\\qax\\reagent\\dev\\codex_go\\very-long-workspace" + "\x1b[0m"
+	rows := WrapStyledStatusRows(status, 24, 1)
+	if len(rows) != 1 {
+		t.Fatalf("rows = %#v, want one fitted row", rows)
+	}
+	if !strings.Contains(rows[0], "\u2026\x1b[0m") {
+		t.Fatalf("ellipsis escaped the path foreground: %q", rows[0])
+	}
+}
+
 // TestStatusLineMultiRowBreaksAfterWindowsDriveLikeRust covers Rust's Unicode
 // line opportunity after a drive colon in an owned multi-row status surface.
 func TestStatusLineMultiRowBreaksAfterWindowsDriveLikeRust(t *testing.T) {

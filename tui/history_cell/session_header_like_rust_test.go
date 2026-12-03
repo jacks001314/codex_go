@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"codex_go/tui"
+	"codex_go/utils"
 )
 
 // Rust #49395 (ceea67163f, codex-rs/tui/src/history_cell/session.rs): the
@@ -28,7 +29,7 @@ func TestSessionHeaderOmitsRandomizedGreetingLikeRust(t *testing.T) {
 	header := NewSessionHeader("gpt-5", "high", `D:\repo`, "1.2.3")
 
 	displayLines := header.DisplayLines(80)
-	display := strings.Join(displayLines, "\n")
+	display := utils.StripANSI(strings.Join(displayLines, "\n"))
 	// Rust #48562: every session header uses the compact borderless layout.
 	if !strings.Contains(display, ">_ OpenAI Codex (v1.2.3)") || !strings.Contains(display, `D:\repo`) {
 		t.Fatalf("display header = %q", display)

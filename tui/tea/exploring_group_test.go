@@ -42,14 +42,15 @@ func TestExploringCommandsGroupIntoOneCellLikeRust(t *testing.T) {
 	model.applyItemStarted(startedCommandItem("read-1", "cat README.md"), 0)
 	model.applyItemStarted(startedCommandItem("list-1", "ls src"), 0)
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Read README.md") || !strings.Contains(view, "List src") {
 		t.Fatalf("exploring group should contain both parsed actions:\n%s", view)
 	}
 	if n := strings.Count(view, "Exploring"); n != 1 {
 		t.Fatalf("exploring groups = %d, want 1 (adjacent calls share one cell):\n%s", n, view)
 	}
-	if strings.Contains(view, "Running cat README.md") || strings.Contains(view, "Running ls src") {
+	plain := plainView(view)
+	if strings.Contains(plain, "Running cat README.md") || strings.Contains(plain, "Running ls src") {
 		t.Fatalf("exploring commands leaked the generic running label:\n%s", view)
 	}
 }
@@ -98,7 +99,7 @@ func TestExploringGroupEndsOnNonExploringCommandLikeRust(t *testing.T) {
 	model.applyItemStarted(startedCommandItem("list-1", "ls src"), 0)
 	model.applyItemStarted(startedCommandItem("run-1", "go test ./..."), 0)
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Read README.md") || !strings.Contains(view, "List src") {
 		t.Fatalf("exploring group lost its actions after a later command:\n%s", view)
 	}
@@ -117,7 +118,7 @@ func TestExploringGroupClosesOnCompletionLikeRust(t *testing.T) {
 	model.applyItemCompleted(completedCommandItem("read-1", "cat README.md", "contents\n"))
 	model.applyItemCompleted(completedCommandItem("list-1", "ls src", "src\n"))
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Explored") {
 		t.Fatalf("completed exploring group should render as Explored:\n%s", view)
 	}

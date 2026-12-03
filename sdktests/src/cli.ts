@@ -1,6 +1,7 @@
 import path from "node:path";
 import { compareArtifact } from "./compare.ts";
 import { acquireLiveRunLock } from "./live_lock.ts";
+import { hasScenarioContract, isProtocolAudit, matrixExitCode, runMatrixReport } from "./matrix.ts";
 import { runParity } from "./runner.ts";
 import { currentPlatformSuite } from "./platform/index.ts";
 import { scenarios } from "./scenarios.ts";
@@ -34,7 +35,69 @@ export async function runCLI(runOptions: RunCLIOptions): Promise<number> {
   const options = parseOptions(args);
   const log = runOptions.log ?? console.log;
   if (command === "report") {
+    if (options.all) {
+      const result = runMatrixReport({
+        artifactsRoot: runOptions.artifactsRoot ?? path.join(sdktestsRoot, "artifacts"),
+        latestPerScenario: options.every !== true,
+        scenario: stringOption(options.scenario) ?? null,
+      });
+      const { totals } = result.report;
+      log(
+        `sdktests matrix: ${totals.artifacts} artifacts, ${totals.scenarios} scenarios, ` +
+          `${totals.pass} pass, ${totals.behaviorMismatch} behavior_mismatch, ${totals.infraFailure} infra_failure`,
+      );
+      const { coverage } = result.report;
+      log(
+        `sdktests coverage: ${coverage.approvedRecorded.length} of ` +
+          `${coverage.approved} approved scenarios recorded, ` +
+          `${coverage.missing.length} missing, ${coverage.missingOptIn.length} opt-in missing`,
+      );
+      const { sdkDistStale, rustBaselineStale, evidenceUnknown } = totals;
+      if (sdkDistStale > 0 || rustBaselineStale > 0 || evidenceUnknown > 0) {
+        log(
+          `sdktests warning: ${sdkDistStale} recorded with another SDK dist, ` +
+            `${rustBaselineStale} against another parity baseline, ` +
+            `${evidenceUnknown} without SDK evidence`,
+        );
+      }
+      if (totals.rustBinaryMismatch > 0) {
+        const binaries = result.report.unpinnedRustBinaries
+          .map(
+            (binary) =>
+              `${binary.version ?? "unknown version"} (${countOf(binary.rows)}, ` +
+              `${binary.pinnedVersion ? "rebuild" : "other baseline"})`,
+          )
+          .join(", ");
+        log(
+          `sdktests warning: ${totals.rustBinaryMismatch} ` +
+            `recorded with a Rust binary that is not the pinned one: ${binaries}; ` +
+            `re-record against a local build of the pinned baseline before citing parity`,
+        );
+      }
+      log(result.markdownPath);
+      return matrixExitCode(result.report, {
+        requirePinnedBaseline: options["require-pinned-baseline"] === true,
+      });
+    }
+    if (options.scenario || options.every) {
+      throw new Error("--scenario and --every require report --all");
+    }
     const artifact = path.resolve(stringOption(options.artifact) ?? latestArtifactDir());
+    if (isProtocolAudit(artifact)) {
+      // Protocol audits record JSON-RPC transcripts and write their own
+      // comparison.json; re-comparing one here would overwrite that verdict
+      // with an SDK-comparator one that never applied to it.
+      throw new Error(
+        `${path.basename(artifact)} is a raw app-server protocol audit; ` +
+          "run its own audit script instead of report",
+      );
+    }
+    if (!hasScenarioContract(artifact)) {
+      log(
+        `sdktests warning: ${path.basename(artifact)} has no scenario.expected contract; ` +
+          "the comparison falls back to default expectations",
+      );
+    }
     const result = compareArtifact(artifact);
     log(`sdktests report: ${result.status} (${result.classification})`);
     log(path.join(artifact, "report.md"));
@@ -296,9 +359,19 @@ function signalExitCode(signal: "SIGINT" | "SIGTERM"): number {
   return signal === "SIGINT" ? 130 : 143;
 }
 
+function countOf(count: number): string {
+  return `${count} row${count === 1 ? "" : "s"}`;
+}
+
 function parseOptions(items: string[]): Record<string, string | boolean> {
   const parsed: Record<string, string | boolean> = {};
-  const booleanOptions = new Set(["all", "recover-lock", "fail-fast-infra"]);
+  const booleanOptions = new Set([
+    "all",
+    "every",
+    "recover-lock",
+    "fail-fast-infra",
+    "require-pinned-baseline",
+  ]);
   for (let index = 0; index < items.length; index += 1) {
     const item = items[index];
     if (!item.startsWith("--")) continue;

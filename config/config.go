@@ -1134,6 +1134,13 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 	if err := ValidateTUIPresets(cfg.Values); err != nil {
 		return nil, err
 	}
+	// Rust Config::load resolves features.rollout_budget and fails the load
+	// with the resolver's message, so an enabled section without a positive
+	// allowance or with an out-of-range reminder threshold never reaches a
+	// session as a silently disabled budget.
+	if _, err := cfg.RolloutBudgetConfig(); err != nil {
+		return nil, err
+	}
 	if opts != nil && opts.StrictConfig {
 		if err := validateKnownTopLevelConfigFields(cfg.Values); err != nil {
 			return nil, err
@@ -1961,9 +1968,12 @@ func validateKnownFeatureFieldsAt(value any, prefix string) error {
 		}
 	}
 	if rolloutBudget, ok := features["rollout_budget"].(map[string]any); ok {
-		// Mirrors Rust RolloutBudgetConfigToml (serde deny_unknown_fields).
+		// Mirrors Rust RolloutBudgetConfigToml (serde deny_unknown_fields):
+		// features/src/feature_configs.rs accepts the fractional limit_budget
+		// alias and reminder_at_context_start alongside the integer form.
 		known := map[string]bool{
-			"enabled": true, "enforce_limit": true, "limit_tokens": true, "reminder_at_remaining_tokens": true,
+			"enabled": true, "enforce_limit": true, "limit_tokens": true, "limit_budget": true,
+			"reminder_at_context_start": true, "reminder_at_remaining_tokens": true,
 			"sampling_token_weight": true, "prefill_token_weight": true,
 		}
 		for key := range rolloutBudget {

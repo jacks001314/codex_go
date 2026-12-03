@@ -122,8 +122,7 @@ func (m *Model) shortcutOverlayLines(width int, height int) []string {
 	}
 	width = max(width, 1)
 	level := codextui.DetectStdoutColorLevel()
-	accent := codextui.ForcedColorStyle().
-		Foreground(lipgloss.Color(codextui.ThemeAccentColor(m.activeTUITheme())))
+	accent := accentFooterStyle()
 	heading := lipgloss.NewStyle().Bold(true).Render("Keyboard shortcuts")
 	footer := m.shortcutOverlayFooterLine()
 	guideKey, hasGuideKey := m.shortcutOverlayGuideKeys()
@@ -315,9 +314,7 @@ func (m *Model) shortcutOverlaySiblingRows() int {
 
 // shortcutOverlayFooterLine paints the guide's `/keymap customize` entry point.
 func (m *Model) shortcutOverlayFooterLine() string {
-	accent := codextui.ForcedColorStyle().
-		Foreground(lipgloss.Color(codextui.ThemeAccentColor(m.activeTUITheme())))
-	return accent.Render("/keymap") + m.footerStyle.Render(" customize")
+	return accentFooterStyle().Render("/keymap") + m.footerStyle.Render(" customize")
 }
 
 // handleShortcutOverlayKey mirrors Rust's empty-prompt `?` toggle: the overlay

@@ -11,10 +11,10 @@ import (
 	chatwidget "codex_go/tui/chatwidget"
 )
 
-// Rust c6b00eacb9/9b6a7e3d0e: when the terminal palette is unavailable, the
-// composer stays on the terminal's default background but gains gray top and
-// bottom borders. Replaying thread settings must keep that surface intact.
-func TestThreadSettingsReplayKeepsComposerBordersWithoutPaletteLikeRust(t *testing.T) {
+// Rust leaves the composer unstyled when the terminal palette is unavailable.
+// Replaying thread settings must not add horizontal borders around the empty
+// input block.
+func TestThreadSettingsReplayKeepsBorderlessComposerWithoutPaletteLikeRust(t *testing.T) {
 	restoreColors := codextui.SetDefaultTerminalColorsForTest(nil)
 	defer restoreColors()
 	restoreLevel := codextui.SetStdoutColorLevelForTest(codextui.ColorTrue)
@@ -33,9 +33,14 @@ func TestThreadSettingsReplayKeepsComposerBordersWithoutPaletteLikeRust(t *testi
 	if len(rows) != 3 {
 		t.Fatalf("composer rows = %d, want 3: %#v", len(rows), rows)
 	}
-	border := strings.Repeat("─", model.width)
-	if ansi.Strip(rows[0]) != border || ansi.Strip(rows[2]) != border {
-		t.Fatalf("composer borders = %#v, want %q above and below", rows, border)
+	if got := strings.TrimSpace(ansi.Strip(rows[0])); got != "" {
+		t.Fatalf("top composer padding = %q, want blank", got)
+	}
+	if got := strings.TrimSpace(ansi.Strip(rows[2])); got != "" {
+		t.Fatalf("bottom composer padding = %q, want blank", got)
+	}
+	if got := ansi.Strip(rows[1]); !strings.Contains(got, "» Ask Codex to do anything") {
+		t.Fatalf("composer row = %q, want prompt placeholder", got)
 	}
 	if strings.Contains(rows[1], "48;") {
 		t.Fatalf("composer guessed a background without a terminal palette: %q", rows[1])

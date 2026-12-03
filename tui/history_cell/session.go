@@ -40,7 +40,7 @@ func (c SessionHeaderHistoryCell) DisplayLines(width int) []string {
 	// the compact borderless title/directory layout; the boxed model row is gone.
 	lines := []string{
 		"",
-		"  >_ OpenAI Codex " + c.versionLabel(),
+		c.displayTitleLine(),
 		"     " + c.formatDirectoryLimit(width-5),
 	}
 	if c.YoloMode {
@@ -50,6 +50,32 @@ func (c SessionHeaderHistoryCell) DisplayLines(width int) []string {
 		lines[i] = tui.TruncateWithEllipsis(lines[i], width)
 	}
 	return lines
+}
+
+// displayTitleLine mirrors Rust's `codex_title()`: the `>_` mark carries the
+// shared accent, the product name is bold, and the version is dim.
+func (c SessionHeaderHistoryCell) displayTitleLine() string {
+	level := tui.DetectStdoutColorLevel()
+	var terminalBG *tui.RGB
+	if background, ok := tui.DefaultBackgroundRGB(); ok {
+		terminalBG = &background
+	}
+	accentSGR := tui.SGRForStyleQuiet(tui.StyleSpec{
+		Foreground: tui.AccentColorFor(terminalBG, level),
+	}, level)
+	boldSGR := tui.SGRForStyleQuiet(tui.StyleSpec{Bold: true}, level)
+	dimSGR := tui.SGRForStyleQuiet(tui.StyleSpec{Dim: true}, level)
+	return "  " +
+		styleSessionTitleSegment(">_ ", accentSGR) +
+		styleSessionTitleSegment("OpenAI Codex", boldSGR) +
+		styleSessionTitleSegment(" "+c.versionLabel(), dimSGR)
+}
+
+func styleSessionTitleSegment(text string, sgr string) string {
+	if sgr == "" {
+		return text
+	}
+	return sgr + text + "\x1b[0m"
 }
 
 func (c SessionHeaderHistoryCell) RawLines() []string {

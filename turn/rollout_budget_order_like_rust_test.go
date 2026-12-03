@@ -114,6 +114,11 @@ func TestAgentLoopAbortsBufferedToolsWhenSettlementExhaustsBudgetLikeRust(t *tes
 	if calls.Load() != 0 {
 		t.Fatalf("tool handler calls = %d, want 0", calls.Load())
 	}
+	// Rust TurnWork::accept_response fails the turn after its accepted items
+	// are persisted, so the caller still reports budget reached.
+	if !errors.Is(result.SamplingError, budgetErr) {
+		t.Fatalf("SamplingError = %v, want the budget refusal", result.SamplingError)
+	}
 	if len(result.ToolExecutions) != 1 || !result.ToolExecutions[0].Aborted {
 		t.Fatalf("tool executions = %#v, want one aborted call", result.ToolExecutions)
 	}

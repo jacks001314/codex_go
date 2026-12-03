@@ -2374,7 +2374,9 @@ func (c *runtimeAgentController) resolveTarget(target string) (string, string, e
 	path := runtimeCanonicalAgentPath(c.scopePath, target)
 	threadID, ok := c.registry.AgentIDForPath(agent.AgentPath(path))
 	if !ok {
-		return "", path, fmt.Errorf("agent %s not found", target)
+		// Rust `agent/control/target.rs` resolve_path_reference reports the
+		// resolved path, not the caller-supplied reference.
+		return "", path, fmt.Errorf("live agent path `%s` not found", path)
 	}
 	return threadID, path, nil
 }

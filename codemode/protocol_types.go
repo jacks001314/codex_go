@@ -98,6 +98,35 @@ func InputAudio(audioURL string) ContentItem {
 	return ContentItem{Type: "input_audio", AudioURL: audioURL}
 }
 
+// MarshalJSON mirrors Rust's code-mode protocol, where every content item is a
+// distinct enum variant. `InputText` has no `skip_serializing_if`, so `text` is
+// always on the wire: an empty tool-output text becomes
+// {"type":"input_text","text":""} instead of a payload-less part, which a
+// provider answers with HTTP 200 and a stream closed before response.completed.
+// The image and audio variants carry only their own reference field.
+func (c ContentItem) MarshalJSON() ([]byte, error) {
+	switch c.Type {
+	case "input_text":
+		return json.Marshal(struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}{Type: c.Type, Text: c.Text})
+	case "input_image":
+		return json.Marshal(struct {
+			Type     string       `json:"type"`
+			ImageURL string       `json:"image_url"`
+			Detail   *ImageDetail `json:"detail,omitempty"`
+		}{Type: c.Type, ImageURL: c.ImageURL, Detail: c.Detail})
+	case "input_audio":
+		return json.Marshal(struct {
+			Type     string `json:"type"`
+			AudioURL string `json:"audio_url"`
+		}{Type: c.Type, AudioURL: c.AudioURL})
+	}
+	type wireItem ContentItem
+	return json.Marshal(wireItem(c))
+}
+
 type ExecuteRequest struct {
 	ToolCallID      string                   `json:"tool_call_id"`
 	EnabledTools    []ProtocolToolDefinition `json:"enabled_tools"`

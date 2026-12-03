@@ -461,13 +461,15 @@ func TestToolDispatcherRespondToModelMatchesDeclaredOutputSchema(t *testing.T) {
 	if len(results) != 1 || results[0].Output.Success {
 		t.Fatalf("result = %#v", results)
 	}
+	// Rust `parallel.rs` `failure_response` sends the bare `err.to_string()`
+	// text for every tool failure, including a tool whose spec declares an
+	// output schema: the schema constrains a successful body, never the
+	// model-facing error. sdktests multi-agent-v2-missing-target-recovery
+	// recorded Rust answering interrupt_agent with the unquoted sentence while
+	// Go JSON-quoted it into `"agent ... not found"`.
 	body := results[0].Response.Output.Text()
-	var message string
-	if err := json.Unmarshal([]byte(body), &message); err != nil {
-		t.Fatalf("response output is not valid JSON: %q: %v", body, err)
-	}
-	if message != "agent limit reached" {
-		t.Fatalf("response message = %q", message)
+	if body != "agent limit reached" {
+		t.Fatalf("response message = %q", body)
 	}
 	if results[0].Output.Error != "agent limit reached" {
 		t.Fatalf("diagnostic error = %q", results[0].Output.Error)

@@ -45,7 +45,7 @@ func TestModelBacktrackEscPrimesThenOpensHighlightedPreview(t *testing.T) {
 		t.Fatal("the first Esc must not open the overlay")
 	}
 	// Rust's esc hint renders the compact `esc` label (#46680).
-	if view := model.viewString(); !strings.Contains(view, "esc again to edit previous message") {
+	if view := plainView(model.viewString()); !strings.Contains(view, "esc again to edit previous message") {
 		t.Fatalf("primed footer missing the edit hint:\n%s", view)
 	}
 

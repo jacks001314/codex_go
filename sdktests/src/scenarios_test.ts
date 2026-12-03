@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getScenario } from "./scenarios.ts";
+import { getScenario, scenarios } from "./scenarios.ts";
 
 test("init scenario preserves an existing AGENTS.md with the Rust prompt", () => {
   const scenario = getScenario("init-existing-agents-md");
@@ -164,4 +164,32 @@ test("standalone weather search scenario exercises one web lifecycle without she
   assert.deepEqual(scenario.expected.requiredCompletedItemTypes, ["web_search", "agent_message"]);
   assert.deepEqual(scenario.expected.forbiddenCompletedItemTypes, ["command_execution", "file_change"]);
   assert.equal(scenario.expected.workspaceMutation, "none");
+});
+
+test("authentication failure scenario is opt-in and overrides only a fixture credential", () => {
+  const scenario = getScenario("auth-invalid-key");
+  assert.equal(scenario.optIn, true);
+  assert.deepEqual(Object.keys(scenario.env ?? {}), ["OPENAI_API_KEY"]);
+  assert.match(String(scenario.env?.OPENAI_API_KEY), /invalid/i);
+  assert.equal(scenario.expected.outcome, "failure");
+  assert.equal(scenario.expected.expectedTurns, 0);
+  assert.equal(scenario.expected.workspaceMutation, "none");
+  assert.match(String(scenario.expected.errorPattern), /401/);
+});
+
+test("every scenario env override is a plain uppercase variable with a fixture value", () => {
+  for (const scenario of scenarios) {
+    for (const [name, value] of Object.entries(scenario.env ?? {})) {
+      assert.match(name, /^[A-Z][A-Z0-9_]*$/, `${scenario.name} declares a malformed env name ${name}`);
+      assert.equal(typeof value, "string", `${scenario.name}.${name} must be a string`);
+      assert.ok(value.trim().length > 0, `${scenario.name}.${name} must not be empty`);
+      // A scenario file is committed, so it may only carry fixture values.
+      assert.doesNotMatch(
+        value,
+        /^(sk-(?!invalid)[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,})$/,
+        `${scenario.name}.${name} looks like a real credential`,
+      );
+      assert.equal(scenario.optIn, true, `${scenario.name} sets env and must stay opt-in until it is verified live`);
+    }
+  }
 });

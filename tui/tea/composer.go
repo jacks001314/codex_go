@@ -189,6 +189,16 @@ func (c *ComposerComponent) SetValue(value string) {
 // reverse-video virtual cursor. Rust paints the composer draft on the shaded
 // user-message block with no per-row highlight, and it lets the terminal draw
 // a thin bar instead of coloring the whole character cell under the caret.
+func composerPromptStyle() lipgloss.Style {
+	return lipgloss.NewStyle().Transform(func(prompt string) string {
+		icon, rest, found := strings.Cut(prompt, " ")
+		if !found {
+			return prompt
+		}
+		return "\x1b[1m" + icon + "\x1b[0m " + rest
+	})
+}
+
 func applyComposerTextareaStyles(composer *textarea.Model) {
 	if composer == nil {
 		return
@@ -196,6 +206,10 @@ func applyComposerTextareaStyles(composer *textarea.Model) {
 	styles := composer.Styles()
 	styles.Focused.CursorLine = lipgloss.NewStyle()
 	styles.Blurred.CursorLine = lipgloss.NewStyle()
+	styles.Focused.Prompt = composerPromptStyle()
+	styles.Blurred.Prompt = composerPromptStyle()
+	styles.Focused.Placeholder = lipgloss.NewStyle().Faint(true)
+	styles.Blurred.Placeholder = lipgloss.NewStyle().Faint(true)
 	composer.SetStyles(styles)
 	composer.SetVirtualCursor(false)
 }

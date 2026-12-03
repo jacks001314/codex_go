@@ -2,6 +2,7 @@ package tea
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -28,7 +29,8 @@ func TestAsyncQuestionChoicesRenderMarkdownLikeRust(t *testing.T) {
 	})
 	model.expandAsyncQuestions()
 	view := model.viewString()
-	if !strings.Contains(view, "\x1b[3m") {
+	italicChoice := regexp.MustCompile(`\x1b\[[0-9;]*3mPostgres`)
+	if !italicChoice.MatchString(view) {
 		t.Fatalf("choice lost italic Markdown styling:\n%q", view)
 	}
 	if !strings.Contains(view, "\x1b]8;;https://example.com/docs\x07") {

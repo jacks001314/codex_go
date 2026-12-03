@@ -65,6 +65,71 @@ var batThemeRawInlineForegrounds = map[string]batRawInlineForegrounds{
 	"zenburn":                 {InlineRaw: "#fed6af"},
 }
 
+// batThemeMarkupForegrounds records Markdown prose foregrounds from the
+// Catppuccin bat themes. Their selectors use broad scopes such as
+// `markup.bold`, which Chroma's token approximation does not preserve.
+type batThemeMarkupForegrounds struct {
+	Bold       string
+	Italic     string
+	Link       string
+	Heading    string
+	HeadingOne string
+	HeadingTwo string
+	Quote      string
+	Bullet     string
+}
+
+var batThemeMarkupForegroundTable = map[string]batThemeMarkupForegrounds{
+	"catppuccin-frappe": {
+		Bold: "#e78284", Italic: "#e78284", Link: "#8caaee", Heading: "#e5c890",
+		HeadingOne: "#e78284", HeadingTwo: "#ef9f76", Quote: "#f5c2e7", Bullet: "#81c8be",
+	},
+	"catppuccin-latte": {
+		Bold: "#d20f39", Italic: "#d20f39", Link: "#1e66f5", Heading: "#df8e1d",
+		HeadingOne: "#d20f39", HeadingTwo: "#fe640b", Quote: "#ea76cb", Bullet: "#179299",
+	},
+	"catppuccin-macchiato": {
+		Bold: "#ed8796", Italic: "#ed8796", Link: "#8aadf4", Heading: "#eed49f",
+		HeadingOne: "#ed8796", HeadingTwo: "#f5a97f", Quote: "#f5c2e7", Bullet: "#8bd5ca",
+	},
+	"catppuccin-mocha": {
+		Bold: "#f38ba8", Italic: "#f38ba8", Link: "#89b4fa", Heading: "#f9e2af",
+		HeadingOne: "#f38ba8", HeadingTwo: "#fab387", Quote: "#f5c2e7", Bullet: "#94e2d5",
+	},
+}
+
+func batThemeMarkupForeground(themeID string, scope string) (TerminalColor, bool, bool) {
+	foregrounds, known := batThemeMarkupForegroundTable[themeID]
+	if !known {
+		return TerminalColor{}, false, false
+	}
+	var value string
+	switch scope {
+	case "markup.bold.markdown":
+		value = foregrounds.Bold
+	case "markup.italic.markdown":
+		value = foregrounds.Italic
+	case "markup.underline.link.markdown":
+		value = foregrounds.Link
+	case "markup.heading.markdown":
+		value = foregrounds.Heading
+	case "markup.heading.1.markdown":
+		value = foregrounds.HeadingOne
+	case "markup.heading.2.markdown":
+		value = foregrounds.HeadingTwo
+	case "markup.heading.3.markdown", "markup.heading.4.markdown", "markup.heading.5.markdown", "markup.heading.6.markdown":
+		value = foregrounds.Heading
+	case "markup.quote.markdown":
+		value = foregrounds.Quote
+	case "markup.list.bullet.markdown":
+		value = foregrounds.Bullet
+	default:
+		return TerminalColor{}, false, false
+	}
+	colour, ok := batRawInlineColor(value)
+	return colour, ok, true
+}
+
 // batThemeRawInlineForeground resolves one of the raw-inline scopes for a
 // bundled bat theme. known reports whether the theme is part of the bat bundle,
 // so an unstyled scope stops the search instead of falling back to a Chroma

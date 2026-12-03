@@ -195,7 +195,7 @@ func WrapStyledStatusRows(status string, width int, maxRows int) []string {
 	if maxRows == 1 {
 		line := strings.SplitN(status, "\n", 2)[0]
 		if tui.DisplayWidth(ansi.Strip(line)) > width {
-			line = ansi.Truncate(line, max(width-1, 0), "") + "\u2026"
+			line = ansi.Truncate(line, width, "\u2026")
 		}
 		return []string{line}
 	}
@@ -209,8 +209,7 @@ func WrapStyledStatusRows(status string, width int, maxRows int) []string {
 	if len(rows) > maxRows {
 		rows = rows[:maxRows]
 		last := rows[maxRows-1]
-		trimmed := ansi.Truncate(last, max(width-1, 0), "")
-		rows[maxRows-1] = trimmed + "\u2026"
+		rows[maxRows-1] = ansi.Truncate(last, width, "\u2026")
 	}
 	return rows
 }

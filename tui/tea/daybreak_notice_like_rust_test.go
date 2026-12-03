@@ -28,10 +28,10 @@ func TestDaybreakNoticeFollowsSessionHeaderLikeRust(t *testing.T) {
 	}
 	header := model.State.Messages[0]
 	notice := model.State.Messages[1]
-	if header.Role != codextui.RoleHistory || !strings.Contains(header.Text, ">_") {
+	if header.Role != codextui.RoleHistory || !strings.Contains(plainView(header.Text), ">_") {
 		t.Fatalf("first message is not the session header: %#v", header)
 	}
-	if notice.Role != codextui.RoleHistory || !strings.Contains(notice.Text, chatwidget.DaybreakNewTurnsNotice) {
+	if notice.Role != codextui.RoleHistory || !strings.Contains(plainView(notice.Text), chatwidget.DaybreakNewTurnsNotice) {
 		t.Fatalf("second message is not the Daybreak notice: %#v", notice)
 	}
 	if count := daybreakNoticeCount(model); count != 1 {
@@ -58,8 +58,8 @@ func TestDaybreakNoticeOnNewThreadAndResumeLikeRust(t *testing.T) {
 		Messages: []codextui.Message{{Role: codextui.RoleUser, Text: "replayed"}},
 	})
 	if len(resumed.State.Messages) < 3 ||
-		!strings.Contains(resumed.State.Messages[0].Text, ">_ OpenAI Codex") ||
-		!strings.Contains(resumed.State.Messages[1].Text, chatwidget.DaybreakNewTurnsNotice) ||
+		!strings.Contains(plainView(resumed.State.Messages[0].Text), ">_ OpenAI Codex") ||
+		!strings.Contains(plainView(resumed.State.Messages[1].Text), chatwidget.DaybreakNewTurnsNotice) ||
 		resumed.State.Messages[2].Text != "replayed" {
 		t.Fatalf("resumed messages = %#v", resumed.State.Messages)
 	}
@@ -69,7 +69,7 @@ func daybreakNoticeCount(model *Model) int {
 	count := 0
 	for _, message := range model.State.Messages {
 		if message.Role == codextui.RoleHistory &&
-			strings.Contains(message.Text, chatwidget.DaybreakNewTurnsNotice) {
+			strings.Contains(plainView(message.Text), chatwidget.DaybreakNewTurnsNotice) {
 			count++
 		}
 	}

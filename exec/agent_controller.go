@@ -1316,7 +1316,7 @@ func (c *execAgentController) SendMessage(ctx context.Context, args *agent.SendM
 	task := c.taskLocked(args.Target)
 	if task == nil {
 		s.mu.Unlock()
-		return fmt.Errorf("agent %s not found", args.Target)
+		return fmt.Errorf("live agent path `%s` not found", c.canonicalTarget(args.Target))
 	}
 	if task.status.Kind == agent.AgentMessageStatusShutdown {
 		s.mu.Unlock()
@@ -1391,7 +1391,7 @@ func (c *execAgentController) FollowupTask(ctx context.Context, args *agent.Foll
 	task := c.taskLocked(args.Target)
 	if task == nil {
 		s.mu.Unlock()
-		return fmt.Errorf("agent %s not found", args.Target)
+		return fmt.Errorf("live agent path `%s` not found", c.canonicalTarget(args.Target))
 	}
 	if task.samplingInterrupt.Requested() && task.activeTurnID != "" {
 		interrupt := task.samplingInterrupt
@@ -1493,7 +1493,7 @@ func (c *execAgentController) InterruptAgent(ctx context.Context, args *agent.In
 	task := c.taskLocked(args.Target)
 	if task == nil {
 		s.mu.Unlock()
-		return nil, fmt.Errorf("agent %s not found", strings.TrimSpace(args.Target))
+		return nil, fmt.Errorf("live agent path `%s` not found", c.canonicalTarget(args.Target))
 	}
 	previous := task.status
 	if task.samplingInterrupt.Request() {

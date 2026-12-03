@@ -1121,6 +1121,10 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		if request.CheckWorkBudget != nil {
 			if err := request.CheckWorkBudget(); err != nil {
 				l.abortPendingToolItems(result, toolItems, "aborted before handler start: rollout budget exhausted")
+				// Rust TurnWork::accept_response fails the turn here, after the
+				// accepted items are persisted, so a crossing final response ends
+				// in SessionBudgetExceeded instead of completing.
+				result.SamplingError = err
 				endSamplingRequestSpan()
 				return result, nil
 			}

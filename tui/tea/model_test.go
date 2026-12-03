@@ -1179,7 +1179,7 @@ func TestModelApprovalAllowOnceKeepsCommandLifecycleLikeRust(t *testing.T) {
 		"nested-command", "Write-Output APPROVAL_TOOL_OK", "APPROVAL_TOOL_OK", &exitCode, "completed",
 	))})
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	for _, want := range []string{
 		"You approved codex to run Write-Output APPROVAL_TOOL_OK this time",
 		"Ran Write-Output APPROVAL_TOOL_OK",
@@ -1214,7 +1214,7 @@ func TestModelApprovalAbortBeforeCommandActivitySuppressesFailureLikeRust(t *tes
 	))})
 	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 {
 		t.Fatalf("approval cancellation row missing or duplicated:\n%s", view)
 	}
@@ -1246,7 +1246,7 @@ func TestModelApprovalAbortAfterDeniedCommandReplacesFailureLikeRust(t *testing.
 	})
 	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 {
 		t.Fatalf("approval cancellation row missing or duplicated:\n%s", view)
 	}
@@ -1282,7 +1282,7 @@ func TestModelApprovalAbortNormalizesOuterToolOutputLikeRust(t *testing.T) {
 		},
 	))})
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
 		t.Fatalf("denied outer tool output was not normalized like Rust:\n%s", view)
 	}
@@ -1311,7 +1311,7 @@ func TestModelApprovalAbortIgnoresInvisibleOuterToolStateLikeRust(t *testing.T) 
 		"nested-command", command, "Approval denied before running command.", &exitCode, "failed",
 	))})
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 ||
 		!strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") ||
 		!strings.Contains(view, "(no output)") || strings.Contains(view, "Approval denied before running command.") {
@@ -2368,7 +2368,7 @@ func TestModelStreamsToolInputIntoHistoryCell(t *testing.T) {
 	model.Update(ThreadEventMsg{Event: protocol.ToolCallInputDelta("fc-1", "call-1", `{"cmd":"`)})
 	model.Update(ThreadEventMsg{Event: protocol.ToolCallInputDelta("fc-1", "call-1", `pwd"}`)})
 
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Running pwd") {
 		t.Fatalf("streamed tool input did not update history cell:\n%s", view)
 	}
@@ -2382,19 +2382,19 @@ func TestModelWaitsForActualExecCommandInput(t *testing.T) {
 	model := NewModel(state, Options{Width: 80, Height: 24})
 
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.ToolCallItemWithCallID("fc-1", "call-1", "exec_command", ""))})
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if strings.Contains(view, "Running exec_command") || strings.Contains(view, "Running shell command") {
 		t.Fatalf("empty exec_command input should not render a command cell:\n%s", view)
 	}
 
 	model.Update(ThreadEventMsg{Event: protocol.ToolCallInputDelta("fc-1", "call-1", `{"cmd":"`)})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if strings.Contains(view, "Running exec_command") || strings.Contains(view, "Running shell command") || strings.Contains(view, `Running {"cmd":"`) {
 		t.Fatalf("partial exec_command JSON should not leak as a command:\n%s", view)
 	}
 
 	model.Update(ThreadEventMsg{Event: protocol.ToolCallInputDelta("fc-1", "call-1", `pwd"}`)})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if !strings.Contains(view, "Running pwd") {
 		t.Fatalf("complete exec_command input should render the actual command:\n%s", view)
 	}
@@ -2408,7 +2408,7 @@ func TestModelRendersCommandExecutionLifecycle(t *testing.T) {
 	model := NewModel(state, Options{Width: 80, Height: 24})
 
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem("call-1", "Get-ChildItem test.pdf", "", nil, "in_progress"))})
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Running Get-ChildItem test.pdf") {
 		t.Fatalf("command execution start should show the actual command:\n%s", view)
 	}
@@ -2418,7 +2418,7 @@ func TestModelRendersCommandExecutionLifecycle(t *testing.T) {
 
 	exitCode := 0
 	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem("call-1", "Get-ChildItem test.pdf", "test.pdf\n", &exitCode, "completed"))})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if !strings.Contains(view, "Ran Get-ChildItem test.pdf") || !strings.Contains(view, "test.pdf") {
 		t.Fatalf("command execution completion should update the active cell:\n%s", view)
 	}
@@ -2432,7 +2432,7 @@ func TestModelRendersCommandExecutionLifecycle(t *testing.T) {
 	// of a horizontal rule.
 	durationMS := int64(0)
 	model.Update(TurnCompletedMsg{ThreadID: "thread-1", DurationMS: &durationMS})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if !strings.Contains(view, "Worked for <1s") {
 		t.Fatalf("assistant output after command should use the Rust final-message separator:\n%s", view)
 	}
@@ -2450,7 +2450,7 @@ func TestModelRendersExploringCommandActionsLikeRust(t *testing.T) {
 	model := NewModel(state, Options{Width: 80, Height: 24})
 
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem("call-read", "cat README.md", "", nil, "in_progress"))})
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, "Exploring") || !strings.Contains(view, "Read README.md") {
 		t.Fatalf("read command should render as an exploring cell with the parsed action:\n%s", view)
 	}
@@ -2459,13 +2459,13 @@ func TestModelRendersExploringCommandActionsLikeRust(t *testing.T) {
 	}
 
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem("call-search", "rg TODO src", "", nil, "in_progress"))})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if !strings.Contains(view, "Search TODO in src") {
 		t.Fatalf("search command should render the parsed search action:\n%s", view)
 	}
 
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem("call-run", "go test ./...", "", nil, "in_progress"))})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if !strings.Contains(view, "Running go test ./...") {
 		t.Fatalf("non-exploring command should keep the generic cell:\n%s", view)
 	}
@@ -2491,7 +2491,7 @@ func TestModelRendersMCPToolLifecycleLikeRust(t *testing.T) {
 		nil,
 		"in_progress",
 	))})
-	view := model.viewString()
+	view := plainView(model.viewString())
 	if !strings.Contains(view, `Calling geogebra.geogebra_create_point({"label":"A"})`) {
 		t.Fatalf("MCP start should use the Rust calling cell:\n%s", view)
 	}
@@ -2882,7 +2882,7 @@ func TestModelFailsRunningToolCellsAndClearsUnconfirmedThread(t *testing.T) {
 	if state.Status != "error" {
 		t.Fatalf("Status = %q, want error", state.Status)
 	}
-	view := model.viewString()
+	view := plainView(model.viewString())
 	// Rust #54433: a nonzero exit renders as the neutral `Exited (status N)` label
 	// instead of `Ran <cmd>`, so a failed tool cell must not read as a clean run.
 	for _, want := range []string{"Exited (status 1) pwd", "Error: network boom"} {
@@ -9577,7 +9577,7 @@ func TestModelCompletedCommandsRenderIndividuallyLikeRust(t *testing.T) {
 	model.Update(ThreadEventMsg{Event: protocol.AgentMessageDelta("message-1", "Done")})
 	durationMS := int64(0)
 	model.Update(TurnCompletedMsg{ThreadID: "thread-1", DurationMS: &durationMS})
-	view = model.viewString()
+	view = plainView(model.viewString())
 	if !strings.Contains(view, "Worked for <1s") {
 		t.Fatalf("assistant output after the commands should use the final-message separator:\n%s", view)
 	}

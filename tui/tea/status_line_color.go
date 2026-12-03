@@ -25,7 +25,7 @@ const (
 func statusLineAccentTokenTypes(accent bottompane.StatusLineAccent) []chroma.TokenType {
 	switch accent {
 	case bottompane.StatusLineAccentModel:
-		return []chroma.TokenType{chroma.KeywordType, chroma.NameClass, chroma.NameVariable}
+		return []chroma.TokenType{chroma.NameClass, chroma.NameVariable}
 	case bottompane.StatusLineAccentPath:
 		return []chroma.TokenType{chroma.LiteralString}
 	case bottompane.StatusLineAccentBranch:

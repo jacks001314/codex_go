@@ -1,6 +1,7 @@
 package config
 
 import (
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -193,5 +194,39 @@ func TestMarketplacesSubFieldValidation(t *testing.T) {
 	}
 	if err := validateKnownTopLevelConfigFields(invalid); err == nil || !strings.Contains(err.Error(), "marketplaces.my-market.bogus_field") {
 		t.Fatalf("invalid marketplaces error = %v, want unknown field rejection", err)
+	}
+}
+
+// TestLoadEffectiveStrictConfigAcceptsRustRolloutBudgetKeysLikeRust mirrors
+// Rust's load_config_resolves_rollout_budget: RolloutBudgetConfigToml
+// (features/src/feature_configs.rs) accepts limit_budget and
+// reminder_at_context_start, so strict loading must not reject a config that a
+// Rust client writes.
+func TestLoadEffectiveStrictConfigAcceptsRustRolloutBudgetKeysLikeRust(t *testing.T) {
+	home := t.TempDir()
+	body := "[features.rollout_budget]\nenabled = true\nlimit_budget = 100000.5\n" +
+		"reminder_at_remaining_tokens = [50000, 25000, 10000]\n" +
+		"reminder_at_context_start = false\nsampling_token_weight = 1.0\nprefill_token_weight = 0.1\n"
+	if err := os.WriteFile(ConfigPath(home), []byte(body), 0o600); err != nil {
+		t.Fatalf("WriteFile returned error: %v", err)
+	}
+	cfg, err := LoadEffectiveWithOptions(home, &EffectiveOptions{StrictConfig: true})
+	if err != nil {
+		t.Fatalf("LoadEffectiveWithOptions returned error: %v", err)
+	}
+	got, err := cfg.RolloutBudgetConfig()
+	if err != nil {
+		t.Fatalf("RolloutBudgetConfig() error = %v", err)
+	}
+	want := &RolloutBudgetConfig{
+		EnforceLimit:              true,
+		LimitBudget:               100000.5,
+		ReminderAtContextStart:    false,
+		ReminderAtRemainingTokens: []int64{50000, 25000, 10000},
+		SamplingTokenWeight:       1.0,
+		PrefillTokenWeight:        0.1,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("RolloutBudgetConfig() = %#v, want %#v", got, want)
 	}
 }
