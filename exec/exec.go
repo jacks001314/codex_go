@@ -5135,13 +5135,24 @@ func collabToolCallProtocolItem(execution *turn.ToolExecutionResult, status stri
 	toolName, _ := collabToolNameFromExecution(execution)
 	prompt := collabPromptFromExecution(execution)
 	receiverThreadIDs := collabReceiverThreadIDsFromExecution(execution, status)
+	agentsStates := collabAgentStatesFromExecution(execution, receiverThreadIDs)
+	// Rust #65287: a completed wait reports only the targets it observed and
+	// fails when one of them errored or vanished.
+	if toolName == "wait" && status != "in_progress" {
+		status, receiverThreadIDs = protocol.CollabWaitCallPolicy(status, agentsStates)
+		observed := make(map[string]protocol.CollabAgentState, len(receiverThreadIDs))
+		for _, threadID := range receiverThreadIDs {
+			observed[threadID] = agentsStates[threadID]
+		}
+		agentsStates = observed
+	}
 	return protocol.CollabToolCallItem(
 		firstNonEmpty(execution.Invocation.CallID, "collab-tool-call"),
 		toolName,
 		collabSenderThreadIDFromExecution(execution),
 		receiverThreadIDs,
 		prompt,
-		collabAgentStatesFromExecution(execution, receiverThreadIDs),
+		agentsStates,
 		status,
 	)
 }

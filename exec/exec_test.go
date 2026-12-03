@@ -6652,11 +6652,16 @@ func TestEmitFinalEventsMapsCollabWaitAgentToRustWait(t *testing.T) {
 		t.Fatalf("collab wait completed event missing: %#v", events)
 	}
 	item := events[completedIndex].Item
-	if item.Type != "collab_tool_call" || item.Tool != "wait" || item.Status != "completed" {
+	// Rust #65287: a wait that only found a missing target fails and lists no
+	// completed agent, so the rejected target never reads as one.
+	if item.Type != "collab_tool_call" || item.Tool != "wait" || item.Status != "failed" {
 		t.Fatalf("collab wait item = %#v", item)
 	}
-	if item.AgentsStates == nil || (*item.AgentsStates)["thread-child"].Status != "not_found" {
-		t.Fatalf("collab wait states = %#v", item.AgentsStates)
+	if item.AgentsStates == nil || len(*item.AgentsStates) != 0 {
+		t.Fatalf("collab wait states = %#v, want no observed agent", item.AgentsStates)
+	}
+	if item.ReceiverThreadIDs == nil || len(*item.ReceiverThreadIDs) != 0 {
+		t.Fatalf("collab wait receivers = %#v, want none", item.ReceiverThreadIDs)
 	}
 }
 

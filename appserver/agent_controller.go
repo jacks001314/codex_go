@@ -2289,6 +2289,22 @@ func (r *RuntimeRouter) runtimeAgentIdentity(threadID string) (string, string) {
 	return strings.TrimSpace(rootID), path
 }
 
+// collabTargetOwned reports whether a collaboration target belongs to the same
+// agent session as senderThreadID, matching the ownership check the runtime
+// controller applies before it touches a target (Rust #65287). Item receivers use
+// it so a rejected target is never reported as an agent the turn is waiting on.
+func (r *RuntimeRouter) collabTargetOwned(senderThreadID string) func(string) bool {
+	scope, _ := r.runtimeAgentIdentity(strings.TrimSpace(senderThreadID))
+	scope = strings.TrimSpace(scope)
+	return func(target string) bool {
+		if r == nil || scope == "" {
+			return true
+		}
+		targetScope, _ := r.runtimeAgentIdentity(strings.TrimSpace(target))
+		return strings.TrimSpace(targetScope) == scope
+	}
+}
+
 // generatedChildThreadID mirrors Rust #65359: a local child uses the host's
 // parent-aware generator when one is installed and the child has a parent, and
 // the regular thread ID generator otherwise.

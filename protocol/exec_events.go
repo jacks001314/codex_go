@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -439,6 +440,52 @@ func CollabToolCallItem(id string, collabTool string, senderThreadID string, rec
 		AgentsStates:      &states,
 		Status:            status,
 	}
+}
+
+// CollabWaitCallPolicy reshapes the collected states of a completed wait_agent
+// call like Rust #65287: the call fails when a target errored or is missing, and
+// only the targets the wait actually observed stay in the item, so a rejected
+// target is never listed as a completed agent. The receiver IDs are the sorted
+// keys that remain, which Rust derives from its own retained status map.
+func CollabWaitCallPolicy(status string, states map[string]CollabAgentState) (string, []string) {
+	if !collabStatusKindIs(status, "failed") {
+		for _, state := range states {
+			if collabAgentStatusFailsWait(state.Status) {
+				status = "failed"
+				break
+			}
+		}
+	}
+	receivers := make([]string, 0, len(states))
+	for id, state := range states {
+		if CollabAgentStatusMissing(state.Status) {
+			continue
+		}
+		receivers = append(receivers, id)
+	}
+	sort.Strings(receivers)
+	return status, receivers
+}
+
+// CollabAgentStatusMissing reports whether a collab agent status names a target
+// the wait never observed (Rust `CollabAgentStatus::NotFound`), so a wait row
+// keeps it out of the completed agent list.
+func CollabAgentStatusMissing(status string) bool {
+	return collabStatusKindIs(status, "notfound")
+}
+
+// collabAgentStatusFailsWait mirrors Rust's `wait_tool_call_status`, which fails
+// the call when any collected target errored or was missing.
+func collabAgentStatusFailsWait(status string) bool {
+	return collabStatusKindIs(status, "errored") || CollabAgentStatusMissing(status)
+}
+
+// collabStatusKindIs compares collab statuses ignoring case and separators, so
+// the app server's camelCase vocabulary and the exec/SDK shape agree.
+func collabStatusKindIs(status string, kind string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(status))
+	normalized = strings.NewReplacer("_", "", "-", "").Replace(normalized)
+	return normalized == kind
 }
 
 func SubAgentActivityItem(id string, kind string, agentThreadID string, agentPath string) ThreadItem {

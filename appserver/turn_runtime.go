@@ -3363,7 +3363,7 @@ func (r *RuntimeRouter) runtimeToolStartedNotifier(threadID string, turnID strin
 		// Rust brackets every MCP tool call with the `mcp.tools.call` span, so the
 		// trace-safe records the call emits attach to it.
 		r.startMCPToolCallSpan(ctx, invocation, threadID, turnID)
-		if item, ok := collaborationStartedThreadItem(invocation, threadID, turnID, startedAt); ok {
+		if item, ok := collaborationStartedThreadItem(invocation, threadID, turnID, startedAt, r.collabTargetOwned(threadID)); ok {
 			r.notify(NotificationItemStarted, &ItemStartedNotification{
 				Item: threadItemPayload(item), ThreadID: threadID, TurnID: turnID, StartedAtMS: startedAt.UTC().UnixMilli(),
 			})
@@ -3565,7 +3565,7 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 	}
 }
 
-func collaborationStartedThreadItem(invocation *tool.Invocation, senderThreadID string, turnID string, startedAt time.Time) (ThreadItem, bool) {
+func collaborationStartedThreadItem(invocation *tool.Invocation, senderThreadID string, turnID string, startedAt time.Time, targetOwned func(string) bool) (ThreadItem, bool) {
 	if invocation == nil || !appCollaborationToolName(invocation.ToolName) {
 		return ThreadItem{}, false
 	}
@@ -3578,7 +3578,13 @@ func collaborationStartedThreadItem(invocation *tool.Invocation, senderThreadID 
 	if !ok {
 		return ThreadItem{}, false
 	}
-	return appCollabAgentThreadItem(invocation, nil, senderThreadID, turnID, string(CollabAgentToolCallInProgress), toolKind, startedAt), true
+	// Rust #65287: a wait only names the targets it was authorized to observe, so
+	// a rejected target never inflates the "waiting for N agents" row.
+	var owned func(string) bool
+	if toolKind == CollabAgentToolWait && !versionV2 {
+		owned = targetOwned
+	}
+	return appCollabAgentThreadItem(invocation, nil, senderThreadID, turnID, string(CollabAgentToolCallInProgress), toolKind, startedAt, owned), true
 }
 
 func collaborationCompletedThreadItem(execution *turn.ToolExecutionResult, senderThreadID string, turnID string) (ThreadItem, bool) {
@@ -3605,7 +3611,7 @@ func collaborationCompletedThreadItem(execution *turn.ToolExecutionResult, sende
 		(toolKind == CollabAgentToolCloseAgent && appCollabCloseStatusFails(execution.Output)) {
 		status = string(CollabAgentToolCallFailed)
 	}
-	return appCollabAgentThreadItem(execution.Invocation, execution.Output, senderThreadID, turnID, status, toolKind, execution.FinishedAt), true
+	return appCollabAgentThreadItem(execution.Invocation, execution.Output, senderThreadID, turnID, status, toolKind, execution.FinishedAt, nil), true
 }
 
 func appCollaborationToolName(name tool.ToolName) bool {
@@ -3630,7 +3636,7 @@ func appCollabToolKind(name string) (CollabAgentTool, bool) {
 	}
 }
 
-func appCollabAgentThreadItem(invocation *tool.Invocation, output *tool.Output, senderThreadID string, turnID string, status string, kind CollabAgentTool, at time.Time) ThreadItem {
+func appCollabAgentThreadItem(invocation *tool.Invocation, output *tool.Output, senderThreadID string, turnID string, status string, kind CollabAgentTool, at time.Time, owned func(string) bool) ThreadItem {
 	if at.IsZero() {
 		at = time.Now().UTC()
 	}
@@ -3661,6 +3667,34 @@ func appCollabAgentThreadItem(invocation *tool.Invocation, output *tool.Output, 
 			}
 		}
 	}
+	if kind == CollabAgentToolWait {
+		if output == nil {
+			if owned != nil {
+				kept := make([]string, 0, len(receivers))
+				for _, receiver := range receivers {
+					if owned(receiver) {
+						kept = append(kept, receiver)
+					}
+				}
+				receivers = kept
+			}
+		} else {
+			// Rust #65287: a completed wait reports only the targets it observed and
+			// fails when one of them errored or vanished.
+			typed := make(map[string]protocol.CollabAgentState, len(states))
+			for id, state := range states {
+				if typedState, ok := state.(map[string]any); ok {
+					typed[id] = appCollabTypedAgentState(typedState)
+				}
+			}
+			status, receivers = protocol.CollabWaitCallPolicy(status, typed)
+			observed := make(map[string]any, len(receivers))
+			for _, id := range receivers {
+				observed[id] = states[id]
+			}
+			states = observed
+		}
+	}
 	data := map[string]any{
 		"tool": string(kind), "status": status, "senderThreadId": senderThreadID,
 		"receiverThreadIds": receivers, "agentsStates": states,
@@ -3669,6 +3703,16 @@ func appCollabAgentThreadItem(invocation *tool.Invocation, output *tool.Output, 
 		data["prompt"] = prompt
 	}
 	return ThreadItem{ID: firstNonEmpty(invocation.CallID, "collab-"+safeIdentifier(turnID)), Type: "collabAgentToolCall", TurnID: turnID, CreatedAt: at.UTC().UnixMilli(), Data: data}
+}
+
+// appCollabTypedAgentState converts an item state into the protocol shape the
+// shared wait policy reads.
+func appCollabTypedAgentState(state map[string]any) protocol.CollabAgentState {
+	typed := protocol.CollabAgentState{Status: strings.TrimSpace(stringFromAny(state["status"]))}
+	if message := strings.TrimSpace(stringFromAny(state["message"])); message != "" {
+		typed.Message = &message
+	}
+	return typed
 }
 
 func appCollabReceiverThreadIDs(args map[string]any, output *tool.Output) []string {

@@ -76,7 +76,12 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 			break
 		}
 		if completed {
+			// Rust #65287: a wait that reported an errored or missing target says
+			// so in the title instead of looking like a clean completion.
 			line = "• Finished waiting"
+			if collabWaitCallFailed(item.Status) {
+				line = "• Finished waiting with an error"
+			}
 		} else if len(receivers) == 1 {
 			line = "• Waiting for " + label
 		} else if len(receivers) > 1 {
@@ -105,6 +110,11 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 		}
 		keys := make([]string, 0, len(states))
 		for key := range states {
+			// Rust #65287: a target the wait never observed is not an agent that
+			// completed, so it stays out of the completed list.
+			if protocol.CollabAgentStatusMissing(states[key].Status) {
+				continue
+			}
 			keys = append(keys, key)
 		}
 		sort.Strings(keys)
@@ -142,6 +152,13 @@ func NewSubAgentActivity(kind string, agentPath string) (PlainHistoryCell, bool)
 		return PlainHistoryCell{}, false
 	}
 	return NewPlainHistoryCell([]string{line}), true
+}
+
+// collabWaitCallFailed reports whether a completed wait call failed, using the
+// same separator-insensitive comparison the wait titles apply.
+func collabWaitCallFailed(status string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(status), "_", ""))
+	return normalized == "failed"
 }
 
 // collabAgentLabel prefers the resolved subagent nickname and falls back to the

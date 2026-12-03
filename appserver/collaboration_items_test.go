@@ -83,7 +83,7 @@ func TestAppCollaborationPresentationNormalizesTypedV1Results(t *testing.T) {
 		Payload: tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"prompt":"inspect"}`},
 	}, &tool.Output{Success: true, Data: map[string]any{
 		"result": &agent.SpawnAgentResult{AgentID: "child-thread"},
-	}}, "root-thread", "turn-v1", string(CollabAgentToolCallCompleted), CollabAgentToolSpawnAgent, now)
+	}}, "root-thread", "turn-v1", string(CollabAgentToolCallCompleted), CollabAgentToolSpawnAgent, now, nil)
 	receivers, ok := spawn.Data["receiverThreadIds"].([]string)
 	if !ok || len(receivers) != 1 || receivers[0] != "child-thread" {
 		t.Fatalf("typed spawn receiverThreadIds = %#v", spawn.Data["receiverThreadIds"])
@@ -96,7 +96,7 @@ func TestAppCollaborationPresentationNormalizesTypedV1Results(t *testing.T) {
 		"result": &agent.WaitAgentResult{Status: map[string]agent.AgentMessageStatus{
 			"child-thread": {Kind: agent.AgentMessageStatusCompleted, Message: "done"},
 		}},
-	}}, "root-thread", "turn-v1", string(CollabAgentToolCallCompleted), CollabAgentToolWait, now)
+	}}, "root-thread", "turn-v1", string(CollabAgentToolCallCompleted), CollabAgentToolWait, now, nil)
 	states, ok := wait.Data["agentsStates"].(map[string]any)
 	if !ok {
 		t.Fatalf("typed wait agentsStates = %#v", wait.Data["agentsStates"])
