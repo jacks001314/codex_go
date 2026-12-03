@@ -363,6 +363,8 @@ type Span struct {
 	endedAt       time.Time
 	attributes    []MetricTagValue
 	events        []OTLPSpanEvent
+	// links are the other-trace spans this span points at (Rust #65315).
+	links []SpanLink
 	// threadID is the ThreadIDAttribute value the span was started with, empty
 	// for spans that do not belong to a thread session.
 	threadID string
@@ -447,7 +449,28 @@ func (s *Span) EndAt(endedAt time.Time) {
 		StatusMessage:     s.statusMessage,
 		TraceState:        s.TraceState,
 		Events:            append([]OTLPSpanEvent(nil), s.events...),
+		Links:             append([]SpanLink(nil), s.links...),
 	})
+}
+
+// AddLink records a link to another trace's span without changing this span's
+// parent, mirroring Rust's `SpanLink::add_to` (`span.add_link(context)`). Links
+// on a non-recording span are dropped like its events.
+func (s *Span) AddLink(link SpanLink) {
+	if s == nil || s.client == nil || !s.client.Enabled() || !s.sampled {
+		return
+	}
+	link.TraceID = strings.TrimSpace(link.TraceID)
+	link.SpanID = strings.TrimSpace(link.SpanID)
+	if link.TraceID == "" || link.SpanID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ended {
+		return
+	}
+	s.links = append(s.links, SpanLink{TraceID: link.TraceID, SpanID: link.SpanID, TraceState: strings.TrimSpace(link.TraceState)})
 }
 
 // AddEvent records one event on the span, the way a `tracing` event inside a

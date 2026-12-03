@@ -11088,6 +11088,14 @@ func (r *RuntimeRouter) handleTurnSteer(request *Request) (*turn.TurnSteerRespon
 		return nil, turnSteerRuntimeError(err)
 	}
 	acceptedTurnID = response.TurnID
+	// Rust #65315: an accepted steer links the request's input span to the span of
+	// the turn it updates, so a steer that arrives in its own trace still points at
+	// that turn. Go traces a thread's turns under the thread's live `session_loop`
+	// span, so it is the link target here; an initial submission and a rejected or
+	// stale steer add no link.
+	if link, ok := telemetry.CaptureSpanLink(r.threadSessionSpan(params.ThreadID)); ok {
+		inputSpan.AddLink(link)
+	}
 	r.noteAcceptedTurnDictation(params.ThreadID, response.TurnID, params.UsedDictation)
 	// Rust reports the steered user input like a turn start
 	// (SessionTelemetry::user_prompt).
