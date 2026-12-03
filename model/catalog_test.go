@@ -2485,3 +2485,41 @@ func TestFallbackCatalogCarriesModelsJSONFieldValues(t *testing.T) {
 		t.Fatalf("codex-auto-review use_responses_lite = false, want true (models.json @ b17c74cfd5)")
 	}
 }
+
+// send_message_to_user_async reads its own catalog entry, while the legacy
+// send_user_message_async key keeps configuring request_user_input_async
+// (Rust #65401).
+func TestModelMessagesSendMessageToUserAsyncCatalogEntryLikeRust(t *testing.T) {
+	var messages ModelMessages
+	document := "{\"tools\":{\"send_message_to_user_async\":{\"description\":\"Free-form catalog text.\",\"parameters\":\"{\\\"type\\\":\\\"object\\\"}\"}}}"
+	if err := json.Unmarshal([]byte(document), &messages); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if got := messages.SendMessageToUserAsyncDescription(); got == nil || *got != "Free-form catalog text." {
+		t.Fatalf("description = %#v", got)
+	}
+	if got := messages.SendMessageToUserAsyncParametersOverride(); got == nil || *got != "{\"type\":\"object\"}" {
+		t.Fatalf("parameters = %#v", got)
+	}
+	// The two entries are independent: the free-form key does not configure
+	// request_user_input_async and vice versa.
+	if got := messages.RequestUserInputAsyncDescription(); got != nil {
+		t.Fatalf("request_user_input_async description = %#v, want nil", got)
+	}
+
+	var legacy ModelMessages
+	if err := json.Unmarshal([]byte("{\"tools\":{\"send_user_message_async\":{\"description\":\"Legacy text.\"}}}"), &legacy); err != nil {
+		t.Fatalf("Unmarshal() error = %v", err)
+	}
+	if got := legacy.SendMessageToUserAsyncDescription(); got != nil {
+		t.Fatalf("free-form description from the legacy key = %#v, want nil", got)
+	}
+	if got := legacy.RequestUserInputAsyncDescription(); got == nil || *got != "Legacy text." {
+		t.Fatalf("legacy description = %#v", got)
+	}
+
+	var nilMessages *ModelMessages
+	if nilMessages.SendMessageToUserAsyncDescription() != nil || nilMessages.SendMessageToUserAsyncParametersOverride() != nil {
+		t.Fatal("nil messages must resolve to nil overrides")
+	}
+}

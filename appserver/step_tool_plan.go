@@ -173,7 +173,8 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 	options.FunctionDescriptionPrefixes = nil
 	options.ModelToolMessages = nil
 	options.IndirectDescriptionPrefixes = nil
-	options.SendUserMessageAsyncDescription = nil
+	options.SendMessageToUserAsyncDescription = nil
+	options.SendMessageToUserAsyncParameters = nil
 	options.RequestUserInputAsyncDescription = nil
 	options.RequestUserInputAsyncParameters = nil
 	options.MCPResourceMessages = nil
@@ -184,8 +185,9 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 		if messages := info.ModelMessages; messages != nil {
 			options.ModelConfirmationPolicies = messages.ConfirmationPolicies
 			if modelTools := messages.Tools; modelTools != nil {
-				if modelTools.SendUserMessageAsync != nil {
-					options.SendUserMessageAsyncDescription = modelTools.SendUserMessageAsync.Description
+				if modelTools.SendMessageToUserAsync != nil {
+					options.SendMessageToUserAsyncDescription = modelTools.SendMessageToUserAsync.Description
+					options.SendMessageToUserAsyncParameters = modelTools.SendMessageToUserAsync.Parameters
 				}
 				options.FunctionDescriptionPrefixes = modelTools.FunctionsNamespaceFunctionsDescriptionPrefixes
 				options.ModelToolMessages = modelTools

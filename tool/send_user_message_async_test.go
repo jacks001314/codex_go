@@ -106,6 +106,20 @@ func TestSendMessageToUserAsyncHandlerRegistersFreeformName(t *testing.T) {
 	if spec.Description != defaultSendMessageToUserAsyncDescription {
 		t.Fatalf("free-form description = %q", spec.Description)
 	}
+	props, ok := spec.InputSchema["properties"].(map[string]any)
+	if !ok {
+		t.Fatalf("free-form input schema properties = %#v", spec.InputSchema["properties"])
+	}
+	message, ok := props["message"].(map[string]any)
+	if !ok {
+		t.Fatalf("free-form input schema message = %#v", props["message"])
+	}
+	// Rust #65401 keeps this bundled text when the catalog supplies no schema
+	// override: the freeform tool asks for a question or an update, unlike the
+	// legacy question-only tool.
+	if got := message["description"]; got != "The concise question or update to send to the user." {
+		t.Fatalf("free-form message description = %q", got)
+	}
 	output, err := handler.Execute(context.Background(), &Invocation{
 		ToolName: PlainName(DefaultSendMessageToUserAsyncToolName),
 		Payload:  Payload{Kind: PayloadFunction, Arguments: `{"message":"  blocker found  "}`},
@@ -118,5 +132,44 @@ func TestSendMessageToUserAsyncHandlerRegistersFreeformName(t *testing.T) {
 	}
 	if !strings.Contains(output.Body, `"accepted":true`) {
 		t.Fatalf("output body = %q, want accepted", output.Body)
+	}
+}
+
+// Rust #65401: the free-form send_message_to_user_async tool reads its
+// description and parameter schema from the model catalog, keeping the built-in
+// description when no override is supplied and the bundled schema when the
+// override is missing or invalid.
+func TestSendMessageToUserAsyncHandlerCatalogOverridesLikeRust(t *testing.T) {
+	freeform := &SendUserMessageAsyncHandler{ToolName: DefaultSendMessageToUserAsyncToolName}
+	if got := freeform.Spec().Description; got != defaultSendMessageToUserAsyncDescription {
+		t.Fatalf("default description = %q", got)
+	}
+	if _, ok := freeform.Spec().InputSchema["properties"].(map[string]any)["message"]; !ok {
+		t.Fatalf("bundled schema = %#v", freeform.Spec().InputSchema)
+	}
+
+	description := "Catalog description."
+	schema := "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"],\"additionalProperties\":false}"
+	override := &SendUserMessageAsyncHandler{ToolName: DefaultSendMessageToUserAsyncToolName, Description: &description, Parameters: &schema}
+	spec := override.Spec()
+	if spec.Description != description {
+		t.Fatalf("override description = %q, want %q", spec.Description, description)
+	}
+	props, ok := spec.InputSchema["properties"].(map[string]any)
+	if !ok || props["text"] == nil {
+		t.Fatalf("override schema = %#v", spec.InputSchema)
+	}
+
+	// An explicit empty description is kept while an invalid schema falls back to
+	// the bundled parameters.
+	empty := ""
+	invalid := "{not json"
+	fallback := &SendUserMessageAsyncHandler{ToolName: DefaultSendMessageToUserAsyncToolName, Description: &empty, Parameters: &invalid}
+	fallbackSpec := fallback.Spec()
+	if fallbackSpec.Description != "" {
+		t.Fatalf("empty description = %q, want empty", fallbackSpec.Description)
+	}
+	if _, ok := fallbackSpec.InputSchema["properties"].(map[string]any)["message"]; !ok {
+		t.Fatalf("invalid schema did not fall back: %#v", fallbackSpec.InputSchema)
 	}
 }

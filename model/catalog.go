@@ -444,6 +444,9 @@ type ToolMessages struct {
 	// (Rust #56313).
 	ContextManagement    *ContextManagementToolMessages `json:"context_management,omitempty"`
 	SendUserMessageAsync *ToolMessage                   `json:"send_user_message_async,omitempty"`
+	// SendMessageToUserAsync carries the free-form async message tool description
+	// and parameter schema override (Rust #65401).
+	SendMessageToUserAsync *ToolMessage `json:"send_message_to_user_async,omitempty"`
 	// IndirectDescriptionPrefixes adds model-owned guidance to namespace
 	// documentation in Code Mode prompts, ALL_TOOLS, and tool search results
 	// without altering direct tool specifications (Rust #47642).
@@ -718,6 +721,26 @@ func (m *ModelMessages) RequestUserInputAsyncParametersOverride() *string {
 		return nil
 	}
 	return m.Tools.SendUserMessageAsync.Parameters
+}
+
+// SendMessageToUserAsyncDescription returns the catalog description for the
+// free-form send_message_to_user_async tool (Rust #65401). A non-nil value
+// replaces the built-in description, including an empty string; nil keeps it.
+func (m *ModelMessages) SendMessageToUserAsyncDescription() *string {
+	if m == nil || m.Tools == nil || m.Tools.SendMessageToUserAsync == nil {
+		return nil
+	}
+	return m.Tools.SendMessageToUserAsync.Description
+}
+
+// SendMessageToUserAsyncParametersOverride returns the catalog JSON Schema
+// string for send_message_to_user_async, or nil to keep the bundled schema.
+// Parsing belongs to the tool consumer (Rust #65401).
+func (m *ModelMessages) SendMessageToUserAsyncParametersOverride() *string {
+	if m == nil || m.Tools == nil || m.Tools.SendMessageToUserAsync == nil {
+		return nil
+	}
+	return m.Tools.SendMessageToUserAsync.Parameters
 }
 
 func (m *ModelMessages) UnmarshalJSON(data []byte) error {
@@ -2768,6 +2791,7 @@ func cloneModelInfo(in ModelInfo) ModelInfo {
 		if messages.Tools != nil {
 			tools := *messages.Tools
 			tools.SendUserMessageAsync = cloneToolMessage(tools.SendUserMessageAsync)
+			tools.SendMessageToUserAsync = cloneToolMessage(tools.SendMessageToUserAsync)
 			tools.IndirectDescriptionPrefixes = cloneIndirectDescriptionPrefixes(tools.IndirectDescriptionPrefixes)
 			if tools.IncrementalTools != nil {
 				incremental := *tools.IncrementalTools

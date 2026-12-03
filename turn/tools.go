@@ -268,10 +268,13 @@ type ToolRegistryOptions struct {
 	// SendUserMessageAsync, when set, emits an asynchronous user-visible
 	// agent message for the send_user_message_async tool (#39319).
 	SendUserMessageAsync func(message string)
-	// SendUserMessageAsyncDescription, when set, overrides the built-in
-	// description of the send_user_message_async tool with the model-catalog
-	// value (#41461). A non-nil pointer to an empty string keeps it empty.
-	SendUserMessageAsyncDescription *string
+	// SendMessageToUserAsyncDescription/Parameters carry the model catalog
+	// send_message_to_user_async entry into the free-form async message tool
+	// (Rust #65401). A non-nil description - including an empty string -
+	// replaces the built-in one; a missing or invalid schema keeps the bundled
+	// parameters.
+	SendMessageToUserAsyncDescription *string
+	SendMessageToUserAsyncParameters  *string
 	// RequestUserInputAsyncDescription/Parameters carry the model catalog's
 	// `send_user_message_async` entry into the request_user_input_async schema
 	// (Rust #47773).
@@ -603,7 +606,10 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 				}
 			}
 			if supported == tool.DefaultSendMessageToUserAsyncToolName {
-				if err := registry.Register(tool.NewSendMessageToUserAsyncHandler(options.SendUserMessageAsync)); err != nil {
+				handler := tool.NewSendMessageToUserAsyncHandler(options.SendUserMessageAsync)
+				handler.Description = options.SendMessageToUserAsyncDescription
+				handler.Parameters = options.SendMessageToUserAsyncParameters
+				if err := registry.Register(handler); err != nil {
 					return nil, err
 				}
 			}

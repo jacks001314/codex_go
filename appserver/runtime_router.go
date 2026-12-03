@@ -19888,8 +19888,9 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		if turnModelInfo.ModelMessages != nil {
 			options.ModelConfirmationPolicies = turnModelInfo.ModelMessages.ConfirmationPolicies
 			if tools := turnModelInfo.ModelMessages.Tools; tools != nil {
-				if tools.SendUserMessageAsync != nil {
-					options.SendUserMessageAsyncDescription = tools.SendUserMessageAsync.Description
+				if tools.SendMessageToUserAsync != nil {
+					options.SendMessageToUserAsyncDescription = tools.SendMessageToUserAsync.Description
+					options.SendMessageToUserAsyncParameters = tools.SendMessageToUserAsync.Parameters
 				}
 				options.FunctionDescriptionPrefixes = tools.FunctionsNamespaceFunctionsDescriptionPrefixes
 				options.ModelToolMessages = tools
