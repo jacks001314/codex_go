@@ -33,6 +33,7 @@ import (
 	"codex_go/eventmap"
 	"codex_go/network"
 	"codex_go/protocol"
+	"codex_go/runtimeauth"
 	"codex_go/utils"
 
 	"github.com/coder/websocket"
@@ -3254,7 +3255,59 @@ func (r *ResponsesAgentRunner) newResponsesHTTPRequestWithToolResults(ctx contex
 			return nil, err
 		}
 	}
+	// Rust #65183: an authenticated Responses request to a trusted OpenAI
+	// endpoint also carries the persisted installation ID as a header. The value
+	// is already sent in client_metadata; unauthenticated requests and
+	// third-party endpoints omit the header.
+	if responsesAuthHeaderAttached(httpRequest.Header) {
+		addResponsesInstallationIDHeader(
+			httpRequest.Header,
+			httpRequest.URL.String(),
+			apiRequest.ClientMetadata[codexapi.ClientCodexInstallationIDHeader],
+		)
+	}
 	return httpRequest, nil
+}
+
+// responsesAuthHeaderAttached reports whether the request carries a credential
+// header, the Go counterpart of Rust's `auth_header_attached` signal.
+func responsesAuthHeaderAttached(headers http.Header) bool {
+	if headers == nil {
+		return false
+	}
+	return strings.TrimSpace(headers.Get("Authorization")) != "" ||
+		strings.TrimSpace(headers.Get(runtimeauth.AssertionHeader)) != ""
+}
+
+// addResponsesInstallationIDHeader ports Rust #65183's
+// add_responses_installation_id: only a trusted OpenAI destination receives the
+// value, and only when it is a usable header value.
+func addResponsesInstallationIDHeader(headers http.Header, destination string, installationID string) {
+	if headers == nil {
+		return
+	}
+	installationID = strings.TrimSpace(installationID)
+	if installationID == "" || !validHTTPHeaderValue(installationID) {
+		return
+	}
+	if !responsesInstallationIDDestinationTrusted(destination) {
+		return
+	}
+	headers.Set(codexapi.ClientCodexInstallationIDHeader, installationID)
+}
+
+// responsesInstallationIDDestinationTrusted mirrors Rust's trusted-destination
+// check: a WebSocket URL is judged as its https equivalent, and a fragment
+// disqualifies the URL because it changes where the request resolves.
+func responsesInstallationIDDestinationTrusted(destination string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(destination))
+	if err != nil || parsed.Fragment != "" {
+		return false
+	}
+	if strings.EqualFold(parsed.Scheme, "wss") {
+		parsed.Scheme = "https"
+	}
+	return runtimeauth.IsOpenAIAPIURL(parsed.String())
 }
 
 func (r *ResponsesAgentRunner) responsesRoutingHint(modelID, serviceTier string) string {
