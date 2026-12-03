@@ -213,7 +213,14 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 	}
 	threadID := reservedThreadID
 	if threadID == "" {
-		threadID = newThreadID()
+		// Rust #65359: a host can allocate the child ID from its parent before the
+		// spawn edge is saved; otherwise the regular generator runs.
+		threadID = c.router.generatedChildThreadID(c.parentID)
+	}
+	// Rust #65359: a parent-aware generator can return an ID that is already
+	// running. Reject it so the existing thread and its spawn graph are kept.
+	if c.router.runtimeThreadIsLive(threadID) {
+		return nil, recordRuntimeAgentSpawnFailure(c, ctx, fmt.Errorf("thread %s is already running", threadID), tool.AgentErrorContextChildStartup, forkMode)
 	}
 	now := time.Now().UTC()
 	// Rust #46075: build the child from the invoking step's captured settings.
@@ -2235,6 +2242,30 @@ func (r *RuntimeRouter) runtimeAgentIdentity(threadID string) (string, string) {
 		path = runtimeCanonicalAgentPath("/root", path)
 	}
 	return strings.TrimSpace(rootID), path
+}
+
+// generatedChildThreadID mirrors Rust #65359: a local child uses the host's
+// parent-aware generator when one is installed and the child has a parent, and
+// the regular thread ID generator otherwise.
+func (r *RuntimeRouter) generatedChildThreadID(parentThreadID string) session.ThreadID {
+	if r != nil {
+		parentThreadID = strings.TrimSpace(parentThreadID)
+		if parentThreadID != "" && r.services.ChildThreadIDGenerator != nil {
+			if generated := strings.TrimSpace(r.services.ChildThreadIDGenerator(parentThreadID)); generated != "" {
+				return session.ThreadID(generated)
+			}
+		}
+	}
+	return newThreadID()
+}
+
+// runtimeThreadIsLive reports whether the thread already runs in this server, the
+// collision check Rust #65359 keeps around a host-generated child ID.
+func (r *RuntimeRouter) runtimeThreadIsLive(threadID session.ThreadID) bool {
+	if r == nil || r.threads == nil || strings.TrimSpace(string(threadID)) == "" {
+		return false
+	}
+	return r.threads.HasLiveThread(threadID)
 }
 
 func (r *RuntimeRouter) runtimeAgentRegistry(rootID string) *agent.Registry {

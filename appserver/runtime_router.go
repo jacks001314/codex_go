@@ -100,6 +100,11 @@ type RuntimeServices struct {
 	// UsageAccounting is the embedding host's accounting for completed model
 	// responses (Rust AgentRuntimeServices::Host usage_accounting, #61958).
 	// Nil keeps the native rollout budget.
+	// ChildThreadIDGenerator lets the host allocate a local child agent's thread
+	// ID from its parent's ID before the spawn edge is saved (Rust #65359
+	// ThreadManager::with_child_thread_id_generator). Nil, an empty parent, or an
+	// empty result keeps the regular thread ID generator.
+	ChildThreadIDGenerator func(parentThreadID string) string
 	// ServiceTier is the host-owned session tier provider; nil uses native controller state.
 	ServiceTier AgentServiceTier
 	// ServiceTierTimeout bounds each host read or acceptance wait (default 10s).
