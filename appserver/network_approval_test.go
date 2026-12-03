@@ -775,7 +775,9 @@ func TestDeniedNetworkPolicyMessageLikeRust(t *testing.T) {
 
 func TestManagedNetworkProxyRoutesAllowlistMissThroughAppServerApprovalLikeRust(t *testing.T) {
 	home := t.TempDir()
-	configBody := "approval_policy = \"on-request\"\nsandbox_mode = \"workspace-write\"\n" +
+	// Rust #65236 defaults an eligible OpenAI session to auto_review, so this
+	// end-to-end approval route selects the manual reviewer it is testing.
+	configBody := "approval_policy = \"on-request\"\nsandbox_mode = \"workspace-write\"\napprovals_reviewer = \"user\"\n" +
 		"[features.network_proxy]\n" +
 		"enabled = true\n" +
 		"proxy_url = \"http://127.0.0.1:0\"\n" +
@@ -825,7 +827,10 @@ func TestManagedNetworkProxyRoutesAllowlistMissThroughAppServerApprovalLikeRust(
 func newNetworkApprovalTestRouter(t *testing.T, approvalPolicy string) *RuntimeRouter {
 	t.Helper()
 	home := t.TempDir()
-	configBody := "approval_policy = \"" + approvalPolicy + "\"\nsandbox_mode = \"workspace-write\"\n"
+	// Rust #65236 made the reviewer default to auto_review for an eligible
+	// OpenAI session, so a test that exercises the manual prompt path has to
+	// select the reviewer it is testing instead of relying on the default.
+	configBody := "approval_policy = \"" + approvalPolicy + "\"\nsandbox_mode = \"workspace-write\"\napprovals_reviewer = \"user\"\n"
 	if err := os.WriteFile(config.ConfigPath(home), []byte(configBody), 0o600); err != nil {
 		t.Fatal(err)
 	}

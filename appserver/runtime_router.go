@@ -7298,6 +7298,24 @@ func (r *RuntimeRouter) applyThreadStartOriginator(response *ThreadStartResponse
 	_ = r.runtimeSaveThreadRecord(record)
 }
 
+// effectiveThreadStartApprovalsReviewer resolves the reviewer a starting thread
+// will use (Rust #65236): the explicit selection when the request carries one,
+// otherwise the eligible auto_review default.
+func (r *RuntimeRouter) effectiveThreadStartApprovalsReviewer(cfg *config.Config, params *ThreadStartParams, cwd string, runtimeWorkspaceRoots []string) string {
+	if params == nil {
+		return turnApprovalsReviewerForTurn(cfg, nil)
+	}
+	return turnApprovalsReviewerForTurn(cfg, &turn.TurnStartParams{
+		CWD:                   cwd,
+		Model:                 strings.TrimSpace(params.Model),
+		ApprovalPolicy:        params.ApprovalPolicy,
+		ApprovalsReviewer:     cloneString(params.ApprovalsReviewer),
+		SandboxPolicy:         params.Sandbox,
+		Permissions:           cloneString(params.Permissions),
+		RuntimeWorkspaceRoots: append([]string(nil), runtimeWorkspaceRoots...),
+	})
+}
+
 func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResponse, request *Request) {
 	if r == nil || response == nil || response.Thread == nil || request == nil {
 		return
@@ -7317,11 +7335,14 @@ func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResp
 	reasoningEffort := firstNonEmpty(stringConfigValue(cfg, "model_reasoning_effort"), stringConfigValue(cfg, "modelReasoningEffort"))
 	serviceTier := r.threadStartServiceTier(cfg, &params, modelID)
 	selectedServiceTier := r.threadStartSelectedServiceTier(cfg, &params)
-	response.ApprovalPolicy = params.ApprovalPolicy
-	response.ApprovalsReviewer = cloneString(params.ApprovalsReviewer)
 	response.Sandbox = threadStartResponseSandbox(params.Sandbox)
 	cwd := r.effectiveThreadStartCWD(&params)
 	runtimeWorkspaceRoots := threadRuntimeWorkspaceRoots(cwd, params.RuntimeWorkspaceRoots)
+	response.ApprovalPolicy = params.ApprovalPolicy
+	// Rust #65236: thread/start reports the reviewer the session will use rather
+	// than echoing an unset request, so an eligible OpenAI session reports the
+	// auto_review default.
+	response.ApprovalsReviewer = stringPtrIfNotEmpty(r.effectiveThreadStartApprovalsReviewer(cfg, &params, cwd, runtimeWorkspaceRoots))
 	if modelID != "" {
 		response.Model = modelID
 		response.Thread.Model = stringPtrIfNotEmpty(modelID)

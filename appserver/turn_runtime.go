@@ -10411,12 +10411,18 @@ func turnReasoningSummary(cfg *config.Config, params *turn.TurnStartParams) stri
 
 func autoReviewEnabledForTurn(cfg *config.Config, params *turn.TurnStartParams) *bool {
 	enabled := false
-	policy := turnApprovalPolicyForTurn(cfg, params)
 	reviewer := strings.TrimSpace(turnApprovalsReviewerForTurn(cfg, params))
-	if (policy == sandbox.ApprovalOnRequest || policy == sandbox.ApprovalGranular) && strings.EqualFold(reviewer, string(config.ApprovalsReviewerAutoReview)) {
+	if approvalPolicyRoutesToGuardian(turnApprovalPolicyForTurn(cfg, params)) && strings.EqualFold(reviewer, string(config.ApprovalsReviewerAutoReview)) {
 		enabled = true
 	}
 	return &enabled
+}
+
+// approvalPolicyRoutesToGuardian mirrors Rust's
+// guardian::routes_approval_policy_to_guardian for the auto_review reviewer: only
+// on-request and granular approval policies reach Guardian.
+func approvalPolicyRoutesToGuardian(policy sandbox.AskForApproval) bool {
+	return policy == sandbox.ApprovalOnRequest || policy == sandbox.ApprovalGranular
 }
 
 // turnEnvironmentContextInputItem mirrors Rust's per-turn world-state context.
@@ -10708,6 +10714,12 @@ func turnApprovalsReviewerForTurn(cfg *config.Config, params *turn.TurnStartPara
 				// always use the auto_review reviewer.
 				return string(config.ApprovalsReviewerAutoReview)
 			}
+			// An explicit selection still has to satisfy the managed allow-list.
+			if allowed, ok := requirementApprovalsReviewers(cfg); ok && !approvalsReviewerInList(allowed, value) {
+				if fallback, ok := requirementApprovalsReviewerDefault(cfg); ok {
+					return fallback
+				}
+			}
 			return value
 		}
 	}
@@ -10718,10 +10730,121 @@ func turnApprovalsReviewerForTurn(cfg *config.Config, params *turn.TurnStartPara
 	if autoReviewProtectedModel(cfg, params) {
 		return string(config.ApprovalsReviewerAutoReview)
 	}
-	if value == "" {
-		return "user"
+	if value != "" && !approvalsReviewerIsRequirementDefault(cfg, value) {
+		return value
 	}
-	return value
+	// Rust #65236: an unset reviewer defaults to auto_review for an eligible
+	// OpenAI session. A managed allow-list still decides whether that default
+	// may apply, and otherwise keeps its own default.
+	reviewer := turnDefaultApprovalsReviewer(cfg, params)
+	if allowed, ok := requirementApprovalsReviewers(cfg); ok && !approvalsReviewerInList(allowed, reviewer) {
+		if fallback, ok := requirementApprovalsReviewerDefault(cfg); ok {
+			return fallback
+		}
+	}
+	return reviewer
+}
+
+// turnDefaultApprovalsReviewer mirrors Rust #65236's reviewer default.
+func turnDefaultApprovalsReviewer(cfg *config.Config, params *turn.TurnStartParams) string {
+	if autoReviewDefaultEligible(cfg, params) {
+		return string(config.ApprovalsReviewerAutoReview)
+	}
+	return string(config.ApprovalsReviewerUser)
+}
+
+// autoReviewDefaultEligible reports Rust #65236's eligibility rule: the OpenAI
+// model provider with guardian_approval enabled, effective workspace-write
+// permissions, and an approval policy that routes to Guardian.
+func autoReviewDefaultEligible(cfg *config.Config, params *turn.TurnStartParams) bool {
+	if cfg == nil {
+		return false
+	}
+	providerID := firstNonEmpty(stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
+	if !strings.EqualFold(providerID, model.OpenAIProviderID) {
+		return false
+	}
+	if !features.Enabled(cfg.FeatureSettings(), "guardian_approval") {
+		return false
+	}
+	if !approvalPolicyRoutesToGuardian(turnApprovalPolicyForTurn(cfg, params)) {
+		return false
+	}
+	return turnPermissionsAreWorkspaceWrite(cfg, params)
+}
+
+// turnPermissionsAreWorkspaceWrite reports whether the turn's effective
+// permission profile maps to Rust's SandboxModeRequirement::WorkspaceWrite,
+// which is the permission shape Rust requires before defaulting a session to
+// auto_review.
+func turnPermissionsAreWorkspaceWrite(cfg *config.Config, params *turn.TurnStartParams) bool {
+	cwd := ""
+	if params != nil {
+		cwd = strings.TrimSpace(params.CWD)
+	}
+	resolution, err := turnSandboxPermissionProfile(cfg, cwd, params)
+	if err != nil || resolution == nil {
+		return false
+	}
+	return permissionProfileRequiresWorkspaceWrite(resolution.Profile)
+}
+
+// permissionProfileRequiresWorkspaceWrite mirrors Rust's
+// sandbox_mode_requirement_for_permission_profile for the workspace-write
+// requirement: a managed profile that grants some writable file-system entry
+// but not full-disk write access. A disabled full-access profile or an
+// external-sandbox profile therefore does not qualify, and neither does a
+// profile whose only writable entries were materialized away, such as a
+// `:workspace_roots` write grant with no workspace roots.
+func permissionProfileRequiresWorkspaceWrite(profile *sandbox.PermissionProfile) bool {
+	if profile == nil || profile.Disabled {
+		return false
+	}
+	if sandbox.PermissionProfileHasFullDiskWriteAccess(profile) {
+		return false
+	}
+	for _, entry := range profile.RuntimeFileSystemEntries() {
+		if strings.EqualFold(string(entry.Access), string(sandbox.FileSystemAccessWrite)) {
+			return true
+		}
+	}
+	return false
+}
+
+// requirementApprovalsReviewers returns the managed allow-list for the reviewer.
+func requirementApprovalsReviewers(cfg *config.Config) ([]config.ApprovalsReviewer, bool) {
+	if cfg == nil || cfg.Requirements == nil || cfg.Requirements.AllowedApprovalsReviewers == nil {
+		return nil, false
+	}
+	return cfg.Requirements.AllowedApprovalsReviewers, true
+}
+
+// requirementApprovalsReviewerDefault is the reviewer a managed allow-list
+// applies when the session's own choice is not permitted: the first allowed
+// entry, matching Rust's Constrained<ApprovalsReviewer>.
+func requirementApprovalsReviewerDefault(cfg *config.Config) (string, bool) {
+	allowed, ok := requirementApprovalsReviewers(cfg)
+	if !ok || len(allowed) == 0 {
+		return "", false
+	}
+	return string(allowed[0]), true
+}
+
+// approvalsReviewerIsRequirementDefault reports that value is only the managed
+// allow-list's own default rather than a configured selection, so an eligible
+// session may still prefer auto_review when the allow-list accepts it.
+func approvalsReviewerIsRequirementDefault(cfg *config.Config, value string) bool {
+	fallback, ok := requirementApprovalsReviewerDefault(cfg)
+	return ok && strings.EqualFold(strings.TrimSpace(value), fallback)
+}
+
+func approvalsReviewerInList(allowed []config.ApprovalsReviewer, reviewer string) bool {
+	for _, candidate := range allowed {
+		if strings.EqualFold(strings.TrimSpace(reviewer), string(candidate)) {
+			return true
+		}
+	}
+	return false
 }
 
 // autoReviewProtectedModel reports whether the effective turn model is listed in
