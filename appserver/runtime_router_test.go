@@ -21496,8 +21496,10 @@ func TestRuntimeRouterTurnStartFailedAnalyticsClassifiesCodexAPIErrorLikeRust(t 
 	if completed.Turn.Error == nil {
 		t.Fatalf("failed turn error missing")
 	}
-	if completed.Turn.Error.CodexErrorInfo != "badRequest" {
-		t.Fatalf("failed turn codexErrorInfo = %#v, want badRequest", completed.Turn.Error.CodexErrorInfo)
+	// Rust #65356: to_codex_protocol_error renders CodexErrorDetails::InvalidRequest
+	// through its catch-all, so the wire reports other.
+	if completed.Turn.Error.CodexErrorInfo != "other" {
+		t.Fatalf("failed turn codexErrorInfo = %#v, want other", completed.Turn.Error.CodexErrorInfo)
 	}
 
 	event := waitForCodexTurnEvent(t, analyticsSink, turnID)
@@ -21505,7 +21507,7 @@ func TestRuntimeRouterTurnStartFailedAnalyticsClassifiesCodexAPIErrorLikeRust(t 
 	if params.Status == nil || *params.Status != string(TurnStatusFailed) {
 		t.Fatalf("analytics failed status = %#v", params.Status)
 	}
-	if params.TurnError != "badRequest" ||
+	if params.TurnError != "other" ||
 		params.CodexErrorKind == nil || *params.CodexErrorKind != "invalid_request" ||
 		// Rust's CodexErrorDetails::http_status_code_value reports no status for
 		// InvalidRequest, so the analytics event must not carry one either.

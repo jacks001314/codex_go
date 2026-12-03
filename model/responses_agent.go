@@ -649,6 +649,9 @@ type responsesAgentAPIErrorBody struct {
 	Message string `json:"message"`
 	Type    string `json:"type,omitempty"`
 	Code    any    `json:"code,omitempty"`
+	// Subreason is the producer's structured diagnostic reason, recorded beside
+	// the error code (Rust #65356).
+	Subreason string `json:"subreason,omitempty"`
 	// LimitWindowMinutes is the server-selected window responsible for a usage
 	// limit. It stays untyped because Rust accepts any JSON value and keeps only
 	// unsigned integers that fit in u16 (Rust #48174).
@@ -2266,6 +2269,16 @@ func websocketEventErrorCode(event map[string]any) string {
 	return strings.TrimSpace(responseToolString(event["code"]))
 }
 
+// websocketEventErrorSubreason reads the nested provider subreason a wrapped
+// WebSocket error carries (Rust #65356 reads the same object through
+// parse_terminal_provider_error).
+func websocketEventErrorSubreason(event map[string]any) string {
+	if value, ok := event["error"].(map[string]any); ok {
+		return strings.TrimSpace(responseToolString(value["subreason"]))
+	}
+	return strings.TrimSpace(responseToolString(event["subreason"]))
+}
+
 // websocketEventHTTPHeaders converts a WebSocket event's JSON `headers` object
 // into HTTP headers, mirroring Rust's `json_headers_to_http_headers` use on the
 // wrapped transport error.
@@ -2299,6 +2312,18 @@ func websocketErrorEventAdviceHeaders(event map[string]any) http.Header {
 // generic-error path.
 func websocketErrorEventAPIError(event map[string]any) *codexapi.APIError {
 	status, _ := uint64FromAny(event["status"])
+	// Rust #65356: a wrapped HTTP 400 whose provider error is an
+	// invalid_request_error naming unsupported_value becomes
+	// CodexErr::InvalidRequest carrying that reason.
+	if status == http.StatusBadRequest &&
+		strings.EqualFold(websocketEventErrorType(event), "invalid_request_error") &&
+		strings.EqualFold(strings.TrimSpace(websocketEventErrorCode(event)), string(codexapi.SubreasonUnsupportedValue)) {
+		return (&codexapi.APIError{
+			Kind:    codexapi.ErrorInvalidRequest,
+			Status:  int(status),
+			Message: websocketEventErrorMessage(event),
+		}).WithSubreason(codexapi.SubreasonUnsupportedValue)
+	}
 	if status == http.StatusBadRequest && strings.EqualFold(strings.TrimSpace(websocketEventErrorCode(event)), "invalid_prompt") {
 		return &codexapi.APIError{
 			Kind:    codexapi.ErrorInvalidPrompt,
@@ -2341,6 +2366,15 @@ func websocketErrorEventAPIError(event map[string]any) *codexapi.APIError {
 	return apiErr
 }
 
+// websocketEventErrorType reads the provider error type a wrapped WebSocket error
+// carries in its nested error object.
+func websocketEventErrorType(event map[string]any) string {
+	if value, ok := event["error"].(map[string]any); ok {
+		return strings.TrimSpace(responseToolString(value["type"]))
+	}
+	return ""
+}
+
 func websocketEventErrorMessage(event map[string]any) string {
 	if value, ok := event["error"].(map[string]any); ok {
 		return strings.TrimSpace(responseToolString(value["message"]))
@@ -2370,7 +2404,12 @@ func websocketTerminalProviderError(event map[string]any) *codexapi.APIError {
 		if message == "" {
 			message = "model_not_found"
 		}
-		return &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: int(status), Message: message}
+		apiErr := &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: int(status), Message: message}
+		if status == http.StatusBadRequest &&
+			websocketEventErrorSubreason(event) == string(codexapi.SubreasonModelNotInAccessibleCatalog) {
+			apiErr = apiErr.WithSubreason(codexapi.SubreasonModelNotInAccessibleCatalog)
+		}
+		return apiErr
 	}
 	if audioValidationErrorCodes[code] {
 		if status != 0 && status != http.StatusBadRequest {
@@ -5432,6 +5471,30 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 				return &codexapi.APIError{Kind: codexapi.ErrorQuotaExceeded, Status: statusCode, Message: message}
 			}
 		}
+		// Rust #65356: api_bridge maps a route-specific 429 that is not a usage
+		// limit to CodexErr::RetryLimit and keeps the provider reason. Go's
+		// retry-limit carrier is the retryable kind with the 429 attached, whose
+		// retry policy stays server-directed.
+		if payload.Error != nil && responseErrorCode(payload.Error) == string(codexapi.SubreasonRouteRateLimitExceeded) {
+			retryLimit := &codexapi.APIError{Kind: codexapi.ErrorRetryable, Status: statusCode, Message: message}
+			retryLimit = retryLimit.WithSubreason(codexapi.SubreasonRouteRateLimitExceeded)
+			if retryAfter, ok := responsesRequestedRetryAfter(headers, retryAfterReceivedAt); ok {
+				return retryLimit.WithRetryAfter(retryAfter)
+			}
+			return retryLimit
+		}
+	}
+	// Rust #65356: api_bridge keeps the unsupported-value provider reason on the
+	// InvalidRequest it builds for an HTTP 400, so turn analytics can separate it
+	// from other invalid requests.
+	if statusCode == http.StatusBadRequest && payload.Error != nil &&
+		strings.TrimSpace(payload.Error.Type) == "invalid_request_error" &&
+		responseErrorCode(payload.Error) == "unsupported_value" {
+		return (&codexapi.APIError{
+			Kind:    codexapi.ErrorInvalidRequest,
+			Status:  statusCode,
+			Message: bodyText,
+		}).WithSubreason(codexapi.SubreasonUnsupportedValue)
 	}
 	if message == "" {
 		message = http.StatusText(statusCode)

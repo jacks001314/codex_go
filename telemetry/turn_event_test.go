@@ -116,6 +116,7 @@ func TestCodexTurnEventSerializesExpectedRustShape(t *testing.T) {
 			"turn_error": null,
 			"explicit_client_interrupt_requested_at_ms": null,
 			"codex_error_kind": null,
+			"codex_error_subreason": null,
 			"codex_error_http_status_code": null,
 			"usage_limit_window_minutes": null,
 			"steer_count": 0,

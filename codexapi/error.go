@@ -65,6 +65,23 @@ const (
 	ErrorContentPolicyViolation APIErrorKind = "contentPolicyViolation"
 )
 
+// CodexErrorSubreason is a producer-supplied reason retained for diagnostics
+// (Rust #65356). It refines an APIErrorKind without replacing it, and turn
+// analytics records it only when it explains the turn's terminal failure.
+type CodexErrorSubreason string
+
+const (
+	// SubreasonModelNotInAccessibleCatalog marks a model-not-found failure whose
+	// HTTP 400 named a model outside the accessible catalog.
+	SubreasonModelNotInAccessibleCatalog CodexErrorSubreason = "model_not_in_accessible_catalog"
+	// SubreasonUnsupportedValue marks an HTTP 400 invalid-request failure whose
+	// provider code was `unsupported_value`.
+	SubreasonUnsupportedValue CodexErrorSubreason = "unsupported_value"
+	// SubreasonRouteRateLimitExceeded marks a route-specific HTTP 429 that
+	// exhausted its retries.
+	SubreasonRouteRateLimitExceeded CodexErrorSubreason = "route_rate_limit_exceeded"
+)
+
 type APIError struct {
 	Kind    APIErrorKind `json:"kind"`
 	Status  int          `json:"status,omitempty"`
@@ -82,6 +99,10 @@ type APIError struct {
 	UsageLimitLimitName            *string    `json:"usageLimitLimitName,omitempty"`
 	UsageLimitPromoMessage         *string    `json:"usageLimitPromoMessage,omitempty"`
 	UsageLimitRateLimitReachedType *string    `json:"usageLimitRateLimitReachedType,omitempty"`
+	// Subreason is the producer-supplied diagnostic reason Rust keeps beside the
+	// error kind (Rust #65356). It stays unset for every failure that does not
+	// supply one.
+	Subreason CodexErrorSubreason `json:"subreason,omitempty"`
 	// Misalignment carries the optional public explanation and continuation
 	// instruction for a misalignment policy block (Rust #40952). It is exposed
 	// to live clients but never serialized into rollout storage.
@@ -103,6 +124,7 @@ type APIErrorDetails struct {
 	Kind                           APIErrorKind
 	Status                         int
 	Message                        string
+	Subreason                      CodexErrorSubreason
 	UsageLimitWindowMinutes        *uint16
 	UsageLimitPlanType             *string
 	UsageLimitResetsAt             *time.Time
@@ -212,6 +234,7 @@ func NewAPIErrorWithDetails(details APIErrorDetails) *APIError {
 		Kind:                           details.Kind,
 		Status:                         details.Status,
 		Message:                        details.Message,
+		Subreason:                      details.Subreason,
 		UsageLimitWindowMinutes:        details.UsageLimitWindowMinutes,
 		UsageLimitPlanType:             details.UsageLimitPlanType,
 		UsageLimitResetsAt:             details.UsageLimitResetsAt,
@@ -233,6 +256,7 @@ func (e *APIError) Details() APIErrorDetails {
 		Kind:                           e.Kind,
 		Status:                         e.Status,
 		Message:                        e.Message,
+		Subreason:                      e.Subreason,
 		UsageLimitWindowMinutes:        e.UsageLimitWindowMinutes,
 		UsageLimitPlanType:             e.UsageLimitPlanType,
 		UsageLimitResetsAt:             e.UsageLimitResetsAt,
@@ -240,6 +264,30 @@ func (e *APIError) Details() APIErrorDetails {
 		UsageLimitPromoMessage:         e.UsageLimitPromoMessage,
 		UsageLimitRateLimitReachedType: e.UsageLimitRateLimitReachedType,
 	}
+}
+
+// ErrorSubreason returns the producer-supplied diagnostic reason, when the
+// failure recorded one (Rust CodexErr::subreason).
+func (e *APIError) ErrorSubreason() CodexErrorSubreason {
+	if e == nil {
+		return ""
+	}
+	if e.details != nil && e.details.Subreason != "" {
+		return e.details.Subreason
+	}
+	return e.Subreason
+}
+
+// WithSubreason retains the producer-supplied diagnostic reason (Rust
+// CodexErr::with_subreason).
+func (e *APIError) WithSubreason(subreason CodexErrorSubreason) *APIError {
+	if e != nil {
+		e.Subreason = subreason
+		if e.details != nil {
+			e.details.Subreason = subreason
+		}
+	}
+	return e
 }
 
 func (e *APIError) WithRetryDelay(delay time.Duration) *APIError {

@@ -124,9 +124,12 @@ type CodexTurnEventParams struct {
 	ExplicitClientInterruptRequestedAtMS *uint64                      `json:"explicit_client_interrupt_requested_at_ms"`
 	TurnError                            any                          `json:"turn_error"`
 	CodexErrorKind                       *string                      `json:"codex_error_kind"`
-	CodexErrorHTTPStatusCode             *uint16                      `json:"codex_error_http_status_code"`
-	UsageLimitWindowMinutes              *uint16                      `json:"usage_limit_window_minutes"`
-	SteerCount                           *int                         `json:"steer_count"`
+	// CodexErrorSubreason is the producer-supplied diagnostic reason, recorded
+	// only when it explains the turn's terminal failure (Rust #65356).
+	CodexErrorSubreason      *string `json:"codex_error_subreason"`
+	CodexErrorHTTPStatusCode *uint16 `json:"codex_error_http_status_code"`
+	UsageLimitWindowMinutes  *uint16 `json:"usage_limit_window_minutes"`
+	SteerCount               *int    `json:"steer_count"`
 	// UsedDictation is true when any accepted input used dictation. False is
 	// reported only when every accepted input has known, non-dictation
 	// provenance; nil means unknown (Rust #61215).
@@ -205,6 +208,7 @@ type CodexTurnEventInput struct {
 	ExplicitClientInterruptRequestedAtMS *uint64
 	TurnError                            any
 	CodexErrorKind                       *string
+	CodexErrorSubreason                  *string
 	CodexErrorHTTPStatusCode             *uint16
 	UsageLimitWindowMinutes              *uint16
 	SteerCount                           *int
@@ -343,6 +347,7 @@ func NewCodexTurnEvent(input CodexTurnEventInput) CodexTurnEventRequest {
 			ExplicitClientInterruptRequestedAtMS: input.ExplicitClientInterruptRequestedAtMS,
 			TurnError:                            input.TurnError,
 			CodexErrorKind:                       input.CodexErrorKind,
+			CodexErrorSubreason:                  input.CodexErrorSubreason,
 			CodexErrorHTTPStatusCode:             input.CodexErrorHTTPStatusCode,
 			UsageLimitWindowMinutes:              input.UsageLimitWindowMinutes,
 			SteerCount:                           input.SteerCount,

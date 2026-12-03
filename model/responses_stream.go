@@ -242,7 +242,15 @@ func terminalProviderError(body *responsesAgentAPIErrorBody, status int) *codexa
 		if message == "" {
 			message = "model_not_found"
 		}
-		return &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: status, Message: message}
+		// Rust #65356: a 400 whose body names a model outside the accessible
+		// catalog keeps that reason so turn analytics can separate it from other
+		// model-not-found failures.
+		apiErr := &codexapi.APIError{Kind: codexapi.ErrorModelNotFound, Status: status, Message: message}
+		if status == http.StatusBadRequest &&
+			strings.TrimSpace(body.Subreason) == string(codexapi.SubreasonModelNotInAccessibleCatalog) {
+			apiErr = apiErr.WithSubreason(codexapi.SubreasonModelNotInAccessibleCatalog)
+		}
+		return apiErr
 	case "inference_hook_denied":
 		// Rust #60511: a workspace inference-hook denial is terminal on a
 		// statusless streamed error or an HTTP 403 and keeps the provider
@@ -826,6 +834,12 @@ func isRetryableResponsesStreamError(err error) bool {
 		details := apiError.Details()
 		switch details.Kind {
 		case codexapi.ErrorRetryable:
+			// Rust #65356: a retry-limit carrier that reports the 429 it arrived
+			// with is CodexErr::RetryLimit, whose retry policy is server-directed
+			// rather than unconditional.
+			if details.Status == http.StatusTooManyRequests {
+				return retryAdvicePresent(err)
+			}
 			return true
 		case codexapi.ErrorServerOverloaded, codexapi.ErrorPolicyCapacityUnavailable:
 			// Rust #49441/#57452: `CodexErr::retry_delay` answers

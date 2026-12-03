@@ -2549,7 +2549,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	r.maybeDispatchNextQueuedSubmission(threadID)
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusCompleted, Message: lastAgentMessageFromThreadItems(threadItems)})
 	r.maybeWakeRootForPendingAgentMessages(threadID)
-	r.emitCodexTurnAnalyticsEvent(ctx, connectionID, params, record, runConfig, result, TurnStatusCompleted, startedAt, completedAt, durationMS, steerCount, usedDictation, nil, nil, nil, nil, nil, timingState)
+	r.emitCodexTurnAnalyticsEvent(ctx, connectionID, params, record, runConfig, result, TurnStatusCompleted, startedAt, completedAt, durationMS, steerCount, usedDictation, nil, nil, nil, nil, nil, nil, timingState)
 	r.emitAcceptedLineFingerprintsAnalyticsEvent(ctx, threadID, turnID, runConfig, completedAt)
 	r.clearActiveDiffTracker(threadID, turnID)
 }
@@ -3010,7 +3010,7 @@ func (r *RuntimeRouter) runReviewRuntime(ctx context.Context, params *turn.TurnS
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{ThreadID: threadID, Turn: completedTurn})
 	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID))
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusCompleted, Message: reviewFinalAgentMessage(result)})
-	r.emitCodexTurnAnalyticsEvent(ctx, connectionID, params, record, runConfig, result, TurnStatusCompleted, startedAt, completedAt, durationMS, steerCount, usedDictation, nil, nil, nil, nil, nil, nil)
+	r.emitCodexTurnAnalyticsEvent(ctx, connectionID, params, record, runConfig, result, TurnStatusCompleted, startedAt, completedAt, durationMS, steerCount, usedDictation, nil, nil, nil, nil, nil, nil, nil)
 	r.clearActiveDiffTracker(threadID, turnID)
 }
 
@@ -5452,6 +5452,7 @@ type turnCompletionAnalyticsContext struct {
 	UsedDictation                        *bool
 	TurnError                            CodexErrorInfo
 	CodexErrorKind                       *string
+	CodexErrorSubreason                  *string
 	CodexErrorHTTPStatusCode             *uint16
 	UsageLimitWindowMinutes              *uint16
 	ExplicitClientInterruptRequestedAtMS *uint64
@@ -5520,6 +5521,7 @@ func (r *RuntimeRouter) finishTurnWithErrorAnalytics(threadID string, turnID str
 	if analytics != nil {
 		analytics.TurnError = errorFields.TurnError
 		analytics.CodexErrorKind = errorFields.CodexErrorKind
+		analytics.CodexErrorSubreason = errorFields.Subreason
 		analytics.CodexErrorHTTPStatusCode = errorFields.HTTPStatusCode
 		analytics.UsageLimitWindowMinutes = errorFields.UsageLimitWindowMinutes
 	}
@@ -5716,12 +5718,13 @@ func (r *RuntimeRouter) emitTurnCompletionAnalytics(ctx context.Context, analyti
 	}
 	startedAt := time.UnixMilli(startedAtMS).UTC()
 	record := &turn.TurnRecord{ID: turnID}
-	r.emitCodexTurnAnalyticsEvent(ctx, analytics.ConnectionID, analytics.Params, record, analytics.RunConfig, analytics.Result, status, startedAt, completedAt, durationMS, analytics.SteerCount, analytics.UsedDictation, analytics.TurnError, analytics.CodexErrorKind, analytics.CodexErrorHTTPStatusCode, analytics.UsageLimitWindowMinutes, analytics.ExplicitClientInterruptRequestedAtMS, analytics.Timing)
+	r.emitCodexTurnAnalyticsEvent(ctx, analytics.ConnectionID, analytics.Params, record, analytics.RunConfig, analytics.Result, status, startedAt, completedAt, durationMS, analytics.SteerCount, analytics.UsedDictation, analytics.TurnError, analytics.CodexErrorKind, analytics.CodexErrorSubreason, analytics.CodexErrorHTTPStatusCode, analytics.UsageLimitWindowMinutes, analytics.ExplicitClientInterruptRequestedAtMS, analytics.Timing)
 }
 
 type turnAnalyticsErrorFields struct {
 	TurnError      CodexErrorInfo
 	CodexErrorKind *string
+	Subreason      *string
 	HTTPStatusCode *uint16
 	// UsageLimitWindowMinutes is the server-selected window responsible for a
 	// usage limit, when known (Rust #48174).
@@ -5810,6 +5813,39 @@ func misalignmentDetailsFromError(err error) *MisalignmentErrorDetails {
 	return out
 }
 
+// turnErrorSubreason mirrors Rust #65356's reducer arm: a provider subreason is
+// recorded only when it explains the turn's terminal failure. A successful turn,
+// a mismatched terminal error, or an unrelated subreason reports nothing.
+func turnErrorSubreason(info CodexErrorInfo, httpStatus *uint16, subreason codexapi.CodexErrorSubreason) *string {
+	switch {
+	case subreason == "":
+		return nil
+	case info == "modelNotFound" && subreason == codexapi.SubreasonModelNotInAccessibleCatalog:
+	case info == "other" && subreason == codexapi.SubreasonUnsupportedValue:
+	case codexErrorInfoKind(info) == "responseTooManyFailedAttempts" &&
+		httpStatus != nil && *httpStatus == http.StatusTooManyRequests &&
+		subreason == codexapi.SubreasonRouteRateLimitExceeded:
+	default:
+		return nil
+	}
+	return stringPtrIfNotEmpty(string(subreason))
+}
+
+// codexErrorInfoKind reports the variant a CodexErrorInfo names. Carrying
+// variants serialize as {"kind": {"httpStatusCode": ...}}, so the name is that
+// object's single key while the plain variants are their own name.
+func codexErrorInfoKind(info CodexErrorInfo) string {
+	if name, ok := info.(string); ok {
+		return name
+	}
+	if object, ok := info.(map[string]any); ok && len(object) == 1 {
+		for name := range object {
+			return name
+		}
+	}
+	return ""
+}
+
 func turnAnalyticsErrorFieldsFromAPIError(err *codexapi.APIError) turnAnalyticsErrorFields {
 	if err == nil {
 		return turnAnalyticsErrorFields{}
@@ -5822,7 +5858,12 @@ func turnAnalyticsErrorFieldsFromAPIError(err *codexapi.APIError) turnAnalyticsE
 	// so the analytics event must not carry one either.
 	status := analyticsErrorHTTPStatus(details.Kind, uint16PtrFromHTTPStatus(details.Status))
 	fields := func(info CodexErrorInfo, kind string) turnAnalyticsErrorFields {
-		return turnAnalyticsErrorFields{TurnError: info, CodexErrorKind: stringPtrIfNotEmpty(kind), HTTPStatusCode: status}
+		return turnAnalyticsErrorFields{
+			TurnError:      info,
+			CodexErrorKind: stringPtrIfNotEmpty(kind),
+			Subreason:      turnErrorSubreason(info, status, details.Subreason),
+			HTTPStatusCode: status,
+		}
 	}
 	switch details.Kind {
 	case codexapi.ErrorContextWindowExceeded:
@@ -5875,7 +5916,11 @@ func turnAnalyticsErrorFieldsFromAPIError(err *codexapi.APIError) turnAnalyticsE
 		// while analytics keeps the distinct invalid_prompt error kind.
 		return fields("other", "invalid_prompt")
 	case codexapi.ErrorInvalidRequest:
-		return fields("badRequest", "invalid_request")
+		// Rust #65356: to_codex_protocol_error renders
+		// CodexErrorDetails::InvalidRequest through its catch-all as
+		// CodexErrorInfo::Other - the same variant that accepts the
+		// unsupported-value provider subreason.
+		return fields("other", "invalid_request")
 	case codexapi.ErrorInvalidAudioInput:
 		// Rust #58434: an audio validation failure is a non-retryable input
 		// error. Rust maps CodexErrorDetails::InvalidAudioInput to
@@ -5945,7 +5990,10 @@ func turnAnalyticsErrorFieldsFromAPIStatus(status int) turnAnalyticsErrorFields 
 	}
 	switch status {
 	case http.StatusBadRequest:
-		return fields("badRequest", "invalid_request")
+		// Rust #65356: api_bridge maps an unexpected 400 to
+		// CodexErrorDetails::InvalidRequest, which the catch-all renders as
+		// CodexErrorInfo::Other.
+		return fields("other", "invalid_request")
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return fields("unauthorized", "unexpected_status")
 	case http.StatusTooManyRequests:
@@ -10992,7 +11040,7 @@ func countTurnUserInputImages(inputs []turn.TurnUserInput) int {
 	return count
 }
 
-func (r *RuntimeRouter) emitCodexTurnAnalyticsEvent(ctx context.Context, connectionID string, params *turn.TurnStartParams, record *turn.TurnRecord, runConfig *appTurnRunConfig, result *turn.AgentLoopResult, status TurnStatus, startedAt time.Time, completedAt time.Time, durationMS int64, steerCount int, usedDictation *bool, turnError CodexErrorInfo, codexErrorKind *string, codexErrorHTTPStatusCode *uint16, usageLimitWindowMinutes *uint16, explicitClientInterruptRequestedAtMS *uint64, timing *turn.TimingState) {
+func (r *RuntimeRouter) emitCodexTurnAnalyticsEvent(ctx context.Context, connectionID string, params *turn.TurnStartParams, record *turn.TurnRecord, runConfig *appTurnRunConfig, result *turn.AgentLoopResult, status TurnStatus, startedAt time.Time, completedAt time.Time, durationMS int64, steerCount int, usedDictation *bool, turnError CodexErrorInfo, codexErrorKind *string, codexErrorSubreason *string, codexErrorHTTPStatusCode *uint16, usageLimitWindowMinutes *uint16, explicitClientInterruptRequestedAtMS *uint64, timing *turn.TimingState) {
 	if r == nil || r.services.Analytics == nil || params == nil || record == nil || runConfig == nil || r.threadAnalyticsDisabled(params.ThreadID) {
 		return
 	}
@@ -11037,6 +11085,7 @@ func (r *RuntimeRouter) emitCodexTurnAnalyticsEvent(ctx context.Context, connect
 		ExplicitClientInterruptRequestedAtMS: explicitClientInterruptRequestedAtMS,
 		TurnError:                            turnError,
 		CodexErrorKind:                       codexErrorKind,
+		CodexErrorSubreason:                  codexErrorSubreason,
 		CodexErrorHTTPStatusCode:             codexErrorHTTPStatusCode,
 		UsageLimitWindowMinutes:              usageLimitWindowMinutes,
 		SteerCount:                           intPtrAppserver(steerCount),
