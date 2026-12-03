@@ -822,6 +822,35 @@ func (c *runtimeAgentController) multiAgentV2DynamicToolsEnabled() bool {
 	return features.Enabled(cfg.FeatureSettings(), "multi_agent_v2_dynamic_tools")
 }
 
+// agentSessionRoot returns the session root of a thread. Rust records a session id
+// as its root thread id, so the session a V1 tool handle is scoped to is the top
+// of the target's parent lineage (Rust #65287). It reuses the identity walk the
+// controller itself was built with, so an agent of this session always matches.
+func (c *runtimeAgentController) agentSessionRoot(threadID string) string {
+	if c == nil || c.router == nil {
+		return strings.TrimSpace(threadID)
+	}
+	root, _ := c.router.runtimeAgentIdentity(threadID)
+	return root
+}
+
+// ownsAgent reports whether a target belongs to the controller's session. Rust
+// #65287 checks ownership before V1 tools may send input, interrupt, wait on,
+// close or resume an agent, so a thread id cannot reach another session.
+func (c *runtimeAgentController) ownsAgent(threadID string) bool {
+	if c == nil || c.router == nil {
+		return false
+	}
+	scope := strings.TrimSpace(c.rootID)
+	if scope == "" {
+		scope = c.agentSessionRoot(c.parentID)
+	}
+	if scope == "" {
+		return true
+	}
+	return c.agentSessionRoot(threadID) == scope
+}
+
 func (c *runtimeAgentController) SendInput(ctx context.Context, args *agent.SendInputArgs) (*agent.SendInputResult, error) {
 	if args == nil || strings.TrimSpace(args.Target) == "" {
 		return nil, fmt.Errorf("target is required")
@@ -836,6 +865,10 @@ func (c *runtimeAgentController) SendInput(ctx context.Context, args *agent.Send
 			return &agent.SendInputResult{SubmissionID: ""}, nil
 		}
 		return nil, err
+	}
+	// Rust #65287: a thread id must not reach an agent owned by another session.
+	if !c.ownsAgent(target) {
+		return &agent.SendInputResult{SubmissionID: ""}, nil
 	}
 	helperProgram, err := c.resolveHelperDaybreakProgram(target, targetRecord)
 	if err != nil {
@@ -887,10 +920,18 @@ func (c *runtimeAgentController) WaitAgent(ctx context.Context, args *agent.Wait
 		}
 		return &agent.WaitAgentResult{Status: final, TimedOut: false}
 	}
+	// Rust #65287: an agent owned by another session is reported as not found
+	// instead of exposing its status, and it is never listed as a receiver.
+	waitStatus := func(target string) agent.AgentMessageStatus {
+		if !c.ownsAgent(target) {
+			return agent.AgentMessageStatus{Kind: agent.AgentMessageStatusNotFound}
+		}
+		return c.status(target)
+	}
 	final := map[string]agent.AgentMessageStatus{}
 	for _, target := range args.Targets {
 		target = strings.TrimSpace(target)
-		status := c.status(target)
+		status := waitStatus(target)
 		if status.IsFinal() {
 			final[target] = status
 		}
@@ -916,7 +957,7 @@ func (c *runtimeAgentController) WaitAgent(ctx context.Context, args *agent.Wait
 		}
 		for _, target := range args.Targets {
 			target = strings.TrimSpace(target)
-			status := c.status(target)
+			status := waitStatus(target)
 			if status.IsFinal() {
 				final[target] = status
 			}
@@ -944,6 +985,10 @@ func (c *runtimeAgentController) ResumeAgent(ctx context.Context, args *agent.Re
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Rust #65287: resuming another session's agent reports it as not found.
+	if !c.ownsAgent(id) {
+		return &agent.ResumeAgentResult{Status: agent.AgentMessageStatus{Kind: agent.AgentMessageStatusNotFound}}, nil
 	}
 	if record.Archived {
 		if _, err := c.router.services.ThreadRouter.store.Unarchive(record.ID); err != nil {
@@ -1009,11 +1054,11 @@ func (c *runtimeAgentController) CloseAgent(ctx context.Context, args *agent.Clo
 // missing agent.
 func (c *runtimeAgentController) closeAgentTarget(target string) (string, error) {
 	threadID, _, err := c.resolveTarget(target)
-	if err == nil {
+	if err == nil && c.ownsAgent(threadID) {
 		return threadID, nil
 	}
 	record, recordErr := c.router.threadRecord(session.ThreadID(strings.TrimSpace(target)), true, false)
-	if recordErr == nil && record != nil && persistedAgentRecord(record) {
+	if recordErr == nil && record != nil && persistedAgentRecord(record) && c.ownsAgent(string(record.ID)) {
 		return string(record.ID), nil
 	}
 	if recordErr != nil && !errors.Is(recordErr, session.ErrThreadNotFound) {
