@@ -341,21 +341,20 @@ type UnifiedExecEnvironmentCheck struct {
 	// (Rust `turn_environments().count()`); Go counts the implicit local
 	// environment when the turn selects none.
 	ReadyEnvironmentCount int
-	// StableEnvironmentTools is the default-off `stable_environment_tools`
-	// feature (Rust #50962). When it is on the tools keep advertising while an
-	// executor starts, an explicit selector only has to be a selected
-	// environment, and an unusable environment reports the shared waiting
-	// message instead of the tool's legacy message.
-	StableEnvironmentTools bool
 }
 
-// UnifiedUnavailableEnvironmentMessage is the message Rust #50741 gives a tool
-// whose environment is not usable yet when `stable_environment_tools` is on.
-const UnifiedUnavailableEnvironmentMessage = "No usable execution environment is available. Wait for an environment to become available before using this tool."
+// EnvironmentIDLegacyDescription is Rust #65434's
+// LEGACY_ENVIRONMENT_ID_DESCRIPTION, used for the turns where
+// per_environment_context is off.
+const EnvironmentIDLegacyDescription = "Environment id from <environment_context>. Omit to use the primary environment."
 
-// UnifiedExecUnavailableMessage is the tool-specific message Rust restores for
-// `exec_command`/`write_stdin` when `stable_environment_tools` is off
-// (Rust #50962 `legacy_unavailable_message`).
+// EnvironmentIDDescription is Rust #65434's ENVIRONMENT_ID_DESCRIPTION for the
+// per_environment_context world state, where every attached environment is
+// addressable and so a selector is required as soon as a second one is attached.
+const EnvironmentIDDescription = "ID from <environment_context>. Required when more than one environment is attached."
+
+// UnifiedExecUnavailableMessage is the tool-specific message the shell family
+// reports when unified exec is not available in the session at all.
 const UnifiedExecUnavailableMessage = "unified exec is unavailable in this session"
 
 type ShellSandboxProfile struct {

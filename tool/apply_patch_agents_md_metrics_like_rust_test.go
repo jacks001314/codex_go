@@ -190,7 +190,6 @@ func TestApplyPatchAgentsMdEditCountsCommittedPrefixOnFailureLikeRust(t *testing
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: agentsMdEnvironmentProvider{fileSystem: remote},
 	})

@@ -13,17 +13,16 @@ const applyPatchWithEnvironmentID = `*** Begin Patch
 *** Delete File: old.txt
 *** End Patch`
 
-// Rust #50962: the readiness facts the tool spec plan computes have to reach the
-// environment-backed handlers that do not run through the shell executor, so an
-// explicit environment id is resolved instead of being silently ignored. A turn
-// whose only selected environment has no usable executor reports the shared
-// waiting message once `stable_environment_tools` is on.
+// Rust #50962/#65434: the readiness facts the tool spec plan computes have to
+// reach the environment-backed handlers that do not run through the shell
+// executor, so an explicit environment id is resolved instead of being silently
+// ignored. A turn whose only selected environment has no usable executor reports
+// that environment as unavailable.
 func TestEnvironmentBackedHandlersResolveTheirEnvironmentLikeRust(t *testing.T) {
 	options := DefaultToolRegistryOptions(t.TempDir())
 	options.EnableUnifiedExec = true
 	options.SelectedEnvironmentIDs = []string{"remote"}
 	options.EnvironmentWaiter = waitingEnvironmentWaiter{}
-	options.StableEnvironmentTools = true
 	options.EnableRequestPermissions = true
 	options.RequestPermissionsReviewer = readyRequestPermissionsReviewer
 	options.ViewImage = &tool.ViewImageOptions{CWD: options.Shell.Validation.CWD}
@@ -51,8 +50,9 @@ func TestEnvironmentBackedHandlersResolveTheirEnvironmentLikeRust(t *testing.T) 
 				ToolName: tool.PlainName(testCase.toolName),
 				Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: testCase.arguments},
 			})
-			if err == nil || !strings.Contains(err.Error(), tool.UnifiedUnavailableEnvironmentMessage) {
-				t.Fatalf("%s error = %v, want the shared waiting message", testCase.toolName, err)
+			want := "Selected environment `remote` is unavailable."
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("%s error = %v, want %q", testCase.toolName, err, want)
 			}
 		})
 	}

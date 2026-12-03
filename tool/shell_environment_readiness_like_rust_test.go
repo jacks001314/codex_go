@@ -2,14 +2,14 @@ package tool
 
 import (
 	"context"
-	"strings"
 	"testing"
 )
 
-// TestResolveUnifiedExecEnvironmentMessagesLikeRust covers Rust #50741/#50962's
-// `resolve_tool_environment`: with `stable_environment_tools` off a selected but
-// unusable environment keeps the tool-specific unavailable message, while the
-// feature turns the same case into the shared waiting message.
+// TestResolveUnifiedExecEnvironmentMessagesLikeRust covers Rust #65434's
+// `TurnEnvironmentSnapshot::resolve_env` for the shell family: the sole selected
+// environment is the default, a multi-environment turn has no default, an id the
+// turn did not select is unknown, and a selected environment without a usable
+// executor is reported as unavailable.
 func TestResolveUnifiedExecEnvironmentMessagesLikeRust(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -18,40 +18,34 @@ func TestResolveUnifiedExecEnvironmentMessagesLikeRust(t *testing.T) {
 		want    string
 	}{
 		{
-			name:    "default off, primary",
+			name:    "sole selection, unready default",
 			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}},
 			request: "",
-			want:    UnifiedExecUnavailableMessage,
+			want:    "Selected environment `remote` is unavailable.",
 		},
 		{
-			name:    "default off, selected but starting",
+			name:    "sole selection, targeted but starting",
 			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}},
 			request: "remote",
-			want:    "unknown turn environment id `remote`",
+			want:    "Selected environment `remote` is unavailable.",
 		},
 		{
-			name:    "default off, unselected",
+			name:    "unselected id",
 			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}},
 			request: "other",
 			want:    "unknown turn environment id `other`",
 		},
 		{
-			name:    "opted in, primary",
-			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}, StableEnvironmentTools: true},
+			name:    "several selections have no default",
+			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"local", "remote"}, ReadyEnvironmentCount: 2},
 			request: "",
-			want:    UnifiedUnavailableEnvironmentMessage,
+			want:    "environment_id is required when multiple environments are selected.",
 		},
 		{
-			name:    "opted in, selected but starting",
-			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}, StableEnvironmentTools: true},
+			name:    "several selections, targeted but starting",
+			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"local", "remote"}, ReadyEnvironmentCount: 1},
 			request: "remote",
-			want:    UnifiedUnavailableEnvironmentMessage,
-		},
-		{
-			name:    "opted in, unselected",
-			check:   &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}, StableEnvironmentTools: true},
-			request: "other",
-			want:    "unknown turn environment id `other`",
+			want:    "Selected environment `remote` is unavailable.",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -85,28 +79,51 @@ func TestResolveUnifiedExecEnvironmentFallsBackToImplicitLocalLikeRust(t *testin
 	}
 }
 
-// TestWriteStdinEnvironmentCheckFollowsFeatureLikeRust covers Rust #50962's
-// write_stdin change: the readiness check only runs while the default-off
-// `stable_environment_tools` feature is on, so an in-flight session stays
-// writable on the default path.
-func TestWriteStdinEnvironmentCheckFollowsFeatureLikeRust(t *testing.T) {
-	for _, stable := range []bool{false, true} {
-		executor := NewWriteStdinExecutorWithOptions(&WriteStdinOptions{
-			Manager: NewUnifiedExecManager(),
-			EnvironmentCheck: &UnifiedExecEnvironmentCheck{
-				SelectedEnvironmentIDs: []string{"remote"},
-				ReadyEnvironmentCount:  0,
-				StableEnvironmentTools: stable,
-			},
+// TestWriteStdinTerminalEnvironmentLikeRust covers Rust #65434's
+// `terminal_session_for_input`: a turn with at most one selection resolves its
+// default before the session is written, and the running session's environment
+// has to be one of the turn's selections.
+func TestWriteStdinTerminalEnvironmentLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		check       *UnifiedExecEnvironmentCheck
+		environment string
+		want        string
+	}{
+		{
+			name:        "single unready selection fails the default",
+			check:       &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"remote"}},
+			environment: "remote",
+			want:        "Selected environment `remote` is unavailable.",
+		},
+		{
+			name:        "selected ready terminal resolves",
+			check:       &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"local", "remote"}, ReadyEnvironmentCount: 2},
+			environment: "remote",
+		},
+		{
+			name:        "unselected terminal is unknown",
+			check:       &UnifiedExecEnvironmentCheck{SelectedEnvironmentIDs: []string{"local", "remote"}, ReadyEnvironmentCount: 2},
+			environment: "other",
+			want:        "unknown turn environment id `other`",
+		},
+		{
+			name:  "implicit local terminal resolves",
+			check: &UnifiedExecEnvironmentCheck{ReadyEnvironmentCount: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.check.validateTerminalEnvironment(tc.environment)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("validateTerminalEnvironment(%q) error = %v, want nil", tc.environment, err)
+				}
+				return
+			}
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("validateTerminalEnvironment(%q) error = %v, want %q", tc.environment, err, tc.want)
+			}
 		})
-		invocation := &Invocation{Payload: Payload{Kind: PayloadFunction, Arguments: `{"session_id":1}`}}
-		_, err := executor.Execute(context.Background(), invocation)
-		if err == nil {
-			t.Fatalf("write_stdin with no session succeeded (stable_environment_tools=%v)", stable)
-		}
-		if got := strings.Contains(err.Error(), UnifiedUnavailableEnvironmentMessage); got != stable {
-			t.Fatalf("write_stdin error = %v with stable_environment_tools=%v; waiting message present = %v", err, stable, got)
-		}
 	}
 }
 
@@ -125,10 +142,10 @@ func TestShellExecutorWithoutReadinessFactsKeepsLegacyResolutionLikeRust(t *test
 }
 
 // TestShellExecutorRefusesLocalFallbackWithoutUsableEnvironmentLikeRust covers
-// the execution half of Rust #50741/#50962: when the host reports that no
-// selected environment is usable yet, a command fails with the environment
-// error instead of silently running on this process (Rust's turn environments
-// never fall back from an unready selection to the local executor).
+// the execution half of Rust #65434: when the host reports that the turn's
+// environment is not usable yet, a command fails with that environment instead
+// of silently running on this process. A usable environment still runs the
+// command.
 func TestShellExecutorRefusesLocalFallbackWithoutUsableEnvironmentLikeRust(t *testing.T) {
 	runner := &fakeShellRunner{result: &ShellResult{ExitCode: 0}}
 	executor := NewShellExecutor(&ShellExecutorOptions{
@@ -140,30 +157,13 @@ func TestShellExecutorRefusesLocalFallbackWithoutUsableEnvironmentLikeRust(t *te
 	output, err := executor.Execute(context.Background(), &Invocation{
 		Payload: Payload{Kind: PayloadFunction, Arguments: `{"cmd":"echo hi"}`},
 	})
-	if output != nil || err == nil || err.Error() != UnifiedExecUnavailableMessage {
-		t.Fatalf("Execute() = %#v, %v; want %q", output, err, UnifiedExecUnavailableMessage)
+	if want := "Selected environment `remote` is unavailable."; output != nil || err == nil || err.Error() != want {
+		t.Fatalf("Execute() = %#v, %v; want %q", output, err, want)
 	}
 	if runner.request != nil {
 		t.Fatalf("command ran locally despite no usable environment: %#v", runner.request)
 	}
 
-	// The feature keeps the call environment-checked but reports the shared
-	// waiting message instead of the tool-specific one.
-	executor = NewShellExecutor(&ShellExecutorOptions{
-		Runner: runner,
-		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
-			SelectedEnvironmentIDs: []string{"remote"},
-			StableEnvironmentTools: true,
-		},
-	})
-	_, err = executor.Execute(context.Background(), &Invocation{
-		Payload: Payload{Kind: PayloadFunction, Arguments: `{"cmd":"echo hi"}`},
-	})
-	if err == nil || err.Error() != UnifiedUnavailableEnvironmentMessage {
-		t.Fatalf("Execute() error = %v, want %q", err, UnifiedUnavailableEnvironmentMessage)
-	}
-
-	// A usable environment still runs the command.
 	executor = NewShellExecutor(&ShellExecutorOptions{
 		Runner:                  runner,
 		UnifiedExecEnvironments: []UnifiedExecEnvironment{{ID: "remote", CWD: "/workspace", ExecServerURL: "ws://127.0.0.1:1"}},

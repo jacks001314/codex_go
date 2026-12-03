@@ -20,10 +20,10 @@ import (
 // (codex-rs/core/tests/suite/view_image.rs:731) and
 // `view_image_routes_to_selected_local_environment` (:586):
 //   - an explicit `environment_id` reads that environment's filesystem;
-//   - an omitted `environment_id` resolves to Rust's `primary()` = the first
-//     *ready* environment in selection order, so a turn whose only ready
-//     environment is remote reads remotely instead of falling back to the local
-//     process filesystem;
+//   - an omitted `environment_id` resolves to the turn's sole selected
+//     environment (Rust #65434), so a turn that selected only the remote
+//     environment reads remotely instead of falling back to the local process
+//     filesystem;
 //   - the local environment still reads the process filesystem.
 //
 // The test drives a real in-process exec server, and each environment has a
@@ -46,12 +46,11 @@ func TestViewImageRoutesToSelectedRemoteEnvironmentLikeRust(t *testing.T) {
 	}
 
 	handler := NewViewImageHandler(ViewImageOptions{
-		CWD:                  localDir,
-		IncludeEnvironmentID: true,
+		CWD:                      localDir,
+		EnvironmentIDDescription: EnvironmentIDLegacyDescription,
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: NewUnifiedExecEnvironmentFileSystems([]UnifiedExecEnvironment{{
 			ID:            "remote-x",

@@ -196,11 +196,27 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 		// The implicit local environment reports the shell exec_command will use.
 		fallbackShell = defaultShellName
 	}
-	var primary *tool.UnifiedExecEnvironment
-	if len(environments) > 0 {
-		primary = &environments[0]
+	// Rust #65434 `legacy_display_environment`: the shared (non
+	// per_environment_context) prompt has one policy owner, chosen by ID so the
+	// selection order cannot change the display. It never selects an executor.
+	legacyEnvironmentID := ""
+	var legacyEnvironment *tool.UnifiedExecEnvironment
+	if !perEnvironment {
+		for index := range environments {
+			id := strings.TrimSpace(environments[index].ID)
+			if id == "" {
+				continue
+			}
+			if shellName := strings.TrimSpace(unifiedEnvironmentShellName(environments[index], fallbackShell)); shellName == "" {
+				continue
+			}
+			if legacyEnvironmentID == "" || id < legacyEnvironmentID {
+				legacyEnvironmentID = id
+				legacyEnvironment = &environments[index]
+			}
+		}
 	}
-	for index, environment := range environments {
+	for _, environment := range environments {
 		id := strings.TrimSpace(environment.ID)
 		if id == "" {
 			continue
@@ -211,7 +227,7 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 			entry.Status = environmentStatusAvailable
 			entry.Shell = shellName
 		}
-		entry.IsPrimary = len(environments) > 1 && index == 0
+		entry.IsPrimary = !perEnvironment && legacyEnvironmentID != "" && id == legacyEnvironmentID
 		if perEnvironment && environment.PermissionProfile != nil {
 			if environment.PermissionProfile.AllowsNetwork() {
 				entry.NetworkAccess = "enabled"
@@ -241,13 +257,13 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 		}
 		section.Environments[localEnvironmentID] = entry
 	}
-	if !perEnvironment && primary != nil && primary.PermissionProfile != nil {
-		cwd := strings.TrimSpace(firstNonEmpty(primary.CWD, turnCWD(params), r.services.DefaultCWD, "."))
-		roots := primary.WorkspaceRoots
+	if legacyEnvironment != nil && legacyEnvironment.PermissionProfile != nil {
+		cwd := strings.TrimSpace(firstNonEmpty(legacyEnvironment.CWD, turnCWD(params), r.services.DefaultCWD, "."))
+		roots := legacyEnvironment.WorkspaceRoots
 		if len(roots) == 0 {
 			roots = []string{cwd}
 		}
-		if filesystem, err := sandbox.RenderFileSystemContextWithFormat(primary.PermissionProfile, cwd, roots, filesystemFormat); err == nil {
+		if filesystem, err := sandbox.RenderFileSystemContextWithFormat(legacyEnvironment.PermissionProfile, cwd, roots, filesystemFormat); err == nil {
 			section.Filesystem = strings.TrimSpace(filesystem)
 		}
 	}
@@ -377,7 +393,7 @@ func (s environmentWorldStateSection) renderFull(removals environmentWorldStateR
 	rendered := renderedEnvironmentWorldState{
 		updates:          updates,
 		legacySingle:     !s.PerEnvironment && isLegacySingleEnvironment(s.Environments),
-		includePrimary:   len(s.Environments) > 1,
+		includePrimary:   !s.PerEnvironment && len(s.Environments) > 1,
 		shellVersion:     s.ShellVersion,
 		currentDate:      s.CurrentDate,
 		currentDateIsUTC: s.CurrentDateIsUTC,
@@ -412,7 +428,11 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 		previous = environmentWorldStateSection{}
 	}
 	shellVersionAdded := current.ShellVersion != "" && previous.ShellVersion == ""
-	formatChanged := current.PerEnvironment != previous.PerEnvironment
+	// Rust #65434: a snapshot that still carries the legacy designation has to
+	// be restated when the layout switches to per_environment_context, because
+	// the labels disappear with the layout.
+	formatChanged := current.PerEnvironment != previous.PerEnvironment ||
+		(current.PerEnvironment && previous.hasLegacyDesignation())
 	turnContextValuesChanged := formatChanged ||
 		current.ShellVersion != previous.ShellVersion ||
 		current.CurrentDate != previous.CurrentDate ||
@@ -461,7 +481,7 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 	rendered := renderedEnvironmentWorldState{
 		updates:             updates,
 		legacySingle:        !current.PerEnvironment && isLegacySingleEnvironment(current.Environments) && allEnvironmentUpdatesCurrent(updates),
-		includePrimary:      multipleEnvironments || previousMultipleEnvironments,
+		includePrimary:      !current.PerEnvironment && (multipleEnvironments || previousMultipleEnvironments),
 		shellVersion:        current.ShellVersion,
 		shellVersionRemoved: current.ShellVersion == "" && previous.ShellVersion != "",
 		currentDate:         current.CurrentDate,
@@ -528,6 +548,17 @@ func (s environmentWorldStateSection) modelIDsConsistent() bool {
 		}
 	}
 	return true
+}
+
+// hasLegacyDesignation reports whether a snapshot still marks a policy owner,
+// i.e. it was recorded in the shared (non per_environment_context) layout.
+func (s environmentWorldStateSection) hasLegacyDesignation() bool {
+	for _, environment := range s.Environments {
+		if environment.IsPrimary {
+			return true
+		}
+	}
+	return false
 }
 
 func isLegacySingleEnvironment(environments map[string]environmentWorldStateEnvironment) bool {

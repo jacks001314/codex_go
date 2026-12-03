@@ -28,10 +28,11 @@ func perEnvironmentTestSelection(t *testing.T, id string, cwd string, profile sa
 	}
 }
 
-// TestPerEnvironmentContextGroupsRulesLikeRust pins Rust #61494: with
-// per_environment_context enabled, even a single environment is grouped and
-// carries its own network and filesystem rules, while managed network
-// requirements are labelled as thread-wide.
+// TestPerEnvironmentContextGroupsRulesLikeRust pins Rust #61494 and #65434:
+// with per_environment_context enabled, every environment is grouped and
+// carries its own network and filesystem rules, managed network requirements
+// are labelled as thread-wide, and the shared layout's `primary` label is gone
+// because the layout no longer designates one policy owner.
 func TestPerEnvironmentContextGroupsRulesLikeRust(t *testing.T) {
 	rootA := t.TempDir()
 	rootB := t.TempDir()
@@ -58,8 +59,8 @@ func TestPerEnvironmentContextGroupsRulesLikeRust(t *testing.T) {
 
 	for _, want := range []string{
 		"<environment_context>\n  <environments>\n",
-		"<environment id=\"env-a\" primary=\"true\">",
-		"<environment id=\"env-b\" primary=\"false\">",
+		"<environment id=\"env-a\">",
+		"<environment id=\"env-b\">",
 		"<shell>zsh</shell>",
 		"<network access=\"restricted\" />",
 		"<network access=\"enabled\" />",
@@ -75,6 +76,9 @@ func TestPerEnvironmentContextGroupsRulesLikeRust(t *testing.T) {
 	}
 	if strings.Contains(text, "\n  <cwd>") {
 		t.Fatalf("per-environment context rendered a legacy top-level cwd:\n%s", text)
+	}
+	if strings.Contains(text, "primary=") {
+		t.Fatalf("per-environment context still labels a primary environment:\n%s", text)
 	}
 }
 

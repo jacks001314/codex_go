@@ -29,7 +29,6 @@ func TestApplyPatchAuthorizesInExecutorPathContextLikeRust(t *testing.T) {
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: fakeEnvironmentFileSystemProvider{fileSystem: remote},
 	})
@@ -94,7 +93,6 @@ func TestApplyPatchRefusesProtectedMetadataInExecutorContextLikeRust(t *testing.
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: fakeEnvironmentFileSystemProvider{fileSystem: remote},
 	})
@@ -132,7 +130,6 @@ func TestApplyPatchAuthorizesPosixExecutorFromWindowsHostLikeRust(t *testing.T) 
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: fakeEnvironmentFileSystemProvider{fileSystem: remote},
 	})
@@ -187,7 +184,6 @@ func TestApplyPatchApprovesOutsideExecutorWithParentGrantLikeRust(t *testing.T) 
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: fakeEnvironmentFileSystemProvider{fileSystem: remote},
 		Approval: func(_ context.Context, request *ApplyPatchApprovalRequest) (ApplyPatchApprovalDecision, error) {
@@ -240,7 +236,6 @@ func TestApplyPatchAutoApprovesConstrainedExecutorManagedLikeRust(t *testing.T) 
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: fakeEnvironmentFileSystemProvider{fileSystem: remote},
 		Approval: func(context.Context, *ApplyPatchApprovalRequest) (ApplyPatchApprovalDecision, error) {

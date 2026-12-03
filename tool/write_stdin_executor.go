@@ -20,10 +20,9 @@ type WriteStdinExecutor struct {
 type WriteStdinOptions struct {
 	Manager         *UnifiedExecManager
 	MaxOutputTokens *int
-	// EnvironmentCheck mirrors the turn's environment readiness. Rust #50962
-	// only resolves the tool's environment while `stable_environment_tools` is
-	// on (the default-off path skips the check, so an existing session stays
-	// writable while readiness changes).
+	// EnvironmentCheck mirrors the turn's environment readiness. Rust #65434
+	// resolves the terminal session's own environment, and a turn with at most
+	// one selection must have a usable default before the session is written.
 	EnvironmentCheck *UnifiedExecEnvironmentCheck
 }
 
@@ -60,18 +59,6 @@ func RegisterWriteStdinHandlerWithOptions(registry *Registry, options *WriteStdi
 	return registry.Register(NewWriteStdinExecutorWithOptions(options))
 }
 
-// stableEnvironmentTools reports whether the default-off
-// `stable_environment_tools` feature is on for this turn (Rust #50962).
-func (e *WriteStdinExecutor) stableEnvironmentTools() bool {
-	return e != nil && e.environmentCheck != nil && e.environmentCheck.StableEnvironmentTools
-}
-
-// hasUsableEnvironment reports whether the turn has a usable selected
-// environment; only meaningful with the host-supplied readiness facts.
-func (e *WriteStdinExecutor) hasUsableEnvironment() bool {
-	return e != nil && e.environmentCheck != nil && e.environmentCheck.ReadyEnvironmentCount > 0
-}
-
 func (e *WriteStdinExecutor) Spec() Spec {
 	return Spec{
 		Name:        PlainName(DefaultWriteStdinToolName),
@@ -96,18 +83,17 @@ func (e *WriteStdinExecutor) Execute(ctx context.Context, invocation *Invocation
 	if e == nil || e.manager == nil {
 		return nil, RespondToModel("write_stdin failed: " + UnifiedExecUnavailableMessage)
 	}
-	// Rust #50962: write_stdin only resolves the tool's environment while
-	// `stable_environment_tools` is on; the default path deliberately skips the
-	// readiness check so an in-flight session stays writable.
-	if e.stableEnvironmentTools() && !e.hasUsableEnvironment() {
-		return nil, RespondToModel(UnifiedUnavailableEnvironmentMessage)
-	}
 	var args WriteStdinArgs
 	if invocation == nil {
 		return nil, fmt.Errorf("%w: invocation is nil", ErrToolInvalidCall)
 	}
 	if err := invocation.DecodeArguments(&args); err != nil {
 		return nil, err
+	}
+	// Rust #65434: a turn with at most one selection must have a usable
+	// default, and the session's own environment has to be a selected one.
+	if err := e.validateTerminalEnvironment(args.SessionID); err != nil {
+		return nil, RespondToModel(err.Error())
 	}
 	if args.YieldTimeMS == 0 {
 		args.YieldTimeMS = DefaultWriteYieldTimeMS
@@ -191,6 +177,22 @@ func (e *WriteStdinExecutor) HookEnvironmentIDs(invocation *Invocation) []string
 		return nil
 	}
 	return []string{id}
+}
+
+// validateTerminalEnvironment mirrors Rust's `terminal_session_for_input`
+// environment validation (Rust #65434): with at most one selection the tool
+// resolves the turn default, and the running session's environment then has to
+// resolve against the turn's selections. An unknown session id is left to the
+// manager so the tool keeps its own failure text.
+func (e *WriteStdinExecutor) validateTerminalEnvironment(sessionID int) error {
+	if e == nil || e.environmentCheck == nil {
+		return nil
+	}
+	process, err := e.manager.process(sessionID)
+	if err != nil || process == nil {
+		return nil
+	}
+	return e.environmentCheck.validateTerminalEnvironment(process.environmentID)
 }
 
 var _ Executor = (*WriteStdinExecutor)(nil)

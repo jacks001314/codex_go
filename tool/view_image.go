@@ -20,9 +20,6 @@ const ViewImageToolName = "view_image"
 
 const viewImageInvalidMessage = "unable to process image: invalid or unsupported image data"
 
-// Rust #50962: the legacy message for view_image when no environment can be used.
-const viewImageUnavailableMessage = "view_image is unavailable in this session"
-
 // viewImageUnsupportedMessage mirrors Rust's VIEW_IMAGE_UNSUPPORTED_MESSAGE:
 // the model captured for the sampling step that issued the call cannot take
 // image input (#44242).
@@ -50,8 +47,12 @@ type ViewImageOptions struct {
 	UnifiedImageBudget bool
 	// SafeImageDecoder switches validation to the reviewed sanitizer: the image
 	// is decoded and re-encoded without source metadata under strict limits.
-	SafeImageDecoder     bool
-	IncludeEnvironmentID bool
+	SafeImageDecoder bool
+	// EnvironmentIDDescription is Rust #65434's
+	// `ViewImageToolOptions::environment_id_description`: the exact description
+	// the `environment_id` selector carries. An empty description omits the
+	// selector.
+	EnvironmentIDDescription string
 	// StepSettings, when set, resolves the issuing step's model capabilities so a
 	// mid-turn model switch is honored instead of the turn's initial model.
 	StepSettings func() (ViewImageStepSettings, bool)
@@ -110,9 +111,9 @@ func (h *ViewImageHandler) Spec() Spec {
 			"description": "Image detail level. Defaults to `high`; use `original` to preserve exact resolution.",
 		}
 	}
-	if h != nil && h.options.IncludeEnvironmentID {
+	if h != nil && h.options.EnvironmentIDDescription != "" {
 		properties["environment_id"] = map[string]any{
-			"type": "string", "description": "Environment id from <environment_context>. Omit to use the primary environment.",
+			"type": "string", "description": h.options.EnvironmentIDDescription,
 		}
 	}
 	outputProperties := map[string]any{
@@ -181,7 +182,7 @@ func (h *ViewImageHandler) Execute(ctx context.Context, invocation *Invocation) 
 	// filesystem, so a selected remote environment is read over the executor
 	// (codex-rs/core/src/tools/handlers/view_image.rs:158,
 	// `turn_environment.environment.get_filesystem()`).
-	fileSystem, err := ResolveToolEnvironmentFileSystem(environmentCheck, environmentFileSystems, args.EnvironmentID, viewImageUnavailableMessage, localCWD)
+	fileSystem, _, err := ResolveToolEnvironmentFileSystem(environmentCheck, environmentFileSystems, args.EnvironmentID, localCWD)
 	if err != nil {
 		return nil, RespondToModel(err.Error())
 	}
@@ -268,7 +269,7 @@ func (h *ViewImageHandler) HookEnvironmentIDs(invocation *Invocation) []string {
 		environmentCheck = h.options.EnvironmentCheck
 		environmentFileSystems = h.options.EnvironmentFileSystems
 	}
-	id, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, args.EnvironmentID, viewImageUnavailableMessage)
+	id, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, args.EnvironmentID)
 	if err != nil {
 		return nil
 	}

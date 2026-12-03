@@ -180,7 +180,6 @@ func environmentFileSystemTestRegistryOptions(t *testing.T, fileSystem *remoteEn
 	options.RequestPermissionsReviewer = readyRequestPermissionsReviewer
 	options.SelectedEnvironmentIDs = []string{"remote-x"}
 	options.EnvironmentWaiter = readyEnvironmentWaiter{}
-	options.StableEnvironmentTools = true
 	options.ApplyPatch.IncludeEnvironmentID = true
 	options.ViewImage = &tool.ViewImageOptions{CWD: cwd}
 	options.EnvironmentFileSystems = remoteEnvironmentFileSystemFakeProvider{fileSystem: fileSystem}

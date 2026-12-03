@@ -193,16 +193,9 @@ type ToolRegistryOptions struct {
 	ImageGeneration *ImageGenerationOptions
 	ViewImage       *tool.ViewImageOptions
 
-	EnableCore        bool
-	EnableShell       bool
-	EnableUnifiedExec bool
-	// StableEnvironmentTools mirrors the default-off `stable_environment_tools`
-	// feature (Rust #50962): environment-backed tools stay advertised while an
-	// executor starts, an explicit environment selector only needs to be a
-	// selected environment, and `shell`/`login` stay on the exec_command schema.
-	// The default (off) exposes environment-backed tools only when a usable
-	// environment exists, which is upstream's default.
-	StableEnvironmentTools       bool
+	EnableCore                   bool
+	EnableShell                  bool
+	EnableUnifiedExec            bool
 	EnableCodeMode               bool
 	CodeModeProvider             tool.CodeModeRemoteProvider
 	CodeModeRuntime              *tool.CodeModeRuntime
@@ -243,12 +236,21 @@ type ToolRegistryOptions struct {
 	// feature (Rust #54741 `6d8b4c7479`): the host installs the file-copy
 	// extension, and the tool stays advertised whether or not the turn selected
 	// an environment.
-	EnableMultiEnvCopyFile     bool
-	EnableRequestPermissions   bool
+	EnableMultiEnvCopyFile   bool
+	EnableRequestPermissions bool
+	// PerEnvironmentContext mirrors the `per_environment_context` feature
+	// (Rust #65434): request_permissions describes its selector as required as
+	// soon as a second environment is attached.
+	PerEnvironmentContext      bool
 	RequestPermissionsReviewer tool.RequestPermissionsReviewer
-	EnableAgents               bool
-	EnableToolSearch           bool
-	OmitToolSearchSources      bool
+	// EnvironmentIDDescription is Rust #65434's
+	// `executor_environment_id_description` for the turn: the exact
+	// `environment_id` schema description the shell family and view_image
+	// declare. Nil keeps Go's derivation from the resolved environment list.
+	EnvironmentIDDescription *string
+	EnableAgents             bool
+	EnableToolSearch         bool
+	OmitToolSearchSources    bool
 	// DisableRequestUserInput hides request_user_input when
 	// tools.experimental_request_user_input.enabled is false (Rust #51908).
 	DisableRequestUserInput bool
@@ -420,7 +422,6 @@ func DefaultToolRegistryOptions(cwd string) *ToolRegistryOptions {
 		EnableCore:                   true,
 		EnableShell:                  true,
 		EnableUnifiedExec:            featureflags.Enabled(nil, "unified_exec"),
-		StableEnvironmentTools:       featureflags.Enabled(nil, "stable_environment_tools"),
 		// Rust registers the code-mode exec/wait executors from the effective
 		// tool mode, not the code_mode feature flag (finalize_tool_router in
 		// codex-rs/core/src/tools/spec_plan.rs). Register them unconditionally
@@ -439,15 +440,16 @@ func DefaultToolRegistryOptions(cwd string) *ToolRegistryOptions {
 // selector mode the exec_command schema uses, and the readiness facts the
 // executors report when they cannot resolve an environment.
 type TurnEnvironmentPlan struct {
-	// Advertise is Rust's `advertise_environment_tools`: with the
-	// `stable_environment_tools` feature off, environment-backed tools (the
-	// shell family, apply_patch, view_image, request_permissions) exist only
-	// while the turn has a usable environment.
+	// Advertise is Rust's `advertise_environment_tools`. Rust #54098 keeps the
+	// environment-backed tools (the shell family, apply_patch, view_image,
+	// request_permissions) advertised while an executor starts, so a turn always
+	// advertises them and a call against an unready environment reports that
+	// environment instead of the tool disappearing.
 	Advertise bool
-	// IncludeEnvironmentID is Rust's `include_environment_id`
-	// (`ToolEnvironmentMode::Multiple`). Nil keeps Go's pre-#50962 derivation
-	// from the resolved environment list, for hosts that do not model readiness.
-	IncludeEnvironmentID *bool
+	// EnvironmentIDDescription is Rust #65434's
+	// `executor_environment_id_description` supplied by the host. Nil keeps Go's
+	// derivation from the resolved environment list.
+	EnvironmentIDDescription *string
 	// Check carries the readiness facts to the executors. Nil means the host
 	// resolved no readiness, so the executors keep their pre-#50962 behavior.
 	Check *tool.UnifiedExecEnvironmentCheck
@@ -456,28 +458,28 @@ type TurnEnvironmentPlan struct {
 // resolveTurnEnvironmentPlan computes the plan from the host-supplied
 // selections, resolved executors and readiness waiter.
 func resolveTurnEnvironmentPlan(options *ToolRegistryOptions) TurnEnvironmentPlan {
-	stable := options != nil && options.StableEnvironmentTools
 	ready, known := readyEnvironmentCount(options)
-	plan := TurnEnvironmentPlan{Advertise: stable || !known || ready > 0}
+	plan := TurnEnvironmentPlan{Advertise: true}
 	if !known {
 		return plan
 	}
-	selected := 1
-	if options != nil && len(options.SelectedEnvironmentIDs) > 0 {
-		selected = len(options.SelectedEnvironmentIDs)
-	}
-	count := ready
-	if stable {
-		// Rust #50962: the selectors stay stable as readiness changes.
-		count = selected
-	}
-	multiple := count > 1
-	plan.IncludeEnvironmentID = &multiple
 	plan.Check = &tool.UnifiedExecEnvironmentCheck{
 		SelectedEnvironmentIDs: append([]string(nil), options.SelectedEnvironmentIDs...),
 		ReadyEnvironmentCount:  ready,
-		StableEnvironmentTools: stable,
 	}
+	// Rust `tool_environment_mode` counts the turn's selections, so the
+	// selector stays stable while executors come online. The host supplies the
+	// description when the turn's feature set changes the wording
+	// (per_environment_context); otherwise several selections keep the legacy
+	// text and a single selection supplies the default and omits the selector.
+	description := ""
+	switch {
+	case options != nil && options.EnvironmentIDDescription != nil:
+		description = *options.EnvironmentIDDescription
+	case len(options.SelectedEnvironmentIDs) > 1:
+		description = tool.EnvironmentIDLegacyDescription
+	}
+	plan.EnvironmentIDDescription = &description
 	return plan
 }
 
@@ -536,48 +538,17 @@ func isImplicitLocalEnvironmentID(environmentID string) bool {
 }
 
 // execCommandShellParameter mirrors Rust #50962's `include_shell_parameter`.
-func execCommandShellParameter(options *ToolRegistryOptions) bool {
-	if options == nil {
-		return true
-	}
-	if options.StableEnvironmentTools {
-		return true
-	}
-	if options.Shell == nil || options.Shell.Validation.ShellMode != tool.UnifiedExecShellModeZshFork {
-		return true
-	}
-	for i := range options.Shell.UnifiedExecEnvironments {
-		if options.Shell.UnifiedExecEnvironments[i].Remote() {
-			return true
-		}
-	}
-	return false
+// Rust #54098 keeps the argument on the schema regardless of readiness, so a
+// model never has to re-read the declaration as an executor starts.
+func execCommandShellParameter(_ *ToolRegistryOptions) bool {
+	return true
 }
 
-// execCommandLoginParameter mirrors Rust #50962's `include_login_parameter`:
-// with the feature off the `login` argument follows the usable environments'
-// login-shell policy, and the turn-level policy stands in for the implicit
-// local environment.
-func execCommandLoginParameter(options *ToolRegistryOptions) bool {
-	if options == nil || options.Shell == nil {
-		return true
-	}
-	if options.StableEnvironmentTools {
-		return true
-	}
-	environments := options.Shell.UnifiedExecEnvironments
-	if len(environments) == 0 {
-		return options.Shell.Validation.AllowLoginShell
-	}
-	allow := false
-	for i := range environments {
-		if environments[i].AllowLoginShell != nil {
-			allow = allow || *environments[i].AllowLoginShell
-			continue
-		}
-		allow = allow || options.Shell.Validation.AllowLoginShell
-	}
-	return allow
+// execCommandLoginParameter mirrors Rust #50962's `include_login_parameter`.
+// Rust #54098 keeps the argument on the schema; the launch-time policy still
+// decides whether a login shell is honoured.
+func execCommandLoginParameter(_ *ToolRegistryOptions) bool {
+	return true
 }
 
 // contextManagementCatalogOverride converts one context-management catalog
@@ -665,7 +636,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		shellOptions.PluginMetricsResolver = options.PluginMetricsResolver
 		shellOptions.PluginMeasurementTracker = options.PluginMeasurementTracker
 		shellOptions.EnvironmentCheck = environmentPlan.Check
-		shellOptions.IncludeEnvironmentID = environmentPlan.IncludeEnvironmentID
+		shellOptions.EnvironmentIDDescription = environmentPlan.EnvironmentIDDescription
 		shellParameter := execCommandShellParameter(options)
 		loginParameter := execCommandLoginParameter(options)
 		shellOptions.IncludeShellParameter = &shellParameter
@@ -791,11 +762,15 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if options.ViewImage != nil && environmentPlan.Advertise {
-		// Rust #50962: same readiness facts as the shell family, so an explicit
-		// environment_id resolves instead of being silently ignored.
+		// Rust #65434: same readiness facts and selector description as the
+		// shell family, so an explicit environment_id resolves instead of being
+		// silently ignored.
 		viewImageOptions := *options.ViewImage
 		viewImageOptions.EnvironmentCheck = environmentPlan.Check
 		viewImageOptions.EnvironmentFileSystems = options.EnvironmentFileSystems
+		if description := environmentPlan.EnvironmentIDDescription; description != nil {
+			viewImageOptions.EnvironmentIDDescription = *description
+		}
 		if err := registry.Register(tool.NewViewImageHandler(viewImageOptions)); err != nil {
 			return nil, err
 		}
@@ -838,7 +813,12 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if options.EnableRequestPermissions && options.RequestPermissionsReviewer != nil && environmentPlan.Advertise {
-		if err := tool.RegisterRequestPermissionsToolWithFileSystems(registry, options.RequestPermissionsReviewer, environmentPlan.Check, options.EnvironmentFileSystems); err != nil {
+		if err := tool.RegisterRequestPermissionsToolWithPerEnvironmentContext(registry, &tool.RequestPermissionsToolOptions{
+			Reviewer:               options.RequestPermissionsReviewer,
+			EnvironmentCheck:       environmentPlan.Check,
+			EnvironmentFileSystems: options.EnvironmentFileSystems,
+			PerEnvironmentContext:  options.PerEnvironmentContext,
+		}); err != nil {
 			return nil, err
 		}
 	}

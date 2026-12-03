@@ -19890,7 +19890,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		options.ApplyPatch.SandboxPolicy = nil
 	}
 	if options.ApplyPatch != nil {
-		options.ApplyPatch.IncludeEnvironmentID = r.includeEnvironmentIDForTurn(cfg, params)
+		options.ApplyPatch.IncludeEnvironmentID = multiEnvironmentTurn(params)
 	}
 	approvalPolicy := turnApprovalPolicyForTurn(cfg, params)
 	if options.Shell != nil {
@@ -19956,11 +19956,12 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 			options.Shell.Validation.WindowsSandboxLevel = windowsSandboxLevelForConfig(cfg)
 		}
 		if cfg != nil {
-			// Rust #50962 gates the stable environment tool surface behind the
-			// default-off `stable_environment_tools` feature. Turn options default
-			// to the off state, so the effective config has to be wired here or the
-			// flag stays unreachable from the app server.
-			options.StableEnvironmentTools = features.Enabled(cfg.FeatureSettings(), "stable_environment_tools")
+			// Rust #65434: the environment selectors stay on the schema and their
+			// wording follows `per_environment_context`, which the effective config
+			// has to be read here for.
+			options.PerEnvironmentContext = features.Enabled(cfg.FeatureSettings(), "per_environment_context")
+			description := r.executorEnvironmentIDDescription(cfg, params)
+			options.EnvironmentIDDescription = &description
 			// Rust #54741 installs the file-copy extension only when the
 			// default-off `multi_env_copy_file` feature is enabled; the effective
 			// config has to be read here or the flag stays unreachable from the
@@ -20785,21 +20786,31 @@ func runtimeToolsUseOpenAIFileUpload(tools []mcp.RuntimeToolInfo) bool {
 	return false
 }
 
-// includeEnvironmentIDForTurn mirrors the environment half of Rust's tool spec
-// plan (Rust #50741/#50962) for the schema decision on environment-backed
-// tools: with `stable_environment_tools` off the selector follows the usable
-// environments, and with it on the selector stays stable and follows the
-// turn's selections.
-func (r *RuntimeRouter) includeEnvironmentIDForTurn(cfg *config.Config, params *turn.TurnStartParams) bool {
-	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "stable_environment_tools") {
-		return len(selectedEnvironmentIDs(params)) > 1
+// executorEnvironmentIDDescription mirrors Rust's
+// `CoreToolPlanContext::executor_environment_id_description` (Rust #65434):
+// per_environment_context always documents the selector because every attached
+// environment stays addressable, and the legacy wording only appears once a
+// second environment is attached. An empty description omits the selector.
+func (r *RuntimeRouter) executorEnvironmentIDDescription(cfg *config.Config, params *turn.TurnStartParams) string {
+	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "per_environment_context") {
+		return tool.EnvironmentIDDescription
 	}
-	usable := len(r.unifiedExecEnvironmentsForTurn(params))
-	if usable == 0 {
-		// The implicit local environment is always available.
-		usable = 1
+	selected := selectedEnvironmentIDs(params)
+	if len(selected) == 0 {
+		// The implicit local environment is the only selection.
+		return ""
 	}
-	return usable > 1
+	if len(selected) > 1 {
+		return tool.EnvironmentIDLegacyDescription
+	}
+	return ""
+}
+
+// multiEnvironmentTurn reports whether the turn selected more than one execution
+// environment (Rust `ToolEnvironmentMode::from_count`). apply_patch documents the
+// `*** Environment ID:` line exactly then.
+func multiEnvironmentTurn(params *turn.TurnStartParams) bool {
+	return len(selectedEnvironmentIDs(params)) > 1
 }
 
 func (r *RuntimeRouter) viewImageOptionsForTurn(cfg *config.Config, params *turn.TurnStartParams, cwd string, threadID string, turnID string) *tool.ViewImageOptions {
@@ -20823,7 +20834,7 @@ func (r *RuntimeRouter) viewImageOptionsForTurn(cfg *config.Config, params *turn
 		CanRequestOriginalDetail: canRequestOriginalDetail,
 		UnifiedImageBudget:       unifiedImageBudgetEnabled(cfg, info),
 		SafeImageDecoder:         cfg != nil && features.Enabled(cfg.FeatureSettings(), "safe_image_decoder"),
-		IncludeEnvironmentID:     r.includeEnvironmentIDForTurn(cfg, params),
+		EnvironmentIDDescription: r.executorEnvironmentIDDescription(cfg, params),
 		// Rust #20647: view_image reads the selected environment's filesystem.
 		EnvironmentFileSystems: tool.NewUnifiedExecEnvironmentFileSystems(r.unifiedExecEnvironmentsForTurn(params), cwd),
 		// Rust #44242: the call-time image capabilities follow the model captured

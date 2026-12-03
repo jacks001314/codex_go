@@ -13,7 +13,7 @@ import (
 const tinyPNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 
 func TestViewImageSpecMatchesRustSource(t *testing.T) {
-	spec := NewViewImageHandler(ViewImageOptions{CanRequestOriginalDetail: true, IncludeEnvironmentID: true}).Spec()
+	spec := NewViewImageHandler(ViewImageOptions{CanRequestOriginalDetail: true, EnvironmentIDDescription: EnvironmentIDLegacyDescription}).Spec()
 	if spec.Name.Key() != "view_image" || spec.Description != "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk." {
 		t.Fatalf("view_image spec = %#v", spec)
 	}

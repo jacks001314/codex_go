@@ -12,9 +12,13 @@ import (
 
 const RequestPermissionsToolName = "request_permissions"
 
-// Rust #50962: request_permissions requires a usable primary environment and
-// reports this legacy message while `stable_environment_tools` is off.
-const requestPermissionsUnavailableMessage = "request_permissions requires a primary environment"
+// requestPermissionsTargeting is Rust's `create_request_permissions_tool`
+// targeting sentence; with per_environment_context the selector is mandatory as
+// soon as a second environment is attached.
+const (
+	requestPermissionsLegacyTargeting = "Use environment_id to target a specific attached environment; omit it to use the primary environment."
+	requestPermissionsTargeting       = "`environment_id` is required when more than one environment is attached."
+)
 
 // RequestPermissionsDecision is the Guardian-reviewed outcome for a
 // request_permissions call (Rust #38701).
@@ -45,19 +49,39 @@ type RequestPermissionsExecutor struct {
 	// targets a real selected environment (Rust #20647 `78421face0`: the review
 	// records `turn_environment.selection()`), not just a readiness count.
 	EnvironmentFileSystems EnvironmentFileSystemProvider
+	// PerEnvironmentContext is Rust's `per_environment_context` feature
+	// (RequestPermissionsHandler::per_environment_context, Rust #65434): the
+	// selector is described as mandatory once a second environment is attached.
+	PerEnvironmentContext bool
+}
+
+// targeting renders Rust's `create_request_permissions_tool` targeting sentence.
+func (e *RequestPermissionsExecutor) targeting() string {
+	if e != nil && e.PerEnvironmentContext {
+		return requestPermissionsTargeting
+	}
+	return requestPermissionsLegacyTargeting
+}
+
+// environmentIDDescription renders the selector description the schema carries.
+func (e *RequestPermissionsExecutor) environmentIDSelectorDescription() string {
+	if e != nil && e.PerEnvironmentContext {
+		return EnvironmentIDDescription
+	}
+	return EnvironmentIDLegacyDescription
 }
 
 func (e *RequestPermissionsExecutor) Spec() Spec {
 	return Spec{
 		Name:        PlainName(RequestPermissionsToolName),
-		Description: "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. Use environment_id to target a specific attached environment; omit it to use the primary environment. Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope.",
+		Description: "Request additional filesystem or network permissions from the user and wait for the client to grant a subset of the requested permission profile. " + e.targeting() + " Relative filesystem paths resolve against the selected environment cwd. Granted permissions apply automatically to later shell-like commands in the current turn, or for the rest of the session if the client approves them at session scope.",
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"reason": map[string]any{"type": "string", "description": "Why the additional permissions are needed."},
 				"environment_id": map[string]any{
 					"type":        "string",
-					"description": "Environment id from <environment_context>. Omit to use the primary environment.",
+					"description": e.environmentIDSelectorDescription(),
 				},
 				"permissions": map[string]any{
 					"type":        "object",
@@ -89,7 +113,7 @@ func (e *RequestPermissionsExecutor) Execute(ctx context.Context, invocation *In
 	// executors (`turn_environments()` is ready-only), then hand the resolved
 	// environment's id to the review path
 	// (`session.request_permissions_for_environment(selection)`).
-	resolvedEnvironmentID, err := resolveToolEnvironmentID(e.EnvironmentCheck, e.EnvironmentFileSystems, requestPermissionsEnvironmentID(args), requestPermissionsUnavailableMessage)
+	resolvedEnvironmentID, err := resolveToolEnvironmentID(e.EnvironmentCheck, e.EnvironmentFileSystems, requestPermissionsEnvironmentID(args))
 	if err != nil {
 		return nil, RespondToModel(err.Error())
 	}
@@ -193,7 +217,7 @@ func (e *RequestPermissionsExecutor) HookEnvironmentIDs(invocation *Invocation) 
 		environmentCheck = e.EnvironmentCheck
 		environmentFileSystems = e.EnvironmentFileSystems
 	}
-	id, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, requestPermissionsEnvironmentID(args), requestPermissionsUnavailableMessage)
+	id, err := resolveToolEnvironmentID(environmentCheck, environmentFileSystems, requestPermissionsEnvironmentID(args))
 	if err != nil {
 		return nil
 	}
@@ -226,4 +250,30 @@ func RegisterRequestPermissionsToolWithFileSystems(registry *Registry, reviewer 
 		return fmt.Errorf("registry is nil")
 	}
 	return registry.Register(&RequestPermissionsExecutor{Reviewer: reviewer, EnvironmentCheck: environmentCheck, EnvironmentFileSystems: environmentFileSystems})
+}
+
+// RegisterRequestPermissionsToolWithPerEnvironmentContext mirrors Rust's
+// `RequestPermissionsHandler { per_environment_context }` registration
+// (Rust #65434), so the schema describes the selector the turn really requires.
+func RegisterRequestPermissionsToolWithPerEnvironmentContext(registry *Registry, options *RequestPermissionsToolOptions) error {
+	if registry == nil {
+		return fmt.Errorf("registry is nil")
+	}
+	if options == nil {
+		return fmt.Errorf("request_permissions options are nil")
+	}
+	return registry.Register(&RequestPermissionsExecutor{
+		Reviewer:               options.Reviewer,
+		EnvironmentCheck:       options.EnvironmentCheck,
+		EnvironmentFileSystems: options.EnvironmentFileSystems,
+		PerEnvironmentContext:  options.PerEnvironmentContext,
+	})
+}
+
+// RequestPermissionsToolOptions configures the request_permissions tool.
+type RequestPermissionsToolOptions struct {
+	Reviewer               RequestPermissionsReviewer
+	EnvironmentCheck       *UnifiedExecEnvironmentCheck
+	EnvironmentFileSystems EnvironmentFileSystemProvider
+	PerEnvironmentContext  bool
 }

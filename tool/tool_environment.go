@@ -4,56 +4,73 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"codex_go/execserver"
 )
 
-// ResolveToolEnvironment mirrors Rust's `resolve_tool_environment`
-// (codex-rs/core/src/tools/handlers/mod.rs, Rust #50741/#50962) for the
-// environment-backed handlers that do not run through the shell executor:
-// apply_patch, view_image and request_permissions.
+// Rust #65434 `ResolveEnvError`: a turn resolves a call to the sole selected
+// execution environment, and a multi-environment turn has no default at all.
+var (
+	// ErrToolEnvironmentNoSelection is Rust's `ResolveEnvError::NoSelection`.
+	ErrToolEnvironmentNoSelection = errors.New("No execution environment is selected for this turn.")
+	// ErrToolEnvironmentTargetRequired is Rust's `ResolveEnvError::TargetRequired`.
+	ErrToolEnvironmentTargetRequired = errors.New("environment_id is required when multiple environments are selected.")
+)
+
+// ToolEnvironmentTargetRequiredPatchError is the apply_patch-specific wording
+// Rust #65434 gives the multi-environment rejection: the patch header has to
+// name the environment.
+const ToolEnvironmentTargetRequiredPatchError = "Multiple environments are attached. Add `*** Environment ID: <id>` on its own line immediately after `*** Begin Patch` with an ID from `<environment_context>`."
+
+// ToolEnvironmentNotSelectedError is Rust's `ResolveEnvError::NotSelected`.
+func ToolEnvironmentNotSelectedError(environmentID string) error {
+	return fmt.Errorf("unknown turn environment id `%s`", environmentID)
+}
+
+// ToolEnvironmentUnavailableError is Rust's `ResolveEnvError::Unavailable`.
+func ToolEnvironmentUnavailableError(environmentID string) error {
+	return fmt.Errorf("Selected environment `%s` is unavailable.", environmentID)
+}
+
+// ResolveToolEnvironment mirrors Rust's `TurnEnvironmentSnapshot::resolve_env`
+// (codex-rs/core/src/environment_selection.rs, Rust #65434) for the
+// environment-backed handlers apply_patch, view_image and request_permissions.
 //
 // The returned value is the environment the call resolved to; an empty string is
-// the implicit local environment. When the turn has no usable environment the
-// handler reports the tool's own legacy message while `stable_environment_tools`
-// is off, and the shared waiting message once the feature is on. An explicit
-// selector the turn never selected is still reported as an unknown environment,
-// and with the feature off an unready-but-selected environment is unknown too,
-// which is exactly Rust's guard.
-//
-// Go apply_patch, view_image and request_permissions run against the local
-// filesystem, so the implicit local environment is the only usable primary; a
-// selected remote environment therefore reaches the selected-but-not-ready
-// message rather than a tool-specific error, matching Rust.
-// ResolveToolEnvironment is the id-only form of the resolution. Handlers that
-// own an execution surface use ResolveToolEnvironmentFileSystem instead, which
-// carries the selected environment's filesystem and the corrected
-// implicit-primary rule.
-func ResolveToolEnvironment(check *UnifiedExecEnvironmentCheck, environmentID string, legacyUnavailableMessage string) (string, error) {
-	return resolveToolEnvironmentID(check, nil, environmentID, legacyUnavailableMessage)
+// the implicit local environment. A call that names an environment the turn did
+// not select is unknown. A selected environment without a usable executor is
+// reported as unavailable, and a turn with several selections has no default, so
+// an untargeted call is rejected instead of depending on selection order or
+// executor readiness. This form has no filesystem provider, so a selected remote
+// environment can never look usable; handlers that own an execution surface use
+// ResolveToolEnvironmentFileSystem.
+func ResolveToolEnvironment(check *UnifiedExecEnvironmentCheck, environmentID string) (string, error) {
+	return resolveToolEnvironmentID(check, nil, environmentID)
 }
 
 // ResolveToolEnvironmentFileSystem resolves the environment a handler executes
 // against and returns that environment's filesystem, mirroring Rust's
-// `resolve_tool_environment` -> `turn_environment.environment.get_filesystem()`
+// `resolve_env` -> `turn_environment.environment.get_filesystem()`
 // (codex-rs/exec-server/src/environment.rs:1171, Rust #20647 `78421face0`).
 //
 // The returned filesystem is the selected environment's: remote for a selected
 // exec-server environment, in-process local otherwise. When no provider is
 // wired, or the provider does not know the resolved id, the handler keeps its
 // local filesystem rooted at `localCWD` (the pre-existing behavior).
-func ResolveToolEnvironmentFileSystem(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, environmentID string, legacyUnavailableMessage string, localCWD string) (EnvironmentFileSystem, error) {
-	resolved, err := resolveToolEnvironmentID(check, provider, environmentID, legacyUnavailableMessage)
+func ResolveToolEnvironmentFileSystem(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, environmentID string, localCWD string) (EnvironmentFileSystem, string, error) {
+	resolved, err := resolveToolEnvironmentID(check, provider, environmentID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if provider != nil {
 		if fileSystem, ok := provider.FileSystemFor(resolved); ok && fileSystem != nil {
-			return fileSystem, nil
+			return fileSystem, resolved, nil
 		}
 	}
-	return localEnvironmentFileSystem{cwd: strings.TrimSpace(localCWD)}, nil
+	return localEnvironmentFileSystem{cwd: strings.TrimSpace(localCWD)}, resolved, nil
 }
 
-func resolveToolEnvironmentID(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, environmentID string, legacyUnavailableMessage string) (string, error) {
+func resolveToolEnvironmentID(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, environmentID string) (string, error) {
 	if check == nil {
 		// The host resolved no readiness (pre-#50962 behavior), so keep the
 		// historical handling instead of rejecting selectors the host never
@@ -61,66 +78,103 @@ func resolveToolEnvironmentID(check *UnifiedExecEnvironmentCheck, provider Envir
 		return strings.TrimSpace(environmentID), nil
 	}
 	requested := strings.TrimSpace(environmentID)
-	if requested == "" {
-		return primaryToolEnvironmentID(check, provider, legacyUnavailableMessage)
-	}
-	if isLocalEnvironmentID(requested) && check.ReadyEnvironmentCount > 0 {
-		return requested, nil
-	}
-	if provider != nil {
-		if _, ok := provider.FileSystemFor(requested); ok {
+	if requested != "" {
+		// Identity is checked before readiness, and the live registry is never
+		// consulted: an id the turn did not select is unknown even when an
+		// executor with that id exists.
+		if !check.selectsEnvironment(requested) {
+			return "", ToolEnvironmentNotSelectedError(requested)
+		}
+		if toolEnvironmentUsable(check, provider, requested) {
 			return requested, nil
 		}
+		return "", ToolEnvironmentUnavailableError(requested)
 	}
-	if !check.StableEnvironmentTools || !check.selects(requested) {
-		return "", fmt.Errorf("unknown turn environment id `%s`", requested)
+	selections := check.environmentSelections()
+	switch len(selections) {
+	case 0:
+		return "", ErrToolEnvironmentNoSelection
+	case 1:
+	default:
+		return "", ErrToolEnvironmentTargetRequired
 	}
-	return "", toolEnvironmentUnavailableError(check, legacyUnavailableMessage)
+	only := selections[0]
+	if toolEnvironmentUsable(check, provider, only) {
+		return only, nil
+	}
+	return "", ToolEnvironmentUnavailableError(firstNonEmptyString(only, execserver.LocalEnvironmentID))
 }
 
-// primaryToolEnvironmentID mirrors Rust's `environments.primary()`
-// (codex-rs/core/src/environment_selection.rs:1158) = the first *ready* entry of
-// `turn_environments()` in the turn's selection order. Go models the ready set as
-// the ids the provider can resolve (the host-resolved usable executors) plus the
-// always-usable implicit local environment.
-//
-// This is the fix for the pre-#20647 shortcut that returned the local id
-// whenever any environment was ready: a turn whose first ready environment is
-// remote now resolves to that remote
-// (`view_image_routes_to_selected_remote_environment`,
-// codex-rs/core/tests/suite/view_image.rs:731) instead of silently reading the
-// local process filesystem.
-func primaryToolEnvironmentID(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, legacyUnavailableMessage string) (string, error) {
-	if provider == nil {
-		// No execution surface is resolvable, so keep the historical answer: the
-		// implicit local environment when the turn has any ready environment.
-		if check.ReadyEnvironmentCount > 0 {
-			return "", nil
-		}
-		return "", toolEnvironmentUnavailableError(check, legacyUnavailableMessage)
+// environmentSelections lists every environment the turn selected, in selection
+// order (Rust `TurnEnvironmentSnapshot::environments`). Go leaves the implicit
+// local environment out of the host-reported selections, so an empty list is one
+// selection of it.
+func (c *UnifiedExecEnvironmentCheck) environmentSelections() []string {
+	if c == nil {
+		return nil
 	}
-	for _, id := range check.SelectedEnvironmentIDs {
+	selections := make([]string, 0, len(c.SelectedEnvironmentIDs))
+	for _, id := range c.SelectedEnvironmentIDs {
 		id = strings.TrimSpace(id)
 		if id == "" {
 			continue
 		}
-		if _, ok := provider.FileSystemFor(id); ok {
-			return id, nil
-		}
+		selections = append(selections, id)
 	}
-	if len(check.SelectedEnvironmentIDs) == 0 {
-		if _, ok := provider.FileSystemFor(""); ok {
-			return "", nil
-		}
+	if len(selections) == 0 {
+		// The implicit local environment: an empty id, exactly what the
+		// handlers use for the in-process executor.
+		return []string{""}
 	}
-	return "", toolEnvironmentUnavailableError(check, legacyUnavailableMessage)
+	return selections
 }
 
-// toolEnvironmentUnavailableError is Rust's message split between the tool
-// legacy message and the #50741 waiting message (Rust #50962).
-func toolEnvironmentUnavailableError(check *UnifiedExecEnvironmentCheck, legacyUnavailableMessage string) error {
-	if check != nil && check.StableEnvironmentTools {
-		return errors.New(UnifiedUnavailableEnvironmentMessage)
+// validatesTerminalEnvironment mirrors Rust's `terminal_session_for_input`
+// environment validation (Rust #65434): a turn with at most one selection has to
+// resolve its default, and the running session's environment has to be one of
+// the turn's selections.
+func (c *UnifiedExecEnvironmentCheck) validateTerminalEnvironment(terminalEnvironmentID string) error {
+	if c == nil {
+		return nil
 	}
-	return errors.New(legacyUnavailableMessage)
+	if len(c.environmentSelections()) <= 1 {
+		if _, err := resolveToolEnvironmentID(c, nil, ""); err != nil {
+			return err
+		}
+	}
+	id := strings.TrimSpace(terminalEnvironmentID)
+	if c.selectsEnvironment(id) {
+		return nil
+	}
+	return ToolEnvironmentNotSelectedError(firstNonEmptyString(id, execserver.LocalEnvironmentID))
+}
+
+// selectsEnvironment reports whether the turn selected this environment. Go
+// keeps the implicit local environment out of the host-reported selection list
+// but always keeps its executor, so naming it is never unknown; the readiness
+// check still decides whether it is usable.
+func (c *UnifiedExecEnvironmentCheck) selectsEnvironment(environmentID string) bool {
+	if c == nil {
+		return true
+	}
+	id := strings.TrimSpace(environmentID)
+	if id == "" || isLocalEnvironmentID(id) {
+		return true
+	}
+	return c.selects(id)
+}
+
+// toolEnvironmentUsable reports whether the selected environment has an executor
+// this turn can use (Rust `TurnEnvironmentState::Ready`). Go models that as the
+// host-resolved usable executors plus the always-usable implicit local
+// environment.
+func toolEnvironmentUsable(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, environmentID string) bool {
+	if environmentID == "" || isLocalEnvironmentID(environmentID) {
+		return check == nil || check.ReadyEnvironmentCount > 0
+	}
+	if provider == nil {
+		return false
+	}
+	_, ok := provider.FileSystemFor(environmentID)
+	return ok
 }

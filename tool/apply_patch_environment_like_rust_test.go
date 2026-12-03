@@ -58,7 +58,6 @@ func TestApplyPatchRoutesToSelectedRemoteEnvironmentLikeRust(t *testing.T) {
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: provider,
 	})
@@ -283,7 +282,6 @@ func TestApplyPatchPreflightReadsSelectedEnvironmentFileSystemLikeRust(t *testin
 		EnvironmentCheck: &UnifiedExecEnvironmentCheck{
 			SelectedEnvironmentIDs: []string{"remote-x"},
 			ReadyEnvironmentCount:  1,
-			StableEnvironmentTools: true,
 		},
 		EnvironmentFileSystems: fakeEnvironmentFileSystemProvider{fileSystem: remote},
 	})

@@ -45,41 +45,31 @@ func registryHasTool(t *testing.T, registry *tool.Registry, name string) bool {
 	return ok
 }
 
-// TestBuildToolRegistryGatesEnvironmentBackedToolsLikeRust covers the Go half of
-// Rust #50962's `empty_turn_environments_gate_environment_backed_tools`
-// (parameterized default_off/opted_in): a turn whose selected environments have
-// no usable executor advertises environment-backed tools only while the
-// default-off `stable_environment_tools` feature is on.
-func TestBuildToolRegistryGatesEnvironmentBackedToolsLikeRust(t *testing.T) {
-	for _, stable := range []bool{false, true} {
-		name := "default_off"
-		if stable {
-			name = "opted_in"
-		}
-		t.Run(name, func(t *testing.T) {
-			options := DefaultToolRegistryOptions(t.TempDir())
-			options.EnableUnifiedExec = true
-			options.SelectedEnvironmentIDs = []string{"remote"}
-			options.EnvironmentWaiter = waitingEnvironmentWaiter{}
-			options.StableEnvironmentTools = stable
-			options.EnableRequestPermissions = true
-			options.RequestPermissionsReviewer = readyRequestPermissionsReviewer
-			options.ViewImage = &tool.ViewImageOptions{CWD: options.Shell.Validation.CWD}
+// TestBuildToolRegistryKeepsEnvironmentBackedToolsWhileStartingLikeRust covers
+// Rust #54098: the environment-backed tools stay on the surface while a selected
+// executor starts, so the declaration does not change under the model. The call
+// itself reports the environment as unavailable.
+func TestBuildToolRegistryKeepsEnvironmentBackedToolsWhileStartingLikeRust(t *testing.T) {
+	options := DefaultToolRegistryOptions(t.TempDir())
+	options.EnableUnifiedExec = true
+	options.SelectedEnvironmentIDs = []string{"remote"}
+	options.EnvironmentWaiter = waitingEnvironmentWaiter{}
+	options.EnableRequestPermissions = true
+	options.RequestPermissionsReviewer = readyRequestPermissionsReviewer
+	options.ViewImage = &tool.ViewImageOptions{CWD: options.Shell.Validation.CWD}
 
-			registry, err := BuildToolRegistry(options)
-			if err != nil {
-				t.Fatalf("BuildToolRegistry() error = %v", err)
-			}
-			for _, environmentTool := range environmentBackedToolNames() {
-				if got := registryHasTool(t, registry, environmentTool); got != stable {
-					t.Fatalf("%s registered = %v with stable_environment_tools=%v; want %v", environmentTool, got, stable, stable)
-				}
-			}
-			// Non-environment tools stay available either way.
-			if !registryHasTool(t, registry, "update_plan") {
-				t.Fatalf("update_plan missing with stable_environment_tools=%v", stable)
-			}
-		})
+	registry, err := BuildToolRegistry(options)
+	if err != nil {
+		t.Fatalf("BuildToolRegistry() error = %v", err)
+	}
+	for _, environmentTool := range environmentBackedToolNames() {
+		if !registryHasTool(t, registry, environmentTool) {
+			t.Fatalf("%s missing while an executor starts", environmentTool)
+		}
+	}
+	// Non-environment tools stay available too.
+	if !registryHasTool(t, registry, "update_plan") {
+		t.Fatalf("update_plan missing")
 	}
 }
 
@@ -107,10 +97,10 @@ func TestBuildToolRegistryKeepsEnvironmentBackedToolsWithUsableEnvironmentLikeRu
 	}
 }
 
-// TestBuildToolRegistryExposesEnvironmentSelectorsLikeRust covers Rust
-// `multiple_environments_expose_environment_selectors`: the selector argument
-// follows the usable environment count while the feature is off, and every
-// selection once it is on (selectors stay stable as readiness changes).
+// TestBuildToolRegistryExposesEnvironmentSelectorsLikeRust covers Rust #54098's
+// `ToolEnvironmentMode::from_count`: the selector follows the number of selected
+// environments, not how many are ready yet, so the declaration stays stable as
+// executors come online.
 func TestBuildToolRegistryExposesEnvironmentSelectorsLikeRust(t *testing.T) {
 	options := DefaultToolRegistryOptions(t.TempDir())
 	options.EnableUnifiedExec = true
@@ -127,32 +117,66 @@ func TestBuildToolRegistryExposesEnvironmentSelectorsLikeRust(t *testing.T) {
 		t.Fatalf("exec_command spec missing")
 	}
 	properties, _ := spec.InputSchema["properties"].(map[string]any)
-	if _, ok := properties["environment_id"]; ok {
-		t.Fatalf("one usable environment still exposes environment_id: %#v", properties)
+	selector, ok := properties["environment_id"].(map[string]any)
+	if !ok {
+		t.Fatalf("two selections must expose environment_id: %#v", properties)
+	}
+	if description, _ := selector["description"].(string); description != tool.EnvironmentIDLegacyDescription {
+		t.Fatalf("environment_id description = %q, want %q", description, tool.EnvironmentIDLegacyDescription)
 	}
 
-	options.StableEnvironmentTools = true
+	// A single selection supplies the default, so the selector disappears.
+	options.SelectedEnvironmentIDs = []string{"primary"}
 	registry, err = BuildToolRegistry(options)
 	if err != nil {
 		t.Fatalf("BuildToolRegistry() error = %v", err)
 	}
 	spec, ok = registry.Spec(tool.PlainName(tool.DefaultExecCommandToolName))
 	if !ok {
-		t.Fatalf("exec_command spec missing with stable_environment_tools")
+		t.Fatalf("exec_command spec missing")
 	}
 	properties, _ = spec.InputSchema["properties"].(map[string]any)
-	if _, ok := properties["environment_id"]; !ok {
-		t.Fatalf("stable_environment_tools keeps selectors stable but environment_id is missing: %#v", properties)
+	if _, ok := properties["environment_id"]; ok {
+		t.Fatalf("one selection still exposes environment_id: %#v", properties)
 	}
 }
 
-// TestExecCommandParameterGatesLikeRust covers Rust #50962's
+// TestBuildToolRegistryDescribesSelectorPerEnvironmentContextLikeRust covers
+// Rust #65434: with `per_environment_context` every attached environment stays
+// addressable, so the selector keeps the "required" wording even for a single
+// selection.
+func TestBuildToolRegistryDescribesSelectorPerEnvironmentContextLikeRust(t *testing.T) {
+	options := DefaultToolRegistryOptions(t.TempDir())
+	options.EnableUnifiedExec = true
+	options.SelectedEnvironmentIDs = []string{"remote"}
+	options.EnvironmentWaiter = readyEnvironmentWaiter{}
+	options.Shell.UnifiedExecEnvironments = []tool.UnifiedExecEnvironment{{ID: "remote", ExecServerURL: "ws://127.0.0.1:1"}}
+	description := tool.EnvironmentIDDescription
+	options.EnvironmentIDDescription = &description
+
+	registry, err := BuildToolRegistry(options)
+	if err != nil {
+		t.Fatalf("BuildToolRegistry() error = %v", err)
+	}
+	spec, ok := registry.Spec(tool.PlainName(tool.DefaultExecCommandToolName))
+	if !ok {
+		t.Fatalf("exec_command spec missing")
+	}
+	properties, _ := spec.InputSchema["properties"].(map[string]any)
+	selector, ok := properties["environment_id"].(map[string]any)
+	if !ok {
+		t.Fatalf("per_environment_context must expose environment_id: %#v", properties)
+	}
+	if got, _ := selector["description"].(string); got != tool.EnvironmentIDDescription {
+		t.Fatalf("environment_id description = %q, want %q", got, tool.EnvironmentIDDescription)
+	}
+}
+
+// TestExecCommandParameterGatesLikeRust covers Rust #54098's
 // `include_shell_parameter` / `include_login_parameter` decisions for the
-// exec_command surface.
+// exec_command surface: both arguments stay declared regardless of the turn's
+// read-ready set or login-shell policy, so the schema cannot change mid-turn.
 func TestExecCommandParameterGatesLikeRust(t *testing.T) {
-	// A zsh-fork turn pins the launch shell unless a usable environment is
-	// remote, and the default-off login parameter follows the usable
-	// environments' login-shell policy.
 	options := DefaultToolRegistryOptions(t.TempDir())
 	options.EnableUnifiedExec = true
 	options.SelectedEnvironmentIDs = []string{"local-exec"}
@@ -166,48 +190,11 @@ func TestExecCommandParameterGatesLikeRust(t *testing.T) {
 		t.Fatalf("BuildToolRegistry() error = %v", err)
 	}
 	properties := execCommandProperties(t, registry)
-	if _, ok := properties["shell"]; ok {
-		t.Fatalf("zsh-fork turn with a local environment still exposes shell: %#v", properties)
-	}
-	if _, ok := properties["login"]; ok {
-		t.Fatalf("login-shell policy off still exposes login: %#v", properties)
-	}
-
-	// A remote environment brings the shell parameter back.
-	options.Shell.UnifiedExecEnvironments = []tool.UnifiedExecEnvironment{{ID: "local-exec", ExecServerURL: "ws://127.0.0.1:1"}}
-	registry, err = BuildToolRegistry(options)
-	if err != nil {
-		t.Fatalf("BuildToolRegistry() error = %v", err)
-	}
-	if _, ok := execCommandProperties(t, registry)["shell"]; !ok {
-		t.Fatalf("remote environment should keep the shell parameter")
-	}
-
-	// Any usable environment allowing a login shell brings the login
-	// parameter back (Rust `login_shell_parameter_is_available_when_any_environment_allows_it`).
-	allowLoginShell := true
-	options.Shell.UnifiedExecEnvironments = []tool.UnifiedExecEnvironment{{ID: "local-exec", AllowLoginShell: &allowLoginShell}}
-	registry, err = BuildToolRegistry(options)
-	if err != nil {
-		t.Fatalf("BuildToolRegistry() error = %v", err)
-	}
-	if _, ok := execCommandProperties(t, registry)["login"]; !ok {
-		t.Fatalf("an environment allowing a login shell should keep the login parameter")
-	}
-
-	// The feature keeps both parameters regardless of the execution config.
-	options.Shell.UnifiedExecEnvironments = []tool.UnifiedExecEnvironment{{ID: "local-exec"}}
-	options.StableEnvironmentTools = true
-	registry, err = BuildToolRegistry(options)
-	if err != nil {
-		t.Fatalf("BuildToolRegistry() error = %v", err)
-	}
-	properties = execCommandProperties(t, registry)
 	if _, ok := properties["shell"]; !ok {
-		t.Fatalf("stable_environment_tools keeps the shell parameter: %#v", properties)
+		t.Fatalf("zsh-fork turn with a local environment must keep shell: %#v", properties)
 	}
 	if _, ok := properties["login"]; !ok {
-		t.Fatalf("stable_environment_tools keeps the login parameter: %#v", properties)
+		t.Fatalf("login-shell policy off must keep login declared: %#v", properties)
 	}
 }
 
