@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"codex_go/config"
 	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/session"
@@ -186,6 +187,82 @@ func TestPredictionForkMCPProjectionEmptyLikeRust(t *testing.T) {
 	}
 	if len(fork.Servers) != 0 || fork.AppsEnabled || len(fork.ConnectorIDs) != 0 {
 		t.Fatalf("fork projection = %#v, want no servers/apps/connectors", fork)
+	}
+}
+
+// Rust #65146: a prediction fork that preserves the parent's tool declarations
+// must leave the recorded deferred-tool section untouched. Recomputing it from
+// the fork's disabled MCP projection would otherwise emit a conflicting
+// declaration.
+func TestPredictionForkPreservesDeferredToolDeclarationsLikeRust(t *testing.T) {
+	store := session.NewStore(t.TempDir())
+	parentTools := map[string]string{"mcp__drive": "Drive tools"}
+	toolsJSON, err := json.Marshal(parentTools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worldState, err := session.EncodeWorldState(&session.WorldState{Tools: toolsJSON})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	record := &session.Record{
+		ID:        "thread-deferred",
+		SessionID: "thread-deferred",
+		CreatedAt: now,
+		UpdatedAt: now,
+		RecencyAt: now,
+		Metadata:  session.Metadata{CWD: t.TempDir(), WorldState: worldState},
+	}
+	if err := store.Create(record); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	router := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store), ThreadStatus: NewThreadStatusManager()})
+	t.Cleanup(func() { _ = router.Close() })
+	cfg := &config.Config{Values: map[string]any{
+		"features": map[string]any{"deferred_tool_world_state": true},
+	}}
+
+	item, err := router.deferredToolsWorldStateForTurn("thread-deferred", nil, cfg, true)
+	if err != nil {
+		t.Fatalf("deferredToolsWorldStateForTurn(preserve) error = %v", err)
+	}
+	if item != nil {
+		t.Fatalf("preserved turn emitted a deferred tool update: %#v", item)
+	}
+	after, err := router.threadRecord("thread-deferred", true, true)
+	if err != nil {
+		t.Fatalf("threadRecord() error = %v", err)
+	}
+	saved, err := session.DecodeWorldState(after.Metadata.WorldState)
+	if err != nil {
+		t.Fatalf("DecodeWorldState() error = %v", err)
+	}
+	savedTools := map[string]string{}
+	if err := json.Unmarshal(saved.Tools, &savedTools); err != nil {
+		t.Fatalf("saved deferred tools = %s, err = %v", saved.Tools, err)
+	}
+	if len(savedTools) != 1 || savedTools["mcp__drive"] != "Drive tools" {
+		t.Fatalf("saved deferred tools = %#v, want the inherited parent declarations", savedTools)
+	}
+
+	item, err = router.deferredToolsWorldStateForTurn("thread-deferred", nil, cfg, false)
+	if err != nil {
+		t.Fatalf("deferredToolsWorldStateForTurn(refresh) error = %v", err)
+	}
+	if item == nil {
+		t.Fatal("refreshed turn did not emit the removed deferred tool section")
+	}
+	after, err = router.threadRecord("thread-deferred", true, true)
+	if err != nil {
+		t.Fatalf("threadRecord() error = %v", err)
+	}
+	saved, err = session.DecodeWorldState(after.Metadata.WorldState)
+	if err != nil {
+		t.Fatalf("DecodeWorldState() error = %v", err)
+	}
+	if len(saved.Tools) != 0 {
+		t.Fatalf("saved deferred tools = %s, want none after the refresh", saved.Tools)
 	}
 }
 

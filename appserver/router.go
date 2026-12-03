@@ -39,6 +39,10 @@ type Router struct {
 	spawnGraph agent.Store
 	threads    *ThreadManager
 	state      *state.StateRuntime
+	// modelIDs is the session alias authority the runtime installs when it owns
+	// a thread store (Rust #65438). Forks created through the lower-level
+	// router copy aliases from it.
+	modelIDs state.SessionModelIDStore
 	// retainClientDeveloperMessages reports whether client-authored developer
 	// messages should be marked in persisted rollout history (#38243). The
 	// lower-level Router is feature-agnostic, so the runtime installs this
@@ -2945,6 +2949,10 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 	record, err := r.store.ForkRecord(sourceRecord, forkOptions)
 	if err != nil {
 		return nil, threadForkRecordError(err)
+	}
+	if err := r.copyForkSessionModelIDs(sourceRecord.SessionID, record.SessionID); err != nil {
+		_ = r.store.Delete(record.ID)
+		return nil, fmt.Errorf("failed to copy session model IDs for fork: %w", err)
 	}
 	// Rust #62879: a fork starts without live propagation enrollment.
 	enrolled := false

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"codex_go/config"
+	"codex_go/modelfacingid"
 	"codex_go/sandbox"
 	"codex_go/session"
 	"codex_go/tool"
@@ -37,6 +38,10 @@ type environmentWorldStateEnvironment struct {
 	IsPrimary     bool   `json:"is_primary,omitempty"`
 	Filesystem    string `json:"filesystem,omitempty"`
 	NetworkAccess string `json:"network_access,omitempty"`
+	// ModelID is the session-scoped alias the model saw for this environment
+	// (Rust EnvironmentSnapshot.model_id, #65218). The snapshot map keeps the
+	// registered ID as its key for compatibility with existing rollouts.
+	ModelID *string `json:"model_id,omitempty"`
 }
 
 // environmentWorldStateSection mirrors Rust's EnvironmentsSnapshot, the
@@ -47,8 +52,12 @@ type environmentWorldStateEnvironment struct {
 type environmentWorldStateSection struct {
 	Environments   map[string]environmentWorldStateEnvironment `json:"environments"`
 	PerEnvironment bool                                        `json:"per_environment,omitempty"`
-	ShellVersion   string                                      `json:"shell_version,omitempty"`
-	CurrentDate    string                                      `json:"current_date,omitempty"`
+	// UsesModelIDs records whether this snapshot named environments with
+	// model-facing aliases. Removal updates need the recorded names, and the
+	// mode survives when the last environment detaches (Rust #65218).
+	UsesModelIDs bool   `json:"uses_model_ids,omitempty"`
+	ShellVersion string `json:"shell_version,omitempty"`
+	CurrentDate  string `json:"current_date,omitempty"`
 	// Changing the time basis must emit an update even when the date stays
 	// the same, so the snapshot records which clock produced the date
 	// (core/src/context/world_state/environment.rs #61897).
@@ -145,6 +154,14 @@ func (s environmentWorldStateSection) normalized() environmentWorldStateSection 
 		environment.Error = strings.TrimSpace(environment.Error)
 		environment.Filesystem = strings.TrimSpace(environment.Filesystem)
 		environment.NetworkAccess = strings.TrimSpace(environment.NetworkAccess)
+		if environment.ModelID != nil {
+			alias := strings.TrimSpace(*environment.ModelID)
+			if alias == "" {
+				environment.ModelID = nil
+			} else {
+				environment.ModelID = &alias
+			}
+		}
 		environments[id] = environment
 	}
 	s.Environments = environments
@@ -235,7 +252,92 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 		}
 	}
 	section.Network = environmentWorldStateNetwork(networkRequirements, perEnvironment)
+	r.assignEnvironmentModelIDs(ctx, params, &section)
 	return section.normalized()
+}
+
+// assignEnvironmentModelIDs renders selected environments with the same
+// session-scoped aliases the model saw earlier (Rust #65218). Aliases are
+// resolved for every registered ID before any is applied, so a lookup failure
+// leaves the whole section on registered names instead of a partial mix.
+func (r *RuntimeRouter) assignEnvironmentModelIDs(ctx context.Context, params *turn.TurnStartParams, section *environmentWorldStateSection) {
+	if r == nil || params == nil || section == nil || len(section.Environments) == 0 {
+		return
+	}
+	store, err := r.services.SessionModelIDs()
+	if err != nil || store == nil {
+		return
+	}
+	sessionID := strings.TrimSpace(params.ThreadID)
+	if record, readErr := r.threadRecord(session.ThreadID(sessionID), true, false); readErr == nil && record != nil {
+		sessionID = r.modelIDMappingSessionID(record)
+	}
+	if sessionID == "" {
+		return
+	}
+	aliases := make(map[string]string, len(section.Environments))
+	for _, registered := range sortedEnvironmentIDs(section.Environments) {
+		key, keyErr := modelfacingid.NewModelIDKey(modelfacingid.RegisteredEnvironmentID(registered))
+		if keyErr != nil {
+			return
+		}
+		alias, assignErr := store.GetOrAssign(ctx, sessionID, key)
+		if assignErr != nil {
+			return
+		}
+		aliases[registered] = alias.String()
+	}
+	for registered, alias := range aliases {
+		entry := section.Environments[registered]
+		value := alias
+		entry.ModelID = &value
+		section.Environments[registered] = entry
+	}
+	section.UsesModelIDs = true
+}
+
+// modelIDMappingSessionID resolves which session owns the alias namespace.
+// Workers share their parent's mapping even when their own rollout has a
+// different lifetime (Rust #65438); independent forks copy the mapping when
+// they are created and then diverge under their own session ID.
+func (r *RuntimeRouter) modelIDMappingSessionID(record *session.Record) string {
+	if record == nil {
+		return ""
+	}
+	sessionID := strings.TrimSpace(record.SessionID)
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(string(record.ID))
+	}
+	if parent := strings.TrimSpace(string(record.ParentThreadID)); parent != "" && sessionID == strings.TrimSpace(string(record.ID)) {
+		if parentRecord, err := r.threadRecord(session.ThreadID(parent), true, false); err == nil && parentRecord != nil {
+			if value := strings.TrimSpace(parentRecord.SessionID); value != "" {
+				sessionID = value
+			}
+		}
+	}
+	return sessionID
+}
+
+// environmentDisplayName mirrors Rust's display_name: the recorded alias when
+// present, otherwise the registered ID.
+func environmentDisplayName(registered string, environment environmentWorldStateEnvironment) string {
+	if environment.ModelID != nil {
+		if alias := strings.TrimSpace(*environment.ModelID); alias != "" {
+			return alias
+		}
+	}
+	return registered
+}
+
+func sameEnvironmentModelID(left, right *string) bool {
+	leftValue, rightValue := "", ""
+	if left != nil {
+		leftValue = strings.TrimSpace(*left)
+	}
+	if right != nil {
+		rightValue = strings.TrimSpace(*right)
+	}
+	return leftValue == rightValue
 }
 
 // environmentWorldStateSubagents returns the host agent roster the rendered
@@ -270,7 +372,7 @@ func environmentWorldStateNetwork(requirements *config.NetworkRequirements, perE
 func (s environmentWorldStateSection) renderFull(removals environmentWorldStateRemovals, subagents string) string {
 	updates := make(map[string]environmentWorldStateUpdate, len(s.Environments))
 	for id, environment := range s.Environments {
-		updates[id] = environmentWorldStateUpdate{environment: environment}
+		updates[environmentDisplayName(id, environment)] = environmentWorldStateUpdate{environment: environment}
 	}
 	rendered := renderedEnvironmentWorldState{
 		updates:          updates,
@@ -305,6 +407,9 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 	initial := !known
 	if !known {
 		previous = environmentWorldStateSection{}
+	} else if !previous.modelIDsConsistent() {
+		// An inconsistent saved section cannot tell us which names to remove.
+		previous = environmentWorldStateSection{}
 	}
 	shellVersionAdded := current.ShellVersion != "" && previous.ShellVersion == ""
 	formatChanged := current.PerEnvironment != previous.PerEnvironment
@@ -318,23 +423,33 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 	multipleEnvironments := len(current.Environments) > 1
 	previousMultipleEnvironments := len(previous.Environments) > 1
 	updates := make(map[string]environmentWorldStateUpdate, len(current.Environments))
-	for _, id := range sortedEnvironmentIDs(current.Environments) {
-		environment := current.Environments[id]
-		previousEnvironment, exists := previous.Environments[id]
+	// Record removals first so a current entry wins if it reuses a displayed
+	// name (Rust render_diff, #65218).
+	for _, registered := range sortedEnvironmentIDs(previous.Environments) {
+		old := previous.Environments[registered]
+		if currentEnvironment, exists := current.Environments[registered]; exists &&
+			sameEnvironmentModelID(currentEnvironment.ModelID, old.ModelID) {
+			continue
+		}
+		updates[environmentDisplayName(registered, old)] = environmentWorldStateUpdate{unavailable: true}
+	}
+	for _, registered := range sortedEnvironmentIDs(current.Environments) {
+		environment := current.Environments[registered]
+		previousEnvironment, exists := previous.Environments[registered]
 		if exists &&
 			!formatChanged &&
 			multipleEnvironments == previousMultipleEnvironments &&
 			!(shellVersionAdded && previousEnvironment.Shell == "") &&
+			sameEnvironmentModelID(environment.ModelID, previousEnvironment.ModelID) &&
 			environment.sameDiffValue(previousEnvironment) {
 			continue
 		}
-		updates[id] = environmentWorldStateUpdate{environment: environment}
+		updates[environmentDisplayName(registered, environment)] = environmentWorldStateUpdate{environment: environment}
 	}
-	for _, id := range sortedEnvironmentIDs(previous.Environments) {
-		if _, exists := current.Environments[id]; exists {
-			continue
-		}
-		updates[id] = environmentWorldStateUpdate{unavailable: true}
+	// The naming mode survives when the last environment detaches, so a later
+	// removal notice still names what the model saw.
+	if len(current.Environments) == 0 && previous.UsesModelIDs {
+		current.UsesModelIDs = true
 	}
 	if !initial && len(updates) == 0 && !turnContextValuesChanged {
 		return current, ""
@@ -402,6 +517,15 @@ func (e environmentWorldStateEnvironment) sameDiffValue(other environmentWorldSt
 	}
 	if e.Shell != "" && other.Shell != "" {
 		return e.Shell == other.Shell
+	}
+	return true
+}
+
+func (s environmentWorldStateSection) modelIDsConsistent() bool {
+	for _, environment := range s.Environments {
+		if (environment.ModelID != nil) != s.UsesModelIDs {
+			return false
+		}
 	}
 	return true
 }

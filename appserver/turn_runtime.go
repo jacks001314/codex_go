@@ -5564,10 +5564,15 @@ func (r *RuntimeRouter) finishTurnInterrupted(threadID string, turnID string, st
 }
 
 func (r *RuntimeRouter) finishTurnInterruptedAnalytics(threadID string, turnID string, startedAtMS int64, analytics *turnCompletionAnalyticsContext, reason string) {
-	r.finishTurnInterruptedAnalyticsWithError(threadID, turnID, startedAtMS, analytics, reason, nil)
+	r.finishTurnInterruptedAnalyticsWithError(threadID, turnID, startedAtMS, analytics, reason, nil, true)
 }
 
-func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string, turnID string, startedAtMS int64, analytics *turnCompletionAnalyticsContext, reason string, appErr *TurnError) {
+// finishTurnInterruptedAnalyticsWithError completes an interrupted turn. A
+// conditional interruption (Rust #65341 `InterruptIfNoPendingInput`) passes
+// recordInterruptedTurnMarker=false: the turn still emits TurnAborted for
+// clients, but no synthetic `<turn_aborted>` message is added to the model
+// request that wakes the thread.
+func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string, turnID string, startedAtMS int64, analytics *turnCompletionAnalyticsContext, reason string, appErr *TurnError, recordInterruptedTurnMarker bool) {
 	if r == nil {
 		return
 	}
@@ -5587,7 +5592,9 @@ func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string,
 	completedAt := now.Unix()
 	durationMS := now.UnixMilli() - startedAtMS
 	r.preserveQueuedAgentMessagesOnInterrupt(threadID, turnID, now)
-	r.persistInterruptedTurnMarker(threadID, turnID, now)
+	if recordInterruptedTurnMarker {
+		r.persistInterruptedTurnMarker(threadID, turnID, now)
+	}
 	if strings.EqualFold(strings.TrimSpace(reason), turnAbortReasonInterrupted) {
 		if analytics != nil && analytics.Result != nil {
 			r.recordGoalResultItems(threadID, turnID, analytics.Params, analytics.Result)
@@ -10026,7 +10033,13 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	} else if item != nil {
 		inputItems = append(inputItems, item)
 	}
-	if item, err := r.deferredToolsWorldStateInputItem(threadID, turnRuntime, features.Enabled(cfg.FeatureSettings(), "deferred_tool_world_state")); err != nil {
+	// Rust #65146: a prediction fork that disables MCP inherits the parent's
+	// tool declarations. Recomputing the deferred tool list would append a
+	// conflicting declaration, so the section is skipped; the fork still
+	// reports MCP unavailability through its own notice.
+	preserveParentToolDeclarations := r.threadMCPServersDisabled(threadID) &&
+		features.Enabled(cfg.FeatureSettings(), "prediction_preserve_parent_tools")
+	if item, err := r.deferredToolsWorldStateForTurn(threadID, turnRuntime, cfg, preserveParentToolDeclarations); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
@@ -10225,8 +10238,6 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	declarationItems := []any{}
 	incrementalActive := false
 	if incrementalToolsEnabledForTurn(cfg, modelInfo, modelProviderConfig.ProviderID) {
-		preserveParentTools := r.threadMCPServersDisabled(threadID) &&
-			features.Enabled(cfg.FeatureSettings(), "prediction_preserve_parent_tools")
 		incremental, incrementalErr := r.incrementalToolCatalogForTurnWithModelMessages(
 			threadID,
 			historyItems,
@@ -10236,7 +10247,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			turnID,
 			time.UnixMilli(startedAtMS).UTC(),
 			incrementalToolMessageOverrides(modelInfo.ModelMessages),
-			preserveParentTools,
+			preserveParentToolDeclarations,
 		)
 		if incrementalErr != nil {
 			return nil, incrementalErr
@@ -17138,6 +17149,16 @@ func (r *RuntimeRouter) multiAgentCatalogRoleInstructionsForVersion(cfg *config.
 		}
 	}
 	return r.multiAgentCatalogRoleInstructionsForModel(cfg, nil, info)
+}
+
+// deferredToolsWorldStateForTurn renders the deferred tool section unless the
+// turn preserves the parent's tool declarations (Rust #65146). In that case the
+// recorded section is left untouched instead of being rewritten or cleared.
+func (r *RuntimeRouter) deferredToolsWorldStateForTurn(threadID string, runtime *turn.Runtime, cfg *config.Config, preserveParentDeclarations bool) (any, error) {
+	if preserveParentDeclarations {
+		return nil, nil
+	}
+	return r.deferredToolsWorldStateInputItem(threadID, runtime, features.Enabled(cfg.FeatureSettings(), "deferred_tool_world_state"))
 }
 
 func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtime *turn.Runtime, enabled bool) (any, error) {

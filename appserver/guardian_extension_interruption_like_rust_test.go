@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"codex_go/session"
 	"codex_go/turn"
 )
 
@@ -69,6 +70,7 @@ func TestGuardianCircuitBreakStructuredErrorLikeRust(t *testing.T) {
 			if err := router.services.ThreadRouter.createThreadRollout(record, record.CreatedAt); err != nil {
 				t.Fatalf("createThreadRollout() error = %v", err)
 			}
+			seedGuardianTurnPrompt(t, router, childID, turnID)
 			router.requireThreadStatus().NoteTurnStarted(threadID)
 			if err := router.threads.ReserveTurn(threadID); err != nil {
 				t.Fatalf("ReserveTurn() error = %v", err)
@@ -210,5 +212,72 @@ func TestGuardianConditionalInterruptionPreservesPendingInputLikeRust(t *testing
 				t.Fatal("pending user input was discarded")
 			}
 		})
+	}
+}
+
+// TestGuardianConditionalInterruptionOmitsTurnAbortedMarkerLikeRust pins Rust
+// #65341: a conditional interruption still publishes TurnAborted for clients,
+// but no synthetic `<turn_aborted>` message is added to the model request that
+// wakes the thread after a planned sleep.
+func TestGuardianConditionalInterruptionOmitsTurnAbortedMarkerLikeRust(t *testing.T) {
+	router, _, childID := guardianNotificationTestRouterWithCircuitBreakAction(t, "")
+	threadID := string(childID)
+	turnID := "turn-child"
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	record, err := router.threadRecord(childID, true, false)
+	if err != nil {
+		t.Fatalf("threadRecord() error = %v", err)
+	}
+	if err := router.services.ThreadRouter.createThreadRollout(record, record.CreatedAt); err != nil {
+		t.Fatalf("createThreadRollout() error = %v", err)
+	}
+	seedGuardianTurnPrompt(t, router, childID, turnID)
+	router.requireThreadStatus().NoteTurnStarted(threadID)
+	if err := router.threads.ReserveTurn(threadID); err != nil {
+		t.Fatalf("ReserveTurn() error = %v", err)
+	}
+	if err := router.threads.RegisterTurn(threadID, turnID, cancel, time.Now().UTC().UnixMilli(), &turn.TurnStartParams{ThreadID: threadID}); err != nil {
+		t.Fatalf("RegisterTurn() error = %v", err)
+	}
+
+	router.interruptTurnForGuardianCircuitBreaker(threadID, turnID, "denied repeatedly")
+
+	select {
+	case <-ctx.Done():
+	default:
+		t.Fatal("the active turn was not cancelled")
+	}
+	saved, err := router.threadRecord(childID, true, true)
+	if err != nil {
+		t.Fatalf("threadRecord() after interruption error = %v", err)
+	}
+	savedTurn := turnByID(turnsFromRecord(saved), turnID)
+	if savedTurn == nil {
+		t.Fatalf("saved turns = %#v, want %q", turnsFromRecord(saved), turnID)
+	}
+	if savedTurn.Status != TurnStatusInterrupted {
+		t.Fatalf("saved status = %q, want interrupted", savedTurn.Status)
+	}
+	if turnHasItemText(savedTurn, "<turn_aborted>") {
+		t.Fatalf("conditional interruption recorded a turn_aborted marker: %#v", savedTurn.Items)
+	}
+}
+
+func seedGuardianTurnPrompt(t *testing.T, router *RuntimeRouter, threadID session.ThreadID, turnID string) {
+	t.Helper()
+	item := session.Item{
+		ID:        "prompt-" + turnID,
+		Type:      "message",
+		Role:      "user",
+		Text:      "run the guarded action",
+		CreatedAt: time.Now().UTC(),
+		Metadata:  map[string]any{"turnId": turnID},
+	}
+	if _, err := router.runtimeAppendItem(threadID, item); err != nil {
+		t.Fatalf("runtimeAppendItem() error = %v", err)
+	}
+	if err := router.appendRuntimeRollout(string(threadID), []session.Item{item}, item.CreatedAt); err != nil {
+		t.Fatalf("appendRuntimeRollout() error = %v", err)
 	}
 }

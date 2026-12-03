@@ -3942,7 +3942,9 @@ func (r *RuntimeRouter) interruptTurnForGuardianCircuitBreaker(threadID, turnID,
 		}
 		// Rust #49475: abort callbacks complete before the terminal event.
 		r.runInterruptHook(active)
-		r.finishTurnInterruptedAnalyticsWithError(threadID, turnID, active.StartedAtMS, analyticsContextFromActiveRuntimeTurn(active), turnAbortReasonInterrupted, appErr)
+		// Rust #65341: a conditional interruption emits TurnAborted without
+		// adding the synthetic `<turn_aborted>` marker to the next request.
+		r.finishTurnInterruptedAnalyticsWithError(threadID, turnID, active.StartedAtMS, analyticsContextFromActiveRuntimeTurn(active), turnAbortReasonInterrupted, appErr, false)
 		active.SamplingInterrupt.Finish()
 		r.deliverGuardianInterruptionToParent(threadID, reason)
 		return

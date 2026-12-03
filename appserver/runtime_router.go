@@ -1260,6 +1260,11 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 		// their owner during construction rather than lazily from a request.
 		services.ThreadExtras = NewThreadExtraService()
 	}
+	if services.ThreadRouter != nil && services.ThreadRouter.modelIDs == nil {
+		if store, err := services.SessionModelIDs(); err == nil {
+			services.ThreadRouter.modelIDs = store
+		}
+	}
 	threads := NewThreadManager(services.ThreadStatus)
 	if services.ThreadRouter != nil {
 		threads = services.ThreadRouter.threadManager()
@@ -7008,6 +7013,10 @@ func (r *RuntimeRouter) handleEphemeralThreadForkRuntime(request *Request) (*Thr
 	if err != nil {
 		return nil, true, threadForkRecordError(err)
 	}
+	if err := r.copyForkSessionModelIDs(sourceRecord.SessionID, record.SessionID); err != nil {
+		_ = r.services.ThreadRouter.store.Delete(record.ID)
+		return nil, true, fmt.Errorf("failed to copy session model IDs for fork: %w", err)
+	}
 	// Rust #62879: a fork receives no live propagation enrollment.
 	ephemeralForkEnrolled := false
 	record.DaybreakProgramPropagationEnrolled = &ephemeralForkEnrolled
@@ -9000,6 +9009,10 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 	record, err := r.services.ThreadRouter.store.ForkRecord(sourceRecord, forkOptions)
 	if err != nil {
 		return nil, true, threadForkRecordError(err)
+	}
+	if err := r.copyForkSessionModelIDs(sourceRecord.SessionID, record.SessionID); err != nil {
+		_ = r.services.ThreadRouter.store.Delete(record.ID)
+		return nil, true, fmt.Errorf("failed to copy session model IDs for fork: %w", err)
 	}
 	// Rust #62879: a fork receives no live propagation enrollment.
 	forkEnrolled := false

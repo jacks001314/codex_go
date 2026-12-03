@@ -20,6 +20,22 @@ func TestKnownFeature(t *testing.T) {
 	}
 }
 
+// TestPetsFeaturesRegisteredLikeRust pins Rust #65371: `pets` and
+// `pets_creation` are stable features enabled by default.
+func TestPetsFeaturesRegisteredLikeRust(t *testing.T) {
+	for _, key := range []string{"pets", "pets_creation"} {
+		if !Known(key) {
+			t.Fatalf("%s should be known", key)
+		}
+		if got := StageFor(key); got != StageStable {
+			t.Fatalf("StageFor(%s) = %q, want %q", key, got, StageStable)
+		}
+		if !Defaults()[key] {
+			t.Fatalf("%s default = false, want true", key)
+		}
+	}
+}
+
 // TestGuardianV3FeatureRegisteredLikeRust pins Rust #56459: guardianv3 is an
 // under-development, default-disabled feature.
 func TestGuardianV3FeatureRegisteredLikeRust(t *testing.T) {
