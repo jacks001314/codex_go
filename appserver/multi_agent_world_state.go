@@ -301,6 +301,22 @@ func truncateMultiAgentModeText(text string) string {
 	return utils.TruncateText(text, utils.TokensPolicy(multiAgentModeMaxTokens))
 }
 
+// withHostedMultiAgentSkillGuidance keeps Rust #65551's hosted multi-agent skill
+// instruction when a custom mode hint replaces the built-in policy: with native
+// tools disabled the guidance is appended unless the hint already carries it, so
+// an empty override still suppresses the delegation policy but keeps the skill
+// read. Composed non-empty text separates the guidance with a blank line.
+func withHostedMultiAgentSkillGuidance(text string, disableNativeTools bool) string {
+	if !disableNativeTools || strings.Contains(text, hostedMultiAgentSkillGuidance) {
+		return text
+	}
+	separator := "\n\n"
+	if text == "" {
+		separator = "\n"
+	}
+	return text + separator + hostedMultiAgentSkillGuidance + "\n"
+}
+
 // effectiveMultiAgentMode ports Rust `session::multi_agents::effective_multi_agent_mode`.
 // The deprecated Go `multiAgentMode` turn parameter still selects the builtin
 // policy when present; otherwise Ultra effort enables proactive delegation.
@@ -317,7 +333,7 @@ func (r *RuntimeRouter) effectiveMultiAgentMode(record *session.Record, params *
 		hint = modelMessages.Mode.HintText
 	}
 	if hint != nil {
-		return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(*hint)}
+		return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(withHostedMultiAgentSkillGuidance(*hint, v2.DisableNativeTools))}
 	}
 	explicitOverride := ""
 	if params != nil && params.MultiAgentMode != nil {
@@ -336,14 +352,14 @@ func (r *RuntimeRouter) effectiveMultiAgentMode(record *session.Record, params *
 			policy = proactiveMultiAgentModeText
 		}
 		policy = strings.ReplaceAll(policy, "collaboration tools", "multi-agent tools")
-		return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText("\n" + policy + "\n\n" + hostedMultiAgentSkillGuidance + "\n")}
+		return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(withHostedMultiAgentSkillGuidance("\n"+policy, true))}
 	}
 	if modelMessages != nil && modelMessages.Mode != nil {
 		if proactive && modelMessages.Mode.Proactive != nil {
-			return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(*modelMessages.Mode.Proactive)}
+			return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(withHostedMultiAgentSkillGuidance(*modelMessages.Mode.Proactive, v2.DisableNativeTools))}
 		}
 		if !proactive && modelMessages.Mode.Explicit != nil {
-			return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(*modelMessages.Mode.Explicit)}
+			return multiAgentModeValue{Kind: "custom", Text: truncateMultiAgentModeText(withHostedMultiAgentSkillGuidance(*modelMessages.Mode.Explicit, v2.DisableNativeTools))}
 		}
 	}
 	if proactive {
