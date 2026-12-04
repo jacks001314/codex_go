@@ -173,11 +173,12 @@ func TestGuardianHousekeeperRepairsEmptyAndRepeatedRoutesLikeRust(t *testing.T) 
 
 // TestGuardianHousekeeperRejectsInvalidRoutingLikeRust keeps Rust's acceptance
 // rules: the decision must answer for every source, name only known or newly
-// described channels, and describe only channels it reaches. An empty route and
-// a destination repeated inside one route are repairable, so they belong to the
-// violation cases (Rust #65610), and an oversized description is shortened
-// rather than rejected (Rust #65520,
-// TestGuardianHousekeeperTruncatesOversizedDescriptionsLikeRust).
+// described channels, and describe a routed channel at most once. An empty
+// route and a destination repeated inside one route are repairable, so they
+// belong to the violation cases (Rust #65610), an oversized description is
+// shortened rather than rejected (Rust #65520), and an unrouted description is
+// discarded rather than rejected (Rust #65522,
+// TestGuardianHousekeeperIgnoresUnroutedDescriptionsLikeRust).
 func TestGuardianHousekeeperRejectsInvalidRoutingLikeRust(t *testing.T) {
 	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
 	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: "known"}); err != nil {
@@ -189,7 +190,6 @@ func TestGuardianHousekeeperRejectsInvalidRoutingLikeRust(t *testing.T) {
 		"missing route":     {Routes: nil},
 		"extra route":       {Routes: [][]string{{"known"}, {"known"}}},
 		"unknown channel":   {Routes: [][]string{{"absent"}}},
-		"unrouted describe": {Routes: [][]string{{"known"}}, Descriptions: []GuardianDescriptionUpdate{{Channel: "absent", Description: "x"}}},
 		"repeated describe": {
 			Routes: [][]string{{"known"}},
 			Descriptions: []GuardianDescriptionUpdate{
@@ -492,6 +492,71 @@ func TestGuardianHousekeeperTruncatesOversizedDescriptionsLikeRust(t *testing.T)
 	}
 	if len(foundPosts.Results) != 1 {
 		t.Fatalf("posts holding the restriction = %d, want the routed original", len(foundPosts.Results))
+	}
+}
+// Rust #65522: a description update for a channel outside the returned routes is
+// discarded with an unrouted_description violation, the routed channel's
+// description is still applied, and the unrelated channels keep their catalog
+// entry (an existing one) or stay absent (a new one).
+func TestGuardianHousekeeperIgnoresUnroutedDescriptionsLikeRust(t *testing.T) {
+	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
+	for _, seed := range []struct {
+		name        string
+		description string
+	}{
+		{name: "release", description: "Release policy"},
+		{name: "audit", description: "Audit trail"},
+	} {
+		if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: seed.name, Description: seed.description}); err != nil {
+			t.Fatalf("seed channel %q: %v", seed.name, err)
+		}
+	}
+	sources := []GuardianRoutingSource{{ID: GuardianEvidenceID{Ordinal: 1}, Text: guardianEvidenceText(1, "one")}}
+	revised := "Only staging is approved. Publishing is blocked."
+	var violations []string
+	decider := func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+		return GuardianRoutingDecision{
+			Routes: [][]string{{"release"}},
+			Descriptions: []GuardianDescriptionUpdate{
+				{Channel: "audit", Description: "Unrelated edit"},
+				{Channel: "unused", Description: "Unrelated channel"},
+				{Channel: "release", Description: revised},
+			},
+		}, nil
+	}
+	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, decider, GuardianHousekeeperOptions{
+		OutputViolation: func(reason string) { violations = append(violations, reason) },
+	})
+	if err != nil {
+		t.Fatalf("NewGuardianHousekeeperWithOptions() error = %v", err)
+	}
+	if _, err := housekeeper.RouteNext(ctx, sources); err != nil {
+		t.Fatalf("RouteNext() error = %v", err)
+	}
+	if len(violations) != 2 || violations[0] != "unrouted_description" || violations[1] != "unrouted_description" {
+		t.Fatalf("violations = %#v, want two unrouted_description", violations)
+	}
+	for _, check := range []struct {
+		channel     string
+		description string
+	}{
+		{channel: "release", description: revised},
+		{channel: "audit", description: "Audit trail"},
+	} {
+		channels, err := board.ListChannels(ctx, root, ChannelQuery{Query: guardianHousekeeperText(check.channel), Page: PageRequest{Limit: 10}})
+		if err != nil || len(channels.Results) != 1 || channels.Results[0].Description == nil {
+			t.Fatalf("channel %q = %#v, %v", check.channel, channels, err)
+		}
+		if got := *channels.Results[0].Description; got != check.description {
+			t.Fatalf("channel %q description = %q, want %q", check.channel, got, check.description)
+		}
+	}
+	unused, err := board.ListChannels(ctx, root, ChannelQuery{Query: guardianHousekeeperText("unused"), Page: PageRequest{Limit: 10}})
+	if err != nil {
+		t.Fatalf("ListChannels(unused) error = %v", err)
+	}
+	if len(unused.Results) != 0 {
+		t.Fatalf("unused channel was created: %#v", unused.Results)
 	}
 }
 func guardianHousekeeperText(value string) *string {

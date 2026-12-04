@@ -346,7 +346,7 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 	if err != nil {
 		return 0, err
 	}
-	descriptions, err := guardianRoutingDescriptions(decision)
+	descriptions, err := guardianRoutingDescriptions(decision, h.outputViolation)
 	if err != nil {
 		return 0, err
 	}
@@ -472,12 +472,24 @@ func (h *GuardianHousekeeper) catalog(ctx context.Context) (map[string]*string, 
 	return catalog, nil
 }
 
-// guardianRoutingDescriptions collapses the returned updates into a map and
-// rejects a channel named twice, matching Rust's
-// `descriptions.len() == update_count` check before any write.
-func guardianRoutingDescriptions(decision GuardianRoutingDecision) (map[string]string, error) {
+// guardianRoutingDescriptions collapses the returned updates into a map for the
+// destinations this answer routes to. An update for a channel outside the
+// routes is discarded with an output violation, so one unrelated edit no longer
+// rejects an otherwise valid batch, while two updates for the same routed
+// channel still reject it (Rust #65522).
+func guardianRoutingDescriptions(decision GuardianRoutingDecision, recordViolation func(reason string)) (map[string]string, error) {
+	destinations := make(map[string]struct{}, len(decision.Routes))
+	for _, route := range decision.Routes {
+		for _, name := range route {
+			destinations[name] = struct{}{}
+		}
+	}
 	descriptions := make(map[string]string, len(decision.Descriptions))
 	for _, update := range decision.Descriptions {
+		if _, routed := destinations[update.Channel]; !routed {
+			recordGuardianHousekeeperViolation(recordViolation, "unrouted_description")
+			continue
+		}
 		if _, repeat := descriptions[update.Channel]; repeat {
 			return nil, errInvalidGuardianRouting
 		}
@@ -512,26 +524,6 @@ func validateGuardianRouting(decision GuardianRoutingDecision, descriptions map[
 			if _, described := descriptions[name]; described {
 				continue
 			}
-			return errInvalidGuardianRouting
-		}
-	}
-	// An oversized description is shortened before the write rather than
-	// rejecting the answer, so only the destinations are checked here (Rust
-	// #65520).
-	for name := range descriptions {
-		routed := false
-		for _, route := range decision.Routes {
-			for _, channel := range route {
-				if channel == name {
-					routed = true
-					break
-				}
-			}
-			if routed {
-				break
-			}
-		}
-		if !routed {
 			return errInvalidGuardianRouting
 		}
 	}
