@@ -2927,6 +2927,7 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 		return
 	}
 	previousState := current.State
+	startupAttemptActive := s.starting[key] > 0
 	current.key = key
 	current.State = status.State
 	current.Error = cloneStringPtr(status.Error)
@@ -2956,7 +2957,7 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 	config := s.configs[key]
 	s.mu.Unlock()
 	var durationMs *uint64
-	if status.State != previousState && (status.State == MCPServerReady || status.State == MCPServerFailed) {
+	if startupAttemptActive && (status.State == MCPServerReady || status.State == MCPServerFailed) {
 		s.mu.Lock()
 		if started, ok := s.startupStartedAt[key]; ok {
 			elapsed := time.Since(started).Milliseconds()
@@ -2969,7 +2970,11 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 		}
 		s.mu.Unlock()
 	}
-	if status.State != previousState {
+	// A fresh startup attempt must always publish its terminal outcome. The
+	// retained inventory may already say ready (notably for the reusable
+	// codex_tui host), but markServerStartupStarted has just published starting;
+	// suppressing the unchanged ready here leaves clients busy forever.
+	if status.State != previousState || startupAttemptActive {
 		s.notifyStartupStatus(key, status.State, status.FailureReason, nil, durationMs)
 	}
 	if status.State == MCPServerReady {

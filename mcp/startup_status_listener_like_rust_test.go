@@ -52,9 +52,20 @@ func TestMCPStartupStatusListenerCarriesEnvironmentLikeRust(t *testing.T) {
 		t.Fatalf("unchanged state emitted another event: %+v", events)
 	}
 
+	// A new attempt that reuses the retained ready inventory still owns a full
+	// starting -> ready lifecycle. codex_tui commonly follows this path.
+	service.markServerStartupStarted("docs")
+	service.recordInventoryStatus("docs", MCPServerStatus{Name: "docs", State: MCPServerReady}, false, false)
+	if len(events) != 4 || events[2].status != MCPServerStarting || events[3].status != MCPServerReady {
+		t.Fatalf("reused ready startup lifecycle = %+v, want starting then ready", events)
+	}
+	if durations[3] == nil {
+		t.Fatal("reused ready duration = nil, want a measured value")
+	}
+
 	remove()
 	service.markServerStartupStarted("docs")
-	if len(events) != 2 {
+	if len(events) != 4 {
 		t.Fatalf("removed listener still fired: %+v", events)
 	}
 }
