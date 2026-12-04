@@ -63,13 +63,13 @@ func TestGuardianEvidenceRequestIDIsBoundedLikeRust(t *testing.T) {
 // TestGuardianHousekeeperDeliversEscapedChannelEvidenceOnceAcrossRetriesLikeRust
 // mirrors Rust #65722's retry coverage: a retry over a destination whose name
 // needs escaping reuses the same key, so the committed post reaches its current
-// subscribers exactly once. The board caps a channel name at 128 bytes, so the
-// longest legal escaped destination stands in for Rust's direct-writer fixture.
+// subscribers exactly once. The destination is Rust's own 512-byte fixture,
+// which #65721 made legal for the board.
 func TestGuardianHousekeeperDeliversEscapedChannelEvidenceOnceAcrossRetriesLikeRust(t *testing.T) {
 	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
-	channel := strings.Repeat("release\\", 16)
-	if len(channel) != 128 {
-		t.Fatalf("escaped channel = %d bytes, want the 128-byte channel limit", len(channel))
+	channel := guardianLongChannel()
+	if len(channel) != maxChannelNameBytes {
+		t.Fatalf("escaped channel = %d bytes, want the %d-byte channel limit", len(channel), maxChannelNameBytes)
 	}
 	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: channel, Description: "release talk"}); err != nil {
 		t.Fatalf("seed channel: %v", err)

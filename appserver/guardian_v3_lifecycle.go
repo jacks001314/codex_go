@@ -168,7 +168,10 @@ func (r *RuntimeRouter) guardianV3Decider(cfg *config.Config, modelInputTokens i
 		return nil, nil, errors.New("Guardian routing has no sampler")
 	}
 	instructions, _ := cfg.GuardianV3RoutingInstructions()
-	decider, err := NewGuardianRoutingDecider(sampler, GuardianV3DeciderOptions{RoutingInstructions: instructions})
+	decider, err := NewGuardianRoutingDecider(sampler, GuardianV3DeciderOptions{
+		RoutingInstructions: instructions,
+		DescriptionBytes:    recordGuardianHousekeeperDescriptionBytes,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -361,4 +364,20 @@ func recordGuardianHousekeeperOutputViolation(reason string) {
 		return
 	}
 	metrics.Counter(telemetry.GuardianHousekeeperOutputViolationMetric, 1, map[string]string{"reason": reason})
+}
+
+// guardianHousekeeperDescriptionBytesBoundaries are the histogram bounds Rust
+// registers for generated channel descriptions (Rust #65727).
+var guardianHousekeeperDescriptionBytesBoundaries = []float64{
+	0, 64, 128, 250, 384, 512, 768, 1024, 1280, 1536, 1792, 2048, 3072, 4096, 8192,
+}
+
+// recordGuardianHousekeeperDescriptionBytes measures one generated channel
+// description's UTF-8 byte length before filtering, deduplication or truncation
+// (Rust #65727 HousekeeperSampler::record_description_bytes).
+func recordGuardianHousekeeperDescriptionBytes(bytes int) {
+	if bytes < 0 {
+		bytes = 0
+	}
+	metrics.HistogramWithBounds(telemetry.GuardianHousekeeperDescriptionBytesMetric, bytes, guardianHousekeeperDescriptionBytesBoundaries, nil)
 }

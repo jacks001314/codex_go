@@ -28,6 +28,11 @@ type GuardianV3DeciderOptions struct {
 	RoutingInstructions string
 	// MaxInputBytes caps one serialized batch; zero leaves it uncapped.
 	MaxInputBytes int
+	// DescriptionBytes receives the UTF-8 byte length of every description a
+	// routing answer generated, before filtering, deduplication or truncation
+	// (Rust #65727 HousekeeperSampler::record_description_bytes). Nil disables
+	// the measurement.
+	DescriptionBytes func(bytes int)
 }
 
 // GuardianHousekeeperInput is the routing batch exactly as the model sees it:
@@ -55,7 +60,7 @@ func NewGuardianRoutingDecider(sampler GuardianRoutingSampler, options GuardianV
 		if err != nil {
 			return agentboard.GuardianRoutingDecision{}, err
 		}
-		return ParseGuardianRoutingDecision(answer)
+		return parseGuardianRoutingDecision(answer, options.DescriptionBytes)
 	}, nil
 }
 
@@ -105,6 +110,13 @@ func GuardianHousekeeperInputJSON(batch agentboard.GuardianRoutingBatch, limit i
 // RoutingOutput, deny_unknown_fields) and rejects routes or descriptions the
 // housekeeper would have to repair.
 func ParseGuardianRoutingDecision(answer string) (agentboard.GuardianRoutingDecision, error) {
+	return parseGuardianRoutingDecision(answer, nil)
+}
+
+// parseGuardianRoutingDecision reports each generated description's byte length
+// as soon as the answer decodes, before any entry is filtered, deduplicated,
+// trimmed or truncated (Rust #65727).
+func parseGuardianRoutingDecision(answer string, descriptionBytes func(bytes int)) (agentboard.GuardianRoutingDecision, error) {
 	payload := trimGuardianJSONFence(answer)
 	if payload == "" {
 		return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer was empty")
@@ -120,6 +132,11 @@ func ParseGuardianRoutingDecision(answer string) (agentboard.GuardianRoutingDeci
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&decoded); err != nil {
 		return agentboard.GuardianRoutingDecision{}, fmt.Errorf("decode Guardian routing answer: %w", err)
+	}
+	if descriptionBytes != nil {
+		for _, update := range decoded.Descriptions {
+			descriptionBytes(len(update.Description))
+		}
 	}
 	// An empty route is a valid answer: the housekeeper consumes the original
 	// without publishing it and records an output violation (Rust #65610).

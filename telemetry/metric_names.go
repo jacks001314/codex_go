@@ -86,22 +86,24 @@ const (
 	// Guardian v3 housekeeper had to repair, tagged by reason (Rust #65610
 	// HousekeeperSampler::record_output_violation).
 	GuardianHousekeeperOutputViolationMetric = "codex.guardian_v3.housekeeper.output_violation"
-	GuardianContextRequestTokensMetric       = "codex.guardian.context.request_tokens"
-	GuardianContextSectionCostMetric         = "codex.guardian.context.section_cost"
-	GoalCreatedMetric                        = "codex.goal.created"
-	GoalResumedMetric                        = "codex.goal.resumed"
-	GoalCompletedMetric                      = "codex.goal.completed"
-	GoalBudgetLimitedMetric                  = "codex.goal.budget_limited"
-	GoalUsageLimitedMetric                   = "codex.goal.usage_limited"
-	GoalBlockedMetric                        = "codex.goal.blocked"
-	GoalTokenCountMetric                     = "codex.goal.token_count"
-	GoalDurationSecondsMetric                = "codex.goal.duration_s"
-	PluginInstallElicitationSentMetric       = "codex.plugins.install_elicitation.sent"
-	PluginInstallSuggestionMetric            = "codex.plugins.install_suggestion"
-	CuratedPluginsStartupSyncMetric          = "codex.plugins.startup_sync"
-	CuratedPluginsStartupSyncFinalMetric     = "codex.plugins.startup_sync.final"
-	HookRunMetric                            = "codex.hooks.run"
-	HookRunDurationMetric                    = "codex.hooks.run.duration_ms"
+
+	GuardianContextRequestTokensMetric   = "codex.guardian.context.request_tokens"
+	GuardianContextSectionCostMetric     = "codex.guardian.context.section_cost"
+	GoalCreatedMetric                    = "codex.goal.created"
+	GoalResumedMetric                    = "codex.goal.resumed"
+	GoalCompletedMetric                  = "codex.goal.completed"
+	GoalBudgetLimitedMetric              = "codex.goal.budget_limited"
+	GoalUsageLimitedMetric               = "codex.goal.usage_limited"
+	GoalBlockedMetric                    = "codex.goal.blocked"
+	GoalTokenCountMetric                 = "codex.goal.token_count"
+	GoalDurationSecondsMetric            = "codex.goal.duration_s"
+	PluginInstallElicitationSentMetric   = "codex.plugins.install_elicitation.sent"
+	PluginInstallSuggestionMetric        = "codex.plugins.install_suggestion"
+	CuratedPluginsStartupSyncMetric      = "codex.plugins.startup_sync"
+	CuratedPluginsStartupSyncFinalMetric = "codex.plugins.startup_sync.final"
+	HookRunMetric                        = "codex.hooks.run"
+	HookRunDurationMetric                = "codex.hooks.run.duration_ms"
+
 	// StartupPhaseDurationMetric measures coarse startup phases, tagged by
 	// low-cardinality phase and status.
 	StartupPhaseDurationMetric = "codex.startup.phase.duration_ms"
@@ -186,6 +188,12 @@ const (
 	// MULTI_AGENT_STOP_ACCEPTED_METRIC).
 	MultiAgentStopAcceptedMetric = "codex.multi_agent.stop_accepted"
 )
+
+// GuardianHousekeeperDescriptionBytesMetric measures one UTF-8 byte length per
+// channel description the housekeeper model generated, before filtering,
+// deduplication or truncation (Rust #65727
+// HousekeeperSampler::record_description_bytes).
+const GuardianHousekeeperDescriptionBytesMetric = "codex.guardian_v3.housekeeper.description_bytes"
 
 // ConversationTurnCountMetric mirrors config.rs's local
 // CONVERSATION_TURN_COUNT_METRIC.

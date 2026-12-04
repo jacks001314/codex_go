@@ -23,7 +23,7 @@ const (
 	// maxMessageBoardResponseBytes mirrors Rust's MAX_RESPONSE_BYTES. It applies
 	// to direct and Code Mode calls alike, before the model's own allowance is
 	// folded in by tool.Invocation.ResponseByteBudget.
-	maxMessageBoardResponseBytes = 8_000
+	maxMessageBoardResponseBytes = 11_900
 	// maxMessageBoardArgumentBytes mirrors Rust's 128 KiB raw-argument cap.
 	maxMessageBoardArgumentBytes = 128 * 1024
 	// messageBoardMutationReserveBytes mirrors Rust's 2048-byte reserve for
@@ -379,9 +379,9 @@ func messageBoardFieldSchema(toolName string, field string) map[string]any {
 	switch field {
 	case "description":
 		if toolName == "upsert_channel" {
-			return map[string]any{"type": "string", "description": "Channel purpose, at most 512 UTF-8 bytes."}
+			return map[string]any{"type": "string", "description": fmt.Sprintf("Channel purpose, at most %d UTF-8 bytes.", channelDescriptionMaxBytes)}
 		}
-		return map[string]any{"type": "string", "description": "Optional channel purpose, at most 512 UTF-8 bytes."}
+		return map[string]any{"type": "string", "description": fmt.Sprintf("Optional channel purpose, at most %d UTF-8 bytes.", channelDescriptionMaxBytes)}
 	case "new_channel_name":
 		if toolName == "append" {
 			return map[string]any{"type": "string", "description": "Create this channel without subscribing anyone."}
@@ -892,7 +892,7 @@ func (a *createChannelArgs) validate() error {
 		return err
 	}
 	if a.Description != nil && len(*a.Description) > channelDescriptionMaxBytes {
-		return invalid("channel descriptions must contain at most 512 UTF-8 bytes")
+		return invalid(fmt.Sprintf("channel descriptions must contain at most %d UTF-8 bytes", channelDescriptionMaxBytes))
 	}
 	return nil
 }

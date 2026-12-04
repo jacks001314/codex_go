@@ -8,6 +8,7 @@ package agentboard
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"codex_go/agent"
 )
@@ -129,7 +130,7 @@ const (
 // host can serialize these request types).
 type CreateChannelRequest struct {
 	ChannelName string `json:"channel_name"`
-	// Description is the optional channel purpose, at most 512 UTF-8 bytes.
+	// Description is the optional channel purpose, at most 1,600 UTF-8 bytes.
 	Description  *string            `json:"description,omitempty"`
 	Subscription SubscriptionChange `json:"subscription"`
 }
@@ -143,11 +144,11 @@ type UpsertChannelRequest struct {
 }
 
 // channelDescriptionMaxBytes mirrors Rust's ChannelDescription bound.
-const channelDescriptionMaxBytes = 512
+const channelDescriptionMaxBytes = 1600
 
 func validateChannelDescription(description string) error {
 	if len(description) > channelDescriptionMaxBytes {
-		return invalid("channel descriptions must contain at most 512 UTF-8 bytes")
+		return invalid(fmt.Sprintf("channel descriptions must contain at most %d UTF-8 bytes", channelDescriptionMaxBytes))
 	}
 	return nil
 }

@@ -1458,7 +1458,7 @@ func marshalWireJSON(value any) (string, error) {
 // validateChannelName mirrors Rust's validate_channel.
 func validateChannelName(name string) error {
 	if name == "" || len(name) > maxChannelNameBytes || strings.TrimSpace(name) != name || containsControlChar(name) {
-		return invalid("channel names must contain 1–128 bytes without edge whitespace or control characters")
+		return invalid(fmt.Sprintf("channel names must contain 1–%d bytes without edge whitespace or control characters", maxChannelNameBytes))
 	}
 	return nil
 }

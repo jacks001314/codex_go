@@ -25,7 +25,7 @@ import (
 
 const (
 	maxPostTextBytes        = 64 * 1024
-	maxChannelNameBytes     = 128
+	maxChannelNameBytes     = 512
 	maxRequestIDBytes       = 512
 	maxAgentsToNotify       = 256
 	maxReadPostChars        = 20_000
