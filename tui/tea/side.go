@@ -10,6 +10,7 @@ import (
 
 	"codex_go/protocol"
 	codextui "codex_go/tui"
+	"codex_go/tui/chatwidget"
 	execcell "codex_go/tui/exec_cell"
 )
 
@@ -264,20 +265,24 @@ func (m *Model) toggleSideConversation() bubbletea.Cmd {
 		side.SideMessages = cloneSideMessages(m.State.Messages)
 		side.SideStatus = strings.TrimSpace(m.State.Status)
 		side.SidePlaceholder = m.composer.Placeholder
+		side.SideMCPStartup = m.captureMCPStartupState()
 		m.switchThreadID(side.ParentThreadID)
 		m.State.Messages = cloneSideMessages(side.ParentMessages)
 		m.State.BumpMessagesRevision()
 		m.setStatus(firstNonEmpty(side.ParentStatus, "idle"))
+		m.restoreMCPStartupState(side.ParentMCPStartup)
 		m.composer.Placeholder = firstNonEmpty(side.ParentPlaceholder, "Ask Codex to do anything")
 		side.ShowingSide = false
 	} else {
 		side.ParentMessages = cloneSideMessages(m.State.Messages)
 		side.ParentStatus = strings.TrimSpace(m.State.Status)
 		side.ParentPlaceholder = m.composer.Placeholder
+		side.ParentMCPStartup = m.captureMCPStartupState()
 		m.switchThreadID(side.SideThreadID)
 		m.State.Messages = cloneSideMessages(side.SideMessages)
 		m.State.BumpMessagesRevision()
 		m.setStatus(firstNonEmpty(side.SideStatus, "idle"))
+		m.restoreMCPStartupState(side.SideMCPStartup)
 		m.composer.Placeholder = firstNonEmpty(side.SidePlaceholder, "Ask Codex in side conversation")
 		side.ShowingSide = true
 	}
@@ -421,10 +426,12 @@ type activeSideConversation struct {
 	ParentMessages    []codextui.Message
 	ParentStatus      string
 	ParentPlaceholder string
+	ParentMCPStartup  sideMCPStartupState
 	ParentSideStatus  SideParentStatus
 	SideMessages      []codextui.Message
 	SideStatus        string
 	SidePlaceholder   string
+	SideMCPStartup    sideMCPStartupState
 	ShowingSide       bool
 	// WatchOnly marks a parent-owned subagent transcript opened in the side
 	// pane (Rust #62157 docked_agent). The pane is a read-only reader: it never
@@ -453,6 +460,51 @@ type activeSideConversation struct {
 	// content (Rust #59527).
 	ParentViewMax int
 	SideViewMax   int
+}
+
+// sideMCPStartupState is the thread-owned MCP startup presentation retained
+// while the other half of a side conversation is visible. Rust keeps this in
+// each thread's event store; sharing it makes a stale parent startup round hold
+// the side composer in a busy state.
+type sideMCPStartupState struct {
+	round  chatwidget.McpStartupRoundState
+	header string
+	active bool
+}
+
+func cloneMCPStartupRoundState(state chatwidget.McpStartupRoundState) chatwidget.McpStartupRoundState {
+	cloned := chatwidget.NewMcpStartupRoundState()
+	for name, status := range state.Status {
+		cloned.Status[name] = status
+	}
+	for name, status := range state.LastDiagnostics {
+		cloned.LastDiagnostics[name] = status
+	}
+	return cloned
+}
+
+func (m *Model) captureMCPStartupState() sideMCPStartupState {
+	if m == nil {
+		return sideMCPStartupState{round: chatwidget.NewMcpStartupRoundState()}
+	}
+	return sideMCPStartupState{
+		round:  cloneMCPStartupRoundState(m.mcpStartup),
+		header: m.mcpStartupHeader,
+		active: m.mcpStartupActive,
+	}
+}
+
+func (m *Model) restoreMCPStartupState(state sideMCPStartupState) {
+	if m == nil {
+		return
+	}
+	if state.round.Status == nil || state.round.LastDiagnostics == nil {
+		state.round = chatwidget.NewMcpStartupRoundState()
+	}
+	m.mcpStartup = cloneMCPStartupRoundState(state.round)
+	m.mcpStartupHeader = state.header
+	m.mcpStartupActive = state.active
+	m.syncTaskRunningTimer()
 }
 
 func (m *Model) retainSideConversation(side *activeSideConversation) {
@@ -510,11 +562,13 @@ func (m *Model) captureActiveSideConversationState() {
 		side.ParentMessages = cloneSideMessages(m.State.Messages)
 		side.ParentStatus = strings.TrimSpace(m.State.Status)
 		side.ParentPlaceholder = m.composer.Placeholder
+		side.ParentMCPStartup = m.captureMCPStartupState()
 		side.ParentVoice.syncFromModel(m)
 	case strings.TrimSpace(side.SideThreadID):
 		side.SideMessages = cloneSideMessages(m.State.Messages)
 		side.SideStatus = strings.TrimSpace(m.State.Status)
 		side.SidePlaceholder = m.composer.Placeholder
+		side.SideMCPStartup = m.captureMCPStartupState()
 		side.SideVoice.syncFromModel(m)
 	}
 	m.retainSideConversation(side)
@@ -569,6 +623,7 @@ func (m *Model) activateRetainedSideConversation(side *activeSideConversation, u
 	m.State.Messages = cloneSideMessages(side.SideMessages)
 	m.State.BumpMessagesRevision()
 	m.setStatus(firstNonEmpty(strings.TrimSpace(side.SideStatus), "idle"))
+	m.restoreMCPStartupState(side.SideMCPStartup)
 	m.composer.Placeholder = firstNonEmpty(strings.TrimSpace(side.SidePlaceholder), "Ask Codex in side conversation")
 	m.notice = m.sideContextLabel()
 	m.refreshTranscript()
@@ -779,6 +834,7 @@ func (m *Model) applySideStartResult(msg SideStartResultMsg) bubbletea.Cmd {
 	}
 	parentMessages := cloneSideMessages(m.State.Messages)
 	parentStatus := strings.TrimSpace(m.State.Status)
+	parentMCPStartup := m.captureMCPStartupState()
 	storage := msg.Response.Storage
 	inheritedName := strings.TrimSpace(msg.Response.InheritedName)
 	m.activeSide = &activeSideConversation{
@@ -790,8 +846,10 @@ func (m *Model) applySideStartResult(msg SideStartResultMsg) bubbletea.Cmd {
 		ParentMessages:    parentMessages,
 		ParentStatus:      parentStatus,
 		ParentPlaceholder: m.composer.Placeholder,
+		ParentMCPStartup:  parentMCPStartup,
 		SideStatus:        "idle",
 		SidePlaceholder:   "Ask Codex in side conversation",
+		SideMCPStartup:    sideMCPStartupState{round: chatwidget.NewMcpStartupRoundState()},
 		ShowingSide:       true,
 	}
 	// The parent is the thread on screen, so the model's live markers describe
@@ -806,6 +864,7 @@ func (m *Model) applySideStartResult(msg SideStartResultMsg) bubbletea.Cmd {
 	m.State.Messages = nil
 	m.State.BumpMessagesRevision()
 	m.setStatus("idle")
+	m.restoreMCPStartupState(m.activeSide.SideMCPStartup)
 	m.composer.Placeholder = "Ask Codex in side conversation"
 	m.notice = m.sideContextLabel()
 	m.refreshTranscript()
@@ -991,6 +1050,7 @@ func (m *Model) finishReturnFromSideConversation(side *activeSideConversation, n
 	} else {
 		m.setStatus("idle")
 	}
+	m.restoreMCPStartupState(side.ParentMCPStartup)
 	if strings.TrimSpace(side.ParentPlaceholder) != "" {
 		m.composer.Placeholder = side.ParentPlaceholder
 	}

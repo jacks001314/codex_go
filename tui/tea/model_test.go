@@ -3881,6 +3881,53 @@ func TestModelSideCommandStartsWhileParentTaskRunning(t *testing.T) {
 	}
 }
 
+func TestModelSideMCPStartupStateIsThreadScopedLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.SetThreadID("thread-parent")
+	model := NewModel(state, Options{
+		Width: 80, Height: 24,
+		OnStartSide: func(params SideStartParams) (SideStartResponse, error) {
+			return SideStartResponse{ParentThreadID: params.ParentThreadID, SideThreadID: "thread-side"}, nil
+		},
+	})
+	model.Update(MCPStartupUpdateMsg{
+		Name:   "parent-server",
+		Status: chatwidget.McpStartupStatus{Kind: chatwidget.McpStartupStarting},
+	})
+	if !model.mcpStartupActive {
+		t.Fatal("parent MCP startup did not become active")
+	}
+
+	typeText(t, model, "/side")
+	_, cmd := model.Update(key(keymsg.KeyEnter))
+	runTeaCmd(t, model, cmd)
+	if state.ThreadID != "thread-side" {
+		t.Fatalf("thread after /side = %q", state.ThreadID)
+	}
+	if model.mcpStartupActive || strings.Contains(utils.StripANSI(model.viewString()), "parent-server") {
+		t.Fatalf("parent MCP startup leaked into side chat:\n%s", model.viewString())
+	}
+
+	model.Update(MCPStartupUpdateMsg{
+		Name:   "side-server",
+		Status: chatwidget.McpStartupStatus{Kind: chatwidget.McpStartupStarting},
+	})
+	model.Update(key(keymsg.KeyCtrlUnderscore))
+	if state.ThreadID != "thread-parent" {
+		t.Fatalf("thread after side toggle = %q", state.ThreadID)
+	}
+	view := utils.StripANSI(model.viewString())
+	if !model.mcpStartupActive || !strings.Contains(view, "parent-server") || strings.Contains(view, "side-server") {
+		t.Fatalf("parent MCP startup was not restored independently:\n%s", view)
+	}
+
+	model.Update(key(keymsg.KeyCtrlUnderscore))
+	view = utils.StripANSI(model.viewString())
+	if state.ThreadID != "thread-side" || !model.mcpStartupActive || !strings.Contains(view, "side-server") || strings.Contains(view, "parent-server") {
+		t.Fatalf("side MCP startup was not restored independently:\n%s", view)
+	}
+}
+
 func TestModelBtwCommandStartsSideWithPlainUserTurn(t *testing.T) {
 	state := codextui.NewState(&codextui.Options{Model: "gpt-5", ReasoningEffort: "high"})
 	state.SetThreadID("thread-parent")
