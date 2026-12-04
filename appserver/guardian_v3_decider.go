@@ -31,11 +31,12 @@ type GuardianV3DeciderOptions struct {
 }
 
 // GuardianHousekeeperInput is the routing batch exactly as the model sees it:
-// the board's channel descriptions plus the originals in source order (Rust
-// RoutingInput).
+// the number of routes the answer must carry, the board's channel descriptions,
+// and the originals in source order (Rust RoutingInput, #65610).
 type GuardianHousekeeperInput struct {
-	Catalog map[string]*string `json:"catalog"`
-	Sources []json.RawMessage  `json:"sources"`
+	SourceCount int                `json:"source_count"`
+	Catalog     map[string]*string `json:"catalog"`
+	Sources     []json.RawMessage  `json:"sources"`
 }
 
 // NewGuardianRoutingDecider composes the routing prompt once and decodes each
@@ -61,7 +62,7 @@ func NewGuardianRoutingDecider(sampler GuardianRoutingSampler, options GuardianV
 // GuardianHousekeeperInputJSON serializes one batch in source order with sorted
 // catalog keys, so the same batch always produces the same prompt bytes.
 func GuardianHousekeeperInputJSON(batch agentboard.GuardianRoutingBatch, limit int) (string, error) {
-	input := GuardianHousekeeperInput{Catalog: map[string]*string{}}
+	input := GuardianHousekeeperInput{Catalog: map[string]*string{}, SourceCount: len(batch.Sources)}
 	names := make([]string, 0, len(batch.Catalog))
 	for name := range batch.Catalog {
 		names = append(names, name)
@@ -120,13 +121,10 @@ func ParseGuardianRoutingDecision(answer string) (agentboard.GuardianRoutingDeci
 	if err := decoder.Decode(&decoded); err != nil {
 		return agentboard.GuardianRoutingDecision{}, fmt.Errorf("decode Guardian routing answer: %w", err)
 	}
+	// An empty route is a valid answer: the housekeeper consumes the original
+	// without publishing it and records an output violation (Rust #65610).
 	decision := agentboard.GuardianRoutingDecision{Routes: decoded.Routes}
 	seen := map[string]struct{}{}
-	for _, route := range decoded.Routes {
-		if len(route) == 0 {
-			return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer has an empty route")
-		}
-	}
 	for _, update := range decoded.Descriptions {
 		channel := strings.TrimSpace(update.Channel)
 		if channel == "" {

@@ -37,6 +37,9 @@ type GuardianV3HousekeeperSamplerOptions struct {
 	// AccountWatch cancels a batch when the account that owns the sampler is
 	// replaced. The zero value never reports a change.
 	AccountWatch agentboard.GuardianSamplerAccountWatch
+	// OutputViolation, when set, receives each reason a routing answer had to be
+	// repaired, so the host can count model output violations (Rust #65610).
+	OutputViolation func(reason string)
 }
 
 // guardianV3HousekeeperSampler owns one root's retained routing conversation.
@@ -50,6 +53,9 @@ type guardianV3HousekeeperSampler struct {
 	inputLimit   int
 	watch        agentboard.GuardianSamplerAccountWatch
 	conversation *agentboard.GuardianSamplerConversation
+	// outputViolation receives repairable answer defects such as a wrong route
+	// count (Rust HousekeeperSampler::record_output_violation).
+	outputViolation func(reason string)
 
 	mu      sync.Mutex
 	pending []json.RawMessage
@@ -61,10 +67,11 @@ func newGuardianV3HousekeeperSampler(resolve func() (model.AgentRunner, string, 
 		limit = guardianV3SamplerUncappedTokenLimit
 	}
 	return &guardianV3HousekeeperSampler{
-		resolve:      resolve,
-		inputLimit:   limit,
-		watch:        options.AccountWatch,
-		conversation: agentboard.NewGuardianSamplerConversation(),
+		resolve:         resolve,
+		inputLimit:      limit,
+		watch:           options.AccountWatch,
+		conversation:    agentboard.NewGuardianSamplerConversation(),
+		outputViolation: options.OutputViolation,
 	}
 }
 
@@ -96,7 +103,7 @@ func (s *guardianV3HousekeeperSampler) Sample(ctx context.Context, instructions 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	answer, err := s.runWithAccountWatch(runCtx, runner, providerID, instructions)
+	answer, err := s.sampleWithRouteCountRetry(runCtx, runner, providerID, instructions, guardianRoutingExpectedRouteCount(input))
 	if err != nil {
 		s.conversation.AbandonBatch()
 		return "", err
@@ -217,4 +224,57 @@ func guardianSamplerReplyItem(answer string) json.RawMessage {
 		return json.RawMessage(`""`)
 	}
 	return json.RawMessage(encoded)
+}
+
+// sampleWithRouteCountRetry asks the model again once when its answer carries the
+// wrong number of routes, so an incomplete answer never reaches the board. A
+// second wrong count fails the batch (Rust #65610 HousekeeperSampler::sample).
+func (s *guardianV3HousekeeperSampler) sampleWithRouteCountRetry(ctx context.Context, runner model.AgentRunner, providerID string, instructions string, expected int) (string, error) {
+	retried := false
+	for {
+		answer, err := s.runWithAccountWatch(ctx, runner, providerID, instructions)
+		if err != nil {
+			return "", err
+		}
+		count, parsed := guardianRoutingAnswerRouteCount(answer)
+		if expected <= 0 || !parsed || count == expected {
+			return answer, nil
+		}
+		if s.outputViolation != nil {
+			s.outputViolation("route_count")
+		}
+		if retried {
+			return "", errors.New("housekeeper returned the wrong number of routes twice")
+		}
+		retried = true
+	}
+}
+
+// guardianRoutingExpectedRouteCount reads the batch's source_count, the number of
+// routes its answer must carry. A batch without the field is not count-checked.
+func guardianRoutingExpectedRouteCount(input string) int {
+	var batch struct {
+		SourceCount int `json:"source_count"`
+	}
+	if err := json.Unmarshal([]byte(input), &batch); err != nil {
+		return 0
+	}
+	return batch.SourceCount
+}
+
+// guardianRoutingAnswerRouteCount counts the routes in one answer. parsed is
+// false for an answer the routing parser cannot read, which is a decoding error
+// rather than a count mismatch, so it is never retried.
+func guardianRoutingAnswerRouteCount(answer string) (count int, parsed bool) {
+	payload := trimGuardianJSONFence(answer)
+	if payload == "" {
+		return 0, false
+	}
+	var decoded struct {
+		Routes []json.RawMessage `json:"routes"`
+	}
+	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
+		return 0, false
+	}
+	return len(decoded.Routes), true
 }

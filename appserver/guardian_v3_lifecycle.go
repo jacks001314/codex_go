@@ -14,8 +14,10 @@ import (
 	"codex_go/agentboard"
 	"codex_go/config"
 	"codex_go/features"
+	"codex_go/metrics"
 	"codex_go/model"
 	"codex_go/session"
+	"codex_go/telemetry"
 	"codex_go/turn"
 	"codex_go/utils"
 )
@@ -128,7 +130,10 @@ func (r *RuntimeRouter) guardianV3HousekeeperInputTokens(root string) int {
 // routing batch size, and the routing model's input window that caps it (Rust
 // #65027/#65028).
 func guardianV3HousekeeperOptions(cfg *config.Config, sink agentboard.GuardianRoutingBatchSink, modelInputTokens int) agentboard.GuardianHousekeeperOptions {
-	options := agentboard.GuardianHousekeeperOptions{BatchSink: sink}
+	options := agentboard.GuardianHousekeeperOptions{
+		BatchSink:       sink,
+		OutputViolation: recordGuardianHousekeeperOutputViolation,
+	}
 	options.ModelInputTokens = modelInputTokens
 	if cfg == nil {
 		return options
@@ -182,7 +187,11 @@ func (r *RuntimeRouter) guardianV3HousekeeperSampler(cfg *config.Config, modelIn
 	if _, ok := r.guardianInferenceProvider(); !ok {
 		return nil, nil
 	}
-	options := GuardianV3HousekeeperSamplerOptions{AccountWatch: r.guardianV3AccountWatch(), InputLimit: modelInputTokens}
+	options := GuardianV3HousekeeperSamplerOptions{
+		AccountWatch:    r.guardianV3AccountWatch(),
+		InputLimit:      modelInputTokens,
+		OutputViolation: recordGuardianHousekeeperOutputViolation,
+	}
 	return newGuardianV3HousekeeperSampler(func() (model.AgentRunner, string, error) {
 		runner, err := r.guardianInferenceAgent(cfg)
 		if err != nil {
@@ -342,4 +351,14 @@ func guardianV3StartPosition(store *session.Store, root string) agentboard.Guard
 		return start
 	}
 	return tail.End
+}
+
+// recordGuardianHousekeeperOutputViolation counts one repairable routing answer,
+// tagged with the defect the housekeeper had to repair (Rust #65610
+// `codex.guardian_v3.housekeeper.output_violation`).
+func recordGuardianHousekeeperOutputViolation(reason string) {
+	if strings.TrimSpace(reason) == "" {
+		return
+	}
+	metrics.Counter(telemetry.GuardianHousekeeperOutputViolationMetric, 1, map[string]string{"reason": reason})
 }

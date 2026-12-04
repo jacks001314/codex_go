@@ -81,23 +81,27 @@ const (
 	// GuardianV2FastDecisionMetric counts Guardian v2 decisions that skipped the
 	// synchronous review, tagged by decision and reason (Rust #41666's
 	// `codex.guardian_v2.fast_decision`).
-	GuardianV2FastDecisionMetric         = "codex.guardian_v2.fast_decision"
-	GuardianContextRequestTokensMetric   = "codex.guardian.context.request_tokens"
-	GuardianContextSectionCostMetric     = "codex.guardian.context.section_cost"
-	GoalCreatedMetric                    = "codex.goal.created"
-	GoalResumedMetric                    = "codex.goal.resumed"
-	GoalCompletedMetric                  = "codex.goal.completed"
-	GoalBudgetLimitedMetric              = "codex.goal.budget_limited"
-	GoalUsageLimitedMetric               = "codex.goal.usage_limited"
-	GoalBlockedMetric                    = "codex.goal.blocked"
-	GoalTokenCountMetric                 = "codex.goal.token_count"
-	GoalDurationSecondsMetric            = "codex.goal.duration_s"
-	PluginInstallElicitationSentMetric   = "codex.plugins.install_elicitation.sent"
-	PluginInstallSuggestionMetric        = "codex.plugins.install_suggestion"
-	CuratedPluginsStartupSyncMetric      = "codex.plugins.startup_sync"
-	CuratedPluginsStartupSyncFinalMetric = "codex.plugins.startup_sync.final"
-	HookRunMetric                        = "codex.hooks.run"
-	HookRunDurationMetric                = "codex.hooks.run.duration_ms"
+	GuardianV2FastDecisionMetric = "codex.guardian_v2.fast_decision"
+	// GuardianHousekeeperOutputViolationMetric counts the routing answers the
+	// Guardian v3 housekeeper had to repair, tagged by reason (Rust #65610
+	// HousekeeperSampler::record_output_violation).
+	GuardianHousekeeperOutputViolationMetric = "codex.guardian_v3.housekeeper.output_violation"
+	GuardianContextRequestTokensMetric       = "codex.guardian.context.request_tokens"
+	GuardianContextSectionCostMetric         = "codex.guardian.context.section_cost"
+	GoalCreatedMetric                        = "codex.goal.created"
+	GoalResumedMetric                        = "codex.goal.resumed"
+	GoalCompletedMetric                      = "codex.goal.completed"
+	GoalBudgetLimitedMetric                  = "codex.goal.budget_limited"
+	GoalUsageLimitedMetric                   = "codex.goal.usage_limited"
+	GoalBlockedMetric                        = "codex.goal.blocked"
+	GoalTokenCountMetric                     = "codex.goal.token_count"
+	GoalDurationSecondsMetric                = "codex.goal.duration_s"
+	PluginInstallElicitationSentMetric       = "codex.plugins.install_elicitation.sent"
+	PluginInstallSuggestionMetric            = "codex.plugins.install_suggestion"
+	CuratedPluginsStartupSyncMetric          = "codex.plugins.startup_sync"
+	CuratedPluginsStartupSyncFinalMetric     = "codex.plugins.startup_sync.final"
+	HookRunMetric                            = "codex.hooks.run"
+	HookRunDurationMetric                    = "codex.hooks.run.duration_ms"
 	// StartupPhaseDurationMetric measures coarse startup phases, tagged by
 	// low-cardinality phase and status.
 	StartupPhaseDurationMetric = "codex.startup.phase.duration_ms"

@@ -12,11 +12,12 @@ import (
 const GuardianRoutingMaxSourceJSONBytes = 64 * 1024
 
 // guardianRoutingInput is the serialized request a decider receives, mirroring
-// Rust's RoutingInput: the board's channel catalog plus the originals in source
-// order.
+// Rust's RoutingInput: the expected route count, the board's channel catalog,
+// and the originals in source order.
 type guardianRoutingInput struct {
-	Catalog map[string]*string      `json:"catalog"`
-	Sources []GuardianRoutingSource `json:"sources"`
+	SourceCount int                     `json:"source_count"`
+	Catalog     map[string]*string      `json:"catalog"`
+	Sources     []GuardianRoutingSource `json:"sources"`
 }
 
 // GuardianRoutingBatchPrefix returns the largest prefix of sources whose
@@ -52,7 +53,9 @@ func GuardianRoutingBatchPrefix(catalog map[string]*string, sources []GuardianRo
 			// Every original after the first adds its separating comma.
 			added++
 		}
-		if added > byteBudget-inputBytes {
+		// The batch also serializes source_count, which gains a digit with the
+		// number of routes; the empty input already budgets the value 0.
+		if added+guardianRoutingSourceCountDigits(count+1) > byteBudget-inputBytes {
 			break
 		}
 		inputBytes += added
@@ -62,4 +65,15 @@ func GuardianRoutingBatchPrefix(catalog map[string]*string, sources []GuardianRo
 		return 0, errors.New("housekeeper catalog and original exceed the model's tool-output budget")
 	}
 	return count, nil
+}
+
+// guardianRoutingSourceCountDigits is Rust's `count.ilog10()` (#65610): the bytes
+// a batch's source_count field adds beyond the single digit the empty input
+// already budgets.
+func guardianRoutingSourceCountDigits(sourceCount int) int {
+	digits := 0
+	for value := sourceCount; value >= 10; value /= 10 {
+		digits++
+	}
+	return digits
 }

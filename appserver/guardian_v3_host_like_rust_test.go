@@ -213,7 +213,6 @@ func TestGuardianRoutingDeciderParsesLikeRust(t *testing.T) {
 
 func TestGuardianRoutingDecisionRejectsInvalidAnswersLikeRust(t *testing.T) {
 	cases := map[string]string{
-		"empty route":       `{"routes":[[]],"descriptions":[]}`,
 		"duplicate channel": `{"routes":[["a"]],"descriptions":[{"channel":"a","description":"x"},{"channel":"a","description":"y"}]}`,
 		"unknown field":     `{"routes":[["a"]],"descriptions":[],"extra":1}`,
 		"empty channel":     `{"routes":[["a"]],"descriptions":[{"channel":"  ","description":"x"}]}`,
@@ -226,6 +225,15 @@ func TestGuardianRoutingDecisionRejectsInvalidAnswersLikeRust(t *testing.T) {
 	}
 	if _, err := ParseGuardianRoutingDecision(`{"routes":[["a"]],"descriptions":[]}`); err != nil {
 		t.Fatalf("valid answer rejected: %v", err)
+	}
+	// Rust #65610: an empty route is a repairable answer, not a parse error; the
+	// housekeeper consumes the original and records an output violation.
+	emptyRoute, err := ParseGuardianRoutingDecision(`{"routes":[[]],"descriptions":[]}`)
+	if err != nil {
+		t.Fatalf("empty route rejected: %v", err)
+	}
+	if len(emptyRoute.Routes) != 1 || len(emptyRoute.Routes[0]) != 0 {
+		t.Fatalf("empty route parsed as %#v", emptyRoute.Routes)
 	}
 }
 
