@@ -27,9 +27,15 @@ func statuslineProviderContents(text string) []StatuslineProviderContent {
 func compressStatuslineProviderClock(t *testing.T, poll, deadline time.Duration) {
 	t.Helper()
 	pollBefore, deadlineBefore := statuslineProviderPollInterval, statuslineProviderReadDeadline
+	debounceBefore, retriesBefore := statuslineProviderInputDebounce, statuslineProviderRetryDelays
 	statuslineProviderPollInterval, statuslineProviderReadDeadline = poll, deadline
+	// Rust #65580 retries a timed-out read, so a compressed clock also
+	// compresses the debounce and the retry delays it would otherwise sleep.
+	statuslineProviderInputDebounce = poll
+	statuslineProviderRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
 	t.Cleanup(func() {
 		statuslineProviderPollInterval, statuslineProviderReadDeadline = pollBefore, deadlineBefore
+		statuslineProviderInputDebounce, statuslineProviderRetryDelays = debounceBefore, retriesBefore
 	})
 }
 
@@ -148,8 +154,10 @@ func TestStatuslineProviderInvalidContentStopsPollingLikeRust(t *testing.T) {
 	}
 }
 
-// Rust #61981 statusline_rpc_error_stops_polling_immediately.
-func TestStatuslineProviderRPCErrorStopsPollingLikeRust(t *testing.T) {
+// Rust #61981 statusline_rpc_error_stops_polling_immediately, narrowed by
+// #65580: a transport failure is not retryable, while an app-server rejection
+// is (see TestStatuslineProviderGivesUpAfterRetryBudgetLikeRust).
+func TestStatuslineProviderTransportFailureStopsPollingLikeRust(t *testing.T) {
 	compressStatuslineProviderClock(t, 5*time.Millisecond, time.Second)
 	model := statuslineProviderPollingModel(t,
 		func(context.Context, StatuslineProviderResourceRequest) ([]StatuslineProviderContent, error) {

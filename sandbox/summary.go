@@ -6,11 +6,35 @@ import (
 	"codex_go/utils"
 )
 
+// permissionSummaryDetail selects how much of a writable workspace the summary
+// names (Rust SummaryDetail).
+type permissionSummaryDetail int
+
+const (
+	// permissionSummaryIncludeWritableRoots lists /tmp, $TMPDIR, and every
+	// writable workspace root beside the working directory.
+	permissionSummaryIncludeWritableRoots permissionSummaryDetail = iota
+	// permissionSummaryCategoryOnly keeps the category and network access so a
+	// sampled label never formats writable root paths (Rust #65580).
+	permissionSummaryCategoryOnly
+)
+
 // SummarizePermissionProfile mirrors Rust #45852
 // summarize_permission_profile. The summary is derived from the profile's
 // runtime file-system entries so executor paths keep their own conventions
 // instead of being projected into the controller's filesystem namespace.
 func SummarizePermissionProfile(profile *PermissionProfile, cwd *utils.PathURI, workspaceRoots []*utils.PathURI) string {
+	return summarizePermissionProfileWithDetail(profile, cwd, workspaceRoots, permissionSummaryIncludeWritableRoots)
+}
+
+// SummarizePermissionProfileCategory summarizes the permission category and
+// network access without listing writable roots (Rust
+// summarize_permission_profile_category).
+func SummarizePermissionProfileCategory(profile *PermissionProfile, cwd *utils.PathURI, workspaceRoots []*utils.PathURI) string {
+	return summarizePermissionProfileWithDetail(profile, cwd, workspaceRoots, permissionSummaryCategoryOnly)
+}
+
+func summarizePermissionProfileWithDetail(profile *PermissionProfile, cwd *utils.PathURI, workspaceRoots []*utils.PathURI, detail permissionSummaryDetail) string {
 	if profile == nil {
 		return "read-only"
 	}
@@ -67,6 +91,9 @@ func SummarizePermissionProfile(profile *PermissionProfile, cwd *utils.PathURI, 
 	}
 
 	if workspaceWritable {
+		if detail == permissionSummaryCategoryOnly {
+			return permissionSummaryWithNetwork("workspace-write", networkAccess)
+		}
 		entries := []string{"workdir"}
 		if slashTmpWritable {
 			entries = append(entries, "/tmp")

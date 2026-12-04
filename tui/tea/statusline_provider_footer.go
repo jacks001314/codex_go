@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +23,8 @@ import (
 )
 
 const (
-	statuslineProviderInitializing = "Initializing…"
+	// Rust #65580 names the surface a provider is preparing.
+	statuslineProviderInitializing = "Initializing status line…"
 	// Rust #61990 replaces the generic failure copy with short status line
 	// messages that point at /statusline.
 	statuslineProviderUnavailableCopy = "Status line unavailable · /statusline"
@@ -37,8 +39,18 @@ var (
 	// statuslineProviderLookupTimeout is Rust's shared five-second startup
 	// deadline. It is a variable only so tests can compress the clock.
 	statuslineProviderLookupTimeout = 5 * time.Second
-	statuslineProviderPollInterval  = 1 * time.Second
-	statuslineProviderReadDeadline  = 1 * time.Second
+	// statuslineProviderPollInterval refreshes the footer one second after the
+	// last successful read completes (Rust #65580 REFRESH_INTERVAL).
+	statuslineProviderPollInterval = 1 * time.Second
+	// statuslineProviderReadDeadline bounds each read attempt (Rust #65580
+	// READ_TIMEOUT).
+	statuslineProviderReadDeadline = 5 * time.Second
+	// statuslineProviderInputDebounce delays a refresh after the provider input
+	// changes (Rust #65580 INPUT_DEBOUNCE).
+	statuslineProviderInputDebounce = 300 * time.Millisecond
+	// statuslineProviderRetryDelays are Rust #65580 RETRY_DELAYS: a timed-out or
+	// rejected read is retried after one second and then two seconds.
+	statuslineProviderRetryDelays = []time.Duration{1 * time.Second, 2 * time.Second}
 )
 
 var errStatuslineProviderReadTimeout = errors.New("resource read timed out")
@@ -119,6 +131,108 @@ type activeStatuslineProviderRead struct {
 	// ActiveStatuslineRead's Drop.
 	ctx    context.Context
 	cancel context.CancelFunc
+	// snapshotMu guards the provider input sampled on the update goroutine and
+	// read by the read command (Rust's watch channel of snapshots, #65580).
+	snapshotMu        sync.Mutex
+	snapshot          map[string]any
+	snapshotChangedAt time.Time
+	// pollDue is the armed refresh and pollGeneration invalidates a timer a
+	// newer debounced change replaced. periodicDue is the one-second deadline
+	// after the last successful read, which continuous changes never postpone.
+	pollDue        time.Time
+	pollGeneration uint64
+	periodicDue    time.Time
+}
+
+// statuslineSnapshotEqual reports whether two sampled inputs are the same
+// value, mirroring Rust's comparison of the serialized snapshot.
+func statuslineSnapshotEqual(left, right map[string]any) bool {
+	return reflect.DeepEqual(left, right)
+}
+
+// currentSnapshot returns the input a read attempt should send.
+func (r *activeStatuslineProviderRead) currentSnapshot() (map[string]any, time.Time) {
+	if r == nil {
+		return nil, time.Time{}
+	}
+	r.snapshotMu.Lock()
+	defer r.snapshotMu.Unlock()
+	return r.snapshot, r.snapshotChangedAt
+}
+
+// noteSnapshot records a sampled input. A change re-arms the pending refresh at
+// the debounced due time, never later than the periodic refresh (Rust #65580
+// send_if_modified plus the debounced due instant).
+func (r *activeStatuslineProviderRead) noteSnapshot(snapshot map[string]any, now time.Time) bubbletea.Cmd {
+	if r == nil {
+		return nil
+	}
+	r.snapshotMu.Lock()
+	changed := !reflect.DeepEqual(r.snapshot, snapshot)
+	if changed {
+		r.snapshot = snapshot
+		r.snapshotChangedAt = now
+	}
+	pending := !r.pollDue.IsZero()
+	armed := r.pollDue
+	periodicDue := r.periodicDue
+	r.snapshotMu.Unlock()
+	if !changed || !pending {
+		return nil
+	}
+	due := now.Add(statuslineProviderInputDebounce)
+	if !periodicDue.IsZero() && periodicDue.Before(due) {
+		due = periodicDue
+	}
+	if due.Equal(armed) {
+		return nil
+	}
+	return r.scheduleRefresh(due)
+}
+
+// scheduleRefresh arms the next refresh and invalidates the previous timer.
+func (r *activeStatuslineProviderRead) scheduleRefresh(due time.Time) bubbletea.Cmd {
+	if r == nil {
+		return nil
+	}
+	r.snapshotMu.Lock()
+	r.pollDue = due
+	r.pollGeneration++
+	generation := r.pollGeneration
+	r.snapshotMu.Unlock()
+	delay := time.Until(due)
+	if delay < 0 {
+		delay = 0
+	}
+	token := r.token
+	return bubbletea.Tick(delay, func(time.Time) bubbletea.Msg {
+		return statuslineProviderPollMsg{token: token, generation: generation}
+	})
+}
+
+// consumeRefresh reports whether generation is the armed refresh and clears it.
+func (r *activeStatuslineProviderRead) consumeRefresh(generation uint64) bool {
+	if r == nil {
+		return false
+	}
+	r.snapshotMu.Lock()
+	defer r.snapshotMu.Unlock()
+	if generation != r.pollGeneration || r.pollDue.IsZero() {
+		return false
+	}
+	r.pollDue = time.Time{}
+	return true
+}
+
+// noteReadCompleted remembers when a successful read finished so the periodic
+// refresh starts one second later (Rust #65580 last_read.completed_at).
+func (r *activeStatuslineProviderRead) noteReadCompleted(at time.Time) {
+	if r == nil {
+		return
+	}
+	r.snapshotMu.Lock()
+	defer r.snapshotMu.Unlock()
+	r.periodicDue = at.Add(statuslineProviderPollInterval)
 }
 
 func (r *activeStatuslineProviderRead) isCurrent(m *Model) bool {
@@ -150,12 +264,62 @@ type statuslineProviderReadMsg struct {
 	server   string
 	contents []StatuslineProviderContent
 	err      error
+	// completedAt and snapshot place this read on the refresh schedule: Rust
+	// #65580 refreshes one second after completion, or sooner when the input the
+	// read used is no longer the latest one.
+	completedAt time.Time
+	snapshot    map[string]any
 }
 
-// statuslineProviderPollMsg wakes one polling iteration after the delay Rust
-// sleeps between successful reads.
+// statuslineProviderPollMsg wakes the armed refresh. generation identifies the
+// debounced timer that fired, so a change that re-armed a later read discards
+// the stale wake-up (Rust #65580 recomputes the due instant instead).
 type statuslineProviderPollMsg struct {
-	token uint64
+	token      uint64
+	generation uint64
+}
+
+// StatuslineProviderRPCError marks a provider read the app-server rejected
+// (Rust #65580 TypedRequestError::Rejected). The reader retries it; a transport
+// failure or an invalid response stops refreshing immediately.
+type StatuslineProviderRPCError struct {
+	Err error
+}
+
+func (e *StatuslineProviderRPCError) Error() string {
+	if e == nil || e.Err == nil {
+		return "statusline provider request rejected"
+	}
+	return e.Err.Error()
+}
+
+func (e *StatuslineProviderRPCError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// NewStatuslineProviderRPCError wraps one rejected provider request.
+func NewStatuslineProviderRPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &StatuslineProviderRPCError{Err: err}
+}
+
+// statuslineProviderRetryable mirrors Rust #65580: a timed-out read and an
+// app-server rejection are retried, an invalid response and a transport failure
+// are not.
+func statuslineProviderRetryable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errStatuslineProviderReadTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var rejected *StatuslineProviderRPCError
+	return errors.As(err, &rejected)
 }
 
 // statuslineReadyGate broadcasts MCP server readiness to the resolving
@@ -359,10 +523,30 @@ func (m *Model) ensureProviderFooterCmd() bubbletea.Cmd {
 		return nil
 	}
 	read.started = true
+	// Rust samples the input when the reader handles ReadStep::Start, before
+	// the lookup can succeed, so the first read already carries the snapshot
+	// the displayed thread has now (#65580).
+	_ = read.noteSnapshot(m.statuslineState(), time.Now())
 	// Rust records provider_started when the reader handles ReadStep::Start,
 	// before the lookup can succeed or fail.
 	m.statuslineMetrics.Record("codex.statusline.provider_started", nil)
 	return m.statuslineProviderResolveCmd(read)
+}
+
+// recheckStatuslineInputCmd samples the displayed conversation for the active
+// provider reader, mirroring Rust #65580's ChatWidget::recheck_statusline_input,
+// which the app run loop calls after queued work and event handlers applied
+// their state changes. An unchanged input arms nothing; a change re-arms the
+// refresh at the debounced due time unless the periodic read comes first.
+func (m *Model) recheckStatuslineInputCmd() bubbletea.Cmd {
+	if m == nil || m.State == nil {
+		return nil
+	}
+	read := m.statuslineProviderRead
+	if read == nil || read.failed || read.threadID == "" || !read.isCurrent(m) {
+		return nil
+	}
+	return read.noteSnapshot(m.statuslineState(), time.Now())
 }
 
 // statuslineProviderResolveCmd resolves the saved provider within five seconds,
@@ -437,17 +621,14 @@ func (m *Model) statuslineProviderResolveCmd(read *activeStatuslineProviderRead)
 	}
 }
 
-// statuslineProviderReadCmd asks the host to render the resolved resource with
-// the displayed thread's statusline snapshot.
+// statuslineProviderReadCmd asks the host to render the resolved resource. The
+// command runs Rust #65580's whole attempt loop so a retry keeps the footer on
+// the last good tree until it settles.
 func (m *Model) statuslineProviderReadCmd(read *activeStatuslineProviderRead) bubbletea.Cmd {
 	readResource := m.onReadStatuslineProvider
-	if readResource == nil {
+	if readResource == nil || read == nil {
 		return nil
 	}
-	// Rust captures the snapshot on the widget thread, then reads it under a
-	// one-second deadline that starts after the snapshot is produced.
-	snapshot := m.statuslineState()
-	token := read.token
 	ctx := read.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -456,56 +637,115 @@ func (m *Model) statuslineProviderReadCmd(read *activeStatuslineProviderRead) bu
 		ThreadID: read.threadID,
 		Server:   read.server,
 		URI:      read.uri,
-		Snapshot: snapshot,
 	}
 	return func() bubbletea.Msg {
-		readCtx, cancel := context.WithTimeout(ctx, statuslineProviderReadDeadline)
-		defer cancel()
-		started := time.Now()
-		contents, err := readResource(readCtx, request)
+		return readStatuslineProviderResource(ctx, readResource, request, read)
+	}
+}
+
+// statuslineProviderAttempt is one in-flight provider read. Rust cannot cancel
+// the server's read, so a timed-out attempt stays reachable while the reader
+// waits out its retry delay.
+type statuslineProviderAttempt struct {
+	contents []StatuslineProviderContent
+	err      error
+	elapsed  time.Duration
+}
+
+// readStatuslineProviderResource mirrors Rust #65580's attempt loop: each
+// attempt sends the latest sampled input under a five-second deadline, a
+// timeout or app-server rejection is retried after one and then two seconds,
+// and a transport failure or an exhausted retry budget stops the reader.
+func readStatuslineProviderResource(
+	ctx context.Context,
+	readResource func(context.Context, StatuslineProviderResourceRequest) ([]StatuslineProviderContent, error),
+	request StatuslineProviderResourceRequest,
+	read *activeStatuslineProviderRead,
+) statuslineProviderReadMsg {
+	msg := statuslineProviderReadMsg{token: read.token, threadID: request.ThreadID, server: request.Server}
+	for attempt := 0; ; attempt++ {
+		snapshot, _ := read.currentSnapshot()
+		request.Snapshot = snapshot
+		contents, err, pending := startStatuslineProviderAttempt(ctx, readResource, request)
+		msg.completedAt = time.Now()
+		msg.snapshot = snapshot
+		if err == nil {
+			msg.contents = contents
+			return msg
+		}
+		if !statuslineProviderRetryable(err) || attempt >= len(statuslineProviderRetryDelays) {
+			msg.err = err
+			return msg
+		}
+		retryAt := msg.completedAt.Add(statuslineProviderRetryDelays[attempt])
+		if pending != nil {
+			// Rust retries a timed-out read only if it returns during the
+			// delay, and discards a reply that arrives after the deadline.
+			select {
+			case outcome := <-pending:
+				if outcome.err != nil && !statuslineProviderRetryable(outcome.err) {
+					msg.err = outcome.err
+					return msg
+				}
+			case <-time.After(time.Until(retryAt)):
+				msg.err = errStatuslineProviderReadTimeout
+				return msg
+			}
+		}
+		if wait := time.Until(retryAt); wait > 0 {
+			time.Sleep(wait)
+		}
+	}
+}
+
+// startStatuslineProviderAttempt runs one read with Rust's five-second
+// deadline. When the deadline passes first the pending channel carries the
+// late reply for the caller to discard.
+func startStatuslineProviderAttempt(
+	ctx context.Context,
+	readResource func(context.Context, StatuslineProviderResourceRequest) ([]StatuslineProviderContent, error),
+	request StatuslineProviderResourceRequest,
+) ([]StatuslineProviderContent, error, <-chan statuslineProviderAttempt) {
+	results := make(chan statuslineProviderAttempt, 1)
+	started := time.Now()
+	go func() {
+		contents, err := readResource(ctx, request)
+		results <- statuslineProviderAttempt{contents: contents, err: err, elapsed: time.Since(started)}
+	}()
+	timer := time.NewTimer(statuslineProviderReadDeadline)
+	defer timer.Stop()
+	select {
+	case outcome := <-results:
 		// A reply can arrive just after the deadline; Rust treats that as a
 		// timeout so a slow provider cannot keep the footer on stale content.
-		if err == nil && time.Since(started) >= statuslineProviderReadDeadline {
-			err = errStatuslineProviderReadTimeout
+		if outcome.elapsed >= statuslineProviderReadDeadline {
+			return nil, errStatuslineProviderReadTimeout, nil
 		}
-		return statuslineProviderReadMsg{
-			token:    token,
-			threadID: request.ThreadID,
-			server:   request.Server,
-			contents: contents,
-			err:      err,
+		return outcome.contents, outcome.err, nil
+	case <-timer.C:
+		if err := ctx.Err(); err != nil {
+			return nil, err, nil
 		}
+		return nil, errStatuslineProviderReadTimeout, results
 	}
 }
 
-// statuslineProviderPollCmd schedules the next read one second after a
-// successful one (Rust #61981). The delay runs as a bubbletea command so the
-// next read captures the then-current statusline state.
-func (m *Model) statuslineProviderPollCmd(read *activeStatuslineProviderRead) bubbletea.Cmd {
-	if m == nil || read == nil || m.onReadStatuslineProvider == nil {
-		return nil
-	}
-	token := read.token
-	return bubbletea.Tick(statuslineProviderPollInterval, func(time.Time) bubbletea.Msg {
-		return statuslineProviderPollMsg{token: token}
-	})
-}
-
-// applyStatuslineProviderPoll starts the read that follows a successful poll
-// using the state the thread has right now (Rust rebuilds the snapshot for
-// every read).
+// applyStatuslineProviderPoll starts the read the armed refresh belongs to.
 func (m *Model) applyStatuslineProviderPoll(msg statuslineProviderPollMsg) bubbletea.Cmd {
 	if m == nil || m.State == nil {
 		return nil
 	}
 	read := m.statuslineProviderRead
-	if read == nil || msg.token != read.token {
+	if read == nil || msg.token != read.token || !read.consumeRefresh(msg.generation) {
 		return nil
 	}
 	if !read.isCurrent(m) {
 		m.syncProviderFooterSelection()
 		return m.ensureProviderFooterCmd()
 	}
+	// Rust's due-time read takes whatever the watch holds then, so the model
+	// samples the displayed conversation again before the read starts (#65580).
+	_ = read.noteSnapshot(m.statuslineState(), time.Now())
 	return m.statuslineProviderReadCmd(read)
 }
 
@@ -574,7 +814,22 @@ func (m *Model) applyStatuslineProviderRead(msg statuslineProviderReadMsg) bubbl
 		return nil
 	}
 	m.SetExtensionStatusLine(&tree)
-	return m.statuslineProviderPollCmd(read)
+	completedAt := msg.completedAt
+	if completedAt.IsZero() {
+		completedAt = time.Now()
+	}
+	read.noteReadCompleted(completedAt)
+	// Rust #65580 refreshes one second after the read completed, or at the
+	// debounced due time when the input changed while the read was in flight.
+	due := completedAt.Add(statuslineProviderPollInterval)
+	if current, changedAt := read.currentSnapshot(); !statuslineSnapshotEqual(current, msg.snapshot) {
+		// Rust keeps the periodic read as the ceiling, so continuous input
+		// changes cannot postpone the refresh indefinitely (#65580).
+		if debounced := changedAt.Add(statuslineProviderInputDebounce); debounced.Before(due) {
+			due = debounced
+		}
+	}
+	return read.scheduleRefresh(due)
 }
 
 // decodeStatuslineProviderTree mirrors Rust's decode_tree: exactly one text

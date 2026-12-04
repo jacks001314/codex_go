@@ -12,7 +12,9 @@ import (
 // full permission summary is collapsed into the concise label the status card
 // feeds to StatusPermissionsLabel.
 func StatusPermissionSummary(permissionProfile *sandbox.PermissionProfile, cwd *utils.PathURI, workspaceRoots []*utils.PathURI) string {
-	summary := sandbox.SummarizePermissionProfile(permissionProfile, cwd, workspaceRoots)
+	// Rust #65580 samples the category-only summary so a label never formats the
+	// writable root paths.
+	summary := sandbox.SummarizePermissionProfileCategory(permissionProfile, cwd, workspaceRoots)
 	if details, ok := strings.CutPrefix(summary, "read-only"); ok {
 		if strings.Contains(details, "(network access enabled)") {
 			return "read-only with network access"

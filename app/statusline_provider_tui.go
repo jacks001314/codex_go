@@ -63,7 +63,9 @@ func (c *localStatuslineRequestClient) Request(ctx context.Context, method strin
 		if message == "" {
 			message = method + " failed"
 		}
-		return nil, errors.New(message)
+		// Rust #65580 retries an app-server rejection, so a statusline read
+		// reports it as one instead of an indistinguishable transport failure.
+		return nil, codextea.NewStatuslineProviderRPCError(errors.New(message))
 	}
 	return jsonObject(response.Result)
 }
@@ -85,6 +87,12 @@ func (c *remoteStatuslineRequestClient) Request(ctx context.Context, method stri
 	}
 	var out map[string]any
 	if err := remoteSessionRequest(requestCtx, c.client, appserver.Method(method), params, &out); err != nil {
+		// Rust #65580: only a typed rejection is retryable, so keep the
+		// transport failures distinct from the app-server's own answer.
+		var rejected *remoteRPCError
+		if errors.As(err, &rejected) {
+			return nil, codextea.NewStatuslineProviderRPCError(err)
+		}
 		return nil, err
 	}
 	if out == nil {

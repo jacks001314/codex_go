@@ -1040,6 +1040,7 @@ func (m *Model) refreshStatusControlsCmd() bubbletea.Cmd {
 		cmds = append(cmds, m.applyTerminalTitleResult(result))
 		cmds = append(cmds, m.ensureThreadUsageForSurfaces(result.Selections))
 		cmds = append(cmds, m.ensureProviderFooterCmd())
+		cmds = append(cmds, m.recheckStatuslineInputCmd())
 	}
 	return bubbletea.Batch(cmds...)
 }
