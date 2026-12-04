@@ -32,6 +32,40 @@ func newClockedTimings(start time.Time) (*Timings, *fakeClock) {
 	return timings, clock
 }
 
+// TestLiveInvocationProjectsItsBranchBeforeJoin ports Rust #65560's
+// `live_invocation_projects_its_branch_before_join`: a milestone captures the
+// in-flight tool's critical path through a cutoff without finishing the call.
+func TestLiveInvocationProjectsItsBranchBeforeJoin(t *testing.T) {
+	start := time.Now().Add(-time.Second)
+	fork := start.Add(20 * time.Millisecond)
+	cutoff := start.Add(30 * time.Millisecond)
+	batch := NewBatch()
+	timing := NewTimings()
+	prefix := criticalpath.Path{}.Work(start, fork, criticalpath.WorkSampling)
+	tool := timing.StartTurnDirectCall("call", "turn", batch, fork, &prefix)
+
+	snapshot := tool.SnapshotAt(cutoff)
+	if snapshot == nil {
+		t.Fatal("SnapshotAt() = nil, want the live branch")
+	}
+	if batch.Completed() != nil {
+		t.Fatal("SnapshotAt() completed the batch")
+	}
+	got := snapshot.Durations(start, cutoff)
+	if got.Sampling != 20*time.Millisecond || got.Tools != 10*time.Millisecond || got.Unknown != 0 {
+		t.Fatalf("Durations() = %+v, want 20ms sampling and 10ms tools", got)
+	}
+	if completed := tool.Finish(); completed == nil || !completed.EndedAt.After(cutoff) {
+		t.Fatalf("Finish() = %+v, want an end after the cutoff", completed)
+	}
+	if tool.SnapshotAt(cutoff) != nil {
+		t.Fatal("SnapshotAt() on a finished call = non-nil, want nil")
+	}
+	if batch.Completed() == nil {
+		t.Fatal("Finish() did not complete the batch")
+	}
+}
+
 func TestParallelWinnerRetainsItsReviewAndSharedInitialPath(t *testing.T) {
 	start := time.Unix(0, 0)
 	shared := criticalpath.Path{}.Work(start, start.Add(time.Second), criticalpath.WorkInference)

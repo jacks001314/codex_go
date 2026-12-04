@@ -244,6 +244,42 @@ func (t *Timings) OwnerForTurn(callID string, turnID string) *ToolGuard {
 	return invocation.runtimeOwner.guard
 }
 
+// SnapshotAt projects this invocation's current phase through the cutoff without
+// finishing it (Rust #65560 `ToolTimingGuard::snapshot_at`). A cutoff before the
+// live phase cannot be projected from the current state, and an invocation that
+// already finished has nothing live to project.
+func (g *ToolGuard) SnapshotAt(cutoff time.Time) *criticalpath.Path {
+	if g == nil || g.timings == nil {
+		return nil
+	}
+	return g.timings.snapshotAt(g.callID, g.identity, cutoff)
+}
+
+func (t *Timings) snapshotAt(callID string, workIdentity *identity, cutoff time.Time) *criticalpath.Path {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	work := t.invocationLocked(callID, workIdentity)
+	if work == nil || work.path == nil || cutoff.Before(work.segmentStartedAt) {
+		return nil
+	}
+	projected := work.pathAt(*work.path, cutoff)
+	return &projected
+}
+
+// invocationLocked finds the invocation with this identity, so a reused external
+// call ID never projects another invocation's work.
+func (t *Timings) invocationLocked(callID string, workIdentity *identity) *invocation {
+	for _, candidate := range t.calls[callID] {
+		if candidate.identity == workIdentity {
+			return candidate
+		}
+	}
+	return nil
+}
+
 func (t *Timings) uniqueWorkLocked(callID string) *invocation {
 	calls := t.calls[callID]
 	if len(calls) != 1 {
@@ -474,20 +510,25 @@ func (i *invocation) recordUntil(now time.Time) {
 		i.segmentStartedAt = now
 		return
 	}
+	work := i.pathAt(*i.path, now)
+	i.path = &work
+	i.segmentStartedAt = now
+}
+
+// pathAt projects this invocation's active phase through the cutoff. A human
+// answer can block an automated review, so that overlap is attributed once, to
+// the human wait, and the rest of the segment is tool work.
+func (i *invocation) pathAt(path criticalpath.Path, now time.Time) criticalpath.Path {
 	kind := criticalpath.WorkTools
 	if i.activeUserWaits > 0 {
 		kind = criticalpath.WorkUserWait
 	} else if len(i.activeAutoReviews) > 0 {
 		kind = criticalpath.WorkAutoReview
 	}
-	var work criticalpath.Path
 	if kind == criticalpath.WorkAutoReview {
-		work = i.path.AutoReview(i.segmentStartedAt, now, i.activeAutoReviews)
-	} else {
-		work = i.path.Work(i.segmentStartedAt, now, kind)
+		return path.AutoReview(i.segmentStartedAt, now, i.activeAutoReviews)
 	}
-	i.path = &work
-	i.segmentStartedAt = now
+	return path.Work(i.segmentStartedAt, now, kind)
 }
 
 func (i *invocation) join(start time.Time, end time.Time, dependency *criticalpath.Path) {
