@@ -57,7 +57,7 @@ func (r *RuntimeRouter) emitGuardianReviewAnalytics(ctx context.Context, notific
 		TargetItemID:            notification.TargetItemID,
 		ApprovalRequestSource:   approvalSource,
 		ReviewedAction:          guardianReviewedActionAnalytics(&notification.Action),
-		ReviewedActionTruncated: false,
+		ReviewedActionTruncated: notification.guardianReviewedActionTruncated,
 		Decision:                decision,
 		TerminalStatus:          terminalStatus,
 		FailureReason:           failureReason,

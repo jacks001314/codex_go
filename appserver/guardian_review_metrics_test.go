@@ -31,19 +31,19 @@ func TestGuardianReviewMetricTagsLikeRust(t *testing.T) {
 	authorization := state.AuthorizationLow
 	outcome := state.OutcomeDeny
 	tags := guardianReviewMetricTags(guardianReviewMetricAttribution{
-		Decision:          state.DecisionTimedOut,
-		TerminalStatus:    "timed_out",
-		FailureReason:     "timeout",
-		ApprovalSource:    "delegated_subagent",
-		ReviewedAction:    state.Action{Type: "command", Source: state.CommandSourceUnifiedExec},
-		SessionKind:       "trunk_reused",
-		HadPriorContext:   &prior,
-		Truncated:         true,
-		RiskLevel:         &risk,
-		UserAuthorization: &authorization,
-		Outcome:           &outcome,
-		GuardianModel:     "gpt-5.1-guardian",
-		ContextMode:       state.GuardianContextModeThreadOwned,
+		Decision:                state.DecisionTimedOut,
+		TerminalStatus:          "timed_out",
+		FailureReason:           "timeout",
+		ApprovalSource:          "delegated_subagent",
+		ReviewedAction:          state.Action{Type: "command", Source: state.CommandSourceUnifiedExec},
+		SessionKind:             "trunk_reused",
+		HadPriorContext:         &prior,
+		ReviewedActionTruncated: true,
+		RiskLevel:               &risk,
+		UserAuthorization:       &authorization,
+		Outcome:                 &outcome,
+		GuardianModel:           "gpt-5.1-guardian",
+		ContextMode:             state.GuardianContextModeThreadOwned,
 	})
 	want := map[string]string{
 		"context_mode":              "thread_owned",

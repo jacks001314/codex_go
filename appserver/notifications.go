@@ -839,6 +839,9 @@ type ItemGuardianApprovalReviewCompletedNotification struct {
 	// guardianReviewedActionRootTurnID is the trusted causal root of the
 	// reviewed action (Rust #63837).
 	guardianReviewedActionRootTurnID *string
+	// guardianReviewedActionTruncated records that the planned-action entry cap
+	// replaced the reviewed MCP arguments with a preview (Rust #65577).
+	guardianReviewedActionTruncated bool
 }
 
 // StrictReviewRequiredNotification mirrors Rust

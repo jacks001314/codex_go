@@ -274,6 +274,10 @@ type Event struct {
 	// ReviewedActionRootTurnID is the trusted causal root of the reviewed
 	// action (Rust #63837). It is host telemetry attribution only.
 	ReviewedActionRootTurnID *string `json:"-"`
+	// ReviewedActionTruncated records that the planned-action entry cap replaced
+	// this review's MCP arguments with a preview (Rust #65577). It is host
+	// telemetry attribution only.
+	ReviewedActionTruncated bool `json:"-"`
 }
 
 // GuardianReviewReason mirrors Rust's GuardianReviewReason
@@ -631,6 +635,23 @@ func (s *ReviewStore) SetReviewedActionRootTurnID(id string, rootTurnID *string)
 	return true
 }
 
+// SetReviewedActionTruncated records that the planned-action entry cap replaced
+// this review's MCP arguments with a preview (Rust #65577). The flag is sticky:
+// a later complete attempt never clears an earlier truncated one.
+func (s *ReviewStore) SetReviewedActionTruncated(id string, truncated bool) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event := s.events[id]
+	if event == nil {
+		return false
+	}
+	event.ReviewedActionTruncated = event.ReviewedActionTruncated || truncated
+	return true
+}
+
 func (s *ReviewStore) Complete(id string, assessment Assessment) (*Event, error) {
 	s.mu.Lock()
 	event := s.events[id]
@@ -833,6 +854,22 @@ type BuildPromptOptions struct {
 	// escalation to read (Rust's PermissionContextSection). A nil or empty
 	// context renders no section.
 	PermissionContext *PermissionContext
+	// PlannedActionEntryTokens is the elastic planned-action entry cap applied to
+	// a reviewed MCP action's JSON (Rust #65577
+	// PlannedAction::for_mcp). Zero leaves the whole action unbounded.
+	PlannedActionEntryTokens int
+	// PlannedActionTruncated receives whether the cap replaced the MCP arguments
+	// with a preview, so the caller can report the reviewed action as truncated.
+	PlannedActionTruncated *bool
+}
+
+// recordPlannedActionTruncated latches the planned-action truncation report for
+// one request preparation.
+func (o *BuildPromptOptions) recordPlannedActionTruncated(truncated bool) {
+	if o == nil || o.PlannedActionTruncated == nil || !truncated {
+		return
+	}
+	*o.PlannedActionTruncated = true
 }
 
 // GuardianPromptPart is one ordered piece of review input: a text block or a
@@ -1090,10 +1127,11 @@ func BuildPromptPartsWithSectionCosts(
 			addSection("retained_assistant_context", strings.Join(retainedSections.AssistantContext, ""))
 		}
 	}
-	actionPrompt, err := joinPlannedAction(action, options.Presentation)
+	actionPrompt, argumentsTruncated, err := joinPlannedAction(action, options.Presentation, options.PlannedActionEntryTokens)
 	if err != nil {
 		return nil, nil, err
 	}
+	options.recordPlannedActionTruncated(argumentsTruncated)
 	addSection("planned_action", insertGuardianEnclosingCall(actionPrompt, guardianEnclosingCallText(action, options)))
 	if descriptions := renderGuardianToolDescriptions(action); descriptions != "" {
 		addSection("planned_action", descriptions)

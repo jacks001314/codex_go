@@ -10,12 +10,12 @@ import (
 // action JSON and the rendered framing.
 func TestGuardianApprovalReasonIsBudgetedLikeRust(t *testing.T) {
 	reason := strings.Repeat("r", 512*4+2048)
-	rendered, err := joinPlannedAction(Action{
+	rendered, _, err := joinPlannedAction(Action{
 		Type:     "mcp_tool_call",
 		Server:   "calendar",
 		ToolName: "create_event",
 		Reason:   reason,
-	}, ActionPresentationSyncFull)
+	}, ActionPresentationSyncFull, 0)
 	if err != nil {
 		t.Fatalf("joinPlannedAction() error = %v", err)
 	}

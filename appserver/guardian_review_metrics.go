@@ -32,17 +32,20 @@ type guardianReviewMetricAttribution struct {
 	Decision state.ReviewDecision
 	// TerminalStatus is the explicit terminal status: approved, denied, aborted,
 	// timed_out, or failed_closed.
-	TerminalStatus    string
-	FailureReason     string
-	ApprovalSource    string
-	ReviewedAction    state.Action
-	SessionKind       string
-	HadPriorContext   *bool
-	Truncated         bool
-	RiskLevel         *state.RiskLevel
-	UserAuthorization *state.UserAuthorization
-	Outcome           *state.Outcome
-	GuardianModel     string
+	TerminalStatus  string
+	FailureReason   string
+	ApprovalSource  string
+	ReviewedAction  state.Action
+	SessionKind     string
+	HadPriorContext *bool
+	// ReviewedActionTruncated mirrors Rust's GuardianReviewAnalyticsResult field
+	// (#65577): some attempt replaced the reviewed MCP arguments with a preview.
+	// Unlike ContextChanged it is part of every metric's tags.
+	ReviewedActionTruncated bool
+	RiskLevel               *state.RiskLevel
+	UserAuthorization       *state.UserAuthorization
+	Outcome                 *state.Outcome
+	GuardianModel           string
 	// ContextMode is the conversation-history policy captured before reviewer
 	// preparation. An empty value is reported as `unknown` (#49294).
 	ContextMode state.GuardianContextMode
@@ -108,6 +111,16 @@ func (r *modelGuardianReviewer) emitGuardianReviewMetrics(attribution guardianRe
 	}
 }
 
+// guardianPlannedActionEntryTokens returns the elastic planned-action entry cap
+// applied to the reviewed MCP action (Rust #65577). No elastic policy leaves the
+// action unbounded, which mirrors Rust passing no entry limit.
+func guardianPlannedActionEntryTokens(budget *state.GuardianElasticBudgetConfig) int {
+	if budget == nil {
+		return 0
+	}
+	return budget.SectionLimits(state.GuardianElasticSectionPlannedAction).MaxSectionEntryTokens
+}
+
 // emitGuardianReviewRetryMetrics mirrors Rust's retry-side telemetry in
 // ext/guardian-reviewer/src/retry.rs: every wait before a possible next attempt
 // is measured, while `retry` counts only waits that actually admit another
@@ -164,7 +177,7 @@ func guardianReviewMetricTags(attribution guardianReviewMetricAttribution) map[s
 		"action":                    guardianReviewedActionTag(attribution.ReviewedAction),
 		"session_kind":              sessionKind,
 		"had_prior_review_context":  guardianOptionalBoolTag(attribution.HadPriorContext),
-		"reviewed_action_truncated": guardianBoolTag(attribution.Truncated),
+		"reviewed_action_truncated": guardianBoolTag(attribution.ReviewedActionTruncated),
 		"risk_level":                guardianRiskLevelTag(attribution.RiskLevel),
 		"user_authorization":        guardianUserAuthorizationTag(attribution.UserAuthorization),
 		"outcome":                   guardianOutcomeTag(attribution.Outcome),

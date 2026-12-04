@@ -142,10 +142,11 @@ func composeGuardianElasticPromptSections(
 			add("retained_assistant_context", guardianElasticTextItems(retained.AssistantContext, GuardianElasticOptional(GuardianElasticPriorityCommentary), true), false)
 		}
 	}
-	actionPrompt, err := joinPlannedAction(action, options.Presentation)
+	actionPrompt, argumentsTruncated, err := joinPlannedAction(action, options.Presentation, options.PlannedActionEntryTokens)
 	if err != nil {
 		return nil, err
 	}
+	options.recordPlannedActionTruncated(argumentsTruncated)
 	if strings.TrimSpace(actionPrompt) != "" {
 		add("planned_action", []GuardianElasticItem{{Text: actionPrompt, Retention: GuardianElasticRequired(), Exact: true, Protected: true}}, false)
 	}

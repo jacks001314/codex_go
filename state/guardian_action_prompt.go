@@ -2,11 +2,18 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"codex_go/context"
+	"codex_go/utils"
 )
+
+// guardianPlannedActionTruncationMarker separates the retained beginning and
+// end of an MCP arguments preview (Rust #65577).
+const guardianPlannedActionTruncationMarker = "<truncated />"
 
 const (
 	// guardianApprovalReasonTokens is Rust's MAX_APPROVAL_REASON_TOKENS, applied
@@ -42,17 +49,25 @@ func renderGuardianToolDescriptions(action Action) string {
 // the rendered document is always lossless. The boolean is kept for callers
 // that used to detect truncated fields and is always false.
 func FormatGuardianActionPretty(action Action) (string, bool, error) {
-	value := guardianActionJSONValue(action)
-	// serde_json leaves `<`, `>` and `&` literal; encoding/json's default HTML
-	// escaping would rewrite the Guardian omission marker the reviewer sees.
+	text, err := formatGuardianActionValue(guardianActionJSONValue(action), true)
+	return text, false, err
+}
+
+// formatGuardianActionValue renders one action document. serde_json leaves `<`,
+// `>` and `&` literal, so encoding/json's default HTML escaping is disabled:
+// otherwise the Guardian omission marker and the planned-action truncation
+// marker would reach the reviewer escaped.
+func formatGuardianActionValue(value map[string]any, pretty bool) (string, error) {
 	var builder strings.Builder
 	encoder := json.NewEncoder(&builder)
 	encoder.SetEscapeHTML(false)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(value); err != nil {
-		return "", false, err
+	if pretty {
+		encoder.SetIndent("", "  ")
 	}
-	return strings.TrimSuffix(builder.String(), "\n"), false, nil
+	if err := encoder.Encode(value); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(builder.String(), "\n"), nil
 }
 
 // marshalGuardianPromptAction renders the exact action JSON the reviewer sees.
@@ -321,28 +336,172 @@ func renderPlannedAction(actionJSON string, kind plannedActionKind, hasTrigger b
 }
 
 // joinPlannedAction renders the framing the way the review prompt consumes it.
-func joinPlannedAction(action Action, presentation ActionPresentation) (string, error) {
+// maxEntryTokens is the elastic planned-action entry cap for a reviewed MCP
+// call; zero leaves the action unbounded. The boolean reports that the cap
+// replaced the MCP arguments with a preview (Rust #65577).
+func joinPlannedAction(action Action, presentation ActionPresentation, maxEntryTokens int) (string, bool, error) {
 	if len(action.EnvironmentID) > GuardianMaxEnvironmentIDBytes {
-		return "", fmt.Errorf("approval environment id exceeds Guardian's 256-byte limit")
+		return "", false, fmt.Errorf("approval environment id exceeds Guardian's 256-byte limit")
 	}
 	if strings.TrimSpace(action.Type) == ActionNativeToolCall {
 		// Native calls use message delivery: the text section only points the
 		// reviewer at the evidence, which the composer emits as response items.
 		callID, _, ok := GuardianNativeFunctionCall(action.NativeCall)
 		if !ok {
-			return "", fmt.Errorf("%w: native review requires a function call", ErrInvalidGuardianRequest)
+			return "", false, fmt.Errorf("%w: native review requires a function call", ErrInvalidGuardianRequest)
 		}
-		return renderNativePlannedAction(callID), nil
+		return renderNativePlannedAction(callID), false, nil
 	}
 	// Rust #57494 moves the approval-reason budget into request preparation, so
 	// both the action JSON and the rendered framing see the same bounded text.
 	action.Reason, _ = context.GuardianTruncateText(strings.TrimSpace(action.Reason), guardianApprovalReasonTokens)
-	data, err := marshalGuardianPromptAction(action)
+	data, argumentsTruncated, err := plannedActionReviewJSON(action, maxEntryTokens)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	kind, hasTrigger := plannedActionKindFor(action)
-	return strings.Join(renderPlannedAction(data, kind, hasTrigger, action.Reason, presentation), ""), nil
+	return strings.Join(renderPlannedAction(data, kind, hasTrigger, action.Reason, presentation), ""), argumentsTruncated, nil
+}
+
+// ErrGuardianPlannedActionTooLarge reports a reviewed MCP action whose metadata
+// and truncation marker cannot fit the planned-action entry cap (Rust's
+// SectionError::EvidenceLimitExceeded { section: "planned_action" }).
+var ErrGuardianPlannedActionTooLarge = errors.New("evidence exceeds limits for section planned_action")
+
+// plannedActionReviewJSON mirrors Rust's PlannedAction::for_mcp (#65577): the
+// exact JSON the reviewer measures, capped to the elastic planned-action entry.
+// A payload that fits is rendered pretty, then compact. A larger payload keeps
+// its metadata and replaces `arguments` with a marked beginning/end preview;
+// when even that cannot fit, the review fails before a request is sent.
+func plannedActionReviewJSON(action Action, maxEntryTokens int) (string, bool, error) {
+	value := guardianActionJSONValue(action)
+	if strings.TrimSpace(action.Type) != "mcp_tool_call" || maxEntryTokens <= 0 {
+		text, err := formatGuardianActionValue(value, true)
+		return text, false, err
+	}
+	fits := func(jsonText string) bool {
+		return guardianPlannedActionEntryTokens(jsonText) <= maxEntryTokens
+	}
+	budget := utils.TokensPolicy(maxEntryTokens)
+	maxBytes := budget.ByteBudget()
+	if compactBytes, err := formatGuardianActionValue(value, false); err == nil && len(compactBytes) <= maxBytes {
+		if pretty, err := formatGuardianActionValue(value, true); err == nil && fits(pretty) {
+			return pretty, false, nil
+		}
+		if fits(compactBytes) {
+			return compactBytes, false, nil
+		}
+	}
+	arguments, present := value["arguments"]
+	if !present {
+		return "", false, ErrGuardianPlannedActionTooLarge
+	}
+	argumentsText, err := formatGuardianActionArguments(arguments)
+	if err != nil {
+		return "", false, ErrGuardianPlannedActionTooLarge
+	}
+	delete(value, "arguments")
+	// A fixed marker keeps the escaped entry size monotonic as more bytes are
+	// retained, so the largest fitting preview can be searched for.
+	render := func(retainedBytes int) (string, error) {
+		headBytes := retainedBytes / 2
+		value["arguments_preview"] = guardianArgumentsPreviewText(argumentsText, headBytes, retainedBytes-headBytes)
+		return formatGuardianActionValue(value, false)
+	}
+	upper := maxBytes
+	if limit := len(argumentsText) - 1; limit < upper {
+		upper = limit
+	}
+	if upper < 0 {
+		upper = 0
+	}
+	lower := 0
+	for lower < upper {
+		candidate := (lower+upper)/2 + 1
+		preview, err := render(candidate)
+		if err == nil && fits(preview) {
+			lower = candidate
+		} else {
+			upper = candidate - 1
+		}
+	}
+	preview, err := render(lower)
+	if err != nil || !fits(preview) {
+		return "", false, ErrGuardianPlannedActionTooLarge
+	}
+	return preview, true, nil
+}
+
+// guardianArgumentsPreviewText replaces an MCP arguments document with its
+// beginning and end around Rust's `<truncated />` marker, cutting on UTF-8
+// boundaries like str::floor_char_boundary/ceil_char_boundary.
+func guardianArgumentsPreviewText(arguments string, headBytes int, tailBytes int) string {
+	headEnd := guardianFloorCharBoundary(arguments, headBytes)
+	tailStart := guardianCeilCharBoundary(arguments, len(arguments)-tailBytes)
+	if tailStart < headEnd {
+		tailStart = headEnd
+	}
+	return arguments[:headEnd] + guardianPlannedActionTruncationMarker + arguments[tailStart:]
+}
+
+func guardianFloorCharBoundary(text string, index int) int {
+	if index >= len(text) {
+		return len(text)
+	}
+	if index <= 0 {
+		return 0
+	}
+	for index > 0 && !utf8.RuneStart(text[index]) {
+		index--
+	}
+	return index
+}
+
+func guardianCeilCharBoundary(text string, index int) int {
+	if index <= 0 {
+		return 0
+	}
+	if index >= len(text) {
+		return len(text)
+	}
+	for index < len(text) && !utf8.RuneStart(text[index]) {
+		index++
+	}
+	return index
+}
+
+// formatGuardianActionArguments renders the removed arguments document the way
+// serde_json's to_string does: compact, with no HTML escaping.
+func formatGuardianActionArguments(arguments any) (string, error) {
+	var builder strings.Builder
+	encoder := json.NewEncoder(&builder)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(arguments); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(builder.String(), "\n"), nil
+}
+
+// guardianPlannedActionEntryTokens mirrors Rust's content_tokens(InputText) plus
+// content_framing_tokens(1): the escaped input-text item and its message
+// framing for one planned-action entry.
+func guardianPlannedActionEntryTokens(actionJSON string) int {
+	return guardianInputTextContentTokens(actionJSON+"\n") + guardianElasticContentFramingTokens(1)
+}
+
+// guardianInputTextContentTokens mirrors Rust's budget::content_tokens for one
+// input-text item: its serialized bytes, framing for each extra bounded part
+// the composer would split it into, and the four-bytes-per-token estimate.
+func guardianInputTextContentTokens(text string) int {
+	encoded, err := formatGuardianActionArguments(map[string]any{"type": "input_text", "text": text})
+	if err != nil {
+		return 1 << 30
+	}
+	bytes := len(encoded)
+	if parts := (len(text) + GuardianMaxTextPartBytes - 1) / GuardianMaxTextPartBytes; parts > 1 {
+		bytes += (parts - 1) * (guardianInputTextFramingBytes() + 1)
+	}
+	return int(utils.ApproxTokensFromByteCount(bytes))
 }
 
 // renderNativePlannedAction mirrors Rust's PlannedAction::render for a ToolCall

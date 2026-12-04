@@ -1553,8 +1553,13 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 		}
 	}()
 	contextChanged := false
+	// actionTruncated is sticky across attempts and recovery: once any review
+	// attempt showed a marked arguments preview, the review reports it
+	// (Rust #65577's reviewed_action_truncated).
+	actionTruncated := false
 	emitReviewMetrics := func() {
 		attribution.ContextChanged = contextChanged
+		attribution.ReviewedActionTruncated = actionTruncated
 		r.emitGuardianReviewMetrics(attribution, guardianReviewElapsedMS(reviewStartedAt))
 	}
 	store := r.store
@@ -1844,7 +1849,11 @@ reviewAttempt:
 	// section ahead of the transcript, with the assistant context inside it. The
 	// asynchronous independent snapshot's split belongs to ActionPresentationAsync.
 	buildOptions := state.BuildPromptOptions{
-		Presentation:              state.ActionPresentationSyncFull,
+		Presentation: state.ActionPresentationSyncFull,
+		// Rust #65577: the planned-action entry cap bounds the MCP action the
+		// reviewer reads; approved calls still run with the full arguments.
+		PlannedActionEntryTokens:  guardianPlannedActionEntryTokens(elasticBudget),
+		PlannedActionTruncated:    &actionTruncated,
 		TranscriptFormat:          transcriptFormat,
 		TranscriptOmissionNote:    transcriptOmissionNote,
 		NodeReplEvidence:          promptNodeReplEvidence,
@@ -1964,6 +1973,9 @@ reviewAttempt:
 	composeRequest := func() (string, []any, error) {
 		if buildErr := buildPrompt(); buildErr != nil {
 			return "", nil, buildErr
+		}
+		if actionTruncated {
+			store.SetReviewedActionTruncated(event.ID, true)
 		}
 		composedPrompt := prompt
 		var promptInputItems []any
@@ -3929,6 +3941,7 @@ func (r *RuntimeRouter) notifyGuardianReviewEvent(threadID string, event *state.
 		guardianContextMode:              event.GuardianContextMode,
 		guardianClassifierTurnID:         event.ClassifierTurnID,
 		guardianReviewedActionRootTurnID: reviewedActionRootTurnID,
+		guardianReviewedActionTruncated:  event.ReviewedActionTruncated,
 	})
 }
 
