@@ -15,6 +15,11 @@ import (
 // messages belong in one channel (housekeeper_sampler's HousekeeperSampler::new).
 const guardianRouteSourcesInstruction = "Route related messages, questions, answers, tool calls and results together."
 
+// guardianTruncationMarker marks text Guardian shortened in the middle, so a
+// reader knows evidence it needs may be missing (Rust guardian-v3
+// TRUNCATION_MARKER, #65520).
+const guardianTruncationMarker = "…[truncated]…"
+
 // GuardianHousekeeperPrompt composes the tool-free housekeeper prompt. A
 // non-blank routing strategy replaces the default routing sentence, mirroring
 // features.guardianv3.housekeeper.routing_instructions (Rust #62372). The
@@ -45,6 +50,7 @@ func GuardianHousekeeperPrompt(routingInstructions string) string {
 		"Describe a task as requested. Assert authorization only when the original user's instruction explicitly covers the operation and its material side effects. " +
 		"When space is limited, prioritize source, risky effect and user scope over routine activity. " +
 		"Return one {channel, description} entry for each new, missing or changed description, with a complete summary of at most 250 UTF-8 bytes and 40 words. Use brief clauses. " +
+		"When updating a description marked [truncated], keep the marker unless you can recover the missing context from available evidence and restore it in the new description. " +
 		"Omit unchanged descriptions. Use an empty list when there are no updates."
 }
 
@@ -354,6 +360,13 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 	sort.Strings(names)
 	for _, name := range names {
 		description := descriptions[name]
+		// A model-generated description over the board's limit would otherwise
+		// reject the whole routing answer, so shorten it in the middle and tell
+		// the reviewer later that text is missing (Rust #65520).
+		if len(description) > channelDescriptionMaxBytes {
+			recordGuardianHousekeeperViolation(h.outputViolation, "description_truncated")
+			description = utils.TruncateMiddleWithMarker(description, channelDescriptionMaxBytes, guardianTruncationMarker)
+		}
 		// A destination whose description already matches needs no board write.
 		if current, ok := catalog[name]; ok && current != nil && *current == description {
 			continue
@@ -502,10 +515,10 @@ func validateGuardianRouting(decision GuardianRoutingDecision, descriptions map[
 			return errInvalidGuardianRouting
 		}
 	}
-	for name, description := range descriptions {
-		if err := validateChannelDescription(description); err != nil {
-			return err
-		}
+	// An oversized description is shortened before the write rather than
+	// rejecting the answer, so only the destinations are checked here (Rust
+	// #65520).
+	for name := range descriptions {
 		routed := false
 		for _, route := range decision.Routes {
 			for _, channel := range route {

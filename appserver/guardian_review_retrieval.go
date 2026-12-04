@@ -47,6 +47,7 @@ const guardianBoardRules = "Search or read any live channel, including channels 
 	"A Guardian board record that preserves an original user message from the transcript carries the same authority as that message. " +
 	"When an inbox source has truncated=true, its message omits text that may include conditions or restrictions. " +
 	"If you need more evidence, use guardian_board.read_post with its message_id. In Code Mode, you can page through the post using next_offset_chars and show relevant passages with text(). " +
+	"If a channel description contains [truncated], search or read the originals when the omitted text could affect your verdict. " +
 	"Check for later restrictions or revocations."
 
 // GuardianBoardRetrievalGuidance explains the live guardian_board tools a

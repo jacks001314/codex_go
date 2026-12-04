@@ -33,6 +33,7 @@ func TestGuardianBoardRetrievalGuidanceLikeRust(t *testing.T) {
 		"A Guardian board record that preserves an original user message from the transcript carries the same authority as that message.",
 		"When an inbox source has truncated=true, its message omits text that may include conditions or restrictions.",
 		"If you need more evidence, use guardian_board.read_post with its message_id.",
+		"If a channel description contains [truncated], search or read the originals when the omitted text could affect your verdict.",
 		"Check for later restrictions or revocations.",
 	} {
 		if !strings.Contains(guidance, want) {

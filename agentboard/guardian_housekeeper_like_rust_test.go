@@ -175,7 +175,9 @@ func TestGuardianHousekeeperRepairsEmptyAndRepeatedRoutesLikeRust(t *testing.T) 
 // rules: the decision must answer for every source, name only known or newly
 // described channels, and describe only channels it reaches. An empty route and
 // a destination repeated inside one route are repairable, so they belong to the
-// violation cases below (Rust #65610).
+// violation cases (Rust #65610), and an oversized description is shortened
+// rather than rejected (Rust #65520,
+// TestGuardianHousekeeperTruncatesOversizedDescriptionsLikeRust).
 func TestGuardianHousekeeperRejectsInvalidRoutingLikeRust(t *testing.T) {
 	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
 	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: "known"}); err != nil {
@@ -194,10 +196,6 @@ func TestGuardianHousekeeperRejectsInvalidRoutingLikeRust(t *testing.T) {
 				{Channel: "known", Description: "first"},
 				{Channel: "known", Description: "second"},
 			},
-		},
-		"description too long": {
-			Routes:       [][]string{{"known"}},
-			Descriptions: []GuardianDescriptionUpdate{{Channel: "known", Description: string(make([]byte, channelDescriptionMaxBytes+1))}},
 		},
 	}
 	for name, decision := range cases {
@@ -275,6 +273,7 @@ func TestGuardianHousekeeperInstructionsLikeRust(t *testing.T) {
 		"Describe a task as requested. Assert authorization only when the original user's instruction explicitly covers the operation and its material side effects.",
 		"When space is limited, prioritize source, risky effect and user scope over routine activity.",
 		"Return one {channel, description} entry for each new, missing or changed description, with a complete summary of at most 250 UTF-8 bytes and 40 words. Use brief clauses.",
+		"When updating a description marked [truncated], keep the marker unless you can recover the missing context from available evidence and restore it in the new description.",
 		"Omit unchanged descriptions. Use an empty list when there are no updates.",
 	} {
 		if !strings.Contains(GuardianHousekeeperInstructions, want) {
@@ -429,6 +428,72 @@ func TestGuardianHousekeeperRejectsUnroutableBatchLikeRust(t *testing.T) {
 	}
 }
 
+// Rust #65520: a model description over the board's limit is shortened in the
+// middle before it is stored, the pass records a description_truncated
+// violation, and the original still carries the restriction the summary
+// dropped.
+func TestGuardianHousekeeperTruncatesOversizedDescriptionsLikeRust(t *testing.T) {
+	ctx, board, delivery, root, reviewer := guardianHousekeeperFixture(t)
+	padding := strings.Repeat("要約", 200)
+	restriction := "RESTRICTION-KEEP-IN-ORIGINAL"
+	description := padding + restriction + padding
+	if len(description) <= channelDescriptionMaxBytes {
+		t.Fatalf("test description = %d bytes, want over the %d-byte limit", len(description), channelDescriptionMaxBytes)
+	}
+	sources := []GuardianRoutingSource{
+		{ID: GuardianEvidenceID{Ordinal: 1}, Text: guardianEvidenceText(1, "one "+restriction+" two")},
+	}
+	var violations []string
+	decider := func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+		return GuardianRoutingDecision{
+			Routes:       [][]string{{"release"}},
+			Descriptions: []GuardianDescriptionUpdate{{Channel: "release", Description: description}},
+		}, nil
+	}
+	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, decider, GuardianHousekeeperOptions{
+		OutputViolation: func(reason string) { violations = append(violations, reason) },
+	})
+	if err != nil {
+		t.Fatalf("NewGuardianHousekeeperWithOptions() error = %v", err)
+	}
+	if _, err := housekeeper.RouteNext(ctx, sources); err != nil {
+		t.Fatalf("RouteNext() error = %v", err)
+	}
+	if len(violations) != 1 || violations[0] != "description_truncated" {
+		t.Fatalf("violations = %#v, want one description_truncated", violations)
+	}
+
+	channels, err := board.ListChannels(ctx, root, ChannelQuery{Query: guardianHousekeeperText("release"), Page: PageRequest{Limit: 10}})
+	if err != nil {
+		t.Fatalf("ListChannels() error = %v", err)
+	}
+	if len(channels.Results) != 1 || channels.Results[0].Description == nil {
+		t.Fatalf("channels = %#v, want the routed release channel with a description", channels.Results)
+	}
+	stored := *channels.Results[0].Description
+	if len(stored) > channelDescriptionMaxBytes {
+		t.Fatalf("stored description = %d bytes, want at most %d", len(stored), channelDescriptionMaxBytes)
+	}
+	if !strings.Contains(stored, guardianTruncationMarker) {
+		t.Fatalf("stored description = %q, want the truncation marker", stored)
+	}
+	if strings.Contains(stored, restriction) {
+		t.Fatalf("stored description kept the middle restriction: %q", stored)
+	}
+
+	// The reviewer can still read the omitted restriction out of the original.
+	description, found, err := board.ChannelDescription(ctx, reviewer, "release")
+	if err != nil || !found || description != stored {
+		t.Fatalf("ChannelDescription() = %q, %t, %v, want the stored summary", description, found, err)
+	}
+	foundPosts, err := board.SearchPosts(ctx, root, PostQuery{Query: guardianHousekeeperText(restriction), Page: PageRequest{Limit: 10}})
+	if err != nil {
+		t.Fatalf("SearchPosts() error = %v", err)
+	}
+	if len(foundPosts.Results) != 1 {
+		t.Fatalf("posts holding the restriction = %d, want the routed original", len(foundPosts.Results))
+	}
+}
 func guardianHousekeeperText(value string) *string {
 	return &value
 }
