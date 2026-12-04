@@ -16784,6 +16784,10 @@ func (r *RuntimeRouter) effectivePluginsChangedFor(reason mcpRefreshReason, chan
 	// Rust on_effective_plugins_changed: clear the plugin/skill caches, then
 	// refresh the config-derived MCP and hook runtimes of the loaded threads.
 	r.clearConfigDerivedCaches()
+	// Rust #65599: plugin roots are outside the file watcher's scope, and
+	// installation metadata alone can make cached plugin skills visible, so
+	// clients are told to re-read the list instead of waiting for a file event.
+	r.notify(NotificationSkillsChanged, &SkillsChangedNotification{})
 	r.configureMCPFromConfig()
 	r.mcpRuntimes.invalidateAllFor(reason)
 	if changeID != "" {

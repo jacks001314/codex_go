@@ -9011,6 +9011,11 @@ func (m *Model) applyStartupSkillsList(message StartupSkillsListMsg) {
 	if m == nil {
 		return
 	}
+	if m.skillLoadWarningsComplete {
+		// Rust #65599: a newer refresh can finish before the single background
+		// startup request, and that refresh already populated the list.
+		return
+	}
 	cwd := strings.TrimSpace(message.CWD)
 	if sessionCWD := strings.TrimSpace(m.sessionCWD); cwd != "" && sessionCWD != "" && cwd != sessionCWD {
 		// Rust: a startup result for a different cwd only closes the window.
@@ -9051,6 +9056,7 @@ func (m *Model) applySkillLoadWarnings(cwd string, response appserver.SkillsList
 		}
 		return
 	}
+	m.skillLoadWarningsComplete = true
 	if len(warnings) > 1 {
 		m.mergeStartupWarnings(historycell.NewStartupWarnings(warnings[1:]))
 	}
