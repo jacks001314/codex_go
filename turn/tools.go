@@ -81,6 +81,10 @@ type ToolRegistryOptions struct {
 	// the MCP request is handed to the server (Rust #61578). A denial is
 	// reported to the model as an aborted call; nil disables the check.
 	MCPWorkBudgetCheck func() error
+	// MCPDirectAppsToolStartObserver reports a direct, host-owned Apps call that
+	// passed admission for the turn's pending milestone watch (Rust #65560).
+	// Nil disables the report.
+	MCPDirectAppsToolStartObserver func(callID string, resourceURI string)
 	// MCPCyberAccessProgram supplies the issuing turn's explicit Cyber program
 	// for a matching agent registration (Rust turn_context.cyber_access_program).
 	MCPCyberAccessProgram func() string
@@ -1284,6 +1288,10 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 				return nil
 			}
 		}
+		var directAppsToolStart func(callID string, resourceURI string)
+		if info.HostOwnedApps {
+			directAppsToolStart = options.MCPDirectAppsToolStartObserver
+		}
 		executor := mcp.NewToolExecutor(&mcp.ToolExecutorOptions{
 			Service:    options.MCPService,
 			ServerName: info.ServerName,
@@ -1316,6 +1324,7 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			AgentMetadataRecipient:            options.MCPAgentMetadataRecipient,
 			ToolRequestMetaHook:               options.MCPToolRequestMetaHook,
 			ToolAdmission:                     admission,
+			DirectAppsToolStartObserver:       directAppsToolStart,
 			ResolvedServer:                    resolvedServer,
 			TurnCyberAccessProgram:            options.MCPCyberAccessProgram,
 			HostOwnedApps:                     info.HostOwnedApps,

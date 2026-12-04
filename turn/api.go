@@ -343,6 +343,11 @@ type TurnStartParams struct {
 	// persisted beside the model user message so a receipt can be derived later,
 	// and never crosses the app-server wire.
 	RealtimeHandoffProvenance map[string]any `json:"-"`
+	// MilestoneWatches is the host registration this turn binds to receive a
+	// critical-path snapshot at a selected milestone (Rust #65560
+	// TurnMilestoneWatches in the turn's extension data). It is single-use and
+	// host-only: it never enters model input, the app-server wire, or history.
+	MilestoneWatches *TurnMilestoneWatches `json:"-"`
 	// HookEncryptedContexts carries ciphertext a synchronous MCP SessionStart
 	// hook returned. Host-only: it reaches the model as standalone encrypted
 	// function_call_output items and never crosses the app-server wire

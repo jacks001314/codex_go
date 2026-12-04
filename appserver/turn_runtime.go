@@ -2106,6 +2106,11 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if criticalPathTiming {
 		timingState.EnableCriticalPath()
 	}
+	// Rust #65560 binds a host milestone registration at task start; only the
+	// first regular turn to take it owns its watches.
+	if params != nil {
+		timingState.BindMilestoneWatches(params.MilestoneWatches)
+	}
 	onToolCompleted := r.runtimeToolCompletedNotifier(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled)
 	onToolCompleted = r.liveToolCompletedRecorder(liveItems, turnID, onToolCompleted)
 	onCompletedResponseItem := r.agentResponseRecorder(ctx, threadID, turnID, runConfig)

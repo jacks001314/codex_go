@@ -1195,6 +1195,26 @@ func (r *RuntimeRouter) rolloutBudgetCheck(threadID string) func() error {
 	}
 }
 
+// mcpDirectAppsToolStartObserver binds Rust #65560's DirectAppsToolStart
+// milestone to the issuing turn: the first direct, host-owned Apps call that
+// matches the host's watch and passes admission freezes the turn's critical
+// path. A turn without a pending watch returns nil, so the MCP executor skips
+// the report entirely.
+func (r *RuntimeRouter) mcpDirectAppsToolStartObserver(ctx context.Context, threadID string, turnID string) func(callID string, resourceURI string) {
+	if r == nil || strings.TrimSpace(threadID) == "" || turnID == "" {
+		return nil
+	}
+	// The turn's timing state is created by runTurnRuntime, after the tool
+	// registry exists, so every check resolves the live turn at call time.
+	return func(callID string, resourceURI string) {
+		active := r.activeRuntimeTurnStateSnapshot(threadID, turnID)
+		if active == nil || active.Timing == nil || !active.Timing.HasPendingDirectAppsToolStart() {
+			return
+		}
+		active.Timing.ObserveDirectAppsToolStart(ctx, threadID, turnID, callID, resourceURI)
+	}
+}
+
 // rolloutBudgetReminderMessage builds the developer-context reminder injected
 // into the model when a rollout-budget threshold is crossed, mirroring Rust's
 // RolloutBudgetContext (core/src/context/rollout_budget.rs) with its
@@ -20442,6 +20462,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.MCPAgentMetadataRecipient = r.threadAgentMCPMetadataRecipient(threadID)
 	options.MCPToolRequestMetaHook = r.threadMCPToolRequestMetaHook(threadID)
 	options.MCPWorkBudgetCheck = r.rolloutBudgetCheck(threadID)
+	options.MCPDirectAppsToolStartObserver = r.mcpDirectAppsToolStartObserver(ctx, threadID, strings.TrimSpace(turnID))
 	options.MCPCyberAccessProgram = r.mcpCyberAccessProgramProvider(threadID, strings.TrimSpace(turnID))
 	options.RequestUserInputAvailableModes = requestUserInputModes
 	options.EnableCurrentTimeTool = enableCurrentTimeTool

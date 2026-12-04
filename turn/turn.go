@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_go/codexapi"
@@ -99,6 +100,11 @@ type TimingState struct {
 	firstMessageAt time.Time
 	profile        profileState
 	directTools    *tooltiming.Timings
+	// milestones is the host registration this turn took at task start
+	// (Rust TurnTimingState::milestone_watches).
+	milestones atomic.Pointer[boundMilestoneWatches]
+	// milestoneNow overrides the wall clock a milestone capture reads.
+	milestoneNow func() time.Time
 }
 
 type profileState struct {
@@ -122,6 +128,9 @@ type profileState struct {
 	samplingRetryCount       uint32
 	toolsChangeCount         uint32
 	completed                *Profile
+	// lastMilestoneAt is the cutoff of the last delivered milestone, so a
+	// snapshot never runs ahead of a phase transition (Rust #65560).
+	lastMilestoneAt time.Time
 }
 
 type TimingGuard struct {
@@ -583,16 +592,22 @@ func (p *profileState) extendPath(path criticalpath.Path, previous time.Time, no
 }
 
 func (p *profileState) criticalPathReport(end time.Time) CriticalPathReport {
+	return p.criticalPathReportAt(p.path, end)
+}
+
+// criticalPathReportAt projects the supplied path through end. A milestone
+// freezes its own snapshot instead of the live path (Rust report::critical_path).
+func (p *profileState) criticalPathReportAt(path *criticalpath.Path, end time.Time) CriticalPathReport {
 	if !p.captureEnabled {
 		return CriticalPathReport{Status: CriticalPathStatusDisabled}
 	}
-	if p.path == nil || p.startedAt.IsZero() {
+	if path == nil || p.startedAt.IsZero() {
 		return CriticalPathReport{
 			Status:            CriticalPathStatusIncomplete,
-			IncompleteReasons: p.incompleteReasonsReport(!p.startedAt.IsZero(), p.path != nil),
+			IncompleteReasons: p.incompleteReasonsReport(!p.startedAt.IsZero(), path != nil),
 		}
 	}
-	totals := p.path.Durations(p.startedAt, end)
+	totals := path.Durations(p.startedAt, end)
 	var autoReviewOverhead *uint64
 	if !totals.AutoReviewOverheadUnknown {
 		value := criticalpath.DurationMS(totals.AutoReviewOverhead)

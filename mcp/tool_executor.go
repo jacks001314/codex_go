@@ -106,6 +106,11 @@ type ToolExecutorOptions struct {
 	// lets the host reject a stale prepared call when another provider has since
 	// taken ownership of the thread.
 	ToolAdmission func(serverName string, toolName string, callID string) error
+	// DirectAppsToolStartObserver reports a direct, host-owned Apps call for the
+	// matching resource URI that passed admission and is about to reach the MCP
+	// peer (Rust #65560). The caller decides the turn's watch; nil disables the
+	// report.
+	DirectAppsToolStartObserver func(callID string, resourceURI string)
 	// ResolvedServer is this executor's effective MCP registration. Matching the
 	// recipient requires the loaded source, plugin attribution, environment and
 	// transport, not just the server name.
@@ -218,6 +223,7 @@ type ToolExecutor struct {
 	agentMetadataRecipient        *AgentMCPMetadataRecipient
 	toolRequestMetaHook           *MCPToolRequestMetaHook
 	toolAdmission                 func(serverName string, toolName string, callID string) error
+	directAppsToolStartObserver   func(callID string, resourceURI string)
 	resolvedServer                *ResolvedServer
 	turnCyberAccessProgram        func() string
 	hostOwnedApps                 bool
@@ -268,6 +274,7 @@ func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
 	executor.agentMetadataRecipient = options.AgentMetadataRecipient
 	executor.toolRequestMetaHook = options.ToolRequestMetaHook
 	executor.toolAdmission = options.ToolAdmission
+	executor.directAppsToolStartObserver = options.DirectAppsToolStartObserver
 	executor.resolvedServer = options.ResolvedServer
 	executor.turnCyberAccessProgram = options.TurnCyberAccessProgram
 	executor.toolInputSchemaMaxBytes = options.ToolInputSchemaMaxBytes
@@ -470,6 +477,14 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 	if e.toolAdmission != nil {
 		if err := e.toolAdmission(e.resolvedServerName(), e.resolvedRemoteToolName(), invocation.CallID); err != nil {
 			return nil, tool.RespondToModel(err.Error())
+		}
+	}
+	// Rust #65560: a direct, host-owned Apps call that passed local validation
+	// and admission claims the turn's pending milestone watch before the request
+	// reaches the MCP peer.
+	if e.directAppsToolStartObserver != nil && e.hostOwnedApps && isDirectToolCallSource(invocation.Source) {
+		if resourceURI := mcpToolCallResourceURI(e.toolInfo.Meta); resourceURI != "" {
+			e.directAppsToolStartObserver(invocation.CallID, resourceURI)
 		}
 	}
 	callParams := &MCPToolCallParams{
@@ -1313,6 +1328,32 @@ func (e *ToolExecutor) hostedFileUploadContext() *HostedFileUploadContext {
 		ConnectorID: connectorID,
 		ActionName:  actionName,
 		Model:       model,
+	}
+}
+
+// mcpToolCallResourceURI returns the resolved _codex_apps resource URI of a
+// call, mirroring Rust's McpToolApprovalMetadata::apps_resource_uri.
+func mcpToolCallResourceURI(meta any) string {
+	base := metadataMap(meta)
+	if base == nil {
+		return ""
+	}
+	nested := metadataMap(base[MCPToolCodexAppsMetaKey])
+	if nested == nil {
+		return ""
+	}
+	uri, _ := nested["resource_uri"].(string)
+	return uri
+}
+
+// isDirectToolCallSource reports Rust's ToolCallSource::Direct and
+// DirectPlaintextMessage, the only sources that fire a direct Apps milestone.
+func isDirectToolCallSource(source string) bool {
+	switch source {
+	case "", "direct", "direct_plaintext_message":
+		return true
+	default:
+		return false
 	}
 }
 
