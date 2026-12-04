@@ -1492,15 +1492,11 @@ func (m *UnifiedExecManager) WriteStdin(ctx context.Context, args *WriteStdinArg
 			if err := process.interrupt(); err != nil {
 				return nil, err
 			}
-		} else {
-			if err := process.writeStdin(args.Chars); err != nil {
-				if process.hasExited() {
-					// Continue to collect the exit metadata below.
-				} else {
-					return nil, err
-				}
-			}
-			time.Sleep(100 * time.Millisecond)
+		} else if err := process.writeStdin(args.Chars); err != nil && !process.hasExited() {
+			// Rust #65686: an accepted write opens the output collection window
+			// immediately. Only a failed write on a live terminal aborts; an
+			// exited process still reports its final output and exit below.
+			return nil, err
 		}
 	}
 	yield := m.clampWriteYield(args.YieldTimeMS, !hasInput)
