@@ -220,6 +220,11 @@ func DeleteEnterpriseOAuthTokens(
 	issuer string,
 	mode OAuthCredentialsStoreMode,
 ) (bool, error) {
+	// Rust #65700 preserves saved enterprise credentials when local storage is
+	// disabled, so logout never acquires the guard or deletes the grant.
+	if !OAuthStorageEnabled(mode) {
+		return false, nil
+	}
 	guard, err := AcquireEnterpriseOAuthCredentialGuard(codexHome, credentialName, issuer, mode)
 	if err != nil {
 		return false, err

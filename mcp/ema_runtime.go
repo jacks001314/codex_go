@@ -522,7 +522,13 @@ func (m *EMAAuthManager) pinCredentialSource(ctx context.Context) (emaCredential
 // exchange subject (Rust pin_ema_credentials, #62129) requires a new sign-in
 // instead of being treated as a credential.
 func (m *EMAAuthManager) storedEnterpriseCredential() (*OAuthTokenSet, error) {
-	tokens, err := NewOAuthStoreWithMode(m.codexHome, m.storeMode).Load(EMAAuthCredentialName(m.profile.IDP, m.scope), m.profile.IDP.Issuer)
+	key := m.enterpriseGrantKey()
+	// Rust #65700: a connection keeps the credential generation it already
+	// pinned, so a storage policy change cannot swap the grant under it.
+	if pinned := m.emaState.PinnedEnterpriseGrant(key); pinned != nil {
+		return pinned, nil
+	}
+	tokens, err := NewOAuthStoreWithMode(m.codexHome, m.storeMode).Load(key.credentialName, key.issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -535,7 +541,17 @@ func (m *EMAAuthManager) storedEnterpriseCredential() (*OAuthTokenSet, error) {
 	if _, err := MCPEMAStoredSubject(tokens); err != nil {
 		return nil, err
 	}
-	return tokens, nil
+	return m.emaState.PinEnterpriseGrant(key, tokens), nil
+}
+
+// enterpriseGrantKey names the pinned grant this manager resolves. The key
+// omits the storage mode so a policy change still finds the pinned grant.
+func (m *EMAAuthManager) enterpriseGrantKey() emaEnterpriseGrantKey {
+	return emaEnterpriseGrantKey{
+		registration:   m.registrationIdentity(),
+		credentialName: EMAAuthCredentialName(m.profile.IDP, m.scope),
+		issuer:         m.profile.IDP.Issuer,
+	}
 }
 
 // accountSetupError reports why no enterprise credential can be selected,

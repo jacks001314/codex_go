@@ -3207,6 +3207,11 @@ func (s *MCPService) OauthLogin(params *MCPServerOauthLoginParams) (*MCPServerOa
 	if key, config, ok := s.serverConfigForScope(name, params.EnvironmentID); ok {
 		loginKey, scopedConfig, scopedOK = key, config, true
 	}
+	// Rust #65700 refuses an explicit local login before discovery, callback
+	// setup, or any credential access.
+	if config, ok := s.serverConfigIncludingDisabled(name); ok && s.oauthStorageDisabled(&config) {
+		return nil, errors.New(MCPOAuthStorageDisabledError)
+	}
 	// Rust #56266: a requirements denial also blocks the standalone login HTTP
 	// client (including its headers helper), so report it instead of minting an
 	// unusable authorization URL.
@@ -3369,6 +3374,13 @@ func mcpOAuthLoginTimeout(timeoutSecs *uint64) time.Duration {
 		return time.Duration(1<<63 - 1)
 	}
 	return time.Duration(*timeoutSecs) * time.Second
+}
+
+// oauthStorageDisabled reports whether the effective local MCP OAuth storage
+// policy forbids reads, writes and logins (Rust #65700).
+func (s *MCPService) oauthStorageDisabled(config *ServerConfig) bool {
+	store := s.oauthStoreForConfig(config)
+	return store != nil && !OAuthStorageEnabled(store.configuredMode())
 }
 
 func (s *MCPService) oauthStoreForConfig(config *ServerConfig) *OAuthStore {
@@ -4281,11 +4293,19 @@ func mcpConnectionCacheKeyWithFeatures(config *ServerConfig, openAIForm bool, us
 	// reconnect cannot reuse a host-credential connection for an executor-only
 	// declaration (it is `json:"-"` and therefore not in the marshalled config).
 	credentialPolicy := EffectiveCredentialPolicy(config.CredentialPolicy)
+	// Rust #65700: an already admitted enterprise registration is recreated under
+	// the storage policy in force, so a policy change cannot leave a connection
+	// reading, writing, or starting a sign-in the host just disabled. The policy
+	// is `json:"-"` like the credential policy, so it is keyed explicitly.
+	emaStore := ""
+	if config.Auth == ServerAuthEMAAuth {
+		emaStore = string(config.OAuthCredentialsStoreMode)
+	}
 	data, err := json.Marshal(cloned)
 	if err != nil {
-		return fmt.Sprintf("%#v|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s", cloned, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy)
+		return fmt.Sprintf("%#v|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s|emaStore=%s", cloned, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy, emaStore)
 	}
-	key := fmt.Sprintf("%s|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s", data, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy)
+	key := fmt.Sprintf("%s|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s|emaStore=%s", data, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy, emaStore)
 	key += "|appsOwner=" + config.appsDiscoveryOwner
 	if config.RequestAuthSession != nil {
 		// Rust #63532: the in-process provider and its bound owner are part of
@@ -4294,6 +4314,7 @@ func mcpConnectionCacheKeyWithFeatures(config *ServerConfig, openAIForm bool, us
 		// rebuilds the connection.
 		key += "|requestAuth=" + config.RequestAuthSession.Scope() + "|current=" + config.RequestAuthSession.CurrentScope()
 	}
+
 	if config.RequestHook != nil {
 		// Rust #65608: a different hook may carry another thread's context, so
 		// replacing it requires a new connection.

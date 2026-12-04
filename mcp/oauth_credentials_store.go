@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"strings"
 
 	"codex_go/keyring"
@@ -20,7 +21,32 @@ const (
 	// OAuthCredentialsStoreKeyring requires keyring storage and fails when it is
 	// unavailable (Rust: "Keyring when available, otherwise fail").
 	OAuthCredentialsStoreKeyring OAuthCredentialsStoreMode = "keyring"
+	// OAuthCredentialsStoreDisabled skips local MCP OAuth credential reads,
+	// writes, deletes, and login so the host can supply authentication itself
+	// (Rust #65700).
+	OAuthCredentialsStoreDisabled OAuthCredentialsStoreMode = "disabled"
 )
+
+// MCPOAuthStorageDisabledError is the refusal Rust #65700 reports when a local
+// login or token save is attempted while `mcp_oauth_credentials_store` is
+// "disabled".
+const MCPOAuthStorageDisabledError = "local MCP OAuth credential storage is disabled by `mcp_oauth_credentials_store`"
+
+// EnsureOAuthStorageEnabled rejects local MCP OAuth login before discovery,
+// callback setup, or credential access (Rust ensure_oauth_storage_enabled).
+func EnsureOAuthStorageEnabled(mode OAuthCredentialsStoreMode) error {
+	if mode == OAuthCredentialsStoreDisabled {
+		return errors.New(MCPOAuthStorageDisabledError)
+	}
+	return nil
+}
+
+// OAuthStorageEnabled reports whether the mode permits local credential
+// storage. Rust converts the configured enum into EnabledStoreMode once, and
+// every read, write, delete, and login path then requires it.
+func OAuthStorageEnabled(mode OAuthCredentialsStoreMode) bool {
+	return mode != OAuthCredentialsStoreDisabled
+}
 
 // ParseOAuthCredentialsStoreMode parses a configured mode, mirroring Rust's
 // serde enum: an unrecognized value is invalid.
@@ -32,6 +58,8 @@ func ParseOAuthCredentialsStoreMode(value string) (OAuthCredentialsStoreMode, bo
 		return OAuthCredentialsStoreFile, true
 	case string(OAuthCredentialsStoreKeyring):
 		return OAuthCredentialsStoreKeyring, true
+	case string(OAuthCredentialsStoreDisabled):
+		return OAuthCredentialsStoreDisabled, true
 	default:
 		return "", false
 	}

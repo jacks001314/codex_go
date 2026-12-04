@@ -154,6 +154,11 @@ func (s *OAuthStore) Load(serverName string, serverURL string) (tokens *OAuthTok
 		secureError = classifyOAuthStorageError(err)
 		return nil, err
 	}
+	// Rust #65700: disabled storage never consults the keyring or the file, so
+	// a host that supplies authentication cannot pick up stale credentials.
+	if s.configuredMode() == OAuthCredentialsStoreDisabled {
+		return nil, nil
+	}
 	mode := s.effectiveMode()
 	configured := s.configuredMode()
 	if mode == OAuthCredentialsStoreFile {
@@ -250,6 +255,11 @@ func (s *OAuthStore) Save(tokens *OAuthTokenSet) (err error) {
 	defer func() {
 		attempt.finish(actualStore, oauthStorageSaveOutcome(err), secureOutcome, secureError)
 	}()
+	if err := EnsureOAuthStorageEnabled(s.configuredMode()); err != nil {
+		secureOutcome = "error"
+		secureError = classifyOAuthStorageError(err)
+		return err
+	}
 	if err := s.keyringUnavailable(); err != nil {
 		secureOutcome = "error"
 		secureError = classifyOAuthStorageError(err)
@@ -423,6 +433,11 @@ func (s *OAuthStore) Delete(serverName string, serverURL string) (removed bool, 
 		secureError = classifyOAuthStorageError(err)
 		return false, err
 	}
+	// Rust #65700: logout preserves saved credentials when local storage is
+	// disabled, so nothing is deleted and nothing is reported removed.
+	if s.configuredMode() == OAuthCredentialsStoreDisabled {
+		return false, nil
+	}
 	// Serialize credential mutations across processes (Rust delete_oauth_tokens
 	// acquires the credential lock before deleting).
 	lock, err := acquireMCPOAuthCredentialLockForServer(s.CodexHome, serverName, serverURL)
@@ -513,6 +528,11 @@ func (s *OAuthStore) AuthStatus(serverName string, config *ServerConfig) (MCPAut
 	}
 	if strings.TrimSpace(config.BearerTokenEnvVar) != "" {
 		return MCPAuthBearerToken, nil
+	}
+	// Rust #65700: with local storage disabled, saved OAuth can never be a
+	// credential source; the host must supply one.
+	if s.configuredMode() == OAuthCredentialsStoreDisabled {
+		return MCPAuthUnsupported, nil
 	}
 	credentialName := config.OAuthCredentialName(serverName)
 	tokens, err := s.Load(credentialName, config.URL)

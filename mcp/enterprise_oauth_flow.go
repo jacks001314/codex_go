@@ -263,6 +263,11 @@ func StartEnterpriseOAuthLogin(ctx context.Context, options *EnterpriseOAuthLogi
 	if options == nil {
 		return nil, errors.New("failed to start enterprise IdP authorization")
 	}
+	// Rust #65700 refuses an enterprise sign-in before acquiring the credential
+	// lock or discovering the IdP.
+	if err := EnsureOAuthStorageEnabled(options.OAuthCredentialsStoreMode); err != nil {
+		return nil, err
+	}
 	credentialName := strings.TrimSpace(options.CredentialName)
 	issuer := strings.TrimSpace(options.Issuer)
 	redirectURL := strings.TrimSpace(options.RedirectURL)

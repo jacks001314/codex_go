@@ -3492,7 +3492,7 @@ func (c *Config) BackgroundTerminalMaxTimeoutMS() uint64 {
 
 // MCPOAuthCredentialsStoreModeValues lists the accepted
 // `mcp_oauth_credentials_store` values (Rust OAuthCredentialsStoreMode).
-var MCPOAuthCredentialsStoreModeValues = []string{"auto", "file", "keyring"}
+var MCPOAuthCredentialsStoreModeValues = []string{"auto", "file", "keyring", "disabled"}
 
 // ValidateMCPOAuthCredentialsStoreMode rejects an unrecognized
 // `mcp_oauth_credentials_store` value, mirroring Rust's enum deserialization,
@@ -3511,7 +3511,7 @@ func ValidateMCPOAuthCredentialsStoreMode(values map[string]any) error {
 			return fmt.Errorf("invalid %s: expected one of %s", key, strings.Join(MCPOAuthCredentialsStoreModeValues, ", "))
 		}
 		switch strings.ToLower(strings.TrimSpace(text)) {
-		case "", "auto", "file", "keyring":
+		case "", "auto", "file", "keyring", "disabled":
 		default:
 			return fmt.Errorf("invalid %s %q; expected one of %s", key, text, strings.Join(MCPOAuthCredentialsStoreModeValues, ", "))
 		}
@@ -3533,6 +3533,8 @@ func (c *Config) MCPOAuthCredentialsStoreMode() string {
 				return "file"
 			case "keyring":
 				return "keyring"
+			case "disabled":
+				return "disabled"
 			case "", "auto":
 				return "auto"
 			}

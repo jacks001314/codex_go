@@ -56,6 +56,48 @@ func MCPEMAAccountConfigurationIssue(tokens map[string]any, idp managedconfig.MC
 type EMAState struct {
 	mu       sync.Mutex
 	rejected []emaRejectedGrant
+	// grants keeps the first enterprise IdP grant each registration resolved,
+	// independently of the storage policy that resolved it (Rust #65700
+	// EmaConnectionAuth::local_grant).
+	grants map[emaEnterpriseGrantKey]*OAuthTokenSet
+}
+
+// emaEnterpriseGrantKey identifies one account-scoped enterprise IdP grant
+// without the storage policy, because a policy change must reuse the credential
+// generation the connection already pinned.
+type emaEnterpriseGrantKey struct {
+	registration   emaRegistrationIdentity
+	credentialName string
+	issuer         string
+}
+
+// PinEnterpriseGrant records the grant this registration resolved first. A
+// recreated connection, or one rebuilt after the storage policy changed, reuses
+// that credential generation instead of re-reading local storage.
+func (s *EMAState) PinEnterpriseGrant(key emaEnterpriseGrantKey, tokens *OAuthTokenSet) *OAuthTokenSet {
+	if s == nil || tokens == nil {
+		return tokens
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.grants == nil {
+		s.grants = map[emaEnterpriseGrantKey]*OAuthTokenSet{}
+	}
+	if pinned := s.grants[key]; pinned != nil {
+		return pinned
+	}
+	s.grants[key] = tokens
+	return tokens
+}
+
+// PinnedEnterpriseGrant returns the grant this registration pinned earlier.
+func (s *EMAState) PinnedEnterpriseGrant(key emaEnterpriseGrantKey) *OAuthTokenSet {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.grants[key]
 }
 
 type emaRejectedGrant struct {

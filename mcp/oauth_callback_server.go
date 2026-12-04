@@ -74,6 +74,13 @@ func StartOAuthLoginServer(ctx context.Context, options *OAuthLoginServerOptions
 	if strings.TrimSpace(options.ServerName) == "" {
 		return nil, errors.New("MCP OAuth server name is required")
 	}
+	// Rust #65700 refuses a local login before the callback listener binds, so
+	// a host that supplies authentication never sees a local sign-in start.
+	if options.Store != nil {
+		if err := EnsureOAuthStorageEnabled(options.Store.configuredMode()); err != nil {
+			return nil, err
+		}
+	}
 	listener, err := listenMCPOAuthCallback(options.Host, options.Port)
 	if err != nil {
 		return nil, err

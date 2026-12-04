@@ -71,6 +71,11 @@ func (s *MCPService) LoginOAuthDependency(ctx context.Context, options *OAuthDep
 	if config.EffectiveAuth() == ServerAuthChatGPT && !config.IsLocalEnvironment() {
 		return false, nil
 	}
+	// Rust #65700 skips automatic login during dependency installation; the
+	// caller still refreshes the server so host-supplied credentials apply.
+	if s.oauthStorageDisabled(&config) {
+		return false, nil
+	}
 	client := options.HTTPClient
 	if client == nil {
 		client = s.httpClientForServer(name, &config).oauthHTTPClient(mcpOAuthLoginDiscoveryMaxTimeout)

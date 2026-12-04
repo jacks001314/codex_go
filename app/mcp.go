@@ -37,6 +37,19 @@ const (
 
 type mcpCLIConfig struct {
 	Servers map[string]*mcpCLIServer
+	// oauthCredentialsStoreMode is the process-wide `mcp_oauth_credentials_store`
+	// policy (Rust's Config::mcp_oauth_credentials_store_mode) that gates every
+	// local MCP OAuth read, write, delete and login (#65700).
+	oauthCredentialsStoreMode string
+}
+
+// MCPOAuthCredentialsStoreMode returns the configured local credential store
+// policy; an unset value keeps the default enabled policy.
+func (c *mcpCLIConfig) MCPOAuthCredentialsStoreMode() string {
+	if c == nil {
+		return ""
+	}
+	return c.oauthCredentialsStoreMode
 }
 
 type mcpCLIServer struct {
@@ -338,10 +351,20 @@ func runMCPAdd(ctx context.Context, store *mcpCLIStore, opts *cli.MCPOptions, st
 		server.Args = append([]string(nil), opts.Command[1:]...)
 		server.Env = cloneStringMap(opts.Env)
 	}
-	// Rust discovers before saving so the persisted callback matches what the
-	// provider is registered for, then persists the callback URL whenever a
-	// client ID was supplied (even an empty one).
-	support := mcpOAuthLoginSupport(ctx, server, store.httpClient)
+	if _, err := store.Load(opts.ConfigOverrides); err != nil {
+		return err
+	}
+	// Rust #65700: a host that disabled local MCP OAuth storage skips discovery
+	// unless an explicit client id still needs the callback the provider will
+	// register, and never starts a local sign-in.
+	localLoginEnabled := store.localMCPOAuthLoginEnabled()
+	var support mcpOAuthLoginSupportResult
+	if localLoginEnabled || opts.OAuthClientIDSet {
+		// Rust discovers before saving so the persisted callback matches what
+		// the provider is registered for, then persists the callback URL
+		// whenever a client ID was supplied (even an empty one).
+		support = mcpOAuthLoginSupport(ctx, server, store.httpClient)
+	}
 	if opts.OAuthClientIDSet {
 		callbackMode := mcp.MCPOAuthCallbackSpecific
 		if support.Kind == mcpOAuthLoginSupported && support.Discovery != nil && support.Discovery.CallbackMode != "" {
@@ -359,6 +382,9 @@ func runMCPAdd(ctx context.Context, store *mcpCLIStore, opts *cli.MCPOptions, st
 	fmt.Fprintf(stdout, "Added global MCP server '%s'.\n", opts.Name)
 	if server.OAuthCallbackURL != "" {
 		fmt.Fprintf(stdout, "OAuth callback URL: %s\n", server.OAuthCallbackURL)
+	}
+	if !localLoginEnabled {
+		return nil
 	}
 	switch support.Kind {
 	case mcpOAuthLoginSupported:
@@ -393,6 +419,11 @@ func runMCPRemove(store *mcpCLIStore, opts *cli.MCPOptions, stdout io.Writer) er
 func runMCPLogin(ctx context.Context, store *mcpCLIStore, opts *cli.MCPOptions, stdin io.Reader, stdout io.Writer) error {
 	cfg, err := store.LoadManaged(ctx, opts.ConfigOverrides)
 	if err != nil {
+		return err
+	}
+	// Rust #65700 refuses an explicit local login before discovery, callback
+	// setup, or any credential access.
+	if err := mcp.EnsureOAuthStorageEnabled(mcp.OAuthCredentialsStoreMode(cfg.MCPOAuthCredentialsStoreMode())); err != nil {
 		return err
 	}
 	server := cfg.Servers[opts.Name]
@@ -639,6 +670,11 @@ func runMCPLogout(ctx context.Context, store *mcpCLIStore, opts *cli.MCPOptions,
 	cfg, err := store.LoadManaged(ctx, opts.ConfigOverrides)
 	if err != nil {
 		return err
+	}
+	// Rust #65700 preserves saved credentials when local storage is disabled.
+	if cfg.MCPOAuthCredentialsStoreMode() == string(mcp.OAuthCredentialsStoreDisabled) {
+		fmt.Fprintf(stdout, "Skipped deleting OAuth credentials for '%s' because local MCP OAuth storage is disabled.\n", opts.Name)
+		return nil
 	}
 	server := cfg.Servers[opts.Name]
 	if server == nil {
@@ -1086,6 +1122,16 @@ func newMCPCLIStore(codexHome string) *mcpCLIStore {
 	return &mcpCLIStore{codexHome: codexHome, policy: policy}
 }
 
+// localMCPOAuthLoginEnabled reports whether the store's loaded configuration
+// permits a local MCP OAuth sign-in (Rust #65700). A store that has not loaded
+// a configuration yet keeps the default enabled policy.
+func (s *mcpCLIStore) localMCPOAuthLoginEnabled() bool {
+	if s == nil || s.loaded == nil {
+		return true
+	}
+	return mcp.OAuthStorageEnabled(mcp.OAuthCredentialsStoreMode(s.loaded.MCPOAuthCredentialsStoreMode()))
+}
+
 func (s *mcpCLIStore) Load(overrides []string) (*mcpCLIConfig, error) {
 	if err := s.validateUserConfigShape(); err != nil {
 		s.policy.Unavailable()
@@ -1410,7 +1456,10 @@ func (s *mcpCLIStore) serverDocumentOrder(cfg *mcpCLIConfig) []string {
 }
 
 func mcpCLIConfigFromValues(values map[string]any) *mcpCLIConfig {
-	cfg := &mcpCLIConfig{Servers: map[string]*mcpCLIServer{}}
+	cfg := &mcpCLIConfig{
+		Servers:                   map[string]*mcpCLIServer{},
+		oauthCredentialsStoreMode: strings.ToLower(strings.TrimSpace(stringFromAny(values["mcp_oauth_credentials_store"]))),
+	}
 	rawServers, ok := values["mcp_servers"].(map[string]any)
 	if !ok {
 		return cfg

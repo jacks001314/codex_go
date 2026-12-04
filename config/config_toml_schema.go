@@ -342,7 +342,7 @@ var configTomlFields = map[string]configFieldKind{
 	"mcp_enterprise_managed_auth":                {kind: configKindStruct, expected: "McpEnterpriseManagedAuthConfig", fields: configMcpEnterpriseManagedAuthFields, required: []string{"idp"}},
 	"mcp_oauth_callback_port":                    {kind: configKindInteger, expected: "u16"},
 	"mcp_oauth_callback_url":                     {kind: configKindString},
-	"mcp_oauth_credentials_store":                {kind: configKindEnum, variants: []string{"auto", "file", "keyring"}},
+	"mcp_oauth_credentials_store":                {kind: configKindEnum, variants: []string{"auto", "file", "keyring", "disabled"}},
 	"mcp_optional_startup_grace_ms":              {kind: configKindInteger, expected: "u64"},
 	"mcp_servers":                                {kind: configKindMap},
 	"memories":                                   {kind: configKindStruct, expected: "MemoriesToml", fields: configMemoriesFields},
