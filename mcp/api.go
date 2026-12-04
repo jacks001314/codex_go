@@ -1124,13 +1124,15 @@ func mcpRuntimeCarryingRequestAuth(previous map[string]ServerConfig, runtime *Ru
 	changed := false
 	for key, registration := range runtime.Servers {
 		prev, ok := previous[key]
-		if !ok || prev.RequestAuthProvider == nil || registration.Config.RequestAuthProvider != nil {
+		if !ok || (prev.RequestAuthProvider == nil && prev.RequestHook == nil) ||
+			registration.Config.RequestAuthProvider != nil || registration.Config.RequestHook != nil {
 			servers[key] = registration
 			continue
 		}
 		config := registration.Config
 		if mcpServerTransportEqual(prev, config) {
 			config.RequestAuthProvider = prev.RequestAuthProvider
+			config.RequestHook = prev.RequestHook
 			if config.RequestAuthSession == nil {
 				config.RequestAuthSession = prev.RequestAuthSession
 			}
@@ -1138,6 +1140,7 @@ func mcpRuntimeCarryingRequestAuth(previous map[string]ServerConfig, runtime *Ru
 			config.Enabled = false
 			config.DisabledReason = MCPDisabledByRequestAuthTransport
 			config.RequestAuthProvider = nil
+			config.RequestHook = nil
 			config.RequestAuthSession = nil
 		}
 		registration.Config = config
@@ -3117,6 +3120,11 @@ func mcpToolCatalogCacheEligible(config *ServerConfig, oauthCredentialsResolved 
 	if config.RequestAuthProvider != nil {
 		return false
 	}
+	// Rust #65608: a hook prepares each message for its own caller, so a
+	// shared discovery result cannot stand in for the caller's requests.
+	if config.RequestHook != nil {
+		return false
+	}
 	if strings.TrimSpace(config.OAuthClientID) != "" || strings.TrimSpace(config.OAuthResource) != "" || config.ScopesConfigured {
 		return false
 	}
@@ -4285,6 +4293,11 @@ func mcpConnectionCacheKeyWithFeatures(config *ServerConfig, openAIForm bool, us
 		// the connection survives it; an owner change moves the scope and
 		// rebuilds the connection.
 		key += "|requestAuth=" + config.RequestAuthSession.Scope() + "|current=" + config.RequestAuthSession.CurrentScope()
+	}
+	if config.RequestHook != nil {
+		// Rust #65608: a different hook may carry another thread's context, so
+		// replacing it requires a new connection.
+		key += "|requestHook=" + config.RequestHook.Identity()
 	}
 	for _, reference := range mcpReferencedEnvironmentVariables(config) {
 		key += "\x1f" + reference

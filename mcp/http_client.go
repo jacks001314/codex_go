@@ -953,7 +953,8 @@ func (c *httpClient) CallWithOptionsContext(ctx context.Context, options *httpCl
 	if c.closeRequested.Load() {
 		return errHTTPMCPClientShutDown
 	}
-	submittedProof, err := c.callWithTransientRetries(ctx, options, method, params, out)
+	edits := c.newRequestEditsCache(method)
+	submittedProof, err := c.callWithTransientRetries(ctx, options, method, params, out, edits)
 	if err == nil || !isMCPHTTPSessionInvalidError(err) || strings.TrimSpace(c.sessionID) == "" {
 		return err
 	}
@@ -970,7 +971,7 @@ func (c *httpClient) CallWithOptionsContext(ctx context.Context, options *httpCl
 	if c.closeRequested.Load() {
 		return errHTTPMCPClientShutDown
 	}
-	_, err = c.callWithTransientRetries(ctx, options, method, params, out)
+	_, err = c.callWithTransientRetries(ctx, options, method, params, out, edits)
 	return err
 }
 
@@ -1155,6 +1156,9 @@ func (c *httpClient) reinitialize(ctx context.Context) error {
 	if c.closeRequested.Load() {
 		return errHTTPMCPClientShutDown
 	}
+	if err := c.validateRequestHookTransport(); err != nil {
+		return err
+	}
 	c.initialized = false
 	c.startupComplete.Store(false)
 	c.sessionID = ""
@@ -1260,7 +1264,7 @@ func (c *httpClient) handshakeRequestTimeout(method string) time.Duration {
 	return remaining
 }
 
-func (c *httpClient) callWithTransientRetries(ctx context.Context, options *httpClientCallOptions, method string, params any, out any) (bool, error) {
+func (c *httpClient) callWithTransientRetries(ctx context.Context, options *httpClientCallOptions, method string, params any, out any, edits *mcpRequestEditsCache) (bool, error) {
 	submittedProof := false
 	for attempt := 0; ; attempt++ {
 		attemptParams, err := c.paramsWithSessionMeta(options, params)
@@ -1268,7 +1272,7 @@ func (c *httpClient) callWithTransientRetries(ctx context.Context, options *http
 			return submittedProof, err
 		}
 		var proof bool
-		proof, err = c.callWithSession(ctx, method, attemptParams, out, c.sessionID)
+		proof, err = c.callWithSession(ctx, method, attemptParams, out, c.sessionID, edits)
 		submittedProof = submittedProof || proof
 		if err == nil {
 			return submittedProof, nil
@@ -1315,12 +1319,12 @@ func (c *httpClient) sleepBeforeRetryContext(ctx context.Context, delay time.Dur
 	}
 }
 
-func (c *httpClient) callWithSession(ctx context.Context, method string, params any, out any, sessionID string) (bool, error) {
+func (c *httpClient) callWithSession(ctx context.Context, method string, params any, out any, sessionID string, edits *mcpRequestEditsCache) (bool, error) {
 	baseParams := params
 	requestParams := params
 	continuation := &mcpContinuationState{}
 	for round := 0; ; round++ {
-		response, requestID, err := c.doRPC(ctx, method, requestParams, sessionID, true)
+		response, requestID, err := c.doRPCWithEditsCache(ctx, method, requestParams, sessionID, true, edits)
 		if err != nil {
 			return continuation.submittedVerificationProof, err
 		}
@@ -1353,7 +1357,139 @@ func (c *httpClient) callWithSession(ctx context.Context, method string, params 
 	}
 }
 
+// requestHookProvider returns the registration's request hook, or nil when the
+// server did not attach one.
+func (c *httpClient) requestHookProvider() *McpRequestHookProvider {
+	if c == nil || c.config == nil {
+		return nil
+	}
+	return c.config.RequestHook
+}
+
+// newRequestEditsCache allocates the preparation cache for one logical call.
+// Only tool messages replay the same edits across their retries; every other
+// message, including protocol negotiation, is prepared as it is sent
+// (Rust #65608).
+func (c *httpClient) newRequestEditsCache(method string) *mcpRequestEditsCache {
+	if c.requestHookProvider() == nil {
+		return nil
+	}
+	switch method {
+	case "tools/call", "tools/list":
+		return &mcpRequestEditsCache{}
+	default:
+		return nil
+	}
+}
+
+// mcpRequestEditsCache reuses the hook preparation of one logical call across
+// its retries. Every attempt still applies the edits to its own fresh request
+// metadata, so a recovery retry keeps the caller's context without asking the
+// hook twice (Rust #65608). A preparation error is not cached.
+type mcpRequestEditsCache struct {
+	mu       sync.Mutex
+	prepared bool
+	edits    *McpRequestEdits
+}
+
+func (c *mcpRequestEditsCache) editsFor(ctx context.Context, provider *McpRequestHookProvider, method string, toolName string, meta any) (*McpRequestEdits, error) {
+	if provider == nil {
+		return nil, nil
+	}
+	if c == nil {
+		return provider.Prepare(ctx, method, toolName, meta)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.prepared {
+		return c.edits, nil
+	}
+	edits, err := provider.Prepare(ctx, method, toolName, meta)
+	if err != nil {
+		return nil, err
+	}
+	c.prepared, c.edits = true, edits
+	return edits, nil
+}
+
+// applyRequestHook prepares one outbound message and returns its params with the
+// hook's metadata edits applied plus the headers that must be added when the
+// message is sent. A hook that edits protected metadata or headers fails the
+// message before it reaches the transport.
+func (c *httpClient) applyRequestHook(ctx context.Context, provider *McpRequestHookProvider, cache *mcpRequestEditsCache, method string, params any) (any, http.Header, error) {
+	object, err := mcpParamsObject(params)
+	if err != nil {
+		return nil, nil, err
+	}
+	toolName := ""
+	if method == "tools/call" {
+		toolName, _ = object["name"].(string)
+	}
+	edits, err := cache.editsFor(ctx, provider, method, toolName, object["_meta"])
+	if err != nil {
+		return nil, nil, err
+	}
+	if edits == nil || (len(edits.Meta) == 0 && len(edits.Headers) == 0) {
+		return params, nil, nil
+	}
+	if len(edits.Meta) == 0 {
+		return params, edits.Headers, nil
+	}
+	meta, err := edits.ApplyMeta(object["_meta"])
+	if err != nil {
+		return nil, nil, err
+	}
+	next := cloneAnyMap(object)
+	if next == nil {
+		next = map[string]any{}
+	}
+	next["_meta"] = meta
+	return next, edits.Headers, nil
+}
+
+// mcpParamsObject reads one message's params as an object. Rust rejects a params
+// value that is neither null nor an object.
+func mcpParamsObject(params any) (map[string]any, error) {
+	switch value := params.(type) {
+	case nil:
+		return map[string]any{}, nil
+	case map[string]any:
+		return value, nil
+	}
+	data, err := json.Marshal(params)
+	if err != nil {
+		return nil, fmt.Errorf("Invalid MCP parameters: %w", err)
+	}
+	var object map[string]any
+	if err := json.Unmarshal(data, &object); err != nil {
+		return nil, fmt.Errorf("Invalid MCP parameters: %w", err)
+	}
+	if object == nil {
+		return map[string]any{}, nil
+	}
+	return object, nil
+}
+
+// validateRequestHookTransport mirrors Rust make_rmcp_client: a hook prepares
+// individual messages, which needs a host-local Streamable HTTP connection.
+func (c *httpClient) validateRequestHookTransport() error {
+	if c == nil || c.config == nil || c.config.RequestHook == nil {
+		return nil
+	}
+	if strings.TrimSpace(c.config.URL) == "" || !c.config.IsLocalEnvironment() {
+		return errors.New("MCP request preparation requires host-local HTTP")
+	}
+	return nil
+}
+
 func (c *httpClient) doRPC(ctx context.Context, method string, params any, sessionID string, includeID bool) (*http.Response, int64, error) {
+	return c.doRPCWithEditsCache(ctx, method, params, sessionID, includeID, nil)
+}
+
+// doRPCWithEditsCache sends one JSON-RPC message. A non-nil cache reuses the
+// hook preparation of one logical call across its retries, while every attempt
+// still applies the edits to that attempt's own request metadata (Rust #65608).
+func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, params any, sessionID string, includeID bool, edits *mcpRequestEditsCache) (*http.Response, int64, error) {
 	if c == nil || c.config == nil {
 		return nil, 0, errors.New("HTTP MCP client is nil")
 	}
@@ -1362,6 +1498,14 @@ func (c *httpClient) doRPC(ctx context.Context, method string, params any, sessi
 		return nil, 0, errors.New("HTTP MCP URL is required")
 	}
 	params = mcpParamsWithProtocolMetadataForFeatures(params, c.protocolMode, c.clientFeatures())
+	var hookHeaders http.Header
+	if provider := c.requestHookProvider(); provider != nil {
+		preparedParams, headers, err := c.applyRequestHook(ctx, provider, edits, method, params)
+		if err != nil {
+			return nil, 0, err
+		}
+		params, hookHeaders = preparedParams, headers
+	}
 	payload := map[string]any{
 		"jsonrpc": "2.0",
 		"method":  method,
@@ -1389,7 +1533,7 @@ func (c *httpClient) doRPC(ctx context.Context, method string, params any, sessi
 		}
 		return nil, 0, errMCPAuthenticationRequired
 	}
-	response, err := c.doHTTPRequestContext(ctx, endpoint, data, sessionID, token)
+	response, err := c.doHTTPRequestContextWithHeaders(ctx, endpoint, data, sessionID, token, hookHeaders)
 	if err != nil {
 		if handshakeCancel != nil {
 			handshakeCancel()
@@ -1400,7 +1544,7 @@ func (c *httpClient) doRPC(ctx context.Context, method string, params any, sessi
 		retryToken, retryOAuthToken := c.authorizationBearerToken(true)
 		if retryOAuthToken && strings.TrimSpace(retryToken) != "" {
 			_ = response.Body.Close()
-			response, err = c.doHTTPRequestContext(ctx, endpoint, data, sessionID, retryToken)
+			response, err = c.doHTTPRequestContextWithHeaders(ctx, endpoint, data, sessionID, retryToken, hookHeaders)
 			if err != nil {
 				if handshakeCancel != nil {
 					handshakeCancel()
@@ -1532,6 +1676,13 @@ func (c *httpClient) doHTTPRequest(endpoint string, data []byte, sessionID strin
 }
 
 func (c *httpClient) doHTTPRequestContext(ctx context.Context, endpoint string, data []byte, sessionID string, bearerToken string) (*http.Response, error) {
+	return c.doHTTPRequestContextWithHeaders(ctx, endpoint, data, sessionID, bearerToken, nil)
+}
+
+// doHTTPRequestContextWithHeaders sends one Streamable HTTP message, adding the
+// request hook's own headers after Codex's configuration, session and
+// authentication headers are in place (Rust #65608).
+func (c *httpClient) doHTTPRequestContextWithHeaders(ctx context.Context, endpoint string, data []byte, sessionID string, bearerToken string, hookHeaders http.Header) (*http.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1551,6 +1702,12 @@ func (c *httpClient) doHTTPRequestContext(ctx context.Context, endpoint string, 
 	}
 	if c.config != nil && c.config.ApplyHTTPRequest != nil && strings.TrimSpace(c.config.BearerTokenEnvVar) == "" {
 		if err := c.config.ApplyHTTPRequest(request, data); err != nil {
+			return nil, err
+		}
+	}
+	if hookHeaders != nil {
+		edits := &McpRequestEdits{Headers: hookHeaders}
+		if err := edits.ApplyHeaders(request.Header); err != nil {
 			return nil, err
 		}
 	}

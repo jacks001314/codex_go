@@ -79,6 +79,9 @@ type ResolvedServer struct {
 	// RequestAuthProvider is the provider carried by the winning registration
 	// (Rust #63532). It is nil for every registration that did not set one.
 	RequestAuthProvider *McpRequestAuthProvider
+	// RequestHook is the request hook carried by the winning registration
+	// (Rust #65608). It is nil for every registration that did not set one.
+	RequestHook *McpRequestHookProvider
 }
 
 // CatalogConflict represents a same-tier name collision and the final outcome.
@@ -218,6 +221,7 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 			Config:              config,
 			CredentialPolicy:    EffectiveCredentialPolicy(action.CredentialPolicy),
 			RequestAuthProvider: config.RequestAuthProvider,
+			RequestHook:         config.RequestHook,
 		}
 	}
 
@@ -235,10 +239,10 @@ func ResolveCatalogWithState(initialDisabled map[string]bool, initialRequirement
 // McpResolvedCatalog::with_materialized_servers). Names that have no existing
 // registration are ignored.
 //
-// A provider-backed registration carries its request auth provider only while
-// the transport is unchanged: a materialized registration cannot retarget
-// in-process credentials, so a changed transport disables it instead (Rust
-// #63532).
+// A provider- or hook-backed registration carries its in-process provider and
+// request hook only while the transport is unchanged: a materialized
+// registration cannot retarget either, so a changed transport disables it
+// instead (Rust #63532, #65608).
 func (c *ResolvedCatalog) WithMaterializedServers(servers map[string]ServerConfig) *ResolvedCatalog {
 	if c == nil {
 		return nil
@@ -265,15 +269,17 @@ func (c *ResolvedCatalog) WithMaterializedServers(servers map[string]ServerConfi
 		if strings.TrimSpace(config.EnvironmentID) == "" && environmentID != DefaultMCPServerEnvironmentID {
 			config.EnvironmentID = environmentID
 		}
-		if previous.RequestAuthProvider != nil {
+		if previous.RequestAuthProvider != nil || previous.RequestHook != nil {
 			if mcpServerTransportEqual(previous.Config, config) {
 				config.RequestAuthProvider = previous.RequestAuthProvider
+				config.RequestHook = previous.RequestHook
 				if config.RequestAuthSession == nil {
 					config.RequestAuthSession = previous.Config.RequestAuthSession
 				}
 			} else {
 				config.Enabled = false
 				config.RequestAuthProvider = nil
+				config.RequestHook = nil
 				config.RequestAuthSession = nil
 			}
 		}

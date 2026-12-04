@@ -164,6 +164,11 @@ type ServerConfig struct {
 	RequestAuthProvider *McpRequestAuthProvider `json:"-"`
 	RequestAuthSession  *McpRequestAuthSession  `json:"-"`
 	DisableRedirects    bool                    `json:"-"`
+	// RequestHook prepares outbound requests and notifications for this
+	// host-local HTTP server, including protocol negotiation, so a host
+	// extension can attach request-specific context while Codex keeps its own
+	// metadata and authentication (Rust #65608).
+	RequestHook *McpRequestHookProvider `json:"-"`
 	// parentMCPSocket is the launcher-provided endpoint for a local plugin
 	// stdio server (Rust #64828). Nil launches the declared command.
 	parentMCPSocket *parentSocket
