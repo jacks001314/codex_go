@@ -161,9 +161,12 @@ func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context
 		if response != nil {
 			s.sendValueToRemoteID(ctx, event.ConnectionID, response)
 			if response.Error == nil {
+				// Targeted startup delivery precedes broadcast eligibility
+				// (Rust finish_json_initialize, #65738).
 				if notification := s.Router.initializeRemoteControlStatusNotification(); notification != nil {
 					s.sendValueToRemoteID(ctx, event.ConnectionID, notification)
 				}
+				s.Router.openConnectionBroadcasts(remoteControlConnectionIDString(event.ConnectionID))
 			}
 		}
 		return
@@ -193,6 +196,9 @@ func (s *RemoteControlTransportServer) broadcastNotification(ctx context.Context
 		s.setLastRemoteControlStatus(s.Router.requireRemote().StatusChanged())
 	}
 	for _, conn := range s.connectionSnapshot(true) {
+		if !s.Router.connectionBroadcastsOpen(conn.connectionID) {
+			continue
+		}
 		if s.connectionOptedOut(conn.connectionID, notification.Method) {
 			continue
 		}
@@ -364,15 +370,7 @@ func (s *RemoteControlTransportServer) connectionOptedOut(connectionID string, m
 	if s == nil || s.Router == nil || strings.TrimSpace(string(method)) == "" {
 		return false
 	}
-	connectionID = normalizeConnectionID(connectionID)
-	s.Router.clientInfoMu.RLock()
-	defer s.Router.clientInfoMu.RUnlock()
-	methods := s.Router.notificationOptOut[connectionID]
-	if len(methods) == 0 {
-		return false
-	}
-	_, ok := methods[method]
-	return ok
+	return s.Router.connectionNotificationMethodOptedOut(connectionID, method)
 }
 
 // connectionAuthOwner captures a connection's authentication ownership

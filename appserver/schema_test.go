@@ -1027,8 +1027,8 @@ func TestRustExperimentalClientSurfaceIsGatedLikeRust(t *testing.T) {
 	root := rustAppServerProtocolRustRoot(t)
 	methods := rustExperimentalClientMethodsFromCommon(t, filepath.Join(root, "app-server-protocol", "src", "protocol", "common.rs"))
 	router := NewRuntimeRouter(RuntimeServices{})
-	router.rememberConnectionExperimentalAPI("gate-off", nil)
-	router.rememberConnectionExperimentalAPI("gate-on", &InitializeCapabilities{ExperimentalAPI: true})
+	router.rememberConnectionDeliveryPolicy("gate-off", nil)
+	router.rememberConnectionDeliveryPolicy("gate-on", &InitializeCapabilities{ExperimentalAPI: true})
 	var missing []string
 	for _, method := range methods {
 		if !experimentalAPIMethod(Method(method)) {

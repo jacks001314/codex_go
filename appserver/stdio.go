@@ -326,18 +326,22 @@ readLoop:
 				}
 				if response != nil {
 					setWriteErr(writeJSONLine(response))
-					if request.Method == MethodInitialize && response.Error == nil {
-						if notification := router.initializeRemoteControlStatusNotification(); notification != nil {
-							setWriteErr(writeJSONLine(notification))
-						}
-						router.notifyWorkspaceRoutingToConnection(connectionID)
-					}
 					// Rust writes the thread/goal/* response before the
 					// thread/goal/updated|cleared notification; flush any
 					// notifications the handler deferred so they follow their
 					// response on the wire.
 					for _, notification := range router.FlushDeferredNotificationsForRequest(request) {
 						setWriteErr(writeJSONLine(notification))
+					}
+					if request.Method == MethodInitialize && response.Error == nil {
+						// Rust finish_json_initialize: targeted startup messages,
+						// then registration, and only then broadcast eligibility
+						// (#65738).
+						if notification := router.initializeRemoteControlStatusNotification(); notification != nil {
+							setWriteErr(writeJSONLine(notification))
+						}
+						router.notifyWorkspaceRoutingToConnection(connectionID)
+						router.openConnectionBroadcasts(connectionID)
 					}
 				}
 			}(request)

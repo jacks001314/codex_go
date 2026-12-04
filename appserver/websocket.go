@@ -460,14 +460,18 @@ func serveWebSocketConnectionWithCompression(
 			}
 			if response != nil {
 				setWriteErr(writeJSON(response))
+				for _, notification := range router.FlushDeferredNotificationsForRequest(request) {
+					setWriteErr(writeJSON(notification))
+				}
 				if response.Error == nil {
+					// Rust finish_json_initialize: targeted startup messages,
+					// then registration, and only then broadcast eligibility
+					// (#65738).
 					if notification := router.initializeRemoteControlStatusNotification(); notification != nil {
 						setWriteErr(writeJSON(notification))
 					}
 					router.notifyWorkspaceRoutingToConnection(connectionID)
-				}
-				for _, notification := range router.FlushDeferredNotificationsForRequest(request) {
-					setWriteErr(writeJSON(notification))
+					router.openConnectionBroadcasts(connectionID)
 				}
 			}
 			continue

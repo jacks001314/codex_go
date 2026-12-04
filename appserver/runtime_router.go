@@ -584,9 +584,13 @@ type RuntimeRouter struct {
 	// closedConnections records transports that already reported closure, so a
 	// request that outlived its connection cannot re-subscribe it after slow
 	// startup (Rust #50380).
-	closedConnections    map[string]bool
-	notificationOptOut   map[string]map[NotificationMethod]struct{}
-	experimentalAPI      map[string]bool
+	closedConnections map[string]bool
+	// deliveryPolicies is the one policy per connection that both the request
+	// path and the outbound router consult, so a targeted startup message and a
+	// later broadcast cannot disagree about the client's capabilities
+	// (Rust #65738 DeliveryPolicy). A connection without a published policy has
+	// not initialized yet and keeps the in-process broadcast behavior.
+	deliveryPolicies     map[string]*connectionDeliveryPolicy
 	diagnosticsGauges    *serverDiagnosticsGaugeRegistry
 	requestAttestation   map[string]bool
 	mcpOpenAIForm        map[string]bool
@@ -1315,8 +1319,7 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 		subscriptionsMu:            &threads.subscriptionsMu,
 		threadSubscriptions:        threads.subscriptions,
 		clientInfo:                 map[string]ClientInfo{},
-		notificationOptOut:         map[string]map[NotificationMethod]struct{}{},
-		experimentalAPI:            map[string]bool{},
+		deliveryPolicies:           map[string]*connectionDeliveryPolicy{},
 		diagnosticsGauges:          newServerDiagnosticsGaugeRegistry(),
 		requestAttestation:         map[string]bool{},
 		mcpOpenAIForm:              map[string]bool{},
@@ -1553,9 +1556,44 @@ func (r *RuntimeRouter) notifyAfterCommandItemDedupe(method NotificationMethod, 
 	r.mu.RLock()
 	sink := r.sink
 	r.mu.RUnlock()
-	if sink != nil {
-		sink.Notify(NewNotification(method, params))
+	if sink == nil || !r.broadcastsOpenForSink(sink) {
+		return
 	}
+	sink.Notify(NewNotification(method, params))
+}
+
+// broadcastSinkConnectionID reports the connection a per-connection sink writes
+// to. Stream transports wrap exactly one connection, so the router can apply
+// that connection's broadcast eligibility before writing a broadcast.
+type broadcastSinkConnectionID interface {
+	broadcastConnectionID() string
+}
+
+// broadcastsOpenForSink reports whether the sink's connection may receive
+// broadcasts. A connection that has not published a delivery policy keeps the
+// in-process behavior; a published policy admits broadcasts only once its host
+// opened them after targeted startup notifications and registration
+// (Rust #65738 broadcasts_open).
+func (r *RuntimeRouter) broadcastsOpenForSink(sink NotificationSink) bool {
+	scoped, ok := sink.(broadcastSinkConnectionID)
+	if !ok {
+		return true
+	}
+	connectionID := normalizeConnectionID(scoped.broadcastConnectionID())
+	if strings.TrimSpace(connectionID) == "" {
+		return true
+	}
+	// A closed transport has no writer left, so its broadcasts stop even though
+	// the policy bookkeeping may already be gone (Rust removes the outbound
+	// state on close).
+	if r.connectionClosed(connectionID) {
+		return false
+	}
+	policy := r.connectionDeliveryPolicyFor(connectionID)
+	if policy == nil {
+		return true
+	}
+	return policy.broadcastsAreOpen()
 }
 
 // notificationMediaFilterEnabled resolves the app-server-wide
@@ -3274,8 +3312,7 @@ func (r *RuntimeRouter) ConnectionClosed(connectionID string) {
 	}
 	r.clearConnectionSubscriptions(connectionID)
 	r.clearConnectionClientInfo(connectionID)
-	r.clearConnectionNotificationOptOut(connectionID)
-	r.clearConnectionExperimentalAPI(connectionID)
+	r.clearConnectionDeliveryPolicy(connectionID)
 	r.requireServerRequests().DisableHumanApprovalConnection(connectionID)
 	r.clearConnectionRequestAttestation(connectionID)
 	r.clearConnectionMCPOpenAIForm(connectionID)
@@ -3544,44 +3581,57 @@ func (r *RuntimeRouter) rememberConnectionClientInfo(connectionID string, info C
 	return true
 }
 
-func (r *RuntimeRouter) rememberConnectionNotificationOptOut(connectionID string, capabilities *InitializeCapabilities) {
+// rememberConnectionDeliveryPolicy publishes the connection's single delivery
+// policy. Rust publishes it after the server attempts to queue the initialize
+// reply; Go records it with the initialize bookkeeping and buffers every
+// startup notification until the transport flushed that reply.
+func (r *RuntimeRouter) rememberConnectionDeliveryPolicy(connectionID string, capabilities *InitializeCapabilities) {
 	if r == nil {
 		return
 	}
 	connectionID = normalizeConnectionID(connectionID)
-	methods := map[NotificationMethod]struct{}{}
-	if capabilities != nil {
-		for _, method := range capabilities.OptOutNotificationMethods {
-			method = strings.TrimSpace(method)
-			if method == "" {
-				continue
-			}
-			methods[NotificationMethod(method)] = struct{}{}
-		}
-	}
+	policy := newConnectionDeliveryPolicy(capabilities)
 	r.clientInfoMu.Lock()
 	defer r.clientInfoMu.Unlock()
-	if r.notificationOptOut == nil {
-		r.notificationOptOut = map[string]map[NotificationMethod]struct{}{}
+	if r.deliveryPolicies == nil {
+		r.deliveryPolicies = map[string]*connectionDeliveryPolicy{}
 	}
-	r.notificationOptOut[connectionID] = methods
+	r.deliveryPolicies[connectionID] = policy
 }
 
-func (r *RuntimeRouter) rememberConnectionExperimentalAPI(connectionID string, capabilities *InitializeCapabilities) {
+// openConnectionBroadcasts admits a registered connection to broadcast
+// delivery (Rust OpenBroadcasts::open).
+func (r *RuntimeRouter) openConnectionBroadcasts(connectionID string) {
 	if r == nil {
 		return
 	}
 	connectionID = normalizeConnectionID(connectionID)
-	r.clientInfoMu.Lock()
-	defer r.clientInfoMu.Unlock()
-	if r.experimentalAPI == nil {
-		r.experimentalAPI = map[string]bool{}
+	r.clientInfoMu.RLock()
+	policy := r.deliveryPolicies[connectionID]
+	r.clientInfoMu.RUnlock()
+	policy.openBroadcasts()
+}
+
+// connectionBroadcastsOpen reports whether a connection may receive broadcasts.
+// A connection without a published policy has not initialized yet and keeps the
+// in-process broadcast behavior (Rust #65738 broadcasts_open).
+func (r *RuntimeRouter) connectionBroadcastsOpen(connectionID string) bool {
+	policy := r.connectionDeliveryPolicyFor(connectionID)
+	if policy == nil {
+		return true
 	}
-	if capabilities == nil {
-		r.experimentalAPI[connectionID] = false
-		return
+	return policy.broadcastsAreOpen()
+}
+
+// connectionDeliveryPolicyFor returns the published policy for a connection.
+func (r *RuntimeRouter) connectionDeliveryPolicyFor(connectionID string) *connectionDeliveryPolicy {
+	if r == nil {
+		return nil
 	}
-	r.experimentalAPI[connectionID] = capabilities.ExperimentalAPI
+	connectionID = normalizeConnectionID(connectionID)
+	r.clientInfoMu.RLock()
+	defer r.clientInfoMu.RUnlock()
+	return r.deliveryPolicies[connectionID]
 }
 
 func (r *RuntimeRouter) rememberConnectionMCPOpenAIForm(connectionID string, capabilities *InitializeCapabilities) {
@@ -3696,24 +3746,14 @@ func (r *RuntimeRouter) clearConnectionClientInfo(connectionID string) {
 	delete(r.clientInfo, connectionID)
 }
 
-func (r *RuntimeRouter) clearConnectionNotificationOptOut(connectionID string) {
+func (r *RuntimeRouter) clearConnectionDeliveryPolicy(connectionID string) {
 	if r == nil {
 		return
 	}
 	connectionID = normalizeConnectionID(connectionID)
 	r.clientInfoMu.Lock()
 	defer r.clientInfoMu.Unlock()
-	delete(r.notificationOptOut, connectionID)
-}
-
-func (r *RuntimeRouter) clearConnectionExperimentalAPI(connectionID string) {
-	if r == nil {
-		return
-	}
-	connectionID = normalizeConnectionID(connectionID)
-	r.clientInfoMu.Lock()
-	defer r.clientInfoMu.Unlock()
-	delete(r.experimentalAPI, connectionID)
+	delete(r.deliveryPolicies, connectionID)
 }
 
 func (r *RuntimeRouter) clearConnectionMCPOpenAIForm(connectionID string) {
@@ -3790,8 +3830,8 @@ func (r *RuntimeRouter) connectionExperimentalAPIDisabled(connectionID string) b
 	connectionID = normalizeConnectionID(connectionID)
 	r.clientInfoMu.RLock()
 	defer r.clientInfoMu.RUnlock()
-	enabled, ok := r.experimentalAPI[connectionID]
-	return ok && !enabled
+	policy, ok := r.deliveryPolicies[connectionID]
+	return ok && !policy.experimentalAPI
 }
 
 func (r *RuntimeRouter) connectionExperimentalAPI(connectionID string) *bool {
@@ -3801,10 +3841,11 @@ func (r *RuntimeRouter) connectionExperimentalAPI(connectionID string) *bool {
 	connectionID = normalizeConnectionID(connectionID)
 	r.clientInfoMu.RLock()
 	defer r.clientInfoMu.RUnlock()
-	enabled, ok := r.experimentalAPI[connectionID]
+	policy, ok := r.deliveryPolicies[connectionID]
 	if !ok {
 		return nil
 	}
+	enabled := policy.experimentalAPI
 	return &enabled
 }
 
@@ -3917,11 +3958,11 @@ func (r *RuntimeRouter) notificationMethodOptedOut(method NotificationMethod) bo
 	}
 	r.clientInfoMu.RLock()
 	defer r.clientInfoMu.RUnlock()
-	if len(r.notificationOptOut) == 0 {
+	if len(r.deliveryPolicies) == 0 {
 		return false
 	}
-	for _, methods := range r.notificationOptOut {
-		if _, ok := methods[method]; !ok {
+	for _, policy := range r.deliveryPolicies {
+		if !policy.optsOut(method) {
 			return false
 		}
 	}
@@ -3935,12 +3976,7 @@ func (r *RuntimeRouter) connectionNotificationMethodOptedOut(connectionID string
 	connectionID = normalizeConnectionID(connectionID)
 	r.clientInfoMu.RLock()
 	defer r.clientInfoMu.RUnlock()
-	methods := r.notificationOptOut[connectionID]
-	if len(methods) == 0 {
-		return false
-	}
-	_, ok := methods[method]
-	return ok
+	return r.deliveryPolicies[connectionID].optsOut(method)
 }
 
 func (r *RuntimeRouter) rejectUninitializedConnection(request *Request) error {
@@ -9545,8 +9581,7 @@ func (r *RuntimeRouter) handleInitialize(request *Request) (*InitializeResponse,
 	if !r.rememberConnectionClientInfo(connectionID, params.ClientInfo) {
 		return nil, jsonRPCInvalidRequest("Already initialized")
 	}
-	r.rememberConnectionNotificationOptOut(connectionID, params.Capabilities)
-	r.rememberConnectionExperimentalAPI(connectionID, params.Capabilities)
+	r.rememberConnectionDeliveryPolicy(connectionID, params.Capabilities)
 	r.rememberConnectionRequestAttestation(connectionID, params.Capabilities)
 	r.rememberConnectionMCPOpenAIForm(connectionID, params.Capabilities)
 	r.rememberConnectionMCPStandardFormInput(connectionID, params.Capabilities)
@@ -9569,10 +9604,13 @@ func (r *RuntimeRouter) handleInitialize(request *Request) (*InitializeResponse,
 	r.registerDesktopUninstallOwnership(params.ClientInfo)
 	userAgent := InitializeUserAgent(params.ClientInfo)
 	response := NewInitializeResponse(codexHome, userAgent)
+	// Rust finish_json_initialize queues the startup config warnings for the
+	// joining connection before broadcasts open (#65738), so they stay targeted
+	// rather than depending on broadcast eligibility.
 	warnings := r.configWarningsForInitialize()
 	for i := range warnings {
 		warning := warnings[i]
-		r.notify(NotificationConfigWarning, &warning)
+		r.emitDeferredNotification(connectionID, NotificationConfigWarning, &warning)
 	}
 	return response, nil
 }

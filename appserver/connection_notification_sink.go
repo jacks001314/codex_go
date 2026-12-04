@@ -5,6 +5,12 @@ type connectionNotificationSink struct {
 	send         func(*Notification)
 }
 
+// broadcastConnectionID exposes the wrapped connection so the router can apply
+// that connection's broadcast eligibility (Rust #65738).
+func (s connectionNotificationSink) broadcastConnectionID() string {
+	return s.connectionID
+}
+
 func (s connectionNotificationSink) Notify(notification *Notification) {
 	if s.send != nil {
 		s.send(notification)

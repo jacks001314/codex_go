@@ -53,7 +53,7 @@ func TestServerDiagnosticsRequiresExperimentalAPI(t *testing.T) {
 	if !experimentalAPIMethod(MethodServerDiagnostics) {
 		t.Fatal("MethodServerDiagnostics should be an experimental method")
 	}
-	router.rememberConnectionExperimentalAPI("conn-1", nil)
+	router.rememberConnectionDeliveryPolicy("conn-1", nil)
 	if !router.connectionExperimentalAPIDisabled("conn-1") {
 		t.Fatal("connection without experimentalApi should be disabled")
 	}

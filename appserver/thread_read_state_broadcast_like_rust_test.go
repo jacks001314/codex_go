@@ -45,15 +45,14 @@ func TestThreadReadStateChangedReachesUnsubscribedExperimentalClientsLikeRust(t 
 	for _, connectionID := range []string{"conn-writer", "conn-observer", "conn-stable", "conn-opted-out"} {
 		router.rememberConnectionClientInfo(connectionID, ClientInfo{Name: connectionID, Version: "1"})
 	}
-	router.rememberConnectionExperimentalAPI("conn-writer", &InitializeCapabilities{ExperimentalAPI: true})
-	router.rememberConnectionExperimentalAPI("conn-observer", &InitializeCapabilities{ExperimentalAPI: true})
-	router.rememberConnectionExperimentalAPI("conn-stable", &InitializeCapabilities{})
+	router.rememberConnectionDeliveryPolicy("conn-writer", &InitializeCapabilities{ExperimentalAPI: true})
+	router.rememberConnectionDeliveryPolicy("conn-observer", &InitializeCapabilities{ExperimentalAPI: true})
+	router.rememberConnectionDeliveryPolicy("conn-stable", &InitializeCapabilities{})
 	optedOut := &InitializeCapabilities{
 		ExperimentalAPI:           true,
 		OptOutNotificationMethods: []string{string(NotificationThreadReadStateChanged)},
 	}
-	router.rememberConnectionExperimentalAPI("conn-opted-out", optedOut)
-	router.rememberConnectionNotificationOptOut("conn-opted-out", optedOut)
+	router.rememberConnectionDeliveryPolicy("conn-opted-out", optedOut)
 
 	state := ThreadReadState{
 		FirstUnread: &ThreadUnreadPosition{Type: "turn", TurnID: "turn-1"},

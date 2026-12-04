@@ -65,7 +65,7 @@ func TestRolloutCompressRequiresExperimentalCapability(t *testing.T) {
 		Agent:        newRecordingRuntimeAgent("ok"),
 		ThreadStatus: NewThreadStatusManager(),
 	})
-	router.rememberConnectionExperimentalAPI("conn-1", nil)
+	router.rememberConnectionDeliveryPolicy("conn-1", nil)
 	if reason := experimentalAPIReasonForRequest(&Request{Method: MethodRolloutCompress}); reason != string(MethodRolloutCompress) {
 		t.Fatalf("experimental reason = %q, want %q", reason, MethodRolloutCompress)
 	}

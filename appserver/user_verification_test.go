@@ -80,9 +80,7 @@ func TestRuntimeRouterUserVerificationVerifyValidation(t *testing.T) {
 
 func TestUserVerificationMethodsRequireExperimentalAPICapability(t *testing.T) {
 	router := NewRuntimeRouter(RuntimeServices{})
-	router.clientInfoMu.Lock()
-	router.experimentalAPI[defaultRequestConnectionID] = false
-	router.clientInfoMu.Unlock()
+	router.rememberConnectionDeliveryPolicy(defaultRequestConnectionID, &InitializeCapabilities{})
 
 	response := router.Handle(requestWithParams(t, IntID(1), MethodUserVerificationStatus, UserVerificationStatusParams{}))
 	if response.Error == nil || response.Error.Code != JSONRPCInvalidRequestErrorCode ||

@@ -70,13 +70,13 @@ func TestThreadSampleInheritsHistoryAndDoesNotMutateSource(t *testing.T) {
 	if err := router.threads.RetainLiveThread(store, record); err != nil {
 		t.Fatal(err)
 	}
-	router.experimentalAPI = map[string]bool{"conn-1": true}
+	router.rememberConnectionDeliveryPolicy("conn-1", &InitializeCapabilities{ExperimentalAPI: true})
 	initializeThreadSampleConnection(t, router, "conn-1")
 	before, err := store.Load("thread-sample-source")
 	if err != nil {
 		t.Fatal(err)
 	}
-	router.experimentalAPI = map[string]bool{"conn-1": true}
+	router.rememberConnectionDeliveryPolicy("conn-1", &InitializeCapabilities{ExperimentalAPI: true})
 
 	response := router.Handle(&Request{
 		JSONRPC:      "2.0",
@@ -216,7 +216,7 @@ func TestThreadSampleRejectsPromptAndStaleTurnLikeRust(t *testing.T) {
 	if err := router.threads.RetainLiveThread(store, record); err != nil {
 		t.Fatal(err)
 	}
-	router.experimentalAPI = map[string]bool{"conn-1": true}
+	router.rememberConnectionDeliveryPolicy("conn-1", &InitializeCapabilities{ExperimentalAPI: true})
 	initializeThreadSampleConnection(t, router, "conn-1")
 	for name, params := range map[string]ThreadSampleParams{
 		"empty prompt": {ThreadID: string(record.ID), ExpectedTurnID: "turn-latest", Prompt: "   "},
@@ -369,7 +369,7 @@ func TestThreadSampleThreadSourceAndResponsesMetadataLikeRust(t *testing.T) {
 	if err := router.threads.RetainLiveThread(store, record); err != nil {
 		t.Fatal(err)
 	}
-	router.experimentalAPI = map[string]bool{"conn-1": true}
+	router.rememberConnectionDeliveryPolicy("conn-1", &InitializeCapabilities{ExperimentalAPI: true})
 	initializeThreadSampleConnection(t, router, "conn-1")
 
 	threadSource := "composer_predictions"

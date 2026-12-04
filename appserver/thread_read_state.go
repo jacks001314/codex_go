@@ -197,7 +197,7 @@ func (r *RuntimeRouter) experimentalConnectionIDs() ([]string, bool) {
 	defer r.clientInfoMu.RUnlock()
 	connections := make([]string, 0, len(r.clientInfo))
 	for connectionID := range r.clientInfo {
-		if r.experimentalAPI[connectionID] {
+		if policy := r.deliveryPolicies[connectionID]; policy != nil && policy.experimentalAPI {
 			connections = append(connections, connectionID)
 		}
 	}
