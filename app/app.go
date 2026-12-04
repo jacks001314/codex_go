@@ -143,6 +143,20 @@ func RunWithOptions(ctx context.Context, args []string, stdin io.Reader, stdout,
 	if err := validateCommandOverrides(parsed); err != nil {
 		return err
 	}
+	// Rust #65578 replaces the dispatch-time legacy-key check with an override
+	// capture: the launch's explicit `-c`/`--config` entries are resolved against
+	// the frozen schema before dedicated flags expand into configuration
+	// entries, so the keys the launch reports are the caller's own and an
+	// unknown key fails the launch. `app-server` validates its overrides during
+	// its own startup instead.
+	if parsed.Command != cli.CommandAppServer {
+		if _, err := config.CaptureOverrideUsage(parsed.Root.ConfigOverrides); err != nil {
+			return fmt.Errorf("%s", err)
+		}
+	}
+	// The bounded command tag rides along with the root for the TUI's launch
+	// telemetry.
+	parsed.Root.LaunchCommand = launchCommandTag(parsed)
 	switch parsed.Command {
 	case cli.CommandLogin:
 		login := parsed.Login

@@ -123,6 +123,12 @@ type SharedOptions struct {
 
 type RootOptions struct {
 	ConfigOverrides []string
+	// LaunchCommand is the bounded command tag the override-usage counters
+	// report (Rust #65578's startup command match). The CLI bootstrap sets it
+	// once from the parsed command; it is never a flag and never parsed from
+	// argv.
+	LaunchCommand string `json:"-"`
+
 	EnableFeatures  []string
 	DisableFeatures []string
 	Remote          string

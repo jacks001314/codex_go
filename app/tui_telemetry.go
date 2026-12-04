@@ -124,6 +124,15 @@ func startInteractiveTUITelemetry(root *cli.RootOptions, selectionReason string,
 	tags["multiplexer"] = codextui.TerminalMultiplexerTag(terminalInfo)
 	// Pass a copy: the context below drops the size buckets from the same map.
 	sink.Counter(codextui.TUIStartMetric, 1, cloneTUITelemetryTags(tags))
+	// Rust #65578: the launch also records which legacy `-c`/`--config` keys the
+	// caller passed, and whether those overrides alone kept the shared server
+	// away from an embedded launch.
+	captureLaunchOverrideUsage(root).Record(
+		telemetry.analyticsEnabled,
+		launchCommandForRoot(root),
+		newDaemonEligibility(root, loaded).overrideLabel(appServerMode),
+		func(name string, tags map[string]string) { sink.Counter(name, 1, tags) },
+	)
 	// Rust #46879: count launches that reach final config resolution by their
 	// configured fullscreen transcript preference, regardless of screen policy.
 	// The launch counter only reaches the global client, so it stays quiet when

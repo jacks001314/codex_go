@@ -75,9 +75,26 @@ var daemonAllowedFeatureKeys = map[string]bool{
 // background server, or "" when reuse is allowed (Rust
 // daemon_startup::exclusion).
 func daemonStartupExclusion(root *cli.RootOptions, agentsOverview bool) string {
+	return daemonStartupExclusionForOverrides(root, daemonRawLaunchOverrides(root), agentsOverview)
+}
+
+// daemonStartupExclusionForOverrides is daemonStartupExclusion with the
+// configuration branch evaluated against an explicit override list. A launch
+// re-runs it after dropping its own `-c`/`--config` entries to learn whether
+// those entries alone kept the shared server away (Rust #65578).
+func daemonStartupExclusionForOverrides(root *cli.RootOptions, raw []string, agentsOverview bool) string {
 	if root == nil {
 		return ""
 	}
+	if exclusion := daemonLaunchFlagExclusion(root, agentsOverview); exclusion != "" {
+		return exclusion
+	}
+	return daemonConfigExclusionForOverrides(root, raw)
+}
+
+// daemonLaunchFlagExclusion reports the exclusion reasons that read the launch's
+// flags rather than its configuration overrides.
+func daemonLaunchFlagExclusion(root *cli.RootOptions, agentsOverview bool) string {
 	if root.Shared.NoDaemon {
 		return "--no-daemon"
 	}
@@ -96,7 +113,7 @@ func daemonStartupExclusion(root *cli.RootOptions, agentsOverview bool) string {
 	if strings.TrimSpace(root.Shared.Profile) != "" {
 		return "--profile"
 	}
-	return daemonConfigExclusion(root)
+	return ""
 }
 
 // daemonConfigExclusion mirrors Rust daemon_startup::config_exclusion: the
@@ -104,7 +121,13 @@ func daemonStartupExclusion(root *cli.RootOptions, agentsOverview bool) string {
 // Go's interactive path has no configuration-loader overrides, so that Rust
 // input has no Go counterpart.
 func daemonConfigExclusion(root *cli.RootOptions) string {
-	if !daemonOverridesAreReplayable(daemonLaunchOverrides(root)) {
+	return daemonConfigExclusionForOverrides(root, daemonRawLaunchOverrides(root))
+}
+
+// daemonConfigExclusionForOverrides is daemonConfigExclusion over an explicit
+// raw override list.
+func daemonConfigExclusionForOverrides(root *cli.RootOptions, raw []string) string {
+	if !daemonOverridesAreReplayable(daemonParseLaunchOverrides(raw)) {
 		return daemonConfigOverrideExclusion
 	}
 	if root.StrictConfig {
@@ -114,6 +137,16 @@ func daemonConfigExclusion(root *cli.RootOptions) string {
 		return "--dangerously-bypass-hook-trust"
 	}
 	return ""
+}
+
+// daemonParseLaunchOverrides parses a raw override list; an unparseable override
+// cannot be replayed by the server.
+func daemonParseLaunchOverrides(raw []string) []config.Override {
+	overrides, err := config.ParseOverrides(raw)
+	if err != nil {
+		return []config.Override{{Path: "", Value: nil}}
+	}
+	return overrides
 }
 
 // daemonConfigOverrideExclusion is Rust's config-exclusion reason for launch
@@ -176,12 +209,7 @@ func daemonRawLaunchOverridesWithoutSearch(root *cli.RootOptions) []string {
 
 // daemonLaunchOverrides parses the launch's configuration overrides.
 func daemonLaunchOverrides(root *cli.RootOptions) []config.Override {
-	overrides, err := config.ParseOverrides(daemonRawLaunchOverrides(root))
-	if err != nil {
-		// An unparseable override cannot be replayed by the server.
-		return []config.Override{{Path: "", Value: nil}}
-	}
-	return overrides
+	return daemonParseLaunchOverrides(daemonRawLaunchOverrides(root))
 }
 
 // daemonOverridesAreReplayable mirrors Rust's replayability predicate: only the

@@ -53,9 +53,58 @@ func (r *Runner) configureOtelProvider(cfg *config.Config, req *Request) {
 	r.otelOriginator = execAgentOriginator(req)
 	r.otelToolResultLimits = cfg.Otel().ToolResult
 	r.otelAuthEnv = execAuthEnvTelemetry(cfg)
+	// Rust #65578: the launch records the caller's explicit `-c`/`--config`
+	// usage once the provider's metrics client exists. The exec family reports
+	// its own subcommand instead of a daemon classification.
+	recordExecOverrideUsage(cfg, req, provider.Metrics())
 	// Rust's exec records the process-start counter with the "codex_exec"
 	// originator.
 	telemetry.RecordProcessStartOnce(provider.Metrics(), "codex_exec")
+}
+
+// recordExecOverrideUsage mirrors Rust's exec override-usage observation: one
+// launch counter and one counter per distinct canonical key, honoring the
+// analytics opt-out. The reported entries are the caller's own `-c`/`--config`
+// values from both the root and exec scopes; dedicated flags that expand into
+// configuration entries are never counted.
+func recordExecOverrideUsage(cfg *config.Config, req *Request, sink *telemetry.MetricsClient) {
+	if sink == nil {
+		return
+	}
+	var raw []string
+	if req != nil {
+		raw = append(raw, req.Root.ConfigOverrides...)
+		raw = append(raw, req.Exec.ConfigOverrides...)
+	}
+	usage, err := config.CaptureOverrideUsage(raw)
+	if err != nil {
+		return
+	}
+	var analyticsEnabled *bool
+	if cfg != nil {
+		analyticsEnabled = cfg.AnalyticsEnabledValue()
+	}
+	usage.Record(analyticsEnabled, execOverrideCommandTag(req), "none", func(name string, tags map[string]string) {
+		sink.Counter(name, 1, tags)
+	})
+}
+
+// execOverrideCommandTag is Rust's exec command match: the plain exec run, its
+// resume and fork subcommands, and the separate review command.
+func execOverrideCommandTag(req *Request) string {
+	if req == nil {
+		return "exec"
+	}
+	switch req.Exec.Subcommand {
+	case "resume":
+		return "exec_resume"
+	case "fork":
+		return "exec_fork"
+	case "review":
+		return "review"
+	default:
+		return "exec"
+	}
 }
 
 // execAuthEnvTelemetry mirrors codex-login's collect_auth_env_telemetry for the

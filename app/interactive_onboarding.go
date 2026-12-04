@@ -81,6 +81,37 @@ func runInteractiveAuthOnboarding(ctx context.Context, root *cli.RootOptions, st
 	return result.ShouldExit, nil
 }
 
+// setupWizardPossible mirrors Rust startup_orchestration's wizard probe
+// (Rust #65578): a provider that still requires OpenAI auth, on the openai
+// provider, with a provider setup wizard enabled would show the wizard to a
+// logged-out launch, so the daemon's launch eligibility cannot be decided from
+// configuration alone.
+func setupWizardPossible(loaded *config.Config) bool {
+	if loaded == nil {
+		return false
+	}
+	providerID := strings.TrimSpace(interactiveStringFromConfig(loaded.Values, "model_provider"))
+	provider, err := modelpkg.ProviderForConfigID(
+		loaded.Values,
+		providerID,
+		interactiveStringFromConfig(loaded.Values, "openai_base_url"),
+	)
+	if err != nil || !provider.RequiresOpenAIAuth {
+		return false
+	}
+	// Rust's should_show_provider_setup_wizard keeps both wizards on the
+	// embedded openai provider; a custom provider stays excluded.
+	effectiveProviderID := providerID
+	if effectiveProviderID == "" {
+		effectiveProviderID = modelpkg.OpenAIProviderID
+	}
+	if effectiveProviderID != modelpkg.OpenAIProviderID {
+		return false
+	}
+	settings := loaded.FeatureSettings()
+	return features.Enabled(settings, "gcp_setup_wizard") || features.Enabled(settings, "gateway_setup_wizard")
+}
+
 // gcpSetupWizardRequestedThisLaunch records that the GCP setup wizard will run.
 // Rust #59068 keeps that wizard on the embedded server while the Bedrock wizard
 // may use the local daemon.
