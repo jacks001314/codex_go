@@ -27,13 +27,16 @@ type MCPElicitationRequest struct {
 	Mode string `json:"-"`
 	// Title / Description / Challenge carry an `openai/userVerification`
 	// elicitation's fields (Rust's Elicitation::UserVerification).
-	Title         string          `json:"title,omitempty"`
-	Description   string          `json:"description,omitempty"`
-	Challenge     string          `json:"challenge,omitempty"`
-	URL           string          `json:"url,omitempty"`
-	ElicitationID string          `json:"elicitationId,omitempty"`
-	Meta          any             `json:"_meta,omitempty"`
-	Params        json.RawMessage `json:"params,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Description   string `json:"description,omitempty"`
+	Challenge     string `json:"challenge,omitempty"`
+	URL           string `json:"url,omitempty"`
+	ElicitationID string `json:"elicitationId,omitempty"`
+	Meta          any    `json:"_meta,omitempty"`
+	// Traceparent carries the callback's W3C parent when its `_meta` named one.
+	// Rust #65254 keeps it out of the approval payload and off every user prompt,
+	// so it is never marshalled with the request.
+	Traceparent string `json:"-"`
 }
 
 type MCPElicitationResponse struct {
@@ -67,6 +70,9 @@ func mcpElicitationResult(ctx context.Context, serverName string, handler MCPEli
 		return &MCPElicitationResponse{Action: MCPElicitationActionCancel}
 	}
 	request.ThreadID, request.TurnID = mcpElicitationContextFromContext(ctx)
+	// Rust #65254: strip the transport tracing fields before the metadata reaches
+	// approval handling or a user prompt, and keep the parent for verification.
+	request.Traceparent = request.TakeTraceparent()
 	if handler == nil {
 		if userVerification {
 			return mcpUserVerificationCancel(UserVerificationReasonApprovalUnavailable)
@@ -97,12 +103,32 @@ func mcpElicitationResult(ctx context.Context, serverName string, handler MCPEli
 	return normalizeMCPElicitationResponse(response)
 }
 
+// TakeTraceparent removes `traceparent` and `tracestate` from the elicitation
+// metadata and returns the parent when it was a string (Rust #65254
+// `Elicitation::take_traceparent`). Every other metadata entry is preserved for
+// the form and URL prompts, and non-object metadata has no transport fields.
+func (r *MCPElicitationRequest) TakeTraceparent() string {
+	if r == nil {
+		return ""
+	}
+	meta, ok := r.Meta.(map[string]any)
+	if !ok {
+		return ""
+	}
+	delete(meta, "tracestate")
+	parent, ok := meta["traceparent"].(string)
+	delete(meta, "traceparent")
+	if !ok {
+		return ""
+	}
+	return parent
+}
+
 func parseMCPElicitationRequest(serverName string, method string, id json.RawMessage, params json.RawMessage) *MCPElicitationRequest {
 	request := &MCPElicitationRequest{
 		ServerName: strings.TrimSpace(serverName),
 		Method:     strings.TrimSpace(method),
 		ID:         append(json.RawMessage(nil), id...),
-		Params:     append(json.RawMessage(nil), params...),
 	}
 	var raw map[string]any
 	if len(params) == 0 || json.Unmarshal(params, &raw) != nil {

@@ -89,6 +89,21 @@ func (r *RuntimeRouter) takeMCPToolCallSpan(threadID string, turnID string, call
 	return span
 }
 
+// mcpToolCallSpanLink reports the captured span of a call that is still in
+// flight, so a nested elicitation can verify the callback it was raised from
+// (Rust #65254 captures the invocation span into the approval context). The
+// span stays owned by the call and is only read here.
+func (r *RuntimeRouter) mcpToolCallSpanLink(threadID string, turnID string, callID string) (telemetry.SpanLink, bool) {
+	if r == nil {
+		return telemetry.SpanLink{}, false
+	}
+	key := mcpToolCallSpanKey{threadID: strings.TrimSpace(threadID), turnID: strings.TrimSpace(turnID), callID: strings.TrimSpace(callID)}
+	r.mcpCallSpansMu.Lock()
+	span := r.mcpCallSpans[key]
+	r.mcpCallSpansMu.Unlock()
+	return telemetry.CaptureSpanLink(span)
+}
+
 // endMCPToolCallSpansForTurn closes the spans a turn left open (a call that never
 // reported completion), so their telemetry is still exported.
 func (r *RuntimeRouter) endMCPToolCallSpansForTurn(threadID string, turnID string) {

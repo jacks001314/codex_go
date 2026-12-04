@@ -18198,6 +18198,7 @@ func (r *RuntimeRouter) configureMCPService(service *mcp.MCPService) {
 			r.invalidateTurnCriticalPath(threadID, turnID, turn.CriticalPathReasonUnattributedUserWait)
 		},
 		userVerificationConnection: r.userVerificationConnection,
+		invocationSpan:             r.mcpToolCallSpanLink,
 	})
 	service.SetProgressHandler(&appserverMCPProgressHandler{notify: r.notify})
 	service.SetRootsProvider(mcp.MCPRootsProviderFunc(func(threadID string) []mcp.MCPRoot {

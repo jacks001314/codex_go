@@ -139,6 +139,28 @@ func guardianReviewOriginFromContext(ctx context.Context) *guardianReviewOrigin 
 
 type guardianRequireSynchronousReviewKey struct{}
 
+type guardianElicitationCallbackParentKey struct{}
+
+// withGuardianElicitationCallbackParent parents the review span to the MCP
+// callback that asked for it (Rust #65254). The parent is already verified
+// against the live invocation's span, so it only carries the callback's span id.
+func withGuardianElicitationCallbackParent(ctx context.Context, parent telemetry.TraceContext) context.Context {
+	if ctx == nil || parent.TraceID == "" || parent.SpanID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, guardianElicitationCallbackParentKey{}, parent)
+}
+
+// guardianElicitationCallbackParent reports the verified callback span the
+// review span should continue, if the elicitation carried one.
+func guardianElicitationCallbackParent(ctx context.Context) (telemetry.TraceContext, bool) {
+	if ctx == nil {
+		return telemetry.TraceContext{}, false
+	}
+	parent, ok := ctx.Value(guardianElicitationCallbackParentKey{}).(telemetry.TraceContext)
+	return parent, ok
+}
+
 // withGuardianRequireSynchronousReview forces a full review even when a serving
 // assessment is retained for the call (Rust #64810). A PreToolUse hook rewrite
 // keeps the call id, so any score for that id describes the original action;
@@ -1578,6 +1600,11 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 				"tool_call_id": strings.TrimSpace(targetItemID),
 			})
 			if span != nil {
+				// Rust #65254: continue the verified MCP callback span when the review was
+				// requested by an elicitation rather than by the step's own sampling work.
+				if parent, ok := guardianElicitationCallbackParent(ctx); ok {
+					span.SetParentContext(parent)
+				}
 				defer span.End()
 			}
 		}

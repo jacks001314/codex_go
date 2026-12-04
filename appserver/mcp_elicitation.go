@@ -12,6 +12,7 @@ import (
 	"codex_go/mcp"
 	"codex_go/sandbox"
 	"codex_go/state"
+	"codex_go/telemetry"
 )
 
 type appserverMCPElicitationHandler struct {
@@ -29,6 +30,10 @@ type appserverMCPElicitationHandler struct {
 	// activated at initialize. Verification requests never broadcast to other
 	// clients (Rust #44613).
 	userVerificationConnection func() string
+	// invocationSpan reports the span of a live tool invocation so a nested
+	// elicitation can parent its review to the callback that asked for it
+	// (Rust #65254).
+	invocationSpan func(threadID, turnID, callID string) (telemetry.SpanLink, bool)
 }
 
 // EnableFullAccessFormInput turns on surfacing non-approval MCP forms in
@@ -167,6 +172,16 @@ func (h *appserverMCPElicitationHandler) HandleMCPElicitation(ctx context.Contex
 						PermissionEvidenceOnly: true,
 						MCPOwnerPermissions:    true,
 					})
+				}
+				// Rust #65254: a nested elicitation raised by a node_repl-backed connector
+				// continues the invocation's trace, but only the callback's own span id is
+				// trusted once its traceparent checks out against that invocation.
+				if liveComputerUse && h.invocationSpan != nil {
+					if link, ok := h.invocationSpan(liveInvocation.ThreadID, liveInvocation.TurnID, originatingCallID); ok {
+						if parent, ok := link.VerifiedCallbackParent(request.Traceparent); ok {
+							reviewCtx = withGuardianElicitationCallbackParent(reviewCtx, parent)
+						}
+					}
 				}
 			}
 			// Rust #64810: an elicitation without a live approval context has no
