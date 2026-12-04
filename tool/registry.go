@@ -173,6 +173,10 @@ type Invocation struct {
 	// hooks report the step's model and permission mode rather than the turn's
 	// initial ones. It is set per invocation and never serialized.
 	StepAttribution *StepAttribution
+	// NativeRealtimeOrigin is the input origin frozen by the sampling step that
+	// issued this call (Rust #65370 `StepContext::native_realtime_origin`). It is
+	// in-memory only and never serialized; the zero value is ambiguous.
+	NativeRealtimeOrigin NativeRealtimeOrigin `json:"-"`
 }
 
 // StepAttribution is the captured execution metadata of one sampling step.

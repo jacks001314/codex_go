@@ -11150,11 +11150,15 @@ func (r *RuntimeRouter) handleTurnSteer(request *Request) (*turn.TurnSteerRespon
 			// it instead of falling back to the turn-start entries.
 			r.rememberTurnSteerMetadata(params.ThreadID, params.ExpectedTurnID, steerMetadata)
 		}
+		// Rust #65370: an accepted steer carries its own attribution, so a handoff
+		// from an attested media call names it while typed input stays typed.
+		origin := turn.AcceptedSteerOrigin(params.RealtimeHandoffProvenance)
 		if err := r.requireSteerMailbox().Enqueue(&turn.SteerEnqueueParams{
 			ThreadID:       params.ThreadID,
 			TurnID:         params.ExpectedTurnID,
 			InputItems:     inputItems,
 			ClientMetadata: steerMetadata,
+			Origin:         &origin,
 		}); err != nil {
 			return nil, err
 		}

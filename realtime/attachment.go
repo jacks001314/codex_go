@@ -29,6 +29,11 @@ type AttachmentOptions struct {
 	// (Rust #62114). The model provider is the default; external headers suit a
 	// trusted host observing a call it authenticated itself.
 	ExistingCallAuth ExistingCallAuth
+	// AttestRealtimeOrigin lets a trusted host attest the media connection it
+	// attached, so tool lifecycle hooks can attribute a call to that voice
+	// conversation (Rust #65370). It only applies to an existing call the host
+	// joined with its own sideband URL and is never derived from client input.
+	AttestRealtimeOrigin bool
 }
 
 // ExistingCallAuth selects the credential an attached existing call uses.

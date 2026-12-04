@@ -511,6 +511,12 @@ func (r *RuntimeRouter) realtimeStartOptions(params *realtime.StartParams) (*rea
 	}
 
 	instructions := r.realtimeInstructions(cfg, record, params)
+	// Rust #65370: only a host that attests the media connection makes its tool
+	// calls attributable to a voice conversation.
+	var attachment *realtime.AttachmentOptions
+	if params.AttestRealtimeOrigin {
+		attachment = &realtime.AttachmentOptions{AttestRealtimeOrigin: true}
+	}
 	return &realtime.StartOptions{
 		Backend:        backend,
 		DefaultModel:   stringConfigValue(cfg, "experimental_realtime_ws_model"),
@@ -518,6 +524,7 @@ func (r *RuntimeRouter) realtimeStartOptions(params *realtime.StartParams) (*rea
 		DefaultVoice:   "",
 		SessionMode:    realtimeSessionModeFromConfig(cfg),
 		Instructions:   &instructions,
+		Attachment:     attachment,
 	}, nil
 }
 
@@ -1073,7 +1080,9 @@ func (r *RuntimeRouter) recordRealtimeTranscriptTail(threadID string, event real
 	if text == "" {
 		return
 	}
-	_, _ = r.recordRealtimeTranscriptMessage(threadID, text, realtimeTranscriptTailKind, "transcript_tail_flush", event.RealtimeSessionID, nil)
+	if _, err := r.recordRealtimeTranscriptMessage(threadID, text, realtimeTranscriptTailKind, "transcript_tail_flush", event.RealtimeSessionID, nil); err == nil {
+		r.recordRealtimeTranscriptOrigin(threadID, event.RealtimeSessionID, nil)
+	}
 }
 
 // realtimeTranscriptRecord is one built, not yet appended transcript message.
@@ -1209,6 +1218,18 @@ func (r *RuntimeRouter) sealRealtimeTranscriptChunk(threadID string, text string
 		r.reportRealtimeHistoryRecoveryRequired(threadID)
 		return err
 	}
+	if err := r.appendSealedRealtimeTranscriptRecord(threadID, record); err != nil {
+		r.reportRealtimeHistoryRecoveryRequired(threadID)
+		return err
+	}
+	r.recordRealtimeTranscriptOrigin(threadID, sessionID, sourceEventIDs)
+	return nil
+}
+
+// appendSealedRealtimeTranscriptRecord appends one sealed chunk, confirming an
+// uncertain write and retrying the same identity once so the input is never
+// saved twice (Rust #62288).
+func (r *RuntimeRouter) appendSealedRealtimeTranscriptRecord(threadID string, record realtimeTranscriptRecord) error {
 	_, firstErr := r.appendRealtimeTranscriptRecord(threadID, record)
 	if firstErr == nil {
 		return nil
@@ -1224,8 +1245,26 @@ func (r *RuntimeRouter) sealRealtimeTranscriptChunk(threadID string, text string
 	if r.realtimeTranscriptRecordPersisted(threadID, record.item.ID) {
 		return nil
 	}
-	r.reportRealtimeHistoryRecoveryRequired(threadID)
 	return firstErr
+}
+
+// recordRealtimeTranscriptOrigin attributes transcript input to the turn that
+// owns the thread (Rust #65370). Transcript-only input never authorizes a tool,
+// so without a matching host-attested media call the turn's attribution becomes
+// ambiguous instead of inheriting an earlier origin.
+func (r *RuntimeRouter) recordRealtimeTranscriptOrigin(threadID string, sessionID string, sourceEventIDs []string) {
+	if r == nil || r.threads == nil {
+		return
+	}
+	active := r.threads.ActiveTurn(threadID)
+	if active == nil || active.Runtime == nil {
+		return
+	}
+	mediaCallID := ""
+	if r.services.Realtime != nil {
+		mediaCallID = r.requireRealtime().AttestedTranscriptMediaCallID(strings.TrimSpace(threadID), sessionID, sourceEventIDs)
+	}
+	active.Runtime.RecordTranscriptInputOrigin(mediaCallID)
 }
 
 // prepareRealtimeRecordedEntries prefixes durable speech restored at reconnect
@@ -1336,7 +1375,7 @@ func (r *RuntimeRouter) realtimeHandoffProvenance(threadID string, event realtim
 	if sources == nil {
 		sources = []string{}
 	}
-	return map[string]any{
+	provenance := map[string]any{
 		"event_id":            eventID,
 		"realtime_session_id": sessionID,
 		"observed_at_ms":      now.UnixMilli(),
@@ -1344,6 +1383,21 @@ func (r *RuntimeRouter) realtimeHandoffProvenance(threadID string, event realtim
 		"mode":                string(mode),
 		"source_event_ids":    sources,
 	}
+	// Rust #65370: an attested handoff names its media connection so the receiving
+	// turn can attribute the tool calls it issues.
+	if mediaCallID := r.realtimeAttestedMediaCallID(threadID); mediaCallID != "" {
+		provenance["media_call_id"] = mediaCallID
+	}
+	return provenance
+}
+
+// realtimeAttestedMediaCallID reports the media connection the host attested for
+// the thread's live realtime conversation, or empty when it did not.
+func (r *RuntimeRouter) realtimeAttestedMediaCallID(threadID string) string {
+	if r == nil || r.services.Realtime == nil {
+		return ""
+	}
+	return r.requireRealtime().AttestedMediaCall(strings.TrimSpace(threadID)).MediaCallID
 }
 
 // realtimeTranscriptTailText renders the tail entries as the plain transcript

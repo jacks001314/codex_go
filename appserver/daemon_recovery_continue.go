@@ -50,7 +50,7 @@ import (
 const (
 	// daemonRecoveryTurnTrigger mirrors Rust's `turn_trigger` for a recovered
 	// turn (daemon_continuation.rs:94).
-	daemonRecoveryTurnTrigger = "daemon_recovery"
+	daemonRecoveryTurnTrigger = turn.RecoveryTurnTrigger
 	// daemonRecoveryContinuationBody is the hidden context Rust injects into the
 	// model input before continuing the unfinished work (daemon_continuation.rs:90).
 	daemonRecoveryContinuationBody = "The server restarted and interrupted the previous turn. Continue the unfinished work from the saved conversation. Check the current state before repeating actions that may already have completed."

@@ -29,7 +29,11 @@ type ToolDispatcherOptions struct {
 	ThreadID                    string
 	TurnID                      string
 	ExecutedToolCalls           *ExecutedToolCallRecorder
-	ToolMode                    string
+	// OriginTracker receives the turn-wide input attribution. When nil the
+	// dispatcher owns a private tracker, so directly built dispatchers still
+	// accumulate attribution (Rust #65370).
+	OriginTracker *inputOriginTracker
+	ToolMode      string
 	// InjectResponseItems queues a response item as pending input for the
 	// running turn (Rust `Session::inject_if_running`). A yielded Code Mode cell
 	// outlives the exec call that started it, so a later notification is
@@ -232,7 +236,14 @@ type ToolDispatcher struct {
 	// stepAttribution is the settings captured for the current sampling step
 	// (Rust #45248). The agent loop writes it before that step's tool batch
 	// starts and the batch only reads it, so parallel calls share one value.
-	stepAttribution             *tool.StepAttribution
+	stepAttribution *tool.StepAttribution
+	// originTracker is the turn-wide attribution. The agent loop updates it as
+	// input is admitted and freezes it into stepInputOrigin for each sampling
+	// attempt, so unrelated steers cannot retarget an issued tool (Rust #65370).
+	originTracker *inputOriginTracker
+	// stepInputOrigin is the attribution frozen with the history the current
+	// sampling attempt sends (Rust #65370 `SamplingInput::capture`).
+	stepInputOrigin             tool.NativeRealtimeOrigin
 	onToolOutputExternalContext func(ctx context.Context, invocation *tool.Invocation, output *tool.Output)
 	tracer                      SpanTracer
 	clockMu                     sync.Mutex
@@ -489,10 +500,15 @@ func NewToolDispatcher(options *ToolDispatcherOptions) *ToolDispatcher {
 	if now == nil {
 		now = time.Now
 	}
+	originTracker := options.OriginTracker
+	if originTracker == nil {
+		originTracker = &inputOriginTracker{}
+	}
 	return &ToolDispatcher{
 		router:                      options.Router,
 		hooks:                       options.Hooks,
 		now:                         now,
+		originTracker:               originTracker,
 		postToolInputItems:          options.PostToolInputItems,
 		onToolStarted:               options.OnToolStarted,
 		onToolCompleted:             options.OnToolCompleted,
@@ -819,6 +835,26 @@ func (d *ToolDispatcher) addInvocationContext(invocation *tool.Invocation) {
 	}
 	invocation.Truncation = d.truncation
 	invocation.StepAttribution = d.stepAttribution
+	invocation.NativeRealtimeOrigin = d.stepInputOrigin
+}
+
+// RecordInputOrigin merges one committed input into the turn's attribution.
+// Mixed sources collapse to ambiguous, matching Rust's `InputOrigin::record`.
+func (d *ToolDispatcher) RecordInputOrigin(origin inputOrigin) {
+	if d == nil {
+		return
+	}
+	d.originTracker.record(origin)
+}
+
+// FreezeInputOrigin ties the next tool batch to the attribution captured with
+// the history this sampling attempt sends, mirroring Rust's
+// `SamplingInput::capture`.
+func (d *ToolDispatcher) FreezeInputOrigin() {
+	if d == nil {
+		return
+	}
+	d.stepInputOrigin = d.originTracker.forTools()
 }
 
 func (d *ToolDispatcher) executeToolInvocations(ctx context.Context, invocations []*tool.Invocation) ([]ToolExecutionResult, error) {

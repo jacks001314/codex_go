@@ -164,17 +164,21 @@ type Runtime struct {
 	safeImageDecoder             bool
 	includeUsageAttribution      bool
 	dynamicToolMu                sync.Mutex
-	dynamicToolCaller            DynamicToolCaller
-	dynamicToolThreadID          string
-	dynamicToolTurnID            string
-	dynamicToolNames             map[string]tool.ToolName
-	dynamicToolStepRefresh       bool
-	multiAgentOverridesForModel  func(model string)
-	stepToolSurface              func(model string)
-	stepToolPlan                 func(model string) (*StepToolPlan, error)
-	stepToolPlanModel            string
-	dynamicToolCatalog           []DynamicToolSpec
-	invocationRegistry           *agent.InvocationRegistry
+	// originTrackerMu guards the lazily created turn-wide input attribution, which
+	// app-server transcript input can update while the turn runs (Rust #65370).
+	originTrackerMu             sync.Mutex
+	originTracker               *inputOriginTracker
+	dynamicToolCaller           DynamicToolCaller
+	dynamicToolThreadID         string
+	dynamicToolTurnID           string
+	dynamicToolNames            map[string]tool.ToolName
+	dynamicToolStepRefresh      bool
+	multiAgentOverridesForModel func(model string)
+	stepToolSurface             func(model string)
+	stepToolPlan                func(model string) (*StepToolPlan, error)
+	stepToolPlanModel           string
+	dynamicToolCatalog          []DynamicToolSpec
+	invocationRegistry          *agent.InvocationRegistry
 }
 
 // ExposesTool reports whether this turn's tool router advertises the named
@@ -610,6 +614,10 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 	loopRequest.Tools = MergeHostedTools(MergeHostedTools(loopRequest.Tools, r.hostedTools), request.HostedTools)
 	loopRequest.Tools = filterAllowedHostedTools(loopRequest.Tools, r.allowedTools)
 	loopRequest.InterruptOnCancel = r.interruptOnCancel
+	// Rust #65370: the turn's accepted input classifies the origin its tool calls
+	// report; later raw steers and transcript input update the same record.
+	originTracker := r.turnInputOrigin()
+	originTracker.reset(turnStartInputOrigin(request.TurnTrigger, request.RealtimeHandoffProvenance))
 	dispatcher = NewToolDispatcher(&ToolDispatcherOptions{
 		Router:                      r.router,
 		Hooks:                       r.hooks,
@@ -623,6 +631,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		ThreadID:                    request.ThreadID,
 		TurnID:                      request.TurnID,
 		ExecutedToolCalls:           executedToolCalls,
+		OriginTracker:               originTracker,
 		ToolMode:                    firstNonEmpty(r.router.ToolMode(), loopRequest.ToolMode),
 		InstantInterrupt:            r.instantInterrupt,
 		Truncation:                  r.truncationPolicy(loopRequest.Model),
@@ -858,6 +867,29 @@ func (r *Runtime) toolOutputExternalContextHandler(threadID string) func(ctx con
 	return func(ctx context.Context, invocation *tool.Invocation, output *tool.Output) {
 		r.onToolOutputExternalContext(ctx, threadID, invocation)
 	}
+}
+
+// turnInputOrigin returns the turn-wide input attribution, creating it on first
+// use. Rust keeps this record on the turn context so input committed between
+// model attempts reaches the next attempt (Rust #65370).
+func (r *Runtime) turnInputOrigin() *inputOriginTracker {
+	r.originTrackerMu.Lock()
+	defer r.originTrackerMu.Unlock()
+	if r.originTracker == nil {
+		r.originTracker = &inputOriginTracker{}
+	}
+	return r.originTracker
+}
+
+// RecordTranscriptInputOrigin records realtime transcript input committed while
+// the turn runs (Rust #65370). Transcript input alone never authorizes a tool: a
+// bare id still leaves the attribution ambiguous, and only a matching accepted
+// handoff names the media call.
+func (r *Runtime) RecordTranscriptInputOrigin(mediaCallID string) {
+	if r == nil {
+		return
+	}
+	r.turnInputOrigin().record(transcriptInputOrigin(tool.VoiceRealtimeOrigin(mediaCallID)))
 }
 
 func directModeVisibleSpecs(visibleSpecs []tool.Spec, codeModeSpecs []tool.Spec) []tool.Spec {

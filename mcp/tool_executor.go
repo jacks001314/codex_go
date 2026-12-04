@@ -880,10 +880,18 @@ func (e *ToolExecutor) PreToolUsePayload(invocation *tool.Invocation) (*tool.Pre
 	if invocation == nil || invocation.Payload.Kind != tool.PayloadFunction {
 		return nil, false
 	}
+	mcpTool := e.mcpToolContext()
+	if mcpTool != nil {
+		// Rust #65370: extensions see the invocation that issued the call and the
+		// input origin its sampling step froze.
+		origin := invocation.NativeRealtimeOrigin
+		mcpTool.InvocationID = invocation.CallID
+		mcpTool.NativeRealtimeOrigin = &origin
+	}
 	return &tool.PreToolUsePayload{
 		ToolName:  e.hookToolName(),
 		ToolInput: mcpHookToolInput(invocation.Payload.Arguments),
-		McpTool:   e.mcpToolContext(),
+		McpTool:   mcpTool,
 	}, true
 }
 

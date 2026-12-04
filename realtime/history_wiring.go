@@ -381,3 +381,35 @@ func (m *Manager) ActiveRealtimeSessionID(threadID string) string {
 	}
 	return m.historyFor(threadID).ActiveSessionID()
 }
+
+// AttestedMediaCall reports the media connection the host attested for the
+// thread's live realtime conversation (Rust #65370). A conversation that was
+// replaced, closed, or never attested reports the zero value, so attribution
+// stays ambiguous instead of borrowing another connection's identity.
+func (m *Manager) AttestedMediaCall(threadID string) AttestedMediaCall {
+	if m == nil {
+		return AttestedMediaCall{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.sessions[threadID]
+	if state == nil || state.ClosedAt != nil {
+		return AttestedMediaCall{}
+	}
+	return state.AttestedMediaCall
+}
+
+// AttestedTranscriptMediaCallID reports the media call id that may attribute
+// transcript input from logicalSessionID (Rust #65370 `live_media_call_id`).
+// Restored speech keeps its frame identity, so a reconnected transport's
+// attestation never covers it.
+func (m *Manager) AttestedTranscriptMediaCallID(threadID string, logicalSessionID string, sourceEventIDs []string) string {
+	if m == nil {
+		return ""
+	}
+	attested := m.AttestedMediaCall(threadID)
+	if attested.MediaCallID == "" {
+		return ""
+	}
+	return attested.MediaCallIDFor(logicalSessionID, sourceEventIDs, m.RealtimeRecoveredFrameIDs(threadID))
+}

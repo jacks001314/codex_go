@@ -340,6 +340,10 @@ type StartParams struct {
 	// Voice is retained as an internal compatibility field. The app-server wire
 	// protocol no longer accepts or emits it; ChatGPT account preferences own it.
 	Voice *Voice `json:"-"`
+	// AttestRealtimeOrigin is the host's opt-in for attributing tool calls to the
+	// media connection it attached (Rust #65370). Host-only: it never crosses the
+	// app-server wire.
+	AttestRealtimeOrigin bool `json:"-"`
 }
 
 // String implements fmt.Stringer with the same redaction contract as Rust's
@@ -1028,6 +1032,33 @@ type StartOptions struct {
 	Attachment *AttachmentOptions
 }
 
+// AttestedMediaCall identifies the exact media connection that emitted a
+// conversation's input (Rust #65370 `AttestedHandoffSource`). The logical session
+// id scopes history reads, while only the media call id names a transport, so a
+// caller-chosen logical id can never stand in for one.
+type AttestedMediaCall struct {
+	LogicalSessionID string
+	MediaCallID      string
+}
+
+// MediaCallIDFor reports the media call id this attestation may attribute to
+// input from logicalSessionID (Rust #65370 `live_media_call_id`): a persisted
+// frame cannot inherit the attestation of a reconnected transport, so restored
+// speech stays ambiguous.
+func (c AttestedMediaCall) MediaCallIDFor(logicalSessionID string, sourceEventIDs []string, recoveredFrameIDs []string) string {
+	if c.MediaCallID == "" || c.LogicalSessionID == "" || c.LogicalSessionID != strings.TrimSpace(logicalSessionID) {
+		return ""
+	}
+	for _, id := range sourceEventIDs {
+		for _, recovered := range recoveredFrameIDs {
+			if id != "" && id == recovered {
+				return ""
+			}
+		}
+	}
+	return c.MediaCallID
+}
+
 type SessionState struct {
 	Config       SessionConfig
 	StartedAt    time.Time
@@ -1037,6 +1068,10 @@ type SessionState struct {
 	AudioFrames  int
 	TextInputs   int
 	SpeechInputs int
+	// AttestedMediaCall names the media connection the host attested for this
+	// conversation (Rust #65370 `AttestedHandoffSource`). It stays in memory and
+	// never reaches model or connector requests.
+	AttestedMediaCall AttestedMediaCall `json:"-"`
 }
 
 type Manager struct {
@@ -1638,6 +1673,24 @@ func (m *Manager) startWithOptions(params *StartParams, options *StartOptions, a
 		// endpoint the host named itself.
 		return nil, nil, fmt.Errorf("%w: external header authentication requires an existing call with an explicit sideband URL", ErrInvalidRealtimeRequest)
 	}
+	// Rust #65370: attest the media connection the host attached, never a logical
+	// session id chosen by the caller. A caller-owned sideband, a non-existing-call
+	// transport, or a missing sideband URL leaves the attribution ambiguous.
+	attestedMediaCall := AttestedMediaCall{}
+	if options != nil && options.Attachment != nil && options.Attachment.AttestRealtimeOrigin &&
+		attach == nil &&
+		config.Transport.Type == "existingCall" &&
+		strings.TrimSpace(config.Transport.SidebandBaseURL) != "" {
+		// Rust zips the requested logical session id with the attached media call:
+		// without both, input from this conversation stays unattributed.
+		attestedMediaCall = AttestedMediaCall{
+			LogicalSessionID: strings.TrimSpace(config.RealtimeSessionID),
+			MediaCallID:      strings.TrimSpace(config.Transport.CallID),
+		}
+		if attestedMediaCall.LogicalSessionID == "" {
+			attestedMediaCall = AttestedMediaCall{}
+		}
+	}
 	// Rust #60443: a caller may cancel a pending attachment or bound how long
 	// it may take to publish its connection. Interrupting the attempt reuses
 	// the start context so the dial and the frameless session handshake stop
@@ -1766,7 +1819,7 @@ func (m *Manager) startWithOptions(params *StartParams, options *StartOptions, a
 	var stateSnapshot *SessionState
 	published := control.commit(func() {
 		now := m.now().UTC()
-		state := &SessionState{Config: *config, StartedAt: now, LastActivity: now}
+		state := &SessionState{Config: *config, StartedAt: now, LastActivity: now, AttestedMediaCall: attestedMediaCall}
 		m.sessions[config.ThreadID] = state
 		if connection != nil {
 			m.connections[config.ThreadID] = connection

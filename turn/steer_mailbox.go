@@ -15,6 +15,10 @@ type SteerMailbox struct {
 	mu       sync.Mutex
 	items    map[string][]any
 	metadata map[string]map[string]string
+	// origins carries each stored input's attribution in admission order, aligned
+	// with items, so a drain merges them exactly like Rust records every admitted
+	// input (#65370).
+	origins map[string][]inputOrigin
 	// phases carries the turn's mailbox delivery phase (Rust
 	// state::MailboxDeliveryPhase, held by TurnState in Rust). The absence of a
 	// key is Rust's default CurrentTurn.
@@ -48,6 +52,10 @@ type SteerEnqueueParams struct {
 	TurnID         string
 	InputItems     []any
 	ClientMetadata map[string]string
+	// Origin is the attribution of this accepted input (Rust #65370). A nil origin
+	// marks injected input - agent mail, hook or Code Mode notifications - which has
+	// no verified source and therefore stays ambiguous.
+	Origin *inputOrigin
 }
 
 type SteerDrainParams struct {
@@ -58,6 +66,30 @@ type SteerDrainParams struct {
 type SteerDrainResult struct {
 	InputItems     []any
 	ClientMetadata map[string]string
+	// InputOrigin merges the attribution of the drained batches in admission order
+	// (Rust #65370 `InputOrigin::record`). It is only recorded when the drain carried
+	// an accepted input.
+	InputOrigin inputOrigin
+}
+
+// enqueueInputOrigin resolves the attribution of one stored input. Injected input
+// carries none, so it stays ambiguous like Rust's `InputOrigin::UNKNOWN`.
+func enqueueInputOrigin(origin *inputOrigin) inputOrigin {
+	if origin == nil {
+		return unknownInputOrigin
+	}
+	return *origin
+}
+
+// mergeStoredOrigins folds the attribution of the drained inputs in admission
+// order (Rust #65370 `InputOrigin::record`). An empty drain stays unrecorded, so
+// the turn keeps whatever attribution it already holds.
+func mergeStoredOrigins(origins []inputOrigin) inputOrigin {
+	merged := inputOrigin{}
+	for _, origin := range origins {
+		merged = merged.record(origin)
+	}
+	return merged
 }
 
 func NewSteerMailbox() *SteerMailbox {
@@ -88,7 +120,7 @@ func (m *SteerMailbox) Enqueue(params *SteerEnqueueParams) error {
 		}
 		m.pendingInjections[key] = true
 	}
-	m.storeLocked(key, items, metadata)
+	m.storeLocked(key, items, metadata, enqueueInputOrigin(params.Origin))
 	// Rust input_queue.rs::extend_pending_input_and_accept_mailbox_delivery_for_turn_state:
 	// explicit same-turn input (a steered user message) reopens the current turn
 	// for mailbox delivery after terminal output closed it.
@@ -127,7 +159,7 @@ func (m *SteerMailbox) EnqueueIfAcceptingDelivery(params *SteerEnqueueParams) (b
 	if !m.acceptsMailboxDeliveryLocked(key) {
 		return false, nil
 	}
-	m.storeLocked(key, items, metadata)
+	m.storeLocked(key, items, metadata, enqueueInputOrigin(params.Origin))
 	return true, nil
 }
 
@@ -193,10 +225,12 @@ func (m *SteerMailbox) FinishTurnOrTakePending(threadID string, turnID string) (
 	if m.acceptsMailboxDeliveryLocked(key) && (len(m.items[key]) > 0 || len(m.metadata[key]) > 0) {
 		items := append([]any(nil), m.items[key]...)
 		metadata := cloneStringMap(m.metadata[key])
+		origin := mergeStoredOrigins(m.origins[key])
 		delete(m.items, key)
 		delete(m.metadata, key)
+		delete(m.origins, key)
 		delete(m.pendingInjections, key)
-		return &SteerDrainResult{InputItems: items, ClientMetadata: metadata}, true
+		return &SteerDrainResult{InputItems: items, ClientMetadata: metadata, InputOrigin: origin}, true
 	}
 	if m.finishing == nil {
 		m.finishing = map[string]chan struct{}{}
@@ -225,12 +259,18 @@ func (m *SteerMailbox) WaitForTurnFinish(threadID string, turnID string) {
 }
 
 // storeLocked appends the input under an already held lock and wakes watchers.
-func (m *SteerMailbox) storeLocked(key string, items []any, metadata map[string]string) {
+func (m *SteerMailbox) storeLocked(key string, items []any, metadata map[string]string, origin inputOrigin) {
 	if m.items == nil {
 		m.items = map[string][]any{}
 	}
 	if len(items) > 0 {
 		m.items[key] = append(m.items[key], items...)
+		if m.origins == nil {
+			m.origins = map[string][]inputOrigin{}
+		}
+		for range items {
+			m.origins[key] = append(m.origins[key], origin)
+		}
 	}
 	if len(metadata) > 0 {
 		if m.metadata == nil {
@@ -713,12 +753,14 @@ func (m *SteerMailbox) DrainWithMetadata(params *SteerDrainParams) *SteerDrainRe
 	defer m.mu.Unlock()
 	items := append([]any(nil), m.items[key]...)
 	metadata := cloneStringMap(m.metadata[key])
+	origin := mergeStoredOrigins(m.origins[key])
 	delete(m.items, key)
 	delete(m.metadata, key)
+	delete(m.origins, key)
 	// Rust take_pending_input_for_turn_state replaces the whole TurnInputQueue,
 	// so consuming the injection clears its pending bit.
 	delete(m.pendingInjections, key)
-	return &SteerDrainResult{InputItems: items, ClientMetadata: metadata}
+	return &SteerDrainResult{InputItems: items, ClientMetadata: metadata, InputOrigin: origin}
 }
 
 func (m *SteerMailbox) Clear(params *SteerDrainParams) {
@@ -730,6 +772,7 @@ func (m *SteerMailbox) Clear(params *SteerDrainParams) {
 	defer m.mu.Unlock()
 	delete(m.items, key)
 	delete(m.metadata, key)
+	delete(m.origins, key)
 	delete(m.pendingInjections, key)
 }
 
@@ -748,23 +791,34 @@ func (m *SteerMailbox) Extract(threadID string, turnID string, predicate func(an
 	if len(items) == 0 {
 		return nil
 	}
+	storedOrigins := m.origins[key]
 	extracted := make([]any, 0, len(items))
 	remaining := make([]any, 0, len(items))
-	for _, item := range items {
+	remainingOrigins := make([]inputOrigin, 0, len(storedOrigins))
+	for index, item := range items {
 		if predicate(item) {
 			extracted = append(extracted, item)
 			continue
 		}
 		remaining = append(remaining, item)
+		if index < len(storedOrigins) {
+			remainingOrigins = append(remainingOrigins, storedOrigins[index])
+		}
 	}
 	if len(extracted) == 0 {
 		return nil
 	}
 	if len(remaining) == 0 {
 		delete(m.items, key)
+		delete(m.origins, key)
 		delete(m.pendingInjections, key)
 	} else {
 		m.items[key] = remaining
+		if len(remainingOrigins) > 0 {
+			m.origins[key] = remainingOrigins
+		} else {
+			delete(m.origins, key)
+		}
 	}
 	return extracted
 }

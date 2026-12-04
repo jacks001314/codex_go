@@ -196,7 +196,11 @@ type AgentLoopRequest struct {
 	// trusted reasoning-effort configuration updates after accepted input.
 	PostPromptInputItems []any
 	SteerMailbox         *SteerMailbox
-	Tools                []any
+	// TurnTrigger and RealtimeHandoffProvenance classify the turn's initial input
+	// for tool attribution (Rust #65370). Both stay in memory.
+	TurnTrigger               string
+	RealtimeHandoffProvenance map[string]any `json:"-"`
+	Tools                     []any
 	// ToolsForStep rebuilds the tool list when a later sampling step selects a
 	// different model. It lets model-catalog Code Mode messages follow mid-turn
 	// model changes (Rust #47118).
@@ -621,6 +625,13 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 		if steer != nil {
 			if len(steer.InputItems) > 0 {
+				// Rust #65370: the drained input carries the attribution it was admitted
+				// with, and injected input has none, so it stays ambiguous.
+				if steer.InputOrigin.recordedInput() {
+					l.dispatcher.RecordInputOrigin(steer.InputOrigin)
+				} else {
+					l.dispatcher.RecordInputOrigin(unknownInputOrigin)
+				}
 				result.InputItems = append(result.InputItems, steer.InputItems...)
 				result.SteerInputItems = append(result.SteerInputItems, steer.InputItems...)
 				if request.OnSteerInputItems != nil {
@@ -675,6 +686,9 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			}
 		}
 		sampling := timing.BeginSampling(l.now(), l.turnMetrics)
+		// Rust #65370: the attempt freezes the attribution captured with the history
+		// it sends, so input admitted after this point reaches the next attempt.
+		l.dispatcher.FreezeInputOrigin()
 		// Rust #50964: before each sampling request the client compares the full
 		// model-visible tool list with the list retained from the previous request
 		// (`ModelClientSession::inference_tools_changed`) and, when it changed, the

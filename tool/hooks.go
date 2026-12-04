@@ -69,6 +69,11 @@ type McpToolContext struct {
 	Connector  string        `json:"connector,omitempty"`
 	PluginID   string        `json:"pluginId,omitempty"`
 	Source     McpToolSource `json:"source,omitempty"`
+	// InvocationID and NativeRealtimeOrigin carry the invocation that issued the
+	// call plus the input origin its sampling step froze (Rust #65370). Both stay
+	// in memory: they never reach hook input, the model, or connector requests.
+	InvocationID         string                `json:"-"`
+	NativeRealtimeOrigin *NativeRealtimeOrigin `json:"-"`
 }
 
 type PostToolUsePayload struct {
