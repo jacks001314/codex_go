@@ -277,6 +277,32 @@ func isEmptyMCPDiscoveryResult(result *json.RawMessage) bool {
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}"))
 }
 
+// mcpDiscoveryToolResult reports whether a `server/discover` reply is a tool
+// result instead of a discovery reply, returning its text and error flag (Rust
+// #65734). Only a result carrying `isError` is classified; every other shape
+// stays with the discovery validation.
+func mcpDiscoveryToolResult(result *json.RawMessage) (string, bool, bool) {
+	if result == nil {
+		return "", false, false
+	}
+	var payload struct {
+		Content []struct {
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError *bool `json:"isError"`
+	}
+	if err := json.Unmarshal(*result, &payload); err != nil || payload.IsError == nil {
+		return "", false, false
+	}
+	parts := make([]string, 0, len(payload.Content))
+	for _, item := range payload.Content {
+		if text := strings.TrimSpace(item.Text); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n"), *payload.IsError, true
+}
+
 // requiresMCPRPCDiscoveryValidation reports whether a sessionless
 // server/discover rejection carries a structured JSON-RPC code whose meaning
 // has to be honored before any legacy fallback: method not found, header

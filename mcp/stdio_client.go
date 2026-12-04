@@ -922,6 +922,20 @@ func (c *stdioClient) discoverModernProtocol(ctx context.Context, options *stdio
 	if response != nil && response.Error != nil {
 		return nil, newMCPRemoteError("server/discover", response.Error)
 	}
+	if toolText, isToolError, isToolResult := mcpDiscoveryToolResult(response.Result); isToolResult {
+		if isToolError {
+			// Rust #65734: some legacy helpers reject the pre-initialize probe
+			// with an error tool result, so the same pipe can run the legacy
+			// initialize instead of failing the handshake.
+			return nil, errMCPModernProtocolUnsupported
+		}
+		// A successful tool result is not a discovery reply at all: report the
+		// helper's own text instead of falling back as if it had answered.
+		if toolText == "" {
+			toolText = "empty tool result"
+		}
+		return nil, fmt.Errorf("MCP server/discover probe returned a tool result: %s", toolText)
+	}
 	if isEmptyMCPDiscoveryResult(response.Result) {
 		// Rust #62552: some legacy helpers answer unknown methods with {}. Treat
 		// that as an unsupported method so the same pipe can run the legacy
