@@ -1416,12 +1416,30 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 	if router.services.ThreadRouter != nil {
 		router.services.ThreadRouter.resumeModelProviderCheck = router.validateResumeModelProvider
 		router.services.ThreadRouter.resumeAccountCheck = router.validateResumeAccount
+		// Rust #65609: managed requirements can forbid initializing a session on
+		// this device, even when the session would use a remote executor.
+		router.services.ThreadRouter.SetLocalSessionGate(router.localSessionGate)
 	}
 	router.captureStartupModelProviderRoute()
 	router.configureOAuthStorageTelemetry()
 	threads.SetThreadRetainedHook(router.scheduleThreadIdleUnload)
 	router.installGuardianV3Host()
 	return router
+}
+
+// localSessionGate mirrors Rust #65609 Session::initialize: an
+// `allow_local = false` managed requirement refuses to initialize a session on
+// this device. Loaded threads are not revoked, and clients can still read saved
+// history.
+func (r *RuntimeRouter) localSessionGate() error {
+	if r == nil || r.services.Config == nil {
+		return nil
+	}
+	read := r.services.Config.Requirements()
+	if read == nil || read.Requirements == nil || read.Requirements.LocalAllowed() {
+		return nil
+	}
+	return jsonRPCInvalidRequest("Local sessions are not allowed on this device.")
 }
 
 func (r *RuntimeRouter) configureFSChangedCallback() {

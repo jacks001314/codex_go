@@ -439,6 +439,20 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 			return nil, errors.New(message)
 		}
 	}
+	// Rust #65609: managed requirements can forbid initializing a session on
+	// this device, so the run stops before the turn starts. The worktree
+	// checkout this run created is discarded like the login preflight's.
+	if req.subagent == nil {
+		if err := validateExecLocalSessionAllowed(cfg); err != nil {
+			if managedWorktreeManager != nil && managedWorktreeRoot != "" {
+				if removeErr := managedWorktreeManager.Remove(managedWorktreeRoot); removeErr != nil {
+					return nil, fmt.Errorf("%s Could not remove unused checkout at %s: %v. Remove it manually with `git worktree remove` when safe.", err.Error(), managedWorktreeRoot, removeErr)
+				}
+				managedWorktreeBound = true
+			}
+			return nil, err
+		}
+	}
 	identityPrompt := firstNonEmpty(prompt, turnUserInputsSummary(requestInputs), execAdditionalInputIdentity(req.AdditionalInputItems))
 
 	threadID := newThreadID()

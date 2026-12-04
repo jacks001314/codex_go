@@ -856,6 +856,9 @@ func mergeConfigRequirements(base, overlay *ConfigRequirements) *ConfigRequireme
 	if overlay.AllowRemoteControl != nil {
 		out.AllowRemoteControl = cloneBoolPtr(overlay.AllowRemoteControl)
 	}
+	if overlay.AllowLocal != nil {
+		out.AllowLocal = cloneBoolPtr(overlay.AllowLocal)
+	}
 	if overlay.ComputerUse != nil {
 		out.ComputerUse = cloneComputerUse(overlay.ComputerUse)
 	}

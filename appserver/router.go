@@ -55,6 +55,11 @@ type Router struct {
 	// resumeAccountCheck, when installed by the runtime, rejects a CLI resume of
 	// a thread attributed to another ChatGPT account or workspace (Rust #58890).
 	resumeAccountCheck func(record *session.Record, clientName string) error
+	// localSessionGate, when installed by the runtime, reports why managed
+	// requirements forbid initializing a session on this device (Rust #65609
+	// Session::initialize). Loaded threads keep running and reading saved
+	// history stays available.
+	localSessionGate func() error
 	// daybreakProgramPropagationEnrollment decides whether a newly started root
 	// thread joins the Daybreak propagation experiment (Rust #62879). The
 	// runtime installs it with the thread-start config and managed requirements.
@@ -110,6 +115,23 @@ func (r *Router) SetMessageBoardCleanup(cleanup func(threadIDs []session.ThreadI
 		return
 	}
 	r.messageBoardCleanup = cleanup
+}
+
+// SetLocalSessionGate installs the managed-requirements gate that rejects
+// initializing a session on this device (Rust #65609).
+func (r *Router) SetLocalSessionGate(gate func() error) {
+	if r == nil {
+		return
+	}
+	r.localSessionGate = gate
+}
+
+// checkLocalSessionAllowed rejects a thread this device may not initialize.
+func (r *Router) checkLocalSessionAllowed() error {
+	if r == nil || r.localSessionGate == nil {
+		return nil
+	}
+	return r.localSessionGate()
 }
 
 func (r *Router) SetCreatorIdentity(identity func() (string, string)) {
@@ -1720,6 +1742,9 @@ func (r *Router) handleThreadStart(request *Request) (*ThreadStartResponse, erro
 	if err := threadLifecycleSandboxPermissionsError(params.Permissions, params.Sandbox); err != nil {
 		return nil, err
 	}
+	if err := r.checkLocalSessionAllowed(); err != nil {
+		return nil, err
+	}
 	if params.Ephemeral && params.DaybreakEnabled != nil {
 		// Rust #45513: an ephemeral thread cannot save the initial Daybreak
 		// preference.
@@ -1890,6 +1915,9 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 	}
 	includeTurns := !params.ExcludeTurns
 	if params.HistorySet {
+		if err := r.checkLocalSessionAllowed(); err != nil {
+			return nil, err
+		}
 		return r.handleThreadResumeHistory(request, &params, includeTurns)
 	}
 	var sourceID session.ThreadID
@@ -1955,6 +1983,13 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 	// registry as well as this connection's manager.
 	sourceWasLive := r.threadManager().LiveThread(record.ID) != nil ||
 		(r.threadManager().reusesProcessLiveThreads() && r.store != nil && r.store.LiveThread(record.ID) != nil)
+	if !sourceWasLive {
+		// Rust #65609: a cold resume initializes a session, so the device policy
+		// applies; a loaded thread keeps running.
+		if err := r.checkLocalSessionAllowed(); err != nil {
+			return nil, err
+		}
+	}
 	// Rust #45487: the writer acquired for a cold resume stays owned by this
 	// request until the resume succeeds, so a later failure discards it instead
 	// of leaving persistence acquired for a thread the client never received.
@@ -2865,6 +2900,9 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 		return nil, err
 	}
 	if err := threadLifecycleSandboxPermissionsError(params.Permissions, params.Sandbox); err != nil {
+		return nil, err
+	}
+	if err := r.checkLocalSessionAllowed(); err != nil {
 		return nil, err
 	}
 	mode := params.HistoryMode

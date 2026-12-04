@@ -781,6 +781,9 @@ func configRequirementsFromMapWithResolver(values map[string]any, remoteConfigs 
 	if value, ok := boolAnyKey(values, "allow_remote_control", "allowRemoteControl"); ok {
 		out.AllowRemoteControl = &value
 	}
+	if value, ok := boolAnyKey(values, "allow_local", "allowLocal"); ok {
+		out.AllowLocal = &value
+	}
 	if nested, ok := mapAnyKey(values, "computer_use", "computerUse"); ok {
 		out.ComputerUse = computerUseRequirementsFromMap(nested)
 	}
@@ -1668,6 +1671,7 @@ func configRequirementsEmpty(value *ConfigRequirements) bool {
 			value.AllowBrowserAndComputerUse == nil &&
 			value.AllowAppshots == nil &&
 			value.AllowRemoteControl == nil &&
+			value.AllowLocal == nil &&
 			value.ComputerUse == nil &&
 			value.BrowserUse == nil &&
 			value.InAppBrowser == nil &&

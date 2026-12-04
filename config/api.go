@@ -611,17 +611,22 @@ type ConfigRequirements struct {
 	// Permissions carries the managed [permissions] profile catalog from
 	// requirements (Rust ConfigRequirementsToml.permissions, #39752). It is
 	// internal and not part of the app-server wire ConfigRequirements schema.
-	Permissions                map[string]any            `json:"-"`
-	AllowedWebSearchModes      []WebSearchMode           `json:"allowedWebSearchModes,omitempty"`
-	AllowManagedHooksOnly      *bool                     `json:"allowManagedHooksOnly,omitempty"`
-	AllowBrowserAndComputerUse *bool                     `json:"allowBrowserAndComputerUse,omitempty"`
-	AllowAppshots              *bool                     `json:"allowAppshots,omitempty"`
-	AllowRemoteControl         *bool                     `json:"allowRemoteControl,omitempty"`
-	ComputerUse                *ComputerUseRequirements  `json:"computerUse,omitempty"`
-	BrowserUse                 *BrowserUseRequirements   `json:"browserUse,omitempty"`
-	InAppBrowser               *InAppBrowserRequirements `json:"inAppBrowser,omitempty"`
-	AutoReview                 *AutoReviewRequirements   `json:"autoReview,omitempty"`
-	FeatureRequirements        map[string]bool           `json:"featureRequirements,omitempty"`
+	Permissions                map[string]any  `json:"-"`
+	AllowedWebSearchModes      []WebSearchMode `json:"allowedWebSearchModes,omitempty"`
+	AllowManagedHooksOnly      *bool           `json:"allowManagedHooksOnly,omitempty"`
+	AllowBrowserAndComputerUse *bool           `json:"allowBrowserAndComputerUse,omitempty"`
+	AllowAppshots              *bool           `json:"allowAppshots,omitempty"`
+	AllowRemoteControl         *bool           `json:"allowRemoteControl,omitempty"`
+	// AllowLocal is the managed `allow_local` requirement (Rust #65609
+	// ConfigRequirementsToml.allow_local): when false, Core refuses to
+	// initialize a session on this device even with a remote executor. An
+	// omitted requirement leaves local sessions available.
+	AllowLocal          *bool                     `json:"-"`
+	ComputerUse         *ComputerUseRequirements  `json:"computerUse,omitempty"`
+	BrowserUse          *BrowserUseRequirements   `json:"browserUse,omitempty"`
+	InAppBrowser        *InAppBrowserRequirements `json:"inAppBrowser,omitempty"`
+	AutoReview          *AutoReviewRequirements   `json:"autoReview,omitempty"`
+	FeatureRequirements map[string]bool           `json:"featureRequirements,omitempty"`
 	// RuntimeAuthMode pins `features.runtime_agent_instances.mode` (Rust
 	// FeatureRequirementsToml.runtime_auth_mode, #60014). It is internal and
 	// stays off the app-server wire schema.
@@ -696,6 +701,13 @@ type ConfigRequirements struct {
 	Apps apps.AppsRequirements `json:"-"`
 }
 
+// LocalAllowed reports whether managed requirements allow Codex sessions to
+// start on this device; an omitted requirement leaves it available (Rust
+// ConfigRequirements::local_allowed).
+func (r *ConfigRequirements) LocalAllowed() bool {
+	return r == nil || r.AllowLocal == nil || *r.AllowLocal
+}
+
 func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		AllowedApprovalPolicies              []sandbox.AskForApproval       `json:"allowedApprovalPolicies"`
@@ -709,6 +721,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		AllowBrowserAndComputerUse           *bool                          `json:"allowBrowserAndComputerUse"`
 		AllowAppshots                        *bool                          `json:"allowAppshots"`
 		AllowRemoteControl                   *bool                          `json:"allowRemoteControl"`
+		AllowLocal                           bool                           `json:"allowLocal"`
 		ComputerUse                          *ComputerUseRequirements       `json:"computerUse"`
 		BrowserUse                           *BrowserUseRequirements        `json:"browserUse"`
 		InAppBrowser                         *InAppBrowserRequirements      `json:"inAppBrowser"`
@@ -746,6 +759,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		AllowBrowserAndComputerUse:           cloneBoolPtr(r.AllowBrowserAndComputerUse),
 		AllowAppshots:                        cloneBoolPtr(r.AllowAppshots),
 		AllowRemoteControl:                   cloneBoolPtr(r.AllowRemoteControl),
+		AllowLocal:                           r.LocalAllowed(),
 		ComputerUse:                          cloneComputerUse(r.ComputerUse),
 		BrowserUse:                           cloneBrowserUse(r.BrowserUse),
 		InAppBrowser:                         cloneInAppBrowser(r.InAppBrowser),
@@ -4682,6 +4696,7 @@ func cloneRequirements(requirements *ConfigRequirements) *ConfigRequirements {
 	clone.AllowBrowserAndComputerUse = cloneBoolPtr(requirements.AllowBrowserAndComputerUse)
 	clone.AllowAppshots = cloneBoolPtr(requirements.AllowAppshots)
 	clone.AllowRemoteControl = cloneBoolPtr(requirements.AllowRemoteControl)
+	clone.AllowLocal = cloneBoolPtr(requirements.AllowLocal)
 	clone.ComputerUse = cloneComputerUse(requirements.ComputerUse)
 	clone.BrowserUse = cloneBrowserUse(requirements.BrowserUse)
 	clone.AutoReview = cloneAutoReview(requirements.AutoReview)
