@@ -22,7 +22,13 @@ type hookPromptXML struct {
 // terminal sampling boundary. Hook runner failures are observation failures,
 // not turn failures, matching Rust's StopOutcome fallback behavior.
 func (r *RuntimeRouter) turnStopHookCallback(params *turn.TurnStartParams, runConfig *appTurnRunConfig) turn.CompletionHook {
-	if r == nil || params == nil || runConfig == nil || !r.hookRunnerConfigured() {
+	if r == nil || params == nil || runConfig == nil {
+		return nil
+	}
+	// Rust's legacy `notify` hook is registered beside the hook engine, so it
+	// still runs when no configured or discovered hook applies to the turn.
+	notifyArgv := r.legacyNotifyArgv(params)
+	if !r.hookRunnerConfigured() && len(notifyArgv) == 0 {
 		return nil
 	}
 	threadID := strings.TrimSpace(params.ThreadID)
@@ -31,23 +37,42 @@ func (r *RuntimeRouter) turnStopHookCallback(params *turn.TurnStartParams, runCo
 		if hookCtx == nil || hookCtx.Response == nil {
 			return nil, nil
 		}
-		record, err := r.threadRecord(session.ThreadID(threadID), true, false)
-		if err != nil || record == nil {
-			if err != nil {
-				slog.Warn("failed to resolve thread for stop hook", "thread_id", threadID, "error", err)
-			}
-			return nil, nil
-		}
-		hooks := r.hooksForTurn(params)
-		if len(hooks) == 0 {
-			return nil, nil
-		}
 		turnID := ""
 		if active := r.threads.ActiveTurn(threadID); active != nil {
 			turnID = strings.TrimSpace(active.TurnID)
 		}
 		if turnID == "" {
 			turnID = strings.TrimSpace(runConfig.RootTurnID)
+		}
+		notify := func() {
+			if len(notifyArgv) == 0 {
+				return
+			}
+			r.runLegacyNotify(ctx, notifyArgv, legacyNotifyPayload{
+				ThreadID:             threadID,
+				TurnID:               turnID,
+				CWD:                  cwd,
+				Client:               stringPtrIfNotEmpty(r.turnAppServerClientName(threadID, turnID)),
+				InputMessages:        legacyNotifyInputMessages(hookCtx.PromptInput),
+				LastAssistantMessage: responseLastAssistantMessage(hookCtx.Response),
+			})
+		}
+		if !r.hookRunnerConfigured() {
+			notify()
+			return nil, nil
+		}
+		record, err := r.threadRecord(session.ThreadID(threadID), true, false)
+		if err != nil || record == nil {
+			if err != nil {
+				slog.Warn("failed to resolve thread for stop hook", "thread_id", threadID, "error", err)
+			}
+			notify()
+			return nil, nil
+		}
+		hooks := r.hooksForTurn(params)
+		if len(hooks) == 0 {
+			notify()
+			return nil, nil
 		}
 		lastAssistantMessage := responseLastAssistantMessage(hookCtx.Response)
 		modelID := firstNonEmpty(hookCtx.Model, runConfig.Model, record.Metadata.Model)
@@ -76,6 +101,7 @@ func (r *RuntimeRouter) turnStopHookCallback(params *turn.TurnStartParams, runCo
 		} else if runtimeRecordIsSubagent(record) {
 			// Internal/synthetic subagents do not expose user-configured lifecycle
 			// hooks, so they run neither ordinary Stop nor SubagentStop.
+			notify()
 			return nil, nil
 		} else {
 			result, err = r.requireHookRunner().RunStop(ctx, &HookStopRequest{
@@ -94,10 +120,26 @@ func (r *RuntimeRouter) turnStopHookCallback(params *turn.TurnStartParams, runCo
 		}
 		if err != nil {
 			slog.Warn("stop hook failed", "thread_id", threadID, "turn_id", turnID, "error", err)
+			notify()
 			return nil, nil
 		}
-		return completionHookResultFromRun(result), nil
+		completion := completionHookResultFromRun(result)
+		if !legacyNotifySuppressedByStopHook(completion) {
+			notify()
+		}
+		return completion, nil
 	}
+}
+
+// legacyNotifySuppressedByStopHook mirrors Rust's TurnCompletionHooks::run_stop:
+// a Stop hook that ends the turn drops the captured notify messages, and a hook
+// that blocks the turn keeps them for the turn's eventual completion, so the
+// notifier only hears about turns that actually finished.
+func legacyNotifySuppressedByStopHook(completion *turn.CompletionHookResult) bool {
+	if completion == nil {
+		return false
+	}
+	return completion.ShouldStop || len(completion.Continue) > 0
 }
 
 func (r *RuntimeRouter) parentHookTranscriptPath(record *session.Record) *string {

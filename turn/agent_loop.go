@@ -55,6 +55,11 @@ type CompletionHookContext struct {
 	Model          string
 	PermissionMode string
 	StopHookActive bool
+	// PromptInput is the turn's first sampling request input, so a completion
+	// hook can describe the prompt the model was asked to answer. It is nil on
+	// the follow-up iterations a Stop hook's continuation produces, matching
+	// Rust's first-attempt capture in `run_legacy_after_agent_hook`.
+	PromptInput []any
 }
 
 // CompletionHookResult controls whether a terminal response is accepted or
@@ -469,6 +474,19 @@ func postPromptInputItemsForIteration(items []any, iteration int) []any {
 	return nil
 }
 
+// firstPromptInputSnapshot mirrors the first sampling request's model input: the
+// recorded items, the turn's user message, then the post-prompt items. Rust reads
+// the same prompt when it captures the legacy notify messages.
+func firstPromptInputSnapshot(inputItems []any, prompt string, postPrompt []any) []any {
+	snapshot := make([]any, 0, len(inputItems)+1+len(postPrompt))
+	snapshot = append(snapshot, inputItems...)
+	if message := model.UserMessageInputItem(prompt); message != nil {
+		snapshot = append(snapshot, message)
+	}
+	snapshot = append(snapshot, postPrompt...)
+	return snapshot
+}
+
 func (r *AgentLoopResult) ModelResponses() []*model.AgentResponse {
 	if r == nil {
 		return nil
@@ -546,6 +564,9 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 	clientMetadata := transformClientMetadata(request.ClientMetadata, request.ClientMetadataTransform)
 	refreshClientMetadata := request.RefreshClientMetadata
 	stopHookActive := false
+	// Rust records the legacy notify messages from the turn's first prompt, so a
+	// Stop hook's continuation never rewrites them.
+	var firstPromptInput []any
 	continueFromCompletionHook := func(hookCtx context.Context, response *model.AgentResponse, iteration int, stepModel string, permissionMode string) (bool, error) {
 		if request.CompletionHook == nil {
 			return false, nil
@@ -556,6 +577,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			Model:          stepModel,
 			PermissionMode: permissionMode,
 			StopHookActive: stopHookActive,
+			PromptInput:    firstPromptInput,
 		})
 		if err != nil {
 			return false, err
@@ -792,6 +814,9 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			unifiedImageBudget = request.UnifiedImageBudgetForModel(stepModel)
 		}
 		postPromptForIteration := postPromptInputItemsForIteration(postPromptItems, iteration)
+		if iteration == 0 {
+			firstPromptInput = firstPromptInputSnapshot(inputItems, prompt, postPromptForIteration)
+		}
 		var sampledThrough *uint64
 		if request.SamplingCheckpoint != nil {
 			if sequence, ok := request.SamplingCheckpoint(); ok {
