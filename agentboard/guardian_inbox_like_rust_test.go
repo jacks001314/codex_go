@@ -41,10 +41,7 @@ func guardianInboxFixture(t *testing.T) (context.Context, *LocalAgentMessageBoar
 // guardianInboxAppend stores one routed original and returns its post ID.
 func guardianInboxAppend(t *testing.T, ctx context.Context, board *LocalAgentMessageBoard, root string, ordinal uint64, channel string, output string) string {
 	t.Helper()
-	requestID, err := GuardianEvidenceRequestID(ordinal, channel)
-	if err != nil {
-		t.Fatalf("GuardianEvidenceRequestID(%d, %q) error = %v", ordinal, channel, err)
-	}
+	requestID := GuardianEvidenceRequestID(ordinal, channel)
 	metadata, err := board.Append(ctx, root, AppendRequest{
 		RequestID:   requestID,
 		Destination: PostDestination{Kind: "channel", Name: channel},

@@ -2,9 +2,11 @@ package agentboard
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -16,10 +18,14 @@ const (
 	GuardianEvidenceContextName = "guardian_original_evidence"
 	// GuardianEvidenceNamespace is the namespace of that evidence item.
 	GuardianEvidenceNamespace = "guardian"
-	// guardianEvidenceRequestIDMaxBytes bounds the generated board idempotency
-	// key (Rust EvidenceId::request_id uses 512 bytes).
-	guardianEvidenceRequestIDMaxBytes = 512
+	// guardianEvidenceRequestIDPrefix opens every generated idempotency key.
+	guardianEvidenceRequestIDPrefix = "gv3:"
 )
+
+// guardianEvidenceRequestIDMaxBytes bounds the generated key. "gv3:", the
+// widest ordinal (20 digits), a separator and a SHA-256 hex digest come to 89
+// bytes, well inside the board's 512-byte retry-key limit (Rust #65722).
+const guardianEvidenceRequestIDMaxBytes = len(guardianEvidenceRequestIDPrefix) + 20 + 1 + 2*sha256.Size
 
 // GuardianEvidenceID identifies one routed original by its source ordinal.
 // Several channels may carry the same ordinal; delivery admits it once.
@@ -28,38 +34,32 @@ type GuardianEvidenceID struct {
 }
 
 // GuardianEvidenceRequestID renders the board idempotency key the housekeeper
-// and delivery share (Rust EvidenceId::request_id): a JSON [ordinal, channel].
-func GuardianEvidenceRequestID(ordinal uint64, channel string) (string, error) {
-	encoded, err := json.Marshal([]any{ordinal, channel})
-	if err != nil {
-		return "", err
-	}
-	if len(encoded) > guardianEvidenceRequestIDMaxBytes {
-		return "", fmt.Errorf("evidence request ID exceeds %d bytes", guardianEvidenceRequestIDMaxBytes)
-	}
-	return string(encoded), nil
+// and delivery share (Rust EvidenceId::request_id): the evidence ordinal plus
+// the SHA-256 digest of the destination channel. The digest keeps the key
+// deterministic per source and destination while bounding it for any channel
+// name (Rust #65722).
+func GuardianEvidenceRequestID(ordinal uint64, channel string) string {
+	digest := sha256.Sum256([]byte(channel))
+	return fmt.Sprintf("%s%d:%x", guardianEvidenceRequestIDPrefix, ordinal, digest)
 }
 
 // ParseGuardianEvidenceRequestID reads the source ordinal out of a board
-// request ID and rejects a key minted for a different channel (Rust
-// EvidenceId::from_request_id).
+// request ID and rejects a key minted for a different channel.
 func ParseGuardianEvidenceRequestID(request string, channel string) (GuardianEvidenceID, error) {
-	var parts []json.RawMessage
-	if err := json.Unmarshal([]byte(request), &parts); err != nil {
-		return GuardianEvidenceID{}, fmt.Errorf("decode evidence request ID: %w", err)
+	rest, ok := strings.CutPrefix(request, guardianEvidenceRequestIDPrefix)
+	if !ok {
+		return GuardianEvidenceID{}, errors.New("evidence request ID must be gv3:<ordinal>:<digest>")
 	}
-	if len(parts) != 2 {
-		return GuardianEvidenceID{}, errors.New("evidence request ID must be [ordinal, channel]")
+	ordinalText, digestText, ok := strings.Cut(rest, ":")
+	if !ok {
+		return GuardianEvidenceID{}, errors.New("evidence request ID must be gv3:<ordinal>:<digest>")
 	}
-	var ordinal uint64
-	if err := json.Unmarshal(parts[0], &ordinal); err != nil {
+	ordinal, err := strconv.ParseUint(ordinalText, 10, 64)
+	if err != nil {
 		return GuardianEvidenceID{}, fmt.Errorf("decode evidence request ID ordinal: %w", err)
 	}
-	var destination string
-	if err := json.Unmarshal(parts[1], &destination); err != nil {
-		return GuardianEvidenceID{}, fmt.Errorf("decode evidence request ID channel: %w", err)
-	}
-	if destination != channel {
+	expected := fmt.Sprintf("%x", sha256.Sum256([]byte(channel)))
+	if digestText != expected {
 		return GuardianEvidenceID{}, errors.New("evidence request ID channel mismatch")
 	}
 	return GuardianEvidenceID{Ordinal: ordinal}, nil

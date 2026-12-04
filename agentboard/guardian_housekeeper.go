@@ -381,10 +381,7 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 		posts := make(map[string]string, len(destinations))
 		text := source.Text
 		for position, channel := range destinations {
-			requestID, err := GuardianEvidenceRequestID(source.ID.Ordinal, channel)
-			if err != nil {
-				return 0, err
-			}
+			requestID := GuardianEvidenceRequestID(source.ID.Ordinal, channel)
 			body := text
 			if position+1 == len(destinations) {
 				// The last destination takes the body; the others need copies.
