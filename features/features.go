@@ -103,6 +103,10 @@ var Registry = []Spec{
 	// Removed compatibility flag (Rust #57462): Code Mode always places each
 	// tool description before its namespace description.
 	{Key: "code_mode_tool_description_first", Stage: StageRemoved, DefaultEnabled: false},
+	// Rust #64939: expose each nested tool's TypeScript signature as a separate
+	// ALL_TOOLS field instead of only inside its description. Under development
+	// and off by default; model metadata may override it (Rust #65564).
+	{Key: "code_mode_all_tools_schema", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #65597: preserve sibling constraints when rendering composed JSON
 	// Schemas in Code Mode signatures. Under development and off by default, so
 	// the legacy rendering stays active unless this is enabled.

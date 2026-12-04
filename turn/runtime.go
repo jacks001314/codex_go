@@ -48,6 +48,13 @@ type RuntimeOptions struct {
 	// UnifiedImageBudgetForModel refreshes the mode above when a
 	// step switches models.
 	UnifiedImageBudgetForModel func(model string) bool
+	// CodeModeAllToolsSchema mirrors Rust #64939/#65564's catalog format: the
+	// model metadata override when present, otherwise the runtime feature. It
+	// selects the `{ name, description, signature }` ALL_TOOLS entries.
+	CodeModeAllToolsSchema bool
+	// CodeModeAllToolsSchemaForModel refreshes the format above when a step
+	// switches models, like UnifiedImageBudgetForModel.
+	CodeModeAllToolsSchemaForModel func(model string) bool
 	// IncludeUsageAttribution keeps per-item usage attribution for threads
 	// whose raw-event subscriptions need it (Rust #63219).
 	IncludeUsageAttribution bool
@@ -161,6 +168,8 @@ type Runtime struct {
 	codeModeDefaultExecYieldTime time.Duration
 	unifiedImageBudget           bool
 	unifiedImageBudgetFor        func(model string) bool
+	codeModeAllToolsSchema       bool
+	codeModeAllToolsSchemaFor    func(model string) bool
 	safeImageDecoder             bool
 	includeUsageAttribution      bool
 	dynamicToolMu                sync.Mutex
@@ -237,6 +246,8 @@ func NewRuntime(options *RuntimeOptions) *Runtime {
 		codeModeDefaultExecYieldTime: options.CodeModeDefaultExecYieldTime,
 		unifiedImageBudget:           options.UnifiedImageBudget,
 		unifiedImageBudgetFor:        options.UnifiedImageBudgetForModel,
+		codeModeAllToolsSchema:       options.CodeModeAllToolsSchema,
+		codeModeAllToolsSchemaFor:    options.CodeModeAllToolsSchemaForModel,
 		safeImageDecoder:             options.SafeImageDecoder,
 		includeUsageAttribution:      options.IncludeUsageAttribution,
 		dynamicToolCaller:            options.DynamicToolCaller,
@@ -734,11 +745,11 @@ func (r *Runtime) modelVisibleSpecsForRequest(effectiveToolMode string) []tool.S
 		visibleSpecs = directModeVisibleSpecs(visibleSpecs, r.router.CodeModeToolSpecs())
 	} else if effectiveToolMode == model.ToolModeCodeModeOnly && codemode.HasExecTool(visibleSpecs) {
 		visibleSpecs = codeModeOnlyVisibleSpecs(visibleSpecs)
-		visibleSpecs = codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget)
+		visibleSpecs = codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget, r.codeModeCatalogFormat())
 	} else if effectiveToolMode == model.ToolModeCodeMode && codemode.HasExecTool(visibleSpecs) {
 		// Rust #65223: mixed mode describes the exec-only tools too. They are
 		// callable from scripts but carry no direct declaration of their own.
-		visibleSpecs = codeModeExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget, false)
+		visibleSpecs = codeModeExecPromptSpecsWithOptions(visibleSpecs, r.router.CodeModeToolSpecs(), r.indirectDescriptionPrefixes, r.codeModeMessages, r.codeModeDefaultExecYieldTime, r.unifiedImageBudget, false, r.codeModeCatalogFormat())
 	}
 	if codemode.HasExecTool(visibleSpecs) {
 		visibleSpecs = augmentCodeModeWinnerSpecs(visibleSpecs, r.router.CodeModeToolSpecs())
@@ -799,6 +810,21 @@ func (r *Runtime) applyCodeModeMessagesForModel(modelID string) {
 			r.router.SetCodeModeMessages(messages)
 		}
 	}
+	if r.codeModeAllToolsSchemaFor != nil {
+		r.codeModeAllToolsSchema = r.codeModeAllToolsSchemaFor(modelID)
+		if r.router != nil {
+			r.router.SetCodeModeToolCatalogFormat(r.codeModeCatalogFormat(), codemode.RenderSignatureForSpec, codemode.AugmentDescriptionForSpec)
+		}
+	}
+}
+
+// codeModeCatalogFormat maps the resolved structured-ALL_TOOLS setting onto the
+// Code Mode catalog format (Rust #64939/#65564).
+func (r *Runtime) codeModeCatalogFormat() codemode.ToolCatalogFormat {
+	if r == nil || !r.codeModeAllToolsSchema {
+		return codemode.ToolCatalogFormatLegacy
+	}
+	return codemode.ToolCatalogFormatStructured
 }
 
 // effectiveToolModeForRequest mirrors PrepareToolMode's code-mode downgrade
@@ -946,17 +972,23 @@ func codeModeOnlyVisibleSpecs(specs []tool.Spec) []tool.Spec {
 }
 
 func codeModeOnlyExecPromptSpecs(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes) []tool.Spec {
-	return codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs, nestedSpecs, indirectPrefixes, nil, 0, false)
+	return codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs, nestedSpecs, indirectPrefixes, nil, 0, false, codemode.ToolCatalogFormatLegacy)
 }
 
 func codeModeOnlyExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool) []tool.Spec {
-	return codeModeExecPromptSpecsWithOptions(visibleSpecs, nestedSpecs, indirectPrefixes, messages, defaultYieldTime, imageDetailHidden, true)
+	return codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs, nestedSpecs, indirectPrefixes, messages, defaultYieldTime, imageDetailHidden, codemode.ToolCatalogFormatLegacy)
+}
+
+// codeModeOnlyExecPromptSpecsWithFormat renders the Code Mode Only `exec`
+// description with Rust #64939's catalog format.
+func codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, catalogFormat codemode.ToolCatalogFormat) []tool.Spec {
+	return codeModeExecPromptSpecsWithOptions(visibleSpecs, nestedSpecs, indirectPrefixes, messages, defaultYieldTime, imageDetailHidden, true, catalogFormat)
 }
 
 // codeModeExecPromptSpecsWithOptions renders the `exec` description for either
 // Code Mode variant. In mixed mode only tools without a direct declaration are
 // listed, because the direct tools carry their own (Rust #65223).
-func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, codeModeOnly bool) []tool.Spec {
+func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, codeModeOnly bool, catalogFormat codemode.ToolCatalogFormat) []tool.Spec {
 	enabledSpecs := make([]tool.Spec, 0, len(nestedSpecs))
 	deferredSpecs := make([]tool.Spec, 0)
 	namespaces := map[string]codemode.NamespaceDescription{}
@@ -990,7 +1022,7 @@ func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []
 	if defaultYieldMS <= 0 {
 		defaultYieldMS = 10000
 	}
-	description := codemode.BuildExecToolDescriptionWithVisibilityAndDiscovery(
+	description := codemode.BuildExecToolDescriptionWithCatalogFormat(
 		codemode.CollectPromptDefinitions(enabledSpecs),
 		codemode.CollectPromptDefinitions(deferredSpecs),
 		namespaces,
@@ -1000,6 +1032,7 @@ func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []
 		defaultYieldMS,
 		imageDetailHidden,
 		containsCodeModeToolSearch(nestedSpecs),
+		catalogFormat,
 	)
 	out := append([]tool.Spec(nil), visibleSpecs...)
 	for index := range out {

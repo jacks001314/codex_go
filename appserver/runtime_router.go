@@ -19382,6 +19382,8 @@ func (r *RuntimeRouter) buildTurnRuntimeContext(ctx context.Context, params *tur
 	resolveCodeModeMessages := func(string) *model.CodeModeToolMessages { return nil }
 	unifiedImageBudgetForTurn := false
 	resolveUnifiedImageBudget := func(string) bool { return false }
+	codeModeAllToolsSchema := false
+	resolveCodeModeAllToolsSchema := func(string) bool { return false }
 	safeImageDecoder := false
 	if turnConfig != nil {
 		modelID := ""
@@ -19414,6 +19416,12 @@ func (r *RuntimeRouter) buildTurnRuntimeContext(ctx context.Context, params *tur
 			return info != nil && (info.UseResponsesLite || info.SupportsImageDetailOriginal)
 		}
 		unifiedImageBudgetForTurn = resolveUnifiedImageBudget(modelID)
+		codeModeAllToolsSchema = codeModeAllToolsSchemaEnabled(turnConfig, r.modelInfoForRuntimeWithConfigAndOriginator(modelID, turnConfig, originator))
+		resolveCodeModeAllToolsSchema = func(requestedModel string) bool {
+			requestedModel = firstNonEmpty(strings.TrimSpace(requestedModel), modelID)
+			info := r.modelInfoForRuntimeWithConfigAndOriginator(requestedModel, turnConfig, originator)
+			return codeModeAllToolsSchemaEnabled(turnConfig, info)
+		}
 		safeImageDecoder = features.Enabled(turnConfig.FeatureSettings(), "safe_image_decoder")
 	}
 	allowedTools := r.threadAllowedToolsForThread(params.ThreadID)
@@ -19429,23 +19437,25 @@ func (r *RuntimeRouter) buildTurnRuntimeContext(ctx context.Context, params *tur
 		dynamicTools = params.CloneDynamicTools()
 	}
 	turnRuntime := turn.NewRuntime(&turn.RuntimeOptions{
-		Agent:                        agent,
-		Router:                       router,
-		ToolRegistrationMetrics:      r.services.TurnMetrics,
-		TurnMetrics:                  r.services.TurnMetrics,
-		ToolMetadataMetrics:          r.services.TurnMetrics,
-		CodeModeMessages:             codeModeMessages,
-		UnifiedImageBudget:           unifiedImageBudgetForTurn,
-		SafeImageDecoder:             safeImageDecoder,
-		IncludeUsageAttribution:      params != nil && params.ExperimentalRawEvents,
-		AllowedTools:                 allowedTools,
-		CodeModeMessagesForModel:     resolveCodeModeMessages,
-		UnifiedImageBudgetForModel:   resolveUnifiedImageBudget,
-		CodeModeDefaultExecYieldTime: codeModeYieldTime,
-		Hooks:                        hooks,
-		SteerMailbox:                 r.requireSteerMailbox(),
-		ExecutedToolCalls:            r.executedToolCallRecorder(params.ThreadID),
-		TurnMetadataIncludesToolInfo: includeToolInfo,
+		Agent:                          agent,
+		Router:                         router,
+		ToolRegistrationMetrics:        r.services.TurnMetrics,
+		TurnMetrics:                    r.services.TurnMetrics,
+		ToolMetadataMetrics:            r.services.TurnMetrics,
+		CodeModeMessages:               codeModeMessages,
+		UnifiedImageBudget:             unifiedImageBudgetForTurn,
+		SafeImageDecoder:               safeImageDecoder,
+		IncludeUsageAttribution:        params != nil && params.ExperimentalRawEvents,
+		AllowedTools:                   allowedTools,
+		CodeModeMessagesForModel:       resolveCodeModeMessages,
+		UnifiedImageBudgetForModel:     resolveUnifiedImageBudget,
+		CodeModeAllToolsSchema:         codeModeAllToolsSchema,
+		CodeModeAllToolsSchemaForModel: resolveCodeModeAllToolsSchema,
+		CodeModeDefaultExecYieldTime:   codeModeYieldTime,
+		Hooks:                          hooks,
+		SteerMailbox:                   r.requireSteerMailbox(),
+		ExecutedToolCalls:              r.executedToolCallRecorder(params.ThreadID),
+		TurnMetadataIncludesToolInfo:   includeToolInfo,
 		// Rust threads the effective model's truncation policy onto every tool
 		// call so a tool can bound its response budget.
 		TruncationPolicyForModel: func(modelID string) *utils.TruncationPolicy {
@@ -19888,6 +19898,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		options.CodeModeOnlyStrictThirdPartyTools = cfg.CodeModeOnlyStrictThirdPartyTools()
 		options.CodeModeToolInputSchemaMaxBytes = cfg.CodeModeToolInputSchemaMaxBytes()
 		options.CodeModeSchemaComposition = features.Enabled(cfg.FeatureSettings(), "code_mode_schema_composition")
+		options.CodeModeAllToolsSchema = codeModeAllToolsSchemaEnabled(cfg, turnModelInfo)
 	}
 	options.DirectOnlyToolNamespaces = directOnlyToolNamespacesForTurn(cfg, params)
 	options.DisableCodeModeFallback = r.services.DisableCodeModeFallback
@@ -20939,6 +20950,16 @@ func unifiedImageBudgetEnabled(cfg *config.Config, info *model.ModelInfo) bool {
 	}
 	return features.Enabled(cfg.FeatureSettings(), "unified_image_budget") &&
 		(info.UseResponsesLite || info.SupportsImageDetailOriginal)
+}
+
+// codeModeAllToolsSchemaEnabled mirrors Rust #65564's resolution: the model's
+// metadata selects the ALL_TOOLS entry shape when it carries the field, and
+// omitting it defers to the runtime `code_mode_all_tools_schema` feature.
+func codeModeAllToolsSchemaEnabled(cfg *config.Config, info *model.ModelInfo) bool {
+	if info != nil && info.CodeModeAllToolsSchema != nil {
+		return *info.CodeModeAllToolsSchema
+	}
+	return cfg != nil && features.Enabled(cfg.FeatureSettings(), "code_mode_all_tools_schema")
 }
 
 func (r *RuntimeRouter) configBaseDirForAgents() string {

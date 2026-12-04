@@ -99,6 +99,10 @@ type Spec struct {
 	// policy inferred for Responses compatibility (Rust #65597). A composed
 	// Code Mode signature omits them.
 	InputSchemaInferredTypes []string `json:"-"`
+	// CodeModeSignature is the TypeScript signature a structured ALL_TOOLS
+	// entry exposes separately from the description (Rust #64939). Empty leaves
+	// the entry at the legacy `{ name, description }` shape.
+	CodeModeSignature string `json:"-"`
 	// CodeModeSchemaComposition renders this tool's Code Mode signature with
 	// Rust #65597's `code_mode_schema_composition` mode: anyOf/oneOf become
 	// unions, allOf intersections, and composition results intersect their
@@ -1287,6 +1291,30 @@ func (r *Router) CodeModeToolSpecs() []Spec {
 	return provider.CodeModeToolSpecs()
 }
 
+// SetCodeModeToolCatalogFormat selects the ALL_TOOLS entry shape on the
+// registered Code Mode exec executor, rendering structured signatures with the
+// caller's renderer (Rust #64939).
+func (r *Registry) SetCodeModeToolCatalogFormat(format CodeModeToolCatalogFormat, render func(Spec) string, augment func(Spec) string) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	execName := PlainName(CodeModeExecToolName)
+	executor := r.executors[execName.Key()]
+	r.mu.Unlock()
+	if setter, ok := executor.(interface {
+		SetCodeModeToolCatalogFormat(CodeModeToolCatalogFormat)
+	}); ok {
+		setter.SetCodeModeToolCatalogFormat(format)
+	}
+	if setter, ok := executor.(interface{ SetCodeModeSignatureRenderer(func(Spec) string) }); ok {
+		setter.SetCodeModeSignatureRenderer(render)
+	}
+	if setter, ok := executor.(interface{ SetCodeModeDescriptionAugmenter(func(Spec) string) }); ok {
+		setter.SetCodeModeDescriptionAugmenter(augment)
+	}
+}
+
 // SetCodeModeMessages updates the active model's Code Mode catalog overrides
 // on the registered exec/wait executors (Rust #47118 mid-turn model changes).
 func (r *Router) SetCodeModeMessages(messages *CodeModeToolMessages) {
@@ -1294,6 +1322,15 @@ func (r *Router) SetCodeModeMessages(messages *CodeModeToolMessages) {
 		return
 	}
 	r.registry.SetCodeModeMessages(messages)
+}
+
+// SetCodeModeToolCatalogFormat refreshes the ALL_TOOLS entry shape after a
+// mid-turn model change selects a different catalog format (Rust #64939/#65564).
+func (r *Router) SetCodeModeToolCatalogFormat(format CodeModeToolCatalogFormat, render func(Spec) string, augment func(Spec) string) {
+	if r == nil || r.registry == nil {
+		return
+	}
+	r.registry.SetCodeModeToolCatalogFormat(format, render, augment)
 }
 
 func (r *Router) CodeModeAvailability() error {

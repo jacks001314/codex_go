@@ -126,10 +126,20 @@ type codeModeExecExecutor struct {
 	guardianReviewMu sync.RWMutex
 	guardianReview   GuardianReviewFunc
 	messages         *CodeModeToolMessages
-	disableFallback  bool
-	warningEmitted   atomic.Bool
-	remoteCellsMu    sync.RWMutex
-	remoteCells      map[string]*Registry
+	// catalogFormat selects the ALL_TOOLS entry shape (Rust #64939).
+	catalogFormat CodeModeToolCatalogFormat
+	// signatureRenderer fills Spec.CodeModeSignature for a structured catalog.
+	// The renderer lives outside this package because rendering a signature needs
+	// the Code Mode description renderer.
+	signatureRenderer func(Spec) string
+	// descriptionAugmenter embeds the exec declaration in a legacy catalog
+	// entry's description (Rust `augment_tool_definition`). It is nil until the
+	// Code Mode renderer installs it.
+	descriptionAugmenter func(Spec) string
+	disableFallback   bool
+	warningEmitted    atomic.Bool
+	remoteCellsMu     sync.RWMutex
+	remoteCells       map[string]*Registry
 	// remoteCellOrigins retains the Responses item and conversation window that
 	// started each Code Mode cell (Rust `cell_originating_call`, #45409), so a
 	// nested call after a wait or a compaction still reports the cell's origin
@@ -349,6 +359,19 @@ type CodeModeRemoteNestedCall struct {
 	Input             json.RawMessage
 }
 
+// CodeModeToolCatalogFormat selects how Code Mode presents tool metadata in
+// ALL_TOOLS (Rust code-mode-protocol `ToolCatalogFormat`, #64939). The legacy
+// shape exposes `{ name, description }` entries; the structured shape adds the
+// tool's TypeScript `signature`.
+type CodeModeToolCatalogFormat int
+
+const (
+	// CodeModeToolCatalogLegacy keeps the historical ALL_TOOLS entry shape.
+	CodeModeToolCatalogLegacy CodeModeToolCatalogFormat = iota
+	// CodeModeToolCatalogStructured exposes `{ name, description, signature }`.
+	CodeModeToolCatalogStructured
+)
+
 type CodeModeRemoteToolDefinition struct {
 	Name                string
 	ToolName            ToolName
@@ -357,6 +380,9 @@ type CodeModeRemoteToolDefinition struct {
 	InputSchema         json.RawMessage
 	InputSchemaMaxBytes int
 	OutputSchema        json.RawMessage
+	// Signature carries the rendered TypeScript signature for a structured
+	// ALL_TOOLS entry (Rust #64939).
+	Signature string
 }
 
 type CodeModeToolNameMetadata struct {
@@ -537,6 +563,41 @@ func (r *CodeModeRuntime) Prewarm(ctx context.Context) error {
 }
 
 // SetCodeModeMessages installs the active model catalog's Code Mode overrides.
+// SetCodeModeToolCatalogFormat selects the ALL_TOOLS entry shape for this
+// session (Rust #64939's `ToolCatalogFormat`).
+func (r *CodeModeRuntime) SetCodeModeToolCatalogFormat(format CodeModeToolCatalogFormat) {
+	if r == nil || r.exec == nil {
+		return
+	}
+	r.exec.bindingMu.Lock()
+	r.exec.catalogFormat = format
+	r.exec.bindingMu.Unlock()
+}
+
+// SetCodeModeSignatureRenderer installs the renderer that fills
+// Spec.CodeModeSignature when the structured catalog format is active. A nil
+// renderer leaves every entry without a signature.
+func (r *CodeModeRuntime) SetCodeModeSignatureRenderer(render func(Spec) string) {
+	if r == nil || r.exec == nil {
+		return
+	}
+	r.exec.bindingMu.Lock()
+	r.exec.signatureRenderer = render
+	r.exec.bindingMu.Unlock()
+}
+
+// SetCodeModeDescriptionAugmenter installs the renderer that embeds the exec
+// declaration in each legacy catalog entry's description, the way Rust's
+// `augment_tool_definition` does. A nil renderer keeps descriptions verbatim.
+func (r *CodeModeRuntime) SetCodeModeDescriptionAugmenter(augment func(Spec) string) {
+	if r == nil || r.exec == nil {
+		return
+	}
+	r.exec.bindingMu.Lock()
+	r.exec.descriptionAugmenter = augment
+	r.exec.bindingMu.Unlock()
+}
+
 func (r *CodeModeRuntime) SetCodeModeMessages(messages *CodeModeToolMessages) {
 	if r == nil || r.exec == nil {
 		return
@@ -1038,7 +1099,7 @@ func (e *codeModeExecExecutor) executeRemote(ctx context.Context, invocation *In
 		}
 	}()
 	definitions := make([]CodeModeRemoteToolDefinition, 0)
-	for _, nested := range e.nestedToolsWithOrderedDescriptions() {
+	for _, nested := range e.catalogNestedTools(true) {
 		name := nested.name
 		spec := nested.spec
 		kind := PayloadFunction
@@ -1050,7 +1111,7 @@ func (e *codeModeExecExecutor) executeRemote(ctx context.Context, invocation *In
 			inputSchema, _ = json.Marshal(spec.InputSchema)
 		}
 		outputSchema, _ := json.Marshal(spec.OutputSchema)
-		definitions = append(definitions, CodeModeRemoteToolDefinition{Name: nested.globalName, ToolName: name, Description: spec.Description, Kind: kind, InputSchema: inputSchema, InputSchemaMaxBytes: spec.InputSchemaMaxBytes, OutputSchema: outputSchema})
+		definitions = append(definitions, CodeModeRemoteToolDefinition{Name: nested.globalName, ToolName: name, Description: spec.Description, Kind: kind, InputSchema: inputSchema, InputSchemaMaxBytes: spec.InputSchemaMaxBytes, OutputSchema: outputSchema, Signature: spec.CodeModeSignature})
 	}
 	yieldTimeMS := e.defaultExecYieldTimeMS()
 	if options.YieldTimeMS != nil {
@@ -1153,6 +1214,29 @@ func (e *codeModeExecExecutor) nestedToolsWithOrderedDescriptions() []codeModeNe
 	return e.nestedToolsOrdered(true)
 }
 
+// catalogNestedTools returns the ALL_TOOLS entries shaped for the session's
+// catalog format, mirroring Rust's `collect_code_mode_tool_definitions`: the
+// structured format exposes each tool's signature separately, while the legacy
+// format embeds the exec declaration in the description. Specs that already
+// carry a declaration keep it, so a pre-augmented tool is never doubled.
+func (e *codeModeExecExecutor) catalogNestedTools(orderDescriptions bool) []codeModeNestedTool {
+	nested := e.nestedToolsOrdered(orderDescriptions)
+	e.bindingMu.RLock()
+	format := e.catalogFormat
+	augment := e.descriptionAugmenter
+	e.bindingMu.RUnlock()
+	if format == CodeModeToolCatalogStructured || augment == nil {
+		return nested
+	}
+	for index := range nested {
+		if strings.Contains(nested[index].spec.Description, codeModeToolDeclarationSeparator) {
+			continue
+		}
+		nested[index].spec.Description = augment(nested[index].spec)
+	}
+	return nested
+}
+
 func (e *codeModeExecExecutor) nestedToolsOrdered(orderDescriptions bool) []codeModeNestedTool {
 	registry, nestedCommandTool := e.binding()
 	if registry == nil {
@@ -1161,6 +1245,8 @@ func (e *codeModeExecExecutor) nestedToolsOrdered(orderDescriptions bool) []code
 	e.bindingMu.RLock()
 	indirectPrefixes := e.indirectPrefixes
 	excludedNamespaces := e.excludedNamespaces
+	catalogFormat := e.catalogFormat
+	signatureRenderer := e.signatureRenderer
 	e.bindingMu.RUnlock()
 	names := registry.Names()
 	out := make([]codeModeNestedTool, 0, len(names))
@@ -1186,6 +1272,9 @@ func (e *codeModeExecExecutor) nestedToolsOrdered(orderDescriptions bool) []code
 		}
 		if indirectPrefixes != nil {
 			spec = indirectPrefixes.ApplyToSpec(spec)
+		}
+		if catalogFormat == CodeModeToolCatalogStructured && signatureRenderer != nil {
+			spec.CodeModeSignature = signatureRenderer(spec)
 		}
 		out = append(out, codeModeNestedTool{globalName: globalName, name: name, spec: spec})
 	}
@@ -1237,7 +1326,7 @@ func orderCodeModeToolDescription(toolDescription string, namespaceDescription s
 }
 
 func (e *codeModeExecExecutor) nestedToolsForInvocation(invocation *Invocation) []codeModeNestedTool {
-	nested := e.nestedToolsWithOrderedDescriptions()
+	nested := e.catalogNestedTools(true)
 	if invocation == nil || invocation.Context == nil {
 		return nested
 	}
@@ -1835,6 +1924,13 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 			}
 			if err := item.DefineDataProperty("description", runtime.ToValue(nested.spec.Description), sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
 				return nil, err
+			}
+			// Rust #64939: the structured catalog exposes the TypeScript
+			// signature separately from the description.
+			if nested.spec.CodeModeSignature != "" {
+				if err := item.DefineDataProperty("signature", runtime.ToValue(nested.spec.CodeModeSignature), sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
+					return nil, err
+				}
 			}
 			if err := array.DefineDataProperty(strconv.Itoa(index), item, sobek.FLAG_TRUE, sobek.FLAG_TRUE, sobek.FLAG_TRUE); err != nil {
 				return nil, err

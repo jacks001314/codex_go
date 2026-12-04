@@ -10,6 +10,7 @@ import (
 	"codex_go/agentboard"
 	"codex_go/apps"
 	"codex_go/compact"
+	"codex_go/codemode"
 	"codex_go/execserver"
 	featureflags "codex_go/features"
 	"codex_go/jsonschema"
@@ -228,7 +229,10 @@ type ToolRegistryOptions struct {
 	// CodeModeSchemaComposition selects Rust #65597's composed JSON Schema
 	// rendering for Code Mode signatures (`code_mode_schema_composition`).
 	CodeModeSchemaComposition bool
-	DisableCodeModeFallback   bool
+	// CodeModeAllToolsSchema selects Rust #64939's structured ALL_TOOLS entries
+	// (`code_mode_all_tools_schema`), either from the feature or a model override.
+	CodeModeAllToolsSchema  bool
+	DisableCodeModeFallback bool
 	// ToolMode is the turn's resolved tool mode (Rust `effective_tool_mode`).
 	// CodeModeOnly keeps the MCP resource helpers registered even without
 	// configured servers (Rust #50546).
@@ -567,6 +571,15 @@ func contextManagementCatalogOverride(messages *model.ContextManagementToolMessa
 	return &tool.CatalogToolOverride{Description: message.Description, Parameters: message.Parameters}
 }
 
+// codeModeCatalogFormat maps the structured-ALL_TOOLS setting onto the Rust
+// #64939 catalog format.
+func codeModeCatalogFormat(structured bool) tool.CodeModeToolCatalogFormat {
+	if structured {
+		return tool.CodeModeToolCatalogStructured
+	}
+	return tool.CodeModeToolCatalogLegacy
+}
+
 func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	if options == nil {
 		options = DefaultToolRegistryOptions("")
@@ -892,6 +905,11 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			// Rust #45409: a Code Mode cell retains the window it started in, so
 			// the nested MCP calls it issues keep reporting that window.
 			options.CodeModeRuntime.SetTurnWindowID(options.WindowID)
+			// Rust #64939: the structured ALL_TOOLS shape renders each nested
+			// tool's signature with the Code Mode description renderer.
+			options.CodeModeRuntime.SetCodeModeToolCatalogFormat(codeModeCatalogFormat(options.CodeModeAllToolsSchema))
+			options.CodeModeRuntime.SetCodeModeSignatureRenderer(codemode.RenderSignatureForSpec)
+			options.CodeModeRuntime.SetCodeModeDescriptionAugmenter(codemode.AugmentDescriptionForSpec)
 			execExecutor, waitExecutor = options.CodeModeRuntime.Executors(registry, codeModeCommandTool)
 		} else {
 			runtime := tool.NewCodeModeRuntime(options.CodeModeProvider, options.DisableCodeModeFallback)
@@ -900,6 +918,9 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			runtime.SetShowCellOverhead(options.CodeModeShowCellOverhead)
 			runtime.SetExcludedToolNamespaces(options.ExcludedToolNamespaces)
 			runtime.SetIndirectDescriptionPrefixes(indirectPrefixes)
+			runtime.SetCodeModeToolCatalogFormat(codeModeCatalogFormat(options.CodeModeAllToolsSchema))
+			runtime.SetCodeModeSignatureRenderer(codemode.RenderSignatureForSpec)
+			runtime.SetCodeModeDescriptionAugmenter(codemode.AugmentDescriptionForSpec)
 			execExecutor, waitExecutor = runtime.Executors(registry, codeModeCommandTool)
 		}
 		if err := registry.Prepend(waitExecutor); err != nil {

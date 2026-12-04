@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"codex_go/codemode"
 	"codex_go/model"
 	"codex_go/tool"
 )
@@ -33,7 +34,7 @@ func TestMixedCodeModeDescribesExecOnlyToolsLikeRust(t *testing.T) {
 		t.Fatal("code-mode exec spec is missing")
 	}
 
-	mixed := codeModeExecPromptSpecsWithOptions([]tool.Spec{execSpec}, router.CodeModeToolSpecs(), nil, nil, 0, false, false)
+	mixed := codeModeExecPromptSpecsWithOptions([]tool.Spec{execSpec}, router.CodeModeToolSpecs(), nil, nil, 0, false, false, codemode.ToolCatalogFormatLegacy)
 	description := mixed[0].Description
 	if !strings.Contains(description, "## small\nSmall server instructions.") {
 		t.Fatalf("mixed description is missing the exec-only namespace instructions:\n%s", description)

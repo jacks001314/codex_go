@@ -1057,6 +1057,11 @@ type ModelInfo struct {
 	// activated at session startup for this model.
 	SupportsExperimentalContext bool `json:"supports_experimental_context"`
 	UseResponsesLite            bool `json:"use_responses_lite"`
+	// CodeModeAllToolsSchema overrides the runtime's
+	// `code_mode_all_tools_schema` feature for this model (Rust #65564): true
+	// selects structured ALL_TOOLS entries, false the legacy shape, and nil
+	// defers to the runtime setting.
+	CodeModeAllToolsSchema *bool `json:"code_mode_all_tools_schema,omitempty"`
 	// SupportsReasoningEffortUpdates mirrors Rust
 	// ModelInfo.supports_reasoning_effort_updates (serde default false): whether
 	// the model accepts reasoning-effort `configuration_update` items. Missing
@@ -1290,6 +1295,7 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportsSearchTool                bool                  `json:"supports_search_tool"`
 		SupportsExperimentalContext       bool                  `json:"supports_experimental_context"`
 		UseResponsesLite                  bool                  `json:"use_responses_lite"`
+		CodeModeAllToolsSchema            *bool                 `json:"code_mode_all_tools_schema"`
 		SupportsReasoningEffortUpdates    bool                  `json:"supports_reasoning_effort_updates"`
 		NodeReplAutoReviewRequired        bool                  `json:"node_repl_auto_review_required"`
 		NodeReplDisabled                  bool                  `json:"node_repl_disabled"`
@@ -1346,6 +1352,7 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportsSearchTool:             raw.SupportsSearchTool,
 		SupportsExperimentalContext:    raw.SupportsExperimentalContext,
 		UseResponsesLite:               raw.UseResponsesLite,
+		CodeModeAllToolsSchema:         raw.CodeModeAllToolsSchema,
 		SupportsReasoningEffortUpdates: raw.SupportsReasoningEffortUpdates,
 		NodeReplAutoReviewRequired:     raw.NodeReplAutoReviewRequired,
 		NodeReplDisabled:               raw.NodeReplDisabled,

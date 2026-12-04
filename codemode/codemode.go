@@ -49,6 +49,29 @@ const deferredNestedToolsGuidance = "Some deferred nested tools may be omitted f
 	"To find one, filter `ALL_TOOLS` by `name` and `description`.\n\n" +
 	"Tool availability can change between calls."
 
+// legacyNestedToolTypes and legacyAllTools are the flag-off halves of Rust's
+// exec description (##64939). The structured catalog replaces them with the
+// signature-aware lines below.
+const legacyNestedToolTypes = "- Nested tool methods take either a string or an object as their input argument.\n" +
+	"- Nested tools return either an object or a string, based on the description."
+
+const signatureNestedToolTypes = "- Nested tools take a string or an object. Each tool’s signature shows its argument and return types."
+
+const legacyAllTools = "- `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description }` entries."
+
+const signatureAllTools = "- `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description, signature }` entries."
+
+// ToolCatalogFormat selects how Code Mode presents tool metadata in ALL_TOOLS
+// (Rust code-mode-protocol `ToolCatalogFormat`, #64939).
+type ToolCatalogFormat = tool.CodeModeToolCatalogFormat
+
+const (
+	// ToolCatalogFormatLegacy keeps the historical `{ name, description }` shape.
+	ToolCatalogFormatLegacy = tool.CodeModeToolCatalogLegacy
+	// ToolCatalogFormatStructured adds each tool's TypeScript signature.
+	ToolCatalogFormatStructured = tool.CodeModeToolCatalogStructured
+)
+
 // mcpTypescriptPreamble mirrors Rust's `MCP_TYPESCRIPT_PREAMBLE`: the shared MCP
 // TypeScript definitions emitted whenever `code_mode_only` is enabled (Rust
 // #47118/#50536). Tool declarations reference these types, so the section is
@@ -160,8 +183,11 @@ type ToolDefinition struct {
 	InputSchemaInferredTypes []string `json:"-"`
 	// Composition selects how composed schemas render in this definition's
 	// signature (Rust #65597). The zero value keeps the legacy rendering.
-	Composition  SchemaComposition `json:"-"`
-	OutputSchema map[string]any    `json:"output_schema,omitempty"`
+	Composition SchemaComposition `json:"-"`
+	// Signature is the rendered TypeScript signature a structured ALL_TOOLS
+	// entry exposes separately from the description (Rust #64939).
+	Signature    string         `json:"signature,omitempty"`
+	OutputSchema map[string]any `json:"output_schema,omitempty"`
 }
 
 type NamespaceDescription struct {
@@ -295,19 +321,27 @@ func BuildExecToolDescriptionWithDeferred(definitions []ToolDefinition, deferred
 // {{ default_exec_yield_time_ms }} and {{ image_helper }} placeholders; empty
 // guidance strings suppress those sections.
 func BuildExecToolDescriptionWithOptions(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageHelper string) string {
-	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, containsToolSearchDefinition(definitions))
+	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, containsToolSearchDefinition(definitions), ToolCatalogFormatLegacy)
 }
 
 // buildExecToolDescription renders the exec description with an already resolved
 // deferred-tool discovery mode. Rust resolves that mode from every nested tool
 // spec (Rust #65223), so mixed mode still appends the tool-search guidance for a
 // search tool whose declaration the description does not carry.
-func buildExecToolDescription(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageHelper string, rankedSearch bool) string {
+func buildExecToolDescription(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageHelper string, rankedSearch bool, catalogFormat ToolCatalogFormat) string {
 	// Rust #50562: the discovery guidance is always present so the `exec`
 	// description stays stable as the deferred-tool catalog changes.
 	template := execDescriptionTemplate
+	catalogOverride := false
 	if messages != nil && messages.Exec != nil && messages.Exec.Description != nil {
 		template = *messages.Exec.Description
+		catalogOverride = true
+	}
+	if catalogFormat == ToolCatalogFormatStructured && !catalogOverride {
+		// Rust #64939: the structured catalog documents the signature field and
+		// the shorter nested-tool explanation.
+		template = strings.Replace(template, legacyNestedToolTypes, signatureNestedToolTypes, 1)
+		template = strings.Replace(template, legacyAllTools, signatureAllTools, 1)
 	}
 	template = strings.ReplaceAll(template, "{{ default_exec_yield_time_ms }}", strconv.Itoa(defaultExecYieldTimeMS))
 	template = strings.ReplaceAll(template, "{{ image_helper }}", imageHelper)
@@ -321,9 +355,14 @@ func buildExecToolDescription(definitions []ToolDefinition, deferredDefinitions 
 	if !codeModeOnly && rankedSearch {
 		guidance += "\n\n" + tool.CodeModeToolSearchGuidance
 	}
-	sections := make([]string, 0, 4)
+	sections := make([]string, 0, 5)
 	if template != "" {
 		sections = append(sections, template)
+	}
+	if catalogFormat == ToolCatalogFormatStructured && catalogOverride {
+		// A catalog exec template replaces the bundled text, so the ALL_TOOLS
+		// shape note becomes its own section (Rust #64939).
+		sections = append(sections, signatureAllTools)
 	}
 	if guidance != "" {
 		sections = append(sections, guidance)
@@ -424,6 +463,17 @@ func BuildExecToolDescriptionWithVisibility(definitions []ToolDefinition, deferr
 	return BuildExecToolDescriptionWithVisibilityAndDiscovery(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageDetailHidden, containsToolSearchDefinition(definitions))
 }
 
+// BuildExecToolDescriptionWithCatalogFormat renders the description for the
+// Code Mode catalog format Rust #64939 selects: the structured format documents
+// the `signature` field of ALL_TOOLS entries.
+func BuildExecToolDescriptionWithCatalogFormat(definitions []ToolDefinition, deferredDefinitions []ToolDefinition, namespaces map[string]NamespaceDescription, codeModeOnly bool, deferredToolsAvailable bool, messages *model.CodeModeToolMessages, defaultExecYieldTimeMS int, imageDetailHidden bool, rankedSearch bool, catalogFormat ToolCatalogFormat) string {
+	imageHelper := tool.CodeModeLegacyImageHelperDescription
+	if imageDetailHidden {
+		imageHelper = tool.CodeModeUnifiedImageHelperDescription
+	}
+	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, rankedSearch, catalogFormat)
+}
+
 // BuildExecToolDescriptionWithVisibilityAndDiscovery renders the bundled
 // description with both the image-helper variant and the caller's deferred-tool
 // discovery mode.
@@ -432,7 +482,7 @@ func BuildExecToolDescriptionWithVisibilityAndDiscovery(definitions []ToolDefini
 	if imageDetailHidden {
 		imageHelper = tool.CodeModeUnifiedImageHelperDescription
 	}
-	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, rankedSearch)
+	return buildExecToolDescription(definitions, deferredDefinitions, namespaces, codeModeOnly, deferredToolsAvailable, messages, defaultExecYieldTimeMS, imageHelper, rankedSearch, ToolCatalogFormatLegacy)
 }
 
 func containsToolSearchDefinition(definitions []ToolDefinition) bool {
@@ -574,10 +624,20 @@ func AugmentToolDefinition(definition ToolDefinition) ToolDefinition {
 	return definition
 }
 
-func RenderSample(definition ToolDefinition) string {
+// RenderSignature renders Rust's `render_code_mode_signature`: the TypeScript
+// method signature a structured ALL_TOOLS entry exposes separately from the
+// description (Rust #64939).
+func RenderSignature(definition ToolDefinition) string {
 	if definition.Name == "" {
 		return ""
 	}
+	inputName, inputType, outputType := renderSignatureParts(definition)
+	return fmt.Sprintf("%s(%s: %s): Promise<%s>;", NormalizeIdentifier(definition.Name), inputName, inputType, outputType)
+}
+
+// renderSignatureParts resolves the declaration's parameter name, input type and
+// return type from the definition's schemas.
+func renderSignatureParts(definition ToolDefinition) (string, string, string) {
 	inputName := "args"
 	inputType := RenderJSONSchemaToTypeScriptWithOptions(codeModeInputSchema(definition), SchemaRenderOptions{
 		MaxBytes:    definition.InputSchemaMaxBytes,
@@ -599,6 +659,14 @@ func RenderSample(definition ToolDefinition) string {
 			outputType = "CallToolResult<" + structuredType + ">"
 		}
 	}
+	return inputName, inputType, outputType
+}
+
+func RenderSample(definition ToolDefinition) string {
+	if definition.Name == "" {
+		return ""
+	}
+	inputName, inputType, outputType := renderSignatureParts(definition)
 	declaration := fmt.Sprintf(
 		"declare const tools: { %s(%s: %s): Promise<%s>; };",
 		NormalizeIdentifier(definition.Name), inputName, inputType, outputType,
@@ -617,6 +685,17 @@ func AugmentToolSpec(spec tool.Spec) tool.Spec {
 	if spec.Name.Key() == tool.ToolSearchName {
 		return spec
 	}
+	definition := toolDefinitionForSpec(spec)
+	if !IsNestedTool(definition.Name) {
+		return spec
+	}
+	spec.Description = AugmentToolDefinition(definition).Description
+	return spec
+}
+
+// toolDefinitionForSpec maps a tool spec onto the Code Mode definition Rust
+// builds in `code_mode_tool_definition_for_spec`.
+func toolDefinitionForSpec(spec tool.Spec) ToolDefinition {
 	outputSchema := spec.OutputSchema
 	if len(spec.CodeModeOutputSchema) != 0 {
 		outputSchema = spec.CodeModeOutputSchema
@@ -636,11 +715,28 @@ func AugmentToolSpec(spec tool.Spec) tool.Spec {
 		definition.Kind = ToolKindFreeform
 		definition.InputSchema = nil
 	}
-	if !IsNestedTool(definition.Name) {
-		return spec
+	return definition
+}
+
+// RenderSignatureForSpec renders the signature a structured ALL_TOOLS entry
+// exposes for this tool (Rust #64939; the Code Mode runtime installs this as its
+// signature renderer).
+func RenderSignatureForSpec(spec tool.Spec) string {
+	if spec.Name.Key() == tool.ToolSearchName {
+		return ""
 	}
-	spec.Description = AugmentToolDefinition(definition).Description
-	return spec
+	return RenderSignature(toolDefinitionForSpec(spec))
+}
+
+// AugmentDescriptionForSpec renders the description a legacy ALL_TOOLS entry
+// exposes: the tool's description with its exec-style declaration appended, the
+// way Rust's `augment_tool_definition` does (Rust #64939).
+func AugmentDescriptionForSpec(spec tool.Spec) string {
+	definition := toolDefinitionForSpec(spec)
+	if !IsNestedTool(definition.Name) {
+		return spec.Description
+	}
+	return AugmentToolDefinition(definition).Description
 }
 
 func AugmentToolSpecs(specs []tool.Spec) []tool.Spec {
@@ -1557,7 +1653,18 @@ func mcpStructuredContentSchema(outputSchema map[string]any) (any, bool) {
 }
 
 func CollectDefinitions(specs []tool.Spec) []ToolDefinition {
-	definitions := CollectPromptDefinitions(specs)
+	return CollectDefinitionsWithFormat(specs, ToolCatalogFormatLegacy)
+}
+
+// CollectDefinitionsWithFormat collects prompt definitions and augments them for
+// the selected catalog format: the legacy format embeds each tool's declaration
+// in its description, while the structured format keeps the description intact
+// and exposes the signature separately (Rust #64939).
+func CollectDefinitionsWithFormat(specs []tool.Spec, format ToolCatalogFormat) []ToolDefinition {
+	definitions := CollectPromptDefinitionsWithFormat(specs, format)
+	if format == ToolCatalogFormatStructured {
+		return definitions
+	}
 	for index := range definitions {
 		definitions[index] = AugmentToolDefinition(definitions[index])
 	}
@@ -1565,6 +1672,13 @@ func CollectDefinitions(specs []tool.Spec) []ToolDefinition {
 }
 
 func CollectPromptDefinitions(specs []tool.Spec) []ToolDefinition {
+	return CollectPromptDefinitionsWithFormat(specs, ToolCatalogFormatLegacy)
+}
+
+// CollectPromptDefinitionsWithFormat collects the Code Mode definitions for the
+// exec prompt, filling each structured definition's signature instead of
+// rewriting its description.
+func CollectPromptDefinitionsWithFormat(specs []tool.Spec, format ToolCatalogFormat) []ToolDefinition {
 	definitions := make([]ToolDefinition, 0, len(specs))
 	for _, spec := range specs {
 		name := spec.Name
@@ -1586,9 +1700,13 @@ func CollectPromptDefinitions(specs []tool.Spec) []ToolDefinition {
 				"definition": spec.Freeform.Definition,
 			}
 		}
-		if IsNestedTool(definition.Name) {
-			definitions = append(definitions, definition)
+		if !IsNestedTool(definition.Name) {
+			continue
 		}
+		if format == ToolCatalogFormatStructured {
+			definition.Signature = RenderSignature(definition)
+		}
+		definitions = append(definitions, definition)
 	}
 	return SortDefinitions(definitions)
 }
