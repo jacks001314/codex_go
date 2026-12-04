@@ -23,6 +23,9 @@ type runtimeCapabilityDiscoveryV2Cache struct {
 
 	executorMCPMu        sync.Mutex
 	executorMCPDiscovery map[string]executorMCPDiscoveryResult
+	// executorMCPPending carries the discovery started during host MCP setup so
+	// the runtime build joins it instead of starting a second read (Rust #65343).
+	executorMCPPending *executorMCPDiscoveryRun
 
 	// discoveryMu guards the last published discovery snapshots. Consumers
 	// compare them across steps to detect recovery or replacement without an

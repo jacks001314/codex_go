@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"codex_go/config"
@@ -39,7 +40,7 @@ type executorMCPServer struct {
 // discoverExecutorHTTPMCPServers reads executor-owned MCP configuration from
 // each selected remote environment. Discovery itself is best effort, while an
 // executor-declared required server retains that startup requirement.
-func (r *RuntimeRouter) discoverExecutorHTTPMCPServers(ctx context.Context, threadID string, params *turn.TurnStartParams, cache *runtimeCapabilityDiscoveryV2Cache) {
+func (r *RuntimeRouter) discoverExecutorHTTPMCPServers(ctx context.Context, threadID string, params *turn.TurnStartParams, cache *runtimeCapabilityDiscoveryV2Cache, timeoutStart <-chan struct{}) {
 	if r == nil || r.services.Environment == nil || cache == nil || strings.TrimSpace(threadID) == "" {
 		return
 	}
@@ -88,11 +89,11 @@ func (r *RuntimeRouter) discoverExecutorHTTPMCPServers(ctx context.Context, thre
 		if capabilities == nil || !capabilities.EnvironmentConfigRead {
 			continue
 		}
-		response, err := client.ReadEnvironmentConfigWithTimeout(ctx, &execserverclient.EnvironmentConfigReadParams{
+		response, err := readExecutorMCPConfig(ctx, client, &execserverclient.EnvironmentConfigReadParams{
 			CWD:               cwd,
 			ConfigPaths:       [][]string{{"mcp_servers"}},
 			RequirementsPaths: [][]string{{"mcp_servers"}},
-		}, executorMCPDiscoveryTimeout)
+		}, timeoutStart)
 		if err != nil {
 			r.recordExecutorMCPDiscoveryMetric(executorMCPDiscoveryMetric, map[string]string{"outcome": "error"})
 			slog.Warn("failed to read executor-local MCP configuration", "environment_id", environmentID, "error", err)
@@ -117,6 +118,114 @@ func (r *RuntimeRouter) discoverExecutorHTTPMCPServers(ctx context.Context, thre
 		}
 		cache.storeExecutorMCPDiscovery(environmentID, executorMCPDiscoveryResult{key: key, servers: servers})
 	}
+}
+
+// readExecutorMCPConfig issues the executor read. When timeoutStart is set the
+// read runs immediately and its timeout only starts once host setup finishes, so
+// overlapping the two never spends the read's budget on host work (Rust #65343).
+func readExecutorMCPConfig(ctx context.Context, client *execserverclient.Client, params *execserverclient.EnvironmentConfigReadParams, timeoutStart <-chan struct{}) (*execserverclient.EnvironmentConfigReadResponse, error) {
+	if timeoutStart == nil {
+		return client.ReadEnvironmentConfigWithTimeout(ctx, params, executorMCPDiscoveryTimeout)
+	}
+	return client.ReadEnvironmentConfigWithDeferredTimeout(ctx, params, timeoutStart, executorMCPDiscoveryTimeout)
+}
+
+// executorMCPDiscoveryRun tracks one in-flight executor MCP discovery so the
+// host projection can start it and the runtime build can join it. The read's
+// timeout stays disarmed until arm runs at the end of the host projection, so
+// slow host work never spends the executor read's budget (Rust #65343).
+type executorMCPDiscoveryRun struct {
+	done         chan struct{}
+	timeoutStart chan struct{}
+	armOnce      sync.Once
+}
+
+// arm starts the read's timeout budget. It is safe to call more than once, and
+// waiting always arms first so a caller that never reaches the projection still
+// bounds the read.
+func (r *executorMCPDiscoveryRun) arm() {
+	if r == nil || r.timeoutStart == nil {
+		return
+	}
+	r.armOnce.Do(func() { close(r.timeoutStart) })
+}
+
+func (r *executorMCPDiscoveryRun) wait() {
+	if r == nil || r.done == nil {
+		return
+	}
+	r.arm()
+	<-r.done
+}
+
+// executorMCPDiscoveryApplies reports whether this turn reads executor-owned MCP
+// configuration at all. Guardian turns and prediction forks with MCP disabled
+// never do (Rust #57287).
+func (r *RuntimeRouter) executorMCPDiscoveryApplies(threadID string, params *turn.TurnStartParams) bool {
+	if r == nil || r.services.Environment == nil || guardianTurnStart(params) || r.threadMCPServersDisabled(threadID) {
+		return false
+	}
+	// Rust's project_selected_environment_mcp_servers keeps the host projection
+	// alone unless a remote environment is selected, so an all-local turn never
+	// starts the read.
+	for _, selection := range mcpRuntimeEnvironmentSelections(r, threadID, params) {
+		if environmentID := selectionEnvironmentID(selection); environmentID != "" && environmentID != execserverclient.LocalEnvironmentID {
+			return true
+		}
+	}
+	return false
+}
+
+// startExecutorMCPDiscovery begins executor MCP discovery off the caller's path
+// so it overlaps the host projection that follows, and returns the run that
+// ensureExecutorMCPDiscovery joins after that projection (Rust #65343).
+func (r *RuntimeRouter) startExecutorMCPDiscovery(ctx context.Context, threadID string, params *turn.TurnStartParams, cache *runtimeCapabilityDiscoveryV2Cache) *executorMCPDiscoveryRun {
+	if r == nil || cache == nil || !r.executorMCPDiscoveryApplies(threadID, params) {
+		return nil
+	}
+	cache.executorMCPMu.Lock()
+	if existing := cache.executorMCPPending; existing != nil {
+		cache.executorMCPMu.Unlock()
+		return existing
+	}
+	run := &executorMCPDiscoveryRun{done: make(chan struct{}), timeoutStart: make(chan struct{})}
+	cache.executorMCPPending = run
+	cache.executorMCPMu.Unlock()
+	// Rust always awaits this read inside the refresh. A Go turn that never reaches
+	// the runtime build would leave it unjoined, so arm the timeout on our own after
+	// a generous grace and keep a pending request from outliving its turn.
+	orphanArm := time.AfterFunc(2*executorMCPDiscoveryTimeout, run.arm)
+	go func() {
+		defer func() {
+			orphanArm.Stop()
+			cache.executorMCPMu.Lock()
+			if cache.executorMCPPending == run {
+				cache.executorMCPPending = nil
+			}
+			cache.executorMCPMu.Unlock()
+			close(run.done)
+		}()
+		r.discoverExecutorHTTPMCPServers(ctx, threadID, params, cache, run.timeoutStart)
+	}()
+	return run
+}
+
+// ensureExecutorMCPDiscovery joins the discovery started alongside the host
+// projection, or runs one inline when nothing was started, so the discovered
+// servers are in the cache before the runtime projects them. Joining arms the
+// read's timeout because the host projection has finished by then (Rust #65343).
+func (r *RuntimeRouter) ensureExecutorMCPDiscovery(ctx context.Context, threadID string, params *turn.TurnStartParams, cache *runtimeCapabilityDiscoveryV2Cache) {
+	if r == nil || cache == nil || !r.executorMCPDiscoveryApplies(threadID, params) {
+		return
+	}
+	cache.executorMCPMu.Lock()
+	pending := cache.executorMCPPending
+	cache.executorMCPMu.Unlock()
+	if pending != nil {
+		pending.wait()
+		return
+	}
+	r.discoverExecutorHTTPMCPServers(ctx, threadID, params, cache, nil)
 }
 
 func (r *RuntimeRouter) recordExecutorMCPDiscoveryMetric(name string, tags map[string]string) {

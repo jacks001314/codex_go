@@ -18281,9 +18281,6 @@ func (r *RuntimeRouter) managedMCPServiceForThread(threadID string, cfg *config.
 		return nil, false
 	}
 	discoveryCache := r.threads.capabilityDiscoveryV2Cache(threadID)
-	if !skipExecutorMCPServers && !mcpServersDisabled {
-		r.discoverExecutorHTTPMCPServers(context.Background(), threadID, turnParams, discoveryCache)
-	}
 	selectedEnvironmentMaps := mcpRuntimeEnvironmentSelections(r, threadID, turnParams)
 	runtimeConfig := func(cfg *config.Config) *mcp.RuntimeConfig {
 		values := map[string]any{}
@@ -18334,6 +18331,10 @@ func (r *RuntimeRouter) managedMCPServiceForThread(threadID string, cfg *config.
 			}
 		}
 		if !skipExecutorMCPServers && !mcpServersDisabled {
+			// The host projection above is complete, so arming and joining the executor
+			// read neither spends its budget on host work nor publishes a runtime
+			// without the discovered servers (Rust #65343).
+			r.ensureExecutorMCPDiscovery(context.Background(), threadID, turnParams, discoveryCache)
 			discoveryCache.applyExecutorMCPServers(r, config, selectedEnvironmentMaps, cfg.Requirements)
 		}
 		applyHostMCPRuntimePaths(config, r.hostMCPPathContextForTurn(threadID, turnParams))
@@ -19712,6 +19713,13 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		turnModelInfo = r.modelInfoForRuntimeWithConfigAndOriginator(modelID, cfg, originator)
 	}
 	r.refreshCloudPluginCatalogForTurn(ctx, cfg, threadID, turnID)
+	// Rust #65343: start the executor-owned MCP read alongside the host MCP
+	// projection so the two remote reads overlap. The projection arms the read's
+	// timeout when it finishes, and the runtime build joins the read before
+	// projecting the discovered servers.
+	if threadID != "" {
+		r.startExecutorMCPDiscovery(ctx, threadID, params, r.threads.capabilityDiscoveryV2Cache(threadID))
+	}
 	stepCapabilities := newRuntimeStepCapabilitySnapshotContext(ctx, r, threadID, params)
 	if threadID != "" && strings.TrimSpace(turnID) != "" {
 		r.threads.UpdateTurn(threadID, strings.TrimSpace(turnID), func(active *activeRuntimeTurn) {

@@ -82,6 +82,18 @@ func (c *Client) ReadEnvironmentConfigWithTimeout(ctx context.Context, params *E
 	return &response, nil
 }
 
+// ReadEnvironmentConfigWithDeferredTimeout issues the read immediately and only
+// starts counting timeout once start is closed, mirroring Rust's
+// `mcp_discovery_with_timeout` (Rust #65343): a slow host setup finishes in
+// parallel without consuming the executor read's budget.
+func (c *Client) ReadEnvironmentConfigWithDeferredTimeout(ctx context.Context, params *EnvironmentConfigReadParams, start <-chan struct{}, timeout time.Duration) (*EnvironmentConfigReadResponse, error) {
+	var response EnvironmentConfigReadResponse
+	if err := c.callWithDeferredTimeoutRecovery(ctx, MethodEnvironmentConfigRead, params, &response, start, timeout); err != nil {
+		return nil, err
+	}
+	return &response, nil
+}
+
 // EnvironmentConfigReader serves `environmentConfig/read` for one executor.
 type EnvironmentConfigReader interface {
 	ReadEnvironmentConfig(params *EnvironmentConfigReadParams, preferMXC *bool) (*EnvironmentConfigReadResponse, error)

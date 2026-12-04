@@ -2376,6 +2376,52 @@ func (c *Client) callWithTimeoutRecovery(ctx context.Context, method string, par
 	return timeoutErr
 }
 
+// callWithDeferredTimeoutRecovery issues the call right away and only starts
+// counting timeout once start is closed, so work that overlaps a slow host setup
+// keeps its full budget (Rust #65343 `mcp_discovery_with_timeout`).
+func (c *Client) callWithDeferredTimeoutRecovery(ctx context.Context, method string, params any, target any, start <-chan struct{}, timeout time.Duration) error {
+	if c == nil {
+		return errors.New("exec-server client is closed")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	fired := make(chan struct{})
+	go func() {
+		if start != nil {
+			select {
+			case <-start:
+			case <-callCtx.Done():
+				return
+			}
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-callCtx.Done():
+		case <-timer.C:
+			close(fired)
+			cancel()
+		}
+	}()
+	err := c.call(callCtx, method, params, target)
+	select {
+	case <-fired:
+		if ctx.Err() != nil {
+			return err
+		}
+		timeoutErr := &RPCTimedOutError{Method: method, Timeout: timeout}
+		if !c.reconnectDisabled {
+			c.retireProbedConnection(timeoutErr)
+		}
+		return timeoutErr
+	default:
+		return err
+	}
+}
+
 // clientRequestEnvelope builds the JSON-RPC envelope for an outbound
 // exec-server request, carrying the active trace context so the server can
 // continue the client's trace (Rust #39098 trace-parent propagation).
