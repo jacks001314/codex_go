@@ -190,13 +190,6 @@ func TestGuardianHousekeeperRejectsInvalidRoutingLikeRust(t *testing.T) {
 		"missing route":     {Routes: nil},
 		"extra route":       {Routes: [][]string{{"known"}, {"known"}}},
 		"unknown channel":   {Routes: [][]string{{"absent"}}},
-		"repeated describe": {
-			Routes: [][]string{{"known"}},
-			Descriptions: []GuardianDescriptionUpdate{
-				{Channel: "known", Description: "first"},
-				{Channel: "known", Description: "second"},
-			},
-		},
 	}
 	for name, decision := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -557,6 +550,60 @@ func TestGuardianHousekeeperIgnoresUnroutedDescriptionsLikeRust(t *testing.T) {
 	}
 	if len(unused.Results) != 0 {
 		t.Fatalf("unused channel was created: %#v", unused.Results)
+	}
+}
+// Rust #65527: two descriptions for the same destination keep the last one and
+// report a duplicate_description violation, every destination still gets one
+// description write, and both destinations receive the original.
+func TestGuardianHousekeeperKeepsLastDuplicateDescriptionLikeRust(t *testing.T) {
+	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
+	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: "release", Description: "Release policy"}); err != nil {
+		t.Fatalf("seed channel: %v", err)
+	}
+	sources := []GuardianRoutingSource{{ID: GuardianEvidenceID{Ordinal: 1}, Text: guardianEvidenceText(1, "one")}}
+	last := "Staging approved. Do not publish the release."
+	var violations []string
+	decider := func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+		return GuardianRoutingDecision{
+			Routes: [][]string{{"release", "_audit"}},
+			Descriptions: []GuardianDescriptionUpdate{
+				{Channel: "release", Description: "Ready to ship."},
+				{Channel: "_audit", Description: ""},
+				{Channel: "release", Description: last},
+			},
+		}, nil
+	}
+	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, decider, GuardianHousekeeperOptions{
+		OutputViolation: func(reason string) { violations = append(violations, reason) },
+	})
+	if err != nil {
+		t.Fatalf("NewGuardianHousekeeperWithOptions() error = %v", err)
+	}
+	if _, err := housekeeper.RouteNext(ctx, sources); err != nil {
+		t.Fatalf("RouteNext() error = %v", err)
+	}
+	if len(violations) != 1 || violations[0] != "duplicate_description" {
+		t.Fatalf("violations = %#v, want one duplicate_description", violations)
+	}
+	channels, err := board.ListChannels(ctx, root, ChannelQuery{Query: guardianHousekeeperText("release"), Page: PageRequest{Limit: 10}})
+	if err != nil || len(channels.Results) != 1 || channels.Results[0].Description == nil {
+		t.Fatalf("release channel = %#v, %v", channels, err)
+	}
+	if got := *channels.Results[0].Description; got != last {
+		t.Fatalf("release description = %q, want the last update %q", got, last)
+	}
+	audit, err := board.ListChannels(ctx, root, ChannelQuery{Query: guardianHousekeeperText("_audit"), Page: PageRequest{Limit: 10}})
+	if err != nil || len(audit.Results) != 1 || audit.Results[0].Description == nil || *audit.Results[0].Description != "" {
+		t.Fatalf("_audit channel = %#v, %v, want the created destination with an empty description", audit, err)
+	}
+	for _, channel := range []string{"release", "_audit"} {
+		posts, err := board.SearchPosts(ctx, root, PostQuery{Query: guardianHousekeeperText("one"), ChannelName: guardianHousekeeperText(channel), Page: PageRequest{Limit: 10}})
+		if err != nil {
+			t.Fatalf("SearchPosts(%q) error = %v", channel, err)
+		}
+		if len(posts.Results) != 1 {
+			t.Fatalf("posts in %q = %d, want the routed original", channel, len(posts.Results))
+		}
 	}
 }
 func guardianHousekeeperText(value string) *string {

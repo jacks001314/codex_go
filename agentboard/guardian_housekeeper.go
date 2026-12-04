@@ -346,10 +346,7 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 	if err != nil {
 		return 0, err
 	}
-	descriptions, err := guardianRoutingDescriptions(decision, h.outputViolation)
-	if err != nil {
-		return 0, err
-	}
+	descriptions := guardianRoutingDescriptions(decision, h.outputViolation)
 	if err := validateGuardianRouting(decision, descriptions, catalog, len(sources)); err != nil {
 		return 0, err
 	}
@@ -475,9 +472,9 @@ func (h *GuardianHousekeeper) catalog(ctx context.Context) (map[string]*string, 
 // guardianRoutingDescriptions collapses the returned updates into a map for the
 // destinations this answer routes to. An update for a channel outside the
 // routes is discarded with an output violation, so one unrelated edit no longer
-// rejects an otherwise valid batch, while two updates for the same routed
-// channel still reject it (Rust #65522).
-func guardianRoutingDescriptions(decision GuardianRoutingDecision, recordViolation func(reason string)) (map[string]string, error) {
+// rejects an otherwise valid batch (Rust #65522). Two updates for the same
+// routed channel keep the last one and report each duplicate (Rust #65527).
+func guardianRoutingDescriptions(decision GuardianRoutingDecision, recordViolation func(reason string)) map[string]string {
 	destinations := make(map[string]struct{}, len(decision.Routes))
 	for _, route := range decision.Routes {
 		for _, name := range route {
@@ -491,11 +488,11 @@ func guardianRoutingDescriptions(decision GuardianRoutingDecision, recordViolati
 			continue
 		}
 		if _, repeat := descriptions[update.Channel]; repeat {
-			return nil, errInvalidGuardianRouting
+			recordGuardianHousekeeperViolation(recordViolation, "duplicate_description")
 		}
 		descriptions[update.Channel] = update.Description
 	}
-	return descriptions, nil
+	return descriptions
 }
 
 // errInvalidGuardianRouting is Rust's housekeeper routing rejection.
@@ -503,10 +500,10 @@ var errInvalidGuardianRouting = errors.New("housekeeper returned invalid source 
 
 // validateGuardianRouting applies Rust's acceptance rules before any write: the
 // batch carries one route per source in source order, every destination is known
-// or described here, and no description names a channel the batch does not
-// reach. An empty route or a destination repeated inside one route is an output
-// violation the routing pass repairs instead of rejecting the batch (Rust
-// #65610).
+// or described here. An empty route or a destination repeated inside one route
+// is an output violation the routing pass repairs instead of rejecting the batch
+// (Rust #65610), and an unrouted or duplicated description is repaired before
+// this check runs (Rust #65522/#65527).
 func validateGuardianRouting(decision GuardianRoutingDecision, descriptions map[string]string, catalog map[string]*string, sourceCount int) error {
 	if len(decision.Routes) != sourceCount {
 		return errInvalidGuardianRouting
