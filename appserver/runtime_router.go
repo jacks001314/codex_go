@@ -9756,6 +9756,26 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 	if params.Permissions != nil && turnStartSandboxPolicyPresent(params.SandboxPolicy) {
 		return nil, jsonRPCInvalidRequest("`permissions` cannot be combined with `sandboxPolicy`")
 	}
+	// Rust #65735: a legacy sandboxPolicy override is checked against the
+	// managed allow-list, and its echoed writable roots are validated against
+	// the selected environment before they stop counting as grants.
+	if turnStartSandboxPolicyPresent(params.SandboxPolicy) {
+		cfg, cfgErr := r.effectiveConfigForTurn(params)
+		if cfgErr != nil {
+			return nil, cfgErr
+		}
+		policy, policyErr := parseTurnSandboxPolicy(params.SandboxPolicy)
+		if policyErr != nil {
+			return nil, jsonRPCInvalidRequest("invalid sandboxPolicy: " + policyErr.Error())
+		}
+		enforced, enforceErr := enforceLegacySandboxPolicy(cfg, policy, params.Environments, firstNonEmpty(params.CWD, r.services.DefaultCWD))
+		if enforceErr != nil {
+			return nil, enforceErr
+		}
+		if enforced != nil {
+			params.SandboxPolicy = enforced
+		}
+	}
 	// Rust turn_processor build_thread_settings_overrides: an explicit settings
 	// update whose permission profile managed requirements disallow is rejected
 	// before the turn starts, instead of accepting the requirement-constrained
@@ -11796,6 +11816,21 @@ func (r *RuntimeRouter) dispatchThreadExtra(request *Request) (any, error) {
 				return nil, jsonRPCInvalidRequest("invalid thread settings override: " + cfgErr.Error())
 			}
 			if err := rejectDisallowedPermissionProfileOverride(cfg, "invalid thread settings override", params.Permissions); err != nil {
+				return nil, err
+			}
+		}
+		// Rust #65735: a legacy settings update may not select a sandbox mode
+		// that managed requirements disallow.
+		if params.SandboxPolicy != nil {
+			cwd, cwdErr := r.threadShellCommandCWD(params.ThreadID)
+			if cwdErr != nil {
+				return nil, jsonRPCInvalidRequest("invalid thread settings override: " + cwdErr.Error())
+			}
+			cfg, cfgErr := r.effectiveConfigForTurn(&turn.TurnStartParams{ThreadID: params.ThreadID, CWD: cwd})
+			if cfgErr != nil {
+				return nil, jsonRPCInvalidRequest("invalid thread settings override: " + cfgErr.Error())
+			}
+			if err := enforceThreadSettingsLegacySandboxPolicy(cfg, *params.SandboxPolicy); err != nil {
 				return nil, err
 			}
 		}
@@ -17795,6 +17830,7 @@ func (r *RuntimeRouter) handleCommandExec(request *Request) (*CommandExecRespons
 	options := &CommandExecOptions{
 		ConnectionID:              request.normalizedConnectionID(),
 		AllowedSymlinkedCodexHome: r.allowedSymlinkedCodexHome,
+		WorkspaceRoots:            r.commandExecWorkspaceRoots(params.ThreadID, firstNonEmpty(stringPtrValue(params.CWD), r.services.DefaultCWD)),
 	}
 	if r != nil && r.services.Config != nil {
 		options.PermissionProfileResolver = r.commandExecPermissionProfileResolver()
@@ -17810,6 +17846,27 @@ func (r *RuntimeRouter) handleCommandExec(request *Request) (*CommandExecRespons
 		options.ManagedDenyReadEntries = managedDenyRead
 	}
 	return r.requireCommandExec().ExecuteWithOptions(nil, &params, r.services.DefaultCWD, r.notify, options)
+}
+
+// commandExecWorkspaceRoots resolves the workspace roots a managed legacy
+// `sandboxPolicy` echo may name: the one local environment selection's roots,
+// or the command's own directory when the request names no thread (Rust
+// #65735 compares against the config's effective workspace roots).
+func (r *RuntimeRouter) commandExecWorkspaceRoots(threadID *string, cwd string) []string {
+	if r == nil {
+		return nil
+	}
+	if id := strings.TrimSpace(stringPtrValue(threadID)); id != "" {
+		if selections := r.threadEnvironmentSelections(id); len(selections) == 1 {
+			if roots := environmentWorkspaceRoots(selections[0], cwd); len(roots) > 0 {
+				return roots
+			}
+		}
+	}
+	if cwd = strings.TrimSpace(cwd); cwd != "" {
+		return []string{cwd}
+	}
+	return nil
 }
 
 // commandExecManagedDenyReadEntries returns the effective config's managed

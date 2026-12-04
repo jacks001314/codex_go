@@ -151,6 +151,10 @@ type CommandExecOptions struct {
 	// permissionProfile override the allow-list disallows is rejected (Rust
 	// command_exec_processor).
 	PermissionRequirements *config.ConfigRequirements
+	// WorkspaceRoots are the selected environment's workspace roots. A managed
+	// legacy `sandboxPolicy` override may only echo these roots (Rust #65735);
+	// nil leaves the check to the host-absolute validation above.
+	WorkspaceRoots []string
 	// AllowedSymlinkedCodexHome is the host-resolved macOS Seatbelt opt-out
 	// (Rust #42716).
 	AllowedSymlinkedCodexHome string
@@ -795,6 +799,22 @@ func resolveCommandExecSandbox(params *CommandExecParams, cwd string, resolver C
 	// policy supplied by the client.
 	if err := validateHostAbsoluteWritableRoots(params.SandboxPolicy); err != nil {
 		return nil, jsonRPCInvalidRequest(err.Error())
+	}
+	// Rust #65735: a legacy policy the managed allow-list does not admit is
+	// rejected instead of being enforced as requested, and a managed
+	// workspace-write override may only echo the selected environment's
+	// workspace roots.
+	if options != nil && options.PermissionRequirements != nil {
+		_, constrained, err := (&config.Config{Requirements: options.PermissionRequirements}).LegacySandboxPolicyProfileID(params.SandboxPolicy)
+		if err != nil {
+			return nil, jsonRPCInvalidRequest(err.Error())
+		}
+		if constrained &&
+			len(params.SandboxPolicy.WritableRoots) > 0 &&
+			(params.SandboxPolicy.Kind == sandbox.SandboxWorkspaceWrite || params.SandboxPolicy.Kind == "") &&
+			!legacyWritableRootsWithin(params.SandboxPolicy.WritableRoots, options.WorkspaceRoots, true, cwd) {
+			return nil, jsonRPCInvalidRequest(config.LegacySandboxPolicyWritableRootsExceeded)
+		}
 	}
 	profile := &sandbox.PermissionProfile{SandboxPolicy: params.SandboxPolicy}
 	switch params.SandboxPolicy.Kind {
