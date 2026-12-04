@@ -9,8 +9,8 @@ import (
 	"codex_go/agent"
 	"codex_go/agentboard"
 	"codex_go/apps"
-	"codex_go/compact"
 	"codex_go/codemode"
+	"codex_go/compact"
 	"codex_go/execserver"
 	featureflags "codex_go/features"
 	"codex_go/jsonschema"
@@ -846,7 +846,18 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if options.ImageGeneration != nil {
-		if _, err := registry.RegisterExternal(NewImageGenerationHandler(options.ImageGeneration)); err != nil {
+		// Rust #65589: with per_environment_context each edit reference names the
+		// environment whose filesystem reads it, so the handler needs the same
+		// readiness facts and filesystem provider the other environment-backed
+		// handlers get.
+		imageGenerationOptions := *options.ImageGeneration
+		imageGenerationOptions.PerEnvironmentContext = options.PerEnvironmentContext
+		imageGenerationOptions.EnvironmentCheck = environmentPlan.Check
+		imageGenerationOptions.EnvironmentFileSystems = options.EnvironmentFileSystems
+		if options.Shell != nil {
+			imageGenerationOptions.LocalCWD = options.Shell.Validation.CWD
+		}
+		if _, err := registry.RegisterExternal(NewImageGenerationHandler(&imageGenerationOptions)); err != nil {
 			return nil, err
 		}
 	}

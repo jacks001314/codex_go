@@ -67,6 +67,20 @@ type ImageGenerationOptions struct {
 	// Mode can still discover it through ALL_TOOLS (Rust #63594
 	// features.defer_image_generation).
 	DeferExposure bool
+	// PerEnvironmentContext mirrors the `per_environment_context` feature (Rust
+	// #65589): each `referenced_image_paths` entry then carries
+	// `{ environment_id?, path }` so a reference names the filesystem to read,
+	// even when two environments hold the same path.
+	PerEnvironmentContext bool
+	// EnvironmentCheck carries the turn readiness facts (Rust #65434) so an
+	// entry's environment_id resolves before its path is read.
+	EnvironmentCheck *tool.UnifiedExecEnvironmentCheck
+	// EnvironmentFileSystems resolves that environment's filesystem, so a
+	// reference is read through its executor instead of the host.
+	EnvironmentFileSystems tool.EnvironmentFileSystemProvider
+	// LocalCWD roots the in-process filesystem used when no provider knows the
+	// resolved environment.
+	LocalCWD string
 }
 
 type ImageGenerationHandler struct {
@@ -80,9 +94,55 @@ type imageGenerationArgs struct {
 	// TransparentBackground mirrors Rust's `transparent_background`
 	// (ext/image-generation/src/tool.rs, #47484): true maps the Images API
 	// background to `transparent`, false or omission to `opaque`.
-	TransparentBackground  bool     `json:"transparent_background"`
-	ReferencedImagePaths   []string `json:"referenced_image_paths,omitempty"`
-	NumLastImagesToInclude *int     `json:"num_last_images_to_include,omitempty"`
+	TransparentBackground  bool                             `json:"transparent_background"`
+	ReferencedImagePaths   []imageGenerationReferencedImage `json:"referenced_image_paths,omitempty"`
+	NumLastImagesToInclude *int                             `json:"num_last_images_to_include,omitempty"`
+}
+
+// imageGenerationReferencedImage is one `referenced_image_paths` entry. The
+// legacy shape is a bare absolute path; with `per_environment_context` Rust
+// #65589's `QualifiedImagePath` adds the environment to read it from.
+type imageGenerationReferencedImage struct {
+	// Path is the absolute image path on the selected environment.
+	Path string
+	// EnvironmentID names the environment to read; empty requires a sole
+	// selected environment.
+	EnvironmentID string
+	// qualified records that the model sent the object shape, so the legacy
+	// schema keeps rejecting it the way serde's AbsolutePathBuf does.
+	qualified bool
+}
+
+func (r *imageGenerationReferencedImage) UnmarshalJSON(data []byte) error {
+	if r == nil {
+		return errors.New("referenced image path is required")
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if strings.HasPrefix(trimmed, `"`) {
+		var path string
+		if err := json.Unmarshal(data, &path); err != nil {
+			return err
+		}
+		*r = imageGenerationReferencedImage{Path: path}
+		return nil
+	}
+	var object struct {
+		EnvironmentID *string `json:"environment_id"`
+		Path          *string `json:"path"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&object); err != nil {
+		return err
+	}
+	if object.Path == nil {
+		return fmt.Errorf("missing field `path`")
+	}
+	*r = imageGenerationReferencedImage{Path: *object.Path, qualified: true}
+	if object.EnvironmentID != nil {
+		r.EnvironmentID = *object.EnvironmentID
+	}
+	return nil
 }
 
 type imageGenerationRequestKind string
@@ -170,7 +230,7 @@ func (h *ImageGenerationHandler) Spec() tool.Spec {
 	return tool.Spec{
 		Name:                 tool.NamespacedName(ImageGenerationNamespace, ImageGenerationToolName),
 		Description:          imageGenerationDescriptionForGIF(h.options.GIFEnabled),
-		InputSchema:          imageGenerationSchema(h.options.GIFEnabled),
+		InputSchema:          imageGenerationSchema(h.options.GIFEnabled, h.options.PerEnvironmentContext),
 		CodeModeOutputSchema: imageGenerationOutputSchema(),
 		Exposure:             exposure,
 		Parallel:             false,
@@ -188,6 +248,11 @@ func (h *ImageGenerationHandler) Execute(ctx context.Context, invocation *tool.I
 	var args imageGenerationArgs
 	if err := invocation.DecodeArguments(&args); err != nil {
 		return nil, err
+	}
+	// Rust #65589 validates the reference list while parsing the arguments, so a
+	// bad shape or an oversized list is rejected before any other work.
+	if err := h.validateReferencedImagePaths(args.ReferencedImagePaths); err != nil {
+		return imageGenerationErrorOutput(invocation, strings.TrimSpace(args.Prompt), err.Error()), nil
 	}
 	args.Prompt = strings.TrimSpace(args.Prompt)
 	if args.Prompt == "" {
@@ -365,9 +430,6 @@ func (h *ImageGenerationHandler) requestForArgs(ctx context.Context, args *image
 		return nil, nil, fmt.Errorf("image generation arguments are required")
 	}
 	paths := nonEmptyImagePaths(args.ReferencedImagePaths)
-	if len(paths) > imageGenerationMaxEditImages {
-		return nil, nil, fmt.Errorf("`referenced_image_paths` must contain at most %d paths", imageGenerationMaxEditImages)
-	}
 	// Rust #47484: the boolean argument replaces the previous `auto` background,
 	// so generation and editing always send an explicit background.
 	background := codexapi.ImageBackgroundOpaque
@@ -409,14 +471,16 @@ func (h *ImageGenerationHandler) requestForArgs(ctx context.Context, args *image
 		images = make([]codexapi.ImageReference, 0, len(paths))
 		inputImages = make([]imageGenerationInputImage, 0, len(paths))
 		for _, path := range paths {
-			imageURL, identity, err := imageURLForLocalPath(path)
+			// Rust #65589: one filesystem is resolved per reference, in input
+			// order, so two environments may hold the same absolute path.
+			imageURL, identity, err := h.referencedImage(ctx, path)
 			if err != nil {
 				return nil, nil, err
 			}
 			images = append(images, codexapi.ImageReference{ImageURL: imageURL})
 			// Rust #54420: a completed generation records the local inputs that
 			// produced it, identified by the bytes read before normalization.
-			inputImages = append(inputImages, imageGenerationInputImage{Path: path, SHA256: identity})
+			inputImages = append(inputImages, imageGenerationInputImage{Path: path.Path, SHA256: identity})
 		}
 	default:
 		count := 0
@@ -699,6 +763,68 @@ func imageGenerationErrorOutput(invocation *tool.Invocation, prompt string, mess
 
 // imageURLForLocalPath inlines a local image and reports the lowercase SHA-256 of
 // the bytes read, which is the identity Rust #54420 records before normalization.
+// referencedImage reads one edit reference. Without `per_environment_context`
+// the path is read from the host, which is Rust's legacy single-environment
+// behavior; with it the reference names the environment to read (Rust #65589).
+func (h *ImageGenerationHandler) referencedImage(ctx context.Context, reference imageGenerationReferencedImage) (string, string, error) {
+	if h == nil || !h.options.PerEnvironmentContext {
+		return imageURLForLocalPath(reference.Path)
+	}
+	fileSystem, path, err := h.referenceEnvironment(reference)
+	if err != nil {
+		return "", "", err
+	}
+	contents, err := fileSystem.ReadFile(ctx, path, nil)
+	if err != nil {
+		return "", "", fmt.Errorf("unable to read referenced image at `%s`: %s", reference.Path, tool.FileSystemErrorKind(err))
+	}
+	imageURL, identity := imageURLForBytes(reference.Path, contents)
+	return imageURL, identity, nil
+}
+
+// referenceEnvironment resolves the environment that owns one reference and the
+// absolute path to read there (Rust's `resolve_env(environment_id)`).
+func (h *ImageGenerationHandler) referenceEnvironment(reference imageGenerationReferencedImage) (tool.EnvironmentFileSystem, string, error) {
+	fileSystem, _, err := tool.ResolveToolEnvironmentFileSystem(
+		h.options.EnvironmentCheck,
+		h.options.EnvironmentFileSystems,
+		reference.EnvironmentID,
+		h.options.LocalCWD,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+	if fileSystem == nil {
+		return nil, "", errors.New("referenced image paths are unavailable. Select a ready environment with compatible paths.")
+	}
+	path, err := absoluteImagePathOnEnvironment(fileSystem, reference.Path)
+	if err != nil {
+		return nil, "", err
+	}
+	return fileSystem, path, nil
+}
+
+// absoluteImagePathOnEnvironment renders a reference path in the selected
+// environment's absolute-path convention, mirroring the multi-environment copy
+// tool's endpoint resolution.
+func absoluteImagePathOnEnvironment(fileSystem tool.EnvironmentFileSystem, path string) (string, error) {
+	cwd := utils.NewLegacyAppPathString(strings.TrimSpace(fileSystem.CWD()))
+	convention, ok := cwd.InferAbsolutePathConvention()
+	if !ok {
+		return "", errors.New("the selected environment has no usable working directory")
+	}
+	requested := utils.NewLegacyAppPathString(strings.TrimSpace(path))
+	uri, err := requested.ToPathURI(convention)
+	if err != nil {
+		return "", fmt.Errorf("referenced image path must be absolute: %s", path)
+	}
+	rendered, err := utils.LegacyAppPathStringFromURI(uri, convention)
+	if err != nil {
+		return "", fmt.Errorf("referenced image path must be absolute: %s", path)
+	}
+	return rendered.Value, nil
+}
+
 func imageURLForLocalPath(path string) (string, string, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -707,22 +833,29 @@ func imageURLForLocalPath(path string) (string, string, error) {
 	if !filepath.IsAbs(path) {
 		return "", "", fmt.Errorf("referenced image path must be absolute: %s", path)
 	}
-	bytes, err := os.ReadFile(path)
+	contents, err := os.ReadFile(path)
 	if err != nil {
 		return "", "", fmt.Errorf("unable to read referenced image at `%s`: %w", path, err)
 	}
+	imageURL, identity := imageURLForBytes(path, contents)
+	return imageURL, identity, nil
+}
+
+// imageURLForBytes renders the inline reference and its identity from the bytes
+// read for a reference (Rust `load_input_image`).
+func imageURLForBytes(path string, contents []byte) (string, string) {
 	mimeType := mime.TypeByExtension(strings.ToLower(filepath.Ext(path)))
 	if idx := strings.IndexByte(mimeType, ';'); idx >= 0 {
 		mimeType = strings.TrimSpace(mimeType[:idx])
 	}
 	if mimeType == "" {
-		mimeType = http.DetectContentType(bytes)
+		mimeType = http.DetectContentType(contents)
 	}
 	if mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
-	sum := sha256.Sum256(bytes)
-	return utils.DataURLFromBytes(mimeType, bytes), hex.EncodeToString(sum[:]), nil
+	sum := sha256.Sum256(contents)
+	return utils.DataURLFromBytes(mimeType, contents), hex.EncodeToString(sum[:])
 }
 
 // recentImageEntry is one image in a recent-images window: an inline URL, or a
@@ -897,14 +1030,69 @@ func stringValueFromMap(values map[string]any, keys ...string) string {
 	return ""
 }
 
-func nonEmptyImagePaths(values []string) []string {
-	out := make([]string, 0, len(values))
+func nonEmptyImagePaths(values []imageGenerationReferencedImage) []imageGenerationReferencedImage {
+	out := make([]imageGenerationReferencedImage, 0, len(values))
 	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
+		value.Path = strings.TrimSpace(value.Path)
+		value.EnvironmentID = strings.TrimSpace(value.EnvironmentID)
+		if value.Path != "" {
 			out = append(out, value)
 		}
 	}
 	return out
+}
+
+// validateReferencedImagePaths applies Rust #65589's argument rules: the count
+// bound is checked while parsing, and only the format the selected schema
+// advertises is accepted, exactly like the two serde shapes.
+func (h *ImageGenerationHandler) validateReferencedImagePaths(paths []imageGenerationReferencedImage) error {
+	if len(paths) > imageGenerationMaxEditImages {
+		return fmt.Errorf("`referenced_image_paths` must contain at most %d paths", imageGenerationMaxEditImages)
+	}
+	perEnvironment := h != nil && h.options.PerEnvironmentContext
+	for _, path := range paths {
+		if perEnvironment && !path.qualified {
+			return fmt.Errorf("`referenced_image_paths` entries must be `{ \"path\": \"...\" }` objects when multiple environments are attached")
+		}
+		if !perEnvironment && path.qualified {
+			return fmt.Errorf("`referenced_image_paths` entries must be absolute path strings")
+		}
+	}
+	return nil
+}
+
+// imageGenerationReferencedImagePathsSchema mirrors Rust #65589's two argument
+// shapes: bare absolute paths, or `{ environment_id?, path }` entries once
+// per_environment_context lets a reference name its environment.
+func imageGenerationReferencedImagePathsSchema(perEnvironmentContext bool) map[string]any {
+	if !perEnvironmentContext {
+		return map[string]any{
+			"type":        "array",
+			"description": "Absolute local image paths to edit. Omit when generating a brand new image.",
+			"maxItems":    imageGenerationMaxEditImages,
+			"items":       map[string]any{"type": "string"},
+		}
+	}
+	return map[string]any{
+		"type":        "array",
+		"description": "Images to edit, each naming the environment it lives in. Omit when generating a brand new image.",
+		"maxItems":    imageGenerationMaxEditImages,
+		"items": map[string]any{
+			"type":                 "object",
+			"additionalProperties": false,
+			"properties": map[string]any{
+				"environment_id": map[string]any{
+					"type":        "string",
+					"description": "ID from <environment_context>. Required when more than one environment is attached.",
+				},
+				"path": map[string]any{
+					"type":        "string",
+					"description": "Absolute path to the image on that environment.",
+				},
+			},
+			"required": []string{"path"},
+		},
+	}
 }
 
 func imageGenerationOutputHint(savedPath string) string {
@@ -934,7 +1122,7 @@ func imageGenerationDescriptionForGIF(gifEnabled bool) string {
 	return imageGenerationDescription
 }
 
-func imageGenerationSchema(gifEnabled bool) map[string]any {
+func imageGenerationSchema(gifEnabled bool, perEnvironmentContext bool) map[string]any {
 	properties := map[string]any{
 		"prompt": map[string]any{
 			"type":        "string",
@@ -945,12 +1133,7 @@ func imageGenerationSchema(gifEnabled bool) map[string]any {
 			"description": "Whether the output should have a transparent background. Defaults to false.",
 			"default":     false,
 		},
-		"referenced_image_paths": map[string]any{
-			"type":        "array",
-			"description": "Absolute local image paths to edit. Omit when generating a brand new image.",
-			"maxItems":    imageGenerationMaxEditImages,
-			"items":       map[string]any{"type": "string"},
-		},
+		"referenced_image_paths": imageGenerationReferencedImagePathsSchema(perEnvironmentContext),
 		"num_last_images_to_include": map[string]any{
 			"type":        "integer",
 			"description": "Number of recent conversation images to include for edits when local paths are unavailable.",

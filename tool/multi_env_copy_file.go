@@ -190,6 +190,13 @@ func multiEnvCopyFileAbsolutePathError(convention utils.PathConvention, environm
 // because an exec-server connection error can carry credentials from a signed
 // websocket URL. The names below are Rust's; an unrecognised error reports
 // "other" exactly like `io::ErrorKind::Other`.
+// FileSystemErrorKind reports Rust's Display text for an executor filesystem
+// error without leaking transport details, which matters for tools outside this
+// package that read through a selected environment (Rust #65589 image edits).
+func FileSystemErrorKind(err error) string {
+	return fileSystemErrorKind(err)
+}
+
 func fileSystemErrorKind(err error) string {
 	if err == nil {
 		return "other"

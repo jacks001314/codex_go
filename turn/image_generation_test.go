@@ -346,7 +346,7 @@ func TestImageGenerationBackgroundArgumentMatchesRust(t *testing.T) {
 	}
 
 	// The advertised schema carries the new boolean property.
-	schema := imageGenerationSchema(false)
+	schema := imageGenerationSchema(false, false)
 	properties, ok := schema["properties"].(map[string]any)
 	if !ok {
 		t.Fatalf("schema properties = %#v", schema["properties"])
@@ -532,7 +532,7 @@ func TestImageGenerationRecordsInputImageIdentityLikeRust(t *testing.T) {
 	if err := os.WriteFile(first, []byte("different bytes"), 0o600); err != nil {
 		t.Fatalf("WriteFile(first) error = %v", err)
 	}
-	_, changed, err := handler.requestForArgs(context.Background(), &imageGenerationArgs{Prompt: "add a frame", ReferencedImagePaths: []string{first}})
+	_, changed, err := handler.requestForArgs(context.Background(), &imageGenerationArgs{Prompt: "add a frame", ReferencedImagePaths: []imageGenerationReferencedImage{{Path: first}}})
 	if err != nil {
 		t.Fatalf("requestForArgs() error = %v", err)
 	}

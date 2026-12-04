@@ -139,7 +139,7 @@ func TestImageGenerationGIFDefaultsAndGatingLikeRust(t *testing.T) {
 // Rust #59073 advertises the gif argument and its guidance only when the
 // animation feature is enabled.
 func TestImageGenerationGIFSchemaAndGuidanceLikeRust(t *testing.T) {
-	enabledProperties := imageGenerationSchema(true)["properties"].(map[string]any)
+	enabledProperties := imageGenerationSchema(true, false)["properties"].(map[string]any)
 	gif, ok := enabledProperties["gif"].(map[string]any)
 	if !ok {
 		t.Fatalf("gif property missing: %#v", enabledProperties)
@@ -148,7 +148,7 @@ func TestImageGenerationGIFSchemaAndGuidanceLikeRust(t *testing.T) {
 	if properties["frame_count"].(map[string]any)["maximum"] != 16 || properties["frame_duration_ms"].(map[string]any)["maximum"] != 2000 {
 		t.Fatalf("gif bounds = %#v", properties)
 	}
-	if _, ok := imageGenerationSchema(false)["properties"].(map[string]any)["gif"]; ok {
+	if _, ok := imageGenerationSchema(false, false)["properties"].(map[string]any)["gif"]; ok {
 		t.Fatal("disabled schema must not advertise gif")
 	}
 	if !strings.Contains(imageGenerationDescriptionForGIF(true), "GIF guidelines:") {
