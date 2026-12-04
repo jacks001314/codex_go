@@ -1704,6 +1704,14 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 			go manager.RefreshIfNewETag(etag)
 		}
 	}
+	// Rust #65158: pick up Git results published during connection setup without
+	// waiting for the worktree scan. The handshake and the prewarm frame above
+	// already went out with the initial snapshot.
+	if request.RefreshClientMetadata != nil {
+		if refreshed := request.RefreshClientMetadata(apiRequest.ClientMetadata); len(refreshed) > 0 {
+			apiRequest.ClientMetadata = refreshed
+		}
+	}
 	payload := websocketResponseCreatePayload(apiRequest, request.PreviousResponseID, nil, request.Trace)
 	requestStartedAt := time.Now()
 	continuationMode, continuationReason := websocketContinuationTags(request.PreviousResponseID, connectionReused)

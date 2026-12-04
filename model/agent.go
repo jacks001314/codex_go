@@ -136,6 +136,11 @@ type AgentRequest struct {
 	// modelRequestHooks carries the per-Run hook state shared by retries.
 	modelRequestHooks *modelRequestHooks
 	ClientMetadata    map[string]string
+	// RefreshClientMetadata lets a turn swap its workspace snapshot into the
+	// request metadata right before the WebSocket generation frame is built, after
+	// the handshake and the prewarm frame used the initial one (Rust #65158). It
+	// returns nil when the document needs no refresh.
+	RefreshClientMetadata func(map[string]string) map[string]string
 	// ToolResultsForInput selects the Apps result bodies for this request's
 	// physical input (Rust sampling_result_bodies, #62392). The runner calls it
 	// after the input layout, bounding and metadata scoping are final, and only

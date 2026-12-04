@@ -122,6 +122,28 @@ func (e *turnGitEnrichment) Snapshot() map[string]codexapi.ClientWorkspaceMetada
 	return out
 }
 
+// refreshTurnWorkspaceMetadata hands the model layer a closure that refreshes the
+// turn's workspace snapshot right before the WebSocket generation frame is built
+// (Rust #65158). It never waits for the worktree scan: a turn whose Git state has
+// not been published yet simply keeps the snapshot its request already carries.
+func (a *activeRuntimeTurn) refreshTurnWorkspaceMetadata(current map[string]string) map[string]string {
+	if a == nil || a.GitEnrichment == nil {
+		return nil
+	}
+	return codexapi.RefreshTurnMetadataWorkspaces(current, a.GitEnrichment.Snapshot())
+}
+
+// turnWorkspaceRefresh returns the metadata refresh the model layer applies right
+// before a WebSocket generation frame is built (Rust #65158). It resolves the
+// active turn on every frame, so a step that outlives its turn state simply keeps
+// the snapshot its request already carries.
+func (r *RuntimeRouter) turnWorkspaceRefresh(threadID string, turnID string) turn.ClientMetadataTransform {
+	return func(current map[string]string) map[string]string {
+		active := r.activeRuntimeTurnStateSnapshot(threadID, turnID)
+		return active.refreshTurnWorkspaceMetadata(current)
+	}
+}
+
 // turnGitEnrichmentCWD reports the working directory whose Git state the turn
 // reports. Rust enriches only a freshly resolved single local environment
 // (TurnEnvironments::single_local_environment_cwd), so a turn that targets

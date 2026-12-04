@@ -209,23 +209,35 @@ func asciiJSONString(value any) (string, bool) {
 // then shorter entries. Remotes are omitted rather than truncated, so a
 // repository identity is never rewritten (Rust #61488).
 func boundedTurnMetadataJSON(payload map[string]any) (string, bool) {
+	encoded, _, ok := BoundTurnMetadataJSON(payload)
+	return encoded, ok
+}
+
+// BoundTurnMetadataJSON serializes turn metadata under the Responses API limit
+// and also reports the workspaces that were actually sent when remote URLs had
+// to be trimmed. Rust #65158 compares that fitted form with an earlier snapshot
+// before replacing one with the other, so callers need to know what was dropped.
+// The fitted map is nil when the payload went out unchanged.
+func BoundTurnMetadataJSON(payload map[string]any) (string, map[string]ClientWorkspaceMetadata, bool) {
 	if payload == nil {
-		return "", false
+		return "", nil, false
 	}
 	full, ok := asciiJSONString(payload)
 	if !ok {
-		return "", false
+		return "", nil, false
 	}
 	if len(full) <= MaxTurnMetadataBytes {
-		return full, true
+		return full, nil, true
 	}
 	switch workspaces := payload[WorkspacesKey].(type) {
 	case map[string]ResponsesWorkspace:
-		return boundResponsesWorkspaceRemotes(payload, workspaces, full)
+		encoded, ok := boundResponsesWorkspaceRemotes(payload, workspaces, full)
+		return encoded, nil, ok
 	case map[string]ClientWorkspaceMetadata:
-		return boundClientWorkspaceRemotes(payload, workspaces, full)
+		encoded, fitted, ok := boundClientWorkspaceRemotes(payload, workspaces, full)
+		return encoded, fitted, ok
 	default:
-		return full, true
+		return full, nil, true
 	}
 }
 
@@ -260,7 +272,7 @@ func boundResponsesWorkspaceRemotes(payload map[string]any, workspaces map[strin
 	return asciiJSONString(payloadWithWorkspaces(payload, plain))
 }
 
-func boundClientWorkspaceRemotes(payload map[string]any, workspaces map[string]ClientWorkspaceMetadata, full string) (string, bool) {
+func boundClientWorkspaceRemotes(payload map[string]any, workspaces map[string]ClientWorkspaceMetadata, full string) (string, map[string]ClientWorkspaceMetadata, bool) {
 	plain := make(map[string]ClientWorkspaceMetadata, len(workspaces))
 	for path, workspace := range workspaces {
 		workspace.AssociatedRemoteURLs = nil
@@ -268,10 +280,10 @@ func boundClientWorkspaceRemotes(payload map[string]any, workspaces map[string]C
 	}
 	projected, ok := asciiJSONString(payloadWithWorkspaces(payload, plain))
 	if !ok {
-		return "", false
+		return "", nil, false
 	}
 	if len(projected) > MaxTurnMetadataBytes {
-		return full, true
+		return full, nil, true
 	}
 	selected := selectBoundedRemoteURLs(MaxTurnMetadataBytes-len(projected), sortedClientWorkspacePaths(plain),
 		func(path string) map[string]string { return workspaces[path].AssociatedRemoteURLs },
@@ -288,7 +300,138 @@ func boundClientWorkspaceRemotes(payload map[string]any, workspaces map[string]C
 		workspace.AssociatedRemoteURLs = remotes
 		plain[path] = workspace
 	}
-	return asciiJSONString(payloadWithWorkspaces(payload, plain))
+	encoded, ok := asciiJSONString(payloadWithWorkspaces(payload, plain))
+	if !ok || encoded == full {
+		return encoded, nil, ok
+	}
+	return encoded, plain, true
+}
+
+// RefreshTurnMetadataWorkspaces replaces a request document's workspace
+// snapshot with a later one, mirroring Rust #65158's frame refresh. The earlier
+// snapshot stays when the refreshed document only fits by dropping a remote URL
+// the earlier one sent, or when the earlier document fit and the refreshed one
+// does not; every other frame field keeps its refreshed value. It returns nil
+// when the document needs no refresh.
+func RefreshTurnMetadataWorkspaces(current map[string]string, workspaces map[string]ClientWorkspaceMetadata) map[string]string {
+	if len(current) == 0 || len(workspaces) == 0 {
+		return nil
+	}
+	raw := strings.TrimSpace(current[ClientCodexTurnMetadataHeader])
+	if raw == "" {
+		return nil
+	}
+	var document map[string]any
+	if err := json.Unmarshal([]byte(raw), &document); err != nil || len(document) == 0 {
+		return nil
+	}
+	previous := documentWorkspaces(document)
+	if sameWorkspaces(previous, workspaces) {
+		return nil
+	}
+	encoded, fitted, ok := BoundTurnMetadataJSON(turnMetadataWithWorkspaces(document, workspaces))
+	if !ok {
+		return nil
+	}
+	if fitted == nil && len(encoded) <= MaxTurnMetadataBytes {
+		return replaceTurnMetadataDocument(current, encoded)
+	}
+	// Only on overflow: compare what both snapshots can send with the same frame
+	// fields, so a URL that never fit cannot block a late Git update.
+	original, originalFitted, ok := BoundTurnMetadataJSON(turnMetadataWithWorkspaces(document, previous))
+	if !ok {
+		return nil
+	}
+	if len(original) <= MaxTurnMetadataBytes && len(encoded) > MaxTurnMetadataBytes {
+		return replaceTurnMetadataDocument(current, original)
+	}
+	if droppedSentRemoteURL(fitted, originalFitted, previous) {
+		return replaceTurnMetadataDocument(current, original)
+	}
+	return replaceTurnMetadataDocument(current, encoded)
+}
+
+// documentWorkspaces decodes the workspace snapshot an outgoing document
+// carries, so a refresh can tell whether the later snapshot changed anything.
+func documentWorkspaces(document map[string]any) map[string]ClientWorkspaceMetadata {
+	raw, err := json.Marshal(document[WorkspacesKey])
+	if err != nil {
+		return nil
+	}
+	var workspaces map[string]ClientWorkspaceMetadata
+	if err := json.Unmarshal(raw, &workspaces); err != nil {
+		return nil
+	}
+	return workspaces
+}
+
+func sameWorkspaces(left map[string]ClientWorkspaceMetadata, right map[string]ClientWorkspaceMetadata) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for path, workspace := range left {
+		other, ok := right[path]
+		if !ok || workspace.LatestGitCommitHash != other.LatestGitCommitHash || len(workspace.AssociatedRemoteURLs) != len(other.AssociatedRemoteURLs) {
+			return false
+		}
+		for name, url := range workspace.AssociatedRemoteURLs {
+			if other.AssociatedRemoteURLs[name] != url {
+				return false
+			}
+		}
+		switch {
+		case workspace.HasChanges == nil && other.HasChanges == nil:
+		case workspace.HasChanges == nil || other.HasChanges == nil:
+			return false
+		case *workspace.HasChanges != *other.HasChanges:
+			return false
+		}
+	}
+	return true
+}
+
+func turnMetadataWithWorkspaces(document map[string]any, workspaces map[string]ClientWorkspaceMetadata) map[string]any {
+	refreshed := make(map[string]any, len(document)+1)
+	for key, value := range document {
+		refreshed[key] = value
+	}
+	if len(workspaces) == 0 {
+		delete(refreshed, WorkspacesKey)
+		return refreshed
+	}
+	refreshed[WorkspacesKey] = workspaces
+	return refreshed
+}
+
+// droppedSentRemoteURL reports whether fitting the refreshed snapshot dropped a
+// remote URL the earlier frame already sent. The earlier snapshot is compared in
+// its own fitted form, so a URL that never fit does not block the update.
+func droppedSentRemoteURL(fitted map[string]ClientWorkspaceMetadata, originalFitted map[string]ClientWorkspaceMetadata, previous map[string]ClientWorkspaceMetadata) bool {
+	if fitted == nil {
+		return false
+	}
+	baseline := originalFitted
+	if baseline == nil {
+		baseline = previous
+	}
+	for path, workspace := range baseline {
+		kept := fitted[path]
+		for name, url := range workspace.AssociatedRemoteURLs {
+			if kept.AssociatedRemoteURLs[name] != url {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func replaceTurnMetadataDocument(current map[string]string, encoded string) map[string]string {
+	out := make(map[string]string, len(current))
+	for key, value := range current {
+		out[key] = value
+	}
+	out[ClientCodexTurnMetadataHeader] = encoded
+	return out
 }
 
 func payloadWithWorkspaces(payload map[string]any, workspaces any) map[string]any {

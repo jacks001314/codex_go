@@ -255,6 +255,10 @@ type AgentLoopRequest struct {
 	RequestCountry          protocol.RequestCountry
 	ClientMetadata          map[string]string
 	ClientMetadataTransform ClientMetadataTransform
+	// RefreshClientMetadata refreshes the request metadata right before a WebSocket
+	// generation frame is built, so same-turn Git results published during
+	// connection setup still reach the model (Rust #65158).
+	RefreshClientMetadata ClientMetadataTransform
 	// Trace is the W3C trace context of the request that started this turn
 	// (Rust's `request_trace`), forwarded to every model request the turn makes.
 	Trace *protocol.W3CTraceContext
@@ -540,6 +544,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 	postPromptAppended := false
 	previousResponseID := strings.TrimSpace(request.PreviousResponseID)
 	clientMetadata := transformClientMetadata(request.ClientMetadata, request.ClientMetadataTransform)
+	refreshClientMetadata := request.RefreshClientMetadata
 	stopHookActive := false
 	continueFromCompletionHook := func(hookCtx context.Context, response *model.AgentResponse, iteration int, stepModel string, permissionMode string) (bool, error) {
 		if request.CompletionHook == nil {
@@ -857,6 +862,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			OnInputPrepared:             request.OnInputPrepared,
 			RequiredCyberAccessPrograms: append([]string(nil), request.RequiredCyberAccessPrograms...),
 			ClientMetadata:              cloneStringMap(clientMetadata),
+			RefreshClientMetadata:       refreshClientMetadata,
 			ToolResultsForInput: func(input []any, owner string) []model.ToolResultAttachment {
 				if l == nil || l.executedToolCalls == nil {
 					return nil
