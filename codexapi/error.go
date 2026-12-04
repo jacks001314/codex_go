@@ -80,6 +80,11 @@ const (
 	// SubreasonRouteRateLimitExceeded marks a route-specific HTTP 429 that
 	// exhausted its retries.
 	SubreasonRouteRateLimitExceeded CodexErrorSubreason = "route_rate_limit_exceeded"
+	// SubreasonRequestAuthorizationDenied marks a provider's explicit refusal to
+	// authorize the request: an HTTP 403 whose body carried
+	// `request_authorization_denied` (Rust #65570). It refines the ordinary
+	// unexpected-status failure, so retries and reporting stay unchanged.
+	SubreasonRequestAuthorizationDenied CodexErrorSubreason = "request_authorization_denied"
 )
 
 type APIError struct {

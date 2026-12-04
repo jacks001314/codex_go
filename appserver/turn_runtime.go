@@ -5813,6 +5813,12 @@ func turnAnalyticsErrorFieldsFromError(err error) turnAnalyticsErrorFields {
 	if errors.As(err, &apiErr) {
 		return turnAnalyticsErrorFieldsFromAPIError(apiErr)
 	}
+	// Rust #65570: an unexpected provider status keeps the UnexpectedStatus
+	// details, so analytics reports its kind, status and subreason.
+	var responsesErr *model.ResponsesAPIError
+	if errors.As(err, &responsesErr) {
+		return turnAnalyticsErrorFieldsFromAPIStatus(responsesErr.StatusCode, responsesErr.ErrorSubreason())
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return turnAnalyticsErrorFields{TurnError: "other", CodexErrorKind: stringPtrIfNotEmpty("timeout")}
@@ -5893,6 +5899,9 @@ func turnErrorSubreason(info CodexErrorInfo, httpStatus *uint16, subreason codex
 	case codexErrorInfoKind(info) == "responseTooManyFailedAttempts" &&
 		httpStatus != nil && *httpStatus == http.StatusTooManyRequests &&
 		subreason == codexapi.SubreasonRouteRateLimitExceeded:
+	case codexErrorInfoKind(info) == "httpConnectionFailed" &&
+		httpStatus != nil && *httpStatus == http.StatusForbidden &&
+		subreason == codexapi.SubreasonRequestAuthorizationDenied:
 	default:
 		return nil
 	}
@@ -6021,7 +6030,7 @@ func turnAnalyticsErrorFieldsFromAPIError(err *codexapi.APIError) turnAnalyticsE
 	case codexapi.ErrorStream:
 		return fields(codexErrorInfoWithHTTPStatus("responseStreamConnectionFailed", status), "response_stream_failed")
 	case codexapi.ErrorAPI:
-		return turnAnalyticsErrorFieldsFromAPIStatus(details.Status)
+		return turnAnalyticsErrorFieldsFromAPIStatus(details.Status, details.Subreason)
 	default:
 		return turnAnalyticsErrorFields{}
 	}
@@ -6051,31 +6060,19 @@ func analyticsErrorHTTPStatus(kind codexapi.APIErrorKind, status *uint16) *uint1
 	}
 }
 
-func turnAnalyticsErrorFieldsFromAPIStatus(status int) turnAnalyticsErrorFields {
+// turnAnalyticsErrorFieldsFromAPIStatus projects an unexpected provider status
+// the way Rust's `CodexErrorDetails::UnexpectedStatus` does: every status renders
+// CodexErrorInfo::HttpConnectionFailed with the status it arrived with, keeps
+// the `unexpected_status` analytics kind, and only reports a subreason when that
+// status explains the terminal failure (Rust #65570).
+func turnAnalyticsErrorFieldsFromAPIStatus(status int, subreason codexapi.CodexErrorSubreason) turnAnalyticsErrorFields {
 	httpStatus := uint16PtrFromHTTPStatus(status)
-	fields := func(info CodexErrorInfo, kind string) turnAnalyticsErrorFields {
-		return turnAnalyticsErrorFields{TurnError: info, CodexErrorKind: stringPtrIfNotEmpty(kind), HTTPStatusCode: httpStatus}
-	}
-	switch status {
-	case http.StatusBadRequest:
-		// Rust #65356: api_bridge maps an unexpected 400 to
-		// CodexErrorDetails::InvalidRequest, which the catch-all renders as
-		// CodexErrorInfo::Other.
-		return fields("other", "invalid_request")
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return fields("unauthorized", "unexpected_status")
-	case http.StatusTooManyRequests:
-		return fields("usageLimitExceeded", "usage_limit_reached")
-	case http.StatusServiceUnavailable:
-		return fields("serverOverloaded", "server_overloaded")
-	default:
-		if status >= 500 {
-			return fields("internalServerError", "internal_server_error")
-		}
-		if status > 0 {
-			return fields("other", "unexpected_status")
-		}
-		return turnAnalyticsErrorFields{}
+	info := codexErrorInfoWithHTTPStatus("httpConnectionFailed", httpStatus)
+	return turnAnalyticsErrorFields{
+		TurnError:      info,
+		CodexErrorKind: stringPtrIfNotEmpty("unexpected_status"),
+		Subreason:      turnErrorSubreason(info, httpStatus, subreason),
+		HTTPStatusCode: httpStatus,
 	}
 }
 

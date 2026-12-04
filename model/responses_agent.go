@@ -677,6 +677,9 @@ type ResponsesAPIError struct {
 	AuthorizationErrorCode string
 	retryAfter             codexapi.RetryAfter
 	hasRetryAfter          bool
+	// Subreason is the producer-supplied diagnostic reason, when the response
+	// carried one (Rust CodexErr::subreason on UnexpectedStatus).
+	Subreason codexapi.CodexErrorSubreason `json:"-"`
 }
 
 // unexpectedResponseBodyMaxBytes is Rust's `UNEXPECTED_RESPONSE_BODY_MAX_BYTES`.
@@ -5528,7 +5531,52 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 	if kind := forbiddenProviderErrorKind(statusCode, body, headers); kind != "" {
 		return &codexapi.APIError{Kind: kind, Status: statusCode, Message: apiError.Error()}
 	}
+	// Rust #65570 (api_bridge.rs): a 403 whose provider code is
+	// `request_authorization_denied` keeps the ordinary unexpected-status error
+	// and only gains the subreason, so retries and the rendered message are
+	// unaffected.
+	if statusCode == http.StatusForbidden && requestAuthorizationDeniedCode(body) {
+		apiError.Subreason = codexapi.SubreasonRequestAuthorizationDenied
+	}
 	return apiError
+}
+
+// ErrorSubreason returns the producer-supplied diagnostic reason this response
+// recorded (Rust CodexErr::subreason).
+func (e *ResponsesAPIError) ErrorSubreason() codexapi.CodexErrorSubreason {
+	if e == nil {
+		return ""
+	}
+	return e.Subreason
+}
+
+// requestAuthorizationDeniedCode reports whether a 403 provider body carries the
+// `request_authorization_denied` code. Rust's api_bridge reads `body_code` from
+// `/detail/code` and then `/error/code` and requires that body code, so neither
+// an absent code nor the x-error-json identity header attributes the denial.
+// The read is tolerant of section shapes: a string `detail` message must not
+// hide a coded `error` object.
+func requestAuthorizationDeniedCode(body []byte) bool {
+	var payload any
+	if json.Unmarshal(body, &payload) != nil {
+		return false
+	}
+	root, ok := payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, section := range []string{"detail", "error"} {
+		object, ok := root[section].(map[string]any)
+		if !ok {
+			continue
+		}
+		code, ok := object["code"].(string)
+		if !ok || strings.TrimSpace(code) == "" {
+			continue
+		}
+		return code == "request_authorization_denied"
+	}
+	return false
 }
 
 // forbiddenProviderErrorKind classifies the 403 provider codes Rust maps to

@@ -122,6 +122,7 @@ func rustAppServerV2SuiteManifest() []rustAppServerV2SuiteCase {
 		{Module: "plugin_reconcile", Owner: "plugin", Focus: "plugin/reconcile RPC and changed-plugin reconciliation"},
 		{Module: "plugin_search", Owner: "plugin", Focus: "experimental plugin/search RPC and remote plugin search"},
 		{Module: "plugin_share", Owner: "plugin", Focus: "plugin share save/list/update/delete"},
+		{Module: "plugin_test_support", Owner: "plugin", Focus: "Rust plugin RPC suites shared config, credentials and marketplace fixtures (#65715)"},
 		{Module: "plugin_uninstall", Owner: "plugin", Focus: "plugin/uninstall RPC"},
 		{Module: "process_exec", Owner: "appserver", Focus: "process/spawn stdio/pty lifecycle and launch-context env scrubbing"},
 		{Module: "projects", Owner: "state, appserver", Focus: "experimental project/list/read/create/import/update/move/delete RPCs, thread assignment and notifications"},
