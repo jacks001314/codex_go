@@ -21,6 +21,11 @@ const (
 	environmentStatusStarting  = "starting"
 	environmentStatusAvailable = "available"
 	environmentStatusFailed    = "failed"
+	// environmentStatusReconnecting and environmentStatusOffline are the
+	// attached states of a selected environment whose exec-server connection is
+	// recovering or lost (Rust #65679 EnvironmentConnectionState).
+	environmentStatusReconnecting = "reconnecting"
+	environmentStatusOffline      = "offline"
 )
 
 // localEnvironmentID is Rust's `LOCAL_ENVIRONMENT_ID`, the primary environment
@@ -226,6 +231,12 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 		if shellName := strings.TrimSpace(unifiedEnvironmentShellName(environment, fallbackShell)); shellName != "" {
 			entry.Status = environmentStatusAvailable
 			entry.Shell = shellName
+		}
+		// Rust #65679: an attached environment reports its live connection state,
+		// so a selected environment that dropped its exec-server connection is
+		// no longer presented to the model as ready.
+		if attached, ok := r.attachedEnvironmentWorldStateStatus(id); ok {
+			entry.Status = attached
 		}
 		entry.IsPrimary = !perEnvironment && legacyEnvironmentID != "" && id == legacyEnvironmentID
 		if perEnvironment && environment.PermissionProfile != nil {
@@ -678,8 +689,10 @@ func pushEnvironmentValues(b *strings.Builder, environment environmentWorldState
 	b.WriteString("<cwd>")
 	pushEnvironmentXMLEscaped(b, environment.CWD)
 	b.WriteString("</cwd>\n")
-	switch environment.Status {
-	case environmentStatusStarting, environmentStatusFailed:
+	// Rust #65679 renders every non-available state (Rust's EnvironmentStatus
+	// ::as_str): an attached environment reports `ready` only while its
+	// connection is healthy, which is omitted.
+	if environment.Status != "" && environment.Status != environmentStatusAvailable {
 		b.WriteString(indent)
 		b.WriteString("<status>")
 		b.WriteString(environment.Status)
@@ -707,6 +720,30 @@ func pushEnvironmentValues(b *strings.Builder, environment environmentWorldState
 		b.WriteString(indent)
 		b.WriteString(environment.Filesystem)
 		b.WriteByte('\n')
+	}
+}
+
+// attachedEnvironmentWorldStateStatus projects an attached environment's live
+// connection state onto the persisted snapshot status (Rust #65679
+// EnvironmentStatus::attached). It reports false when the environment is not
+// attached, so the caller keeps its startup status.
+func (r *RuntimeRouter) attachedEnvironmentWorldStateStatus(environmentID string) (string, bool) {
+	if r == nil || r.services.Environment == nil || strings.TrimSpace(environmentID) == "" {
+		return "", false
+	}
+	status, attached := r.services.Environment.AttachedStatus(environmentID)
+	if !attached {
+		return "", false
+	}
+	switch status {
+	case EnvironmentAttachedReady:
+		return environmentStatusAvailable, true
+	case EnvironmentAttachedReconnecting:
+		return environmentStatusReconnecting, true
+	case EnvironmentAttachedOffline:
+		return environmentStatusOffline, true
+	default:
+		return "", false
 	}
 }
 

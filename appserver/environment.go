@@ -392,6 +392,25 @@ const (
 	EnvironmentStatusUnknown      EnvironmentStatusKind = "unknown"
 )
 
+// EnvironmentAttachedStatus is the model-visible live state of an environment
+// that already attached (Rust #65679 EnvironmentStatus::attached). It is
+// internal to the runtime: the app-server `environment/status` surface keeps
+// Rust's four kinds because that call never starts or recovers an environment.
+type EnvironmentAttachedStatus string
+
+const (
+	// EnvironmentAttachedReady is an attached environment whose last check
+	// reached its exec-server.
+	EnvironmentAttachedReady EnvironmentAttachedStatus = "ready"
+	// EnvironmentAttachedReconnecting is an attached environment whose
+	// connection is being re-established (Rust
+	// EnvironmentConnectionState::Recovering).
+	EnvironmentAttachedReconnecting EnvironmentAttachedStatus = "reconnecting"
+	// EnvironmentAttachedOffline is an attached environment whose connection was
+	// lost (Rust EnvironmentConnectionState::Disconnected).
+	EnvironmentAttachedOffline EnvironmentAttachedStatus = "offline"
+)
+
 type EnvironmentStatusResponse struct {
 	Status EnvironmentStatusKind `json:"status"`
 	Error  *string               `json:"error,omitempty"`
@@ -612,6 +631,25 @@ type EnvironmentManager struct {
 	// infoCache keeps the most recent successful environment/info response so
 	// prompt rendering can use executor facts without opening a connection.
 	infoCache map[string]*EnvironmentInfoResponse
+	// connections tracks each attached environment's live connection state so
+	// the model context and wait_for_environment can report an outage
+	// (Rust #65679 Environment::subscribe_connection_state).
+	connections map[string]*environmentConnectionState
+}
+
+// environmentConnectionState is one attached environment's live connection
+// state (Rust EnvironmentConnectionState). Go dials the exec-server per status
+// check instead of holding a background session, so a check in flight for an
+// environment that already connected is the analogue of Rust's Recovering
+// state, and the last completed check supplies Connected or Disconnected.
+type environmentConnectionState struct {
+	// attached records that the environment completed a connection at least
+	// once, i.e. it is admitted and stays selected through an outage.
+	attached bool
+	// inFlight counts status checks currently connecting this environment.
+	inFlight int
+	// connected is the outcome of the last completed check.
+	connected bool
 }
 
 func NewEnvironmentManager(defaultShell EnvironmentShellInfo, defaultCWD string) *EnvironmentManager {
@@ -626,6 +664,7 @@ func NewEnvironmentManagerWithHTTPClient(defaultShell EnvironmentShellInfo, defa
 		httpClient:          httpClient,
 		connectionObservers: map[string]*connectionAttemptObserver{},
 		infoCache:           map[string]*EnvironmentInfoResponse{},
+		connections:         map[string]*environmentConnectionState{},
 	}
 }
 
@@ -762,6 +801,9 @@ func (m *EnvironmentManager) cancelConnectionAttempts(environmentID string) {
 	// Replacing or removing an environment also invalidates its cached executor
 	// facts; the next successful info read repopulates them.
 	delete(m.infoCache, environmentID)
+	// A replaced or removed registration is not attached, so its recorded
+	// connection state cannot outlive it.
+	delete(m.connections, environmentID)
 	slot := m.connectionObservers[environmentID]
 	if slot == nil {
 		return
@@ -1291,7 +1333,12 @@ func (m *EnvironmentManager) StatusContext(ctx context.Context, params *Environm
 		return &EnvironmentStatusResponse{Status: EnvironmentStatusPending}, nil
 	}
 	attemptCtx, attempt := m.beginConnectionAttempt(ctx, params.EnvironmentID)
+	m.beginEnvironmentConnection(params.EnvironmentID)
 	status, err := fetchRemoteEnvironmentStatus(attemptCtx, &record, attempt)
+	// Rust #65679: a reached exec-server leaves the environment connected even
+	// when the server reports its own environment as pending, while a transport
+	// failure is the live outage an attached environment reports as offline.
+	m.finishEnvironmentConnection(params.EnvironmentID, err == nil)
 	if err != nil {
 		return &EnvironmentStatusResponse{
 			Status: EnvironmentStatusDisconnected,
@@ -1302,6 +1349,67 @@ func (m *EnvironmentManager) StatusContext(ctx context.Context, params *Environm
 		return &EnvironmentStatusResponse{Status: EnvironmentStatusReady}, nil
 	}
 	return status, nil
+}
+
+// beginEnvironmentConnection marks one status check as connecting the
+// environment.
+func (m *EnvironmentManager) beginEnvironmentConnection(environmentID string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.connections[environmentID]
+	if state == nil {
+		state = &environmentConnectionState{}
+		m.connections[environmentID] = state
+	}
+	state.inFlight++
+}
+
+// finishEnvironmentConnection records the outcome of one status check.
+func (m *EnvironmentManager) finishEnvironmentConnection(environmentID string, connected bool) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.connections[environmentID]
+	if state == nil {
+		return
+	}
+	if state.inFlight > 0 {
+		state.inFlight--
+	}
+	if connected {
+		state.attached = true
+	}
+	state.connected = connected
+}
+
+// AttachedStatus reports the model-visible status of an attached environment:
+// ready while its last check reached the exec-server, reconnecting while a
+// check is in flight, and offline after a lost connection (Rust #65679
+// EnvironmentStatus::attached). The boolean is false when the environment never
+// attached, so callers keep their startup status.
+func (m *EnvironmentManager) AttachedStatus(environmentID string) (EnvironmentAttachedStatus, bool) {
+	if m == nil {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := m.connections[environmentID]
+	if state == nil || !state.attached {
+		return "", false
+	}
+	switch {
+	case state.inFlight > 0:
+		return EnvironmentAttachedReconnecting, true
+	case state.connected:
+		return EnvironmentAttachedReady, true
+	default:
+		return EnvironmentAttachedOffline, true
+	}
 }
 
 // LocalShell returns the shell of the implicit local environment, which local

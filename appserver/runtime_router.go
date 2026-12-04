@@ -21342,6 +21342,12 @@ func (w appServerEnvironmentWaiter) Status(ctx context.Context, environmentID st
 	if w.manager == nil {
 		return tool.EnvironmentStatusUnknown, "environment manager is unavailable", nil
 	}
+	// Rust #65679: report a recovery that is already underway before starting
+	// another connection attempt, so the model sees `reconnecting` while the
+	// environment is still selected.
+	if attached, ok := w.manager.AttachedStatus(environmentID); ok && attached == EnvironmentAttachedReconnecting {
+		return tool.EnvironmentStatusReconnecting, "", nil
+	}
 	status, err := w.manager.StatusContext(ctx, &EnvironmentStatusParams{EnvironmentID: environmentID})
 	if err != nil {
 		return tool.EnvironmentStatusUnknown, "", err
@@ -21352,6 +21358,14 @@ func (w appServerEnvironmentWaiter) Status(ctx context.Context, environmentID st
 	}
 	if status == nil {
 		return tool.EnvironmentStatusUnknown, message, nil
+	}
+	if status.Status == EnvironmentStatusDisconnected {
+		// An environment that already attached keeps its selection through a
+		// transport outage, so the failure is its live connection state rather
+		// than a startup error the model must recover from.
+		if attached, ok := w.manager.AttachedStatus(environmentID); ok {
+			return tool.EnvironmentStatus(attached), message, nil
+		}
 	}
 	return tool.EnvironmentStatus(status.Status), message, nil
 }

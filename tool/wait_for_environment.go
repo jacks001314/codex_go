@@ -32,7 +32,15 @@ const (
 	EnvironmentStatusReady        EnvironmentStatus = "ready"
 	EnvironmentStatusPending      EnvironmentStatus = "pending"
 	EnvironmentStatusDisconnected EnvironmentStatus = "disconnected"
-	EnvironmentStatusUnknown      EnvironmentStatus = "unknown"
+	// EnvironmentStatusReconnecting reports an attached environment whose
+	// connection is being re-established (Rust #65679
+	// EnvironmentConnectionState::Recovering).
+	EnvironmentStatusReconnecting EnvironmentStatus = "reconnecting"
+	// EnvironmentStatusOffline reports an attached environment whose connection
+	// was lost, so the model can tell it apart from a startup failure that never
+	// attached (Rust #65679 EnvironmentConnectionState::Disconnected).
+	EnvironmentStatusOffline EnvironmentStatus = "offline"
+	EnvironmentStatusUnknown EnvironmentStatus = "unknown"
 )
 
 type EnvironmentWaiter interface {
@@ -138,8 +146,11 @@ func (h *WaitForEnvironmentHandler) Execute(ctx context.Context, invocation *Inv
 			return nil, RespondToModel(environmentFailureMessage(environmentID, err.Error()))
 		}
 		switch status {
-		case EnvironmentStatusReady:
-			data := map[string]any{"environment_id": environmentID, "status": "ready"}
+		case EnvironmentStatusReady, EnvironmentStatusReconnecting, EnvironmentStatusOffline:
+			// Rust #65679: an attached environment stays selected through a
+			// transport outage, so the tool reports its live connection state
+			// instead of claiming readiness.
+			data := map[string]any{"environment_id": environmentID, "status": string(status)}
 			body, err := json.Marshal(data)
 			if err != nil {
 				return nil, err
