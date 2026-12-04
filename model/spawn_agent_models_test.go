@@ -77,3 +77,56 @@ func TestValidateSpawnAgentReasoningEffortMatchesRust(t *testing.T) {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}
 }
+
+// Mirrors Rust #65592 `catalog_selection_tests.rs`
+// (`selects_hidden_models_but_only_suggests_visible_names_in_catalog_order`):
+// hidden presets stay selectable, but only visible names are suggested, in
+// catalog order and capped by the caller's limit.
+func TestSpawnAgentModelNameSelectsHiddenButSuggestsVisibleLikeRust(t *testing.T) {
+	available := []ModelPreset{
+		{Model: "hidden", Visibility: VisibilityHide, MultiAgentVersion: "v2"},
+		{Model: "second", Visibility: VisibilityList, MultiAgentVersion: "v2"},
+		{Model: "first", Visibility: VisibilityList, MultiAgentVersion: "v2"},
+		{Model: "last", Visibility: VisibilityList, MultiAgentVersion: "v2"},
+	}
+	got, err := SpawnAgentModelName(available, "hidden", "v2")
+	if err != nil || got != "hidden" {
+		t.Fatalf("SpawnAgentModelName(hidden) = %q/%v, want the hidden preset", got, err)
+	}
+	_, err = SpawnAgentModelName(available, "missing", "v2")
+	if err == nil {
+		t.Fatal("an unknown model must fail")
+	}
+	_, suggestions, found := strings.Cut(err.Error(), "Available models: ")
+	if want := "second, first, last"; !found || suggestions != want {
+		t.Fatalf("available models = %q, want %q", suggestions, want)
+	}
+}
+
+// Mirrors Rust #65592 `accepts_exactly_the_advertised_efforts`: comparison is
+// exact, custom efforts count, and the refusal lists the advertised efforts -
+// including the empty-list shape.
+func TestValidateSpawnAgentReasoningEffortExactLikeRust(t *testing.T) {
+	supported := []string{"high", "persistent", "future"}
+	for _, effort := range supported {
+		if err := ValidateSpawnAgentReasoningEffort("test", supported, effort); err != nil {
+			t.Fatalf("advertised effort %q rejected: %v", effort, err)
+		}
+	}
+	err := ValidateSpawnAgentReasoningEffort("test", supported, "low")
+	if err == nil {
+		t.Fatal("an unadvertised effort must fail")
+	}
+	want := "Reasoning effort `low` is not supported for model `test`. Supported reasoning efforts: high, persistent, future"
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+	err = ValidateSpawnAgentReasoningEffort("test", nil, "persistent")
+	if err == nil {
+		t.Fatal("a model advertising no effort must reject every effort")
+	}
+	want = "Reasoning effort `persistent` is not supported for model `test`. Supported reasoning efforts: "
+	if err.Error() != want {
+		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+}
