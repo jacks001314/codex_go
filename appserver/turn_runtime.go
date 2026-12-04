@@ -185,6 +185,11 @@ func (r *RuntimeRouter) postTurnCompact(ctx context.Context, threadID string, tu
 	if r == nil || status == nil || runConfig == nil {
 		return false, nil
 	}
+	// Rust gates post-turn summarization on `auto_summarization_enabled`, which is
+	// `allows_auto_compaction()` plus the token-budget feature (#65473).
+	if !r.allowsAutoCompactionForThread(threadID) {
+		return false, nil
+	}
 	cfg, err := r.effectiveConfigForTurn(params)
 	if err != nil || cfg == nil {
 		return false, nil
@@ -1965,10 +1970,13 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		}
 	}
 	preTurnStatus := r.compactTokenStatusForTurn(threadID, runConfig.Model, params)
+	// Rust core/src/session/turn.rs (#65473): the inline pre-sampling compaction
+	// honors the thread's automatic-compaction policy.
+	allowsAutoCompaction := r.allowsAutoCompactionForThread(threadID)
 	if preTurnRecord, preTurnErr := r.threadRecord(session.ThreadID(threadID), true, false); preTurnErr == nil && preTurnRecord != nil {
 		r.maybeStartBackgroundCompaction(ctx, threadID, turnID, params, runConfig, compactItemsFromSessionItems(preTurnRecord.Items), compact.PhasePreTurn, &preTurnStatus)
 	}
-	if preTurnStatus.ShouldCompact {
+	if allowsAutoCompaction && preTurnStatus.ShouldCompact {
 		_, compactErr := r.compactThread(ctx, &runtimeCompactRequest{
 			ThreadID: threadID, TurnID: turnID, ConnectionID: connectionID,
 			Trigger: compact.TriggerAuto, Reason: compact.ReasonContextWindowExceeded,
@@ -2695,6 +2703,12 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 		record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 		if err != nil || record == nil {
 			return nil, err
+		}
+		// Rust core/src/session/turn.rs (#65473): a thread that disables automatic
+		// compaction neither rolls the window over on `new_context` nor
+		// summarizes mid-turn.
+		if !threadAllowsAutoCompaction(record) {
+			return nil, nil
 		}
 		extra := cloneAnyMap(record.Metadata.Extra)
 		// Rust #44200 keeps the step captured for the current sampling iteration
@@ -8208,6 +8222,10 @@ func (r *RuntimeRouter) autoCompactThreadAfterTurn(threadID string, turnID strin
 	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil || strings.TrimSpace(threadID) == "" {
 		return nil, nil
 	}
+	// Rust #65473: the turn-end summarization path honors the thread policy too.
+	if !r.allowsAutoCompactionForThread(threadID) {
+		return nil, nil
+	}
 	reason := compactReasonFromStatus(status)
 	var activeContextTokensBefore int64
 	if status != nil {
@@ -8393,7 +8411,10 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	var backgroundCompacted *compact.Result
 	var backgroundHistory []compact.Item
 	var backgroundPrefixLen int
-	if r.threads != nil {
+	// Rust `async_compaction::take_ready` / `wait_for_pending` consult
+	// `enabled(sess, turn_context)`, so a thread that disables automatic
+	// compaction (#65473) never installs a speculative result.
+	if r.threads != nil && threadAllowsAutoCompaction(record) {
 		if state := r.threads.existingAsyncCompactionState(request.ThreadID); state != nil {
 			modelSlug := firstNonEmpty(strings.TrimSpace(params.Model), strings.TrimSpace(record.Metadata.Model))
 			compactionHash := r.modelCompHash(modelSlug)

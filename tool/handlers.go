@@ -504,17 +504,17 @@ func (h *GetContextRemainingHandler) Execute(ctx context.Context, invocation *In
 // request a fresh context window without summarizing the conversation history.
 // The request callback performs the window reset through the turn runtime.
 type ContextWindowHandler struct {
-	request func()
+	request func() error
 	catalog *CatalogToolOverride
 }
 
-func NewContextWindowHandler(request func()) *ContextWindowHandler {
+func NewContextWindowHandler(request func() error) *ContextWindowHandler {
 	return &ContextWindowHandler{request: request}
 }
 
 // NewContextWindowHandlerWithCatalog mirrors Rust new_context_window catalog
 // overrides (#56313).
-func NewContextWindowHandlerWithCatalog(request func(), catalog *CatalogToolOverride) *ContextWindowHandler {
+func NewContextWindowHandlerWithCatalog(request func() error, catalog *CatalogToolOverride) *ContextWindowHandler {
 	return &ContextWindowHandler{request: request, catalog: catalog}
 }
 
@@ -529,7 +529,12 @@ func (h *ContextWindowHandler) Execute(ctx context.Context, invocation *Invocati
 	_ = ctx
 	_ = invocation
 	if h.request != nil {
-		h.request()
+		if err := h.request(); err != nil {
+			// Rust new_context_window.rs answers the model with
+			// `FunctionCallError::RespondToModel` when the thread disables
+			// automatic compaction (#65473).
+			return nil, RespondToModel(err.Error())
+		}
 	}
 	return &Output{Success: true, Body: "A new context window will start without summarizing conversation history."}, nil
 }
@@ -787,7 +792,7 @@ type CoreHandlerOptions struct {
 	// clock and sleep failures become model-visible notices instead of fatal
 	// tool errors.
 	NonfatalClockReadErrors bool
-	NewContextWindow        func()
+	NewContextWindow        func() error
 	// NewContextCatalog and GetContextRemainingCatalog carry the acting model
 	// catalog entries for the context-management tools (Rust #56313).
 	NewContextCatalog          *CatalogToolOverride

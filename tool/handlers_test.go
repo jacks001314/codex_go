@@ -110,7 +110,10 @@ func TestGetContextRemainingHandler(t *testing.T) {
 
 func TestNewContextWindowHandler(t *testing.T) {
 	called := false
-	handler := NewContextWindowHandler(func() { called = true })
+	handler := NewContextWindowHandler(func() error {
+		called = true
+		return nil
+	})
 	if spec := handler.Spec(); spec.Name.Key() != "new_context" || !strings.Contains(spec.Description, "new context window") {
 		t.Fatalf("new_context spec = %#v", spec)
 	}

@@ -7047,6 +7047,10 @@ func (r *RuntimeRouter) handleEphemeralThreadForkRuntime(request *Request) (*Thr
 	}
 	if params.ExperimentalPredictionMode {
 		enableThreadConfigFeatureOverride(record, "reasoning_effort_override")
+		// Rust thread_processor.rs inserts `compact::AutoCompactionDisabled` into
+		// every prediction fork's thread extension data, so the fork never runs
+		// automatic compaction (#65473).
+		markThreadAutoCompactionDisabled(record)
 	}
 	r.forkGuardianReviewHistory(sourceRecord, string(record.ID), params.BeforeTurnID, params.LastTurnID, params.LastN)
 	if !params.Ephemeral {
@@ -22935,12 +22939,19 @@ func (r *RuntimeRouter) contextStatusForThread(threadID string) func() compact.T
 // newContextWindowRequesterForTurn mirrors Rust's Feature::TokenBudget gate for
 // the new_context tool: the model can request a fresh context window only when
 // the token-budget feature is enabled for the turn.
-func (r *RuntimeRouter) newContextWindowRequesterForTurn(threadID string, cfg *config.Config) func() {
+func (r *RuntimeRouter) newContextWindowRequesterForTurn(threadID string, cfg *config.Config) func() error {
 	if r == nil || cfg == nil || (!features.Enabled(cfg.FeatureSettings(), "token_budget") && !r.experimentalContextManagementEligible(cfg, nil)) {
 		return nil
 	}
-	return func() {
+	return func() error {
+		// Rust new_context_window.rs consults
+		// `Session::allows_auto_compaction()` before requesting a reset, so a
+		// thread that disables automatic compaction refuses the tool (#65473).
+		if !r.allowsAutoCompactionForThread(threadID) {
+			return errors.New(newContextWindowDisabledMessage)
+		}
 		r.requestNewContextWindow(threadID)
+		return nil
 	}
 }
 

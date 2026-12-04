@@ -271,7 +271,7 @@ type ToolRegistryOptions struct {
 	// model-visible surface unless the `token_budget` feature is enabled
 	// (Rust core/src/tools/spec_plan.rs).
 	DisableGetContextRemaining bool
-	NewContextWindow           func()
+	NewContextWindow           func() error
 	// SendUserMessageAsync, when set, emits an asynchronous user-visible
 	// agent message for the send_user_message_async tool (#39319).
 	SendUserMessageAsync func(message string)

@@ -33,13 +33,14 @@ func asyncCompactionThresholdPercent(cfg *config.Config) (int, bool) {
 	return settings.ModelAsyncCompactThresholdPercent, true
 }
 
-// asyncCompactionEligible mirrors Rust `async_compaction::maybe_start`'s
-// preconditions. The background task is only started when the provider speaks
-// remote compaction V2, the turn is below foreground token limits, and the
-// active context crossed the configured percentage.
-func asyncCompactionEligible(cfg *config.Config, support model.RemoteCompactionSupport, phase compact.Phase, status *compact.TokenStatus, usableWindow int64, hasTurnState bool, nonRootAgent bool) bool {
+// asyncCompactionEligible mirrors Rust `async_compaction::enabled` and
+// `maybe_start`'s preconditions. The background task is only started when the
+// thread allows automatic compaction (#65473), the provider speaks remote
+// compaction V2, the turn is below foreground token limits, and the active
+// context crossed the configured percentage.
+func asyncCompactionEligible(cfg *config.Config, allowsAutoCompaction bool, support model.RemoteCompactionSupport, phase compact.Phase, status *compact.TokenStatus, usableWindow int64, hasTurnState bool, nonRootAgent bool) bool {
 	threshold, ok := asyncCompactionThresholdPercent(cfg)
-	if !ok || support != model.RemoteCompactionV2 || status == nil || status.ShouldCompact {
+	if !ok || !allowsAutoCompaction || support != model.RemoteCompactionV2 || status == nil || status.ShouldCompact {
 		return false
 	}
 	// Rust #59598: background compaction remains available to child sessions
@@ -301,7 +302,7 @@ func (r *RuntimeRouter) maybeStartBackgroundCompaction(ctx context.Context, thre
 		return false
 	}
 	usableWindow, ok := info.UsableContextWindow()
-	if !ok || !asyncCompactionEligible(runConfig.Config, support, phase, status, usableWindow, true, asyncCompactionNonRootAgent(runConfig.ThreadSource, runConfig.SubagentSource)) {
+	if !ok || !asyncCompactionEligible(runConfig.Config, r.allowsAutoCompactionForThread(threadID), support, phase, status, usableWindow, true, asyncCompactionNonRootAgent(runConfig.ThreadSource, runConfig.SubagentSource)) {
 		return false
 	}
 	record, err := r.threadRecord(session.ThreadID(threadID), true, false)

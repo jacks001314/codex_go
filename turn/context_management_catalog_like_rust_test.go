@@ -12,7 +12,7 @@ func TestToolRegistryAppliesContextManagementCatalogMessagesLikeRust(t *testing.
 	remainingDescription := "catalog remaining"
 	remainingParameters := `{"type":"object","properties":{"windows":{"type":"number"}}}`
 	options := DefaultToolRegistryOptions(t.TempDir())
-	options.NewContextWindow = func() {}
+	options.NewContextWindow = func() error { return nil }
 	options.ContextManagementMessages = &model.ContextManagementToolMessages{
 		NewContext:          &model.ToolMessage{Description: &newContextDescription},
 		GetContextRemaining: &model.ToolMessage{Description: &remainingDescription, Parameters: &remainingParameters},

@@ -71,7 +71,10 @@ func TestAsyncCompactionEligibilityLikeRust(t *testing.T) {
 		window       int64
 		hasTurnState bool
 		nonRootAgent bool
-		want         bool
+		// disableAutoCompaction mirrors Rust `compact::AutoCompactionDisabled` thread
+		// extension data (#65473).
+		disableAutoCompaction bool
+		want                  bool
 	}{
 		{name: "eligible", cfg: asyncCompactionTestConfig(65, false, 0), support: model.RemoteCompactionV2, phase: compact.PhaseMidTurn, status: status, window: 100, want: true},
 		{name: "feature off", cfg: asyncCompactionTestConfig(65, false, 0), support: model.RemoteCompactionUnsupported, phase: compact.PhaseMidTurn, status: status, window: 100},
@@ -83,10 +86,11 @@ func TestAsyncCompactionEligibilityLikeRust(t *testing.T) {
 		{name: "children eligible by default", cfg: asyncCompactionTestConfig(65, false, 0), support: model.RemoteCompactionV2, phase: compact.PhaseMidTurn, status: status, window: 100, nonRootAgent: true, want: true},
 		{name: "root only excludes children", cfg: asyncRootOnlyCompactionTestConfig(65), support: model.RemoteCompactionV2, phase: compact.PhaseMidTurn, status: status, window: 100, nonRootAgent: true},
 		{name: "root only keeps root", cfg: asyncRootOnlyCompactionTestConfig(65), support: model.RemoteCompactionV2, phase: compact.PhaseMidTurn, status: status, window: 100, want: true},
+		{name: "thread disables auto compaction", cfg: asyncCompactionTestConfig(65, false, 0), support: model.RemoteCompactionV2, phase: compact.PhaseMidTurn, status: status, window: 100, disableAutoCompaction: true},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			if got := asyncCompactionEligible(testCase.cfg, testCase.support, testCase.phase, testCase.status, testCase.window, testCase.hasTurnState, testCase.nonRootAgent); got != testCase.want {
+			if got := asyncCompactionEligible(testCase.cfg, !testCase.disableAutoCompaction, testCase.support, testCase.phase, testCase.status, testCase.window, testCase.hasTurnState, testCase.nonRootAgent); got != testCase.want {
 				t.Fatalf("asyncCompactionEligible() = %t, want %t", got, testCase.want)
 			}
 		})
