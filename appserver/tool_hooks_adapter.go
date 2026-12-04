@@ -113,6 +113,21 @@ func (a *ToolHookAdapter) RunPermissionRequest(ctx context.Context, runIDSuffix 
 	return result.PermissionRequestDecision, nil
 }
 
+// MatchesPostToolUse reports whether any enabled PostToolUse hook matches the
+// call, so dispatch can skip building an unused payload for large outputs
+// (Rust #65714). The environment scope is the call's own hook scope, captured
+// before PreToolUse.
+func (a *ToolHookAdapter) MatchesPostToolUse(_ *tool.Invocation, toolName *tool.HookToolName, targetEnvironments []string) bool {
+	if a == nil || a.Runner == nil || toolName == nil {
+		return false
+	}
+	return HasPostToolUseMatch(
+		filterHooksForTargetEnvironments(a.Hooks, targetEnvironments),
+		toolName.Name,
+		toolName.MatcherAliases,
+	)
+}
+
 func (a *ToolHookAdapter) RunPostToolUse(ctx context.Context, invocation *tool.Invocation, payload *tool.PostToolUsePayload) (*tool.PostToolUseHookOutcome, error) {
 	if a == nil || a.Runner == nil || payload == nil || payload.ToolName == nil {
 		return nil, nil

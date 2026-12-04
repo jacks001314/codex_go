@@ -182,6 +182,14 @@ type PostToolUsePayloadProvider interface {
 	PostToolUsePayload(invocation *Invocation, output *Output) (*PostToolUsePayload, bool)
 }
 
+// PostToolUseMatcher is implemented by hook runners that can report whether any
+// enabled PostToolUse hook matches a call before its payload is built. Dispatch
+// skips the payload for an unmatched call so a large output is never converted
+// into hook input (Rust #65714 `has_post_tool_use_match`).
+type PostToolUseMatcher interface {
+	MatchesPostToolUse(invocation *Invocation, toolName *HookToolName, targetEnvironments []string) bool
+}
+
 // HookEnvironmentSelector is implemented by tool executors that can name the
 // execution environments a call targets before it runs (Rust
 // `Tool::environments_for_input` and `Tool::live_environment_resolver`). The
@@ -285,7 +293,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 	output = normalizeOutput(current, output, r.now)
 
 	if output.Success {
-		if payload, ok := postToolUsePayload(executor, current, output); ok {
+		if payload, ok := postToolUsePayload(executor, current, output, hooks); ok {
 			// Capture confirmed messaging text from the post-hook input. The
 			// pre-tool rewrite is already reflected in current's arguments, and
 			// the result must not be recorded before the tool succeeds.
@@ -366,15 +374,22 @@ func preToolUsePayload(executor Executor, invocation *Invocation) (*PreToolUsePa
 	}, true
 }
 
-func postToolUsePayload(executor Executor, invocation *Invocation, output *Output) (*PostToolUsePayload, bool) {
+func postToolUsePayload(executor Executor, invocation *Invocation, output *Output, hooks HookRunner) (*PostToolUsePayload, bool) {
 	if provider, ok := executor.(PostToolUsePayloadProvider); ok {
 		return provider.PostToolUsePayload(invocation, output)
 	}
-	if invocation == nil || output == nil || invocation.Payload.Kind != PayloadFunction {
+	// Rust #65714: the default implementation only builds a payload for a
+	// successful function call whose tool has a matching PostToolUse hook.
+	if invocation == nil || output == nil || !output.Success || invocation.Payload.Kind != PayloadFunction {
+		return nil, false
+	}
+	toolName := hookToolName(invocation.ToolName)
+	if matcher, ok := hooks.(PostToolUseMatcher); ok &&
+		!matcher.MatchesPostToolUse(invocation, toolName, hookTargetEnvironments(executor, invocation)) {
 		return nil, false
 	}
 	return &PostToolUsePayload{
-		ToolName:     hookToolName(invocation.ToolName),
+		ToolName:     toolName,
 		ToolUseID:    firstNonEmptyString(output.CallID, invocation.CallID),
 		ToolInput:    functionHookInput(invocation.Payload.Arguments),
 		ToolResponse: outputHookResponse(output),

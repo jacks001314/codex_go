@@ -1562,7 +1562,7 @@ func (r *Router) dispatchResolved(ctx context.Context, executor Executor, invoca
 	if output.CompletedAt.IsZero() {
 		output.CompletedAt = r.now().UTC()
 	}
-	if payload, ok := postToolUsePayload(executor, invocation, output); ok {
+	if payload, ok := postToolUsePayload(executor, invocation, output, HookRunnerFromContext(ctx)); ok {
 		captureDeliveredAssistantMessage(output, payload)
 	}
 	return output, nil

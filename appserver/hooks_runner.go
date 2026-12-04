@@ -882,34 +882,54 @@ func (r *HookRunner) now() time.Time {
 func selectHookHandlers(hooks []HookMetadata, event HookEventName, matcherInputs []string) []HookMetadata {
 	out := make([]HookMetadata, 0, len(hooks))
 	for _, metadata := range hooks {
-		if metadata.EventName != event || !metadata.Enabled {
-			continue
-		}
-		switch metadata.HandlerType {
-		case HookHandlerCommand:
-			if metadata.Command == nil || strings.TrimSpace(*metadata.Command) == "" {
-				continue
-			}
-		case HookHandlerMCPTool:
-			if event == HookEventSessionEnd {
-				continue
-			}
-			if strings.TrimSpace(ptrStringValue(metadata.Server)) == "" || strings.TrimSpace(ptrStringValue(metadata.Tool)) == "" {
-				continue
-			}
-		default:
-			continue
-		}
-		if !hookTrustAllowsExecution(&metadata) {
-			continue
-		}
-		if !hookMatches(event, metadata.Matcher, metadata.compiledMatcher, matcherInputs) {
+		if !hookMetadataSelectable(metadata, event, matcherInputs) {
 			continue
 		}
 		out = append(out, cloneMetadata(metadata))
 	}
 	sortHooks(out)
 	return out
+}
+
+// hookMetadataSelectable reports whether one configured handler would run for
+// the event and matcher inputs. Selection rules stay in one place so a preview
+// query and a real dispatch cannot disagree.
+func hookMetadataSelectable(metadata HookMetadata, event HookEventName, matcherInputs []string) bool {
+	if metadata.EventName != event || !metadata.Enabled {
+		return false
+	}
+	switch metadata.HandlerType {
+	case HookHandlerCommand:
+		if metadata.Command == nil || strings.TrimSpace(*metadata.Command) == "" {
+			return false
+		}
+	case HookHandlerMCPTool:
+		if event == HookEventSessionEnd {
+			return false
+		}
+		if strings.TrimSpace(ptrStringValue(metadata.Server)) == "" || strings.TrimSpace(ptrStringValue(metadata.Tool)) == "" {
+			return false
+		}
+	default:
+		return false
+	}
+	if !hookTrustAllowsExecution(&metadata) {
+		return false
+	}
+	return hookMatches(event, metadata.Matcher, metadata.compiledMatcher, matcherInputs)
+}
+
+// HasPostToolUseMatch reports whether any enabled PostToolUse hook matches the
+// call, stopping at the first match so an unmatched call never builds a hook
+// payload (Rust #65714 `has_post_tool_use_match`).
+func HasPostToolUseMatch(hooks []HookMetadata, toolName string, matcherAliases []string) bool {
+	inputs := toolMatcherInputs(toolName, matcherAliases)
+	for _, metadata := range hooks {
+		if hookMetadataSelectable(metadata, HookEventPostToolUse, inputs) {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyPluginHookTrustAtRun mirrors Rust plugin_trust.rs::verify as called by
