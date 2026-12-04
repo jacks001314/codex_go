@@ -9592,8 +9592,13 @@ func (r *RuntimeRouter) handleInitialize(request *Request) (*InitializeResponse,
 	}
 	connectionID := request.normalizedConnectionID()
 	if !r.rememberConnectionClientInfo(connectionID, params.ClientInfo) {
+		// Rust #65730: a duplicate handshake is refused, so the filter set the
+		// first initialize published keeps applying to this connection.
 		return nil, jsonRPCInvalidRequest("Already initialized")
 	}
+	// Rust #65730: publish the notification opt-outs and the experimental API
+	// setting before anything can emit a targeted registration notification, so
+	// discovery such as the workspace routing update already sees the filters.
 	r.rememberConnectionDeliveryPolicy(connectionID, params.Capabilities)
 	r.rememberConnectionRequestAttestation(connectionID, params.Capabilities)
 	r.rememberConnectionMCPOpenAIForm(connectionID, params.Capabilities)
