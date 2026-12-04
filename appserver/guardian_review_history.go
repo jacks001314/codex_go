@@ -365,6 +365,34 @@ func (r *RuntimeRouter) forkGuardianReviewHistory(sourceRecord *session.Record, 
 	r.guardianReviewHistoryMu.Unlock()
 }
 
+// guardianHistoryCheckpointForThread returns the guardian_history a compaction
+// checkpoint carries (Rust guardian_checkpoint::guardian_history_checkpoint,
+// #65531/#65569). A trusted Guardian reviewer has no reviewer of its own and its
+// model window is already saved in replacement_history, so its checkpoints omit
+// guardian_history entirely, even when a review transcript was captured for the
+// same thread.
+func (r *RuntimeRouter) guardianHistoryCheckpointForThread(threadID string, now time.Time) json.RawMessage {
+	if r == nil || strings.TrimSpace(threadID) == "" {
+		return nil
+	}
+	if record, err := r.threadRecord(session.ThreadID(strings.TrimSpace(threadID)), true, false); err == nil && guardianReviewerRecord(record) {
+		return nil
+	}
+	return r.guardianReviewHistoryCheckpointWire(threadID, now)
+}
+
+// guardianReviewerRecord reports whether a thread record belongs to a
+// host-spawned Guardian reviewer session, which is Go's marker for Rust's
+// SessionState::trusted_guardian_reviewer.
+func guardianReviewerRecord(record *session.Record) bool {
+	if record == nil {
+		return false
+	}
+	source := strings.ToLower(strings.TrimSpace(record.Metadata.Source))
+	source = strings.NewReplacer("-", "_", ":", "_", "/", "_").Replace(source)
+	return source == internalGuardianSessionSource
+}
+
 // guardianReviewHistoryCheckpointWire serializes the bounded review history in
 // Rust's transparent `guardian_history: Option<Vec<ResponseItem>>` wire shape.
 func (r *RuntimeRouter) guardianReviewHistoryCheckpointWire(threadID string, now time.Time) json.RawMessage {
