@@ -18,6 +18,9 @@ import (
 // without a shared background server.
 type embeddedAgentsDashboardSource struct {
 	store *session.Store
+	// approveForMe keeps Rust's `--approve-for-me` preset on every overview
+	// session (#65563).
+	approveForMe bool
 	// closeSideConversations shuts down side conversations whose parent belongs
 	// to the affected thread's subtree and reports whether they all closed.
 	// Conversations owned by other threads stay open (Rust #58237).
@@ -29,6 +32,17 @@ func newEmbeddedAgentsDashboardSource(store *session.Store, closeSideConversatio
 		store = newAgentsDashboardStore()
 	}
 	return &embeddedAgentsDashboardSource{store: store, closeSideConversations: closeSideConversations}
+}
+
+// startParams builds the thread/start request for a dashboard-created session,
+// carrying the overview's `--approve-for-me` preset when the launch selected it
+// (Rust #65563).
+func (s *embeddedAgentsDashboardSource) startParams(cwd string) appserver.ThreadStartParams {
+	params := appserver.ThreadStartParams{CWD: strings.TrimSpace(cwd)}
+	if s != nil && s.approveForMe {
+		applyApproveForMePreset(&params)
+	}
+	return params
 }
 
 func (s *embeddedAgentsDashboardSource) List(ctx context.Context) ([]agentsoverview.Row, error) {
@@ -79,8 +93,7 @@ func (s *embeddedAgentsDashboardSource) NewSession(_ context.Context, cwd string
 // StartSession returns the full start response so the dashboard can attach the
 // new session with its server-resolved settings (Rust #45255).
 func (s *embeddedAgentsDashboardSource) StartSession(cwd string) (*appserver.ThreadStartResponse, error) {
-	params := appserver.ThreadStartParams{CWD: strings.TrimSpace(cwd)}
-	result, err := s.request(appserver.MethodThreadStart, params)
+	result, err := s.request(appserver.MethodThreadStart, s.startParams(cwd))
 	if err != nil {
 		return nil, err
 	}

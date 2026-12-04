@@ -133,7 +133,9 @@ func interactiveRemoteAgentsOverviewNewSession(ctx context.Context, endpoint *ap
 		}
 		defer client.close()
 		defaultsCWD := agentsOverviewDefaultsCWD(threadParamsModeForEndpoint(endpoint), root, state)
-		started, err := newRemoteAgentsDashboardSource(client, defaultsCWD).StartSession(ctx, cwd)
+		source := newRemoteAgentsDashboardSource(client, defaultsCWD)
+		source.approveForMe = root != nil && root.Shared.ApproveForMe
+		started, err := source.StartSession(ctx, cwd)
 		if err != nil {
 			return codextea.AgentThreadSwitchResponse{}, err
 		}

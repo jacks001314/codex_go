@@ -208,6 +208,18 @@ func applyInitialApproveForMePreset(root *cli.RootOptions, state *codextui.State
 	if !root.Shared.ApproveForMe || !state.StartupThreadPending {
 		return
 	}
+	applyApproveForMePreset(params)
+}
+
+// applyApproveForMePreset writes Rust's auto-review preset: on-request
+// approvals, the automatic reviewer and the workspace-write sandbox (Rust
+// SharedCliOptions::take_auto_review_config_overrides). The interactive launch
+// scopes it to the initial conversation; `codex agents` keeps it for every
+// session of the overview.
+func applyApproveForMePreset(params *appserver.ThreadStartParams) {
+	if params == nil {
+		return
+	}
 	params.ApprovalPolicy = string(sandbox.ApprovalOnRequest)
 	reviewer := string(chatwidget.ApprovalsReviewerAutoReview)
 	params.ApprovalsReviewer = &reviewer

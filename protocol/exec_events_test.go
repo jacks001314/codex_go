@@ -524,3 +524,29 @@ func TestTurnTerminalEventJSONShape(t *testing.T) {
 		t.Fatalf("failed json = %s, want %s", data, wantFailed)
 	}
 }
+
+// Mirrors Rust #65606 `agent_message_item_preserves_phase_and_updates_final_message`:
+// `codex exec --json` carries the model-reported phase on a completed
+// agent_message item and omits the field when no phase was reported.
+func TestAgentMessagePhaseSerializationLikeRust(t *testing.T) {
+	cases := []struct {
+		phase string
+		want  string
+	}{
+		{phase: "", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello"}}`},
+		{phase: "commentary", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello","phase":"commentary"}}`},
+		{phase: "partial_answer", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello","phase":"partial_answer"}}`},
+		{phase: "final_answer", want: `{"type":"item.completed","item":{"id":"item-0","type":"agent_message","text":"hello","phase":"final_answer"}}`},
+	}
+	for _, testCase := range cases {
+		t.Run("phase="+testCase.phase, func(t *testing.T) {
+			data, err := json.Marshal(ItemCompleted(AgentMessageItemWithPhase("item-0", "hello", testCase.phase)))
+			if err != nil {
+				t.Fatalf("Marshal error = %v", err)
+			}
+			if got := string(data); got != testCase.want {
+				t.Fatalf("json = %s, want %s", got, testCase.want)
+			}
+		})
+	}
+}

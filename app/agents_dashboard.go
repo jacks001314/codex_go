@@ -342,6 +342,9 @@ func agentsOverviewSourceIsSubagent(source string) bool {
 type remoteAgentsDashboardSource struct {
 	client      *remoteAppServerTUIClient
 	cwdOverride string
+	// approveForMe carries Rust's `--approve-for-me` preset, which applies to
+	// every session the agents overview starts (#65563).
+	approveForMe bool
 }
 
 func newRemoteAgentsDashboardSource(client *remoteAppServerTUIClient, cwdOverride string) *remoteAgentsDashboardSource {
@@ -745,6 +748,9 @@ func (s *remoteAgentsDashboardSource) StartSession(ctx context.Context, cwd stri
 		// client model here either way.
 		applyServerEffectiveLaunchDefaults(&params, effective, layers, nil, false, s.client.serverCatalogDefaultModel(ctx))
 		applyManagedDefaultsToThreadStartParams(&params, s.client.state, defaults, layers, nil, false, false, true)
+	}
+	if s.approveForMe {
+		applyApproveForMePreset(&params)
 	}
 	var started appserver.ThreadStartResponse
 	if err := remoteSessionRequest(ctx, s.client, appserver.MethodThreadStart, params, &started); err != nil {

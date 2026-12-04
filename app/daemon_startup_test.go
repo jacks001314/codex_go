@@ -42,6 +42,9 @@ func TestDaemonConfigExclusionOverridesLikeRust(t *testing.T) {
 		{"features.worktrees.enabled=true", false},
 		{"features={}", false},
 		{"model='test'", false},
+		{"approvals_reviewer='auto_review'", false},
+		{"approval_policy='on-request'", false},
+		{"sandbox_mode='workspace-write'", false},
 	} {
 		root := &cli.RootOptions{ConfigOverrides: []string{testCase.raw}}
 		exclusion := daemonConfigExclusion(root)
@@ -65,6 +68,24 @@ func TestDaemonConfigExclusionFeatureFlagsLikeRust(t *testing.T) {
 	}
 	if exclusion := daemonConfigExclusion(&cli.RootOptions{Shared: cli.SharedOptions{Search: true}}); exclusion == "" {
 		t.Fatal("--search must be ineligible")
+	}
+}
+
+// TestDaemonConfigExclusionApproveForMeLikeRust mirrors Rust #65563's
+// daemon_compatibility case: the initial-conversation preset never enters the
+// launch overrides, so `--approve-for-me` alone still reuses the shared
+// background server, while an explicit permission override keeps it embedded.
+func TestDaemonConfigExclusionApproveForMeLikeRust(t *testing.T) {
+	preset := &cli.RootOptions{Shared: cli.SharedOptions{ApproveForMe: true}}
+	if exclusion := daemonConfigExclusion(preset); exclusion != "" {
+		t.Fatalf("--approve-for-me = %q, want the shared background server", exclusion)
+	}
+	combined := &cli.RootOptions{
+		Shared:          cli.SharedOptions{ApproveForMe: true},
+		ConfigOverrides: []string{"approval_policy='never'"},
+	}
+	if exclusion := daemonConfigExclusion(combined); exclusion == "" {
+		t.Fatal("--approve-for-me with an explicit approval policy must stay embedded")
 	}
 }
 

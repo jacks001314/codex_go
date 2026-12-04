@@ -418,6 +418,27 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		(resumeContext == nil || !resumeContext.ForkOnly) {
 		return nil, errors.New("No prompt provided. Either specify one as an argument or pipe the prompt into stdin.")
 	}
+	// Rust #65604: a signed-out user running the built-in OpenAI provider against
+	// its default endpoint gets an actionable error before the session starts. An
+	// overridden endpoint may supply credentials upstream, a promptless fork never
+	// calls the model, workload identity is an explicit auth selection, and a
+	// subagent inherits the parent session instead of starting a new one.
+	if req.subagent == nil && !execForkOnlyRequest(req) {
+		providerID, providerErr := effectiveProvider(req, cfg)
+		if providerErr != nil {
+			return nil, providerErr
+		}
+		if execNeedsOpenAILogin(cfg, providerID, resolvedAuth) {
+			const message = "Not logged in. Run `codex login` or set CODEX_API_KEY."
+			if managedWorktreeManager != nil && managedWorktreeRoot != "" {
+				if removeErr := managedWorktreeManager.Remove(managedWorktreeRoot); removeErr != nil {
+					return nil, fmt.Errorf("%s Could not remove unused checkout at %s: %v. Remove it manually with `git worktree remove` when safe.", message, managedWorktreeRoot, removeErr)
+				}
+				managedWorktreeBound = true
+			}
+			return nil, errors.New(message)
+		}
+	}
 	identityPrompt := firstNonEmpty(prompt, turnUserInputsSummary(requestInputs), execAdditionalInputIdentity(req.AdditionalInputItems))
 
 	threadID := newThreadID()
@@ -2888,6 +2909,24 @@ func (r *Runner) agentForRun(cfg *config.Config, resolvedAuth *auth.ResolvedAuth
 		return agent, nil
 	}
 	return model.NewLocalAgentRunner(), nil
+}
+
+// execNeedsOpenAILogin mirrors Rust #65604: the built-in OpenAI provider with no
+// endpoint override, no workload identity selection, and no resolved credential
+// needs a login before the run can start. Any other provider either authenticates
+// on its own or supplies credentials upstream.
+func execNeedsOpenAILogin(cfg *config.Config, providerID string, resolvedAuth *auth.ResolvedAuth) bool {
+	if strings.TrimSpace(providerID) != model.OpenAIProviderID || auth.IsWorkloadIdentitySelected() {
+		return false
+	}
+	provider, err := model.ProviderForConfigID(configValues(cfg), providerID, stringConfigValue(cfg, "openai_base_url"))
+	if err != nil || provider == nil {
+		return false
+	}
+	if !provider.RequiresOpenAIAuth || strings.TrimSpace(provider.BaseURL) != "" {
+		return false
+	}
+	return resolvedAuth == nil || resolvedAuth.Auth.Mode() == "unknown"
 }
 
 func providerHasStandaloneAuth(provider model.ProviderInfo) bool {

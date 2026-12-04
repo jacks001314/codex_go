@@ -25,6 +25,16 @@ func runAgentsCommand(ctx context.Context, opts *cli.AgentsOptions, root *cli.Ro
 	return runAgentsCommandWithIO(ctx, opts, root, os.Stdin, stdout, stderr)
 }
 
+// agentsOverviewApproveForMe reports Rust #65563's `--approve-for-me` preset for
+// the command center. Unlike the interactive launch, which scopes the preset to
+// the initial conversation, the overview keeps it for every session it starts.
+func agentsOverviewApproveForMe(root *cli.RootOptions, opts *cli.AgentsOptions) bool {
+	if opts != nil && opts.Shared.ApproveForMe {
+		return true
+	}
+	return root != nil && root.Shared.ApproveForMe
+}
+
 func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *cli.RootOptions, stdin io.Reader, stdout, stderr io.Writer) error {
 	// Rust #58239: `codex agents` follows the normal daemon startup rules, so
 	// --no-daemon (including the agents-only spelling) opens the command center
@@ -61,6 +71,7 @@ func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *
 				return err
 			}
 			source := newRemoteAgentsDashboardSource(client, cwdOverride)
+			source.approveForMe = agentsOverviewApproveForMe(root, opts)
 			defer source.Close()
 			// A remote workspace owns its sandbox and checkouts, so linked
 			// worktree grouping stays off (Rust #43279).
@@ -78,7 +89,9 @@ func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *
 			// Rust #58239: an embedded session owns its app server, so the
 			// dashboard acts on this process's sessions instead of probing or
 			// starting the shared daemon.
-			source = newEmbeddedAgentsDashboardSource(newAgentsDashboardStore(), nil)
+			embedded := newEmbeddedAgentsDashboardSource(newAgentsDashboardStore(), nil)
+			embedded.approveForMe = agentsOverviewApproveForMe(root, opts)
+			source = embedded
 		} else {
 			var err error
 			source, err = newAgentsDashboardSourceForLocal(ctx)

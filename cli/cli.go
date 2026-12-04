@@ -99,14 +99,14 @@ type SharedOptions struct {
 	// ServiceTier overrides the configured tier for this run. It is set by
 	// sub-agent spawn rather than a CLI flag (Rust #63376), so it has no parser
 	// entry.
-	ServiceTier string
-	OSS                  bool
-	OSSProvider          string
-	Profile              string
-	Sandbox              string
-	ApprovalPolicy       string
-	Search               bool
-	NoAltScreen          bool
+	ServiceTier    string
+	OSS            bool
+	OSSProvider    string
+	Profile        string
+	Sandbox        string
+	ApprovalPolicy string
+	Search         bool
+	NoAltScreen    bool
 	// NoDaemon mirrors Rust TuiCli.no_daemon (#46088): run without the shared
 	// background server, even if it is already running.
 	NoDaemon                             bool
@@ -127,9 +127,13 @@ type RootOptions struct {
 	DisableFeatures []string
 	Remote          string
 	RemoteAuthEnv   string
-	StrictConfig    bool
-	Shared          SharedOptions
-	Prompt          string
+	// Cloud and CloudEnvironment mirror Rust's CloudOptions on the root CLI
+	// (#65586): the interactive Cloud session and, through inherit, `codex exec`.
+	Cloud            bool
+	CloudEnvironment string
+	StrictConfig     bool
+	Shared           SharedOptions
+	Prompt           string
 }
 
 type ExecOptions struct {
@@ -139,8 +143,13 @@ type ExecOptions struct {
 	// noninteractive turn on an existing app server instead of starting a local
 	// runner. RemoteAuthEnv names the environment variable holding the
 	// WebSocket bearer token.
-	Remote             string
-	RemoteAuthEnv      string
+	Remote        string
+	RemoteAuthEnv string
+	// Cloud mirrors Rust's exec-level `--cloud` (#65586): run one
+	// noninteractive turn on the hosted Cloud backend with the saved ChatGPT
+	// login. CloudEnvironment names the saved Cloud environment to start in.
+	Cloud              bool
+	CloudEnvironment   string
 	ThreadSource       string
 	CyberAccessProgram string
 	SkipGitRepoCheck   bool
@@ -1506,6 +1515,17 @@ func parseRoot(args []string, root *RootOptions) ([]string, bool, error) {
 			i = next
 		case strings.HasPrefix(arg, "--remote-auth-token-env="):
 			root.RemoteAuthEnv = strings.TrimPrefix(arg, "--remote-auth-token-env=")
+		case arg == "--cloud":
+			root.Cloud = true
+		case arg == "--env":
+			value, next, err := requireValue(args, i, arg)
+			if err != nil {
+				return nil, false, err
+			}
+			root.CloudEnvironment = value
+			i = next
+		case strings.HasPrefix(arg, "--env="):
+			root.CloudEnvironment = strings.TrimPrefix(arg, "--env=")
 		case arg == "--strict-config":
 			root.StrictConfig = true
 		case strings.HasPrefix(arg, "-"):
@@ -1605,6 +1625,17 @@ func parseExec(args []string, exec *ExecOptions) error {
 			i = next
 		case strings.HasPrefix(arg, "--remote-auth-token-env="):
 			exec.RemoteAuthEnv = strings.TrimPrefix(arg, "--remote-auth-token-env=")
+		case arg == "--cloud":
+			exec.Cloud = true
+		case arg == "--env":
+			value, next, err := requireValue(args, i, arg)
+			if err != nil {
+				return err
+			}
+			exec.CloudEnvironment = value
+			i = next
+		case strings.HasPrefix(arg, "--env="):
+			exec.CloudEnvironment = strings.TrimPrefix(arg, "--env=")
 		case arg == "--thread-source":
 			value, next, err := requireValue(args, i, arg)
 			if err != nil {
@@ -2178,6 +2209,17 @@ func parseExecGlobalOption(args []string, i *int, exec *ExecOptions, deferred *e
 		*i = next
 	case strings.HasPrefix(arg, "--remote-auth-token-env="):
 		exec.RemoteAuthEnv = strings.TrimPrefix(arg, "--remote-auth-token-env=")
+	case arg == "--cloud":
+		exec.Cloud = true
+	case arg == "--env":
+		value, next, err := requireValue(args, *i, arg)
+		if err != nil {
+			return true, err
+		}
+		exec.CloudEnvironment = value
+		*i = next
+	case strings.HasPrefix(arg, "--env="):
+		exec.CloudEnvironment = strings.TrimPrefix(arg, "--env=")
 	case arg == "--thread-source":
 		value, next, err := requireValue(args, *i, arg)
 		if err != nil {

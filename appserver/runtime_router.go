@@ -7346,7 +7346,15 @@ func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResp
 	// Rust #65236: thread/start reports the reviewer the session will use rather
 	// than echoing an unset request, so an eligible OpenAI session reports the
 	// auto_review default.
-	response.ApprovalsReviewer = stringPtrIfNotEmpty(r.effectiveThreadStartApprovalsReviewer(cfg, &params, cwd, runtimeWorkspaceRoots))
+	resolvedReviewer := r.effectiveThreadStartApprovalsReviewer(cfg, &params, cwd, runtimeWorkspaceRoots)
+	response.ApprovalsReviewer = stringPtrIfNotEmpty(resolvedReviewer)
+	// Rust #65563: the server enforces the managed reviewer restriction and
+	// reports a fallback as a configuration warning.
+	requestedReviewer := ""
+	if params.ApprovalsReviewer != nil {
+		requestedReviewer = *params.ApprovalsReviewer
+	}
+	r.emitRequirementsApprovalsReviewerWarning(cfg, requestedReviewer)
 	if modelID != "" {
 		response.Model = modelID
 		response.Thread.Model = stringPtrIfNotEmpty(modelID)
@@ -9603,13 +9611,43 @@ func (r *RuntimeRouter) emitThreadConfigWarnings(cwd string) {
 	if len(summaries) == 0 {
 		return
 	}
+	r.emitConfigWarnings(summaries...)
+}
+
+// emitRequirementsApprovalsReviewerWarning reports a requested approvals
+// reviewer that managed requirements replaced, mirroring Rust #65563. The
+// launcher's `--approve-for-me` preset asks for the automatic reviewer, and a
+// server whose requirements disallow it falls back to the constrained value
+// while telling the user why.
+func (r *RuntimeRouter) emitRequirementsApprovalsReviewerWarning(cfg *config.Config, requested string) {
+	if r == nil || cfg == nil || cfg.Requirements == nil {
+		return
+	}
+	requested = strings.TrimSpace(requested)
+	if requested == "" {
+		return
+	}
+	_, warning, err := config.ResolveRequirementConstrainedApprovalsReviewer(requested, cfg.Requirements.AllowedApprovalsReviewers)
+	if err != nil || strings.TrimSpace(warning) == "" {
+		return
+	}
+	r.emitConfigWarnings(warning)
+}
+
+// emitConfigWarnings delivers each configuration warning once per router, the
+// way Rust deduplicates a thread's startup warnings.
+func (r *RuntimeRouter) emitConfigWarnings(summaries ...string) {
+	if r == nil || len(summaries) == 0 {
+		return
+	}
 	r.configWarningsMu.Lock()
 	if r.emittedConfigWarnings == nil {
 		r.emittedConfigWarnings = map[string]bool{}
 	}
 	pending := make([]string, 0, len(summaries))
 	for _, summary := range summaries {
-		if r.emittedConfigWarnings[summary] {
+		summary = strings.TrimSpace(summary)
+		if summary == "" || r.emittedConfigWarnings[summary] {
 			continue
 		}
 		r.emittedConfigWarnings[summary] = true

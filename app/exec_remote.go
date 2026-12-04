@@ -41,6 +41,20 @@ type remoteExecTurn struct {
 type remoteExecState struct {
 	started           map[string]bool
 	lastCriticalError string
+	// lastAgentMessageID is the id of the last agent message whose
+	// item/completed already reached the processors. A completed turn that
+	// carries a different agent message recovers that missing item
+	// (Rust #65586 recover_final_message).
+	lastAgentMessageID string
+}
+
+// remoteExecMode carries the differences between an external app server and the
+// hosted Cloud backend (Rust #65586).
+type remoteExecMode struct {
+	cloud bool
+	// turnStartedEmitted suppresses the duplicate turn/started notifications the
+	// Cloud backend repeats for the admitted turn.
+	turnStartedEmitted bool
 }
 
 // runRemoteExecRequest returns (false, nil) when no remote endpoint applies so
@@ -156,7 +170,7 @@ func runRemoteExec(ctx context.Context, parsed *cli.Parsed, stdin io.Reader, std
 		})
 	}()
 
-	failed, err := streamRemoteExecTurn(ctx, client, renderer, current, state)
+	failed, err := streamRemoteExecTurn(ctx, client, renderer, current, state, nil)
 	if finishErr := renderer.Finish(); err == nil {
 		err = finishErr
 	}
@@ -290,7 +304,7 @@ func resolveRemoteExecTurn(parsed *cli.Parsed, stdin io.Reader, stderr io.Writer
 // streamRemoteExecTurn consumes notifications until the started turn finishes,
 // rendering the same event shapes the local exec processors do. It reports
 // whether the turn failed or was interrupted.
-func streamRemoteExecTurn(ctx context.Context, client *remoteAppServerTUIClient, renderer *codexexec.RemoteTurnRenderer, current remoteExecTurn, state *remoteExecState) (bool, error) {
+func streamRemoteExecTurn(ctx context.Context, client *remoteAppServerTUIClient, renderer *codexexec.RemoteTurnRenderer, current remoteExecTurn, state *remoteExecState, mode *remoteExecMode) (bool, error) {
 	var lastUsage *appserver.TokenUsage
 	errorSeen := false
 	for {
@@ -310,7 +324,7 @@ func streamRemoteExecTurn(ctx context.Context, client *remoteAppServerTUIClient,
 			}
 			continue
 		}
-		done, failed, err := handleRemoteExecNotification(ctx, client, message, renderer, current, state, &lastUsage, &errorSeen)
+		done, failed, err := handleRemoteExecNotification(ctx, client, message, renderer, current, state, mode, &lastUsage, &errorSeen)
 		if err != nil {
 			return false, err
 		}
@@ -320,7 +334,7 @@ func streamRemoteExecTurn(ctx context.Context, client *remoteAppServerTUIClient,
 	}
 }
 
-func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTUIClient, message remoteAppServerMessage, renderer *codexexec.RemoteTurnRenderer, current remoteExecTurn, state *remoteExecState, lastUsage **appserver.TokenUsage, errorSeen *bool) (bool, bool, error) {
+func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTUIClient, message remoteAppServerMessage, renderer *codexexec.RemoteTurnRenderer, current remoteExecTurn, state *remoteExecState, mode *remoteExecMode, lastUsage **appserver.TokenUsage, errorSeen *bool) (bool, bool, error) {
 	method := appserver.NotificationMethod(strings.TrimSpace(message.Method))
 	switch method {
 	case appserver.NotificationTurnStarted:
@@ -328,8 +342,15 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		if err := json.Unmarshal(message.Params, &payload); err != nil {
 			return false, false, err
 		}
-		if !remoteExecThreadMatches(payload.ThreadID, current.threadID) {
+		if !remoteExecThreadMatches(payload.ThreadID, current.threadID) || !remoteExecTurnMatches(payload.Turn.ID, current.turnID) {
 			return false, false, nil
+		}
+		// Cloud may deliver duplicate starts for the admitted turn.
+		if mode != nil && mode.cloud {
+			if mode.turnStartedEmitted {
+				return false, false, nil
+			}
+			mode.turnStartedEmitted = true
 		}
 		return false, false, renderer.Emit(protocol.TurnStarted())
 	case appserver.NotificationItemStarted:
@@ -360,6 +381,7 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		}
 		delete(state.started, item.ID)
 		if item.Type == "agent_message" {
+			state.lastAgentMessageID = item.ID
 			renderer.SetFinalMessage(item.Text)
 		}
 		return false, false, renderer.Emit(protocol.ItemCompleted(item))
@@ -448,6 +470,18 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		name, status := hookRunDisplay(payload.Run)
 		renderer.PrintHook(name, status)
 		return false, false, nil
+	case appserver.NotificationThreadStatusChanged:
+		var payload appserver.ThreadStatusChangedNotification
+		if err := json.Unmarshal(message.Params, &payload); err != nil {
+			return false, false, err
+		}
+		if mode == nil || !mode.cloud || !remoteExecThreadMatches(payload.ThreadID, current.threadID) {
+			return false, false, nil
+		}
+		if payload.Status.Type == "active" && len(payload.Status.ActiveFlags) > 0 {
+			return false, false, fmt.Errorf("Cloud thread %s is waiting for approval or user input. Open it in an interactive client to continue.", current.threadID)
+		}
+		return false, false, nil
 	case appserver.NotificationTurnCompleted:
 		var payload appserver.TurnCompletedNotification
 		if err := json.Unmarshal(message.Params, &payload); err != nil {
@@ -460,12 +494,23 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 			return false, false, nil
 		}
 		// Rust backfills the completed turn before the processors see it so a
-		// dropped item notification cannot hide the final answer.
-		backfillRemoteCompletedTurnItems(ctx, client, current, &payload.Turn)
+		// dropped item notification cannot hide the final answer. The Cloud
+		// backend reports a local preflight rejection instead of a completed
+		// turn, so an unrecoverable completed Cloud reply is a terminal failure.
+		if backfillErr := backfillRemoteCompletedTurnItems(ctx, client, current, &payload.Turn); backfillErr != nil &&
+			mode != nil && mode.cloud && payload.Turn.Status == appserver.TurnStatusCompleted {
+			return false, false, fmt.Errorf("Could not recover the Cloud reply: %w", backfillErr)
+		}
 		if err := renderer.FlushPlan(); err != nil {
 			return false, false, err
 		}
 		if err := reconcileRemoteExecItems(renderer, state, payload.Turn.Items); err != nil {
+			return false, false, err
+		}
+		// Rust recover_final_message: a completed turn whose last agent message
+		// never reached the processors still emits that item, so JSONL consumers
+		// see the recovered reply exactly once.
+		if err := recoverRemoteAgentMessage(renderer, state, payload.Turn.Items); err != nil {
 			return false, false, err
 		}
 		switch payload.Turn.Status {
@@ -513,36 +558,59 @@ func remoteExecThreadMatches(candidate, threadID string) bool {
 // backfillRemoteCompletedTurnItems mirrors Rust's
 // maybe_backfill_turn_completed_items: a non-ephemeral thread whose completion
 // carries a partial item view is re-read from app-server history so dropped item
-// notifications cannot hide the final answer. Failures are ignored, as Rust only
-// logs them.
-func backfillRemoteCompletedTurnItems(ctx context.Context, client *remoteAppServerTUIClient, turn remoteExecTurn, completed *appserver.Turn) {
+// notifications cannot hide the final answer. A failure is returned so the Cloud
+// path can turn an unrecoverable reply into a terminal error, while other hosts
+// keep running as Rust does.
+func backfillRemoteCompletedTurnItems(ctx context.Context, client *remoteAppServerTUIClient, turn remoteExecTurn, completed *appserver.Turn) error {
 	if client == nil || completed == nil || turn.ephemeral {
-		return
+		return nil
 	}
 	// Rust defaults a missing items_view to Full, so an old server that omits
 	// the field never triggers a history read.
 	if completed.ItemsView == "" || completed.ItemsView == appserver.TurnItemsFull {
-		return
+		return nil
 	}
 	if turn.historyMode == string(appserver.ThreadHistoryPaginated) {
 		items, ok := listRemoteTurnItems(ctx, client, turn.threadID, completed.ID)
 		if !ok {
-			return
+			return errors.New("thread/items/list failed during turn completion")
 		}
 		completed.Items = mergeRemoteTurnItems(items, completed.Items)
-		return
+		return nil
 	}
 	thread, err := remoteThreadRead(ctx, client, turn.threadID, true)
 	if err != nil {
-		return
+		return err
 	}
 	for _, candidate := range thread.Turns {
 		if strings.TrimSpace(candidate.ID) != strings.TrimSpace(completed.ID) {
 			continue
 		}
 		completed.Items = candidate.Items
-		return
+		return nil
 	}
+	return nil
+}
+
+// recoverRemoteAgentMessage mirrors Rust recover_final_message for a turn whose
+// items carry an agent message the processors never saw.
+func recoverRemoteAgentMessage(renderer *codexexec.RemoteTurnRenderer, state *remoteExecState, items []appserver.ThreadItem) error {
+	if renderer == nil || state == nil {
+		return nil
+	}
+	for index := len(items) - 1; index >= 0; index-- {
+		item, ok := remoteExecItemFromPayload(appserver.BuildThreadItemPayload(items[index]), true)
+		if !ok || item.Type != "agent_message" {
+			continue
+		}
+		if item.ID == state.lastAgentMessageID {
+			return nil
+		}
+		state.lastAgentMessageID = item.ID
+		renderer.SetFinalMessage(item.Text)
+		return renderer.Emit(protocol.ItemCompleted(item))
+	}
+	return nil
 }
 
 // listRemoteTurnItems pages thread/items/list for one turn.
@@ -679,6 +747,9 @@ func reconcileRemoteExecItems(renderer *codexexec.RemoteTurnRenderer, state *rem
 			continue
 		}
 		delete(state.started, rawID)
+		if item.Type == "agent_message" {
+			state.lastAgentMessageID = item.ID
+		}
 		if err := renderer.Emit(protocol.ItemCompleted(item)); err != nil {
 			return err
 		}

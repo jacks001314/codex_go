@@ -28,6 +28,7 @@ var valueOptionSpecs = map[string]clapValueOption{
 	"--enable":                {"--enable", "<FEATURE>", nil},
 	"--disable":               {"--disable", "<FEATURE>", nil},
 	"--remote":                {"--remote", "<ADDR>", nil},
+	"--env":                   {"--env", "<ENV_ID>", nil},
 	"--remote-auth-token-env": {"--remote-auth-token-env", "<ENV_VAR>", nil},
 	"-i":                      {"--image", "<FILE>...", nil},
 	"--image":                 {"--image", "<FILE>...", nil},

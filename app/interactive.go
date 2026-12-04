@@ -7278,6 +7278,12 @@ func resolveInteractiveRemoteEndpoint(root *cli.RootOptions) (*appserverdaemon.R
 		return nil, nil
 	}
 	var endpoint *appserverdaemon.RemoteAppServerEndpoint
+	// Rust #65586 keeps `--cloud` on the root CLI: the interactive session runs
+	// against the hosted Cloud backend, which this port selects as `--remote
+	// cloud`.
+	if root.Cloud && strings.TrimSpace(root.Remote) == "" {
+		endpoint = appserverdaemon.NewCloudEndpoint()
+	}
 	if strings.TrimSpace(root.Remote) != "" {
 		parsed, err := resolveInteractiveRemoteAddress(root.Remote)
 		if err != nil {
