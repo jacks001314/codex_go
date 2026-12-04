@@ -2151,7 +2151,7 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 	}
 	run.ToolRouter = router
 	if run.Config == nil || features.Enabled(run.Config.FeatureSettings(), "deferred_tool_world_state") {
-		run.InputItems = appendExecDeferredToolsContext(run.InputItems, router.DeferredToolNamespaces())
+		run.InputItems = appendExecDeferredToolsContext(run.InputItems, router.DeferredToolNamespaces(), execDeferredToolsFormat(run.Config))
 	}
 	if run.StreamEvents != nil {
 		if responsesAgent, ok := agent.(*model.ResponsesAgentRunner); ok && responsesAgent != nil {
@@ -3559,8 +3559,9 @@ func execCollaborationInstructions(collaboration map[string]any) string {
 	return ""
 }
 
-func appendExecDeferredToolsContext(items []any, namespaces map[string]string) []any {
-	rendered := contextfrag.Render(contextfrag.DeferredToolsStateFragment(namespaces, nil, false))
+func appendExecDeferredToolsContext(items []any, namespaces map[string]string, format contextfrag.DeferredNamespaceFormat) []any {
+	fragment, _, _ := contextfrag.DeferredToolsStateFragmentWithReport(namespaces, nil, false, format)
+	rendered := contextfrag.Render(fragment)
 	if rendered == nil || strings.TrimSpace(rendered.Content) == "" {
 		return items
 	}
@@ -3572,6 +3573,15 @@ func appendExecDeferredToolsContext(items []any, namespaces map[string]string) [
 		}
 	}
 	return insertExecDeveloperItemsBeforeUser(out, developerMessageInputItem(rendered.Content))
+}
+
+// execDeferredToolsFormat mirrors Rust #65680: the names-only hint applies when
+// the omit_tool_namespace_descriptions feature is on.
+func execDeferredToolsFormat(cfg *config.Config) contextfrag.DeferredNamespaceFormat {
+	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "omit_tool_namespace_descriptions") {
+		return contextfrag.DeferredNamespacesNamesOnly
+	}
+	return contextfrag.DeferredNamespacesWithDescriptions
 }
 
 func developerMessageText(item any) (string, bool) {

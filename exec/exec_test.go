@@ -1297,7 +1297,7 @@ func TestRemoveExecStartupDuplicatesKeepsCurrentPrefixOnceLikeRust(t *testing.T)
 	historicalTools["id"] = "historical-tools"
 	historicalDeveloper := cloneExecAnyMap(developer)
 	historicalDeveloper["id"] = "historical-developer"
-	historicalDeveloper = appendExecDeferredToolsContext([]any{historicalDeveloper}, map[string]string{"mcp__node_repl": "runtime"})[0].(map[string]any)
+	historicalDeveloper = appendExecDeferredToolsContext([]any{historicalDeveloper}, map[string]string{"mcp__node_repl": "runtime"}, contextfrag.DeferredNamespacesWithDescriptions)[0].(map[string]any)
 	got := removeExecStartupDuplicates(
 		[]any{additionalTools, developer, environment},
 		[]any{historicalTools, historicalDeveloper, environment, user, changed},
@@ -4614,7 +4614,7 @@ func TestAppendExecDeferredToolsContextUsesRustWorldStateOrder(t *testing.T) {
 	got := appendExecDeferredToolsContext(items, map[string]string{
 		"mcp__node_repl": mcp.NodeReplNamespaceDescription,
 		"mcp__codex_tui": "",
-	})
+	}, contextfrag.DeferredNamespacesWithDescriptions)
 	text, ok := developerMessageText(got[0])
 	if !ok {
 		t.Fatalf("developer message = %#v", got[0])

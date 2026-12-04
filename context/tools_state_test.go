@@ -60,9 +60,9 @@ func TestDeferredToolsStateFragmentBoundsDescriptionAndRenderedBytes(t *testing.
 // #47873: sizes include the <tools> wrapper and the full entry text before the
 // cap, while the after size counts only kept entries.
 func TestDeferredToolsFragmentReportMeasuresBeforeAndAfterLikeRust(t *testing.T) {
-	fragment, report := DeferredToolsStateFragmentWithReport(map[string]string{
+	fragment, _, report := DeferredToolsStateFragmentWithReport(map[string]string{
 		"app": "control the Codex App",
-	}, nil, false)
+	}, nil, false, DeferredNamespacesWithDescriptions)
 	if fragment == nil || report == nil {
 		t.Fatalf("fragment/report = %#v/%#v", fragment, report)
 	}
@@ -81,15 +81,16 @@ func TestDeferredToolsFragmentReportMeasuresBeforeAndAfterLikeRust(t *testing.T)
 		t.Fatalf("bytes = %d/%d, want %d/%d", report.BeforeBytes, report.AfterBytes, wantBefore, wantAfter)
 	}
 
-	_, delta := DeferredToolsStateFragmentWithReport(
+	_, _, delta := DeferredToolsStateFragmentWithReport(
 		map[string]string{"app": "changed"},
 		map[string]string{"app": "old"},
 		true,
+		DeferredNamespacesWithDescriptions,
 	)
 	if delta == nil || delta.Snapshot {
 		t.Fatalf("known previous state must be a delta: %#v", delta)
 	}
-	if fragment, report := DeferredToolsStateFragmentWithReport(map[string]string{"app": "same"}, map[string]string{"app": "same"}, true); fragment != nil || report != nil {
+	if fragment, _, report := DeferredToolsStateFragmentWithReport(map[string]string{"app": "same"}, map[string]string{"app": "same"}, true, DeferredNamespacesWithDescriptions); fragment != nil || report != nil {
 		t.Fatalf("unchanged state emitted %#v/%#v", fragment, report)
 	}
 }

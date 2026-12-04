@@ -249,6 +249,9 @@ var Registry = []Spec{
 	// world-state entries by default; promoted to stable and enabled by
 	// default.
 	{Key: "deferred_tool_world_state", Stage: StageStable, DefaultEnabled: true},
+	// Rust #65680: list only namespace names in the deferred tools hint, inside
+	// a 1 KiB budget instead of the 4 KiB descriptions hint.
+	{Key: "omit_tool_namespace_descriptions", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #64993: removed compatibility flag. World state always tracks
 	// retained command sessions.
 	{Key: "command_sessions_world_state", Stage: StageRemoved},

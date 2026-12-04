@@ -17411,10 +17411,19 @@ func (r *RuntimeRouter) deferredToolsWorldStateForTurn(threadID string, runtime 
 	if preserveParentDeclarations {
 		return nil, nil
 	}
-	return r.deferredToolsWorldStateInputItem(threadID, runtime, features.Enabled(cfg.FeatureSettings(), "deferred_tool_world_state"))
+	return r.deferredToolsWorldStateInputItem(threadID, runtime, features.Enabled(cfg.FeatureSettings(), "deferred_tool_world_state"), deferredToolsWorldStateFormat(cfg))
 }
 
-func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtime *turn.Runtime, enabled bool) (any, error) {
+// deferredToolsWorldStateFormat mirrors Rust #65680: the names-only hint applies
+// when the omit_tool_namespace_descriptions feature is on.
+func deferredToolsWorldStateFormat(cfg *config.Config) contextfrag.DeferredNamespaceFormat {
+	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "omit_tool_namespace_descriptions") {
+		return contextfrag.DeferredNamespacesNamesOnly
+	}
+	return contextfrag.DeferredNamespacesWithDescriptions
+}
+
+func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtime *turn.Runtime, enabled bool, format contextfrag.DeferredNamespaceFormat) (any, error) {
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil {
 		return nil, err
@@ -17444,9 +17453,14 @@ func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtim
 	}
 	current := map[string]string{}
 	if runtime != nil {
-		current = contextfrag.NormalizeDeferredToolNamespaces(runtime.DeferredToolNamespaces())
+		current = runtime.DeferredToolNamespaces()
 	}
-	fragment, fragmentReport := contextfrag.DeferredToolsStateFragmentWithReport(current, previous, previousKnown)
+	// The checkpoint records which names the hint listed or omitted, so an
+	// omitted name is retried when the catalog changes or the format expands.
+	fragment, checkpoint, fragmentReport := contextfrag.DeferredToolsStateFragmentWithReport(current, previous, previousKnown, format)
+	if checkpoint != nil {
+		current = checkpoint
+	}
 	if fragment != nil {
 		r.recordDeferredToolsFragmentMetrics(fragmentReport)
 	}

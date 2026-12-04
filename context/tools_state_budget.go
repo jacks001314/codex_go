@@ -36,23 +36,50 @@ func truncateDeferredNamespaceRows(groups []deferredNamespaceGroup, byteBudget i
 	out := make([]deferredNamespaceEntry, len(rows))
 	for i, row := range rows {
 		retainedBytes := retained[i]
-		switch {
-		case retainedBytes < 0:
+		if retainedBytes < 0 {
 			out[i] = deferredNamespaceEntry{omitted: true}
-		case retainedBytes == 0:
-			out[i] = deferredNamespaceEntry{text: "- " + row.namespace + "\n"}
-		case retainedBytes == len(row.description):
-			out[i] = deferredNamespaceEntry{text: "- " + row.namespace + ": " + row.description + "\n"}
-		case retainedBytes >= len(deferredDescriptionTruncationSuffix):
-			prefixBytes := floorCharBoundary(row.description, retainedBytes-len(deferredDescriptionTruncationSuffix))
-			out[i] = deferredNamespaceEntry{
-				text: "- " + row.namespace + ": " + row.description[:prefixBytes] + deferredDescriptionTruncationSuffix + "\n",
-			}
-		default:
-			out[i] = deferredNamespaceEntry{text: "- " + row.namespace + "\n"}
+			continue
 		}
+		out[i] = deferredNamespaceEntry{text: renderDeferredRow(row.namespace, row.description, retainedBytes)}
 	}
 	return out
+}
+
+// renderDeferredRow renders one namespace row with `bytes` description bytes
+// retained (Rust `render_row`). A row without retained description bytes keeps
+// its name only.
+func renderDeferredRow(namespace string, description string, bytes int) string {
+	switch {
+	case bytes == 0:
+		return "- " + namespace + "\n"
+	case bytes == len(description):
+		return "- " + namespace + ": " + description + "\n"
+	case bytes >= len(deferredDescriptionTruncationSuffix):
+		prefixBytes := floorCharBoundary(description, bytes-len(deferredDescriptionTruncationSuffix))
+		return "- " + namespace + ": " + description[:prefixBytes] + deferredDescriptionTruncationSuffix + "\n"
+	default:
+		return "- " + namespace + "\n"
+	}
+}
+
+// renderCompactDeferredRows mirrors Rust's `render_compact_rows`: every row is
+// kept, and the spare bytes left after the names are spent in order so they can
+// form readable descriptions.
+func renderCompactDeferredRows(groups []deferredNamespaceGroup, spare int) []deferredNamespaceEntry {
+	entries := make([]deferredNamespaceEntry, 0)
+	for _, group := range groups {
+		for _, namespace := range sortedDeferredNamespaces(group.values) {
+			description := group.values[namespace]
+			bytes := nonNegative(spare - len(": "))
+			if bytes > len(description) {
+				bytes = len(description)
+			}
+			row := renderDeferredRow(namespace, description, bytes)
+			entries = append(entries, deferredNamespaceEntry{text: row})
+			spare -= len(row) - (len("- ") + len(namespace) + len("\n"))
+		}
+	}
+	return entries
 }
 
 func flattenDeferredNamespaceRows(groups []deferredNamespaceGroup) []deferredNamespaceRow {
