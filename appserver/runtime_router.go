@@ -1199,6 +1199,19 @@ func (r *RuntimeRouter) rolloutBudgetCheck(threadID string) func() error {
 	}
 }
 
+// pluginInstallToolCandidates mirrors Rust #65651's `codex_exec` gate in
+// add_core_utility_tools: the install suggestion tools request an elicitation
+// that exec always cancels, so an exec turn never sees them.
+func (r *RuntimeRouter) pluginInstallToolCandidates(threadID string, turnID string, candidates []plugin.DiscoverableInfo) []plugin.DiscoverableInfo {
+	if r == nil || len(candidates) == 0 {
+		return nil
+	}
+	if strings.TrimSpace(r.turnAppServerClientName(threadID, turnID)) == "codex_exec" {
+		return nil
+	}
+	return candidates
+}
+
 // mcpDirectAppsToolStartObserver binds Rust #65560's DirectAppsToolStart
 // milestone to the issuing turn: the first direct, host-owned Apps call that
 // matches the host's watch and passes admission freezes the turn's critical
@@ -20577,6 +20590,9 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		options.EnableRequestPermissions = true
 		options.RequestPermissionsReviewer = r.requestPermissionsGuardianReviewer(threadID)
 	}
+	// Rust #65651: exec cancels every elicitation, so it cannot fulfill plugin
+	// or connector install requests and the install tools stay out of its set.
+	candidates = r.pluginInstallToolCandidates(threadID, strings.TrimSpace(turnID), candidates)
 	if len(candidates) > 0 && cfg != nil && features.Enabled(cfg.FeatureSettings(), "tool_suggest") {
 		options.PluginInstallCandidates = candidates
 		options.PluginInstallRecommendationContext = true
