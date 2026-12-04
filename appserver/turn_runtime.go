@@ -1185,10 +1185,16 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 		attempt := event.RetryAttempt
 		message := fmt.Sprintf("Reconnecting... %d/%d", attempt, event.RetryMax)
 		details := strings.TrimSpace(event.RetryError)
+		// Rust #65572 keeps a typed overload in the notice; every other retry
+		// reports the generic stream disconnect with its HTTP status.
+		codexErrorInfo := codexErrorInfoWithHTTPStatus("responseStreamDisconnected", event.RetryHTTPStatus)
+		if event.RetryServerOverloaded {
+			codexErrorInfo = "serverOverloaded"
+		}
 		r.notify(NotificationError, &ErrorNotification{
 			Error: TurnError{
 				Message:           message,
-				CodexErrorInfo:    codexErrorInfoWithHTTPStatus("responseStreamDisconnected", event.RetryHTTPStatus),
+				CodexErrorInfo:    codexErrorInfo,
 				AdditionalDetails: stringPtrIfNotEmpty(details),
 			},
 			WillRetry: true,

@@ -32,6 +32,10 @@ import (
 const initialConnectionRetryDelay = 5 * time.Second
 const maxConnectionRetryDelay = 60 * time.Second
 
+// responsesLongRetryWait is Rust #65572's LONG_RETRY_WAIT: a first WebSocket
+// reconnect notice is withheld unless the server directed at least this long.
+const responsesLongRetryWait = 10 * time.Second
+
 type ResponsesStreamEventKind string
 
 const (
@@ -71,11 +75,15 @@ type ResponsesStreamEvent struct {
 	RetryDelay      time.Duration
 	RetryHTTPStatus *uint16
 	RetryStatus     string
-	ResponseID      string
-	RequestID       string
-	Model           string
-	TurnState       string
-	ModelsETag      string
+	// RetryServerOverloaded reports a long first WebSocket retry whose error is
+	// a typed server overload, which the notice preserves instead of reporting a
+	// generic stream disconnect (Rust #65572).
+	RetryServerOverloaded bool
+	ResponseID            string
+	RequestID             string
+	Model                 string
+	TurnState             string
+	ModelsETag            string
 	// RoutingAffinity is the handshake pin of the connection that produced
 	// this event. It never leaves the transport: RuntimeRouter keeps it beside
 	// the parent response id for Guardian routing only (Rust #57710).
@@ -531,14 +539,22 @@ func (r *ResponsesAgentRunner) runStreaming(ctx context.Context, request *AgentR
 			delay = responsesRetryDelay(nil, attempt+1)
 		}
 		recordResponsesRetry("sampling", attempt+1, delay, "stream")
-		emitResponsesStreamEvent(combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler), &ResponsesStreamEvent{
-			Kind:            ResponsesStreamEventRetrying,
-			RetryAttempt:    attempt + 1,
-			RetryMax:        maxRetries,
-			RetryError:      err.Error(),
-			RetryDelay:      delay,
-			RetryHTTPStatus: responsesStreamErrorHTTPStatus(err),
-		})
+		// Rust #65572: the first WebSocket reconnect stays quiet so transient
+		// blips do not surface, unless the server directed a long wait that would
+		// otherwise look like a frozen turn.
+		firstWebsocketRetry := attempt == 0 && r.responsesWebSocketEnabled()
+		longFirstWait := firstWebsocketRetry && shouldReportFirstWebsocketRetry(err, delay)
+		if !firstWebsocketRetry || longFirstWait {
+			emitResponsesStreamEvent(combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler), &ResponsesStreamEvent{
+				Kind:                  ResponsesStreamEventRetrying,
+				RetryAttempt:          attempt + 1,
+				RetryMax:              maxRetries,
+				RetryError:            err.Error(),
+				RetryDelay:            delay,
+				RetryHTTPStatus:       responsesStreamErrorHTTPStatus(err),
+				RetryServerOverloaded: longFirstWait && responsesStreamErrorIsServerOverloaded(err),
+			})
+		}
 		if preempted, err := sleepWithContextPreemptible(ctx, request.Preempt, delay); err != nil {
 			return nil, err
 		} else if preempted {
@@ -813,6 +829,31 @@ func (r *ResponsesAgentRunner) runStreamingOnce(ctx context.Context, request *Ag
 		return nil, err
 	}
 	return applyResponsesHeaderMetadata(response, httpResponse.Header), nil
+}
+
+// shouldReportFirstWebsocketRetry mirrors Rust #65572's
+// `should_report_first_websocket_retry`: a first WebSocket reconnect is only
+// announced when the server directed a Retry-After wait of at least ten seconds
+// for a typed overload or an HTTP 429.
+func shouldReportFirstWebsocketRetry(err error, delay time.Duration) bool {
+	if _, ok := codexapi.RetryAfterInfo(err); !ok {
+		return false
+	}
+	if delay < responsesLongRetryWait {
+		return false
+	}
+	if responsesStreamErrorIsServerOverloaded(err) {
+		return true
+	}
+	status := responsesStreamErrorHTTPStatus(err)
+	return status != nil && *status == 429
+}
+
+// responsesStreamErrorIsServerOverloaded reports Rust's
+// `CodexErrorDetails::ServerOverloaded` classification.
+func responsesStreamErrorIsServerOverloaded(err error) bool {
+	var apiErr *codexapi.APIError
+	return errors.As(err, &apiErr) && apiErr.Kind == codexapi.ErrorServerOverloaded
 }
 
 func isRetryableResponsesStreamError(err error) bool {
