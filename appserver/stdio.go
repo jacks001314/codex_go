@@ -383,41 +383,82 @@ func decodeJSONLine(router *RuntimeRouter, data []byte) (any, *Request) {
 	return decodeJSONLineWithConnection(router, "", data)
 }
 
+// stdioMessage is the single JSON-RPC decode of one stdio line. The reader
+// classifies the message (client response, notification, or request) and reuses
+// the parsed fields for dispatch, so a line is never parsed twice (Rust #65596).
+type stdioMessage struct {
+	JSONRPC string           `json:"jsonrpc"`
+	ID      RequestID        `json:"id"`
+	Method  *Method          `json:"method"`
+	Params  json.RawMessage  `json:"params,omitempty"`
+	Trace   *W3CTraceContext `json:"trace,omitempty"`
+	Result  json.RawMessage  `json:"result,omitempty"`
+	Error   *ResponseError   `json:"error,omitempty"`
+}
+
+func parseStdioMessage(data []byte) (*stdioMessage, error) {
+	var message stdioMessage
+	if err := json.Unmarshal(data, &message); err != nil {
+		return nil, err
+	}
+	return &message, nil
+}
+
 func decodeJSONLineWithConnection(router *RuntimeRouter, connectionID string, data []byte) (any, *Request) {
-	if response, ok := handleServerResponseLineFromConnection(router, connectionID, data); ok {
-		return response, nil
-	}
-	if isClientNotificationLine(data) {
-		return nil, nil
-	}
-	request, err := ParseRequest(data)
+	message, err := parseStdioMessage(data)
 	if err != nil {
-		var raw struct {
+		var envelope struct {
 			ID RequestID `json:"id"`
 		}
-		_ = json.Unmarshal(data, &raw)
-		return ErrorResponse(raw.ID, requestValidationErrorCode(err), fmt.Sprintf("invalid request: %v", err), nil), nil
+		_ = json.Unmarshal(data, &envelope)
+		return ErrorResponse(envelope.ID, requestValidationErrorCode(err), fmt.Sprintf("invalid request: %v", err), nil), nil
+	}
+	if message.Method == nil {
+		if isStdioResponseMessage(message) {
+			return resolveStdioResponse(router, connectionID, message), nil
+		}
+		return invalidStdioRequestResponse(message, fmt.Errorf("%w: method is required", ErrInvalidRequest)), nil
+	}
+	if message.ID.IsZero() {
+		// A client notification has no response and never reaches dispatch.
+		return nil, nil
+	}
+	request := &Request{
+		JSONRPC: message.JSONRPC,
+		ID:      message.ID,
+		Method:  *message.Method,
+		Params:  message.Params,
+		Trace:   message.Trace,
+	}
+	if err := request.Validate(); err != nil {
+		return invalidStdioRequestResponse(message, err), nil
 	}
 	return nil, request
 }
 
-func isClientNotificationLine(data []byte) bool {
-	var raw map[string]json.RawMessage
-	if err := json.Unmarshal(data, &raw); err != nil {
-		return false
+func invalidStdioRequestResponse(message *stdioMessage, err error) *Response {
+	id := RequestID{}
+	if message != nil {
+		id = message.ID
 	}
-	if _, hasID := raw["id"]; hasID {
-		return false
+	return ErrorResponse(id, requestValidationErrorCode(err), fmt.Sprintf("invalid request: %v", err), nil)
+}
+
+// resolveStdioResponse consumes a client response for a pending server request.
+// The caller already classified the message, so an unknown id is dropped.
+func resolveStdioResponse(router *RuntimeRouter, connectionID string, message *stdioMessage) any {
+	response := Response{JSONRPC: message.JSONRPC, ID: message.ID, Error: message.Error}
+	if len(message.Result) > 0 {
+		var result any
+		if err := json.Unmarshal(message.Result, &result); err != nil {
+			return ErrorResponse(message.ID, JSONRPCInvalidRequestErrorCode, fmt.Sprintf("invalid response: %v", err), nil)
+		}
+		response.Result = result
 	}
-	methodRaw, hasMethod := raw["method"]
-	if !hasMethod {
-		return false
+	if router != nil {
+		router.resolveServerResponseFromConnection(connectionID, &response)
 	}
-	var method string
-	if err := json.Unmarshal(methodRaw, &method); err != nil {
-		return false
-	}
-	return strings.TrimSpace(method) != ""
+	return nil
 }
 
 func commandExecProcessIDForStdioOrdering(request *Request) string {
@@ -475,24 +516,16 @@ func handleServerResponseLine(router *RuntimeRouter, data []byte) (any, bool) {
 }
 
 func handleServerResponseLineFromConnection(router *RuntimeRouter, connectionID string, data []byte) (any, bool) {
-	var envelope struct {
-		ID     RequestID       `json:"id"`
-		Method *Method         `json:"method"`
-		Result json.RawMessage `json:"result"`
-		Error  *ResponseError  `json:"error"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil {
+	message, err := parseStdioMessage(data)
+	if err != nil || !isStdioResponseMessage(message) {
 		return nil, false
 	}
-	if envelope.Method != nil || envelope.ID.IsZero() || (len(envelope.Result) == 0 && envelope.Error == nil) {
-		return nil, false
-	}
-	var response Response
-	if err := json.Unmarshal(data, &response); err != nil {
-		return ErrorResponse(envelope.ID, -32600, fmt.Sprintf("invalid response: %v", err), nil), true
-	}
-	if router != nil && router.resolveServerResponseFromConnection(connectionID, &response) {
-		return nil, true
-	}
-	return nil, true
+	return resolveStdioResponse(router, connectionID, message), true
+}
+
+// isStdioResponseMessage reports whether a parsed line answers a pending server
+// request: no method, a caller id, and a result or error payload.
+func isStdioResponseMessage(message *stdioMessage) bool {
+	return message != nil && message.Method == nil && !message.ID.IsZero() &&
+		(len(message.Result) > 0 || message.Error != nil)
 }
