@@ -194,17 +194,83 @@ func Normalize(input map[string]any) map[string]any {
 // compaction threshold (Rust #47936
 // `tool_input_schema_max_bytes`). A non-positive budget keeps the default.
 func NormalizeWithBudget(input map[string]any, maxBytes int) map[string]any {
+	schema, _ := NormalizeWithBudgetAndInferredTypes(input, maxBytes)
+	return schema
+}
+
+// NormalizeWithBudgetAndInferredTypes also reports the JSON pointers whose
+// `type` the policy inferred for Responses compatibility, which Code Mode omits
+// from a composed signature (Rust #65597). Paths dropped by compaction are
+// filtered out, so every pointer addresses a node of the returned schema.
+func NormalizeWithBudgetAndInferredTypes(input map[string]any, maxBytes int) (map[string]any, []string) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultCompactToolSchemaBytes
 	}
 	value := cloneJSON(input)
-	if obj, ok := value.(map[string]any); ok {
-		sanitizeJSONSchema(obj)
-		pruneUnreachableDefinitions(obj)
-		compactLargeToolSchema(obj, maxBytes)
-		return subsetFilter(obj).(map[string]any)
+	obj, ok := value.(map[string]any)
+	if !ok {
+		return subsetFilter(value).(map[string]any), nil
 	}
-	return subsetFilter(value).(map[string]any)
+	_, inferred := sanitizeJSONSchemaWithInferredTypes(obj)
+	pruneUnreachableDefinitions(obj)
+	compactLargeToolSchema(obj, maxBytes)
+	inferred = retainInferredTypePaths(obj, inferred)
+	return subsetFilter(obj).(map[string]any), inferred
+}
+
+// retainInferredTypePaths keeps the pointers that still address a schema
+// carrying a string `type`, mirroring Rust's post-compaction retain.
+func retainInferredTypePaths(schema map[string]any, pointers []string) []string {
+	if len(pointers) == 0 {
+		return nil
+	}
+	retained := make([]string, 0, len(pointers))
+	for _, pointer := range pointers {
+		node, ok := schemaPointer(schema, pointer)
+		if !ok {
+			continue
+		}
+		if object, ok := node.(map[string]any); ok {
+			if _, ok := object["type"].(string); ok {
+				retained = append(retained, pointer)
+			}
+		}
+	}
+	// Rust stores the pointers in a tree map, so sort them here as well and keep
+	// the report deterministic.
+	sort.Strings(retained)
+	return retained
+}
+
+// schemaPointer resolves a JSON pointer against a decoded schema value.
+func schemaPointer(root any, pointer string) (any, bool) {
+	if pointer == "" {
+		return root, true
+	}
+	if !strings.HasPrefix(pointer, "/") {
+		return nil, false
+	}
+	current := root
+	for _, rawSegment := range strings.Split(pointer[1:], "/") {
+		segment := strings.ReplaceAll(strings.ReplaceAll(rawSegment, "~1", "/"), "~0", "~")
+		switch container := current.(type) {
+		case map[string]any:
+			next, exists := container[segment]
+			if !exists {
+				return nil, false
+			}
+			current = next
+		case []any:
+			position, err := strconv.Atoi(segment)
+			if err != nil || position < 0 || position >= len(container) {
+				return nil, false
+			}
+			current = container[position]
+		default:
+			return nil, false
+		}
+	}
+	return current, true
 }
 
 // sanitizeJSONSchema mirrors Rust sanitize_json_schema: coerce boolean
@@ -212,49 +278,92 @@ func NormalizeWithBudget(input map[string]any, maxBytes int) map[string]any {
 // to enum, infer missing types, and default object/array children. Maps are
 // mutated in place; other values are returned as their replacement.
 func sanitizeJSONSchema(value any) any {
+	sanitized, _ := sanitizeJSONSchemaWithInferredTypes(value)
+	return sanitized
+}
+
+// sanitizeJSONSchemaWithInferredTypes also returns the JSON pointers (relative
+// to the sanitized value) where a missing `type` was inferred, which is what
+// Rust #65597 keeps in `inferred_type_paths`.
+func sanitizeJSONSchemaWithInferredTypes(value any) (any, []string) {
 	switch v := value.(type) {
 	case bool:
 		// JSON Schema boolean form: true/false. Coerce to an accept-all string
 		// because the baseline enum model cannot represent boolean schemas.
-		return map[string]any{"type": "string"}
+		return map[string]any{"type": "string"}, nil
 	case []any:
 		out := make([]any, len(v))
+		var inferred []string
 		for i, item := range v {
-			out[i] = sanitizeJSONSchema(item)
+			sanitized, paths := sanitizeJSONSchemaWithInferredTypes(item)
+			out[i] = sanitized
+			inferred = appendPrefixedSchemaPaths(inferred, "/"+strconv.Itoa(i), paths)
 		}
-		return out
+		return out, inferred
 	case map[string]any:
-		sanitizeSchemaMap(v)
-		return v
+		return v, sanitizeSchemaMapWithInferredTypes(v)
 	default:
-		return value
+		return value, nil
 	}
 }
 
-func sanitizeSchemaMap(m map[string]any) {
+// appendPrefixedSchemaPaths prefixes every child pointer with the parent
+// segment Rust's push_front builds.
+func appendPrefixedSchemaPaths(inferred []string, prefix string, children []string) []string {
+	for _, child := range children {
+		inferred = append(inferred, prefix+child)
+	}
+	return inferred
+}
+
+// escapeSchemaPointerToken escapes one JSON pointer reference token.
+func escapeSchemaPointerToken(token string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(token, "~", "~0"), "/", "~1")
+}
+
+func sanitizeSchemaMapWithInferredTypes(m map[string]any) []string {
+	var inferred []string
 	if props, ok := m["properties"].(map[string]any); ok {
 		for key, value := range props {
-			props[key] = sanitizeJSONSchema(value)
+			sanitized, paths := sanitizeJSONSchemaWithInferredTypes(value)
+			props[key] = sanitized
+			inferred = appendPrefixedSchemaPaths(inferred, "/properties/"+escapeSchemaPointerToken(key), paths)
 		}
 	}
-	if items, ok := m["items"]; ok {
-		m["items"] = sanitizeJSONSchema(items)
+	for _, key := range []string{"items", "prefixItems"} {
+		if value, ok := m[key]; ok {
+			sanitized, paths := sanitizeJSONSchemaWithInferredTypes(value)
+			m[key] = sanitized
+			inferred = appendPrefixedSchemaPaths(inferred, "/"+key, paths)
+		}
 	}
 	if additional, ok := m["additionalProperties"]; ok {
 		if _, isBool := additional.(bool); !isBool {
-			m["additionalProperties"] = sanitizeJSONSchema(additional)
+			sanitized, paths := sanitizeJSONSchemaWithInferredTypes(additional)
+			m["additionalProperties"] = sanitized
+			inferred = appendPrefixedSchemaPaths(inferred, "/additionalProperties", paths)
 		}
-	}
-	if prefix, ok := m["prefixItems"]; ok {
-		m["prefixItems"] = sanitizeJSONSchema(prefix)
 	}
 	for _, key := range compositionSchemaKeys {
 		if value, ok := m[key]; ok {
-			m[key] = sanitizeJSONSchema(value)
+			sanitized, paths := sanitizeJSONSchemaWithInferredTypes(value)
+			m[key] = sanitized
+			inferred = appendPrefixedSchemaPaths(inferred, "/"+key, paths)
 		}
 	}
 	for _, table := range definitionTableKeys {
-		sanitizeSchemaTable(m, table)
+		definitions, ok := m[table].(map[string]any)
+		if !ok {
+			if _, exists := m[table]; exists {
+				delete(m, table)
+			}
+			continue
+		}
+		for name, value := range definitions {
+			sanitized, paths := sanitizeJSONSchemaWithInferredTypes(value)
+			definitions[name] = sanitized
+			inferred = appendPrefixedSchemaPaths(inferred, "/"+table+"/"+escapeSchemaPointerToken(name), paths)
+		}
 	}
 
 	if constValue, ok := m["const"]; ok {
@@ -265,7 +374,7 @@ func sanitizeSchemaMap(m map[string]any) {
 	schemaTypes := normalizedSchemaTypes(m)
 	if len(schemaTypes) == 0 {
 		if hasRefOrComposition(m) {
-			return
+			return inferred
 		}
 		switch {
 		case hasAny(m, "properties", "required", "additionalProperties"):
@@ -278,24 +387,13 @@ func sanitizeSchemaMap(m map[string]any) {
 			schemaTypes = []string{"number"}
 		default:
 			clear(m)
-			return
+			return inferred
 		}
+		inferred = append(inferred, "")
 	}
 	writeSchemaTypes(m, schemaTypes)
 	ensureDefaultChildrenForSchemaTypes(m, schemaTypes)
-}
-
-func sanitizeSchemaTable(m map[string]any, key string) {
-	definitions, ok := m[key].(map[string]any)
-	if !ok {
-		if _, exists := m[key]; exists {
-			delete(m, key)
-		}
-		return
-	}
-	for name, value := range definitions {
-		definitions[name] = sanitizeJSONSchema(value)
-	}
+	return inferred
 }
 
 func normalizedSchemaTypes(m map[string]any) []string {

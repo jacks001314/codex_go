@@ -225,7 +225,10 @@ type ToolRegistryOptions struct {
 	// CodeModeToolInputSchemaMaxBytes enlarges the rendered Code Mode input
 	// type budget when set (Rust #47936).
 	CodeModeToolInputSchemaMaxBytes int
-	DisableCodeModeFallback         bool
+	// CodeModeSchemaComposition selects Rust #65597's composed JSON Schema
+	// rendering for Code Mode signatures (`code_mode_schema_composition`).
+	CodeModeSchemaComposition bool
+	DisableCodeModeFallback   bool
 	// ToolMode is the turn's resolved tool mode (Rust `effective_tool_mode`).
 	// CodeModeOnly keeps the MCP resource helpers registered even without
 	// configured servers (Rust #50546).
@@ -573,6 +576,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	}
 	registry := tool.NewRegistry()
 	registry.SetDefaultInputSchemaMaxBytes(maxIntTurn(tool.DefaultCodeModeInputSchemaMaxBytes, options.CodeModeToolInputSchemaMaxBytes))
+	registry.SetDefaultCodeModeSchemaComposition(options.CodeModeSchemaComposition)
 	// Rust #50741/#50962: the environment-backed tools are advertised by the
 	// same readiness decision, so it is resolved once per registry.
 	environmentPlan := resolveTurnEnvironmentPlan(options)

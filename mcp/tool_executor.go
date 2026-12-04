@@ -387,7 +387,8 @@ func (e *ToolExecutor) Spec() tool.Spec {
 	// The normalized parameters come from this manager shared definition index
 	// (Rust #55724), so schema normalization is not repeated for every session
 	// that sees the same catalog. Cloning keeps the shared definition immutable.
-	parameters := cloneAnyMap(e.resolvedToolDefinition().parameters)
+	definition := e.resolvedToolDefinition()
+	parameters := cloneAnyMap(definition.parameters)
 	return tool.Spec{
 		Name:        name,
 		Description: firstNonEmptyMCP(e.toolInfo.Description, e.toolInfo.Title),
@@ -395,11 +396,12 @@ func (e *ToolExecutor) Spec() tool.Spec {
 		// parameters go through the JsonSchema subset policy (sanitize, prune
 		// unreachable $defs, drop non-subset fields, compact oversized
 		// schemas); the raw schema stays on the executor for calls.
-		InputSchema:         parameters,
-		InputSchemaMaxBytes: maxIntMCP(tool.DefaultCodeModeInputSchemaMaxBytes, e.codeModeInputSchemaMaxBytes),
-		Search:              e.searchInfo(),
-		Parallel:            e.parallel,
-		ReadOnlyHint:        cloneBoolPtrMCP(e.readOnlyHint),
+		InputSchema:              parameters,
+		InputSchemaInferredTypes: append([]string(nil), definition.inferredTypes...),
+		InputSchemaMaxBytes:      maxIntMCP(tool.DefaultCodeModeInputSchemaMaxBytes, e.codeModeInputSchemaMaxBytes),
+		Search:                   e.searchInfo(),
+		Parallel:                 e.parallel,
+		ReadOnlyHint:             cloneBoolPtrMCP(e.readOnlyHint),
 	}
 }
 

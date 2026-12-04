@@ -94,8 +94,17 @@ type Spec struct {
 	InputSchema map[string]any `json:"inputSchema,omitempty"`
 	// InputSchemaMaxBytes is the internal Code Mode type-rendering budget for
 	// this tool (Rust #47936). Zero uses the registry default.
-	InputSchemaMaxBytes int            `json:"-"`
-	OutputSchema        map[string]any `json:"outputSchema,omitempty"`
+	InputSchemaMaxBytes int `json:"-"`
+	// InputSchemaInferredTypes lists the JSON pointers whose `type` the schema
+	// policy inferred for Responses compatibility (Rust #65597). A composed
+	// Code Mode signature omits them.
+	InputSchemaInferredTypes []string `json:"-"`
+	// CodeModeSchemaComposition renders this tool's Code Mode signature with
+	// Rust #65597's `code_mode_schema_composition` mode: anyOf/oneOf become
+	// unions, allOf intersections, and composition results intersect their
+	// sibling constraints. The registry default enables it for every tool.
+	CodeModeSchemaComposition bool           `json:"-"`
+	OutputSchema              map[string]any `json:"outputSchema,omitempty"`
 	// CodeModeOutputSchema declares a code-mode return type without changing
 	// the direct Responses API tool payload (Rust #57836 keeps the namespace
 	// function's output_schema out of serialization).
@@ -382,6 +391,9 @@ type Registry struct {
 	nativeReview               map[string]bool
 	order                      []string
 	defaultInputSchemaMaxBytes int
+	// defaultCodeModeSchemaComposition is Rust #65597's rendering mode for tools
+	// registered without their own setting.
+	defaultCodeModeSchemaComposition bool
 	// functionsNamespaceFunctionPrefixes holds the trimmed catalog guidance
 	// for plain functions. Tools registered after preparation, including the
 	// Code Mode exec/wait wrappers, receive the same prefix (Rust #62534).
@@ -411,6 +423,17 @@ func (r *Registry) SetDefaultInputSchemaMaxBytes(maxBytes int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.defaultInputSchemaMaxBytes = maxBytes
+}
+
+// SetDefaultCodeModeSchemaComposition selects the composed JSON Schema
+// rendering mode for every tool registered afterwards (Rust #65597).
+func (r *Registry) SetDefaultCodeModeSchemaComposition(enabled bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.defaultCodeModeSchemaComposition = enabled
 }
 
 // EnforceStrictThirdPartyTools keeps every eligible third-party tool deferred
@@ -549,6 +572,9 @@ func (r *Registry) register(executor Executor, skipDuplicate bool, prepend bool)
 	defer r.mu.Unlock()
 	if spec.InputSchemaMaxBytes < r.defaultInputSchemaMaxBytes {
 		spec.InputSchemaMaxBytes = r.defaultInputSchemaMaxBytes
+	}
+	if r.defaultCodeModeSchemaComposition {
+		spec.CodeModeSchemaComposition = true
 	}
 	spec = r.applyWrapperFunctionDescriptionPrefixLocked(spec)
 	if _, exists := r.executors[key]; exists {
@@ -722,6 +748,9 @@ func (r *Registry) ReplaceSpec(spec Spec) bool {
 	}
 	if spec.InputSchemaMaxBytes < r.defaultInputSchemaMaxBytes {
 		spec.InputSchemaMaxBytes = r.defaultInputSchemaMaxBytes
+	}
+	if r.defaultCodeModeSchemaComposition {
+		spec.CodeModeSchemaComposition = true
 	}
 	r.specs[key] = spec
 	return true

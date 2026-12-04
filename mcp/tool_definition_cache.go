@@ -30,6 +30,9 @@ type mcpToolDefinition struct {
 	agentPlugin bool
 	schemaMax   int
 	parameters  map[string]any
+	// inferredTypes lists the JSON pointers whose `type` the schema policy
+	// inferred for Responses compatibility (Rust #65597).
+	inferredTypes []string
 }
 
 func newSharedMCPDefinitions() *sharedMCPDefinitions {
@@ -96,15 +99,17 @@ func (d *mcpToolDefinition) matches(toolInfo MCPToolInfo, agentPlugin bool, sche
 // existing executor path (Rust create_tool_spec).
 func newMCPToolDefinition(toolInfo MCPToolInfo, agentPlugin bool, schemaMax int) *mcpToolDefinition {
 	toolInfo = cloneMCPToolInfoForDefinition(toolInfo)
-	parameters := jsonschema.NormalizeWithBudget(cloneAnyMap(toolInfo.InputSchema), schemaMax)
+	parameters, inferredTypes := jsonschema.NormalizeWithBudgetAndInferredTypes(cloneAnyMap(toolInfo.InputSchema), schemaMax)
 	if agentPlugin && len(mustMarshalJSON(parameters)) > maxSerializedMCPToolBytes {
 		parameters = map[string]any{"type": "object", "additionalProperties": true}
+		inferredTypes = nil
 	}
 	return &mcpToolDefinition{
-		toolInfo:    toolInfo,
-		agentPlugin: agentPlugin,
-		schemaMax:   schemaMax,
-		parameters:  parameters,
+		toolInfo:      toolInfo,
+		agentPlugin:   agentPlugin,
+		schemaMax:     schemaMax,
+		parameters:    parameters,
+		inferredTypes: inferredTypes,
 	}
 }
 

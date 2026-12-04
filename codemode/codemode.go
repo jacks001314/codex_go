@@ -154,7 +154,14 @@ type ToolDefinition struct {
 	Kind                ToolKind       `json:"kind"`
 	InputSchema         map[string]any `json:"input_schema,omitempty"`
 	InputSchemaMaxBytes int            `json:"-"`
-	OutputSchema        map[string]any `json:"output_schema,omitempty"`
+	// InputSchemaInferredTypes lists the JSON pointers whose `type` the schema
+	// policy inferred for Responses compatibility (Rust #65597). A composed
+	// signature omits them, because they would exclude every non-object value.
+	InputSchemaInferredTypes []string `json:"-"`
+	// Composition selects how composed schemas render in this definition's
+	// signature (Rust #65597). The zero value keeps the legacy rendering.
+	Composition  SchemaComposition `json:"-"`
+	OutputSchema map[string]any    `json:"output_schema,omitempty"`
 }
 
 type NamespaceDescription struct {
@@ -471,6 +478,94 @@ func WaitToolInputSchema(messages *model.CodeModeToolMessages) map[string]any {
 	return bundled
 }
 
+// compositionForFlag maps a tool spec's composed-rendering flag onto the
+// renderer mode.
+func compositionForFlag(enabled bool) SchemaComposition {
+	if enabled {
+		return SchemaCompositionIntersectSiblings
+	}
+	return SchemaCompositionLegacy
+}
+
+// codeModeInputSchema drops the types Responses compatibility inferred from
+// object keywords (Rust #65597). Inside a composition an inferred `type` would
+// incorrectly exclude null and every other non-object value.
+func codeModeInputSchema(definition ToolDefinition) any {
+	if definition.Composition != SchemaCompositionIntersectSiblings || len(definition.InputSchemaInferredTypes) == 0 {
+		return definition.InputSchema
+	}
+	schema := cloneSchemaValue(definition.InputSchema)
+	for _, pointer := range definition.InputSchemaInferredTypes {
+		removeSchemaTypeAtPointer(schema, pointer)
+	}
+	return schema
+}
+
+// cloneSchemaValue copies the JSON values the renderer mutates so omitting an
+// inferred type cannot change the tool's registered schema.
+func cloneSchemaValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(typed))
+		for key, entry := range typed {
+			out[key] = cloneSchemaValue(entry)
+		}
+		return out
+	case []any:
+		out := make([]any, len(typed))
+		for index, entry := range typed {
+			out[index] = cloneSchemaValue(entry)
+		}
+		return out
+	default:
+		return value
+	}
+}
+
+// removeSchemaTypeAtPointer deletes the `type` keyword a JSON pointer addresses.
+func removeSchemaTypeAtPointer(schema any, pointer string) {
+	segments := []string{}
+	if pointer != "" {
+		segments = strings.Split(pointer[1:], "/")
+	}
+	current := schema
+	for index, rawSegment := range segments {
+		segment := strings.ReplaceAll(strings.ReplaceAll(rawSegment, "~1", "/"), "~0", "~")
+		last := index == len(segments)-1
+		switch container := current.(type) {
+		case map[string]any:
+			next, exists := container[segment]
+			if !exists {
+				return
+			}
+			if last {
+				if object, ok := next.(map[string]any); ok {
+					delete(object, "type")
+				}
+				return
+			}
+			current = next
+		case []any:
+			position, err := strconv.Atoi(segment)
+			if err != nil || position < 0 || position >= len(container) {
+				return
+			}
+			if last {
+				if object, ok := container[position].(map[string]any); ok {
+					delete(object, "type")
+				}
+				return
+			}
+			current = container[position]
+		default:
+			return
+		}
+	}
+	if object, ok := current.(map[string]any); ok {
+		delete(object, "type")
+	}
+}
+
 func AugmentToolDefinition(definition ToolDefinition) ToolDefinition {
 	if definition.Name == PublicToolName {
 		return definition
@@ -484,14 +579,20 @@ func RenderSample(definition ToolDefinition) string {
 		return ""
 	}
 	inputName := "args"
-	inputType := RenderJSONSchemaToTypeScriptWithBudget(definition.InputSchema, definition.InputSchemaMaxBytes)
+	inputType := RenderJSONSchemaToTypeScriptWithOptions(codeModeInputSchema(definition), SchemaRenderOptions{
+		MaxBytes:    definition.InputSchemaMaxBytes,
+		Composition: definition.Composition,
+	})
 	if definition.Kind == ToolKindFreeform {
 		inputName = "input"
 		inputType = "string"
 	}
-	outputType := RenderJSONSchemaToTypeScript(definition.OutputSchema)
+	renderOutputType := func(schema any) string {
+		return RenderJSONSchemaToTypeScriptWithOptions(schema, SchemaRenderOptions{Composition: definition.Composition})
+	}
+	outputType := renderOutputType(definition.OutputSchema)
 	if structured, ok := mcpStructuredContentSchema(definition.OutputSchema); ok {
-		structuredType := RenderJSONSchemaToTypeScript(structured)
+		structuredType := renderOutputType(structured)
 		if structuredType == "unknown" {
 			outputType = "CallToolResult"
 		} else {
@@ -521,13 +622,15 @@ func AugmentToolSpec(spec tool.Spec) tool.Spec {
 		outputSchema = spec.CodeModeOutputSchema
 	}
 	definition := ToolDefinition{
-		Name:                NameForToolName(spec.Name),
-		ToolName:            spec.Name,
-		Description:         spec.Description,
-		Kind:                ToolKindFunction,
-		InputSchema:         spec.InputSchema,
-		InputSchemaMaxBytes: spec.InputSchemaMaxBytes,
-		OutputSchema:        outputSchema,
+		Name:                     NameForToolName(spec.Name),
+		ToolName:                 spec.Name,
+		Description:              spec.Description,
+		Kind:                     ToolKindFunction,
+		InputSchema:              spec.InputSchema,
+		InputSchemaMaxBytes:      spec.InputSchemaMaxBytes,
+		InputSchemaInferredTypes: spec.InputSchemaInferredTypes,
+		Composition:              compositionForFlag(spec.CodeModeSchemaComposition),
+		OutputSchema:             outputSchema,
 	}
 	if spec.Freeform != nil {
 		definition.Kind = ToolKindFreeform
@@ -549,20 +652,50 @@ func AugmentToolSpecs(specs []tool.Spec) []tool.Spec {
 }
 
 func RenderJSONSchemaToTypeScript(schema any) string {
-	return RenderJSONSchemaToTypeScriptWithBudget(schema, 0)
+	return RenderJSONSchemaToTypeScriptWithOptions(schema, SchemaRenderOptions{})
 }
 
 // RenderJSONSchemaToTypeScriptWithBudget renders an input type with an explicit
 // UTF-8 byte budget (Rust #47936). A non-positive budget uses 16,000 bytes.
 func RenderJSONSchemaToTypeScriptWithBudget(schema any, maxBytes int) string {
+	return RenderJSONSchemaToTypeScriptWithOptions(schema, SchemaRenderOptions{MaxBytes: maxBytes})
+}
+
+// SchemaComposition selects whether composition keywords also constrain their
+// sibling schema (Rust code-mode-protocol `SchemaComposition`).
+type SchemaComposition int
+
+const (
+	// SchemaCompositionLegacy keeps the pre-#65597 rendering: a composition
+	// keyword replaces the sibling constraints instead of intersecting them.
+	SchemaCompositionLegacy SchemaComposition = iota
+	// SchemaCompositionIntersectSiblings renders anyOf/oneOf as unions, allOf as
+	// intersections, and intersects the composition result with the sibling
+	// constraints.
+	SchemaCompositionIntersectSiblings
+)
+
+// SchemaRenderOptions carries the Code Mode signature settings Rust bundles in
+// `CodeModeSchemaOptions`.
+type SchemaRenderOptions struct {
+	// MaxBytes bounds the rendered type; a non-positive value uses 16,000 bytes.
+	MaxBytes int
+	// Composition selects the composition rendering mode.
+	Composition SchemaComposition
+}
+
+// RenderJSONSchemaToTypeScriptWithOptions renders a JSON Schema as a TypeScript
+// type expression with an explicit budget and composition mode (Rust #65597).
+func RenderJSONSchemaToTypeScriptWithOptions(schema any, options SchemaRenderOptions) string {
+	maxBytes := options.MaxBytes
 	if maxBytes <= 0 {
 		maxBytes = maxRenderedSchemaBytes
 	}
-	rendered := newJSONSchemaTypeRendererWithBudget(schema, maxBytes).render(schema)
-	if len(rendered) > maxBytes {
+	rendered := newJSONSchemaTypeRendererWithOptions(schema, maxBytes, options.Composition).render(schema)
+	if rendered.renderedLen() > maxBytes {
 		return "unknown"
 	}
-	return rendered
+	return rendered.String()
 }
 
 const (
@@ -581,6 +714,7 @@ const (
 
 type jsonSchemaTypeRenderer struct {
 	root                        any
+	composition                 SchemaComposition
 	nestedSchemaResourceDepth   int
 	activeLocalRefExpansions    map[string]int
 	remainingLocalRefExpansions int
@@ -589,24 +723,36 @@ type jsonSchemaTypeRenderer struct {
 }
 
 func newJSONSchemaTypeRenderer(root any) *jsonSchemaTypeRenderer {
-	return newJSONSchemaTypeRendererWithBudget(root, maxRenderedSchemaBytes)
+	return newJSONSchemaTypeRendererWithOptions(root, maxRenderedSchemaBytes, SchemaCompositionLegacy)
 }
 
 func newJSONSchemaTypeRendererWithBudget(root any, maxBytes int) *jsonSchemaTypeRenderer {
+	return newJSONSchemaTypeRendererWithOptions(root, maxBytes, SchemaCompositionLegacy)
+}
+
+func newJSONSchemaTypeRendererWithOptions(root any, maxBytes int, composition SchemaComposition) *jsonSchemaTypeRenderer {
 	if maxBytes <= 0 {
 		maxBytes = maxRenderedSchemaBytes
 	}
 	return &jsonSchemaTypeRenderer{
 		root:                        root,
+		composition:                 composition,
 		activeLocalRefExpansions:    map[string]int{},
 		remainingLocalRefExpansions: maxTotalLocalRefExpansions,
 		remainingRenderWorkBytes:    maxBytes * 4,
 	}
 }
 
-func (r *jsonSchemaTypeRenderer) render(schema any) string {
+func (r *jsonSchemaTypeRenderer) render(schema any) typeExpression {
+	return r.renderInContext(schema, schemaContext{kind: schemaContextStandalone})
+}
+
+// renderInContext mirrors Rust's JsonSchemaTypeRenderer::render_in_context: the
+// context decides whether object/array keywords claim the whole value or only
+// one branch of a composition.
+func (r *jsonSchemaTypeRenderer) renderInContext(schema any, context schemaContext) typeExpression {
 	if r.renderWorkBudgetExhausted {
-		return "unknown"
+		return typeUnknown()
 	}
 	// A nested `$id` starts a new schema resource. Fragment-only refs below it
 	// are scoped to that resource, not to the outer document root.
@@ -614,18 +760,18 @@ func (r *jsonSchemaTypeRenderer) render(schema any) string {
 	if entersNestedSchemaResource {
 		r.nestedSchemaResourceDepth++
 	}
-	var rendered string
+	var rendered typeExpression
 	switch typed := schema.(type) {
 	case bool:
 		if typed {
-			rendered = "unknown"
+			rendered = typeUnknown()
 		} else {
-			rendered = "never"
+			rendered = typeAtom("never")
 		}
 	case map[string]any:
-		rendered = r.renderMap(typed)
+		rendered = r.renderMap(typed, context)
 	default:
-		rendered = "unknown"
+		rendered = typeUnknown()
 	}
 	if entersNestedSchemaResource {
 		r.nestedSchemaResourceDepth--
@@ -659,100 +805,197 @@ func sameSchemaValue(a any, b any) bool {
 	}
 }
 
-func (r *jsonSchemaTypeRenderer) renderMap(object map[string]any) string {
+func (r *jsonSchemaTypeRenderer) renderMap(object map[string]any, context schemaContext) typeExpression {
 	if r.renderWorkBudgetExhausted {
-		return "unknown"
+		return typeUnknown()
 	}
 	if _, ok := object["$ref"]; ok {
-		return r.renderRef(object)
+		return r.renderRef(object, context)
 	}
 	if value, exists := object["const"]; exists {
-		return r.renderLiteral(value)
+		return typeAtom(r.renderLiteral(value))
 	}
 	if values := schemaArray(object["enum"]); len(values) > 0 {
-		rendered := make([]string, 0, len(values))
+		rendered := make([]typeExpression, 0, len(values))
 		for _, value := range values {
 			literal := r.renderLiteral(value)
 			if r.renderWorkBudgetExhausted {
-				return "unknown"
+				return typeUnknown()
 			}
 			if !r.consumeRenderWork(len(literal)) {
-				return "unknown"
+				return typeUnknown()
 			}
-			rendered = append(rendered, literal)
+			rendered = append(rendered, typeAtom(literal))
 		}
 		if len(rendered) > 0 {
-			return strings.Join(rendered, " | ")
+			return typeUnion(rendered)
 		}
 	}
-	for _, key := range []string{"anyOf", "oneOf"} {
-		if variants := schemaArray(object[key]); len(variants) > 0 {
-			rendered := make([]string, 0, len(variants))
+	if _, hasType := object["type"]; r.composition == SchemaCompositionIntersectSiblings &&
+		!hasType && context.kind != schemaContextTypedComposition {
+		// For a union like (null | object), apply every sibling at each type.
+		// Object constraints inside a sibling allOf still allow null.
+		for _, key := range []string{"anyOf", "oneOf"} {
+			variants := schemaArray(object[key])
+			if len(variants) == 0 || !schemaVariantsDeclareTypes(variants) {
+				continue
+			}
+			parts := make([]typeExpression, 0, len(variants))
 			for _, variant := range variants {
 				if r.renderWorkBudgetExhausted {
-					return "unknown"
+					return typeUnknown()
 				}
-				rendered = append(rendered, r.render(variant))
+				variantObject, _ := schemaObject(variant)
+				schemaType, _ := variantObject["type"].(string)
+				part := r.renderComposition(
+					object,
+					schemaContext{kind: schemaContextTypedComposition, typ: schemaType},
+					&distributedSchemaUnion{key: key, variant: variant},
+				)
+				parts = append(parts, r.finishRender(part))
 			}
-			if len(rendered) > 0 {
-				return strings.Join(rendered, " | ")
-			}
+			return typeUnion(parts)
 		}
 	}
-	if variants := schemaArray(object["allOf"]); len(variants) > 0 {
-		rendered := make([]string, 0, len(variants))
-		for _, variant := range variants {
-			if r.renderWorkBudgetExhausted {
-				return "unknown"
-			}
-			rendered = append(rendered, parenthesizeUnionForIntersection(r.render(variant)))
-		}
-		if len(rendered) > 0 {
-			return strings.Join(rendered, " & ")
-		}
-	}
-	if schemaTypes := schemaArray(object["type"]); len(schemaTypes) > 0 {
-		rendered := make([]string, 0, len(schemaTypes))
-		for _, value := range schemaTypes {
-			if schemaType, ok := value.(string); ok {
-				if r.renderWorkBudgetExhausted {
-					return "unknown"
-				}
-				rendered = append(rendered, r.renderTypeKeyword(object, schemaType))
-			}
-		}
-		if len(rendered) > 0 {
-			return strings.Join(rendered, " | ")
-		}
-	}
-	if schemaType, ok := object["type"].(string); ok {
-		return r.renderTypeKeyword(object, schemaType)
-	}
-	if _, ok := object["properties"]; ok {
-		return r.renderObject(object)
-	}
-	if _, ok := object["additionalProperties"]; ok {
-		return r.renderObject(object)
-	}
-	if _, ok := object["required"]; ok {
-		return r.renderObject(object)
-	}
-	if _, ok := object["items"]; ok {
-		return r.renderArray(object)
-	}
-	if _, ok := object["prefixItems"]; ok {
-		return r.renderArray(object)
-	}
-	return "unknown"
+	return r.renderComposition(object, context, nil)
 }
 
-func (r *jsonSchemaTypeRenderer) renderRef(object map[string]any) string {
-	referencedType := "unknown"
+// schemaContextKind mirrors Rust's SchemaContext: composition branches constrain
+// the same value, while properties and array items start a new one.
+type schemaContextKind int
+
+const (
+	schemaContextStandalone schemaContextKind = iota
+	schemaContextComposition
+	schemaContextTypedComposition
+)
+
+type schemaContext struct {
+	kind schemaContextKind
+	typ  string
+}
+
+// distributedSchemaUnion names the union alternative whose sibling constraints
+// are being distributed onto its own type.
+type distributedSchemaUnion struct {
+	key     string
+	variant any
+}
+
+func (r *jsonSchemaTypeRenderer) renderComposition(object map[string]any, context schemaContext, distributed *distributedSchemaUnion) typeExpression {
+	branchContext := schemaContext{kind: schemaContextStandalone}
+	if r.composition == SchemaCompositionIntersectSiblings {
+		if schemaType, ok := object["type"].(string); ok {
+			branchContext = schemaContext{kind: schemaContextTypedComposition, typ: schemaType}
+		} else if context.kind == schemaContextStandalone {
+			branchContext = schemaContext{kind: schemaContextComposition}
+		} else {
+			branchContext = context
+		}
+	}
+	intersections := make([]typeExpression, 0, 3)
+	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
+		var variants []any
+		if distributed != nil && distributed.key == key {
+			// The type is already in branchContext. Keep any constraints on this
+			// alternative, and leave the other alternatives out.
+			if isPlainSchemaType(distributed.variant) {
+				continue
+			}
+			variants = []any{distributed.variant}
+		} else {
+			variants = schemaArray(object[key])
+		}
+		if len(variants) == 0 {
+			continue
+		}
+		parts := make([]typeExpression, 0, len(variants))
+		for _, variant := range variants {
+			if r.renderWorkBudgetExhausted {
+				return typeUnknown()
+			}
+			parts = append(parts, r.renderInContext(variant, branchContext))
+		}
+		if branchContext.kind == schemaContextStandalone {
+			if key == "allOf" {
+				return legacyAllOf(parts)
+			}
+			return typeUnion(parts)
+		}
+		if key == "allOf" {
+			intersections = append(intersections, parts...)
+		} else {
+			intersections = append(intersections, typeUnion(parts))
+		}
+	}
+	if len(intersections) == 0 {
+		return r.renderBaseType(object, context)
+	}
+	intersections = dedupeTypeExpressions(intersections)
+	base := r.renderBaseType(object, branchContext)
+	if !base.isUnknown() && !containsTypeExpression(intersections, base) {
+		intersections = append([]typeExpression{base}, intersections...)
+	}
+	return typeIntersection(intersections)
+}
+
+func (r *jsonSchemaTypeRenderer) renderBaseType(object map[string]any, context schemaContext) typeExpression {
+	if schemaType, exists := object["type"]; exists {
+		if types := schemaArray(schemaType); len(types) > 0 {
+			rendered := make([]typeExpression, 0, len(types))
+			for _, value := range types {
+				schemaType, ok := value.(string)
+				if !ok {
+					continue
+				}
+				if r.renderWorkBudgetExhausted {
+					return typeUnknown()
+				}
+				rendered = append(rendered, r.renderTypeKeyword(object, schemaType, context))
+			}
+			if len(rendered) > 0 {
+				return typeUnion(rendered)
+			}
+		}
+		if schemaType, ok := schemaType.(string); ok {
+			return r.renderTypeKeyword(object, schemaType, context)
+		}
+	}
+	if context.kind == schemaContextTypedComposition {
+		return r.renderTypeKeyword(object, context.typ, context)
+	}
+
+	objectSchema := schemaHasAnyKey(object, "properties", "additionalProperties", "required")
+	arraySchema := schemaHasAnyKey(object, "items", "prefixItems")
+	if (objectSchema || arraySchema) && context.kind == schemaContextComposition {
+		// Object and array keywords do not exclude other JSON types. This matters
+		// when a union branch's type isn't explicit (e.g. a $ref).
+		types := []typeExpression{
+			typeAtom("null"),
+			typeAtom("boolean"),
+			typeAtom("number"),
+			typeAtom("string"),
+			r.renderArray(object),
+			r.renderObject(object, context),
+		}
+		return typeUnion(types)
+	}
+	if objectSchema {
+		return r.renderObject(object, context)
+	}
+	if arraySchema {
+		return r.renderArray(object)
+	}
+	return typeUnknown()
+}
+
+func (r *jsonSchemaTypeRenderer) renderRef(object map[string]any, context schemaContext) typeExpression {
+	referencedType := typeUnknown()
 	if r.nestedSchemaResourceDepth == 0 {
 		if ref, ok := object["$ref"].(string); ok {
 			if pointer, ok := localJSONPointer(ref); ok {
 				active := r.activeLocalRefExpansions[pointer]
-				resolved := "unknown"
+				resolved := typeUnknown()
 				if active < maxLocalRefExpansionsPerPath && r.remainingLocalRefExpansions > 0 {
 					var target any
 					found := false
@@ -765,7 +1008,7 @@ func (r *jsonSchemaTypeRenderer) renderRef(object map[string]any) string {
 					if found {
 						r.remainingLocalRefExpansions--
 						r.activeLocalRefExpansions[pointer] = active + 1
-						resolved = r.render(target)
+						resolved = r.renderInContext(target, context)
 						if active == 0 {
 							delete(r.activeLocalRefExpansions, pointer)
 						} else {
@@ -778,7 +1021,7 @@ func (r *jsonSchemaTypeRenderer) renderRef(object map[string]any) string {
 		}
 	}
 	if r.renderWorkBudgetExhausted {
-		return "unknown"
+		return typeUnknown()
 	}
 	siblings := map[string]any{}
 	for key, value := range object {
@@ -789,56 +1032,59 @@ func (r *jsonSchemaTypeRenderer) renderRef(object map[string]any) string {
 	if !hasRenderableSchemaKeywords(siblings) {
 		return referencedType
 	}
-	siblingType := r.renderMap(siblings)
-	if referencedType == "unknown" {
+	siblingType := r.renderMap(siblings, context)
+	if referencedType.isUnknown() {
 		return siblingType
 	}
-	if siblingType == "unknown" {
+	if siblingType.isUnknown() {
 		return referencedType
 	}
-	return "(" + referencedType + ") & (" + siblingType + ")"
+	if r.composition == SchemaCompositionLegacy {
+		return typeAtom("(" + referencedType.String() + ") & (" + siblingType.String() + ")")
+	}
+	return typeIntersection([]typeExpression{referencedType, siblingType})
 }
 
-func (r *jsonSchemaTypeRenderer) renderTypeKeyword(object map[string]any, schemaType string) string {
+func (r *jsonSchemaTypeRenderer) renderTypeKeyword(object map[string]any, schemaType string, context schemaContext) typeExpression {
 	switch schemaType {
 	case "string":
-		return "string"
+		return typeAtom("string")
 	case "number", "integer":
-		return "number"
+		return typeAtom("number")
 	case "boolean":
-		return "boolean"
+		return typeAtom("boolean")
 	case "null":
-		return "null"
+		return typeAtom("null")
 	case "array":
 		return r.renderArray(object)
 	case "object":
-		return r.renderObject(object)
+		return r.renderObject(object, context)
 	default:
-		return "unknown"
+		return typeUnknown()
 	}
 }
 
-func (r *jsonSchemaTypeRenderer) renderArray(object map[string]any) string {
+func (r *jsonSchemaTypeRenderer) renderArray(object map[string]any) typeExpression {
 	if items, ok := object["items"]; ok {
 		itemType := r.render(items)
 		if r.renderWorkBudgetExhausted {
-			return "unknown"
+			return typeUnknown()
 		}
-		return "Array<" + itemType + ">"
+		return typeAtom("Array<" + itemType.String() + ">")
 	}
 	if items := schemaArray(object["prefixItems"]); len(items) > 0 {
 		itemTypes := make([]string, 0, len(items))
 		for _, item := range items {
 			if r.renderWorkBudgetExhausted {
-				return "unknown"
+				return typeUnknown()
 			}
-			itemTypes = append(itemTypes, r.render(item))
+			itemTypes = append(itemTypes, r.render(item).String())
 		}
 		if len(itemTypes) > 0 {
-			return "[" + strings.Join(itemTypes, ", ") + "]"
+			return typeAtom("[" + strings.Join(itemTypes, ", ") + "]")
 		}
 	}
-	return "unknown[]"
+	return typeAtom("unknown[]")
 }
 
 func (r *jsonSchemaTypeRenderer) appendAdditionalPropertiesLine(lines *[]string, object map[string]any, properties map[string]any, prefix string) bool {
@@ -849,7 +1095,7 @@ func (r *jsonSchemaTypeRenderer) appendAdditionalPropertiesLine(lines *[]string,
 				return r.pushRenderLine(lines, prefix+"[key: string]: unknown;")
 			}
 		default:
-			propertyType := r.render(value)
+			propertyType := r.render(value).String()
 			if r.renderWorkBudgetExhausted {
 				return false
 			}
@@ -874,14 +1120,14 @@ func (r *jsonSchemaTypeRenderer) renderObjectProperty(name string, schema any, r
 		}
 	}
 	propertyName := renderJSONSchemaPropertyName(name)
-	propertyType := r.render(schema)
+	propertyType := r.render(schema).String()
 	if r.renderWorkBudgetExhausted {
 		return "unknown"
 	}
 	return propertyName + optional + ": " + propertyType + ";"
 }
 
-func (r *jsonSchemaTypeRenderer) renderObject(object map[string]any) string {
+func (r *jsonSchemaTypeRenderer) renderObject(object map[string]any, context schemaContext) typeExpression {
 	var required []string
 	for _, value := range schemaArray(object["required"]) {
 		if name, ok := value.(string); ok {
@@ -889,14 +1135,31 @@ func (r *jsonSchemaTypeRenderer) renderObject(object map[string]any) string {
 		}
 	}
 	properties, _ := schemaObject(object["properties"])
-	names := make([]string, 0, len(properties))
-	for name := range properties {
+	renderedProperties := make(map[string]any, len(properties)+len(required))
+	for name, value := range properties {
+		renderedProperties[name] = value
+	}
+	if r.composition == SchemaCompositionIntersectSiblings {
+		// A required name absent from `properties` can be constrained by
+		// `additionalProperties` here or by a property schema in another branch.
+		additionalProperty := object["additionalProperties"]
+		if _, ok := schemaObject(additionalProperty); !ok {
+			additionalProperty = true
+		}
+		for _, name := range required {
+			if _, exists := renderedProperties[name]; !exists {
+				renderedProperties[name] = additionalProperty
+			}
+		}
+	}
+	names := make([]string, 0, len(renderedProperties))
+	for name := range renderedProperties {
 		names = append(names, name)
 	}
 	sort.Strings(names)
 	anyDescription := false
 	for _, name := range names {
-		if hasPropertyDescription(properties[name]) {
+		if hasPropertyDescription(renderedProperties[name]) {
 			anyDescription = true
 			break
 		}
@@ -904,10 +1167,10 @@ func (r *jsonSchemaTypeRenderer) renderObject(object map[string]any) string {
 	if anyDescription {
 		lines := []string{}
 		if !r.pushRenderLine(&lines, "{") {
-			return "unknown"
+			return typeUnknown()
 		}
 		for _, name := range names {
-			value := properties[name]
+			value := renderedProperties[name]
 			if description := propertyDescription(value); description != "" {
 				for _, line := range strings.Split(description, "\n") {
 					line = strings.TrimSpace(line)
@@ -915,41 +1178,66 @@ func (r *jsonSchemaTypeRenderer) renderObject(object map[string]any) string {
 						continue
 					}
 					if len(line)+5 > r.remainingRenderWorkBytes || !r.pushRenderLine(&lines, "  // "+line) {
-						return "unknown"
+						return typeUnknown()
 					}
 				}
 			}
 			property := r.renderObjectProperty(name, value, required)
 			if r.renderWorkBudgetExhausted || !r.pushRenderLine(&lines, "  "+property) {
-				return "unknown"
+				return typeUnknown()
 			}
 		}
 		if !r.appendAdditionalPropertiesLine(&lines, object, properties, "  ") || !r.pushRenderLine(&lines, "}") {
-			return "unknown"
+			return typeUnknown()
 		}
-		return strings.Join(lines, "\n")
+		return typeAtom(strings.Join(lines, "\n"))
 	}
 	lines := make([]string, 0, len(names)+1)
 	for _, name := range names {
-		property := r.renderObjectProperty(name, properties[name], required)
+		property := r.renderObjectProperty(name, renderedProperties[name], required)
 		if r.renderWorkBudgetExhausted || !r.pushRenderLine(&lines, property) {
-			return "unknown"
+			return typeUnknown()
+		}
+	}
+	if context.kind != schemaContextStandalone && len(properties) == 0 {
+		if additional, exists := object["additionalProperties"]; !exists || additional == true {
+			// Keep extra keys on object literals and also accept named interfaces,
+			// which need not have an index signature. JSON objects exclude arrays;
+			// checking Symbol.iterator avoids reserving any JSON property name.
+			openObject := typeUnion([]typeExpression{
+				typeAtom("{ [key: string]: unknown }"),
+				typeIntersection([]typeExpression{
+					typeAtom("object"),
+					typeAtom("{ [Symbol.iterator]?: never }"),
+				}),
+			})
+			if len(lines) == 0 {
+				return openObject
+			}
+			// A required property can be declared in another branch.
+			propertiesType := typeAtom("{ " + strings.Join(lines, " ") + " }")
+			return typeIntersection([]typeExpression{propertiesType, openObject})
 		}
 	}
 	if !r.appendAdditionalPropertiesLine(&lines, object, properties, "") {
-		return "unknown"
+		return typeUnknown()
 	}
 	if len(lines) == 0 {
-		return "{}"
+		if context.kind != schemaContextStandalone && object["additionalProperties"] == false {
+			if _, hasPattern := object["patternProperties"]; !hasPattern {
+				return typeAtom("Record<string, never>")
+			}
+		}
+		return typeAtom("{}")
 	}
-	return "{ " + strings.Join(lines, " ") + " }"
+	return typeAtom("{ " + strings.Join(lines, " ") + " }")
 }
 
-func (r *jsonSchemaTypeRenderer) finishRender(rendered string) string {
-	if r.consumeRenderWork(len(rendered)) {
+func (r *jsonSchemaTypeRenderer) finishRender(rendered typeExpression) typeExpression {
+	if r.consumeRenderWork(rendered.renderedLen()) {
 		return rendered
 	}
-	return "unknown"
+	return typeUnknown()
 }
 
 func (r *jsonSchemaTypeRenderer) renderLiteral(value any) string {
@@ -977,11 +1265,89 @@ func (r *jsonSchemaTypeRenderer) pushRenderLine(lines *[]string, line string) bo
 	return true
 }
 
-func parenthesizeUnionForIntersection(rendered string) string {
-	if strings.Contains(rendered, " | ") {
-		return "(" + rendered + ")"
+// schemaVariantsDeclareTypes reports whether every union alternative declares
+// a string type, which lets the renderer distribute sibling constraints onto
+// each alternative (Rust #65597).
+func schemaVariantsDeclareTypes(variants []any) bool {
+	if len(variants) == 0 {
+		return false
 	}
-	return rendered
+	for _, variant := range variants {
+		object, ok := schemaObject(variant)
+		if !ok {
+			return false
+		}
+		if _, ok := object["type"].(string); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// isPlainSchemaType reports whether a schema only declares a type, optionally
+// with the empty `properties` map MCP normalization adds to a bare object.
+func isPlainSchemaType(schema any) bool {
+	object, ok := schemaObject(schema)
+	if !ok {
+		return false
+	}
+	for key, value := range object {
+		if key == "type" {
+			continue
+		}
+		if key == "properties" {
+			if properties, ok := schemaObject(value); ok && len(properties) == 0 {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// legacyAllOf preserves the flag-off spelling, including redundant parentheses
+// around an object or a string literal containing " | ". New composition never
+// inspects rendered text.
+func legacyAllOf(parts []typeExpression) typeExpression {
+	rendered := make([]string, 0, len(parts))
+	for _, part := range parts {
+		source := part.String()
+		if strings.Contains(source, " | ") {
+			source = "(" + source + ")"
+		}
+		rendered = append(rendered, source)
+	}
+	return typeAtom(strings.Join(rendered, " & "))
+}
+
+// dedupeTypeExpressions drops adjacent duplicates, like Rust's Vec::dedup.
+func dedupeTypeExpressions(terms []typeExpression) []typeExpression {
+	deduped := make([]typeExpression, 0, len(terms))
+	for _, term := range terms {
+		if len(deduped) > 0 && deduped[len(deduped)-1].equal(term) {
+			continue
+		}
+		deduped = append(deduped, term)
+	}
+	return deduped
+}
+
+func containsTypeExpression(terms []typeExpression, want typeExpression) bool {
+	for _, term := range terms {
+		if term.equal(want) {
+			return true
+		}
+	}
+	return false
+}
+
+func schemaHasAnyKey(object map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		if _, ok := object[key]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func localJSONPointer(reference string) (string, bool) {
@@ -1203,12 +1569,14 @@ func CollectPromptDefinitions(specs []tool.Spec) []ToolDefinition {
 	for _, spec := range specs {
 		name := spec.Name
 		definition := ToolDefinition{
-			Name:         NameForToolName(name),
-			ToolName:     name,
-			Description:  spec.Description,
-			Kind:         ToolKindFunction,
-			InputSchema:  spec.InputSchema,
-			OutputSchema: spec.OutputSchema,
+			Name:                     NameForToolName(name),
+			ToolName:                 name,
+			Description:              spec.Description,
+			Kind:                     ToolKindFunction,
+			InputSchema:              spec.InputSchema,
+			InputSchemaInferredTypes: spec.InputSchemaInferredTypes,
+			Composition:              compositionForFlag(spec.CodeModeSchemaComposition),
+			OutputSchema:             spec.OutputSchema,
 		}
 		if spec.Freeform != nil {
 			definition.Kind = ToolKindFreeform

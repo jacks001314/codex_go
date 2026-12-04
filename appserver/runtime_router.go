@@ -19887,6 +19887,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		options.ExcludedToolNamespaces = cfg.CodeModeExcludedToolNamespaces()
 		options.CodeModeOnlyStrictThirdPartyTools = cfg.CodeModeOnlyStrictThirdPartyTools()
 		options.CodeModeToolInputSchemaMaxBytes = cfg.CodeModeToolInputSchemaMaxBytes()
+		options.CodeModeSchemaComposition = features.Enabled(cfg.FeatureSettings(), "code_mode_schema_composition")
 	}
 	options.DirectOnlyToolNamespaces = directOnlyToolNamespacesForTurn(cfg, params)
 	options.DisableCodeModeFallback = r.services.DisableCodeModeFallback

@@ -103,6 +103,10 @@ var Registry = []Spec{
 	// Removed compatibility flag (Rust #57462): Code Mode always places each
 	// tool description before its namespace description.
 	{Key: "code_mode_tool_description_first", Stage: StageRemoved, DefaultEnabled: false},
+	// Rust #65597: preserve sibling constraints when rendering composed JSON
+	// Schemas in Code Mode signatures. Under development and off by default, so
+	// the legacy rendering stays active unless this is enabled.
+	{Key: "code_mode_schema_composition", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "code_mode_only", Stage: StageUnderDevelopment},
 	{Key: "js_repl_tools_only", Stage: StageRemoved},
 	{Key: "terminal_resize_reflow", Stage: StageRemoved, DefaultEnabled: true},

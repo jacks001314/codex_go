@@ -130,6 +130,150 @@ func TestRenderJSONSchemaBoundsExpansionsWithoutChargingDanglingRefs(t *testing.
 	}
 }
 
+func renderWithCompositionForTest(schema any, composition SchemaComposition) string {
+	return RenderJSONSchemaToTypeScriptWithOptions(schema, SchemaRenderOptions{Composition: composition})
+}
+
+func TestRenderJSONSchemaIntersectionGroupsUnionLikeRust(t *testing.T) {
+	schema := map[string]any{
+		"type":  "string",
+		"allOf": []any{map[string]any{"enum": []any{"a | b"}}, map[string]any{"enum": []any{"a | b", "x"}}},
+	}
+	if got, want := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings), `string & "a | b" & ("a | b" | "x")`; got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+	// Legacy output includes the unnecessary parentheses around the first literal.
+	if got, want := RenderJSONSchemaToTypeScript(schema), `("a | b") & ("a | b" | "x")`; got != want {
+		t.Fatalf("legacy render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaAnyOfPreservesRequiredPropertiesAndItemTypes(t *testing.T) {
+	schema := map[string]any{
+		"type":     "object",
+		"required": []any{"name"},
+		"properties": map[string]any{
+			"name":   map[string]any{"type": "string"},
+			"emails": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+		},
+		"anyOf": []any{
+			map[string]any{"properties": map[string]any{"emails": map[string]any{"type": "array"}}, "required": []any{"emails"}},
+			map[string]any{"properties": map[string]any{"phone": map[string]any{"type": "string"}}, "required": []any{"phone"}},
+		},
+	}
+	if got, want := RenderJSONSchemaToTypeScript(schema), "{ emails: unknown[]; } | { phone: string; }"; got != want {
+		t.Fatalf("legacy render = %q, want %q", got, want)
+	}
+	want := "{ emails?: Array<string>; name: string; } & ({ emails: unknown[]; } | { phone: string; })"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaAnyOfAppliesObjectKeywordsOnlyToObjectAlternative(t *testing.T) {
+	schema := map[string]any{
+		"properties": map[string]any{"name": map[string]any{"type": "string"}},
+		"anyOf":      []any{map[string]any{"type": "null"}, map[string]any{"type": "object"}},
+	}
+	if got, want := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings), "null | { name?: string; }"; got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+
+	schema["type"] = "object"
+	want := "{ name?: string; } & (null | { [key: string]: unknown } | object & { [Symbol.iterator]?: never })"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed object render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaNullableObjectKeepsNullWhenPropertiesAreInAllOf(t *testing.T) {
+	schema := map[string]any{
+		"anyOf": []any{map[string]any{"type": "null"}, map[string]any{"type": "object"}},
+		"allOf": []any{map[string]any{"properties": map[string]any{"name": map[string]any{"type": "string"}}}},
+	}
+	want := "null | ({ [key: string]: unknown } | object & { [Symbol.iterator]?: never }) & { name?: string; }"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaNullableUnionKeepsObjectTypeAcrossBranches(t *testing.T) {
+	properties := map[string]any{"id": map[string]any{"type": "string"}}
+	schema := map[string]any{
+		"anyOf": []any{
+			map[string]any{"type": "object", "properties": properties},
+			map[string]any{"type": "null"},
+		},
+		"allOf": []any{map[string]any{"properties": properties}},
+	}
+	want := "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never }) & { id?: string; } | null"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaEmptyPropertiesSkipIndexSignatureInComposition(t *testing.T) {
+	schema := map[string]any{
+		"type":       "object",
+		"properties": map[string]any{},
+		"anyOf": []any{map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"id": map[string]any{"type": "string"}},
+			"required":   []any{"id"},
+		}},
+	}
+	want := "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never }) & { id: string; }"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaCompositionRequiresPropertiesDeclaredBySibling(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"email": map[string]any{"type": "string"},
+			"name":  map[string]any{"type": "string"},
+			"phone": map[string]any{"type": "string"},
+		},
+		"allOf": []any{map[string]any{"required": []any{"name"}}},
+		"anyOf": []any{map[string]any{"required": []any{"email"}}, map[string]any{"required": []any{"phone"}}},
+	}
+	open := "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never })"
+	want := "{ email?: string; name?: string; phone?: string; } & " +
+		"({ email: unknown; } & " + open + " | { phone: unknown; } & " + open + ") & " +
+		"{ name: unknown; } & " + open
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaRequiredAdditionalPropertyUsesItsSchemaType(t *testing.T) {
+	schema := map[string]any{
+		"type": "object",
+		"anyOf": []any{map[string]any{
+			"required":             []any{"count"},
+			"additionalProperties": map[string]any{"type": "number"},
+		}},
+	}
+	want := "({ [key: string]: unknown } | object & { [Symbol.iterator]?: never }) & { count: number; [key: string]: number; }"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
+func TestRenderJSONSchemaClosedEmptyObjectExcludesPrimitives(t *testing.T) {
+	schema := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"anyOf":                []any{map[string]any{"type": "string"}, map[string]any{"type": "object"}},
+	}
+	want := "Record<string, never> & (string | { [key: string]: unknown } | object & { [Symbol.iterator]?: never })"
+	if got := renderWithCompositionForTest(schema, SchemaCompositionIntersectSiblings); got != want {
+		t.Fatalf("composed render = %q, want %q", got, want)
+	}
+}
+
 func TestRenderJSONSchemaRepeatedLargeRefsExhaustRenderWorkBudget(t *testing.T) {
 	properties := map[string]any{}
 	for index := 0; index < maxTotalLocalRefExpansions; index++ {
@@ -149,7 +293,7 @@ func TestRenderJSONSchemaRepeatedLargeRefsExhaustRenderWorkBudget(t *testing.T) 
 		},
 	}
 	renderer := newJSONSchemaTypeRenderer(schema)
-	if got := renderer.render(schema); got != "unknown" {
+	if got := renderer.render(schema).String(); got != "unknown" {
 		t.Fatalf("render = %q, want unknown", got)
 	}
 	if !renderer.renderWorkBudgetExhausted {
@@ -163,7 +307,7 @@ func TestRenderJSONSchemaOversizedRefLiteralExhaustsRenderWorkBudget(t *testing.
 		"$defs": map[string]any{"Value": map[string]any{"const": strings.Repeat("x", maxRenderWorkBytes)}},
 	}
 	renderer := newJSONSchemaTypeRenderer(schema)
-	if got := renderer.render(schema); got != "unknown" {
+	if got := renderer.render(schema).String(); got != "unknown" {
 		t.Fatalf("render = %q, want unknown", got)
 	}
 	if !renderer.renderWorkBudgetExhausted {

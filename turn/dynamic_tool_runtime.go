@@ -217,7 +217,7 @@ func newDynamicToolExecutor(options *DynamicToolRegistryOptions, namespace *Dyna
 	if namespace != nil {
 		name = tool.NamespacedName(namespace.Name, function.Name)
 	}
-	inputSchema, ok := dynamicToolInputSchema(function.InputSchema)
+	inputSchema, inferredTypes, ok := dynamicToolInputSchemaWithInferredTypes(function.InputSchema)
 	if !ok {
 		return nil, tool.Spec{}, fmt.Errorf("%w: dynamic tool input schema is not an object: %s", ErrInvalidTurnRequest, function.Name)
 	}
@@ -226,11 +226,12 @@ func newDynamicToolExecutor(options *DynamicToolRegistryOptions, namespace *Dyna
 		exposure = tool.ExposureDiscoverable
 	}
 	spec := tool.Spec{
-		Name:        name,
-		Description: function.Description,
-		InputSchema: inputSchema,
-		Exposure:    exposure,
-		ThirdParty:  true,
+		Name:                     name,
+		Description:              function.Description,
+		InputSchema:              inputSchema,
+		InputSchemaInferredTypes: inferredTypes,
+		Exposure:                 exposure,
+		ThirdParty:               true,
 		// Rust DynamicToolHandler overrides `supports_parallel_tool_calls` with
 		// true (#54654): dynamic tool calls stay independent while waiting for
 		// client responses, so one pending call does not block another from
@@ -476,24 +477,34 @@ func (e *dynamicToolExecutor) timeNow() time.Time {
 }
 
 func dynamicToolInputSchema(value any) (map[string]any, bool) {
+	schema, _, ok := dynamicToolInputSchemaWithInferredTypes(value)
+	return schema, ok
+}
+
+// dynamicToolInputSchemaWithInferredTypes also reports the JSON pointers whose
+// `type` the subset policy inferred for Responses compatibility, which Code Mode
+// omits from a composed signature (Rust #65597).
+func dynamicToolInputSchemaWithInferredTypes(value any) (map[string]any, []string, bool) {
 	if value == nil {
-		return map[string]any{"type": "object", "properties": map[string]any{}}, true
+		return map[string]any{"type": "object", "properties": map[string]any{}}, nil, true
 	}
 	if schema, ok := value.(map[string]any); ok {
 		// Mirrors Rust parse_dynamic_tool: the model-visible parameters go
 		// through the JsonSchema subset policy (sanitize, prune unreachable
 		// $defs, drop non-subset fields, compact oversized schemas).
-		return jsonschema.Normalize(cloneMapAny(schema)), true
+		normalized, inferred := jsonschema.NormalizeWithBudgetAndInferredTypes(cloneMapAny(schema), 0)
+		return normalized, inferred, true
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(data, &schema); err != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	return jsonschema.Normalize(schema), true
+	normalized, inferred := jsonschema.NormalizeWithBudgetAndInferredTypes(schema, 0)
+	return normalized, inferred, true
 }
 
 func dynamicToolNamespaceName(namespace *DynamicToolNamespaceSpec) *string {
