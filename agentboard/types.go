@@ -128,6 +128,10 @@ type SubscriptionState struct {
 	TargetAgent   agent.AgentPath `json:"target_agent"`
 	Enabled       bool            `json:"enabled"`
 	LastMessageID *string         `json:"last_message_id"`
+	// Description is the subscribed channel's stored description. A reviewer
+	// subscription that starts delivery for a new channel carries it when the
+	// channel has one and it fits the tool-output budget (Rust #65335).
+	Description *string `json:"description,omitempty"`
 }
 
 // Page is a bounded page of results. Counts and the end-of-list marker are

@@ -674,6 +674,22 @@ func (b *InMemoryBoard) ReadPost(ctx context.Context, caller string, request Rea
 	}, nil
 }
 
+// ChannelDescription reads one exact channel's stored description (Rust
+// AgentMessageBoard::channel_description, #65335).
+func (b *InMemoryBoard) ChannelDescription(ctx context.Context, caller string, name string) (string, bool, error) {
+	if _, err := b.host.AgentPath(ctx, caller); err != nil {
+		return "", false, err
+	}
+	state := b.ref.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	channel, ok := state.channels[name]
+	if !ok || channel.summary.Description == nil {
+		return "", false, nil
+	}
+	return *channel.summary.Description, true, nil
+}
+
 // ListChannels lists or searches channels, most recently active first by
 // default.
 func (b *InMemoryBoard) ListChannels(ctx context.Context, caller string, query ChannelQuery) (*ChannelPage, error) {

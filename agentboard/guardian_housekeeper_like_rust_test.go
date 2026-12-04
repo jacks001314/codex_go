@@ -39,7 +39,7 @@ func TestGuardianHousekeeperRoutesAndPublishesLikeRust(t *testing.T) {
 	}
 	// Routing follows the live reviewer inbox, so the loaded reviewer records
 	// the same selection (Rust #63357).
-	if err := delivery.Inbox(reviewer).SetSubscription("existing", true); err != nil {
+	if _, err := delivery.Inbox(reviewer).SetSubscription("existing", true); err != nil {
 		t.Fatalf("subscribe live reviewer: %v", err)
 	}
 
@@ -122,7 +122,7 @@ func TestGuardianHousekeeperRepairsEmptyAndRepeatedRoutesLikeRust(t *testing.T) 
 	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: "ops"}); err != nil {
 		t.Fatalf("seed channel: %v", err)
 	}
-	if err := delivery.Inbox(root).SetSubscription("ops", true); err != nil {
+	if _, err := delivery.Inbox(root).SetSubscription("ops", true); err != nil {
 		t.Fatalf("subscribe live inbox: %v", err)
 	}
 	sources := []GuardianRoutingSource{

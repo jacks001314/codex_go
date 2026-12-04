@@ -15,14 +15,14 @@ func TestGuardianInboxSubscribesBeforeChannelExistsLikeRust(t *testing.T) {
 	ctx, board, delivery, root, reviewer := guardianInboxFixture(t)
 	inbox := delivery.Inbox(reviewer)
 	for _, channel := range []string{"later", "a"} {
-		if err := inbox.SetSubscription(channel, true); err != nil {
+		if _, err := inbox.SetSubscription(channel, true); err != nil {
 			t.Fatalf("SetSubscription(%q) error = %v", channel, err)
 		}
 	}
 	if got := inbox.SubscribedChannels(); len(got) != 2 || got[0] != "a" || got[1] != "later" {
 		t.Fatalf("SubscribedChannels() = %v, want sorted [a later]", got)
 	}
-	if err := inbox.SetSubscription("", true); err == nil {
+	if _, err := inbox.SetSubscription("", true); err == nil {
 		t.Fatal("SetSubscription() accepted an empty channel")
 	}
 
@@ -43,7 +43,7 @@ func TestGuardianInboxPublishesOncePerMatchingInboxLikeRust(t *testing.T) {
 	ctx, board, delivery, root, reviewer := guardianInboxFixture(t)
 	inbox := delivery.Inbox(reviewer)
 	for _, channel := range []string{"a", "b"} {
-		if err := inbox.SetSubscription(channel, true); err != nil {
+		if _, err := inbox.SetSubscription(channel, true); err != nil {
 			t.Fatalf("SetSubscription(%q) error = %v", channel, err)
 		}
 	}
@@ -60,7 +60,7 @@ func TestGuardianInboxPublishesOncePerMatchingInboxLikeRust(t *testing.T) {
 		t.Fatalf("queued = %#v, want the first channel's post", queued)
 	}
 
-	if err := inbox.SetSubscription("a", false); err != nil {
+	if _, err := inbox.SetSubscription("a", false); err != nil {
 		t.Fatalf("unsubscribe error = %v", err)
 	}
 	if got := inbox.SubscribedChannels(); len(got) != 1 || got[0] != "b" {
@@ -83,7 +83,7 @@ func TestGuardianInboxPublishesOncePerMatchingInboxLikeRust(t *testing.T) {
 func TestGuardianInboxCloseDropsSubscriptionsLikeRust(t *testing.T) {
 	ctx, board, delivery, root, reviewer := guardianInboxFixture(t)
 	inbox := delivery.Inbox(reviewer)
-	if err := inbox.SetSubscription("a", true); err != nil {
+	if _, err := inbox.SetSubscription("a", true); err != nil {
 		t.Fatalf("SetSubscription() error = %v", err)
 	}
 	delivery.CloseInbox(reviewer)
@@ -102,7 +102,7 @@ func TestGuardianInboxCloseDropsSubscriptionsLikeRust(t *testing.T) {
 	if delivered != 0 || reloaded.Len() != 0 {
 		t.Fatalf("delivered=%d queued=%d, want a retired subscription to route nothing", delivered, reloaded.Len())
 	}
-	if err := inbox.SetSubscription("b", true); err == nil {
+	if _, err := inbox.SetSubscription("b", true); err == nil {
 		t.Fatal("closed inbox accepted a subscription")
 	}
 }

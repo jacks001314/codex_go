@@ -875,6 +875,27 @@ func (b *LocalAgentMessageBoard) ReadPost(ctx context.Context, caller string, re
 	}, nil
 }
 
+// ChannelDescription reads one exact channel's stored description (Rust
+// AgentMessageBoard::channel_description, #65335). A missing channel and a
+// channel without a description both report false.
+func (b *LocalAgentMessageBoard) ChannelDescription(ctx context.Context, caller string, name string) (string, bool, error) {
+	if _, err := b.host.AgentPath(ctx, caller); err != nil {
+		return "", false, err
+	}
+	var description sql.NullString
+	row := b.db.QueryRowContext(ctx, "SELECT description FROM channels WHERE board=? AND name=? AND description IS NOT NULL", b.identity, name)
+	switch err := row.Scan(&description); {
+	case errors.Is(err, sql.ErrNoRows):
+		return "", false, nil
+	case err != nil:
+		return "", false, err
+	}
+	if !description.Valid {
+		return "", false, nil
+	}
+	return description.String, true, nil
+}
+
 func (b *LocalAgentMessageBoard) ListChannels(ctx context.Context, caller string, query ChannelQuery) (*ChannelPage, error) {
 	if _, err := b.host.AgentPath(ctx, caller); err != nil {
 		return nil, err

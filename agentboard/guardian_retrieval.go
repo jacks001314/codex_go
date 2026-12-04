@@ -22,8 +22,11 @@ const GuardianLiveReviewDescription = "Live original evidence by topic. Search a
 const GuardianEvidenceSearchPointer = "/original/payload/arguments"
 
 // GuardianLiveRetrievalTools lists the reviewer's read-only tools in Rust's
-// order (guardian-v3 retrieval_tools LIVE_READ_TOOLS). Subscriptions are listed
-// but changed only through the two subscription tools.
+// order (guardian-v3 retrieval_tools LIVE_READ_TOOLS). Its get_channels entry is
+// Rust's MessageBoardTool::GetChannelNames variant, so a reviewer sees channel
+// names and reads a channel's description from the subscription that follows
+// (#65335). Subscriptions are listed but changed only through the two
+// subscription tools.
 var GuardianLiveRetrievalTools = []MessageBoardTool{
 	MessageBoardToolGetChannels,
 	MessageBoardToolListThreads,
@@ -104,7 +107,7 @@ func (b *GuardianRetrievalBinding) Tools() []tool.Executor {
 	if b == nil || b.board == nil {
 		return nil
 	}
-	tools := NewMessageBoardToolsWithSelection(
+	tools := newMessageBoardToolsWithSelection(
 		b.board,
 		GuardianLiveRetrievalTools,
 		b.caller,
@@ -112,6 +115,7 @@ func (b *GuardianRetrievalBinding) Tools() []tool.Executor {
 		GuardianBoardToolNamespace,
 		GuardianLiveReviewDescription,
 		nil,
+		true,
 	)
 	return append(tools, NewGuardianSubscriptionToolsWithInbox(
 		b.board,

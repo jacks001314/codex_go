@@ -253,7 +253,7 @@ func TestGuardianRootWorkerRoutesCapturesLikeRust(t *testing.T) {
 	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: "evidence", Description: "topic"}); err != nil {
 		t.Fatalf("seed channel: %v", err)
 	}
-	if err := delivery.Inbox(reviewer).SetSubscription("evidence", true); err != nil {
+	if _, err := delivery.Inbox(reviewer).SetSubscription("evidence", true); err != nil {
 		t.Fatalf("subscribe live reviewer: %v", err)
 	}
 	decider := func(_ context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error) {

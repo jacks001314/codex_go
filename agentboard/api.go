@@ -84,6 +84,16 @@ type AgentMessageBoard interface {
 	SubscribedChannels(ctx context.Context, caller string, page PageRequest) (*Page[string], error)
 }
 
+// ChannelDescriptionReader reads the stored description of one exact channel
+// (Rust AgentMessageBoard::channel_description, #65335). Rust's trait default
+// reports the operation as unsupported, so a board that does not implement this
+// interface simply contributes no description to a subscription response.
+type ChannelDescriptionReader interface {
+	// ChannelDescription returns the channel's description; a missing channel or
+	// a channel without a description reports false.
+	ChannelDescription(ctx context.Context, caller string, name string) (string, bool, error)
+}
+
 // PageRequest is a cursor plus a limit.
 type PageRequest struct {
 	Cursor *string

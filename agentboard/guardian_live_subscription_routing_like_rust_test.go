@@ -27,7 +27,7 @@ func TestGuardianHousekeeperRoutesToLiveSubscribersOnlyLikeRust(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("persisted subscription: %v", err)
 	}
-	if err := delivery.Inbox(reviewer).SetSubscription("topic", true); err != nil {
+	if _, err := delivery.Inbox(reviewer).SetSubscription("topic", true); err != nil {
 		t.Fatalf("live subscription: %v", err)
 	}
 	housekeeper, err := NewGuardianHousekeeper(board, root, delivery, func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {

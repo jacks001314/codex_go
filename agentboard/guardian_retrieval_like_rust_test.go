@@ -3,8 +3,10 @@ package agentboard
 import (
 	"context"
 	"encoding/json"
+	"sort"
 	"testing"
 
+	"codex_go/agent"
 	"codex_go/tool"
 )
 
@@ -239,6 +241,88 @@ func TestGuardianSubscriptionToolsChangeOnlyCallerLikeRust(t *testing.T) {
 	}
 }
 
+// TestGuardianSubscriptionReturnsChannelDescriptionLikeRust mirrors Rust #65335:
+// guardian_board.get_channels lists channel names only, a first subscription
+// returns the channel's cumulative summary, and a repeated subscription does
+// not send it again.
+func TestGuardianSubscriptionReturnsChannelDescriptionLikeRust(t *testing.T) {
+	ctx, board, delivery, root, reviewer := guardianHousekeeperFixture(t)
+	release := "User approved staging."
+	billing := "User requested an invoice."
+	for _, seed := range []struct {
+		name        string
+		description string
+	}{
+		{name: "release", description: release},
+		{name: "billing", description: billing},
+		{name: "empty"},
+	} {
+		if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: seed.name, Description: seed.description}); err != nil {
+			t.Fatalf("seed channel %q: %v", seed.name, err)
+		}
+	}
+	binding, err := NewGuardianRetrievalBinding(board, reviewer, agent.AgentPathRoot)
+	if err != nil {
+		t.Fatalf("NewGuardianRetrievalBinding() error = %v", err)
+	}
+	if err := binding.BindInbox(delivery.Inbox(reviewer)); err != nil {
+		t.Fatalf("BindInbox() error = %v", err)
+	}
+	byName := make(map[string]tool.Executor)
+	for _, executor := range binding.Tools() {
+		byName[executor.Spec().Name.Name] = executor
+	}
+	execute := func(name string, arguments map[string]any) map[string]any {
+		t.Helper()
+		output, err := byName[name].Execute(ctx, boardInvocation(t, name, arguments))
+		if err != nil {
+			t.Fatalf("%s error = %v", name, err)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(output.Body), &decoded); err != nil {
+			t.Fatalf("decode %s body %q: %v", name, output.Body, err)
+		}
+		return decoded
+	}
+
+	channels := execute("get_channels", map[string]any{})
+	results, ok := channels["results"].([]any)
+	if !ok || len(results) != 3 {
+		t.Fatalf("get_channels results = %#v, want three channels", channels["results"])
+	}
+	names := make([]string, 0, len(results))
+	for _, result := range results {
+		entry, ok := result.(map[string]any)
+		if !ok {
+			t.Fatalf("get_channels entry = %#v, want an object", result)
+		}
+		if len(entry) != 1 {
+			t.Fatalf("get_channels entry = %#v, want only channel_name", entry)
+		}
+		name, _ := entry["channel_name"].(string)
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	want := []string{"billing", "empty", "release"}
+	if len(names) != len(want) {
+		t.Fatalf("get_channels names = %v, want %v", names, want)
+	}
+	for index := range want {
+		if names[index] != want[index] {
+			t.Fatalf("get_channels names = %v, want %v", names, want)
+		}
+	}
+
+	if got := execute("subscribe", map[string]any{"channel_name": "release"})["description"]; got != release {
+		t.Fatalf("first subscribe description = %#v, want %q", got, release)
+	}
+	if got, present := execute("subscribe", map[string]any{"channel_name": "release"})["description"]; present {
+		t.Fatalf("repeated subscribe description = %#v, want none", got)
+	}
+	if got, present := execute("subscribe", map[string]any{"channel_name": "empty"})["description"]; present {
+		t.Fatalf("subscribe to an undescribed channel = %#v, want none", got)
+	}
+}
 func guardianToolNames(tools []tool.Executor) []string {
 	names := make([]string, 0, len(tools))
 	for _, executor := range tools {

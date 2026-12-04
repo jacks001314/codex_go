@@ -10,21 +10,24 @@ import (
 // channel (Rust #63357 ActorInbox::set_subscription). An exact channel name can
 // be subscribed to before the channel exists; only the name is validated. The
 // queued evidence already selected for delivery is preserved by an unsubscribe,
-// and a closed inbox refuses the change.
-func (i *GuardianActorInbox) SetSubscription(channel string, subscribe bool) error {
+// and a closed inbox refuses the change. The result reports whether this call
+// started delivery for a new channel, which is what a reviewer uses to decide
+// whether its first subscription should return the channel description (Rust
+// #65335).
+func (i *GuardianActorInbox) SetSubscription(channel string, subscribe bool) (bool, error) {
 	if i == nil {
-		return errors.New("Guardian inbox is unavailable")
+		return false, errors.New("Guardian inbox is unavailable")
 	}
 	channel = strings.TrimSpace(channel)
 	if subscribe {
 		if err := validateChannelName(channel); err != nil {
-			return err
+			return false, err
 		}
 	}
 	i.mu.Lock()
 	if i.closed {
 		i.mu.Unlock()
-		return errors.New("Guardian inbox is closed")
+		return false, errors.New("Guardian inbox is closed")
 	}
 	index := sort.SearchStrings(i.channels, channel)
 	present := index < len(i.channels) && i.channels[index] == channel
@@ -37,15 +40,15 @@ func (i *GuardianActorInbox) SetSubscription(channel string, subscribe bool) err
 		i.channels = append(i.channels[:index], i.channels[index+1:]...)
 	default:
 		i.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	i.mu.Unlock()
-	if subscribe {
-		i.delivery.addSubscriber(channel, i)
-	} else {
+	if !subscribe {
 		i.delivery.removeSubscriber(channel, i)
+		return false, nil
 	}
-	return nil
+	i.delivery.addSubscriber(channel, i)
+	return true, nil
 }
 
 // SubscribedChannels lists the channels this live reviewer selected, in sorted

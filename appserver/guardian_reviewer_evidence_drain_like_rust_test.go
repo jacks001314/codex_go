@@ -67,7 +67,7 @@ func TestGuardianV3ReviewerEvidenceDrainsLiveInboxLikeRust(t *testing.T) {
 	}
 	// The reviewer subscribes before the original is committed, because the
 	// housekeeper queues for the subscribers present at insertion.
-	if err := live.Delivery().Inbox(root).SetSubscription("release", true); err != nil {
+	if _, err := live.Delivery().Inbox(root).SetSubscription("release", true); err != nil {
 		t.Fatalf("SetSubscription() error = %v", err)
 	}
 	if !host.Wake(root) {

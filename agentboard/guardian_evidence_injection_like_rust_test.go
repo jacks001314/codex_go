@@ -70,7 +70,7 @@ func TestGuardianEvidenceItemRejectsUnroutableInjectionLikeRust(t *testing.T) {
 func TestGuardianInboxAdmitInjectsBeforeAdvancingCursorLikeRust(t *testing.T) {
 	ctx, board, delivery, root, actor := guardianInboxFixture(t)
 	inbox := delivery.Inbox(actor)
-	if err := inbox.SetSubscription("a", true); err != nil {
+	if _, err := inbox.SetSubscription("a", true); err != nil {
 		t.Fatalf("subscribe inbox: %v", err)
 	}
 	first := guardianInboxAppend(t, ctx, board, root, 0, "a", "one")

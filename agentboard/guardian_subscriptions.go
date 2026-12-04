@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	guardianSubscribeDescription   = "Subscribe yourself to new evidence in this channel. Search or read its earlier posts separately."
+	guardianSubscribeDescription   = "Subscribe yourself to new evidence by exact channel name, even before the channel exists. A new subscription returns the channel's description when available, a cumulative summary of earlier messages. Search or read earlier posts for missing details."
 	guardianUnsubscribeDescription = "Stop receiving new evidence from this channel. Evidence already admitted to the reviewer conversation is retained."
 )
 
@@ -118,11 +118,14 @@ func (t *guardianSubscriptionTool) Execute(ctx context.Context, invocation *tool
 	if len(encodedLargest) > invocation.ResponseByteBudget(maxMessageBoardResponseBytes) {
 		return nil, modelError("subscription response exceeds the tool-output budget")
 	}
+	added := false
 	if t.inbox != nil {
 		// A closed inbox cannot record the selection, so refuse before the
 		// persisted subscription changes.
-		if err := t.inbox.SetSubscription(name, t.change == Subscribe); err != nil {
-			return nil, modelError(err.Error())
+		var inboxErr error
+		added, inboxErr = t.inbox.SetSubscription(name, t.change == Subscribe)
+		if inboxErr != nil {
+			return nil, modelError(inboxErr.Error())
 		}
 	}
 	state, err := t.board.SetSubscription(ctx, t.caller, SubscriptionRequest{
@@ -143,16 +146,43 @@ func (t *guardianSubscriptionTool) Execute(ctx context.Context, invocation *tool
 		}
 		if t.inbox != nil {
 			// Keep the live selection in step with the board it mirrors.
-			_ = t.inbox.SetSubscription(name, t.change != Subscribe)
+			_, _ = t.inbox.SetSubscription(name, t.change != Subscribe)
 		}
 		return nil, modelError(err.Error())
 	}
 	if state == nil {
 		return nil, tool.Fatal("message board returned no subscription state")
 	}
+	if added {
+		if description := t.firstSubscriptionDescription(ctx, name, state, invocation.ResponseByteBudget(maxMessageBoardResponseBytes)); description != nil {
+			state.Description = description
+		}
+	}
 	encoded, err := json.Marshal(state)
 	if err != nil {
 		return nil, tool.Fatal(err.Error())
 	}
 	return messageBoardJSONOutput(invocation, encoded), nil
+}
+
+// firstSubscriptionDescription returns the channel's description when this
+// board can read one, it is non-blank, and the enlarged response still fits the
+// tool-output budget. A failed lookup counts as no description, mirroring the
+// Rust fallback that logs the failure and answers without it (Rust #65335).
+func (t *guardianSubscriptionTool) firstSubscriptionDescription(ctx context.Context, name string, state *SubscriptionState, budget int) *string {
+	reader, ok := t.board.(ChannelDescriptionReader)
+	if !ok {
+		return nil
+	}
+	description, found, err := reader.ChannelDescription(ctx, t.caller, name)
+	if err != nil || !found || strings.TrimSpace(description) == "" {
+		return nil
+	}
+	candidate := *state
+	candidate.Description = &description
+	encoded, err := json.Marshal(candidate)
+	if err != nil || len(encoded) > budget {
+		return nil
+	}
+	return &description
 }

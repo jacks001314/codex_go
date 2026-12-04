@@ -208,6 +208,15 @@ func NewMessageBoardToolsWithSelection(board Board, selected []MessageBoardTool,
 // NewMessageBoardToolsWithSelectionStore builds only the selected tools from a
 // live description store.
 func NewMessageBoardToolsWithSelectionStore(board Board, selected []MessageBoardTool, caller string, callerPath agent.AgentPath, namespace string, namespaceDescription string, overrides *MessageBoardToolOverrides) []tool.Executor {
+	return newMessageBoardToolsWithSelection(board, selected, caller, callerPath, namespace, namespaceDescription, overrides, false)
+}
+
+// newMessageBoardToolsWithSelection builds the selected tools and optionally
+// renders get_channels results as channel names only. The Guardian reviewer
+// selects Rust's MessageBoardTool::GetChannelNames variant, which shares the
+// get_channels name and parameters but keeps every other channel field out of
+// its bounded output (Rust #65335).
+func newMessageBoardToolsWithSelection(board Board, selected []MessageBoardTool, caller string, callerPath agent.AgentPath, namespace string, namespaceDescription string, overrides *MessageBoardToolOverrides, channelNamesOnly bool) []tool.Executor {
 	namespace = strings.TrimSpace(namespace)
 	executors := make([]tool.Executor, 0, len(selected))
 	for _, selectedTool := range selected {
@@ -223,6 +232,7 @@ func NewMessageBoardToolsWithSelectionStore(board Board, selected []MessageBoard
 			namespace:            namespace,
 			namespaceDescription: namespaceDescription,
 			overrides:            overrides,
+			channelNamesOnly:     channelNamesOnly,
 		})
 	}
 	return executors
@@ -236,6 +246,9 @@ type messageBoardTool struct {
 	namespace            string
 	namespaceDescription string
 	overrides            *MessageBoardToolOverrides
+	// channelNamesOnly keeps get_channels results to channel_name (Rust
+	// MessageBoardTool::GetChannelNames, #65335).
+	channelNamesOnly bool
 }
 
 type messageBoardToolSpec struct {
@@ -503,12 +516,24 @@ func (t *messageBoardTool) execute(ctx context.Context, raw string, invocation *
 			return nil, err
 		}
 		limit := pageLimit(args.Limit)
-		return messageBoardBoundedRead(budget, limit, func(scale int) (any, error) {
+		list := func(scale int) (*ChannelPage, error) {
 			return t.board.ListChannels(ctx, t.caller, ChannelQuery{
 				Query:     args.Query,
 				Direction: direction(args.RecentFirst),
 				Page:      page(limit, args.Cursor, scale),
 			})
+		}
+		if t.channelNamesOnly {
+			return messageBoardBoundedRead(budget, limit, func(scale int) (any, error) {
+				channels, err := list(scale)
+				if err != nil {
+					return nil, err
+				}
+				return channelNamesPage(channels), nil
+			})
+		}
+		return messageBoardBoundedRead(budget, limit, func(scale int) (any, error) {
+			return list(scale)
 		})
 	case "subscribed_channels":
 		var args subscribedChannelsArgs
@@ -728,6 +753,22 @@ func (t *messageBoardTool) checkMutationBudget(budget int, targetPathBytes int) 
 		return modelError("Output budget is too small to acknowledge a message-board mutation; no change was made.")
 	}
 	return nil
+}
+
+// channelNameOnly is one get_channels result when the tool exposes names only
+// (Rust MessageBoardTool::GetChannelNames, #65335).
+type channelNameOnly struct {
+	ChannelName string `json:"channel_name"`
+}
+
+// channelNamesPage keeps only each channel's name and the page cursor, which is
+// what Rust's GetChannelNames variant returns from a channel listing.
+func channelNamesPage(channels *ChannelPage) Page[channelNameOnly] {
+	names := make([]channelNameOnly, 0, len(channels.Results))
+	for _, channel := range channels.Results {
+		names = append(names, channelNameOnly{ChannelName: channel.ChannelName})
+	}
+	return Page[channelNameOnly]{Results: names, NextCursor: channels.NextCursor}
 }
 
 // messageBoardBoundedRead tries the requested read first and halves the limits
