@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -82,19 +83,37 @@ func (i *McpElicitationUntitledEnumItems) MarshalJSON() ([]byte, error) {
 }
 
 type McpElicitationPrimitiveSchema struct {
-	Type        string                      `json:"type"`
-	Title       string                      `json:"title,omitempty"`
-	Description string                      `json:"description,omitempty"`
-	MinLength   *uint64                     `json:"minLength,omitempty"`
-	MaxLength   *uint64                     `json:"maxLength,omitempty"`
-	Format      McpElicitationStringFormat  `json:"format,omitempty"`
-	Default     any                         `json:"default,omitempty"`
-	Minimum     *float64                    `json:"minimum,omitempty"`
-	Maximum     *float64                    `json:"maximum,omitempty"`
+	Type        string                     `json:"type"`
+	Title       string                     `json:"title,omitempty"`
+	Description string                     `json:"description,omitempty"`
+	MinLength   *uint64                    `json:"minLength,omitempty"`
+	MaxLength   *uint64                    `json:"maxLength,omitempty"`
+	Format      McpElicitationStringFormat `json:"format,omitempty"`
+	Default     any                        `json:"default,omitempty"`
+	// Minimum and Maximum stay exact JSON numbers so an integer bound above
+	// 2^53 survives the round trip instead of rounding to its neighbour
+	// (Rust #65600 keeps serde_json::Number here).
+	Minimum     *json.Number                `json:"minimum,omitempty"`
+	Maximum     *json.Number                `json:"maximum,omitempty"`
 	Enum        []string                    `json:"enum,omitempty"`
 	AnyOf       []McpElicitationConstOption `json:"anyOf,omitempty"`
 	UniqueItems *bool                       `json:"uniqueItems,omitempty"`
 	Items       any                         `json:"items,omitempty"`
+}
+
+// UnmarshalJSON keeps a numeric default exact. Rust #65600 models a number
+// schema's default as a JSON number, so a large integer default such as
+// 1000000000000000129 must not round to its float64 neighbour.
+func (s *McpElicitationPrimitiveSchema) UnmarshalJSON(data []byte) error {
+	type plain McpElicitationPrimitiveSchema
+	var decoded plain
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&decoded); err != nil {
+		return err
+	}
+	*s = McpElicitationPrimitiveSchema(decoded)
+	return nil
 }
 
 type McpElicitationStringSchema = McpElicitationPrimitiveSchema

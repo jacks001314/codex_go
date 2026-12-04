@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -540,6 +541,49 @@ type MCPElicitationRequestResponse struct {
 	Action  MCPElicitationAction `json:"action"`
 	Content any                  `json:"content"`
 	Meta    any                  `json:"_meta"`
+}
+
+// UnmarshalJSON keeps the submitted form content exact: a client that confirms
+// an integer bound or default above 2^53 must reach the MCP server with the
+// value it displayed, not with a float64 neighbour (Rust #65600 keeps these
+// values as JSON numbers).
+func (r *MCPElicitationRequestResponse) UnmarshalJSON(data []byte) error {
+	var payload struct {
+		Action  MCPElicitationAction `json:"action"`
+		Content json.RawMessage      `json:"content"`
+		Meta    json.RawMessage      `json:"_meta"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(&payload); err != nil {
+		return err
+	}
+	content, err := decodeExactServerRequestValue(payload.Content)
+	if err != nil {
+		return err
+	}
+	meta, err := decodeExactServerRequestValue(payload.Meta)
+	if err != nil {
+		return err
+	}
+	*r = MCPElicitationRequestResponse{Action: payload.Action, Content: content, Meta: meta}
+	return nil
+}
+
+// decodeExactServerRequestValue decodes one response value without turning
+// numbers into float64. An absent value stays nil.
+func decodeExactServerRequestValue(raw json.RawMessage) (any, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 func (p *ExecCommandApprovalParams) MarshalJSON() ([]byte, error) {
