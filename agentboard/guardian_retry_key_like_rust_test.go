@@ -77,8 +77,8 @@ func TestGuardianHousekeeperDeliversEscapedChannelEvidenceOnceAcrossRetriesLikeR
 	if _, err := delivery.Inbox(root).SetSubscription(channel, true); err != nil {
 		t.Fatalf("subscribe live inbox: %v", err)
 	}
-	decider := func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {
-		return GuardianRoutingDecision{Routes: [][]string{{channel}}}, nil
+	decider := func(_ context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+		return GuardianRoutingDecision{Routes: guardianRoutesFor(t, batch.Sources, []string{channel})}, nil
 	}
 	housekeeper, err := NewGuardianHousekeeper(board, root, delivery, decider)
 	if err != nil {

@@ -30,9 +30,9 @@ func TestGuardianHousekeeperRoutesToLiveSubscribersOnlyLikeRust(t *testing.T) {
 	if _, err := delivery.Inbox(reviewer).SetSubscription("topic", true); err != nil {
 		t.Fatalf("live subscription: %v", err)
 	}
-	housekeeper, err := NewGuardianHousekeeper(board, root, delivery, func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+	housekeeper, err := NewGuardianHousekeeper(board, root, delivery, func(_ context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error) {
 		return GuardianRoutingDecision{
-			Routes:       [][]string{{"topic"}, {"topic"}},
+			Routes:       guardianRoutesFor(t, batch.Sources, []string{"topic"}, []string{"topic"}),
 			Descriptions: []GuardianDescriptionUpdate{{Channel: "topic", Description: "topic"}},
 		}, nil
 	})

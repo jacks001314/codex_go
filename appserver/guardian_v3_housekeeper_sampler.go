@@ -103,7 +103,7 @@ func (s *guardianV3HousekeeperSampler) Sample(ctx context.Context, instructions 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	answer, err := s.sampleWithRouteCountRetry(runCtx, runner, providerID, instructions, guardianRoutingExpectedRouteCount(input))
+	answer, err := s.runWithAccountWatch(runCtx, runner, providerID, instructions)
 	if err != nil {
 		s.conversation.AbandonBatch()
 		return "", err
@@ -224,57 +224,4 @@ func guardianSamplerReplyItem(answer string) json.RawMessage {
 		return json.RawMessage(`""`)
 	}
 	return json.RawMessage(encoded)
-}
-
-// sampleWithRouteCountRetry asks the model again once when its answer carries the
-// wrong number of routes, so an incomplete answer never reaches the board. A
-// second wrong count fails the batch (Rust #65610 HousekeeperSampler::sample).
-func (s *guardianV3HousekeeperSampler) sampleWithRouteCountRetry(ctx context.Context, runner model.AgentRunner, providerID string, instructions string, expected int) (string, error) {
-	retried := false
-	for {
-		answer, err := s.runWithAccountWatch(ctx, runner, providerID, instructions)
-		if err != nil {
-			return "", err
-		}
-		count, parsed := guardianRoutingAnswerRouteCount(answer)
-		if expected <= 0 || !parsed || count == expected {
-			return answer, nil
-		}
-		if s.outputViolation != nil {
-			s.outputViolation("route_count")
-		}
-		if retried {
-			return "", errors.New("housekeeper returned the wrong number of routes twice")
-		}
-		retried = true
-	}
-}
-
-// guardianRoutingExpectedRouteCount reads the batch's source_count, the number of
-// routes its answer must carry. A batch without the field is not count-checked.
-func guardianRoutingExpectedRouteCount(input string) int {
-	var batch struct {
-		SourceCount int `json:"source_count"`
-	}
-	if err := json.Unmarshal([]byte(input), &batch); err != nil {
-		return 0
-	}
-	return batch.SourceCount
-}
-
-// guardianRoutingAnswerRouteCount counts the routes in one answer. parsed is
-// false for an answer the routing parser cannot read, which is a decoding error
-// rather than a count mismatch, so it is never retried.
-func guardianRoutingAnswerRouteCount(answer string) (count int, parsed bool) {
-	payload := trimGuardianJSONFence(answer)
-	if payload == "" {
-		return 0, false
-	}
-	var decoded struct {
-		Routes []json.RawMessage `json:"routes"`
-	}
-	if err := json.Unmarshal([]byte(payload), &decoded); err != nil {
-		return 0, false
-	}
-	return len(decoded.Routes), true
 }

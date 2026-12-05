@@ -122,7 +122,10 @@ func parseGuardianRoutingDecision(answer string, descriptionBytes func(bytes int
 		return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer was empty")
 	}
 	var decoded struct {
-		Routes       [][]string `json:"routes"`
+		Routes []struct {
+			ID       *uint64   `json:"id"`
+			Channels *[]string `json:"channels"`
+		} `json:"routes"`
 		Descriptions []struct {
 			Channel     string `json:"channel"`
 			Description string `json:"description"`
@@ -139,8 +142,18 @@ func parseGuardianRoutingDecision(answer string, descriptionBytes func(bytes int
 		}
 	}
 	// An empty route is a valid answer: the housekeeper consumes the original
-	// without publishing it and records an output violation (Rust #65610).
-	decision := agentboard.GuardianRoutingDecision{Routes: decoded.Routes}
+	// without publishing it and records an output violation (Rust #65610). The
+	// housekeeper matches each route by its id, so a duplicate or unknown id is
+	// repaired there rather than rejected here (Rust #65644).
+	decision := agentboard.GuardianRoutingDecision{Routes: make([]agentboard.GuardianRoute, 0, len(decoded.Routes))}
+	for _, route := range decoded.Routes {
+		// Rust's Route requires both fields, so an answer missing either one is
+		// undecodable rather than a route the housekeeper has to repair.
+		if route.ID == nil || route.Channels == nil {
+			return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer has a route without id and channels")
+		}
+		decision.Routes = append(decision.Routes, agentboard.GuardianRoute{ID: *route.ID, Channels: *route.Channels})
+	}
 	seen := map[string]struct{}{}
 	for _, update := range decoded.Descriptions {
 		channel := strings.TrimSpace(update.Channel)

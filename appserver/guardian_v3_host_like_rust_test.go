@@ -48,7 +48,7 @@ func TestGuardianV3HostRoutesOnWakeAndJoinsLikeRust(t *testing.T) {
 	decider := func(_ context.Context, batch agentboard.GuardianRoutingBatch) (agentboard.GuardianRoutingDecision, error) {
 		decided <- batch
 		return agentboard.GuardianRoutingDecision{
-			Routes:       [][]string{{"release"}},
+			Routes:       []agentboard.GuardianRoute{{ID: 1, Channels: []string{"release"}}},
 			Descriptions: []agentboard.GuardianDescriptionUpdate{{Channel: "release", Description: "Shipping"}},
 		}, nil
 	}
@@ -175,7 +175,7 @@ func TestGuardianRoutingDeciderParsesLikeRust(t *testing.T) {
 	decider, err := NewGuardianRoutingDecider(func(_ context.Context, prompt string, payload string) (string, error) {
 		instructions = prompt
 		input = payload
-		return "```json\n{\"routes\":[[\"release\"],[\"release\",\"ci\"]],\"descriptions\":[{\"channel\":\"ci\",\"description\":\"builds\"}]}\n```", nil
+		return "```json\n{\"routes\":[{\"id\":3,\"channels\":[\"release\"]},{\"id\":4,\"channels\":[\"release\",\"ci\"]}],\"descriptions\":[{\"channel\":\"ci\",\"description\":\"builds\"}]}\n```", nil
 	}, GuardianV3DeciderOptions{RoutingInstructions: "Group by surface."})
 	if err != nil {
 		t.Fatalf("NewGuardianRoutingDecider() error = %v", err)
@@ -190,7 +190,7 @@ func TestGuardianRoutingDeciderParsesLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decider() error = %v", err)
 	}
-	if len(decision.Routes) != 2 || len(decision.Routes[1]) != 2 {
+	if len(decision.Routes) != 2 || decision.Routes[0].ID != 3 || decision.Routes[1].ID != 4 || len(decision.Routes[1].Channels) != 2 {
 		t.Fatalf("routes = %#v", decision.Routes)
 	}
 	if len(decision.Descriptions) != 1 || decision.Descriptions[0].Channel != "ci" || decision.Descriptions[0].Description != "builds" {
@@ -213,26 +213,28 @@ func TestGuardianRoutingDeciderParsesLikeRust(t *testing.T) {
 
 func TestGuardianRoutingDecisionRejectsInvalidAnswersLikeRust(t *testing.T) {
 	cases := map[string]string{
-		"duplicate channel": `{"routes":[["a"]],"descriptions":[{"channel":"a","description":"x"},{"channel":"a","description":"y"}]}`,
-		"unknown field":     `{"routes":[["a"]],"descriptions":[],"extra":1}`,
-		"empty channel":     `{"routes":[["a"]],"descriptions":[{"channel":"  ","description":"x"}]}`,
-		"not json":          `routes`,
+		"duplicate channel":      `{"routes":[{"id":1,"channels":["a"]}],"descriptions":[{"channel":"a","description":"x"},{"channel":"a","description":"y"}]}`,
+		"unknown field":          `{"routes":[{"id":1,"channels":["a"]}],"descriptions":[],"extra":1}`,
+		"empty channel":          `{"routes":[{"id":1,"channels":["a"]}],"descriptions":[{"channel":"  ","description":"x"}]}`,
+		"route without id":       `{"routes":[{"channels":["a"]}],"descriptions":[]}`,
+		"route without channels": `{"routes":[{"id":1}],"descriptions":[]}`,
+		"not json":               `routes`,
 	}
 	for name, answer := range cases {
 		if _, err := ParseGuardianRoutingDecision(answer); err == nil {
 			t.Fatalf("%s: ParseGuardianRoutingDecision accepted %q", name, answer)
 		}
 	}
-	if _, err := ParseGuardianRoutingDecision(`{"routes":[["a"]],"descriptions":[]}`); err != nil {
+	if _, err := ParseGuardianRoutingDecision(`{"routes":[{"id":1,"channels":["a"]}],"descriptions":[]}`); err != nil {
 		t.Fatalf("valid answer rejected: %v", err)
 	}
 	// Rust #65610: an empty route is a repairable answer, not a parse error; the
 	// housekeeper consumes the original and records an output violation.
-	emptyRoute, err := ParseGuardianRoutingDecision(`{"routes":[[]],"descriptions":[]}`)
+	emptyRoute, err := ParseGuardianRoutingDecision(`{"routes":[{"id":1,"channels":[]}],"descriptions":[]}`)
 	if err != nil {
 		t.Fatalf("empty route rejected: %v", err)
 	}
-	if len(emptyRoute.Routes) != 1 || len(emptyRoute.Routes[0]) != 0 {
+	if len(emptyRoute.Routes) != 1 || len(emptyRoute.Routes[0].Channels) != 0 || emptyRoute.Routes[0].ID != 1 {
 		t.Fatalf("empty route parsed as %#v", emptyRoute.Routes)
 	}
 }

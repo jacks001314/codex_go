@@ -38,7 +38,7 @@ func TestGuardianRootWorkerCommitsSampledBatchAfterWatermarkLikeRust(t *testing.
 		for index := range routes {
 			routes[index] = []string{"evidence"}
 		}
-		return GuardianRoutingDecision{Routes: routes}, nil
+		return GuardianRoutingDecision{Routes: guardianRoutesFor(t, batch.Sources, routes...)}, nil
 	}
 	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, decider, GuardianHousekeeperOptions{BatchSink: sink})
 	if err != nil {
@@ -99,7 +99,7 @@ func TestGuardianRootWorkerAbandonsFailedBatchLikeRust(t *testing.T) {
 	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
 	sink := &guardianBatchSinkRecorder{}
 	failure := errors.New("routing answer rejected")
-	decider := func(context.Context, GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+	decider := func(_ context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error) {
 		return GuardianRoutingDecision{}, failure
 	}
 	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, decider, GuardianHousekeeperOptions{BatchSink: sink})

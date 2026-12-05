@@ -261,7 +261,7 @@ func TestGuardianRootWorkerRoutesCapturesLikeRust(t *testing.T) {
 		for index := range routes {
 			routes[index] = []string{"evidence"}
 		}
-		return GuardianRoutingDecision{Routes: routes}, nil
+		return GuardianRoutingDecision{Routes: guardianRoutesFor(t, batch.Sources, routes...)}, nil
 	}
 	housekeeper, err := NewGuardianHousekeeper(board, root, delivery, decider)
 	if err != nil {

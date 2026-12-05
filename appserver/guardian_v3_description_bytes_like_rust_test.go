@@ -59,7 +59,7 @@ func TestHousekeeperRecordsGeneratedDescriptionBytesLikeRust(t *testing.T) {
 
 	// The repeated channel and the padded description would lose their
 	// generated sizes to deduplication and trimming.
-	answer := `{"routes":[["calendar"]],"descriptions":[` +
+	answer := `{"routes":[{"id":1,"channels":["calendar"]}],"descriptions":[` +
 		`{"channel":"calendar","description":"spaced calendar digest"},` +
 		`{"channel":"calendar","description":"duplicate calendar digest"},` +
 		`{"channel":" mail ","description":"  padded mail digest  "}]}`
@@ -103,7 +103,7 @@ func TestHousekeeperRecordsGeneratedDescriptionBytesLikeRust(t *testing.T) {
 // TestRoutingDecisionKeepsParsingWithoutDescriptionObserverLikeRust keeps the
 // plain parser working when no host measures descriptions.
 func TestRoutingDecisionKeepsParsingWithoutDescriptionObserverLikeRust(t *testing.T) {
-	decision, err := ParseGuardianRoutingDecision(`{"routes":[["calendar"]],"descriptions":[{"channel":"calendar","description":"digest"}]}`)
+	decision, err := ParseGuardianRoutingDecision(`{"routes":[{"id":1,"channels":["calendar"]}],"descriptions":[{"channel":"calendar","description":"digest"}]}`)
 	if err != nil {
 		t.Fatalf("ParseGuardianRoutingDecision() error = %v", err)
 	}

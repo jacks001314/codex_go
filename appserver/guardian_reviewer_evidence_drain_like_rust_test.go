@@ -43,9 +43,9 @@ func TestGuardianV3ReviewerEvidenceDrainsLiveInboxLikeRust(t *testing.T) {
 		}, nil
 	}
 	decider := func(_ context.Context, batch agentboard.GuardianRoutingBatch) (agentboard.GuardianRoutingDecision, error) {
-		routes := make([][]string, len(batch.Sources))
-		for index := range routes {
-			routes[index] = []string{"release"}
+		routes := make([]agentboard.GuardianRoute, len(batch.Sources))
+		for index, source := range batch.Sources {
+			routes[index] = agentboard.GuardianRoute{ID: source.ID.Ordinal, Channels: []string{"release"}}
 		}
 		return agentboard.GuardianRoutingDecision{
 			Routes:       routes,

@@ -21,7 +21,7 @@ func guardianBatchLimitFixture(t *testing.T, options GuardianHousekeeperOptions,
 		for index := range routes {
 			routes[index] = []string{"existing"}
 		}
-		return GuardianRoutingDecision{Routes: routes}, nil
+		return GuardianRoutingDecision{Routes: guardianRoutesFor(t, batch.Sources, routes...)}, nil
 	}
 	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, decide, options)
 	if err != nil {

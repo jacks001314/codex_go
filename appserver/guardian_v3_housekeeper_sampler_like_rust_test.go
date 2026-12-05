@@ -77,7 +77,7 @@ func newGuardianSamplerForTest(recorder *guardianSamplerRecorder, options Guardi
 // carries the previous input and reply; the tool-free instructions never enter
 // the history.
 func TestGuardianV3SamplerRetainsCommittedBatchesLikeRust(t *testing.T) {
-	recorder := &guardianSamplerRecorder{answers: []string{`{"routes":[["ops"]]}`, `{"routes":[["ops"]]}`}}
+	recorder := &guardianSamplerRecorder{answers: []string{`{"routes":[{"id":1,"channels":["ops"]}]}`, `{"routes":[{"id":1,"channels":["ops"]}]}`}}
 	sampler, resolved := newGuardianSamplerForTest(recorder, GuardianV3HousekeeperSamplerOptions{InputLimit: 100000})
 	ctx := context.Background()
 
@@ -146,7 +146,7 @@ func TestGuardianV3SamplerDropsFailedBatchLikeRust(t *testing.T) {
 func TestGuardianV3SamplerEvictsWholeBatchesLikeRust(t *testing.T) {
 	instructions := "instructions"
 	inputOne := `{"batch":1}`
-	answer := `{"routes":[["ops"]]}`
+	answer := `{"routes":[{"id":1,"channels":["ops"]}]}`
 	fixedTokens := utils.ApproxTokenCount(instructions)
 	inputTokens := utils.ApproxTokenCount(inputOne)
 	retainedAfterFirst := inputTokens + utils.ApproxTokenCount(answer)

@@ -50,7 +50,7 @@ func TestGuardianV3HostFollowsThreadLifecycleLikeRust(t *testing.T) {
 	sampled := make(chan agentboard.GuardianRoutingBatch, 4)
 	router.guardianV3Sampler = func(_ context.Context, instructions string, input string) (string, error) {
 		sampled <- agentboard.GuardianRoutingBatch{Sources: []agentboard.GuardianRoutingSource{{ID: agentboard.GuardianEvidenceID{Ordinal: 1}, Text: input}}}
-		return `{"routes":[["release"]],"descriptions":[{"channel":"release","description":"Shipping"}]}`, nil
+		return `{"routes":[{"id":1,"channels":["release"]}],"descriptions":[{"channel":"release","description":"Shipping"}]}`, nil
 	}
 
 	rootRecord, err := store.Read(root, true, false)
