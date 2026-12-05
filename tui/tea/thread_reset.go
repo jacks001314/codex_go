@@ -15,6 +15,9 @@ func (m *Model) resetThreadScopedState() {
 	if m == nil {
 		return
 	}
+	// Rust #65785: the replaced widget returns the selected view to its
+	// pending state; switchThreadID binds the next server thread afterwards.
+	m.bindThreadView("")
 	m.resetAutomaticThreadTitle()
 	// Rust #59319: terminal tracking and any in-flight restore belong to the
 	// thread being left.
@@ -108,11 +111,6 @@ func (m *Model) resetThreadScopedState() {
 	m.warningDisplay.ResetForTranscript()
 	m.warningsView = nil
 	m.warningsFlash = ""
-	// Rust history_ui clears the active skill-load diagnostics with the
-	// thread-scoped history.
-	if m.skillLoadWarnings != nil {
-		m.skillLoadWarnings.Clear()
-	}
 	m.clearCompactionActivity()
 	m.toolRequestRuntime = chatwidget.ToolRequestRuntimeState{}
 	m.resetReviewModeState()
@@ -123,14 +121,9 @@ func (m *Model) resetThreadScopedState() {
 	// restores them unless a completion receipt already acknowledged them.
 	m.stashPendingSteers()
 	m.stashQueuedThreadInput()
-	m.mainFind = mainTranscriptFind{}
-	m.activityFocus = transcriptActivityFocus{}
-	m.activityFollow = true
-	m.transcriptSelection.clear()
-	m.transcriptSelectionRegion = transcriptMouseSelectionRegion{}
-	m.transcriptUnseenActivity = false
-	m.transcriptHistoryPartial = false
-	m.transcriptSeenRevisionSet = false
+	// Rust history_ui clears the active skill-load diagnostics with the
+	// thread-scoped history; the view owns that state now (Rust #65785).
+	m.ThreadViews.resetSelectedPresentation()
 	// The transcript overlay is a snapshot of the previous thread; leaving it
 	// open would keep stale content on screen (Rust clears the overlay too).
 	if m.overlay != nil || m.overlayAltScreen {

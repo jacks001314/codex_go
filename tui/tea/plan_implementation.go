@@ -77,6 +77,7 @@ func (m *Model) applyFreshPlanPrepared(message FreshPlanPreparedMsg) bubbletea.C
 	}
 	m.startFreshNamedSession("", "")
 	m.State.SetThreadID(threadID)
+	m.bindThreadView(threadID)
 	m.State.PlanMode = false
 	m.notice = ""
 	return m.submitRequest(message.Request, false)

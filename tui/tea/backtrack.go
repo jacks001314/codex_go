@@ -509,7 +509,16 @@ func (m *Model) resetBacktrackState() {
 
 // currentThreadID returns the active thread id, tolerating a nil state.
 func (m *Model) currentThreadID() string {
-	if m == nil || m.State == nil {
+	if m == nil {
+		return ""
+	}
+	// Rust #65785: the selected view's backend-qualified key is the source of
+	// truth. A view that has not been bound yet (tests, embedders that set the
+	// state directly) falls back to the state's thread id.
+	if key, ok := m.ThreadViews.currentKey(); ok {
+		return key.threadID
+	}
+	if m.State == nil {
 		return ""
 	}
 	return strings.TrimSpace(m.State.ThreadID)

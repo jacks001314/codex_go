@@ -36,21 +36,10 @@ func (m *Model) transcriptWheelRows(msg mousemsg.MouseMsg) (int, bool) {
 // Rust #50209 pauses following the latest output only when a whole row moves, so
 // the follow flag is derived from the viewport after (not before) the move.
 func (m *Model) scrollTranscriptRows(rows int) {
-	if m == nil || rows == 0 {
+	if m == nil {
 		return
 	}
-	// Rust #58281: a manual scroll cancels the pending follow that an inline
-	// expansion during an approval prompt would otherwise restore.
-	m.resumeFollowAfterApproval = ""
-	if rows < 0 {
-		m.transcript.ScrollUp(-rows)
-	} else {
-		m.transcript.ScrollDown(rows)
-	}
-	m.activityFollow = m.transcript.AtBottom()
-	if m.activityFollow {
-		m.transcriptUnseenActivity = false
-	}
+	m.ThreadViews.scrollTranscript(rows)
 }
 
 // setMouseScrollSpeed applies a resolved `tui.mouse_scroll_speed` to the live

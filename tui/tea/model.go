@@ -2011,6 +2011,12 @@ type Options struct {
 }
 
 type Model struct {
+	// ThreadViews groups the selected conversation's widget presentation:
+	// transcript viewport/scrollback, follow/selection state, backtrack state,
+	// recap accounting, and skill warnings share one lifetime with its retained
+	// history (Rust #65785). Embedding keeps the existing promoted field names.
+	ThreadViews
+
 	State *codextui.State
 
 	// backendID is the logical backend every session selection is stamped
@@ -2059,9 +2065,9 @@ type Model struct {
 	Styles styles.Styles
 
 	// Sub-components (new architecture — being incrementally adopted).
-	Transcript TranscriptComponent
-	Composer   ComposerComponent
-	StatusBar  StatusBarComponent
+	// Transcript is promoted from ThreadViews above.
+	Composer  ComposerComponent
+	StatusBar StatusBarComponent
 
 	// VoiceConversation is the local voice session state owned by this model.
 	VoiceConversation chatwidget.VoiceConversationState
@@ -2146,8 +2152,7 @@ type Model struct {
 	// Overlay stack (new architecture)
 	overlays *overlay.Overlay
 
-	transcript transcriptViewport
-	composer   textarea.Model
+	composer textarea.Model
 	// composerScroll/composerManual track owned-screen wheel browsing without
 	// moving the caret (Rust #50109). composerTopRow is the zero-based screen
 	// row where the composer section starts, and composerRows includes its
@@ -2197,45 +2202,9 @@ type Model struct {
 	// renderedSelection owns mouse selection over painted status/footer rows
 	// (Rust #52270); transcript selection stays terminal-owned.
 	renderedSelection renderedSelectionState
-	// transcriptSelection owns mouse selection over the fullscreen transcript.
-	// The owned screen captures the mouse, so the terminal cannot provide its
-	// native drag selection in the conversation area.
-	transcriptSelection       transcriptMouseSelection
-	transcriptSelectionRegion transcriptMouseSelectionRegion
-	// pinnedPrompt is the clickable header for a scrolled-away user prompt
-	// (Rust #52778).
-	pinnedPrompt pinnedPromptState
 	// composerPrefix holds the leading `!`/`/` marker that is rendered as the
 	// prompt instead of living in the editable text (#54742).
 	composerPrefix composerPrefix
-	activityFollow bool
-	// transcriptUnseenActivity mirrors Rust's `TranscriptView::unseen_activity`:
-	// output arrived while the reader was paused away from the tail and stays
-	// flagged until the transcript returns to the latest row.
-	transcriptUnseenActivity bool
-	// transcriptSeenRevision is the message revision that produced the frame the
-	// reader is paused on; a newer revision marks unseen activity (Rust
-	// TranscriptView::sync_history_tail only reacts to a changed final cell).
-	transcriptSeenRevision    uint64
-	transcriptSeenRevisionSet bool
-	// transcriptHistoryPartial mirrors Rust's `TranscriptHistoryState::Partial`:
-	// the loaded snapshot is the newest page and older messages were not loaded.
-	transcriptHistoryPartial bool
-	// olderHistoryCursor points at the page before the loaded window; empty
-	// means nothing older exists (Rust TranscriptHistoryState cursor).
-	olderHistoryCursor string
-	// olderHistoryLoading guards one in-flight older-history fetch.
-	olderHistoryLoading bool
-	// loadOlderHistory fetches the page before olderHistoryCursor.
-	loadOlderHistory OlderHistoryLoadFunc
-	// followControlRow/Column/Width locate the painted return-to-latest control
-	// in the composer gap so a click can jump back to the tail (Rust
-	// transcript_view::follow_control). followControlRow is -1 when hidden.
-	followControlRow     int
-	followControlColumn  int
-	followControlWidth   int
-	followControlHover   bool
-	followControlPressed bool
 	// windowsKeySequence buffers the seven-key Shift+Enter sequence emitted by
 	// Windows Terminal before deciding whether to replay it or insert a newline.
 	windowsKeySequence           []keymsg.KeyMsg
@@ -2251,21 +2220,9 @@ type Model struct {
 	// keyUpdate is true while the message being handled is a key press, so view
 	// transitions can tell key activations from mouse or async ones.
 	keyUpdate bool
-	// mouseScroll is the live `tui.mouse_scroll_speed` accumulator for the main
-	// transcript viewport (Rust #50209 `TranscriptView::pending_mouse_scroll`).
-	mouseScroll codextui.MouseScrollAccumulator
 	// mouseScrollSpeed seeds transcript overlays created later; it always holds
 	// the resolved (default-or-configured) multiplier.
 	mouseScrollSpeed float64
-	// transcriptContentTopRow is the painted screen row of the transcript
-	// viewport's first content line. Mouse hit-testing converts a click into a
-	// content row from it (Rust TranscriptView::area).
-	transcriptContentTopRow int
-	// transcriptMessageRanges records each message's painted content range from
-	// the latest layout pass.
-	transcriptMessageRanges [][2]int
-	// transcriptDisclosureHits maps content rows to painted activity controls.
-	transcriptDisclosureHits map[int]transcriptDisclosureHit
 	// mouseCapturePolicy is the requested terminal mouse policy for the active
 	// surface (Rust #57284 MouseCapture).
 	mouseCapturePolicy mouseCapturePolicy
@@ -2274,17 +2231,6 @@ type Model struct {
 	mouseCaptureActive bool
 	// overlayMouseCapture is the policy an open overlay requests.
 	overlayMouseCapture mouseCapturePolicy
-	// selectCopyClose records a copy-and-follow selection waiting for the
-	// clipboard write to confirm before the overlay closes (Rust
-	// pending_follow_close).
-	selectCopyClose bool
-	// selectCopyExitKey is the key that started a copy-and-follow so its held
-	// repeats can be consumed after the write confirms.
-	selectCopyExitKey string
-	// selectExitGuardSpec/Until consume held repeats of the key that left
-	// transcript selection so they cannot submit the composer draft (#57224).
-	selectExitGuardSpec  string
-	selectExitGuardUntil time.Time
 	// threadTransitionGuardUntil consumes Enter/Escape buffered across a prompt
 	// rewind or a locked/agents-overview fork (Rust #63193 typeahead drain).
 	threadTransitionGuardUntil time.Time
@@ -2479,7 +2425,6 @@ type Model struct {
 	agentsOverviewUsagePendingThread  string
 	agentsOverviewUsagePendingRequest uint64
 	agentsOverviewUsageNextRequest    uint64
-	transcriptMessages                transcriptMessageCache
 	overlayMessages                   transcriptMessageCache
 	// transcriptImages draws bounded Kitty/Sixel previews for local image
 	// artifacts in the owned fullscreen transcript (Rust #54216).
@@ -2494,27 +2439,6 @@ type Model struct {
 	// transcriptImageFrameRows is the row count of the last composed View. The
 	// graphics writer anchors it to the bottom of the inline terminal.
 	transcriptImageFrameRows int
-	// mainFind is the owned transcript's in-place Find state (Rust #50045).
-	// The pager overlay keeps its own find state in chatwidget.TranscriptOverlay.
-	mainFind mainTranscriptFind
-	// activityFocus is the owned transcript's activity-group disclosure state
-	// (Rust #46734). Expanded identities persist after focus is cleared.
-	activityFocus transcriptActivityFocus
-	// resumeFollowAfterApproval records the patch-approval prompt that paused
-	// following because the reader expanded transcript details while it was
-	// open; ending or advancing that approval resumes the latest output
-	// (Rust #58281 resume_after_approval).
-	resumeFollowAfterApproval string
-	lastTranscriptContent     string
-	// lastTranscriptContentDirty defers joining the painted rows into one
-	// string. Streaming updates the rows every frame but rarely needs the whole
-	// transcript text (Rust keeps per-cell layouts and paints visible rows).
-	lastTranscriptContentDirty        bool
-	lastTranscriptLayoutGeneration    uint64
-	lastTranscriptLayoutGenerationSet bool
-	lastTranscriptExtraKey            string
-	lastTranscriptExtraKeySet         bool
-	lastTranscriptHeight              int
 
 	width       int
 	height      int
@@ -2557,16 +2481,6 @@ type Model struct {
 	quickDialWriteDelete bool
 	quickDialPending     *config.TUIPreset
 	quickDialPrefills    map[string]config.TUIPreset
-	// backtrack tracks the Esc-to-edit-prompt state machine (Rust
-	// app_backtrack::BacktrackState) and escBacktrackHint advertises the second
-	// Esc in the composer footer once it is primed.
-	backtrack tuiapp.BacktrackState
-	// browsingDetails is the compact/detailed presentation used while the
-	// Escape prompt browser is active (Rust #46739). browsingOrigin restores
-	// the pre-browse transcript position and presentation on cancel.
-	browsingDetails  bool
-	browsingOrigin   *transcriptBrowsingOrigin
-	escBacktrackHint bool
 	// shortcutOverlay mirrors Rust FooterMode::ShortcutOverlay: pressing `?`
 	// on an empty composer swaps the passive hint row for the shortcut
 	// reference until the next key.
@@ -2676,22 +2590,17 @@ type Model struct {
 	// item, which is what makes it eligible for a completion tip. The TUI's item
 	// events do not carry a turn id, so the flag pairs the item with the turn
 	// boundary the id-keyed cadence checks.
-	turnFinalAnswerSeen bool
-	// skillLoadWarnings tracks the active invalid-SKILL.md diagnostics (Rust
-	// App::skill_load_warnings) and skillLoadWarningsComplete closes the startup
-	// window for them once the initial skills list has been handled.
-	skillLoadWarnings         *chatwidget.SkillLoadWarningState
-	skillLoadWarningsComplete bool
-	initialMessages           <-chan bubbletea.Msg
-	notice                    string
-	retryActivityMessage      string
-	retryActivityActive       bool
-	compactionActive          bool
-	compactionID              string
-	compactionStartedAt       time.Time
-	bottom                    []string
-	attachments               []bottompane.ComposerAttachment
-	composerMentionBindings   []string
+	turnFinalAnswerSeen     bool
+	initialMessages         <-chan bubbletea.Msg
+	notice                  string
+	retryActivityMessage    string
+	retryActivityActive     bool
+	compactionActive        bool
+	compactionID            string
+	compactionStartedAt     time.Time
+	bottom                  []string
+	attachments             []bottompane.ComposerAttachment
+	composerMentionBindings []string
 	// composerElements tracks the composer's structured text elements (byte
 	// ranges plus placeholders) so mentions reach the turn input as
 	// text_elements (Rust textarea::text_elements).
@@ -3177,7 +3086,6 @@ type Model struct {
 	onExportTranscript       TranscriptExportFunc
 	onGenerateRecap          RecapGenerateFunc
 	onSuggestThreadName      RecapGenerateFunc
-	recapInFlight            bool
 	onUpdateDaybreak         DaybreakUpdateFunc
 	onLoadTranscriptPreview  TranscriptPreviewFunc
 	onReadSessionTranscript  SessionTranscriptFunc
@@ -3196,10 +3104,7 @@ type Model struct {
 	dynamicToolThreads map[string]bool
 	// dynamicToolMessageIndex retains each dynamic call's transcript row so a
 	// completion updates the original position instead of appending out of order.
-	dynamicToolMessageIndex map[string]int
-	// recap tracks the automatic recap deadline and turn accounting (Rust
-	// RecapState).
-	recap                       tuiapp.RecapState
+	dynamicToolMessageIndex     map[string]int
 	disableAutoRecap            bool
 	promptSuggestionsEnabled    bool
 	promptSuggestion            *promptSuggestionState
@@ -3208,10 +3113,7 @@ type Model struct {
 	composerPlaceholder         string
 	// showRawReasoning selects the raw chain-of-thought variant of a reasoning
 	// block (Rust config show_raw_agent_reasoning, RawReasoningVisibility).
-	showRawReasoning bool
-	// recapLoadingIndex is the transcript message index of the transient recap
-	// loading row, or -1 when none is shown.
-	recapLoadingIndex             int
+	showRawReasoning              bool
 	onReadTokenActivity           TokenActivityReaderFunc
 	onReadPlanHistory             func() (*analytics.Report, error)
 	planHistoryEnabled            bool
@@ -4034,6 +3936,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 	}
 
 	model := &Model{
+		ThreadViews:                  newThreadViews(options.BackendID, transcript, options.MouseScrollSpeed, options.LoadOlderHistory),
 		State:                        state,
 		backendID:                    options.BackendID,
 		cloudBackends:                initialCloudBackends(options),
@@ -4045,7 +3948,6 @@ func NewModel(state *codextui.State, options Options) *Model {
 		terminalSizeSettleDelay:      options.TerminalSizeSettleDelay,
 		terminalSizeRecorder:         options.OnTerminalSizeObservation,
 		Styles:                       applyThemeAccent(resolveStyles(options.TUIThemeStyles), options.TUITheme),
-		Transcript:                   newThreadView(),
 		Composer:                     newComposerComponent(options.Placeholder),
 		StatusBar:                    newStatusBarComponent(),
 		legacyVimEscapeRecovery:      legacyVimEscapeRecoverySupported(),
@@ -4055,12 +3957,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		resumeCWD:                    normalizeResumeCWD(options.ResumeCWD),
 		remoteCWDOverride:            strings.TrimSpace(options.RemoteCWDOverride),
 		explicitCWDOverride:          strings.TrimSpace(options.ExplicitCWDOverride),
-		transcript:                   transcript,
-		activityFollow:               true,
-		followControlRow:             -1,
-		mouseScroll:                  codextui.NewMouseScrollAccumulator(options.MouseScrollSpeed),
 		mouseScrollSpeed:             codextui.NormalizeMouseScrollSpeed(options.MouseScrollSpeed),
-		skillLoadWarnings:            chatwidget.NewSkillLoadWarningState(),
 		composer:                     composer,
 		noAltScreen:                  options.NoAltScreen,
 		ownedScreen:                  options.usesOwnedScreen(),
@@ -4189,7 +4086,6 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onSwitchBackendSession:             options.OnSwitchBackendSession,
 		onContinueSafetyRecourse:           options.OnContinueSafetyRecourse,
 		onPromptEdit:                       options.OnPromptEdit,
-		backtrack:                          tuiapp.BacktrackState{NthUserMessage: tuiapp.BacktrackNoSelection},
 		onRenameThread:                     options.OnRenameThread,
 		onLogout:                           options.OnLogout,
 		onReadAgents:                       options.OnReadAgents,
@@ -4219,14 +4115,12 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onUpdateDaybreak:                   options.OnUpdateDaybreak,
 		onLoadTranscriptPreview:            options.OnLoadTranscriptPreview,
 		onReadSessionTranscript:            options.OnReadSessionTranscript,
-		loadOlderHistory:                   options.LoadOlderHistory,
 		onAcknowledgeSessionRead:           options.OnAcknowledgeSessionRead,
 		onListSessionPickerItems:           options.OnListSessionPickerItems,
 		disableAutoRecap:                   options.AutoRecap != nil && !*options.AutoRecap,
 		promptSuggestionsEnabled:           options.PromptSuggestions != nil && *options.PromptSuggestions,
 		composerPlaceholder:                firstNonEmpty(options.Placeholder, "Ask Codex to do anything"),
 		showRawReasoning:                   options.ShowRawReasoning,
-		recapLoadingIndex:                  -1,
 		onReadTokenActivity:                options.OnReadTokenActivity,
 		onReadPlanHistory:                  options.OnReadPlanHistory,
 		planHistoryEnabled:                 options.PlanHistoryEnabled,
@@ -8714,6 +8608,9 @@ func (m *Model) switchThreadID(threadID string) {
 	previousThreadID := strings.TrimSpace(m.State.ThreadID)
 	m.stashQueuedThreadInput()
 	m.State.SetThreadID(threadID)
+	// Rust #65785: binding updates the view's backend-qualified key without
+	// replacing the widget, draft, or history it already holds.
+	m.bindThreadView(threadID)
 	// Rust StatuslineMetrics::begin_visit: attaching a different thread is a new
 	// visit, so the once-per-visit first-prompt counter is re-armed.
 	if threadID != "" && threadID != previousThreadID {
@@ -9475,7 +9372,11 @@ func (m *Model) clearCurrentThreadAfterFailure(message string) {
 	if m == nil || m.State == nil {
 		return
 	}
+	before := strings.TrimSpace(m.State.ThreadID)
 	m.Transcript.clearCurrentThreadAfterFailure(m.State, message)
+	if before != "" && strings.TrimSpace(m.State.ThreadID) == "" {
+		m.bindThreadView("")
+	}
 }
 
 func (m *Model) addErrorHistoryMessage(message string) {
@@ -9499,9 +9400,7 @@ func (m *Model) jumpTranscriptToLatest() {
 	if m == nil {
 		return
 	}
-	m.activityFollow = true
-	m.transcriptUnseenActivity = false
-	m.transcript.GotoBottom()
+	m.ThreadViews.jumpToLatest()
 }
 
 func (m *Model) addInfoHistoryMessage(message string) {

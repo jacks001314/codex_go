@@ -3979,6 +3979,29 @@
    "status": "complete",
    "verifier": "TestExecReviewRejectsOutputSchemaLikeRust;TestExecReviewOutputSchemaHelpWinsLikeRust;TestExecNonReviewOutputSchemaStillAllowedLikeRust;TestParseExecReviewOutputSchemaPositionsLikeRust;TestParseExecOutputSchemaRejectsEmptyValueLikeClap;TestExecHelpDocumentsOutputSchemaReviewRestrictionLikeRust;TestExecOutputSchemaCompletionDocumentsReviewRestrictionLikeRust"
   }
+,
+  {
+   "id": "thread-views-presentation-state",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/thread_views.rs",
+    "tui/src/app.rs",
+    "tui/src/app/session_lifecycle.rs",
+    "tui/src/app/event_dispatch.rs",
+    "tui/src/app/agents_overview_actions.rs"
+   ],
+   "goPaths": [
+    "tui/tea/thread_views.go",
+    "tui/tea/model.go",
+    "tui/tea/backtrack.go",
+    "tui/tea/mouse_scroll.go",
+    "tui/tea/thread_reset.go",
+    "tui/tea/thread_views_like_rust_test.go"
+   ],
+   "phase": "P2",
+   "status": "complete",
+   "verifier": "TestThreadViewsPendingBindingPreservesWidgetDraftAndHistoryLikeRust;TestThreadViewsBackendQualifiedKeyUsesRecordedOwnerLikeRust;TestThreadViewsCurrentThreadIDDerivesFromBoundKeyLikeRust;TestThreadViewsSwitchBindsServerThreadWithoutReplacingViewLikeRust;TestThreadViewsResetReturnsPendingAndClearsPresentationLikeRust"
+  }
 
  ]
 }

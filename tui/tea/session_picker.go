@@ -837,6 +837,7 @@ func (m *Model) applySessionSelection(selection codextui.SessionSelection) (*Pic
 		if m.State.ThreadID == threadID {
 			m.invalidateAppsScope()
 			m.State.ResetThread()
+			m.bindThreadView("")
 		}
 		return decision, "Deleted session " + threadID, true
 	default:
