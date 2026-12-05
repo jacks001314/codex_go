@@ -104,7 +104,11 @@ func BuildHostSkillsPromptContext(options *HostSkillsPromptOptions) (*HostSkills
 	params := &turn.TurnStartParams{Prompt: options.Prompt, Input: append([]turn.TurnUserInput(nil), options.Inputs...), CWD: options.CWD}
 
 	if options.Config == nil || options.Config.IncludeSkillInstructions() {
-		omitDescriptions := options.Config != nil && features.Enabled(options.Config.FeatureSettings(), "omit_skill_descriptions")
+		var featureSettings map[string]bool
+		if options.Config != nil {
+			featureSettings = options.Config.FeatureSettings()
+		}
+		omitDescriptions := features.Enabled(featureSettings, "omit_skill_descriptions")
 		available := promptctx.RenderAvailableSkillsWithOptions(metadata, promptctx.AvailableSkillsRenderOptions{
 			Budget:                   skillMetadataBudgetForConfig(options.Config, options.ContextWindow),
 			IncludeUsageInstructions: true,

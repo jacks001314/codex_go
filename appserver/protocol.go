@@ -1706,6 +1706,9 @@ func decodeServiceTierPresence(data []byte) (*string, bool, error) {
 }
 
 type ThreadStartParams struct {
+	// UseSearchMcp selects MCP search (true) or native web search (false) for
+	// this thread and its children. Omitted keeps the existing routing.
+	UseSearchMcp               *bool          `json:"useSearchMcp,omitempty"`
 	CWD                        string         `json:"cwd,omitempty"`
 	Prompt                     string         `json:"prompt,omitempty"`
 	Model                      string         `json:"model,omitempty"`
@@ -2026,6 +2029,9 @@ func (r *ThreadStartResponse) MarshalJSON() ([]byte, error) {
 }
 
 type ThreadResumeParams struct {
+	// UseSearchMcp selects MCP search (true) or native web search (false) for
+	// the resumed thread. Omitted keeps the thread's existing routing.
+	UseSearchMcp          *bool                     `json:"useSearchMcp,omitempty"`
 	ThreadID              string                    `json:"threadId"`
 	History               []ThreadResumeHistoryItem `json:"history,omitempty"`
 	HistorySet            bool                      `json:"-"`
@@ -2312,6 +2318,9 @@ func redactMCPThreadItem(item ThreadItem) ThreadItem {
 }
 
 type ThreadForkParams struct {
+	// UseSearchMcp selects MCP search (true) or native web search (false) for
+	// the fork. Omitted inherits the source thread's routing.
+	UseSearchMcp          *bool            `json:"useSearchMcp,omitempty"`
 	ThreadID              string           `json:"threadId"`
 	Path                  *string          `json:"path,omitempty"`
 	ParentItemID          *string          `json:"parentItemId,omitempty"`
@@ -2437,7 +2446,8 @@ func (p *ThreadForkParams) predictionModeHasConfigOverrides() bool {
 			break
 		}
 	}
-	return p.Model != nil ||
+	return p.UseSearchMcp != nil ||
+		p.Model != nil ||
 		p.ModelProvider != nil ||
 		p.ServiceTier != nil || p.ServiceTierSet ||
 		p.CWD != nil ||

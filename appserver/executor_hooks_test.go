@@ -180,7 +180,7 @@ func TestExecutorCleanupExecutionCarriesRoutingAndExpandsInputLikeRust(t *testin
 	executeExecutorCleanupTargets(context.Background(), executor, targets, HookEventStop, map[string]any{
 		"turn_id":         "turn-1",
 		"hook_event_name": "Stop",
-	})
+	}, "")
 	if !executor.called {
 		t.Fatal("cleanup target was not executed")
 	}

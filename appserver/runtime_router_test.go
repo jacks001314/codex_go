@@ -15410,6 +15410,8 @@ func TestRuntimeRouterTurnStartInjectsAvailableSkills(t *testing.T) {
 	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
 		CWD:    t.TempDir(),
 		Prompt: "hello skills",
+		// This test pins catalog contents, not the default omission policy.
+		Config: map[string]any{"features": map[string]any{"omit_skill_descriptions": false}},
 	}))
 	if threadStart.Error != nil {
 		t.Fatalf("thread start error: %+v", threadStart.Error)
@@ -15550,7 +15552,10 @@ func TestRuntimeRouterExplicitSkillInstructionsPersistForNextTurnLikeRust(t *tes
 	})
 	router.SetNotificationSink(sink)
 
-	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{CWD: t.TempDir()}))
+	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
+		CWD:    t.TempDir(),
+		Config: map[string]any{"features": map[string]any{"omit_skill_descriptions": false}},
+	}))
 	if threadStart.Error != nil {
 		t.Fatalf("thread start error: %+v", threadStart.Error)
 	}
@@ -15825,7 +15830,9 @@ func TestRuntimeRouterSkillsContextIncludesCWDRepoSkills(t *testing.T) {
 	}
 
 	router := NewRuntimeRouter(RuntimeServices{Skills: NewSkillsService(nil)})
-	instructions, _, _, err := router.instructionsWithSkillsContext("thread-skills", &config.Config{Values: map[string]any{}}, &turn.TurnStartParams{CWD: cwd}, "base")
+	instructions, _, _, err := router.instructionsWithSkillsContext("thread-skills", &config.Config{Values: map[string]any{
+		"features": map[string]any{"omit_skill_descriptions": false},
+	}}, &turn.TurnStartParams{CWD: cwd}, "base")
 	if err != nil {
 		t.Fatalf("instructionsWithSkillsContext() error = %v", err)
 	}
@@ -16861,7 +16868,9 @@ func TestRuntimeRouterCustomSkillProviderCatalogReadAndWarningLikeRust(t *testin
 			t.Errorf("Resolve() error = %v", err)
 		}
 	}))
-	instructions, items, _, err := router.instructionsWithSkillsContextForTurn(context.Background(), "thread-custom", "turn-custom", &config.Config{Values: map[string]any{}}, &turn.TurnStartParams{
+	instructions, items, _, err := router.instructionsWithSkillsContextForTurn(context.Background(), "thread-custom", "turn-custom", &config.Config{Values: map[string]any{
+		"features": map[string]any{"omit_skill_descriptions": false},
+	}}, &turn.TurnStartParams{
 		CWD:        t.TempDir(),
 		Originator: "codex_cli_rs",
 		Input: []turn.TurnUserInput{{
@@ -16953,7 +16962,8 @@ func TestRuntimeRouterTurnStartUsesSelectedCapabilitySkillRoots(t *testing.T) {
 	router.SetNotificationSink(sink)
 
 	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
-		CWD: t.TempDir(),
+		CWD:    t.TempDir(),
+		Config: map[string]any{"features": map[string]any{"omit_skill_descriptions": false}},
 		SelectedCapabilityRoots: []SelectedCapabilityRoot{{
 			ID: "cap-root",
 			Location: CapabilityRootLocation{
@@ -17086,7 +17096,8 @@ func TestRuntimeRouterSelectedExecutorCatalogReusesThreadCacheLikeRust(t *testin
 	})
 	router.SetNotificationSink(sink)
 	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
-		CWD: t.TempDir(),
+		CWD:    t.TempDir(),
+		Config: map[string]any{"features": map[string]any{"omit_skill_descriptions": false}},
 		SelectedCapabilityRoots: []SelectedCapabilityRoot{{
 			ID:       "stable-root",
 			Location: CapabilityRootLocation{Type: CapabilityRootLocationEnvironment, EnvironmentID: "local", Path: capabilityRoot},
@@ -17423,7 +17434,8 @@ policy:
 	router.SetNotificationSink(sink)
 
 	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
-		CWD: t.TempDir(),
+		CWD:    t.TempDir(),
+		Config: map[string]any{"features": map[string]any{"omit_skill_descriptions": false}},
 		SelectedCapabilityRoots: []SelectedCapabilityRoot{{
 			ID: "remote-cap-root",
 			Location: CapabilityRootLocation{

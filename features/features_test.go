@@ -638,3 +638,28 @@ func TestUnifiedImageBudgetIsStableAndOnByDefaultLikeRust(t *testing.T) {
 		t.Fatalf("ResolveSettings(%s=false) = %#v, want explicit false", key, settings)
 	}
 }
+
+// TestDeferredGoalAndSkillCatalogDefaultsLikeRust mirrors Rust #65757 and
+// #65812: both model-facing catalog reductions are stable and on by default,
+// while explicit false values still opt out.
+func TestDeferredGoalAndSkillCatalogDefaultsLikeRust(t *testing.T) {
+	for _, key := range []string{"defer_goal_tools", "omit_skill_descriptions"} {
+		var spec *Spec
+		for index := range Registry {
+			if Registry[index].Key == key {
+				spec = &Registry[index]
+				break
+			}
+		}
+		if spec == nil || spec.Stage != StageStable || !spec.DefaultEnabled {
+			t.Fatalf("%s spec = %#v, want stable and enabled by default", key, spec)
+		}
+		if !Enabled(Defaults(), key) {
+			t.Fatalf("%s is disabled by default", key)
+		}
+		settings, _ := ResolveSettings(map[string]any{key: false})
+		if enabled, ok := settings[key]; !ok || enabled {
+			t.Fatalf("ResolveSettings(%s=false) = %#v, want explicit false", key, settings)
+		}
+	}
+}

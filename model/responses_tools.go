@@ -219,6 +219,9 @@ func isResponsesNamespaceTool(spec *tool.Spec) bool {
 	if spec.Name.Namespace == "collaboration" {
 		return true
 	}
+	if spec.Name.Namespace == tool.GoalNamespace {
+		return true
+	}
 	// Rust registers the multi-agent V1 family as one namespace spec
 	// (core/src/tools/handlers/multi_agents_spec.rs: `ToolSpec::Namespace`
 	// with MULTI_AGENT_V1_NAMESPACE), so the model sees a single

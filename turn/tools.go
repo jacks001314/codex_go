@@ -77,6 +77,9 @@ type ToolRegistryOptions struct {
 	// MCPToolRequestMetaHook is the host-scoped private metadata hook for one
 	// server/tool registration. Nil disables the hook.
 	MCPToolRequestMetaHook *mcp.MCPToolRequestMetaHook
+	// MCPSearch carries the issuing step's Search MCP admission and metadata
+	// policy. Nil preserves the ordinary MCP path.
+	MCPSearch *mcp.SearchMCPOptions
 	// MCPWorkBudgetCheck rechecks the shared rollout budget immediately before
 	// the MCP request is handed to the server (Rust #61578). A denial is
 	// reported to the model as an aborted call; nil disables the check.
@@ -1293,8 +1296,9 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			directAppsToolStart = options.MCPDirectAppsToolStartObserver
 		}
 		executor := mcp.NewToolExecutor(&mcp.ToolExecutorOptions{
-			Service:    options.MCPService,
-			ServerName: info.ServerName,
+			Service:      options.MCPService,
+			ServerName:   info.ServerName,
+			ServerOrigin: info.ServerOrigin,
 			ToolInfo: &mcp.MCPToolInfo{
 				Name:        info.Tool.Name,
 				Title:       info.Tool.Title,
@@ -1323,6 +1327,7 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			TurnRootTurnID:                    options.MCPTurnRootTurnID,
 			AgentMetadataRecipient:            options.MCPAgentMetadataRecipient,
 			ToolRequestMetaHook:               options.MCPToolRequestMetaHook,
+			SearchMCP:                         options.MCPSearch,
 			ToolAdmission:                     admission,
 			DirectAppsToolStartObserver:       directAppsToolStart,
 			ResolvedServer:                    resolvedServer,

@@ -7761,7 +7761,7 @@ func (r *RuntimeRouter) effectiveMCPConfigForThreadResume(response *ThreadResume
 		ServiceTierSet:        params.ServiceTierSet,
 		Personality:           cloneString(params.Personality),
 		PersonalitySet:        params.Personality != nil,
-		Config:                mergeTurnConfigOverrides(threadRecordConfigOverrides(record), params.Config),
+		Config:                threadConfigOverridesWithUseSearchMcp(mergeTurnConfigOverrides(threadRecordConfigOverrides(record), params.Config), params.UseSearchMcp),
 	}
 	applyPersistedPermissionProfileToTurnParams(record, turnParams)
 	providerID := firstNonEmpty(stringPtrValue(params.ModelProvider), response.ModelProvider, record.Metadata.ModelProvider)
@@ -7850,6 +7850,7 @@ func (r *RuntimeRouter) persistThreadResumeConfigSnapshot(threadID string, reque
 		return err
 	}
 	overrides := mergeTurnConfigOverrides(threadRecordConfigOverrides(record), params.Config)
+	overrides = threadConfigOverridesWithUseSearchMcp(overrides, params.UseSearchMcp)
 	if modelID := stringPtrValue(params.Model); modelID != "" {
 		overrides["model"] = modelID
 	}
@@ -7888,7 +7889,7 @@ func threadStartConfigOverrides(params *ThreadStartParams) map[string]any {
 	if params == nil {
 		return nil
 	}
-	return params.Config
+	return threadConfigOverridesWithUseSearchMcp(params.Config, params.UseSearchMcp)
 }
 
 func (r *RuntimeRouter) trustThreadStartProject(cwd string) {
@@ -15714,6 +15715,11 @@ func (r *RuntimeRouter) handleMCPServerToolCall(request *Request) (*mcp.MCPToolC
 	if err := r.ensureDirectInputAllowed(request, params.ThreadID); err != nil {
 		return nil, err
 	}
+	if isSearchWebRunTool(firstNonEmpty(params.Server, params.ServerName), firstNonEmpty(params.Tool, params.ToolName), params.Meta) {
+		if err := r.checkRawSearchWebRun(params.ThreadID); err != nil {
+			return nil, err
+		}
+	}
 	// Rust #61444: a direct caller cannot supply host-owned sandbox, launcher,
 	// or entitlement authority; the MCP runtime resolves it from the thread.
 	params.Direct = true
@@ -20108,7 +20114,6 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		return nil, err
 	}
 	executorSkillProviders := r.executorSkillProviderForThreadSnapshotWithSandbox(threadID, stepCapabilities, executorSandboxContexts)
-	goalToolExecutors := r.goalToolExecutorsForTurn(cfg, threadID, strings.TrimSpace(turnID))
 	if r != nil && r.services.ToolRouter != nil && viewImageOptions != nil {
 		if err := r.services.ToolRouter.RegisterIfAbsent(tool.NewViewImageHandler(*viewImageOptions)); err != nil {
 			return nil, err
@@ -20127,6 +20132,11 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 			catalogModelInfo = r.modelInfoForRuntimeWithConfigAndOriginator(defaultID, cfg, originator)
 		}
 	}
+	goalToolExposure := tool.ExposureModelVisible
+	if goalToolsDeferredForTurn(cfg, catalogModelInfo, params, allowedTools) {
+		goalToolExposure = tool.ExposureDeferredModelOnly
+	}
+	goalToolExecutors := r.goalToolExecutorsForTurnWithExposure(cfg, threadID, strings.TrimSpace(turnID), goalToolExposure)
 	catalogEnablesApplyPatch := catalogModelInfo != nil && strings.TrimSpace(catalogModelInfo.ApplyPatchToolType) != ""
 	if allowedTools == nil && catalogEnablesApplyPatch && r != nil && r.services.ToolRouter != nil && turnToolMode != model.ToolModeCodeModeOnly && turn.SupportsLegacyShellCommand(selectedEnvironmentIDs(params)) && executorSkillProviders == nil && r.services.CloudSkills == nil && !requestUserInputDefaultMode && !waitForEnvironmentEnabled && !enableCurrentTimeTool && !enableSleepTool && !disableUpdatePlan && !disableWaitAgent && webSearchOptions == nil && imageGenerationOptions == nil && len(goalToolExecutors) == 0 && (params == nil || len(params.DynamicTools) == 0) && len(candidates) == 0 && len(mcpTools) == 0 && (params == nil || params.DirectOnlyToolNamespaces == nil) {
 		return r.services.ToolRouter, nil
@@ -20664,6 +20674,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	// plugin registration installed on this thread.
 	options.MCPAgentMetadataRecipient = r.threadAgentMCPMetadataRecipient(threadID)
 	options.MCPToolRequestMetaHook = r.threadMCPToolRequestMetaHook(threadID)
+	options.MCPSearch = r.searchMCPOptionsForTurn(cfg, params)
 	options.MCPWorkBudgetCheck = r.rolloutBudgetCheck(threadID)
 	options.MCPDirectAppsToolStartObserver = r.mcpDirectAppsToolStartObserver(ctx, threadID, strings.TrimSpace(turnID))
 	options.MCPCyberAccessProgram = r.mcpCyberAccessProgramProvider(threadID, strings.TrimSpace(turnID))
@@ -22977,6 +22988,11 @@ func filterCodexAppsRuntimeTools(tools []mcp.RuntimeToolInfo, cfg *config.Config
 		}
 		if !codexAppsToolPolicyAllows(&tool, evaluator) {
 			continue
+		}
+		if isRegisteredSearchWebRunTool(&tool) {
+			if err := checkSearchWebRunPolicy(cfg); err != nil {
+				continue
+			}
 		}
 		filtered = append(filtered, tool)
 	}

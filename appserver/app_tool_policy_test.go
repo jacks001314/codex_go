@@ -141,3 +141,25 @@ func TestFilterCodexAppsRuntimeToolsDestructivePolicyLikeRust(t *testing.T) {
 		t.Fatalf("destructive tool dropped by an enabling policy: %#v", got)
 	}
 }
+
+func TestFilterCodexAppsRuntimeToolsAppliesSearchSelectionLikeRust(t *testing.T) {
+	search := codexAppsTool("search_service.web_run", searchMCPConnectorID, boolPtrAppPolicy(true))
+	search.HostOwnedApps = true
+	for _, testCase := range []struct {
+		name   string
+		values map[string]any
+		want   int
+	}{
+		{name: "unspecified", values: map[string]any{}, want: 1},
+		{name: "managed Search", values: map[string]any{"use_search_mcp": true, "web_search": "live"}, want: 1},
+		{name: "native Search", values: map[string]any{"use_search_mcp": false, "web_search": "live"}},
+		{name: "disabled Search", values: map[string]any{"use_search_mcp": true, "web_search": "disabled"}},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			got := filterCodexAppsRuntimeTools([]mcp.RuntimeToolInfo{search}, &config.Config{Values: testCase.values})
+			if len(got) != testCase.want {
+				t.Fatalf("filtered Search tools = %#v, want %d", got, testCase.want)
+			}
+		})
+	}
+}

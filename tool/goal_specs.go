@@ -1,6 +1,7 @@
 package tool
 
 const (
+	GoalNamespace      = "goals"
 	GoalGetToolName    = "get_goal"
 	GoalCreateToolName = "create_goal"
 	GoalUpdateToolName = "update_goal"
@@ -8,24 +9,35 @@ const (
 
 // GoalGetToolSpec returns the model-visible get_goal tool spec.
 func GoalGetToolSpec() Spec {
+	return goalGetToolSpec(ExposureModelVisible)
+}
+
+func goalGetToolSpec(exposure Exposure) Spec {
 	return Spec{
-		Name:        PlainName(GoalGetToolName),
+		Name:        NamespacedName(GoalNamespace, GoalGetToolName),
 		Description: "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
+		Search:      &SearchInfo{Text: "goal current status budget usage"},
 		InputSchema: map[string]any{
 			"type":                 "object",
 			"properties":           map[string]any{},
 			"additionalProperties": false,
 		},
-		Exposure: ExposureModelVisible,
+		Exposure:             exposure,
+		NamespaceDescription: "Tools in the goals namespace.",
 	}
 }
 
 // GoalCreateToolSpec returns the model-visible create_goal tool spec.
 func GoalCreateToolSpec() Spec {
+	return goalCreateToolSpec(ExposureModelVisible)
+}
+
+func goalCreateToolSpec(exposure Exposure) Spec {
 	return Spec{
-		Name: PlainName(GoalCreateToolName),
+		Name: NamespacedName(GoalNamespace, GoalCreateToolName),
 		Description: `Create a goal only when explicitly requested by the user or system/developer instructions; do not infer goals from ordinary tasks.
 Set token_budget only when an explicit token budget is requested. Fails if an unfinished goal exists; use update_goal only for status.`,
+		Search: &SearchInfo{Text: "goal create objective token budget"},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -41,14 +53,19 @@ Set token_budget only when an explicit token budget is requested. Fails if an un
 			"required":             []string{"objective"},
 			"additionalProperties": false,
 		},
-		Exposure: ExposureModelVisible,
+		Exposure:             exposure,
+		NamespaceDescription: "Tools in the goals namespace.",
 	}
 }
 
 // GoalUpdateToolSpec returns the model-visible update_goal tool spec.
 func GoalUpdateToolSpec() Spec {
+	return goalUpdateToolSpec(ExposureModelVisible)
+}
+
+func goalUpdateToolSpec(exposure Exposure) Spec {
 	return Spec{
-		Name: PlainName(GoalUpdateToolName),
+		Name: NamespacedName(GoalNamespace, GoalUpdateToolName),
 		Description: "Update the existing goal.\n" +
 			"Set status to `paused` only at the user's explicit request to pause this goal, never on your own initiative. Ask if unclear; a later resume revokes that request. Report the returned status and stop goal work. Budget limits take precedence over pausing.\n" +
 			"Set status to `complete` only when the objective has actually been achieved and no required work remains.\n" +
@@ -59,6 +76,7 @@ func GoalUpdateToolSpec() Spec {
 			"Do not mark a goal complete merely because its budget is nearly exhausted or because you are stopping work.\n" +
 			"You cannot use this tool to resume, budget-limit, or usage-limit a goal; those status changes are controlled by the user or system.\n" +
 			"When marking a budgeted goal achieved with status `complete`, report the final token usage from the tool result to the user.",
+		Search: &SearchInfo{Text: "goal update complete blocked paused status"},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -71,6 +89,16 @@ func GoalUpdateToolSpec() Spec {
 			"required":             []string{"status"},
 			"additionalProperties": false,
 		},
-		Exposure: ExposureModelVisible,
+		Exposure:             exposure,
+		NamespaceDescription: "Tools in the goals namespace.",
+	}
+}
+
+// GoalToolSpecs returns all goal tools with the requested model exposure.
+func GoalToolSpecs(exposure Exposure) []Spec {
+	return []Spec{
+		goalGetToolSpec(exposure),
+		goalCreateToolSpec(exposure),
+		goalUpdateToolSpec(exposure),
 	}
 }

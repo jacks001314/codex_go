@@ -458,10 +458,13 @@ var Registry = []Spec{
 	// Under development and disabled by default.
 	{Key: "restored_history_prewarm", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "skip_host_skill_discovery", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust (codex-rs/features/src/lib.rs #57500/#57262): omit descriptions from
-	// model-visible skill catalogs, and publish incremental skill catalogs.
-	{Key: "omit_skill_descriptions", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65812: model-visible skill catalogs omit descriptions by default;
+	// users can opt back in with features.omit_skill_descriptions = false.
+	{Key: "omit_skill_descriptions", Stage: StageStable, DefaultEnabled: true},
 	{Key: "skill_catalog_deltas", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #65757: native goal tools are discovered through tool_search when
+	// the active model and tool policy support it.
+	{Key: "defer_goal_tools", Stage: StageStable, DefaultEnabled: true},
 	{Key: "in_app_local_automation", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs #56033): the Bedrock setup wizard is
 	// stable and enabled by default for eligible onboarding; users can still

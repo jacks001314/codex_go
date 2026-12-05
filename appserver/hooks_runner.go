@@ -53,6 +53,7 @@ type HookMcpCall struct {
 	// must reach; the executor enforces the live connector and approval policy
 	// (Rust #62112).
 	ExpectedAppConnectorID string
+	ThreadID               string
 	Server                 string
 	Tool                   string
 	EnvironmentID          string
@@ -501,6 +502,7 @@ func (r *HookRunner) runMcpToolHook(ctx context.Context, metadata HookMetadata, 
 			mcp.IsNodeReplBackedServer(ptrStringValue(metadata.Server)) &&
 			ptrStringValue(metadata.Tool) == "turn_ended",
 		ExpectedAppConnectorID: metadata.expectedAppConnectorID,
+		ThreadID:               strings.TrimSpace(request.ThreadID),
 		Server:                 ptrStringValue(metadata.Server),
 		Tool:                   ptrStringValue(metadata.Tool),
 		EnvironmentID:          strings.TrimSpace(ptrStringValue(metadata.EnvironmentID)),

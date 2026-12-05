@@ -52,7 +52,10 @@ func TestSkillCatalogDeltasPublishOnlyNewSkillsEndToEndLikeRust(t *testing.T) {
 	skillsRoot := t.TempDir()
 	writeDeltaCatalogSkill(t, skillsRoot, "alpha", "Alpha skill.")
 	router := newSkillCatalogDeltaRouter(t, home, skillsRoot)
-	cfg := &config.Config{Values: map[string]any{"features": map[string]any{"skill_catalog_deltas": true}}}
+	cfg := &config.Config{Values: map[string]any{"features": map[string]any{
+		"skill_catalog_deltas":    true,
+		"omit_skill_descriptions": false,
+	}}}
 	params := &turn.TurnStartParams{CWD: t.TempDir()}
 
 	first, _, _, err := router.instructionsWithSkillsContextForTurn(context.Background(), "thread-deltas", "turn-1", cfg, params, "")
@@ -103,6 +106,24 @@ func TestSkillCatalogDeltasPublishOnlyNewSkillsEndToEndLikeRust(t *testing.T) {
 	}
 	if !strings.Contains(afterCompaction, "## Host skills") || !strings.Contains(afterCompaction, "- alpha: Alpha skill.") {
 		t.Fatalf("compaction should rebuild the full catalog:\n%s", afterCompaction)
+	}
+}
+
+// Rust #65812: omit_skill_descriptions is stable and on by default, so an
+// otherwise empty configuration already renders name-only skill rows.
+func TestOmitSkillDescriptionsDefaultOnLikeRust(t *testing.T) {
+	skillsRoot := t.TempDir()
+	writeDeltaCatalogSkill(t, skillsRoot, "alpha", "Alpha skill.")
+	router := NewRuntimeRouter(RuntimeServices{Skills: NewSkillsService([]string{skillsRoot})})
+	instructions, _, _, err := router.instructionsWithSkillsContextForTurn(context.Background(), "thread-omit-default", "turn-omit-default", &config.Config{Values: map[string]any{}}, &turn.TurnStartParams{CWD: t.TempDir()}, "")
+	if err != nil {
+		t.Fatalf("turn error = %v", err)
+	}
+	if !strings.Contains(instructions, "- alpha: (file:") {
+		t.Fatalf("expected the default name-only skill row:\n%s", instructions)
+	}
+	if strings.Contains(instructions, "Alpha skill.") {
+		t.Fatalf("default catalog should omit the description:\n%s", instructions)
 	}
 }
 

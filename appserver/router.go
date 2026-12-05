@@ -1491,9 +1491,10 @@ func threadStartExtra(params *ThreadStartParams) map[string]any {
 		}
 	}
 	applyThreadAllowedToolsExtra(extra, params.AllowedTools)
-	if len(params.Config) > 0 {
+	configOverrides := threadConfigOverridesWithUseSearchMcp(params.Config, params.UseSearchMcp)
+	if len(configOverrides) > 0 {
 		extra = ensureRecordExtra(extra)
-		extra["config"] = cloneAnyMapForRouter(threadConfigWithoutUnloadDelay(params.Config))
+		extra["config"] = cloneAnyMapForRouter(threadConfigWithoutUnloadDelay(configOverrides))
 	}
 	if len(extra) == 0 {
 		return nil
@@ -3267,12 +3268,14 @@ func applyThreadForkOverrides(record *session.Record, params *ThreadForkParams) 
 		runtimeWorkspaceRoots = threadRuntimeWorkspaceRoots(updatedCWD, params.RuntimeWorkspaceRoots)
 	}
 	setThreadRecordRuntimeWorkspaceRoots(record, runtimeWorkspaceRoots)
-	if params.Config != nil {
+	if params.Config != nil || params.UseSearchMcp != nil {
 		record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
-		record.Metadata.Extra["config"] = threadConfigWithoutUnloadDelay(params.Config)
+		overrides := mergeTurnConfigOverrides(threadRecordConfigOverrides(record), params.Config)
+		overrides = threadConfigOverridesWithUseSearchMcp(overrides, params.UseSearchMcp)
+		record.Metadata.Extra["config"] = threadConfigWithoutUnloadDelay(overrides)
 		// Rust side_fork_config (#60319) hands the fork the new thread's Config,
 		// so a `daybreak` override is that thread's saved preference too.
-		if enabled, ok := threadConfigBoolValue(params.Config, "daybreak"); ok {
+		if enabled, ok := threadConfigBoolValue(overrides, "daybreak"); ok {
 			record.Metadata.DaybreakEnabled = &enabled
 		}
 	}

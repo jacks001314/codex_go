@@ -99,6 +99,9 @@ type ToolExecutorOptions struct {
 	// (Rust #58378). Nil omits both keys unless the turn installed one.
 	AgentMetadataRecipient *AgentMCPMetadataRecipient
 	ToolRequestMetaHook    *MCPToolRequestMetaHook
+	// SearchMCP enforces the issuing step's managed Search selection and
+	// contributes openai/search_context for the trusted Search registration.
+	SearchMCP *SearchMCPOptions
 	// SafeImageDecoder mirrors the safe_image_decoder feature: MCP image content
 	// is validated through the selected prompt image decoder.
 	SafeImageDecoder bool
@@ -222,6 +225,7 @@ type ToolExecutor struct {
 	turnRootTurnID                func() string
 	agentMetadataRecipient        *AgentMCPMetadataRecipient
 	toolRequestMetaHook           *MCPToolRequestMetaHook
+	searchMCP                     *SearchMCPOptions
 	toolAdmission                 func(serverName string, toolName string, callID string) error
 	directAppsToolStartObserver   func(callID string, resourceURI string)
 	resolvedServer                *ResolvedServer
@@ -273,6 +277,7 @@ func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
 	executor.turnRootTurnID = options.TurnRootTurnID
 	executor.agentMetadataRecipient = options.AgentMetadataRecipient
 	executor.toolRequestMetaHook = options.ToolRequestMetaHook
+	executor.searchMCP = options.SearchMCP
 	executor.toolAdmission = options.ToolAdmission
 	executor.directAppsToolStartObserver = options.DirectAppsToolStartObserver
 	executor.resolvedServer = options.ResolvedServer
@@ -478,6 +483,10 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 		if err := e.toolAdmission(e.resolvedServerName(), e.resolvedRemoteToolName(), invocation.CallID); err != nil {
 			return nil, tool.RespondToModel(err.Error())
 		}
+	}
+	meta, searchErr := e.applySearchMCPAdmission(meta)
+	if searchErr != nil {
+		return nil, tool.RespondToModel(searchErr.Error())
 	}
 	// Rust #65560: a direct, host-owned Apps call that passed local validation
 	// and admission claims the turn's pending milestone watch before the request

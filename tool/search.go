@@ -92,6 +92,9 @@ func (h *ToolSearchHandler) Spec() Spec {
 	return Spec{
 		Name:        PlainName(ToolSearchName),
 		Description: BuildToolSearchDescriptionWithOptions(searchSources(h.specs), DefaultToolSearchLimit, h.omitSources),
+		// Search distinguishes the native tool-search surface from a client
+		// function that merely reuses the same name in namespace inventories.
+		Search: &SearchInfo{Text: "deferred tool discovery"},
 		InputSchema: map[string]any{
 			"type":     "object",
 			"required": []string{"query"},

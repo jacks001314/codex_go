@@ -4042,6 +4042,93 @@
    "phase": "P2",
    "status": "complete",
    "verifier": "TestStatsigUpdateFailureMetricsIncludeHTTPStatusLikeRust;TestStatsigFailureClassificationKeepsWrappedAuthAndPolicyLikeRust;TestStatsigRuntimeRegistrationRejectionStatusIsReachableLikeRust;TestStatsigRuntimeAuthDoesNotFollowRedirectsLikeRust;TestStartStatsigHostIdentityAndManagedConfigGuardLikeRust"
+  },
+  {
+   "id": "deferred-goal-tools-default",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "features/src/lib.rs",
+    "ext/goal/src/extension.rs",
+    "ext/goal/src/tool.rs",
+    "app-server/src/extensions.rs"
+   ],
+   "goPaths": [
+    "features/features.go",
+    "tool/goal_specs.go",
+    "tool/search.go",
+    "appserver/goal_tools.go",
+    "appserver/goal_tools_namespace_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestDeferredGoalAndSkillCatalogDefaultsLikeRust;TestGoalToolsDeferByDefaultLikeRust;TestGoalToolExecutorsUseDeferredNamespaceLikeRust;TestDeferredGoalToolsRegisterToolSearchLikeRust"
+  },
+  {
+   "id": "omit-skill-descriptions-default",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "features/src/lib.rs",
+    "app-server/tests/suite/v2/host_skills.rs",
+    "core/tests/suite/scenarios_skill_catalog_dedup.rs"
+   ],
+   "goPaths": [
+    "features/features.go",
+    "appserver/skills_prompt.go",
+    "appserver/skill_catalog_deltas_wiring_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestDeferredGoalAndSkillCatalogDefaultsLikeRust;TestOmitSkillDescriptionsDefaultOnLikeRust;TestOmitSkillDescriptionsEndToEndLikeRust"
+  },
+  {
+   "id": "per-thread-search-mcp-selection",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "app-server-protocol/src/protocol/v2/thread.rs",
+    "app-server/src/request_processors/thread_processor.rs",
+    "codex-api/src/search.rs",
+    "core/src/search_mcp.rs",
+    "core/src/mcp_tool_call.rs",
+    "core/src/mcp_tool_exposure.rs",
+    "core/src/tools/spec_plan.rs",
+    "ext/web-search/src/extension.rs"
+   ],
+   "goPaths": [
+    "appserver/protocol.go",
+    "appserver/router.go",
+    "appserver/runtime_router.go",
+    "appserver/hook_mcp_executor.go",
+    "appserver/hooks_runner.go",
+    "appserver/use_search_mcp.go",
+    "appserver/web_search_runtime.go",
+    "config/search_mcp.go",
+    "mcp/search_mcp.go",
+    "mcp/tool_executor.go",
+    "turn/tools.go",
+    "appserver/use_search_mcp_like_rust_test.go",
+    "mcp/search_mcp_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestThreadSearchMcpProtocolParamsLikeRust;TestThreadUseSearchMcpPersistsAcrossStartForkAndResumeLikeRust;TestSearchMCPSelectionSkipsNativeWebSearchToolsLikeRust;TestSearchMCPWebRunPolicyLikeRust;TestRawSearchWebRunRPCEnforcesThreadSelectionLikeRust;TestSearchMCPHooksCannotBypassManagedSelectionLikeRust;TestSearchMCPAdmissionContributesTrustedContextLikeRust;TestSearchMCPAdmissionRejectsUntrustedAndNativeRoutesLikeRust;TestSearchMCPAdmissionPrefersConfiguredDomainsUnlessIncomingDeniesAllLikeRust;TestFilterCodexAppsRuntimeToolsAppliesSearchSelectionLikeRust"
+  },
+  {
+   "id": "goals-tool-namespace",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "ext/goal/src/extension.rs",
+    "ext/goal/src/spec.rs",
+    "ext/goal/src/tool.rs",
+    "core/src/tools/handlers/extension_tools.rs"
+   ],
+   "goPaths": [
+    "tool/goal_specs.go",
+    "appserver/goal_tools.go",
+    "appserver/goal_tools_namespace_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestGoalToolSpecsUseGoalsNamespaceLikeRust;TestGoalNamespaceSerializesLikeRust;TestGoalToolExecutorsUseDeferredNamespaceLikeRust"
   }
 
  ]

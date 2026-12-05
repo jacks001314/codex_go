@@ -92,7 +92,9 @@ func TestManagedPluginsRequirementDisablesSelectedExecutorSkillsLikeRust(t *test
 				t.Fatalf("turn start error = %+v", turnStart.Error)
 			}
 			request := waitForRuntimeAgentRequest(t, agent)
-			hasSkill := strings.Contains(request.Instructions, "deploy") && strings.Contains(request.Instructions, "Deploy through the selected plugin.")
+			// omits skill descriptions by default (#65812), so assert the
+			// name-only catalog row that proves the executor skill is exposed.
+			hasSkill := strings.Contains(request.Instructions, "- deploy:")
 			if hasSkill != (testCase.wantSkills == 1) {
 				t.Fatalf("instructions skill exposure = %v, want %v:\n%s", hasSkill, testCase.wantSkills == 1, request.Instructions)
 			}

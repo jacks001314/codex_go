@@ -342,10 +342,10 @@ func (r *RuntimeRouter) runExecutorCleanupHooks(ctx context.Context, snapshots [
 	if executor == nil {
 		return
 	}
-	executeExecutorCleanupTargets(ctx, executor, targets, event, hookInput)
+	executeExecutorCleanupTargets(ctx, executor, targets, event, hookInput, threadID)
 }
 
-func executeExecutorCleanupTargets(ctx context.Context, executor McpToolHookExecutor, targets []executorCleanupTarget, event HookEventName, hookInput map[string]any) {
+func executeExecutorCleanupTargets(ctx context.Context, executor McpToolHookExecutor, targets []executorCleanupTarget, event HookEventName, hookInput map[string]any, threadID string) {
 	if executor == nil {
 		return
 	}
@@ -359,6 +359,7 @@ func executeExecutorCleanupTargets(ctx context.Context, executor McpToolHookExec
 		}
 		callCtx, cancel := context.WithTimeout(ctx, target.Timeout)
 		_, _ = executor.Execute(callCtx, HookMcpCall{
+			ThreadID:      strings.TrimSpace(threadID),
 			Server:        target.Server,
 			Tool:          target.Tool,
 			EnvironmentID: target.MCPEnvironmentID,

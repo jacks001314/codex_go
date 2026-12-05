@@ -10,6 +10,7 @@ import (
 
 	"codex_go/config"
 	"codex_go/features"
+	"codex_go/model"
 	"codex_go/session"
 	"codex_go/state"
 	"codex_go/telemetry"
@@ -24,6 +25,12 @@ type goalToolResponse struct {
 }
 
 func (r *RuntimeRouter) goalToolExecutorsForTurn(cfg *config.Config, threadID, turnID string) []tool.Executor {
+	return r.goalToolExecutorsForTurnWithExposure(cfg, threadID, turnID, tool.ExposureModelVisible)
+}
+
+// goalToolExecutorsForTurnWithExposure registers the goal namespace with the
+// exposure selected by features.defer_goal_tools (Rust #65757).
+func (r *RuntimeRouter) goalToolExecutorsForTurnWithExposure(cfg *config.Config, threadID, turnID string, exposure tool.Exposure) []tool.Executor {
 	if r == nil || cfg == nil || !features.Enabled(cfg.FeatureSettings(), "goals") {
 		return nil
 	}
@@ -53,20 +60,21 @@ func (r *RuntimeRouter) goalToolExecutorsForTurn(cfg *config.Config, threadID, t
 	rejectEphemeral := func() (*tool.Output, error) {
 		return nil, tool.RespondToModel("Goal tools require a persistent thread.")
 	}
+	specs := tool.GoalToolSpecs(exposure)
 	return []tool.Executor{
-		tool.NewExecutorFunc(tool.GoalGetToolSpec(), func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		tool.NewExecutorFunc(specs[0], func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
 			if !executionAllowed {
 				return rejectEphemeral()
 			}
 			return r.executeGoalToolGet(ctx, invocation, threadID)
 		}),
-		tool.NewExecutorFunc(tool.GoalCreateToolSpec(), func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		tool.NewExecutorFunc(specs[1], func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
 			if !executionAllowed {
 				return rejectEphemeral()
 			}
 			return r.executeGoalToolCreate(ctx, invocation, threadID, turnID, maxGoalTokenBudget)
 		}),
-		tool.NewExecutorFunc(tool.GoalUpdateToolSpec(), func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		tool.NewExecutorFunc(specs[2], func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
 			if !executionAllowed {
 				return rejectEphemeral()
 			}
@@ -263,4 +271,51 @@ func (r *RuntimeRouter) recordGoalToolOutcome(threadID, turnID string, execution
 		state.Turns = 0
 		r.emptyResponseTurns[strings.TrimSpace(threadID)] = state
 	}
+}
+
+// goalToolsDeferredForTurn mirrors Rust #65757's extension exposure decision:
+// goal tools are deferred only when the feature is on, the model supports
+// native tool_search, the tool policy still allows tool_search, and a client
+// dynamic tool does not shadow it.
+func goalToolsDeferredForTurn(cfg *config.Config, modelInfo *model.ModelInfo, params *turn.TurnStartParams, allowedTools *[]string) bool {
+	if cfg == nil || !features.Enabled(cfg.FeatureSettings(), "defer_goal_tools") {
+		return false
+	}
+	if modelInfo == nil || !modelInfo.SupportsSearchTool {
+		return false
+	}
+	if allowedTools != nil && !allowedToolsAllowToolSearch(*allowedTools) {
+		return false
+	}
+	if params != nil {
+		for _, dynamic := range params.DynamicTools {
+			switch {
+			case dynamic.Namespace != nil:
+				if strings.TrimSpace(dynamic.Namespace.Name) == tool.ToolSearchName {
+					return false
+				}
+			case dynamic.Function != nil:
+				if strings.TrimSpace(dynamic.Function.Name) == tool.ToolSearchName {
+					return false
+				}
+			default:
+				if strings.TrimSpace(dynamic.Name) == tool.ToolSearchName {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+// allowedToolsAllowToolSearch reports whether a thread allowlist keeps the
+// built-in tool_search tool that makes a deferred goal namespace reachable.
+func allowedToolsAllowToolSearch(allowed []string) bool {
+	for _, name := range allowed {
+		switch strings.TrimSpace(name) {
+		case tool.ToolSearchName, "functions." + tool.ToolSearchName:
+			return true
+		}
+	}
+	return false
 }

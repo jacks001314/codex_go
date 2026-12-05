@@ -20,18 +20,23 @@ func (r *RuntimeRouter) Execute(ctx context.Context, call HookMcpCall) (HookMcpO
 	}
 	server := strings.TrimSpace(call.Server)
 	toolName := strings.TrimSpace(call.Tool)
+	threadID := strings.TrimSpace(call.ThreadID)
 	if server == "" || toolName == "" {
 		return HookMcpOutput{}, fmt.Errorf("MCP hook requires server and tool")
 	}
 	if err := r.validateBundledAppHookTarget(server, toolName, call); err != nil {
 		return HookMcpOutput{}, err
 	}
+	if isSearchWebRunTool(server, toolName, call.Metadata) {
+		if err := r.checkRawSearchWebRun(threadID); err != nil {
+			return HookMcpOutput{}, err
+		}
+	}
 	if call.Timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, call.Timeout)
 		defer cancel()
 	}
-	threadID := ""
 	service := r.mcpServiceForThread(threadID, nil)
 	if service == nil {
 		return HookMcpOutput{}, fmt.Errorf("MCP runtime is unavailable for hook call %s.%s", server, toolName)
@@ -68,11 +73,17 @@ func (r *RuntimeRouter) Execute(ctx context.Context, call HookMcpCall) (HookMcpO
 	if err := r.validateBundledAppHookTarget(server, toolName, call); err != nil {
 		return HookMcpOutput{}, err
 	}
+	if isSearchWebRunTool(server, toolName, call.Metadata) {
+		if err := r.checkRawSearchWebRun(threadID); err != nil {
+			return HookMcpOutput{}, err
+		}
+	}
 	var arguments map[string]any
 	if len(call.Input) > 0 {
 		arguments = call.Input
 	}
 	response, err := service.CallTool(&mcp.MCPToolCallParams{
+		ThreadID:  threadID,
 		Server:    server,
 		Tool:      toolName,
 		Arguments: arguments,
