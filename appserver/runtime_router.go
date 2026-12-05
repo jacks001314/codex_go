@@ -15405,6 +15405,7 @@ func (r *RuntimeRouter) runtimeMCPConfigForThread(contributionContext mcp.MCPSer
 			// authentication is configured in host policy (Rust #44832).
 			continue
 		}
+		applyConfiguredPluginMCPServerEnablement(server, values, contribution.PluginID, contribution.Name)
 		if server.Command != "" && server.CWD == "" {
 			server.CWD = contribution.PluginRoot
 		}
@@ -15428,6 +15429,41 @@ func (r *RuntimeRouter) runtimeMCPConfigForThread(contributionContext mcp.MCPSer
 	merged := mcp.NewManager(nil).RuntimeConfig(*base, overlays)
 	r.attachEnterpriseMCPAuthorization(merged, codexHome, runtimeAuth, r.currentCachedAuthSnapshot())
 	return merged
+}
+
+// applyConfiguredPluginMCPServerEnablement mirrors Rust #65775's optional
+// PluginMcpServerConfig.enabled. An explicit user value overrides the bundled
+// manifest in either direction; an omitted value preserves the declaration.
+// Tool policy fields therefore cannot accidentally enable a bundled-off
+// server.
+func applyConfiguredPluginMCPServerEnablement(server *mcp.ServerConfig, values map[string]any, pluginID string, serverName string) {
+	if server == nil {
+		return
+	}
+	plugins, ok := values["plugins"].(map[string]any)
+	if !ok {
+		return
+	}
+	pluginPolicy, ok := plugins[strings.TrimSpace(pluginID)].(map[string]any)
+	if !ok {
+		return
+	}
+	servers, ok := pluginPolicy["mcp_servers"].(map[string]any)
+	if !ok {
+		return
+	}
+	policy, ok := servers[strings.TrimSpace(serverName)].(map[string]any)
+	if !ok {
+		return
+	}
+	enabled, explicit := policy["enabled"].(bool)
+	if !explicit {
+		return
+	}
+	server.Enabled = enabled
+	if enabled {
+		server.DisabledReason = ""
+	}
 }
 
 // mcpSharedReplCwdsEnabled mirrors Rust Config::mcp_server_catalog's gate: the

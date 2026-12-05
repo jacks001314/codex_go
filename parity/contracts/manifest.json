@@ -4172,6 +4172,26 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestMetricsClientKeepsColonTagValuesDistinctLikeRust;TestGlobalOperationAllowsColonTagValuesLikeRust"
+  },
+  {
+   "id": "plugin-mcp-explicit-enablement",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "config/src/types.rs",
+    "core-plugins/src/loader.rs",
+    "core-plugins/src/loader_tests.rs",
+    "core/config.schema.json",
+    "ext/mcp/tests/plugin_mcp.rs"
+   ],
+   "goPaths": [
+    "appserver/runtime_router.go",
+    "appserver/plugin_mcp_enablement_like_rust_test.go",
+    "config/config_toml_schema_tables.go",
+    "config/legacy_fields_table.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestPluginMCPServerExplicitEnablementOverridesBundledValueLikeRust"
   }
 
  ]
