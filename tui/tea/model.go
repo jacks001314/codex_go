@@ -4493,7 +4493,12 @@ func Run(ctx context.Context, state *codextui.State, options Options, input io.R
 	// was still enabled must be drained before stdin returns to the shell.
 	// Panic unwinding flushes queued input without waiting for a DA1 reply.
 	// The drain needs the real terminal handle, not the replayed reader.
-	codextui.DrainPendingTerminalReports(terminalInput, output, !errors.Is(err, bubbletea.ErrProgramPanic))
+	codextui.DrainPendingTerminalReportsWithMouse(
+		terminalInput,
+		output,
+		!errors.Is(err, bubbletea.ErrProgramPanic),
+		initialModel.mouseCaptureActive,
+	)
 	if err != nil {
 		return nil, err
 	}

@@ -14,6 +14,10 @@ var windowsFlushConsoleInputBuffer = syscall.NewLazyDLL("kernel32.dll").NewProc(
 // platform has no DA1 probe, so flushing the console input queue before the
 // shell starts is the whole drain.
 func DrainPendingTerminalReports(input io.Reader, output io.Writer, waitForDA1 bool) bool {
+	return DrainPendingTerminalReportsWithMouse(input, output, waitForDA1, false)
+}
+
+func DrainPendingTerminalReportsWithMouse(input io.Reader, output io.Writer, waitForReply bool, mouseWasActive bool) bool {
 	inputFile, ok := input.(*os.File)
 	if !ok || inputFile == nil {
 		return false

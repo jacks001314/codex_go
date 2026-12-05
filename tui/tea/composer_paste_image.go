@@ -29,38 +29,42 @@ import (
 //
 // Non-regular files are skipped: opening a FIFO, socket or device while probing
 // its dimensions can block the input loop.
-func (m *Model) copyPastedImagePath(pasted string) (string, error) {
+func (m *Model) copyPastedImagePath(pasted string) (string, string, error) {
 	if m == nil {
-		return "", nil
+		return "", "", nil
 	}
 	path, ok := normalizePastedPath(pasted)
 	if !ok {
-		return "", nil
+		return "", "", nil
 	}
 	info, err := os.Stat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return "", nil
+		return "", "", nil
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	defer file.Close()
 	if _, _, err := image.DecodeConfig(file); err != nil {
-		return "", nil
+		return "", "", nil
 	}
 	if info.Size() > codextui.MaxPastedImageBytes {
-		return "", codextui.ErrPastedImageTooLarge
+		return "", "", codextui.ErrPastedImageTooLarge
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return "", nil
+		return "", "", nil
 	}
-	return codextui.PersistPastedImage(file, strings.ToLower(filepath.Ext(path)))
+	copyPath, err := codextui.PersistPastedImage(file, strings.ToLower(filepath.Ext(path)))
+	if err != nil {
+		return "", "", err
+	}
+	return copyPath, filepath.Base(path), nil
 }
 
 // attachComposerImagePath inserts a fresh `[Image #N]` element at the caret and
 // records the local attachment, mirroring Rust's ChatComposer::attach_image.
-func (m *Model) attachComposerImagePath(path string) {
+func (m *Model) attachComposerImagePath(path string, displayName string) {
 	if m == nil || strings.TrimSpace(path) == "" {
 		return
 	}
@@ -72,8 +76,9 @@ func (m *Model) attachComposerImagePath(path string) {
 		insertAt = len(value) - len(placeholder)
 	}
 	m.attachments = append(m.attachments, bottompane.ComposerAttachment{
-		Kind: bottompane.AttachmentImage,
-		Path: path,
+		Kind:        bottompane.AttachmentImage,
+		Path:        path,
+		DisplayName: displayName,
 	})
 	m.registerComposerElement(value, insertAt, insertAt+len(placeholder))
 }

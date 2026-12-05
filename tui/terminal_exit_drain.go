@@ -3,6 +3,7 @@ package tui
 import (
 	"errors"
 	"io"
+	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -23,6 +24,11 @@ const ExitReportDrainTimeout = 2 * time.Second
 // primaryDeviceAttributesQuery is Rust's DA1 request (b"\x1b[c").
 const primaryDeviceAttributesQuery = "\x1b[c"
 
+// deviceStatusQuery is DSR 5. Rust uses it when startup missed DA1 but mouse
+// reporting was active, because a delayed startup DA1 must not acknowledge the
+// exit drain (#65590).
+const deviceStatusQuery = "\x1b[5n"
+
 // maxTerminalReportRetainedBytes keeps the split-reply window from Rust's probe:
 // a DA1 prefix plus the longest terminal CSI it accepts.
 const maxTerminalReportRetainedBytes = len("\x1b[?") + 64
@@ -41,10 +47,18 @@ func setTerminalDA1Supported(supported bool) { terminalDA1Supported.Store(suppor
 // duplicate of the terminal the platform wrapper opens, so an empty queue
 // reports a temporary error instead of blocking the shutdown.
 func readTerminalReportsUntilDA1(reader io.Reader, writer io.Writer, timeout time.Duration) bool {
+	return readTerminalReportsUntilExit(reader, writer, timeout, true)
+}
+
+func readTerminalReportsUntilExit(reader io.Reader, writer io.Writer, timeout time.Duration, useDA1 bool) bool {
 	if timeout <= 0 {
 		timeout = ExitReportDrainTimeout
 	}
-	if _, err := io.WriteString(writer, primaryDeviceAttributesQuery); err != nil {
+	query := deviceStatusQuery
+	if useDA1 {
+		query = primaryDeviceAttributesQuery
+	}
+	if _, err := io.WriteString(writer, query); err != nil {
 		return false
 	}
 	buffer := make([]byte, 0, 256)
@@ -54,7 +68,11 @@ func readTerminalReportsUntilDA1(reader io.Reader, writer io.Writer, timeout tim
 		n, err := reader.Read(chunk)
 		if n > 0 {
 			buffer = append(buffer, chunk[:n]...)
-			if FindPrimaryDeviceAttributes(buffer) {
+			matched := FindPrimaryDeviceAttributes(buffer)
+			if !useDA1 {
+				matched = findTerminalDeviceStatus(buffer)
+			}
+			if matched {
 				return true
 			}
 			if len(buffer) > maxTerminalReportRetainedBytes {
@@ -67,4 +85,8 @@ func readTerminalReportsUntilDA1(reader io.Reader, writer io.Writer, timeout tim
 		time.Sleep(2 * time.Millisecond)
 	}
 	return false
+}
+
+func findTerminalDeviceStatus(buffer []byte) bool {
+	return strings.Contains(string(buffer), "\x1b[0n") || strings.Contains(string(buffer), "\x1b[3n")
 }

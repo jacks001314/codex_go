@@ -2,6 +2,7 @@ package tea
 
 import (
 	"errors"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -50,6 +51,19 @@ func TestCtrlVPastesClipboardTextLikeRust(t *testing.T) {
 	}
 	if strings.Contains(model.notice, "Paste failed") {
 		t.Fatalf("text fallback reported a paste failure: %q", model.notice)
+	}
+}
+
+func TestCtrlVImageUsesStableDisplayBasenameLikeRust(t *testing.T) {
+	previousText, previousImage := readClipboardTextForPaste, readClipboardImageForPaste
+	readClipboardImageForPaste = func() (string, error) { return filepath.Join(t.TempDir(), "private-123.png"), nil }
+	t.Cleanup(func() { readClipboardTextForPaste, readClipboardImageForPaste = previousText, previousImage })
+	model := clipboardShortcutModel(t)
+
+	model.Update(key(keymsg.KeyCtrlV))
+
+	if len(model.attachments) != 1 || model.attachments[0].DisplayName != "image.png" || model.attachments[0].Label() != "image.png" {
+		t.Fatalf("clipboard image attachment = %#v, want stable image.png display name", model.attachments)
 	}
 }
 

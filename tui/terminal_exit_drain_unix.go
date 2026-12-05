@@ -19,6 +19,12 @@ import (
 // waitForDA1 is false during panic unwinding, where Rust flushes queued input
 // without waiting for a reply.
 func DrainPendingTerminalReports(input io.Reader, output io.Writer, waitForDA1 bool) bool {
+	return DrainPendingTerminalReportsWithMouse(input, output, waitForDA1, false)
+}
+
+// DrainPendingTerminalReportsWithMouse also waits behind in-flight mouse
+// reports when startup DA1 detection timed out (Rust #65590).
+func DrainPendingTerminalReportsWithMouse(input io.Reader, output io.Writer, waitForReply bool, mouseWasActive bool) bool {
 	inputFile, ok := input.(*os.File)
 	if !ok || inputFile == nil {
 		return false
@@ -48,8 +54,9 @@ func DrainPendingTerminalReports(input io.Reader, output io.Writer, waitForDA1 b
 	defer func() { _ = syscall.SetNonblock(fd, false) }()
 
 	drained := false
-	if waitForDA1 && TerminalDA1Supported() && isTerminalWriter(output) {
-		drained = readTerminalReportsUntilDA1(probe, output, ExitReportDrainTimeout)
+	useDA1 := TerminalDA1Supported()
+	if waitForReply && (useDA1 || mouseWasActive) && isTerminalWriter(output) {
+		drained = readTerminalReportsUntilExit(probe, output, ExitReportDrainTimeout, useDA1)
 	}
 	flushTerminalInput(probe)
 	return drained

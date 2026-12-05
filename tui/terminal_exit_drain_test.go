@@ -62,6 +62,47 @@ func TestReadTerminalReportsUntilDA1LikeRust(t *testing.T) {
 	}
 }
 
+// Rust #65590: if startup DA1 timed out while mouse reporting was active, DSR
+// 5 is the exit barrier. A delayed DA1 must not acknowledge that drain.
+func TestReadTerminalReportsUntilDeviceStatusLikeRust(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer func() { _ = writer.Close() }()
+	var output bytes.Buffer
+	result := make(chan bool, 1)
+	go func() {
+		result <- readTerminalReportsUntilExit(reader, &output, time.Second, false)
+	}()
+	if _, err := writer.Write([]byte("\x1b[?1;2c\x1b[<64;10;5M\x1b[0n")); err != nil {
+		t.Fatalf("write reports: %v", err)
+	}
+	select {
+	case drained := <-result:
+		if !drained {
+			t.Fatal("drain did not recognize the DSR 5 reply")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain did not return after the DSR 5 reply")
+	}
+	if got := output.String(); got != deviceStatusQuery {
+		t.Fatalf("drain wrote %q, want %q", got, deviceStatusQuery)
+	}
+}
+
+func TestFindTerminalDeviceStatusLikeRust(t *testing.T) {
+	for input, want := range map[string]bool{
+		"\x1b[0n":                 true,
+		"\x1b[3n":                 true,
+		"\x1b[?1;2c":              false,
+		"\x1b[<64;1;1M\x1b[0n":    true,
+		"\x1b[<64;1;1M\x1b[?1;2c": false,
+		"\x1b[<64;1;1M\x1b[0":     false,
+	} {
+		if got := findTerminalDeviceStatus([]byte(input)); got != want {
+			t.Fatalf("findTerminalDeviceStatus(%q) = %v, want %v", input, got, want)
+		}
+	}
+}
+
 // wouldBlockReader stands in for the non-blocking terminal duplicate: an empty
 // queue reports a temporary error instead of blocking.
 type wouldBlockReader struct{}

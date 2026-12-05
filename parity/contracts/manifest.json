@@ -4384,6 +4384,75 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestPetsCommandCatalogHonorsEffectiveFeatureLikeRust;TestPetsFeatureHidesPopupAndRejectsTypedAndQueuedAliasesLikeRust;TestPetsFeatureDisablesRuntimeInvalidatesLoadsAndRestoresSavedPetLikeRust;TestPetsFeatureSkipsStartupLoadAndRejectsReplacedWidgetResultLikeRust"
+  },
+  {
+   "id": "tui-terminal-exit-mouse-drain",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/terminal_capabilities/terminal_probe.rs",
+    "tui/src/tui.rs"
+   ],
+   "goPaths": [
+    "tui/terminal_exit_drain.go",
+    "tui/terminal_exit_drain_unix.go",
+    "tui/terminal_exit_drain_windows.go",
+    "tui/terminal_exit_drain_test.go",
+    "tui/tea/model.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestReadTerminalReportsUntilDeviceStatusLikeRust;TestFindTerminalDeviceStatusLikeRust"
+  },
+  {
+   "id": "tui-sidebar-preview-errors",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/sidebar_document/open_error.rs",
+    "tui/src/app_server_session/fs.rs"
+   ],
+   "goPaths": [
+    "tui/tea/sidebar_document.go",
+    "tui/tea/sidebar_document_error_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestSidebarDocumentPreviewUnavailableMessagesLikeRust;TestSidebarDocumentOpenErrorWrapsNarrowPaneLikeRust"
+  },
+  {
+   "id": "tui-pasted-image-basenames",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/bottom_pane/chat_composer/image_paste.rs",
+    "tui/src/bottom_pane/chat_composer/paste_input.rs",
+    "tui/src/chatwidget/interaction.rs",
+    "tui/src/clipboard_paste.rs"
+   ],
+   "goPaths": [
+    "tui/tea/composer_paste_image.go",
+    "tui/tea/composer_paste.go",
+    "tui/tea/clipboard_paste_shortcut.go",
+    "tui/tea/composer_paste_image_like_rust_test.go",
+    "tui/tea/clipboard_paste_shortcut_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestPastedImagePathCopiesIntoPrivateAttachmentLikeRust;TestCtrlVImageUsesStableDisplayBasenameLikeRust"
+  },
+  {
+   "id": "tui-first-typed-character-preview",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/bottom_pane/chat_composer.rs",
+    "tui/src/bottom_pane/paste_burst.rs"
+   ],
+   "goPaths": [
+    "tui/bottom_pane/paste_burst.go",
+    "tui/tea/model.go",
+    "tui/tea/first_typed_character_preview_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestFirstTypedCharacterIsVisibleImmediatelyLikeRust"
   }
 
  ]

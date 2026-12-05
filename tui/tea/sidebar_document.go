@@ -1084,7 +1084,11 @@ func sidebarDocumentOpenErrorLines(tab *sidebarDocumentTab, view SidebarDocument
 		path = strings.TrimSpace(tab.Path)
 	}
 	heading, hint := sidebarDocumentOpenErrorText(view.Err)
-	lines := []string{sidebarDocumentOpenErrorHeading(heading), ""}
+	lines := make([]string, 0, 8)
+	for _, part := range sidebarDocumentErrorWrapText(heading, width) {
+		lines = append(lines, sidebarDocumentOpenErrorHeading(part, heading))
+	}
+	lines = append(lines, "")
 	directory, filename := sidebarDocumentSplitPath(path)
 	if filename == "" {
 		filename = path
@@ -1097,9 +1101,11 @@ func sidebarDocumentOpenErrorLines(tab *sidebarDocumentTab, view SidebarDocument
 			lines = append(lines, "\x1b[2m"+part+"\x1b[22m")
 		}
 	}
-	lines = append(lines, "")
-	for _, part := range sidebarDocumentErrorWrapText(hint, width) {
-		lines = append(lines, part)
+	if hint != "" {
+		lines = append(lines, "")
+		for _, part := range sidebarDocumentErrorWrapText(hint, width) {
+			lines = append(lines, part)
+		}
 	}
 	return lines
 }
@@ -1114,6 +1120,14 @@ func sidebarDocumentOpenErrorText(readErr string) (string, string) {
 	}
 	lower := strings.ToLower(message)
 	switch {
+	case message == "Not a UTF-8 text file", message == "Not a text file":
+		return "No preview available for this file", ""
+	case message == "File previews on Windows hosts are unavailable",
+		message == "Preview unavailable on Windows":
+		return "Preview unavailable on Windows", ""
+	case strings.HasPrefix(lower, "file is too large to read:"),
+		strings.Contains(lower, "file is too large to preview"):
+		return "File too large to preview", message
 	case strings.Contains(lower, "no such file or directory"),
 		strings.Contains(lower, "the system cannot find the file specified"),
 		strings.Contains(lower, "the system cannot find the path specified"):
@@ -1126,15 +1140,17 @@ func sidebarDocumentOpenErrorText(readErr string) (string, string) {
 	return "Could not open file", message
 }
 
-func sidebarDocumentOpenErrorHeading(heading string) string {
+func sidebarDocumentOpenErrorHeading(part string, heading string) string {
 	switch heading {
 	case "File not found":
 		// Rust paints this heading with the warning notice style.
-		return "\x1b[1m\x1b[33m" + heading + "\x1b[39m\x1b[22m"
+		return "\x1b[1m\x1b[33m" + part + "\x1b[39m\x1b[22m"
 	case "Permission denied":
-		return "\x1b[31m" + heading + "\x1b[39m"
+		return "\x1b[31m" + part + "\x1b[39m"
+	case "No preview available for this file", "Preview unavailable on Windows":
+		return "\x1b[2m" + part + "\x1b[22m"
 	}
-	return "\x1b[31m" + heading + "\x1b[39m"
+	return "\x1b[31m" + part + "\x1b[39m"
 }
 
 // sidebarDocumentSplitPath splits a path into its directory (with the trailing

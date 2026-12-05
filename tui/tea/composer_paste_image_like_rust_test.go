@@ -49,6 +49,9 @@ func TestPastedImagePathCopiesIntoPrivateAttachmentLikeRust(t *testing.T) {
 	if attachment.Path == path {
 		t.Fatal("attachment kept the original path; want a private copy")
 	}
+	if attachment.DisplayName != filepath.Base(path) || attachment.Label() != filepath.Base(path) {
+		t.Fatalf("attachment display name = %q label=%q, want original basename", attachment.DisplayName, attachment.Label())
+	}
 	if err := os.Remove(path); err != nil {
 		t.Fatalf("remove original: %v", err)
 	}

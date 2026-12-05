@@ -47,7 +47,7 @@ func (m *Model) pasteClipboardShortcut() bubbletea.Cmd {
 	defer m.refreshImagePasteWindow()
 	path, imageErr := readClipboardImageForPaste()
 	if imageErr == nil {
-		m.attachments = append(m.attachments, bottompane.ComposerAttachment{Kind: bottompane.AttachmentImage, Path: path})
+		m.attachments = append(m.attachments, bottompane.ComposerAttachment{Kind: bottompane.AttachmentImage, Path: path, DisplayName: "image.png"})
 		m.notice = "Attached image " + path
 		return nil
 	}

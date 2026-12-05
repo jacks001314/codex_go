@@ -60,7 +60,7 @@ func (m *Model) insertComposerPaste(pasted string) {
 	// space after the placeholder. A failed copy reports an error cell and
 	// leaves the draft unchanged.
 	if !blockquote && utf8.RuneCountInString(pasted) > 1 {
-		copied, copyErr := m.copyPastedImagePath(pasted)
+		copied, displayName, copyErr := m.copyPastedImagePath(pasted)
 		if copyErr != nil {
 			m.applyHistoryCell(historycell.NewErrorEvent("Failed to paste image: " + copyErr.Error()))
 			if m.modal == nil {
@@ -69,7 +69,7 @@ func (m *Model) insertComposerPaste(pasted string) {
 			return
 		}
 		if copied != "" {
-			m.attachComposerImagePath(copied)
+			m.attachComposerImagePath(copied, displayName)
 			m.composer.InsertString(" ")
 			m.syncComposerPrefixAfterEdit(composerBefore)
 			if m.modal == nil {

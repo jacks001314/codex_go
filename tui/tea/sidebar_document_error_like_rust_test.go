@@ -68,3 +68,30 @@ func TestSidebarDocumentOpenErrorWrapsNarrowPaneLikeRust(t *testing.T) {
 		}
 	}
 }
+
+func TestSidebarDocumentPreviewUnavailableMessagesLikeRust(t *testing.T) {
+	tab := &sidebarDocumentTab{Path: "/archive/example.zip"}
+	for _, test := range []struct {
+		err     string
+		heading string
+		hint    string
+	}{
+		{err: "Not a UTF-8 text file", heading: "No preview available for this file"},
+		{err: "Not a text file", heading: "No preview available for this file"},
+		{err: "File previews on Windows hosts are unavailable", heading: "Preview unavailable on Windows"},
+		{err: "file is too large to read: limit is 999 bytes", heading: "File too large to preview", hint: "limit is 999 bytes"},
+		{err: "This 256.0 MiB file is too large to preview.", heading: "File too large to preview", hint: "256.0 MiB"},
+	} {
+		plain := ansi.Strip(strings.Join(sidebarDocumentOpenErrorLines(tab, SidebarDocumentView{Err: test.err}, 24), "\n"))
+		flattened := strings.Join(strings.Fields(plain), " ")
+		if !strings.Contains(flattened, test.heading) {
+			t.Fatalf("%q preview missing heading %q:\n%s", test.err, test.heading, plain)
+		}
+		if test.hint != "" && !strings.Contains(plain, test.hint) {
+			t.Fatalf("%q preview missing hint %q:\n%s", test.err, test.hint, plain)
+		}
+		if test.hint == "" && strings.HasSuffix(plain, "\n") {
+			t.Fatalf("%q preview retained an empty hint row: %q", test.err, plain)
+		}
+	}
+}
