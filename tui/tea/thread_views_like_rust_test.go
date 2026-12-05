@@ -101,7 +101,8 @@ func TestThreadViewsPendingBindingPreservesWidgetDraftAndHistoryLikeRust(t *test
 
 // TestThreadViewsBackendQualifiedKeyUsesRecordedOwnerLikeRust covers the key
 // half of #65785: a thread's recorded backend wins over the displayed backend,
-// and detaching returns to a pending address on that backend.
+// detaching preserves that selected backend, and a subsequent thread without a
+// recorded owner inherits the pending view's backend.
 func TestThreadViewsBackendQualifiedKeyUsesRecordedOwnerLikeRust(t *testing.T) {
 	model := newThreadViewsTestModel(t)
 	other := codextui.NewBackendID()
@@ -113,16 +114,18 @@ func TestThreadViewsBackendQualifiedKeyUsesRecordedOwnerLikeRust(t *testing.T) {
 	if !ok || key.threadID != "thread-b" || key.backendID != other {
 		t.Fatalf("bound key = %+v, ok=%v, want recorded backend %s", key, ok, other)
 	}
-	if fallback := model.threadViewKey("unrecorded"); fallback.backendID != model.backendID {
-		t.Fatalf("unrecorded key backend = %s, want displayed backend %s", fallback.backendID, model.backendID)
-	}
-
 	model.bindThreadView("")
 	if _, ok := model.ThreadViews.currentKey(); ok {
 		t.Fatal("detached view still reports a bound thread key")
 	}
-	if model.ThreadViews.selected.backendID != model.backendID {
-		t.Fatalf("pending address backend = %s, want %s", model.ThreadViews.selected.backendID, model.backendID)
+	if model.ThreadViews.selected.backendID != other {
+		t.Fatalf("pending address backend = %s, want selected backend %s", model.ThreadViews.selected.backendID, other)
+	}
+
+	model.bindThreadView("unrecorded")
+	rebound, ok := model.ThreadViews.currentKey()
+	if !ok || rebound.threadID != "unrecorded" || rebound.backendID != other {
+		t.Fatalf("rebound key = %+v, ok=%v, want pending backend %s", rebound, ok, other)
 	}
 }
 

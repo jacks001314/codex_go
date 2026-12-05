@@ -184,6 +184,17 @@ func (v *ThreadViews) activeThreadID() string {
 	return key.threadID
 }
 
+// selectedBackendID returns the backend that owns the selected view even while
+// it is pending. Rust keeps this address across detach/rebind transitions so an
+// unrecorded thread cannot accidentally jump to the globally displayed
+// backend.
+func (v *ThreadViews) selectedBackendID(fallback codextui.BackendID) codextui.BackendID {
+	if v == nil || v.selected.backendID.IsZero() {
+		return fallback
+	}
+	return v.selected.backendID
+}
+
 // bind changes the view's address without replacing the view itself. A nil or
 // empty thread id returns to the pending backend state.
 func (v *ThreadViews) bind(backendID codextui.BackendID, key threadViewKey, bound bool) {
@@ -256,7 +267,7 @@ func (m *Model) threadViewKey(threadID string) threadViewKey {
 		return threadViewKey{}
 	}
 	threadID = strings.TrimSpace(threadID)
-	backendID := m.backendID
+	backendID := m.ThreadViews.selectedBackendID(m.backendID)
 	if owner, ok := m.threadBackendOwner(threadID); ok {
 		backendID = owner
 	}
@@ -272,7 +283,9 @@ func (m *Model) bindThreadView(threadID string) {
 	}
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
-		m.ThreadViews.bind(m.backendID, threadViewKey{}, false)
+		// Rust Address::Pending keeps the selected view's backend instead of
+		// adopting a concurrently displayed backend.
+		m.ThreadViews.bind(m.ThreadViews.selectedBackendID(m.backendID), threadViewKey{}, false)
 		return
 	}
 	m.ThreadViews.bind(m.backendID, m.threadViewKey(threadID), true)
