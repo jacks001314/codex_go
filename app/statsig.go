@@ -8,7 +8,9 @@ import (
 	"codex_go/cli"
 	"codex_go/config"
 	"codex_go/doctor"
+	"codex_go/install"
 	codexnetwork "codex_go/network"
+	"codex_go/runtimeauth"
 	"codex_go/statsig"
 )
 
@@ -83,8 +85,30 @@ func startStatsigHost(ctx context.Context, loaded *config.Config, codexHome stri
 	if identity == statsig.IdentityAccount || identity == statsig.IdentityLocalAccount {
 		store := auth.NewStoreWithOptions(codexHome, authStoreOptionsFromLoadedConfig(loaded))
 		options.ResolveAuth = store.Resolve
+		options.RuntimeAuth = statsigRuntimeAuthProvider(codexHome, loaded)
 	}
 	return startStatsigProcess(ctx, options)
+}
+
+func statsigRuntimeAuthProvider(codexHome string, loaded *config.Config) *runtimeauth.Provider {
+	if loaded == nil || runtimeauth.ClassifyOpenAIDestination(loaded.ChatGPTBaseURL()) != runtimeauth.DestinationSupported {
+		return nil
+	}
+	installationID, err := install.ResolveInstallationID(codexHome)
+	if err != nil {
+		return nil
+	}
+	resolvedMode, _ := loaded.RuntimeAuthMode()
+	mode := runtimeauth.Mode(resolvedMode)
+	return runtimeauth.ProviderForConfig(runtimeauth.ProviderOptions{
+		Values:          loaded.Values,
+		FeatureSettings: loaded.FeatureSettings(),
+		CodexHome:       codexHome,
+		InstallationID:  installationID,
+		Harness:         "codex-go",
+		HarnessVersion:  doctor.Version(),
+		Mode:            &mode,
+	})
 }
 
 func statsigExposureLoggingEnabled(loaded *config.Config, surface statsig.Surface, identity statsig.IdentityKind) bool {

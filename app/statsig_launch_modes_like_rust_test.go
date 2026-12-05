@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"codex_go/config"
+	"codex_go/runtimeauth"
 	"codex_go/statsig"
 )
 
@@ -73,7 +74,7 @@ func TestStartStatsigHostIdentityAndManagedConfigGuardLikeRust(t *testing.T) {
 		t.Fatalf("account options = %#v", account)
 	}
 	installation := calls[1]
-	if installation.Surface != statsig.SurfaceRemoteExecutor || installation.Identity != statsig.IdentityInstallation || installation.ResolveAuth != nil || installation.HTTPClient == nil || installation.ExposureLoggingEnabled {
+	if installation.Surface != statsig.SurfaceRemoteExecutor || installation.Identity != statsig.IdentityInstallation || installation.ResolveAuth != nil || installation.RuntimeAuth != nil || installation.HTTPClient == nil || installation.ExposureLoggingEnabled {
 		t.Fatalf("installation options = %#v", installation)
 	}
 	if !account.ExposureLoggingEnabled {
@@ -93,5 +94,23 @@ func TestStartStatsigHostIdentityAndManagedConfigGuardLikeRust(t *testing.T) {
 	startStatsigHost(context.Background(), loaded, home, statsig.SurfaceTUI, statsig.IdentityLocalAccount)
 	if !calls[4].ExposureLoggingEnabled {
 		t.Fatal("analytics opt-in did not enable local TUI exposures")
+	}
+
+	runtimeLoaded := &config.Config{Values: map[string]any{
+		"features": map[string]any{
+			"statsig_gates":           true,
+			"runtime_agent_instances": true,
+		},
+		"chatgpt_base_url": "https://chatgpt.com/backend-api/",
+	}}
+	requiredMode := config.RuntimeAuthModeAssertionOnly
+	runtimeLoaded.Requirements = &config.ConfigRequirements{RuntimeAuthMode: &requiredMode}
+	startStatsigHost(context.Background(), runtimeLoaded, home, statsig.SurfaceAppServer, statsig.IdentityAccount)
+	if calls[5].ResolveAuth == nil || calls[5].RuntimeAuth == nil {
+		t.Fatalf("account Statsig runtime auth was not wired: %+v", calls[5])
+	}
+	provider, ok := calls[5].RuntimeAuth.(*runtimeauth.Provider)
+	if !ok || provider.Mode != runtimeauth.ModeAssertionOnly {
+		t.Fatalf("Statsig runtime auth mode = %#v, want managed assertion-only", calls[5].RuntimeAuth)
 	}
 }

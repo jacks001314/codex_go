@@ -22,6 +22,7 @@ import (
 	"codex_go/auth"
 	"codex_go/config"
 	"codex_go/install"
+	"codex_go/runtimeauth"
 	"github.com/google/uuid"
 )
 
@@ -70,6 +71,13 @@ const (
 // AuthResolver returns the currently effective Codex authentication.
 type AuthResolver func() (*auth.ResolvedAuth, error)
 
+// RuntimeAuthProvider supplies a registered runtime credential for first-party
+// ChatGPT bootstrap requests. Production passes *runtimeauth.Provider; the
+// interface keeps the request path directly testable.
+type RuntimeAuthProvider interface {
+	HeadersForDestination(context.Context, string) (http.Header, error)
+}
+
 // StartOptions configures one process Statsig host.
 type StartOptions struct {
 	Config                 *config.Config
@@ -77,6 +85,7 @@ type StartOptions struct {
 	Surface                Surface
 	Identity               IdentityKind
 	ResolveAuth            AuthResolver
+	RuntimeAuth            RuntimeAuthProvider
 	HTTPClient             *http.Client
 	ChatGPTBaseURL         string
 	InitializeURL          string
@@ -168,6 +177,11 @@ func StartProcess(ctx context.Context, opts StartOptions) *Runtime {
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = &http.Client{}
 	}
+	// Rust constructs both the ChatGPT bootstrap client and the SDK route-aware
+	// pool without redirects. Besides keeping status diagnostics deterministic,
+	// this prevents x-openai-agent-assertion from crossing origins (Go only
+	// strips a fixed set of sensitive headers automatically).
+	opts.HTTPClient = statsigHTTPClientWithoutRedirects(opts.HTTPClient)
 	if opts.ChatGPTBaseURL == "" {
 		opts.ChatGPTBaseURL = opts.Config.ChatGPTBaseURL()
 	}
@@ -214,6 +228,17 @@ func StartProcess(ctx context.Context, opts StartOptions) *Runtime {
 	processRefs = 1
 	go state.run()
 	return &Runtime{state: state}
+}
+
+func statsigHTTPClientWithoutRedirects(client *http.Client) *http.Client {
+	if client == nil {
+		client = &http.Client{}
+	}
+	cloned := *client
+	cloned.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
 }
 
 // Current reports whether a process runtime is retained by a launch host.
@@ -297,9 +322,14 @@ func (s *runtimeState) run() {
 	}
 }
 
-func (s *runtimeState) update(ctx context.Context) error {
+func (s *runtimeState) update(ctx context.Context) (resultErr error) {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
+	started := time.Now()
+	operation := "bootstrap"
+	defer func() {
+		recordStatsigUpdate(operation, time.Since(started), resultErr)
+	}()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -311,6 +341,7 @@ func (s *runtimeState) update(ctx context.Context) error {
 	owner := s.ownerFingerprint
 	s.valuesMu.RUnlock()
 	if current != nil && s.ownerIsCurrent(owner) {
+		operation = "refresh"
 		values, err := s.initialize(requestCtx, current.user)
 		if errors.Is(err, errNoEvaluationUpdates) {
 			return nil
@@ -382,6 +413,15 @@ func (s *runtimeState) accountBootstrap(ctx context.Context, account *auth.AuthD
 	if accountID := accountID(account); accountID != "" {
 		headers.Set("ChatGPT-Account-ID", accountID)
 	}
+	if s.opts.RuntimeAuth != nil {
+		runtimeHeaders, err := s.opts.RuntimeAuth.HeadersForDestination(ctx, endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Statsig runtime auth: %w", err)
+		}
+		if len(runtimeHeaders) > 0 {
+			runtimeauth.ReplaceAuthHeaders(headers, runtimeHeaders)
+		}
+	}
 	var response struct {
 		StatsigPayload string `json:"statsigPayload"`
 	}
@@ -389,7 +429,7 @@ func (s *runtimeState) accountBootstrap(ctx context.Context, account *auth.AuthD
 		return nil, err
 	}
 	if strings.TrimSpace(response.StatsigPayload) == "" {
-		return nil, errors.New("Statsig bootstrap response has no payload")
+		return nil, &statsigInvalidResponseError{message: "Statsig bootstrap response has no payload"}
 	}
 	return parseEvaluations([]byte(response.StatsigPayload))
 }
@@ -441,7 +481,7 @@ func (s *runtimeState) postJSON(ctx context.Context, endpoint string, headers ht
 	}
 	response, err := s.opts.HTTPClient.Do(request)
 	if err != nil {
-		return fmt.Errorf("send Statsig request: %w", networkErrorWithoutURL(err))
+		return &statsigTransportError{err: networkErrorWithoutURL(err)}
 	}
 	defer response.Body.Close()
 	for _, encoding := range response.Header.Values("Content-Encoding") {
@@ -451,7 +491,7 @@ func (s *runtimeState) postJSON(ctx context.Context, endpoint string, headers ht
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 64<<10))
-		return fmt.Errorf("Statsig request returned %s", response.Status)
+		return &statsigHTTPError{status: response.StatusCode, statusText: response.Status}
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
 	if err != nil {
@@ -508,7 +548,7 @@ func parseEvaluations(data []byte) (*evaluations, error) {
 		return nil, fmt.Errorf("decode Statsig evaluations: %w", err)
 	}
 	if payload.User == nil {
-		return nil, errors.New("Statsig evaluations have no user")
+		return nil, &statsigInvalidResponseError{message: "Statsig evaluations have no user"}
 	}
 	values := &evaluations{
 		gates:                   make(map[string]gateEvaluation, len(payload.FeatureGates)),

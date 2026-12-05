@@ -4022,6 +4022,26 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestConfigBatchWriteManagedFeatureValidationUsesOnlyWrittenValuesLikeRust;TestConfigBatchWriteRuntimeAuthModeConflictLikeRust;TestConfigBatchWriteGuardianV3ShadowManagedFeatureLikeRust;TestRuntimeRouterConfigBatchWriteManagedFeaturePolicyLikeRust"
+  },
+  {
+   "id": "statsig-update-http-status-metrics",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "backend-client/src/client/statsig.rs",
+    "statsig/src/evaluations.rs",
+    "statsig/src/telemetry.rs",
+    "statsig/src/evaluations_tests.rs"
+   ],
+   "goPaths": [
+    "app/statsig.go",
+    "app/statsig_launch_modes_like_rust_test.go",
+    "statsig/runtime.go",
+    "statsig/telemetry.go",
+    "statsig/update_http_status_like_rust_test.go"
+   ],
+   "phase": "P2",
+   "status": "complete",
+   "verifier": "TestStatsigUpdateFailureMetricsIncludeHTTPStatusLikeRust;TestStatsigFailureClassificationKeepsWrappedAuthAndPolicyLikeRust;TestStatsigRuntimeRegistrationRejectionStatusIsReachableLikeRust;TestStatsigRuntimeAuthDoesNotFollowRedirectsLikeRust;TestStartStatsigHostIdentityAndManagedConfigGuardLikeRust"
   }
 
  ]
