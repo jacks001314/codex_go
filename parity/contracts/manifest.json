@@ -4285,6 +4285,23 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestIncrementalExecEnablingReusesMatchingDeclarationLikeRust;TestIncrementalExecEnablingChangedDeclarationSendsFullCatalogLikeRust;TestIncrementalExecEntryChangesStayGranularLikeRust;TestIncrementalExecSnapshotRoundTripsLikeRust;TestIncrementalExecHashesSurviveTemporaryExecUnavailabilityLikeRust;TestRuntimeBuildsIncrementalExecDefinitionsOnlyForCodeModeOnlyLikeRust;TestIncrementalExecFeatureEnableReusesWindowDeclarationLikeRust"
+  },
+  {
+   "id": "plugin-git-windows-long-paths",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "core-plugins/src/git_policy.rs",
+    "core-plugins/src/marketplace_add/install.rs",
+    "core-plugins/src/marketplace_upgrade/git.rs",
+    "core-plugins/src/startup_sync_tests.rs"
+   ],
+   "goPaths": [
+    "plugin/marketplace_install.go",
+    "plugin/windows_long_paths_65786_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestPluginGitCommandsEnableLongPathsOnWindowsLikeRust;TestPluginGitRestoresAndCleansPathsLongerThanWindowsMAXPATHLikeRust"
   }
 
  ]

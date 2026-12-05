@@ -405,7 +405,8 @@ func runMarketplaceGitOutputEnv(cwd *string, automatic bool, extraEnv []string, 
 }
 
 func runMarketplaceGitOutputEnvWithHome(cwd *string, automatic bool, codexHome string, extraEnv []string, args ...string) (string, error) {
-	command := exec.Command("git", args...)
+	commandArgs := pluginGitCommandArgs(args)
+	command := exec.Command("git", commandArgs...)
 	if automatic {
 		// Rust #42324: resolve the Git executable from trusted installation
 		// directories and give it a trusted PATH so a workspace-controlled PATH
@@ -418,7 +419,7 @@ func runMarketplaceGitOutputEnvWithHome(cwd *string, automatic bool, codexHome s
 		if !ok {
 			return "", errors.New("failed to construct a trusted Git PATH")
 		}
-		command = exec.Command(gitBinary, args...)
+		command = exec.Command(gitBinary, commandArgs...)
 		command.Env = env
 	} else {
 		command.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
@@ -447,6 +448,18 @@ func runMarketplaceGitOutputEnvWithHome(cwd *string, automatic bool, codexHome s
 		return string(output), nil
 	}
 	return "", fmt.Errorf("git %s failed: %w\n%s", strings.Join(args, " "), err, strings.TrimSpace(string(output)))
+}
+
+// pluginGitCommandArgs applies settings that every plugin Git process must
+// receive. Plugin staging roots can make nested checkout paths exceed MAX_PATH,
+// so Windows invocations override repository and user configuration (#65786).
+func pluginGitCommandArgs(args []string) []string {
+	if runtime.GOOS != "windows" {
+		return args
+	}
+	out := make([]string, 0, len(args)+2)
+	out = append(out, "-c", "core.longpaths=true")
+	return append(out, args...)
 }
 
 // isolatedPluginGitEnv returns an environment for automatic plugin git
