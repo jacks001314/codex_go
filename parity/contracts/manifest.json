@@ -2310,6 +2310,40 @@
    "verifier": "TestConfigServerDeviceSignInLikeRust;TestConfigServerDeviceSignInRequiresEndpointLikeRust;TestConfigServerSignInFailureGuidanceLikeRust;TestConfigServerSignInReservesCredentialLikeRust;TestGatewayLoginAttemptReservesCredentialLikeRust;TestGatewayLoginIfRequiredReusesSavedGrantLikeRust;TestGatewayDeviceAuthorizationCarriesResourceLikeRust;TestConfigServerSignInIsReusedUntilLogoutLikeRust"
   },
   {
+   "id": "message-board-full-content-export",
+   "kind": "source-surface",
+   "rustPaths": [
+    "message-board/src/local/export.rs",
+    "message-board/src/local.rs"
+   ],
+   "goPaths": [
+    "agentboard/local_export.go",
+    "agentboard/local_export_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestLocalBoardExportGroupsCompletePostsAcrossPagesLikeRust"
+  },
+  {
+   "id": "guardian-live-board-feedback-attachment",
+   "kind": "source-surface",
+   "rustPaths": [
+    "ext/guardian-v3/src/feedback.rs",
+    "app-server/src/request_processors/feedback_processor.rs",
+    "feedback/src/lib.rs",
+    "tui/src/bottom_pane/feedback_view.rs"
+   ],
+   "goPaths": [
+    "appserver/guardian_feedback_board.go",
+    "appserver/runtime_router.go",
+    "appserver/feedback.go",
+    "tui/bottom_pane/feedback_view.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestFeedbackSaveAttachesLiveGuardianBoardWithLogsLikeRust"
+  },
+  {
    "id": "guardian-reviewer-retrieval",
    "kind": "source-surface",
    "rustPaths": [

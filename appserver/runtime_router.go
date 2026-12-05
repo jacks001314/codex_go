@@ -16185,6 +16185,13 @@ func (r *RuntimeRouter) prepareFeedbackResponse(params FeedbackUploadParams, req
 		if guardianFailures.Attachment != nil {
 			historyAttachments = append(historyAttachments, *guardianFailures.Attachment)
 		}
+		// Rust #65797: feedback with session logs also captures the reported
+		// thread's live Guardian board. Children resolve to their shared root.
+		if attachment, err := r.guardianFeedbackBoardAttachment(threadID); err != nil {
+			slog.Warn("failed to collect Guardian board for feedback", "thread_id", threadID, "error", err)
+		} else if attachment != nil {
+			historyAttachments = append(historyAttachments, *attachment)
+		}
 		if len(legacyLogsOverride) > 0 {
 			historyAttachments = append(historyAttachments, FeedbackAttachment{
 				Filename:    "codex-logs-legacy.log",

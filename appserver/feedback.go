@@ -21,6 +21,7 @@ var ErrInvalidFeedbackRequest = errors.New("invalid feedback request")
 
 const FeedbackDiagnosticsAttachmentFilename = "codex-connectivity-diagnostics.txt"
 const FeedbackDoctorReportAttachmentFilename = "codex-doctor-report.json"
+const FeedbackGuardianMessageBoardAttachmentFilename = "guardian-message-board.json"
 const FeedbackWindowsSandboxLogAttachmentFilename = "codex-windows-sandbox.log"
 const FeedbackMaxTreeThreads = 8
 

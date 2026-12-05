@@ -22,6 +22,7 @@ const (
 	FeedbackClientLogsAttachmentFilename    = "client-logs.txt"
 	FeedbackDoctorReportAttachmentFilename  = "codex-doctor-report.json"
 	FeedbackDiagnosticsAttachmentFilename   = "codex-connectivity-diagnostics.txt"
+	FeedbackGuardianMessageBoardFilename    = "guardian-message-board.json"
 	FeedbackWindowsSandboxLogFilename       = "windows-sandbox.log"
 	feedbackGutter                          = "\u258c "
 	feedbackBullet                          = "\u2022"
@@ -444,6 +445,7 @@ func FeedbackUploadConsentHeaderRows(options FeedbackUploadConsentOptions) []str
 		// Rust #47889 lists the staged TUI client log next to codex-logs.log.
 		"  " + feedbackBullet + " " + FeedbackClientLogsAttachmentFilename,
 		"  " + feedbackBullet + " " + FeedbackDoctorReportAttachmentFilename,
+		"  " + feedbackBullet + " " + FeedbackGuardianMessageBoardFilename + " (agent tree, if available)",
 	}
 	if options.IncludeWindowsSandboxLog {
 		rows = append(rows, "  "+feedbackBullet+" "+FeedbackWindowsSandboxLogFilename)
