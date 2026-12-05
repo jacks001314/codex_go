@@ -382,6 +382,7 @@ func serveWebSocketConnectionWithCompression(
 	defer router.SetDeferredGoalNotifications(false)
 	router.SetServerRequestSink(connectionServerRequestSink{
 		connectionID: connectionID,
+		router:       router,
 		send: func(request *ServerRequest) {
 			setWriteErr(writeJSON(request))
 		},

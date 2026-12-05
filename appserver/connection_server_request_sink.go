@@ -2,12 +2,18 @@ package appserver
 
 type connectionServerRequestSink struct {
 	connectionID string
+	router       *RuntimeRouter
 	send         func(*ServerRequest)
 }
 
 func (s connectionServerRequestSink) SendServerRequest(request *ServerRequest) {
 	if s.send != nil {
-		s.send(request)
+		enabled := false
+		if s.router != nil {
+			value := s.router.connectionExperimentalAPI(s.connectionID)
+			enabled = value != nil && *value
+		}
+		s.send(serverRequestForExperimentalAPI(request, enabled))
 	}
 }
 

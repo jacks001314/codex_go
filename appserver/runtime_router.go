@@ -1577,8 +1577,13 @@ func (r *RuntimeRouter) notifyAfterCommandItemDedupe(method NotificationMethod, 
 	r.mu.RLock()
 	sink := r.sink
 	r.mu.RUnlock()
-	if sink == nil || !r.broadcastsOpenForSink(sink) {
+	if sink == nil {
 		return
+	}
+	if scoped, ok := sink.(broadcastSinkConnectionID); ok {
+		if _, selected := r.selectOutboundRecipient(scoped.broadcastConnectionID(), outboundBroadcast, method); !selected {
+			return
+		}
 	}
 	sink.Notify(NewNotification(method, params))
 }
@@ -1588,33 +1593,6 @@ func (r *RuntimeRouter) notifyAfterCommandItemDedupe(method NotificationMethod, 
 // that connection's broadcast eligibility before writing a broadcast.
 type broadcastSinkConnectionID interface {
 	broadcastConnectionID() string
-}
-
-// broadcastsOpenForSink reports whether the sink's connection may receive
-// broadcasts. A connection that has not published a delivery policy keeps the
-// in-process behavior; a published policy admits broadcasts only once its host
-// opened them after targeted startup notifications and registration
-// (Rust #65738 broadcasts_open).
-func (r *RuntimeRouter) broadcastsOpenForSink(sink NotificationSink) bool {
-	scoped, ok := sink.(broadcastSinkConnectionID)
-	if !ok {
-		return true
-	}
-	connectionID := normalizeConnectionID(scoped.broadcastConnectionID())
-	if strings.TrimSpace(connectionID) == "" {
-		return true
-	}
-	// A closed transport has no writer left, so its broadcasts stop even though
-	// the policy bookkeeping may already be gone (Rust removes the outbound
-	// state on close).
-	if r.connectionClosed(connectionID) {
-		return false
-	}
-	policy := r.connectionDeliveryPolicyFor(connectionID)
-	if policy == nil {
-		return true
-	}
-	return policy.broadcastsAreOpen()
 }
 
 // notificationMediaFilterEnabled resolves the app-server-wide
@@ -1700,7 +1678,7 @@ func (r *RuntimeRouter) notifyToConnection(connectionID string, method Notificat
 		return
 	}
 	r.handleNotificationAnalytics(method, params)
-	if r.connectionNotificationMethodOptedOut(connectionID, method) {
+	if _, selected := r.selectOutboundRecipient(connectionID, outboundTargeted, method); !selected {
 		return
 	}
 	r.mu.RLock()

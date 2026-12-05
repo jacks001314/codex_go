@@ -4210,6 +4210,30 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestCommandSessionsWorldStateFeatureDefaultsAndOverridesLikeRust;TestCommandSessionsWorldStateTracksWithoutFlagLikeRust;TestCommandSessionsWorldStateCanBeDisabledLikeRust;TestCommandSessionsWorldStateClearsStaleHandlesLikeRust"
+  },
+  {
+   "id": "appserver-outbound-recipient-selection",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "app-server/src/transport.rs",
+    "app-server/src/transport_tests.rs",
+    "app-server-protocol/src/protocol/common.rs"
+   ],
+   "goPaths": [
+    "appserver/outbound_recipient.go",
+    "appserver/remote_control_transport.go",
+    "appserver/connection_server_request_sink.go",
+    "appserver/server_request.go",
+    "appserver/runtime_router.go",
+    "appserver/stdio.go",
+    "appserver/websocket.go",
+    "appserver/schema.go",
+    "appserver/outbound_recipient_like_rust_test.go",
+    "appserver/schema_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestOutboundApprovalFieldsFollowEachRecipientLikeRust;TestConnectionServerRequestSinkFiltersApprovalFieldsLikeRust;TestOutboundBroadcastRecipientSnapshotLikeRust;TestOutboundNotificationSelectionFiltersBeforeSendLikeRust;TestOutboundExperimentalNotificationCatalogMatchesSchemaLikeRust"
   }
 
  ]

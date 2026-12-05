@@ -250,6 +250,7 @@ func serveJSONLineConnectionContext(router *RuntimeRouter, ctx context.Context, 
 	defer router.SetDeferredGoalNotifications(false)
 	router.SetServerRequestSink(connectionServerRequestSink{
 		connectionID: connectionID,
+		router:       router,
 		send: func(request *ServerRequest) {
 			setWriteErr(writeJSONLine(request))
 		},

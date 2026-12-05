@@ -297,9 +297,9 @@ func TestBuildProtocolSchemaIndexesRPCSurface(t *testing.T) {
 	requireProtocolMethodAbsent(t, stable.ClientRequests, string(MethodMCPServerOauthCancel))
 	requireProtocolMethodAbsent(t, stable.ClientRequests, string(MethodMCPServerRefresh))
 	requireProtocolMethodAbsent(t, stable.ServerRequests, "currentTime/read")
-	requireProtocolMethod(t, stable.Notifications, string(NotificationProcessOutputDelta), false)
-	requireProtocolMethod(t, stable.Notifications, string(NotificationThreadRealtimeStarted), false)
-	requireProtocolMethod(t, stable.Notifications, string(NotificationTurnModerationMetadata), false)
+	requireProtocolMethod(t, stable.Notifications, string(NotificationProcessOutputDelta), true)
+	requireProtocolMethod(t, stable.Notifications, string(NotificationThreadRealtimeStarted), true)
+	requireProtocolMethod(t, stable.Notifications, string(NotificationTurnModerationMetadata), true)
 
 	experimental := BuildProtocolSchema(true, false)
 	requireProtocolSignature(t, experimental.ClientRequests, string(MethodThreadSearchOccurrences), "ThreadSearchOccurrencesParams", "ThreadSearchOccurrencesResponse")
@@ -307,8 +307,8 @@ func TestBuildProtocolSchemaIndexesRPCSurface(t *testing.T) {
 	requireProtocolMethod(t, experimental.ClientRequests, string(MethodThreadRealtimeStart), true)
 	requireProtocolMethod(t, experimental.ClientRequests, string(MethodProcessSpawn), true)
 	requireProtocolMethodAbsent(t, experimental.ServerRequests, "currentTime/read")
-	requireProtocolMethod(t, experimental.Notifications, string(NotificationProcessOutputDelta), false)
-	requireProtocolMethod(t, experimental.Notifications, string(NotificationThreadRealtimeStarted), false)
+	requireProtocolMethod(t, experimental.Notifications, string(NotificationProcessOutputDelta), true)
+	requireProtocolMethod(t, experimental.Notifications, string(NotificationThreadRealtimeStarted), true)
 	requireProtocolSignature(t, experimental.ClientRequests, string(MethodMemoryReset), "", "MemoryResetResponse")
 	requireProtocolSignature(t, experimental.Notifications, string(NotificationProcessOutputDelta), "ProcessOutputDeltaNotification", "")
 

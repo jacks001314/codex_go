@@ -119,25 +119,27 @@ type CommandExecutionRequestApprovalParams struct {
 	SandboxDenied                   bool                                 `json:"sandboxDenied,omitempty"`
 	UserApprovalMessage             *string                              `json:"userApprovalMessage,omitempty"`
 	AdditionalPermissions           *sandbox.AdditionalPermissionProfile `json:"-"`
+	includeAdditionalPermissions    bool
 }
 
 func (p *CommandExecutionRequestApprovalParams) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
-		Kind                            ExecApprovalKind `json:"kind"`
-		ThreadID                        string           `json:"threadId"`
-		TurnID                          string           `json:"turnId"`
-		ItemID                          string           `json:"itemId"`
-		StartedAtMS                     uint64           `json:"startedAtMs"`
-		ApprovalID                      *string          `json:"approvalId,omitempty"`
-		EnvironmentID                   *string          `json:"environmentId"`
-		Reason                          *string          `json:"reason,omitempty"`
-		NetworkApprovalContext          any              `json:"networkApprovalContext,omitempty"`
-		Command                         *string          `json:"command,omitempty"`
-		CWD                             *string          `json:"cwd,omitempty"`
-		CommandActions                  []map[string]any `json:"commandActions,omitempty"`
-		ProposedExecPolicyAmendment     any              `json:"proposedExecpolicyAmendment,omitempty"`
-		ProposedNetworkPolicyAmendments []map[string]any `json:"proposedNetworkPolicyAmendments,omitempty"`
-		AvailableDecisions              []any            `json:"availableDecisions,omitempty"`
+		Kind                            ExecApprovalKind                     `json:"kind"`
+		ThreadID                        string                               `json:"threadId"`
+		TurnID                          string                               `json:"turnId"`
+		ItemID                          string                               `json:"itemId"`
+		StartedAtMS                     uint64                               `json:"startedAtMs"`
+		ApprovalID                      *string                              `json:"approvalId,omitempty"`
+		EnvironmentID                   *string                              `json:"environmentId"`
+		Reason                          *string                              `json:"reason,omitempty"`
+		NetworkApprovalContext          any                                  `json:"networkApprovalContext,omitempty"`
+		Command                         *string                              `json:"command,omitempty"`
+		CWD                             *string                              `json:"cwd,omitempty"`
+		CommandActions                  []map[string]any                     `json:"commandActions,omitempty"`
+		ProposedExecPolicyAmendment     any                                  `json:"proposedExecpolicyAmendment,omitempty"`
+		ProposedNetworkPolicyAmendments []map[string]any                     `json:"proposedNetworkPolicyAmendments,omitempty"`
+		AvailableDecisions              []any                                `json:"availableDecisions,omitempty"`
+		AdditionalPermissions           *sandbox.AdditionalPermissionProfile `json:"additionalPermissions,omitempty"`
 	}{
 		Kind:                            p.Kind.orDefault(),
 		ThreadID:                        p.ThreadID,
@@ -154,7 +156,41 @@ func (p *CommandExecutionRequestApprovalParams) MarshalJSON() ([]byte, error) {
 		ProposedExecPolicyAmendment:     p.ProposedExecPolicyAmendment,
 		ProposedNetworkPolicyAmendments: append([]map[string]any(nil), p.ProposedNetworkPolicyAmendments...),
 		AvailableDecisions:              append([]any(nil), p.AvailableDecisions...),
+		AdditionalPermissions: func() *sandbox.AdditionalPermissionProfile {
+			if !p.includeAdditionalPermissions {
+				return nil
+			}
+			return p.AdditionalPermissions
+		}(),
 	})
+}
+
+// serverRequestForExperimentalAPI returns the per-recipient wire view of a
+// request. Rust keeps additionalPermissions on command approvals only for
+// clients that opted into the experimental API; the broker-owned request stays
+// unchanged so the same request can be fanned out to clients with different
+// capabilities.
+func serverRequestForExperimentalAPI(request *ServerRequest, enabled bool) *ServerRequest {
+	if request == nil || request.Method != ServerRequestCommandExecutionApproval {
+		return request
+	}
+	clone := *request
+	switch params := request.Params.(type) {
+	case *CommandExecutionRequestApprovalParams:
+		if params == nil {
+			return request
+		}
+		paramsClone := *params
+		paramsClone.includeAdditionalPermissions = enabled
+		clone.Params = &paramsClone
+	case CommandExecutionRequestApprovalParams:
+		paramsClone := params
+		paramsClone.includeAdditionalPermissions = enabled
+		clone.Params = paramsClone
+	default:
+		return request
+	}
+	return &clone
 }
 
 type FileChangeRequestApprovalParams struct {

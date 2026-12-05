@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -41,6 +40,11 @@ type remoteControlTransportConnection struct {
 	// incoming messages and queued RPCs are rejected so work cannot carry over to
 	// a different signed-in user or account.
 	authOwner uint64
+}
+
+type remoteControlRecipient struct {
+	connection      *remoteControlTransportConnection
+	experimentalAPI bool
 }
 
 func NewRemoteControlTransportServer(router *RuntimeRouter, events <-chan remotecontrol.RemoteClientTransportEvent) *RemoteControlTransportServer {
@@ -195,14 +199,8 @@ func (s *RemoteControlTransportServer) broadcastNotification(ctx context.Context
 	if notification.Method == NotificationRemoteControlStatusChanged {
 		s.setLastRemoteControlStatus(s.Router.requireRemote().StatusChanged())
 	}
-	for _, conn := range s.connectionSnapshot(true) {
-		if !s.Router.connectionBroadcastsOpen(conn.connectionID) {
-			continue
-		}
-		if s.connectionOptedOut(conn.connectionID, notification.Method) {
-			continue
-		}
-		s.sendValueToConnection(ctx, conn, notification)
+	for _, recipient := range s.selectRecipients(outboundBroadcast, "", notification.Method) {
+		s.sendValueToConnection(ctx, recipient.connection, notification)
 	}
 }
 
@@ -210,15 +208,8 @@ func (s *RemoteControlTransportServer) sendNotificationToConnection(ctx context.
 	if notification == nil {
 		return
 	}
-	for _, conn := range s.connectionSnapshot(false) {
-		if conn.connectionID != normalizeConnectionID(connectionID) {
-			continue
-		}
-		if s.connectionOptedOut(conn.connectionID, notification.Method) {
-			return
-		}
-		s.sendValueToConnection(ctx, conn, notification)
-		return
+	for _, recipient := range s.selectRecipients(outboundTargeted, connectionID, notification.Method) {
+		s.sendValueToConnection(ctx, recipient.connection, notification)
 	}
 }
 
@@ -241,19 +232,43 @@ func (s *RemoteControlTransportServer) pollRemoteControlStatus(ctx context.Conte
 }
 
 func (s *RemoteControlTransportServer) sendServerRequestToConnection(ctx context.Context, connectionID string, request *ServerRequest) {
-	for _, conn := range s.connectionSnapshot(false) {
-		if conn.connectionID != normalizeConnectionID(connectionID) {
-			continue
-		}
-		s.sendValueToConnection(ctx, conn, request)
-		return
+	for _, recipient := range s.selectRecipients(outboundTargeted, connectionID, "") {
+		wireRequest := serverRequestForExperimentalAPI(request, recipient.experimentalAPI)
+		s.sendValueToConnection(ctx, recipient.connection, wireRequest)
 	}
 }
 
 func (s *RemoteControlTransportServer) broadcastServerRequest(ctx context.Context, request *ServerRequest) {
-	for _, conn := range s.connectionSnapshot(true) {
-		s.sendValueToConnection(ctx, conn, request)
+	for _, recipient := range s.selectRecipients(outboundBroadcast, "", "") {
+		wireRequest := serverRequestForExperimentalAPI(request, recipient.experimentalAPI)
+		s.sendValueToConnection(ctx, recipient.connection, wireRequest)
 	}
+}
+
+// selectRecipients snapshots every eligible writer and its delivery settings
+// before any writer can block. A connection that finishes initialization while
+// an earlier recipient is blocked starts with the next broadcast (Rust #65745).
+func (s *RemoteControlTransportServer) selectRecipients(audience outboundAudience, connectionID string, method NotificationMethod) []remoteControlRecipient {
+	if s == nil || s.Router == nil {
+		return nil
+	}
+	target := normalizeConnectionID(connectionID)
+	connections := s.connectionSnapshot(audience == outboundBroadcast)
+	recipients := make([]remoteControlRecipient, 0, len(connections))
+	for _, conn := range connections {
+		if conn == nil || (audience == outboundTargeted && conn.connectionID != target) {
+			continue
+		}
+		policy, selected := s.Router.selectOutboundRecipient(conn.connectionID, audience, method)
+		if !selected {
+			continue
+		}
+		recipients = append(recipients, remoteControlRecipient{
+			connection:      conn,
+			experimentalAPI: policy.experimentalAPI,
+		})
+	}
+	return recipients
 }
 
 func (s *RemoteControlTransportServer) sendValueToRemoteID(ctx context.Context, remoteID remotecontrol.RemoteClientConnectionID, value any) {
@@ -364,13 +379,6 @@ func (s *RemoteControlTransportServer) connectionSnapshot(initializedOnly bool) 
 		connections = append(connections, &copy)
 	}
 	return connections
-}
-
-func (s *RemoteControlTransportServer) connectionOptedOut(connectionID string, method NotificationMethod) bool {
-	if s == nil || s.Router == nil || strings.TrimSpace(string(method)) == "" {
-		return false
-	}
-	return s.Router.connectionNotificationMethodOptedOut(connectionID, method)
 }
 
 // connectionAuthOwner captures a connection's authentication ownership
