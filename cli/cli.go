@@ -36,13 +36,11 @@ const (
 	CommandSandbox           Command = "sandbox"
 	CommandDebug             Command = "debug"
 	CommandExecpolicy        Command = "execpolicy"
-	CommandApply             Command = "apply"
 	CommandResume            Command = "resume"
 	CommandArchive           Command = "archive"
 	CommandDelete            Command = "delete"
 	CommandUnarchive         Command = "unarchive"
 	CommandFork              Command = "fork"
-	CommandCloud             Command = "cloud"
 	CommandResponsesAPIProxy Command = "responses-api-proxy"
 	CommandExecServer        Command = "exec-server"
 	CommandFeatures          Command = "features"
@@ -71,15 +69,11 @@ var knownCommands = map[string]Command{
 	"sandbox":             CommandSandbox,
 	"debug":               CommandDebug,
 	"execpolicy":          CommandExecpolicy,
-	"apply":               CommandApply,
-	"a":                   CommandApply,
 	"resume":              CommandResume,
 	"archive":             CommandArchive,
 	"delete":              CommandDelete,
 	"unarchive":           CommandUnarchive,
 	"fork":                CommandFork,
-	"cloud":               CommandCloud,
-	"cloud-tasks":         CommandCloud,
 	"responses-api-proxy": CommandResponsesAPIProxy,
 	"exec-server":         CommandExecServer,
 	"features":            CommandFeatures,
@@ -90,6 +84,17 @@ var knownCommands = map[string]Command{
 	"agents":              CommandAgents,
 	"queue":               CommandQueue,
 	"tcp-tunnel":          CommandTcpTunnel,
+}
+
+// retiredRootCommands are command names removed in Rust #65173. They stay
+// reserved at the root prompt position so an old invocation such as
+// `codex cloud exec work` cannot silently start an interactive session. After
+// `--` they are ordinary prompt text, matching `codex -- apply`.
+var retiredRootCommands = map[string]bool{
+	"cloud":       true,
+	"cloud-tasks": true,
+	"apply":       true,
+	"a":           true,
 }
 
 type SharedOptions struct {
@@ -341,20 +346,6 @@ type ExecpolicyOptions struct {
 	Pretty                 bool
 	ResolveHostExecutables bool
 	Command                []string
-}
-
-type CloudOptions struct {
-	Action          string
-	Query           string
-	Environment     string
-	Attempts        int
-	Branch          string
-	TaskID          string
-	Attempt         int
-	Limit           int64
-	Cursor          string
-	JSON            bool
-	ConfigOverrides []string
 }
 
 type ResponsesAPIProxyOptions struct {
@@ -746,11 +737,6 @@ type MigrateRolloutsOptions struct {
 	ConfigOverrides []string
 }
 
-type ApplyOptions struct {
-	TaskID          string
-	ConfigOverrides []string
-}
-
 type RemoteControlOptions struct {
 	JSON bool
 	// ConfigOverrides collects clap's global `-c`/`--config`.
@@ -857,7 +843,6 @@ type Parsed struct {
 	Plugin            PluginOptions
 	Sandbox           SandboxOptions
 	Execpolicy        ExecpolicyOptions
-	Cloud             CloudOptions
 	ResponsesAPIProxy ResponsesAPIProxyOptions
 	ExecServer        ExecServerOptions
 	AppServer         AppServerOptions
@@ -867,7 +852,6 @@ type Parsed struct {
 	Doctor            DoctorOptions
 	MigrateRollouts   MigrateRolloutsOptions
 	MigrateNFSDB      MigrateNFSDBOptions
-	Apply             ApplyOptions
 	RemoteControl     RemoteControlOptions
 	Session           SessionOptions
 	Queue             QueueOptions
@@ -1037,7 +1021,6 @@ func (p *Parsed) mergeRootConfigOverrides() {
 	if p.Plugin.Action == "marketplace" {
 		p.Plugin.Marketplace.ConfigOverrides = prependConfigOverrides(p.Plugin.ConfigOverrides, p.Plugin.Marketplace.ConfigOverrides)
 	}
-	p.Cloud.ConfigOverrides = prependConfigOverrides(p.Root.ConfigOverrides, p.Cloud.ConfigOverrides)
 }
 
 func prependConfigOverrides(parent, child []string) []string {
@@ -1180,8 +1163,6 @@ func parseSubcommand(p *Parsed, args []string) (*Parsed, error) {
 		return p, parseSandbox(args, &p.Sandbox)
 	case CommandExecpolicy:
 		return p, parseExecpolicy(args, &p.Execpolicy)
-	case CommandCloud:
-		return p, parseCloud(args, &p.Cloud)
 	case CommandResponsesAPIProxy:
 		return p, parseResponsesAPIProxy(args, &p.ResponsesAPIProxy)
 	case CommandExecServer:
@@ -1200,8 +1181,6 @@ func parseSubcommand(p *Parsed, args []string) (*Parsed, error) {
 		return p, parseMigrateRollouts(args, &p.MigrateRollouts)
 	case CommandMigrateNFSDB:
 		return p, parseMigrateNFSDB(args, &p.MigrateNFSDB)
-	case CommandApply:
-		return p, parseApply(args, &p.Apply)
 	case CommandRemoteControl:
 		return p, parseRemoteControl(args, &p.RemoteControl)
 	case CommandResume:
@@ -1448,6 +1427,12 @@ func parseRoot(args []string, root *RootOptions) ([]string, bool, error) {
 			return rest, true, nil
 		}
 		if !promptSet {
+			if retiredRootCommands[arg] {
+				if deferred != nil {
+					return nil, false, deferred
+				}
+				return nil, false, unrecognizedSubcommandError(arg, rootUsageText)
+			}
 			if _, ok := knownCommands[arg]; ok {
 				if deferred != nil {
 					return nil, false, deferred
@@ -3498,246 +3483,6 @@ func execpolicyCheckMissingRequired(execpolicy *ExecpolicyOptions) error {
 	}
 }
 
-func parseCloud(args []string, cloud *CloudOptions) error {
-	cloud.Attempts = 1
-	cloud.Limit = 20
-	// clap declares `-c/--config` global, so it may precede the subcommand.
-	for len(args) > 0 {
-		value, next, handled, err := clapConfigOverrideArg(args, 0)
-		if !handled {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		cloud.ConfigOverrides = append(cloud.ConfigOverrides, value)
-		args = args[next+1:]
-	}
-	if len(args) == 0 {
-		cloud.Action = "tui"
-		return nil
-	}
-	cloud.Action = args[0]
-	switch cloud.Action {
-	case "exec":
-		var deferred error
-		for i := 1; i < len(args); i++ {
-			arg := args[i]
-			switch {
-			case arg == "--env":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				cloud.Environment = value
-				i = next
-			case strings.HasPrefix(arg, "--env="):
-				cloud.Environment = strings.TrimPrefix(arg, "--env=")
-			case arg == "--attempts":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				attempts, err := clapBoundedIntValue(value, "--attempts", "<ATTEMPTS>", "attempts", 1, 4)
-				if err != nil {
-					if !deferClapValueError(args, &i, &deferred, err) {
-						return err
-					}
-				} else {
-					cloud.Attempts = attempts
-				}
-				i = next
-			case strings.HasPrefix(arg, "--attempts="):
-				attempts, err := clapBoundedIntValue(strings.TrimPrefix(arg, "--attempts="), "--attempts", "<ATTEMPTS>", "attempts", 1, 4)
-				if err != nil {
-					if !deferClapValueError(args, &i, &deferred, err) {
-						return err
-					}
-				} else {
-					cloud.Attempts = attempts
-				}
-			case arg == "--branch":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				cloud.Branch = value
-				i = next
-			case strings.HasPrefix(arg, "--branch="):
-				cloud.Branch = strings.TrimPrefix(arg, "--branch=")
-			case arg == "-c" || arg == "--config":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, value)
-				i = next
-			case strings.HasPrefix(arg, "--config="):
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, strings.TrimPrefix(arg, "--config="))
-			case strings.HasPrefix(arg, "-c"):
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, shortAttachedValue(arg, "-c"))
-			case strings.HasPrefix(arg, "-"):
-				return clapUnexpectedLongFlagError("cloud exec", arg, args[:i])
-			default:
-				cloud.Query = strings.Join(args[i:], " ")
-				i = len(args)
-			}
-		}
-		if deferred != nil {
-			return deferred
-		}
-		if cloud.Environment == "" {
-			return missingRequiredArgumentsError("cloud exec", "--env <ENV_ID>")
-		}
-	case "status":
-		for i := 1; i < len(args); i++ {
-			arg := args[i]
-			if value, next, handled, err := clapConfigOverrideArg(args, i); handled {
-				if err != nil {
-					return err
-				}
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, value)
-				i = next
-				continue
-			}
-			switch {
-			case strings.HasPrefix(arg, "-"):
-				return clapUnexpectedLongFlagError("cloud status", arg, args[:i])
-			default:
-				if cloud.TaskID != "" {
-					return errors.New("cloud status accepts exactly one TASK_ID")
-				}
-				cloud.TaskID = arg
-			}
-		}
-		if cloud.TaskID == "" {
-			return missingRequiredArgumentsError("cloud status", "<TASK_ID>")
-		}
-	case "list":
-		var deferred error
-		for i := 1; i < len(args); i++ {
-			arg := args[i]
-			switch {
-			case arg == "--env":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				cloud.Environment = value
-				i = next
-			case strings.HasPrefix(arg, "--env="):
-				cloud.Environment = strings.TrimPrefix(arg, "--env=")
-			case arg == "--limit":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				limit, err := clapBoundedIntValue(value, "--limit", "<N>", "limit", 1, 20)
-				if err != nil {
-					if !deferClapValueError(args, &i, &deferred, err) {
-						return err
-					}
-				} else {
-					cloud.Limit = int64(limit)
-				}
-				i = next
-			case strings.HasPrefix(arg, "--limit="):
-				limit, err := clapBoundedIntValue(strings.TrimPrefix(arg, "--limit="), "--limit", "<N>", "limit", 1, 20)
-				if err != nil {
-					if !deferClapValueError(args, &i, &deferred, err) {
-						return err
-					}
-				} else {
-					cloud.Limit = int64(limit)
-				}
-			case arg == "--cursor":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				cloud.Cursor = value
-				i = next
-			case strings.HasPrefix(arg, "--cursor="):
-				cloud.Cursor = strings.TrimPrefix(arg, "--cursor=")
-			case arg == "--json":
-				cloud.JSON = true
-			case arg == "-c" || arg == "--config":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, value)
-				i = next
-			case strings.HasPrefix(arg, "--config="):
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, strings.TrimPrefix(arg, "--config="))
-			case strings.HasPrefix(arg, "-c"):
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, shortAttachedValue(arg, "-c"))
-			case strings.HasPrefix(arg, "-"):
-				return unexpectedSubcommandArgumentError("cloud list", arg)
-			default:
-				return unexpectedSubcommandArgumentError("cloud list", arg)
-			}
-		}
-		if deferred != nil {
-			return deferred
-		}
-	case "apply", "diff":
-		var deferred error
-		for i := 1; i < len(args); i++ {
-			arg := args[i]
-			if value, next, handled, err := clapConfigOverrideArg(args, i); handled {
-				if err != nil {
-					return err
-				}
-				cloud.ConfigOverrides = append(cloud.ConfigOverrides, value)
-				i = next
-				continue
-			}
-			switch {
-			case arg == "--attempt":
-				value, next, err := requireValue(args, i, arg)
-				if err != nil {
-					return err
-				}
-				attempt, err := clapBoundedIntValue(value, "--attempt", "<N>", "attempts", 1, 4)
-				if err != nil {
-					if !deferClapValueError(args, &i, &deferred, err) {
-						return err
-					}
-				} else {
-					cloud.Attempt = attempt
-				}
-				i = next
-			case strings.HasPrefix(arg, "--attempt="):
-				attempt, err := clapBoundedIntValue(strings.TrimPrefix(arg, "--attempt="), "--attempt", "<N>", "attempts", 1, 4)
-				if err != nil {
-					if !deferClapValueError(args, &i, &deferred, err) {
-						return err
-					}
-				} else {
-					cloud.Attempt = attempt
-				}
-			case strings.HasPrefix(arg, "-"):
-				return clapUnexpectedLongFlagError("cloud "+cloud.Action, arg, args[:i])
-			default:
-				if cloud.TaskID != "" {
-					return fmt.Errorf("cloud %s accepts exactly one TASK_ID", cloud.Action)
-				}
-				cloud.TaskID = arg
-			}
-		}
-		if deferred != nil {
-			return deferred
-		}
-		if cloud.TaskID == "" {
-			return missingRequiredArgumentsError("cloud "+cloud.Action, "<TASK_ID>")
-		}
-	default:
-		return unrecognizedSubcommandForGroup("cloud", cloud.Action)
-	}
-	return nil
-}
-
 func parseResponsesAPIProxy(args []string, proxy *ResponsesAPIProxyOptions) error {
 	proxy.UpstreamURL = "https://api.openai.com/v1/responses"
 	for i := 0; i < len(args); i++ {
@@ -5436,39 +5181,6 @@ func optionalFlagValue(args []string, index int, arg, name, placeholder string) 
 		return "", index, pendingValueRequiredPlaceholderError(name, placeholder, args, index)
 	}
 	return args[index+1], index + 1, nil
-}
-
-func parseApply(args []string, apply *ApplyOptions) error {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "-c" || arg == "--config":
-			value, next, err := requireValue(args, i, arg)
-			if err != nil {
-				return err
-			}
-			apply.ConfigOverrides = append(apply.ConfigOverrides, value)
-			i = next
-		case strings.HasPrefix(arg, "--config="):
-			apply.ConfigOverrides = append(apply.ConfigOverrides, strings.TrimPrefix(arg, "--config="))
-		case strings.HasPrefix(arg, "-c"):
-			apply.ConfigOverrides = append(apply.ConfigOverrides, shortAttachedValue(arg, "-c"))
-		case strings.HasPrefix(arg, "-"):
-			return unexpectedSubcommandArgumentError("apply", arg)
-		default:
-			if apply.TaskID != "" {
-				return &UsageError{Message: "unexpected argument '" + arg + "' found", Usage: "Usage: codex apply [OPTIONS] <TASK_ID>", SmartUsage: true}
-			}
-			apply.TaskID = arg
-		}
-	}
-	if apply.TaskID != "" {
-		return nil
-	}
-	if len(apply.ConfigOverrides) > 0 {
-		return &UsageError{Message: requiredArgumentsMessage("<TASK_ID>"), Usage: "Usage: codex apply --config <key=value> <TASK_ID>"}
-	}
-	return missingRequiredArgumentsError("apply", "<TASK_ID>")
 }
 
 func parseRemoteControl(args []string, remote *RemoteControlOptions) error {

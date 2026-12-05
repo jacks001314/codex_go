@@ -55,16 +55,6 @@ func TestGlobalOptionSurfaceLikeRust(t *testing.T) {
 			message: "a value is required for '--max-mib-per-second <MIB>' but none was supplied",
 		},
 		{
-			name:    "cloud list limit integer",
-			args:    []string{"cloud", "list", "--limit", "x"},
-			message: "invalid value 'x' for '--limit <N>': limit must be an integer between 1 and 20",
-		},
-		{
-			name:    "cloud exec attempts integer",
-			args:    []string{"cloud", "exec", "--attempts", "x", "--env", "e", "q"},
-			message: "invalid value 'x' for '--attempts <ATTEMPTS>': attempts must be an integer between 1 and 4",
-		},
-		{
 			name:    "app-server startup client info",
 			args:    []string{"app-server", "--startup-client-info", "x", "--bogus"},
 			message: "unexpected argument '--bogus' found",

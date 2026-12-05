@@ -240,20 +240,6 @@
    "verifier": "TestRustHTTPClientCAFixturesLoadInGo"
   },
   {
-   "id": "backend-task-details-fixtures",
-   "kind": "shared-fixtures",
-   "rustPaths": [
-    "backend-client/tests/fixtures"
-   ],
-   "goPaths": [
-    "chatgptapi",
-    "parity"
-   ],
-   "phase": "P1",
-   "status": "complete",
-   "verifier": "TestBackendTaskDetailsFixturesMatchRust"
-  },
-  {
    "id": "apply-patch-scenarios",
    "kind": "shared-fixtures",
    "rustPaths": [

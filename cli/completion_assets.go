@@ -6,12 +6,13 @@ import (
 )
 
 // The completion scripts below are clap_complete's output for codex-cli
-// 0.166.0, captured verbatim from `codex completion <shell>`. Rust generates
-// them from its clap command tree, which includes the hidden subcommands
-// (`execpolicy`, `responses-api-proxy`, `stdio-to-uds`, ...) and every flag of
-// every nested command - data this package's hand-written completionNode tree
-// does not carry. Reusing the generated artefact keeps `codex completion`
-// byte-identical to the reference binary; regenerate the files with
+// 0.166.0, captured from `codex completion <shell>` and pruned in place for
+// Rust #65173 (the retired apply/cloud command tree). Rust generates them from
+// its clap command tree, which includes the hidden subcommands (`execpolicy`,
+// `responses-api-proxy`, `stdio-to-uds`, ...) and every flag of every nested
+// command - data this package's hand-written completionNode tree does not
+// carry. Reusing the generated artefact keeps `codex completion` aligned with
+// the reference binary; regenerate the files with
 //
 //	for shell in bash zsh fish powershell elvish; do
 //		codex completion "$shell" > cli/completiondata/"$shell".txt

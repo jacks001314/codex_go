@@ -1064,7 +1064,7 @@ func TestRootHelpAndVersionMatchSystemShape(t *testing.T) {
 	if err := Run(context.Background(), []string{"--help"}, strings.NewReader(""), &stdout, &bytes.Buffer{}); err != nil {
 		t.Fatalf("--help returned error: %v", err)
 	}
-	if !strings.Contains(stdout.String(), "Codex CLI") || !strings.Contains(stdout.String(), "Commands:") || !strings.Contains(stdout.String(), "apply") {
+	if !strings.Contains(stdout.String(), "Codex CLI") || !strings.Contains(stdout.String(), "Commands:") || !strings.Contains(stdout.String(), "exec") {
 		t.Fatalf("--help output = %q", stdout.String())
 	}
 

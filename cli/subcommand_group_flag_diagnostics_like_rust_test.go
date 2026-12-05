@@ -33,18 +33,6 @@ func TestSubcommandGroupFlagDiagnosticsLikeRust(t *testing.T) {
 			usage:   "Usage: codex mcp get --help <NAME>",
 		},
 		{
-			name:    "cloud list --limt 5",
-			args:    []string{"cloud", "list", "--limt", "5"},
-			message: "unexpected argument '--limt' found\n\n  tip: a similar argument exists: '--limit'",
-			usage:   "Usage: codex cloud list --limit <N>",
-		},
-		{
-			name:    "cloud status --tas x",
-			args:    []string{"cloud", "status", "--tas", "x"},
-			message: "unexpected argument '--tas' found\n\n  tip: to pass '--tas' as a value, use '-- --tas'",
-			usage:   "Usage: codex cloud status [OPTIONS] <TASK_ID>",
-		},
-		{
 			name:    "debug models --bundld",
 			args:    []string{"debug", "models", "--bundld"},
 			message: "unexpected argument '--bundld' found\n\n  tip: a similar argument exists: '--bundled'",
@@ -159,12 +147,6 @@ func TestSubcommandGroupFlagDiagnosticsLikeRust(t *testing.T) {
 			usage:   "Usage: codex migrate-rollouts --thread <THREAD_ID>",
 		},
 		{
-			name:    "apply --taks abc",
-			args:    []string{"apply", "--taks", "abc"},
-			message: "unexpected argument '--taks' found\n\n  tip: to pass '--taks' as a value, use '-- --taks'",
-			usage:   "Usage: codex apply [OPTIONS] <TASK_ID>",
-		},
-		{
 			name:    "debug prompt-input --bogus",
 			args:    []string{"debug", "prompt-input", "--bogus"},
 			message: "unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'",
@@ -205,24 +187,6 @@ func TestSubcommandGroupFlagDiagnosticsLikeRust(t *testing.T) {
 			args:    []string{"plugin", "marketplace", "upgrade", "--bogus"},
 			message: "unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'",
 			usage:   "Usage: codex plugin marketplace upgrade [OPTIONS] [MARKETPLACE_NAME]",
-		},
-		{
-			name:    "cloud exec --bogus q",
-			args:    []string{"cloud", "exec", "--bogus", "q"},
-			message: "unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'",
-			usage:   "Usage: codex cloud exec [OPTIONS] --env <ENV_ID> [QUERY]",
-		},
-		{
-			name:    "cloud apply --bogus t",
-			args:    []string{"cloud", "apply", "--bogus", "t"},
-			message: "unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'",
-			usage:   "Usage: codex cloud apply [OPTIONS] <TASK_ID>",
-		},
-		{
-			name:    "cloud diff --bogus t",
-			args:    []string{"cloud", "diff", "--bogus", "t"},
-			message: "unexpected argument '--bogus' found\n\n  tip: to pass '--bogus' as a value, use '-- --bogus'",
-			usage:   "Usage: codex cloud diff [OPTIONS] <TASK_ID>",
 		},
 		{
 			name:    "features enable --bogus f",
@@ -465,18 +429,6 @@ func TestSubcommandGroupFlagDiagnosticsLikeRust(t *testing.T) {
 			usage:   "Usage: codex features list --enable <FEATURE>",
 		},
 		{
-			name:    "cloud list --limt 3",
-			args:    []string{"cloud", "list", "--limt", "3"},
-			message: "unexpected argument '--limt' found\n\n  tip: a similar argument exists: '--limit'",
-			usage:   "Usage: codex cloud list --limit <N>",
-		},
-		{
-			name:    "cloud exec --en x q",
-			args:    []string{"cloud", "exec", "--en", "x", "q"},
-			message: "unexpected argument '--en' found\n\n  tip: a similar argument exists: '--env'",
-			usage:   "Usage: codex cloud exec --env <ENV_ID> [QUERY]",
-		},
-		{
 			name:    "mcp get --nam x",
 			args:    []string{"mcp", "get", "--nam", "x"},
 			message: "unexpected argument '--nam' found\n\n  tip: to pass '--nam' as a value, use '-- --nam'",
@@ -493,12 +445,6 @@ func TestSubcommandGroupFlagDiagnosticsLikeRust(t *testing.T) {
 			args:    []string{"queue", "--thred", "t"},
 			message: "unexpected argument '--thred' found\n\n  tip: a similar argument exists: '--thread'",
 			usage:   "Usage: codex queue --thread <THREAD> --message <TEXT>",
-		},
-		{
-			name:    "cloud status --task 1",
-			args:    []string{"cloud", "status", "--task", "1"},
-			message: "unexpected argument '--task' found\n\n  tip: to pass '--task' as a value, use '-- --task'",
-			usage:   "Usage: codex cloud status [OPTIONS] <TASK_ID>",
 		},
 		{
 			name:    "debug trace-reduce --bundl x",
@@ -571,12 +517,6 @@ func TestSubcommandGroupFlagDiagnosticsLikeRust(t *testing.T) {
 			args:    []string{"app-server", "daemon", "--strict-configu"},
 			message: "unexpected argument '--strict-configu' found",
 			usage:   "Usage: codex app-server daemon [OPTIONS] <COMMAND>",
-		},
-		{
-			name:    "apply --task x",
-			args:    []string{"apply", "--task", "x"},
-			message: "unexpected argument '--task' found\n\n  tip: to pass '--task' as a value, use '-- --task'",
-			usage:   "Usage: codex apply [OPTIONS] <TASK_ID>",
 		},
 		{
 			name:    "app-server daemon bootstrap --remot-control x",

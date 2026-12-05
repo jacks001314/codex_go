@@ -10,27 +10,6 @@ import (
 	"testing"
 )
 
-// TestApplyWithoutAuthMatchesRust pins Rust run_apply_command's credential
-// check: the task fetch never runs when no ChatGPT auth resolved.
-func TestApplyWithoutAuthMatchesRust(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("CODEX_HOME", home)
-	t.Setenv("OPENAI_API_KEY", "")
-	t.Setenv("CODEX_API_KEY", "")
-	t.Setenv("CODEX_ACCESS_TOKEN", "")
-	var stdout bytes.Buffer
-	err := Run(context.Background(), []string{"apply", "task-abc"}, strings.NewReader(""), &stdout, &bytes.Buffer{})
-	if err == nil {
-		t.Fatalf("apply returned nil error")
-	}
-	if err.Error() != "ChatGPT auth not available" {
-		t.Fatalf("error = %v", err)
-	}
-	if stdout.Len() != 0 {
-		t.Fatalf("stdout = %q", stdout.String())
-	}
-}
-
 // TestFeaturesEnableDisablePrintRustMessages pins the confirmation lines Rust
 // prints after writing the feature flag.
 func TestFeaturesEnableDisablePrintRustMessages(t *testing.T) {

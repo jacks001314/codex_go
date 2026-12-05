@@ -38,16 +38,16 @@ func TestSubcommandHelpRequestsLikeRust(t *testing.T) {
 			}
 		})
 	}
-	if pages != 81 {
-		t.Fatalf("captured %d subcommand pages, want 81 (plus the root page)", pages)
+	if pages != 74 {
+		t.Fatalf("captured %d subcommand pages, want 74 (plus the root page)", pages)
 	}
 }
 
 // TestSubcommandHelpPagesArePopulatedLikeRust checks every rendered page is a
 // newline-terminated block and that the usage tables cover the same paths.
 func TestSubcommandHelpPagesArePopulatedLikeRust(t *testing.T) {
-	if len(subcommandHelpPages) != 82 || len(subcommandShortHelpPages) != 82 {
-		t.Fatalf("captured %d/%d pages, want 82/82", len(subcommandHelpPages), len(subcommandShortHelpPages))
+	if len(subcommandHelpPages) != 75 || len(subcommandShortHelpPages) != 75 {
+		t.Fatalf("captured %d/%d pages, want 75/75", len(subcommandHelpPages), len(subcommandShortHelpPages))
 	}
 	for path, lines := range subcommandHelpPages {
 		if len(lines) == 0 {
@@ -88,7 +88,6 @@ func TestSubcommandHelpIgnoresNonHelpArgumentsLikeRust(t *testing.T) {
 		{name: "unknown help topic", command: "mcp", args: []string{"help", "bogus"}},
 		{name: "hyphen value positional", command: "execpolicy", args: []string{"check", "-hx"}},
 		{name: "no arguments", command: "mcp", args: nil},
-		{name: "plain positional", command: "apply", args: []string{"foo"}},
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {

@@ -88,18 +88,6 @@ func TestSubcommandMissingRequiredArgumentsLikeRust(t *testing.T) {
 			usage:   "Usage: codex plugin marketplace remove <MARKETPLACE_NAME>",
 		},
 		{
-			name:    "apply",
-			args:    []string{"apply"},
-			message: "the following required arguments were not provided:\n  <TASK_ID>",
-			usage:   "Usage: codex apply <TASK_ID>",
-		},
-		{
-			name:    "apply echoes the supplied config flag",
-			args:    []string{"apply", "--config", "a=b"},
-			message: "the following required arguments were not provided:\n  <TASK_ID>",
-			usage:   "Usage: codex apply --config <key=value> <TASK_ID>",
-		},
-		{
 			name:    "delete",
 			args:    []string{"delete"},
 			message: "the following required arguments were not provided:\n  <SESSION>",
@@ -152,30 +140,6 @@ func TestSubcommandMissingRequiredArgumentsLikeRust(t *testing.T) {
 			args:    []string{"queue", "--message", "m"},
 			message: "the following required arguments were not provided:\n  --thread <THREAD>",
 			usage:   "Usage: codex queue --thread <THREAD> --message <TEXT>",
-		},
-		{
-			name:    "cloud exec",
-			args:    []string{"cloud", "exec"},
-			message: "the following required arguments were not provided:\n  --env <ENV_ID>",
-			usage:   "Usage: codex cloud exec --env <ENV_ID> [QUERY]",
-		},
-		{
-			name:    "cloud status",
-			args:    []string{"cloud", "status"},
-			message: "the following required arguments were not provided:\n  <TASK_ID>",
-			usage:   "Usage: codex cloud status <TASK_ID>",
-		},
-		{
-			name:    "cloud apply",
-			args:    []string{"cloud", "apply"},
-			message: "the following required arguments were not provided:\n  <TASK_ID>",
-			usage:   "Usage: codex cloud apply <TASK_ID>",
-		},
-		{
-			name:    "cloud diff",
-			args:    []string{"cloud", "diff"},
-			message: "the following required arguments were not provided:\n  <TASK_ID>",
-			usage:   "Usage: codex cloud diff <TASK_ID>",
 		},
 		{
 			name:    "exec fork",
@@ -254,12 +218,6 @@ func TestSubcommandUnexpectedArgumentsLikeRust(t *testing.T) {
 			args:    []string{"mcp", "--bogus"},
 			message: "unexpected argument '--bogus' found",
 			usage:   "Usage: codex mcp [OPTIONS] <COMMAND>",
-		},
-		{
-			name:    "cloud group command unknown flag",
-			args:    []string{"cloud", "--bogus"},
-			message: "unexpected argument '--bogus' found",
-			usage:   "Usage: codex cloud [OPTIONS] [COMMAND]",
 		},
 		{
 			name:    "app-server daemon unknown flag",
@@ -349,12 +307,6 @@ func TestSubcommandDidYouMeanLikeRust(t *testing.T) {
 			args:    []string{"debug", "bogus"},
 			message: "unrecognized subcommand 'bogus'",
 			usage:   "Usage: codex debug [OPTIONS] <COMMAND>",
-		},
-		{
-			name:    "cloud without a close match has no tip",
-			args:    []string{"cloud", "bogus"},
-			message: "unrecognized subcommand 'bogus'",
-			usage:   "Usage: codex cloud [OPTIONS] [COMMAND]",
 		},
 		{
 			name:    "execpolicy without a close match has no tip",
@@ -513,11 +465,6 @@ func TestSubcommandMissingValuePlaceholdersLikeRust(t *testing.T) {
 		{"mcp add oauth client id", []string{"mcp", "add", "n", "--oauth-client-id"}, "a value is required for '--oauth-client-id <CLIENT_ID>' but none was supplied"},
 		{"mcp add oauth client secret", []string{"mcp", "add", "n", "--oauth-client-secret"}, "a value is required for '--oauth-client-secret <CLIENT_SECRET>' but none was supplied"},
 		{"mcp add oauth resource", []string{"mcp", "add", "n", "--oauth-resource"}, "a value is required for '--oauth-resource <RESOURCE>' but none was supplied"},
-		{"cloud exec attempts", []string{"cloud", "exec", "--attempts"}, "a value is required for '--attempts <ATTEMPTS>' but none was supplied"},
-		{"cloud exec branch", []string{"cloud", "exec", "--branch"}, "a value is required for '--branch <BRANCH>' but none was supplied"},
-		{"cloud list limit", []string{"cloud", "list", "--limit"}, "a value is required for '--limit <N>' but none was supplied"},
-		{"cloud list cursor", []string{"cloud", "list", "--cursor"}, "a value is required for '--cursor <CURSOR>' but none was supplied"},
-		{"cloud apply attempt", []string{"cloud", "apply", "--attempt"}, "a value is required for '--attempt <N>' but none was supplied"},
 		{"execpolicy rules", []string{"execpolicy", "check", "--rules"}, "a value is required for '--rules <PATH>' but none was supplied"},
 		{"app-server proxy sock", []string{"app-server", "proxy", "--sock"}, "a value is required for '--sock <SOCKET_PATH>' but none was supplied"},
 		{"generate-ts out", []string{"app-server", "generate-ts", "--out"}, "a value is required for '--out <DIR>' but none was supplied"},

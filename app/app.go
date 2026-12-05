@@ -25,7 +25,6 @@ import (
 	"codex_go/appserver"
 	"codex_go/appserverdaemon"
 	"codex_go/auth"
-	"codex_go/chatgptapi"
 	"codex_go/cli"
 	"codex_go/codexapi"
 	"codex_go/config"
@@ -36,7 +35,6 @@ import (
 	"codex_go/execserver"
 	"codex_go/execserver/hostconfig"
 	"codex_go/features"
-	"codex_go/gitutils"
 	"codex_go/install"
 	"codex_go/internal/pprofserver"
 	"codex_go/memories"
@@ -228,8 +226,6 @@ func RunWithOptions(ctx context.Context, args []string, stdin io.Reader, stdout,
 			return &ExitError{Code: 1, Message: "codex doctor found failing checks", Silent: true}
 		}
 		return nil
-	case cli.CommandApply:
-		return runApply(ctx, parsed.Apply, parsed.Root, stdout)
 	case cli.CommandMigrateRollouts:
 		return runMigrateRollouts(parsed.MigrateRollouts, parsed.Root, stdout, stderr)
 	case cli.CommandMigrateNFSDB:
@@ -244,8 +240,6 @@ func RunWithOptions(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runAppServer(ctx, parsed.AppServer, &parsed.Root, stdout, stderr, stdin)
 	case cli.CommandApp:
 		return runDesktopApp(&parsed.App, stdout)
-	case cli.CommandCloud:
-		return runCloud(ctx, &parsed.Cloud, stdin, stdout, stderr)
 	case cli.CommandResponsesAPIProxy:
 		return runResponsesAPIProxy(ctx, &parsed.ResponsesAPIProxy, stdin, stdout, stderr)
 	case cli.CommandExecServer:
@@ -1712,99 +1706,6 @@ func writeFileCreatingParent(path string, data []byte) error {
 		}
 	}
 	return os.WriteFile(path, data, 0o600)
-}
-
-// defaultChatGPTBackendBaseURL is Rust's production chatgpt_base_url.
-const defaultChatGPTBackendBaseURL = "https://chatgpt.com/backend-api"
-
-// runApply mirrors Rust run_apply_command: load the effective config, resolve
-// ChatGPT auth, fetch the task turn from the backend and apply its PR diff with
-// `git apply --3way`.
-func runApply(ctx context.Context, opts cli.ApplyOptions, root cli.RootOptions, stdout io.Writer) error {
-	codexHome := auth.DefaultCodexHome()
-	overrides := append(append([]string(nil), root.ConfigOverrides...), opts.ConfigOverrides...)
-	loaded, err := config.LoadEffectiveWithOptions(codexHome, &config.EffectiveOptions{
-		RawOverrides:         overrides,
-		IncludeManagedConfig: true,
-	})
-	if err != nil {
-		return err
-	}
-	storeOptions := auth.StoreOptionsFromConfig(loaded.CLIAuthCredentialsStoreMode(), loaded.SecretAuthStorageEnabled())
-	resolved, err := auth.NewStoreWithOptions(codexHome, storeOptions).Resolve()
-	if err != nil {
-		return err
-	}
-	if resolved == nil {
-		return errors.New("ChatGPT auth not available")
-	}
-	authHeaders, err := model.AuthHeadersFromAuth(resolved.Auth)
-	if err != nil {
-		return err
-	}
-	switch resolved.Auth.Mode() {
-	case "chatgpt", "chatgptAuthTokens":
-	default:
-		return errors.New("ChatGPT backend requests require Codex backend auth")
-	}
-	if strings.TrimSpace(authHeaders.Headers.Get("ChatGPT-Account-ID")) == "" {
-		return errors.New("ChatGPT account ID not available, please re-run `codex login`")
-	}
-	baseURL := firstNonEmptyLocal(
-		cloudConfigStringValue(loaded.Values, "chatgpt_base_url"),
-		defaultChatGPTBackendBaseURL,
-	)
-	baseURL, err = chatgptapi.ValidateChatGPTBaseURL(baseURL)
-	if err != nil {
-		return err
-	}
-	client := chatgptapi.NewCloudClientWithoutRedirects(&chatgptapi.CloudClientOptions{
-		BaseURL:     baseURL,
-		Headers:     authHeaders.Headers,
-		RuntimeAuth: runtimeAuthProviderForCloud(codexHome, loaded, baseURL),
-	})
-	task, err := chatgptapi.GetTask(ctx, client, opts.TaskID)
-	if err != nil {
-		return err
-	}
-	if err := applyTaskDiff(ctx, task, root.Shared.CWD); err != nil {
-		return err
-	}
-	_, err = io.WriteString(stdout, "Successfully applied diff\n")
-	return err
-}
-
-// applyTaskDiff applies Rust apply_diff_from_task: the current diff turn must
-// carry a `pr` output item, and a non-zero `git apply` exit reports the
-// applied/skipped/conflicted counts with the command output.
-func applyTaskDiff(ctx context.Context, task *chatgptapi.GetTaskResponse, cwd string) error {
-	if task == nil || task.CurrentDiffTaskTurn == nil {
-		return errors.New("No diff turn found")
-	}
-	diff := ""
-	for _, item := range task.CurrentDiffTaskTurn.OutputItems {
-		if item.Kind != "pr" || item.OutputDiff == nil || item.OutputDiff.Diff == nil {
-			continue
-		}
-		diff = *item.OutputDiff.Diff
-		break
-	}
-	if diff == "" {
-		return errors.New("No PR output item found")
-	}
-	if strings.TrimSpace(cwd) == "" {
-		cwd = "."
-	}
-	result, err := gitutils.ApplyPatch(&gitutils.ApplyRequest{CWD: cwd, Diff: diff})
-	if err != nil {
-		return err
-	}
-	if result.ExitCode != 0 {
-		return fmt.Errorf("Git apply failed (applied=%d, skipped=%d, conflicts=%d)\nstdout:\n%s\nstderr:\n%s",
-			len(result.AppliedPaths), len(result.SkippedPaths), len(result.ConflictedPaths), result.Stdout, result.Stderr)
-	}
-	_ = ctx
-	return nil
 }
 
 // indexedRolloutPathsForMigration reads the state database's thread index so a

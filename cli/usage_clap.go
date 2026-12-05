@@ -514,9 +514,6 @@ var subcommandUsageTexts = map[string]subcommandUsageText{
 	"plugin marketplace remove":         {"Usage: codex plugin marketplace remove [OPTIONS] <MARKETPLACE_NAME>", true},
 	"sandbox":                           {"Usage: codex sandbox [OPTIONS] [COMMAND]... [COMMAND]", true},
 	"sandbox uninstall":                 {"Usage: codex sandbox uninstall [OPTIONS]", false},
-	"cloud exec":                        {"Usage: codex cloud exec [OPTIONS] --env <ENV_ID> [QUERY]", true},
-	"cloud status":                      {"Usage: codex cloud status [OPTIONS] <TASK_ID>", true},
-	"cloud list":                        {"Usage: codex cloud list [OPTIONS]", false},
 	"responses-api-proxy":               {"Usage: codex responses-api-proxy [OPTIONS]", false},
 	"exec-server":                       {"Usage: codex exec-server [OPTIONS] [COMMAND]", false},
 	"exec-server forward":               {"Usage: codex exec-server forward [OPTIONS] --remote <URL> --environment-id <ID> --connect <URL>", false},
@@ -544,7 +541,6 @@ var subcommandUsageTexts = map[string]subcommandUsageText{
 	"update":                 {"Usage: codex update [OPTIONS]", false},
 	"migrate-nfs-db":         {"Usage: codex migrate-nfs-db [OPTIONS]", false},
 	"migrate-rollouts":       {"Usage: codex migrate-rollouts [OPTIONS]", false},
-	"apply":                  {"Usage: codex apply [OPTIONS] <TASK_ID>", true},
 	"remote-control":         {"Usage: codex remote-control [OPTIONS] [COMMAND]", false},
 	"remote-control start":   {"Usage: codex remote-control start [OPTIONS]", false},
 	"remote-control stop":    {"Usage: codex remote-control stop [OPTIONS]", false},
@@ -572,9 +568,6 @@ var subcommandUsageTexts = map[string]subcommandUsageText{
 	"execpolicy":             {"Usage: codex execpolicy [OPTIONS] <COMMAND>", false},
 	"doctor":                 {"Usage: codex doctor [OPTIONS]", false},
 	"app-server daemon":      {"Usage: codex app-server daemon [OPTIONS] <COMMAND>", false},
-	"cloud":                  {"Usage: codex cloud [OPTIONS] [COMMAND]", false},
-	"cloud apply":            {"Usage: codex cloud apply [OPTIONS] <TASK_ID>", true},
-	"cloud diff":             {"Usage: codex cloud diff [OPTIONS] <TASK_ID>", true},
 }
 
 // unexpectedSubcommandArgumentError mirrors clap for a subcommand: the `--`
@@ -1615,27 +1608,6 @@ var clapCommandLongFlags = map[string][]string{
 	"app-server proxy": {
 		"config", "sock", "enable", "disable", "help",
 	},
-	"apply": {
-		"config", "enable", "disable", "help",
-	},
-	"cloud": {
-		"config", "enable", "disable", "help", "version",
-	},
-	"cloud apply": {
-		"attempt", "config", "enable", "disable", "help",
-	},
-	"cloud diff": {
-		"attempt", "config", "enable", "disable", "help",
-	},
-	"cloud exec": {
-		"config", "env", "attempts", "enable", "branch", "disable", "help",
-	},
-	"cloud list": {
-		"config", "env", "enable", "limit", "cursor", "disable", "json", "help",
-	},
-	"cloud status": {
-		"config", "enable", "disable", "help",
-	},
 	"completion": {
 		"config", "enable", "disable", "help",
 	},
@@ -1853,7 +1825,6 @@ var clapCommandShortFlags = map[string][]string{
 	"app-server generate-json-schema": {"-c", "-o", "-h"},
 	"app-server generate-ts":          {"-c", "-o", "-p", "-h"},
 	"archive":                         {"-i", "-m", "-p", "-s", "-C", "-c", "-h"},
-	"cloud":                           {"-c", "-h", "-V"},
 	"debug prompt-input":              {"-c", "-i", "-h"},
 	"delete":                          {"-i", "-m", "-p", "-s", "-C", "-c", "-h"},
 	"exec":                            {"-c", "-i", "-m", "-p", "-s", "-C", "-o", "-h", "-V"},
@@ -2347,7 +2318,6 @@ var subcommandCandidates = map[string][]string{
 	"execpolicy":         {"check", "help"},
 	"app-server":         {"daemon", "proxy", "generate-ts", "generate-json-schema", "generate-internal-json-schema", "help"},
 	"app-server daemon":  {"bootstrap", "start", "restart", "update", "enable-remote-control", "disable-remote-control", "stop", "version", "pid-update-loop", "help"},
-	"cloud":              {"exec", "status", "list", "apply", "diff", "help"},
 	"remote-control":     {"start", "stop", "pair", "help"},
 }
 

@@ -69,8 +69,6 @@ set edit:completion:arg-completer[codex] = {|@words|
             cand sandbox 'Run commands within a Codex-provided sandbox'
             cand debug 'Debugging tools'
             cand execpolicy 'Execpolicy tooling'
-            cand apply 'Apply the latest diff produced by Codex agent as a `git apply` to your local working tree'
-            cand a 'Apply the latest diff produced by Codex agent as a `git apply` to your local working tree'
             cand resume 'Resume a previous interactive session (picker by default; use --last to continue the most recent)'
             cand queue 'Queue a message for an existing session'
             cand archive 'Archive a saved session by id or session name'
@@ -79,7 +77,6 @@ set edit:completion:arg-completer[codex] = {|@words|
             cand migrate-nfs-db '[experimental] Migrate configured SQLite databases to DELETE mode in place'
             cand unarchive 'Unarchive a saved session by id or session name'
             cand fork 'Fork a previous interactive session (picker by default; use --last to fork the most recent)'
-            cand cloud '[EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally'
             cand responses-api-proxy 'Internal: run the responses API proxy'
             cand stdio-to-uds 'Internal: relay stdio to a Unix domain socket'
             cand exec-server '[EXPERIMENTAL] Run the standalone exec-server service'
@@ -1201,22 +1198,6 @@ set edit:completion:arg-completer[codex] = {|@words|
         }
         &'codex;execpolicy;help;help'= {
         }
-        &'codex;apply'= {
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
-        &'codex;a'= {
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
         &'codex;resume'= {
             cand --remote 'Connect the TUI to a remote app server endpoint'
             cand --remote-auth-token-env 'Name of the environment variable containing the bearer token to send to a remote app server websocket'
@@ -1430,91 +1411,6 @@ set edit:completion:arg-completer[codex] = {|@words|
             cand -V 'Print version'
             cand --version 'Print version'
         }
-        &'codex;cloud'= {
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-            cand -V 'Print version'
-            cand --version 'Print version'
-            cand exec 'Submit a new Codex Cloud task without launching the TUI'
-            cand status 'Show the status of a Codex Cloud task'
-            cand list 'List Codex Cloud tasks'
-            cand apply 'Apply the diff for a Codex Cloud task locally'
-            cand diff 'Show the unified diff for a Codex Cloud task'
-            cand help 'Print this message or the help of the given subcommand(s)'
-        }
-        &'codex;cloud;exec'= {
-            cand --env 'Target environment identifier (see `codex cloud` to browse)'
-            cand --attempts 'Number of assistant attempts (best-of-N)'
-            cand --branch 'Git branch to run in Codex Cloud (defaults to current branch)'
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
-        &'codex;cloud;status'= {
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
-        &'codex;cloud;list'= {
-            cand --env 'Filter tasks by environment identifier'
-            cand --limit 'Maximum number of tasks to return (1-20)'
-            cand --cursor 'Pagination cursor returned by a previous call'
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand --json 'Emit JSON instead of plain text'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
-        &'codex;cloud;apply'= {
-            cand --attempt 'Attempt number to apply (1-based)'
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
-        &'codex;cloud;diff'= {
-            cand --attempt 'Attempt number to display (1-based)'
-            cand -c 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --config 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal'
-            cand --enable 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`'
-            cand --disable 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`'
-            cand -h 'Print help (see more with ''--help'')'
-            cand --help 'Print help (see more with ''--help'')'
-        }
-        &'codex;cloud;help'= {
-            cand exec 'Submit a new Codex Cloud task without launching the TUI'
-            cand status 'Show the status of a Codex Cloud task'
-            cand list 'List Codex Cloud tasks'
-            cand apply 'Apply the diff for a Codex Cloud task locally'
-            cand diff 'Show the unified diff for a Codex Cloud task'
-            cand help 'Print this message or the help of the given subcommand(s)'
-        }
-        &'codex;cloud;help;exec'= {
-        }
-        &'codex;cloud;help;status'= {
-        }
-        &'codex;cloud;help;list'= {
-        }
-        &'codex;cloud;help;apply'= {
-        }
-        &'codex;cloud;help;diff'= {
-        }
-        &'codex;cloud;help;help'= {
-        }
         &'codex;responses-api-proxy'= {
             cand --port 'Port to listen on. If not set, an ephemeral port is used'
             cand --server-info 'Path to a JSON file to write startup info (single line). Includes {"port": <u16>}'
@@ -1673,7 +1569,6 @@ set edit:completion:arg-completer[codex] = {|@words|
             cand sandbox 'Run commands within a Codex-provided sandbox'
             cand debug 'Debugging tools'
             cand execpolicy 'Execpolicy tooling'
-            cand apply 'Apply the latest diff produced by Codex agent as a `git apply` to your local working tree'
             cand resume 'Resume a previous interactive session (picker by default; use --last to continue the most recent)'
             cand queue 'Queue a message for an existing session'
             cand archive 'Archive a saved session by id or session name'
@@ -1682,7 +1577,6 @@ set edit:completion:arg-completer[codex] = {|@words|
             cand migrate-nfs-db '[experimental] Migrate configured SQLite databases to DELETE mode in place'
             cand unarchive 'Unarchive a saved session by id or session name'
             cand fork 'Fork a previous interactive session (picker by default; use --last to fork the most recent)'
-            cand cloud '[EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally'
             cand responses-api-proxy 'Internal: run the responses API proxy'
             cand stdio-to-uds 'Internal: relay stdio to a Unix domain socket'
             cand exec-server '[EXPERIMENTAL] Run the standalone exec-server service'
@@ -1852,8 +1746,6 @@ set edit:completion:arg-completer[codex] = {|@words|
         }
         &'codex;help;execpolicy;check'= {
         }
-        &'codex;help;apply'= {
-        }
         &'codex;help;resume'= {
         }
         &'codex;help;queue'= {
@@ -1869,23 +1761,6 @@ set edit:completion:arg-completer[codex] = {|@words|
         &'codex;help;unarchive'= {
         }
         &'codex;help;fork'= {
-        }
-        &'codex;help;cloud'= {
-            cand exec 'Submit a new Codex Cloud task without launching the TUI'
-            cand status 'Show the status of a Codex Cloud task'
-            cand list 'List Codex Cloud tasks'
-            cand apply 'Apply the diff for a Codex Cloud task locally'
-            cand diff 'Show the unified diff for a Codex Cloud task'
-        }
-        &'codex;help;cloud;exec'= {
-        }
-        &'codex;help;cloud;status'= {
-        }
-        &'codex;help;cloud;list'= {
-        }
-        &'codex;help;cloud;apply'= {
-        }
-        &'codex;help;cloud;diff'= {
         }
         &'codex;help;responses-api-proxy'= {
         }

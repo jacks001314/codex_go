@@ -63,8 +63,6 @@ func cmdSurfaceCases(cmds []string) []cliSurfaceCase {
 			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "models"}})
 		case "execpolicy":
 			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "check", "--rules", "policy.rules", "echo"}})
-		case "apply":
-			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "*** Begin Patch\n*** End Patch"}})
 		case "resume":
 			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "--last"}})
 		case "archive":
@@ -75,8 +73,6 @@ func cmdSurfaceCases(cmds []string) []cliSurfaceCase {
 			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "thread-1"}})
 		case "fork":
 			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "--last"}})
-		case "cloud":
-			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "status", "task-1"}})
 		case "responses-api-proxy":
 			cases = append(cases, cliSurfaceCase{name: cmd, args: []string{cmd, "--port", "3456"}})
 		case "stdio-to-uds":
@@ -96,10 +92,6 @@ func aliasSurfaceCases(aliases []string) []cliSurfaceCase {
 		switch alias {
 		case "e":
 			cases = append(cases, cliSurfaceCase{name: alias, args: []string{alias, "hello"}})
-		case "a":
-			cases = append(cases, cliSurfaceCase{name: alias, args: []string{alias, "*** Begin Patch\n*** End Patch"}})
-		case "cloud-tasks":
-			cases = append(cases, cliSurfaceCase{name: alias, args: []string{alias, "status", "task-1"}})
 		}
 	}
 	return cases
@@ -141,7 +133,7 @@ func rustCliSubcommandSurface(t *testing.T, path string) ([]string, []string) {
 		aliases = append(aliases, match[1])
 	}
 	for _, match := range clapName.FindAllStringSubmatch(source, -1) {
-		if match[1] == "cloud" || match[1] == "stdio-to-uds" {
+		if match[1] == "stdio-to-uds" {
 			aliases = append(aliases, match[1])
 		}
 	}

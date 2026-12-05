@@ -26,8 +26,8 @@ func TestCompletionSpecMatchesRustVisibleSurface(t *testing.T) {
 	words := flattenedCompletionWords(codexCompletionSpec())
 	for _, want := range []string{
 		"exec", "e", "review", "mcp", "plugin", "app-server", "remote-control",
-		"completion", "update", "doctor", "sandbox", "apply", "a", "resume",
-		"archive", "delete", "unarchive", "fork", "cloud", "exec-server",
+		"completion", "update", "doctor", "sandbox", "resume",
+		"archive", "delete", "unarchive", "fork", "exec-server",
 		"features", "generate-json-schema", "enable-remote-control",
 		"--ws-shared-secret-file", "--sandbox-state-readable-root", "--cyber-access-program",
 	} {
@@ -60,7 +60,7 @@ func TestGenerateCompletionAllShellsIncludeNestedSurface(t *testing.T) {
 			}
 			// Flag spellings differ per shell (fish writes `-l oauth-client-id`),
 			// so the assertions stick to names every generator emits verbatim.
-			for _, want := range []string{"cloud", "exec-server", "mcp", "add", "oauth-client-id", "marketplace", "daemon", "bootstrap", "remote-control", "migrate-nfs-db"} {
+			for _, want := range []string{"exec-server", "mcp", "add", "oauth-client-id", "marketplace", "daemon", "bootstrap", "remote-control", "migrate-nfs-db"} {
 				if !strings.Contains(script, want) {
 					t.Fatalf("%s completion missing %q", shell, want)
 				}
@@ -73,6 +73,42 @@ func TestGenerateCompletionAllShellsIncludeNestedSurface(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestCompletionScriptsOmitRetiredCommandsLikeRust pins #65173: the embedded
+// clap_complete artefacts no longer offer apply, a, cloud or cloud-tasks.
+func TestCompletionScriptsOmitRetiredCommandsLikeRust(t *testing.T) {
+	retired := map[string][]string{
+		"bash": {
+			"codex,a)", "codex,apply)", "codex,cloud)", "cmd=\"codex__apply\"",
+			"codex__apply)", "codex__cloud)",
+		},
+		"zsh": {
+			"(apply)", "(cloud)", "_codex__apply_commands", "_codex__cloud_commands",
+			"'apply:", "'cloud:",
+		},
+		"fish": {
+			`-a "apply"`, `-a "cloud"`, "__fish_codex_using_subcommand apply",
+			"__fish_codex_using_subcommand cloud",
+		},
+		"powershell": {
+			"'codex;apply'", "'codex;cloud'", "new('apply', 'apply'", "new('cloud', 'cloud'",
+		},
+		"elvish": {
+			"&'codex;apply'", "&'codex;cloud'", "cand apply ", "cand cloud ",
+		},
+	}
+	for shell, needles := range retired {
+		script, err := GenerateCompletion(shell, "codex")
+		if err != nil {
+			t.Fatalf("GenerateCompletion(%s) error = %v", shell, err)
+		}
+		for _, needle := range needles {
+			if strings.Contains(script, needle) {
+				t.Fatalf("%s completion still offers retired command fragment %q", shell, needle)
+			}
+		}
 	}
 }
 

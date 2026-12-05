@@ -66,21 +66,3 @@ func TestConfigOverrideDiagnosticsMatchRust(t *testing.T) {
 		})
 	}
 }
-
-// TestCloudSignInHintPrecedesOverrideDiagnostics pins Rust's cloud ordering:
-// the credential check runs before `-c`/`--config` is parsed, so a signed-out
-// host reports the sign-in hint instead of an override error.
-func TestCloudSignInHintPrecedesOverrideDiagnostics(t *testing.T) {
-	clearAuthEnvApp(t)
-	t.Setenv("CODEX_HOME", t.TempDir())
-
-	var stdout, stderr bytes.Buffer
-	err := Run(context.Background(), []string{"cloud", "--config="}, strings.NewReader(""), &stdout, &stderr)
-	var exitErr *ExitError
-	if !errors.As(err, &exitErr) || exitErr.Code != 1 || !exitErr.Silent {
-		t.Fatalf("cloud error = %+v, want silent exit 1", err)
-	}
-	if got := strings.TrimSpace(stderr.String()); got != cloudSignInRequiredMessage {
-		t.Fatalf("cloud stderr = %q, want %q", got, cloudSignInRequiredMessage)
-	}
-}

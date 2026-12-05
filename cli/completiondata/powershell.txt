@@ -72,8 +72,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
             [CompletionResult]::new('sandbox', 'sandbox', [CompletionResultType]::ParameterValue, 'Run commands within a Codex-provided sandbox')
             [CompletionResult]::new('debug', 'debug', [CompletionResultType]::ParameterValue, 'Debugging tools')
             [CompletionResult]::new('execpolicy', 'execpolicy', [CompletionResultType]::ParameterValue, 'Execpolicy tooling')
-            [CompletionResult]::new('apply', 'apply', [CompletionResultType]::ParameterValue, 'Apply the latest diff produced by Codex agent as a `git apply` to your local working tree')
-            [CompletionResult]::new('a', 'a', [CompletionResultType]::ParameterValue, 'Apply the latest diff produced by Codex agent as a `git apply` to your local working tree')
             [CompletionResult]::new('resume', 'resume', [CompletionResultType]::ParameterValue, 'Resume a previous interactive session (picker by default; use --last to continue the most recent)')
             [CompletionResult]::new('queue', 'queue', [CompletionResultType]::ParameterValue, 'Queue a message for an existing session')
             [CompletionResult]::new('archive', 'archive', [CompletionResultType]::ParameterValue, 'Archive a saved session by id or session name')
@@ -82,7 +80,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
             [CompletionResult]::new('migrate-nfs-db', 'migrate-nfs-db', [CompletionResultType]::ParameterValue, '[experimental] Migrate configured SQLite databases to DELETE mode in place')
             [CompletionResult]::new('unarchive', 'unarchive', [CompletionResultType]::ParameterValue, 'Unarchive a saved session by id or session name')
             [CompletionResult]::new('fork', 'fork', [CompletionResultType]::ParameterValue, 'Fork a previous interactive session (picker by default; use --last to fork the most recent)')
-            [CompletionResult]::new('cloud', 'cloud', [CompletionResultType]::ParameterValue, '[EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally')
             [CompletionResult]::new('responses-api-proxy', 'responses-api-proxy', [CompletionResultType]::ParameterValue, 'Internal: run the responses API proxy')
             [CompletionResult]::new('stdio-to-uds', 'stdio-to-uds', [CompletionResultType]::ParameterValue, 'Internal: relay stdio to a Unix domain socket')
             [CompletionResult]::new('exec-server', 'exec-server', [CompletionResultType]::ParameterValue, '[EXPERIMENTAL] Run the standalone exec-server service')
@@ -1355,24 +1352,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
         'codex;execpolicy;help;help' {
             break
         }
-        'codex;apply' {
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
-        'codex;a' {
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
         'codex;resume' {
             [CompletionResult]::new('--remote', '--remote', [CompletionResultType]::ParameterName, 'Connect the TUI to a remote app server endpoint')
             [CompletionResult]::new('--remote-auth-token-env', '--remote-auth-token-env', [CompletionResultType]::ParameterName, 'Name of the environment variable containing the bearer token to send to a remote app server websocket')
@@ -1594,104 +1573,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
             [CompletionResult]::new('--version', '--version', [CompletionResultType]::ParameterName, 'Print version')
             break
         }
-        'codex;cloud' {
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('-V', '-V ', [CompletionResultType]::ParameterName, 'Print version')
-            [CompletionResult]::new('--version', '--version', [CompletionResultType]::ParameterName, 'Print version')
-            [CompletionResult]::new('exec', 'exec', [CompletionResultType]::ParameterValue, 'Submit a new Codex Cloud task without launching the TUI')
-            [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Show the status of a Codex Cloud task')
-            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List Codex Cloud tasks')
-            [CompletionResult]::new('apply', 'apply', [CompletionResultType]::ParameterValue, 'Apply the diff for a Codex Cloud task locally')
-            [CompletionResult]::new('diff', 'diff', [CompletionResultType]::ParameterValue, 'Show the unified diff for a Codex Cloud task')
-            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
-            break
-        }
-        'codex;cloud;exec' {
-            [CompletionResult]::new('--env', '--env', [CompletionResultType]::ParameterName, 'Target environment identifier (see `codex cloud` to browse)')
-            [CompletionResult]::new('--attempts', '--attempts', [CompletionResultType]::ParameterName, 'Number of assistant attempts (best-of-N)')
-            [CompletionResult]::new('--branch', '--branch', [CompletionResultType]::ParameterName, 'Git branch to run in Codex Cloud (defaults to current branch)')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
-        'codex;cloud;status' {
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
-        'codex;cloud;list' {
-            [CompletionResult]::new('--env', '--env', [CompletionResultType]::ParameterName, 'Filter tasks by environment identifier')
-            [CompletionResult]::new('--limit', '--limit', [CompletionResultType]::ParameterName, 'Maximum number of tasks to return (1-20)')
-            [CompletionResult]::new('--cursor', '--cursor', [CompletionResultType]::ParameterName, 'Pagination cursor returned by a previous call')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('--json', '--json', [CompletionResultType]::ParameterName, 'Emit JSON instead of plain text')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
-        'codex;cloud;apply' {
-            [CompletionResult]::new('--attempt', '--attempt', [CompletionResultType]::ParameterName, 'Attempt number to apply (1-based)')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
-        'codex;cloud;diff' {
-            [CompletionResult]::new('--attempt', '--attempt', [CompletionResultType]::ParameterName, 'Attempt number to display (1-based)')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Override a configuration value that would otherwise be loaded from `~/.codex/config.toml`. Use a dotted path (`foo.bar.baz`) to override nested values. The `value` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal')
-            [CompletionResult]::new('--enable', '--enable', [CompletionResultType]::ParameterName, 'Enable a feature (repeatable). Equivalent to `-c features.<name>=true`')
-            [CompletionResult]::new('--disable', '--disable', [CompletionResultType]::ParameterName, 'Disable a feature (repeatable). Equivalent to `-c features.<name>=false`')
-            [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help (see more with ''--help'')')
-            break
-        }
-        'codex;cloud;help' {
-            [CompletionResult]::new('exec', 'exec', [CompletionResultType]::ParameterValue, 'Submit a new Codex Cloud task without launching the TUI')
-            [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Show the status of a Codex Cloud task')
-            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List Codex Cloud tasks')
-            [CompletionResult]::new('apply', 'apply', [CompletionResultType]::ParameterValue, 'Apply the diff for a Codex Cloud task locally')
-            [CompletionResult]::new('diff', 'diff', [CompletionResultType]::ParameterValue, 'Show the unified diff for a Codex Cloud task')
-            [CompletionResult]::new('help', 'help', [CompletionResultType]::ParameterValue, 'Print this message or the help of the given subcommand(s)')
-            break
-        }
-        'codex;cloud;help;exec' {
-            break
-        }
-        'codex;cloud;help;status' {
-            break
-        }
-        'codex;cloud;help;list' {
-            break
-        }
-        'codex;cloud;help;apply' {
-            break
-        }
-        'codex;cloud;help;diff' {
-            break
-        }
-        'codex;cloud;help;help' {
-            break
-        }
         'codex;responses-api-proxy' {
             [CompletionResult]::new('--port', '--port', [CompletionResultType]::ParameterName, 'Port to listen on. If not set, an ephemeral port is used')
             [CompletionResult]::new('--server-info', '--server-info', [CompletionResultType]::ParameterName, 'Path to a JSON file to write startup info (single line). Includes {"port": <u16>}')
@@ -1866,7 +1747,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
             [CompletionResult]::new('sandbox', 'sandbox', [CompletionResultType]::ParameterValue, 'Run commands within a Codex-provided sandbox')
             [CompletionResult]::new('debug', 'debug', [CompletionResultType]::ParameterValue, 'Debugging tools')
             [CompletionResult]::new('execpolicy', 'execpolicy', [CompletionResultType]::ParameterValue, 'Execpolicy tooling')
-            [CompletionResult]::new('apply', 'apply', [CompletionResultType]::ParameterValue, 'Apply the latest diff produced by Codex agent as a `git apply` to your local working tree')
             [CompletionResult]::new('resume', 'resume', [CompletionResultType]::ParameterValue, 'Resume a previous interactive session (picker by default; use --last to continue the most recent)')
             [CompletionResult]::new('queue', 'queue', [CompletionResultType]::ParameterValue, 'Queue a message for an existing session')
             [CompletionResult]::new('archive', 'archive', [CompletionResultType]::ParameterValue, 'Archive a saved session by id or session name')
@@ -1875,7 +1755,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
             [CompletionResult]::new('migrate-nfs-db', 'migrate-nfs-db', [CompletionResultType]::ParameterValue, '[experimental] Migrate configured SQLite databases to DELETE mode in place')
             [CompletionResult]::new('unarchive', 'unarchive', [CompletionResultType]::ParameterValue, 'Unarchive a saved session by id or session name')
             [CompletionResult]::new('fork', 'fork', [CompletionResultType]::ParameterValue, 'Fork a previous interactive session (picker by default; use --last to fork the most recent)')
-            [CompletionResult]::new('cloud', 'cloud', [CompletionResultType]::ParameterValue, '[EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally')
             [CompletionResult]::new('responses-api-proxy', 'responses-api-proxy', [CompletionResultType]::ParameterValue, 'Internal: run the responses API proxy')
             [CompletionResult]::new('stdio-to-uds', 'stdio-to-uds', [CompletionResultType]::ParameterValue, 'Internal: relay stdio to a Unix domain socket')
             [CompletionResult]::new('exec-server', 'exec-server', [CompletionResultType]::ParameterValue, '[EXPERIMENTAL] Run the standalone exec-server service')
@@ -2106,9 +1985,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
         'codex;help;execpolicy;check' {
             break
         }
-        'codex;help;apply' {
-            break
-        }
         'codex;help;resume' {
             break
         }
@@ -2131,29 +2007,6 @@ Register-ArgumentCompleter -Native -CommandName 'codex' -ScriptBlock {
             break
         }
         'codex;help;fork' {
-            break
-        }
-        'codex;help;cloud' {
-            [CompletionResult]::new('exec', 'exec', [CompletionResultType]::ParameterValue, 'Submit a new Codex Cloud task without launching the TUI')
-            [CompletionResult]::new('status', 'status', [CompletionResultType]::ParameterValue, 'Show the status of a Codex Cloud task')
-            [CompletionResult]::new('list', 'list', [CompletionResultType]::ParameterValue, 'List Codex Cloud tasks')
-            [CompletionResult]::new('apply', 'apply', [CompletionResultType]::ParameterValue, 'Apply the diff for a Codex Cloud task locally')
-            [CompletionResult]::new('diff', 'diff', [CompletionResultType]::ParameterValue, 'Show the unified diff for a Codex Cloud task')
-            break
-        }
-        'codex;help;cloud;exec' {
-            break
-        }
-        'codex;help;cloud;status' {
-            break
-        }
-        'codex;help;cloud;list' {
-            break
-        }
-        'codex;help;cloud;apply' {
-            break
-        }
-        'codex;help;cloud;diff' {
             break
         }
         'codex;help;responses-api-proxy' {

@@ -36,13 +36,11 @@ func TestRustSubcommandSurfaceParity(t *testing.T) {
 		{name: "sandbox", args: []string{"sandbox", "--", "echo"}, want: CommandSandbox},
 		{name: "debug", args: []string{"debug", "models"}, want: CommandDebug},
 		{name: "execpolicy", args: []string{"execpolicy", "check", "--rules", "policy.rules", "echo"}, want: CommandExecpolicy},
-		{name: "apply", args: []string{"apply", "task-abc"}, want: CommandApply},
 		{name: "resume", args: []string{"resume", "--last"}, want: CommandResume},
 		{name: "archive", args: []string{"archive", "thread-1"}, want: CommandArchive},
 		{name: "delete", args: []string{"delete", "thread-1"}, want: CommandDelete},
 		{name: "unarchive", args: []string{"unarchive", "thread-1"}, want: CommandUnarchive},
 		{name: "fork", args: []string{"fork", "--last"}, want: CommandFork},
-		{name: "cloud", args: []string{"cloud", "status", "task-1"}, want: CommandCloud},
 		{name: "responses-api-proxy", args: []string{"responses-api-proxy", "--port", "3456"}, want: CommandResponsesAPIProxy},
 		{name: "exec-server", args: []string{"exec-server", "--listen", "stdio"}, want: CommandExecServer},
 		{name: "features", args: []string{"features", "list"}, want: CommandFeatures},
@@ -66,6 +64,23 @@ func TestRustSubcommandSurfaceParity(t *testing.T) {
 				t.Fatalf("Parse(%v).Command = %q, want %q", tt.args, parsed.Command, tt.want)
 			}
 		})
+	}
+}
+
+// TestRootHelpOmitsRetiredCommandsLikeRust pins #65173's help surface: the
+// apply/cloud rows and the `a` alias are gone from both root layouts.
+func TestRootHelpOmitsRetiredCommandsLikeRust(t *testing.T) {
+	for _, short := range []bool{false, true} {
+		page := RootHelpText(short)
+		for _, retired := range []string{
+			"  apply             Apply the latest diff",
+			"  cloud             [EXPERIMENTAL] Browse tasks from Codex Cloud",
+			"working tree [aliases: a]",
+		} {
+			if strings.Contains(page, retired) {
+				t.Fatalf("root help (short=%v) still lists %q", short, retired)
+			}
+		}
 	}
 }
 
@@ -208,16 +223,15 @@ func TestParseQueueRejectsUnsupportedOptionsLikeRust(t *testing.T) {
 }
 
 func TestRustSubcommandAliasParity(t *testing.T) {
-	// Rust visible_alias/alias attributes in codex-rs/cli/src/main.rs:
-	// exec -> e, apply -> a, cloud -> cloud-tasks.
+	// Rust visible_alias attributes left in codex-rs/cli/src/main.rs after
+	// #65173: exec -> e. The former apply (`a`) and cloud (`cloud-tasks`)
+	// aliases are retired root names and are covered below.
 	tests := []struct {
 		alias string
 		args  []string
 		want  Command
 	}{
 		{alias: "e", args: []string{"e", "hello"}, want: CommandExec},
-		{alias: "a", args: []string{"a", "task-abc"}, want: CommandApply},
-		{alias: "cloud-tasks", args: []string{"cloud-tasks", "status", "task-1"}, want: CommandCloud},
 	}
 
 	for _, tt := range tests {
@@ -238,6 +252,47 @@ func TestRustSubcommandAliasParity(t *testing.T) {
 				t.Fatalf("Parse(%v).Command = %q, want %q", tt.args, parsed.Command, tt.want)
 			}
 		})
+	}
+}
+
+// TestRetiredRootCommandsRequireExplicitPromptLikeRust mirrors Rust #65173:
+// cloud, cloud-tasks, apply and a are no longer subcommands, but they stay
+// reserved in the root prompt position so an old invocation cannot silently
+// start an interactive session. After `--` they are ordinary prompt text.
+func TestRetiredRootCommandsRequireExplicitPromptLikeRust(t *testing.T) {
+	for _, name := range []string{"cloud", "cloud-tasks", "apply", "a"} {
+		for _, args := range [][]string{
+			{name},
+			{name, "--help"},
+			{name, "exec", "work"},
+			{"--remote", "cloud", name, "exec", "--help"},
+		} {
+			parsed, err := Parse(args)
+			if parsed != nil {
+				t.Fatalf("Parse(%v) = %#v, want no result", args, parsed)
+			}
+			var usage *UsageError
+			if !errors.As(err, &usage) {
+				t.Fatalf("Parse(%v) error = %T %v, want UsageError", args, err, err)
+			}
+			if want := "unrecognized subcommand '" + name + "'"; usage.Message != want {
+				t.Fatalf("Parse(%v) message = %q, want %q", args, usage.Message, want)
+			}
+			if usage.Usage != rootUsageText {
+				t.Fatalf("Parse(%v) usage = %q, want root usage", args, usage.Usage)
+			}
+		}
+
+		parsed, err := Parse([]string{"--remote", "cloud", "--", name})
+		if err != nil {
+			t.Fatalf("Parse(-- %s) error = %v", name, err)
+		}
+		if parsed.Root.Prompt != name {
+			t.Fatalf("Parse(-- %s) prompt = %q, want %q", name, parsed.Root.Prompt, name)
+		}
+		if parsed.Command != CommandInteractive {
+			t.Fatalf("Parse(-- %s) command = %q, want interactive", name, parsed.Command)
+		}
 	}
 }
 
@@ -362,8 +417,6 @@ func normalizeRustCommandName(name string) string {
 		return "responses-api-proxy"
 	case "Execpolicy":
 		return "execpolicy"
-	case "Cloud":
-		return "cloud"
 	case "TcpTunnel":
 		return "tcp-tunnel"
 	case "GitCredential":
@@ -688,11 +741,6 @@ func TestRejectRootStrictConfigForUnsupportedSubcommand(t *testing.T) {
 			name: "mcp before subcommand parse",
 			args: []string{"--strict-config", "mcp"},
 			want: "`--strict-config` is not supported for `codex mcp`",
-		},
-		{
-			name: "cloud before subcommand parse",
-			args: []string{"--strict-config", "-c", "foo=bar", "cloud", "list"},
-			want: "`--strict-config` is not supported for `codex cloud`",
 		},
 		{
 			name: "app-server tooling after subcommand parse",
@@ -1545,71 +1593,6 @@ func TestParseExecpolicyCheckHyphenCommandBeforeRulesConsumesTrailingArgs(t *tes
 	}
 }
 
-func TestParseApplyAcceptsTaskID(t *testing.T) {
-	parsed, err := Parse([]string{"apply", "task-abc"})
-	if err != nil {
-		t.Fatalf("Parse returned error: %v", err)
-	}
-	if parsed.Command != CommandApply || parsed.Apply.TaskID != "task-abc" {
-		t.Fatalf("parsed = %#v", parsed)
-	}
-}
-
-func TestParseApplyRejectsExtraArgumentsLikeRust(t *testing.T) {
-	_, err := Parse([]string{"apply", "task-one", "task-two"})
-	if err == nil || err.Error() != "unexpected argument 'task-two' found" {
-		t.Fatalf("Parse error = %v", err)
-	}
-}
-
-func TestParseCloudCommands(t *testing.T) {
-	execParsed, err := Parse([]string{"cloud", "exec", "--env", "env-1", "--attempts=3", "--branch", "feature/a", "fix", "tests"})
-	if err != nil {
-		t.Fatalf("Parse cloud exec returned error: %v", err)
-	}
-	if execParsed.Command != CommandCloud || execParsed.Cloud.Action != "exec" || execParsed.Cloud.Environment != "env-1" {
-		t.Fatalf("exec parsed = %#v", execParsed)
-	}
-	if execParsed.Cloud.Attempts != 3 || execParsed.Cloud.Branch != "feature/a" || execParsed.Cloud.Query != "fix tests" {
-		t.Fatalf("cloud exec = %#v", execParsed.Cloud)
-	}
-
-	listParsed, err := Parse([]string{"cloud", "list", "--env=env-1", "--limit", "12", "--cursor", "next", "--json"})
-	if err != nil {
-		t.Fatalf("Parse cloud list returned error: %v", err)
-	}
-	if listParsed.Cloud.Action != "list" || listParsed.Cloud.Limit != 12 || listParsed.Cloud.Cursor != "next" || !listParsed.Cloud.JSON {
-		t.Fatalf("cloud list = %#v", listParsed.Cloud)
-	}
-
-	diffParsed, err := Parse([]string{"cloud", "diff", "--attempt=2", "task-1"})
-	if err != nil {
-		t.Fatalf("Parse cloud diff returned error: %v", err)
-	}
-	if diffParsed.Cloud.Action != "diff" || diffParsed.Cloud.TaskID != "task-1" || diffParsed.Cloud.Attempt != 2 {
-		t.Fatalf("cloud diff = %#v", diffParsed.Cloud)
-	}
-
-	statusParsed, err := Parse([]string{"cloud", "status", "task-1"})
-	if err != nil {
-		t.Fatalf("Parse cloud status returned error: %v", err)
-	}
-	if statusParsed.Cloud.Action != "status" || statusParsed.Cloud.TaskID != "task-1" {
-		t.Fatalf("cloud status = %#v", statusParsed.Cloud)
-	}
-}
-
-func TestParseCloudStatusRejectsExtrasInOrder(t *testing.T) {
-	_, err := Parse([]string{"cloud", "status", "--json", "task-1"})
-	if err == nil || err.Error() != "unexpected argument '--json' found\n\n  tip: to pass '--json' as a value, use '-- --json'" {
-		t.Fatalf("cloud status option error = %v", err)
-	}
-	_, err = Parse([]string{"cloud", "status", "task-1", "task-2"})
-	if err == nil || err.Error() != "cloud status accepts exactly one TASK_ID" {
-		t.Fatalf("cloud status extra task error = %v", err)
-	}
-}
-
 func TestParseResponsesAPIProxy(t *testing.T) {
 	parsed, err := Parse([]string{
 		"responses-api-proxy",
@@ -2108,14 +2091,6 @@ func TestParsePreservesConfigOverridesAcrossCommandScopesLikeRust(t *testing.T) 
 	}
 	if got := parsed.MCP.Command; len(got) != 3 || got[0] != "program" || got[1] != "-c" || got[2] != "payload" {
 		t.Fatalf("mcp add command = %#v, want forwarded args unchanged", got)
-	}
-
-	parsed, err = Parse([]string{"-cb=2", "cloud", "list", "-c", "c=3"})
-	if err != nil {
-		t.Fatalf("parse cloud list: %v", err)
-	}
-	if got := parsed.Cloud.ConfigOverrides; len(got) != 2 || got[0] != "b=2" || got[1] != "c=3" {
-		t.Fatalf("cloud config overrides = %#v, want [b=2 c=3]", got)
 	}
 
 	parsed, err = Parse([]string{"-c", "root=1", "plugin", "marketplace", "list", "-c", "leaf=2"})

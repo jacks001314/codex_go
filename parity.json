@@ -601,13 +601,6 @@
    "test": "go test ./parity -run TestApplyPatchDifferentialAgainstRustOracle -count=1"
   },
   {
-   "id": "backend-task-details-fixtures",
-   "status": "done",
-   "area": "parity",
-   "reason": "Shared-fixture double-run over backend-client/tests/fixtures: Go chatgptapi.CodeTaskDetailsResponse extracts the same unified diff (current_diff_task_turn preferred, pr output_diff fallback), assistant text messages, joined user prompt and combined error message as the Rust types.rs tests assert, from the same committed fixtures.",
-   "test": "go test ./parity -run TestBackendTaskDetailsFixturesMatchRust -count=1"
-  },
-  {
    "id": "rollout-writer-property-test",
    "status": "done",
    "area": "parity",

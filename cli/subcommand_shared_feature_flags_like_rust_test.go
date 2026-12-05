@@ -182,12 +182,6 @@ func TestSubcommandSmartUsageEchoesUsedOptionsLikeRust(t *testing.T) {
 			usage:   "Usage: codex unarchive --disable <FEATURE> <SESSION>",
 		},
 		{
-			name:    "apply echoes disable",
-			args:    []string{"apply", "--disable", "alpha"},
-			message: "the following required arguments were not provided:\n  <TASK_ID>",
-			usage:   "Usage: codex apply --disable <FEATURE> <TASK_ID>",
-		},
-		{
 			name:    "queue appends the shared flag after the required options",
 			args:    []string{"queue", "--enable", "alpha"},
 			message: "the following required arguments were not provided:\n  --thread <THREAD>\n  --message <TEXT>",
