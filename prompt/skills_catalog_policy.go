@@ -27,10 +27,11 @@ func skillCatalogUsageInstructionsWithoutDescriptions(instructions string) strin
 // skillCatalogSelection is one rendered catalog together with the per-entry
 // comparison metadata the incremental catalog needs.
 type skillCatalogSelection struct {
-	skillLines []string
-	report     *SkillRenderReport
-	rootLines  []string
-	entries    []SkillCatalogEntryRender
+	skillLines   []string
+	report       *SkillRenderReport
+	rootLines    []string
+	entries      []SkillCatalogEntryRender
+	compactPaths bool
 }
 
 // skillGrantContext carries the turn-scoped filesystem grant facts that decide
@@ -71,13 +72,19 @@ func renderBestSkillCatalogForScope(lines []skillRenderLine, budget SkillMetadat
 	absolute := renderSkillCatalogLines(lines, budget, nil, policy, grants)
 
 	plan, ok := buildSkillAliasPlanForScope(lines, budget, scope)
-	if !ok || plan.tableCost >= budget.Limit {
+	if !ok {
+		return absolute
+	}
+	tableCost := skillAliasPlanCostForPolicy(lines, plan, budget, policy)
+	if tableCost >= budget.Limit {
 		return absolute
 	}
 	adjustedBudget := budget
-	adjustedBudget.Limit -= plan.tableCost
+	adjustedBudget.Limit -= tableCost
 	aliased := renderSkillCatalogLines(lines, adjustedBudget, plan, policy, grants)
-	if aliasedRenderIsBetterWithPolicy(aliased.skillLines, aliased.report, aliased.rootLines, absolute.skillLines, absolute.report, nil, budget, policy) {
+	comparePolicy := policy
+	comparePolicy.compactPaths = aliased.compactPaths
+	if aliasedRenderIsBetterWithPolicy(aliased.skillLines, aliased.report, aliased.rootLines, absolute.skillLines, absolute.report, nil, budget, comparePolicy) {
 		return aliased
 	}
 	return absolute
@@ -86,7 +93,7 @@ func renderBestSkillCatalogForScope(lines []skillRenderLine, budget SkillMetadat
 // renderSkillCatalogLines renders one catalog, applying plan (when non-nil) to
 // the rows and recording which rows were shown.
 func renderSkillCatalogLines(lines []skillRenderLine, budget SkillMetadataBudget, plan *skillAliasPlan, policy skillCatalogPolicy, grants skillGrantContext) skillCatalogSelection {
-	applied := applySkillAliases(lines, plan)
+	applied := applySkillAliasesWithPolicy(lines, plan, policy)
 	allocations := allocateSkillLines(applied, budget)
 	rendered, report := renderAllocatedSkillLines(applied, allocations)
 	var rootLines []string
@@ -94,10 +101,11 @@ func renderSkillCatalogLines(lines []skillRenderLine, budget SkillMetadataBudget
 		rootLines = plan.rootLines
 	}
 	return skillCatalogSelection{
-		skillLines: rendered,
-		report:     report,
-		rootLines:  rootLines,
-		entries:    skillCatalogEntriesForRender(lines, applied, allocations, plan, policy, grants),
+		skillLines:   rendered,
+		report:       report,
+		rootLines:    rootLines,
+		entries:      skillCatalogEntriesForRender(lines, applied, allocations, plan, policy, grants),
+		compactPaths: skillRenderLinesHaveCompactPaths(applied),
 	}
 }
 
@@ -121,10 +129,11 @@ func skillCatalogEntriesForRender(original []skillRenderLine, applied []skillRen
 		rendered := row.renderWithDescriptionChars(allocation.descriptionChars)
 		entry := SkillCatalogEntryRender{
 			ID:          line.id,
-			Fingerprint: skillCatalogEntryFingerprint(line.name, policy.description(line.description), line.mainPrompt, line.path),
+			Fingerprint: skillCatalogEntryFingerprint(row.name, policy.description(row.description), line.mainPrompt, row.path),
 			Line:        rendered,
 			Shown:       !allocation.omitted,
 			Grant:       grants.grantFor(line),
+			CompactPath: row.compactPath,
 		}
 		if plan != nil {
 			if rootValue := plan.aliasRootByPath[line.path]; rootValue != "" && row.path != line.path {

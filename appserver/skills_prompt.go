@@ -109,10 +109,12 @@ func BuildHostSkillsPromptContext(options *HostSkillsPromptOptions) (*HostSkills
 			featureSettings = options.Config.FeatureSettings()
 		}
 		omitDescriptions := features.Enabled(featureSettings, "omit_skill_descriptions")
+		compressSkillPaths := features.Enabled(featureSettings, "compress_skill_paths")
 		available := promptctx.RenderAvailableSkillsWithOptions(metadata, promptctx.AvailableSkillsRenderOptions{
 			Budget:                   skillMetadataBudgetForConfig(options.Config, options.ContextWindow),
 			IncludeUsageInstructions: true,
 			OmitDescriptions:         omitDescriptions,
+			CompressSkillPaths:       compressSkillPaths,
 		})
 		if available != nil {
 			result.Instructions = strings.TrimSpace(available.Body)

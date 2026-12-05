@@ -18,6 +18,7 @@ const (
 	skillCatalogSnapshotVersion = 1
 	skillCatalogRootsHeading    = "### Skill roots\nThese mappings replace earlier mappings for the same aliases.\n"
 	skillCatalogSkillsHeading   = "### Added or updated skills:\n"
+	skillCatalogCompactPaths    = "For `name [r0]` or `plugin:name [r0]`, read `r0/name/SKILL.md`. For `file` entries, use the listed path. Expand each root alias using the skill roots table."
 	// skillCatalogRevalidateNotice tells the model that rows it saw earlier may
 	// have lost their filesystem grant (Rust catalog_delta::REVALIDATE_SKILLS).
 	skillCatalogRevalidateNotice = "Some previously listed skills are no longer available. Verify current access before relying on a skill from this source.\n"
@@ -62,12 +63,13 @@ func (u skillCatalogUsage) cost(budget promptctx.SkillMetadataBudget) int {
 // has no cloud surface, so the field stays absent exactly as Rust serializes
 // `allocation: null` for the executor and host catalogs.
 type skillCatalogSnapshot struct {
-	Version          int                                  `json:"version"`
-	Entries          map[string]skillCatalogEntrySnapshot `json:"entries"`
-	Roots            map[string]string                    `json:"roots"`
-	Usage            skillCatalogUsage                    `json:"usage"`
-	InstructionsSent bool                                 `json:"instructionsSent"`
-	OmitDescriptions bool                                 `json:"omitDescriptions"`
+	Version               int                                  `json:"version"`
+	Entries               map[string]skillCatalogEntrySnapshot `json:"entries"`
+	Roots                 map[string]string                    `json:"roots"`
+	Usage                 skillCatalogUsage                    `json:"usage"`
+	InstructionsSent      bool                                 `json:"instructionsSent"`
+	CompactPathsExplained bool                                 `json:"compactPathsExplained,omitempty"`
+	OmitDescriptions      bool                                 `json:"omitDescriptions"`
 	// TracksGrants marks snapshots written after grant tracking existed. A
 	// snapshot without it cannot tell which shown rows were grant-gated, so the
 	// first update revalidates every missing row once (Rust
@@ -150,13 +152,14 @@ func buildInitialSkillCatalogDelta(source string, available *promptctx.Available
 	snapshot := newSkillCatalogSnapshot()
 	snapshot.TracksGrants = true
 	snapshot.OmitDescriptions = available.OmitDescriptions
+	snapshot.CompactPathsExplained = available.CompactPaths
 	usage := measureSkillCatalogUsage(func(budget promptctx.SkillMetadataBudget) int {
 		cost := 0
 		for _, line := range available.SkillLines {
 			cost += promptctx.SkillMetadataLineCost(budget, line)
 		}
 		if len(available.SkillRootLines) > 0 {
-			cost += promptctx.AliasedSkillMetadataOverheadCost(budget, available.SkillRootLines, available.OmitDescriptions)
+			cost += promptctx.AliasedSkillMetadataOverheadCostWithCompression(budget, available.SkillRootLines, available.OmitDescriptions, available.CompactPaths)
 		}
 		return cost
 	})
@@ -183,13 +186,15 @@ func buildSkillCatalogUpdate(source string, available *promptctx.AvailableSkills
 		omitDescriptions = available.OmitDescriptions
 	}
 	refreshUsage := available != nil && previous.InstructionsSent && includeUsage && previous.OmitDescriptions != omitDescriptions
+	compactPaths := available != nil && available.CompactPaths
+	explainCompactPaths := compactPaths && !previous.CompactPathsExplained
 	rendered := make([]promptctx.SkillCatalogEntryRender, len(entries))
 	copy(rendered, entries)
 	// Rust iterates the rendered catalog's BTreeMap, so updates publish rows in
 	// entry-id order rather than render order.
 	sort.SliceStable(rendered, func(i int, j int) bool { return rendered[i].ID < rendered[j].ID })
 
-	draft := newSkillCatalogUpdateDraft(source, omitDescriptions, previous.InstructionsSent)
+	draft := newSkillCatalogUpdateDraft(source, omitDescriptions, previous.InstructionsSent, compactPaths, explainCompactPaths)
 	report := &promptctx.SkillRenderReport{}
 	nextEntries := make(map[string]skillCatalogEntrySnapshot, len(rendered))
 	// Older snapshots did not record which shown skills depended on a grant, so
@@ -224,6 +229,9 @@ func buildSkillCatalogUpdate(source string, available *promptctx.AvailableSkills
 	}
 
 	body := draft.body()
+	if compactPaths && len(draft.skillLines) > 0 && (previous.InstructionsSent || len(draft.rootLines) > 0) {
+		previous.CompactPathsExplained = true
+	}
 	withdrew := false
 	// Keep only withdrawals the model has seen. Their count is bounded by the
 	// listing budget.
@@ -288,19 +296,31 @@ const DefaultSkillMetadataCharBudgetForCost = 1 << 20
 // It mirrors Rust catalog_delta::UpdateDraft, including the first-row and
 // first-root-mapping overhead charges.
 type skillCatalogUpdateDraft struct {
-	source           string
-	firstListing     bool
-	omitDescriptions bool
-	rootLines        []string
-	skillLines       []string
+	source              string
+	firstListing        bool
+	omitDescriptions    bool
+	rootLines           []string
+	skillLines          []string
+	compactPaths        bool
+	explainCompactPaths bool
 }
 
-func newSkillCatalogUpdateDraft(source string, omitDescriptions bool, instructionsSent bool) *skillCatalogUpdateDraft {
+func newSkillCatalogUpdateDraft(source string, omitDescriptions bool, instructionsSent bool, compactPaths bool, explainCompactPaths bool) *skillCatalogUpdateDraft {
 	return &skillCatalogUpdateDraft{
-		source:           source,
-		firstListing:     !instructionsSent,
-		omitDescriptions: omitDescriptions,
+		source:              source,
+		firstListing:        !instructionsSent,
+		omitDescriptions:    omitDescriptions,
+		compactPaths:        compactPaths,
+		explainCompactPaths: explainCompactPaths,
 	}
+}
+
+func (d *skillCatalogUpdateDraft) updateHeading() string {
+	heading := "\n## " + d.source + " skills update\n"
+	if d.explainCompactPaths {
+		heading += skillCatalogCompactPaths + "\n"
+	}
+	return heading
 }
 
 func (d *skillCatalogUpdateDraft) appendEntry(entry promptctx.SkillCatalogEntryRender, snapshot *skillCatalogSnapshot, remaining *int, budget promptctx.SkillMetadataBudget, omitDescriptions bool, includeUsage bool) bool {
@@ -316,12 +336,12 @@ func (d *skillCatalogUpdateDraft) appendEntry(entry promptctx.SkillCatalogEntryR
 	cost := measureSkillCatalogUsage(func(budget promptctx.SkillMetadataBudget) int {
 		total := promptctx.SkillMetadataLineCost(budget, entry.Line)
 		if !d.firstListing && len(d.skillLines) == 0 {
-			total += promptctx.SkillMetadataCost(budget, "\n## "+d.source+" skills update\n")
+			total += promptctx.SkillMetadataCost(budget, d.updateHeading())
 			total += promptctx.SkillMetadataCost(budget, skillCatalogSkillsHeading)
 		}
 		if newRootLine != "" {
 			if d.firstListing && len(d.rootLines) == 0 {
-				total += promptctx.AliasedSkillMetadataOverheadCost(budget, []string{newRootLine}, omitDescriptions)
+				total += promptctx.AliasedSkillMetadataOverheadCostWithCompression(budget, []string{newRootLine}, omitDescriptions, entry.CompactPath)
 			} else if !d.firstListing && len(d.rootLines) == 0 {
 				total += promptctx.SkillMetadataCost(budget, skillCatalogRootsHeading)
 				total += promptctx.SkillMetadataLineCost(budget, newRootLine)
@@ -353,9 +373,9 @@ func (d *skillCatalogUpdateDraft) body() string {
 		return ""
 	}
 	if d.firstListing {
-		return "\n## " + d.source + " skills\n" + promptctx.RenderSkillInstructionsBody(d.rootLines, d.skillLines, true, d.omitDescriptions)
+		return "\n## " + d.source + " skills\n" + promptctx.RenderSkillInstructionsBodyWithCompression(d.rootLines, d.skillLines, true, d.omitDescriptions, d.compactPaths)
 	}
-	heading := "\n## " + d.source + " skills update\n"
+	heading := d.updateHeading()
 	if len(d.rootLines) > 0 {
 		heading += skillCatalogRootsHeading + strings.Join(d.rootLines, "\n") + "\n"
 	}

@@ -13184,6 +13184,7 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 	includeUsageInstructions := r.includeSkillsUsageInstructionsForTurn(cfg, params)
 	// Rust #57500: omit descriptions from every model-visible skill catalog.
 	omitSkillDescriptions := cfg != nil && features.Enabled(cfg.FeatureSettings(), "omit_skill_descriptions")
+	compressSkillPaths := cfg != nil && features.Enabled(cfg.FeatureSettings(), "compress_skill_paths")
 	// Rust #57262: publish incremental skill catalogs behind their own flag.
 	skillCatalogDeltas := cfg != nil && features.Enabled(cfg.FeatureSettings(), "skill_catalog_deltas")
 	skillBudget := skillMetadataBudgetForConfig(cfg, r.skillContextWindowForTurn(cfg, params))
@@ -13201,6 +13202,7 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 			AliasScope:               threadID,
 			CloudSkillsComplete:      orchestratorComplete,
 			OmitDescriptions:         omitSkillDescriptions,
+			CompressSkillPaths:       compressSkillPaths,
 			PrimaryEnvironment:       primaryEnvironment,
 			GrantedEnvironmentIDs:    grantedEnvironmentIDs,
 		},

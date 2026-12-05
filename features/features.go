@@ -461,6 +461,9 @@ var Registry = []Spec{
 	// Rust #65812: model-visible skill catalogs omit descriptions by default;
 	// users can opt back in with features.omit_skill_descriptions = false.
 	{Key: "omit_skill_descriptions", Stage: StageStable, DefaultEnabled: true},
+	// Rust #65791: shorten reconstructible host skill locators to their root
+	// alias. Under development and disabled by default.
+	{Key: "compress_skill_paths", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "skill_catalog_deltas", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #65757: native goal tools are discovered through tool_search when
 	// the active model and tool policy support it.

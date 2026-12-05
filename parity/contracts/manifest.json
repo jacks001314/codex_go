@@ -4324,6 +4324,34 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestHostedPluginSkillPromptNameUsesReadableDisplayNameLikeRust;TestHostedPluginSkillPromptNameIsWiredIntoTurnCatalogLikeRust;TestHostedPluginSkillPromptNameFallsBackOnMissingOrInvalidMetadataLikeRust;TestHostedPluginSkillPromptNameRejectsCatalogAndCandidateCollisionsLikeRust"
+  },
+  {
+   "id": "compress-reconstructible-host-skill-paths",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "core/src/session/mod.rs",
+    "ext/skills/src/catalog_delta.rs",
+    "ext/skills/src/catalog_prompt.rs",
+    "ext/skills/src/host_aliases.rs",
+    "ext/skills/src/render.rs",
+    "ext/skills/src/world_state_catalogs.rs",
+    "features/src/lib.rs"
+   ],
+   "goPaths": [
+    "features/features.go",
+    "features/compress_skill_paths_like_rust_test.go",
+    "prompt/skills_render.go",
+    "prompt/skills_catalog_policy.go",
+    "prompt/skills_catalog_export.go",
+    "prompt/skills_compress_paths_like_rust_test.go",
+    "appserver/skills_prompt.go",
+    "appserver/turn_runtime.go",
+    "appserver/skill_catalog_delta.go",
+    "appserver/skill_catalog_compact_paths_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestCompressedHostSkillPathsMatchRust;TestCompressedHostSkillPathUsesCanonicalNotPromptNameLikeRust;TestCompressedHostSkillPathsRequireAnAppliedAliasLikeRust;TestCompactDescriptionBudgetCountsSeparatorLikeRust;TestFirstCompactPathUpdateExplainsShorthandOnceLikeRust;TestRejectedCompactPathUpdateDoesNotMarkExplanationSentLikeRust;TestCompressSkillPathsFeatureWiresHostCatalogsLikeRust;TestCompressSkillPathsIsOptInUnderDevelopmentLikeRust"
   }
 
  ]

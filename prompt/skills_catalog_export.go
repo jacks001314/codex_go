@@ -18,12 +18,24 @@ func AliasedSkillMetadataOverheadCost(budget SkillMetadataBudget, rootLines []st
 	return aliasedMetadataOverheadCostWithPolicy(budget, rootLines, skillCatalogPolicy{omitDescriptions: omitDescriptions})
 }
 
+// AliasedSkillMetadataOverheadCostWithCompression includes the compact host
+// path explanation when compactPaths is true.
+func AliasedSkillMetadataOverheadCostWithCompression(budget SkillMetadataBudget, rootLines []string, omitDescriptions bool, compactPaths bool) int {
+	return aliasedMetadataOverheadCostWithPolicy(budget, rootLines, skillCatalogPolicy{omitDescriptions: omitDescriptions, compactPaths: compactPaths})
+}
+
 // RenderSkillInstructionsBody renders a complete <skills_instructions> body from
 // catalog rows (Rust #57262 catalog_delta::listing_body +
 // AvailableSkillsInstructions). It is used when an incremental catalog must
 // publish its first listing from accumulated rows.
 func RenderSkillInstructionsBody(rootLines []string, skillLines []string, includeUsage bool, omitDescriptions bool) string {
 	return renderAvailableSkillsBodyWithPolicy(rootLines, skillLines, includeUsage, skillCatalogPolicy{omitDescriptions: omitDescriptions})
+}
+
+// RenderSkillInstructionsBodyWithCompression reconstructs an incremental first
+// listing using the compact host-path prompt when needed.
+func RenderSkillInstructionsBodyWithCompression(rootLines []string, skillLines []string, includeUsage bool, omitDescriptions bool, compactPaths bool) string {
+	return renderAvailableSkillsBodyWithPolicy(rootLines, skillLines, includeUsage, skillCatalogPolicy{omitDescriptions: omitDescriptions, compactPaths: compactPaths})
 }
 
 // SkillUsageInstructions returns the how-to-use text for the catalog layout
