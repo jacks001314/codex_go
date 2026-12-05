@@ -61,3 +61,33 @@ func TestAudioTranscriptRoleEscapesLikeRust(t *testing.T) {
 		t.Fatalf("tool role = %q, want %q", got, want)
 	}
 }
+
+// Rust #65817: standalone results retain their qualified tool name, while a
+// completed transcript that exceeded the result budget becomes one explicit
+// Guardian omission instead of being confused with silence.
+func TestToolAudioStandaloneAndBudgetOmissionLikeRust(t *testing.T) {
+	standalone := CollectAudioTranscript(AudioTranscript{
+		Source:    AudioTranscriptStandaloneToolOutput,
+		Namespace: "meeting",
+		ToolName:  "recording",
+		Text:      "Ship after review.",
+	}, ConversationTranscriptOptions{IncludeToolOutputs: true})
+	if standalone == nil || standalone.Kind.Role() != `tool audio transcript (tool "meeting.recording")` {
+		t.Fatalf("standalone transcript = %#v", standalone)
+	}
+	omitted := CollectAudioTranscript(AudioTranscript{
+		Source:  AudioTranscriptToolOutput,
+		CallID:  "recordings",
+		Omitted: true,
+	}, ConversationTranscriptOptions{IncludeToolOutputs: true})
+	if omitted == nil || omitted.Text != omittedToolAudioTranscript {
+		t.Fatalf("omitted transcript = %#v", omitted)
+	}
+	if silence := CollectAudioTranscript(AudioTranscript{
+		Source: AudioTranscriptToolOutput,
+		CallID: "recordings",
+		Text:   "",
+	}, ConversationTranscriptOptions{IncludeToolOutputs: true}); silence != nil {
+		t.Fatalf("completed silence produced evidence: %#v", silence)
+	}
+}

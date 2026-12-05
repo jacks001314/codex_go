@@ -51,7 +51,10 @@ func retainedItemsForFreshChild(parent *session.Record, now time.Time) []session
 			compact.RetainInChildrenMetadataKey,
 			"retained_source",
 			"fallback_token_limit_override",
+			"tool_audio_budget_applied",
 			"image_replay_sources",
+			"file_audio_transcripts",
+			"omitted_tool_audio_transcripts",
 		} {
 			if value, ok := metadata[key]; ok {
 				rewritten[key] = value

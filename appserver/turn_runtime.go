@@ -6724,6 +6724,10 @@ func (r *RuntimeRouter) prepareFileBackedToolAudioForTurn(params *turn.TurnStart
 	if len(ids) > 0 {
 		audiofiles.Resolve(context.Background(), store, r.audioDurationsFor(threadID), ids)
 	}
+	// Rust #65817 captures transcript evidence only after preparation has
+	// resolved the durable file IDs. The provider is host-owned and optional;
+	// without it, recordings keep their previous behavior.
+	session.CaptureToolAudioTranscripts(items, r.threads.AudioTranscriptProvider())
 	return items
 }
 

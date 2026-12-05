@@ -102,6 +102,9 @@ type ThreadManager struct {
 
 	attachmentStoreMu sync.RWMutex
 	attachmentStore   attachmentstore.Store
+
+	audioTranscriptProviderMu sync.RWMutex
+	audioTranscriptProvider   session.AudioTranscriptProvider
 }
 
 type sharedEphemeralThreads struct {
@@ -191,6 +194,29 @@ func (m *ThreadManager) AttachmentStore() attachmentstore.Store {
 	store := m.attachmentStore
 	m.attachmentStoreMu.RUnlock()
 	return attachmentstore.StoreOrDefault(store)
+}
+
+// SetAudioTranscriptProvider installs the host-owned cache used to pair final
+// file-backed audio IDs with completed transcript text. A nil provider disables
+// capture without changing the recordings.
+func (m *ThreadManager) SetAudioTranscriptProvider(provider session.AudioTranscriptProvider) {
+	if m == nil {
+		return
+	}
+	m.audioTranscriptProviderMu.Lock()
+	m.audioTranscriptProvider = provider
+	m.audioTranscriptProviderMu.Unlock()
+}
+
+// AudioTranscriptProvider returns the current host transcript lookup.
+func (m *ThreadManager) AudioTranscriptProvider() session.AudioTranscriptProvider {
+	if m == nil {
+		return nil
+	}
+	m.audioTranscriptProviderMu.RLock()
+	provider := m.audioTranscriptProvider
+	m.audioTranscriptProviderMu.RUnlock()
+	return provider
 }
 
 func (m *ThreadManager) SetStatusManager(status *ThreadStatusManager) {

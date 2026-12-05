@@ -73,6 +73,12 @@ func TestRuntimeRouterFileBackedToolAudioPersistsFileReferenceLikeRust(t *testin
 	}))
 	attachments := &recordingTurnAttachmentStore{result: attachmentstore.FileUploadResult("file_tool_audio")}
 	router.threads.SetAttachmentStore(attachments)
+	router.threads.SetAudioTranscriptProvider(func(fileID string) (string, bool) {
+		if fileID == "file_tool_audio" {
+			return "The tool recording says to review the draft first.", true
+		}
+		return "", false
+	})
 	defer router.Close()
 
 	initialize := requestWithParams(t, IntID(1), MethodInitialize, InitializeParams{
@@ -198,6 +204,10 @@ func TestRuntimeRouterFileBackedToolAudioPersistsFileReferenceLikeRust(t *testin
 	}
 	if applied, _ := metadata["tool_audio_budget_applied"].(bool); !applied {
 		t.Fatalf("harness metadata = %#v, want tool_audio_budget_applied", metadata)
+	}
+	transcripts, _ := metadata["file_audio_transcripts"].(map[string]any)
+	if transcripts["file_tool_audio"] != "The tool recording says to review the draft first." {
+		t.Fatalf("harness transcript metadata = %#v", metadata)
 	}
 
 	history := session.InputItemsFromRecord(record, &session.HistoryBuildOptions{IncludeToolOutputs: true, CWD: cwd})

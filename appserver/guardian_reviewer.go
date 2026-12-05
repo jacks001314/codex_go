@@ -24,6 +24,7 @@ import (
 	codexctx "codex_go/context"
 	"codex_go/criticalpath"
 	"codex_go/features"
+	"codex_go/guardiancontext"
 	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/network"
@@ -3276,6 +3277,9 @@ func (r *RuntimeRouter) guardianCollectTranscriptWithProfile(threadID string, pr
 	seenNativeAgentMessageIDs := map[string][]byte{}
 	for i := range items {
 		item := items[i]
+		// Rust #65817 collects transcript evidence immediately before the
+		// ordinary history item, preserving the recording's conversation order.
+		collected = append(collected, guardianAudioTranscriptEntries(&item, i, profile.Transcript.Options.IncludeToolOutputs)...)
 		execNestedTools := r.guardianExecOutputNestedTools(threadID, &item)
 		// Rust #54316 (guardian-context/src/history.rs): compaction summaries are
 		// excluded from the transcript while the surrounding user messages
@@ -3478,6 +3482,92 @@ func (r *RuntimeRouter) guardianCollectTranscriptWithProfile(threadID string, pr
 		})
 	}
 	return collected
+}
+
+func guardianAudioTranscriptEntries(item *session.Item, index int, includeToolOutputs bool) []guardianCollectedTranscriptEntry {
+	if item == nil {
+		return nil
+	}
+	transcripts := session.ItemFileAudioTranscripts(item)
+	omitted := session.ItemOmittedToolAudioTranscripts(item)
+	if len(transcripts) == 0 && len(omitted) == 0 {
+		return nil
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Type))
+	isUser := strings.EqualFold(strings.TrimSpace(item.Role), "user") &&
+		(itemType == "message" || itemType == "user_message")
+	isTool := itemType == "function_call_output" || itemType == "custom_tool_call_output" || itemType == "tool_output"
+	if !isUser && !isTool {
+		return nil
+	}
+	callID := strings.TrimSpace(firstNonEmpty(item.CallID, stringFromAny(item.Data["call_id"]), stringFromAny(item.Metadata["callId"])))
+	name := strings.TrimSpace(firstNonEmpty(item.Name, stringFromAny(item.Data["name"])))
+	namespace := strings.TrimSpace(firstNonEmpty(item.Namespace, stringFromAny(item.Data["namespace"])))
+	turnID := ""
+	if isUser {
+		turnID = strings.TrimSpace(firstNonEmpty(stringFromAny(item.Metadata["turnId"]), stringFromAny(item.Metadata["turn_id"])))
+		if turnID == "" {
+			return nil
+		}
+	}
+	entries := make([]guardianCollectedTranscriptEntry, 0, len(transcripts)+1)
+	reportedOmission := false
+	for _, fileID := range session.ItemAudioFileIDs([]session.Item{*item}) {
+		transcript := guardiancontext.AudioTranscript{}
+		if isUser {
+			text, ok := transcripts[fileID]
+			if !ok {
+				continue
+			}
+			transcript = guardiancontext.AudioTranscript{Source: guardiancontext.AudioTranscriptUserInput, TurnID: turnID, Text: text}
+		} else {
+			text, ok := transcripts[fileID]
+			budgetOmitted := omitted[fileID]
+			if budgetOmitted {
+				if reportedOmission {
+					continue
+				}
+				reportedOmission = true
+			} else if !ok {
+				continue
+			}
+			if callID != "" {
+				transcript = guardiancontext.AudioTranscript{Source: guardiancontext.AudioTranscriptToolOutput, CallID: callID, Text: text, Omitted: budgetOmitted}
+			} else {
+				transcript = guardiancontext.AudioTranscript{Source: guardiancontext.AudioTranscriptStandaloneToolOutput, Namespace: namespace, ToolName: name, Text: text, Omitted: budgetOmitted}
+			}
+		}
+		entry := guardiancontext.CollectAudioTranscript(transcript, guardiancontext.ConversationTranscriptOptions{IncludeToolOutputs: includeToolOutputs})
+		if entry == nil {
+			continue
+		}
+		label := entry.Kind.Role()
+		author := "tool"
+		kind := state.GuardianTranscriptTool
+		capKind := guardianTranscriptCapTool
+		if isUser {
+			author = "audio_transcript"
+			kind = state.GuardianTranscriptMessage
+			capKind = guardianTranscriptCapMessage
+		}
+		entries = append(entries, guardianCollectedTranscriptEntry{
+			entry: state.GuardianTranscriptEntry{
+				Author:          author,
+				Label:           label,
+				LineRole:        label,
+				Text:            entry.Text,
+				AudioTranscript: true,
+			},
+			evidence: state.TranscriptEvidenceEntry{
+				Kind:          kind,
+				Role:          label,
+				Text:          entry.Text,
+				OriginalBytes: entry.OriginalBytes,
+			},
+			capKind: capKind,
+		})
+	}
+	return entries
 }
 
 // prepareGuardianTranscriptSelection turns captured evidence into the request

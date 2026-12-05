@@ -27,7 +27,12 @@ const (
 	AudioTranscriptUserInput AudioTranscriptSource = iota
 	// AudioTranscriptToolOutput is speech returned by a tool call.
 	AudioTranscriptToolOutput
+	// AudioTranscriptStandaloneToolOutput is speech supplied by a named tool
+	// result without a preceding call.
+	AudioTranscriptStandaloneToolOutput
 )
+
+const omittedToolAudioTranscript = "[Transcript omitted for additional tool audio because the result reached its transcript budget.]"
 
 // AudioTranscript is completed speech paired with the history item that
 // produced it (Rust AudioTranscript).
@@ -40,8 +45,13 @@ type AudioTranscript struct {
 	// CallID names the tool call that returned the audio. It is read only for
 	// AudioTranscriptToolOutput.
 	CallID string
+	// Namespace and ToolName identify a standalone result.
+	Namespace string
+	ToolName  string
 	// Text is the completed transcription.
 	Text string
+	// Omitted distinguishes a transcript-budget omission from completed silence.
+	Omitted bool
 }
 
 func userAudioTranscriptRole(turnID string) string {
@@ -50,6 +60,14 @@ func userAudioTranscriptRole(turnID string) string {
 
 func toolAudioTranscriptRole(callID string) string {
 	return fmt.Sprintf("tool audio transcript (call %s)", strconv.Quote(callID))
+}
+
+func standaloneToolAudioTranscriptRole(namespace, toolName string) string {
+	qualified := strings.TrimSpace(toolName)
+	if prefix := strings.TrimSpace(namespace); prefix != "" {
+		qualified = prefix + "." + qualified
+	}
+	return fmt.Sprintf("tool audio transcript (tool %s)", strconv.Quote(qualified))
 }
 
 // CollectAudioTranscript converts completed speech into one Guardian transcript
@@ -65,8 +83,19 @@ func CollectAudioTranscript(transcript AudioTranscript, options ConversationTran
 			return nil
 		}
 		kind = ToolAudioTranscriptKind(transcript.CallID)
+	case AudioTranscriptStandaloneToolOutput:
+		if !options.IncludeToolOutputs || strings.TrimSpace(transcript.ToolName) == "" {
+			return nil
+		}
+		kind = ConversationTranscriptEntryKind{
+			Kind: ConversationTranscriptToolAudio,
+			Tool: standaloneToolAudioTranscriptRole(transcript.Namespace, transcript.ToolName),
+		}
 	default:
 		return nil
+	}
+	if transcript.Omitted {
+		transcript.Text = omittedToolAudioTranscript
 	}
 	if strings.TrimSpace(transcript.Text) == "" {
 		return nil

@@ -2156,20 +2156,25 @@
    "kind": "source-surface",
    "rustPaths": [
     "core/src/session/file_audio.rs",
+    "core/src/session/audio_transcript_capture.rs",
     "core/src/context_manager/history.rs",
+    "core/src/agent/history.rs",
+    "guardian-context/src/audio_transcripts.rs",
     "protocol/src/models.rs",
     "exec/src/lib.rs"
    ],
    "goPaths": [
+    "appserver",
     "audiofiles",
     "context",
+    "guardiancontext",
     "session",
     "utils",
     "tool"
    ],
    "phase": "P1",
    "status": "complete",
-   "verifier": "TestToolOutputPartsPreservesFileAudioLikeRust;TestTruncateFunctionOutputItemsTreatsFileAudioLikeRust;TestFileAudioReferencesSurviveHistoryLikeRust"
+   "verifier": "TestToolOutputPartsPreservesFileAudioLikeRust;TestTruncateFunctionOutputItemsTreatsFileAudioLikeRust;TestFileAudioReferencesSurviveHistoryLikeRust;TestCaptureToolAudioTranscriptsKeepsSiblingsAndBoundsEvidenceLikeRust;TestToolAudioStandaloneAndBudgetOmissionLikeRust;TestGuardianCollectsFileBackedToolAudioTranscriptsLikeRust;TestFreshChildRetainsInheritedToolAudioTranscriptLikeRust"
   },
   {
    "id": "ui-tree-prepared-render-pipeline",
