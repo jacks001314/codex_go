@@ -85,6 +85,23 @@ func uploadedAudioTranscriptRouter(t *testing.T, provider session.AudioTranscrip
 	return router
 }
 
+// The embedding host has a production constructor path for the transcript
+// provider; tests must not be the only callers able to install it.
+func TestRuntimeServicesInstallsAudioTranscriptProviderLikeRust(t *testing.T) {
+	provider := session.AudioTranscriptProvider(func(fileID string) (string, bool) {
+		return "transcript:" + fileID, true
+	})
+	router := NewRuntimeRouter(RuntimeServices{AudioTranscriptProvider: provider})
+	t.Cleanup(func() { _ = router.Close() })
+	installed := router.threads.AudioTranscriptProvider()
+	if installed == nil {
+		t.Fatal("RuntimeServices did not install the audio transcript provider")
+	}
+	if text, ok := installed("file-audio"); !ok || text != "transcript:file-audio" {
+		t.Fatalf("installed provider = %q, %v", text, ok)
+	}
+}
+
 // Rust #65739: the admitted prompt keeps the recording and stores the
 // host-owned transcript beside it in durable harness metadata.
 func TestPersistRuntimeTurnPromptCapturesUploadedAudioTranscriptsLikeRust(t *testing.T) {

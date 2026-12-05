@@ -68,6 +68,11 @@ import (
 type RuntimeServices struct {
 	ThreadRouter *Router
 	StateRuntime *state.StateRuntime
+	// AudioTranscriptProvider is the host-owned transcript cache used for
+	// uploaded user audio and file-backed tool audio. It is installed on the
+	// connection's ThreadManager before any turn can be admitted (#65739,
+	// #65817).
+	AudioTranscriptProvider session.AudioTranscriptProvider
 	// ModelIDs is the session-scoped alias authority (Rust #61339
 	// ThreadStore::model_ids). Nil falls back to StateRuntime when available.
 	ModelIDs               state.SessionModelIDStore
@@ -1311,6 +1316,9 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 	if services.ThreadRouter != nil {
 		threads = services.ThreadRouter.threadManager()
 		threads.SetStatusManager(services.ThreadStatus)
+	}
+	if services.AudioTranscriptProvider != nil {
+		threads.SetAudioTranscriptProvider(services.AudioTranscriptProvider)
 	}
 	// ThreadManager is the single owner of thread-status state. Keep the
 	// compatibility service pointer as an immutable constructor snapshot.
