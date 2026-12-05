@@ -4302,6 +4302,28 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestPluginGitCommandsEnableLongPathsOnWindowsLikeRust;TestPluginGitRestoresAndCleansPathsLongerThanWindowsMAXPATHLikeRust"
+  },
+  {
+   "id": "hosted-plugin-readable-skill-prompt-names",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "core/src/mcp.rs",
+    "ext/extension-api/src/contributors/mcp.rs",
+    "ext/skills/src/catalog.rs",
+    "ext/skills/src/preparation.rs",
+    "ext/skills/src/render.rs",
+    "ext/skills/src/render_dedup.rs",
+    "ext/skills/src/tools/list.rs"
+   ],
+   "goPaths": [
+    "prompt/instructions.go",
+    "prompt/skills_render.go",
+    "appserver/turn_runtime.go",
+    "appserver/hosted_plugin_skill_prompt_names_65788_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestHostedPluginSkillPromptNameUsesReadableDisplayNameLikeRust;TestHostedPluginSkillPromptNameIsWiredIntoTurnCatalogLikeRust;TestHostedPluginSkillPromptNameFallsBackOnMissingOrInvalidMetadataLikeRust;TestHostedPluginSkillPromptNameRejectsCatalogAndCandidateCollisionsLikeRust"
   }
 
  ]

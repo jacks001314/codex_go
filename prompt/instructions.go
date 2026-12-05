@@ -385,7 +385,11 @@ func (m *InstructionsManager) Loaded() *LoadedInstructions {
 }
 
 type InstructionsSkillMetadata struct {
-	Name                    string
+	Name string
+	// PromptName is presentation-only. Skill selection and skills.list/read
+	// continue to use Name, while hosted cloud skills may render a readable
+	// collision-free label (#65788).
+	PromptName              string
 	Scope                   string
 	Path                    string
 	LocatorPath             string

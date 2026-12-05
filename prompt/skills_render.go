@@ -581,7 +581,7 @@ func extensionSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, pol
 			locatorKind = "file"
 		}
 		lines = append(lines, skillRenderLine{
-			name:          skill.Name,
+			name:          firstNonEmptyString(skill.PromptName, skill.Name),
 			description:   policy.description(truncateSkillDescription(skill.Description)),
 			path:          skillRenderLocator(skill),
 			locatorKind:   locatorKind,
@@ -648,7 +648,7 @@ func orderedSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, polic
 			locatorKind = "file"
 		}
 		lines = append(lines, skillRenderLine{
-			name:          skill.Name,
+			name:          firstNonEmptyString(skill.PromptName, skill.Name),
 			description:   policy.description(truncateSkillDescription(skill.Description)),
 			path:          skillRenderLocator(skill),
 			locatorKind:   locatorKind,

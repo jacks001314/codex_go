@@ -13153,20 +13153,27 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 	r.notifySkillWarnings(threadID, selectedCapabilitySkillWarnings)
 	hostSkillMetadata := promptHostSkillMetadataFromEntries(hostSkillEntries)
 	selectedCapabilitySkillMetadata := promptSkillMetadataFromEntries(selectedCapabilitySkillEntries)
-	skillMetadata := append(append([]promptctx.InstructionsSkillMetadata(nil), hostSkillMetadata...), selectedCapabilitySkillMetadata...)
 	orchestratorMetadata := []promptctx.InstructionsSkillMetadata(nil)
 	orchestratorComplete := false
 	if cfg == nil || cfg.OrchestratorSkillsEnabled() {
 		var orchestratorWarnings []string
 		orchestratorMetadata, orchestratorWarnings = r.orchestratorSkillMetadataForRuntime(threadID, turnID)
 		orchestratorComplete = len(orchestratorMetadata) > 0 && len(orchestratorWarnings) == 0
-		skillMetadata = append(skillMetadata, orchestratorMetadata...)
 		r.notifySkillWarnings(threadID, orchestratorWarnings)
 	}
 	customMetadata, customWarnings := r.customSkillMetadataForRuntime(ctx, turnID)
-	skillMetadata = append(skillMetadata, customMetadata...)
 	r.notifySkillWarnings(threadID, customWarnings)
-	skillMetadata = append(append(append(append([]promptctx.InstructionsSkillMetadata(nil), hostSkillMetadata...), selectedCapabilitySkillMetadata...), orchestratorMetadata...), customMetadata...)
+	hostCount := len(hostSkillMetadata)
+	selectedCount := len(selectedCapabilitySkillMetadata)
+	orchestratorCount := len(orchestratorMetadata)
+	skillMetadata := append(append(append(append([]promptctx.InstructionsSkillMetadata(nil), hostSkillMetadata...), selectedCapabilitySkillMetadata...), orchestratorMetadata...), customMetadata...)
+	setHostedPluginPromptSkillNames(skillMetadata, r.hostedPluginDisplayNamesForStep(threadID))
+	// Re-slice the presentation-enriched catalog so every downstream surface
+	// observes the same prompt labels while canonical Name values stay intact.
+	hostSkillMetadata = skillMetadata[:hostCount]
+	selectedCapabilitySkillMetadata = skillMetadata[hostCount : hostCount+selectedCount]
+	orchestratorMetadata = skillMetadata[hostCount+selectedCount : hostCount+selectedCount+orchestratorCount]
+	customMetadata = skillMetadata[hostCount+selectedCount+orchestratorCount:]
 	r.maybePromptAndInstallSkillMCPDependencies(ctx, threadID, turnID, cfg, params, skillEntries, skillMetadata)
 	modelID := firstNonEmpty(turnParamModel(params), stringConfigValue(cfg, "model"), defaultModelForAppTurn())
 	postToolInputItems := r.implicitSkillInvocationEventProvider(threadID, turnID, modelID, params, skillMetadata)
@@ -14015,6 +14022,136 @@ func promptSkillLocatorKind(entry SkillsListEntry) string {
 	default:
 		return "file"
 	}
+}
+
+func (r *RuntimeRouter) hostedPluginDisplayNamesForStep(threadID string) map[string]string {
+	if r == nil {
+		return nil
+	}
+	var capabilities []plugin.CapabilitySummary
+	if snapshot := r.activeStepCapabilitySnapshot(threadID); snapshot != nil {
+		capabilities = snapshot.capabilities()
+	} else {
+		capabilities = r.pluginCapabilitiesForThread(threadID)
+	}
+	out := make(map[string]string)
+	for _, capability := range capabilities {
+		id := strings.TrimSpace(capability.RemotePluginID)
+		displayName := strings.TrimSpace(capability.DisplayName)
+		if id != "" && displayName != "" {
+			out[id] = displayName
+		}
+	}
+	return out
+}
+
+// setHostedPluginPromptSkillNames mirrors Rust set_cloud_prompt_names. It
+// gives generated cloud labels a readable plugin prefix without changing any
+// name accepted by the skill tools. Candidate labels must be unique and must
+// not collide with complete or listed/truncated canonical names.
+func setHostedPluginPromptSkillNames(skills []promptctx.InstructionsSkillMetadata, displayNames map[string]string) {
+	if len(displayNames) == 0 {
+		return
+	}
+	names := make(map[string]struct{}, len(skills)*3)
+	for _, skill := range skills {
+		name := strings.TrimSpace(skill.Name)
+		if name == "" {
+			continue
+		}
+		names[name] = struct{}{}
+		// Rust skills.list bounds names to 256 UTF-8 bytes. Go's existing
+		// executor listing still uses 128, so reserve both accepted forms.
+		names[truncateUTF8ForPromptName(name, 256)] = struct{}{}
+		names[truncateUTF8ForPromptName(name, 128)] = struct{}{}
+	}
+	candidates := make(map[string]int)
+	for index := range skills {
+		skill := &skills[index]
+		if !hostedCloudSkillMetadata(*skill) {
+			continue
+		}
+		_, suffix, ok := generatedHostedSkillName(skill.Name)
+		if !ok {
+			continue
+		}
+		title, ok := displayNames[strings.TrimSpace(skill.RemotePluginID)]
+		if !ok || !strings.ContainsFunc(title, isASCIIAlphanumeric) {
+			continue
+		}
+		candidate := sanitizePluginPromptSlug(title) + ":" + suffix
+		if _, collision := names[candidate]; collision {
+			continue
+		}
+		if _, duplicate := candidates[candidate]; duplicate {
+			candidates[candidate] = -1
+		} else {
+			candidates[candidate] = index
+		}
+	}
+	for candidate, index := range candidates {
+		if index >= 0 {
+			skills[index].PromptName = candidate
+		}
+	}
+}
+
+func hostedCloudSkillMetadata(skill promptctx.InstructionsSkillMetadata) bool {
+	kind := strings.ToLower(strings.TrimSpace(skill.AuthorityKind))
+	return (kind == "cloud" || kind == "orchestrator") && strings.TrimSpace(skill.RemotePluginID) != ""
+}
+
+func generatedHostedSkillName(name string) (string, string, bool) {
+	prefix, skill, ok := strings.Cut(strings.TrimSpace(name), ":")
+	if !ok || skill == "" {
+		return "", "", false
+	}
+	kind, hash, ok := strings.Cut(prefix, "-")
+	if !ok || (kind != "dev" && kind != "app") || len(hash) != 32 {
+		return "", "", false
+	}
+	for index := 0; index < len(hash); index++ {
+		character := hash[index]
+		if !((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F')) {
+			return "", "", false
+		}
+	}
+	return prefix, skill, true
+}
+
+func sanitizePluginPromptSlug(name string) string {
+	var slug strings.Builder
+	slug.Grow(len(name))
+	for _, character := range name {
+		if isASCIIAlphanumeric(character) {
+			if character >= 'A' && character <= 'Z' {
+				character += 'a' - 'A'
+			}
+			slug.WriteRune(character)
+		} else {
+			slug.WriteByte('-')
+		}
+	}
+	value := strings.Trim(slug.String(), "-")
+	if value == "" {
+		return "app"
+	}
+	return value
+}
+
+func isASCIIAlphanumeric(character rune) bool {
+	return (character >= '0' && character <= '9') || (character >= 'A' && character <= 'Z') || (character >= 'a' && character <= 'z')
+}
+
+func truncateUTF8ForPromptName(value string, limit int) string {
+	if limit <= 0 || len(value) <= limit {
+		return value
+	}
+	end := limit
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
 }
 
 // orchestratorSkillMetadataForRuntime returns the cloud (orchestrator) skill
