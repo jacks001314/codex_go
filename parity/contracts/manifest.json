@@ -4192,6 +4192,24 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestPluginMCPServerExplicitEnablementOverridesBundledValueLikeRust"
+  },
+  {
+   "id": "command-sessions-world-state-configurable",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "features/src/lib.rs",
+    "core/src/session/world_state.rs",
+    "core/tests/suite/unified_exec.rs"
+   ],
+   "goPaths": [
+    "features/features.go",
+    "features/command_sessions_world_state_like_rust_test.go",
+    "appserver/command_sessions_world_state.go",
+    "appserver/command_sessions_world_state_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestCommandSessionsWorldStateFeatureDefaultsAndOverridesLikeRust;TestCommandSessionsWorldStateTracksWithoutFlagLikeRust;TestCommandSessionsWorldStateCanBeDisabledLikeRust;TestCommandSessionsWorldStateClearsStaleHandlesLikeRust"
   }
 
  ]

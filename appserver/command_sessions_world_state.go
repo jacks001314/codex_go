@@ -9,6 +9,7 @@ import (
 
 	"codex_go/config"
 	contextfrag "codex_go/context"
+	"codex_go/features"
 	"codex_go/session"
 )
 
@@ -205,10 +206,11 @@ type commandSessionsSectionResult struct {
 }
 
 // commandSessionsWorldStateSection computes the command_sessions world-state
-// section for one sampling step. Retained sessions are tracked on every turn
-// (Rust #64993; `command_sessions_world_state` is a removed compatibility
-// flag), and a turn without write_stdin keeps reporting them while marking
-// polling unavailable. force re-renders an unchanged snapshot, which
+// section for one sampling step. Retained sessions are tracked when the
+// command_sessions_world_state feature is enabled (default true, Rust #65746),
+// and a turn without write_stdin keeps reporting them while marking polling
+// unavailable. Disabling the feature publishes one empty snapshot when needed
+// to clear handles shown by an earlier turn. force re-renders an unchanged snapshot, which
 // compaction needs because the replacement window starts without the earlier
 // fragment. A section with no sessions and no prior section is omitted, while
 // a known-but-emptied snapshot still publishes an update that clears stale
@@ -231,7 +233,8 @@ func (r *RuntimeRouter) commandSessionsWorldStateSection(threadID string, turnID
 	}
 	previous, known := decodeCommandSessionsSnapshot(state.CommandSessions)
 	sessions := make([]commandSessionSnapshot, 0)
-	if r.services.UnifiedExec != nil {
+	enabled := cfg == nil || features.Enabled(cfg.FeatureSettings(), "command_sessions_world_state")
+	if enabled && r.services.UnifiedExec != nil {
 		for _, entry := range r.services.UnifiedExec.CommandSessions(threadID) {
 			status := commandSessionStatusRunning
 			if entry.Exited {

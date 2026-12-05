@@ -252,9 +252,9 @@ var Registry = []Spec{
 	// Rust #65680: list only namespace names in the deferred tools hint, inside
 	// a 1 KiB budget instead of the 4 KiB descriptions hint.
 	{Key: "omit_tool_namespace_descriptions", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust #64993: removed compatibility flag. World state always tracks
-	// retained command sessions.
-	{Key: "command_sessions_world_state", Stage: StageRemoved},
+	// Rust #65746: retained command sessions are published by default, but the
+	// world-state updates can be disabled independently of unified exec.
+	{Key: "command_sessions_world_state", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs #50464): track top-level tool
 	// definitions in world state and emit incremental context updates.
 	{Key: "incremental_tools", Stage: StageStable, DefaultEnabled: true},

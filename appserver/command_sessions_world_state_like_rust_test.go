@@ -19,6 +19,15 @@ import (
 
 func newCommandSessionsTestRouter(t *testing.T, threadID string, featureOn bool) (*RuntimeRouter, *tool.UnifiedExecManager) {
 	t.Helper()
+	if !featureOn {
+		return newCommandSessionsTestRouterWithFeature(t, threadID, nil)
+	}
+	enabled := true
+	return newCommandSessionsTestRouterWithFeature(t, threadID, &enabled)
+}
+
+func newCommandSessionsTestRouterWithFeature(t *testing.T, threadID string, enabled *bool) (*RuntimeRouter, *tool.UnifiedExecManager) {
+	t.Helper()
 	store := session.NewStore(filepath.Join(t.TempDir(), "sessions"))
 	now := time.Now().UTC()
 	record := &session.Record{ID: session.ThreadID(threadID), SessionID: threadID, CreatedAt: now, UpdatedAt: now, RecencyAt: now}
@@ -26,8 +35,9 @@ func newCommandSessionsTestRouter(t *testing.T, threadID string, featureOn bool)
 		t.Fatalf("Create() error = %v", err)
 	}
 	home := t.TempDir()
-	if featureOn {
-		if err := os.WriteFile(config.ConfigPath(home), []byte("[features]\ncommand_sessions_world_state = true\n"), 0o600); err != nil {
+	if enabled != nil {
+		contents := fmt.Sprintf("[features]\ncommand_sessions_world_state = %t\n", *enabled)
+		if err := os.WriteFile(config.ConfigPath(home), []byte(contents), 0o600); err != nil {
 			t.Fatalf("WriteFile config error = %v", err)
 		}
 	}
@@ -99,9 +109,8 @@ func startCommandSessionsBackgroundProcess(t *testing.T, manager *tool.UnifiedEx
 	return *result.ProcessID
 }
 
-// TestCommandSessionsWorldStateTracksWithoutFlagLikeRust pins Rust #64993:
-// retained sessions are tracked on every turn without the removed
-// `command_sessions_world_state` flag. A turn with no sessions and no prior
+// TestCommandSessionsWorldStateTracksWithoutFlagLikeRust pins the default-on
+// behavior retained by Rust #65746. A turn with no sessions and no prior
 // section omits the section, a turn without write_stdin keeps reporting them
 // and marks polling unavailable, and an emptied snapshot still clears the
 // stale handles.
@@ -124,7 +133,7 @@ func TestCommandSessionsWorldStateTracksWithoutFlagLikeRust(t *testing.T) {
 		t.Fatalf("commandSessionsWorldStateSection() error = %v", err)
 	}
 	if published.Item == nil {
-		t.Fatal("retained session was not tracked without the feature flag")
+		t.Fatal("retained session was not tracked with the default feature setting")
 	}
 	text := commandSessionsText(t, published.Item)
 	if !strings.Contains(text, "\n"+strconv.Itoa(processID)+": running\n") {
@@ -146,6 +155,27 @@ func TestCommandSessionsWorldStateTracksWithoutFlagLikeRust(t *testing.T) {
 	}
 	if got := commandSessionsText(t, cleared.Item); !strings.Contains(got, "None.") {
 		t.Fatalf("cleared command sessions text = %q, want stale handles cleared", got)
+	}
+}
+
+// Rust #65746 keeps unified exec sessions usable while allowing their
+// world-state projection to be disabled.
+func TestCommandSessionsWorldStateCanBeDisabledLikeRust(t *testing.T) {
+	const threadID = "thread-command-sessions-disabled"
+	disabled := false
+	router, manager := newCommandSessionsTestRouterWithFeature(t, threadID, &disabled)
+	processID := startCommandSessionsBackgroundProcess(t, manager, threadID, 30)
+	defer manager.TerminateAll(threadID)
+
+	result, err := router.commandSessionsWorldStateSection(threadID, "turn-disabled", router.effectiveConfigForSessionTelemetry(), true, time.Now().UTC(), false)
+	if err != nil {
+		t.Fatalf("commandSessionsWorldStateSection() error = %v", err)
+	}
+	if result.Item != nil {
+		t.Fatalf("disabled command sessions section exposed process %d: %q", processID, commandSessionsText(t, result.Item))
+	}
+	if sessions := manager.CommandSessions(threadID); len(sessions) != 1 || sessions[0].SessionID != processID {
+		t.Fatalf("disabled projection changed the live unified exec session: %#v", sessions)
 	}
 }
 
@@ -266,11 +296,14 @@ func TestCommandSessionsWorldStateReportsExitedSessionLikeRust(t *testing.T) {
 	}
 }
 
-// Turning the feature off (or restarting with no live sessions) still clears
-// handles the model already saw (Rust DisabledCommandSessionsState).
+// Turning the feature off still clears handles the model already saw (Rust
+// #65746 DisabledCommandSessionsState), even while a live session remains.
 func TestCommandSessionsWorldStateClearsStaleHandlesLikeRust(t *testing.T) {
 	const threadID = "thread-command-sessions-stale"
-	router, _ := newCommandSessionsTestRouter(t, threadID, false)
+	disabled := false
+	router, manager := newCommandSessionsTestRouterWithFeature(t, threadID, &disabled)
+	processID := startCommandSessionsBackgroundProcess(t, manager, threadID, 30)
+	defer manager.TerminateAll(threadID)
 	record, err := router.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil {
 		t.Fatalf("threadRecord() error = %v", err)
@@ -300,7 +333,7 @@ func TestCommandSessionsWorldStateClearsStaleHandlesLikeRust(t *testing.T) {
 		t.Fatal("stale handles were not cleared")
 	}
 	text := commandSessionsText(t, result.Item)
-	if !strings.Contains(text, "None.") || strings.Contains(text, "1000: running") {
+	if !strings.Contains(text, "None.") || strings.Contains(text, "1000: running") || strings.Contains(text, strconv.Itoa(processID)+": running") {
 		t.Fatalf("cleared command sessions text = %q", text)
 	}
 
