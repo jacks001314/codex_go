@@ -5645,6 +5645,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		return m, bubbletea.Batch(cmds...)
 	case keymsg.KeyMsg:
+		// Capture chat row-scroll eligibility before any handler can end an
+		// active transcript interaction. Rust computes its keymap context set
+		// first, so a key that exits Find or activity focus does not scroll in
+		// the same press (#65774).
+		chatScrollAllowed := m.fullscreenChatScrollAllowed()
 		// Rust #61481: a cross-backend handoff leaves the update loop running,
 		// so the draft stays editable and Ctrl+C can abandon the switch.
 		if cmd, handled := m.updateBackendSwitchKey(msg); handled {
@@ -5980,6 +5985,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		if handled, cmd := m.handleLeaderChordKey(keySpec, nil); handled {
 			return m, cmd
+		}
+		// Rust #65774: configured chat row-scroll shortcuts move the owned
+		// transcript one wrapped row without touching the composer draft.
+		if m.applyFullscreenChatScrollKey(keySpec, chatScrollAllowed) {
+			return m, nil
 		}
 		if m.keyMatches("chat", "open_presets", keySpec) {
 			return m, m.openQuickDialMenu()

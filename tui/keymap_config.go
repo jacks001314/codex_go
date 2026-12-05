@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -221,12 +222,149 @@ func (c *KeymapConfig) Validate() error {
 			}
 		}
 	}
+	// Rust #65774: chat row scrolling shares the main input surface with global,
+	// chat, and composer actions, yields to editor/Vim editing, and reserves
+	// Ctrl+Space for transcript selection. Pager shortcuts remain independent.
+	if err := c.validateChatScrollBindings(); err != nil {
+		return err
+	}
 	// Rust #52273: an unusable leader prefix is a configuration error rather
 	// than a silent fallback (tui/src/keymap/leader.rs:24-66).
 	if _, err := LeaderKeybindings(c); err != nil {
 		return err
 	}
 	return nil
+}
+
+// validateChatScrollBindings mirrors the #65774 validation additions for the
+// fullscreen chat row-scroll actions. They are evaluated in the main input
+// surface and in every editor context, but not the pager, so a user may reuse a
+// pager key for chat scrolling.
+func (c *KeymapConfig) validateChatScrollBindings() error {
+	for _, action := range []string{"scroll_up", "scroll_down"} {
+		bindings, _, _ := ResolvedKeymapBindings(c, "chat", action)
+		for _, binding := range bindings {
+			for _, concrete := range c.concreteKeymapBindings(binding) {
+				for _, stroke := range strings.Fields(concrete) {
+					if stroke == "ctrl-space" {
+						return fmt.Errorf("tui.keymap.chat.%s: %s is reserved for transcript selection", action, KeybindingDisplayLabel("ctrl-space"))
+					}
+					if chatScrollStrokeUsesPrintableKey(stroke) {
+						return fmt.Errorf("tui.keymap.chat.%s: printable keys are reserved for text input", action)
+					}
+					if runtime.GOOS != "windows" && stroke == "ctrl-z" {
+						return fmt.Errorf("tui.keymap.chat.%s: ctrl-z is reserved for suspend", action)
+					}
+					if reserved, ok := chatScrollReservedBinding(stroke); ok {
+						return fmt.Errorf("tui.keymap.main: chat.%s uses a key reserved by `%s`", action, reserved)
+					}
+				}
+			}
+		}
+		if otherContext, otherAction, binding, ok := c.chatScrollConflict(action, bindings, []string{"global", "chat", "composer"}); ok {
+			return fmt.Errorf("tui.keymap.%s: keybinding `%s` is assigned to both chat.%s and %s.%s", otherContext, binding, action, otherContext, otherAction)
+		}
+		if otherContext, otherAction, binding, ok := c.chatScrollConflict(action, bindings, []string{"editor", "vim_normal", "vim_operator", "vim_search", "vim_text_object"}); ok {
+			return fmt.Errorf("tui.keymap.%s: keybinding `%s` is assigned to both chat.%s and %s.%s", otherContext, binding, action, otherContext, otherAction)
+		}
+	}
+	return nil
+}
+
+// concreteKeymapBindings expands `leader <key>` specs through the resolved
+// leader prefixes. Rust validates the concrete prefix and completion strokes,
+// and runtime dispatch sees the same chord, so conflict checks must compare the
+// expanded spelling rather than the symbolic spec.
+func (c *KeymapConfig) concreteKeymapBindings(binding string) []string {
+	completion, ok := LeaderSpecCompletion(binding)
+	if !ok {
+		return []string{binding}
+	}
+	prefixes, err := LeaderKeybindings(c)
+	if err != nil || len(prefixes) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(prefixes))
+	for _, prefix := range prefixes {
+		out = append(out, prefix+" "+completion)
+	}
+	return out
+}
+
+// chatScrollStrokeUsesPrintableKey mirrors key_hint::is_plain_text_key_event.
+// A character or space without ctrl/alt/super is text input; on Windows an
+// AltGr character arrives as Ctrl+Alt and is reserved the same way.
+func chatScrollStrokeUsesPrintableKey(stroke string) bool {
+	parts := strings.Split(stroke, "-")
+	if len(parts) == 0 {
+		return false
+	}
+	key := parts[len(parts)-1]
+	if key != "space" && len([]rune(key)) != 1 {
+		return false
+	}
+	ctrl, alt, superMod := false, false, false
+	for _, modifier := range parts[:len(parts)-1] {
+		switch modifier {
+		case "ctrl", "control":
+			ctrl = true
+		case "alt", "option":
+			alt = true
+		case "super", "cmd", "command":
+			superMod = true
+		}
+	}
+	if runtime.GOOS == "windows" && ctrl && alt {
+		return true
+	}
+	return !ctrl && !alt && !superMod
+}
+
+// chatScrollReservedBinding reports the fixed TUI action that reserves a
+// concrete stroke. Rust runs the printable check first, then MAIN_RESERVED_BINDINGS.
+func chatScrollReservedBinding(stroke string) (string, bool) {
+	for _, reserved := range leaderReservedBindings {
+		if stroke == reserved.Binding {
+			return reserved.Action, true
+		}
+	}
+	return "", false
+}
+
+// chatScrollConflict finds the first active action in contexts that uses one of
+// the scroll bindings. chat.scroll_up and chat.scroll_down are skipped so the
+// pair cannot report each other (their shared-context duplicate check already
+// runs in Validate).
+func (c *KeymapConfig) chatScrollConflict(action string, scrollBindings []string, contexts []string) (string, string, string, bool) {
+	if len(scrollBindings) == 0 {
+		return "", "", "", false
+	}
+	for _, context := range contexts {
+		for _, otherAction := range orderedKeymapActions(context) {
+			if context == "chat" && (otherAction == "scroll_up" || otherAction == "scroll_down") {
+				continue
+			}
+			// The default leader prefix yields to a configured binding, so it is
+			// not a fixed main action. An explicit leader collision is rejected by
+			// the shared-context duplicate check above when it is unambiguous.
+			if context == "global" && otherAction == "leader" {
+				continue
+			}
+			bindings, _, _ := ResolvedKeymapBindings(c, context, otherAction)
+			for _, binding := range bindings {
+				for _, scrollBinding := range scrollBindings {
+					for _, concreteScroll := range c.concreteKeymapBindings(scrollBinding) {
+						for _, concreteOther := range c.concreteKeymapBindings(binding) {
+							if concreteScroll == concreteOther {
+								return context, otherAction, concreteScroll, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", "", "", false
 }
 
 // orderedKeymapActionContexts follows the shared action registry's declaration

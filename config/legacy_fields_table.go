@@ -566,7 +566,7 @@ func frozenLegacyFields(path string) string {
 	case "tui.keymap.approval":
 		return "approve approve_for_prefix approve_for_session cancel decline deny open_fullscreen open_thread"
 	case "tui.keymap.chat":
-		return "decrease_reasoning_effort edit_queued_message increase_reasoning_effort interrupt_turn next_permission_mode open_presets previous_permission_mode prompt_stack_back skip_question toggle_voice toggle_voice_mute"
+		return "decrease_reasoning_effort edit_queued_message increase_reasoning_effort interrupt_turn next_permission_mode open_presets previous_permission_mode prompt_stack_back scroll_down scroll_up skip_question toggle_voice toggle_voice_mute"
 	case "tui.keymap.composer":
 		return "history_search_next history_search_previous queue redo submit toggle_shortcuts undo"
 	case "tui.keymap.editor":

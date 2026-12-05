@@ -72,6 +72,8 @@ var leaderShortcuts = []struct {
 	{"global", "select_transcript", true},
 	{"global", "open_agents", true},
 	{"chat", "open_presets", true},
+	{"chat", "scroll_up", false},
+	{"chat", "scroll_down", false},
 	{"global", "focus_main_composer", true},
 	{"global", "focus_sidebar_content", true},
 	{"global", "focus_sidebar_tabs", true},
@@ -140,6 +142,9 @@ func (m *Model) leaderBindingsFor(keySpec string, allow func(action string) bool
 	}
 	actions := map[string]string{}
 	for _, shortcut := range leaderShortcuts {
+		if !m.chatScrollActionActive(shortcut.context, shortcut.action) {
+			continue
+		}
 		bindings, _, custom := codextui.ResolvedKeymapBindings(m.keymapConfig, shortcut.context, shortcut.action)
 		action := shortcut.context + "." + shortcut.action
 		if allow != nil && !allow(action) {
@@ -149,6 +154,12 @@ func (m *Model) leaderBindingsFor(keySpec string, allow func(action string) bool
 			if completions, ok := implicitWorkspaceLeaderCompletions[action]; ok {
 				if !m.leaderPrefixClaimed(keySpec, shortcut.context, shortcut.action) {
 					for _, completion := range completions {
+						// Implicit workspace defaults yield to an explicitly configured
+						// completion claimed earlier in this list, matching Rust's
+						// leader-default resolution.
+						if _, claimed := actions[completion]; claimed {
+							continue
+						}
 						actions[completion] = action
 					}
 				}
@@ -234,6 +245,12 @@ func (m *Model) dispatchLeaderAction(action string) bubbletea.Cmd {
 		return m.applyAgentsCommand()
 	case "chat.open_presets":
 		return m.openQuickDialMenu()
+	case "chat.scroll_up":
+		m.applyFullscreenChatScrollAction("scroll_up")
+		return nil
+	case "chat.scroll_down":
+		m.applyFullscreenChatScrollAction("scroll_down")
+		return nil
 	case "global.focus_main_composer":
 		if m.agentsOverviewWorkspaceOpen() {
 			// Rust #62990: the docked Command Center hands input to the

@@ -63,6 +63,8 @@ var keymapActionCatalog = []KeymapAction{
 	keymapAction("chat", "Chat", "toggle_voice", "Start or stop a voice conversation.", []string{"f8"}),
 	keymapAction("chat", "Chat", "open_presets", "Open the saved preset menu.", []string{"leader p"}),
 	keymapAction("chat", "Chat", "toggle_voice_mute", "Toggle the microphone in an active voice conversation.", []string{"f9"}),
+	keymapAction("chat", "Chat", "scroll_up", "Scroll up by one row.", nil),
+	keymapAction("chat", "Chat", "scroll_down", "Scroll down by one row.", nil),
 	keymapAction("composer", "Composer", "submit", "Submit the current composer draft.", []string{"enter"}),
 	keymapAction("composer", "Composer", "queue", "Queue the draft while a task is running.", []string{"tab"}),
 	keymapAction("composer", "Composer", "toggle_shortcuts", "Show or hide the composer shortcut overlay.", []string{"?", "shift-?"}),

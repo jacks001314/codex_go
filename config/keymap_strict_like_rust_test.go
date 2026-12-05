@@ -57,6 +57,7 @@ func TestStrictConfigAcceptsKnownTuiKeymapFieldsLikeRust(t *testing.T) {
 	dir := t.TempDir()
 	body := "profile = \"work\"\n\n" +
 		"[tui.keymap.global]\nopen_external_editor = \"ctrl-e\"\n\n" +
+		"[tui.keymap.chat]\nscroll_up = \"ctrl-y\"\nscroll_down = \"ctrl-e\"\n\n" +
 		"[tui.keymap.vim_text_object]\ndouble_quote = \"shift-quote\"\n\n" +
 		// Upstream spellings for behavior Go implements under another name
 		// stay valid: the strict policy must not report them as unknown.

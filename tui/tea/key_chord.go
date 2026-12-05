@@ -79,6 +79,9 @@ func (m *Model) keyChordPrefixConfigured(prefix string) bool {
 		return false
 	}
 	for _, descriptor := range codextui.KeymapActions(codextui.KeymapActionFilter{FastModeEnabled: m.featureSettings["fast_mode"]}) {
+		if !m.chatScrollActionActive(descriptor.Context, descriptor.Action) {
+			continue
+		}
 		bindings, _, custom := codextui.ResolvedKeymapBindings(m.keymapConfig, descriptor.Context, descriptor.Action)
 		if !custom {
 			continue
@@ -98,6 +101,9 @@ func (m *Model) keyChordConfigured(spec string) bool {
 		return false
 	}
 	for _, descriptor := range codextui.KeymapActions(codextui.KeymapActionFilter{FastModeEnabled: m.featureSettings["fast_mode"]}) {
+		if !m.chatScrollActionActive(descriptor.Context, descriptor.Action) {
+			continue
+		}
 		bindings, _, custom := codextui.ResolvedKeymapBindings(m.keymapConfig, descriptor.Context, descriptor.Action)
 		if !custom {
 			continue

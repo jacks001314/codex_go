@@ -55,6 +55,8 @@ var ContextActions = map[string]map[string]struct{}{
 		"prompt_stack_back":         {},
 		"skip_question":             {},
 		"open_presets":              {},
+		"scroll_up":                 {},
+		"scroll_down":               {},
 	},
 	"composer": {
 		"submit":                  {},

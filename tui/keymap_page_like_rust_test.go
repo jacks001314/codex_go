@@ -33,7 +33,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 
 	all := keymapPageTabByLabel(t, tabs, "All")
 	// composer.undo/composer.redo (#61954) join the picker.
-	if all.Summary != "175 actions, 0 customized, 22 unbound." {
+	if all.Summary != "177 actions, 0 customized, 24 unbound." {
 		t.Fatalf("all summary = %q (rows=%d)", all.Summary, len(rows))
 	}
 	if got := keymapPageTabByLabel(t, tabs, "Common").Summary; got != "21 actions." {
@@ -43,8 +43,8 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	if customized.Summary != "0 actions." || len(customized.Rows) != 0 {
 		t.Fatalf("customized tab = %q rows:%d", customized.Summary, len(customized.Rows))
 	}
-	unbound := keymapPageTabByLabel(t, tabs, "Unbound (22)")
-	if unbound.Summary != "22 actions." || len(unbound.Rows) != 22 {
+	unbound := keymapPageTabByLabel(t, tabs, "Unbound (24)")
+	if unbound.Summary != "24 actions." || len(unbound.Rows) != 24 {
 		t.Fatalf("unbound tab = %q rows:%d", unbound.Summary, len(unbound.Rows))
 	}
 	wantUnbound := []string{
@@ -53,7 +53,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 		"Focus Pane Right", "Hide Pane", "Toggle Pane Zoom",
 		"Minimize Pane Width", "Maximize Pane Width", "Equalize Pane Widths",
 		"Resize Panes", "Move Divider Left", "Move Divider Right",
-		"Previous Permission Mode", "Next Permission Mode", "Kill Whole Line",
+		"Previous Permission Mode", "Next Permission Mode", "Scroll Up", "Scroll Down", "Kill Whole Line",
 	}
 	for index, label := range wantUnbound {
 		if unbound.Rows[index].Label != label {
@@ -62,7 +62,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	}
 
 	counts := map[string]int{
-		"App": 39, "Composer": 7, "Editor": 17, "Vim": 69,
+		"App": 41, "Composer": 7, "Editor": 17, "Vim": 69,
 		"Navigation": 22, "Agents": 13, "Approval": 8,
 	}
 	for label, want := range counts {
@@ -109,7 +109,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	for index, tab := range tabs {
 		labels[index] = tab.Label
 	}
-	wantLabels := []string{"All", "Common", "Customized (0)", "Unbound (22)", "App", "Composer", "Editor", "Vim", "Navigation", "Agents", "Approval", "Debug"}
+	wantLabels := []string{"All", "Common", "Customized (0)", "Unbound (24)", "App", "Composer", "Editor", "Vim", "Navigation", "Agents", "Approval", "Debug"}
 	if len(labels) != len(wantLabels) {
 		t.Fatalf("tabs = %#v", labels)
 	}
