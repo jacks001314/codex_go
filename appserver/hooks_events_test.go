@@ -159,6 +159,41 @@ func TestHookRunnerRunUserPromptSubmitPlainStdoutAddsContext(t *testing.T) {
 	}
 }
 
+func TestHookRunnerRunUserPromptSubmitAllowedFeedbackStaysOutOfModelContext(t *testing.T) {
+	runner := NewHookRunner()
+	hook := hookRunnerMetadata("prompt", HookEventUserPromptSubmit, "", 0)
+	command := hookRunnerOutputCommand(`{"continue":true,"reason":"display only","hookSpecificOutput":{"hookEventName":"UserPromptSubmit","additionalContext":"model only"}}`, "")
+	hook.Command = &command
+
+	result, err := runner.RunUserPromptSubmit(context.Background(), &HookUserPromptSubmitRequest{
+		ThreadID:       "thread-1",
+		TurnID:         "turn-1",
+		CWD:            t.TempDir(),
+		Model:          "gpt-test",
+		PermissionMode: "default",
+		Prompt:         "hello",
+		Hooks:          []HookMetadata{hook},
+	})
+	if err != nil {
+		t.Fatalf("RunUserPromptSubmit() error = %v", err)
+	}
+	if len(result.Runs) != 1 || result.Runs[0].Status != HookRunCompleted {
+		t.Fatalf("result = %+v", result)
+	}
+	if !hookEntriesContain(result.Runs[0].Entries, HookOutputFeedback, "display only") {
+		t.Fatalf("entries missing allowed feedback: %+v", result.Runs[0].Entries)
+	}
+	if !hookEntriesContain(result.Runs[0].Entries, HookOutputContext, "model only") {
+		t.Fatalf("entries missing additional context: %+v", result.Runs[0].Entries)
+	}
+	if len(result.AdditionalContexts) != 1 || result.AdditionalContexts[0] != "model only" {
+		t.Fatalf("AdditionalContexts = %q, want only model context", result.AdditionalContexts)
+	}
+	if strings.Contains(strings.Join(result.AdditionalContexts, "\n"), "display only") {
+		t.Fatalf("feedback leaked into model context: %q", result.AdditionalContexts)
+	}
+}
+
 func hookRunnerStdinContainsCommand(parts ...string) string {
 	if runtime.GOOS == "windows" {
 		conditions := make([]string, 0, len(parts))

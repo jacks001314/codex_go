@@ -83,6 +83,44 @@ func TestParseHookPostToolUseOutput(t *testing.T) {
 	}
 }
 
+// Rust #65814 reports UserPromptSubmit reasons only when a prompt is blocked
+// or the hook explicitly returns continue:true. Omitted continue defaults to
+// allowing the prompt, but must not accidentally opt into feedback.
+func TestParseHookUserPromptSubmitAllowedFeedback(t *testing.T) {
+	tests := []struct {
+		name        string
+		stdout      string
+		wantReason  string
+		wantBlock   bool
+		wantInvalid bool
+	}{
+		{name: "explicit allow", stdout: `{"continue":true,"reason":"display only"}`, wantReason: "display only"},
+		{name: "omitted continue", stdout: `{"reason":"ignored"}`},
+		{name: "blank reason", stdout: `{"continue":true,"reason":"  "}`},
+		{name: "missing reason", stdout: `{"continue":true}`},
+		{name: "block wins over explicit allow", stdout: `{"continue":true,"decision":"block","reason":"slow down"}`, wantReason: "slow down", wantBlock: true},
+		{name: "block requires nonblank reason", stdout: `{"continue":true,"decision":"block","reason":" "}`, wantInvalid: true},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			parsed := ParseHookUserPromptSubmitOutput(testCase.stdout)
+			if parsed == nil {
+				t.Fatal("ParseHookUserPromptSubmitOutput() = nil")
+			}
+			if got := trimmedHookString(parsed.Reason); got != testCase.wantReason {
+				t.Fatalf("reason = %q, want %q", got, testCase.wantReason)
+			}
+			if parsed.ShouldBlock != testCase.wantBlock {
+				t.Fatalf("ShouldBlock = %t, want %t", parsed.ShouldBlock, testCase.wantBlock)
+			}
+			if got := parsed.InvalidBlockReason != nil; got != testCase.wantInvalid {
+				t.Fatalf("InvalidBlockReason present = %t, want %t", got, testCase.wantInvalid)
+			}
+		})
+	}
+}
+
 func TestParseHookStopOutput(t *testing.T) {
 	parsed := ParseHookSubagentStopOutput(`{"decision":"block","reason":"wait"}`)
 	if parsed == nil || !parsed.ShouldBlock || parsed.Reason == nil || *parsed.Reason != "wait" {

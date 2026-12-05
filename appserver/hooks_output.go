@@ -247,11 +247,16 @@ func ParseHookUserPromptSubmitOutput(stdout string) *HookUserPromptSubmitOutput 
 		return nil
 	}
 	shouldBlock := wire.Decision != nil && *wire.Decision == "block"
-	invalidBlockReason := invalidHookBlockReason("UserPromptSubmit", shouldBlock, wire.Reason)
+	explicitlyAllowed := wire.Continue != nil && *wire.Continue
+	reason := wire.Reason
+	if reason != nil && (!shouldBlock && !explicitlyAllowed || strings.TrimSpace(*reason) == "") {
+		reason = nil
+	}
+	invalidBlockReason := invalidHookBlockReason("UserPromptSubmit", shouldBlock, reason)
 	return &HookUserPromptSubmitOutput{
 		Universal:          universalOutput(&wire.hookUniversalWire),
 		ShouldBlock:        shouldBlock && invalidBlockReason == nil,
-		Reason:             wire.Reason,
+		Reason:             reason,
 		AdditionalContext:  parseHookAdditionalContext(wire.HookSpecificRaw),
 		InvalidBlockReason: invalidBlockReason,
 	}
