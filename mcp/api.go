@@ -860,6 +860,14 @@ type MCPService struct {
 	// start without launching the server (Rust ToolCatalogCache). It is an
 	// interface so a later batch can persist entries to disk.
 	toolCatalogCache ToolCatalogCacheStore
+	// appsCatalogPersistence owns optional host storage for connection-scoped
+	// Codex Apps catalogs. Its private cache and pending loads prevent one
+	// connection's discovery inputs from leaking into another (#65798).
+	appsCatalogPersistence    AppsCatalogPersistence
+	appsCatalogMu             sync.Mutex
+	appsCatalogLoads          map[ToolCatalogIdentity]*appsCatalogLoadState
+	appsCatalogFetchRevisions map[ToolCatalogIdentity]map[uint64]AppsDiscoveryRevision
+	appsCatalogCancel         context.CancelFunc
 	// toolCatalogClock supplies read/publish timestamps; nil means time.Now.
 	toolCatalogClock func() time.Time
 	// lazyStdioStartup mirrors Rust's `mcp_lazy_stdio_startup` feature (#60039):
@@ -984,7 +992,7 @@ type cachedMCPStdioClient struct {
 }
 
 func NewMCPService(runtime *RuntimeConfig) *MCPService {
-	service := &MCPService{servers: map[string]MCPServerStatus{}, configs: map[string]ServerConfig{}, serverNames: map[string]string{}, disabledConfigs: map[string]ServerConfig{}, dynamicConfig: map[string]bool{}, required: map[string]bool{}, starting: map[string]int{}, startupRequested: map[string]bool{}, httpClients: map[string]*cachedMCPHTTPClient{}, stdioClients: map[string]*cachedMCPStdioClient{}, oauthLogins: map[string]*OAuthLoginServer{}, resourceCache: NewMCPResourceCache(nil), generation: 1, appsMCPProductSKU: DefaultCodexAppsMCPProductSKU, invocations: NewMCPInvocationRegistry(), sharedDefinitions: newSharedMCPDefinitions()}
+	service := &MCPService{servers: map[string]MCPServerStatus{}, configs: map[string]ServerConfig{}, serverNames: map[string]string{}, disabledConfigs: map[string]ServerConfig{}, dynamicConfig: map[string]bool{}, required: map[string]bool{}, starting: map[string]int{}, startupRequested: map[string]bool{}, httpClients: map[string]*cachedMCPHTTPClient{}, stdioClients: map[string]*cachedMCPStdioClient{}, oauthLogins: map[string]*OAuthLoginServer{}, resourceCache: NewMCPResourceCache(nil), generation: 1, appsMCPProductSKU: DefaultCodexAppsMCPProductSKU, invocations: NewMCPInvocationRegistry(), sharedDefinitions: newSharedMCPDefinitions(), appsCatalogLoads: map[ToolCatalogIdentity]*appsCatalogLoadState{}, appsCatalogFetchRevisions: map[ToolCatalogIdentity]map[uint64]AppsDiscoveryRevision{}}
 	if runtime != nil {
 		// Rust reads `config.apps_mcp_product_sku.as_deref().unwrap_or(..)`; Go's
 		// runtime config cannot distinguish an absent SKU from an empty one, so
@@ -1011,7 +1019,14 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 		service.refreshToolListOnNotifications = runtime.RefreshToolListOnNotifications
 		service.discoverLocalStdio = runtime.DiscoverLocalStdio
 		service.lazyStdioStartup = runtime.LazyStdioStartup
-		service.toolCatalogCache = defaultToolCatalogCacheStore
+		service.appsCatalogPersistence = runtime.AppsCatalogPersistence
+		if service.appsCatalogPersistence != nil {
+			// Host-backed catalogs are connection-scoped; only the persistence
+			// backend may share them across threads.
+			service.toolCatalogCache = newProcessToolCatalogCache()
+		} else {
+			service.toolCatalogCache = defaultToolCatalogCacheStore
+		}
 		service.networkPolicyMetadata = runtime.NetworkPolicyMetadata
 		service.chatGPTBaseURL = strings.TrimSpace(runtime.ChatGPTBaseURL)
 		if strings.TrimSpace(runtime.CodexHome) != "" {
@@ -1102,6 +1117,7 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 				service.serverPermissionSources[strings.TrimSpace(name)] = cloneMCPServerPermissionSource(source)
 			}
 		}
+		service.startAppsCatalogPrefetches()
 	}
 	return service
 }
@@ -1225,6 +1241,7 @@ func (s *MCPService) ApplyRuntimeConfig(runtime *RuntimeConfig) {
 		}
 	}
 	oldOAuthLogins := s.oauthLoginsForCancelLocked()
+	oldAppsCatalogCancel := s.appsCatalogCancel
 	s.servers = refreshed.servers
 	s.configs = refreshed.configs
 	s.serverOrder = refreshed.serverOrder
@@ -1255,11 +1272,19 @@ func (s *MCPService) ApplyRuntimeConfig(runtime *RuntimeConfig) {
 	s.networkPolicyMetadata = refreshed.networkPolicyMetadata
 	s.chatGPTBaseURL = refreshed.chatGPTBaseURL
 	s.refreshToolListOnNotifications = refreshed.refreshToolListOnNotifications
+	s.toolCatalogCache = refreshed.toolCatalogCache
+	s.appsCatalogPersistence = refreshed.appsCatalogPersistence
+	s.appsCatalogLoads = refreshed.appsCatalogLoads
+	s.appsCatalogFetchRevisions = refreshed.appsCatalogFetchRevisions
+	s.appsCatalogCancel = refreshed.appsCatalogCancel
 	s.generation++
 	if s.resourceCache == nil {
 		s.resourceCache = NewMCPResourceCache(nil)
 	}
 	s.mu.Unlock()
+	if oldAppsCatalogCancel != nil {
+		oldAppsCatalogCancel()
+	}
 	closeHTTPClients(oldHTTPClients)
 	retireCachedStdioClients(oldStdioClients)
 	cancelOAuthLogins(oldOAuthLogins)
@@ -1443,6 +1468,9 @@ func (s *MCPService) SelectedEnvironments() *SelectedEnvironments {
 func (s *MCPService) Close() error {
 	if s == nil {
 		return nil
+	}
+	if s.appsCatalogCancel != nil {
+		s.appsCatalogCancel()
 	}
 	// Waiting outside s.mu keeps close ordered after in-flight Apps fetches
 	// without blocking their completion (Rust #60639).
@@ -1865,7 +1893,7 @@ func (s *MCPService) mcpNow() time.Time {
 // beginToolCatalogFetch allocates the generation for one discovery attempt, or
 // 0 when this server's catalog is not cacheable.
 func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig) uint64 {
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return 0
 	}
@@ -1873,16 +1901,18 @@ func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig) ui
 	if entry == nil {
 		return 0
 	}
-	return entry.BeginFetch(s.mcpNow())
+	generation := entry.BeginFetch(s.mcpNow())
+	s.rememberAppsCatalogFetchRevision(name, config, generation)
+	return generation
 }
 
 // publishToolCatalog stores a successful catalog so a later chat can satisfy
 // startup from it, and honours the server's opt-out capability.
-func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, serverCapabilities any) {
+func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, toolListMeta any, serverCapabilities any) {
 	if generation == 0 {
 		return
 	}
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return
 	}
@@ -1894,7 +1924,9 @@ func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, gener
 		entry.Disable()
 		return
 	}
-	entry.PublishIfNewest(generation, tools, nil, s.mcpNow())
+	if entry.PublishIfNewest(generation, tools, toolListMeta, s.mcpNow()) {
+		s.persistAppsCatalog(name, config, generation, tools, toolListMeta)
+	}
 }
 
 // recordModernToolCatalogDiscovery marks the generation at which this identity
@@ -1906,7 +1938,7 @@ func (s *MCPService) recordModernToolCatalogDiscovery(name string, config *Serve
 	if generation == 0 {
 		return
 	}
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return
 	}
@@ -2745,6 +2777,7 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 	// change is listed again before its catalog is published, and the previous
 	// catalog is retained when that refresh fails.
 	catalogGeneration := s.beginToolCatalogFetch(name, config)
+	defer s.discardAppsCatalogFetchRevision(name, config, catalogGeneration)
 	inventory, err := s.discoverToolCatalogForStatus(name, config, threadID, status, includeInventory)
 	status.ServerCapabilities = nil
 	// A failed discovery reports no catalog metadata either, so the wire field
@@ -2773,7 +2806,7 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		}
 		// Publish into the process-scoped cache so a later chat can start from
 		// this catalog instead of launching the server (Rust ToolCatalogCache).
-		s.publishToolCatalog(name, config, catalogGeneration, status.Tools, inventory.ServerCapabilities)
+		s.publishToolCatalog(name, config, catalogGeneration, status.Tools, inventory.ToolListMeta, inventory.ServerCapabilities)
 	} else if isRunnableMCPConfig(config) {
 		message := mcpStartupErrorMessage(err)
 		authStatus := s.authStatusForConfig(name, config)
@@ -2805,6 +2838,14 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		// model already discovered. The failed state still reports the error, but
 		// the retained catalog remains available to binding capture and a later
 		// invocation can join the shared startup retry.
+		// Rust #65798 also lets a failed first startup fall back to the host's
+		// prefetched connection-scoped Apps catalog.
+		if IsCodexAppsMCPServerName(name) && len(status.Tools) == 0 {
+			if cached, ok := s.cachedCatalogStartupTools(name, config, status); ok {
+				status.Tools = cached
+				status.catalogSource = BindingCatalogSourceCached
+			}
+		}
 		if !IsCodexAppsMCPServerName(name) || len(status.Tools) == 0 {
 			status.Tools = nil
 		}

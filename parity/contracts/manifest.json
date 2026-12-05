@@ -3813,6 +3813,27 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestInteractiveLocalSideForkUsesStateHistoryLikeRust;TestRouterPaginatedForkPersistsPhysicalHistoryReferenceOnly;TestStoreReadMetadataStopsBeforeLargeHistory;TestSystemCodexSideResumeParityWithConPTY"
+  },
+  {
+   "id": "host-provided-apps-catalog-persistence",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "connectors/src/connector_runtime/catalog_persistence.rs",
+    "connectors/src/connector_runtime/mod.rs",
+    "codex-mcp/src/rmcp_client.rs",
+    "codex-mcp/src/connection_manager.rs",
+    "core/tests/suite/apps_catalog_persistence.rs"
+   ],
+   "goPaths": [
+    "mcp/apps_catalog_persistence.go",
+    "mcp/api.go",
+    "mcp/config.go",
+    "mcp/startup_readiness.go",
+    "mcp/apps_catalog_persistence_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestHostAppsCatalogCacheFirstStartupLikeRust;TestHostAppsCatalogFailedStartupUsesPendingHitAndRejectsStaleRevisionLikeRust;TestHostAppsCatalogLiveListingStoresCapturedRevisionLikeRust;TestHostAppsCatalogDelayedLoadCannotReplaceLiveListingLikeRust"
   }
  ]
 }

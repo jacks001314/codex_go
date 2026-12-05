@@ -448,6 +448,9 @@ type RuntimeConfig struct {
 	// a regular chat may satisfy startup for an eligible stdio server from a warm
 	// tool catalog and connect on first use.
 	LazyStdioStartup bool
+	// AppsCatalogPersistence lets a host persist connection-scoped Apps MCP
+	// catalogs. Nil keeps the process-scoped compatibility cache (#65798).
+	AppsCatalogPersistence AppsCatalogPersistence
 	// DiscoverLocalStdio mirrors Rust McpConfig::discover_local_stdio (feature
 	// mcp_connection_sharing, stable and on by default since #62552): eligible
 	// local stdio servers are probed with `server/discover` before the legacy

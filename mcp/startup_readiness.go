@@ -41,10 +41,11 @@ func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig
 			return tools, true
 		}
 	}
-	identity, ok := mcpToolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config)
 	if !ok {
 		return nil, false
 	}
+	s.waitAppsCatalogPrefetch(identity, config.StartupTimeout)
 	entry := s.toolCatalogCacheStore().Entry(identity)
 	if entry == nil {
 		return nil, false
