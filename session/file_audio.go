@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 
@@ -177,6 +178,73 @@ func PrepareFileBackedToolAudio(items []Item, store attachmentstore.Store, threa
 // cache miss. Hosts preload the transcript before the attachment store returns
 // the final file ID (Rust AudioTranscriptProvider, #65817).
 type AudioTranscriptProvider func(fileID string) (text string, ok bool)
+
+// ErrIncompleteAudioTranscriptBatch is the admission failure for a host
+// transcript cache that lacks a required uploaded-audio entry. The text matches
+// Rust #65739 `capture_user_audio` exactly.
+var ErrIncompleteAudioTranscriptBatch = errors.New("audio transcript provider returned an incomplete batch")
+
+// CaptureUserAudioTranscripts resolves host-owned transcripts for the uploaded
+// audio carried by one admitted user message and stores them in its durable
+// harness metadata. Every non-rejected file ID must resolve before the input is
+// admitted (Rust #65739 `capture_user_audio`). Rejected uploads are skipped, and
+// an existing metadata entry is reused without asking the provider again.
+func CaptureUserAudioTranscripts(item *Item, provider AudioTranscriptProvider, rejected map[string]struct{}) error {
+	if item == nil || provider == nil {
+		return nil
+	}
+	ids := userAudioFileIDs(item)
+	if len(ids) == 0 {
+		return nil
+	}
+	existing := ItemFileAudioTranscripts(item)
+	transcripts := make(map[string]string, len(existing)+len(ids))
+	for fileID, text := range existing {
+		transcripts[fileID] = text
+	}
+	changed := false
+	for _, fileID := range ids {
+		if _, skip := rejected[fileID]; skip {
+			continue
+		}
+		if _, cached := transcripts[fileID]; cached {
+			continue
+		}
+		text, ok := provider(fileID)
+		if !ok {
+			return ErrIncompleteAudioTranscriptBatch
+		}
+		transcripts[fileID] = text
+		changed = true
+	}
+	if changed {
+		mergeHistoryHarnessMetadata(item, map[string]any{fileAudioTranscriptsMetadataKey: transcripts})
+	}
+	return nil
+}
+
+// userAudioFileIDs returns the uploaded file references in a user message's
+// content, in recording order. Inline audio carries no durable identity.
+func userAudioFileIDs(item *Item) []string {
+	if item == nil {
+		return nil
+	}
+	ids := make([]string, 0, 2)
+	seen := map[string]bool{}
+	for _, part := range item.Content {
+		kind := strings.ToLower(strings.TrimSpace(part.Type))
+		if kind != "input_audio" && kind != "audio" {
+			continue
+		}
+		fileID := strings.TrimSpace(part.FileID)
+		if fileID == "" || strings.TrimSpace(part.AudioURL) != "" || seen[fileID] {
+			continue
+		}
+		seen[fileID] = true
+		ids = append(ids, fileID)
+	}
+	return ids
+}
 
 // CaptureToolAudioTranscripts pairs prepared tool recordings with host-owned
 // transcripts at the durable history boundary. Each result receives an

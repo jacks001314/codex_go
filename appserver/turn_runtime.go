@@ -2033,7 +2033,18 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if turnStartUsesStructuredUserInput(params) {
 		preparedUserItem, preparedUserNotice = r.preparedUserMessageInputItem(turnID, params)
 	}
-	promptPersisted = r.persistRuntimeTurnInitialPrompt(threadID, turnID, params, startedAt)
+	var promptErr error
+	promptPersisted, promptErr = r.persistRuntimeTurnInitialPromptWithError(threadID, turnID, params, startedAt)
+	if promptErr != nil {
+		// Rust #65739: missing uploaded-audio evidence rejects the prompt and
+		// the realtime handoff that carried it before any sampling happens.
+		if handoffID := strings.TrimSpace(stringFromAny(params.RealtimeHandoffProvenance["handoff_id"])); handoffID != "" {
+			r.releaseRealtimeHandoff(threadID, handoffID)
+		}
+		r.clearActiveRuntimeTurn(threadID, turnID)
+		r.finishTurnWithError(threadID, turnID, startedAtMS, promptErr)
+		return
+	}
 	// Rust records an accepted inter-agent communication as soon as the turn
 	// takes it, so the rollout carries the delivery boundary before the first
 	// sampling request.
@@ -4686,15 +4697,23 @@ func (r *RuntimeRouter) persistRuntimeTurnInitialInput(threadID, turnID string, 
 // persistRuntimeTurnInitialInput instead so a detached startup cannot lose a
 // context-only submission.
 func (r *RuntimeRouter) persistRuntimeTurnInitialPrompt(threadID, turnID string, fallback *turn.TurnStartParams, createdAt time.Time) bool {
+	persisted, _ := r.persistRuntimeTurnInitialPromptWithError(threadID, turnID, fallback, createdAt)
+	return persisted
+}
+
+// persistRuntimeTurnInitialPromptWithError is the turn-start admission path: a
+// claimed submission whose uploaded audio lacks a host transcript is rejected
+// instead of being recorded without its Guardian evidence (Rust #65739).
+func (r *RuntimeRouter) persistRuntimeTurnInitialPromptWithError(threadID, turnID string, fallback *turn.TurnStartParams, createdAt time.Time) (bool, error) {
 	pending, claimedAt, owns := r.claimRuntimeTurnInitialInput(threadID, turnID)
 	if !owns || pending == nil {
-		return false
+		return false, nil
 	}
 	fallback = pending
 	if !claimedAt.IsZero() {
 		createdAt = claimedAt
 	}
-	return r.persistRuntimeTurnPrompt(threadID, turnID, fallback, createdAt)
+	return r.persistRuntimeTurnPromptWithError(threadID, turnID, fallback, createdAt)
 }
 
 func (r *RuntimeRouter) persistCapturedRuntimeTurnInput(active *activeRuntimeTurn) bool {
@@ -4994,13 +5013,55 @@ func (r *RuntimeRouter) appendRuntimeRollout(threadID string, items []session.It
 }
 
 func (r *RuntimeRouter) persistRuntimeTurnPrompt(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) bool {
-	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
-		return false
-	}
-	item, ok := r.runtimeUserPromptSessionItem(turnID, params, createdAt)
+	item, ok := r.runtimeUserPromptSessionItemForPersistence(turnID, params, createdAt)
 	if !ok {
 		return false
 	}
+	// Parked submissions and cancellation cleanup have no admission error
+	// channel. They still refuse to record a user message whose required
+	// uploaded-audio transcript is missing, matching Rust #65739 admission.
+	if err := r.captureUserAudioTranscriptsForPrompt(threadID, &item); err != nil {
+		return false
+	}
+	return r.appendRuntimeUserPromptItem(threadID, turnID, item, params, createdAt)
+}
+
+// persistRuntimeTurnPromptWithError is the admission path for a user prompt.
+// Rust #65739 fails admission when a non-rejected uploaded recording has no
+// host transcript, so the prompt is neither recorded nor sampled.
+func (r *RuntimeRouter) persistRuntimeTurnPromptWithError(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) (bool, error) {
+	item, ok := r.runtimeUserPromptSessionItemForPersistence(turnID, params, createdAt)
+	if !ok {
+		return false, nil
+	}
+	if err := r.captureUserAudioTranscriptsForPrompt(threadID, &item); err != nil {
+		return false, err
+	}
+	return r.appendRuntimeUserPromptItem(threadID, turnID, item, params, createdAt), nil
+}
+
+func (r *RuntimeRouter) runtimeUserPromptSessionItemForPersistence(turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {
+	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
+		return session.Item{}, false
+	}
+	return r.runtimeUserPromptSessionItem(turnID, params, createdAt)
+}
+
+// captureUserAudioTranscriptsForPrompt resolves host-provided transcripts for
+// the uploaded audio carried by an admissible user prompt and stores them in
+// the prompt's durable harness metadata (Rust #65739 `capture_user_audio`).
+func (r *RuntimeRouter) captureUserAudioTranscriptsForPrompt(threadID string, item *session.Item) error {
+	if r == nil || item == nil || r.threads == nil {
+		return nil
+	}
+	provider := r.threads.AudioTranscriptProvider()
+	if provider == nil {
+		return nil
+	}
+	return session.CaptureUserAudioTranscripts(item, provider, r.rejectedAudioFileIDs(threadID))
+}
+
+func (r *RuntimeRouter) appendRuntimeUserPromptItem(threadID string, turnID string, item session.Item, params *turn.TurnStartParams, createdAt time.Time) bool {
 	if _, err := r.runtimeAppendItem(session.ThreadID(threadID), item); err != nil {
 		return false
 	}

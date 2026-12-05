@@ -353,6 +353,10 @@ func compactHistoryWithoutFileAudio(history []compact.Item, rejected audiofiles.
 		}
 		clone := item
 		clone.Content = content
+		clone.Data = cloneAnyMap(item.Data)
+		// Rust #65739: transcript evidence follows only the audio that remains
+		// after the rejected upload is projected away.
+		compact.RetainReferencedAudioTranscripts(&clone)
 		out = append(out, clone)
 	}
 	return out

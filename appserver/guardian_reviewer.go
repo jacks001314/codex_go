@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"codex_go/agent"
+	"codex_go/audiofiles"
 	"codex_go/codexapi"
 	"codex_go/compact"
 	"codex_go/config"
@@ -3275,11 +3276,14 @@ func (r *RuntimeRouter) guardianCollectTranscriptWithProfile(threadID string, pr
 	}
 	collected := make([]guardianCollectedTranscriptEntry, 0, len(items))
 	seenNativeAgentMessageIDs := map[string][]byte{}
+	// Rust #65739 hides transcripts for uploads the provider has since rejected
+	// even though the persisted message still names their file IDs.
+	rejectedAudio := r.rejectedAudioFileIDs(strings.TrimSpace(threadID))
 	for i := range items {
 		item := items[i]
 		// Rust #65817 collects transcript evidence immediately before the
 		// ordinary history item, preserving the recording's conversation order.
-		collected = append(collected, guardianAudioTranscriptEntries(&item, i, profile.Transcript.Options.IncludeToolOutputs)...)
+		collected = append(collected, guardianAudioTranscriptEntries(&item, i, profile.Transcript.Options.IncludeToolOutputs, rejectedAudio)...)
 		execNestedTools := r.guardianExecOutputNestedTools(threadID, &item)
 		// Rust #54316 (guardian-context/src/history.rs): compaction summaries are
 		// excluded from the transcript while the surrounding user messages
@@ -3484,7 +3488,7 @@ func (r *RuntimeRouter) guardianCollectTranscriptWithProfile(threadID string, pr
 	return collected
 }
 
-func guardianAudioTranscriptEntries(item *session.Item, index int, includeToolOutputs bool) []guardianCollectedTranscriptEntry {
+func guardianAudioTranscriptEntries(item *session.Item, index int, includeToolOutputs bool, rejectedAudio audiofiles.RejectedSet) []guardianCollectedTranscriptEntry {
 	if item == nil {
 		return nil
 	}
@@ -3515,6 +3519,9 @@ func guardianAudioTranscriptEntries(item *session.Item, index int, includeToolOu
 	for _, fileID := range session.ItemAudioFileIDs([]session.Item{*item}) {
 		transcript := guardiancontext.AudioTranscript{}
 		if isUser {
+			if rejectedAudio.Has(fileID) {
+				continue
+			}
 			text, ok := transcripts[fileID]
 			if !ok {
 				continue

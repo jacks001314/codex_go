@@ -11296,6 +11296,11 @@ func (r *RuntimeRouter) handleTurnSteer(request *Request) (*turn.TurnSteerRespon
 		items := additionalContextSessionItems(params.ExpectedTurnID, additionalContexts, createdAt)
 		var userItem session.Item
 		if item, ok := sessionItemFromTurnSteer(recordedParams); ok {
+			// Rust #65739: a steered prompt whose non-rejected uploaded audio has
+			// no host transcript is rejected before it enters history.
+			if err := r.captureUserAudioTranscriptsForPrompt(params.ThreadID, &item); err != nil {
+				return nil, err
+			}
 			userItem = item
 			items = append(items, item)
 		}

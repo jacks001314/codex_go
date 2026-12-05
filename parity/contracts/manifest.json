@@ -2177,6 +2177,29 @@
    "verifier": "TestToolOutputPartsPreservesFileAudioLikeRust;TestTruncateFunctionOutputItemsTreatsFileAudioLikeRust;TestFileAudioReferencesSurviveHistoryLikeRust;TestCaptureToolAudioTranscriptsKeepsSiblingsAndBoundsEvidenceLikeRust;TestToolAudioStandaloneAndBudgetOmissionLikeRust;TestGuardianCollectsFileBackedToolAudioTranscriptsLikeRust;TestFreshChildRetainsInheritedToolAudioTranscriptLikeRust"
   },
   {
+   "id": "uploaded-audio-transcripts-guardian",
+   "kind": "source-surface",
+   "rustPaths": [
+    "core/src/session/audio_transcript_capture.rs",
+    "core/src/context/audio_transcript_provider.rs",
+    "core/src/context_manager/history.rs",
+    "core/src/context_manager/history_rejected_audio.rs",
+    "core/src/session/mod.rs",
+    "history/src/lib.rs",
+    "guardian-context/src/lib.rs",
+    "guardian-context/src/transcript.rs"
+   ],
+   "goPaths": [
+    "appserver",
+    "compact",
+    "guardiancontext",
+    "session"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestCaptureUserAudioTranscriptsRequiresEveryNonRejectedFileLikeRust;TestCaptureUserAudioTranscriptsSkipsRejectedAndKeepsPreloadedLikeRust;TestCaptureUserAudioTranscriptsKeepsCompletedSilenceLikeRust;TestGuardianCollectsUploadedAudioTranscriptsLikeRust;TestGuardianOmitsRejectedUploadedAudioTranscriptLikeRust;TestPersistRuntimeTurnPromptCapturesUploadedAudioTranscriptsLikeRust;TestPersistRuntimeTurnPromptRejectsMissingUploadedAudioTranscriptLikeRust;TestRejectedAudioProjectionPrunesUploadedAudioTranscriptsLikeRust;TestLocalCompactionDropsUploadedAudioTranscriptsLikeRust;TestLocalCompactionClearsStaleTranscriptsOnTextOnlyMessageLikeRust;TestRemoteCompactionPrunesUploadedAudioTranscriptsLikeRust"
+  },
+  {
    "id": "ui-tree-prepared-render-pipeline",
    "kind": "source-surface",
    "rustPaths": [

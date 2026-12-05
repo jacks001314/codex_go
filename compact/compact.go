@@ -1333,6 +1333,9 @@ func truncateRetainedMessageWithMedia(item Item, maxTokens int, chargeImages boo
 			item.Data["content_item_kinds"] = retainedContentItemKinds(retained)
 		}
 	}
+	// Rust #65739: media truncation may drop trailing uploaded audio, so the
+	// stored transcripts follow the audio that actually survived.
+	RetainReferencedAudioTranscripts(&item)
 	return item, true
 }
 
@@ -2561,7 +2564,10 @@ func selectLocalUserMessages(items []Item, maxTokens int, selected map[int]Item)
 			continue
 		}
 		if tokens <= remaining && contentPartsAreText(item.Content) {
-			selected[candidate.position] = item
+			// Rust #65739 clears transcript evidence for every message retained
+			// through this budget because media is never carried into the
+			// replacement history.
+			selected[candidate.position] = ItemWithoutFileAudioTranscripts(item)
 			remaining -= tokens
 			continue
 		}
@@ -2593,6 +2599,9 @@ func selectLocalUserMessages(items []Item, maxTokens int, selected map[int]Item)
 			fallback.Data = map[string]any{}
 		}
 		fallback.Data["content_item_kinds"] = kinds
+		// Rust #65739: discarded uploaded audio takes its transcript evidence
+		// with it.
+		ClearFileAudioTranscripts(&fallback)
 		if tokens > remaining {
 			markRetainedSourcesIncomplete(&fallback)
 		}
