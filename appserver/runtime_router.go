@@ -5969,12 +5969,16 @@ func (r *RuntimeRouter) handleThreadReadRuntime(request *Request) (*ThreadReadRe
 		return nil, jsonRPCInvalidRequest(fmt.Sprintf("thread not found: %s", strings.TrimSpace(params.ThreadID)))
 	}
 	if record, ok := r.ephemeralThreadRecord(session.ThreadID(params.ThreadID), false); ok {
+		// Rust #65767: a loaded ephemeral thread has no persisted record, so the
+		// read view comes straight from the in-memory snapshot. The includeTurns
+		// rejection happens before any thread-store lookup.
 		if params.IncludeTurns {
 			return nil, jsonRPCInvalidRequest("ephemeral threads do not support includeTurns")
 		}
 		thread := BuildThread(record, "", false)
 		if thread != nil {
 			thread.Status = r.requireThreadStatus().LoadedStatusForThread(params.ThreadID)
+			r.applyLiveThreadModelSettings(thread)
 		}
 		return &ThreadReadResponse{Thread: thread}, nil
 	}
@@ -6571,7 +6575,13 @@ func requestWithRuntimeParams(request *Request, params any) (*Request, error) {
 
 func (r *RuntimeRouter) handleThreadLifecycleRuntime(request *Request) (any, error) {
 	lifecycleIDs := r.lifecycleSubtreeIDs(request)
-	lifecycleRecords := r.lifecycleRecordSnapshots(lifecycleIDsWithFallback(request, lifecycleIDs))
+	// Only archive/delete run session-end hooks from a pre-change snapshot.
+	// Every other lifecycle request (thread/read in particular) must not pay for
+	// a thread-store read it never consumes (Rust #65767).
+	var lifecycleRecords map[string]*session.Record
+	if request != nil && (request.Method == MethodThreadArchive || request.Method == MethodThreadDelete) {
+		lifecycleRecords = r.lifecycleRecordSnapshots(lifecycleIDsWithFallback(request, lifecycleIDs))
+	}
 	var result any
 	var err error
 	// Rust spawns (or resumes) a session inside `thread_spawn`, parented to the
@@ -6918,15 +6928,11 @@ func (r *RuntimeRouter) handleEphemeralThreadStartRuntime(request *Request) (*Th
 		return nil, true, jsonRPCInvalidRequest("daybreakEnabled is not supported for ephemeral threads")
 	}
 	threadID := newThreadID()
+	// Rust #65770: starting an ephemeral session must not consult the thread
+	// store for a stored title (or any other record). The fresh thread ID only
+	// needs the in-memory duplicate check.
 	if _, ok := r.ephemeralThreadRecord(threadID, false); ok {
 		return nil, true, fmt.Errorf("%w: thread %s already exists", session.ErrConflict, threadID)
-	}
-	if r.services.ThreadRouter != nil && r.services.ThreadRouter.store != nil {
-		if _, err := r.services.ThreadRouter.store.Load(threadID); err == nil {
-			return nil, true, fmt.Errorf("%w: thread %s already exists", session.ErrConflict, threadID)
-		} else if !errors.Is(err, session.ErrThreadNotFound) {
-			return nil, true, err
-		}
 	}
 	now := runtimeRouterNow(r).UTC()
 	historyMode := string(params.HistoryMode)
@@ -13791,11 +13797,16 @@ func (r *RuntimeRouter) appendLiveThreadItemsForFork(sourceThreadID session.Thre
 }
 
 func (r *RuntimeRouter) threadRecord(threadID session.ThreadID, includeArchived bool, includeHistory bool) (*session.Record, error) {
-	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
+	if r == nil || strings.TrimSpace(string(threadID)) == "" {
 		return nil, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
 	}
+	// A loaded ephemeral thread only exists in memory, so it stays readable even
+	// when no thread store is configured (Rust #65767).
 	if record, ok := r.ephemeralThreadRecord(threadID, includeHistory); ok {
 		return record, nil
+	}
+	if r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
+		return nil, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
 	}
 	var record *session.Record
 	var err error

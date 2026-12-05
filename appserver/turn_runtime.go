@@ -11928,6 +11928,12 @@ func (r *RuntimeRouter) threadHistoryInitialization(threadID string) string {
 	if threadID == "" {
 		return ""
 	}
+	// Loaded ephemeral threads only carry their initialization in the in-memory
+	// record; never let the Router map-miss fallback read the thread store
+	// (Rust #65767/#65770).
+	if record, ok := r.ephemeralThreadRecord(session.ThreadID(threadID), false); ok {
+		return string(session.HistoryInitializationFromExtra(record.Metadata.Extra))
+	}
 	if r.services.ThreadRouter != nil {
 		if initialization := r.services.ThreadRouter.historyInitializationForThread(session.ThreadID(threadID)); initialization != "" {
 			return string(initialization)

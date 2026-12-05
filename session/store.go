@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -672,6 +673,10 @@ type Store struct {
 	writerLocksOnce       sync.Once
 	writerLockCoordinator *writerLockCoordinator
 	customSections        []ThreadSection
+	// readCount counts the record-read entry points below. It lets lifecycle
+	// tests prove that a loaded ephemeral thread never consults the thread store
+	// (Rust #65767/#65770) without depending on filesystem error shapes.
+	readCount atomic.Uint64
 }
 
 var storeRootLocks sync.Map
@@ -701,6 +706,16 @@ func storeRootKey(root string) string {
 
 func (s *Store) Root() string {
 	return s.root
+}
+
+// ReadCount reports how many record-read entry points this store has served.
+// The counter backs the ephemeral lifecycle regression tests; it carries no
+// behavioral meaning for production callers.
+func (s *Store) ReadCount() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.readCount.Load()
 }
 
 // SetPhysicalHistoryResolver installs the rollout-backed reader used for
@@ -809,6 +824,7 @@ func (s *Store) createLocked(record *Record) error {
 }
 
 func (s *Store) Load(threadID ThreadID) (*Record, error) {
+	s.readCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.loadLocked(threadID)
@@ -822,6 +838,7 @@ func (s *Store) ReadMetadata(threadID ThreadID, includeArchived bool) (*Record, 
 	if s == nil {
 		return nil, ErrThreadNotFound
 	}
+	s.readCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	path, err := s.Path(threadID)
@@ -1132,6 +1149,7 @@ func (s *Store) loadLocked(threadID ThreadID) (*Record, error) {
 }
 
 func (s *Store) Read(threadID ThreadID, includeArchived bool, includeHistory bool) (*Record, error) {
+	s.readCount.Add(1)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.readLocked(threadID, includeArchived, includeHistory)

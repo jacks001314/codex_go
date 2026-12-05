@@ -2152,6 +2152,21 @@
    "verifier": "TestThreadSettingsEnvironmentsLikeRust;TestThreadSettingsEnvironmentsDecodeLikeRust"
   },
   {
+   "id": "ephemeral-thread-store-skip",
+   "kind": "source-surface",
+   "rustPaths": [
+    "app-server/src/request_processors/thread_processor.rs",
+    "core/src/session/session.rs"
+   ],
+   "goPaths": [
+    "appserver",
+    "session"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestEphemeralThreadStartAndReadSkipThreadStoreLikeRust;TestPersistedThreadReadUsesThreadStoreLikeRust"
+  },
+  {
    "id": "file-backed-audio-tool-output",
    "kind": "source-surface",
    "rustPaths": [
