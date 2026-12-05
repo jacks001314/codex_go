@@ -110,7 +110,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '--color=[Specifies color settings for use in the output]:COLOR:(always never auto)' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
@@ -152,7 +152,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '*-c+[Override a configuration value that would otherwise be loaded from \`~/.codex/config.toml\`. Use a dotted path (\`foo.bar.baz\`) to override nested values. The \`value\` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal]:key=value:_default' \
@@ -184,7 +184,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '*-c+[Override a configuration value that would otherwise be loaded from \`~/.codex/config.toml\`. Use a dotted path (\`foo.bar.baz\`) to override nested values. The \`value\` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal]:key=value:_default' \
@@ -215,7 +215,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '*-c+[Override a configuration value that would otherwise be loaded from \`~/.codex/config.toml\`. Use a dotted path (\`foo.bar.baz\`) to override nested values. The \`value\` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal]:key=value:_default' \
@@ -289,7 +289,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '--color=[Specifies color settings for use in the output]:COLOR:(always never auto)' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
@@ -331,7 +331,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '*-c+[Override a configuration value that would otherwise be loaded from \`~/.codex/config.toml\`. Use a dotted path (\`foo.bar.baz\`) to override nested values. The \`value\` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal]:key=value:_default' \
@@ -363,7 +363,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '*-c+[Override a configuration value that would otherwise be loaded from \`~/.codex/config.toml\`. Use a dotted path (\`foo.bar.baz\`) to override nested values. The \`value\` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal]:key=value:_default' \
@@ -394,7 +394,7 @@ _arguments "${_arguments_options[@]}" : \
 '--model=[Model the agent should use]:MODEL:_default' \
 '--thread-source=[Source classification for newly created or forked threads]:SOURCE:_default' \
 '--cyber-access-program=[Request an experimental Cyber access program for this turn (OpenAI provider only). Omit to use server defaults. Not supported with review; fork requires a prompt]:PROGRAM:(standard daybreak_blue daybreak_red)' \
-'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape]:FILE:_files' \
+'--output-schema=[Path to a JSON Schema file describing the model'\''s final response shape. Not supported with review]:FILE:_files' \
 '-o+[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '--output-last-message=[Specifies file where the last message from the agent should be written]:FILE:_files' \
 '*-c+[Override a configuration value that would otherwise be loaded from \`~/.codex/config.toml\`. Use a dotted path (\`foo.bar.baz\`) to override nested values. The \`value\` portion is parsed as TOML. If it fails to parse as TOML, the raw string is used as a literal]:key=value:_default' \

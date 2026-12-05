@@ -155,3 +155,22 @@ func TestGenerateCompletionServesReferenceScript(t *testing.T) {
 		t.Fatalf("custom-name completion does not mention gcode")
 	}
 }
+
+func TestExecOutputSchemaCompletionDocumentsReviewRestrictionLikeRust(t *testing.T) {
+	const restriction = "Not supported with review"
+	for _, shell := range []string{"elvish", "fish", "powershell", "zsh"} {
+		script, ok := completionScript(shell, "codex")
+		if !ok {
+			t.Fatalf("%s: no embedded script", shell)
+		}
+		got := 0
+		for _, line := range strings.Split(script, "\n") {
+			if strings.Contains(line, "output-schema") && strings.Contains(line, restriction) {
+				got++
+			}
+		}
+		if got != 8 {
+			t.Fatalf("%s: output-schema restriction count = %d, want 8", shell, got)
+		}
+	}
+}

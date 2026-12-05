@@ -1668,6 +1668,9 @@ func parseExec(args []string, exec *ExecOptions) error {
 			if err != nil {
 				return err
 			}
+			if value == "" {
+				return valueRequiredError("--output-schema")
+			}
 			exec.OutputSchema = value
 			i = next
 		case strings.HasPrefix(arg, "--output-schema="):
@@ -2251,6 +2254,9 @@ func parseExecGlobalOption(args []string, i *int, exec *ExecOptions, deferred *e
 		value, next, err := requireValue(args, *i, arg)
 		if err != nil {
 			return true, err
+		}
+		if value == "" {
+			return true, valueRequiredError("--output-schema")
 		}
 		exec.OutputSchema = value
 		*i = next

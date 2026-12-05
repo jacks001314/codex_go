@@ -3971,12 +3971,13 @@
     "app/app.go",
     "cli/exec_help.go",
     "cli/subcommand_help.go",
+    "cli/completiondata",
     "app/exec_review_output_schema_like_rust_test.go",
     "cli/exec_review_output_schema_parse_like_rust_test.go"
    ],
    "phase": "P1",
    "status": "complete",
-   "verifier": "TestExecReviewRejectsOutputSchemaLikeRust;TestExecReviewOutputSchemaHelpWinsLikeRust;TestExecNonReviewOutputSchemaStillAllowedLikeRust;TestParseExecReviewOutputSchemaPositionsLikeRust;TestExecHelpDocumentsOutputSchemaReviewRestrictionLikeRust"
+   "verifier": "TestExecReviewRejectsOutputSchemaLikeRust;TestExecReviewOutputSchemaHelpWinsLikeRust;TestExecNonReviewOutputSchemaStillAllowedLikeRust;TestParseExecReviewOutputSchemaPositionsLikeRust;TestParseExecOutputSchemaRejectsEmptyValueLikeClap;TestExecHelpDocumentsOutputSchemaReviewRestrictionLikeRust;TestExecOutputSchemaCompletionDocumentsReviewRestrictionLikeRust"
   }
 
  ]

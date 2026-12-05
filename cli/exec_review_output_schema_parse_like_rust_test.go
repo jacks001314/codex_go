@@ -33,6 +33,18 @@ func TestParseExecReviewOutputSchemaPositionsLikeRust(t *testing.T) {
 	}
 }
 
+func TestParseExecOutputSchemaRejectsEmptyValueLikeClap(t *testing.T) {
+	for _, args := range [][]string{
+		{"exec", "review", "--output-schema", ""},
+		{"exec", "--output-schema", "", "review"},
+		{"exec", "review", "--output-schema="},
+	} {
+		if _, err := Parse(args); err == nil || !strings.Contains(err.Error(), "value is required") {
+			t.Fatalf("Parse(%#v) error = %v, want value-required", args, err)
+		}
+	}
+}
+
 // TestExecHelpDocumentsOutputSchemaReviewRestrictionLikeRust freezes the clap
 // doc-comment change: every exec help page advertises that --output-schema is
 // not supported with review, wrapped exactly like clap renders the joined
