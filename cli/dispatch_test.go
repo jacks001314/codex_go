@@ -343,6 +343,12 @@ func TestDispatchPathsForProcessUsesAliasesAndLinuxFallback(t *testing.T) {
 func TestValidateArg0AliasHomeRefusesTempHomeLikeRust(t *testing.T) {
 	if err := ValidateArg0AliasHome(t.TempDir()); err == nil {
 		t.Fatalf("ValidateArg0AliasHome(temp home) = nil, want refusal")
+	} else {
+		for _, want := range []string{"CODEX_HOME", "existing writable directory", "outside the system temporary directory"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("ValidateArg0AliasHome() error = %q, want %q guidance", err, want)
+			}
+		}
 	}
 	home := t.TempDir()
 	if err := ValidateArg0AliasHome(filepath.Join(home, "nested")); err == nil {

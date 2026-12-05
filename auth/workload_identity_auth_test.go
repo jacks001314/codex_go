@@ -165,8 +165,8 @@ func TestWorkloadIdentityAuthPolicyAndAppEnvironmentEnforced(t *testing.T) {
 	}
 
 	_, err := resolveWorkloadIdentityConfig("https://example.invalid/backend-api", complete)
-	if err == nil || !strings.Contains(err.Error(), "app routing") {
-		t.Fatalf("untrusted environment err = %v, want app-routing failure", err)
+	if err == nil || !strings.Contains(err.Error(), "chatgpt_base_url") {
+		t.Fatalf("untrusted environment err = %v, want chatgpt_base_url guidance", err)
 	}
 }
 
@@ -415,7 +415,7 @@ func TestStoreResolveFailsClosedWhenWorkloadIdentityMarkersOverrideExplicitEnv(t
 	setWorkloadIdentityEnv(t, "rule-one", filepath.Join(t.TempDir(), "identity-token"))
 	t.Setenv(OpenAIAPIKeyEnv, "sk-env-key")
 	resolved, err := NewStore(t.TempDir()).Resolve()
-	if resolved != nil || err == nil || !strings.Contains(err.Error(), "assertion file") {
+	if resolved != nil || err == nil || !strings.Contains(err.Error(), OpenAIIdentityTokenFileEnv) {
 		t.Fatalf("Resolve() = %+v, %v; want workload identity to fail closed over the API key", resolved, err)
 	}
 }

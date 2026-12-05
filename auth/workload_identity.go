@@ -91,7 +91,14 @@ type workloadAssertionFileError struct {
 }
 
 func (e *workloadAssertionFileError) Error() string {
-	return fmt.Sprintf("could not read workload identity assertion file %s: %v", e.path, e.err)
+	message := "Could not read the workload identity token file. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file the Codex process can read."
+	switch {
+	case errors.Is(e.err, os.ErrNotExist):
+		message = "Workload identity token file not found. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file visible to the Codex process."
+	case errors.Is(e.err, os.ErrPermission):
+		message = "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE."
+	}
+	return fmt.Sprintf("%s Path: %s", message, e.path)
 }
 
 func (e *workloadAssertionFileError) Unwrap() error { return e.err }

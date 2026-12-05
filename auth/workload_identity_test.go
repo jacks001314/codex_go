@@ -101,6 +101,39 @@ func TestReadWorkloadAssertion(t *testing.T) {
 	}
 }
 
+func TestWorkloadAssertionFileErrorExplainsConfigurationLikeRust(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{
+			name: "missing",
+			err:  os.ErrNotExist,
+			want: "Workload identity token file not found. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file visible to the Codex process. Path: identity.jwt",
+		},
+		{
+			name: "permission denied",
+			err:  os.ErrPermission,
+			want: "Permission denied reading the workload identity token file. Check that the Codex process can read the file configured by OPENAI_IDENTITY_TOKEN_FILE. Path: identity.jwt",
+		},
+		{
+			name: "other",
+			err:  fmt.Errorf("read failed"),
+			want: "Could not read the workload identity token file. Check that OPENAI_IDENTITY_TOKEN_FILE points to a file the Codex process can read. Path: identity.jwt",
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := (&workloadAssertionFileError{path: "identity.jwt", err: testCase.err}).Error()
+			if err != testCase.want {
+				t.Fatalf("error = %q, want %q", err, testCase.want)
+			}
+		})
+	}
+}
+
 func TestWorkloadIdentityExchangeCachesAndRefreshes(t *testing.T) {
 	var exchanges atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

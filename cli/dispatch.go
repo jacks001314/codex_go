@@ -99,14 +99,7 @@ func ValidateArg0AliasHome(codexHome string) error {
 		return nil
 	}
 	if relative == "." || (relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator))) {
-		// Rust renders `std::env::temp_dir()` (which keeps its trailing
-		// separator) and `AbsolutePathBuf`'s Debug wrapper, so the warning text
-		// carries both details verbatim.
-		displayTemp := absoluteTemp
-		if !strings.HasSuffix(displayTemp, string(os.PathSeparator)) {
-			displayTemp += string(os.PathSeparator)
-		}
-		return fmt.Errorf("Refusing to create helper binaries under temporary dir %q (codex_home: AbsolutePathBuf(%q))", displayTemp, absoluteHome)
+		return fmt.Errorf("Cannot create Codex helper binaries because CODEX_HOME resolves to %q under the system temporary directory %q. Set CODEX_HOME to an existing writable directory outside the system temporary directory.", absoluteHome, absoluteTemp)
 	}
 	return nil
 }

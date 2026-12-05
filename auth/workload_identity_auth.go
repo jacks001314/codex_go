@@ -307,7 +307,7 @@ func classifyWorkloadAuthEnvironment(baseURL string) (workloadIdentityEnvironmen
 		"https://chatgpt-staging.com/backend-api/codex":
 		return workloadEnvironmentStaging, nil
 	default:
-		return 0, workloadInvalidConfig("workload identity auth supports only trusted production and staging app routing")
+		return 0, workloadInvalidConfig("Workload identity requires a supported production or staging ChatGPT URL. Check `chatgpt_base_url` in your Codex configuration.")
 	}
 }
 
