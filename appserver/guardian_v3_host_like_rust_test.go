@@ -213,16 +213,17 @@ func TestGuardianRoutingDeciderParsesLikeRust(t *testing.T) {
 
 func TestGuardianRoutingDecisionRejectsInvalidAnswersLikeRust(t *testing.T) {
 	cases := map[string]string{
-		"duplicate channel":      `{"routes":[{"id":1,"channels":["a"]}],"descriptions":[{"channel":"a","description":"x"},{"channel":"a","description":"y"}]}`,
 		"unknown field":          `{"routes":[{"id":1,"channels":["a"]}],"descriptions":[],"extra":1}`,
-		"empty channel":          `{"routes":[{"id":1,"channels":["a"]}],"descriptions":[{"channel":"  ","description":"x"}]}`,
 		"route without id":       `{"routes":[{"channels":["a"]}],"descriptions":[]}`,
 		"route without channels": `{"routes":[{"id":1}],"descriptions":[]}`,
 		"not json":               `routes`,
+		"empty answer":           `   `,
 	}
 	for name, answer := range cases {
 		if _, err := ParseGuardianRoutingDecision(answer); err == nil {
 			t.Fatalf("%s: ParseGuardianRoutingDecision accepted %q", name, answer)
+		} else if reason, skipped := agentboard.GuardianRoutingSkippedReason(err); !skipped || reason != "invalid_response" {
+			t.Fatalf("%s: error = %v, want the invalid_response skip classification", name, err)
 		}
 	}
 	if _, err := ParseGuardianRoutingDecision(`{"routes":[{"id":1,"channels":["a"]}],"descriptions":[]}`); err != nil {
@@ -236,6 +237,21 @@ func TestGuardianRoutingDecisionRejectsInvalidAnswersLikeRust(t *testing.T) {
 	}
 	if len(emptyRoute.Routes) != 1 || len(emptyRoute.Routes[0].Channels) != 0 || emptyRoute.Routes[0].ID != 1 {
 		t.Fatalf("empty route parsed as %#v", emptyRoute.Routes)
+	}
+	// Rust #65777 leaves channel repair and duplicate collapsing to the
+	// housekeeper, so the decider keeps every raw update.
+	repairable, err := ParseGuardianRoutingDecision(`{"routes":[{"id":1,"channels":["a"]}],"descriptions":[{"channel":"a","description":"x"},{"channel":"a","description":"y"},{"channel":"  ","description":" padded "}]}`)
+	if err != nil {
+		t.Fatalf("repairable descriptions rejected: %v", err)
+	}
+	if len(repairable.Descriptions) != 3 {
+		t.Fatalf("descriptions = %#v, want every raw update", repairable.Descriptions)
+	}
+	if repairable.Descriptions[1].Channel != "a" || repairable.Descriptions[1].Description != "y" {
+		t.Fatalf("duplicate update = %#v, want the second raw entry", repairable.Descriptions[1])
+	}
+	if repairable.Descriptions[2].Channel != "  " || repairable.Descriptions[2].Description != " padded " {
+		t.Fatalf("invalid channel update = %#v, want the raw channel and description", repairable.Descriptions[2])
 	}
 }
 

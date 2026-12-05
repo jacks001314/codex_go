@@ -185,35 +185,50 @@ func TestGuardianHousekeeperRepairsEmptyAndRepeatedRoutesLikeRust(t *testing.T) 
 	}
 }
 
-// TestGuardianHousekeeperRejectsInvalidRoutingLikeRust keeps Rust's acceptance
-// rules: the decision must answer for every source, name only known or newly
-// described channels, and describe a routed channel at most once. An empty
-// route and a destination repeated inside one route are repairable, so they
-// belong to the violation cases (Rust #65610), an oversized description is
-// shortened rather than rejected (Rust #65520), and an unrouted description is
-// discarded rather than rejected (Rust #65522,
-// TestGuardianHousekeeperIgnoresUnroutedDescriptionsLikeRust).
+// TestGuardianHousekeeperRejectsInvalidRoutingLikeRust keeps Rust's destination
+// repair rules (Rust #65777): a destination without a known channel and without
+// a description is dropped with missing_description instead of rejecting the
+// whole batch, so the source is consumed without a post and the pass continues.
+// An empty route or a destination repeated inside one route remains a repairable
+// violation (Rust #65610), an oversized description is shortened (Rust #65520),
+// and an unrouted description is discarded (Rust #65522).
 func TestGuardianHousekeeperRejectsInvalidRoutingLikeRust(t *testing.T) {
 	ctx, board, delivery, root, _ := guardianHousekeeperFixture(t)
 	if err := board.UpsertChannel(ctx, root, UpsertChannelRequest{ChannelName: "known"}); err != nil {
 		t.Fatalf("seed channel: %v", err)
 	}
-	sources := []GuardianRoutingSource{{ID: GuardianEvidenceID{Ordinal: 1}, Text: guardianEvidenceText(1, "one")}}
-
-	// Rust #65644 repairs an answer whose routes do not line up with the batch,
-	// so only a destination the answer cannot describe still rejects it.
-	unknownChannel := guardianRoutesFor(t, sources, []string{"absent"})
-	housekeeper, err := NewGuardianHousekeeper(board, root, delivery, func(_ context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error) {
-		return GuardianRoutingDecision{Routes: unknownChannel}, nil
-	})
-	if err != nil {
-		t.Fatalf("NewGuardianHousekeeper() error = %v", err)
+	sources := []GuardianRoutingSource{
+		{ID: GuardianEvidenceID{Ordinal: 1}, Text: guardianEvidenceText(1, "one")},
+		{ID: GuardianEvidenceID{Ordinal: 2}, Text: guardianEvidenceText(2, "two")},
 	}
-	if _, err := housekeeper.RouteNext(ctx, sources); err == nil {
-		t.Fatal("unknown channel was accepted")
+	var violations []string
+	calls := 0
+	housekeeper, err := NewGuardianHousekeeperWithOptions(board, root, delivery, func(_ context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error) {
+		calls++
+		if calls == 1 {
+			return GuardianRoutingDecision{Routes: guardianRoutesFor(t, batch.Sources, []string{"absent"})}, nil
+		}
+		return GuardianRoutingDecision{Routes: guardianRoutesFor(t, batch.Sources, []string{"known"})}, nil
+	}, GuardianHousekeeperOptions{OutputViolation: func(reason string) { violations = append(violations, reason) }})
+	if err != nil {
+		t.Fatalf("NewGuardianHousekeeperWithOptions() error = %v", err)
+	}
+	consumed, err := housekeeper.RouteNext(ctx, sources[:1])
+	if err != nil {
+		t.Fatalf("RouteNext() error = %v, want the unknown destination dropped", err)
+	}
+	if consumed != 1 {
+		t.Fatalf("consumed = %d, want the source with the invalid destination", consumed)
+	}
+	if len(violations) != 2 || violations[0] != "missing_description" || violations[1] != "empty_route" {
+		t.Fatalf("violations = %#v, want missing_description then empty_route", violations)
 	}
 	if queued := delivery.Inbox(root).Len(); queued != 0 {
 		t.Fatalf("unknown channel queued %d posts", queued)
+	}
+	consumed, err = housekeeper.RouteNext(ctx, sources[1:])
+	if err != nil || consumed != 1 {
+		t.Fatalf("later RouteNext() = %d, %v, want the pass to continue", consumed, err)
 	}
 }
 

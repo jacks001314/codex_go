@@ -58,7 +58,7 @@ func TestHousekeeperRecordsGeneratedDescriptionBytesLikeRust(t *testing.T) {
 	metrics.InstallGlobal(recorder)
 
 	// The repeated channel and the padded description would lose their
-	// generated sizes to deduplication and trimming.
+	// generated sizes to housekeeper deduplication and filtering.
 	answer := `{"routes":[{"id":1,"channels":["calendar"]}],"descriptions":[` +
 		`{"channel":"calendar","description":"spaced calendar digest"},` +
 		`{"channel":"calendar","description":"duplicate calendar digest"},` +
@@ -70,8 +70,12 @@ func TestHousekeeperRecordsGeneratedDescriptionBytesLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewGuardianRoutingDecider() error = %v", err)
 	}
-	if _, err := decider(context.Background(), guardianDescriptionBytesBatch()); err == nil {
-		t.Fatal("decider() error = nil, want the repeated channel rejection")
+	decision, err := decider(context.Background(), guardianDescriptionBytesBatch())
+	if err != nil {
+		t.Fatalf("decider() error = %v, want the raw updates retained for repair", err)
+	}
+	if len(decision.Descriptions) != 3 || decision.Descriptions[0].Description != "spaced calendar digest" {
+		t.Fatalf("descriptions = %#v, want every generated update", decision.Descriptions)
 	}
 
 	recorder.mu.Lock()

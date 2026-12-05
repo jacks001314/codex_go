@@ -113,6 +113,68 @@ type GuardianDescriptionUpdate struct {
 // the routing pass itself stays free of a model runtime.
 type GuardianRoutingDecider func(ctx context.Context, batch GuardianRoutingBatch) (GuardianRoutingDecision, error)
 
+// GuardianRoutingSkippedError reports a routing reply that cannot be used as
+// routes and descriptions. The housekeeper consumes only that reply's originals
+// and keeps routing later evidence (Rust #65777 SampleOutcome::Skipped).
+type GuardianRoutingSkippedError struct {
+	// Reason is the skipped_originals tag, e.g. "invalid_response".
+	Reason string
+	// Err carries the underlying decode or transport detail for logs while the
+	// Error text stays free of model content.
+	Err error
+}
+
+func (e *GuardianRoutingSkippedError) Error() string {
+	reason := "invalid_response"
+	if e != nil && strings.TrimSpace(e.Reason) != "" {
+		reason = e.Reason
+	}
+	// Do not render the wrapped decoder or provider error. It can contain
+	// fragments of the model reply (for example, an unknown JSON field name),
+	// while Rust #65777 exposes only the fixed skip reason.
+	return "Guardian routing reply skipped: " + reason
+}
+
+func (e *GuardianRoutingSkippedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// NewGuardianRoutingSkippedError classifies one unusable routing reply. The
+// housekeeper acknowledges only the batch that produced it and records the
+// reason on codex.guardian_v3.housekeeper.skipped_originals (Rust #65777).
+func NewGuardianRoutingSkippedError(reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "invalid_response"
+	}
+	return &GuardianRoutingSkippedError{Reason: reason}
+}
+
+// NewGuardianRoutingSkippedErrorWithCause also retains the decode or transport
+// detail. It never includes the model's answer in Error().
+func NewGuardianRoutingSkippedErrorWithCause(reason string, err error) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "invalid_response"
+	}
+	return &GuardianRoutingSkippedError{Reason: reason, Err: err}
+}
+
+// GuardianRoutingSkippedReason reports whether err classifies a reply the
+// housekeeper must skip rather than stop on.
+func GuardianRoutingSkippedReason(err error) (string, bool) {
+	var skipped *GuardianRoutingSkippedError
+	if !errors.As(err, &skipped) || skipped == nil {
+		return "", false
+	}
+	reason := strings.TrimSpace(skipped.Reason)
+	if reason == "" {
+		reason = "invalid_response"
+	}
+	return reason, true
+}
+
 // GuardianHousekeeper is the serial routing pass over an append-only root
 // history and its private board: it refreshes channel descriptions, appends each
 // original to its destinations, and publishes the committed posts to the
@@ -140,7 +202,11 @@ type GuardianHousekeeper struct {
 	// outputViolation, when set, receives each reason a routing answer had
 	// to be repaired (Rust HousekeeperSampler::record_output_violation).
 	outputViolation func(reason string)
-	stopped         bool
+	// skippedOriginals, when set, receives the originals a skipped reply or an
+	// unroutable source consumed (Rust #65777
+	// HousekeeperSampler::record_skipped).
+	skippedOriginals func(reason string, count int)
+	stopped          bool
 }
 
 // GuardianHousekeeperBatchLimitMode selects how a routing batch is bounded.
@@ -202,6 +268,11 @@ type GuardianHousekeeperOptions struct {
 	// to be repaired, so the host can count model output violations
 	// (Rust #65610 HousekeeperSampler::record_output_violation).
 	OutputViolation func(reason string)
+	// SkippedOriginals, when set, receives the number of originals a skipped
+	// reply consumed, tagged with the skip reason, so the host can count
+	// codex.guardian_v3.housekeeper.skipped_originals (Rust #65777
+	// HousekeeperSampler::record_skipped).
+	SkippedOriginals func(reason string, count int)
 }
 
 // GuardianRoutingBatchSink reports the outcome of one routed batch to the
@@ -238,6 +309,7 @@ func NewGuardianHousekeeperWithOptions(board AgentMessageBoard, owner string, de
 		batchLimit:       options.BatchLimit,
 		batchSink:        options.BatchSink,
 		outputViolation:  options.OutputViolation,
+		skippedOriginals: options.SkippedOriginals,
 	}, nil
 }
 
@@ -361,14 +433,38 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 	}
 	decision, err := h.decide(decisionCtx, GuardianRoutingBatch{Catalog: catalog, Sources: sources})
 	if err != nil {
+		if reason, skipped := GuardianRoutingSkippedReason(err); skipped {
+			// Rust checks the deadline before consuming a skipped batch.
+			if activeErr := decisionCtx.Err(); activeErr != nil {
+				return 0, activeErr
+			}
+			// The reply is unusable: forget this batch's input, consume only its
+			// originals, and leave the retained conversation history intact
+			// (Rust #65777).
+			h.AbandonBatch(err)
+			recordGuardianHousekeeperViolation(h.outputViolation, "invalid_response")
+			h.recordSkipped(reason, len(sources))
+			return len(sources), nil
+		}
 		return 0, err
 	}
 	// Rust #65644: apply the first route for each source in input order and
 	// ignore duplicate or unknown ids instead of retrying the whole batch.
 	routes, missing := guardianRoutesBySourceID(decision.Routes, sources, h.outputViolation)
 	descriptions := guardianRoutingDescriptions(routes, decision.Descriptions, h.outputViolation)
-	if err := validateGuardianRouting(routes, descriptions, catalog); err != nil {
-		return 0, err
+	if invalid := guardianInvalidDestinations(routes, descriptions, catalog, h.outputViolation); len(invalid) > 0 {
+		// Rust #65777: drop invalid destinations and publish the rest instead of
+		// rejecting the whole batch.
+		for index, route := range routes {
+			filtered := make([]string, 0, len(route))
+			for _, name := range route {
+				if _, bad := invalid[name]; bad {
+					continue
+				}
+				filtered = append(filtered, name)
+			}
+			routes[index] = filtered
+		}
 	}
 	names := make([]string, 0, len(descriptions))
 	for name := range descriptions {
@@ -436,6 +532,7 @@ func (h *GuardianHousekeeper) routeNext(ctx context.Context, sources []GuardianR
 				reason = "missing_route"
 			}
 			recordGuardianHousekeeperViolation(h.outputViolation, reason)
+			h.recordSkipped(reason, 1)
 		}
 	}
 	return len(sources), nil
@@ -542,31 +639,48 @@ func guardianRoutingDescriptions(routes [][]string, updates []GuardianDescriptio
 	return descriptions
 }
 
-// errInvalidGuardianRouting is Rust's housekeeper routing rejection.
-var errInvalidGuardianRouting = errors.New("housekeeper returned invalid source routes or descriptions")
-
-// validateGuardianRouting applies Rust's acceptance rules before any write:
-// routes already follow source order, and every destination is known or
-// described here. An empty route or a destination repeated inside one route is
-// an output violation the routing pass repairs instead of rejecting the batch
-// (Rust #65610), and an unrouted, duplicated or unexpected description is
-// repaired before this check runs (Rust #65522/#65527/#65644).
-func validateGuardianRouting(routes [][]string, descriptions map[string]string, catalog map[string]*string) error {
+// guardianInvalidDestinations applies Rust #65777's destination repair: a
+// destination whose channel name is invalid is dropped with invalid_channel, and
+// a channel neither in the catalog nor described by this answer is dropped with
+// missing_description. Every routed destination is checked once, in channel-name
+// order, and the returned set is removed from the routes and descriptions.
+func guardianInvalidDestinations(routes [][]string, descriptions map[string]string, catalog map[string]*string, recordViolation func(reason string)) map[string]struct{} {
+	seen := make(map[string]struct{}, len(routes))
 	for _, route := range routes {
-		seen := make(map[string]struct{}, len(route))
 		for _, name := range route {
-			if _, repeat := seen[name]; repeat {
-				continue
-			}
 			seen[name] = struct{}{}
-			if _, known := catalog[name]; known {
-				continue
-			}
-			if _, described := descriptions[name]; described {
-				continue
-			}
-			return errInvalidGuardianRouting
 		}
 	}
-	return nil
+	names := make([]string, 0, len(seen))
+	for name := range seen {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	invalid := map[string]struct{}{}
+	for _, name := range names {
+		var reason string
+		if validateChannelName(name) != nil {
+			reason = "invalid_channel"
+		} else if _, known := catalog[name]; !known {
+			if _, described := descriptions[name]; !described {
+				reason = "missing_description"
+			}
+		}
+		if reason == "" {
+			continue
+		}
+		recordGuardianHousekeeperViolation(recordViolation, reason)
+		delete(descriptions, name)
+		invalid[name] = struct{}{}
+	}
+	return invalid
+}
+
+// recordSkipped reports the originals a skipped reply consumed to the host's
+// skipped-originals counter when one is installed.
+func (h *GuardianHousekeeper) recordSkipped(reason string, count int) {
+	if h == nil || h.skippedOriginals == nil || count <= 0 {
+		return
+	}
+	h.skippedOriginals(reason, count)
 }

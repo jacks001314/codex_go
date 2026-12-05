@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strings"
 
@@ -107,8 +108,9 @@ func GuardianHousekeeperInputJSON(batch agentboard.GuardianRoutingBatch, limit i
 }
 
 // ParseGuardianRoutingDecision reads the model's JSON answer (Rust
-// RoutingOutput, deny_unknown_fields) and rejects routes or descriptions the
-// housekeeper would have to repair.
+// RoutingOutput, deny_unknown_fields). An undecodable answer is classified as
+// an unusable reply the housekeeper skips (Rust #65777), while route destinations
+// and description updates stay repairable housekeeper input.
 func ParseGuardianRoutingDecision(answer string) (agentboard.GuardianRoutingDecision, error) {
 	return parseGuardianRoutingDecision(answer, nil)
 }
@@ -119,55 +121,84 @@ func ParseGuardianRoutingDecision(answer string) (agentboard.GuardianRoutingDeci
 func parseGuardianRoutingDecision(answer string, descriptionBytes func(bytes int)) (agentboard.GuardianRoutingDecision, error) {
 	payload := trimGuardianJSONFence(answer)
 	if payload == "" {
-		return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer was empty")
+		// Rust #65777: a missing assistant reply is SampleOutcome::Skipped, not
+		// a fatal sampling error.
+		return agentboard.GuardianRoutingDecision{}, agentboard.NewGuardianRoutingSkippedError("invalid_response")
 	}
+	// Rust's RoutingOutput has no serde defaults, so both top-level arrays and
+	// each route/description field are required; pointers preserve the
+	// difference between an absent field and an empty value.
 	var decoded struct {
-		Routes []struct {
+		Routes *[]struct {
 			ID       *uint64   `json:"id"`
 			Channels *[]string `json:"channels"`
 		} `json:"routes"`
-		Descriptions []struct {
-			Channel     string `json:"channel"`
-			Description string `json:"description"`
+		Descriptions *[]struct {
+			Channel     *string `json:"channel"`
+			Description *string `json:"description"`
 		} `json:"descriptions"`
 	}
 	decoder := json.NewDecoder(strings.NewReader(payload))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&decoded); err != nil {
-		return agentboard.GuardianRoutingDecision{}, fmt.Errorf("decode Guardian routing answer: %w", err)
+		// Rust #65777 turns a deserialization failure into a skipped reply. The
+		// cause carries only the decoder's position/kind, never the answer text.
+		return agentboard.GuardianRoutingDecision{}, agentboard.NewGuardianRoutingSkippedErrorWithCause(
+			"invalid_response",
+			fmt.Errorf("decode Guardian routing answer: %w", err),
+		)
 	}
-	if descriptionBytes != nil {
-		for _, update := range decoded.Descriptions {
-			descriptionBytes(len(update.Description))
-		}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return agentboard.GuardianRoutingDecision{}, agentboard.NewGuardianRoutingSkippedErrorWithCause(
+			"invalid_response",
+			errors.New("Guardian routing answer contains trailing JSON data"),
+		)
+	}
+	if decoded.Routes == nil || decoded.Descriptions == nil {
+		return agentboard.GuardianRoutingDecision{}, agentboard.NewGuardianRoutingSkippedErrorWithCause(
+			"invalid_response",
+			errors.New("Guardian routing answer is missing routes or descriptions"),
+		)
 	}
 	// An empty route is a valid answer: the housekeeper consumes the original
 	// without publishing it and records an output violation (Rust #65610). The
 	// housekeeper matches each route by its id, so a duplicate or unknown id is
 	// repaired there rather than rejected here (Rust #65644).
-	decision := agentboard.GuardianRoutingDecision{Routes: make([]agentboard.GuardianRoute, 0, len(decoded.Routes))}
-	for _, route := range decoded.Routes {
+	decision := agentboard.GuardianRoutingDecision{Routes: make([]agentboard.GuardianRoute, 0, len(*decoded.Routes))}
+	for _, route := range *decoded.Routes {
 		// Rust's Route requires both fields, so an answer missing either one is
 		// undecodable rather than a route the housekeeper has to repair.
 		if route.ID == nil || route.Channels == nil {
-			return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer has a route without id and channels")
+			return agentboard.GuardianRoutingDecision{}, agentboard.NewGuardianRoutingSkippedErrorWithCause(
+				"invalid_response",
+				errors.New("Guardian routing answer has a route without id and channels"),
+			)
 		}
 		decision.Routes = append(decision.Routes, agentboard.GuardianRoute{ID: *route.ID, Channels: *route.Channels})
 	}
-	seen := map[string]struct{}{}
-	for _, update := range decoded.Descriptions {
-		channel := strings.TrimSpace(update.Channel)
-		if channel == "" {
-			return agentboard.GuardianRoutingDecision{}, errors.New("Guardian routing answer names an empty channel")
+	// Rust #65777 leaves channel repair and duplicate collapsing to the
+	// housekeeper: an invalid channel is dropped with invalid_channel, a missing
+	// description with missing_description, and a repeated update keeps the last
+	// one with duplicate_description. Keep the model's raw channel and text here.
+	for _, update := range *decoded.Descriptions {
+		if update.Channel == nil || update.Description == nil {
+			return agentboard.GuardianRoutingDecision{}, agentboard.NewGuardianRoutingSkippedErrorWithCause(
+				"invalid_response",
+				errors.New("Guardian routing answer has a description without channel and description"),
+			)
 		}
-		if _, ok := seen[channel]; ok {
-			return agentboard.GuardianRoutingDecision{}, fmt.Errorf("Guardian routing answer repeats channel %q", channel)
-		}
-		seen[channel] = struct{}{}
 		decision.Descriptions = append(decision.Descriptions, agentboard.GuardianDescriptionUpdate{
-			Channel:     channel,
-			Description: strings.TrimSpace(update.Description),
+			Channel:     *update.Channel,
+			Description: *update.Description,
 		})
+	}
+	// The description byte observer sees only answers that decoded as Rust's
+	// RoutingOutput, before the housekeeper filters, deduplicates or truncates
+	// them (Rust #65727).
+	if descriptionBytes != nil {
+		for _, update := range decision.Descriptions {
+			descriptionBytes(len(update.Description))
+		}
 	}
 	return decision, nil
 }

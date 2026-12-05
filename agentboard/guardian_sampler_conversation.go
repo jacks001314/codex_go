@@ -12,8 +12,9 @@ import (
 // GuardianSamplerConversation models Rust's HousekeeperSampler conversation
 // (ext/guardian-v3/src/housekeeper_sampler.rs): one append-only history of
 // completed routing replies. The tool-free instruction message is rebuilt by
-// the request and never enters this history. Under window pressure only whole,
-// completed batches are evicted, oldest first.
+// the request and never enters this history. Under window pressure a request
+// omits whole completed batches, oldest first, and evicts them only when that
+// request commits (Rust #65777).
 type GuardianSamplerConversation struct {
 	mu sync.Mutex
 	// history items are the committed routing replies in source order; the
@@ -24,6 +25,10 @@ type GuardianSamplerConversation struct {
 	retainedTokens int
 	pending        bool
 	pendingTokens  int
+	// pendingOmitted is the number of retained batches this in-flight request
+	// omits. They stay accounted until Commit, and AbandonBatch keeps them for
+	// the next attempt (Rust #65777 SampledBatch::omitted).
+	pendingOmitted int
 }
 
 // GuardianSamplerHistoryItem is one retained model-visible item.
@@ -53,18 +58,39 @@ func (c *GuardianSamplerConversation) RetainedTokens() int {
 }
 
 // History returns the items a routing request sends after its instructions,
-// including the batch input currently in flight.
+// including the batch input currently in flight and excluding the retained
+// batches this request omits under window pressure.
 func (c *GuardianSamplerConversation) History() []GuardianSamplerHistoryItem {
 	if c == nil {
 		return nil
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return append([]GuardianSamplerHistoryItem(nil), c.history...)
+	start := c.omittedHistoryItemsLocked()
+	return append([]GuardianSamplerHistoryItem(nil), c.history[start:]...)
 }
 
-// BeginBatch evicts completed batches until the retained history fits beside
-// the in-flight batch, then appends that batch's input. fixedTokens is the
+// omittedHistoryItemsLocked is the number of retained history items the
+// in-flight request omits. Only completed batches can be omitted, so the
+// in-flight input itself always stays in the request.
+func (c *GuardianSamplerConversation) omittedHistoryItemsLocked() int {
+	if !c.pending || c.pendingOmitted <= 0 {
+		return 0
+	}
+	omitted := 0
+	for index := 0; index < c.pendingOmitted && index < len(c.batches); index++ {
+		omitted += c.batches[index].items
+	}
+	if omitted > len(c.history) {
+		return 0
+	}
+	return omitted
+}
+
+// BeginBatch omits the completed batches that no longer fit beside the
+// in-flight batch and appends that batch's input. The omitted batches stay in
+// the conversation and its token accounting until Commit, so a skipped or
+// failed request leaves the history untouched (Rust #65777). fixedTokens is the
 // tool-free instruction plus output schema; inputTokens sizes the batch input.
 // It mirrors HousekeeperSampler::sample: a batch that cannot fit even an empty
 // history is refused instead of being sent over the window.
@@ -84,24 +110,19 @@ func (c *GuardianSamplerConversation) BeginBatch(input json.RawMessage, inputTok
 	if historyBudget < 0 {
 		return errors.New("housekeeper batch exceeds model input window")
 	}
-	removed := 0
-	for c.retainedTokens > historyBudget {
-		if len(c.batches) == 0 {
-			c.history = c.history[:len(c.history)-removed]
-			return errors.New("inconsistent housekeeper history")
+	omitted := 0
+	retained := c.retainedTokens
+	for _, batch := range c.batches {
+		if retained <= historyBudget {
+			break
 		}
-		batch := c.batches[0]
-		c.batches = c.batches[1:]
-		c.retainedTokens -= batch.tokens
-		removed += batch.items
+		retained -= batch.tokens
+		omitted++
 	}
-	if removed > len(c.history) {
-		return errors.New("inconsistent housekeeper history")
-	}
-	c.history = c.history[removed:]
 	c.history = append(c.history, GuardianSamplerHistoryItem{Item: append(json.RawMessage(nil), input...), Tokens: inputTokens})
 	c.pending = true
 	c.pendingTokens = inputTokens
+	c.pendingOmitted = omitted
 	return nil
 }
 
@@ -116,6 +137,15 @@ func (c *GuardianSamplerConversation) Commit(output []json.RawMessage) error {
 	if !c.pending {
 		return errors.New("Guardian sampler has no batch in flight")
 	}
+	omittedItems := c.omittedHistoryItemsLocked()
+	if omittedItems > len(c.history) {
+		return errors.New("inconsistent housekeeper history")
+	}
+	for index := 0; index < c.pendingOmitted && index < len(c.batches); index++ {
+		c.retainedTokens -= c.batches[index].tokens
+	}
+	c.batches = c.batches[c.pendingOmitted:]
+	c.history = c.history[omittedItems:]
 	outputTokens := 0
 	for _, item := range output {
 		outputTokens += utils.ApproxTokenCount(string(item))
@@ -131,6 +161,7 @@ func (c *GuardianSamplerConversation) Commit(output []json.RawMessage) error {
 	c.retainedTokens += tokens
 	c.pending = false
 	c.pendingTokens = 0
+	c.pendingOmitted = 0
 	return nil
 }
 
@@ -150,6 +181,7 @@ func (c *GuardianSamplerConversation) AbandonBatch() {
 	}
 	c.pending = false
 	c.pendingTokens = 0
+	c.pendingOmitted = 0
 }
 
 // GuardianSamplerAccountWatch cancels a routing batch when the account that

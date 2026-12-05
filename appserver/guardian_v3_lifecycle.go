@@ -131,8 +131,9 @@ func (r *RuntimeRouter) guardianV3HousekeeperInputTokens(root string) int {
 // #65027/#65028).
 func guardianV3HousekeeperOptions(cfg *config.Config, sink agentboard.GuardianRoutingBatchSink, modelInputTokens int) agentboard.GuardianHousekeeperOptions {
 	options := agentboard.GuardianHousekeeperOptions{
-		BatchSink:       sink,
-		OutputViolation: recordGuardianHousekeeperOutputViolation,
+		BatchSink:        sink,
+		OutputViolation:  recordGuardianHousekeeperOutputViolation,
+		SkippedOriginals: recordGuardianHousekeeperSkippedOriginals,
 	}
 	options.ModelInputTokens = modelInputTokens
 	if cfg == nil {
@@ -364,6 +365,16 @@ func recordGuardianHousekeeperOutputViolation(reason string) {
 		return
 	}
 	metrics.Counter(telemetry.GuardianHousekeeperOutputViolationMetric, 1, map[string]string{"reason": reason})
+}
+
+// recordGuardianHousekeeperSkippedOriginals counts the originals a skipped
+// routing reply or an unroutable source consumed, tagged with the skip reason
+// (Rust #65777 `codex.guardian_v3.housekeeper.skipped_originals`).
+func recordGuardianHousekeeperSkippedOriginals(reason string, count int) {
+	if strings.TrimSpace(reason) == "" || count <= 0 {
+		return
+	}
+	metrics.Counter(telemetry.GuardianHousekeeperSkippedOriginalsMetric, count, map[string]string{"reason": reason})
 }
 
 // guardianHousekeeperDescriptionBytesBoundaries are the histogram bounds Rust

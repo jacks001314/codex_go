@@ -86,6 +86,10 @@ const (
 	// Guardian v3 housekeeper had to repair, tagged by reason (Rust #65610
 	// HousekeeperSampler::record_output_violation).
 	GuardianHousekeeperOutputViolationMetric = "codex.guardian_v3.housekeeper.output_violation"
+	// GuardianHousekeeperSkippedOriginalsMetric counts the originals a Guardian
+	// v3 housekeeper reply or route skipped, tagged by reason (Rust #65777
+	// HousekeeperSampler::record_skipped).
+	GuardianHousekeeperSkippedOriginalsMetric = "codex.guardian_v3.housekeeper.skipped_originals"
 
 	GuardianContextRequestTokensMetric   = "codex.guardian.context.request_tokens"
 	GuardianContextSectionCostMetric     = "codex.guardian.context.section_cost"

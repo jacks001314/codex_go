@@ -106,6 +106,16 @@ func (s *guardianV3HousekeeperSampler) Sample(ctx context.Context, instructions 
 	answer, err := s.runWithAccountWatch(runCtx, runner, providerID, instructions)
 	if err != nil {
 		s.conversation.AbandonBatch()
+		if reason, skipped := agentboard.GuardianRoutingSkippedReason(err); skipped {
+			return "", agentboard.NewGuardianRoutingSkippedError(reason)
+		}
+		// Rust #65777 treats a reply cut off by the output-token limit as an
+		// unusable reply: the housekeeper consumes only this batch and keeps
+		// routing later evidence. Other model failures stay fatal.
+		var incomplete model.ResponseIncompleteError
+		if errors.As(err, &incomplete) && incomplete.Reason == "max_output_tokens" {
+			return "", agentboard.NewGuardianRoutingSkippedErrorWithCause("invalid_response", err)
+		}
 		return "", err
 	}
 	s.mu.Lock()
@@ -134,7 +144,9 @@ func (s *guardianV3HousekeeperSampler) runWithAccountWatch(ctx context.Context, 
 		case err != nil:
 			done <- sampleResult{err: err}
 		case response == nil:
-			done <- sampleResult{err: errors.New("Guardian routing sampler returned no response")}
+			// No reply is as unusable as an empty or malformed one (Rust #65777
+			// SampleOutcome::Skipped), not a reason to stop the housekeeper.
+			done <- sampleResult{err: agentboard.NewGuardianRoutingSkippedError("invalid_response")}
 		default:
 			done <- sampleResult{message: response.Message}
 		}
