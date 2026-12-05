@@ -196,6 +196,9 @@ func (t *ThreadView) insertHistoryEntryAt(state *codextui.State, index int, mess
 	state.Messages = append(state.Messages, codextui.Message{})
 	copy(state.Messages[index+1:], state.Messages[index:])
 	state.Messages[index] = message
+	if t.startupWarningsIndex >= index {
+		t.startupWarningsIndex++
+	}
 	if t.retryMessageIndex >= index {
 		t.retryMessageIndex++
 	}
@@ -228,8 +231,21 @@ func (t *ThreadView) removeHistoryEntryAt(state *codextui.State, index int) bool
 		return false
 	}
 	state.Messages = append(state.Messages[:index], state.Messages[index+1:]...)
+	t.startupWarningsIndex = historyIndexAfterRemoval(t.startupWarningsIndex, index)
+	t.retryMessageIndex = historyIndexAfterRemoval(t.retryMessageIndex, index)
 	state.BumpMessagesRevision()
 	return true
+}
+
+func historyIndexAfterRemoval(cursor int, removed int) int {
+	switch {
+	case cursor == removed:
+		return -1
+	case cursor > removed:
+		return cursor - 1
+	default:
+		return cursor
+	}
 }
 
 // upsertHistoryMessage records or replaces one history entry.

@@ -95,6 +95,41 @@ func TestThreadViewStartupWarningsMergeRefreshesRetainedCellAndOverlayLikeRust(t
 	}
 }
 
+// Synthetic history insertions can happen before the retained warnings row
+// after startup. ThreadView must move its cursor with the row so a later merge
+// replaces the warnings rather than the newly inserted lineage event.
+func TestThreadViewStartupWarningsCursorSurvivesEarlierInsertLikeRust(t *testing.T) {
+	model := newThreadViewTestModel(codextui.Message{Role: codextui.RoleHistory, Text: "splash"})
+	model.sessionHeaderShown = true
+	model.State.ThreadID = "child"
+	model.mergeStartupWarnings(historycell.NewStartupWarnings([]string{"first warning"}))
+	model.insertThreadLineageFor("child", "parent", "Parent")
+	model.mergeStartupWarnings(historycell.NewStartupWarnings([]string{"second warning"}))
+
+	if model.Transcript.startupWarningsIndex != 2 || len(model.State.Messages) != 3 {
+		t.Fatalf("warning cursor/messages = %d/%#v", model.Transcript.startupWarningsIndex, model.State.Messages)
+	}
+	if got := model.State.Messages[0].Text; !strings.Contains(strings.ToLower(got), "forked") {
+		t.Fatalf("lineage row was replaced: %#v", model.State.Messages)
+	}
+	warnings := model.State.Messages[2].TranscriptText
+	if !strings.Contains(warnings, "first warning") || !strings.Contains(warnings, "second warning") {
+		t.Fatalf("merged warnings = %q", warnings)
+	}
+}
+
+func TestThreadViewSyntheticCursorsTrackHistoryRemovalLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.Messages = []codextui.Message{{Text: "before"}, {Text: "warnings"}, {Text: "retry"}}
+	view := ThreadView{startupWarningsIndex: 1, retryMessageIndex: 2}
+	if !view.removeHistoryEntryAt(state, 0) || view.startupWarningsIndex != 0 || view.retryMessageIndex != 1 {
+		t.Fatalf("cursors after earlier removal = warnings:%d retry:%d", view.startupWarningsIndex, view.retryMessageIndex)
+	}
+	if !view.removeHistoryEntryAt(state, 0) || view.startupWarningsIndex != -1 || view.retryMessageIndex != 0 {
+		t.Fatalf("cursors after warning removal = warnings:%d retry:%d", view.startupWarningsIndex, view.retryMessageIndex)
+	}
+}
+
 // TestThreadViewProposedPlanCompletionReplacesEntryAndOverlayLikeRust mirrors
 // Rust #65808 ConsolidateProposedPlan: the completed plan replaces the streamed
 // entry at its original slot and the overlay regroups around it.
