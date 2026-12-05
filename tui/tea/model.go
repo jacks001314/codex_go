@@ -2628,13 +2628,8 @@ type Model struct {
 	// wait streak that owns the status row until output arrives (Rust #43921).
 	commandLifecycle chatwidget.CommandLifecycleState
 	mcpStartupActive bool
-	// startupWarnings coalesces the startup diagnostics into one history entry
-	// directly below the session splash (Rust StartupWarningsCell +
-	// App::merge_startup_warnings); startupWarningsIndex tracks that entry so
-	// later merges replace it in place, and startupWarningsComplete switches
-	// late warnings back to the normal warning path.
-	startupWarnings         historycell.StartupWarningsCell
-	startupWarningsIndex    int
+	// startupWarningsComplete switches late warnings from the coalesced
+	// startup entry (owned by ThreadView) back to the normal warning path.
 	startupWarningsComplete bool
 	sessionHeaderShown      bool
 	// sessionHeaderEnabled mirrors Options.ShowSessionHeader for sessions
@@ -2689,7 +2684,6 @@ type Model struct {
 	skillLoadWarningsComplete bool
 	initialMessages           <-chan bubbletea.Msg
 	notice                    string
-	retryMessageIndex         int
 	retryActivityMessage      string
 	retryActivityActive       bool
 	compactionActive          bool
@@ -4051,7 +4045,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		terminalSizeSettleDelay:      options.TerminalSizeSettleDelay,
 		terminalSizeRecorder:         options.OnTerminalSizeObservation,
 		Styles:                       applyThemeAccent(resolveStyles(options.TUIThemeStyles), options.TUITheme),
-		Transcript:                   newTranscriptComponent(),
+		Transcript:                   newThreadView(),
 		Composer:                     newComposerComponent(options.Placeholder),
 		StatusBar:                    newStatusBarComponent(),
 		legacyVimEscapeRecovery:      legacyVimEscapeRecoverySupported(),
@@ -4066,8 +4060,6 @@ func NewModel(state *codextui.State, options Options) *Model {
 		followControlRow:             -1,
 		mouseScroll:                  codextui.NewMouseScrollAccumulator(options.MouseScrollSpeed),
 		mouseScrollSpeed:             codextui.NormalizeMouseScrollSpeed(options.MouseScrollSpeed),
-		retryMessageIndex:            -1,
-		startupWarningsIndex:         -1,
 		skillLoadWarnings:            chatwidget.NewSkillLoadWarningState(),
 		composer:                     composer,
 		noAltScreen:                  options.NoAltScreen,
@@ -9530,28 +9522,6 @@ func (m *Model) applyAuthRecoveryMessage(msg AuthRecoveryMsg) {
 	m.addInfoHistoryMessage(msg.Message)
 }
 
-func (m *Model) addHistoryCell(cell historycell.HistoryCell) {
-	if m == nil || m.State == nil {
-		return
-	}
-	// Rust keeps startup diagnostics in one retained cell that only the footer,
-	// the warnings viewer, and Ctrl+T surface, so merge them instead of adding a
-	// live history row (Rust #46751).
-	if startup, ok := cell.(historycell.StartupWarningsCell); ok {
-		m.mergeStartupWarnings(startup)
-		return
-	}
-	if warning, ok := cell.(historycell.WarningCell); ok {
-		m.warningCells = append(m.warningCells, warning)
-	}
-	width := m.width
-	if width < 20 {
-		width = 20
-	}
-	m.State.AddHistoryMessage(historyMessageFromCell(cell, width))
-	m.renderStartupWarnings()
-}
-
 func (m *Model) shouldSubmitOnTab() bool {
 	if m == nil {
 		return false
@@ -9836,8 +9806,11 @@ func (m *Model) replaceApprovalActivity(state *toolCallDisplayState, message App
 		message.Decision,
 		historycell.ApprovalActorUser,
 	)
-	m.State.Messages[state.MessageIndex] = historyMessageFromCell(cell, m.transcriptWidth())
-	m.State.BumpMessagesRevision()
+	m.updateHistory(func(view *ThreadView, output *historyOutput) {
+		if view.replaceHistoryEntryAt(m.State, state.MessageIndex, historyMessageFromCell(cell, m.transcriptWidth())) {
+			output.overlayRefresh = true
+		}
+	})
 	state.Completed = true
 	if m.activeExecCellMessageIndex == state.MessageIndex {
 		m.flushActiveExecCell()
@@ -9914,8 +9887,11 @@ func (m *Model) normalizeDeniedApprovalActivity(state *toolCallDisplayState, mes
 		Source: execcell.ExecSourceAgent,
 	}
 	cell := execcell.NewExecCell(call, m.progressEffectsEnabled())
-	m.State.Messages[state.MessageIndex] = historyMessageFromCell(cell, m.transcriptWidth())
-	m.State.BumpMessagesRevision()
+	m.updateHistory(func(view *ThreadView, output *historyOutput) {
+		if view.replaceHistoryEntryAt(m.State, state.MessageIndex, historyMessageFromCell(cell, m.transcriptWidth())) {
+			output.overlayRefresh = true
+		}
+	})
 	m.refreshTranscript()
 }
 
@@ -10041,7 +10017,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		m.renderStartupWarnings()
 		m.resetReasoningSummaryHeader()
 		m.Transcript.lastTurnError = ""
-		m.retryMessageIndex = -1
+		m.Transcript.retryMessageIndex = -1
 		m.retryActivityActive = false
 		m.clearCompactionActivity()
 	case "turn.reconnecting":
@@ -11002,7 +10978,12 @@ func (m *Model) renderProposedPlanState(state *proposedPlanDisplayState) {
 		width = 20
 	}
 	cell := historycell.NewProposedPlanWithTheme(state.Text.String(), m.activeTUITheme(), m.sessionCWD)
-	state.MessageIndex = m.upsertHistoryMessage(state.MessageIndex, cell.DisplayLines(width), cell.RawLines())
+	// Rust #65808 ConsolidateProposedPlan replaces the streamed plan cells in
+	// the ThreadView and regroups the overlay at the same position.
+	m.updateHistory(func(view *ThreadView, output *historyOutput) {
+		state.MessageIndex = view.upsertHistoryMessage(m.State, state.MessageIndex, cell.DisplayLines(width), cell.RawLines())
+		output.overlayRefresh = true
+	})
 }
 
 func (m *Model) startOrUpdateToolCall(item *protocol.ThreadItem) {
@@ -12068,62 +12049,6 @@ func (m *Model) renderToolCallFailure(state *toolCallDisplayState, message strin
 	state.Completed = true
 }
 
-func (m *Model) upsertHistoryMessage(index int, displayLines []string, rawLines []string) int {
-	return m.upsertHistoryMessageWithTranscript(index, displayLines, rawLines, nil)
-}
-
-// upsertHistoryMessageWithTranscript records a history entry whose expanded
-// transcript differs from its raw output (an activity group with interleaved
-// reasoning, Rust #46565). An empty transcript falls back to the raw text.
-func (m *Model) upsertHistoryMessageWithTranscript(index int, displayLines []string, rawLines []string, transcriptLines []string, activityIDs ...[]string) int {
-	return m.upsertHistoryMessageWithActivity(index, displayLines, rawLines, transcriptLines, codextui.ActivityDisclosure{}, activityIDs...)
-}
-
-// upsertHistoryMessageWithActivity records an activity entry together with the
-// inline disclosure metadata its cell reports (Rust HistoryCell::activity_disclosure).
-func (m *Model) upsertHistoryMessageWithActivity(index int, displayLines []string, rawLines []string, transcriptLines []string, disclosure codextui.ActivityDisclosure, activityIDs ...[]string) int {
-	if m == nil || m.State == nil {
-		return -1
-	}
-	display := strings.TrimRight(strings.Join(displayLines, "\n"), "\r\n")
-	if strings.TrimSpace(display) == "" {
-		return index
-	}
-	raw := strings.TrimRight(strings.Join(rawLines, "\n"), "\r\n")
-	transcript := strings.TrimRight(strings.Join(transcriptLines, "\n"), "\r\n")
-	if strings.TrimSpace(transcript) == "" || transcript == raw {
-		transcript = ""
-	}
-	ids := normalizeActivityIDs(nil)
-	if len(activityIDs) > 0 {
-		ids = normalizeActivityIDs(activityIDs[0])
-	}
-	if len(ids) == 0 && index >= 0 && index < len(m.State.Messages) {
-		ids = append([]string(nil), m.State.Messages[index].ActivityIDs...)
-	}
-	message := codextui.Message{
-		Role:                    codextui.RoleHistory,
-		Text:                    display,
-		RawText:                 raw,
-		TranscriptText:          transcript,
-		ActivityIDs:             ids,
-		ActivityHiddenLines:     disclosure.HiddenLines,
-		ActivityGenericDetails:  disclosure.Generic,
-		ActivityDisclosureKnown: true,
-	}
-	if index >= 0 && index < len(m.State.Messages) {
-		message.ImagePath = m.State.Messages[index].ImagePath
-	}
-	if index >= 0 && index < len(m.State.Messages) && m.State.Messages[index].Role == codextui.RoleHistory {
-		m.State.Messages[index] = message
-		m.State.BumpMessagesRevision()
-		return index
-	}
-	m.State.Messages = append(m.State.Messages, message)
-	m.State.BumpMessagesRevision()
-	return len(m.State.Messages) - 1
-}
-
 func normalizeActivityIDs(ids []string) []string {
 	if len(ids) == 0 {
 		return nil
@@ -12141,21 +12066,6 @@ func normalizeActivityIDs(ids []string) []string {
 	return out
 }
 
-// mergeStartupWarnings mirrors Rust's App::merge_startup_warnings: the incoming
-// diagnostics are coalesced into the single retained startup-warnings entry,
-// and repeated messages are not double-counted.
-func (m *Model) mergeStartupWarnings(incoming historycell.StartupWarningsCell) {
-	if m == nil || m.State == nil {
-		return
-	}
-	merged := m.startupWarnings.Merge(incoming)
-	if len(merged.Messages) == 0 {
-		return
-	}
-	m.startupWarnings = merged
-	m.renderStartupWarnings()
-}
-
 // openTranscriptHint reports the resolved `open_transcript` shortcut label for
 // the hidden-output disclosure hints, or "" when the action is unbound
 // (Rust #48761 `primary_hint(KeymapContext::Global, "open_transcript")`).
@@ -12168,82 +12078,6 @@ func (m *Model) openTranscriptHint() string {
 		return ""
 	}
 	return displayKeyBinding(bindings[0])
-}
-
-// renderStartupWarnings keeps the retained diagnostics in the transcript without
-// a live row (Rust #46751: StartupWarningsCell::display_lines is empty). The
-// footer counts them, f2 opens the viewer, and Ctrl+T renders transcript_lines,
-// so the entry carries only transcript and raw text.
-func (m *Model) renderStartupWarnings() {
-	if m == nil || m.State == nil || len(m.startupWarnings.Messages) == 0 {
-		return
-	}
-	width := m.width
-	if width < 20 {
-		width = 20
-	}
-	transcript := strings.TrimRight(strings.Join(m.startupWarnings.TranscriptLines(width), "\n"), "\r\n")
-	if strings.TrimSpace(transcript) == "" {
-		return
-	}
-	message := codextui.Message{
-		Role:           codextui.RoleHistory,
-		TranscriptText: transcript,
-		RawText:        strings.TrimRight(strings.Join(m.startupWarnings.RawLines(), "\n"), "\r\n"),
-	}
-	if m.startupWarningsIndex >= 0 && m.startupWarningsIndex < len(m.State.Messages) {
-		m.State.Messages[m.startupWarningsIndex] = message
-		m.State.BumpMessagesRevision()
-		m.refreshTranscript()
-		return
-	}
-	index := 0
-	if m.sessionHeaderShown && len(m.State.Messages) > 0 {
-		index = 1
-	}
-	m.startupWarningsIndex = m.insertHistoryEntryAt(index, message)
-	m.refreshTranscript()
-}
-
-// insertHistoryMessageAt splices a rendered history entry at index so the
-// startup notices can sit directly below the session splash, keeping the tracked
-// retry activity index valid.
-func (m *Model) insertHistoryMessageAt(index int, displayLines []string, rawLines []string) int {
-	display := strings.TrimRight(strings.Join(displayLines, "\n"), "\r\n")
-	if strings.TrimSpace(display) == "" {
-		return -1
-	}
-	raw := strings.TrimRight(strings.Join(rawLines, "\n"), "\r\n")
-	return m.insertHistoryEntryAt(index, codextui.Message{Role: codextui.RoleHistory, Text: display, RawText: raw})
-}
-
-// insertHistoryEntryAt splices a prepared history entry at index. An entry with
-// no display text stays out of the live transcript while Ctrl+T still renders
-// its TranscriptText (Rust's transcript-only history cells).
-func (m *Model) insertHistoryEntryAt(index int, message codextui.Message) int {
-	if m == nil || m.State == nil {
-		return -1
-	}
-	if index < 0 {
-		index = 0
-	}
-	if index > len(m.State.Messages) {
-		index = len(m.State.Messages)
-	}
-	if message.Role == "" {
-		message.Role = codextui.RoleHistory
-	}
-	message.Text = strings.TrimRight(message.Text, "\r\n")
-	message.RawText = strings.TrimRight(message.RawText, "\r\n")
-	message.TranscriptText = strings.TrimRight(message.TranscriptText, "\r\n")
-	m.State.Messages = append(m.State.Messages, codextui.Message{})
-	copy(m.State.Messages[index+1:], m.State.Messages[index:])
-	m.State.Messages[index] = message
-	if m.retryMessageIndex >= index {
-		m.retryMessageIndex++
-	}
-	m.State.BumpMessagesRevision()
-	return index
 }
 
 func (m *Model) toolCallStateForItem(item *protocol.ThreadItem, create bool) *toolCallDisplayState {
@@ -12929,21 +12763,6 @@ func (m *Model) startupSessionTooltip() string {
 	return ""
 }
 
-func (m *Model) applyHistoryCell(cell historycell.HistoryCell) {
-	if m == nil || cell == nil {
-		return
-	}
-	if !historycell.IsStartupCell(cell) {
-		m.dismissWelcomeBlossom()
-	}
-	width := m.width
-	if width < 20 {
-		width = 20
-	}
-	m.State.AddHistoryMessage(historyMessageFromCell(cell, width))
-	m.refreshTranscript()
-}
-
 // historyMessageFromCell carries the optional transcript metadata a history
 // cell exposes (activity disclosure identities and a local preview artifact).
 func historyMessageFromCell(cell historycell.HistoryCell, width int) codextui.Message {
@@ -12998,9 +12817,10 @@ func (m *Model) applyWarningMessage(message string) {
 	}
 	cell := historycell.NewWarningEvent(message)
 	m.warningCells = append(m.warningCells, cell)
-	m.State.AddHistoryLines(cell.DisplayLines(width), cell.RawLines())
+	// Warning rows are ordinary history cells; inserting through the focused
+	// view keeps an open transcript overlay in step (Rust #65808).
+	m.insertHistoryCell(cell)
 	m.notice = message
-	m.refreshTranscript()
 }
 
 // reconnectActivityText appends the elapsed timer to a running reconnect
@@ -13046,7 +12866,7 @@ func (m *Model) renderRetryActivity() {
 		width = 20
 	}
 	cell := historycell.NewInfoEvent(message, "")
-	m.retryMessageIndex = m.upsertHistoryMessage(m.retryMessageIndex, cell.DisplayLines(width), cell.RawLines())
+	m.Transcript.retryMessageIndex = m.upsertHistoryMessage(m.Transcript.retryMessageIndex, cell.DisplayLines(width), cell.RawLines())
 	m.refreshTranscript()
 }
 
@@ -13056,13 +12876,12 @@ func (m *Model) dropRetryActivityRow() {
 	if m == nil {
 		return
 	}
-	if m.State == nil || m.retryMessageIndex < 0 || m.retryMessageIndex >= len(m.State.Messages) {
-		m.retryMessageIndex = -1
+	if m.State == nil || m.Transcript.retryMessageIndex < 0 || m.Transcript.retryMessageIndex >= len(m.State.Messages) {
+		m.Transcript.retryMessageIndex = -1
 		return
 	}
-	m.State.Messages = append(m.State.Messages[:m.retryMessageIndex], m.State.Messages[m.retryMessageIndex+1:]...)
-	m.State.BumpMessagesRevision()
-	m.retryMessageIndex = -1
+	m.removeHistoryEntryAt(m.Transcript.retryMessageIndex)
+	m.Transcript.retryMessageIndex = -1
 	m.refreshTranscript()
 }
 
@@ -13072,11 +12891,10 @@ func (m *Model) clearRetryActivity() {
 	}
 	m.retryActivityActive = false
 	m.retryActivityMessage = ""
-	if m.State != nil && m.retryMessageIndex >= 0 && m.retryMessageIndex < len(m.State.Messages) {
-		m.State.Messages = append(m.State.Messages[:m.retryMessageIndex], m.State.Messages[m.retryMessageIndex+1:]...)
-		m.State.BumpMessagesRevision()
+	if m.State != nil && m.Transcript.retryMessageIndex >= 0 && m.Transcript.retryMessageIndex < len(m.State.Messages) {
+		m.removeHistoryEntryAt(m.Transcript.retryMessageIndex)
 	}
-	m.retryMessageIndex = -1
+	m.Transcript.retryMessageIndex = -1
 	// A retry/reconnect status is transient and must not hide an in-flight
 	// compaction: restore the compaction row once the transient status ends
 	// (Rust #42319 status_controls precedence).
@@ -15614,7 +15432,10 @@ func (m *Model) mergeAssistantFinal(text string) {
 	// Rust streaming.rs keeps the row hidden after a final answer completes;
 	// the next tool or commentary restores it.
 	m.hideStatusIndicator()
-	m.Transcript.mergeAssistantFinal(m.State, text, m.width)
+	m.updateHistory(func(view *ThreadView, output *historyOutput) {
+		view.mergeAssistantFinal(m.State, text, m.width)
+		output.overlayRefresh = true
+	})
 	m.flushDeferredSubAgentActivity()
 }
 
@@ -15624,7 +15445,12 @@ func (m *Model) mergeAssistantFinalForItem(itemID string, text string) {
 	}
 	m.markSafetyBufferingAgentMessageStarted()
 	m.hideStatusIndicator()
-	m.Transcript.mergeAssistantFinalForItem(m.State, itemID, text, m.width)
+	// Rust #65808 CorrectFlushedAgentMessage replaces the reply at its retained
+	// position inside the ThreadView, keeping the overlay in step with the fix.
+	m.updateHistory(func(view *ThreadView, output *historyOutput) {
+		view.mergeAssistantFinalForItem(m.State, itemID, text, m.width)
+		output.overlayRefresh = true
+	})
 	m.flushDeferredSubAgentActivity()
 }
 

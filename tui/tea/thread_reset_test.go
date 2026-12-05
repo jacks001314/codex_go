@@ -23,7 +23,7 @@ func seedThreadScopedState(model *Model) {
 	model.Transcript.needsFinalMessageSeparator = true
 	model.Transcript.activeAssistantDeltaItemID = "delta-1"
 	model.renderedFileChanges["call-1"] = true
-	model.retryMessageIndex = 3
+	model.Transcript.retryMessageIndex = 3
 	model.retryActivityActive = true
 	model.retryActivityMessage = "retrying"
 	model.compactionActive = true
@@ -57,8 +57,8 @@ func assertThreadScopedStateCleared(t *testing.T, model *Model) {
 	if len(model.renderedFileChanges) != 0 {
 		t.Fatalf("renderedFileChanges = %#v, want cleared", model.renderedFileChanges)
 	}
-	if model.retryMessageIndex != -1 || model.retryActivityActive || model.retryActivityMessage != "" {
-		t.Fatalf("retry state = (%d, %v, %q)", model.retryMessageIndex, model.retryActivityActive, model.retryActivityMessage)
+	if model.Transcript.retryMessageIndex != -1 || model.retryActivityActive || model.retryActivityMessage != "" {
+		t.Fatalf("retry state = (%d, %v, %q)", model.Transcript.retryMessageIndex, model.retryActivityActive, model.retryActivityMessage)
 	}
 	if model.compactionActive || model.compactionID != "" {
 		t.Fatalf("compaction state = (%v, %q)", model.compactionActive, model.compactionID)

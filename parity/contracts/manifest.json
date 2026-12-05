@@ -3903,6 +3903,30 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestManagedModelProviderAllowlistParsingAndValidationLikeRust;TestManagedModelProviderAllowlistReplacesLocalRoutesLikeRust;TestManagedModelProviderAllowlistConfigReadAndWritesLikeRust;TestManagedModelProviderAllowlistJSONPreservesExplicitEmptyLikeRust;TestManagedProviderChatGPTRouteDetectionLikeRust;TestGatewayEnrollmentAllowsManagedCloudProvidersLikeRust;TestGatewayEnrollmentRejectsCloudGatewayDefinitionLikeRust;TestModelProviderListHonorsManagedAllowlistLikeRust;TestModelProviderListHonorsExplicitEmptyAllowlistLikeRust;TestThreadStartRejectsProviderOutsideManagedAllowlistLikeRust;TestRetainedModelProviderRejectedAfterAllowlistRevocationLikeRust;TestManagedOpenAIRouteRejectsRetainedLocalRedirectsLikeRust"
+  },
+  {
+   "id": "thread-view-history-edits",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/view_history.rs",
+    "tui/src/app/history_ui.rs",
+    "tui/src/app/startup_warnings.rs",
+    "tui/src/app/agent_message_consolidation.rs",
+    "tui/src/app/activity_groups.rs",
+    "tui/src/app/resize_reflow.rs",
+    "tui/src/app/history_pagination.rs",
+    "tui/src/app/native_history.rs"
+   ],
+   "goPaths": [
+    "tui/tea/view_history.go",
+    "tui/tea/transcript.go",
+    "tui/tea/model.go",
+    "tui/tea/thread_view_history_like_rust_test.go"
+   ],
+   "phase": "P2",
+   "status": "complete",
+   "verifier": "TestThreadViewInsertHistoryCellUpdatesOverlayLikeRust;TestThreadViewApplyHistoryCellMergesStartupWarningsLikeRust;TestThreadViewStartupWarningsMergeRefreshesRetainedCellAndOverlayLikeRust;TestThreadViewProposedPlanCompletionReplacesEntryAndOverlayLikeRust;TestThreadViewCorrectedFlushedReplyKeepsPositionAndRefreshesOverlayLikeRust;TestThreadViewConsolidateAgentMessageReplacesStreamAndOverlayLikeRust;TestThreadViewBackgroundCommandCompletionRefreshesOverlayLikeRust;TestThreadViewActivityGroupUpsertRefreshesOverlayLikeRust"
   }
+
  ]
 }

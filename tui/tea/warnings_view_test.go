@@ -142,7 +142,7 @@ func TestWarningsViewerOpensNavigatesAndDismissesLikeRust(t *testing.T) {
 	if got := strings.TrimSpace(model.composer.Value()); got != "draft" {
 		t.Fatalf("composer draft = %q, want it untouched", got)
 	}
-	if got := model.warningDisplay.VisibleEntries([]historycell.WarningCell{model.startupWarnings}); len(got) != 0 {
+	if got := model.warningDisplay.VisibleEntries([]historycell.WarningCell{model.Transcript.startupWarnings}); len(got) != 0 {
 		t.Fatalf("drawn warnings still visible after close: %#v", got)
 	}
 }
@@ -177,7 +177,7 @@ func TestWarningsViewerKeepAndCopyLikeRust(t *testing.T) {
 	// The kept first page survives the close; the unvisited page is neither
 	// dismissed nor kept.
 	model.Update(keymsg.KeyMsg{Type: keymsg.KeyEsc})
-	visible := model.warningDisplay.VisibleEntries([]historycell.WarningCell{model.startupWarnings})
+	visible := model.warningDisplay.VisibleEntries([]historycell.WarningCell{model.Transcript.startupWarnings})
 	if len(visible) != 2 {
 		t.Fatalf("visible warnings after keep = %#v, want both", visible)
 	}

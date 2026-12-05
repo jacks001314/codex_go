@@ -15,15 +15,25 @@ import (
 	historycell "codex_go/tui/history_cell"
 )
 
-// TranscriptComponent manages the chat message display area: the viewport,
-// transcript overlay, tool call tracking, and message/cell manipulation.
-// It is embedded in Model for method promotion during the transition period.
-type TranscriptComponent struct {
+// ThreadView owns the focused conversation's retained transcript edits: the
+// cells inserted into history, streamed replies/plans consolidated into it,
+// and the view state (overlay, tool calls, completion order) that must stay in
+// step with those cells (Rust #65808 app/view_history.rs). Model keeps
+// terminal output, frame scheduling, and the overlay/backtrack surfaces.
+type ThreadView struct {
 	viewport          viewport.Model
 	activityFollow    bool
 	overlay           *chatwidget.TranscriptOverlay
 	overlayAltScreen  bool
 	overlayTranscript bool
+
+	// Retained-history state owned by the focused conversation view
+	// (Rust #65808 ThreadView keeps its own transcript cells). Go keeps the
+	// rendered messages on State, but the positions of the view's synthetic
+	// rows live here so history edits can keep them valid.
+	startupWarnings      historycell.StartupWarningsCell
+	startupWarningsIndex int
+	retryMessageIndex    int
 
 	// Tool call display state
 	toolCalls          map[string]*toolCallDisplayState
@@ -54,6 +64,10 @@ type TranscriptComponent struct {
 	lastCompletedResponseOrder int
 }
 
+// TranscriptComponent is the historical transition-period name for ThreadView;
+// it remains as an alias while existing call sites migrate.
+type TranscriptComponent = ThreadView
+
 // replayedCloudItem is one Cloud assistant item's completion state and
 // observation order within its turn.
 type replayedCloudItem struct {
@@ -61,8 +75,8 @@ type replayedCloudItem struct {
 	order    int
 }
 
-// newTranscriptComponent initializes the transcript sub-component.
-func newTranscriptComponent() TranscriptComponent {
+// newThreadView initializes the focused conversation view.
+func newThreadView() ThreadView {
 	vp := viewport.New(viewport.WithWidth(defaultWidth), viewport.WithHeight(defaultHeight-defaultComposerHeight-2))
 	// Rust #50209: wheel scrolling is owned by the model's configurable
 	// `tui.mouse_scroll_speed` path (see tea/mouse_scroll.go); this
@@ -70,19 +84,21 @@ func newTranscriptComponent() TranscriptComponent {
 	// viewport default.
 	vp.MouseWheelEnabled = true
 	vp.MouseWheelDelta = 3
-	return TranscriptComponent{
-		viewport:           vp,
-		activityFollow:     true,
-		toolCalls:          make(map[string]*toolCallDisplayState),
-		mcpToolCalls:       make(map[string]*mcpToolCallDisplayState),
-		startedThreadIDs:   make(map[string]bool),
-		completedThreadIDs: make(map[string]bool),
+	return ThreadView{
+		viewport:             vp,
+		activityFollow:       true,
+		startupWarningsIndex: -1,
+		retryMessageIndex:    -1,
+		toolCalls:            make(map[string]*toolCallDisplayState),
+		mcpToolCalls:         make(map[string]*mcpToolCallDisplayState),
+		startedThreadIDs:     make(map[string]bool),
+		completedThreadIDs:   make(map[string]bool),
 	}
 }
 
 // refreshTranscript updates the viewport content from State messages.
 // Called from Model.View() before rendering.
-func (t *TranscriptComponent) refreshTranscript(state *codextui.State, width int, showChrome bool) {
+func (t *ThreadView) refreshTranscript(state *codextui.State, width int, showChrome bool) {
 	if state == nil {
 		return
 	}
@@ -118,7 +134,7 @@ func (t *TranscriptComponent) refreshTranscript(state *codextui.State, width int
 }
 
 // markThreadStarted records a thread ID as having an active turn in progress.
-func (t *TranscriptComponent) markThreadStarted(threadID string) {
+func (t *ThreadView) markThreadStarted(threadID string) {
 	if t == nil {
 		return
 	}
@@ -130,7 +146,7 @@ func (t *TranscriptComponent) markThreadStarted(threadID string) {
 }
 
 // markThreadCompleted records a thread ID as finished.
-func (t *TranscriptComponent) markThreadCompleted(threadID string) {
+func (t *ThreadView) markThreadCompleted(threadID string) {
 	if t == nil {
 		return
 	}
@@ -142,7 +158,7 @@ func (t *TranscriptComponent) markThreadCompleted(threadID string) {
 }
 
 // clearCurrentThreadAfterFailure cleans up thread tracking after a fatal error.
-func (t *TranscriptComponent) clearCurrentThreadAfterFailure(state *codextui.State, message string) {
+func (t *ThreadView) clearCurrentThreadAfterFailure(state *codextui.State, message string) {
 	if t == nil || state == nil {
 		return
 	}
@@ -159,7 +175,7 @@ func (t *TranscriptComponent) clearCurrentThreadAfterFailure(state *codextui.Sta
 }
 
 // addHistoryCell appends a history cell and updates the State messages.
-func (t *TranscriptComponent) addHistoryCell(state *codextui.State, cell historycell.HistoryCell, hasMCPStartupOverlay bool) {
+func (t *ThreadView) addHistoryCell(state *codextui.State, cell historycell.HistoryCell, hasMCPStartupOverlay bool) {
 	if state == nil || t == nil {
 		return
 	}
@@ -172,12 +188,12 @@ func (t *TranscriptComponent) addHistoryCell(state *codextui.State, cell history
 	t.updateViewportFromState(state)
 }
 
-func (t *TranscriptComponent) updateViewportFromState(state *codextui.State) {
+func (t *ThreadView) updateViewportFromState(state *codextui.State) {
 	t.refreshTranscript(state, t.viewport.Width(), true)
 }
 
 // Viewport returns the underlying viewport model for Bubble Tea Update delegation.
-func (t *TranscriptComponent) Viewport() *viewport.Model {
+func (t *ThreadView) Viewport() *viewport.Model {
 	if t == nil {
 		return nil
 	}
@@ -185,7 +201,7 @@ func (t *TranscriptComponent) Viewport() *viewport.Model {
 }
 
 // Overlay returns the active transcript overlay, if any.
-func (t *TranscriptComponent) Overlay() *chatwidget.TranscriptOverlay {
+func (t *ThreadView) Overlay() *chatwidget.TranscriptOverlay {
 	if t == nil {
 		return nil
 	}
@@ -193,14 +209,14 @@ func (t *TranscriptComponent) Overlay() *chatwidget.TranscriptOverlay {
 }
 
 // SetOverlay sets the transcript overlay.
-func (t *TranscriptComponent) SetOverlay(o *chatwidget.TranscriptOverlay) {
+func (t *ThreadView) SetOverlay(o *chatwidget.TranscriptOverlay) {
 	if t != nil {
 		t.overlay = o
 	}
 }
 
 // IsActivityFollow returns whether the viewport auto-scrolls.
-func (t *TranscriptComponent) IsActivityFollow() bool {
+func (t *ThreadView) IsActivityFollow() bool {
 	if t == nil {
 		return false
 	}
@@ -208,7 +224,7 @@ func (t *TranscriptComponent) IsActivityFollow() bool {
 }
 
 // ToolCallsStarted returns the count of active tool calls.
-func (t *TranscriptComponent) ToolCallsStarted() int {
+func (t *ThreadView) ToolCallsStarted() int {
 	if t == nil {
 		return 0
 	}
@@ -216,7 +232,7 @@ func (t *TranscriptComponent) ToolCallsStarted() int {
 }
 
 // addErrorHistoryMessage adds an error message to the history.
-func (t *TranscriptComponent) addErrorHistoryMessage(state *codextui.State, message string, width int) {
+func (t *ThreadView) addErrorHistoryMessage(state *codextui.State, message string, width int) {
 	if t == nil || state == nil {
 		return
 	}
@@ -225,7 +241,7 @@ func (t *TranscriptComponent) addErrorHistoryMessage(state *codextui.State, mess
 }
 
 // addTurnErrorHistoryMessage adds a turn error message, deduplicating against lastTurnError.
-func (t *TranscriptComponent) addTurnErrorHistoryMessage(state *codextui.State, message string, width int) {
+func (t *ThreadView) addTurnErrorHistoryMessage(state *codextui.State, message string, width int) {
 	if t == nil || state == nil {
 		return
 	}
@@ -238,7 +254,7 @@ func (t *TranscriptComponent) addTurnErrorHistoryMessage(state *codextui.State, 
 }
 
 // addInfoHistoryMessage adds an info message to the history.
-func (t *TranscriptComponent) addInfoHistoryMessage(state *codextui.State, message string, width int) {
+func (t *ThreadView) addInfoHistoryMessage(state *codextui.State, message string, width int) {
 	if t == nil || state == nil {
 		return
 	}
@@ -250,7 +266,7 @@ func (t *TranscriptComponent) addInfoHistoryMessage(state *codextui.State, messa
 }
 
 // addHistoryCellWithWidth adds a history cell with explicit width (used by migrated methods).
-func (t *TranscriptComponent) addHistoryCellWithWidth(state *codextui.State, cell historycell.HistoryCell, width int) {
+func (t *ThreadView) addHistoryCellWithWidth(state *codextui.State, cell historycell.HistoryCell, width int) {
 	if t == nil || state == nil {
 		return
 	}
@@ -261,7 +277,7 @@ func (t *TranscriptComponent) addHistoryCellWithWidth(state *codextui.State, cel
 }
 
 // appendAssistantDelta appends streaming delta text to the assistant message.
-func (t *TranscriptComponent) appendAssistantDelta(state *codextui.State, itemID string, delta string, width int) {
+func (t *ThreadView) appendAssistantDelta(state *codextui.State, itemID string, delta string, width int) {
 	if t == nil || state == nil || delta == "" {
 		return
 	}
@@ -289,7 +305,7 @@ func (t *TranscriptComponent) appendAssistantDelta(state *codextui.State, itemID
 }
 
 // mergeAssistantFinal merges the final assistant message text.
-func (t *TranscriptComponent) mergeAssistantFinal(state *codextui.State, text string, width int) {
+func (t *ThreadView) mergeAssistantFinal(state *codextui.State, text string, width int) {
 	if t == nil || state == nil {
 		return
 	}
@@ -301,7 +317,7 @@ func (t *TranscriptComponent) mergeAssistantFinal(state *codextui.State, text st
 // tool boundary. The completed item is authoritative, while intervening tool
 // cells keep their order and later fragments of the same item are discarded
 // (Rust #59700 CorrectFlushedAgentMessage).
-func (t *TranscriptComponent) mergeAssistantFinalForItem(state *codextui.State, itemID string, text string, width int) {
+func (t *ThreadView) mergeAssistantFinalForItem(state *codextui.State, itemID string, text string, width int) {
 	if t == nil || state == nil {
 		return
 	}
@@ -334,7 +350,7 @@ func (t *TranscriptComponent) mergeAssistantFinalForItem(state *codextui.State, 
 
 // noteReplayedCloudItem records one Cloud assistant item. Older history pages
 // receive negative positions so they stay older than anything observed live.
-func (t *TranscriptComponent) noteReplayedCloudItem(turnID string, itemID string, finished bool, older bool) bool {
+func (t *ThreadView) noteReplayedCloudItem(turnID string, itemID string, finished bool, older bool) bool {
 	if t == nil {
 		return false
 	}
@@ -369,7 +385,7 @@ func (t *TranscriptComponent) noteReplayedCloudItem(turnID string, itemID string
 // NoteReplayedAssistantMessages records assistant items projected from thread
 // history so a late live completion keeps the replay position for copy ordering
 // (Rust #62403). A message with visible text counts as finished.
-func (t *TranscriptComponent) NoteReplayedAssistantMessages(messages []codextui.Message) {
+func (t *ThreadView) NoteReplayedAssistantMessages(messages []codextui.Message) {
 	if t == nil {
 		return
 	}
@@ -388,7 +404,7 @@ func (t *TranscriptComponent) NoteReplayedAssistantMessages(messages []codextui.
 // NoteOlderAssistantMessages records replies spliced in from an older history
 // page. They take negative positions, so they always sort before anything the
 // view observed live (Rust #62403 older_response_order).
-func (t *TranscriptComponent) NoteOlderAssistantMessages(messages []codextui.Message) {
+func (t *ThreadView) NoteOlderAssistantMessages(messages []codextui.Message) {
 	if t == nil {
 		return
 	}
@@ -406,7 +422,7 @@ func (t *TranscriptComponent) NoteOlderAssistantMessages(messages []codextui.Mes
 
 // ReplayedCloudItemFinished mirrors Rust has_replayed_cloud_text: only an item
 // recorded as finished may suppress its live completion.
-func (t *TranscriptComponent) ReplayedCloudItemFinished(turnID string, itemID string) bool {
+func (t *ThreadView) ReplayedCloudItemFinished(turnID string, itemID string) bool {
 	if t == nil {
 		return false
 	}
@@ -417,7 +433,7 @@ func (t *TranscriptComponent) ReplayedCloudItemFinished(turnID string, itemID st
 
 // noteCompletedReply orders a completed reply and keeps the highest-order text
 // as the latest copyable response.
-func (t *TranscriptComponent) noteCompletedReply(itemID string, text string) {
+func (t *ThreadView) noteCompletedReply(itemID string, text string) {
 	if t == nil {
 		return
 	}
@@ -455,14 +471,14 @@ func (t *TranscriptComponent) noteCompletedReply(itemID string, text string) {
 // LatestCompletedResponse returns the highest-order completed reply text
 // (Rust #62403's copy-order bookkeeping), so a late completion of an older
 // reply never replaces a newer copy source.
-func (t *TranscriptComponent) LatestCompletedResponse() string {
+func (t *ThreadView) LatestCompletedResponse() string {
 	if t == nil {
 		return ""
 	}
 	return t.lastCompletedResponse
 }
 
-func (t *TranscriptComponent) replaceAssistantMessageForItem(state *codextui.State, itemID string, text string, phase string) bool {
+func (t *ThreadView) replaceAssistantMessageForItem(state *codextui.State, itemID string, text string, phase string) bool {
 	if t == nil || state == nil {
 		return false
 	}
@@ -536,7 +552,7 @@ func (t *TranscriptComponent) replaceAssistantMessageForItem(state *codextui.Sta
 // completeAssistantCommentary fixes the streamed preamble in transcript history
 // before a tool cell is inserted. Rust treats commentary as a completed
 // mid-turn message rather than leaving it as the active final-answer stream.
-func (t *TranscriptComponent) completeAssistantCommentary(state *codextui.State, itemID string, text string, width int) {
+func (t *ThreadView) completeAssistantCommentary(state *codextui.State, itemID string, text string, width int) {
 	if t == nil || state == nil || strings.TrimSpace(text) == "" {
 		return
 	}
@@ -553,7 +569,7 @@ func (t *TranscriptComponent) completeAssistantCommentary(state *codextui.State,
 // at the tool boundary. The text is already present in State.Messages; only
 // the streaming identity must be reset so later final-answer deltas cannot
 // merge back into or replace the preamble.
-func (t *TranscriptComponent) finishAssistantPreambleBeforeTool(state *codextui.State) {
+func (t *ThreadView) finishAssistantPreambleBeforeTool(state *codextui.State) {
 	if t == nil {
 		return
 	}
@@ -578,7 +594,7 @@ func (t *TranscriptComponent) finishAssistantPreambleBeforeTool(state *codextui.
 // finishAssistantStream closes the live reply identity at a terminal turn
 // boundary. Final item completion can arrive before turn completion, so it
 // must keep the identity until the turn itself settles.
-func (t *TranscriptComponent) finishAssistantStream() {
+func (t *ThreadView) finishAssistantStream() {
 	if t == nil {
 		return
 	}
@@ -596,7 +612,7 @@ func interruptedAgentMessageKey(turnID string, itemID string) string {
 }
 
 // insertFinalMessageSeparatorIfNeeded inserts a separator between tool calls and assistant message.
-func (t *TranscriptComponent) insertFinalMessageSeparatorIfNeeded(state *codextui.State, width int, turnID string) {
+func (t *ThreadView) insertFinalMessageSeparatorIfNeeded(state *codextui.State, width int, turnID string) {
 	if t == nil || state == nil || !t.needsFinalMessageSeparator {
 		return
 	}
@@ -623,7 +639,7 @@ func (t *TranscriptComponent) insertFinalMessageSeparatorIfNeeded(state *codextu
 // completion falls back to the local clock when no saved timestamp exists.
 // elapsedSeconds comes from the protocol turn duration and is only shown when
 // it exceeds sixty seconds.
-func (t *TranscriptComponent) appendCompletionFooter(state *codextui.State, width int, elapsedSeconds *int64, completedAt time.Time, turnID string) {
+func (t *ThreadView) appendCompletionFooter(state *codextui.State, width int, elapsedSeconds *int64, completedAt time.Time, turnID string) {
 	if t == nil || state == nil {
 		return
 	}

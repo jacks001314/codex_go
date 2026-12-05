@@ -2592,7 +2592,7 @@ func TestModelMCPStartupFailureWarningsMatchRust(t *testing.T) {
 	if strings.Contains(view, "alpha handshake failed") {
 		t.Fatalf("individual startup diagnostics belong in the transcript:\n%s", view)
 	}
-	if raw := model.State.Messages[model.startupWarningsIndex].RawText; !strings.Contains(raw, "alpha handshake failed") {
+	if raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText; !strings.Contains(raw, "alpha handshake failed") {
 		t.Fatalf("transcript details = %q, want the MCP error", raw)
 	}
 	view = utils.StripANSI(model.viewString())
@@ -2602,7 +2602,7 @@ func TestModelMCPStartupFailureWarningsMatchRust(t *testing.T) {
 	if got := model.warningDisplay.WarningCount(); got != 1 {
 		t.Fatalf("footer warning count after settle = %d, want 1", got)
 	}
-	if raw := model.State.Messages[model.startupWarningsIndex].RawText; !strings.Contains(raw, "MCP startup incomplete (failed: alpha)") {
+	if raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText; !strings.Contains(raw, "MCP startup incomplete (failed: alpha)") {
 		t.Fatalf("transcript details after lag = %q", raw)
 	}
 }
@@ -2629,7 +2629,7 @@ func TestModelStartupWarningsWaitForSplashLikeRust(t *testing.T) {
 	if got := model.warningDisplay.WarningCount(); got != 1 {
 		t.Fatalf("footer warning count = %d, want 1", got)
 	}
-	if raw := model.State.Messages[model.startupWarningsIndex].RawText; !strings.Contains(raw, "MCP alpha failed to start.") {
+	if raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText; !strings.Contains(raw, "MCP alpha failed to start.") {
 		t.Fatalf("transcript details = %q", raw)
 	}
 }
@@ -2660,7 +2660,7 @@ func TestModelStartupWarningsSignInSubsetAndHintLikeRust(t *testing.T) {
 	if got := model.warningDisplay.WarningCount(); got != 4 {
 		t.Fatalf("footer warning count = %d, want 4", got)
 	}
-	raw := model.State.Messages[model.startupWarningsIndex].RawText
+	raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText
 	for _, detail := range []string{"Skill manifest is invalid.", "MCP alpha: connection unavailable", "MCP gamma: connection unavailable"} {
 		if !strings.Contains(raw, detail) {
 			t.Fatalf("transcript details %q missing %q", raw, detail)
@@ -2688,10 +2688,10 @@ func TestModelLateMCPDiagnosticsRetainStartupWarningsLikeRust(t *testing.T) {
 	if strings.Contains(view, "alpha handshake failed") {
 		t.Fatalf("late MCP diagnostic should not add a warning row:\n%s", view)
 	}
-	if model.startupWarningsIndex < 0 || model.startupWarningsIndex >= len(model.State.Messages) {
+	if model.Transcript.startupWarningsIndex < 0 || model.Transcript.startupWarningsIndex >= len(model.State.Messages) {
 		t.Fatalf("late MCP diagnostic has no retained transcript entry: %#v", model.State.Messages)
 	}
-	if raw := model.State.Messages[model.startupWarningsIndex].RawText; !strings.Contains(raw, "alpha handshake failed") {
+	if raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText; !strings.Contains(raw, "alpha handshake failed") {
 		t.Fatalf("late MCP diagnostic details = %q", raw)
 	}
 }
@@ -2730,7 +2730,7 @@ func TestModelReportedOnlyMCPStartupMatchesRust(t *testing.T) {
 	if model.mcpStartupActive {
 		t.Fatal("idle terminal failure opened a startup round")
 	}
-	raw := model.State.Messages[model.startupWarningsIndex].RawText
+	raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText
 	if !strings.Contains(raw, "Session expired") || !strings.Contains(raw, "MCP startup incomplete (failed: deferred)") {
 		t.Fatalf("idle failure diagnostics = %q", raw)
 	}
@@ -2751,7 +2751,7 @@ func TestModelReportedOnlyMCPStartupMatchesRust(t *testing.T) {
 	if model.mcpStartupActive {
 		t.Fatal("observed round stayed active after its only server finished")
 	}
-	if raw := model.State.Messages[model.startupWarningsIndex].RawText; !strings.Contains(raw, "MCP startup incomplete (failed: deferred)") {
+	if raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText; !strings.Contains(raw, "MCP startup incomplete (failed: deferred)") {
 		t.Fatalf("retry summary missing from retained warnings: %q", raw)
 	}
 }
@@ -2794,7 +2794,7 @@ func TestModelStartupSkillLoadWarningsLikeRust(t *testing.T) {
 	if strings.Contains(view, "Skipped loading") {
 		t.Fatalf("the summary line should be dropped for skill diagnostics:\n%s", view)
 	}
-	raw := model.State.Messages[model.startupWarningsIndex].RawText
+	raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText
 	if !strings.Contains(raw, "invalid description") {
 		t.Fatalf("transcript details = %q", raw)
 	}
@@ -9449,7 +9449,7 @@ func TestModelStartupConfigWarningsLikeRust(t *testing.T) {
 	if got := model.warningDisplay.WarningCount(); got != 1 {
 		t.Fatalf("footer warning count = %d, want 1", got)
 	}
-	transcript := model.State.Messages[model.startupWarningsIndex].TranscriptText
+	transcript := model.State.Messages[model.Transcript.startupWarningsIndex].TranscriptText
 	if !strings.Contains(transcript, "Configured value for `approval_policy`") {
 		t.Fatalf("transcript details = %q", transcript)
 	}
@@ -9468,7 +9468,7 @@ func TestModelStartupConfigWarningsLikeRust(t *testing.T) {
 	if got := model.warningDisplay.WarningCount(); got != 2 {
 		t.Fatalf("footer warning count = %d, want 2", got)
 	}
-	raw := model.State.Messages[model.startupWarningsIndex].RawText
+	raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText
 	if !strings.Contains(raw, "Ignored unsupported project-local config keys") {
 		t.Fatalf("transcript details = %q", raw)
 	}
@@ -9499,7 +9499,7 @@ func TestManagedDaemonStartupWarningRestartHintLikeRust(t *testing.T) {
 	if strings.Contains(view, "startup issue") || strings.Contains(view, "/daemon") {
 		t.Fatalf("startup warning rendered inline:\n%s", view)
 	}
-	raw := model.State.Messages[model.startupWarningsIndex].RawText
+	raw := model.State.Messages[model.Transcript.startupWarningsIndex].RawText
 	if strings.Contains(raw, "/daemon") {
 		t.Fatalf("restart hint leaked into raw details: %q", raw)
 	}

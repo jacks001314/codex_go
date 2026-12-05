@@ -97,13 +97,13 @@ func (m *Model) resetThreadScopedState() {
 	m.activeProposedPlans = map[string]*proposedPlanDisplayState{}
 	m.latestProposedPlan = ""
 	m.sawProposedPlanThisTurn = false
-	m.retryMessageIndex = -1
+	m.Transcript.retryMessageIndex = -1
 	m.retryActivityActive = false
 	m.retryActivityMessage = ""
 	// The coalesced startup warnings entry is part of the previous thread's
 	// transcript.
-	m.startupWarnings = historycell.StartupWarningsCell{}
-	m.startupWarningsIndex = -1
+	m.Transcript.startupWarnings = historycell.StartupWarningsCell{}
+	m.Transcript.startupWarningsIndex = -1
 	m.warningCells = nil
 	m.warningDisplay.ResetForTranscript()
 	m.warningsView = nil

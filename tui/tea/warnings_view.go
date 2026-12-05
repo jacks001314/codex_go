@@ -98,7 +98,7 @@ func (m *Model) retainedWarningCells() []historycell.WarningCell {
 	cells := make([]historycell.WarningCell, 0, len(m.warningCells)+1)
 	// Rust walks the transcript in order, so the startup cell (which sits above
 	// the conversation) contributes its entries before later runtime warnings.
-	cells = append(cells, m.startupWarnings)
+	cells = append(cells, m.Transcript.startupWarnings)
 	cells = append(cells, m.warningCells...)
 	return cells
 }
