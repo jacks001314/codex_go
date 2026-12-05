@@ -44,9 +44,13 @@ func TestBuildToolRegistryRegistersStandaloneWebSearchRunTool(t *testing.T) {
 		t.Fatalf("spec = %#v", spec)
 	}
 	properties := spec.InputSchema["properties"].(map[string]any)
-	timeSchema := properties["time"].(map[string]any)
-	if timeSchema["description"] != "Get time for the given UTC offsets." {
-		t.Fatalf("time schema = %#v", timeSchema)
+	if _, ok := properties["search_query"]; !ok {
+		t.Fatal("search_query schema missing")
+	}
+	for _, hidden := range []string{"finance", "weather", "sports", "time"} {
+		if _, ok := properties[hidden]; ok {
+			t.Fatalf("legacy command %q is still advertised", hidden)
+		}
 	}
 }
 
@@ -71,10 +75,6 @@ func TestWebSearchRunSchemaMatchesRustReservedToolShape(t *testing.T) {
 		"click":        {"id", "ref_id"},
 		"find":         {"pattern", "ref_id"},
 		"screenshot":   {"pageno", "ref_id"},
-		"finance":      {"ticker", "type"},
-		"weather":      {"location"},
-		"sports":       {"fn", "league"},
-		"time":         {"utc_offset"},
 	}
 	for command, expected := range expectedRequired {
 		commandSchema := properties[command].(map[string]any)
@@ -91,10 +91,6 @@ func TestWebSearchRunSchemaMatchesRustReservedToolShape(t *testing.T) {
 		"click":           "Open links from previously opened pages.",
 		"find":            "Find text patterns in pages.",
 		"screenshot":      "Take screenshots of PDF pages.",
-		"finance":         "Look up prices for the given stock symbols.",
-		"weather":         "Look up weather forecasts.",
-		"sports":          "Look up sports schedules and standings.",
-		"time":            "Get time for the given UTC offsets.",
 		"response_length": "Set the length of the response to be returned.",
 	}
 	for command, expected := range expectedDescriptions {
@@ -102,7 +98,7 @@ func TestWebSearchRunSchemaMatchesRustReservedToolShape(t *testing.T) {
 			t.Fatalf("%s description = %#v, want %q", command, got, expected)
 		}
 	}
-	if !strings.Contains(spec.Description, "<situations_where_you_must_browse_the_internet>") ||
+	if !strings.Contains(spec.Description, "<situations_where_you_must_browse>") ||
 		!strings.Contains(spec.Description, "## Word limits") {
 		t.Fatalf("web.run description is incomplete: %q", spec.Description)
 	}
@@ -113,15 +109,18 @@ func TestWebSearchRunCodeModeDescriptionDeclaresTypedNestedTool(t *testing.T) {
 	for _, expected := range []string{
 		"exec tool declaration:",
 		"declare const tools: { web__run(args:",
-		"weather?: Array<",
-		"location: string;",
-		"start?: string;",
-		"duration?: number;",
+		"search_query?: Array<",
+		"q: string;",
 		"response_length?: \"short\" | \"medium\" | \"long\";",
 		"): Promise<unknown>; };",
 	} {
 		if !strings.Contains(description, expected) {
 			t.Fatalf("code-mode web.run description missing %q:\n%s", expected, description)
+		}
+	}
+	for _, hidden := range []string{"finance?:", "weather?:", "sports?:", "time?:"} {
+		if strings.Contains(description, hidden) {
+			t.Fatalf("code-mode web.run description advertises %q:\n%s", hidden, description)
 		}
 	}
 }

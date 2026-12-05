@@ -76,7 +76,7 @@ func NewWebSearchHandler(options *WebSearchOptions) *WebSearchHandler {
 func (h *WebSearchHandler) Spec() tool.Spec {
 	return tool.Spec{
 		Name:                 tool.NamespacedName(WebSearchNamespace, WebSearchRunTool),
-		Description:          webRunDescription,
+		Description:          webSearchRunDescription(h.options.Model, h.options.SupportsLiteratureSearch),
 		InputSchema:          webSearchCommandsSchema(h.options.SupportsLiteratureSearch),
 		Exposure:             tool.ExposureModelVisible,
 		Parallel:             true,
@@ -740,8 +740,13 @@ func webSearchCommandsSchema(supportsLiteratureSearch bool) map[string]any {
 			},
 		},
 	}
-	if !supportsLiteratureSearch {
-		if properties, ok := schema["properties"].(map[string]any); ok {
+	if properties, ok := schema["properties"].(map[string]any); ok {
+		// Rust #65811 keeps accepting these commands in existing calls without
+		// advertising them to the model-facing schema.
+		for _, command := range []string{"finance", "weather", "sports", "time"} {
+			delete(properties, command)
+		}
+		if !supportsLiteratureSearch {
 			delete(properties, LiteratureSearchQueryToolName)
 		}
 	}
@@ -801,3 +806,60 @@ func webSearchEnumSchema(description string, values ...string) map[string]any {
 
 //go:embed web_run_description.md
 var webRunDescription string
+
+var standardWebSearchPromptModels = []string{
+	"gpt-5.6-luna",
+	"gpt-5.6-sol",
+	"gpt-5.6-terra",
+	"gpt-6-astra",
+	"gpt-6-luna",
+	"gpt-6-sol",
+	"gpt-6.1-sol",
+	"gpt-6.1-terra",
+}
+
+const compactWebRunIntroduction = `Tool for accessing the internet.
+
+## Decision boundary
+Explicit user requests to browse or not browse must be obeyed and take precedence over all conditional browsing guidance.
+<situations_where_you_must_browse>
+Browse when completing the request requires current facts, external research, sources, citations, images, or visual assets.
+- **Recent events and changing facts** - research current news, leadership, public policy, or other information that may have changed.
+- **Explicit research requests** - browse when the user asks you to search, look something up, verify a claim, or supply sources.
+- **Other time-sensitive needs** - current time in a location, weather forecasts, transport/sports schedules.
+- **High-stakes questions** - verify material legal, medical, financial, safety, or security claims against reliable sources.
+- **Obscure or uncertain facts** - consult reliable sources when a specialized claim needs verification.
+- **Official documentation and release notes** - verify current product behavior, version changes, and deprecations.
+</situations_where_you_must_browse>
+Do not browse when a request can be completed without external information—for example, creative writing, rewriting or translating supplied material, simple arithmetic, or casual conversation. Browse when the user requests it or when external research, current facts, sources, images, or visual assets are needed.
+
+---
+
+`
+
+const literatureSearchGuidance = `
+## Literature search guidance
+For arXiv papers, web search queries search titles and abstracts, while literature_search_query also searches the full text. Relevant papers may be missed when the information you need appears only in the body of the paper. You can use literature_search_query when answering requires finding research papers and arXiv is a relevant source.
+`
+
+func webSearchRunDescription(modelSlug string, supportsLiteratureSearch bool) string {
+	for _, modelName := range standardWebSearchPromptModels {
+		if strings.Contains(modelSlug, modelName) {
+			return webRunDescription
+		}
+	}
+	compact := compactWebRunIntroduction + webSearchCitationGuidance()
+	if supportsLiteratureSearch {
+		compact += literatureSearchGuidance
+	}
+	return compact
+}
+
+func webSearchCitationGuidance() string {
+	const heading = "## Citations"
+	index := strings.Index(webRunDescription, heading)
+	if index < 0 {
+		return ""
+	}
+	return webRunDescription[index:]
+}
