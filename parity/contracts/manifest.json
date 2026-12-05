@@ -3857,6 +3857,28 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestHostAppsCatalogCacheFirstStartupLikeRust;TestHostAppsCatalogFailedStartupUsesPendingHitAndRejectsStaleRevisionLikeRust;TestHostAppsCatalogLiveListingStoresCapturedRevisionLikeRust;TestHostAppsCatalogDelayedLoadCannotReplaceLiveListingLikeRust"
+  },
+  {
+   "id": "fullscreen-chat-configurable-row-scroll",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "config/src/tui_keymap.rs",
+    "tui/src/app/owned_transcript.rs",
+    "tui/src/keymap.rs",
+    "tui/src/keymap/bindings.rs",
+    "tui/src/transcript_view/input.rs"
+   ],
+   "goPaths": [
+    "keymapschema/keymapschema.go",
+    "tui/keymap.go",
+    "tui/keymap_config.go",
+    "tui/keymap_chat_scroll_like_rust_test.go",
+    "tui/tea/fullscreen_chat_scroll.go",
+    "tui/tea/fullscreen_chat_scroll_like_rust_test.go"
+   ],
+   "phase": "P2",
+   "status": "complete",
+   "verifier": "TestChatScrollActionsLikeRust;TestChatScrollActionsLoadFromConfigLikeRust;TestChatScrollReservesCtrlSpaceForTranscriptSelectionLikeRust;TestChatScrollBindingsRespectEditorShortcutsLikeRust;TestChatScrollShortcutsAreIndependentOfPagerShortcutsLikeRust;TestFullscreenChatScrollMovesOneWrappedRowAndPreservesDraftLikeRust;TestFullscreenChatScrollSupportsConfiguredChordsLikeRust;TestFullscreenChatScrollYieldsToActiveInteractionLikeRust;TestFullscreenChatScrollLeavesDockedPagerBindingsLikeRust;TestFullscreenChatScrollDisabledWhileDockedAgentDisplayedLikeRust"
   }
  ]
 }
