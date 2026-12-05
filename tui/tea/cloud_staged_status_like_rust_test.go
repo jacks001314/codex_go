@@ -179,6 +179,24 @@ func TestStagedCloudModelSelectionIsThreadScopedLikeRust(t *testing.T) {
 	}
 }
 
+// A replayed or automatic turn.started does not confirm the staged model: only
+// the receipt for a user submission that entered pending-start may accept it.
+func TestStagedCloudModelWaitsForSubmittedTurnAdmissionLikeRust(t *testing.T) {
+	model := cloudStagedStatusModel(t, cloudStagedCatalog(), Options{})
+	selectCloudTerraHigh(t, model)
+	model.Update(ThreadEventMsg{Event: protocol.ThreadEvent{
+		Type:     "turn.started",
+		ThreadID: "thread-cloud",
+		TurnID:   "turn-replayed",
+	}})
+	if staged, ok := model.currentCloudStagedModel(); !ok || staged.Model != "gpt-5.6-terra" {
+		t.Fatalf("unconfirmed turn consumed staged selection: %#v/%v", staged, ok)
+	}
+	if model.State.Model != "gpt-5.5" {
+		t.Fatalf("unconfirmed turn changed accepted model to %q", model.State.Model)
+	}
+}
+
 // Rust #65816 omits service-tier metadata while the staged model differs from
 // the accepted model, then advertises it after admission.
 func TestStagedCloudModelServiceTierMetadataLikeRust(t *testing.T) {

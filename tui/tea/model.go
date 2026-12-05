@@ -10002,10 +10002,12 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		m.currentTurnID = strings.TrimSpace(firstNonEmpty(event.TurnID, event.InternalTurnID))
 		// Rust on_task_started clears user_turn_pending_start (turn_runtime.rs:93);
 		// the server now has an active turn, so later input can steer it.
+		userTurnPendingStart := m.userTurnPendingStart
 		m.userTurnPendingStart = false
 		// Rust #65816 consumes the staged Cloud selection once the admitted turn
-		// starts; a rejected or unconfirmed submission leaves it staged.
-		if m.stagesCloudModelSelections() {
+		// starts; a replayed/automatic turn, rejected submission, or unconfirmed
+		// submission leaves it staged.
+		if userTurnPendingStart && m.stagesCloudModelSelections() {
 			m.acceptStagedCloudModelSelection(firstNonEmpty(event.ThreadID, m.State.ThreadID))
 		}
 		m.turnFinalAnswerSeen = false
