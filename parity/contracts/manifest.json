@@ -3957,6 +3957,26 @@
    "phase": "P2",
    "status": "complete",
    "verifier": "TestThreadViewInsertHistoryCellUpdatesOverlayLikeRust;TestThreadViewApplyHistoryCellMergesStartupWarningsLikeRust;TestThreadViewStartupWarningsMergeRefreshesRetainedCellAndOverlayLikeRust;TestThreadViewStartupWarningsCursorSurvivesEarlierInsertLikeRust;TestThreadViewSyntheticCursorsTrackHistoryRemovalLikeRust;TestThreadViewProposedPlanCompletionReplacesEntryAndOverlayLikeRust;TestThreadViewCorrectedFlushedReplyKeepsPositionAndRefreshesOverlayLikeRust;TestThreadViewConsolidateAgentMessageReplacesStreamAndOverlayLikeRust;TestThreadViewBackgroundCommandCompletionRefreshesOverlayLikeRust;TestThreadViewActivityGroupUpsertRefreshesOverlayLikeRust"
+  },
+
+  {
+   "id": "exec-review-output-schema",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "exec/src/cli.rs",
+    "exec/src/lib.rs",
+    "exec/tests/suite/output_schema.rs"
+   ],
+   "goPaths": [
+    "app/app.go",
+    "cli/exec_help.go",
+    "cli/subcommand_help.go",
+    "app/exec_review_output_schema_like_rust_test.go",
+    "cli/exec_review_output_schema_parse_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestExecReviewRejectsOutputSchemaLikeRust;TestExecReviewOutputSchemaHelpWinsLikeRust;TestExecNonReviewOutputSchemaStillAllowedLikeRust;TestParseExecReviewOutputSchemaPositionsLikeRust;TestExecHelpDocumentsOutputSchemaReviewRestrictionLikeRust"
   }
 
  ]

@@ -180,6 +180,12 @@ func RunWithOptions(ctx context.Context, args []string, stdin io.Reader, stdout,
 		if handled, err := runExecMeta(parsed, stdout); handled || err != nil {
 			return err
 		}
+		// Rust #65650: `codex exec review` accepts the global --output-schema
+		// flag but ignores it; reject the combination before any cloud, remote
+		// or local transport runs (clap has already answered --help/--version).
+		if err := rejectExecReviewOutputSchema(parsed); err != nil {
+			return err
+		}
 		if handled, err := runCloudExecRequest(ctx, parsed, stdin, stdout, stderr); handled || err != nil {
 			return err
 		}
@@ -291,6 +297,17 @@ func runExecMeta(parsed *cli.Parsed, stdout io.Writer) (bool, error) {
 	}
 	_, err := fmt.Fprint(stdout, cli.ExecHelpText(request.Kind, request.Short))
 	return true, err
+}
+
+// rejectExecReviewOutputSchema mirrors Rust #65650 (a2deec8263): `codex exec
+// review` accepts the global --output-schema flag but ignores it, so Rust
+// rejects the combination before selecting a transport and directs callers to
+// `codex exec --output-schema` with a review prompt instead.
+func rejectExecReviewOutputSchema(parsed *cli.Parsed) error {
+	if parsed == nil || parsed.Exec.Subcommand != "review" || parsed.Exec.OutputSchema == "" {
+		return nil
+	}
+	return errors.New("--output-schema is not supported with `codex exec review`. Use `codex exec --output-schema` with a review prompt instead.")
 }
 
 // runGroupHelp mirrors clap's help action for the group commands Rust declares

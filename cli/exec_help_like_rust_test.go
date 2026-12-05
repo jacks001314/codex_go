@@ -20,14 +20,14 @@ func TestExecHelpPagesLikeRust(t *testing.T) {
 		first  string
 		absent string
 	}{
-		{name: "exec long", kind: ExecHelpExec, lines: 135, usage: "Usage: codex exec [OPTIONS] [PROMPT]", first: "Run Codex non-interactively", absent: "Usage: codex exec resume"},
-		{name: "exec short", kind: ExecHelpExec, short: true, lines: 96, usage: "Usage: codex exec [OPTIONS] [PROMPT]", first: "Run Codex non-interactively"},
-		{name: "resume long", kind: ExecHelpResume, lines: 103, usage: "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]", absent: "Usage: codex exec fork"},
-		{name: "resume short", kind: ExecHelpResume, short: true, lines: 72, usage: "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]"},
-		{name: "fork long", kind: ExecHelpFork, lines: 96, usage: "Usage: codex exec fork [OPTIONS] <SESSION_ID> [PROMPT]"},
-		{name: "fork short", kind: ExecHelpFork, short: true, lines: 67, usage: "Usage: codex exec fork [OPTIONS] <SESSION_ID> [PROMPT]"},
-		{name: "review long", kind: ExecHelpReview, lines: 102, usage: "Usage: codex exec review [OPTIONS] [PROMPT]"},
-		{name: "review short", kind: ExecHelpReview, short: true, lines: 72, usage: "Usage: codex exec review [OPTIONS] [PROMPT]"},
+		{name: "exec long", kind: ExecHelpExec, lines: 136, usage: "Usage: codex exec [OPTIONS] [PROMPT]", first: "Run Codex non-interactively", absent: "Usage: codex exec resume"},
+		{name: "exec short", kind: ExecHelpExec, short: true, lines: 97, usage: "Usage: codex exec [OPTIONS] [PROMPT]", first: "Run Codex non-interactively"},
+		{name: "resume long", kind: ExecHelpResume, lines: 104, usage: "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]", absent: "Usage: codex exec fork"},
+		{name: "resume short", kind: ExecHelpResume, short: true, lines: 73, usage: "Usage: codex exec resume [OPTIONS] [SESSION_ID] [PROMPT]"},
+		{name: "fork long", kind: ExecHelpFork, lines: 97, usage: "Usage: codex exec fork [OPTIONS] <SESSION_ID> [PROMPT]"},
+		{name: "fork short", kind: ExecHelpFork, short: true, lines: 68, usage: "Usage: codex exec fork [OPTIONS] <SESSION_ID> [PROMPT]"},
+		{name: "review long", kind: ExecHelpReview, lines: 103, usage: "Usage: codex exec review [OPTIONS] [PROMPT]"},
+		{name: "review short", kind: ExecHelpReview, short: true, lines: 73, usage: "Usage: codex exec review [OPTIONS] [PROMPT]"},
 	}
 	for _, testCase := range tests {
 		t.Run(testCase.name, func(t *testing.T) {
