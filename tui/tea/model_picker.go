@@ -477,14 +477,20 @@ func (m *Model) refreshServiceTierCommands() {
 	if len(options) == 0 {
 		options = codextui.BundledModelPickerOptions()
 	}
+	// Rust #65816 syncs the speed commands for the model staged for the next
+	// Cloud turn; the accepted model remains the source of the displayed tier.
+	selectedModel, _, _ := m.selectedModelAndEffortForStatus()
 	for _, option := range options {
-		if option.ID == m.State.Model {
-			commands := serviceTierCommandsForCatalog(option)
-			commands = serviceTierCommandsForPolicy(m.featureSettings, commands)
-			m.serviceTierCommands = constrainServiceTierCommandsByRequirements(m.serviceTierRequirements, commands)
-			m.refreshEffectiveServiceTier(option)
-			return
+		if option.ID != selectedModel {
+			continue
 		}
+		commands := serviceTierCommandsForCatalog(option)
+		commands = serviceTierCommandsForPolicy(m.featureSettings, commands)
+		m.serviceTierCommands = constrainServiceTierCommandsByRequirements(m.serviceTierRequirements, commands)
+		if selectedModel == strings.TrimSpace(m.State.Model) {
+			m.refreshEffectiveServiceTier(option)
+		}
+		return
 	}
 }
 

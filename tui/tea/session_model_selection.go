@@ -160,19 +160,22 @@ func (m *Model) resolveSessionModelPickerSelection(model string, effort string) 
 		return nil, "", true
 	}
 	effort = strings.TrimSpace(effort)
-	modelChanged := strings.TrimSpace(m.State.Model) != model
-	if modelChanged {
-		m.State.Model = model
-		m.clearRateLimitRecoveryHold()
-		m.refreshServiceTierCommands()
-	}
-	inPlanMode := m.State.PlanMode
-	ultra := strings.EqualFold(effort, "ultra")
-	if !inPlanMode || ultra {
-		m.State.ReasoningEffort = effort
-	}
-	if inPlanMode || ultra {
-		m.State.PlanModeReasoningEffort = effort
+	cloudStaged := m.stageCloudModelSelection(model, effort)
+	if !cloudStaged {
+		modelChanged := strings.TrimSpace(m.State.Model) != model
+		if modelChanged {
+			m.State.Model = model
+			m.clearRateLimitRecoveryHold()
+			m.refreshServiceTierCommands()
+		}
+		inPlanMode := m.State.PlanMode
+		ultra := strings.EqualFold(effort, "ultra")
+		if !inPlanMode || ultra {
+			m.State.ReasoningEffort = effort
+		}
+		if inPlanMode || ultra {
+			m.State.PlanModeReasoningEffort = effort
+		}
 	}
 	warning := m.ultraReasoningConcurrencyWarning(effort)
 	message := modelCommandConfirmationMessage(modelCommandSelection{model: model, effort: effort})
@@ -186,5 +189,6 @@ func (m *Model) resolveSessionModelPickerSelection(model string, effort string) 
 		Kind:            "session_model",
 		Value:           model,
 		ReasoningEffort: effort,
+		CloudStaged:     cloudStaged,
 	}, message, true
 }

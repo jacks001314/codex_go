@@ -154,10 +154,12 @@ func TestStatuslineProviderInvalidContentStopsPollingLikeRust(t *testing.T) {
 	}
 }
 
-// Rust #61981 statusline_rpc_error_stops_polling_immediately, narrowed by
-// #65580: a transport failure is not retryable, while an app-server rejection
-// is (see TestStatuslineProviderGivesUpAfterRetryBudgetLikeRust).
-func TestStatuslineProviderTransportFailureStopsPollingLikeRust(t *testing.T) {
+// Rust #61981 statusline_rpc_error_stops_polling_immediately, renamed
+// statusline_transport_error_stops_immediately by #65580: a transport-level
+// RPC failure is not retryable, while an app-server rejection is (see
+// TestStatuslineProviderGivesUpAfterRetryBudgetLikeRust). The historical name
+// is retained because two parity contracts register it as their verifier.
+func TestStatuslineProviderRPCErrorStopsPollingLikeRust(t *testing.T) {
 	compressStatuslineProviderClock(t, 5*time.Millisecond, time.Second)
 	model := statuslineProviderPollingModel(t,
 		func(context.Context, StatuslineProviderResourceRequest) ([]StatuslineProviderContent, error) {

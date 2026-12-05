@@ -119,11 +119,16 @@ func (s StatusLineGitSummary) BranchChangesText() (string, bool) {
 }
 
 type StatusControlsRuntime struct {
-	CWD               string
-	ProjectName       string
-	ProjectRoot       string
-	ModelName         string
-	ReasoningEffort   string
+	CWD             string
+	ProjectName     string
+	ProjectRoot     string
+	ModelName       string
+	ReasoningEffort string
+	// StatusModelStaged reports that ModelName/ReasoningEffort describe a
+	// staged Cloud choice rather than the accepted session settings. Rust
+	// #65816 omits service-tier metadata from that preview when it belongs to a
+	// different model.
+	StatusModelStaged bool
 	StatusText        string
 	Permissions       string
 	ApprovalMode      string
@@ -759,7 +764,7 @@ func (s *StatusControlsState) modelWithReasoningDisplayName(lowercaseTier bool) 
 	if reasoning != "" {
 		value += " " + reasoning
 	}
-	if tier, ok := nonEmptyTrimmed(s.Runtime.ProcessingTier); ok {
+	if tier, ok := nonEmptyTrimmed(s.Runtime.ProcessingTier); ok && !s.Runtime.StatusModelStaged {
 		if lowercaseTier {
 			tier = strings.ToLower(tier)
 		}

@@ -827,12 +827,17 @@ func (m *Model) statusControlsRuntime() chatwidget.StatusControlsRuntime {
 		return chatwidget.StatusControlsRuntime{CWD: cwd, ProjectName: projectName, ProjectRoot: projectRoot}
 	}
 	runtimeUsage := m.currentThreadUsageEstimate()
+	// Rust #65816: the status line and terminal title read the staged Cloud
+	// selection before the accepted session settings change, while /status keeps
+	// reading State.Model directly.
+	selectedModel, selectedEffort, staged := m.selectedModelAndEffortForStatus()
 	return chatwidget.StatusControlsRuntime{
 		CWD:                           cwd,
 		ProjectName:                   projectName,
 		ProjectRoot:                   projectRoot,
-		ModelName:                     m.modelDisplayName(m.State.Model),
-		ReasoningEffort:               m.State.EffectiveReasoningEffort(),
+		ModelName:                     m.modelDisplayName(selectedModel),
+		ReasoningEffort:               selectedEffort,
+		StatusModelStaged:             staged,
 		StatusText:                    strings.TrimSpace(m.State.Status),
 		Permissions:                   strings.TrimSpace(m.State.Sandbox),
 		ApprovalMode:                  strings.TrimSpace(m.State.ApprovalPolicy),
@@ -868,11 +873,32 @@ func (m *Model) processingTierDisplayName() string {
 	if id == "" || id == codextui.ServiceTierDefaultRequestValue {
 		return ""
 	}
-	for _, command := range m.serviceTierCommands {
-		if strings.TrimSpace(command.ID) == id {
-			if name := strings.TrimSpace(command.Name); name != "" {
-				return name
+	// Rust #65816 resolves the display name through the accepted model's
+	// catalog entry. Cloud treats "fast" and "priority" as the same speed.
+	accepted := strings.TrimSpace(m.State.Model)
+	for _, options := range [][]codextui.ModelPickerOption{m.modelPickerOpts, m.modelCatalogOpts} {
+		for _, option := range options {
+			if strings.TrimSpace(option.ID) != accepted {
+				continue
 			}
+			for _, tier := range option.ServiceTierDefinitions {
+				tierID := strings.TrimSpace(tier.ID)
+				if tierID != id && !(m.serverOwnedSettings && sameCloudSpeed(tierID, id)) {
+					continue
+				}
+				if name := strings.TrimSpace(tier.Name); name != "" {
+					return name
+				}
+			}
+		}
+	}
+	for _, command := range m.serviceTierCommands {
+		commandID := strings.TrimSpace(command.ID)
+		if commandID != id && !(m.serverOwnedSettings && sameCloudSpeed(commandID, id)) {
+			continue
+		}
+		if name := strings.TrimSpace(command.Name); name != "" {
+			return name
 		}
 	}
 	provider := strings.ToLower(strings.TrimSpace(m.State.Provider))
@@ -880,6 +906,14 @@ func (m *Model) processingTierDisplayName() string {
 		return "Flex"
 	}
 	return ""
+}
+
+// sameCloudSpeed mirrors Rust's same_cloud_speed: the hosted backend accepts
+// either request value for the fast tier.
+func sameCloudSpeed(first string, second string) bool {
+	first = strings.TrimSpace(first)
+	second = strings.TrimSpace(second)
+	return first == second || (first == "fast" && second == "priority") || (first == "priority" && second == "fast")
 }
 
 // modelDisplayName resolves the catalog display name for a model id and falls

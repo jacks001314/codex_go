@@ -113,6 +113,11 @@ func interactiveRemoteModelSelectionCommandForMode(
 	state *codextui.State,
 	decision *codextea.PickerDecision,
 ) bubbletea.Cmd {
+	// Rust #65816: a staged Cloud choice travels with the next user turn; the
+	// host must not immediately rewrite the server-owned thread settings.
+	if decision != nil && decision.CloudStaged && mode.SettingsOwner() == ThreadSettingsOwnerServer {
+		return nil
+	}
 	plan, ok := codextea.ResolveModelSelection(decision)
 	if !ok {
 		return nil

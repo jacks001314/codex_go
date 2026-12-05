@@ -146,26 +146,48 @@ func (m *Model) statuslineRunState() string {
 // statuslineModelState mirrors Rust StatuslineStateModel. Thread-confirmed
 // fields stay absent until the server reports the thread's settings.
 func (m *Model) statuslineModelState(runtime chatwidget.StatusControlsRuntime) map[string]any {
+	selectedModel, selectedEffort, staged := m.selectedModelAndEffortForStatus()
 	model := map[string]any{
 		"display_name": strings.TrimSpace(runtime.ModelName),
 		"provider":     strings.TrimSpace(runtime.ModelProviderID),
 	}
-	if id := strings.TrimSpace(m.State.Model); id != "" {
-		model["id"] = id
+	if selectedModel != "" {
+		model["id"] = selectedModel
 	}
-	if effort := strings.TrimSpace(m.State.EffectiveReasoningEffort()); effort != "" {
-		model["reasoning_level"] = effort
+	if selectedEffort != "" {
+		model["reasoning_level"] = selectedEffort
 	}
-	if m.threadSettingsConfirmed {
+	// Rust #65816 tier_confirmed: a staged model only advertises the accepted
+	// service tier while the model still matches and the tier resolves. /status
+	// remains tied to the accepted model, so this preview can omit the fields
+	// before admission.
+	if m.threadSettingsConfirmed && m.statuslineTierMatchesModel(runtime, selectedModel, staged) {
 		model["service_tier"] = statuslineServiceTier(m.State.ServiceTier)
 		if display := strings.TrimSpace(runtime.ProcessingTier); display != "" {
 			model["service_tier_display_name"] = display
 		}
 	}
-	if program, err := m.cyberAccessProgramForTurn(); err == nil && strings.TrimSpace(program) != "" {
+	if program, err := m.cyberAccessProgramForModel(selectedModel); err == nil && strings.TrimSpace(program) != "" {
 		model["access_program"] = strings.TrimSpace(program)
 	}
 	return model
+}
+
+// statuslineTierMatchesModel mirrors Rust's tier_confirmed gate: the tier
+// belongs to the accepted model, and a staged choice may only advertise it when
+// the tier is default/unset or resolves through the accepted model's catalog.
+func (m *Model) statuslineTierMatchesModel(runtime chatwidget.StatusControlsRuntime, selectedModel string, staged bool) bool {
+	if selectedModel != strings.TrimSpace(m.State.Model) {
+		return false
+	}
+	if !staged {
+		return true
+	}
+	tier := strings.TrimSpace(m.State.ServiceTier)
+	if tier == "" || tier == chatwidget.ServiceTierDefaultRequestValue {
+		return true
+	}
+	return strings.TrimSpace(runtime.ProcessingTier) != ""
 }
 
 // statuslineServiceTier maps the request value onto Rust's display tokens.

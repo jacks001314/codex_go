@@ -152,6 +152,9 @@ func (m *Model) applyThreadSettingsValuesWithReplay(settings appserver.Settings,
 	// it travels only through explicit session configuration.
 
 	m.refreshServiceTierCommands()
+	// Rust #65816: an authoritative settings snapshot that already reports the
+	// staged Cloud model/effort supersedes the preview override.
+	m.reconcileCloudStagedModel()
 	// Rust #61979: an authoritative settings snapshot confirms the thread, so
 	// the provider statusline snapshot may advertise approval, permissions, and
 	// service tier.

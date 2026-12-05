@@ -7157,8 +7157,11 @@ func remoteTurnStartParams(root *cli.RootOptions, state *codextui.State, threadI
 // trigger, additional context and cyber program always travel, while permission
 // settings, model, effort, summary, service tier and collaboration mode are
 // client overrides that only travel when the client owns the conversation
-// settings. Rust #65084 omits cwd and workspace roots even then: sending the
-// TUI's local directory would reset the thread's selected environments.
+// settings. Rust #65816 keeps one server-owned exception: a staged Cloud
+// model/effort chosen for the next turn travels with that turn (and a Cloud
+// speed travels as #61178 describes). Rust #65084 omits cwd and workspace roots
+// even then: sending the TUI's local directory would reset the thread's
+// selected environments.
 func remoteTurnStartParamsForMode(mode ThreadParamsMode, root *cli.RootOptions, state *codextui.State, threadID string, request codextea.SubmitRequest) (turn.TurnStartParams, error) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
@@ -7211,6 +7214,13 @@ func remoteTurnStartParamsForMode(mode ThreadParamsMode, root *cli.RootOptions, 
 		// conversation-scoped exception: a speed chosen in the TUI travels with
 		// the next new turn. An empty value inherits; "default" must be sent as
 		// an explicit null so it clears a previously selected tier.
+		// Rust #65816: a staged Cloud model/effort is consumed by this turn too.
+		if modelID := strings.TrimSpace(request.Model); modelID != "" {
+			params.Model = modelID
+			if effort := strings.TrimSpace(request.ReasoningEffort); effort != "" {
+				params.Effort = &effort
+			}
+		}
 		if mode == ThreadParamsModeCloud && state != nil {
 			switch tier := strings.TrimSpace(state.ServiceTier); tier {
 			case "":

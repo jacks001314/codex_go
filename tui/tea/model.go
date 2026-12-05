@@ -84,8 +84,12 @@ type SubmitRequest struct {
 	// have identical text. It stays stable across retries and queueing.
 	ClientID string
 	// Model, when set, overrides the session model for this submission (used
-	// by safety-buffered retries with the server-selected faster model).
-	Model                  string
+	// by safety-buffered retries with the server-selected faster model and by
+	// a staged Cloud selection carried into the next turn).
+	Model string
+	// ReasoningEffort accompanies a staged Cloud model selection and overrides
+	// the turn's effort together with Model.
+	ReasoningEffort        string
 	ServiceTier            string
 	AdditionalInstructions string
 	Attachments            []bottompane.ComposerAttachment
@@ -2802,6 +2806,15 @@ type Model struct {
 	// switch neither leaks nor discards them.
 	modelPickerCatalogsStash map[codextui.BackendID]modelPickerCatalogSnapshot
 	serviceTierCommands      []bottompane.ServiceTierCommand
+	// cloudStagedModels holds per-thread model/effort choices selected for the
+	// next Cloud turn but not yet admitted by the server. Rust keeps the same
+	// tuple in PendingCloudTurnSettings; the status line reads it before the
+	// accepted session settings change (Rust #65816).
+	cloudStagedModels map[string]cloudModelSelection
+	// cloudStagedSubmissionThreadID records the thread whose next admitted turn
+	// carries cloudStagedModels, so a replayed turn.started cannot accept a
+	// selection the user has not submitted.
+	cloudStagedSubmissionThreadID string
 
 	// savedServiceTier is Rust's config.service_tier: the user's persisted
 	// selection that the effective tier is recomputed from when the model or
@@ -3249,9 +3262,9 @@ type Model struct {
 	// rateLimitRecoveryPending holds user turns while the session waits for the
 	// backend-authorized Reserve switch, so a prompt is not sent on the blocked
 	// model (Rust input_queue.rate_limit_recovery_pending).
-	rateLimitRecoveryPending       bool
-	codexHome                      string
-	mentionUsage                   *mentionUsage
+	rateLimitRecoveryPending bool
+	codexHome                string
+	mentionUsage             *mentionUsage
 	// commandUsage ranks slash-command matches by recent dispatches, stored
 	// separately from `$` selections (Rust #65034).
 	commandUsage                   *mentionUsage
@@ -8327,6 +8340,17 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 	if request.ServiceTier == "" && m.State != nil {
 		request.ServiceTier = strings.TrimSpace(m.State.ServiceTier)
 	}
+	// Rust #65816 carries a staged Cloud selection into the next ordinary user
+	// turn. The accepted session settings stay untouched until turn.started.
+	if cloudSelectionAppliesToSubmission(request) {
+		if staged, ok := m.currentCloudStagedModel(); ok && strings.TrimSpace(request.Model) == "" {
+			request.Model = staged.Model
+			request.ReasoningEffort = staged.Effort
+			if m.State != nil {
+				m.noteCloudStagedModelSubmitted(strings.TrimSpace(m.State.ThreadID))
+			}
+		}
+	}
 	request.Prompt = strings.TrimSpace(request.Prompt)
 	if request.Prompt == "" && len(request.Attachments) == 0 {
 		return nil
@@ -8371,7 +8395,11 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 		return m.submitUserShellCommand(request)
 	}
 	if strings.TrimSpace(request.CyberAccessProgram) == "" {
-		program, err := m.cyberAccessProgramForTurn()
+		programModel := strings.TrimSpace(request.Model)
+		if programModel == "" {
+			programModel = strings.TrimSpace(m.State.Model)
+		}
+		program, err := m.cyberAccessProgramForModel(programModel)
 		if err != nil {
 			m.notice = err.Error()
 			m.refreshTranscript()
@@ -9975,6 +10003,11 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		// Rust on_task_started clears user_turn_pending_start (turn_runtime.rs:93);
 		// the server now has an active turn, so later input can steer it.
 		m.userTurnPendingStart = false
+		// Rust #65816 consumes the staged Cloud selection once the admitted turn
+		// starts; a rejected or unconfirmed submission leaves it staged.
+		if m.stagesCloudModelSelections() {
+			m.acceptStagedCloudModelSelection(firstNonEmpty(event.ThreadID, m.State.ThreadID))
+		}
 		m.turnFinalAnswerSeen = false
 		m.clearMisalignmentForNewTurn(event.TurnID)
 		// Rust #54114: a new turn clears the retained result before any work.

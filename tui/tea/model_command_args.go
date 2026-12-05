@@ -128,7 +128,12 @@ func (m *Model) resolveModelCommandArgs(args string) (modelCommandSelection, str
 	}
 	modelName := parsed.model
 	if !parsed.hasModel {
+		// Rust #65816 resolves a model-less /model argument against the staged
+		// Cloud selection, not the accepted serving model.
 		modelName = strings.TrimSpace(m.State.Model)
+		if staged, ok := m.currentCloudStagedModel(); ok {
+			modelName = staged.Model
+		}
 	}
 	option, ok := m.modelCommandCatalogOption(modelName, parsed.hasModel)
 	if !ok {
@@ -266,6 +271,15 @@ func (m *Model) applyModelCommandArgs(args string) bubbletea.Cmd {
 		m.notice = failure
 		m.refreshTranscript()
 		return nil
+	}
+	if m.stageCloudModelSelection(selection.model, selection.effort) {
+		if selection.hasTier {
+			m.State.ServiceTier = selection.serviceTier
+			m.savedServiceTier = selection.serviceTier
+		}
+		m.notice = modelCommandConfirmationMessage(selection)
+		m.refreshTranscript()
+		return m.refreshStatusControlsCmd()
 	}
 	modelChanged := strings.TrimSpace(m.State.Model) != selection.model
 	if modelChanged {

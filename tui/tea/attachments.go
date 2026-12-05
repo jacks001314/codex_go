@@ -115,6 +115,7 @@ func cloneSubmitRequest(request SubmitRequest) SubmitRequest {
 		Prompt:                     request.Prompt,
 		ClientID:                   request.ClientID,
 		Model:                      request.Model,
+		ReasoningEffort:            request.ReasoningEffort,
 		ServiceTier:                request.ServiceTier,
 		AdditionalInstructions:     request.AdditionalInstructions,
 		Attachments:                cloneComposerAttachments(request.Attachments),

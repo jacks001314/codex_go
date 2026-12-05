@@ -166,6 +166,10 @@ type PickerDecision struct {
 	// SessionOnly keeps an alternate-provider model choice on the current
 	// session instead of persisting it as the user default (Rust #63553).
 	SessionOnly bool
+	// CloudStaged marks a Cloud model choice that the TUI has staged for the
+	// next turn. The host must not send thread/settings/update now (Rust
+	// #65816 keeps the accepted model until the turn is admitted).
+	CloudStaged bool
 }
 
 type UserInputDecision struct {
@@ -1561,6 +1565,11 @@ func (m *Model) respondModal(cancelled bool) bubbletea.Cmd {
 	if m.onModalResponse != nil {
 		callback = m.onModalResponse(response)
 	}
+	// Rust #65816 refreshes the status surfaces as soon as a Cloud model
+	// selection is staged, so the terminal title follows the status line.
+	if m.stagesCloudModelSelections() && pickerDecisionChangesModel(response.Picker) {
+		callback = bubbletea.Batch(callback, m.refreshStatusControlsCmd())
+	}
 	var nextApprovalCmd bubbletea.Cmd
 	if modal.kind == ModalKindApproval {
 		// The answered thread may no longer be waiting; refresh the picker and
@@ -1586,6 +1595,18 @@ func (m *Model) respondModal(cancelled bool) bubbletea.Cmd {
 		return bubbletea.Batch(callback, nextApprovalCmd)
 	}
 	return callback
+}
+
+func pickerDecisionChangesModel(decision *PickerDecision) bool {
+	if decision == nil {
+		return false
+	}
+	switch decision.Kind {
+	case "model", "model_reasoning", "plan_reasoning_scope", "session_model":
+		return true
+	default:
+		return false
+	}
 }
 
 // respondAppLinkModal drives the validated tool-suggestion popup: the selected
@@ -1825,6 +1846,18 @@ func (m *Model) resolveModelPickerModal(modal *modalState, optionID string, canc
 		}
 		modelID := modal.planReasoningScope.Model.ID
 		effort := modal.planReasoningScope.Effort
+		if m.stageCloudModelSelection(modelID, effort) {
+			notice := strings.TrimSpace(m.State.RenderSetting("Model", m.modelDisplayName(modelID)))
+			notice += "\n" + strings.TrimSpace(m.State.RenderSetting("Plan Reasoning", effort))
+			return &PickerDecision{
+				Kind:            "plan_reasoning_scope",
+				Value:           modelID,
+				ReasoningEffort: effort,
+				Scope:           string(scopeOption.Scope),
+				SessionOnly:     m.modelSelectionIsSessionOnly(),
+				CloudStaged:     true,
+			}, notice, true
+		}
 		m.State.Model = modelID
 		m.refreshServiceTierCommands()
 		notice := strings.TrimSpace(m.State.RenderSetting("Model", m.State.Model))
@@ -1855,6 +1888,17 @@ func (m *Model) resolveModelPickerModal(modal *modalState, optionID string, canc
 			m.openPlanReasoningScopePicker(modal.modelReasoning.Model, effort.Effort)
 			return nil, "", false
 		}
+		if m.stageCloudModelSelection(modal.modelReasoning.Model.ID, effort.Effort) {
+			notice := strings.TrimSpace(m.State.RenderSetting("Model", m.modelDisplayName(modal.modelReasoning.Model.ID))) + "\n" +
+				strings.TrimSpace(m.State.RenderSetting("Reasoning", effort.Effort))
+			return &PickerDecision{
+				Kind:            "model_reasoning",
+				Value:           modal.modelReasoning.Model.ID,
+				ReasoningEffort: effort.Effort,
+				SessionOnly:     m.modelSelectionIsSessionOnly(),
+				CloudStaged:     true,
+			}, notice, true
+		}
 		m.State.Model = modal.modelReasoning.Model.ID
 		m.State.ReasoningEffort = effort.Effort
 		m.refreshServiceTierCommands()
@@ -1881,6 +1925,15 @@ func (m *Model) resolveModelPickerModal(modal *modalState, optionID string, canc
 	if m.State.ShouldPromptPlanReasoningScope(option.ID, reasoning) {
 		m.openPlanReasoningScopePicker(option, reasoning)
 		return nil, "", false
+	}
+	if m.stageCloudModelSelection(option.ID, reasoning) {
+		return &PickerDecision{
+			Kind:            "model",
+			Value:           option.ID,
+			ReasoningEffort: reasoning,
+			SessionOnly:     m.modelSelectionIsSessionOnly(),
+			CloudStaged:     true,
+		}, strings.TrimSpace(m.State.RenderSetting("Model", m.modelDisplayName(option.ID))), true
 	}
 	m.State.Model = option.ID
 	if reasoning != "" {

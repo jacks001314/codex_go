@@ -62,6 +62,21 @@ func TestCloudModelSelectionSkipsLocalConfigWriteLikeRust(t *testing.T) {
 	}
 }
 
+// Rust #65816 stages a Cloud choice for the next turn instead of rewriting the
+// server-owned thread settings immediately.
+func TestStagedCloudModelSelectionDoesNotRewriteThreadSettingsLikeRust(t *testing.T) {
+	cmd := interactiveRemoteModelSelectionCommandForMode(
+		ThreadParamsModeCloud,
+		context.Background(),
+		nil,
+		nil,
+		&codextea.PickerDecision{Kind: "model", Value: "gpt-5.6-terra", ReasoningEffort: "high", CloudStaged: true},
+	)
+	if cmd != nil {
+		t.Fatal("staged Cloud selection produced an immediate settings command")
+	}
+}
+
 // Client-owned sessions keep writing the user-level defaults.
 func TestClientOwnedModelSelectionPersistsLikeRust(t *testing.T) {
 	methods, result := runModelSelectionForMode(t, ThreadParamsModeRemote)
