@@ -230,6 +230,8 @@ func (f *daemonRecoveryContinuationFixture) startedTurnIDs(t *testing.T) []strin
 // saved root turn id.
 func TestDaemonRecoveryContinuationStartsTurnLikeRust(t *testing.T) {
 	fixture := newDaemonRecoveryContinuationFixture(t)
+	clientTurnID := "caller:daemon-turn/01"
+	fixture.saved.ClientTurnID = &clientTurnID
 
 	fixture.router.continueDaemonTurn(fixture.threadID, fixture.saved)
 
@@ -264,6 +266,9 @@ func TestDaemonRecoveryContinuationStartsTurnLikeRust(t *testing.T) {
 	aborts := fixture.turnAborts(t)
 	if len(aborts) != 1 || daemonRecoveryEventTurnID(aborts[0]) != daemonRecoverySavedTurnID {
 		t.Fatalf("turn_aborted lines = %#v, want exactly one for the saved turn", aborts)
+	}
+	if aborts[0].ClientTurnID != clientTurnID {
+		t.Fatalf("saved turn abort client_turn_id = %q, want %q", aborts[0].ClientTurnID, clientTurnID)
 	}
 	started := fixture.startedTurnIDs(t)
 	if len(started) != 2 || started[0] != daemonRecoverySavedTurnID || started[1] == daemonRecoverySavedTurnID {
@@ -309,8 +314,10 @@ func TestDaemonRecoveryContinuationStartsTurnLikeRust(t *testing.T) {
 // with the hidden fragment as the only input.
 func TestDaemonRecoveryContinuationParamsLikeRust(t *testing.T) {
 	tier := "priority"
+	savedClientTurnID := "caller:daemon-turn/params"
 	saved := daemonrecovery.InterruptedTurn{
 		TurnID:             "turn-1",
+		ClientTurnID:       &savedClientTurnID,
 		ServiceTier:        &tier,
 		OutputSchema:       json.RawMessage(`{"type":"object","additionalProperties":false}`),
 		CyberAccessProgram: json.RawMessage(`"security_research"`),
@@ -323,6 +330,11 @@ func TestDaemonRecoveryContinuationParamsLikeRust(t *testing.T) {
 	}
 	if params.RootTurnID != "root-a" {
 		t.Fatalf("root turn id = %q, want root-a", params.RootTurnID)
+	}
+	// The saved interrupted turn is closed with its caller ID, but the internal
+	// continuation is a new turn and must not claim that caller's ID.
+	if params.ClientTurnID != "" {
+		t.Fatalf("continuation client turn id = %q, want empty", params.ClientTurnID)
 	}
 	if params.ServiceTier == nil || *params.ServiceTier != "priority" {
 		t.Fatalf("service tier = %#v, want priority", params.ServiceTier)

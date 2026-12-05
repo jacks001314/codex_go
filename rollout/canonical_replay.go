@@ -2666,7 +2666,7 @@ func canonicalTaskStartedPayload(source json.RawMessage) ([]byte, error) {
 	if err := out.field("turn_id", canonicalRawString(source, "turn_id")); err != nil {
 		return nil, err
 	}
-	for _, key := range []string{"root_turn_id", "trace_id", "started_at"} {
+	for _, key := range []string{"root_turn_id", "client_turn_id", "trace_id", "started_at"} {
 		if value, ok := fields[key]; ok && !canonicalRawIsNull(value) {
 			if err := out.rawField(key, value); err != nil {
 				return nil, err
@@ -2707,6 +2707,11 @@ func canonicalTaskCompletePayload(source json.RawMessage) ([]byte, error) {
 	if err := out.field("turn_id", canonicalRawString(source, "turn_id")); err != nil {
 		return nil, err
 	}
+	if value, ok := fields["client_turn_id"]; ok && !canonicalRawIsNull(value) {
+		if err := out.rawField("client_turn_id", value); err != nil {
+			return nil, err
+		}
+	}
 	if value, ok := fields["last_agent_message"]; ok {
 		if err := out.rawField("last_agent_message", value); err != nil {
 			return nil, err
@@ -2735,6 +2740,11 @@ func canonicalTurnAbortedPayload(source json.RawMessage, turnID string) ([]byte,
 	}
 	if turnID != "" {
 		if err := out.field("turn_id", turnID); err != nil {
+			return nil, err
+		}
+	}
+	if value, ok := fields["client_turn_id"]; ok && !canonicalRawIsNull(value) {
+		if err := out.rawField("client_turn_id", value); err != nil {
 			return nil, err
 		}
 	}

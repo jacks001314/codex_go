@@ -1143,15 +1143,32 @@ func (r *Recorder) AppendTurnStarted(turnID string, startedAt time.Time) error {
 // otherwise the caller passes the turn's own ID. No regular-turn attribution is
 // recorded, so non-regular tasks keep the pre-#51402 line shape.
 func (r *Recorder) AppendTurnStartedWithRoot(rootTurnID string, turnID string, startedAt time.Time) error {
-	return r.AppendTurnStartedWithAttribution(nil, rootTurnID, turnID, startedAt)
+	return r.AppendTurnStartedWithRootAndClientTurnID(rootTurnID, turnID, "", startedAt)
+}
+
+// AppendTurnStartedWithRootAndClientTurnID persists a turn-start event with the
+// caller-supplied client turn ID but without regular-turn attribution. It is
+// used when reconstructing history from an older or synthetic snapshot.
+func (r *Recorder) AppendTurnStartedWithRootAndClientTurnID(rootTurnID string, turnID string, clientTurnID string, startedAt time.Time) error {
+	return r.appendTurnStarted(nil, clientTurnID, rootTurnID, turnID, startedAt)
 }
 
 // AppendTurnStartedWithAttribution persists a turn-start event carrying both the
 // root-turn attribution (Rust #44611) and the regular-turn provenance Rust
 // #51402 records before startup work can be suspended (`TurnStartedEvent::
 // turn_attribution`). A nil attribution omits the field, which is what Rust
-// does for non-regular tasks and what older records look like.
+// does for non-regular tasks and what older records look like. Rust #65807 also
+// puts the caller-supplied client ID on the event itself; it is derived from
+// the attribution so the nested provenance remains the single source of truth.
 func (r *Recorder) AppendTurnStartedWithAttribution(attribution *TurnAttribution, rootTurnID string, turnID string, startedAt time.Time) error {
+	clientTurnID := ""
+	if attribution != nil {
+		clientTurnID = attribution.ClientTurnIDValue()
+	}
+	return r.appendTurnStarted(attribution, clientTurnID, rootTurnID, turnID, startedAt)
+}
+
+func (r *Recorder) appendTurnStarted(attribution *TurnAttribution, clientTurnID string, rootTurnID string, turnID string, startedAt time.Time) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1162,12 +1179,14 @@ func (r *Recorder) AppendTurnStartedWithAttribution(attribution *TurnAttribution
 	payload, err := json.Marshal(struct {
 		Type            string           `json:"type"`
 		TurnID          string           `json:"turn_id"`
+		ClientTurnID    *string          `json:"client_turn_id,omitempty"`
 		RootTurnID      string           `json:"root_turn_id,omitempty"`
 		StartedAt       int64            `json:"started_at"`
 		TurnAttribution *TurnAttribution `json:"turn_attribution,omitempty"`
 	}{
 		Type:            "task_started",
 		TurnID:          turnID,
+		ClientTurnID:    cloneTrimmedStringPtr(&clientTurnID),
 		RootTurnID:      strings.TrimSpace(rootTurnID),
 		StartedAt:       startedAt.UTC().Unix(),
 		TurnAttribution: attribution,
@@ -1530,23 +1549,29 @@ type TurnCompleteError struct {
 // AppendTurnCompleteWithError persists a failed turn with its error attached to
 // the terminal task_complete event.
 func (r *Recorder) AppendTurnCompleteWithError(rootTurnID string, turnID string, turnError TurnCompleteError, completedAt time.Time, durationMS int64) error {
-	return r.appendTurnComplete(rootTurnID, turnID, nil, &turnError, completedAt, durationMS)
+	return r.appendTurnComplete(rootTurnID, turnID, "", nil, &turnError, completedAt, durationMS)
 }
 
 // AppendTurnCompleteWithRoot persists completion together with the turn's
 // resolved causal root (Rust #51415). An empty root is omitted, matching older
 // rollout writers and Rust's absent `root_turn_id`.
 func (r *Recorder) AppendTurnCompleteWithRoot(rootTurnID string, turnID string, completedAt time.Time, durationMS int64) error {
-	return r.appendTurnComplete(rootTurnID, turnID, nil, nil, completedAt, durationMS)
+	return r.appendTurnComplete(rootTurnID, turnID, "", nil, nil, completedAt, durationMS)
+}
+
+// AppendTurnCompleteWithRootAndClientTurnID persists completion with the
+// caller-supplied client ID (Rust #65807), in addition to the causal root.
+func (r *Recorder) AppendTurnCompleteWithRootAndClientTurnID(rootTurnID string, turnID string, clientTurnID string, completedAt time.Time, durationMS int64) error {
+	return r.appendTurnComplete(rootTurnID, turnID, clientTurnID, nil, nil, completedAt, durationMS)
 }
 
 // AppendTurnCompleteWithRootAndLastMessage persists a successful turn together
 // with the final assistant text exposed by Rust's task_complete event.
 func (r *Recorder) AppendTurnCompleteWithRootAndLastMessage(rootTurnID string, turnID string, lastMessage string, completedAt time.Time, durationMS int64) error {
-	return r.appendTurnComplete(rootTurnID, turnID, &lastMessage, nil, completedAt, durationMS)
+	return r.appendTurnComplete(rootTurnID, turnID, "", &lastMessage, nil, completedAt, durationMS)
 }
 
-func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64) error {
+func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, clientTurnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1555,21 +1580,23 @@ func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, lastMess
 		completedAt = time.Now().UTC()
 	}
 	payload, err := json.Marshal(struct {
-		Type        string             `json:"type"`
-		RootTurnID  string             `json:"root_turn_id,omitempty"`
-		TurnID      string             `json:"turn_id"`
-		LastMessage *string            `json:"last_agent_message"`
-		Error       *TurnCompleteError `json:"error,omitempty"`
-		CompletedAt int64              `json:"completed_at"`
-		DurationMS  int64              `json:"duration_ms"`
+		Type         string             `json:"type"`
+		RootTurnID   string             `json:"root_turn_id,omitempty"`
+		TurnID       string             `json:"turn_id"`
+		ClientTurnID *string            `json:"client_turn_id,omitempty"`
+		LastMessage  *string            `json:"last_agent_message"`
+		Error        *TurnCompleteError `json:"error,omitempty"`
+		CompletedAt  int64              `json:"completed_at"`
+		DurationMS   int64              `json:"duration_ms"`
 	}{
-		Type:        "task_complete",
-		RootTurnID:  strings.TrimSpace(rootTurnID),
-		TurnID:      turnID,
-		LastMessage: lastMessage,
-		Error:       turnError,
-		CompletedAt: completedAt.UTC().Unix(),
-		DurationMS:  durationMS,
+		Type:         "task_complete",
+		RootTurnID:   strings.TrimSpace(rootTurnID),
+		TurnID:       turnID,
+		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
+		LastMessage:  lastMessage,
+		Error:        turnError,
+		CompletedAt:  completedAt.UTC().Unix(),
+		DurationMS:   durationMS,
 	})
 	if err != nil {
 		return err
@@ -1621,12 +1648,25 @@ type TurnAbortedError struct {
 // AppendTurnAbortedWithRoot persists an interruption together with the turn's
 // resolved causal root (Rust #51415).
 func (r *Recorder) AppendTurnAbortedWithRoot(rootTurnID string, turnID string, reason string, completedAt time.Time, durationMS int64) error {
-	return r.AppendTurnAbortedWithRootAndError(rootTurnID, turnID, reason, nil, completedAt, durationMS)
+	return r.AppendTurnAbortedWithRootAndClientTurnID(rootTurnID, turnID, "", reason, completedAt, durationMS)
+}
+
+// AppendTurnAbortedWithRootAndClientTurnID persists an interruption with the
+// resolved causal root and caller-supplied client ID (Rust #65807).
+func (r *Recorder) AppendTurnAbortedWithRootAndClientTurnID(rootTurnID string, turnID string, clientTurnID string, reason string, completedAt time.Time, durationMS int64) error {
+	return r.AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID, turnID, clientTurnID, reason, nil, completedAt, durationMS)
 }
 
 // AppendTurnAbortedWithRootAndError persists an interruption together with its
 // resolved causal root and optional structured error (Rust #48796).
 func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID string, reason string, turnError *TurnAbortedError, completedAt time.Time, durationMS int64) error {
+	return r.AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID, turnID, "", reason, turnError, completedAt, durationMS)
+}
+
+// AppendTurnAbortedWithRootAndClientTurnIDAndError persists an interruption
+// together with its root, caller-supplied client ID and optional structured
+// error (Rust #65807).
+func (r *Recorder) AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID string, turnID string, clientTurnID string, reason string, turnError *TurnAbortedError, completedAt time.Time, durationMS int64) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1639,21 +1679,23 @@ func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID s
 		completedAt = time.Now().UTC()
 	}
 	payload, err := json.Marshal(struct {
-		Type        string            `json:"type"`
-		RootTurnID  string            `json:"root_turn_id,omitempty"`
-		TurnID      string            `json:"turn_id"`
-		Reason      string            `json:"reason"`
-		Error       *TurnAbortedError `json:"error,omitempty"`
-		CompletedAt int64             `json:"completed_at"`
-		DurationMS  int64             `json:"duration_ms"`
+		Type         string            `json:"type"`
+		RootTurnID   string            `json:"root_turn_id,omitempty"`
+		TurnID       string            `json:"turn_id"`
+		ClientTurnID *string           `json:"client_turn_id,omitempty"`
+		Reason       string            `json:"reason"`
+		Error        *TurnAbortedError `json:"error,omitempty"`
+		CompletedAt  int64             `json:"completed_at"`
+		DurationMS   int64             `json:"duration_ms"`
 	}{
-		Type:        "turn_aborted",
-		RootTurnID:  strings.TrimSpace(rootTurnID),
-		TurnID:      turnID,
-		Reason:      reason,
-		Error:       turnError,
-		CompletedAt: completedAt.UTC().Unix(),
-		DurationMS:  durationMS,
+		Type:         "turn_aborted",
+		RootTurnID:   strings.TrimSpace(rootTurnID),
+		TurnID:       turnID,
+		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
+		Reason:       reason,
+		Error:        turnError,
+		CompletedAt:  completedAt.UTC().Unix(),
+		DurationMS:   durationMS,
 	})
 	if err != nil {
 		return err
@@ -1669,13 +1711,14 @@ func (r *Recorder) AppendTurnAbortedWithRootAndError(rootTurnID string, turnID s
 // TurnAbortedEvent). A fork that closes a turn that never finished omits the
 // completion timing, so CompletedAt and DurationMS stay optional.
 type TurnAbortedEvent struct {
-	TurnID      string
-	RootTurnID  string
-	Reason      string
-	StartedAt   *int64
-	CompletedAt *int64
-	DurationMS  *int64
-	Error       *TurnAbortedError
+	TurnID       string
+	RootTurnID   string
+	ClientTurnID string
+	Reason       string
+	StartedAt    *int64
+	CompletedAt  *int64
+	DurationMS   *int64
+	Error        *TurnAbortedError
 }
 
 // TurnAbortedEventFromLine decodes one `turn_aborted` record. It returns nil for
@@ -1686,14 +1729,15 @@ func TurnAbortedEventFromLine(line *Line) *TurnAbortedEvent {
 		return nil
 	}
 	var payload struct {
-		Type        string            `json:"type"`
-		TurnID      string            `json:"turn_id"`
-		RootTurnID  string            `json:"root_turn_id"`
-		Reason      string            `json:"reason"`
-		StartedAt   *int64            `json:"started_at"`
-		CompletedAt *int64            `json:"completed_at"`
-		DurationMS  *int64            `json:"duration_ms"`
-		Error       *TurnAbortedError `json:"error"`
+		Type         string            `json:"type"`
+		TurnID       string            `json:"turn_id"`
+		RootTurnID   string            `json:"root_turn_id"`
+		ClientTurnID *string           `json:"client_turn_id"`
+		Reason       string            `json:"reason"`
+		StartedAt    *int64            `json:"started_at"`
+		CompletedAt  *int64            `json:"completed_at"`
+		DurationMS   *int64            `json:"duration_ms"`
+		Error        *TurnAbortedError `json:"error"`
 	}
 	if err := json.Unmarshal(line.Payload, &payload); err != nil {
 		return nil
@@ -1701,14 +1745,19 @@ func TurnAbortedEventFromLine(line *Line) *TurnAbortedEvent {
 	if !strings.EqualFold(strings.TrimSpace(payload.Type), "turn_aborted") {
 		return nil
 	}
+	clientTurnID := ""
+	if payload.ClientTurnID != nil {
+		clientTurnID = strings.TrimSpace(*payload.ClientTurnID)
+	}
 	return &TurnAbortedEvent{
-		TurnID:      strings.TrimSpace(payload.TurnID),
-		RootTurnID:  strings.TrimSpace(payload.RootTurnID),
-		Reason:      strings.TrimSpace(payload.Reason),
-		StartedAt:   payload.StartedAt,
-		CompletedAt: payload.CompletedAt,
-		DurationMS:  payload.DurationMS,
-		Error:       payload.Error,
+		TurnID:       strings.TrimSpace(payload.TurnID),
+		RootTurnID:   strings.TrimSpace(payload.RootTurnID),
+		ClientTurnID: clientTurnID,
+		Reason:       strings.TrimSpace(payload.Reason),
+		StartedAt:    payload.StartedAt,
+		CompletedAt:  payload.CompletedAt,
+		DurationMS:   payload.DurationMS,
+		Error:        payload.Error,
 	}
 }
 
@@ -1717,21 +1766,30 @@ func TurnAbortedEventFromLine(line *Line) *TurnAbortedEvent {
 // original turn identity and start time and omits completion timing, because no
 // turn terminal event produced them.
 func (r *Recorder) AppendUnfinishedTurnAborted(rootTurnID string, turnID string, startedAt time.Time) error {
+	return r.AppendUnfinishedTurnAbortedWithClientTurnID(rootTurnID, turnID, "", startedAt)
+}
+
+// AppendUnfinishedTurnAbortedWithClientTurnID persists the same fork-closing
+// event while retaining the caller-supplied client ID recorded on the unfinished
+// turn (Rust #65807 / #64704).
+func (r *Recorder) AppendUnfinishedTurnAbortedWithClientTurnID(rootTurnID string, turnID string, clientTurnID string, startedAt time.Time) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
 	}
 	payload := struct {
-		Type       string `json:"type"`
-		RootTurnID string `json:"root_turn_id,omitempty"`
-		TurnID     string `json:"turn_id"`
-		Reason     string `json:"reason"`
-		StartedAt  *int64 `json:"started_at,omitempty"`
+		Type         string  `json:"type"`
+		RootTurnID   string  `json:"root_turn_id,omitempty"`
+		TurnID       string  `json:"turn_id"`
+		ClientTurnID *string `json:"client_turn_id,omitempty"`
+		Reason       string  `json:"reason"`
+		StartedAt    *int64  `json:"started_at,omitempty"`
 	}{
-		Type:       "turn_aborted",
-		RootTurnID: strings.TrimSpace(rootTurnID),
-		TurnID:     turnID,
-		Reason:     "interrupted",
+		Type:         "turn_aborted",
+		RootTurnID:   strings.TrimSpace(rootTurnID),
+		TurnID:       turnID,
+		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
+		Reason:       "interrupted",
 	}
 	if !startedAt.IsZero() {
 		value := startedAt.UTC().Unix()

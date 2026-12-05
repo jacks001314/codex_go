@@ -158,8 +158,12 @@ func (r *RuntimeRouter) continueDaemonTurn(threadID string, saved daemonrecovery
 	// The saved turn is closed in persisted history before a new running turn is
 	// exposed (Rust daemon_continuation.rs:102-119). A write failure aborts the
 	// continuation.
+	clientTurnID := ""
+	if saved.ClientTurnID != nil {
+		clientTurnID = strings.TrimSpace(*saved.ClientTurnID)
+	}
 	if err := r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
-		return recorder.AppendTurnAbortedWithRoot(strings.TrimSpace(previous.RootTurnID), savedTurnID, "interrupted", time.Now().UTC(), 0)
+		return recorder.AppendTurnAbortedWithRootAndClientTurnID(strings.TrimSpace(previous.RootTurnID), savedTurnID, clientTurnID, "interrupted", time.Now().UTC(), 0)
 	}); err != nil {
 		slog.Warn("failed to close interrupted turn history", "thread_id", threadID, "error", err)
 		return
@@ -288,9 +292,10 @@ func (r *RuntimeRouter) startDaemonRecoveryContinuationTurn(params *turn.TurnSta
 // daemonRecoveryRolloutEvent is the decoded subset of a turn-lifecycle event the
 // continuation gates observe.
 type daemonRecoveryRolloutEvent struct {
-	Type        string `json:"type"`
-	TurnID      string `json:"turn_id"`
-	TurnIDCamel string `json:"turnId"`
+	Type         string `json:"type"`
+	TurnID       string `json:"turn_id"`
+	TurnIDCamel  string `json:"turnId"`
+	ClientTurnID string `json:"client_turn_id"`
 }
 
 // daemonRecoveryDecodeEvent decodes a `turn_started`/`turn_complete`/

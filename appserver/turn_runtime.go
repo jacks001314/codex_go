@@ -5208,6 +5208,20 @@ func (r *RuntimeRouter) toolEventRootTurnID(threadID string, turnID string, runC
 	return r.analyticsRootTurnIDForEvent(threadID, turnID, fallback)
 }
 
+// clientTurnIDForTurnEvent resolves the caller-supplied ID for a terminal
+// lifecycle event. The analytics params remain available when an early terminal
+// path has already cleared the active-turn slot; the live turn is the fallback
+// for ordinary success and interrupt paths.
+func (r *RuntimeRouter) clientTurnIDForTurnEvent(threadID string, turnID string, analytics *turnCompletionAnalyticsContext) string {
+	if analytics != nil && analytics.Params != nil {
+		return strings.TrimSpace(analytics.Params.ClientTurnID)
+	}
+	if active := r.activeRuntimeTurnStateSnapshot(threadID, turnID); active != nil && active.Params != nil {
+		return strings.TrimSpace(active.Params.ClientTurnID)
+	}
+	return ""
+}
+
 // analyticsRootTurnID resolves the effective root turn id for a completion
 // notification from a possibly-nil analytics context (Rust #51415).
 func analyticsRootTurnID(analytics *turnCompletionAnalyticsContext, turnID string) string {
@@ -5218,8 +5232,12 @@ func analyticsRootTurnID(analytics *turnCompletionAnalyticsContext, turnID strin
 }
 
 func (r *RuntimeRouter) appendRuntimeTurnComplete(threadID string, turnID string, rootTurnID string, completedAt time.Time, durationMS int64) error {
+	return r.appendRuntimeTurnCompleteWithClientTurnID(threadID, turnID, rootTurnID, r.clientTurnIDForTurnEvent(threadID, turnID, nil), completedAt, durationMS)
+}
+
+func (r *RuntimeRouter) appendRuntimeTurnCompleteWithClientTurnID(threadID string, turnID string, rootTurnID string, clientTurnID string, completedAt time.Time, durationMS int64) error {
 	return r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
-		return recorder.AppendTurnCompleteWithRoot(rootTurnID, turnID, completedAt, durationMS)
+		return recorder.AppendTurnCompleteWithRootAndClientTurnID(rootTurnID, turnID, clientTurnID, completedAt, durationMS)
 	})
 }
 
@@ -5234,12 +5252,16 @@ func (r *RuntimeRouter) appendRuntimeTurnAborted(threadID string, turnID string,
 }
 
 func (r *RuntimeRouter) appendRuntimeTurnAbortedWithError(threadID string, turnID string, rootTurnID string, reason string, appErr *TurnError, completedAt time.Time, durationMS int64) error {
+	return r.appendRuntimeTurnAbortedWithErrorAndClientTurnID(threadID, turnID, rootTurnID, r.clientTurnIDForTurnEvent(threadID, turnID, nil), reason, appErr, completedAt, durationMS)
+}
+
+func (r *RuntimeRouter) appendRuntimeTurnAbortedWithErrorAndClientTurnID(threadID string, turnID string, rootTurnID string, clientTurnID string, reason string, appErr *TurnError, completedAt time.Time, durationMS int64) error {
 	var turnError *rollout.TurnAbortedError
 	if appErr != nil {
 		turnError = &rollout.TurnAbortedError{Message: appErr.Message, CodexErrorInfo: appErr.CodexErrorInfo}
 	}
 	err := r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
-		return recorder.AppendTurnAbortedWithRootAndError(rootTurnID, turnID, reason, turnError, completedAt, durationMS)
+		return recorder.AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID, turnID, clientTurnID, reason, turnError, completedAt, durationMS)
 	})
 	message := ""
 	if appErr != nil {
@@ -5605,7 +5627,7 @@ func (r *RuntimeRouter) finishTurnWithErrorAnalytics(threadID string, turnID str
 		tokenDelta = model.AgentUsageTotalTokens(analytics.Result.Usage)
 	}
 	r.finishStateThreadGoalTurn(threadID, turnID, now, tokenDelta, errorFields.TurnError)
-	_ = r.appendRuntimeTurnComplete(threadID, turnID, analyticsRootTurnID(analytics, turnID), now, durationMS)
+	_ = r.appendRuntimeTurnCompleteWithClientTurnID(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), now, durationMS)
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusFailed)
 	r.emitTurnE2EDurationMetric(r.services.TurnMetrics, durationMS)
@@ -5681,7 +5703,7 @@ func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string,
 		r.markGoalTurnInterrupted(threadID, turnID)
 	}
 	r.finishStateThreadGoalTurn(threadID, turnID, now, 0, nil)
-	_ = r.appendRuntimeTurnAbortedWithError(threadID, turnID, analyticsRootTurnID(analytics, turnID), firstNonEmpty(strings.TrimSpace(reason), turnAbortReasonInterrupted), appErr, now, durationMS)
+	_ = r.appendRuntimeTurnAbortedWithErrorAndClientTurnID(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), firstNonEmpty(strings.TrimSpace(reason), turnAbortReasonInterrupted), appErr, now, durationMS)
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusInterrupted)
 	r.emitTurnE2EDurationMetric(r.services.TurnMetrics, durationMS)
@@ -5717,7 +5739,7 @@ func (r *RuntimeRouter) finishReviewRuntimeInterrupted(threadID string, turnID s
 	completedAt := now.Unix()
 	durationMS := now.UnixMilli() - startedAtMS
 	r.finishStateThreadGoalTurn(threadID, turnID, now, 0, nil)
-	_ = r.appendRuntimeTurnAborted(threadID, turnID, analyticsRootTurnID(analytics, turnID), "interrupted", now, durationMS)
+	_ = r.appendRuntimeTurnAbortedWithErrorAndClientTurnID(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), "interrupted", nil, now, durationMS)
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusInterrupted)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{
@@ -5773,7 +5795,7 @@ func (r *RuntimeRouter) finishReviewRuntimeFallbackCompleted(threadID string, tu
 	completedAt := now.Unix()
 	durationMS := now.UnixMilli() - startedAtMS
 	r.finishStateThreadGoalTurn(threadID, turnID, now, 0, nil)
-	_ = r.appendRuntimeTurnComplete(threadID, turnID, analyticsRootTurnID(analytics, turnID), now, durationMS)
+	_ = r.appendRuntimeTurnCompleteWithClientTurnID(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), now, durationMS)
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusCompleted)
 	completedTurn := completedTurnNotificationTurn(turnID, analyticsRootTurnID(analytics, turnID), TurnStatusCompleted, nil, &recordStartedAt, &completedAt, &durationMS)

@@ -49,9 +49,14 @@ type Snapshot struct {
 // the Rust app-server writes it.
 type InterruptedTurn struct {
 	TurnID string `json:"turn_id"`
-	// The four optional fields have no `omitempty`: Rust's InterruptedTurn has no
-	// skip_serializing_if, so an absent option serializes as `null` and the on-disk
-	// shape stays byte-identical across implementations.
+	// ClientTurnID is the caller-supplied ID recorded on the interrupted turn
+	// (Rust #65807). Rust uses skip_serializing_if for this field, so older
+	// snapshots omit it and newer absent values stay omitted.
+	ClientTurnID *string `json:"client_turn_id,omitempty"`
+	// The four legacy optional fields have no `omitempty`: Rust's
+	// InterruptedTurn has no skip_serializing_if for them, so an absent option
+	// serializes as `null` and the on-disk shape stays byte-identical across
+	// implementations.
 	OutputSchema       json.RawMessage `json:"output_schema"`
 	ServiceTier        *string         `json:"service_tier"`
 	CyberAccessProgram json.RawMessage `json:"cyber_access_program"`

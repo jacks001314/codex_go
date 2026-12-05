@@ -9353,8 +9353,10 @@ func appendActiveForkRolloutItems(recorder *rollout.Recorder, record *session.Re
 		return nil
 	}
 	roots := forkTurnRoots(record, active)
+	clientTurnIDs := forkTurnClientTurnIDs(record, active)
 	for _, group := range runtimeForkTurnItemGroups(record.Items, record.CreatedAt) {
 		rootTurnID := roots[group.TurnID]
+		clientTurnID := clientTurnIDs[group.TurnID]
 		startedAt := group.StartedAt
 		completedAt := group.CompletedAt
 		durationMS := runtimeForkDurationMS(startedAt, completedAt)
@@ -9363,19 +9365,19 @@ func appendActiveForkRolloutItems(recorder *rollout.Recorder, record *session.Re
 			completedAt = now.UTC()
 			durationMS = runtimeForkDurationMS(startedAt, completedAt)
 		}
-		if err := recorder.AppendTurnStartedWithRoot(rootTurnID, group.TurnID, startedAt); err != nil {
+		if err := recorder.AppendTurnStartedWithRootAndClientTurnID(rootTurnID, group.TurnID, clientTurnID, startedAt); err != nil {
 			return err
 		}
 		if err := rollout.AppendSessionItems(recorder, group.Items, now); err != nil {
 			return err
 		}
 		if group.TurnID == active.TurnID {
-			if err := recorder.AppendTurnAbortedWithRoot(rootTurnID, group.TurnID, "interrupted", completedAt, durationMS); err != nil {
+			if err := recorder.AppendTurnAbortedWithRootAndClientTurnID(rootTurnID, group.TurnID, clientTurnID, "interrupted", completedAt, durationMS); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := recorder.AppendTurnCompleteWithRoot(rootTurnID, group.TurnID, completedAt, durationMS); err != nil {
+		if err := recorder.AppendTurnCompleteWithRootAndClientTurnID(rootTurnID, group.TurnID, clientTurnID, completedAt, durationMS); err != nil {
 			return err
 		}
 	}
@@ -9391,6 +9393,7 @@ func activeForkTurnSnapshots(record *session.Record, active activeRuntimeTurnFor
 		return nil
 	}
 	roots := forkTurnRoots(record, active)
+	clientTurnIDs := forkTurnClientTurnIDs(record, active)
 	snapshots := make([]session.TurnSnapshot, 0, len(groups))
 	for _, group := range groups {
 		status := string(TurnStatusCompleted)
@@ -9403,12 +9406,13 @@ func activeForkTurnSnapshots(record *session.Record, active activeRuntimeTurnFor
 		}
 		durationMS := runtimeForkDurationMS(startedAt, completedAt)
 		snapshots = append(snapshots, session.TurnSnapshot{
-			ID:          group.TurnID,
-			Status:      status,
-			RootTurnID:  roots[group.TurnID],
-			StartedAt:   runtimeInt64Ptr(startedAt.UTC().Unix()),
-			CompletedAt: runtimeInt64Ptr(completedAt.UTC().Unix()),
-			DurationMS:  runtimeInt64Ptr(durationMS),
+			ID:           group.TurnID,
+			Status:       status,
+			RootTurnID:   roots[group.TurnID],
+			ClientTurnID: clientTurnIDs[group.TurnID],
+			StartedAt:    runtimeInt64Ptr(startedAt.UTC().Unix()),
+			CompletedAt:  runtimeInt64Ptr(completedAt.UTC().Unix()),
+			DurationMS:   runtimeInt64Ptr(durationMS),
 		})
 	}
 	return snapshots
@@ -9434,6 +9438,26 @@ func forkTurnRoots(record *session.Record, active activeRuntimeTurnForkSnapshot)
 		roots[turnID] = rootTurnIDForTurn(active.Params, turnID)
 	}
 	return roots
+}
+
+// forkTurnClientTurnIDs keeps the caller-supplied lifecycle ID on copied fork
+// history. Completed turns use their source snapshot; the active turn's ID is
+// captured from the start parameters, just like its causal root.
+func forkTurnClientTurnIDs(record *session.Record, active activeRuntimeTurnForkSnapshot) map[string]string {
+	ids := map[string]string{}
+	if record != nil {
+		for _, snapshot := range record.Metadata.RolloutTurns {
+			turnID := strings.TrimSpace(snapshot.ID)
+			if turnID == "" {
+				continue
+			}
+			ids[turnID] = strings.TrimSpace(snapshot.ClientTurnID)
+		}
+	}
+	if turnID := strings.TrimSpace(active.TurnID); turnID != "" && active.Params != nil {
+		ids[turnID] = strings.TrimSpace(active.Params.ClientTurnID)
+	}
+	return ids
 }
 
 func runtimeForkTurnItemGroups(items []session.Item, fallback time.Time) []runtimeForkTurnItemGroup {

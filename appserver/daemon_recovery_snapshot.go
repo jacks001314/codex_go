@@ -128,6 +128,7 @@ func (r *RuntimeRouter) daemonRecoveryInterruptedTurn(record *session.Record, th
 	}
 	return daemonrecovery.InterruptedTurn{
 		TurnID:             active.TurnID,
+		ClientTurnID:       stringPtrIfNotEmpty(strings.TrimSpace(active.Params.ClientTurnID)),
 		OutputSchema:       daemonRecoveryRawJSON(active.Params.OutputSchema),
 		ServiceTier:        daemonRecoveryServiceTier(active.Params),
 		CyberAccessProgram: daemonRecoveryRawJSON(daemonRecoveryCoreCyberAccessProgram(active.Params)),

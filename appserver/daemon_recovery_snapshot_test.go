@@ -60,6 +60,7 @@ func TestDaemonRecoverySnapshotSelectsInterruptedRegularTurnsLikeRust(t *testing
 	params := &turn.TurnStartParams{
 		ThreadID:              "thread-root",
 		Prompt:                "finish the task",
+		ClientTurnID:          "caller-daemon-turn",
 		ServiceTier:           &tier,
 		RuntimeWorkspaceRoots: []string{"/workspace"},
 	}
@@ -77,6 +78,9 @@ func TestDaemonRecoverySnapshotSelectsInterruptedRegularTurnsLikeRust(t *testing
 	}
 	if interrupted.TurnID != "turn-1" {
 		t.Fatalf("turn id = %q, want turn-1", interrupted.TurnID)
+	}
+	if interrupted.ClientTurnID == nil || *interrupted.ClientTurnID != "caller-daemon-turn" {
+		t.Fatalf("client turn id = %#v, want caller-daemon-turn", interrupted.ClientTurnID)
 	}
 	if interrupted.ServiceTier == nil || *interrupted.ServiceTier != "priority" {
 		t.Fatalf("service tier = %#v, want priority", interrupted.ServiceTier)
@@ -104,7 +108,7 @@ func TestDaemonRecoverySnapshotSelectsInterruptedRegularTurnsLikeRust(t *testing
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
-	for _, want := range []string{`"output_schema":null`, `"cyber_access_program":null`} {
+	for _, want := range []string{`"client_turn_id":"caller-daemon-turn"`, `"output_schema":null`, `"cyber_access_program":null`} {
 		if !strings.Contains(string(raw), want) {
 			t.Fatalf("interrupted turn JSON = %s, want %s", raw, want)
 		}

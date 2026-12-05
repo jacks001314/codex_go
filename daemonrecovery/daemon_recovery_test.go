@@ -91,6 +91,7 @@ func TestSnapshotRoundTripCarriesInterruptedTurnsLikeRust(t *testing.T) {
 		Interrupted: map[string]InterruptedTurn{
 			"thread-1": {
 				TurnID:             "turn-1",
+				ClientTurnID:       stringPointer("caller-daemon-turn"),
 				OutputSchema:       schema,
 				ServiceTier:        &tier,
 				CyberAccessProgram: json.RawMessage(`"daybreak_blue"`),
@@ -142,6 +143,9 @@ func TestSnapshotRoundTripCarriesInterruptedTurnsLikeRust(t *testing.T) {
 	turn, ok := read.Interrupted["thread-1"]
 	if !ok || turn.TurnID != "turn-1" || turn.ServiceTier == nil || *turn.ServiceTier != "priority" {
 		t.Fatalf("interrupted turn = %#v", turn)
+	}
+	if turn.ClientTurnID == nil || *turn.ClientTurnID != "caller-daemon-turn" {
+		t.Fatalf("interrupted client turn id = %#v", turn.ClientTurnID)
 	}
 	if string(turn.CyberAccessProgram) != `"daybreak_blue"` {
 		t.Fatalf("cyber access program = %s, want the Rust snake_case value", turn.CyberAccessProgram)
@@ -223,7 +227,12 @@ func TestWriteSnapshotKeepsAbsentOptionalsAsNullLikeRust(t *testing.T) {
 		t.Fatalf("ReadSnapshot error = %v", err)
 	}
 	got := read.Interrupted["thread-1"]
-	if got.TurnID != "turn-1" || got.ServiceTier != nil || got.OutputSchema != nil || got.LocalEnvironment != nil {
+	if got.TurnID != "turn-1" || got.ClientTurnID != nil || got.ServiceTier != nil || got.OutputSchema != nil || got.LocalEnvironment != nil {
 		t.Fatalf("interrupted turn = %#v", got)
 	}
+	if strings.Contains(metadata, `"client_turn_id"`) {
+		t.Fatalf("legacy interrupted turn serialized client_turn_id: %s", metadata)
+	}
 }
+
+func stringPointer(value string) *string { return &value }

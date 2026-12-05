@@ -681,7 +681,8 @@ func appendThreadRolloutRecord(recorder *rollout.Recorder, record *session.Recor
 		completedAt := timeFromUnixSnapshot(snapshot.CompletedAt, group.CompletedAt)
 		durationMS := int64FromSnapshot(snapshot.DurationMS, runtimeForkDurationMS(startedAt, completedAt))
 		rootTurnID := strings.TrimSpace(snapshot.RootTurnID)
-		if err := recorder.AppendTurnStartedWithRoot(rootTurnID, group.TurnID, startedAt); err != nil {
+		clientTurnID := strings.TrimSpace(snapshot.ClientTurnID)
+		if err := recorder.AppendTurnStartedWithRootAndClientTurnID(rootTurnID, group.TurnID, clientTurnID, startedAt); err != nil {
 			return err
 		}
 		if err := rollout.AppendSessionItems(recorder, group.Items, now); err != nil {
@@ -692,7 +693,7 @@ func appendThreadRolloutRecord(recorder *rollout.Recorder, record *session.Recor
 			if err := recorder.AppendTurnError(snapshot.ErrorMessage, completedAt); err != nil {
 				return err
 			}
-			if err := recorder.AppendTurnCompleteWithRoot(rootTurnID, group.TurnID, completedAt, durationMS); err != nil {
+			if err := recorder.AppendTurnCompleteWithRootAndClientTurnID(rootTurnID, group.TurnID, clientTurnID, completedAt, durationMS); err != nil {
 				return err
 			}
 		case TurnStatusInProgress, TurnStatusInterrupted:
@@ -702,7 +703,7 @@ func appendThreadRolloutRecord(recorder *rollout.Recorder, record *session.Recor
 			// terminal event interrupted.
 			if turnStatusFromSnapshot(snapshot.Status) == TurnStatusInProgress ||
 				(snapshot.CompletedAt == nil && snapshot.DurationMS == nil) {
-				if err := recorder.AppendUnfinishedTurnAborted(rootTurnID, group.TurnID, startedAt); err != nil {
+				if err := recorder.AppendUnfinishedTurnAbortedWithClientTurnID(rootTurnID, group.TurnID, clientTurnID, startedAt); err != nil {
 					return err
 				}
 				continue
@@ -711,11 +712,11 @@ func appendThreadRolloutRecord(recorder *rollout.Recorder, record *session.Recor
 			if message := strings.TrimSpace(snapshot.ErrorMessage); message != "" || snapshot.CodexErrorInfo != nil {
 				turnError = &rollout.TurnAbortedError{Message: message, CodexErrorInfo: snapshot.CodexErrorInfo}
 			}
-			if err := recorder.AppendTurnAbortedWithRootAndError(rootTurnID, group.TurnID, "interrupted", turnError, completedAt, durationMS); err != nil {
+			if err := recorder.AppendTurnAbortedWithRootAndClientTurnIDAndError(rootTurnID, group.TurnID, clientTurnID, "interrupted", turnError, completedAt, durationMS); err != nil {
 				return err
 			}
 		default:
-			if err := recorder.AppendTurnCompleteWithRoot(rootTurnID, group.TurnID, completedAt, durationMS); err != nil {
+			if err := recorder.AppendTurnCompleteWithRootAndClientTurnID(rootTurnID, group.TurnID, clientTurnID, completedAt, durationMS); err != nil {
 				return err
 			}
 		}

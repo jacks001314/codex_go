@@ -459,13 +459,15 @@ func EnsureRustCompatibleSessionHistory(path string, record *session.Record) (bo
 			if currentTurnID != "" {
 				startedAt := createdAt
 				rootTurnID := ""
-				if snapshot, ok := snapshots[currentTurnID]; ok && snapshot.StartedAt != nil {
-					startedAt = time.Unix(*snapshot.StartedAt, 0).UTC()
-				}
+				clientTurnID := ""
 				if snapshot, ok := snapshots[currentTurnID]; ok {
+					if snapshot.StartedAt != nil {
+						startedAt = time.Unix(*snapshot.StartedAt, 0).UTC()
+					}
 					rootTurnID = strings.TrimSpace(snapshot.RootTurnID)
+					clientTurnID = strings.TrimSpace(snapshot.ClientTurnID)
 				}
-				if err := recorder.AppendTurnStartedWithRoot(rootTurnID, currentTurnID, startedAt); err != nil {
+				if err := recorder.AppendTurnStartedWithRootAndClientTurnID(rootTurnID, currentTurnID, clientTurnID, startedAt); err != nil {
 					return false, err
 				}
 			}
@@ -524,13 +526,13 @@ func appendReplayedTurnTerminal(recorder *Recorder, turnID string, snapshot sess
 				reason = message
 			}
 		}
-		return recorder.AppendTurnAbortedWithRootAndError(snapshot.RootTurnID, turnID, reason, turnError, completedAt, durationMS)
+		return recorder.AppendTurnAbortedWithRootAndClientTurnIDAndError(snapshot.RootTurnID, turnID, snapshot.ClientTurnID, reason, turnError, completedAt, durationMS)
 	case "failed", "error":
 		if err := recorder.AppendTurnError(snapshot.ErrorMessage, completedAt); err != nil {
 			return err
 		}
 	}
-	return recorder.AppendTurnCompleteWithRoot(snapshot.RootTurnID, turnID, completedAt, durationMS)
+	return recorder.AppendTurnCompleteWithRootAndClientTurnID(snapshot.RootTurnID, turnID, snapshot.ClientTurnID, completedAt, durationMS)
 }
 
 func coreTurnItemIsInProgress(raw json.RawMessage) bool {
@@ -1570,6 +1572,8 @@ type rolloutEventPayload struct {
 	TurnIDCamel        string          `json:"turnId"`
 	RootTurnID         *string         `json:"root_turn_id"`
 	RootTurnIDCamel    *string         `json:"rootTurnId"`
+	ClientTurnID       *string         `json:"client_turn_id"`
+	ClientTurnIDCamel  *string         `json:"clientTurnId"`
 	StartedAt          *int64          `json:"started_at"`
 	StartedAtCamel     *int64          `json:"startedAt"`
 	CompletedAt        *int64          `json:"completed_at"`
@@ -1688,10 +1692,11 @@ func (b *rolloutReplayBuilder) handleTurnStarted(payload rolloutEventPayload, li
 	}
 	b.current = &rolloutReplayTurn{
 		snapshot: session.TurnSnapshot{
-			ID:         turnID,
-			Status:     "inProgress",
-			RootTurnID: rootTurnID,
-			StartedAt:  firstNonNilInt64(payload.StartedAt, payload.StartedAtCamel),
+			ID:           turnID,
+			Status:       "inProgress",
+			RootTurnID:   rootTurnID,
+			ClientTurnID: rolloutEventClientTurnID(payload),
+			StartedAt:    firstNonNilInt64(payload.StartedAt, payload.StartedAtCamel),
 		},
 		openedExplicitly: true,
 		hasGeneratedID:   explicitTurnID == "",
@@ -1716,6 +1721,9 @@ func (b *rolloutReplayBuilder) handleTurnComplete(payload rolloutEventPayload) {
 		}
 		if rootTurnID != "" {
 			snapshot.RootTurnID = rootTurnID
+		}
+		if clientTurnID := rolloutEventClientTurnID(payload); clientTurnID != "" {
+			snapshot.ClientTurnID = clientTurnID
 		}
 		if hasTerminalError {
 			snapshot.Status = "failed"
@@ -1757,6 +1765,9 @@ func (b *rolloutReplayBuilder) handleTurnAborted(payload rolloutEventPayload, li
 		}
 		if rootTurnID != "" {
 			snapshot.RootTurnID = rootTurnID
+		}
+		if clientTurnID := rolloutEventClientTurnID(payload); clientTurnID != "" {
+			snapshot.ClientTurnID = clientTurnID
 		}
 		snapshot.Status = "interrupted"
 		if hasError {
@@ -1825,6 +1836,19 @@ func rolloutEventRootTurnID(payload rolloutEventPayload) string {
 		return strings.TrimSpace(*payload.RootTurnID)
 	case payload.RootTurnIDCamel != nil:
 		return strings.TrimSpace(*payload.RootTurnIDCamel)
+	default:
+		return ""
+	}
+}
+
+// rolloutEventClientTurnID reads the caller-supplied ID Rust #65807 persists on
+// each lifecycle event. Older records omit both spellings and stay empty.
+func rolloutEventClientTurnID(payload rolloutEventPayload) string {
+	switch {
+	case payload.ClientTurnID != nil:
+		return strings.TrimSpace(*payload.ClientTurnID)
+	case payload.ClientTurnIDCamel != nil:
+		return strings.TrimSpace(*payload.ClientTurnIDCamel)
 	default:
 		return ""
 	}

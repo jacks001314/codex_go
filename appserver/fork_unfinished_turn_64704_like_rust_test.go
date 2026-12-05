@@ -32,7 +32,7 @@ func TestThreadForkClosesUnfinishedTurnLikeRust(t *testing.T) {
 			CWD: cwd, Model: "gpt-fork-test", Source: string(SessionSourceCli), AgentPath: "/root",
 			RolloutTurns: []session.TurnSnapshot{
 				{ID: "turn-1", Status: string(TurnStatusCompleted), StartedAt: int64PtrValue(startedAt.Add(-time.Minute).Unix())},
-				{ID: "turn-2", RootTurnID: "turn-1", Status: string(TurnStatusInProgress), StartedAt: int64PtrValue(startedAt.Unix())},
+				{ID: "turn-2", RootTurnID: "turn-1", ClientTurnID: "caller-unfinished-turn", Status: string(TurnStatusInProgress), StartedAt: int64PtrValue(startedAt.Unix())},
 			},
 		},
 		Items: []session.Item{
@@ -78,6 +78,9 @@ func TestThreadForkClosesUnfinishedTurnLikeRust(t *testing.T) {
 	}
 	if event.StartedAt == nil || *event.StartedAt != startedAt.Unix() {
 		t.Fatalf("aborted turn started_at = %v, want %d", event.StartedAt, startedAt.Unix())
+	}
+	if event.ClientTurnID != "caller-unfinished-turn" {
+		t.Fatalf("aborted client_turn_id = %q, want caller-unfinished-turn", event.ClientTurnID)
 	}
 	if event.Reason != "interrupted" {
 		t.Fatalf("aborted reason = %q, want interrupted", event.Reason)
