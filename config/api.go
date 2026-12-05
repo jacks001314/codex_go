@@ -72,6 +72,12 @@ func (e *ConfigWriteError) Unwrap() error {
 	return e.Err
 }
 
+// Is keeps write validation errors in the invalid-request family even when the
+// payload carries Rust's unprefixed ConfigManagerError message.
+func (e *ConfigWriteError) Is(target error) bool {
+	return e != nil && target == ErrInvalidConfigRequest
+}
+
 func (e *ConfigWriteError) JSONRPCErrorData() map[string]any {
 	if e == nil || e.Code == "" {
 		return nil
@@ -2901,6 +2907,8 @@ func (s *ConfigService) BatchWrite(params *ConfigBatchWriteParams) (*ConfigWrite
 		return nil, configWriteErrorf(ConfigWriteVersionConflict, "Configuration was modified since last read. Fetch latest version and retry.")
 	}
 	credentialBatch := newCredentialProviderBatch(values)
+	writtenFeatures := make(map[string]struct{})
+	writtenSegments := make([][]string, 0, len(params.Edits))
 	for i := range params.Edits {
 		if err := s.rejectManagedAuthWrite(params.Edits[i].KeyPath, params.Edits[i].Value); err != nil {
 			return nil, err
@@ -2908,12 +2916,21 @@ func (s *ConfigService) BatchWrite(params *ConfigBatchWriteParams) (*ConfigWrite
 		if err := validateWritableKeyPath(params.Edits[i].KeyPath, params.Edits[i].Value); err != nil {
 			return nil, err
 		}
+		segments := splitKeyPath(params.Edits[i].KeyPath)
+		recordWrittenManagedFeature(writtenFeatures, segments, params.Edits[i].Value)
+		writtenSegments = append(writtenSegments, append([]string(nil), segments...))
 		credentialBatch.prepareEdit(values, &params.Edits[i])
 		applyEdit(values, &params.Edits[i])
 		if err := validateCredentialProviderWriteResult(values, params.Edits[i].KeyPath); err != nil {
 			return nil, err
 		}
 		credentialBatch.reconcileAfterEdit(values, &params.Edits[i])
+	}
+	if err := validateManagedFeatureSettingsForWrite(values, writtenFeatures, writtenSegments, s.requirementsSnapshot()); err != nil {
+		return nil, &ConfigWriteError{
+			Code: ConfigWriteValidation,
+			Err:  fmt.Errorf("Invalid configuration: %v", err),
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err

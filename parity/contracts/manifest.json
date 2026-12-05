@@ -4001,6 +4001,25 @@
    "phase": "P2",
    "status": "complete",
    "verifier": "TestThreadViewsPendingBindingPreservesWidgetDraftAndHistoryLikeRust;TestThreadViewsBackendQualifiedKeyUsesRecordedOwnerLikeRust;TestThreadViewsCurrentThreadIDDerivesFromBoundKeyLikeRust;TestThreadViewsSwitchBindsServerThreadWithoutReplacingViewLikeRust;TestThreadViewsResetReturnsPendingAndClearsPresentationLikeRust"
+  },
+  {
+   "id": "config-batch-write-managed-features",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "core/src/config/managed_features.rs",
+    "core/src/config/mod.rs",
+    "app-server/src/config_manager_service.rs",
+    "app-server/tests/suite/v2/config_rpc.rs"
+   ],
+   "goPaths": [
+    "config/api.go",
+    "config/managed_features_write.go",
+    "config/config_write_managed_features_like_rust_test.go",
+    "appserver/config_batch_write_managed_features_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestConfigBatchWriteManagedFeatureValidationUsesOnlyWrittenValuesLikeRust;TestConfigBatchWriteRuntimeAuthModeConflictLikeRust;TestRuntimeRouterConfigBatchWriteManagedFeaturePolicyLikeRust"
   }
 
  ]
