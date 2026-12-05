@@ -144,6 +144,15 @@ func ResolveSettings(raw map[string]any) (map[string]bool, []LegacyFeatureUsage)
 		}
 		settings[canonical] = enabled
 	}
+	// Rust FeaturesToml::entries projects Guardian V3's independent shadow
+	// intake switch into its own canonical feature. It is not the table's root
+	// `enabled` toggle and therefore cannot be recovered by the generic table
+	// decoder above.
+	if guardianV3, ok := raw["guardianv3"].(map[string]any); ok {
+		if enabled, ok := guardianV3["shadow_enabled"].(bool); ok {
+			settings["guardianv3.shadow_enabled"] = enabled
+		}
+	}
 	normalizeSettings(settings)
 	return settings, sortedLegacyUsages(usages)
 }

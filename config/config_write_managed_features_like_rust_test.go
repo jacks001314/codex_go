@@ -156,3 +156,73 @@ func TestConfigBatchWriteRuntimeAuthModeConflictLikeRust(t *testing.T) {
 		t.Fatalf("config changed after rejected batch: %q", current)
 	}
 }
+
+// TestConfigBatchWriteGuardianV3ShadowManagedFeatureLikeRust covers the
+// structured feature projection performed by Rust FeaturesToml::entries.
+// shadow_enabled is independent of guardianv3.enabled and must be checked for
+// direct nested writes and whole-table edits alike.
+func TestConfigBatchWriteGuardianV3ShadowManagedFeatureLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit ConfigEdit
+	}{
+		{
+			name: "direct nested write",
+			edit: ConfigEdit{KeyPath: "features.guardianv3.shadow_enabled", Value: false, MergeStrategy: MergeReplace},
+		},
+		{
+			name: "root table upsert",
+			edit: ConfigEdit{KeyPath: "features", Value: map[string]any{"guardianv3": map[string]any{"shadow_enabled": false}}, MergeStrategy: MergeUpsert},
+		},
+		{
+			name: "root table replace",
+			edit: ConfigEdit{KeyPath: "features", Value: map[string]any{"guardianv3": map[string]any{"shadow_enabled": false}}, MergeStrategy: MergeReplace},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			configPath := ConfigPath(home)
+			initial := "[features.guardianv3]\nshadow_enabled = false\n"
+			if err := os.WriteFile(configPath, []byte(initial), 0o600); err != nil {
+				t.Fatalf("write config.toml: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(home, "requirements.toml"), []byte("[features]\n\"guardianv3.shadow_enabled\" = true\n"), 0o600); err != nil {
+				t.Fatalf("write requirements.toml: %v", err)
+			}
+
+			_, err := NewConfigService(home).BatchWrite(&ConfigBatchWriteParams{Edits: []ConfigEdit{tc.edit}})
+			var writeErr *ConfigWriteError
+			if !errors.As(err, &writeErr) || writeErr.Code != ConfigWriteValidation {
+				t.Fatalf("BatchWrite() error = %v, want configValidationError", err)
+			}
+			if !strings.Contains(err.Error(), "features.guardianv3.shadow_enabled=false") {
+				t.Fatalf("BatchWrite() error = %q, want derived shadow feature path", err)
+			}
+			current, readErr := os.ReadFile(configPath)
+			if readErr != nil {
+				t.Fatalf("read config after rejected batch: %v", readErr)
+			}
+			if string(current) != initial {
+				t.Fatalf("config changed after rejected batch: %q", current)
+			}
+		})
+	}
+
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "requirements.toml"), []byte("[features]\n\"guardianv3.shadow_enabled\" = true\n"), 0o600); err != nil {
+		t.Fatalf("write requirements.toml: %v", err)
+	}
+	_, err := NewConfigService(home).BatchWrite(&ConfigBatchWriteParams{Edits: []ConfigEdit{{
+		KeyPath: "features.guardianv3.shadow_enabled", Value: true, MergeStrategy: MergeUpsert,
+	}}})
+	if err != nil {
+		t.Fatalf("matching BatchWrite() error = %v", err)
+	}
+	effective, err := LoadEffectiveWithOptions(home, nil)
+	if err != nil {
+		t.Fatalf("LoadEffectiveWithOptions() error = %v", err)
+	}
+	if !effective.FeatureSettings()["guardianv3.shadow_enabled"] {
+		t.Fatal("effective guardianv3.shadow_enabled = false, want true")
+	}
+}

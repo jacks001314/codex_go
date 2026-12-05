@@ -4013,13 +4013,15 @@
    ],
    "goPaths": [
     "config/api.go",
+    "config/config.go",
     "config/managed_features_write.go",
     "config/config_write_managed_features_like_rust_test.go",
+    "features/legacy.go",
     "appserver/config_batch_write_managed_features_like_rust_test.go"
    ],
    "phase": "P1",
    "status": "complete",
-   "verifier": "TestConfigBatchWriteManagedFeatureValidationUsesOnlyWrittenValuesLikeRust;TestConfigBatchWriteRuntimeAuthModeConflictLikeRust;TestRuntimeRouterConfigBatchWriteManagedFeaturePolicyLikeRust"
+   "verifier": "TestConfigBatchWriteManagedFeatureValidationUsesOnlyWrittenValuesLikeRust;TestConfigBatchWriteRuntimeAuthModeConflictLikeRust;TestConfigBatchWriteGuardianV3ShadowManagedFeatureLikeRust;TestRuntimeRouterConfigBatchWriteManagedFeaturePolicyLikeRust"
   }
 
  ]

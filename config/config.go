@@ -1837,6 +1837,10 @@ func validateKnownFeatureFieldsAt(value any, prefix string) error {
 		for key, value := range guardianV3 {
 			switch key {
 			case "enabled":
+			case "shadow_enabled":
+				if _, ok := value.(bool); !ok {
+					return fmt.Errorf("invalid type for `%s.guardianv3.shadow_enabled`: expected a boolean", prefix)
+				}
 			case "max_instruction_tokens":
 				if _, ok := guardianV3Count(value, false); !ok {
 					return fmt.Errorf("invalid value for `%s.guardianv3.max_instruction_tokens`: expected a non-negative integer", prefix)

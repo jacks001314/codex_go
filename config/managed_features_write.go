@@ -125,6 +125,17 @@ func validateExplicitManagedFeatureSettings(
 		if !ok {
 			continue
 		}
+		// Rust FeaturesToml::entries exposes this structured field as an
+		// independent canonical feature. It does not require guardianv3.enabled
+		// to be present, so check it before the generic root-toggle path below.
+		if key == "guardianv3" {
+			table, _ := value.(map[string]any)
+			if shadow, ok := table["shadow_enabled"].(bool); ok {
+				if required, pinnedFeature := pinned["guardianv3.shadow_enabled"]; pinnedFeature && required != shadow {
+					return invalidManagedFeatureValue("features.guardianv3.shadow_enabled", shadow, pinned)
+				}
+			}
+		}
 		enabled, ok := configuredFeatureEnabled(key, value)
 		if !ok {
 			continue
