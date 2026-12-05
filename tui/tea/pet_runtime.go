@@ -4,11 +4,13 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	bubbletea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/term"
 
+	"codex_go/features"
 	codextui "codex_go/tui"
 	chatwidget "codex_go/tui/chatwidget"
 	pets "codex_go/tui/pets"
@@ -16,9 +18,19 @@ import (
 
 // petLoadMsg delivers the result of an asynchronous pet asset load.
 type petLoadMsg struct {
-	petID string
-	state pets.AmbientPetState
-	err   error
+	petID      string
+	generation uint64
+	state      pets.AmbientPetState
+	err        error
+}
+
+// Pet load IDs remain unique across Model replacements. An asynchronous result
+// from a retired widget must never match the first request issued by its
+// replacement (Rust #65742).
+var nextPetLoadID atomic.Uint64
+
+func newPetLoadID() uint64 {
+	return nextPetLoadID.Add(1)
 }
 
 // petTickMsg advances the ambient pet animation on its frame schedule.
@@ -479,7 +491,7 @@ func (m *Model) loadPetCmd(petID string) bubbletea.Cmd {
 		return nil
 	}
 	petID = normalizePetIDTea(petID)
-	if petID == "" || petID == chatwidget.DisabledPetID {
+	if petID == "" || petID == chatwidget.DisabledPetID || !m.petsEnabled() {
 		return nil
 	}
 	if m.petCodexHome == "" || m.petFetch == nil || !m.petImageSupport().Supported() {
@@ -489,10 +501,59 @@ func (m *Model) loadPetCmd(petID string) bubbletea.Cmd {
 	env := m.petEnv
 	fetch := m.petFetch
 	animationsEnabled := m.animationsEnabled
+	generation := newPetLoadID()
+	m.petLoadGeneration = generation
 	return func() bubbletea.Msg {
 		state, err := pets.LoadAmbientPet(petID, codexHome, animationsEnabled, env, fetch)
-		return petLoadMsg{petID: petID, state: state, err: err}
+		return petLoadMsg{petID: petID, generation: generation, state: state, err: err}
 	}
+}
+
+func (m *Model) petsEnabled() bool {
+	return m != nil && features.Enabled(m.featureSettings, "pets")
+}
+
+func (m *Model) invalidatePetLoads() {
+	if m == nil {
+		return
+	}
+	m.petLoadGeneration = newPetLoadID()
+	m.petLoadPending = ""
+}
+
+// syncPetsEnabled applies the effective feature policy without changing the
+// saved pet selection. Disabling invalidates every in-flight load and clears
+// both the ambient image and picker; re-enabling stages the saved selection for
+// a fresh load (Rust #65742).
+func (m *Model) syncPetsEnabled(wasEnabled bool) {
+	if m == nil || m.petsEnabled() == wasEnabled {
+		return
+	}
+	m.invalidatePetLoads()
+	if !m.petsEnabled() {
+		if m.petRuntime != nil {
+			m.petRuntime.clearImmediately()
+		}
+		if m.modal != nil && m.modal.kind == ModalKindPets {
+			m.modal = nil
+		}
+		m.slashPopup = slashCommandPopup{}
+		m.refreshTranscript()
+		return
+	}
+	petID := normalizePetIDTea(m.tuiPet)
+	if petID != "" && petID != chatwidget.DisabledPetID && m.petImageSupport().Supported() && m.petCodexHome != "" {
+		m.petLoadPending = petID
+	}
+}
+
+func (m *Model) takePendingPetLoadCmd() bubbletea.Cmd {
+	if m == nil || m.petLoadPending == "" {
+		return nil
+	}
+	petID := m.petLoadPending
+	m.petLoadPending = ""
+	return m.loadPetCmd(petID)
 }
 
 func (m *Model) petTickCmd() bubbletea.Cmd {
@@ -534,12 +595,12 @@ func (m *Model) applyPetLoad(msg petLoadMsg) bubbletea.Cmd {
 	if m == nil || m.petRuntime == nil {
 		return nil
 	}
+	if msg.generation != m.petLoadGeneration || !m.petsEnabled() || normalizePetIDTea(msg.petID) != m.tuiPet {
+		return nil
+	}
 	if msg.err != nil {
 		m.notice = "Failed to load pet: " + msg.err.Error()
 		m.refreshTranscript()
-		return nil
-	}
-	if normalizePetIDTea(msg.petID) != m.tuiPet {
 		return nil
 	}
 	m.petRuntime.install(msg.state)

@@ -117,6 +117,7 @@ type BuiltinCommandFlags struct {
 	// BuiltinCommandFlags::daybreak_command_description).
 	DaybreakCommandDescription *string
 	GoalCommandEnabled         bool
+	PetsCommandEnabled         bool
 	AllowElevateSandbox        bool
 	SideConversationActive     bool
 }
@@ -322,6 +323,10 @@ func builtinFrameAvailable(frame codextui.SlashCommandFrame, flags BuiltinComman
 		}
 	case codextui.CommandGoal:
 		if !flags.GoalCommandEnabled {
+			return false
+		}
+	case codextui.CommandPets:
+		if !flags.PetsCommandEnabled {
 			return false
 		}
 	}

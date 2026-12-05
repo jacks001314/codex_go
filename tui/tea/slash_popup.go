@@ -252,6 +252,7 @@ func (m *Model) slashPopupCatalog() []slashCommandPopupItem {
 		// independently.
 		ServiceTierCommandsEnabled: len(m.serviceTierCommands) > 0,
 		GoalCommandEnabled:         features.Enabled(m.featureSettings, "goals"),
+		PetsCommandEnabled:         m.petsEnabled(),
 		// Rust only advertises /setup-default-sandbox while the legacy
 		// restricted-token sandbox is active and elevation is available
 		// (chatwidget/slash_dispatch.rs builtin_command_flags).

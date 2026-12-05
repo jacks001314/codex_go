@@ -537,7 +537,7 @@ func (m *Model) setTUITheme(themeID string) bubbletea.Cmd {
 }
 
 func (m *Model) applyPetsCommand(args string) bubbletea.Cmd {
-	if m == nil {
+	if m == nil || !m.petsEnabled() {
 		return nil
 	}
 	petID := normalizePetIDTea(args)
@@ -570,7 +570,7 @@ func (m *Model) applyPetsCommand(args string) bubbletea.Cmd {
 }
 
 func (m *Model) applyPetsModalOption(optionID string) bubbletea.Cmd {
-	if m == nil {
+	if m == nil || !m.petsEnabled() {
 		return nil
 	}
 	petID := normalizePetIDTea(optionID)
@@ -583,7 +583,7 @@ func (m *Model) applyPetsModalOption(optionID string) bubbletea.Cmd {
 }
 
 func (m *Model) setTUIPet(petID string) bubbletea.Cmd {
-	if m == nil {
+	if m == nil || !m.petsEnabled() {
 		return nil
 	}
 	petID = normalizePetIDTea(petID)

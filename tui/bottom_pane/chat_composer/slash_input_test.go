@@ -15,6 +15,7 @@ func slashInputForTest() SlashInput {
 		TokenActivityCommandEnabled: true,
 		ServiceTierCommandsEnabled:  true,
 		GoalCommandEnabled:          true,
+		PetsCommandEnabled:          true,
 		AllowElevateSandbox:         true,
 	}, []bottompane.ServiceTierCommand{{
 		ID:          "fast",

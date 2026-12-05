@@ -2902,6 +2902,7 @@ type Model struct {
 	tmuxImageProbe             *pets.TmuxProbe
 	petFetch                   pets.AssetFetchFunc
 	petLoadPending             string
+	petLoadGeneration          uint64
 	onSubmit                   SubmitFunc
 	onSubmitRequest            SubmitRequestFunc
 	onPrepareFreshPlan         FreshPlanPrepareFunc
@@ -4342,7 +4343,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		model.petFetch = pets.HTTPAssetFetch(nil)
 	}
 	model.petRuntime = newPetRuntime(nil, model.petEnv)
-	if petID := normalizePetIDTea(options.TUIPet); petID != "" && petID != chatwidget.DisabledPetID && model.petImageSupport().Supported() && model.petCodexHome != "" {
+	if petID := normalizePetIDTea(options.TUIPet); model.petsEnabled() && petID != "" && petID != chatwidget.DisabledPetID && model.petImageSupport().Supported() && model.petCodexHome != "" {
 		model.petLoadPending = petID
 	}
 	// The initial refresh above ran before the terminal environment was
@@ -4563,8 +4564,7 @@ func (m *Model) Init() bubbletea.Cmd {
 		commands = append(commands, m.applyTerminalTitleResult(m.statusControls.RefreshTerminalTitle()))
 	}
 	if m.petLoadPending != "" {
-		commands = append(commands, m.loadPetCmd(m.petLoadPending))
-		m.petLoadPending = ""
+		commands = append(commands, m.takePendingPetLoadCmd())
 	}
 	if m.onReadBackendBanner != nil {
 		commands = append(commands, m.backendBannerCmd())
@@ -5293,7 +5293,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, m.updateGoalStatusTick()
 	case SettingsWriteResultMsg:
 		m.applySettingsWriteResult(msg)
-		return m, m.refreshStatusControlsCmd()
+		return m, bubbletea.Batch(m.refreshStatusControlsCmd(), m.takePendingPetLoadCmd())
 	case ModelSelectionSyncMsg:
 		m.applyModelSelectionSync(msg)
 		return m, m.refreshStatusControlsCmd()
@@ -5466,7 +5466,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		m.applyWorkingDirectoryChangeResult(msg)
 		// The replacement session can change the cwd, project root, and title,
 		// all of which feed the terminal title.
-		return m, m.refreshStatusControlsCmd()
+		return m, bubbletea.Batch(m.refreshStatusControlsCmd(), m.takePendingPetLoadCmd())
 	case WorkingStatusHeaderMsg:
 		m.applyWorkingStatusHeader(msg)
 		return m, nil
@@ -8081,7 +8081,8 @@ func (m *Model) submitComposerWithSource(source SubmitSource) bubbletea.Cmd {
 	// Rust submits the expanded paste text, not the placeholder: pending_pastes
 	// are spliced back in and the surviving element ranges move with them.
 	input, textElements = m.expandPendingPastesForSubmission(input, textElements)
-	if invocation, ok := codextui.ParseCommand(input); ok && slashInvocationDispatchable(invocation) && invocation.Command == codextui.CommandUnknown {
+	if invocation, ok := codextui.ParseCommand(input); ok && slashInvocationDispatchable(invocation) &&
+		(invocation.Command == codextui.CommandUnknown || !m.slashInvocationEnabled(invocation)) {
 		// Rust validates unknown slash names before consuming the draft. The
 		// information cell is committed, but the original composer contents,
 		// attachments, mentions, pending pastes, cursor, and recall history stay
@@ -8153,7 +8154,7 @@ func (m *Model) submitRunningSlashCommand() (bubbletea.Cmd, bool) {
 	if !ok || !slashInvocationDispatchable(invocation) {
 		return nil, false
 	}
-	if invocation.Command == codextui.CommandUnknown {
+	if invocation.Command == codextui.CommandUnknown || !m.slashInvocationEnabled(invocation) {
 		m.slashPopup = slashCommandPopup{}
 		m.skillPopup = skillPopupState{}
 		m.addInfoHistoryMessage(codextui.UnrecognizedSlashCommandMessage(invocation.Name))
@@ -8281,6 +8282,12 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 	}
 	if parseCommand && len(request.Attachments) == 0 {
 		if invocation, ok := codextui.ParseCommand(request.Prompt); ok && slashInvocationDispatchable(invocation) {
+			if !m.slashInvocationEnabled(invocation) {
+				m.addInfoHistoryMessage(codextui.UnrecognizedSlashCommandMessage(invocation.Name))
+				m.notice = ""
+				m.refreshTranscript()
+				return nil
+			}
 			return m.applyCommand(invocation)
 		}
 	}
@@ -8362,6 +8369,10 @@ func slashInvocationDispatchable(invocation *codextui.CommandInvocation) bool {
 		return true
 	}
 	return chatwidget.CommandSupportsInlineArgs(invocation.Command)
+}
+
+func (m *Model) slashInvocationEnabled(invocation *codextui.CommandInvocation) bool {
+	return invocation == nil || invocation.Command != codextui.CommandPets || m.petsEnabled()
 }
 
 // userShellCommandRequest reports whether request is a `!` shell command the
@@ -13117,7 +13128,7 @@ func (m *Model) applyStreamMessage(message bubbletea.Msg) bubbletea.Cmd {
 }
 
 func (m *Model) applyCommand(invocation *codextui.CommandInvocation) bubbletea.Cmd {
-	if invocation == nil {
+	if invocation == nil || !m.slashInvocationEnabled(invocation) {
 		return nil
 	}
 	// Rust #43055: any command other than /copy returns /copy to the latest

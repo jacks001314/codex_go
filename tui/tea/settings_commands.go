@@ -170,6 +170,7 @@ func (m *Model) setExperimentalFeatures(items []chatwidget.ExperimentalFeatureOp
 	if m.featureSettings == nil {
 		m.featureSettings = map[string]bool{}
 	}
+	petsWereEnabled := m.petsEnabled()
 	edits := make([]SettingsEdit, 0, len(items))
 	changed := 0
 	serviceTierPolicyChanged := false
@@ -205,6 +206,7 @@ func (m *Model) setExperimentalFeatures(items []chatwidget.ExperimentalFeatureOp
 		m.syncDaybreakFeatureGate()
 		statusCmd = m.refreshStatusControlsCmd()
 	}
+	m.syncPetsEnabled(petsWereEnabled)
 	switch {
 	case len(items) == 1:
 		item := items[0]
@@ -230,7 +232,7 @@ func (m *Model) setExperimentalFeatures(items []chatwidget.ExperimentalFeatureOp
 		m.pendingExperimentalFeatureUpdates = requested
 		writeCmd = m.writeSettings(settingsWriteKindExperimental, edits)
 	}
-	return bubbletea.Batch(writeCmd, statusCmd)
+	return bubbletea.Batch(writeCmd, statusCmd, m.takePendingPetLoadCmd())
 }
 
 func experimentalModalOptions(items []chatwidget.ExperimentalFeatureOption) []ModalOption {
@@ -583,6 +585,7 @@ func (m *Model) applyLocalSettingsValues(result SettingsWriteResult) {
 	if m == nil {
 		return
 	}
+	petsWereEnabled := m.petsEnabled()
 	if result.FeatureSettings != nil {
 		previousFeatures := m.featureSettings
 		m.featureSettings = cloneBoolMapTea(result.FeatureSettings)
@@ -744,6 +747,7 @@ func (m *Model) applyLocalSettingsValues(result SettingsWriteResult) {
 	if result.PresetClearReadOnly != nil {
 		m.presetClearReadOnly = cloneBoolMapTea(result.PresetClearReadOnly)
 	}
+	m.syncPetsEnabled(petsWereEnabled)
 }
 
 func cloneBoolMapTea(values map[string]bool) map[string]bool {

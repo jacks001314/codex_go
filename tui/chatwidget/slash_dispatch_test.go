@@ -320,6 +320,7 @@ func slashDispatchTestFlags() bottompane.BuiltinCommandFlags {
 		TokenActivityCommandEnabled: true,
 		ServiceTierCommandsEnabled:  true,
 		GoalCommandEnabled:          true,
+		PetsCommandEnabled:          true,
 		AllowElevateSandbox:         true,
 	}
 }

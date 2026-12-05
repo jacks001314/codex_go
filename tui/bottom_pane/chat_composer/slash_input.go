@@ -179,6 +179,7 @@ func (s SlashInput) CommandPopup(filterText string) *bottompane.CommandPopup {
 		ServiceTierCommandsEnabled:   s.CommandFlags.ServiceTierCommandsEnabled,
 		DaybreakCommandDescription:   s.CommandFlags.DaybreakCommandDescription,
 		GoalCommandEnabled:           s.CommandFlags.GoalCommandEnabled,
+		PetsCommandEnabled:           s.CommandFlags.PetsCommandEnabled,
 		WindowsDegradedSandboxActive: s.CommandFlags.AllowElevateSandbox,
 		SideConversationActive:       s.CommandFlags.SideConversationActive,
 	}, s.ServiceTierCommands)

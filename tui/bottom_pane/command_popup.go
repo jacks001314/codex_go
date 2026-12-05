@@ -74,6 +74,7 @@ type CommandPopupFlags struct {
 	ServiceTierCommandsEnabled   bool
 	DaybreakCommandDescription   *string
 	GoalCommandEnabled           bool
+	PetsCommandEnabled           bool
 	WindowsDegradedSandboxActive bool
 	SideConversationActive       bool
 }
@@ -96,6 +97,7 @@ func NewCommandPopup(flags CommandPopupFlags, serviceTierCommands []ServiceTierC
 		ServiceTierCommandsEnabled:  flags.ServiceTierCommandsEnabled,
 		DaybreakCommandDescription:  flags.DaybreakCommandDescription,
 		GoalCommandEnabled:          flags.GoalCommandEnabled,
+		PetsCommandEnabled:          flags.PetsCommandEnabled,
 		AllowElevateSandbox:         flags.WindowsDegradedSandboxActive,
 		SideConversationActive:      flags.SideConversationActive,
 	}

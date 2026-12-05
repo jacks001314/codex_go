@@ -36,6 +36,7 @@ func TestRustSlashPopupUsesCanonicalNamesAndKeepsCompatibilityAliasesForDispatch
 		TokenActivityCommandEnabled: true,
 		ServiceTierCommandsEnabled:  true,
 		GoalCommandEnabled:          true,
+		PetsCommandEnabled:          true,
 		AllowElevateSandbox:         true,
 	}
 
@@ -113,6 +114,7 @@ func TestRustSlashInlineArgContractIsExhaustive(t *testing.T) {
 		PluginsCommandEnabled:       true,
 		TokenActivityCommandEnabled: true,
 		GoalCommandEnabled:          true,
+		PetsCommandEnabled:          true,
 		AllowElevateSandbox:         true,
 	}
 	for _, item := range BuiltinsForInput(flags) {
@@ -134,6 +136,7 @@ func TestRustSlashPopupInventoryFollowsRustOrder(t *testing.T) {
 		TokenActivityCommandEnabled: true,
 		ServiceTierCommandsEnabled:  true,
 		GoalCommandEnabled:          true,
+		PetsCommandEnabled:          true,
 		AllowElevateSandbox:         true,
 	}
 

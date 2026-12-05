@@ -4352,6 +4352,38 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestCompressedHostSkillPathsMatchRust;TestCompressedHostSkillPathUsesCanonicalNotPromptNameLikeRust;TestCompressedHostSkillPathsRequireAnAppliedAliasLikeRust;TestCompactDescriptionBudgetCountsSeparatorLikeRust;TestFirstCompactPathUpdateExplainsShorthandOnceLikeRust;TestRejectedCompactPathUpdateDoesNotMarkExplanationSentLikeRust;TestCompressSkillPathsFeatureWiresHostCatalogsLikeRust;TestCompressSkillPathsIsOptInUnderDevelopmentLikeRust"
+  },
+  {
+   "id": "tui-effective-pets-feature",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/pets.rs",
+    "tui/src/bottom_pane/chat_composer.rs",
+    "tui/src/bottom_pane/chat_composer/slash_input.rs",
+    "tui/src/bottom_pane/command_popup.rs",
+    "tui/src/bottom_pane/slash_commands.rs",
+    "tui/src/chatwidget.rs",
+    "tui/src/chatwidget/constructor.rs",
+    "tui/src/chatwidget/pets.rs",
+    "tui/src/chatwidget/settings.rs",
+    "tui/src/chatwidget/slash_dispatch.rs",
+    "tui/src/tui.rs"
+   ],
+   "goPaths": [
+    "tui/bottom_pane/chat_composer/slash_input.go",
+    "tui/bottom_pane/command_popup.go",
+    "tui/bottom_pane/slash_commands.go",
+    "tui/bottom_pane/pets_feature_like_rust_test.go",
+    "tui/tea/model.go",
+    "tui/tea/pet_runtime.go",
+    "tui/tea/settings_commands.go",
+    "tui/tea/slash_misc_commands.go",
+    "tui/tea/slash_popup.go",
+    "tui/tea/pets_feature_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestPetsCommandCatalogHonorsEffectiveFeatureLikeRust;TestPetsFeatureHidesPopupAndRejectsTypedAndQueuedAliasesLikeRust;TestPetsFeatureDisablesRuntimeInvalidatesLoadsAndRestoresSavedPetLikeRust;TestPetsFeatureSkipsStartupLoadAndRejectsReplacedWidgetResultLikeRust"
   }
 
  ]
