@@ -2152,6 +2152,22 @@
    "verifier": "TestThreadSettingsEnvironmentsLikeRust;TestThreadSettingsEnvironmentsDecodeLikeRust"
   },
   {
+   "id": "mcp-server-status-full-http-url",
+   "kind": "protocol-contract",
+   "rustPaths": [
+    "app-server-protocol/src/protocol/v2/mcp.rs",
+    "app-server/src/request_processors/mcp_processor.rs",
+    "app-server/tests/suite/v2/mcp_server_status.rs"
+   ],
+   "goPaths": [
+    "mcp/api.go",
+    "mcp/server_status_http_origin_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestMCPServerStatusHTTPOriginLikeRust"
+  },
+  {
    "id": "ephemeral-thread-store-skip",
    "kind": "source-surface",
    "rustPaths": [

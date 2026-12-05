@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -21,8 +23,14 @@ func TestMCPServerStatusHTTPOriginLikeRust(t *testing.T) {
 	}
 	response := service.ListStatus(nil)
 	origins := map[string]*string{}
+	urls := map[string]*RedactedString{}
 	for _, status := range response.Data {
 		origins[status.Name] = status.HTTPOrigin
+		urls[status.Name] = status.HTTPURL
+		debug := fmt.Sprintf("%+v", status)
+		if status.HTTPURL != nil && strings.Contains(debug, string(*status.HTTPURL)) {
+			t.Fatalf("debug status exposed HTTP URL for %s: %s", status.Name, debug)
+		}
 	}
 	wants := map[string]*string{
 		"default-port":  stringPointerForMCPTest("https://example.com"),
@@ -43,6 +51,22 @@ func TestMCPServerStatusHTTPOriginLikeRust(t *testing.T) {
 			t.Fatalf("%s httpOrigin = %v, want %q", name, got, *want)
 		}
 	}
+	urlWants := map[string]*string{
+		"default-port":  stringPointerForMCPTest("https://user:secret@Example.COM:443/mcp?token=1#frag"),
+		"explicit-port": stringPointerForMCPTest("http://127.0.0.1:8080/mcp?q=1"),
+		"stdio":         nil,
+		"non-http":      nil,
+		"invalid":       nil,
+	}
+	for name, want := range urlWants {
+		got := urls[name]
+		if want == nil && got != nil {
+			t.Fatalf("%s httpUrl = %q, want null", name, string(*got))
+		}
+		if want != nil && (got == nil || string(*got) != *want) {
+			t.Fatalf("%s httpUrl = %v, want %q", name, got, *want)
+		}
+	}
 	encoded, err := json.Marshal(response)
 	if err != nil {
 		t.Fatal(err)
@@ -60,6 +84,16 @@ func TestMCPServerStatusHTTPOriginLikeRust(t *testing.T) {
 		}
 		if status["name"] == "stdio" && value != nil {
 			t.Fatalf("stdio httpOrigin = %v, want null", value)
+		}
+		httpURL, ok := status["httpUrl"]
+		if !ok {
+			t.Fatalf("status %v omitted httpUrl", status["name"])
+		}
+		if status["name"] == "stdio" && httpURL != nil {
+			t.Fatalf("stdio httpUrl = %v, want null", httpURL)
+		}
+		if status["name"] == "default-port" && httpURL != "https://user:secret@Example.COM:443/mcp?token=1#frag" {
+			t.Fatalf("default-port httpUrl JSON = %v", httpURL)
 		}
 	}
 }

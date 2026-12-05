@@ -308,8 +308,12 @@ type MCPServerStatus struct {
 	// HTTPOrigin is the effective configured endpoint's HTTP(S) origin without
 	// credentials, path, query, or fragment; nil for stdio and non-HTTP URLs
 	// (Rust #47159).
-	HTTPOrigin *string        `json:"httpOrigin,omitempty"`
-	ServerInfo *MCPServerInfo `json:"serverInfo,omitempty"`
+	HTTPOrigin *string `json:"httpOrigin,omitempty"`
+	// HTTPURL is the full configured HTTP endpoint, including path and query.
+	// It is nil for stdio/non-HTTP transports and optional for compatibility
+	// with older app-server versions (Rust #65748).
+	HTTPURL    *RedactedString `json:"httpUrl,omitempty"`
+	ServerInfo *MCPServerInfo  `json:"serverInfo,omitempty"`
 	// ServerCapabilities carries the initialized server's advertised
 	// capabilities object, or null when unavailable (Rust #44826).
 	ServerCapabilities json.RawMessage `json:"serverCapabilities,omitempty"`
@@ -326,6 +330,26 @@ type MCPServerStatus struct {
 	State             MCPServerStartupState `json:"state"`
 	Error             *string               `json:"error,omitempty"`
 	FailureReason     *string               `json:"failureReason,omitempty"`
+}
+
+// Format mirrors Rust's RedactedString debug behavior. Legacy Go status rows
+// also mirror an HTTP endpoint into Server.Command, so redact that compatibility
+// field together with HTTPURL while leaving JSON serialization unchanged.
+func (s MCPServerStatus) Format(state fmt.State, _ rune) {
+	debug := s
+	if s.HTTPURL != nil {
+		endpoint := string(*s.HTTPURL)
+		if debug.Server.Command == endpoint {
+			debug.Server.Command = "<redacted>"
+		}
+		if debug.ServerInfo != nil && debug.ServerInfo.Command == endpoint {
+			info := *debug.ServerInfo
+			info.Command = "<redacted>"
+			debug.ServerInfo = &info
+		}
+	}
+	type debugStatus MCPServerStatus
+	_, _ = fmt.Fprintf(state, "%+v", debugStatus(debug))
 }
 
 func (s *MCPServerStatus) MarshalJSON() ([]byte, error) {
@@ -351,6 +375,7 @@ func (s *MCPServerStatus) MarshalJSON() ([]byte, error) {
 		RuntimeStatus      *MCPConnectionStatus              `json:"runtimeStatus"`
 		PluginID           *string                           `json:"pluginId"`
 		HTTPOrigin         *string                           `json:"httpOrigin"`
+		HTTPURL            *RedactedString                   `json:"httpUrl"`
 		ServerInfo         *MCPServerInfo                    `json:"serverInfo"`
 		ServerCapabilities json.RawMessage                   `json:"serverCapabilities"`
 		ToolListMeta       json.RawMessage                   `json:"toolListMeta"`
@@ -367,6 +392,7 @@ func (s *MCPServerStatus) MarshalJSON() ([]byte, error) {
 		RuntimeStatus:      cloneMCPConnectionStatus(s.RuntimeStatus),
 		PluginID:           cloneStringPtr(s.PluginID),
 		HTTPOrigin:         cloneStringPtr(s.HTTPOrigin),
+		HTTPURL:            cloneRedactedStringPtr(s.HTTPURL),
 		ServerInfo:         serverInfo,
 		ServerCapabilities: cloneMCPRawMessage(s.ServerCapabilities),
 		ToolListMeta:       cloneMCPRawMessage(s.ToolListMeta),
@@ -416,6 +442,39 @@ func mcpServerHTTPOrigin(config *ServerConfig) *string {
 		origin += ":" + port
 	}
 	return &origin
+}
+
+// RedactedString serializes as its underlying string while hiding the value
+// from debug formatting.
+type RedactedString string
+
+func (r RedactedString) String() string { return "<redacted>" }
+
+func (r RedactedString) Format(state fmt.State, _ rune) {
+	_, _ = state.Write([]byte("<redacted>"))
+}
+
+// mcpServerHTTPURL returns the configured HTTP endpoint with its path and
+// query intact. The stored spelling is preserved; validation only determines
+// whether this is an HTTP transport rather than stdio or another URL scheme.
+func mcpServerHTTPURL(config *ServerConfig) *RedactedString {
+	if config == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(config.URL)
+	if raw == "" {
+		return nil
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return nil
+	}
+	redacted := RedactedString(raw)
+	return &redacted
 }
 
 func (r *MCPListServerStatusResponse) MarshalJSON() ([]byte, error) {
@@ -1749,6 +1808,7 @@ func (s *MCPService) ConfiguredStatuses() []MCPServerStatus {
 			cloned.EnvironmentID = mcpStatusEnvironmentID(&config)
 			cloned.AuthStatus = s.authStatusForConfig(cloned.effectiveName(), &config)
 			cloned.HTTPOrigin = mcpServerHTTPOrigin(&config)
+			cloned.HTTPURL = mcpServerHTTPURL(&config)
 		}
 		statuses = append(statuses, cloned)
 	}
@@ -2092,6 +2152,7 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 			cloned.EnvironmentID = mcpStatusEnvironmentID(&config)
 			cloned.AuthStatus = s.authStatusForConfig(cloned.effectiveName(), &config)
 			cloned.HTTPOrigin = mcpServerHTTPOrigin(&config)
+			cloned.HTTPURL = mcpServerHTTPURL(&config)
 		}
 		if !detail.includesTools() {
 			cloned.Tools = nil
@@ -4953,6 +5014,7 @@ func cloneMCPServerStatus(status MCPServerStatus) MCPServerStatus {
 	status.PluginID = cloneStringPtr(status.PluginID)
 	status.EnvironmentID = cloneStringPtr(status.EnvironmentID)
 	status.HTTPOrigin = cloneStringPtr(status.HTTPOrigin)
+	status.HTTPURL = cloneRedactedStringPtr(status.HTTPURL)
 	status.ServerCapabilities = cloneMCPRawMessage(status.ServerCapabilities)
 	status.ToolListMeta = cloneMCPRawMessage(status.ToolListMeta)
 	status.FailureReason = cloneStringPtr(status.FailureReason)
@@ -5010,6 +5072,14 @@ func cloneMCPServerStatus(status MCPServerStatus) MCPServerStatus {
 		status.ResourceTemplates[i].Meta = cloneJSONValue(status.ResourceTemplates[i].Meta)
 	}
 	return status
+}
+
+func cloneRedactedStringPtr(value *RedactedString) *RedactedString {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	return &clone
 }
 
 func (s *MCPServerStatus) effectiveName() string {
