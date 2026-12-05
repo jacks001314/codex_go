@@ -32,6 +32,7 @@ import (
 	"codex_go/attachmentstore"
 	"codex_go/audiofiles"
 	"codex_go/auth"
+	"codex_go/codemode"
 	"codex_go/codexapi"
 	"codex_go/compact"
 	"codex_go/config"
@@ -10454,7 +10455,11 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	declarationItems := []any{}
 	incrementalActive := false
 	if incrementalToolsEnabledForTurn(cfg, modelInfo, modelProviderConfig.ProviderID) {
-		incremental, incrementalErr := r.incrementalToolCatalogForTurnWithModelMessages(
+		var execDefinitions *codemode.ExecDefinitions
+		if features.Enabled(cfg.FeatureSettings(), "incremental_exec_tools") && turnRuntime != nil {
+			execDefinitions = turnRuntime.IncrementalExecDefinitions(toolMode, cfg.DisableCodeModeInProcessFallback())
+		}
+		incremental, incrementalErr := r.incrementalToolCatalogForTurnWithExec(
 			threadID,
 			historyItems,
 			responsesLiteToolDeclarations(turnRuntime, toolMode, cfg.DisableCodeModeInProcessFallback(), hostedTools),
@@ -10464,6 +10469,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			time.UnixMilli(startedAtMS).UTC(),
 			incrementalToolMessageOverrides(modelInfo.ModelMessages),
 			preserveParentToolDeclarations,
+			execDefinitions,
 		)
 		if incrementalErr != nil {
 			return nil, incrementalErr

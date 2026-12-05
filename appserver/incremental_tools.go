@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"codex_go/codemode"
 	"codex_go/config"
 	"codex_go/features"
 	"codex_go/model"
@@ -97,6 +98,8 @@ func incrementalToolMessageOverrides(messages *model.ModelMessages) *session.Inc
 		RemovedNamespacesHeader:      incremental.RemovedNamespacesHeader,
 		NamespaceInstructionsPrefix:  incremental.NamespaceInstructionsPrefix,
 		NamespaceInstructionsCleared: incremental.NamespaceInstructionsCleared,
+		ExecToolsUpdateHint:          incremental.ExecToolsUpdateHint,
+		ExecToolsRemovedHeader:       incremental.ExecToolsRemovedHeader,
 	}
 }
 
@@ -131,6 +134,10 @@ func (r *RuntimeRouter) incrementalToolCatalogForTurnWithModel(threadID string, 
 }
 
 func (r *RuntimeRouter) incrementalToolCatalogForTurnWithModelMessages(threadID string, historyItems []any, definitions []any, instructions string, modelID string, turnID string, createdAt time.Time, messageOverrides *session.IncrementalToolMessageOverrides, preserveParentTools bool) (incrementalToolCatalogResult, error) {
+	return r.incrementalToolCatalogForTurnWithExec(threadID, historyItems, definitions, instructions, modelID, turnID, createdAt, messageOverrides, preserveParentTools, nil)
+}
+
+func (r *RuntimeRouter) incrementalToolCatalogForTurnWithExec(threadID string, historyItems []any, definitions []any, instructions string, modelID string, turnID string, createdAt time.Time, messageOverrides *session.IncrementalToolMessageOverrides, preserveParentTools bool, execDefinitions *codemode.ExecDefinitions) (incrementalToolCatalogResult, error) {
 	if r == nil || r.services.ThreadRouter == nil || strings.TrimSpace(threadID) == "" || strings.TrimSpace(turnID) == "" {
 		return incrementalToolCatalogResult{}, nil
 	}
@@ -161,7 +168,8 @@ func (r *RuntimeRouter) incrementalToolCatalogForTurnWithModelMessages(threadID 
 	if storedWindow, storedKnown := model.ToolDeclarationWindowNumberFromStored(extra); storedKnown {
 		recordedWindow = &storedWindow
 	}
-	previousHashes, previousKnown := session.TopLevelToolsSnapshotForWindow(state.TopLevelTools, windowNumber, recordedWindow)
+	previousSnapshot, previousKnown := session.TopLevelToolsSnapshotStateForWindow(state.TopLevelTools, windowNumber, recordedWindow)
+	previousHashes := previousSnapshot.Tools
 	if changed {
 		previousKnown = false
 	}
@@ -183,19 +191,23 @@ func (r *RuntimeRouter) incrementalToolCatalogForTurnWithModelMessages(threadID 
 		}
 	}
 
+	var nextSnapshot session.TopLevelToolsSnapshot
 	var hashes map[string]string
 	var toolUpdates []session.WorldStateUpdate
 	if preserveParentTools && !changed {
 		// Rust #57287: an inherited context window keeps the parent's
 		// declarations; only a new window re-declares the current tools.
 		hashes = previousHashes
+		nextSnapshot = previousSnapshot
 	} else {
-		hashes, toolUpdates, err = session.TopLevelToolsUpdatesWithMessages(
-			definitions,
-			previousHashes,
-			previousKnown,
-			session.ResolveIncrementalToolMessages(messageOverrides),
-		)
+		messages := session.ResolveIncrementalToolMessages(messageOverrides)
+		if execDefinitions != nil {
+			nextSnapshot, toolUpdates, err = session.TopLevelToolsUpdatesWithExec(definitions, previousSnapshot, previousKnown, messages, execDefinitions)
+			hashes = nextSnapshot.Tools
+		} else {
+			hashes, toolUpdates, err = session.TopLevelToolsUpdatesWithMessages(definitions, previousHashes, previousKnown, messages)
+			nextSnapshot = session.TopLevelToolsSnapshot{Tools: hashes}
+		}
 		if err != nil {
 			return incrementalToolCatalogResult{}, err
 		}
@@ -221,8 +233,14 @@ func (r *RuntimeRouter) incrementalToolCatalogForTurnWithModelMessages(threadID 
 	}
 
 	updated := false
-	if changed || !previousKnown || !sameToolDeclarationHashes(hashes, previousHashes) {
-		snapshot, encodeErr := session.EncodeTopLevelToolsSnapshot(hashes)
+	if changed || !previousKnown || !sameTopLevelToolsSnapshot(nextSnapshot, previousSnapshot) {
+		var snapshot json.RawMessage
+		var encodeErr error
+		if nextSnapshot.WithExec {
+			snapshot, encodeErr = session.EncodeTopLevelToolsExecSnapshot(nextSnapshot)
+		} else {
+			snapshot, encodeErr = session.EncodeTopLevelToolsSnapshot(hashes)
+		}
 		if encodeErr != nil {
 			return incrementalToolCatalogResult{}, encodeErr
 		}
@@ -372,4 +390,14 @@ func sameToolDeclarationHashes(left map[string]string, right map[string]string) 
 		}
 	}
 	return true
+}
+
+func sameTopLevelToolsSnapshot(left session.TopLevelToolsSnapshot, right session.TopLevelToolsSnapshot) bool {
+	if left.WithExec != right.WithExec || !sameToolDeclarationHashes(left.Tools, right.Tools) || !sameToolDeclarationHashes(left.Exec, right.Exec) {
+		return false
+	}
+	if left.ExecHelpers == nil || right.ExecHelpers == nil {
+		return left.ExecHelpers == nil && right.ExecHelpers == nil
+	}
+	return *left.ExecHelpers == *right.ExecHelpers
 }

@@ -874,6 +874,41 @@ func (r *Runtime) ModelVisibleToolDefinitionsWithoutThirdParty(toolMode string, 
 	return model.ResponsesToolsFromSpecs(kept)
 }
 
+// IncrementalExecDefinitions returns the independently diffable Code Mode Only
+// catalog paired with the exact functions.exec declaration visible this turn.
+func (r *Runtime) IncrementalExecDefinitions(toolMode string, disableCodeModeFallback bool) *codemode.ExecDefinitions {
+	if r == nil || r.router == nil {
+		return nil
+	}
+	effective := r.effectiveToolModeForRequest(toolMode, disableCodeModeFallback)
+	if effective != model.ToolModeCodeModeOnly {
+		return nil
+	}
+	visible := r.modelVisibleSpecsForRequest(effective)
+	execDescription := ""
+	for _, spec := range visible {
+		if codemode.IsPublicToolName(spec.Name) {
+			execDescription = spec.Description
+			break
+		}
+	}
+	if execDescription == "" {
+		return &codemode.ExecDefinitions{}
+	}
+	enabled, _, namespaces := codeModeExecDefinitionInputs(r.router.CodeModeToolSpecs(), true)
+	if r.indirectDescriptionPrefixes != nil {
+		if prefix := r.indirectDescriptionPrefixes.PrefixForNamespace("functions"); prefix != "" {
+			namespaces[""] = codemode.NamespaceDescription{Name: "functions", Description: prefix}
+		}
+	}
+	return codemode.CollectExecDefinitions(
+		codemode.CollectPromptDefinitions(enabled),
+		namespaces,
+		execDescription,
+		r.codeModeCatalogFormat(),
+	)
+}
+
 // truncationPolicy resolves the effective model's output-truncation policy for
 // the turn's tool calls (Rust `ToolCall::truncation_policy`).
 func (r *Runtime) truncationPolicy(modelID string) *utils.TruncationPolicy {
@@ -989,30 +1024,7 @@ func codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs []tool.Spec, nestedSpecs
 // Code Mode variant. In mixed mode only tools without a direct declaration are
 // listed, because the direct tools carry their own (Rust #65223).
 func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, codeModeOnly bool, catalogFormat codemode.ToolCatalogFormat) []tool.Spec {
-	enabledSpecs := make([]tool.Spec, 0, len(nestedSpecs))
-	deferredSpecs := make([]tool.Spec, 0)
-	namespaces := map[string]codemode.NamespaceDescription{}
-	for _, spec := range nestedSpecs {
-		if tool.IsDeferred(spec.Exposure) {
-			deferredSpecs = append(deferredSpecs, spec)
-			continue
-		}
-		if !codeModeOnly && tool.IsModelVisible(spec.Exposure) {
-			// Rust #65223: direct tools already carry their JavaScript declarations, so
-			// mixed mode only describes the exec-only ones.
-			continue
-		}
-		enabledSpecs = append(enabledSpecs, spec)
-		namespace := strings.TrimSpace(spec.Name.Namespace)
-		if namespace == "" {
-			continue
-		}
-		description := strings.TrimSpace(spec.NamespaceDescription)
-		existing, ok := namespaces[namespace]
-		if !ok || (strings.TrimSpace(existing.Description) == "" && description != "") {
-			namespaces[namespace] = codemode.NamespaceDescription{Name: namespace, Description: description}
-		}
-	}
+	enabledSpecs, deferredSpecs, namespaces := codeModeExecDefinitionInputs(nestedSpecs, codeModeOnly)
 	if indirectPrefixes != nil {
 		if prefix := indirectPrefixes.PrefixForNamespace("functions"); prefix != "" {
 			namespaces[""] = codemode.NamespaceDescription{Name: "functions", Description: prefix}
@@ -1042,6 +1054,33 @@ func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []
 		}
 	}
 	return out
+}
+
+func codeModeExecDefinitionInputs(nestedSpecs []tool.Spec, codeModeOnly bool) ([]tool.Spec, []tool.Spec, map[string]codemode.NamespaceDescription) {
+	enabledSpecs := make([]tool.Spec, 0, len(nestedSpecs))
+	deferredSpecs := make([]tool.Spec, 0)
+	namespaces := map[string]codemode.NamespaceDescription{}
+	for _, spec := range nestedSpecs {
+		if tool.IsDeferred(spec.Exposure) {
+			deferredSpecs = append(deferredSpecs, spec)
+			continue
+		}
+		if !codeModeOnly && tool.IsModelVisible(spec.Exposure) {
+			// Direct tools carry their own JavaScript declarations in mixed mode.
+			continue
+		}
+		enabledSpecs = append(enabledSpecs, spec)
+		namespace := strings.TrimSpace(spec.Name.Namespace)
+		if namespace == "" {
+			continue
+		}
+		description := strings.TrimSpace(spec.NamespaceDescription)
+		existing, ok := namespaces[namespace]
+		if !ok || (strings.TrimSpace(existing.Description) == "" && description != "") {
+			namespaces[namespace] = codemode.NamespaceDescription{Name: namespace, Description: description}
+		}
+	}
+	return enabledSpecs, deferredSpecs, namespaces
 }
 
 // containsCodeModeToolSearch reports whether any nested tool renders as the Code

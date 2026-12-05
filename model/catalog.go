@@ -541,6 +541,8 @@ type IncrementalToolMessages struct {
 	RemovedNamespacesHeader      *string `json:"removed_namespaces_header,omitempty"`
 	NamespaceInstructionsPrefix  *string `json:"namespace_instructions_prefix,omitempty"`
 	NamespaceInstructionsCleared *string `json:"namespace_instructions_cleared,omitempty"`
+	ExecToolsUpdateHint          *string `json:"exec_tools_update_hint,omitempty"`
+	ExecToolsRemovedHeader       *string `json:"exec_tools_removed_definitions_header,omitempty"`
 }
 
 // ToolMessage mirrors Rust protocol::openai_models::ToolMessage (#41461):
@@ -2807,6 +2809,8 @@ func cloneModelInfo(in ModelInfo) ModelInfo {
 				incremental.RemovedNamespacesHeader = cloneStringPointer(incremental.RemovedNamespacesHeader)
 				incremental.NamespaceInstructionsPrefix = cloneStringPointer(incremental.NamespaceInstructionsPrefix)
 				incremental.NamespaceInstructionsCleared = cloneStringPointer(incremental.NamespaceInstructionsCleared)
+				incremental.ExecToolsUpdateHint = cloneStringPointer(incremental.ExecToolsUpdateHint)
+				incremental.ExecToolsRemovedHeader = cloneStringPointer(incremental.ExecToolsRemovedHeader)
 				tools.IncrementalTools = &incremental
 			}
 			tools.FunctionsNamespaceFunctionsDescriptionPrefixes = cloneStringMap(tools.FunctionsNamespaceFunctionsDescriptionPrefixes)

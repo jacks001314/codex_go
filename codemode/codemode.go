@@ -195,6 +195,21 @@ type NamespaceDescription struct {
 	Description string
 }
 
+// ExecDefinition is one independently replaceable Code Mode catalog entry.
+// Key is the stable identity shown in removal notices; Description is the
+// complete replacement text sent in an incremental update (Rust #60157).
+type ExecDefinition struct {
+	Key         string
+	Description string
+}
+
+// ExecDefinitions is the granular comparison state for functions.exec.
+type ExecDefinitions struct {
+	Entries          []ExecDefinition
+	HelperSignatures string
+	Advertised       bool
+}
+
 type FreeformSpec struct {
 	Name        string
 	Description string
@@ -454,6 +469,66 @@ func buildExecToolDescription(definitions []ToolDefinition, deferredDefinitions 
 		sections = append(sections, nestedSections...)
 	}
 	return strings.Join(sections, "\n\n")
+}
+
+// CollectExecDefinitions derives the granular functions.exec catalog from the
+// same sorted definitions and rendered description used by the full tool
+// declaration. It keeps common helper signatures separate so a helper change
+// refreshes the full declaration while nested tool changes remain append-only.
+func CollectExecDefinitions(definitions []ToolDefinition, namespaces map[string]NamespaceDescription, execDescription string, catalogFormat ToolCatalogFormat) *ExecDefinitions {
+	result := &ExecDefinitions{Advertised: true}
+	seenNamespaces := map[string]struct{}{}
+	for _, definition := range SortDefinitions(definitions) {
+		if !IsNestedTool(definition.Name) {
+			continue
+		}
+		namespace := definition.ToolName.Namespace
+		if namespaceDescription, ok := namespaces[namespace]; ok {
+			name := strings.TrimSpace(namespaceDescription.Name)
+			if name == "" {
+				name = namespace
+			}
+			instructions := strings.TrimSpace(namespaceDescription.Description)
+			if instructions != "" {
+				if _, seen := seenNamespaces[name]; !seen {
+					seenNamespaces[name] = struct{}{}
+					result.Entries = append(result.Entries, ExecDefinition{
+						Key:         "Namespace instructions: " + name,
+						Description: "## " + name + "\n" + instructions,
+					})
+				}
+			}
+		}
+		globalName := NormalizeIdentifier(definition.Name)
+		heading := "### `" + globalName + "`"
+		if globalName != definition.Name {
+			heading += " (`" + definition.Name + "`)"
+		}
+		result.Entries = append(result.Entries, ExecDefinition{
+			Key:         "Tool: tools." + globalName,
+			Description: heading + "\n" + strings.TrimSpace(RenderSample(definition)),
+		})
+	}
+
+	signatures := make([]string, 0, 12)
+	for _, line := range strings.Split(execDescription, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "Shared MCP Types:") || strings.HasPrefix(trimmed, "## ") {
+			break
+		}
+		trimmed = strings.TrimPrefix(trimmed, "- ")
+		if !strings.HasPrefix(trimmed, "`") {
+			continue
+		}
+		if signature, _, ok := strings.Cut(strings.TrimPrefix(trimmed, "`"), "`:"); ok {
+			signatures = append(signatures, signature)
+		}
+	}
+	if catalogFormat == ToolCatalogFormatStructured {
+		signatures = append(signatures, "ALL_TOOLS:signature")
+	}
+	result.HelperSignatures = strings.Join(signatures, "\n")
+	return result
 }
 
 // BuildExecToolDescriptionWithVisibility renders the bundled description with

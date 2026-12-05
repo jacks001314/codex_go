@@ -4261,6 +4261,30 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestMCPDiscoveryResponseIDsMatchStringifiedNumbersLikeRust;TestMCPDiscoveryRPCErrorClassificationLikeRust;TestMCPDiscoveryVersionResultsRequireKnownLegacyOrModernLikeRust;TestMCPLegacyFallbackErrorPreservesBothFailuresLikeRust;TestMCPHTTPDiscoveryEligibleRejectionsFallBackLikeRust;TestMCPHTTPDiscoveryMalformedRPCDoesNotFallBackLikeRust;TestMCPHTTPDiscoveryFinalServerErrorFallsBackLikeRust;TestMCPHTTPDiscoveryTransientStatusesNeverFallBackLikeRust;TestMCPHTTPDiscoveryModernOfferPreventsDowngradeLikeRust;TestMCPHTTPDiscoveryOfferSurvivesTransportRetriesLikeRust;TestMCPHTTPStartupStatusPrefersFallbackInitializeLikeRust;TestMCPHTTPStatusDetailIsBoundedAndUTF8LikeRust"
+  },
+  {
+   "id": "incremental-exec-enable-reuse",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "core/src/context/world_state/top_level_tools.rs",
+    "core/src/context/world_state/top_level_tools_tests.rs",
+    "core/src/session/world_state.rs",
+    "core/tests/suite/scenarios_incremental_tools_resume.rs"
+   ],
+   "goPaths": [
+    "codemode/codemode.go",
+    "model/catalog.go",
+    "session/top_level_tools.go",
+    "session/incremental_exec_enable_65751_like_rust_test.go",
+    "turn/runtime.go",
+    "turn/incremental_exec_definitions_like_rust_test.go",
+    "appserver/incremental_tools.go",
+    "appserver/turn_runtime.go",
+    "appserver/incremental_exec_enable_65751_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestIncrementalExecEnablingReusesMatchingDeclarationLikeRust;TestIncrementalExecEnablingChangedDeclarationSendsFullCatalogLikeRust;TestIncrementalExecEntryChangesStayGranularLikeRust;TestIncrementalExecSnapshotRoundTripsLikeRust;TestIncrementalExecHashesSurviveTemporaryExecUnavailabilityLikeRust;TestRuntimeBuildsIncrementalExecDefinitionsOnlyForCodeModeOnlyLikeRust;TestIncrementalExecFeatureEnableReusesWindowDeclarationLikeRust"
   }
 
  ]
