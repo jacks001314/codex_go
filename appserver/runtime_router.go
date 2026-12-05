@@ -7653,6 +7653,15 @@ func (r *RuntimeRouter) effectiveConfigForThreadStart(params *ThreadStartParams)
 	if err := cfg.ValidateWindowsMXCRequirement(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateModelProviderSelection(); err != nil {
+		return nil, err
+	}
+	if cfg.Requirements != nil {
+		providerID := firstNonEmpty(strings.TrimSpace(params.ModelProvider), stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
+		if err := cfg.Requirements.CheckModelProvider(providerID); err != nil {
+			return nil, err
+		}
+	}
 	// Rust #46328: a directory where discovery found no project-root marker,
 	// Git checkout or project-local config directory is projectless, so
 	// thread/start must not persist implicit trust there.
@@ -14948,8 +14957,10 @@ func (r *RuntimeRouter) handleModelList(request *Request) (*model.ModelListRespo
 	}
 	// Rust #46917: even a warm catalog must validate the retained startup
 	// provider against current managed requirements before answering.
-	if err := r.checkStartupModelProvider(); err != nil {
-		return nil, err
+	if strings.TrimSpace(params.ModelProvider) == "" {
+		if err := r.checkStartupModelProvider(); err != nil {
+			return nil, err
+		}
 	}
 	// Rust #54169: the app server must not answer model/list from the provider it
 	// started with after a successful login or logout, so a pending account
@@ -15027,7 +15038,23 @@ func (r *RuntimeRouter) modelListServiceForProvider(providerID string) (*model.M
 	if providerID == "" || r == nil || r.services.Config == nil {
 		return nil, nil
 	}
+	// Named catalogs validate the requested route independently of a retained
+	// startup default. This keeps an approved named provider usable after the
+	// saved default is revoked, while rejecting a named provider that policy
+	// itself no longer allows (#65776).
+	requirements, err := r.managedModelProviderRequirements()
+	if err != nil {
+		return nil, configLoadInvalidRequest(err)
+	}
+	if requirements != nil {
+		if err := requirements.CheckModelProvider(providerID); err != nil {
+			return nil, configLoadInvalidRequest(err)
+		}
+	}
 	if r.startupModelProviderRouteSet && providerID == strings.TrimSpace(r.startupModelProviderRoute.providerID) {
+		if err := r.checkModelProviderRoute(r.startupModelProviderRoute); err != nil {
+			return nil, err
+		}
 		return nil, nil
 	}
 	read, err := r.services.Config.Read(&config.ConfigReadParams{})
@@ -15041,7 +15068,11 @@ func (r *RuntimeRouter) modelListServiceForProvider(providerID string) (*model.M
 	if providerErr != nil || info == nil {
 		return nil, configLoadInvalidRequest(&ModelProviderError{Kind: ModelProviderNotConfigured, ModelProvider: providerID})
 	}
-	if err := r.checkModelProviderRoute(threadModelProviderRoute{providerID: providerID, provider: *info}); err != nil {
+	chatgptBaseURL := strings.TrimSpace(stringFromMap(read.Config, "chatgpt_base_url"))
+	if chatgptBaseURL == "" {
+		chatgptBaseURL = config.DefaultChatGPTBaseURL
+	}
+	if err := r.checkModelProviderRoute(threadModelProviderRoute{providerID: providerID, provider: *info, chatgptBaseURL: chatgptBaseURL}); err != nil {
 		return nil, err
 	}
 	manager := model.CreateRuntimeProviderForID(providerID, *info, nil).ModelsManager(nil)

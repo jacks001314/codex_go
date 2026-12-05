@@ -643,6 +643,13 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 			return nil, snapshot.Err
 		}
 		if bundle := snapshot.Bundle; bundle != nil && !bundle.IsEmpty() {
+			var requiredServer *ConfigServer
+			if requirements != nil {
+				requiredServer = requirements.ConfigServer
+			}
+			if err := ValidateAppliedConfigServer(snapshot.ConfigServer, requiredServer); err != nil {
+				return nil, err
+			}
 			bundleLayers, err := CloudConfigLayersFromBundle(*bundle, codexHome)
 			if err != nil {
 				return nil, err
@@ -723,6 +730,9 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		return nil, err
 	}
 	if err := cfg.ValidateGuardianAsyncElasticBudget(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateModelProviderSelection(); err != nil {
 		return nil, err
 	}
 	cfg.refreshStartupWarnings()
@@ -921,7 +931,22 @@ func applyManagedModelProviderOverride(values map[string]any, requirements *Conf
 	if values == nil || requirements == nil {
 		return
 	}
-	if requirements.ModelProvider != nil {
+	if requirements.AllowedModelProviders != nil {
+		// Managed routes replace every local definition and cannot be redirected
+		// by openai/chatgpt endpoint settings (#65776).
+		delete(values, "model_providers")
+		delete(values, "openai_base_url")
+		if requirements.ManagesChatGPTRoute() {
+			delete(values, "chatgpt_base_url")
+		}
+		if requirements.ModelProvider != nil {
+			values["model_provider"] = *requirements.ModelProvider
+		} else if current, _ := values["model_provider"].(string); strings.TrimSpace(current) == "" {
+			if fallback := requirements.DefaultAllowedModelProvider(); fallback != "" {
+				values["model_provider"] = fallback
+			}
+		}
+	} else if requirements.ModelProvider != nil {
 		values["model_provider"] = *requirements.ModelProvider
 	}
 	if len(requirements.ModelProviders) == 0 {

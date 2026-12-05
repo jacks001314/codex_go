@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -40,7 +41,10 @@ redirect_port = 1455
 		t.Fatalf("config server oauth = %#v", requirements.ConfigServer.OAuth)
 	}
 	if requirements.ModelProvider == nil || *requirements.ModelProvider != "gateway" {
-		t.Fatalf("model provider = %#v", requirements.ModelProvider)
+		t.Fatalf("model provider pin = %#v, want gateway-only bootstrap pin", requirements.ModelProvider)
+	}
+	if !reflect.DeepEqual(requirements.AllowedModelProviders, []string{"gateway"}) {
+		t.Fatalf("allowed providers = %#v", requirements.AllowedModelProviders)
 	}
 	provider, ok := requirements.ModelProviders["gateway"].(map[string]any)
 	if !ok {
@@ -122,10 +126,6 @@ client_id = "acme-client"
 		"conflicting config server": {
 			document: "[config_server]\nbase_url = \"https://config.example.com\"\n\n[gateway]\nbase_url = \"https://gateway.example.com\"\n" + authTable,
 			want:     "supplies config_server",
-		},
-		"conflicting model provider": {
-			document: "model_provider = \"other\"\n\n[gateway]\nbase_url = \"https://gateway.example.com\"\n" + authTable,
-			want:     "supplies model_provider",
 		},
 		"conflicting gateway provider": {
 			document: "[model_providers.gateway]\nname = \"Existing\"\nbase_url = \"https://existing.example.com/v1\"\n\n[gateway]\nbase_url = \"https://gateway.example.com\"\n" + authTable,

@@ -3879,6 +3879,30 @@
    "phase": "P2",
    "status": "complete",
    "verifier": "TestChatScrollActionsLikeRust;TestChatScrollActionsLoadFromConfigLikeRust;TestChatScrollReservesCtrlSpaceForTranscriptSelectionLikeRust;TestChatScrollBindingsRespectEditorShortcutsLikeRust;TestChatScrollShortcutsAreIndependentOfPagerShortcutsLikeRust;TestFullscreenChatScrollMovesOneWrappedRowAndPreservesDraftLikeRust;TestFullscreenChatScrollSupportsConfiguredChordsLikeRust;TestFullscreenChatScrollYieldsToActiveInteractionLikeRust;TestFullscreenChatScrollLeavesDockedPagerBindingsLikeRust;TestFullscreenChatScrollDisabledWhileDockedAgentDisplayedLikeRust"
+  },
+  {
+   "id": "managed-inference-provider-allowlist-gateway",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "config/src/config_requirements.rs",
+    "config/src/model_provider_requirements.rs",
+    "config/src/requirements_layers/gateway.rs",
+    "config/src/requirements_layers/stack.rs",
+    "app-server/src/config_manager_service_model_providers.rs",
+    "app-server/tests/suite/v2/config_model_provider_requirements_tests.rs"
+   ],
+   "goPaths": [
+    "config/model_provider_requirements.go",
+    "config/requirements_file.go",
+    "config/config.go",
+    "config/cloud_config.go",
+    "config/model_provider_allowlist_like_rust_test.go",
+    "appserver/model_provider_list.go",
+    "appserver/model_provider_allowlist_like_rust_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestManagedModelProviderAllowlistParsingAndValidationLikeRust;TestManagedModelProviderAllowlistReplacesLocalRoutesLikeRust;TestManagedModelProviderAllowlistConfigReadAndWritesLikeRust;TestManagedModelProviderAllowlistJSONPreservesExplicitEmptyLikeRust;TestManagedProviderChatGPTRouteDetectionLikeRust;TestGatewayEnrollmentAllowsManagedCloudProvidersLikeRust;TestGatewayEnrollmentRejectsCloudGatewayDefinitionLikeRust;TestModelProviderListHonorsManagedAllowlistLikeRust;TestModelProviderListHonorsExplicitEmptyAllowlistLikeRust;TestThreadStartRejectsProviderOutsideManagedAllowlistLikeRust;TestRetainedModelProviderRejectedAfterAllowlistRevocationLikeRust;TestManagedOpenAIRouteRejectsRetainedLocalRedirectsLikeRust"
   }
  ]
 }

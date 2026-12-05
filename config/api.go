@@ -669,6 +669,12 @@ type ConfigRequirements struct {
 	// ModelProvider is the exact provider selection required by managed
 	// policy (Rust #44650).
 	ModelProvider *string `json:"modelProvider,omitempty"`
+	// AllowedModelProviders is the managed inference route allowlist. Nil means
+	// unrestricted compatibility; an explicit empty list permits no inference.
+	AllowedModelProviders           []string `json:"allowedModelProviders,omitempty"`
+	gatewayEnrollment               bool     `json:"-"`
+	gatewayExplicitAllowedProviders bool     `json:"-"`
+	gatewayImplicitProviderPin      bool     `json:"-"`
 	// ModelProviders are complete required provider definitions, using
 	// config.toml field names and values.
 	ModelProviders map[string]any `json:"modelProviders,omitempty"`
@@ -738,6 +744,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		ChatgptBaseURL                       *string                        `json:"chatgptBaseUrl"`
 		AdditionalDeveloperInstructions      *string                        `json:"additionalDeveloperInstructions"`
 		ModelProvider                        *string                        `json:"modelProvider"`
+		AllowedModelProviders                []string                       `json:"allowedModelProviders"`
 		ModelProviders                       map[string]any                 `json:"modelProviders"`
 		SQLiteHome                           *string                        `json:"sqliteHome"`
 		UnsafeEnforceSQLiteJournalMode       *bool                          `json:"unsafeEnforceSqliteJournalMode"`
@@ -776,6 +783,7 @@ func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 		ChatgptBaseURL:                       cloneStringPtr(r.ChatgptBaseURL),
 		AdditionalDeveloperInstructions:      cloneStringPtr(r.AdditionalDeveloperInstructions),
 		ModelProvider:                        cloneStringPtr(r.ModelProvider),
+		AllowedModelProviders:                stringSliceOrNil(r.AllowedModelProviders),
 		ModelProviders:                       cloneAnyMapOrNil(r.ModelProviders),
 		SQLiteHome:                           cloneStringPtr(r.SQLiteHome),
 		UnsafeEnforceSQLiteJournalMode:       cloneBoolPtr(r.UnsafeEnforceSQLiteJournalMode),
@@ -2483,6 +2491,12 @@ func (s *ConfigService) readResponseForLayers(layers []Layer, params *ConfigRead
 	if err := s.applyCloudConfigBundle(values); err != nil {
 		return nil, err
 	}
+	// ConfigManager projects provider requirements into config/read even when
+	// there is no config-server bundle. This also prevents local endpoint and
+	// provider tables from redirecting an allowlisted managed route (#65776).
+	requirements := s.requirementsSnapshot()
+	applyManagedModelProviderOverride(values, requirements)
+	pruneManagedModelProviderOrigins(origins, requirements)
 	s.applyFeatureEnablementDefaults(values, origins)
 	applySupportedFeatureEnablement(values)
 	if err := s.validateMCPEMAAuthConfig(layers, values); err != nil {
@@ -2498,6 +2512,22 @@ func (s *ConfigService) readResponseForLayers(layers []Layer, params *ConfigRead
 		response.Layers = cloneLayers(rpcLayers(layers))
 	}
 	return response, nil
+}
+
+func pruneManagedModelProviderOrigins(origins map[string]LayerMetadata, requirements *ConfigRequirements) {
+	if len(origins) == 0 || requirements == nil {
+		return
+	}
+	for path := range origins {
+		switch {
+		case requirements.ModelProvider != nil && path == "model_provider":
+			delete(origins, path)
+		case requirements.AllowedModelProviders != nil && (path == "model_provider" || path == "openai_base_url" || path == "model_providers" || strings.HasPrefix(path, "model_providers.")):
+			delete(origins, path)
+		case requirements.ManagesChatGPTRoute() && path == "chatgpt_base_url":
+			delete(origins, path)
+		}
+	}
 }
 
 // recordStartupWarnings merges the requirement-driven startup warnings for the
@@ -2649,6 +2679,11 @@ func (s *ConfigService) PrepareProviderConfigForCWD(cwd string, providerID strin
 	if requirements != nil && requirements.ModelProvider != nil {
 		requiredProvider = strings.TrimSpace(*requirements.ModelProvider)
 	}
+	if requirements != nil {
+		if err := requirements.CheckModelProvider(providerID); err != nil {
+			return nil, nil, configWriteErrorf(ConfigWriteRequirementReadonly, "%s", err)
+		}
+	}
 	var edits []ConfigEdit
 	if requiredProvider == "" {
 		edits = append(edits, ConfigEdit{KeyPath: "model_provider", Value: providerID, MergeStrategy: MergeReplace})
@@ -2732,6 +2767,9 @@ func rejectRequirementForPath(requirements *ConfigRequirements, keyPath string) 
 			return configWriteErrorf(ConfigWriteRequirementReadonly, "`model_provider` is managed by requirements and cannot be changed")
 		}
 	case "model_providers":
+		if requirements.AllowedModelProviders != nil {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "`model_providers` is managed by allowed_model_providers and cannot be changed")
+		}
 		if len(parts) > 1 {
 			if _, ok := requirements.ModelProviders[parts[1]]; ok {
 				return configWriteErrorf(ConfigWriteRequirementReadonly, "`model_providers.%s` is managed by requirements and cannot be changed", parts[1])
@@ -2864,7 +2902,7 @@ func (s *ConfigService) BatchWrite(params *ConfigBatchWriteParams) (*ConfigWrite
 	}
 	credentialBatch := newCredentialProviderBatch(values)
 	for i := range params.Edits {
-		if err := s.rejectManagedAuthWrite(params.Edits[i].KeyPath); err != nil {
+		if err := s.rejectManagedAuthWrite(params.Edits[i].KeyPath, params.Edits[i].Value); err != nil {
 			return nil, err
 		}
 		if err := validateWritableKeyPath(params.Edits[i].KeyPath, params.Edits[i].Value); err != nil {
@@ -2948,7 +2986,7 @@ func editsReplaceOnlyMCPTables(edits []ConfigEdit) bool {
 // exact managed requirements (#39043): cli_auth_credentials_store and
 // chatgpt_base_url become read-only through config write APIs when a managed
 // requirement pins them.
-func (s *ConfigService) rejectManagedAuthWrite(keyPath string) error {
+func (s *ConfigService) rejectManagedAuthWrite(keyPath string, value any) error {
 	requirements := s.requirementsSnapshot()
 	if requirements == nil {
 		return nil
@@ -2966,11 +3004,14 @@ func (s *ConfigService) rejectManagedAuthWrite(keyPath string) error {
 	if len(parts) != 1 {
 		// Provider IDs may contain dots, so compare the remaining path against
 		// the managed provider IDs (Rust #44650).
+		if len(parts) > 1 && parts[0] == "model_providers" && requirements.AllowedModelProviders != nil {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "model_providers is managed by allowed_model_providers and cannot be written")
+		}
 		if len(parts) > 1 && parts[0] == "model_providers" && len(requirements.ModelProviders) > 0 {
 			rest := strings.Join(parts[1:], ".")
 			for id := range requirements.ModelProviders {
 				if rest == id || strings.HasPrefix(rest, id+".") {
-					return configWriteErrorf(ConfigWriteValidation, "model_providers.%s is managed by requirements and cannot be written", id)
+					return configWriteErrorf(ConfigWriteRequirementReadonly, "model_providers.%s is managed by requirements and cannot be written", id)
 				}
 			}
 		}
@@ -2982,16 +3023,30 @@ func (s *ConfigService) rejectManagedAuthWrite(keyPath string) error {
 			return configWriteErrorf(ConfigWriteValidation, "cli_auth_credentials_store is managed by requirements and cannot be written")
 		}
 	case "chatgpt_base_url":
-		if requirements.ChatgptBaseURL != nil {
-			return configWriteErrorf(ConfigWriteValidation, "chatgpt_base_url is managed by requirements and cannot be written")
+		if requirements.ChatgptBaseURL != nil || requirements.ManagesChatGPTRoute() {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "chatgpt_base_url is managed by requirements and cannot be written")
 		}
 	case "model_provider":
 		if requirements.ModelProvider != nil {
-			return configWriteErrorf(ConfigWriteValidation, "model_provider is managed by requirements and cannot be written")
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "model_provider is managed by requirements and cannot be written")
+		}
+		if requirements.AllowedModelProviders != nil {
+			// Rust checks policy only for a string selection. A null value removes
+			// the saved choice and falls back to the first allowed provider; other
+			// value types are left to ordinary config validation.
+			if id, ok := value.(string); ok {
+				if err := requirements.CheckModelProvider(id); err != nil {
+					return configWriteErrorf(ConfigWriteRequirementReadonly, "%s", err)
+				}
+			}
 		}
 	case "model_providers":
-		if len(requirements.ModelProviders) > 0 {
-			return configWriteErrorf(ConfigWriteValidation, "model_providers is managed by requirements and cannot be written")
+		if requirements.AllowedModelProviders != nil || len(requirements.ModelProviders) > 0 {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "model_providers is managed by requirements and cannot be written")
+		}
+	case "openai_base_url":
+		if requirements.AllowedModelProviders != nil {
+			return configWriteErrorf(ConfigWriteRequirementReadonly, "openai_base_url is managed by allowed_model_providers and cannot be written")
 		}
 	}
 	return nil
@@ -4713,6 +4768,10 @@ func cloneRequirements(requirements *ConfigRequirements) *ConfigRequirements {
 	clone.ChatgptBaseURL = cloneStringPtr(requirements.ChatgptBaseURL)
 	clone.ConfigServer = cloneConfigServer(requirements.ConfigServer)
 	clone.ModelProvider = cloneStringPtr(requirements.ModelProvider)
+	clone.AllowedModelProviders = stringSliceOrNil(requirements.AllowedModelProviders)
+	clone.gatewayEnrollment = requirements.gatewayEnrollment
+	clone.gatewayExplicitAllowedProviders = requirements.gatewayExplicitAllowedProviders
+	clone.gatewayImplicitProviderPin = requirements.gatewayImplicitProviderPin
 	clone.ModelProviders = cloneAnyMapOrNil(requirements.ModelProviders)
 	clone.SQLiteHome = cloneStringPtr(requirements.SQLiteHome)
 	clone.UnsafeEnforceSQLiteJournalMode = cloneBoolPtr(requirements.UnsafeEnforceSQLiteJournalMode)

@@ -115,6 +115,11 @@ func normalizeNetworkRequirementAliases(values map[string]any) error {
 }
 
 func configRequirementsFromValidatedMap(values map[string]any) (*ConfigRequirements, error) {
+	_, gatewayEnrollment := values["gateway"]
+	_, explicitGatewayAllowlist := values["allowed_model_providers"]
+	if !explicitGatewayAllowlist {
+		_, explicitGatewayAllowlist = values["allowedModelProviders"]
+	}
 	// Rust #63476: expand the local `[gateway]` enrollment shorthand before the
 	// individual requirement tables are parsed, so its config-server and
 	// provider settings go through the same validation as hand-written ones.
@@ -145,6 +150,15 @@ func configRequirementsFromValidatedMap(values map[string]any) (*ConfigRequireme
 	}
 	if err := validatePermissionProfileRequirements(requirements); err != nil {
 		return nil, err
+	}
+	if requirements != nil && gatewayEnrollment {
+		requirements.gatewayEnrollment = true
+		requirements.gatewayExplicitAllowedProviders = explicitGatewayAllowlist
+		if requirements.ModelProvider == nil && len(requirements.AllowedModelProviders) == 1 && requirements.AllowedModelProviders[0] == "gateway" {
+			provider := "gateway"
+			requirements.ModelProvider = &provider
+			requirements.gatewayImplicitProviderPin = true
+		}
 	}
 	return requirements, nil
 }
@@ -236,14 +250,10 @@ func expandGatewayRequirements(values map[string]any) error {
 		return errors.New("gateway: gateway.name must be a non-empty, non-reserved provider name")
 	}
 
-	// A single layer may not configure the same destination twice: the
-	// shorthand must be the only source of the config server and provider it
-	// supplies (Rust requirements composition rejects these conflicts).
+	// A single layer may not configure the same destination twice. The
+	// selection itself may name another approved route after #65810.
 	if _, present := values["config_server"]; present {
 		return errors.New("[gateway] supplies config_server; remove the separate requirement")
-	}
-	if provider, ok := stringAnyKey(values, "model_provider", "modelProvider"); ok && provider != "" && provider != "gateway" {
-		return errors.New("[gateway] supplies model_provider; remove the separate requirement")
 	}
 	if providers, ok := mapAnyKey(values, "model_providers", "modelProviders"); ok {
 		if _, present := providers["gateway"]; present {
@@ -252,7 +262,12 @@ func expandGatewayRequirements(values map[string]any) error {
 	}
 
 	values["config_server"] = map[string]any{"base_url": root, "oauth": auth}
-	values["model_provider"] = "gateway"
+	allowed, present := stringListAnyKey(values, "allowed_model_providers", "allowedModelProviders")
+	allowed = prependUniqueString("gateway", allowed)
+	if !present {
+		allowed = []string{"gateway"}
+	}
+	values["allowed_model_providers"] = allowed
 	providers, _ := mapAnyKey(values, "model_providers", "modelProviders")
 	if providers == nil {
 		providers = map[string]any{}
@@ -267,6 +282,18 @@ func expandGatewayRequirements(values map[string]any) error {
 	}
 	values["model_providers"] = providers
 	return nil
+}
+
+func prependUniqueString(value string, values []string) []string {
+	out := []string{value}
+	for _, item := range values {
+		item = strings.TrimSpace(item)
+		if item == "" || item == value {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out
 }
 
 // permissionsNetworkReservedProfileError mirrors Rust #58182: in
@@ -836,6 +863,9 @@ func configRequirementsFromMapWithResolver(values map[string]any, remoteConfigs 
 	if value, ok := stringAnyKey(values, "model_provider", "modelProvider"); ok && strings.TrimSpace(value) != "" {
 		provider := strings.TrimSpace(value)
 		out.ModelProvider = &provider
+	}
+	if providers, ok := stringListAnyKey(values, "allowed_model_providers", "allowedModelProviders"); ok {
+		out.AllowedModelProviders = append([]string{}, providers...)
 	}
 	if nested, ok := mapAnyKey(values, "model_providers", "modelProviders"); ok && len(nested) > 0 {
 		out.ModelProviders = cloneMap(nested)
@@ -1689,6 +1719,7 @@ func configRequirementsEmpty(value *ConfigRequirements) bool {
 			value.ChatgptBaseURL == nil &&
 			value.ConfigServer == nil &&
 			value.ModelProvider == nil &&
+			value.AllowedModelProviders == nil &&
 			value.ModelProviders == nil &&
 			value.SQLiteHome == nil &&
 			value.UnsafeEnforceSQLiteJournalMode == nil &&

@@ -12560,6 +12560,15 @@ func (r *RuntimeRouter) loadEffectiveConfigForTurn(params *turn.TurnStartParams)
 	if err := cfg.ValidateWindowsMXCRequirement(); err != nil {
 		return nil, err
 	}
+	if err := cfg.ValidateModelProviderSelection(); err != nil {
+		return nil, err
+	}
+	if cfg.Requirements != nil {
+		providerID := firstNonEmpty(providerFromTurnStart(params), stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
+		if err := cfg.Requirements.CheckModelProvider(providerID); err != nil {
+			return nil, err
+		}
+	}
 	r.updateAnalyticsThreadProductSKU(params.ThreadID, cfg)
 	return cfg, nil
 }

@@ -24,8 +24,9 @@ var errModelProviderRequirementsChanged = errors.New(
 // thread was admitted with (Rust keeps the resolved thread Config for the same
 // purpose).
 type threadModelProviderRoute struct {
-	providerID string
-	provider   model.ProviderInfo
+	providerID     string
+	provider       model.ProviderInfo
+	chatgptBaseURL string
 }
 
 // captureThreadModelProviderRouteByID resolves a thread record and records its
@@ -198,8 +199,9 @@ func (r *RuntimeRouter) captureThreadModelProviderRoute(threadID string, record 
 		return
 	}
 	r.services.ThreadRouter.threads.SetModelProviderRoute(session.ThreadID(tid), threadModelProviderRoute{
-		providerID: providerID,
-		provider:   *provider,
+		providerID:     providerID,
+		provider:       *provider,
+		chatgptBaseURL: cfg.ChatGPTBaseURL(),
 	})
 }
 
@@ -239,12 +241,38 @@ func (r *RuntimeRouter) checkModelProviderRoute(route threadModelProviderRoute) 
 	if requirements == nil {
 		return nil
 	}
+	if err := requirements.CheckModelProvider(route.providerID); err != nil {
+		return configLoadInvalidRequest(err)
+	}
 	if required := requirements.ModelProvider; required != nil && *required != route.providerID {
 		return configLoadInvalidRequest(&ModelProviderError{
 			Kind:                  ModelProviderPolicyConflict,
 			ModelProvider:         route.providerID,
 			RequiredModelProvider: *required,
 		})
+	}
+	if requirements.AllowedModelProviders != nil && route.providerID == model.OpenAIProviderID {
+		required := model.BuiltInProviders("")[model.OpenAIProviderID]
+		if !reflect.DeepEqual(required, route.provider) {
+			return configLoadInvalidRequest(&ModelProviderError{
+				Kind:                  ModelProviderPolicyConflict,
+				ModelProvider:         route.providerID,
+				RequiredModelProvider: route.providerID,
+			})
+		}
+	}
+	if requirements.ManagesChatGPTRoute() && route.provider.SupportsCodexBackendRoutes() {
+		requiredURL := config.DefaultChatGPTBaseURL
+		if requirements.ChatgptBaseURL != nil {
+			requiredURL = *requirements.ChatgptBaseURL
+		}
+		if route.chatgptBaseURL != requiredURL {
+			return configLoadInvalidRequest(&ModelProviderError{
+				Kind:                  ModelProviderPolicyConflict,
+				ModelProvider:         route.providerID,
+				RequiredModelProvider: route.providerID,
+			})
+		}
 	}
 	definition, hasDefinition := requirements.ModelProviders[route.providerID]
 	if !hasDefinition {
@@ -292,7 +320,7 @@ func (r *RuntimeRouter) captureStartupModelProviderRoute() {
 	if err != nil || provider == nil {
 		return
 	}
-	r.startupModelProviderRoute = threadModelProviderRoute{providerID: providerID, provider: *provider}
+	r.startupModelProviderRoute = threadModelProviderRoute{providerID: providerID, provider: *provider, chatgptBaseURL: cfg.ChatGPTBaseURL()}
 	r.startupModelProviderRouteSet = true
 	r.rememberStartupModelsCatalogKey(cfg)
 }

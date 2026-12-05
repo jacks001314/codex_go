@@ -763,6 +763,11 @@ func applyCloudConfigBundleWithFilesystemSource(values map[string]any, requireme
 	// are local-only authentication requirements and are ignored in
 	// cloud-managed requirement layers.
 	if managedRequirements != nil {
+		if requirements != nil && requirements.gatewayEnrollment {
+			if _, conflicts := managedRequirements.ModelProviders["gateway"]; conflicts {
+				return nil, false, fmt.Errorf("%w: invalid cloud requirements: [gateway] supplies model_providers.gateway; remove the separate requirement", ErrInvalidCloudConfig)
+			}
+		}
 		managedRequirements.CliAuthCredentialsStore = nil
 		managedRequirements.ChatgptBaseURL = nil
 		// Rust ConfigRequirementsToml.config_server is local-only: cloud
@@ -899,6 +904,33 @@ func mergeConfigRequirements(base, overlay *ConfigRequirements) *ConfigRequireme
 	}
 	if overlay.Models != nil {
 		out.Models = cloneModels(overlay.Models)
+	}
+	if overlay.ModelProvider != nil {
+		out.ModelProvider = cloneStringPtr(overlay.ModelProvider)
+		out.gatewayImplicitProviderPin = false
+	}
+	if overlay.AllowedModelProviders != nil && (!out.gatewayEnrollment || !out.gatewayExplicitAllowedProviders) {
+		out.AllowedModelProviders = stringSliceOrNil(overlay.AllowedModelProviders)
+	}
+	if overlay.ModelProviders != nil {
+		if out.ModelProviders == nil {
+			out.ModelProviders = map[string]any{}
+		}
+		for id, definition := range overlay.ModelProviders {
+			out.ModelProviders[id] = cloneManagedProviderDefinition(definition)
+		}
+	}
+	if out.gatewayEnrollment {
+		out.AllowedModelProviders = prependUniqueString("gateway", out.AllowedModelProviders)
+		if out.gatewayImplicitProviderPin && len(out.AllowedModelProviders) > 1 {
+			out.ModelProvider = nil
+			out.gatewayImplicitProviderPin = false
+		}
+		if out.ModelProvider == nil && len(out.AllowedModelProviders) == 1 {
+			provider := "gateway"
+			out.ModelProvider = &provider
+			out.gatewayImplicitProviderPin = true
+		}
 	}
 	if overlay.MCPServers != nil {
 		out.MCPServers = cloneMCPServerRequirements(overlay.MCPServers)

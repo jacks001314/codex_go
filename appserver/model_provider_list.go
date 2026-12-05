@@ -73,6 +73,15 @@ func (c *modelProviderCatalog) defaultProviderID() string {
 	if c.managed != nil && c.managed.ModelProvider != nil && strings.TrimSpace(*c.managed.ModelProvider) != "" {
 		return strings.TrimSpace(*c.managed.ModelProvider)
 	}
+	if c.managed != nil && c.managed.AllowedModelProviders != nil {
+		if selected := strings.TrimSpace(stringFromMap(c.effective, "model_provider")); selected != "" {
+			return selected
+		}
+		if fallback := c.managed.DefaultAllowedModelProvider(); fallback != "" {
+			return fallback
+		}
+		return model.OpenAIProviderID
+	}
 	if selected := strings.TrimSpace(stringFromMap(c.effective, "model_provider")); selected != "" {
 		return selected
 	}
@@ -198,6 +207,9 @@ func (c *modelProviderCatalog) fieldWritable(id string, field string) bool {
 		return false
 	}
 	if c.managed != nil {
+		if c.managed.AllowedModelProviders != nil {
+			return false
+		}
 		if _, ok := c.managed.ModelProviders[id]; ok {
 			return false
 		}
@@ -253,9 +265,14 @@ func (r *RuntimeRouter) listModelProviders() (*model.ProviderListResponse, error
 		if id == model.OllamaOSSProviderID || id == model.LMStudioOSSProviderID {
 			continue
 		}
+		if catalog.managed != nil && !catalog.managed.AllowsModelProvider(id) {
+			continue
+		}
 		ids = append(ids, id)
 	}
-	ids = append(ids, model.OpenAIProviderID)
+	if catalog.managed == nil || catalog.managed.AllowsModelProvider(model.OpenAIProviderID) {
+		ids = append(ids, model.OpenAIProviderID)
+	}
 	sort.Strings(ids)
 	deduped := ids[:0]
 	for index, id := range ids {
