@@ -32,7 +32,7 @@ var (
 	// ErrEmptyGlobalMetricTag reports a missing tag key or value.
 	ErrEmptyGlobalMetricTag = errors.New("metric tag component must not be empty")
 	// ErrInvalidGlobalMetricTag reports an unsupported tag key or value.
-	ErrInvalidGlobalMetricTag = errors.New("metric tag component must contain only alphanumeric characters, '.', '_', '-' or '/'")
+	ErrInvalidGlobalMetricTag = errors.New("metric tag key must use the metric tag alphabet; values may additionally contain ':'")
 )
 
 type globalOperationTag struct {
@@ -100,10 +100,10 @@ func validateGlobalOperation(countName string, durationName string, duration tim
 		tags:         make([]globalOperationTag, 0, len(tags)),
 	}
 	for key, value := range tags {
-		if err := validateGlobalMetricTag(key); err != nil {
+		if err := validateGlobalMetricTag(key, false); err != nil {
 			return pendingGlobalOperation{}, err
 		}
-		if err := validateGlobalMetricTag(value); err != nil {
+		if err := validateGlobalMetricTag(value, true); err != nil {
 			return pendingGlobalOperation{}, err
 		}
 		operation.tags = append(operation.tags, globalOperationTag{key: key, value: value})
@@ -127,12 +127,12 @@ func validateGlobalMetricName(name string) error {
 	return nil
 }
 
-func validateGlobalMetricTag(value string) error {
+func validateGlobalMetricTag(value string, allowColon bool) error {
 	if value == "" {
 		return ErrEmptyGlobalMetricTag
 	}
 	for _, character := range value {
-		if isASCIIAlphanumeric(character) || character == '.' || character == '_' || character == '-' || character == '/' {
+		if isASCIIAlphanumeric(character) || character == '.' || character == '_' || character == '-' || character == '/' || allowColon && character == ':' {
 			continue
 		}
 		return ErrInvalidGlobalMetricTag

@@ -78,6 +78,25 @@ func TestGlobalOperationBufferLimitsAndValidationLikeRust(t *testing.T) {
 	}
 }
 
+// TestGlobalOperationAllowsColonTagValuesLikeRust covers the buffered metrics
+// admission path used before an exporter is installed. Values retain colons,
+// while keys and instrument names continue to reject them (Rust #65782).
+func TestGlobalOperationAllowsColonTagValuesLikeRust(t *testing.T) {
+	operation, err := validateGlobalOperation("count", "duration", time.Millisecond, map[string]string{"model": "provider:model:rev"})
+	if err != nil {
+		t.Fatalf("colon tag value error = %v", err)
+	}
+	if len(operation.tags) != 1 || operation.tags[0].key != "model" || operation.tags[0].value != "provider:model:rev" {
+		t.Fatalf("operation tags = %#v", operation.tags)
+	}
+	if _, err := validateGlobalOperation("count", "duration", time.Millisecond, map[string]string{"bad:key": "value"}); !errors.Is(err, ErrInvalidGlobalMetricTag) {
+		t.Fatalf("colon tag key error = %v", err)
+	}
+	if _, err := validateGlobalOperation("bad:name", "duration", time.Millisecond, nil); !errors.Is(err, ErrInvalidGlobalMetricName) {
+		t.Fatalf("colon metric name error = %v", err)
+	}
+}
+
 func TestGlobalOperationBufferDrainsPairsAndResumesOnSuspendLikeRust(t *testing.T) {
 	resetGlobalOperationBufferForTest(t)
 

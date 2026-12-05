@@ -4154,6 +4154,24 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestGuardianHousekeeperSkipsUnusableReplyAndRoutesLaterEvidenceLikeRust;TestGuardianHousekeeperFiltersInvalidDestinationsLikeRust;TestGuardianHousekeeperSkipsMissingAndEmptyRoutesCountsOriginalsLikeRust;TestGuardianSamplerConversationDefersEvictionUntilCommitLikeRust;TestGuardianV3SamplerKeepsHistoryAfterSkippedReplyUnderPressureLikeRust;TestGuardianHousekeeperRoutesAfterInvalidAnswerLikeRust"
+  },
+  {
+   "id": "metric-tag-value-colons",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "otel/src/metrics/validation.rs",
+    "otel/tests/suite/validation.rs",
+    "otel/tests/suite/manager_metrics.rs"
+   ],
+   "goPaths": [
+    "telemetry/metrics_validation.go",
+    "telemetry/metrics_test.go",
+    "metrics/buffered.go",
+    "metrics/buffered_test.go"
+   ],
+   "phase": "P1",
+   "status": "complete",
+   "verifier": "TestMetricsClientKeepsColonTagValuesDistinctLikeRust;TestGlobalOperationAllowsColonTagValuesLikeRust"
   }
 
  ]

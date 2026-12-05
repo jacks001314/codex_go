@@ -16,7 +16,7 @@ var (
 	ErrEmptyMetricName          = errors.New("metric name must not be empty")
 	ErrInvalidMetricName        = errors.New("metric name must contain only alphanumeric characters, '.', '_' or '-'")
 	ErrEmptyMetricTag           = errors.New("metric tag component must not be empty")
-	ErrInvalidMetricTag         = errors.New("metric tag component must contain only alphanumeric characters, '.', '_', '-', '/' or '+'")
+	ErrInvalidMetricTag         = errors.New("metric tag key must use the metric tag alphabet; values may additionally contain ':'")
 	ErrNegativeCounterIncrement = errors.New("metric counter increment must not be negative")
 )
 
@@ -141,19 +141,19 @@ func validateMetricName(name string) error {
 }
 
 func validateMetricTagKey(key string) error {
-	return validateMetricTagComponent(key)
+	return validateMetricTagComponent(key, false)
 }
 
 func validateMetricTagValue(value string) error {
-	return validateMetricTagComponent(value)
+	return validateMetricTagComponent(value, true)
 }
 
-func validateMetricTagComponent(value string) error {
+func validateMetricTagComponent(value string, allowColon bool) error {
 	if value == "" {
 		return ErrEmptyMetricTag
 	}
 	for _, character := range value {
-		if isASCIIAlphanumeric(character) || character == '.' || character == '_' || character == '-' || character == '/' || character == '+' {
+		if isMetricTagRune(character) || allowColon && character == ':' {
 			continue
 		}
 		return ErrInvalidMetricTag
