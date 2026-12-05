@@ -4234,6 +4234,33 @@
    "phase": "P1",
    "status": "complete",
    "verifier": "TestOutboundApprovalFieldsFollowEachRecipientLikeRust;TestConnectionServerRequestSinkFiltersApprovalFieldsLikeRust;TestOutboundBroadcastRecipientSnapshotLikeRust;TestOutboundNotificationSelectionFiltersBeforeSendLikeRust;TestOutboundExperimentalNotificationCatalogMatchesSchemaLikeRust"
+  },
+  {
+   "id": "mcp-discovery-fallback-http-rejections",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "rmcp-client/src/http_client_adapter.rs",
+    "rmcp-client/src/local_stdio_transport.rs",
+    "rmcp-client/src/protocol_mode.rs",
+    "rmcp-client/src/streamable_http_retry.rs",
+    "rmcp-client/src/startup_error.rs",
+    "rmcp-client/tests/mcp_2026_discovery.rs",
+    "rmcp-client/tests/streamable_http_recovery.rs"
+   ],
+   "goPaths": [
+    "mcp/errors.go",
+    "mcp/http_client.go",
+    "mcp/http_discovery_rejection.go",
+    "mcp/jsonrpc_response_id.go",
+    "mcp/protocol_2026.go",
+    "mcp/stdio_client.go",
+    "mcp/discovery_fallback_65753_like_rust_test.go",
+    "mcp/http_discovery_rejection_65754_like_rust_test.go",
+    "mcp/http_discovery_diagnostics_65755_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestMCPDiscoveryResponseIDsMatchStringifiedNumbersLikeRust;TestMCPDiscoveryRPCErrorClassificationLikeRust;TestMCPDiscoveryVersionResultsRequireKnownLegacyOrModernLikeRust;TestMCPLegacyFallbackErrorPreservesBothFailuresLikeRust;TestMCPHTTPDiscoveryEligibleRejectionsFallBackLikeRust;TestMCPHTTPDiscoveryMalformedRPCDoesNotFallBackLikeRust;TestMCPHTTPDiscoveryFinalServerErrorFallsBackLikeRust;TestMCPHTTPDiscoveryTransientStatusesNeverFallBackLikeRust;TestMCPHTTPDiscoveryModernOfferPreventsDowngradeLikeRust;TestMCPHTTPDiscoveryOfferSurvivesTransportRetriesLikeRust;TestMCPHTTPStartupStatusPrefersFallbackInitializeLikeRust;TestMCPHTTPStatusDetailIsBoundedAndUTF8LikeRust"
   }
 
  ]

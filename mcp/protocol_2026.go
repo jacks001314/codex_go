@@ -28,8 +28,8 @@ const (
 	mcpLegacyPrevalidationErrorCode  = int64(-32000)
 	// Streamable HTTP rejection codes a sessionless server/discover reply can
 	// carry; they require validation before any legacy fallback (Rust #62893).
-	mcpJSONRPCHeaderMismatchCode             = int64(-32001)
-	mcpJSONRPCMissingClientCapabilityCode    = int64(-32002)
+	mcpJSONRPCHeaderMismatchCode             = int64(-32020)
+	mcpJSONRPCMissingClientCapabilityCode    = int64(-32021)
 	mcpJSONRPCUnsupportedProtocolVersionCode = int64(-32022)
 	maxMCPInputRequiredRounds                = 1000
 )
@@ -39,6 +39,7 @@ var knownLegacyMCPProtocols = map[string]struct{}{
 	"2025-06-18": {},
 	"2025-03-26": {},
 	"2024-11-05": {},
+	"2024-10-07": {},
 }
 
 type MCPProtocolMode uint8
@@ -259,12 +260,65 @@ func validateMCPModernDiscovery(result *json.RawMessage) error {
 	if err := json.Unmarshal(*result, &discovery); err != nil {
 		return fmt.Errorf("decode MCP server/discover response: %w", err)
 	}
-	for _, version := range discovery.SupportedVersions {
+	if mcpVersionsContainModern(discovery.SupportedVersions) {
+		return nil
+	}
+	if mcpVersionsAreKnownLegacy(discovery.SupportedVersions) {
+		return errMCPModernProtocolUnsupported
+	}
+	return fmt.Errorf("MCP server/discover returned unsupported protocol versions: %v", discovery.SupportedVersions)
+}
+
+func mcpVersionsContainModern(versions []string) bool {
+	for _, version := range versions {
 		if strings.TrimSpace(version) == modernMCPProtocol {
-			return nil
+			return true
 		}
 	}
-	return errMCPModernProtocolUnsupported
+	return false
+}
+
+func mcpVersionsAreKnownLegacy(versions []string) bool {
+	if len(versions) == 0 {
+		return false
+	}
+	for _, version := range versions {
+		if _, ok := knownLegacyMCPProtocols[strings.TrimSpace(version)]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func classifyMCPDiscoveryRPCError(rpcErr *stdioRPCError) error {
+	remoteErr := newMCPRemoteError("server/discover", rpcErr)
+	if rpcErr == nil {
+		return remoteErr
+	}
+	switch rpcErr.Code {
+	case mcpJSONRPCHeaderMismatchCode, mcpJSONRPCMissingClientCapabilityCode:
+		return remoteErr
+	case mcpJSONRPCUnsupportedProtocolVersionCode:
+		var payload struct {
+			Supported []string `json:"supported"`
+		}
+		if len(bytes.TrimSpace(rpcErr.Data)) > 0 && json.Unmarshal(rpcErr.Data, &payload) == nil {
+			switch {
+			case mcpVersionsContainModern(payload.Supported):
+				return &mcpModernVersionOfferError{Cause: remoteErr}
+			case mcpVersionsAreKnownLegacy(payload.Supported):
+				return &mcpDiscoveryFallbackError{Discovery: remoteErr}
+			default:
+				return remoteErr
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(rpcErr.Message), "unsupported protocol version: "+modernMCPProtocol) {
+			return &mcpDiscoveryFallbackError{Discovery: remoteErr}
+		}
+		return remoteErr
+	default:
+		return &mcpDiscoveryFallbackError{Discovery: remoteErr}
+	}
 }
 
 // isEmptyMCPDiscoveryResult reports whether a `server/discover` reply carried no
@@ -333,12 +387,8 @@ func isMCPDiscoveryFallbackError(err error) bool {
 	if errors.Is(err, errMCPModernProtocolUnsupported) {
 		return true
 	}
-	// Rust #39798 (rmcp 3.1.3): any server/discover JSON-RPC error falls back
-	// to legacy initialization while preserving its diagnostics; unproven
-	// rejections are reclassified as header mismatches so authentication and
-	// retry classifications survive the fallback.
-	var remoteErr *MCPRemoteError
-	return errors.As(err, &remoteErr) && remoteErr.Code != 0
+	var fallback *mcpDiscoveryFallbackError
+	return errors.As(err, &fallback)
 }
 
 func hasMCPLegacyFallbackEvidence(message string) bool {

@@ -81,10 +81,12 @@ func (c *httpClient) adoptRefreshedOAuthCredential(previous *OAuthTokenSet, serv
 }
 
 type httpRPCResponse struct {
-	JSONRPC string           `json:"jsonrpc"`
-	ID      int64            `json:"id,omitempty"`
-	Result  *json.RawMessage `json:"result,omitempty"`
-	Error   *stdioRPCError   `json:"error,omitempty"`
+	JSONRPC   string           `json:"jsonrpc"`
+	ID        int64            `json:"id,omitempty"`
+	Result    *json.RawMessage `json:"result,omitempty"`
+	Error     *stdioRPCError   `json:"error,omitempty"`
+	idPresent bool
+	idNumeric bool
 }
 
 // mcpDeadlineResponseBody keeps a handshake deadline context alive until the
@@ -169,10 +171,13 @@ type httpClient struct {
 	// startupComplete mirrors `initialized` without the mutex so connection
 	// reuse can distinguish a ready client from a pending startup (Rust #40636).
 	startupComplete atomic.Bool
-	// modernVersionOffered records that this connection's server/discover
-	// answered with the unsupported-protocol-version error, so a later rejected
-	// probe is a discovery failure instead of a legacy fallback (Rust #62893).
+	// modernVersionOffered records that this handshake's server/discover
+	// answered with a modern protocol offer, so a later rejected probe is a
+	// discovery failure instead of a legacy fallback (Rust #65755).
 	modernVersionOffered atomic.Bool
+	// handshakeFinalAttempt lets a sessionless discovery distinguish a
+	// transient 5xx from a legacy server that consistently rejects the probe.
+	handshakeFinalAttempt atomic.Bool
 	// startupWarningEmitted gates the credential-free startup warning so one
 	// Streamable HTTP connection reports its first startup problem only once
 	// (Rust #62906 startup_warning_emitted).
@@ -1109,17 +1114,17 @@ func (c *httpClient) discover(ctx context.Context) (string, error) {
 		return sessionID, err
 	}
 	if rpc.Error != nil {
-		if rpc.Error.Code == mcpJSONRPCUnsupportedProtocolVersionCode {
-			// Rust #62893: remember the modern-version offer so a rejected
-			// follow-up probe surfaces as a discovery failure.
+		classified := classifyMCPDiscoveryRPCError(rpc.Error)
+		var offer *mcpModernVersionOfferError
+		if errors.As(classified, &offer) {
 			c.modernVersionOffered.Store(true)
 		}
-		if rpc.Error.Code == mcpJSONRPCMethodNotFoundCode && c.modernVersionOffered.Load() {
+		if c.modernVersionOffered.Load() && isMCPDiscoveryFallbackError(classified) {
 			recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
 			return sessionID, fmt.Errorf("server rejected discovery after offering a modern protocol: %s", rpc.Error.Message)
 		}
 		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
-		return sessionID, newMCPRemoteError("server/discover", rpc.Error)
+		return sessionID, classified
 	}
 	if err := validateMCPModernDiscovery(rpc.Result); err != nil {
 		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
@@ -1162,9 +1167,16 @@ func (c *httpClient) reinitialize(ctx context.Context) error {
 	c.initialized = false
 	c.startupComplete.Store(false)
 	c.sessionID = ""
+	c.modernVersionOffered.Store(false)
+	c.handshakeFinalAttempt.Store(false)
+	defer func() {
+		c.modernVersionOffered.Store(false)
+		c.handshakeFinalAttempt.Store(false)
+	}()
 	c.beginHandshake(ctx)
 	defer c.endHandshake()
 	for attempt := 0; ; attempt++ {
+		c.handshakeFinalAttempt.Store(attempt >= len(mcpStreamableHTTPRetryDelays))
 		c.protocolMode = MCPProtocolLegacy
 		c.negotiatedProtocolVersion = ""
 		if c.config != nil {
@@ -1174,6 +1186,15 @@ func (c *httpClient) reinitialize(ctx context.Context) error {
 		var err error
 		if c.protocolMode == MCPProtocol20260728 {
 			sessionID, err = c.discover(ctx)
+			var offer *mcpModernVersionOfferError
+			if errors.As(err, &offer) {
+				// A modern offer is a negotiation response, not evidence for a
+				// legacy downgrade. Probe once more with the offer remembered.
+				if cleanupErr := c.cleanupAbandonedHandshakeSession(ctx, sessionID); cleanupErr != nil && ctx.Err() != nil {
+					return ctx.Err()
+				}
+				sessionID, err = c.discover(ctx)
+			}
 			if err == nil {
 				if c.closeRequested.Load() {
 					_ = c.cleanupAbandonedHandshakeSession(ctx, sessionID)
@@ -1186,11 +1207,15 @@ func (c *httpClient) reinitialize(ctx context.Context) error {
 				return nil
 			}
 			if isMCPDiscoveryFallbackError(err) {
+				discoveryErr := err
 				if cleanupErr := c.cleanupAbandonedHandshakeSession(ctx, sessionID); cleanupErr != nil && ctx.Err() != nil {
 					return ctx.Err()
 				}
 				c.protocolMode = MCPProtocolLegacy
 				sessionID, err = c.initialize(ctx)
+				if err != nil {
+					err = &mcpLegacyFallbackError{Discovery: discoveryErr, Fallback: err}
+				}
 			}
 		} else {
 			sessionID, err = c.initialize(ctx)
@@ -1564,56 +1589,94 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 		body, _ := io.ReadAll(io.LimitReader(response.Body, readLimit))
 		_ = response.Body.Close()
 		sessionlessDiscover := method == "server/discover" && strings.TrimSpace(sessionID) == ""
-		challenge := ""
-		if sessionlessDiscover {
-			challenge = strings.TrimSpace(response.Header.Get("WWW-Authenticate"))
+		challenge := strings.TrimSpace(response.Header.Get("WWW-Authenticate"))
+		statusErr := func() error {
+			detail := mcpHTTPBodyPreview(body)
+			if sessionlessDiscover && response.StatusCode == http.StatusBadRequest && challenge != "" {
+				detail += " (WWW-Authenticate: " + mcpHTTPBodyPreview([]byte(challenge)) + ")"
+			}
+			return &mcpHTTPStatusError{Method: method, Status: response.Status, StatusCode: response.StatusCode, Detail: detail, WWWAuthenticate: response.Header.Values("WWW-Authenticate")}
 		}
-		if method == "server/discover" {
-			var rpc httpRPCResponse
-			if json.Unmarshal(body, &rpc) == nil && rpc.ID == id && rpc.Error != nil && rpc.Error.Code == mcpJSONRPCMethodNotFoundCode {
-				if c.modernVersionOffered.Load() {
-					// Rust #62893: once the server offered a modern protocol version,
-					// a rejected follow-up probe is a discovery failure. Falling back
-					// would silently downgrade a server that already negotiated.
-					return nil, 0, fmt.Errorf("server rejected discovery after offering a modern protocol: %s", rpc.Error.Message)
-				}
-				return nil, id, newMCPRemoteError(method, rpc.Error)
-			}
-			if response.StatusCode == http.StatusBadRequest && strings.TrimSpace(response.Header.Get(mcpHTTPSessionIDHeader)) == "" {
-				var uncorrelated struct {
-					JSONRPC string          `json:"jsonrpc"`
-					ID      json.RawMessage `json:"id"`
-					Error   *stdioRPCError  `json:"error"`
-				}
-				if json.Unmarshal(body, &uncorrelated) == nil &&
-					uncorrelated.JSONRPC == "2.0" &&
-					(len(bytes.TrimSpace(uncorrelated.ID)) == 0 || bytes.Equal(bytes.TrimSpace(uncorrelated.ID), []byte("null"))) &&
-					uncorrelated.Error != nil &&
-					uncorrelated.Error.Code == mcpLegacyPrevalidationErrorCode &&
-					hasMCPLegacyFallbackEvidence(uncorrelated.Error.Message) {
-					return nil, id, errMCPModernProtocolUnsupported
-				}
-			}
-			// Rust #62893: a legacy server can reject server/discover before
-			// JSON-RPC dispatch, so the 400 body may be empty, malformed or carry
-			// an unrelated error. Without an authentication challenge or a
-			// rejection code that requires validation, retry with a sessionless
-			// initialize instead of reporting the HTTP failure.
-			if sessionlessDiscover && response.StatusCode == http.StatusBadRequest && challenge == "" &&
-				!requiresMCPRPCDiscoveryValidation(body) {
-				return nil, id, errMCPModernProtocolUnsupported
-			}
-			if sessionlessDiscover &&
-				(response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusMethodNotAllowed) &&
-				!strings.HasPrefix(strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Type"))), "application/json") {
-				return nil, id, errMCPModernProtocolUnsupported
-			}
+		if !sessionlessDiscover {
+			return nil, 0, statusErr()
 		}
-		detail := strings.TrimSpace(string(body))
-		if sessionlessDiscover && challenge != "" {
-			detail += " (WWW-Authenticate: " + mcpLogPreview(challenge) + ")"
+
+		// Authentication failures and redirects never justify a downgrade,
+		// even when their body happens to contain a correlated JSON-RPC error.
+		if response.StatusCode >= 300 && response.StatusCode <= 399 ||
+			response.StatusCode == http.StatusUnauthorized ||
+			response.StatusCode == http.StatusForbidden ||
+			response.StatusCode == http.StatusProxyAuthRequired {
+			return nil, 0, statusErr()
 		}
-		return nil, 0, &mcpHTTPStatusError{Method: method, Status: response.Status, StatusCode: response.StatusCode, Detail: detail, WWWAuthenticate: response.Header.Values("WWW-Authenticate")}
+
+		initialDiscovery := !c.modernVersionOffered.Load()
+		canRetry := method == "server/discover" || method == "initialize" || method == "notifications/initialized" || method == "tools/list"
+		discoveryRejection := false
+		switch response.StatusCode {
+		case http.StatusRequestTimeout, http.StatusTooManyRequests:
+			if canRetry {
+				return nil, 0, statusErr()
+			}
+		case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if canRetry && (!initialDiscovery || !c.handshakeFinalAttempt.Load()) {
+				if kind, rejection := classifyMCPHTTPRejection(response.StatusCode, body); kind == mcpHTTPRejectionRPCError {
+					classified := classifyMCPDiscoveryRPCError(rejection.Error)
+					var offer *mcpModernVersionOfferError
+					if rejection.matchesID(id) && errors.As(classified, &offer) {
+						c.modernVersionOffered.Store(true)
+					}
+				}
+				return nil, 0, statusErr()
+			}
+			discoveryRejection = initialDiscovery
+		default:
+			discoveryRejection = response.StatusCode >= 400 && response.StatusCode <= 499
+		}
+		if !discoveryRejection {
+			return nil, 0, statusErr()
+		}
+
+		kind, rejection := classifyMCPHTTPRejection(response.StatusCode, body)
+		fallbackEligible := initialDiscovery && challenge == ""
+		switch kind {
+		case mcpHTTPRejectionPlain:
+			if fallbackEligible {
+				return nil, id, &mcpDiscoveryFallbackError{Discovery: statusErr()}
+			}
+			return nil, 0, statusErr()
+		case mcpHTTPRejectionUnexpectedRPC:
+			return nil, 0, statusErr()
+		case mcpHTTPRejectionRPCError:
+			if challenge != "" && rejection.Error.Code != mcpJSONRPCMethodNotFoundCode &&
+				rejection.Error.Code != mcpJSONRPCHeaderMismatchCode &&
+				rejection.Error.Code != mcpJSONRPCMissingClientCapabilityCode &&
+				rejection.Error.Code != mcpJSONRPCUnsupportedProtocolVersionCode {
+				return nil, 0, statusErr()
+			}
+			if !rejection.matchesID(id) {
+				canRewrite := fallbackEligible &&
+					rejection.Error.Code != mcpJSONRPCMethodNotFoundCode &&
+					rejection.Error.Code != mcpJSONRPCHeaderMismatchCode &&
+					rejection.Error.Code != mcpJSONRPCMissingClientCapabilityCode &&
+					rejection.Error.Code != mcpJSONRPCUnsupportedProtocolVersionCode &&
+					(rejection.hasNullID() || (response.StatusCode == http.StatusBadRequest && rejection.hasServerErrorID()))
+				if !canRewrite {
+					return nil, 0, errors.New("MCP HTTP server/discover error response did not match its request ID")
+				}
+			}
+			classified := classifyMCPDiscoveryRPCError(rejection.Error)
+			var offer *mcpModernVersionOfferError
+			if errors.As(classified, &offer) {
+				c.modernVersionOffered.Store(true)
+			}
+			if !initialDiscovery && isMCPDiscoveryFallbackError(classified) {
+				return nil, 0, fmt.Errorf("server rejected discovery after offering a modern protocol: %s", rejection.Error.Message)
+			}
+			return nil, id, classified
+		default:
+			return nil, 0, statusErr()
+		}
 	}
 	return response, id, nil
 }
@@ -1803,6 +1866,9 @@ func readMCPHTTPRPCResponseWithHandlerAndLimit(response *http.Response, id int64
 		if err := json.NewDecoder(response.Body).Decode(&rpc); err != nil {
 			return nil, err
 		}
+		if !rpc.matchesID(id) {
+			return nil, errors.New("MCP HTTP response did not match its request ID")
+		}
 		return &rpc, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
@@ -1814,6 +1880,9 @@ func readMCPHTTPRPCResponseWithHandlerAndLimit(response *http.Response, id int64
 	}
 	if err := json.Unmarshal(data, &rpc); err != nil {
 		return nil, err
+	}
+	if !rpc.matchesID(id) {
+		return nil, errors.New("MCP HTTP response did not match its request ID")
 	}
 	return &rpc, nil
 }
@@ -1882,7 +1951,7 @@ func decodeMCPHTTPSSEData(data []byte, id int64, requestHandler func(envelope *s
 	if err := json.Unmarshal(data, &rpc); err != nil {
 		return nil, false, err
 	}
-	if rpc.ID != id {
+	if !rpc.matchesID(id) {
 		return nil, false, nil
 	}
 	return &rpc, true, nil

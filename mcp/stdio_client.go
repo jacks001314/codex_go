@@ -201,10 +201,12 @@ type stdioCallOptions struct {
 }
 
 type stdioRPCResponse struct {
-	JSONRPC string           `json:"jsonrpc"`
-	ID      int64            `json:"id,omitempty"`
-	Result  *json.RawMessage `json:"result,omitempty"`
-	Error   *stdioRPCError   `json:"error,omitempty"`
+	JSONRPC   string           `json:"jsonrpc"`
+	ID        int64            `json:"id,omitempty"`
+	Result    *json.RawMessage `json:"result,omitempty"`
+	Error     *stdioRPCError   `json:"error,omitempty"`
+	idPresent bool
+	idNumeric bool
 }
 
 type stdioRPCError struct {
@@ -770,6 +772,7 @@ func (c *stdioClient) startAndInitialize(ctx context.Context, options *stdioCall
 	}
 	stderr := c.currentStderr()
 	discoveryFellBack := false
+	var discoveryErr error
 	if protocolMode.usesModernMCPLifecycle() {
 		response, discoverErr := c.discoverModernProtocol(ctx, options)
 		switch {
@@ -786,6 +789,7 @@ func (c *stdioClient) startAndInitialize(ctx context.Context, options *stdioCall
 			// A well-behaved legacy helper answers the fallback initialize on the
 			// same pipe, so the working helper is kept (Rust #57210).
 			discoveryFellBack = true
+			discoveryErr = discoverErr
 			c.mu.Lock()
 			c.protocolMode = MCPProtocolLegacy
 			c.mu.Unlock()
@@ -803,11 +807,19 @@ func (c *stdioClient) startAndInitialize(ctx context.Context, options *stdioCall
 	if initErr != nil && discoveryFellBack && shouldRestartLegacyHandshake(initErr) {
 		// The legacy helper rejected the in-place initialize because discovery
 		// already consumed its first request.
-		return c.restartLegacyHandshake(ctx, options, launchEnv)
+		fallbackErr := c.restartLegacyHandshake(ctx, options, launchEnv)
+		if fallbackErr != nil {
+			return &mcpLegacyFallbackError{Discovery: discoveryErr, Fallback: fallbackErr}
+		}
+		return nil
 	}
 	if initErr != nil {
 		_ = c.Close()
-		return decorateMCPStdioError(initErr, stderr)
+		initErr = decorateMCPStdioError(initErr, stderr)
+		if discoveryFellBack {
+			return &mcpLegacyFallbackError{Discovery: discoveryErr, Fallback: initErr}
+		}
+		return initErr
 	}
 	return nil
 }
@@ -920,7 +932,7 @@ func (c *stdioClient) discoverModernProtocol(ctx context.Context, options *stdio
 		return nil, err
 	}
 	if response != nil && response.Error != nil {
-		return nil, newMCPRemoteError("server/discover", response.Error)
+		return nil, classifyMCPDiscoveryRPCError(response.Error)
 	}
 	if toolText, isToolError, isToolResult := mcpDiscoveryToolResult(response.Result); isToolResult {
 		if isToolError {
@@ -1329,7 +1341,7 @@ func (c *stdioClient) handleReadFrame(data []byte) error {
 	if err := json.Unmarshal(data, &response); err != nil {
 		return err
 	}
-	if response.ID == 0 {
+	if !response.idPresent || !response.idNumeric {
 		return nil
 	}
 	c.deliverResponse(&response)
@@ -1837,7 +1849,7 @@ func readMCPResult(ctx context.Context, reader *bufio.Reader, writer io.Writer, 
 		if err := json.Unmarshal(data, &response); err != nil {
 			return err
 		}
-		if response.ID != id {
+		if !response.matchesID(id) {
 			continue
 		}
 		if response.Error != nil {

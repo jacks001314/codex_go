@@ -10,6 +10,61 @@ import (
 
 var ErrMCPRemote = errors.New("mcp remote error")
 
+type mcpDiscoveryFallbackError struct {
+	Discovery error
+}
+
+func (e *mcpDiscoveryFallbackError) Error() string {
+	if e == nil || e.Discovery == nil {
+		return "MCP discovery requires legacy fallback"
+	}
+	return e.Discovery.Error()
+}
+
+func (e *mcpDiscoveryFallbackError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Discovery
+}
+
+type mcpLegacyFallbackError struct {
+	Discovery error
+	Fallback  error
+}
+
+func (e *mcpLegacyFallbackError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("legacy MCP initialize failed after discovery fallback: %v; discovery error: %v", e.Fallback, e.Discovery)
+}
+
+func (e *mcpLegacyFallbackError) Unwrap() []error {
+	if e == nil {
+		return nil
+	}
+	return []error{e.Fallback, e.Discovery}
+}
+
+type mcpModernVersionOfferError struct {
+	Cause error
+}
+
+func (e *mcpModernVersionOfferError) Error() string {
+	if e == nil || e.Cause == nil {
+		return "MCP server offered a modern protocol version"
+	}
+	return e.Cause.Error()
+}
+
+func (e *mcpModernVersionOfferError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Cause
+}
+
 type MCPRemoteError struct {
 	Method  string          `json:"method,omitempty"`
 	Code    int64           `json:"code"`
