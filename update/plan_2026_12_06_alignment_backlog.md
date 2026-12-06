@@ -2,10 +2,10 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**146 complete / 25 pending / 1 partial / 56 not-applicable / 1 equivalent**
+> 账本口径：**147 complete / 24 pending / 1 partial / 56 not-applicable / 1 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
-> `#65353` 客户端读到 `allowLocal`）：账本 146 complete / 25 pending），
+> `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴）：账本 147 complete / 24 pending），
 > 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐）。
 
 ## 1. 已登记待办（原始 38 条，按域分组；批次 0 复核后 4 条已移出，见第 6 节）
@@ -40,7 +40,7 @@
 | `7fbe0a80` #65162 | 非 ASCII 键盘布局下的 Ctrl+C / Ctrl+D |
 | `0d17a472` #65176 | 键位支持 Unicode 字符 |
 | ~~`18059127` #65216~~ | 对话区可配置最大宽度 —— **已落地**（`tui/tea/conversation_width.go`、`app/tui_conversation_width.go`），见 `plan_2026_12_06_conversation_width.md` |
-| `e6a78622` #65362 | WSL 终端剪贴板图片粘贴 |
+| ~~`e6a78622` #65362~~ | WSL 终端剪贴板图片粘贴 —— **已落地**（`tui/tea/clipboard_image_wsl*.go`），见 `plan_2026_12_06_wsl_clipboard_image_paste.md` |
 | `779a54fd` #65367 | Windows TUI 开启 bracketed paste |
 | `5fa0bf09` #65368 | opt-in 列表过滤器支持 Vim 编辑 |
 | `2b282f5c` #65340 | `BackendThreads` 收敛保留的会话状态 |
@@ -184,7 +184,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `18059127` #65216 | 对话区最大宽度 | **已落地（2026-12-06 补做）** | `tui/tea/conversation_width.go`、`app/tui_conversation_width.go` |
 | `0d17a472` #65176 | Unicode 键位 | 仍缺 | 仅 `#65162` 的 base_layout，无键位 Unicode 解析 |
 | `779a54fd` #65367 | Windows bracketed paste | **已落地（运行时等价）** | bubbletea v2 默认开 paste（仅有 `DisableBracketedPasteMode`），`tty_windows.go` 设 `ENABLE_VIRTUAL_TERMINAL_INPUT` 与输出 VT 处理 |
-| `e6a78622` #65362 | WSL 图片粘贴 | 相邻待复核 | `tui/tea/clipboard_image_linux.go` 有 wl-paste，无 WSL 分支 |
+| `e6a78622` #65362 | WSL 图片粘贴 | **已落地（2026-12-06 补做）** | `tui/tea/clipboard_image_wsl.go`（映射/顺序）、`clipboard_image_wsl_linux.go`（接线） |
 | `5fa0bf09` #65368 | 列表过滤器 Vim 编辑 | 相邻待复核 | `tui/bottom_pane/textarea/vim.go` 存在，过滤器未接入 |
 | `2b282f5c` #65340 | `BackendThreads` 收敛 | 仍缺 | 无 `BackendThreads` 类型 |
 | `c4c02a3b` #65410 | override 按 backend 隔离 | 仍缺 | 无对应符号 |
@@ -239,7 +239,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 
 §1 与 §6 的表格来自当日快照，其后多条已落地但表格未回写（例如 `#65176`、`#65368`、`#65410`、
 `#65330`、`#65311` 都已有计划文档却仍标 pending/相邻待复核）。本节以 `retarget_3ce8141ab3_draft.json`
-的 `status` 为准，逐条重列 §1 登记的 38 条；后续以本节判断队列，§1/§6 保留为历史分析。
+的 `status` 为准，逐条重列 §1 登记的 39 条；后续以本节判断队列，§1/§6 保留为历史分析。
 
 | 提交 | 缺口 | 账本状态 | 出处 |
 | --- | --- | --- | --- |
@@ -259,7 +259,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `7fbe0a80` #65162 | Fix TUI Ctrl+C and Ctrl+D on non-ASCII keyboard layouts | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `0d17a472` #65176 | Support Unicode characters in TUI keybindings | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `18059127` #65216 | Add a configurable maximum width for TUI conversations | complete | `plan_2026_12_06_conversation_width.md` |
-| `e6a78622` #65362 | Fix clipboard image paste in WSL terminals | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `e6a78622` #65362 | Fix clipboard image paste in WSL terminals | complete | `plan_2026_12_06_wsl_clipboard_image_paste.md` |
 | `779a54fd` #65367 | Enable bracketed paste in the Windows TUI | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `5fa0bf09` #65368 | Support Vim editing in opt-in TUI list filters | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `2b282f5c` #65340 | Consolidate retained TUI conversation state in `BackendThreads` | pending | `update/plan_2026_12_03_ec746e0366.md` |
@@ -283,4 +283,4 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `c3bef1e9` #65406 | Support `--oss` with the shared background server | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | pending | `update/plan_2026_12_03_ec746e0366.md` |
 
-**本节计数**：complete 14、pending 25（合计 39 条登记项）。
+**本节计数**：complete 15、pending 24（合计 39 条登记项）。

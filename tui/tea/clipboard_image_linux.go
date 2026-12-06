@@ -69,7 +69,18 @@ func pasteImageFromClipboardPlatform() (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), clipboardImageTimeout)
 	defer cancel()
 	tools := clipboardImageTools(os.Getenv("WAYLAND_DISPLAY") != "", os.Getenv("DISPLAY") != "")
-	return pasteClipboardImage(ctx, tools)
+	pasted, err := pasteClipboardImage(ctx, tools)
+	if err == nil {
+		return pasted, nil
+	}
+	// Rust #65362: WSL cannot reach the Windows clipboard through the selection
+	// helpers, so the same failure kinds retry through the Windows side.
+	if wslClipboardImageFallbackApplies(err) {
+		if mapped, ok := pasteWSLClipboardImagePlatform(ctx); ok {
+			return mapped, nil
+		}
+	}
+	return "", err
 }
 
 func clipboardImageTools(wayland, x11 bool) []clipboardImageTool {

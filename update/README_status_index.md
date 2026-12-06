@@ -66,6 +66,7 @@
 | `plan_2026_12_06_computer_use_notify.md` | 2026-12-06 #65311：复核确认 Go 已实现（helper 只收 turn 元数据、链式解包、不等待清理），补齐缺失的进程级证据 |
 | `plan_2026_12_06_hosted_thread_discovery.md` | 2026-12-06 托管线程发现按 originator 过滤（#65164）：`discoverThreads` 赋值语义、pinned/overview/mention/picker/最近会话统一接线、picker 分页加载解耦；余量见文内第 4 节 |
 | `plan_2026_12_06_allow_local_client_exposure.md` | 2026-12-06 #65353：`configRequirements/read` 的 `allowLocal` 客户端解码（省略≠false）、`debug config` 显式行；服务端投影与 app-server / `codex exec` 强制沿用 #65609 |
+| `plan_2026_12_06_wsl_clipboard_image_paste.md` | 2026-12-06 #65362：WSL 图片粘贴经 Windows 剪贴板回退——三个 shell 名的可信解析、`Get-Clipboard -Format Image` 落 PNG、`wslpath`/mountinfo 双路映射、回退错误类别门控；GOOS=linux 构建/vet 覆盖平台接线 |
 | `plan_2026_11_08_partial_closeout.md` | 2026-11-08 partial 收口改动集（**文件中计数已过期**，见第 4 节） |
 | `partial_contract_verdicts_2026_11_08.json` | 逐条 partial 的判定与红行原文（`source` 计数已于 2026-11-08 同步到 136 / 2；判定与红行仍是写作当天原文） |
 | `partial_contract_mutation_evidence_2026_11_08.json` | 变异证据：把实现改回旧行为后的红行（同上，`source` 已同步） |

@@ -3106,10 +3106,10 @@
       "order": 343,
       "sha": "e6a7862259f202b94bee752e717eb5ea0ca63ff3",
       "subject": "Fix clipboard image paste in WSL terminals (#65362)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
+      "status": "documented_complete",
+      "rawStatus": "done (2026-12-06): WSL image paste retries through the Windows clipboard when the native selection helpers report clipboard-unavailable, no-image or image-read-failed. pasteWSLClipboardImage tries powershell.exe, pwsh and powershell from trusted system locations only, dumps Get-Clipboard -Format Image to a PNG, then maps the Windows path with /bin/wslpath or the /proc/self/mountinfo default mount and requires a decodable file. Native errors for encode/IO failures stay authoritative, and the shell runs through /bin/sh with its own process group. Tests: the pasteWSLClipboardImage, convertWindowsPathToWSL and wslClipboardImageFallbackApplies cases in clipboard_image_wsl_like_rust_test.go; GOOS=linux build and vet cover the platform wiring.",
       "goTarget": "`tui` clipboard",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "source": "plan_2026_12_06_wsl_clipboard_image_paste.md"
     },
     {
       "order": 344,
