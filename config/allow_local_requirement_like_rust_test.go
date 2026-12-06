@@ -1,6 +1,11 @@
 package config
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 // Mirrors Rust #65609 ConfigRequirementsToml.allow_local and
 // ConfigRequirements::local_allowed: an omitted requirement leaves local
@@ -52,5 +57,64 @@ func TestAllowLocalRequirementLikeRust(t *testing.T) {
 	}
 	if !configRequirementsEmpty(nil) {
 		t.Fatal("configRequirementsEmpty(nil) = false, want true")
+	}
+}
+
+// TestConfigRequirementsAllowLocalWireShapeLikeRust covers Rust #65353: the
+// configRequirements/read projection reports the effective value, so an
+// omitted requirement reads as true and an explicit false survives.
+func TestConfigRequirementsAllowLocalWireShapeLikeRust(t *testing.T) {
+	cases := []struct {
+		name     string
+		body     string
+		want     any
+		absentOK bool
+	}{
+		{name: "omitted defaults to true", body: "allow_remote_control = true\n", want: true},
+		{name: "explicit false", body: "allow_local = false\n", want: false},
+		{name: "explicit true", body: "allow_local = true\n", want: true},
+	}
+	for _, testCase := range cases {
+		t.Run(testCase.name, func(t *testing.T) {
+			home := t.TempDir()
+			if err := os.WriteFile(filepath.Join(home, "requirements.toml"), []byte(testCase.body), 0o600); err != nil {
+				t.Fatalf("WriteFile error = %v", err)
+			}
+			encoded, err := json.Marshal(NewConfigService(home).Requirements())
+			if err != nil {
+				t.Fatalf("Marshal error = %v", err)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal(encoded, &decoded); err != nil {
+				t.Fatalf("Unmarshal error = %v", err)
+			}
+			requirements, ok := decoded["requirements"].(map[string]any)
+			if !ok {
+				t.Fatalf("requirements = %#v", decoded["requirements"])
+			}
+			if got := requirements["allowLocal"]; got != testCase.want {
+				t.Fatalf("allowLocal = %#v, want %#v (%s)", got, testCase.want, encoded)
+			}
+		})
+	}
+}
+
+// TestConfigRequirementsAllowLocalOlderServerDefaultsLikeRust covers Rust
+// #65353 decoding: an older server that omits allowLocal leaves local sessions
+// available.
+func TestConfigRequirementsAllowLocalOlderServerDefaultsLikeRust(t *testing.T) {
+	var older ConfigRequirementsReadResponse
+	if err := json.Unmarshal([]byte(`{"supportsIndependentSpeedModes":true,"requirements":{"allowRemoteControl":false}}`), &older); err != nil {
+		t.Fatalf("Unmarshal error = %v", err)
+	}
+	if !older.Requirements.LocalAllowed() {
+		t.Fatal("an omitted allowLocal must leave local sessions available")
+	}
+	var explicit ConfigRequirementsReadResponse
+	if err := json.Unmarshal([]byte(`{"requirements":{"allowLocal":false}}`), &explicit); err != nil {
+		t.Fatalf("Unmarshal error = %v", err)
+	}
+	if explicit.Requirements.LocalAllowed() {
+		t.Fatal("an explicit allowLocal=false must block local sessions")
 	}
 }

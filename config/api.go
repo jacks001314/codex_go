@@ -720,6 +720,30 @@ func (r *ConfigRequirements) LocalAllowed() bool {
 	return r == nil || r.AllowLocal == nil || *r.AllowLocal
 }
 
+// UnmarshalJSON decodes the app-server wire requirements. AllowLocal keeps its
+// managed-requirement pointer (Rust #65353 relies on an omitted allowLocal
+// leaving local sessions available), so the projected boolean is read
+// separately from the struct tags that hide the internal policy fields.
+func (r *ConfigRequirements) UnmarshalJSON(data []byte) error {
+	if r == nil {
+		return nil
+	}
+	type wireRequirements ConfigRequirements
+	var decoded wireRequirements
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var projected struct {
+		AllowLocal *bool `json:"allowLocal"`
+	}
+	if err := json.Unmarshal(data, &projected); err != nil {
+		return err
+	}
+	*r = ConfigRequirements(decoded)
+	r.AllowLocal = projected.AllowLocal
+	return nil
+}
+
 func (r *ConfigRequirements) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		AllowedApprovalPolicies              []sandbox.AskForApproval       `json:"allowedApprovalPolicies"`

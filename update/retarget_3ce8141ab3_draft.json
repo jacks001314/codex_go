@@ -2702,7 +2702,7 @@
       "sha": "d62166e0c83029d2be914c8debbaa9b9a2b37833",
       "subject": "Require a client ID for config server OAuth discovery (#65200)",
       "status": "documented_pending",
-      "rawStatus": "pending",
+      "rawStatus": "pending - no client-ID channel in Go: [gateway] expansion always produces a complete config_server.oauth, and discovery only runs when oauth is absent (#62824/#63473 anonymous servers), so a hard 'client ID required' error has no configured source to point at and would break anonymous discovery. Design together with #65188 managed gateway OAuth config extension; analysis recorded in plan_2026_12_06_alignment_backlog.md section 6.",
       "goTarget": "`auth`, `config`",
       "source": "update/plan_2026_12_03_ec746e0366.md"
     },
@@ -3061,10 +3061,10 @@
       "order": 338,
       "sha": "40f961b069b0a64df138a55ab393fc4803b76778",
       "subject": "Expose the managed local Codex policy to clients (#65353)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
+      "status": "documented_complete",
+      "rawStatus": "done (2026-12-06): configRequirements/read already projected allowLocal (Rust #65609 work); this pass adds the client-side decode. config.ConfigRequirements.UnmarshalJSON keeps an omitted allowLocal nil (LocalAllowed() true) while an explicit false survives, so remote TUI bootstrap, daemon compatibility checks and SDK consumers no longer read a managed allow_local=false deployment as permissive. `debug config` prints an explicit allow_local requirement line and omits it when the requirement is absent. Tests: TestConfigRequirementsAllowLocalWireShapeLikeRust, TestConfigRequirementsAllowLocalOlderServerDefaultsLikeRust, TestDebugConfigOutputListsRequirementsLikeRust, TestDebugConfigRequirementLinesHideOmittedAllowLocalLikeRust.",
       "goTarget": "`appserver` protocol",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "source": "plan_2026_12_06_allow_local_client_exposure.md"
     },
     {
       "order": 339,

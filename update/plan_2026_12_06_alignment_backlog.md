@@ -2,9 +2,10 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**143 complete / 28 pending / 1 partial / 56 not-applicable / 1 equivalent**
+> 账本口径：**146 complete / 25 pending / 1 partial / 56 not-applicable / 1 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
-> 其后逐条落地，本轮 `#65216` 由 pending 改判 complete：账本 143 complete / 28 pending），
+> 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
+> `#65353` 客户端读到 `allowLocal`）：账本 146 complete / 25 pending），
 > 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐）。
 
 ## 1. 已登记待办（原始 38 条，按域分组；批次 0 复核后 4 条已移出，见第 6 节）
@@ -15,7 +16,7 @@
 | --- | --- | --- |
 | `ed3678a2` #65157 | 托管网关推理复用已发现的 OAuth | `auth/`、`cloudbackend/`、`appserver/` |
 | `283fca1c` #65188 | 托管网关的 OAuth 配置扩展 | `config/`、`auth/` |
-| `d62166e0` #65200 | config server OAuth 发现要求 client ID | `auth/`、`config/` |
+| `d62166e0` #65200 | config server OAuth 发现要求 client ID —— **依赖 `#65188`**：Go 的 `[gateway]` 展开后 oauth 必定完整，discovery 只在 oauth 缺失时进入，没有可指向的 client-ID 来源，硬报错会打断 `#62824`/`#63473` 的匿名发现；须与托管网关 OAuth 配置扩展一并设计 | `auth/`、`config/` |
 | `07753325` #65212 | OAuth SSH 隧道的 WebSocket 回退 | `tcptunnel/`、`websocketauth/` |
 
 ### 1.2 Guardian v2 证据链（9）
@@ -62,7 +63,7 @@
 | --- | --- |
 | `f85a6e05` #65316 | Agent Plugins 支持显式声明的 hooks |
 | `76705784` #65330 | 远端插件归档校验写入安装遥测 |
-| `40f961b0` #65353 | 向客户端暴露托管的本地 Codex 策略 |
+| ~~`40f961b0` #65353~~ | 向客户端暴露托管的本地 Codex 策略 —— **已落地**（`config/api.go` 的 `UnmarshalJSON`、`tui/debug_config.go`），见 `plan_2026_12_06_allow_local_client_exposure.md` |
 
 ### 1.6 模型 provider / 计费（5）
 
@@ -194,7 +195,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `0e9c6552` #65311 | Computer Use 通知收窄 | 相邻待复核 | `features/features.go`、`turn/tools.go` 有门控，未见通知收窄 |
 | `ed3678a2` #65157 | 网关 OAuth 复用 | 仍缺 | 仅 `config/gateway_enrollment_like_rust_test.go` 提及 managed gateway |
 | `283fca1c` #65188 | 网关 OAuth 配置扩展 | 仍缺 | 同上 |
-| `d62166e0` #65200 | client ID 必填 | 仍缺 | 无对应校验 |
+| `d62166e0` #65200 | client ID 必填 | 仍缺（依赖 `#65188`） | 无 client-ID 通道；discovery 只在 oauth 缺失时进入，见 §1.1 |
 | `07753325` #65212 | OAuth SSH 隧道 WS 回退 | 仍缺 | 无回退路径 |
 | `76d282ae` #65244 | soft reset 用上报用量 | 仍缺 | 无 `softReset` |
 | `a5d572b6` #65312 | Guardian 用量记在请求轮 | 仍缺 | 无 `guardianTokenUsage` |
@@ -205,7 +206,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `55929580` #65328 | reviewer 会话跨重试保留 | 相邻待复核 | `guardian_retry_like_rust_test.go` 覆盖 #53797/#53987，非本条语义 |
 | `f85a6e05` #65316 | 插件清单显式 hooks | 相邻待复核 | `appserver/hooks_discovery.go` 是 MCP hooks，不是插件清单 hooks |
 | `76705784` #65330 | 归档校验写入安装遥测 | 相邻待复核 | `plugin/archive_verification.go`（#63487/#63489）无安装遥测上报 |
-| `40f961b0` #65353 | 托管本地策略暴露 | 仍缺 | 无 `localCodexPolicy` |
+| `40f961b0` #65353 | 托管本地策略暴露 | **已落地（2026-12-06 补做）** | 服务端已投影 `allowLocal`；本轮补客户端解码与诊断，`config/api.go`、`tui/debug_config.go` |
 | `badc482b` #65168 | 月度花费读取 | 仍缺 | 无 `monthlySpend` |
 | `986dc881` #65193 | 网关花费进限流 | 仍缺 | 同上 |
 | `1759ac24` #65184 | Bedrock 工具能力继承 | 相邻待复核 | `auth/aws_auth*.go` 有链式凭据，未见能力继承 |
@@ -213,7 +214,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `a7e4b42b` #65234 | provider 与会话内核解耦 | 仍缺 | 结构性改造 |
 | `7aa5d4ea` #65357 | `--config` 弃用 | 相邻待复核 | `config/override_usage.go` 已区分 legacy keys |
 
-**分流结果**：已落地 6（5 条批次 0 改判 + `#65216` 本轮补做）、仍缺 23、相邻待复核 8、低优先 2（其中 1 条疑似 N/A）。
+**分流结果**：已落地 7（5 条批次 0 改判 + `#65216`、`#65353` 后续补做）、仍缺 22、相邻待复核 8、低优先 2（其中 1 条疑似 N/A）。
 批次 1 直接取「仍缺」里无依赖的 TUI 项；「相邻待复核」9 条需先读
 `.tmp-rust-pin/codex-rs` 的快照源码定夺，再决定补做还是判 complete。
 
@@ -233,3 +234,53 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 `*_like_rust_test.go` 风格一致的用例**；能对照快照的项优先对照，不能对照的在文档里显式标注
 「按行为面实现、无逐字对照」。若需要逐字对照，需要先把上游 Rust 仓库（含 `#65xxx` 合并提交）
 拉到本地，这一步目前未做。
+
+## 8. 状态对账（2026-12-06 收尾复核）
+
+§1 与 §6 的表格来自当日快照，其后多条已落地但表格未回写（例如 `#65176`、`#65368`、`#65410`、
+`#65330`、`#65311` 都已有计划文档却仍标 pending/相邻待复核）。本节以 `retarget_3ce8141ab3_draft.json`
+的 `status` 为准，逐条重列 §1 登记的 38 条；后续以本节判断队列，§1/§6 保留为历史分析。
+
+| 提交 | 缺口 | 账本状态 | 出处 |
+| --- | --- | --- | --- |
+| `ed3678a2` #65157 | Reuse discovered OAuth for managed gateway inference | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `283fca1c` #65188 | Extend OAuth configuration for managed gateways | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `d62166e0` #65200 | Require a client ID for config server OAuth discovery | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `07753325` #65212 | Add WebSocket fallback for OAuth SSH tunnels | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `76d282ae` #65244 | Use reported token usage for Guardian v2 soft resets | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `a5d572b6` #65312 | Record Guardian token usage on the requesting turn | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1396b2e0` #65276 | Correlate Guardian failure reports with review and response IDs | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `55c21d76` #65313 | Record input truncation in Guardian review reports | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1bca83f8` #65318 | Reuse Guardian v2 async history after large fresh reviews | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `ea5f6b30` #65325 | Recognize host-selected MCP handoffs in Guardian context | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `55929580` #65328 | Preserve attached Guardian reviewer sessions across retries | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `d3743691` #65351 | Deliver oversized Guardian inbox posts as truncated evidence | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `411e0f62` #65352 | Trim Guardian evidence by serialized JSON size | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `7fbe0a80` #65162 | Fix TUI Ctrl+C and Ctrl+D on non-ASCII keyboard layouts | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `0d17a472` #65176 | Support Unicode characters in TUI keybindings | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `18059127` #65216 | Add a configurable maximum width for TUI conversations | complete | `plan_2026_12_06_conversation_width.md` |
+| `e6a78622` #65362 | Fix clipboard image paste in WSL terminals | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `779a54fd` #65367 | Enable bracketed paste in the Windows TUI | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `5fa0bf09` #65368 | Support Vim editing in opt-in TUI list filters | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `2b282f5c` #65340 | Consolidate retained TUI conversation state in `BackendThreads` | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `c4c02a3b` #65410 | Keep TUI runtime overrides scoped to each backend | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `9f33c83c` #65156 | Reuse the transcript overlay's interaction check for its browsing footer | complete | `plan_2026_12_06_browsing_footer_interaction.md` |
+| `a3bca8a1` #65190 | Validate thread identity across TUI backends | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `53052950` #65364 | Load initial Cloud history concurrently when switching threads | complete | `plan_2026_12_06_cloud_initial_history_concurrency.md` |
+| `7f7a1aa1` #65186 | Add Cloud voice signaling and protect realtime diagnostics | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `0e9c6552` #65311 | Limit Computer Use cleanup notifications to turn metadata | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `ac2a31a7` #65241 | Prefetch Git attribution policy when a thread starts | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `f85a6e05` #65316 | Support explicitly declared hooks in Agent Plugins | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `76705784` #65330 | Report remote plugin archive verification in install telemetry | complete | `update/plan_2026_12_03_ec746e0366.md` |
+| `40f961b0` #65353 | Expose the managed local Codex policy to clients | complete | `plan_2026_12_06_allow_local_client_exposure.md` |
+| `badc482b` #65168 | Add monthly spend reads for custom model providers | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `986dc881` #65193 | Expose gateway spend in app-server account rate limits | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1759ac24` #65184 | Inherit bundled tool capabilities on Amazon Bedrock | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `d8ccc0f0` #65185 | Enable Responses Lite for Amazon Bedrock Runtime profiles | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `a7e4b42b` #65234 | Decouple local provider setup from `codex-core` | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `21e643d3` #65173 | Remove the `codex cloud` and `codex apply` commands | complete | `plan_2026_12_06_alignment_backlog.md` |
+| `7aa5d4ea` #65357 | Deprecate `--config` and limit it to legacy keys | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `c3bef1e9` #65406 | Support `--oss` with the shared background server | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | pending | `update/plan_2026_12_03_ec746e0366.md` |
+
+**本节计数**：complete 14、pending 25（合计 39 条登记项）。

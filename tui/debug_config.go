@@ -248,6 +248,11 @@ func renderRequirementLines(requirements *config.ConfigRequirements, sandboxMode
 	if requirements.AllowRemoteControl != nil {
 		lines = append(lines, requirementLine("allow_remote_control", fmt.Sprint(*requirements.AllowRemoteControl), "config requirements"))
 	}
+	// Rust #65353 shows the explicit `allow_local` value here; an omitted
+	// requirement leaves local sessions available and prints nothing.
+	if requirements.AllowLocal != nil {
+		lines = append(lines, requirementLine("allow_local", fmt.Sprint(*requirements.AllowLocal), "config requirements"))
+	}
 	if len(requirements.FeatureRequirements) > 0 {
 		lines = append(lines, requirementLine("features", joinOrEmptyDebugConfig(boolMapEntries(requirements.FeatureRequirements)), "config requirements"))
 	}

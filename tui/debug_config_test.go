@@ -111,6 +111,7 @@ func TestDebugConfigOutputListsRequirementsLikeRust(t *testing.T) {
 		AllowManagedHooksOnly: &allow,
 		AllowAppshots:         &deny,
 		AllowRemoteControl:    &allow,
+		AllowLocal:            &deny,
 		FeatureRequirements:   map[string]bool{"web_search": true, "shell_tool": false},
 		Hooks: &config.ManagedHooksRequirements{
 			ManagedDir:        &managedDir,
@@ -154,6 +155,7 @@ func TestDebugConfigOutputListsRequirementsLikeRust(t *testing.T) {
 		"allow_managed_hooks_only: true (source: config requirements)",
 		"allow_appshots: false (source: config requirements)",
 		"allow_remote_control: true (source: config requirements)",
+		"allow_local: false (source: config requirements)",
 		"features: shell_tool=false, web_search=true (source: config requirements)",
 		`hooks: managed_dir=/managed/hooks, windows_managed_dir=C:\managed\hooks, handlers=2 (source: config requirements)`,
 		"enforce_residency: us (source: config requirements)",
@@ -180,5 +182,20 @@ func TestDebugConfigSessionAllProxyURLMatchesRust(t *testing.T) {
 	}
 	if got := SessionAllProxyURL("127.0.0.1:1234", "127.0.0.1:5678", false); got != "http://127.0.0.1:1234" {
 		t.Fatalf("http all_proxy = %q", got)
+	}
+}
+
+// TestDebugConfigRequirementLinesHideOmittedAllowLocalLikeRust covers Rust
+// #65353: an omitted allow_local leaves local sessions available, so the
+// diagnostics print no line for it.
+func TestDebugConfigRequirementLinesHideOmittedAllowLocalLikeRust(t *testing.T) {
+	allow := true
+	rendered := strings.Join(RenderDebugConfigLines(
+		nil,
+		&config.ConfigRequirements{AllowRemoteControl: &allow},
+		nil,
+	), "\n")
+	if strings.Contains(rendered, "allow_local") {
+		t.Fatalf("omitted allow_local produced a requirement line:\n%s", rendered)
 	}
 }
