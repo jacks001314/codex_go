@@ -200,7 +200,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `d62166e0` #65200 | client ID 必填 | 仍缺（依赖 `#65188`） | 无 client-ID 通道；discovery 只在 oauth 缺失时进入，见 §1.1 |
 | `07753325` #65212 | OAuth SSH 隧道 WS 回退 | 仍缺 | 无回退路径 |
 | `76d282ae` #65244 | soft reset 用上报用量 | 仍缺 | 无 `softReset` |
-| `a5d572b6` #65312 | Guardian 用量记在请求轮 | 仍缺 | 无 `guardianTokenUsage` |
+| `a5d572b6` #65312 | Guardian 用量记在请求轮 | 仍缺（语义待定） | 无 `guardianTokenUsage`；快照里名义最接近的是 `core/src/guardian/review_session.rs` 的 `record_verdict_usage`：以 attempt 起点的 `total_token_usage` 做增量，失败 attempt 已完成的模型请求也计入。Go 的 `attribution.TokenUsage` 只取最后一次 `response.Usage`，重试消耗会丢；但快照无 git 历史，无法确认该函数是否就是本条提交，落点与口径需按此差距独立设计 |
 | `1396b2e0` #65276 | 失败报告关联 ID | 相邻待复核 | `appserver/guardian_reviewer.go` 有重试指标，无失败报告关联 |
 | `55c21d76` #65313 | 评审报告记输入截断 | **已落地（2026-12-06 补做）** | 聚合已算出的截断观测并发射 `codex.guardian.review.truncation{,.bytes}`，见 `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | v2 异步历史复用 | 仍缺 | 无对应符号 |
@@ -231,6 +231,9 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
   只有 sha/subject/status/evidence，没有补丁内容。
 - 快照里确实含实现的部分（如 `tui/src/tui.rs` 的 `set_modes`、`windows_console`）可以用于对照，
   典型收获就是 #65367 的判定。
+- 2026-12-06 追加核查 `#65312`：快照没有同名符号，但 `record_verdict_usage`（按 attempt 增量、
+  含失败 attempt 的消耗）与 Go「只取最后一次响应用量」存在确定差距；该差距可独立实现，
+  是否等价于本条提交仍缺证据（见 §6 对应行）。
 
 因此批次 1 起的保真度来源是：**提交主题给出的行为面 + 现有 Go 结构的自然落点 + 与
 `*_like_rust_test.go` 风格一致的用例**；能对照快照的项优先对照，不能对照的在文档里显式标注
