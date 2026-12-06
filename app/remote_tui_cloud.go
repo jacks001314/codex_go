@@ -454,71 +454,69 @@ func remoteTUILoadCloudInitialHistory(ctx context.Context, prepared *cloudbacken
 		return nil, errors.New("Cloud resume preparation is unavailable")
 	}
 	threadID = strings.TrimSpace(threadID)
-	limit := remoteTUICloudInitialHistoryTurns
-	result, rpcErr := prepared.Request(ctx, appserver.MethodThreadTurnsList, appserver.ThreadTurnsListParams{
-		ThreadID:      threadID,
-		Limit:         &limit,
-		SortDirection: appserver.SortDesc,
-		ItemsView:     appserver.TurnItemsNotLoaded,
-	})
-	if rpcErr != nil {
-		return nil, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
+	turnLimit := remoteTUICloudInitialHistoryTurns
+	itemLimit := remoteTUICloudHistoryItemPageLimit
+	// Turn metadata is stateless, so it reads alongside the item page instead of
+	// waiting for the worker that serves it (Rust #65364). The two reads finish
+	// in their own goroutines; the caller still shows nothing until both land.
+	type itemsOutcome struct {
+		page appserver.ThreadItemsListResponse
+		err  error
 	}
-	var page appserver.TurnsPage
-	if err := json.Unmarshal(result, &page); err != nil {
-		return nil, errors.New("The cloud returned an unsupported history page.")
-	}
-	turns := make([]appserver.Turn, 0, len(page.Data))
-	// The page arrives newest first; the transcript replays chronologically.
-	for index := len(page.Data) - 1; index >= 0; index-- {
-		turns = append(turns, page.Data[index])
-	}
-	nextTurnCursor := ""
-	if page.NextCursor != nil {
-		nextTurnCursor = strings.TrimSpace(*page.NextCursor)
-	}
-	seenTurnCursors := map[string]bool{}
-	seenItemCursors := map[string]bool{}
-	itemCursor := ""
-	for {
-		itemLimit := remoteTUICloudHistoryItemPageLimit
-		params := appserver.ThreadItemsListParams{
+	firstItems := make(chan itemsOutcome, 1)
+	go func() {
+		page, err := cloudHistoryItemsPage(ctx, prepared, appserver.ThreadItemsListParams{
 			ThreadID:      threadID,
 			Limit:         &itemLimit,
 			SortDirection: appserver.SortDesc,
-		}
-		if itemCursor != "" {
-			params.Cursor = &appserver.ThreadItemsListCursor{Opaque: itemCursor}
-		}
-		result, rpcErr := prepared.Request(ctx, appserver.MethodThreadItemsList, params)
-		if rpcErr != nil {
-			return nil, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
-		}
-		var itemsPage appserver.ThreadItemsListResponse
-		if err := json.Unmarshal(result, &itemsPage); err != nil {
-			return nil, errors.New("The cloud returned an unsupported history items page.")
-		}
+		})
+		firstItems <- itemsOutcome{page: page, err: err}
+	}()
+	turnsPage, turnsErr := cloudHistoryTurnsPage(ctx, prepared, appserver.ThreadTurnsListParams{
+		ThreadID:      threadID,
+		Limit:         &turnLimit,
+		SortDirection: appserver.SortDesc,
+		ItemsView:     appserver.TurnItemsNotLoaded,
+	})
+	items := <-firstItems
+	// The item read owns the worker, so when it fails as the scope retires its
+	// error is the cause rather than the cancellation it triggered.
+	if items.err != nil {
+		return nil, items.err
+	}
+	if turnsErr != nil {
+		return nil, turnsErr
+	}
+	turns := make([]appserver.Turn, 0, len(turnsPage.Data))
+	// The page arrives newest first; the transcript replays chronologically.
+	for index := len(turnsPage.Data) - 1; index >= 0; index-- {
+		turns = append(turns, turnsPage.Data[index])
+	}
+	nextTurnCursor := ""
+	if turnsPage.NextCursor != nil {
+		nextTurnCursor = strings.TrimSpace(*turnsPage.NextCursor)
+	}
+	seenTurnCursors := map[string]bool{}
+	seenItemCursors := map[string]bool{}
+	itemsPage := items.page
+	itemCursor := ""
+	for {
 		for _, entry := range itemsPage.Data {
 			turnID := strings.TrimSpace(entry.TurnID)
 			// The item window can reach past the first turn page when the
 			// newest turns are itemless, so fetch the turns it belongs to.
 			for turnID != "" && cloudHistoryTurnIndex(turns, turnID) < 0 && nextTurnCursor != "" {
-				turnLimit := remoteTUICloudHistoryItemPageLimit
 				turnCursor := nextTurnCursor
-				turnParams := appserver.ThreadTurnsListParams{
+				turnLimit := remoteTUICloudHistoryItemPageLimit
+				turnPage, turnErr := cloudHistoryTurnsPage(ctx, prepared, appserver.ThreadTurnsListParams{
 					ThreadID:      threadID,
 					Cursor:        &turnCursor,
 					Limit:         &turnLimit,
 					SortDirection: appserver.SortDesc,
 					ItemsView:     appserver.TurnItemsNotLoaded,
-				}
-				turnResult, turnErr := prepared.Request(ctx, appserver.MethodThreadTurnsList, turnParams)
+				})
 				if turnErr != nil {
-					return nil, &remoteRPCError{Code: turnErr.Code, Message: turnErr.Message}
-				}
-				var turnPage appserver.TurnsPage
-				if err := json.Unmarshal(turnResult, &turnPage); err != nil {
-					return nil, errors.New("The cloud returned an unsupported history page.")
+					return nil, turnErr
 				}
 				prependCloudHistoryTurns(&turns, turnPage.Data)
 				nextTurnCursor = advanceCloudHistoryCursor(nextTurnCursor, turnPage.NextCursor, seenTurnCursors)
@@ -536,8 +534,46 @@ func remoteTUILoadCloudInitialHistory(ctx context.Context, prepared *cloudbacken
 		if itemCursor == "" {
 			break
 		}
+		cursor := itemCursor
+		next, err := cloudHistoryItemsPage(ctx, prepared, appserver.ThreadItemsListParams{
+			ThreadID:      threadID,
+			Cursor:        &appserver.ThreadItemsListCursor{Opaque: cursor},
+			Limit:         &itemLimit,
+			SortDirection: appserver.SortDesc,
+		})
+		if err != nil {
+			return nil, err
+		}
+		itemsPage = next
 	}
 	return turns, nil
+}
+
+// cloudHistoryTurnsPage reads one turn-metadata page from the prepared resume.
+// These reads bypass the serialized worker, so they never wait for an item page.
+func cloudHistoryTurnsPage(ctx context.Context, prepared *cloudbackend.PreparedResume, params appserver.ThreadTurnsListParams) (appserver.TurnsPage, error) {
+	var page appserver.TurnsPage
+	result, rpcErr := prepared.Request(ctx, appserver.MethodThreadTurnsList, params)
+	if rpcErr != nil {
+		return page, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
+	}
+	if err := json.Unmarshal(result, &page); err != nil {
+		return page, errors.New("The cloud returned an unsupported history page.")
+	}
+	return page, nil
+}
+
+// cloudHistoryItemsPage reads one thread-item page from the prepared resume.
+func cloudHistoryItemsPage(ctx context.Context, prepared *cloudbackend.PreparedResume, params appserver.ThreadItemsListParams) (appserver.ThreadItemsListResponse, error) {
+	var page appserver.ThreadItemsListResponse
+	result, rpcErr := prepared.Request(ctx, appserver.MethodThreadItemsList, params)
+	if rpcErr != nil {
+		return page, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
+	}
+	if err := json.Unmarshal(result, &page); err != nil {
+		return page, errors.New("The cloud returned an unsupported history items page.")
+	}
+	return page, nil
 }
 
 func cloudHistoryTurnIndex(turns []appserver.Turn, turnID string) int {

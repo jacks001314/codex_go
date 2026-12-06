@@ -279,16 +279,45 @@ func cloudThreadSnapshot(snapshot cloudclient.ThreadSnapshot) (appserver.Thread,
 }
 
 func (c *Client) listTurns(ctx context.Context, params json.RawMessage) (json.RawMessage, *RPCError) {
-	var list appserver.ThreadTurnsListParams
-	if err := json.Unmarshal(params, &list); err != nil {
+	request, rpcErr := cloudTurnsListRequest(params)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	page, err := waitWhileListening(c, ctx, func() (cloudclient.HistoryPage[cloudclient.HistoryTurn], error) {
+		return c.source.ListTurns(ctx, request)
+	})
+	if err != nil {
 		return nil, internalRPCError(err)
 	}
+	return cloudTurnsPage(page)
+}
+
+// listTurnsDirect reads turn metadata without touching the dispatch
+// goroutine's attachment, recovery, or warning state, so a prepared resume can
+// overlap it with the item page its serialized worker is serving (Rust #65364).
+func (c *Client) listTurnsDirect(ctx context.Context, params json.RawMessage) (json.RawMessage, *RPCError) {
+	request, rpcErr := cloudTurnsListRequest(params)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	page, err := c.source.ListTurns(ctx, request)
+	if err != nil {
+		return nil, internalRPCError(err)
+	}
+	return cloudTurnsPage(page)
+}
+
+func cloudTurnsListRequest(params json.RawMessage) (cloudclient.ListTurnsRequest, *RPCError) {
+	var list appserver.ThreadTurnsListParams
+	if err := json.Unmarshal(params, &list); err != nil {
+		return cloudclient.ListTurnsRequest{}, internalRPCError(err)
+	}
 	if list.ItemsView != appserver.TurnItemsNotLoaded {
-		return nil, internalRPCError(errors.New("Read cloud turn items separately with thread/items/list."))
+		return cloudclient.ListTurnsRequest{}, internalRPCError(errors.New("Read cloud turn items separately with thread/items/list."))
 	}
 	limit, err := cloudLimit(list.Limit)
 	if err != nil {
-		return nil, internalRPCError(err)
+		return cloudclient.ListTurnsRequest{}, internalRPCError(err)
 	}
 	direction := list.SortDirection
 	if direction == "" {
@@ -296,19 +325,17 @@ func (c *Client) listTurns(ctx context.Context, params json.RawMessage) (json.Ra
 	}
 	order, err := cloudHistoryOrder(direction)
 	if err != nil {
-		return nil, internalRPCError(err)
+		return cloudclient.ListTurnsRequest{}, internalRPCError(err)
 	}
-	page, err := waitWhileListening(c, ctx, func() (cloudclient.HistoryPage[cloudclient.HistoryTurn], error) {
-		return c.source.ListTurns(ctx, cloudclient.ListTurnsRequest{
-			ThreadID: list.ThreadID,
-			Page: cloudclient.HistoryQuery{
-				Cursor: cloneStringPointer(list.Cursor), Limit: limit, Order: order,
-			},
-		})
-	})
-	if err != nil {
-		return nil, internalRPCError(err)
-	}
+	return cloudclient.ListTurnsRequest{
+		ThreadID: list.ThreadID,
+		Page: cloudclient.HistoryQuery{
+			Cursor: cloneStringPointer(list.Cursor), Limit: limit, Order: order,
+		},
+	}, nil
+}
+
+func cloudTurnsPage(page cloudclient.HistoryPage[cloudclient.HistoryTurn]) (json.RawMessage, *RPCError) {
 	response := appserver.TurnsPage{
 		Data:            make([]appserver.Turn, 0, len(page.Data)),
 		NextCursor:      cloneStringPointer(page.NextCursor),

@@ -58,7 +58,9 @@ func (m *Model) applyBrowsingHints() {
 	if width <= 0 {
 		width = 80
 	}
-	m.overlay.SetHints("Browsing", m.browsingActionHint(width))
+	// The overlay itself hides this footer while a selection or the find bar owns
+	// the keys (Rust #65156), so browsing hints never mask the active hints.
+	m.overlay.SetBrowsingHints("Browsing", m.browsingActionHint(width))
 }
 
 // browsingActionHint picks the widest browsing hint row that fits, keeping the

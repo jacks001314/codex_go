@@ -6,9 +6,9 @@
     "generatedFor": "3ce8141ab3590a1afb0e5845e2e1e90647f36910",
     "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
     "windowCommits": 500,
-    "documentedComplete": 143,
+    "documentedComplete": 145,
     "documentedNotApplicable": 56,
-    "documentedPending": 28,
+    "documentedPending": 26,
     "documentedPartial": 1,
     "documentedOther": 0,
     "mentionedOnly": 209,
@@ -2548,10 +2548,10 @@
       "order": 281,
       "sha": "9f33c83cb6e0aa06b87ecbeed6f9c77569139b41",
       "subject": "Reuse the transcript overlay's interaction check for its browsing footer (#65156)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`tui`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_complete",
+      "rawStatus": "done (2026-12-06): browsing footer stored as its own rows and hidden whenever the overlay has an active interaction (selection or find), reusing the same predicate as key routing; restoring pager hints clears it",
+      "goTarget": "`tui/chatwidget` transcript overlay, `tui/tea` backtrack",
+      "source": "plan_2026_12_06_browsing_footer_interaction.md"
     },
     {
       "order": 282,
@@ -3115,10 +3115,10 @@
       "order": 344,
       "sha": "53052950cb8564d5d570eb3121a686f491d50820",
       "subject": "Load initial Cloud history concurrently when switching threads (#65364)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`tui`, `appserver`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_complete",
+      "rawStatus": "done (2026-12-06): prepared-cloud turn metadata reads straight from the Cloud client instead of queueing on the item worker and is canceled when the scope retires; the initial turn page and item page now load concurrently with item errors reported first",
+      "goTarget": "`cloudbackend` prepared scope, `app` remote TUI cloud history",
+      "source": "plan_2026_12_06_cloud_initial_history_concurrency.md"
     },
     {
       "order": 345,

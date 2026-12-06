@@ -11,6 +11,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"codex_go/appserver"
@@ -28,6 +29,10 @@ const preparedEventLimit = 8
 
 var errPreparedMissing = errors.New("Cloud resume commit requires its scoped history handle.")
 
+// errPreparedResumeEnded reports a direct history read whose provisional scope
+// retired first (Rust #65364 PreparedResumeEnded).
+var errPreparedResumeEnded = errors.New("Prepared Cloud resume ended.")
+
 type preparedRequestKind int
 
 const (
@@ -42,8 +47,11 @@ type preparedRequest struct {
 	threadID string
 	method   appserver.Method
 	params   json.RawMessage
-	ctx      context.Context
-	reply    chan requestReply
+	// handle ties a prepared scope to the caller-visible handle so a retiring
+	// scope can cancel its direct history reads (Rust #65364).
+	handle *PreparedResume
+	ctx    context.Context
+	reply  chan requestReply
 }
 
 // preparedState is dispatch-goroutine state for one provisional attachment.
@@ -55,6 +63,7 @@ type preparedState struct {
 	warning          *Notification
 	canceledRecovery string
 	canceledOpening  bool
+	handle           *PreparedResume
 }
 
 // PreparedResume is a provisional Cloud attachment. Its Request only serves
@@ -63,6 +72,11 @@ type preparedState struct {
 type PreparedResume struct {
 	client   *Client
 	threadID string
+
+	// ended closes when the scope retires, so a turn-metadata read that bypasses
+	// the serialized worker cannot outlive its preparation (Rust #65364).
+	ended   chan struct{}
+	endOnce sync.Once
 
 	committed bool
 	discarded bool
@@ -87,11 +101,59 @@ func (p *PreparedResume) Request(ctx context.Context, method appserver.Method, p
 	if err != nil {
 		return nil, internalRPCError(err)
 	}
+	// Turn metadata is stateless, so it reads straight from the Cloud client
+	// while the scoped worker keeps the item page. The item page owns the
+	// partial-history warning, which stays on the worker (Rust #65364).
+	if method == appserver.MethodThreadTurnsList {
+		return p.turnsList(ctx, encoded)
+	}
 	return p.client.preparedRequest(ctx, &preparedRequest{
 		kind:     preparedHistory,
 		threadID: p.threadID,
 		method:   method,
 		params:   cloneRawMessage(encoded),
+	})
+}
+
+// turnsList reads one turn-metadata page for the prepared conversation without
+// queueing behind the serialized worker.
+func (p *PreparedResume) turnsList(ctx context.Context, params json.RawMessage) (json.RawMessage, *RPCError) {
+	if !preparedHistoryTargets(appserver.MethodThreadTurnsList, params, p.threadID) {
+		return nil, &RPCError{Code: internalErrorCode, Message: "Only the prepared Cloud conversation's history may be read here."}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	type outcome struct {
+		result json.RawMessage
+		err    *RPCError
+	}
+	finished := make(chan outcome, 1)
+	go func() {
+		result, rpcErr := p.client.listTurnsDirect(ctx, params)
+		finished <- outcome{result: result, err: rpcErr}
+	}()
+	select {
+	case <-p.ended:
+		return nil, &RPCError{Code: internalErrorCode, Message: errPreparedResumeEnded.Error()}
+	case <-p.client.done:
+		return nil, &RPCError{Code: internalErrorCode, Message: "cloud client is closed"}
+	case <-ctx.Done():
+		return nil, &RPCError{Code: internalErrorCode, Message: ctx.Err().Error()}
+	case result := <-finished:
+		return result.result, result.err
+	}
+}
+
+// endScope retires the provisional handle exactly once.
+func (p *PreparedResume) endScope() {
+	if p == nil {
+		return
+	}
+	p.endOnce.Do(func() {
+		if p.ended != nil {
+			close(p.ended)
+		}
 	})
 }
 
@@ -131,11 +193,16 @@ func (c *Client) PrepareThreadResume(ctx context.Context, params appserver.Threa
 	if err != nil {
 		return nil, nil, internalRPCError(err)
 	}
+	handle := &PreparedResume{client: c, threadID: strings.TrimSpace(params.ThreadID), ended: make(chan struct{})}
 	result, rpcErr := c.preparedRequest(ctx, &preparedRequest{
 		kind:     preparedPrepare,
 		threadID: strings.TrimSpace(params.ThreadID),
 		params:   encoded,
+		handle:   handle,
 	})
+	if rpcErr != nil {
+		handle.endScope()
+	}
 	if rpcErr != nil {
 		return nil, nil, rpcErr
 	}
@@ -143,7 +210,8 @@ func (c *Client) PrepareThreadResume(ctx context.Context, params appserver.Threa
 	if err := json.Unmarshal(result, &settings); err != nil || settings.Thread == nil {
 		return nil, nil, &RPCError{Code: internalErrorCode, Message: "Cloud resume did not return attachment settings."}
 	}
-	return &settings, &PreparedResume{client: c, threadID: strings.TrimSpace(settings.Thread.ID)}, nil
+	handle.threadID = strings.TrimSpace(settings.Thread.ID)
+	return &settings, handle, nil
 }
 
 func (c *Client) preparedRequest(ctx context.Context, request *preparedRequest) (json.RawMessage, *RPCError) {
@@ -250,12 +318,18 @@ func (c *Client) prepareThreadResume(request *preparedRequest) (json.RawMessage,
 		}
 		return nil, internalRPCError(err)
 	}
+	handle := request.handle
+	if handle == nil {
+		handle = &PreparedResume{client: c, threadID: threadID, ended: make(chan struct{})}
+	}
+	handle.threadID = threadID
 	c.preparedState = &preparedState{
 		threadID:         threadID,
 		settings:         settings,
 		opened:           opened,
 		canceledRecovery: canceledRoot,
 		canceledOpening:  canceledOpening,
+		handle:           handle,
 	}
 	return encoded, nil
 }
@@ -349,6 +423,7 @@ func (c *Client) commitPreparedResume(request *preparedRequest) (json.RawMessage
 		c.warnedPartialHistory = ""
 	}
 	c.preparedState = nil
+	state.handle.endScope()
 	return json.RawMessage("null"), nil
 }
 
@@ -410,6 +485,7 @@ func (c *Client) discardPrepared() {
 		return
 	}
 	c.preparedState = nil
+	state.handle.endScope()
 	if state.opened != nil {
 		state.opened.cancel()
 	}

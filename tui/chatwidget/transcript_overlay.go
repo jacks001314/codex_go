@@ -49,6 +49,12 @@ type TranscriptOverlay struct {
 	// pager_overlay::transcript::render_hints). The owner resolves key bindings.
 	navigationHint string
 	actionsHint    string
+	// browsingFooter is the prompt-browsing footer (Rust
+	// pager_overlay::transcript::browsing_footer). It replaces the pager help
+	// rows only while no interaction owns the overlay, so a pending selection or
+	// an active find bar keeps its own hints (Rust #65156).
+	browsingFooter    [2]string
+	hasBrowsingFooter bool
 	// highlightStart/highlightEnd bound the 0-based, end-exclusive content line
 	// range drawn in reverse video (Rust PagerView::set_highlight_cell).
 	highlightStart int
@@ -241,13 +247,37 @@ func (o *TranscriptOverlay) headerRows() int {
 	return 1
 }
 
-// SetHints installs the resolved two-row pager help text.
+// SetHints installs the resolved two-row pager help text. Restoring the pager
+// hints also drops any browsing footer (Rust restore_bookmark).
 func (o *TranscriptOverlay) SetHints(navigation string, actions string) {
 	if o == nil {
 		return
 	}
 	o.navigationHint = strings.TrimSpace(navigation)
 	o.actionsHint = strings.TrimSpace(actions)
+	o.hasBrowsingFooter = false
+	o.browsingFooter = [2]string{}
+}
+
+// SetBrowsingHints installs the prompt-browsing footer that replaces the pager
+// help rows while the browser owns the overlay.
+func (o *TranscriptOverlay) SetBrowsingHints(navigation string, actions string) {
+	if o == nil {
+		return
+	}
+	o.browsingFooter = [2]string{strings.TrimSpace(navigation), strings.TrimSpace(actions)}
+	o.hasBrowsingFooter = true
+}
+
+// HasActiveInteraction reports whether the view owns the keyboard right now
+// (Rust transcript_view::has_active_interaction): a selection, a search, or an
+// activity focus. Chrome that belongs to passive browsing, such as the browsing
+// footer, yields to it.
+func (o *TranscriptOverlay) HasActiveInteraction() bool {
+	if o == nil {
+		return false
+	}
+	return o.selectMode.active || o.find.active()
 }
 
 func (o *TranscriptOverlay) SetContent(content string) {
@@ -885,11 +915,15 @@ func (o *TranscriptOverlay) View() string {
 	}
 	header := overlayHeader(width, o.scrollPercent(), o.title)
 	navigation := o.navigationHint
+	actions := o.actionsHint
+	if o.hasBrowsingFooter && !o.HasActiveInteraction() {
+		navigation, actions = o.browsingFooter[0], o.browsingFooter[1]
+	}
 	if hint := o.BlockMarkHint(); hint != "" {
 		navigation = hint
 	}
 	help := fitLine(navigation, width)
-	actions := fitLine(o.actionsHint, width)
+	actions = fitLine(actions, width)
 	if o.find.active() {
 		actions = fitLine(o.FindBarLine(), width)
 	}
