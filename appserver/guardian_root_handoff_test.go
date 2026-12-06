@@ -115,3 +115,50 @@ func guardianRootAssistantMessage(text string) state.RootMessage {
 func sessionItemMessage(id string, role string, text string) session.Item {
 	return session.Item{ID: id, Type: "message", Role: role, Text: text, CreatedAt: time.Unix(1, 0).UTC()}
 }
+
+// Rust's handoff scan only reads calls in the collaboration namespace, the
+// configured tool namespace, the default function namespace, or with no
+// recorded namespace. A same-named tool from another namespace is not host
+// handoff evidence (#65325).
+func TestGuardianRootHandoffRespectsRecordedNamespacesLikeRust(t *testing.T) {
+	newCall := func(name, namespace string) session.Item {
+		item := guardianHandoffCall(t, name, "worker")
+		item.Namespace = namespace
+		return item
+	}
+	tests := []struct {
+		name      string
+		namespace string
+		allowed   bool
+	}{
+		{name: "unrecorded namespace", namespace: "", allowed: true},
+		{name: "collaboration", namespace: "collaboration", allowed: true},
+		{name: "default function namespace", namespace: "functions", allowed: true},
+		{name: "configured tool namespace", namespace: "agents", allowed: true},
+		{name: "unrelated MCP server", namespace: "mcp__slack", allowed: false},
+		{name: "other namespace", namespace: "other", allowed: false},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			items := []session.Item{
+				guardianHandoffUser(t, "user-1", 1, "delegate this"),
+				newCall("spawn_agent", testCase.namespace),
+			}
+			boundaries := guardianRootHandoffBoundaries(items, "/root/worker", "agents")
+			if testCase.allowed && len(boundaries) != 1 {
+				t.Fatalf("boundaries = %#v, want the recorded handoff", boundaries)
+			}
+			if !testCase.allowed && len(boundaries) != 0 {
+				t.Fatalf("boundaries = %#v, want no handoff for namespace %q", boundaries, testCase.namespace)
+			}
+		})
+	}
+	// The namespace field can also arrive in the raw item payload.
+	raw := guardianHandoffCall(t, "spawn_agent", "worker")
+	raw.Data = map[string]any{"namespace": "mcp__slack", "arguments": `{"task_name":"worker"}`}
+	if boundaries := guardianRootHandoffBoundaries([]session.Item{
+		guardianHandoffUser(t, "user-1", 1, "delegate this"), raw,
+	}, "/root/worker", "agents"); len(boundaries) != 0 {
+		t.Fatalf("raw payload namespace boundaries = %#v, want none", boundaries)
+	}
+}

@@ -2,11 +2,11 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**150 complete / 21 pending / 1 partial / 56 not-applicable / 1 equivalent**
+> 账本口径：**151 complete / 20 pending / 1 partial / 56 not-applicable / 2 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
 > `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴、`#65316` 清单显式 hooks、`#65313` 评审输入截断上报、
-> `#65312` 评审用量按 attempt 增量）：账本 150 complete / 21 pending），
+> `#65312` 评审用量按 attempt 增量、`#65325` 根 handoff 复核改判 equivalent）：账本 151 complete / 20 pending），
 > 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐）。
 
 ## 1. 已登记待办（原始 38 条，按域分组；批次 0 复核后 4 条已移出，见第 6 节）
@@ -29,7 +29,7 @@
 | `1396b2e0` #65276 | 失败报告与 review/response ID 关联 |
 | ~~`55c21d76` #65313~~ | 评审报告记录输入截断 —— **已落地**（`telemetry/metric_names.go`、`appserver/guardian_review_metrics.go`、`appserver/guardian_reviewer.go`、`state/guardian_elastic_prompt.go`），见 `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | 大体积 fresh review 后复用 v2 异步历史 |
-| `ea5f6b30` #65325 | Guardian 上下文识别宿主选定的 MCP handoff |
+| ~~`ea5f6b30` #65325~~ | Guardian 上下文识别宿主选定的 MCP handoff —— **复核为 equivalent**（`appserver/guardian_root_handoff.go`、`guardian_root_context.go`），本轮补 namespace 门控，见 `plan_2026_12_07_guardian_root_handoff.md` |
 | `55929580` #65328 | 重试间保留已挂接的 reviewer 会话 |
 | `d3743691` #65351 | 超大 inbox post 以截断证据投递 |
 | `411e0f62` #65352 | 按序列化 JSON 体积裁剪证据 |
@@ -204,7 +204,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `1396b2e0` #65276 | 失败报告关联 ID | 相邻待复核 | `appserver/guardian_reviewer.go` 有重试指标，无失败报告关联 |
 | `55c21d76` #65313 | 评审报告记输入截断 | **已落地（2026-12-06 补做）** | 聚合已算出的截断观测并发射 `codex.guardian.review.truncation{,.bytes}`，见 `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | v2 异步历史复用 | 仍缺 | 无对应符号 |
-| `ea5f6b30` #65325 | MCP handoff 识别 | 仍缺 | 无 `mcpHandoff` |
+| `ea5f6b30` #65325 | MCP handoff 识别 | **equivalent（2026-12-07 复核）** | 直接/嵌套 handoff 扫描、worker 祖先匹配、3 条窗口选择均已存在；本轮补 Rust 的 namespace 门控 |
 | `55929580` #65328 | reviewer 会话跨重试保留 | 相邻待复核 | `guardian_retry_like_rust_test.go` 覆盖 #53797/#53987，非本条语义 |
 | `f85a6e05` #65316 | 插件清单显式 hooks | **已落地（2026-12-06 补做）** | 清单 `hooks` 解析 + 多源/内联投递，`plugin/manifest.go`、`appserver/hooks_discovery.go` |
 | `76705784` #65330 | 归档校验写入安装遥测 | 相邻待复核 | `plugin/archive_verification.go`（#63487/#63489）无安装遥测上报 |
@@ -216,7 +216,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `a7e4b42b` #65234 | provider 与会话内核解耦 | 仍缺 | 结构性改造 |
 | `7aa5d4ea` #65357 | `--config` 弃用 | 相邻待复核 | `config/override_usage.go` 已区分 legacy keys |
 
-**分流结果**：已落地 9（5 条批次 0 改判 + `#65216`、`#65353`、`#65313`、`#65312` 后续补做）、仍缺 20、相邻待复核 8、低优先 2（其中 1 条疑似 N/A）。
+**分流结果**：已落地 10（5 条批次 0 改判 + `#65216`、`#65353`、`#65313`、`#65312` 补做 + `#65325` 复核改判）、仍缺 19、相邻待复核 8、低优先 2（其中 1 条疑似 N/A）。
 批次 1 直接取「仍缺」里无依赖的 TUI 项；「相邻待复核」9 条需先读
 `.tmp-rust-pin/codex-rs` 的快照源码定夺，再决定补做还是判 complete。
 
@@ -257,7 +257,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `1396b2e0` #65276 | Correlate Guardian failure reports with review and response IDs | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `55c21d76` #65313 | Record input truncation in Guardian review reports | complete | `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | Reuse Guardian v2 async history after large fresh reviews | pending | `update/plan_2026_12_03_ec746e0366.md` |
-| `ea5f6b30` #65325 | Recognize host-selected MCP handoffs in Guardian context | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `ea5f6b30` #65325 | Recognize host-selected MCP handoffs in Guardian context | equivalent | `plan_2026_12_07_guardian_root_handoff.md` |
 | `55929580` #65328 | Preserve attached Guardian reviewer sessions across retries | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `d3743691` #65351 | Deliver oversized Guardian inbox posts as truncated evidence | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `411e0f62` #65352 | Trim Guardian evidence by serialized JSON size | complete | `update/plan_2026_12_03_ec746e0366.md` |

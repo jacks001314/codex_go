@@ -2962,10 +2962,10 @@
       "order": 327,
       "sha": "ea5f6b303c720e47f390f2fefa28277904957fef",
       "subject": "Recognize host-selected MCP handoffs in Guardian context (#65325)",
-      "status": "documented_pending",
+      "status": "documented_equivalent",
       "rawStatus": "pending",
       "goTarget": "`guardiancontext`, `history`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "source": "plan_2026_12_07_guardian_root_handoff.md"
     },
     {
       "order": 328,

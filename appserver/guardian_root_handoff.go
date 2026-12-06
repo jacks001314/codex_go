@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 
+	"codex_go/protocol"
 	"codex_go/session"
 )
 
@@ -93,6 +94,9 @@ func guardianRootDirectHandoff(item *session.Item, workerPath string, toolNamesp
 	default:
 		return false
 	}
+	if !guardianRootHandoffNamespaceAllowed(item, toolNamespace) {
+		return false
+	}
 	name := firstNonEmpty(
 		strings.TrimSpace(item.Name),
 		stringValueFromMap(item.Data, "name"),
@@ -124,6 +128,23 @@ func guardianRootNestedHandoff(item *session.Item, workerPath string, toolNamesp
 		}
 	}
 	return false
+}
+
+// guardianRootHandoffNamespaceAllowed mirrors Rust's namespace gate on recorded
+// collaboration calls: only the collaboration namespace, the configured tool
+// namespace, the default function namespace, or an unrecorded namespace can
+// hand off. A same-named tool in an unrelated namespace (an MCP server's
+// `send_message`, for instance) is not evidence of a host handoff.
+func guardianRootHandoffNamespaceAllowed(item *session.Item, toolNamespace string) bool {
+	if item == nil {
+		return false
+	}
+	namespace := strings.TrimSpace(firstNonEmpty(item.Namespace, stringValueFromMap(item.Data, "namespace")))
+	switch namespace {
+	case "", "collaboration", protocol.DefaultFunctionNamespace:
+		return true
+	}
+	return strings.TrimSpace(toolNamespace) != "" && namespace == strings.TrimSpace(toolNamespace)
 }
 
 func guardianRootHandoffArguments(name string, rawArguments any, workerPath string, toolNamespace string) bool {
