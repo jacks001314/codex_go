@@ -2648,7 +2648,7 @@
       "sha": "1759ac249ad405ba201a134a2d4b434223f99b20",
       "subject": "Inherit bundled tool capabilities on Amazon Bedrock (#65184)",
       "status": "documented_pending",
-      "rawStatus": "pending",
+      "rawStatus": "pending - blocked on ground truth (2026-12-06 recheck): the snapshot has aws-auth and Bedrock app-server suites, but no locatable 'bundled tool capabilities' symbol after its identifier redaction, and Go's appserver/bedrock.go has no capability inheritance to compare against.",
       "goTarget": "`model` provider",
       "source": "update/plan_2026_12_03_ec746e0366.md"
     },
@@ -2801,7 +2801,7 @@
       "sha": "ac2a31a717f0f082400be0f7f3a9c2823d636059",
       "subject": "Prefetch Git attribution policy when a thread starts (#65241)",
       "status": "documented_pending",
-      "rawStatus": "pending",
+      "rawStatus": "pending - blocked on ground truth (2026-12-06 recheck): the pinned Rust snapshot only shows the mangled `codex_git_n` extension and `git_n_base_url` in app-server/src/extensions.rs, and its identifiers are redacted (\"attribution\" collapses to `n`), so the TUI-side prefetch cannot be located or compared. Go has no attribution policy surface yet; needs upstream source before a faithful port.",
       "goTarget": "`gitutils`, `appserver`",
       "source": "update/plan_2026_12_03_ec746e0366.md"
     },
@@ -3089,7 +3089,7 @@
       "sha": "7aa5d4ea3a5fd5b5e9aed0e19b92ffa335334f9c",
       "subject": "Deprecate `--config` and limit it to legacy keys (#65357)",
       "status": "documented_pending",
-      "rawStatus": "pending",
+      "rawStatus": "pending - partial (2026-12-06 recheck): the 'limit to legacy keys' half is already in Go via config/legacy_override_keys.go + config/override_usage.go (Rust #65578: frozen schema, dedicated-flag guidance). The remaining deprecation wording/notice has no ground truth: .tmp-rust-pin/codex-rs/utils/cli/src/config_override.rs still documents `-c/--config` normally, so no message can be copied.",
       "goTarget": "`cli`, `config`",
       "source": "update/plan_2026_12_03_ec746e0366.md"
     },

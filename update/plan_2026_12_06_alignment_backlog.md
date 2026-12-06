@@ -284,3 +284,16 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | pending | `update/plan_2026_12_03_ec746e0366.md` |
 
 **本节计数**：complete 16、pending 23（合计 39 条登记项）。
+
+## 9. 真值受阻项（2026-12-06 复核）
+
+以下 pending 项本轮逐一查过 Rust 快照，均因**快照早于该提交或标识符被脱敏**而无法逐字对照，先记结论避免重复探索：
+
+| 提交 | 快照现状 | 结论 |
+| --- | --- | --- |
+| `ac2a31a7` #65241 Git attribution 预取 | 只有 `app-server/src/extensions.rs` 的 `codex_git_n` / `git_n_base_url` 残留，TUI 侧预取不可定位 | 需上游源码；Go 目前无 attribution 策略面 |
+| `7aa5d4ea` #65357 `--config` 弃用 | `utils/cli/src/config_override.rs` 仍是正常文案，无弃用提示 | 「限制到 legacy keys」已由 `config/legacy_override_keys.go`（#65578）实现；差的是弃用提示文案，无可抄依据 |
+| `1759ac24` #65184 Bedrock 继承内置工具能力 | 有 aws-auth / Bedrock 测试套件，但脱敏后找不到能力继承符号 | 需上游源码；`appserver/bedrock.go` 无可对照实现 |
+
+其余 pending 项（OAuth 网关四条、Guardian v2 六条、模型 provider 计费四条、`#65340`/`#65190`/`#65186`/`#65234`/`#65406`/`#65262`）
+本轮未逐一复核，仍按 §8 的账本状态排队。
