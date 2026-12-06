@@ -765,6 +765,11 @@ type guardianSessionRunner struct {
 	// measures reviewer history before admitting new images; the last completed
 	// response is the closest host-owned equivalent in Go.
 	lastUsage int64
+	// totalUsage accumulates every completed response the reviewer session paid
+	// for, mirroring the verdict thread's total_token_usage. One review attempt
+	// can issue more than one model request, so an attempt's cost is the delta
+	// of this total rather than the last response's own usage (#65312).
+	totalUsage model.AgentUsage
 }
 
 type guardianReviewHistoryCheckpoint struct {
@@ -1008,8 +1013,56 @@ func (r *guardianSessionRunner) Run(ctx context.Context, request *model.AgentReq
 	}
 	if err == nil && response != nil {
 		r.lastUsage = model.AgentUsageTotalTokens(response.Usage)
+		r.totalUsage = guardianAccumulateUsage(r.totalUsage, response.Usage)
 	}
 	return response, err
+}
+
+// guardianAccumulateUsage adds one response's usage to a running total.
+func guardianAccumulateUsage(total, usage model.AgentUsage) model.AgentUsage {
+	total.InputTokens += usage.InputTokens
+	total.CachedInputTokens += usage.CachedInputTokens
+	total.CacheWriteInputTokens += usage.CacheWriteInputTokens
+	total.OutputTokens += usage.OutputTokens
+	total.ReasoningOutputTokens += usage.ReasoningOutputTokens
+	total.TotalTokens += model.AgentUsageTotalTokens(usage)
+	return total
+}
+
+// guardianUsageDelta mirrors the guardian reviewer's token_usage_delta: each
+// field is the reported difference, never negative, and the rollout budget
+// units are not carried over.
+func guardianUsageDelta(start, end model.AgentUsage) model.AgentUsage {
+	delta := func(before, after int64) int64 {
+		if after <= before {
+			return 0
+		}
+		return after - before
+	}
+	return model.AgentUsage{
+		InputTokens:           delta(start.InputTokens, end.InputTokens),
+		CachedInputTokens:     delta(start.CachedInputTokens, end.CachedInputTokens),
+		CacheWriteInputTokens: delta(start.CacheWriteInputTokens, end.CacheWriteInputTokens),
+		OutputTokens:          delta(start.OutputTokens, end.OutputTokens),
+		ReasoningOutputTokens: delta(start.ReasoningOutputTokens, end.ReasoningOutputTokens),
+		TotalTokens:           delta(start.TotalTokens, end.TotalTokens),
+	}
+}
+
+// guardianUsageReported reports whether an attempt's delta carries any usage.
+func guardianUsageReported(usage model.AgentUsage) bool {
+	return usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0
+}
+
+// usageTotal reports the session's cumulative token usage, which is what an
+// attempt's cost is measured against.
+func (r *guardianSessionRunner) usageTotal() model.AgentUsage {
+	if r == nil {
+		return model.AgentUsage{}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.totalUsage
 }
 
 func (r *guardianSessionRunner) lastUsageTokens() int64 {
@@ -2254,10 +2307,17 @@ reviewAttempt:
 	if reviewExecution != nil {
 		reviewExecution.Started(reviewExecutionStartedAt)
 	}
+	// Rust #65312 measures one attempt's cost against the verdict thread's total
+	// token usage at the start of the attempt, so every model request the attempt
+	// issued is counted, not just the response that came back.
+	usageBaseline := session.usageTotal()
 	if history != nil && len(history.Tools) > 0 {
 		response, err = runGuardianReviewWithHistory(reviewCtx, session, reviewRequest, history)
 	} else {
 		response, err = session.Run(reviewCtx, reviewRequest)
+	}
+	if attemptUsage := guardianUsageDelta(usageBaseline, session.usageTotal()); guardianUsageReported(attemptUsage) {
+		attribution.TokenUsage = &attemptUsage
 	}
 	if reviewExecution != nil {
 		if err == nil && response != nil {
@@ -2497,7 +2557,9 @@ reviewAttempt:
 	attribution.RiskLevel = &riskLevel
 	attribution.UserAuthorization = &userAuthorization
 	attribution.Outcome = &outcome
-	if response != nil {
+	if response != nil && attribution.TokenUsage == nil {
+		// Without a tracked reviewer session the response is the only usage
+		// signal; a tracked attempt already reported its delta.
 		usage := response.Usage
 		attribution.TokenUsage = &usage
 	}

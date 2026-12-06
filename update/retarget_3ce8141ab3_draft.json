@@ -2881,10 +2881,10 @@
       "order": 318,
       "sha": "a5d572b651efd0f61c613b5822e8ac22d015e17a",
       "subject": "Record Guardian token usage on the requesting turn (#65312)",
-      "status": "documented_pending",
+      "status": "documented_complete",
       "rawStatus": "pending",
       "goTarget": "`appserver`, `rollout`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "source": "plan_2026_12_06_guardian_review_usage_delta.md"
     },
     {
       "order": 319,
