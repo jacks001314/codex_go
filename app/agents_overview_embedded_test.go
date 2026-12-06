@@ -212,3 +212,26 @@ func TestInteractiveLocalSideCoordinatorCloseRelatedScopesParents(t *testing.T) 
 		t.Fatalf("unrelated side was closed: %v", err)
 	}
 }
+
+// Rust #65659: history search includes archived root tasks and marks them so
+// the command center restores them before opening.
+func TestEmbeddedAgentsOverviewSearchIncludesArchivedTasksLikeRust(t *testing.T) {
+	store := newEmbeddedDashboardTestStore(t)
+	createEmbeddedDashboardTestThread(t, store, "thread-active", "", false)
+	createEmbeddedDashboardTestThread(t, store, "thread-archived", "", true)
+	createEmbeddedDashboardTestThread(t, store, "thread-archived-child", "thread-archived", true)
+
+	rows, err := embeddedAgentsOverviewSearch(store)("", agentsoverview.SearchSortUpdated)
+	if err != nil {
+		t.Fatalf("empty history search error = %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("empty history search rows = %#v, want active and archived roots", rows)
+	}
+	if rows[0].ThreadID != "thread-active" || rows[0].Archived {
+		t.Fatalf("active row = %#v", rows[0])
+	}
+	if rows[1].ThreadID != "thread-archived" || !rows[1].Archived {
+		t.Fatalf("archived row = %#v", rows[1])
+	}
+}

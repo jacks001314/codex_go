@@ -177,6 +177,11 @@ type StatusControlsRuntime struct {
 	Profile string
 	// ModelProviderID is the active thread's model provider id.
 	ModelProviderID string
+	// PullRequestLookupMode / Profile describe the permission context for gh.
+	// Branch-change stats remain available when the mode is "skip".
+	PullRequestLookupMode    string
+	PullRequestLookupProfile string
+	PullRequestLookupContext string
 }
 
 type StatusControlsState struct {
@@ -229,6 +234,10 @@ type StatusControlsState struct {
 	StatusLineBranchLookupComplete bool
 
 	StatusLineGitSummaryCWD            string
+	StatusLineGitSummaryThreadID       string
+	StatusLineGitSummaryLookupMode     string
+	StatusLineGitSummaryLookupProfile  string
+	StatusLineGitSummaryLookupContext  string
 	StatusLineGitSummary               *StatusLineGitSummary
 	StatusLineGitSummaryPending        bool
 	StatusLineGitSummaryLookupComplete bool
@@ -264,10 +273,14 @@ type StatusSurfaceRefreshResult struct {
 	TerminalTitleRendered bool
 	TerminalTitleText     string
 
-	RequestGitBranch     bool
-	RequestGitBranchCWD  string
-	RequestGitSummary    bool
-	RequestGitSummaryCWD string
+	RequestGitBranch               bool
+	RequestGitBranchCWD            string
+	RequestGitSummary              bool
+	RequestGitSummaryCWD           string
+	RequestGitSummaryThreadID      string
+	RequestGitSummaryLookupMode    string
+	RequestGitSummaryLookupProfile string
+	RequestGitSummaryLookupContext string
 
 	InvalidStatusLineWarning    string
 	InvalidTerminalTitleWarning string
@@ -475,6 +488,29 @@ func (s *StatusControlsState) SetStatusLineGitSummary(cwd string, summary Status
 	return true
 }
 
+// SetStatusLineGitSummaryForContext accepts only the lookup that still owns
+// the active cwd/thread/permission context. Superseded tasks cannot clear or
+// overwrite the newer pending lookup (Rust #65607).
+func (s *StatusControlsState) SetStatusLineGitSummaryForContext(cwd string, threadID string, lookupMode string, lookupProfile string, lookupContext string, summary StatusLineGitSummary) bool {
+	if s == nil {
+		return false
+	}
+	s.ensure()
+	if s.StatusLineGitSummaryCWD != strings.TrimSpace(cwd) ||
+		s.StatusLineGitSummaryThreadID != strings.TrimSpace(threadID) ||
+		s.StatusLineGitSummaryLookupMode != strings.TrimSpace(lookupMode) ||
+		s.StatusLineGitSummaryLookupProfile != strings.TrimSpace(lookupProfile) ||
+		s.StatusLineGitSummaryLookupContext != strings.TrimSpace(lookupContext) {
+		return false
+	}
+	summaryCopy := summary
+	s.StatusLineGitSummary = &summaryCopy
+	s.StatusLineGitSummaryPending = false
+	s.StatusLineGitSummaryLookupComplete = true
+	s.RefreshStatusSurfaces()
+	return true
+}
+
 func (s *StatusControlsState) ConfiguredStatusLineItems() []string {
 	if s == nil || !s.StatusLineConfigured {
 		return append([]string(nil), DefaultStatusLineItems...)
@@ -521,6 +557,10 @@ func (s *StatusControlsState) RefreshStatusSurfaces() StatusSurfaceRefreshResult
 	result.RequestGitBranchCWD = branchCWD
 	result.RequestGitSummary = summaryRequest
 	result.RequestGitSummaryCWD = summaryCWD
+	result.RequestGitSummaryThreadID = s.StatusLineGitSummaryThreadID
+	result.RequestGitSummaryLookupMode = s.StatusLineGitSummaryLookupMode
+	result.RequestGitSummaryLookupProfile = s.StatusLineGitSummaryLookupProfile
+	result.RequestGitSummaryLookupContext = s.StatusLineGitSummaryLookupContext
 	result.RequestWorkspaceHeadline = workspaceRequest
 	result.WorkspaceHeadlineRequestID = workspaceRequestID
 	s.refreshStatusLineFromSelections(selections, &result)
@@ -543,6 +583,10 @@ func (s *StatusControlsState) RefreshTerminalTitle() StatusSurfaceRefreshResult 
 	result.RequestGitBranchCWD = branchCWD
 	result.RequestGitSummary = summaryRequest
 	result.RequestGitSummaryCWD = summaryCWD
+	result.RequestGitSummaryThreadID = s.StatusLineGitSummaryThreadID
+	result.RequestGitSummaryLookupMode = s.StatusLineGitSummaryLookupMode
+	result.RequestGitSummaryLookupProfile = s.StatusLineGitSummaryLookupProfile
+	result.RequestGitSummaryLookupContext = s.StatusLineGitSummaryLookupContext
 	result.RequestWorkspaceHeadline = workspaceRequest
 	result.WorkspaceHeadlineRequestID = workspaceRequestID
 	s.refreshTerminalTitleFromSelections(selections, &result)
@@ -604,8 +648,23 @@ func (s *StatusControlsState) syncGitSummaryState(selections StatusSurfaceSelect
 		return false, ""
 	}
 	cwd := s.statusLineCWD()
-	if s.StatusLineGitSummaryCWD != cwd {
+	lookupMode := strings.TrimSpace(s.Runtime.PullRequestLookupMode)
+	lookupProfile := strings.TrimSpace(s.Runtime.PullRequestLookupProfile)
+	lookupContext := strings.TrimSpace(s.Runtime.PullRequestLookupContext)
+	if !containsStatusLineItem(selections.StatusLineItems, bottompane.StatusLinePullRequestNumber) {
+		lookupMode = "skip"
+		lookupProfile = ""
+		lookupContext = ""
+	}
+	threadID := strings.TrimSpace(s.Runtime.ThreadID)
+	if s.StatusLineGitSummaryCWD != cwd || s.StatusLineGitSummaryThreadID != threadID ||
+		s.StatusLineGitSummaryLookupMode != lookupMode || s.StatusLineGitSummaryLookupProfile != lookupProfile ||
+		s.StatusLineGitSummaryLookupContext != lookupContext {
 		s.StatusLineGitSummaryCWD = cwd
+		s.StatusLineGitSummaryThreadID = threadID
+		s.StatusLineGitSummaryLookupMode = lookupMode
+		s.StatusLineGitSummaryLookupProfile = lookupProfile
+		s.StatusLineGitSummaryLookupContext = lookupContext
 		s.StatusLineGitSummary = nil
 		s.StatusLineGitSummaryPending = false
 		s.StatusLineGitSummaryLookupComplete = false

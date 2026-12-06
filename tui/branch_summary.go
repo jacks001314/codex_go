@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -31,6 +32,145 @@ type StatusLineGitSummary struct {
 type StatusLinePullRequest struct {
 	Number uint64
 	URL    string
+}
+
+type PullRequestLookupMode string
+
+const (
+	PullRequestLookupSkip          PullRequestLookupMode = "skip"
+	PullRequestLookupDaemonDefault PullRequestLookupMode = "daemon-default"
+	PullRequestLookupProfile       PullRequestLookupMode = "profile"
+)
+
+// PullRequestLookup controls whether gh runs and which session permission
+// profile the command host must apply (Rust #65607).
+type PullRequestLookup struct {
+	Mode              PullRequestLookupMode
+	PermissionProfile string
+	// Context identifies the resolved permission snapshot. It is not sent to
+	// gh; status controls use it only to reject superseded async results.
+	Context string
+}
+
+func SkipPullRequestLookup() PullRequestLookup {
+	return PullRequestLookup{Mode: PullRequestLookupSkip}
+}
+
+func DaemonDefaultPullRequestLookup() PullRequestLookup {
+	return PullRequestLookup{Mode: PullRequestLookupDaemonDefault}
+}
+
+func ProfilePullRequestLookup(profile string) PullRequestLookup {
+	return PullRequestLookup{Mode: PullRequestLookupProfile, PermissionProfile: strings.TrimSpace(profile)}
+}
+
+// ReadStatusLineGitSummary keeps branch stats independent from PR discovery:
+// a skipped or policy-rejected gh lookup never suppresses local Git changes.
+func ReadStatusLineGitSummary(ctx context.Context, runner WorkspaceCommandRunner, cwd string, lookup PullRequestLookup) StatusLineGitSummary {
+	summary := StatusLineGitSummary{}
+	if runner == nil || strings.TrimSpace(cwd) == "" {
+		return summary
+	}
+	if stats, ok := statusLineBranchDiffStats(ctx, runner, cwd); ok {
+		summary.BranchChangeStats = &stats
+	}
+	if pullRequest, ok := statusLineOpenPullRequest(ctx, runner, cwd, lookup); ok {
+		summary.PullRequest = pullRequest
+	}
+	return summary
+}
+
+func statusLineOpenPullRequest(ctx context.Context, runner WorkspaceCommandRunner, cwd string, lookup PullRequestLookup) (*StatusLinePullRequest, bool) {
+	if lookup.Mode == PullRequestLookupSkip {
+		return nil, false
+	}
+	output, err := runStatusGH(ctx, runner, cwd, lookup, "pr", "view", "--json", "number,url,state")
+	if err != nil {
+		return nil, false
+	}
+	if output.Success() {
+		if pullRequest, ok := PullRequestFromViewOutput(output.Stdout); ok {
+			return pullRequest, true
+		}
+	}
+	head, ok := runStatusGitStdout(ctx, runner, cwd, "rev-parse", "HEAD")
+	if !ok {
+		return nil, false
+	}
+	reposOutput, err := runStatusGH(ctx, runner, cwd, lookup, "repo", "view", "--json", "nameWithOwner,parent")
+	if err != nil || !reposOutput.Success() {
+		return nil, false
+	}
+	repos, ok := RepoSearchOrderFromOutput(reposOutput.Stdout)
+	if !ok {
+		return nil, false
+	}
+	for _, repo := range repos {
+		endpoint := "repos/" + repo + "/commits/" + strings.TrimSpace(head) + "/pulls"
+		apiOutput, apiErr := runStatusGH(ctx, runner, cwd, lookup, "api", "-H", "Accept: application/vnd.github+json", endpoint)
+		if apiErr != nil || !apiOutput.Success() {
+			continue
+		}
+		if pullRequest, found := PullRequestFromAPIOutput(apiOutput.Stdout); found {
+			return pullRequest, true
+		}
+	}
+	return nil, false
+}
+
+func statusLineBranchDiffStats(ctx context.Context, runner WorkspaceCommandRunner, cwd string) (GitBranchDiffStats, bool) {
+	mergeRef := ""
+	remotes, _ := runStatusGitStdout(ctx, runner, cwd, "remote")
+	for _, remote := range OrderedGitRemotes(remotes) {
+		if symbolic, ok := runStatusGitStdout(ctx, runner, cwd, "symbolic-ref", "refs/remotes/"+remote+"/HEAD"); ok {
+			candidate := strings.TrimSpace(symbolic)
+			if candidate != "" {
+				mergeRef = candidate
+				break
+			}
+		}
+	}
+	if mergeRef == "" {
+		for _, candidate := range []string{"refs/heads/main", "refs/heads/master"} {
+			output, err := runStatusGit(ctx, runner, cwd, "show-ref", "--verify", "--quiet", candidate)
+			if err == nil && output.Success() {
+				mergeRef = candidate
+				break
+			}
+		}
+	}
+	if mergeRef == "" {
+		return GitBranchDiffStats{}, false
+	}
+	base, ok := runStatusGitStdout(ctx, runner, cwd, "merge-base", "HEAD", mergeRef)
+	if !ok {
+		return GitBranchDiffStats{}, false
+	}
+	output, err := runStatusGit(ctx, runner, cwd, "diff", "--numstat", strings.TrimSpace(base)+"...HEAD")
+	if err != nil || !output.Success() {
+		return GitBranchDiffStats{}, false
+	}
+	return ParseGitNumstat(output.Stdout), true
+}
+
+func runStatusGitStdout(ctx context.Context, runner WorkspaceCommandRunner, cwd string, args ...string) (string, bool) {
+	output, err := runStatusGit(ctx, runner, cwd, args...)
+	return output.Stdout, err == nil && output.Success()
+}
+
+func runStatusGit(ctx context.Context, runner WorkspaceCommandRunner, cwd string, args ...string) (WorkspaceCommandOutput, error) {
+	argv := append([]string{"git"}, args...)
+	return runner.RunWorkspaceCommand(ctx, NewWorkspaceCommand(cwd, argv...))
+}
+
+func runStatusGH(ctx context.Context, runner WorkspaceCommandRunner, cwd string, lookup PullRequestLookup, args ...string) (WorkspaceCommandOutput, error) {
+	argv := append([]string{"gh"}, args...)
+	command := NewWorkspaceCommand(cwd, argv...).WithEnv("GH_PROMPT_DISABLED", "1").WithEnv("GIT_TERMINAL_PROMPT", "0")
+	if lookup.Mode == PullRequestLookupProfile {
+		command.PermissionProfile = strings.TrimSpace(lookup.PermissionProfile)
+		command = command.WithEnv("GIT_ALLOW_PROTOCOL", "")
+	}
+	return runner.RunWorkspaceCommand(ctx, command)
 }
 
 type DefaultBranch struct {

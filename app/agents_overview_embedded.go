@@ -251,18 +251,20 @@ func embeddedAgentsOverviewSearch(store *session.Store) codextea.AgentsOverviewS
 	source := newEmbeddedAgentsDashboardSource(store, nil)
 	return func(query string, order agentsoverview.SearchSort) ([]agentsoverview.Row, error) {
 		query = strings.ToLower(strings.TrimSpace(query))
-		if query == "" {
-			return nil, nil
-		}
 		rows, err := source.List(context.Background())
 		if err != nil {
 			return nil, err
 		}
+		archived, err := listSessionsByArchived(source.store, true)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, agentsOverviewRowsFromRecords(archived, "")...)
 		matches := make([]agentsoverview.Row, 0, len(rows))
 		for _, row := range rows {
 			// Rust #61926: history search also matches thread IDs and Git branches.
 			haystack := strings.ToLower(strings.Join([]string{row.Name, row.Preview, row.CWD, row.ThreadID, row.GitBranch}, " "))
-			if strings.Contains(haystack, query) {
+			if query == "" || strings.Contains(haystack, query) {
 				matches = append(matches, row)
 			}
 		}

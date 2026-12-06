@@ -214,3 +214,43 @@ func TestThreadHistorySearchIncludesPartialAnswersLikeRust(t *testing.T) {
 		t.Fatalf("search occurrence ids = %v, want [partial-1 final-1]", ids)
 	}
 }
+
+// Rust #65662: the candidate query admits the selected final answer even when
+// an older writer omitted its item type.
+func TestThreadHistorySearchIncludesLegacyFinalAnswerWithoutItemTypeLikeRust(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	runtime, err := InitStateRuntime(ctx, mustSQLiteConfig(t, home), "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = runtime.Close() })
+
+	path := writePaginatedHistoryFixture(t, home, "thread-legacy-final-search", nil, []historyFixtureTurn{{
+		ID: "turn-1",
+		Items: []historyFixtureItem{
+			{ID: "user-1", Type: "userMessage", Text: "unrelated"},
+			{ID: "final-1", Type: "agentMessage", Text: "legacy needle", Phase: "final_answer"},
+		},
+	}})
+	if err := runtime.ReconcileRollout(ctx, path, false); err != nil {
+		t.Fatal(err)
+	}
+	db, err := runtime.ThreadHistoryDB(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE thread_items SET item_type = '' WHERE thread_id = ? AND item_id = ?`, "thread-legacy-final-search", "final-1"); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := runtime.SearchThreadHistoryOccurrences(ctx, ThreadHistorySearchOccurrencesParams{
+		ThreadID: "thread-legacy-final-search", SearchTerm: "needle", PageSize: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Items) != 1 || page.Items[0].ItemID != "final-1" {
+		t.Fatalf("legacy final search page = %#v, want final-1", page)
+	}
+}

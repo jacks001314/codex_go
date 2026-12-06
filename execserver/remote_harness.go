@@ -283,7 +283,7 @@ func DialNoiseRendezvousClient(
 	// deadline, so only the initial connect to a provisioned environment gets the
 	// longer environment_offline window (Rust #48575).
 	openWithProvisioningDeadline := func(provisioningDeadline time.Time) clientConnectionOpener {
-		return func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
+		return func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error, registryRetryAttempt *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
 			// connectBundle issues one registry request. bound, when non-zero,
 			// caps the request by the current retry deadline so a stalled request
 			// cannot outlive it; Rust wraps the sleep and the request in
@@ -318,7 +318,7 @@ func DialNoiseRendezvousClient(
 					if dialErr != nil {
 						return dialErr
 					}
-					initialized, dialErr = initializeClientConnection(initializeCtx, wire, clientName, resumeSessionID, handleNotification)
+					initialized, dialErr = initializeClientConnectionWithBusyRetry(initializeCtx, wire, clientName, resumeSessionID, handleNotification, registryRetryAttempt)
 					return dialErr
 				})
 				if err != nil {
@@ -417,9 +417,9 @@ func DialNoiseRendezvousClient(
 	if options.Provisioned {
 		initialDeadline = time.Now().Add(provisionedEnvironmentConnectTimeout)
 	}
-	conn, initialized, metadata, err := openWithProvisioningDeadline(initialDeadline)(ctx, options.ResumeSessionID, client.handleNotification)
+	conn, initialized, metadata, err := openWithProvisioningDeadline(initialDeadline)(ctx, options.ResumeSessionID, client.handleNotification, nil)
 	if isUnauthorizedNoiseWebSocketError(err) {
-		conn, initialized, metadata, err = openWithProvisioningDeadline(initialDeadline)(ctx, options.ResumeSessionID, client.handleNotification)
+		conn, initialized, metadata, err = openWithProvisioningDeadline(initialDeadline)(ctx, options.ResumeSessionID, client.handleNotification, nil)
 	}
 	if err != nil {
 		identity.Destroy()

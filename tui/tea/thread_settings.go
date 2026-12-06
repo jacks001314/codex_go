@@ -76,6 +76,7 @@ func (m *Model) applyThreadSettingsValuesWithReplay(settings appserver.Settings,
 	if m == nil || m.State == nil {
 		return
 	}
+	m.pullRequestPermissionContext = settings.PermissionContextFingerprint()
 	cwdChanged := false
 	if cwd := strings.TrimSpace(settings.CWD); cwd != "" && cwd != strings.TrimSpace(m.State.CWD) {
 		m.State.CWD = cwd

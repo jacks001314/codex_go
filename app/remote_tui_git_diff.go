@@ -96,6 +96,23 @@ func (r *remoteTUIDiffRunner) RunWorkspaceCommand(ctx context.Context, command c
 	if timeout <= 0 {
 		timeout = codextui.DefaultWorkspaceCommandTimeout
 	}
+	if strings.TrimSpace(command.PermissionProfile) != "" && command.Argv[0] == "gh" {
+		policyCtx, cancel := context.WithTimeout(ctx, timeout)
+		var requirements map[string]any
+		err := remoteSessionRequest(policyCtx, client, appserver.MethodConfigRequirementsRead, map[string]any{}, &requirements)
+		deadlineExceeded := errors.Is(policyCtx.Err(), context.DeadlineExceeded)
+		cancel()
+		var timeoutError interface{ Timeout() bool }
+		if deadlineExceeded || (err != nil && errors.As(err, &timeoutError) && timeoutError.Timeout()) {
+			return codextui.WorkspaceCommandOutput{}, codextui.NewWorkspaceCommandError("timed out checking gh permissions")
+		}
+		if err != nil {
+			return codextui.WorkspaceCommandOutput{}, err
+		}
+		if !statusLineGHRequirementsUnrestricted(requirements) {
+			return codextui.WorkspaceCommandOutput{}, codextui.NewWorkspaceCommandError("cannot verify application network permissions for gh")
+		}
+	}
 	timeoutMillis := int64(timeout / time.Millisecond)
 	params.TimeoutMS = &timeoutMillis
 	if profile := strings.TrimSpace(command.PermissionProfile); profile != "" {
@@ -110,6 +127,39 @@ func (r *remoteTUIDiffRunner) RunWorkspaceCommand(ctx context.Context, command c
 		Stdout:   response.Stdout,
 		Stderr:   response.Stderr,
 	}, nil
+}
+
+// statusLineGHRequirementsUnrestricted deliberately examines the raw response.
+// Older daemons can omit application requirements, which is not equivalent to
+// explicitly returning null: gh cannot enforce host restrictions, so an
+// unknown policy must fail closed (Rust #65607).
+func statusLineGHRequirementsUnrestricted(response map[string]any) bool {
+	requirements, present := response["requirements"]
+	if present && requirements == nil {
+		return true
+	}
+	requirementMap, ok := requirements.(map[string]any)
+	if !ok {
+		return false
+	}
+	application, present := requirementMap["application"]
+	if present && application == nil {
+		return true
+	}
+	applicationMap, ok := application.(map[string]any)
+	if !ok {
+		return false
+	}
+	network, present := applicationMap["network"]
+	if present && network == nil {
+		return true
+	}
+	networkMap, ok := network.(map[string]any)
+	if !ok {
+		return false
+	}
+	enabled, ok := networkMap["enabled"].(bool)
+	return ok && !enabled
 }
 
 // HasPermissionProfile is the reattachment probe: a client that reattached to a

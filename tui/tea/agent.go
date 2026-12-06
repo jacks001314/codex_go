@@ -367,6 +367,15 @@ func (m *Model) applyAgentSwitchResult(message AgentSwitchResultMsg) {
 		m.notice = "Agent switch failed: missing thread id"
 		return
 	}
+	m.releaseUnusedStartupThread(entry.ThreadID)
+	previousThreadID := m.currentThreadID()
+	if m.State != nil && previousThreadID != "" && previousThreadID != entry.ThreadID &&
+		strings.EqualFold(strings.TrimSpace(m.State.Status), "running") && len(m.State.Messages) > 0 {
+		if m.backgroundThreadMessages == nil {
+			m.backgroundThreadMessages = map[string][]codextui.Message{}
+		}
+		m.backgroundThreadMessages[previousThreadID] = append([]codextui.Message(nil), m.State.Messages...)
+	}
 	m.invalidateAppsScope()
 	if m.State != nil {
 		// Rust #48118: replacing the chat widget drops a pending fullscreen
@@ -378,6 +387,10 @@ func (m *Model) applyAgentSwitchResult(message AgentSwitchResultMsg) {
 		m.noteThreadHandoff(m.currentThreadID(), entry.ThreadID)
 		m.switchThreadID(entry.ThreadID)
 		messages := append([]codextui.Message(nil), message.Response.Messages...)
+		persistedEmpty := len(messages) == 0
+		if persistedEmpty && !message.Response.ReadOnly && strings.EqualFold(strings.TrimSpace(message.Response.Status), "running") {
+			messages = append(messages, m.backgroundThreadMessages[entry.ThreadID]...)
+		}
 		buffered := m.backgroundThreadEvents[entry.ThreadID]
 		m.reconcileConfirmedSessionInput(entry.ThreadID, messages)
 		m.reconcileBufferedSessionInput(entry.ThreadID, buffered)
@@ -387,7 +400,7 @@ func (m *Model) applyAgentSwitchResult(message AgentSwitchResultMsg) {
 		// Rust #44969: a read-only snapshot skips buffered request replay so the
 		// frozen history is not rewritten by events observed while another app
 		// owns the task.
-		if len(messages) == 0 && !message.Response.ReadOnly {
+		if persistedEmpty && !message.Response.ReadOnly {
 			replayEvents := filterResolvedMisalignmentReplayEvents(buffered)
 			// A typed reasoning start remains typed even if a later handoff has
 			// already marked the turn delegated in the destination widget.
@@ -400,6 +413,7 @@ func (m *Model) applyAgentSwitchResult(message AgentSwitchResultMsg) {
 			m.appendBufferedAsyncQuestions(buffered)
 		}
 		delete(m.backgroundThreadEvents, entry.ThreadID)
+		delete(m.backgroundThreadMessages, entry.ThreadID)
 		messages = m.restoreRetainedVoiceCaptions(entry.ThreadID, messages)
 		m.State.Messages = messages
 		m.State.BumpMessagesRevision()

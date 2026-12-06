@@ -39,14 +39,14 @@ func ConnectAcceptedClient(conn *websocket.Conn, clientName string) (*Client, er
 		done:         make(chan struct{}),
 		accepted:     true,
 	}
-	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
+	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error, _ *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
 		if strings.TrimSpace(resumeSessionID) != "" {
 			return nil, nil, clientConnectMetadata{}, errors.New("accepted exec-server initial connection cannot resume a session")
 		}
 		wire, initialized, err := initializeAcceptedClientConnection(ctx, conn, clientName, "", handleNotification)
 		return wire, initialized, clientConnectMetadata{}, err
 	}
-	wire, initialized, _, err := client.open(context.Background(), "", client.handleNotification)
+	wire, initialized, _, err := client.open(context.Background(), "", client.handleNotification, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,7 @@ func attachAcceptedReplacement(
 	resumesSession := strings.TrimSpace(resumeSessionID) != ""
 	deadline := time.Now().Add(acceptedReplacementAttachTimeout)
 	for {
-		initialized, err := initializeClientConnectionAttempt(ctx, wire, clientName, resumeSessionID, handleNotification, resumesSession)
+		initialized, err := initializeClientConnectionAttempt(ctx, wire, clientName, resumeSessionID, handleNotification, 1, resumesSession)
 		if err == nil {
 			return initialized, nil
 		}

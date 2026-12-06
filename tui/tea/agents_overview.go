@@ -422,9 +422,6 @@ func (m *Model) searchAgentsOverviewCmd() bubbletea.Cmd {
 		return nil
 	}
 	query := strings.ToLower(strings.TrimSpace(m.agentsOverview.State.Search))
-	if query == "" {
-		return nil
-	}
 	m.agentsOverviewSearchRequestID++
 	requestID := m.agentsOverviewSearchRequestID
 	sort := m.agentsOverview.State.SearchSort
@@ -1651,6 +1648,24 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 		m.closeAgentsOverview()
 		m.notice = "This session is no longer available."
 		return nil
+	}
+	if m.agentsOverview != nil {
+		for index := range m.agentsOverview.Rows {
+			row := &m.agentsOverview.Rows[index]
+			if strings.TrimSpace(row.ThreadID) != threadID || !row.Archived {
+				continue
+			}
+			if m.onUnarchiveThread == nil {
+				m.notice = "Unable to restore archived task: unarchive is unavailable."
+				return nil
+			}
+			if err := m.onUnarchiveThread(threadID); err != nil && !alreadyUnarchivedThreadError(err, threadID) {
+				m.notice = "Unable to restore archived task: " + strings.TrimSpace(err.Error())
+				return nil
+			}
+			row.Archived = false
+			break
+		}
 	}
 	if threadID == current {
 		m.notice = "Already showing this session."

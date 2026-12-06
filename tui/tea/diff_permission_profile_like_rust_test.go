@@ -56,6 +56,26 @@ func TestDiffPermissionProfileRequiresMatchingLocalDaemonWorkspaceLikeRust(t *te
 	}
 }
 
+func TestPullRequestLookupUsesNamedAndLegacyFullAccessProfilesLikeRust(t *testing.T) {
+	model := diffProfileModel(t)
+	lookup := model.pullRequestLookupForStatus()
+	if lookup.Mode != codextui.PullRequestLookupProfile || lookup.PermissionProfile != "trusted" {
+		t.Fatalf("named lookup = %#v", lookup)
+	}
+
+	model.State.Sandbox = ":danger-full-access"
+	lookup = model.pullRequestLookupForStatus()
+	if lookup.Mode != codextui.PullRequestLookupProfile || lookup.PermissionProfile != ":danger-full-access" {
+		t.Fatalf("legacy full-access lookup = %#v", lookup)
+	}
+
+	model.localDaemonSession = false
+	lookup = model.pullRequestLookupForStatus()
+	if lookup.Mode != codextui.PullRequestLookupDaemonDefault || lookup.PermissionProfile != "" {
+		t.Fatalf("remote lookup = %#v", lookup)
+	}
+}
+
 // TestDiffCommandPassesSessionProfileLikeRust: the async diff request carries
 // the selected profile to the reader.
 func TestDiffCommandPassesSessionProfileLikeRust(t *testing.T) {

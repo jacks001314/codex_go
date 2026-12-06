@@ -4453,6 +4453,147 @@
    "phase": "P0",
    "status": "complete",
    "verifier": "TestFirstTypedCharacterIsVisibleImmediatelyLikeRust"
+  },
+  {
+   "id": "execserver-terminal-connection-retirement",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "exec-server/src/client.rs",
+    "exec-server/src/client/accepted.rs",
+    "exec-server/src/client_refresh.rs",
+    "exec-server/src/environment.rs"
+   ],
+   "goPaths": [
+    "execserver/client.go",
+    "execserver/busy_resume_retirement_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestRetireConnectionIsTerminalLikeRust"
+  },
+  {
+   "id": "execserver-busy-resume-connection-reuse",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "exec-server/src/client.rs",
+    "exec-server/src/client_recovery.rs",
+    "exec-server/src/client_refresh_tests.rs"
+   ],
+   "goPaths": [
+    "execserver/client.go",
+    "execserver/remote_harness.go",
+    "execserver/busy_resume_retirement_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestBusyResumeReusesAuthenticatedConnectionLikeRust;TestExplicitBusyResumeDoesNotWaitLikeRust"
+  },
+  {
+   "id": "thread-history-single-candidate-query",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "thread-store/src/local/thread_history/search.rs",
+    "thread-store/src/local/thread_history/read_tests.rs"
+   ],
+   "goPaths": [
+    "state/thread_history_search.go",
+    "state/thread_history_search_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestThreadHistorySearchIncludesLegacyFinalAnswerWithoutItemTypeLikeRust;TestThreadHistorySearchIncludesPartialAnswersLikeRust"
+  },
+  {
+   "id": "agents-overview-archived-search-restore",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/agent_center/render.rs",
+    "tui/src/app/agent_center/rows.rs",
+    "tui/src/app/agents_overview_archive.rs",
+    "tui/src/app/agents_overview_discovery.rs"
+   ],
+   "goPaths": [
+    "app/agents_dashboard.go",
+    "app/agents_overview_embedded.go",
+    "app/agents_overview_tui.go",
+    "app/agents_overview_embedded_test.go",
+    "tui/agents_overview/overview.go",
+    "tui/agents_overview/render.go",
+    "tui/tea/agents_overview.go",
+    "tui/tea/agents_overview_archived_search_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestEmbeddedAgentsOverviewSearchIncludesArchivedTasksLikeRust;TestAgentsOverviewArchivedSearchResultRestoresBeforeOpenLikeRust;TestAgentsOverviewArchivedSearchRestoreFailureStaysOpenLikeRust;TestAgentsOverviewEmptySearchQueriesHistoryLikeRust"
+  },
+  {
+   "id": "tui-live-reply-thread-switch",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/backend_threads.rs",
+    "tui/src/app/session_lifecycle.rs",
+    "tui/src/app/thread_event_buffer.rs",
+    "tui/src/app/thread_events.rs"
+   ],
+   "goPaths": [
+    "tui/tea/agent.go",
+    "tui/tea/model.go",
+    "tui/tea/side.go",
+    "tui/tea/live_reply_switch_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestLiveReplyContinuesAcrossThreadSwitchLikeRust;TestLiveReplyParkedSnapshotYieldsToPersistedHistoryLikeRust;TestModelAgentSwitchReplaysBufferedBackgroundEvents"
+  },
+  {
+   "id": "tui-unused-startup-thread-release",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/app/backend_selection.rs",
+    "tui/src/app/session_lifecycle.rs",
+    "tui/src/app/startup.rs",
+    "tui/src/app/thread_routing.rs"
+   ],
+   "goPaths": [
+    "app/interactive.go",
+    "app/remote_tui.go",
+    "app/startup_thread_release.go",
+    "tui/tea/agent.go",
+    "tui/tea/model.go",
+    "tui/tea/side.go",
+    "tui/tea/startup_thread_release.go",
+    "tui/tea/startup_thread_release_like_rust_test.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestUnusedStartupThreadReleasedAfterSwitchLikeRust;TestUnusedStartupThreadWithDraftIsPreservedLikeRust;TestReleasedStartupThreadActivityRestoresRowLikeRust"
+  },
+  {
+   "id": "tui-pull-request-lookup-permissions",
+   "kind": "behavioral-contract",
+   "rustPaths": [
+    "tui/src/branch_summary.rs",
+    "tui/src/chatwidget/status_controls.rs",
+    "tui/src/chatwidget/status_surfaces.rs",
+    "tui/src/workspace_command.rs"
+   ],
+   "goPaths": [
+    "app/remote_tui_git_diff.go",
+    "app/remote_tui_git_diff_like_rust_test.go",
+    "app/status_line_git_summary.go",
+    "appserver/thread_extra.go",
+    "appserver/thread_settings_permission_context_like_rust_test.go",
+    "tui/branch_summary.go",
+    "tui/status_line_git_summary_permissions_like_rust_test.go",
+    "tui/chatwidget/status_controls.go",
+    "tui/chatwidget/status_git_summary_context_like_rust_test.go",
+    "tui/tea/diff_permission_profile.go",
+    "tui/tea/diff_permission_profile_like_rust_test.go",
+    "tui/tea/status_controls.go"
+   ],
+   "phase": "P0",
+   "status": "complete",
+   "verifier": "TestThreadSettingsPermissionContextTracksReselectedProfileLikeRust;TestStatusLineBranchChangesSkipPullRequestLookupLikeRust;TestStatusLinePullRequestFallbackCarriesProfileLikeRust;TestStatusLineGitSummaryContextRejectsSupersededResultLikeRust;TestStatusLineGitSummaryContextTracksThreadAndProfileLikeRust;TestStatusLineGitSummaryContextTracksReselectedProfilePermissionsLikeRust;TestPullRequestLookupUsesNamedAndLegacyFullAccessProfilesLikeRust;TestRemoteWorkspaceRunnerChecksGHApplicationPolicyLikeRust;TestRemoteWorkspaceRunnerTimesOutBeforeLaunchingGHLikeRust"
   }
 
  ]

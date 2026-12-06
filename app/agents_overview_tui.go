@@ -55,50 +55,58 @@ func interactiveRemoteAgentsOverviewSearch(ctx context.Context, endpoint *appser
 			maxMatches = 200
 			maxPages   = 10
 		)
-		archived := false
-		var cursor *string
 		threads := make([]*appserver.Thread, 0, pageLimit)
+		archivedThreads := map[string]bool{}
 		receipts := make(map[string]agentsOverviewReadReceipt)
-		for page := 0; page < maxPages && len(threads) < maxMatches; page++ {
-			limit := pageLimit
-			params := appserver.ThreadListParams{
-				Limit:          &limit,
-				Archived:       &archived,
-				ModelProviders: []string{},
-				UseStateDBOnly: true,
-				SearchTerm:     &query,
-				// Rust #63208 orders history search by the command center's
-				// selected sort so recent creations stay reachable.
-				SortKey:       agentsOverviewSearchSortKey(order),
-				SortDirection: appserver.SortDesc,
-			}
-			if cursor != nil {
-				params.Cursor = cursor
-			}
-			response, err := remoteThreadListWithCwdFallback(ctx, client, params)
-			if err != nil {
-				return nil, err
-			}
-			for id, receipt := range agentsOverviewReadReceiptsFromThreadList(response.ReadStates) {
-				receipts[id] = receipt
-			}
-			for index := range response.Data {
-				thread := &response.Data[index]
-				if thread.Ephemeral || (thread.ParentThreadID != nil && strings.TrimSpace(*thread.ParentThreadID) != "") {
-					continue
+		for _, archived := range []bool{false, true} {
+			var cursor *string
+			for page := 0; page < maxPages && len(threads) < maxMatches; page++ {
+				limit := pageLimit
+				params := appserver.ThreadListParams{
+					Limit:          &limit,
+					Archived:       &archived,
+					ModelProviders: []string{},
+					UseStateDBOnly: !archived,
+					SearchTerm:     &query,
+					// Rust #63208 orders history search by the command center's
+					// selected sort so recent creations stay reachable.
+					SortKey:       agentsOverviewSearchSortKey(order),
+					SortDirection: appserver.SortDesc,
 				}
-				threads = append(threads, thread)
-				if len(threads) >= maxMatches {
+				if cursor != nil {
+					params.Cursor = cursor
+				}
+				response, err := remoteThreadListWithCwdFallback(ctx, client, params)
+				if err != nil {
+					return nil, err
+				}
+				for id, receipt := range agentsOverviewReadReceiptsFromThreadList(response.ReadStates) {
+					receipts[id] = receipt
+				}
+				for index := range response.Data {
+					thread := &response.Data[index]
+					if thread.Ephemeral || (thread.ParentThreadID != nil && strings.TrimSpace(*thread.ParentThreadID) != "") {
+						continue
+					}
+					threads = append(threads, thread)
+					if archived {
+						archivedThreads[strings.TrimSpace(thread.ID)] = true
+					}
+					if len(threads) >= maxMatches {
+						break
+					}
+				}
+				if response.NextCursor == nil || strings.TrimSpace(*response.NextCursor) == "" {
 					break
 				}
+				next := strings.TrimSpace(*response.NextCursor)
+				cursor = &next
 			}
-			if response.NextCursor == nil || strings.TrimSpace(*response.NextCursor) == "" {
-				break
-			}
-			next := strings.TrimSpace(*response.NextCursor)
-			cursor = &next
 		}
 		rows := agentsOverviewRowsFromThreadsWithReadReceipts(threads, "", receipts)
+		for index := range rows {
+			rows[index].Archived = archivedThreads[strings.TrimSpace(rows[index].ThreadID)]
+		}
 		sortAgentsOverviewSearchRows(rows, order)
 		return rows, nil
 	}
@@ -117,6 +125,9 @@ func agentsOverviewSearchSortKey(sort agentsoverview.SearchSort) appserver.SortK
 // when the backend paginates independently.
 func sortAgentsOverviewSearchRows(rows []agentsoverview.Row, order agentsoverview.SearchSort) {
 	sort.SliceStable(rows, func(i int, j int) bool {
+		if rows[i].Archived != rows[j].Archived {
+			return !rows[i].Archived
+		}
 		return order.Timestamp(rows[i]) > order.Timestamp(rows[j])
 	})
 }

@@ -201,6 +201,7 @@ func agentsOverviewRowsFromRecords(records []session.Record, currentThreadID str
 		}
 		row := agentsoverview.Row{
 			ThreadID:  strings.TrimSpace(string(record.ID)),
+			Archived:  record.Archived,
 			Name:      strings.TrimSpace(record.Title),
 			Preview:   strings.TrimSpace(record.Preview),
 			CWD:       strings.TrimSpace(record.Metadata.CWD),

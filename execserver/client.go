@@ -96,6 +96,7 @@ type clientConnectionOpener func(
 	context.Context,
 	string,
 	func(string, json.RawMessage) error,
+	*int,
 ) (clientConnection, *InitializeResponse, clientConnectMetadata, error)
 
 type websocketClientConnection struct {
@@ -564,18 +565,18 @@ func DialClientWithOptions(ctx context.Context, url string, options DialClientOp
 		inboundSlots: make(chan struct{}, MaxInFlightServerRequests),
 		done:         make(chan struct{}),
 	}
-	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
-		conn, initialized, err := dialInitializedClientConnection(ctx, url, clientName, resumeSessionID, handleNotification, httpClient, headers, options.InitializeTimeout)
+	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error, registryRetryAttempt *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
+		conn, initialized, err := dialInitializedClientConnection(ctx, url, clientName, resumeSessionID, handleNotification, httpClient, headers, options.InitializeTimeout, registryRetryAttempt)
 		return conn, initialized, clientConnectMetadata{}, err
 	}
-	conn, initialized, _, err := client.open(ctx, options.ResumeSessionID, client.handleNotification)
+	conn, initialized, _, err := client.open(ctx, options.ResumeSessionID, client.handleNotification, nil)
 	var retryDeadline time.Time
 	for retry := 0; err != nil && shouldRetryStartupTransport(err); retry++ {
 		var retryAllowed bool
 		if retryDeadline, retryAllowed = waitStartupTransportRetry(ctx, retryDeadline, retry); !retryAllowed {
 			break
 		}
-		conn, initialized, _, err = client.open(ctx, options.ResumeSessionID, client.handleNotification)
+		conn, initialized, _, err = client.open(ctx, options.ResumeSessionID, client.handleNotification, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -596,6 +597,7 @@ func dialInitializedClientConnection(
 	httpClient *http.Client,
 	headers http.Header,
 	initializeTimeout time.Duration,
+	registryRetryAttempt *int,
 ) (clientConnection, *InitializeResponse, error) {
 	dialOptions := &websocket.DialOptions{HTTPClient: httpClient}
 	if len(headers) > 0 {
@@ -617,9 +619,13 @@ func dialInitializedClientConnection(
 		wire = newWebSocketClientConnection(conn)
 	}
 	var initialized *InitializeResponse
+	busyRetryAttempt := registryRetryAttempt
+	if !isRendezvousHarnessURL(serverURL) {
+		busyRetryAttempt = nil
+	}
 	err = withInitializeTimeout(ctx, initializeTimeout, func(initializeCtx context.Context) error {
 		var initializeErr error
-		initialized, initializeErr = initializeClientConnection(initializeCtx, wire, clientName, resumeSessionID, handleNotification)
+		initialized, initializeErr = initializeClientConnectionWithBusyRetry(initializeCtx, wire, clientName, resumeSessionID, handleNotification, busyRetryAttempt)
 		return initializeErr
 	})
 	if err != nil {
@@ -710,8 +716,52 @@ func initializeClientConnection(
 	resumeSessionID string,
 	handleNotification func(string, json.RawMessage) error,
 ) (*InitializeResponse, error) {
-	return initializeClientConnectionAttempt(ctx, conn, clientName, resumeSessionID, handleNotification, false)
+	return initializeClientConnectionAttempt(ctx, conn, clientName, resumeSessionID, handleNotification, 1, false)
 }
+
+// initializeClientConnectionWithBusyRetry reuses an authenticated recovery
+// connection while the old transport is still detaching. Explicit resumes pass
+// a nil retry counter and retain the one-shot behavior.
+func initializeClientConnectionWithBusyRetry(
+	ctx context.Context,
+	conn clientConnection,
+	clientName string,
+	resumeSessionID string,
+	handleNotification func(string, json.RawMessage) error,
+	registryRetryAttempt *int,
+) (*InitializeResponse, error) {
+	requestID := int64(1)
+	waited := false
+	for {
+		initialized, err := initializeClientConnectionAttempt(ctx, conn, clientName, resumeSessionID, handleNotification, requestID, registryRetryAttempt != nil)
+		if err == nil {
+			return initialized, nil
+		}
+		if registryRetryAttempt == nil || strings.TrimSpace(resumeSessionID) == "" || !isSessionAlreadyAttachedError(err) {
+			if waited {
+				return nil, &busyResumeWaitedError{err: err}
+			}
+			return nil, err
+		}
+		delay := registryRecoveryRetryDelay(*registryRetryAttempt)
+		if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
+			return nil, err
+		}
+		(*registryRetryAttempt)++
+		if !sleepWithContext(ctx, delay) {
+			return nil, ctx.Err()
+		}
+		waited = true
+		requestID++
+	}
+}
+
+// busyResumeWaitedError marks a connection failure that followed the busy
+// resume backoff. Recovery must not add a second delay before reconnecting.
+type busyResumeWaitedError struct{ err error }
+
+func (e *busyResumeWaitedError) Error() string { return e.err.Error() }
+func (e *busyResumeWaitedError) Unwrap() error { return e.err }
 
 // initializeClientConnectionAttempt runs the initialize/resume handshake. When
 // keepOpenOnAlreadyAttached is set, a resume the server rejects because the
@@ -723,6 +773,7 @@ func initializeClientConnectionAttempt(
 	clientName string,
 	resumeSessionID string,
 	handleNotification func(string, json.RawMessage) error,
+	requestID int64,
 	keepOpenOnAlreadyAttached bool,
 ) (*InitializeResponse, error) {
 	closeOnError := true
@@ -737,7 +788,7 @@ func initializeClientConnectionAttempt(
 	}
 	requestData, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      int64(1),
+		"id":      requestID,
 		"method":  MethodInitialize,
 		"params":  params,
 	})
@@ -770,7 +821,7 @@ func initializeClientConnectionAttempt(
 			continue
 		}
 		id, ok := clientResponseID(envelope.ID)
-		if !ok || id != 1 {
+		if !ok || id != requestID {
 			continue
 		}
 		var response clientResponse
@@ -2290,6 +2341,14 @@ func (c *Client) Close() error {
 	return err
 }
 
+// RetireConnection permanently retires this client's environment connection.
+// Go exposes the connected client directly rather than Rust's lazy Environment
+// wrapper, so terminal retirement is the same operation as closing the client:
+// no later call may reconnect or publish a replacement transport.
+func (c *Client) RetireConnection() error {
+	return c.Close()
+}
+
 func (c *Client) call(ctx context.Context, method string, params any, target any) error {
 	// Record before local admission so rejected, cancelled, timed-out, and
 	// transport-failed RPCs still count as attempts (Rust #42883).
@@ -2500,8 +2559,9 @@ func (c *Client) recoverConnection(ctx context.Context) error {
 		defer cancel()
 	}
 	var lastErr error
+	registryRetryAttempt := 0
 	for {
-		conn, initialized, metadata, err := opener(recoveryCtx, sessionID, c.handleNotification)
+		conn, initialized, metadata, err := opener(recoveryCtx, sessionID, c.handleNotification, &registryRetryAttempt)
 		if err == nil && initialized.SessionID != sessionID {
 			_ = conn.CloseNow()
 			err = fmt.Errorf("exec-server initialized an unexpected session %s", initialized.SessionID)
@@ -2538,6 +2598,10 @@ func (c *Client) recoverConnection(ctx context.Context) error {
 			return nil
 		}
 		lastErr = err
+		var waited *busyResumeWaitedError
+		if errors.As(err, &waited) {
+			continue
+		}
 		timer := time.NewTimer(clientRecoveryRetry)
 		select {
 		case <-recoveryCtx.Done():

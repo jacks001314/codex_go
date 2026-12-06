@@ -405,6 +405,10 @@ type SettingsUpdateResponse struct{}
 type Settings struct {
 	// normalizedPermissionProfile retains the accepted legacy restrictions for future turns.
 	normalizedPermissionProfile json.RawMessage
+	// permissionContextFingerprint retains the wire-level permission snapshot
+	// so TUI lookups can invalidate work when a named profile is reselected
+	// with different restrictions (Rust #65607).
+	permissionContextFingerprint string
 
 	// DisabledPluginIDs is the saved per-thread selection. It does not yet
 	// filter plugin capabilities (Rust #44905).
@@ -441,6 +445,12 @@ func (s *Settings) MarshalJSON() ([]byte, error) {
 	if s == nil {
 		return []byte("null"), nil
 	}
+	sandboxPolicy := threadSettingsSandboxPolicy(s.SandboxPolicy)
+	if len(s.normalizedPermissionProfile) > 0 {
+		if profile, err := sandbox.ParseRuntimePermissionProfileJSON(string(s.normalizedPermissionProfile)); err == nil && profile != nil && profile.SandboxPolicy != nil {
+			sandboxPolicy = profile.SandboxPolicy
+		}
+	}
 	return json.Marshal(struct {
 		DisabledPluginIDs          []string             `json:"disabledPluginIds"`
 		CWD                        string               `json:"cwd"`
@@ -467,7 +477,7 @@ func (s *Settings) MarshalJSON() ([]byte, error) {
 		ApprovalPolicy:             threadSettingsApprovalPolicy(s.ApprovalPolicy),
 		ApprovalsReviewer:          threadSettingsApprovalsReviewer(s.ApprovalsReviewer),
 		RequestedApprovalsReviewer: threadSettingsApprovalsReviewer(s.RequestedApprovalsReviewer),
-		SandboxPolicy:              threadSettingsSandboxPolicy(s.SandboxPolicy),
+		SandboxPolicy:              sandboxPolicy,
 		ActivePermissionProfile:    threadSettingsActivePermissionProfile(s.ActivePermissionProfile),
 		Model:                      s.Model,
 		ModelProvider:              s.ModelProvider,
@@ -517,6 +527,7 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	settings.ActivePermissionProfile = activeProfile
+	settings.permissionContextFingerprint = settingsPermissionContextFingerprint(decoded.ActivePermissionProfile, decoded.SandboxPolicy)
 	if raw := bytes.TrimSpace(decoded.RequestCountry); len(raw) > 0 && string(raw) != "null" {
 		var country protocol.RequestCountry
 		if err := json.Unmarshal(raw, &country); err != nil {
@@ -526,6 +537,39 @@ func (s *Settings) UnmarshalJSON(data []byte) error {
 	}
 	*s = settings
 	return nil
+}
+
+// PermissionContextFingerprint identifies the permission-bearing portion of a
+// thread/settings snapshot. Rust compares the resolved PermissionProfile; Go
+// retains the equivalent raw wire fragments because its public Settings shape
+// intentionally stores only the normalized profile and sandbox names.
+func (s Settings) PermissionContextFingerprint() string {
+	if s.permissionContextFingerprint != "" {
+		return s.permissionContextFingerprint
+	}
+	if len(s.normalizedPermissionProfile) > 0 {
+		return settingsPermissionContextFingerprint(s.normalizedPermissionProfile, nil)
+	}
+	active := ""
+	if s.ActivePermissionProfile != nil {
+		active = strings.TrimSpace(*s.ActivePermissionProfile)
+	}
+	return active + "\x00" + strings.TrimSpace(s.SandboxPolicy)
+}
+
+func settingsPermissionContextFingerprint(active json.RawMessage, policy json.RawMessage) string {
+	compact := func(raw json.RawMessage) string {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 {
+			return ""
+		}
+		var out bytes.Buffer
+		if err := json.Compact(&out, trimmed); err != nil {
+			return string(trimmed)
+		}
+		return out.String()
+	}
+	return compact(active) + "\x00" + compact(policy)
 }
 
 // requestCountryJSONValue renders an omitted country as nil so the settings

@@ -18,6 +18,15 @@ import (
 	chatwidget "codex_go/tui/chatwidget"
 )
 
+type statusLineGitSummaryMsg struct {
+	cwd           string
+	threadID      string
+	lookupMode    string
+	lookupProfile string
+	lookupContext string
+	summary       chatwidget.StatusLineGitSummary
+}
+
 type statusLineSetupModal struct {
 	items          []bottompane.StatusLineItem
 	selected       map[string]bool
@@ -831,6 +840,7 @@ func (m *Model) statusControlsRuntime() chatwidget.StatusControlsRuntime {
 	// selection before the accepted session settings change, while /status keeps
 	// reading State.Model directly.
 	selectedModel, selectedEffort, staged := m.selectedModelAndEffortForStatus()
+	pullRequestLookup := m.pullRequestLookupForStatus()
 	return chatwidget.StatusControlsRuntime{
 		CWD:                           cwd,
 		ProjectName:                   projectName,
@@ -844,6 +854,9 @@ func (m *Model) statusControlsRuntime() chatwidget.StatusControlsRuntime {
 		ThreadID:                      strings.TrimSpace(m.State.ThreadID),
 		Profile:                       strings.TrimSpace(m.profile),
 		ModelProviderID:               strings.TrimSpace(m.State.Provider),
+		PullRequestLookupMode:         string(pullRequestLookup.Mode),
+		PullRequestLookupProfile:      pullRequestLookup.PermissionProfile,
+		PullRequestLookupContext:      pullRequestLookup.Context,
 		RawOutput:                     m.rawOutput,
 		DaybreakEnabled:               m.daybreakEnabled,
 		SideConversationActive:        m.inSideConversation(),
@@ -1075,8 +1088,73 @@ func (m *Model) refreshStatusControlsCmd() bubbletea.Cmd {
 		cmds = append(cmds, m.ensureThreadUsageForSurfaces(result.Selections))
 		cmds = append(cmds, m.ensureProviderFooterCmd())
 		cmds = append(cmds, m.recheckStatuslineInputCmd())
+		cmds = append(cmds, m.requestStatusLineGitSummaryCmd(result))
 	}
 	return bubbletea.Batch(cmds...)
+}
+
+func (m *Model) requestStatusLineGitSummaryCmd(result chatwidget.StatusSurfaceRefreshResult) bubbletea.Cmd {
+	if m == nil || !result.RequestGitSummary {
+		return nil
+	}
+	reader := m.onReadStatusLineGitSummary
+	cwd := strings.TrimSpace(result.RequestGitSummaryCWD)
+	threadID := strings.TrimSpace(result.RequestGitSummaryThreadID)
+	lookup := codextui.PullRequestLookup{
+		Mode:              codextui.PullRequestLookupMode(strings.TrimSpace(result.RequestGitSummaryLookupMode)),
+		PermissionProfile: strings.TrimSpace(result.RequestGitSummaryLookupProfile),
+		Context:           strings.TrimSpace(result.RequestGitSummaryLookupContext),
+	}
+	return func() bubbletea.Msg {
+		summary := codextui.StatusLineGitSummary{}
+		if reader != nil {
+			if read, err := reader(cwd, lookup); err == nil {
+				summary = read
+			}
+		}
+		return statusLineGitSummaryMsg{
+			cwd:           cwd,
+			threadID:      threadID,
+			lookupMode:    string(lookup.Mode),
+			lookupProfile: lookup.PermissionProfile,
+			lookupContext: lookup.Context,
+			summary:       statusLineGitSummaryFromTUI(summary),
+		}
+	}
+}
+
+func statusLineGitSummaryFromTUI(summary codextui.StatusLineGitSummary) chatwidget.StatusLineGitSummary {
+	converted := chatwidget.StatusLineGitSummary{}
+	if summary.PullRequest != nil {
+		converted.PullRequest = &chatwidget.StatusLinePullRequest{
+			Number: int64(summary.PullRequest.Number),
+			URL:    summary.PullRequest.URL,
+		}
+	}
+	if summary.BranchChangeStats != nil {
+		converted.BranchChangeStats = &chatwidget.GitBranchDiffStats{
+			Additions: int64(summary.BranchChangeStats.Additions),
+			Deletions: int64(summary.BranchChangeStats.Deletions),
+		}
+	}
+	return converted
+}
+
+func (m *Model) applyStatusLineGitSummary(message statusLineGitSummaryMsg) bubbletea.Cmd {
+	if m == nil || m.statusControls == nil {
+		return nil
+	}
+	if !m.statusControls.SetStatusLineGitSummaryForContext(
+		message.cwd,
+		message.threadID,
+		message.lookupMode,
+		message.lookupProfile,
+		message.lookupContext,
+		message.summary,
+	) {
+		return nil
+	}
+	return m.refreshStatusControlsCmd()
 }
 
 // terminalTitleStatusCmd updates the animated terminal-title pieces. Rust

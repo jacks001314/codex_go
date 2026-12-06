@@ -1,6 +1,11 @@
 package tea
 
-import "strings"
+import (
+	"strings"
+
+	codextui "codex_go/tui"
+	"codex_go/tui/chatwidget"
+)
 
 // Rust parity: codex-rs/tui/src/chatwidget/slash_dispatch.rs
 // diff_permission_profile (#63400).
@@ -30,6 +35,28 @@ func (m *Model) diffPermissionProfileID() string {
 		return ""
 	}
 	return profileID
+}
+
+// pullRequestLookupForStatus selects the same command boundary as /diff, but
+// legacy Full Access is also an explicit profile for gh. The app-server runner
+// performs the final managed application-network check before launching gh.
+func (m *Model) pullRequestLookupForStatus() codextui.PullRequestLookup {
+	if m == nil || m.State == nil {
+		return codextui.SkipPullRequestLookup()
+	}
+	if profile := m.diffPermissionProfileID(); profile != "" {
+		lookup := codextui.ProfilePullRequestLookup(profile)
+		lookup.Context = m.pullRequestPermissionContext
+		return lookup
+	}
+	if m.localDaemonSession && m.diffPermissionProfileAllowed && !m.readOnlyThread && !m.archivedThread &&
+		strings.TrimSpace(m.pendingServerProfile) == "" && m.diffWorkspaceIsSingleRoot() &&
+		normalizePermissionProfileID(m.State.Sandbox) == chatwidget.DangerFullAccessProfile {
+		lookup := codextui.ProfilePullRequestLookup(chatwidget.DangerFullAccessProfile)
+		lookup.Context = m.pullRequestPermissionContext
+		return lookup
+	}
+	return codextui.DaemonDefaultPullRequestLookup()
 }
 
 // diffWorkspaceIsSingleRoot reports whether the session's server-resolved

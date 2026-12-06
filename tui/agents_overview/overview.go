@@ -273,6 +273,9 @@ func (g Group) Dot() string {
 // Row is one root thread shown by the dashboard.
 type Row struct {
 	ThreadID string
+	// Archived marks a history-search result that must be restored before it
+	// can be opened (Rust #65659).
+	Archived bool
 	Name     string
 	Preview  string
 	CWD      string

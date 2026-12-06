@@ -1695,6 +1695,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	}
 	defer localBackend.Close()
 	var threadID string
+	var unusedStartupThreadID string
 	if forkedSession != nil {
 		threadID = strings.TrimSpace(string(forkedSession.ID))
 		if threadID == "" {
@@ -1707,6 +1708,9 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		threadID, startErr = interactiveStartLocalTUIThread(root, state, store)
 		if startErr != nil {
 			return startErr
+		}
+		if worktreeStartup == nil {
+			unusedStartupThreadID = threadID
 		}
 	}
 	state.SetThreadID(threadID)
@@ -1842,6 +1846,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		TerminalSizeExporter:         tuiTelemetry.exporter,
 		TerminalSizeAnalyticsEnabled: tuiTelemetry.analyticsEnabled,
 		StatuslineMetrics:            tuiTelemetry.statuslineMetrics,
+		OnReadStatusLineGitSummary:   interactiveLocalStatusLineGitSummaryReader(),
 		// The embedded session is neither the local daemon nor an explicit
 		// remote, but /daemon still manages the local background server with
 		// this CLI (Rust App::open_daemon_menu with AppServerTarget::Embedded).
@@ -2054,6 +2059,8 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		OnGoalContinuation:      interactiveLocalGoalContinuationCommand(ctx, root, runner, state, approvalBroker, elicitationBroker, userInputBroker, interrupts),
 		OnReadAgents:            readAgents,
 		OnSwitchAgent:           switchAgent,
+		StartupThreadID:         unusedStartupThreadID,
+		OnReleaseStartupThread:  interactiveLocalReleaseStartupThreadHandler(localBackend),
 		AgentsOverviewEmbedded:  true,
 		// Rust #58238/#58239: the embedded command center lists and manages
 		// this process's sessions; side conversations follow their task's

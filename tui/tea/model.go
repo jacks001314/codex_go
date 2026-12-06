@@ -430,6 +430,12 @@ type GoalClearerFunc func(threadID string) (bool, error)
 // able to start one itself (Rust starts the thread during startup).
 type EnsureThreadFunc func() bubbletea.Cmd
 
+// StartupThreadReleaseFunc releases an untouched launch thread after the TUI
+// successfully switches to another task (Rust #65665).
+type StartupThreadReleaseFunc func(threadID string) error
+
+type StatusLineGitSummaryReaderFunc func(cwd string, lookup codextui.PullRequestLookup) (codextui.StatusLineGitSummary, error)
+
 // GoalEditTextFunc resolves the text shown in the /goal edit prompt from the
 // stored objective, loading materialized goal objective files when the stored
 // objective is a managed file reference (mirrors Rust objective_text_for_edit).
@@ -1724,7 +1730,10 @@ type Options struct {
 	// command/exec boundary cannot replay (Rust #63400 diff_permission_profile).
 	DiffPermissionProfileAllowed bool
 	OnReadGitDiff                GitDiffReaderFunc
-	OnStopBackgroundTerminals    StopBackgroundTerminalsFunc
+	// OnReadStatusLineGitSummary resolves branch stats and optional PR metadata
+	// through the workspace command boundary (Rust #65607).
+	OnReadStatusLineGitSummary StatusLineGitSummaryReaderFunc
+	OnStopBackgroundTerminals  StopBackgroundTerminalsFunc
 	// OnListBackgroundTerminals reads the displayed thread's live background
 	// terminals after history replay (Rust #59319 RestoreBackgroundTerminals).
 	OnListBackgroundTerminals ListBackgroundTerminalsFunc
@@ -1841,7 +1850,12 @@ type Options struct {
 	// OnEnsureThread starts the session thread for a command that needs a
 	// thread id before the first turn (see EnsureThreadFunc). Nil leaves the
 	// command waiting for the thread that its own submission starts.
-	OnEnsureThread            EnsureThreadFunc
+	OnEnsureThread EnsureThreadFunc
+	// StartupThreadID identifies an eagerly-created launch thread that is safe
+	// to unload if the user immediately opens another task. A remote lazy
+	// startup leaves this empty and records its first thread.started event.
+	StartupThreadID           string
+	OnReleaseStartupThread    StartupThreadReleaseFunc
 	OnGoalEditText            GoalEditTextFunc
 	OnGoalDraftMaterialize    GoalDraftMaterializeFunc
 	OnGoalContinuation        GoalContinuationFunc
@@ -3063,8 +3077,12 @@ type Model struct {
 	// (subagent) threads so switching to them can replay in-progress activity
 	// instead of showing an empty transcript (Rust parity: ThreadEventStore).
 	backgroundThreadEvents map[string][]protocol.ThreadEvent
-	clipboardWrite         func(text string) error
-	clipboardWriteRich     func(html string, text string) error
+	// backgroundThreadMessages parks the visible prefix of a running thread
+	// while another thread is selected. Returning before persistence catches up
+	// restores it before replaying backgroundThreadEvents (Rust #65646).
+	backgroundThreadMessages map[string][]codextui.Message
+	clipboardWrite           func(text string) error
+	clipboardWriteRich       func(html string, text string) error
 	// rightClickPaste implements the fullscreen right-click fallback (#48118): a
 	// right-button press reads the clipboard off the update loop and the text is
 	// delivered at the next render while the same thread/draft/cursor stays
@@ -3185,6 +3203,7 @@ type Model struct {
 	notificationCondition              codextui.NotificationCondition
 	onReadGitDiff                      GitDiffReaderFunc
 	diffPermissionProfileAllowed       bool
+	onReadStatusLineGitSummary         StatusLineGitSummaryReaderFunc
 	onStopBackgroundTerminals          StopBackgroundTerminalsFunc
 	onListBackgroundTerminals          ListBackgroundTerminalsFunc
 	pendingTerminalRestore             *terminalRestoreState
@@ -3195,6 +3214,9 @@ type Model struct {
 	onSetGoal                          GoalSetterFunc
 	onClearGoal                        GoalClearerFunc
 	onEnsureThread                     EnsureThreadFunc
+	unusedStartupThreadID              string
+	unusedStartupThreadReleased        bool
+	onReleaseStartupThread             StartupThreadReleaseFunc
 	onGoalEditText                     GoalEditTextFunc
 	onGoalDraftMaterialize             GoalDraftMaterializeFunc
 	onGoalContinuation                 GoalContinuationFunc
@@ -3538,6 +3560,7 @@ type Model struct {
 	rateLimitSnapshots           map[string]chatwidget.RateLimitSnapshot
 	approvalsReviewer            chatwidget.ApprovalsReviewer
 	permissionRequirements       chatwidget.PermissionRequirements
+	pullRequestPermissionContext string
 	permissionItems              []chatwidget.PermissionMenuItem
 	pendingPermissionItem        *chatwidget.PermissionMenuItem
 	pendingPermissionSessionOnly bool
@@ -4093,6 +4116,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onSwitchAgent:                      options.OnSwitchAgent,
 		onReconnectThreadApprovals:         options.OnReconnectThreadApprovals,
 		backgroundThreadEvents:             map[string][]protocol.ThreadEvent{},
+		backgroundThreadMessages:           map[string][]codextui.Message{},
 		sideConversations:                  map[string]*activeSideConversation{},
 		threadGoals:                        map[string]*appserver.Goal{},
 		sidebarTabs:                        map[string][]*activeSideConversation{},
@@ -4144,6 +4168,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		notificationCondition:              notificationConditionOrDefault(options.NotificationCondition),
 		onReadGitDiff:                      options.OnReadGitDiff,
 		diffPermissionProfileAllowed:       options.DiffPermissionProfileAllowed,
+		onReadStatusLineGitSummary:         options.OnReadStatusLineGitSummary,
 		onStopBackgroundTerminals:          options.OnStopBackgroundTerminals,
 		onListBackgroundTerminals:          options.OnListBackgroundTerminals,
 		onReadDebugConfig:                  options.OnReadDebugConfig,
@@ -4151,6 +4176,8 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onSetGoal:                          options.OnSetGoal,
 		onClearGoal:                        options.OnClearGoal,
 		onEnsureThread:                     options.OnEnsureThread,
+		unusedStartupThreadID:              strings.TrimSpace(options.StartupThreadID),
+		onReleaseStartupThread:             options.OnReleaseStartupThread,
 		onGoalEditText:                     options.OnGoalEditText,
 		onGoalDraftMaterialize:             options.OnGoalDraftMaterialize,
 		onGoalContinuation:                 options.OnGoalContinuation,
@@ -5121,6 +5148,8 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, m.applyTerminalInteraction(msg)
 	case ThreadScopedSettingsUpdatedMsg:
 		return m, m.applyThreadScopedSettingsUpdated(msg)
+	case statusLineGitSummaryMsg:
+		return m, m.applyStatusLineGitSummary(msg)
 	case VoiceNotificationMsg:
 		cmd := m.handleVoiceNotification(msg.Notification)
 		// Keep exactly one reader outstanding while the session is live.
@@ -9864,6 +9893,9 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 	}
 	switch event.Type {
 	case "thread.started":
+		if m.State != nil && m.State.StartupThreadPending && strings.TrimSpace(m.unusedStartupThreadID) == "" {
+			m.unusedStartupThreadID = strings.TrimSpace(event.ThreadID)
+		}
 		if current := strings.TrimSpace(m.State.ThreadID); current != "" && current != strings.TrimSpace(event.ThreadID) {
 			// Rust #43994: drop the previous thread's transcript state before
 			// the replacement thread's history can be repopulated.
@@ -9884,6 +9916,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 			cmd = bubbletea.Batch(cmd, m.prepareGoalSet(objective))
 		}
 	case "turn.started":
+		m.markUnusedStartupUsed(firstNonEmpty(event.ThreadID, m.currentThreadID()))
 		m.pendingApprovalDecisions = nil
 		// Rust sidebar_agent_status::observe marks the acting thread Running; the
 		// app server's turn notifications omit the thread id, so the displayed

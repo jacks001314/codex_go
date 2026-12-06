@@ -1261,6 +1261,9 @@ func (m *Model) applyThreadScopedEvent(msg ThreadScopedEventMsg) bubbletea.Cmd {
 	if threadID == "" {
 		return nil
 	}
+	if msg.Event.Type != "thread.started" && msg.Event.Type != "thread.token_usage.updated" {
+		m.markUnusedStartupUsed(threadID)
+	}
 	// Rust #42451 acknowledges a matching receipt for an inactive thread before
 	// routing (or discarding) its notifications.
 	m.acknowledgePendingSteerForThread(threadID, msg.Event)

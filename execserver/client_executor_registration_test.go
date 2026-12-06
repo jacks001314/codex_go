@@ -17,7 +17,7 @@ func TestClientRecoveryRenewsExecutorRegistrationLikeRust(t *testing.T) {
 	client.sessionID = "session-1"
 	client.executorRegistrationID = "registration-1"
 	client.executorPublicKey = &executorKey
-	client.open = func(_ context.Context, sessionID string, _ func(string, json.RawMessage) error) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
+	client.open = func(_ context.Context, sessionID string, _ func(string, json.RawMessage) error, _ *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
 		return replacement, &InitializeResponse{SessionID: sessionID}, clientConnectMetadata{
 			executorRegistrationID: "registration-2",
 			executorPublicKey:      &executorKey,
@@ -46,7 +46,7 @@ func TestClientRecoveryRejectsChangedExecutorNoiseKeyLikeRust(t *testing.T) {
 	client.sessionID = "session-1"
 	client.executorRegistrationID = "registration-1"
 	client.executorPublicKey = &originalKey
-	client.open = func(_ context.Context, sessionID string, _ func(string, json.RawMessage) error) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
+	client.open = func(_ context.Context, sessionID string, _ func(string, json.RawMessage) error, _ *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
 		return rejected, &InitializeResponse{SessionID: sessionID}, clientConnectMetadata{
 			executorRegistrationID: "registration-2",
 			executorPublicKey:      &changedKey,

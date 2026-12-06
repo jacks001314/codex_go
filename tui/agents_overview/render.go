@@ -173,6 +173,9 @@ func (v *View) statusLabelForRow(row *Row) string {
 	if v != nil && row != nil && v.openingThread != "" && row.ThreadID == v.openingThread {
 		return "Opening…"
 	}
+	if row != nil && row.Archived {
+		return "Archived"
+	}
 	return row.Group.StatusLabelForRow(row)
 }
 

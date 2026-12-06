@@ -684,6 +684,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		StatuslineMetrics:            tuiTelemetry.statuslineMetrics,
 		LocalDaemonSession:           interactiveRemoteEndpointIsLocal(endpoint),
 		OnReadGitDiff:                remoteTUIDiffReader(ctx, endpoint),
+		OnReadStatusLineGitSummary:   interactiveRemoteStatusLineGitSummaryReader(ctx, endpoint),
 		DiffPermissionProfileAllowed: !hasExplicitRemotePermissionOverride(root),
 		LocalSession:                 interactiveRemoteEndpointIsLocal(endpoint),
 		DaemonCLIExecutable:          daemonCLIExecutable,
@@ -795,6 +796,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnSwitchAgent: func(threadID string) (codextea.AgentThreadSwitchResponse, error) {
 			return interactiveRemoteSwitchAgentThread(ctx, endpoint, root, threadID)
 		},
+		OnReleaseStartupThread: interactiveRemoteReleaseStartupThreadHandler(ctx, endpoint),
 		// Rust #58720: after a transport failure the server replays the
 		// approvals it still holds once the waiting threads are resumed, which
 		// rebuilds the TUI's background approval queue.
