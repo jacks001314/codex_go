@@ -2,12 +2,13 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**153 complete / 17 pending / 1 partial / 57 not-applicable / 2 equivalent**
+> 账本口径：**153 complete / 15 pending / 1 partial / 59 not-applicable / 2 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
 > `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴、`#65316` 清单显式 hooks、`#65313` 评审输入截断上报、
 > `#65312` 评审用量按 attempt 增量、`#65325` 根 handoff 复核改判 equivalent、`#65276` 失败报告关联 review/response ID、
-> `#65262` 判 not-applicable、`#65328` 重试间保留挂接 reviewer 会话）：账本 153 complete / 17 pending），
+> `#65262` 判 not-applicable、`#65328` 重试间保留挂接 reviewer 会话、`#65244`/`#65318` 判 not-applicable（无异步评分器））：
+> 账本 153 complete / 15 pending），
 > 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐），
 > 以及 `retarget_3ce8141ab3_draft.json` 的 1 条 `resolved_locally`（计入上面的 complete）。
 > 计数口径与 JSON 的关系：complete = documented_complete + resolved_locally，其余逐个状态对齐。
@@ -27,11 +28,11 @@
 
 | 提交 | 缺口 |
 | --- | --- |
-| `76d282ae` #65244 | soft reset 使用上报的 token 用量 |
+| ~~`76d282ae` #65244~~ | soft reset 使用上报的 token 用量 —— **判 not-applicable**（Go 无异步评分器，见 `plan_2026_12_07_guardian_async_scorer_gap.md`） |
 | `a5d572b6` #65312 | 在请求轮上记录 Guardian token 用量 |
 | ~~`1396b2e0` #65276~~ | 失败报告与 review/response ID 关联 —— **已落地**（`appserver/guardian_feedback.go`、`appserver/guardian_reviewer.go` 的 `selectResponse`），见 `plan_2026_12_07_guardian_feedback_ids.md` |
 | ~~`55c21d76` #65313~~ | 评审报告记录输入截断 —— **已落地**（`telemetry/metric_names.go`、`appserver/guardian_review_metrics.go`、`appserver/guardian_reviewer.go`、`state/guardian_elastic_prompt.go`），见 `plan_2026_12_06_guardian_review_truncation.md` |
-| `1bca83f8` #65318 | 大体积 fresh review 后复用 v2 异步历史 |
+| ~~`1bca83f8` #65318~~ | 大体积 fresh review 后复用 v2 异步历史 —— **判 not-applicable**（同上） |
 | ~~`ea5f6b30` #65325~~ | Guardian 上下文识别宿主选定的 MCP handoff —— **复核为 equivalent**（`appserver/guardian_root_handoff.go`、`guardian_root_context.go`），本轮补 namespace 门控，见 `plan_2026_12_07_guardian_root_handoff.md` |
 | ~~`55929580` #65328~~ | 重试间保留已挂接的 reviewer 会话 —— **已落地**（`appserver/guardian_reviewer.go` 的 `guardianReviewClassifiedNonRetryableError` + `discardReviewHistory`），见 `plan_2026_12_07_guardian_retry_session.md` |
 | `d3743691` #65351 | 超大 inbox post 以截断证据投递 |
@@ -202,11 +203,11 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `283fca1c` #65188 | 网关 OAuth 配置扩展 | 仍缺 | 同上 |
 | `d62166e0` #65200 | client ID 必填 | 仍缺（依赖 `#65188`） | 无 client-ID 通道；discovery 只在 oauth 缺失时进入，见 §1.1 |
 | `07753325` #65212 | OAuth SSH 隧道 WS 回退 | 仍缺 | 无回退路径 |
-| `76d282ae` #65244 | soft reset 用上报用量 | 仍缺 | 无 `softReset` |
+| `76d282ae` #65244 | soft reset 用上报用量 | **N/A（2026-12-07 判定）** | 改动全在 `ext/guardian-v2/src/async_scorer/`，Go 无该模块 |
 | `a5d572b6` #65312 | Guardian 用量记在请求轮 | **已落地（2026-12-06 补做）** | 会话累计用量 + 逐字段增量上报，失败 attempt 与重试均按快照 `record_verdict_usage` 口径，见 `plan_2026_12_06_guardian_review_usage_delta.md` |
 | `1396b2e0` #65276 | 失败报告关联 ID | 相邻待复核 | `appserver/guardian_reviewer.go` 有重试指标，无失败报告关联 |
 | `55c21d76` #65313 | 评审报告记输入截断 | **已落地（2026-12-06 补做）** | 聚合已算出的截断观测并发射 `codex.guardian.review.truncation{,.bytes}`，见 `plan_2026_12_06_guardian_review_truncation.md` |
-| `1bca83f8` #65318 | v2 异步历史复用 | 仍缺 | 无对应符号 |
+| `1bca83f8` #65318 | v2 异步历史复用 | **N/A（2026-12-07 判定）** | 同上；`is_omitted_transcript_entry` 的唯一消费者也在异步评分器 |
 | `ea5f6b30` #65325 | MCP handoff 识别 | **equivalent（2026-12-07 复核）** | 直接/嵌套 handoff 扫描、worker 祖先匹配、3 条窗口选择均已存在；本轮补 Rust 的 namespace 门控 |
 | `55929580` #65328 | reviewer 会话跨重试保留 | **已落地（2026-12-07）** | 可重试失败（含预算耗尽）保留会话，带分类的不可重试失败丢弃；未分类失败按 #54264 保留，见 `plan_2026_12_07_guardian_retry_session.md` |
 | `f85a6e05` #65316 | 插件清单显式 hooks | **已落地（2026-12-06 补做）** | 清单 `hooks` 解析 + 多源/内联投递，`plugin/manifest.go`、`appserver/hooks_discovery.go` |
@@ -255,11 +256,11 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `283fca1c` #65188 | Extend OAuth configuration for managed gateways | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `d62166e0` #65200 | Require a client ID for config server OAuth discovery | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `07753325` #65212 | Add WebSocket fallback for OAuth SSH tunnels | pending | `update/plan_2026_12_03_ec746e0366.md` |
-| `76d282ae` #65244 | Use reported token usage for Guardian v2 soft resets | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `76d282ae` #65244 | Use reported token usage for Guardian v2 soft resets | not-applicable | `plan_2026_12_07_guardian_async_scorer_gap.md` |
 | `a5d572b6` #65312 | Record Guardian token usage on the requesting turn | complete | `plan_2026_12_06_guardian_review_usage_delta.md` |
-| `1396b2e0` #65276 | Correlate Guardian failure reports with review and response IDs | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1396b2e0` #65276 | Correlate Guardian failure reports with review and response IDs | complete | `plan_2026_12_07_guardian_feedback_ids.md` |
 | `55c21d76` #65313 | Record input truncation in Guardian review reports | complete | `plan_2026_12_06_guardian_review_truncation.md` |
-| `1bca83f8` #65318 | Reuse Guardian v2 async history after large fresh reviews | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1bca83f8` #65318 | Reuse Guardian v2 async history after large fresh reviews | not-applicable | `plan_2026_12_07_guardian_async_scorer_gap.md` |
 | `ea5f6b30` #65325 | Recognize host-selected MCP handoffs in Guardian context | equivalent | `plan_2026_12_07_guardian_root_handoff.md` |
 | `55929580` #65328 | Preserve attached Guardian reviewer sessions across retries | complete | `plan_2026_12_07_guardian_retry_session.md` |
 | `d3743691` #65351 | Deliver oversized Guardian inbox posts as truncated evidence | complete | `update/plan_2026_12_03_ec746e0366.md` |

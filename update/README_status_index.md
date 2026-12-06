@@ -74,6 +74,7 @@
 | `plan_2026_12_07_guardian_feedback_ids.md` | 2026-12-07 #65276：失败评审报告带上 `review_id`/`reviewer_request_id`/`reviewer_response_id`（未知写 null），`decision` 与 provider ID 恒来自同一条被选中的响应，重试失败回退保留原否决的 ID；含三处反向验证与残余（`target_item_id`、异步评分器缺口） |
 | `plan_2026_12_07_frozen_clock_tests.md` | 2026-12-07 #65262：判 not-applicable——Go 的 router 级用例本就 `SetClock`/`SetTimeProvider`，带日期的期望值全来自注入瞬间，剥日期再逐字节比对的写法见 `withoutDateAndTimezoneLines`；含佐证边界（读码而非运行期）与后续检查点 |
 | `plan_2026_12_07_guardian_retry_session.md` | 2026-12-07 #65328：可重试失败（含重试预算耗尽）保留挂接 reviewer 会话、带分类的不可重试失败丢弃；未分类失败按 #54264 保留并记录偏离依据；含三处反向验证（含 #54264 红行）与残余 |
+| `plan_2026_12_07_guardian_async_scorer_gap.md` | 2026-12-07 #65244/#65318：判 not-applicable——两处改动都在 `ext/guardian-v2/src/async_scorer`，Go 无该模块（`guardian_reviewer.go:2764` 已明记，另有结构性探针）；`async_classifier_conversation_token_limit` 在 Go 只是 legacy 键；含重判检查点 |
 | `plan_2026_11_08_partial_closeout.md` | 2026-11-08 partial 收口改动集（**文件中计数已过期**，见第 4 节） |
 | `partial_contract_verdicts_2026_11_08.json` | 逐条 partial 的判定与红行原文（`source` 计数已于 2026-11-08 同步到 136 / 2；判定与红行仍是写作当天原文） |
 | `partial_contract_mutation_evidence_2026_11_08.json` | 变异证据：把实现改回旧行为后的红行（同上，`source` 已同步） |

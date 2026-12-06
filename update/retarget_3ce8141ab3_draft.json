@@ -7,8 +7,8 @@
     "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
     "windowCommits": 500,
     "documentedComplete": 152,
-    "documentedNotApplicable": 57,
-    "documentedPending": 17,
+    "documentedNotApplicable": 59,
+    "documentedPending": 15,
     "documentedPartial": 1,
     "documentedOther": 0,
     "mentionedOnly": 209,
@@ -2809,10 +2809,10 @@
       "order": 310,
       "sha": "76d282ae2ee10d1f8bd297eb29ffb2a3809dd3b8",
       "subject": "Use reported token usage for Guardian v2 soft resets (#65244)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`agentboard`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no Guardian v2 async scorer)",
+      "goTarget": "none: no Guardian v2 async scorer in Go (the `Go has no async scorer` comment in appserver/guardian_reviewer.go)",
+      "source": "plan_2026_12_07_guardian_async_scorer_gap.md"
     },
     {
       "order": 311,
@@ -2926,10 +2926,10 @@
       "order": 323,
       "sha": "1bca83f82054a20192e75039a92f8f30ef244822",
       "subject": "Reuse Guardian v2 async history after large fresh reviews (#65318)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`agentboard`, `features`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no Guardian v2 async scorer)",
+      "goTarget": "none: no Guardian v2 async scorer in Go (the `Go has no async scorer` comment in appserver/guardian_reviewer.go)",
+      "source": "plan_2026_12_07_guardian_async_scorer_gap.md"
     },
     {
       "order": 324,
