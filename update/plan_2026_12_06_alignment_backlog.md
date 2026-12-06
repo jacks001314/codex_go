@@ -2,7 +2,7 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**152 complete / 19 pending / 1 partial / 56 not-applicable / 2 equivalent**
+> 账本口径：**152 complete / 18 pending / 1 partial / 57 not-applicable / 2 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
 > `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴、`#65316` 清单显式 hooks、`#65313` 评审输入截断上报、
@@ -89,7 +89,7 @@
 
 | 提交 | 缺口 |
 | --- | --- |
-| `1df7f6d4` #65262 | 权限与技能历史测试冻结时钟（消除 flake） |
+| ~~`1df7f6d4` #65262~~ | 权限与技能历史测试冻结时钟 —— **判 not-applicable**（Go 用例均注入时钟，见 `plan_2026_12_07_frozen_clock_tests.md`） |
 
 ## 2. 结构性残差（不是「一条提交」，是子系统级缺口）
 
@@ -183,7 +183,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `411e0f62` #65352 | 按序列化 JSON 体积裁剪证据 | **已落地** | 同上 + `guardian_evidence_fit_test.go` |
 | `21e643d3` #65173 | 移除 `cloud`/`apply` 命令 | **已落地** | `cli/cli.go` `retiredRootCommands` |
 | `9f33c83c` #65156 | 复用 overlay 交互判定 | **低优先/疑似 N/A** | Go 无第二处重复判定（`rg overlayInteractive` 无命中） |
-| `1df7f6d4` #65262 | 测试冻结时钟 | **低优先** | Go 侧 `time.Now()` 仅作入参/轮询截止，无墙钟断言 |
+| `1df7f6d4` #65262 | 测试冻结时钟 | **N/A（2026-12-07 判定）** | Go 的 router 级用例走 `SetClock`/`SetTimeProvider`，`<current_date>` 期望值全来自注入值；Rust 被改的两个套件在 Go 无宿主用例 |
 | `18059127` #65216 | 对话区最大宽度 | **已落地（2026-12-06 补做）** | `tui/tea/conversation_width.go`、`app/tui_conversation_width.go` |
 | `0d17a472` #65176 | Unicode 键位 | 仍缺 | 仅 `#65162` 的 base_layout，无键位 Unicode 解析 |
 | `779a54fd` #65367 | Windows bracketed paste | **已落地（运行时等价）** | bubbletea v2 默认开 paste（仅有 `DisableBracketedPasteMode`），`tty_windows.go` 设 `ENABLE_VIRTUAL_TERMINAL_INPUT` 与输出 VT 处理 |
@@ -287,7 +287,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `21e643d3` #65173 | Remove the `codex cloud` and `codex apply` commands | complete | `plan_2026_12_06_alignment_backlog.md` |
 | `7aa5d4ea` #65357 | Deprecate `--config` and limit it to legacy keys | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `c3bef1e9` #65406 | Support `--oss` with the shared background server | pending | `update/plan_2026_12_03_ec746e0366.md` |
-| `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | not-applicable | `plan_2026_12_07_frozen_clock_tests.md` |
 
 **本节计数**：complete 16、pending 23（合计 39 条登记项）。
 

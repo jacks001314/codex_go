@@ -72,6 +72,7 @@
 | `plan_2026_12_06_guardian_review_usage_delta.md` | 2026-12-06 #65312：评审用量改为会话累计的按 attempt 增量（逐字段 max(0)、丢 rollout units），失败 attempt 与重试都上报；含反向验证（短路/改成累计各红一次） |
 | `plan_2026_12_07_guardian_root_handoff.md` | 2026-12-07 #65325：复核为 equivalent（直接/嵌套 handoff、worker 祖先匹配、3 条窗口选择已在），补 Rust 的 namespace 门控；含反向验证 |
 | `plan_2026_12_07_guardian_feedback_ids.md` | 2026-12-07 #65276：失败评审报告带上 `review_id`/`reviewer_request_id`/`reviewer_response_id`（未知写 null），`decision` 与 provider ID 恒来自同一条被选中的响应，重试失败回退保留原否决的 ID；含三处反向验证与残余（`target_item_id`、异步评分器缺口） |
+| `plan_2026_12_07_frozen_clock_tests.md` | 2026-12-07 #65262：判 not-applicable——Go 的 router 级用例本就 `SetClock`/`SetTimeProvider`，带日期的期望值全来自注入瞬间，剥日期再逐字节比对的写法见 `withoutDateAndTimezoneLines`；含佐证边界（读码而非运行期）与后续检查点 |
 | `plan_2026_11_08_partial_closeout.md` | 2026-11-08 partial 收口改动集（**文件中计数已过期**，见第 4 节） |
 | `partial_contract_verdicts_2026_11_08.json` | 逐条 partial 的判定与红行原文（`source` 计数已于 2026-11-08 同步到 136 / 2；判定与红行仍是写作当天原文） |
 | `partial_contract_mutation_evidence_2026_11_08.json` | 变异证据：把实现改回旧行为后的红行（同上，`source` 已同步） |

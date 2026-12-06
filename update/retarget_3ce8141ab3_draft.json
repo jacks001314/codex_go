@@ -7,8 +7,8 @@
     "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
     "windowCommits": 500,
     "documentedComplete": 151,
-    "documentedNotApplicable": 56,
-    "documentedPending": 19,
+    "documentedNotApplicable": 57,
+    "documentedPending": 18,
     "documentedPartial": 1,
     "documentedOther": 0,
     "mentionedOnly": 209,
@@ -2827,10 +2827,10 @@
       "order": 312,
       "sha": "1df7f6d42bbd503a21da85e3af91d60e497921d3",
       "subject": "Freeze the clock in permission and skill history tests (#65262)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "test-only hygiene",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Go tests already inject the clock)",
+      "goTarget": "none: Go router-level tests use Router.SetClock/SetTimeProvider, and the two Rust suites have no host-level counterpart",
+      "source": "plan_2026_12_07_frozen_clock_tests.md"
     },
     {
       "order": 313,
