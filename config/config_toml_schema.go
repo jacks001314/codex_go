@@ -36,6 +36,8 @@ const (
 	configKindU32
 	configKindU64
 	configKindI32
+	// configKindU16 is a `u16`; a literal above 65535 is `invalid value`.
+	configKindU16
 	// configKindNonZeroUsize and configKindNonZeroU64 are NonZeroUsize and
 	// NonZeroU64, which reject zero as `invalid value`.
 	configKindNonZeroUsize
@@ -94,6 +96,13 @@ type configFieldKind struct {
 	// nonzeroU16 lets an untagged enum accept 1..=65535 and sequences of it,
 	// the shape of MicrophoneChannels.
 	nonzeroU16 bool
+	// minimum rejects an integer below minimumValue and prints
+	// minimumMessage instead of serde's generic range wording. It mirrors a
+	// field-level deserialize_with validator such as
+	// `tui.max_conversation_width` (Rust #65216).
+	minimum        bool
+	minimumValue   int64
+	minimumMessage string
 	// pathName overrides the last segment of the field's reported path, the way
 	// a `#[serde(alias)]` still reports the canonical field name.
 	pathName string
@@ -219,6 +228,7 @@ var configTuiFields = map[string]configFieldKind{
 	"collapse_turn_details":           {kind: configKindBool},
 	"mouse_scroll_speed":              {kind: configKindFloat, expected: "f64"},
 	"sidebar_width_percent":           {kind: configKindInteger, expected: "u8"},
+	"max_conversation_width":          {kind: configKindU16, expected: "u16", minimum: true, minimumValue: 20, minimumMessage: "tui.max_conversation_width must be at least 20 columns"},
 	"copy_on_select":                  {kind: configKindEnum, variants: []string{"auto", "always", "never"}},
 	"copy_on_select_clear_selection":  {kind: configKindBool},
 	"right_click_paste":               {kind: configKindEnum, variants: []string{"auto", "on", "off"}},

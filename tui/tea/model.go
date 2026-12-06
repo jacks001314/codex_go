@@ -54,6 +54,7 @@ import (
 	streamingpkg "codex_go/tui/streaming"
 	"codex_go/tui/styles"
 	"codex_go/tui/transcript_image"
+	tuiterm "codex_go/tui/tui"
 	"codex_go/utils"
 	"codex_go/voicehost"
 	"codex_go/worktree"
@@ -187,8 +188,8 @@ func probeTerminalColorsForTUI(input io.Reader, output io.Writer) io.Reader {
 	if !terminalStartupProbeConsumed.CompareAndSwap(false, true) {
 		return input
 	}
-	_, leftover, _ := codextui.ProbeTerminalStartup(codextui.DefaultTerminalProbeTimeout)
-	return newReplayInputReader(leftover, input)
+	result := codextui.ProbeTerminalStartupWithReplies(codextui.DefaultTerminalProbeTimeout)
+	return newReplayInputReaderWithReplies(result.Leftover, input, result)
 }
 
 type SubmitRequestFunc func(request SubmitRequest) bubbletea.Cmd
@@ -543,6 +544,12 @@ type SettingsWriteResult struct {
 	// ResumeCWD is the configured `tui.resume_cwd` mode (`ask`, `current`,
 	// `session`). Nil preserves the current value.
 	ResumeCWD *string
+	// MaxConversationWidth is the configured `tui.max_conversation_width`
+	// cap in terminal columns (Rust #65216).
+	MaxConversationWidth int
+	// MaxConversationWidthSet distinguishes an explicit unset (0 columns)
+	// from a settings record that never resolved the preference.
+	MaxConversationWidthSet bool
 	// RemoteCWDOverride is the explicit `--cd` value for a remote workspace.
 	// Rust treats it as the only usable "current" directory there; when it is
 	// empty, Current directory is unavailable for remote resumes.
@@ -1829,6 +1836,10 @@ type Options struct {
 	// SidebarWidthPercent is the saved `tui.sidebar_width_percent` value for
 	// the side-by-side conversation layout (Rust #59595); 0 uses the default.
 	SidebarWidthPercent int
+	// MaxConversationWidth is the saved `tui.max_conversation_width` value
+	// (Rust #65216): the widest the transcript and prompt box may paint. 0
+	// uses the available width.
+	MaxConversationWidth int
 	// OnListCollaborationModes discovers the connected app server's
 	// collaborationMode/list catalog at startup and reconnect (Rust #42401,
 	// ModelCatalog::with_collaboration_modes). Nil keeps the builtin presets; a
@@ -2507,6 +2518,12 @@ type Model struct {
 
 	terminalFocused bool
 	rawOutput       bool
+	// livePalette is the live terminal color subscription (Rust #65221/#65238);
+	// it stays nil on terminals that do not report live palette changes.
+	livePalette *tuiterm.PaletteSource
+	// livePalettePayload records the last sequence the subscription emitted, so
+	// tests can observe queries that are batched with other commands.
+	livePalettePayload string
 	// daybreakEnabled mirrors Rust `ChatWidget::daybreak_enabled` (#49861): the
 	// current thread's Daybreak preference, gated by the cli_daybreak feature.
 	daybreakEnabled          bool
@@ -2742,6 +2759,11 @@ type Model struct {
 	serviceTierRequirements *config.ConfigRequirementsReadResponse
 	sessionItems            []codextui.SessionSummary
 	sessionCWD              string
+	// backendOverrides keeps each backend's interactive settings apart (Rust
+	// #65410 RuntimeOverrides); baselineOverrides is what an unvisited backend
+	// starts from.
+	backendOverrides  map[codextui.BackendID]backendRuntimeOverrides
+	baselineOverrides backendRuntimeOverrides
 	// profile is the named config profile from --profile (Rust #57516).
 	profile                 string
 	sessionPickerLoadNotice string
@@ -3328,6 +3350,9 @@ type Model struct {
 	// sideWidthPercent is the saved sidebar share of the split; 0 means the
 	// default 50%.
 	sideWidthPercent int
+	// maxConversationWidth is the live `tui.max_conversation_width` cap on
+	// the transcript and prompt box (Rust #65216); 0 uses every column.
+	maxConversationWidth int
 	// sideExactWidth pins the sidebar column count at one terminal width.
 	sideExactWidth sideExactWidth
 	// sideResize is the active keyboard resize preview, if any.
@@ -4002,18 +4027,25 @@ func NewModel(state *codextui.State, options Options) *Model {
 			},
 			AlternateScreen: options.NoAltScreen,
 		},
-		quickDialWriteSlot:                 -1,
-		terminalFocused:                    true,
-		statusStyle:                        lipgloss.NewStyle().Bold(true),
-		footerStyle:                        secondaryFooterStyle(),
-		bottomStyle:                        lipgloss.NewStyle(),
-		modelPickerOpts:                    codextui.ConstrainServerServiceTierOptions(append([]codextui.ModelPickerOption(nil), options.ModelPickerOptions...), options.ServiceTierRequirements),
-		serviceTierCommands:                serviceTierCommandsForPolicy(options.FeatureSettings, constrainServiceTierCommandsByRequirements(options.ServiceTierRequirements, options.ServiceTierCommands)),
-		savedServiceTier:                   strings.TrimSpace(state.ServiceTier),
-		serviceTierRequirements:            options.ServiceTierRequirements,
-		serverOwnedSettings:                options.ServerOwnedSettings,
-		sessionItems:                       append([]codextui.SessionSummary(nil), options.SessionPickerItems...),
-		sessionCWD:                         strings.TrimSpace(options.SessionPickerCWD),
+		quickDialWriteSlot:      -1,
+		terminalFocused:         true,
+		statusStyle:             lipgloss.NewStyle().Bold(true),
+		footerStyle:             secondaryFooterStyle(),
+		bottomStyle:             lipgloss.NewStyle(),
+		modelPickerOpts:         codextui.ConstrainServerServiceTierOptions(append([]codextui.ModelPickerOption(nil), options.ModelPickerOptions...), options.ServiceTierRequirements),
+		serviceTierCommands:     serviceTierCommandsForPolicy(options.FeatureSettings, constrainServiceTierCommandsByRequirements(options.ServiceTierRequirements, options.ServiceTierCommands)),
+		savedServiceTier:        strings.TrimSpace(state.ServiceTier),
+		serviceTierRequirements: options.ServiceTierRequirements,
+		serverOwnedSettings:     options.ServerOwnedSettings,
+		sessionItems:            append([]codextui.SessionSummary(nil), options.SessionPickerItems...),
+		sessionCWD:              strings.TrimSpace(options.SessionPickerCWD),
+		backendOverrides:        map[codextui.BackendID]backendRuntimeOverrides{},
+		baselineOverrides: backendRuntimeOverrides{
+			CWD:               strings.TrimSpace(firstNonEmpty(options.SessionPickerCWD, state.CWD)),
+			ApprovalPolicy:    strings.TrimSpace(state.ApprovalPolicy),
+			ApprovalsReviewer: strings.TrimSpace(state.ApprovalsReviewer),
+			PermissionProfile: strings.TrimSpace(normalizePermissionProfileID(state.Sandbox)),
+		},
 		profile:                            strings.TrimSpace(options.Profile),
 		sessionPickerLoadNotice:            strings.TrimSpace(options.SessionPickerNotice),
 		sessionPickerDensity:               normalizeSessionPickerDensityTea(options.SessionPickerView),
@@ -4075,6 +4107,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onSetModelProviderDefault:          options.OnSetModelProviderDefault,
 		providerClientOverride:             strings.TrimSpace(options.ModelProviderClientOverride),
 		sideWidthPercent:                   options.SidebarWidthPercent,
+		maxConversationWidth:               options.MaxConversationWidth,
 		onListCollaborationModes:           options.OnListCollaborationModes,
 		onUpdateThreadPermissions:          options.OnUpdateThreadPermissions,
 		terminalSize:                       options.TerminalSize,
@@ -4630,7 +4663,9 @@ func (m *Model) Init() bubbletea.Cmd {
 // ticking. See frame_demand.go.
 func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 	if key, ok := keymsg.FromTea(message); ok {
-		message = key
+		// Rust #65162: the focused keymap resolves the keyboard layout before
+		// any shortcut or chord can act on the physical key.
+		message = m.resolveKeyLayout(key)
 	} else if mouse, ok := mousemsg.FromTea(message); ok {
 		message = mouse
 	}
@@ -4811,6 +4846,11 @@ func (m *Model) handleCtrlInsertCopy(message bubbletea.Msg) (bool, bubbletea.Cmd
 }
 
 func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
+	// A terminal theme change refreshes the live palette instead of waiting for an
+	// external editor handoff (Rust #65238).
+	if isLivePaletteThemeEvent(message) {
+		return m, m.requestLivePaletteRefresh()
+	}
 	if m == nil {
 		return m, nil
 	}
@@ -4897,6 +4937,19 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case bubbletea.WindowSizeMsg:
 		codextui.InvalidateTerminalProgramStatus()
 		m.resize(msg.Width, msg.Height)
+		// Rust probes live default colors only after protected startup decisions
+		// have completed; the first window size is this TUI's equivalent point.
+		return m, m.enableLivePaletteCmd()
+	case bubbletea.ModeReportMsg:
+		if isLivePaletteModeReport(msg.Mode) {
+			return m, m.applyLivePaletteModeReport(msg.Value)
+		}
+		return m, nil
+	case bubbletea.ForegroundColorMsg:
+		m.applyLivePaletteColor(10, livePaletteRGB(msg.Color))
+		return m, nil
+	case bubbletea.BackgroundColorMsg:
+		m.applyLivePaletteColor(11, livePaletteRGB(msg.Color))
 		return m, nil
 	case bubbletea.FocusMsg:
 		m.clearLeaderChord()
@@ -4906,12 +4959,15 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		// resume painting here.
 		m.sparkle.blurred = false
 		m.noteRecapFocusGained()
+		// Rust #65238 refreshes the default colors on focus regain so a theme
+		// change made in another window cannot leave a stale composer tint.
+		refreshPalette := m.requestLivePaletteRefresh()
 		if m.animEngine == nil {
-			return m, nil
+			return m, refreshPalette
 		}
 		// Rust #44879: frame scheduling resumes on focus, but the sparkle
 		// deadline keeps running on wall-clock time while unfocused.
-		return m, m.animEngine.EnsureRunning()
+		return m, bubbletea.Batch(refreshPalette, m.animEngine.EnsureRunning())
 	case bubbletea.BlurMsg:
 		m.clearLeaderChord()
 		m.terminalFocused = false
@@ -5014,7 +5070,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, bubbletea.Batch(cmd, m.refreshStatusControlsCmd(), m.submitNextQueued(), m.noteRecapTurnFinished(recapStatus))
 	case AppServerDisconnectMsg:
 		reconnectThreads := m.retireThreadApprovalsForReconnect()
-		m.dropStaleBackendRequests()
+		m.dropStaleBackendRequests(m.backendID)
 		m.handleAppServerDisconnect()
 		// Rust #63599: startup notifications from the disconnected transport
 		// can no longer finish, so stale MCP startup activity must not keep
@@ -5112,7 +5168,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, m.finishMCPStartupAfterLag()
 	case ExternalEditorFinishedMsg:
 		m.applyExternalEditorFinished(msg)
-		return m, m.refreshSkillPopup()
+		// The editor may have changed the terminal theme while it owned the
+		// screen (Rust #65221), so recheck ownership and refresh the palette.
+		return m, bubbletea.Batch(m.refreshSkillPopup(), m.livePaletteProbeCmd())
 	case ThreadEventMsg:
 		if m.holdCloudResyncEvent(msg.Event) {
 			return m, nil
@@ -5791,6 +5849,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		switch msg.Type {
 		case keymsg.KeyCtrlC:
+			// Rust #65162: lists and approval prompts reserve Ctrl+C for
+			// cancellation, even while a background turn keeps running.
+			if m.modal != nil && (m.modal.kind == ModalKindApproval || m.modal.kind == ModalKindElicitation || m.modal.kind == ModalKindPicker) {
+				return m, m.updateModal(msg)
+			}
 			if m.sidebarDocumentVisible() && m.sidebarChooserFocused {
 				// Rust side_focus: Ctrl+C over the focused sidebar hides the pane
 				// and returns to the parent composer.
@@ -6450,6 +6513,17 @@ func (m *Model) viewString() string {
 	if m.modal != nil && !m.modal.inlinePicker && (modalCenteredOverlayKind(m.modal.kind) || m.modal.confirmationView) {
 		return m.composeWithKeyChordHUD(m.renderCenteredModalOverlay())
 	}
+	if width := m.cappedConversationWidth(); width < m.width {
+		return m.renderCappedConversation(width)
+	}
+	return m.renderConversationBody()
+}
+
+// renderConversationBody paints the transcript, the bottom pane and the rows
+// below it at the model's current layout width. It is viewString past the
+// surfaces that own the whole frame, so `tui.max_conversation_width` can
+// paint it once at the capped width (Rust #65216).
+func (m *Model) renderConversationBody() string {
 	m.refreshTranscript()
 	m.composerPromptWidth = codextui.DisplayWidth(m.composer.Prompt)
 
@@ -14006,11 +14080,15 @@ func (m *Model) resize(width int, height int) {
 func (m *Model) applyLayoutSize(width int, height int) {
 	m.width = width
 	m.height = height
-	m.transcript.Width = m.width
+	// Rust #65216: the transcript and the prompt box narrow to
+	// `tui.max_conversation_width` while the frame keeps the terminal's
+	// width, so the retained layout already knows the content width.
+	contentWidth := m.conversationWidth(width)
+	m.transcript.Width = contentWidth
 	m.transcript.Height = m.transcriptHeightForLayout()
 	// Rust sizes the textarea to the composer width minus the right margin; the
 	// prompt gutter is part of the widget's own width.
-	composerWidth := max(m.width-1, 1)
+	composerWidth := max(contentWidth-1, 1)
 	m.composer.SetWidth(composerWidth)
 	m.composer.SetHeight(m.composerTargetRows())
 }
@@ -14460,11 +14538,13 @@ func (m *Model) openTranscriptOverlay() bubbletea.Cmd {
 		content, ranges := m.renderTranscriptOverlayRanged()
 		m.overlay = chatwidget.NewTranscriptOverlay(m.width, m.height, content)
 		m.overlay.SetMessageRanges(ranges)
+		m.syncOverlayFindVim()
 		m.seedOverlayMouseScrollSpeed()
 		m.overlayTranscript = true
 	} else {
 		m.overlayTranscript = true
 		m.syncTranscriptOverlay()
+		m.syncOverlayFindVim()
 	}
 	m.overlayMouseCapture = mouseCaptureEnabled
 	m.overlay.SetHints(

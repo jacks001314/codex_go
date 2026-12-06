@@ -76,7 +76,7 @@ func interactiveRemoteAgentsOverviewSearch(ctx context.Context, endpoint *appser
 				if cursor != nil {
 					params.Cursor = cursor
 				}
-				response, err := remoteThreadListWithCwdFallback(ctx, client, params)
+				response, err := client.discoverThreads(ctx, params)
 				if err != nil {
 					return nil, err
 				}
@@ -510,9 +510,16 @@ type agentsOverviewPinRequestFunc func(method string, params any, result any) (r
 // uses; the command center's own listing goes through this adapter so the pins
 // and the rows come from one connection.
 func agentsOverviewPinRequestOnClient(ctx context.Context, client *remoteAppServerTUIClient) agentsOverviewPinRequestFunc {
+	originators := discoveryOriginatorsForClient(client)
 	return func(method string, params any, result any) (int, error) {
 		if client == nil {
 			return 0, errors.New("app-server client is unavailable")
+		}
+		// Rust #65164: shared-section discovery on the hosted backend carries
+		// the same originator allowlist as the rest of the overview listing.
+		if list, ok := params.(appserver.ThreadListParams); ok && len(originators) > 0 && len(list.Originators) == 0 {
+			list.Originators = append([]string(nil), originators...)
+			params = list
 		}
 		id, err := client.sendRequest(ctx, appserver.Method(method), params)
 		if err != nil {

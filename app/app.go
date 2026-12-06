@@ -2823,6 +2823,16 @@ func runLogin(ctx context.Context, opts cli.LoginOptions, stdin io.Reader, stdou
 			fmt.Fprintln(stderr, "Not logged in")
 			return &ExitError{Code: 1, Silent: true}
 		}
+		// Rust #65317: a workload identity session names the identity Codex is
+		// using instead of falling through to the API key or ChatGPT line.
+		if auth.IsWorkloadIdentitySelected() {
+			var account *auth.WorkloadIdentityAccount
+			if details, ok := auth.WorkloadIdentityAccountFromAuth(&current.Auth); ok {
+				account = &details
+			}
+			fmt.Fprintln(stderr, auth.WorkloadIdentityStatus(account))
+			return nil
+		}
 		switch (&current.Auth).Mode() {
 		case "api-key":
 			fmt.Fprintf(stderr, "API key configured - %s\n", auth.SafeFormatLoginKey(current.Auth.OpenAIAPIKey))

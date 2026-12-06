@@ -197,12 +197,52 @@ func ProbeTerminalDefaultColors(timeout time.Duration) bool {
 // leftover input into the TUI's input stream, mirroring Rust's
 // `terminal_probe::startup` and `startup_replay_input`.
 func ProbeTerminalStartup(timeout time.Duration) (DefaultColors, []byte, bool) {
+	result := ProbeTerminalStartupWithReplies(timeout)
+	return result.Colors, result.Leftover, result.OK
+}
+
+// ColorReplyWindow is Rust's two-second budget, measured from the color query,
+// for a reply whose leading Escape already reached the live input reader
+// (#65159).
+const ColorReplyWindow = 2 * time.Second
+
+// ColorReplyDeadline is the instant a color reply window opened at queriedAt
+// closes.
+func ColorReplyDeadline(queriedAt time.Time) time.Time {
+	return queriedAt.Add(ColorReplyWindow)
+}
+
+// TerminalStartupProbeResult is the startup probe outcome: the default colors,
+// the input to replay, and the color replies the query still owes (#65159).
+type TerminalStartupProbeResult struct {
+	Colors   DefaultColors
+	Leftover []byte
+	OK       bool
+	// PendingReplies lists the OSC 10/11 replies that did not complete inside
+	// the probe window.
+	PendingReplies PendingColorReplies
+	// RepliesCloseAt is when the reply window opened at the query closes.
+	RepliesCloseAt time.Time
+}
+
+// ProbeTerminalStartupWithReplies is ProbeTerminalStartup plus the outstanding
+// color replies and their deadline. Hosts pass both to the replaying input
+// reader so a delayed reply cannot be read as a key press.
+func ProbeTerminalStartupWithReplies(timeout time.Duration) TerminalStartupProbeResult {
+	queriedAt := time.Now()
 	colors, leftover, ok := probePlatformTerminalDefaultColors(timeout)
+	result := TerminalStartupProbeResult{
+		Leftover:       leftover,
+		OK:             ok,
+		PendingReplies: ParsePendingColorReplies(leftover),
+		RepliesCloseAt: ColorReplyDeadline(queriedAt),
+	}
 	if !ok {
-		return DefaultColors{}, leftover, false
+		return result
 	}
 	SetDefaultColorsFromStartupProbe(&colors)
-	return colors, leftover, true
+	result.Colors = colors
+	return result
 }
 
 // defaultTerminalColors reports the cached terminal default colors. Like Rust's
@@ -250,15 +290,26 @@ func decodeColorRef(colorRef uint32) RGBColor {
 // colors (Rust set_default_colors_from_startup_probe). A nil value marks the
 // lookup as attempted-but-unavailable.
 func SetDefaultColorsFromStartupProbe(colors *DefaultColors) {
+	SetDefaultTerminalColors(colors)
+}
+
+// SetDefaultTerminalColors installs the terminal's default colors and reports
+// whether the cached palette changed, mirroring Rust
+// terminal_palette::set_default_colors. A live palette refresh redraws only when
+// this reports a change; a nil value records an attempted-but-unavailable
+// palette.
+func SetDefaultTerminalColors(colors *DefaultColors) bool {
 	terminalDefaultColorsMu.Lock()
 	defer terminalDefaultColorsMu.Unlock()
+	previous := terminalDefaultColorsValue
 	terminalDefaultColorsAttempted = true
 	if colors == nil {
 		terminalDefaultColorsValue = nil
-		return
+		return previous != nil
 	}
 	cloned := *colors
 	terminalDefaultColorsValue = &cloned
+	return previous == nil || *previous != cloned
 }
 
 // SetDefaultTerminalColorsForTest installs colors for a test and returns a

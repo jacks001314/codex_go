@@ -18,7 +18,9 @@ func (m *Model) handleJobControl(message bubbletea.Msg) (bool, bubbletea.Cmd) {
 	switch msg := message.(type) {
 	case keymsg.KeyMsg:
 		if runtime.GOOS != "windows" && msg.String() == tuiterm.SuspendKey {
-			return true, bubbletea.Suspend
+			// Rust #65221 releases live color reporting before the shell owns the
+			// terminal; ResumeMsg probes ownership again on the way back.
+			return true, m.livePaletteSequence(bubbletea.Suspend)
 		}
 	case jobControlErrorMsg:
 		m.notice = "Cannot suspend: " + msg.err.Error()
@@ -27,7 +29,7 @@ func (m *Model) handleJobControl(message bubbletea.Msg) (bool, bubbletea.Cmd) {
 		m.configureAlternateScrollForSurface()
 		// RestoreTerminal reinitializes input and rendering, but Bubble Tea
 		// does not re-query the cursor after the shell has used the terminal.
-		return true, bubbletea.RequestCursorPosition
+		return true, bubbletea.Batch(m.livePaletteProbeCmd(), bubbletea.RequestCursorPosition)
 	}
 	return false, nil
 }

@@ -335,7 +335,7 @@ func (m *Model) quitCmd() bubbletea.Cmd {
 		}
 	}
 	if len(pending) == 0 {
-		return bubbletea.Quit
+		return m.livePaletteSequence(bubbletea.Quit)
 	}
 	return m.waitForPendingArchivesCmd(pending)
 }
@@ -346,5 +346,5 @@ func (m *Model) applyArchiveWaitFinished(msg archiveWaitFinishedMsg) bubbletea.C
 			fmt.Fprintln(os.Stderr, warning)
 		}
 	}
-	return bubbletea.Quit
+	return m.livePaletteSequence(bubbletea.Quit)
 }

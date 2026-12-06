@@ -394,7 +394,11 @@ func (i *GuardianActorInbox) Deliver(ctx context.Context, actor string, board Ag
 		for *delivered < end {
 			pending := make([]guardianPendingEvidence, 0, end-*delivered)
 			for index := *delivered - start; index < len(positions); index++ {
-				pending = append(pending, guardianPendingEvidence{Ordinal: positions[index].Ordinal, Text: texts[index]})
+				pending = append(pending, guardianPendingEvidence{
+					Ordinal:   positions[index].Ordinal,
+					MessageID: positions[index].MessageID,
+					Text:      texts[index],
+				})
 			}
 			item, count, err := guardianEvidenceBatch(pending, policy)
 			if err != nil {
@@ -433,14 +437,15 @@ func (i *GuardianActorInbox) rangePosts(start int, end int) []GuardianQueuedEvid
 
 // guardianPendingEvidence is one admitted board body with its source ordinal.
 type guardianPendingEvidence struct {
-	Ordinal uint64
-	Text    string
+	Ordinal   uint64
+	MessageID string
+	Text      string
 }
 
 // guardianEvidenceBatch encodes one whole-original batch in source order within
-// the reviewer's selected model budget. It refuses a single original larger
-// than the budget and a post whose ordinal is not the one it was queued for
-// (Rust delivery::evidence_batch).
+// the reviewer's selected model budget. An original too large to share a batch
+// is delivered on its own with truncated evidence, and a post whose ordinal is
+// not the one it was queued for is refused (Rust delivery::evidence_batch).
 func guardianEvidenceBatch(pending []guardianPendingEvidence, policy utils.TruncationPolicy) (GuardianEvidenceItem, int, error) {
 	input := guardianDeliveryInput{Sources: []guardianRoutedOriginal{}}
 	empty, err := json.Marshal(input)
@@ -454,10 +459,8 @@ func guardianEvidenceBatch(pending []guardianPendingEvidence, policy utils.Trunc
 		if len(input.Sources) != 0 {
 			additional++
 		}
-		if additional > budget-encoded {
-			if len(input.Sources) == 0 {
-				return GuardianEvidenceItem{}, 0, errors.New("original evidence exceeds the model's tool-output budget")
-			}
+		fits := additional <= budget-encoded
+		if !fits && len(input.Sources) != 0 {
 			break
 		}
 		source, err := parseGuardianRoutedOriginal(entry.Text)
@@ -466,6 +469,13 @@ func guardianEvidenceBatch(pending []guardianPendingEvidence, policy utils.Trunc
 		}
 		if source.ID.Ordinal != entry.Ordinal {
 			return GuardianEvidenceItem{}, 0, errors.New("selected board post has a different source ordinal")
+		}
+		if !fits {
+			item, err := guardianTruncatedNotification(source, entry.MessageID, policy)
+			if err != nil {
+				return GuardianEvidenceItem{}, 0, err
+			}
+			return item, 1, nil
 		}
 		input.Sources = append(input.Sources, source)
 		encoded += additional

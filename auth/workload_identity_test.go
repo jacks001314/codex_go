@@ -67,6 +67,48 @@ func TestWorkloadIdentityExchangeForwardsWorkloadIdentityContext(t *testing.T) {
 	}
 }
 
+// TestWorkloadIdentityExchangeClassifiesTLSFailuresLikeRust covers Rust #65145: a
+// failed secure connection tells the operator to check the trusted CA
+// certificates while timeouts stay a generic unavailable exchange, and both
+// remain transient.
+func TestWorkloadIdentityExchangeClassifiesTLSFailuresLikeRust(t *testing.T) {
+	tlsServer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer tlsServer.Close()
+	config, err := NewWorkloadIdentityConfig("rule-1", writeAssertion(t), "")
+	if err != nil {
+		t.Fatalf("NewWorkloadIdentityConfig() error = %v", err)
+	}
+	// The default client does not trust the test server's own certificate.
+	exchange, err := NewWorkloadIdentityExchange(config, tlsServer.URL, &http.Client{Timeout: 5 * time.Second})
+	if err != nil {
+		t.Fatalf("NewWorkloadIdentityExchange() error = %v", err)
+	}
+	_, err = exchange.Resolve(context.Background())
+	want := "Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."
+	if err == nil || err.Error() != want {
+		t.Fatalf("TLS failure = %v, want %q", err, want)
+	}
+	if !workloadErrorIsTransient(err) {
+		t.Fatal("a TLS failure must stay transient")
+	}
+
+	slowServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+	}))
+	defer slowServer.Close()
+	timeoutExchange, err := NewWorkloadIdentityExchange(config, slowServer.URL, &http.Client{Timeout: 30 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("NewWorkloadIdentityExchange() error = %v", err)
+	}
+	_, err = timeoutExchange.Resolve(context.Background())
+	if err == nil || err.Error() != "workload identity token exchange is unavailable" {
+		t.Fatalf("timeout = %v, want the unavailable exchange", err)
+	}
+	if !workloadErrorIsTransient(err) {
+		t.Fatal("a timeout must stay transient")
+	}
+}
+
 func TestWorkloadTokenURLValidation(t *testing.T) {
 	for _, invalid := range []string{"http://example.com/token", "ftp://example.com", "https://", "https://user@example.com/token", "https://example.com/token?q=1"} {
 		if err := validateWorkloadTokenURL(mustParseURL(t, invalid)); err == nil {

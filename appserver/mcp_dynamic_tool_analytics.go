@@ -229,3 +229,91 @@ func dynamicToolContentAnalyticsCounts(value any) dynamicToolContentAnalyticsCou
 	}
 	return dynamicToolContentAnalyticsCount{Total: &total, Text: &text, Image: &image}
 }
+
+// emitCUAToolCallStartedAnalyticsEvent mirrors Rust's
+// TrackEventRequest::CuaToolCallStarted, which the analytics reducer pushes on
+// the first ItemStarted notification of a Node REPL-backed MCP call
+// (analytics/src/reducer.rs::cua_mcp_tool_identity). It is a start event, so it
+// carries started_at_ms and none of the completion-side fields.
+func (r *RuntimeRouter) emitCUAToolCallStartedAnalyticsEvent(ctx context.Context, connectionID string, threadID string, turnID string, item *ThreadItem) {
+	if r == nil || r.services.Analytics == nil || item == nil || r.threadAnalyticsDisabled(threadID) {
+		return
+	}
+	if threadItemWireType(item) != "mcpToolCall" {
+		return
+	}
+	server := strings.TrimSpace(threadItemMCPServer(item))
+	tool := strings.TrimSpace(threadItemMCPTool(item))
+	// Rust gates the whole family on tool == "js" plus a Node REPL-backed
+	// connector, so an ordinary MCP call has no started event on either side.
+	if tool != "js" {
+		return
+	}
+	connectorID := threadItemStringPtrFromData(item.Data, "connectorId", "connector_id")
+	connectorIDValue := ""
+	if connectorID != nil {
+		connectorIDValue = strings.TrimSpace(*connectorID)
+	}
+	if !mcp.IsNodeReplBackedConnector(server, connectorIDValue) {
+		return
+	}
+	sink, ok := r.services.Analytics.(telemetry.CuaToolCallStartedEventSink)
+	if !ok {
+		return
+	}
+	client, ok := r.analyticsAppServerClient(connectionID)
+	if !ok {
+		return
+	}
+	if record := r.threadRecordForAnalytics(threadID); record != nil {
+		if originator := strings.TrimSpace(record.Metadata.Originator); originator != "" {
+			client.ProductClientID = originator
+		}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lineage := r.responsesMetadataLineage(threadID)
+	base := telemetry.CodexToolItemEventBase{
+		ThreadID:        threadID,
+		SessionID:       strings.TrimSpace(lineage.SessionID),
+		TurnID:          turnID,
+		ItemID:          threadItemExternalID(item),
+		AppServerClient: client,
+		Runtime:         telemetry.CurrentRuntimeMetadata(),
+		ThreadSource:    stringPtrIfNotEmpty(lineage.ThreadSource),
+		SubagentSource:  stringPtrIfNotEmpty(lineage.SubagentKind),
+		ParentThreadID:  stringPtrIfNotEmpty(lineage.ParentThreadID),
+		ToolName:        tool,
+		StartedAtMS:     uint64FromNonNegativeInt64(threadItemInt64FromData(item.Data, "startedAtMs", "started_at_ms")),
+	}
+	// One origin for turn_trigger, cell, parent call and sampled response: the
+	// same helper the completion events use, so a background start still reports
+	// the trigger recorded for its turn.
+	r.enrichToolEventBase(&base, threadID, turnID)
+	params := telemetry.CodexCuaToolCallStartedEventParams{
+		TurnTrigger:           base.TurnTrigger,
+		ThreadID:              base.ThreadID,
+		SessionID:             base.SessionID,
+		TurnID:                base.TurnID,
+		RootTurnID:            base.RootTurnID,
+		ItemID:                base.ItemID,
+		CellID:                base.CellID,
+		ParentCallID:          base.ParentCallID,
+		OriginatingResponseID: base.OriginatingResponseID,
+		AppServerClient:       base.AppServerClient,
+		Runtime:               base.Runtime,
+		ThreadSource:          base.ThreadSource,
+		SubagentSource:        base.SubagentSource,
+		ParentThreadID:        base.ParentThreadID,
+		ToolEventType:         base.ToolEventType,
+		StartedAtMS:           base.StartedAtMS,
+		MCPServerName:         server,
+		MCPToolName:           tool,
+		PluginID:              threadItemStringPtrFromData(item.Data, "pluginId", "plugin_id"),
+		ConnectorID:           connectorID,
+	}
+	r.emitToolEvent(threadID, turnID, &base, func() {
+		sink.TrackCodexCuaToolCallStartedEvent(ctx, telemetry.NewCodexCuaToolCallStartedEvent(params))
+	})
+}

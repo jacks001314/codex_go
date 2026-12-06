@@ -578,7 +578,7 @@ func (s *remoteAgentsDashboardSource) listRecentThreadsForSourceKindsWithReadRec
 		if cursor != nil {
 			params.Cursor = cursor
 		}
-		response, err := remoteThreadListWithCwdFallback(ctx, s.client, params)
+		response, err := s.client.discoverThreads(ctx, params)
 		if err != nil {
 			if sortKey == appserver.SortRecencyAt && recencySortUnsupportedError(err) {
 				sortKey = appserver.SortUpdatedAt
@@ -1144,7 +1144,10 @@ func (m *agentsDashboardModel) refreshCmd() bubbletea.Cmd {
 
 func (m *agentsDashboardModel) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 	if key, ok := keymsg.FromTea(message); ok {
-		message = key
+		// Standalone prompts have fixed shortcuts and no keymap, so they take
+		// the base-layout fallback unconditionally (Rust #65162
+		// Tui::prompt_event_stream).
+		message = keymsg.KeyMsg(keymsg.ApplyBaseLayoutShortcut(keymsg.Key(key)))
 	} else if mouse, ok := mousemsg.FromTea(message); ok {
 		message = mouse
 	}

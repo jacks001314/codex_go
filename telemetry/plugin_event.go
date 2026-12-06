@@ -161,14 +161,20 @@ func cloneStringPtrTelemetry(value *string) *string {
 }
 
 type CodexPluginMetadata struct {
-	PluginID        *string  `json:"plugin_id"`
-	RemotePluginID  *string  `json:"remote_plugin_id"`
-	PluginName      *string  `json:"plugin_name"`
-	MarketplaceName *string  `json:"marketplace_name"`
-	HasSkills       *bool    `json:"has_skills"`
-	MCPServerCount  *int     `json:"mcp_server_count"`
-	ConnectorIDs    []string `json:"connector_ids"`
-	ProductClientID *string  `json:"product_client_id"`
+	// ArchiveVerification and PluginReleaseID are the archive-specific fields
+	// flattened into plugin lifecycle events (Rust #65330
+	// `PluginInstallTelemetry`); both are omitted when the install did not go
+	// through a remote bundle.
+	ArchiveVerification *string  `json:"archive_verification,omitempty"`
+	PluginReleaseID     *string  `json:"plugin_release_id,omitempty"`
+	PluginID            *string  `json:"plugin_id"`
+	RemotePluginID      *string  `json:"remote_plugin_id"`
+	PluginName          *string  `json:"plugin_name"`
+	MarketplaceName     *string  `json:"marketplace_name"`
+	HasSkills           *bool    `json:"has_skills"`
+	MCPServerCount      *int     `json:"mcp_server_count"`
+	ConnectorIDs        []string `json:"connector_ids"`
+	ProductClientID     *string  `json:"product_client_id"`
 }
 
 type CodexPluginEventRequest struct {
@@ -178,7 +184,8 @@ type CodexPluginEventRequest struct {
 
 type CodexPluginInstallFailedMetadata struct {
 	CodexPluginMetadata
-	ErrorType string `json:"error_type"`
+	ErrorType    string  `json:"error_type"`
+	SubErrorType *string `json:"sub_error_type,omitempty"`
 }
 
 type CodexPluginInstallFailedEventRequest struct {

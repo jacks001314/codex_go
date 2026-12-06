@@ -28,6 +28,9 @@ const (
 	// backendSwitchActiveTurnMessage refuses a switch while the displayed
 	// thread still runs a turn.
 	backendSwitchActiveTurnMessage = "Wait for the current turn to finish before switching backends."
+	// backendSwitchVoiceCallMessage refuses a cross-backend switch while a voice
+	// call is running (Rust #65154 `End the voice call before switching.`).
+	backendSwitchVoiceCallMessage = "End the voice call before switching."
 	// backendSwitchPrepareFailedPrefix prefixes a destination preparation error
 	// (Rust `format!("Failed to prepare session backend: {error}")`).
 	backendSwitchPrepareFailedPrefix = "Failed to prepare session backend: "
@@ -181,6 +184,16 @@ func (m *Model) selectionBackend(target codextui.SessionTarget) codextui.Backend
 	return m.backendID
 }
 
+// voiceCallActive reports whether a realtime voice conversation is bound to a
+// thread (Rust #65154 voice_owner_thread_id: the running conversation, displayed
+// or background, that has a thread id).
+func (m *Model) voiceCallActive() bool {
+	if m == nil {
+		return false
+	}
+	return m.VoiceConversation.Running() && strings.TrimSpace(m.VoiceConversation.ThreadID) != ""
+}
+
 // applyBackendSwitchSelection resumes a selection owned by another backend.
 // Nothing is mutated before the host has prepared the destination: a refusal or
 // a preparation error leaves the thread, transcript and draft untouched.
@@ -189,6 +202,12 @@ func (m *Model) applyBackendSwitchSelection(selection codextui.SessionSelection,
 	// Rust checks both guards before touching the destination backend.
 	if m.rejectPendingPermissionRootSwitch("") {
 		return nil, "", true
+	}
+	// Rust #65154 refuses a cross-backend switch while a realtime voice call is
+	// running: the call is bound to the displayed conversation, and switching
+	// would leave it attached to a session the user can no longer see.
+	if m.voiceCallActive() {
+		return m.failBackendSwitch(backendSwitchVoiceCallMessage)
 	}
 	if m.isTaskRunning() {
 		return m.failBackendSwitch(backendSwitchActiveTurnMessage)
@@ -201,7 +220,9 @@ func (m *Model) applyBackendSwitchSelection(selection codextui.SessionSelection,
 		// second selection waits instead of replacing its destination.
 		return m.failBackendSwitch("Wait for the current session switch to finish.")
 	}
-	resolved, needsPrompt, resolveNotice := m.resolveResumeSelectionCWD(selection)
+	// Rust #65410: a cross-backend resume prepares the destination backend's
+	// own working directory instead of the one selected with `/cd` here.
+	resolved, needsPrompt, resolveNotice := m.resolveResumeSelectionCWDFrom(selection, m.destinationResumeCWD(owner))
 	if strings.TrimSpace(resolveNotice) != "" {
 		return nil, resolveNotice, true
 	}
@@ -295,6 +316,7 @@ func (m *Model) applyBackendSwitchResult(message backendSwitchResultMsg) bubblet
 		return nil
 	}
 	result := message.result
+	outgoing := m.backendID
 	next := state.selection.Target.BackendID
 	if result.Response.Summary != nil && !result.Response.Summary.BackendID.IsZero() {
 		next = result.Response.Summary.BackendID
@@ -331,7 +353,14 @@ func (m *Model) applyBackendSwitchResult(message backendSwitchResultMsg) bubblet
 		}
 	}
 	threadID := strings.TrimSpace(state.selection.Target.ThreadID)
+	// Rust #65410 saves the outgoing backend's interactive settings and adopts
+	// the destination's only once the handoff succeeded.
+	m.saveRuntimeOverrides(outgoing)
+	destination := m.runtimeOverridesFor(next)
+	beforeResume := m.runtimeOverridesSnapshot()
 	m.applyResumeResponseWithResolvedCWD(threadID, result.Response, resolvedCWD)
+	m.adoptRuntimeOverrides(destination, beforeResume)
+	m.backendOverrides[next] = m.runtimeOverridesSnapshot()
 	m.flushBackendRequests()
 	if state.fromAgentsOverview && state.switching {
 		// Rust #42419 keeps each task's composer draft across the command-center
@@ -572,13 +601,22 @@ func (m *Model) dropBackendRequest(requestID string) {
 	m.pendingBackendRequests = kept
 }
 
-// dropStaleBackendRequests forgets everything parked when the connection goes
-// away: those request brokers belong to the retired client.
-func (m *Model) dropStaleBackendRequests() {
-	if m == nil {
+// dropStaleBackendRequests forgets the requests parked for the connection that
+// just went away: their brokers belong to the retired client. Rust #65154 keeps
+// another connected backend's pending work across a reconnect, so only entries
+// stamped with the disconnected backend are retired.
+func (m *Model) dropStaleBackendRequests(backendID codextui.BackendID) {
+	if m == nil || len(m.pendingBackendRequests) == 0 {
 		return
 	}
-	m.pendingBackendRequests = nil
+	kept := m.pendingBackendRequests[:0]
+	for _, pending := range m.pendingBackendRequests {
+		if pending.BackendID == backendID {
+			continue
+		}
+		kept = append(kept, pending)
+	}
+	m.pendingBackendRequests = kept
 }
 
 func matchesBackendRequest(serverRequestID string, id string, requestID string) bool {

@@ -669,6 +669,9 @@ func (m *Model) updateModal(message keymsg.KeyMsg) bubbletea.Cmd {
 	switch message.Type {
 	case keymsg.KeyEsc:
 		return m.respondModal(true)
+	case keymsg.KeyCtrlC:
+		// Rust #65162: approval, elicitation and picker prompts cancel on Ctrl+C.
+		return m.respondModal(true)
 	case keymsg.KeyEnter:
 		return m.activateModalOption(m.modal.selected)
 	case keymsg.KeyUp:

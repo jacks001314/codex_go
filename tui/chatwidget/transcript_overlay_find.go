@@ -48,6 +48,14 @@ type transcriptFind struct {
 	matches  []int
 	index    int
 	progress findProgress
+	// cursor is the rune index the query editor types at, so Vim motions and
+	// edits have a place to land (Rust #65368). Plain editing keeps it at the
+	// end, which preserves the append-and-backspace behaviour.
+	cursor int
+	// vimInsert mirrors Vim's mode for the query editor; vimReplace is the
+	// pending `r` operator.
+	vimInsert  bool
+	vimReplace bool
 }
 
 func (f *transcriptFind) active() bool { return f.editing || f.accepted }
@@ -144,6 +152,9 @@ func (o *TranscriptOverlay) BeginFind() {
 	}
 	o.find.editing = true
 	o.find.accepted = false
+	o.find.cursor = len([]rune(o.find.query))
+	o.find.vimInsert = true
+	o.find.vimReplace = false
 	o.refreshFindMatches()
 }
 
@@ -212,6 +223,9 @@ func (o *TranscriptOverlay) HandleFindKey(msg keymsg.KeyMsg) (bool, bubbletea.Cm
 	if o == nil || !o.find.active() {
 		return false, nil
 	}
+	if o.handleFindVimKey(msg) {
+		return true, nil
+	}
 	switch msg.Type {
 	case keymsg.KeyEsc, keymsg.KeyCtrlC:
 		// Rust: Esc cancels while editing, and returns to the latest output once
@@ -249,13 +263,23 @@ func (o *TranscriptOverlay) HandleFindKey(msg keymsg.KeyMsg) (bool, bubbletea.Cm
 func (o *TranscriptOverlay) editFindQuery(msg keymsg.KeyMsg) {
 	switch msg.Type {
 	case keymsg.KeyBackspace:
-		if o.find.query == "" {
-			return
+		o.deleteFindCharBeforeCursor()
+	case keymsg.KeyLeft:
+		if o.findVimEnabled {
+			o.moveFindCursor(-1)
 		}
-		runes := []rune(o.find.query)
-		o.find.query = string(runes[:len(runes)-1])
-		o.find.truncated = false
-		o.refreshFindMatches()
+	case keymsg.KeyRight:
+		if o.findVimEnabled {
+			o.moveFindCursor(1)
+		}
+	case keymsg.KeyHome:
+		if o.findVimEnabled {
+			o.setFindCursor(0)
+		}
+	case keymsg.KeyEnd:
+		if o.findVimEnabled {
+			o.setFindCursor(len([]rune(o.find.query)))
+		}
 	case keymsg.KeyRunes, keymsg.KeySpace:
 		if msg.Paste || msg.Alt {
 			return
@@ -270,13 +294,206 @@ func (o *TranscriptOverlay) editFindQuery(msg keymsg.KeyMsg) {
 		if text == "" {
 			return
 		}
-		if len(o.find.query)+len(text) > findQueryBytes {
-			o.find.truncated = true
-			return
-		}
-		o.find.query += text
-		o.refreshFindMatches()
+		o.insertFindText(text)
 	}
+}
+
+// SetFindVimEnabled opts the query editor into Vim editing (Rust #65368). The
+// preference survives cancelling a search, and a fresh search always starts in
+// insert mode.
+func (o *TranscriptOverlay) SetFindVimEnabled(enabled bool) {
+	if o == nil {
+		return
+	}
+	o.findVimEnabled = enabled
+	if !enabled {
+		o.find.vimReplace = false
+		o.find.cursor = len([]rune(o.find.query))
+	}
+}
+
+// FindVimEnabled reports whether the query editor uses Vim editing.
+func (o *TranscriptOverlay) FindVimEnabled() bool {
+	return o != nil && o.findVimEnabled
+}
+
+// FindVimInsert reports whether the Vim query editor is in insert mode. It is
+// always true when Vim editing is off.
+func (o *TranscriptOverlay) FindVimInsert() bool {
+	return o == nil || !o.findVimEnabled || o.find.vimInsert
+}
+
+// FindCursor returns the rune index the query editor types at.
+func (o *TranscriptOverlay) FindCursor() int {
+	if o == nil {
+		return 0
+	}
+	return o.clampFindCursor()
+}
+
+func (o *TranscriptOverlay) clampFindCursor() int {
+	cursor := o.find.cursor
+	if cursor < 0 {
+		return 0
+	}
+	if limit := len([]rune(o.find.query)); cursor > limit {
+		return limit
+	}
+	return cursor
+}
+
+// findNormalMaxIndex bounds normal-mode motions: Vim's cursor sits on a
+// character, so the last reachable index is one before the end.
+func (o *TranscriptOverlay) findNormalMaxIndex() int {
+	if length := len([]rune(o.find.query)); length > 0 {
+		return length - 1
+	}
+	return 0
+}
+
+// moveFindNormalCursor moves the normal-mode cursor, clamped to a character.
+func (o *TranscriptOverlay) moveFindNormalCursor(delta int) {
+	cursor := o.clampFindCursor() + delta
+	if limit := o.findNormalMaxIndex(); cursor > limit {
+		cursor = limit
+	}
+	o.find.cursor = cursor
+}
+
+func (o *TranscriptOverlay) setFindNormalCursor(cursor int) {
+	if limit := o.findNormalMaxIndex(); cursor > limit {
+		cursor = limit
+	}
+	if cursor < 0 {
+		cursor = 0
+	}
+	o.find.cursor = cursor
+}
+
+func (o *TranscriptOverlay) moveFindCursor(delta int) {
+	o.find.cursor = o.clampFindCursor() + delta
+	o.find.cursor = o.clampFindCursor()
+}
+
+func (o *TranscriptOverlay) setFindCursor(cursor int) {
+	o.find.cursor = cursor
+	o.find.cursor = o.clampFindCursor()
+}
+
+func (o *TranscriptOverlay) insertFindText(text string) {
+	if len(o.find.query)+len(text) > findQueryBytes {
+		o.find.truncated = true
+		return
+	}
+	runes := []rune(o.find.query)
+	cursor := o.clampFindCursor()
+	insert := []rune(text)
+	next := make([]rune, 0, len(runes)+len(insert))
+	next = append(next, runes[:cursor]...)
+	next = append(next, insert...)
+	next = append(next, runes[cursor:]...)
+	o.find.query = string(next)
+	o.find.cursor = cursor + len(insert)
+	o.find.truncated = false
+	o.refreshFindMatches()
+}
+
+func (o *TranscriptOverlay) deleteFindCharBeforeCursor() {
+	runes := []rune(o.find.query)
+	cursor := o.clampFindCursor()
+	if cursor == 0 || len(runes) == 0 {
+		return
+	}
+	next := append(append([]rune{}, runes[:cursor-1]...), runes[cursor:]...)
+	o.find.query = string(next)
+	o.find.cursor = cursor - 1
+	o.find.truncated = false
+	o.refreshFindMatches()
+}
+
+func (o *TranscriptOverlay) deleteFindCharAtCursor() {
+	runes := []rune(o.find.query)
+	cursor := o.clampFindCursor()
+	if cursor >= len(runes) {
+		return
+	}
+	next := append(append([]rune{}, runes[:cursor]...), runes[cursor+1:]...)
+	o.find.query = string(next)
+	o.find.truncated = false
+	o.refreshFindMatches()
+}
+
+func (o *TranscriptOverlay) replaceFindCharAtCursor(ch rune) {
+	runes := []rune(o.find.query)
+	cursor := o.clampFindCursor()
+	if cursor >= len(runes) {
+		return
+	}
+	runes[cursor] = ch
+	o.find.query = string(runes)
+	o.find.truncated = false
+	o.refreshFindMatches()
+}
+
+// handleFindVimKey dispatches Vim normal-mode keys for the query filter and
+// reports whether the key was consumed (Rust #65368). Insert mode typing stays
+// on the plain editor path so both modes share one query buffer.
+func (o *TranscriptOverlay) handleFindVimKey(msg keymsg.KeyMsg) bool {
+	if o == nil || !o.findVimEnabled || !o.find.editing {
+		return false
+	}
+	if o.find.vimReplace {
+		o.find.vimReplace = false
+		if msg.Type == keymsg.KeyEsc {
+			return true
+		}
+		if msg.Type == keymsg.KeyRunes && len(msg.Runes) == 1 && !msg.Alt && !msg.Paste {
+			o.replaceFindCharAtCursor(msg.Runes[0])
+		}
+		return true
+	}
+	if msg.Type == keymsg.KeyEsc {
+		if o.find.vimInsert {
+			o.find.vimInsert = false
+			o.setFindNormalCursor(o.clampFindCursor() - 1)
+			return true
+		}
+		return false
+	}
+	if msg.Type != keymsg.KeyRunes || len(msg.Runes) != 1 || msg.Alt || msg.Paste {
+		return false
+	}
+	if o.find.vimInsert {
+		return false
+	}
+	switch ch := msg.Runes[0]; ch {
+	case 'i':
+		o.find.vimInsert = true
+	case 'a':
+		o.moveFindCursor(1)
+		o.find.vimInsert = true
+	case 'I':
+		o.setFindCursor(0)
+		o.find.vimInsert = true
+	case 'A':
+		o.setFindCursor(len([]rune(o.find.query)))
+		o.find.vimInsert = true
+	case 'h':
+		o.moveFindNormalCursor(-1)
+	case 'l':
+		o.moveFindNormalCursor(1)
+	case '0':
+		o.setFindNormalCursor(0)
+	case '$':
+		o.setFindNormalCursor(o.findNormalMaxIndex())
+	case 'x':
+		o.deleteFindCharAtCursor()
+	case 'r':
+		o.find.vimReplace = true
+	}
+	// Normal mode swallows every printable key so the pager's single-letter
+	// bindings cannot fire while the filter is being edited.
+	return true
 }
 
 // refreshFindMatches re-scans the transcript for the folded query, mirroring

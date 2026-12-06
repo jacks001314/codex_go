@@ -83,7 +83,7 @@ func rustUnifiedExecSandboxManifest() []rustUnifiedExecSandboxSuiteCase {
 				"unified_exec_resolves_relative_workdir",
 				"unified_exec_respects_early_exit_notifications",
 				"unified_exec_respects_workdir_override",
-				"unified_exec_reuses_session_via_stdin",
+				"unified_exec_reuses_session_via_stdin_without_world_state_updates",
 				"unified_exec_runs_on_all_platforms",
 				"unified_exec_runs_under_sandbox",
 				"unified_exec_short_lived_network_denial_emits_failed_end_event",

@@ -65,7 +65,9 @@ func rustGoldenFixtureRootsSnapshot() []rustFixtureRoot {
 			// shared helper joined cli/tests (#63462).
 			// Re-anchored to upstream afe555b9d3: one more CLI fixture joined the
 			// directory in the 3f65e9f131..afe555b9d3 window.
-			Files: 55,
+			// Re-anchored to upstream 3ce8141ab3: the CLI test directory lost one
+			// fixture across the candidate window.
+			Files: 54,
 			Owner: "cli, app",
 			Focus: "CLI help, hidden commands, feature flags, MCP/plugin/login flows",
 			Required: []string{
@@ -118,7 +120,7 @@ func rustGoldenFixtureRootsSnapshot() []rustFixtureRoot {
 			// pending-tool-call thread/sample snapshot.
 			// Re-anchored to upstream afe555b9d3: one v2 fixture joined in the
 			// 3f65e9f131..afe555b9d3 window.
-			Files: 193,
+			Files: 195,
 			Owner: "appserver",
 			Focus: "JSON-RPC v2 protocol and runtime fixtures",
 			Required: []string{
@@ -185,7 +187,7 @@ func rustGoldenFixtureRootsSnapshot() []rustFixtureRoot {
 			// client_websockets_catalog_etag and models_etag_responses suites.
 			// Re-anchored to upstream afe555b9d3: the window added two core-suite
 			// fixtures.
-			Files: 513,
+			Files: 529,
 			Owner: "turn, model, tool, session",
 			Focus: "core agent loop, model client, session, tools, sandbox, resume",
 			Required: []string{
@@ -211,7 +213,7 @@ func rustGoldenFixtureRootsSnapshot() []rustFixtureRoot {
 			// startup-warning, warnings-viewer and effect-toggle coverage.
 			// Re-anchored to upstream 4d3ed3f3b4 for the two chatwidget
 			// fixtures added by the parallel TUI lane's upstream window.
-			Files: 143,
+			Files: 145,
 			Owner: "tui",
 			Focus: "chat widget behavior and snapshot coverage",
 			Required: []string{
@@ -229,7 +231,7 @@ func rustGoldenFixtureRootsSnapshot() []rustFixtureRoot {
 			// warnings-viewer and markdown/effect snapshot set.
 			// Re-anchored to upstream 4d3ed3f3b4: the chatwidget snapshot root
 			// gained one fixture alongside the two new tests.
-			Files: 83,
+			Files: 85,
 			Owner: "tui",
 			Focus: "Rust terminal snapshot goldens",
 			Required: []string{

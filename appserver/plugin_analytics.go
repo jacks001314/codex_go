@@ -12,6 +12,13 @@ import (
 )
 
 func (r *RuntimeRouter) emitPluginStateAnalyticsEvent(ctx context.Context, connectionID string, eventType string, detail *plugin.PluginDetail) {
+	r.emitPluginStateAnalyticsEventWithTelemetry(ctx, connectionID, eventType, detail, plugin.PluginInstallTelemetry{})
+}
+
+// emitPluginStateAnalyticsEventWithTelemetry reports a lifecycle event together
+// with the archive-specific install fields (Rust #65330), which a remote bundle
+// install fills in and other paths leave empty.
+func (r *RuntimeRouter) emitPluginStateAnalyticsEventWithTelemetry(ctx context.Context, connectionID string, eventType string, detail *plugin.PluginDetail, installTelemetry plugin.PluginInstallTelemetry) {
 	if r == nil || r.services.Analytics == nil || detail == nil || strings.TrimSpace(eventType) == "" {
 		return
 	}
@@ -22,10 +29,10 @@ func (r *RuntimeRouter) emitPluginStateAnalyticsEvent(ctx context.Context, conne
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	event := telemetry.NewCodexPluginEvent(
-		eventType,
-		pluginAnalyticsMetadataFromDetail(detail, r.analyticsProductClientID(connectionID)),
-	)
+	metadata := pluginAnalyticsMetadataFromDetail(detail, r.analyticsProductClientID(connectionID))
+	metadata.ArchiveVerification = stringPtrIfNotEmpty(installTelemetry.ArchiveVerification)
+	metadata.PluginReleaseID = stringPtrIfNotEmpty(installTelemetry.PluginReleaseID)
+	event := telemetry.NewCodexPluginEvent(eventType, metadata)
 	switch event.EventType {
 	case telemetry.CodexPluginInstalledEventType:
 		sink.TrackCodexPluginInstalledEvent(ctx, event)
@@ -49,10 +56,12 @@ func (r *RuntimeRouter) emitPluginInstallFailedAnalyticsEvent(ctx context.Contex
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	event := telemetry.NewCodexPluginInstallFailedEvent(
-		pluginAnalyticsMetadataFromInstallParams(params, r.analyticsProductClientID(connectionID)),
-		pluginAnalyticsInstallErrorType(installErr),
-	)
+	metadata := pluginAnalyticsMetadataFromInstallParams(params, r.analyticsProductClientID(connectionID))
+	errorType, subErrorType, installTelemetry := pluginAnalyticsInstallFailure(installErr)
+	metadata.ArchiveVerification = stringPtrIfNotEmpty(installTelemetry.ArchiveVerification)
+	metadata.PluginReleaseID = stringPtrIfNotEmpty(installTelemetry.PluginReleaseID)
+	event := telemetry.NewCodexPluginInstallFailedEvent(metadata, errorType)
+	event.EventParams.SubErrorType = stringPtrIfNotEmpty(subErrorType)
 	sink.TrackCodexPluginInstallFailedEvent(ctx, event)
 }
 
@@ -219,6 +228,18 @@ func pluginAnalyticsMetadataWithProductClientID(productClientID string) telemetr
 	return telemetry.CodexPluginMetadata{
 		ProductClientID: stringPtrIfNotEmpty(strings.TrimSpace(productClientID)),
 	}
+}
+
+// pluginAnalyticsInstallFailure mirrors Rust's bundle failure classification
+// (#65330): an archive verification failure reports its own error type, the
+// bounded failure code as the sub-error type, and the release id when the
+// bundle metadata supplied one. Every other error keeps the store categories.
+func pluginAnalyticsInstallFailure(err error) (string, string, plugin.PluginInstallTelemetry) {
+	var verificationErr *plugin.PluginArchiveVerificationError
+	if errors.As(err, &verificationErr) {
+		return plugin.PluginInstallTelemetryArchiveFailed(verificationErr.Code(), "")
+	}
+	return pluginAnalyticsInstallErrorType(err), "", plugin.PluginInstallTelemetry{}
 }
 
 func pluginAnalyticsInstallErrorType(err error) string {

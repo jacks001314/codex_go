@@ -1,6 +1,7 @@
 package parity
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,19 +13,21 @@ import (
 
 // TestRustRemoteSandboxConfigSamplesRunInGo is the djalign dynamic-layer
 // method-1 shared-fixture differential for remote_sandbox_config: the samples
-// below mirror the Rust config_requirements.rs test module (single source of
-// truth) for hostname-pattern-scoped sandbox mode requirements. Go parses the
+// below mirror the Rust config crate test module (single source of truth) for
+// hostname-pattern-scoped sandbox mode requirements. Go parses the
 // same TOML input with the same hostname and must produce the same
 // allowed_sandbox_modes outcome as Rust apply_remote_sandbox_config.
 //
 // The Rust side is pinned by name: the test first verifies the referenced
-// #[test] fn still exists in config/src/config_requirements.rs, so upstream
+// #[test] fn still exists under config/src, so upstream
 // removal or renames break the contract instead of silently drifting.
 func TestRustRemoteSandboxConfigSamplesRunInGo(t *testing.T) {
 	root := rustSnapshotRoot(t)
-	source, err := os.ReadFile(filepath.Join(root, "config", "src", "config_requirements.rs"))
+	// Upstream #65517 reorganized the config tests into behavior files, so scan
+	// the whole crate for the pinned #[test] fns instead of one module file.
+	source, err := configCrateTestSource(root)
 	if err != nil {
-		t.Fatalf("ReadFile(config_requirements.rs) error = %v", err)
+		t.Fatalf("read config crate test source error = %v", err)
 	}
 
 	cases := []struct {
@@ -144,4 +147,30 @@ func TestRustRemoteSandboxConfigSamplesRunInGo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// configCrateTestSource concatenates the Rust config crate test sources so the
+// shared fixtures can pin upstream #[test] fns by name even after upstream
+// reorganizes the module across files.
+func configCrateTestSource(root string) ([]byte, error) {
+	var combined []byte
+	err := filepath.WalkDir(filepath.Join(root, "config", "src"), func(path string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(path, ".rs") {
+			return nil
+		}
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		combined = append(combined, data...)
+		combined = append(combined, 10)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return combined, nil
 }

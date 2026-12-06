@@ -1,0 +1,4529 @@
+{
+  "schemaVersion": 1,
+  "kind": "retarget_staging_draft",
+  "method": "harvested from update/plan_*.md tables, newest document per commit wins by doc commit time; NOT the ledger",
+  "summary": {
+    "generatedFor": "3ce8141ab3590a1afb0e5845e2e1e90647f36910",
+    "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
+    "windowCommits": 500,
+    "documentedComplete": 143,
+    "documentedNotApplicable": 56,
+    "documentedPending": 28,
+    "documentedPartial": 1,
+    "documentedOther": 0,
+    "mentionedOnly": 209,
+    "undocumented": 61,
+    "resolvedLocally": 1,
+    "documentedEquivalent": 1
+  },
+  "commits": [
+    {
+      "order": 1,
+      "sha": "62f3c95af441b91dd83ce744c2e503864eb2e278",
+      "subject": "Skip shadow skill selection without a metrics client (#63832)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 2,
+      "sha": "c265acf3b138a12629b6f344bd08ee1f2c28c934",
+      "subject": "Reduce n-gram allocations in dynamic skill selection (#63834)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 3,
+      "sha": "1ed2a3f22dffab80d74d5ce74abf12a978f8e93f",
+      "subject": "Record root turn IDs in Guardian review analytics (#63837)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 4,
+      "sha": "1698314bb349be7c113deac3f2f4c33bfe3adb9b",
+      "subject": "Scope TUI rate limits to the active thread's provider (#63838)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 5,
+      "sha": "ba4e278273d3249c7846dec3b0d4dc5da56f9458",
+      "subject": "Raise the per-value additional context limit to 10,000 tokens (#63843)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 6,
+      "sha": "f0c0f0a14ddd9b05b7a85daddc4360ad8a8d2d2b",
+      "subject": "Render bidirectional transcript text on terminals without native ordering (#63844)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 7,
+      "sha": "ebd0765aafa255d63ebf690ebdffe0164dc14a0c",
+      "subject": "Render bidirectional text in full-screen transcripts (#63845)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 8,
+      "sha": "cec14d27b5aa1a79e9de2e21a6281d308ae1fac3",
+      "subject": "Show the quota plan in `/status` (#63877)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 9,
+      "sha": "16466d9e3aa0351a7fbdab62eabb962557042c5b",
+      "subject": "Carry prompt wellbeing results through answer moderation (#63886)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 10,
+      "sha": "600595d67c6462ea0a43dc3cc8621f6138200b5f",
+      "subject": "Wait for subagent transcripts before enabling sidebar selection (#63887)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 11,
+      "sha": "590be70f75e6785f9028edd530dd45331771275c",
+      "subject": "Fix pasting packed bitmap images on Windows (#63888)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 12,
+      "sha": "077eab36fd4c43e075fe1f13d50e4d04b2d414ee",
+      "subject": "Isolate Git discovery in remote apply_patch turn diff tests (#63889)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 13,
+      "sha": "6cb4fd1d2da032dcdd929292bd2c95066bbb71f6",
+      "subject": "Drain stdout through closure in the PTY attachment test (#63894)",
+      "status": "documented_not_applicable",
+      "rawStatus": "n/a (Go carrier absent, audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "N/A - the upstream test swaps combine_spawned_output + collect_output_until_exit for collect_split_output with tokio::join! inside utils/pty/src/tests.rs. Go has no utils/pty session-output collector and no PTY attachment test; its PTY use (pty_unix.go, unified_exec_process_unix.go, terminal restore) is different plumbing, so neither the helper nor the flake carries over."
+    },
+    {
+      "order": 14,
+      "sha": "1c69d01451bef4623c2c330deabc41a7faeb53f8",
+      "subject": "Publish process exit status and exit code together (#63896)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 15,
+      "sha": "f0f3d650b0e0fcb5041385d7ef75205e5d509ef3",
+      "subject": "Move plugin skill namespace resolution into the skills loader (#63897)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 16,
+      "sha": "9f3cb259535c72de6960cc837ac705a780c62995",
+      "subject": "Drop the production dependency on `codex-core` from app-server transport (#63898)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 17,
+      "sha": "e8fb104cd6ba34cc3652a12609d59225584cad54",
+      "subject": "Make the context spill threshold configurable for MCP hooks (#63922)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 18,
+      "sha": "d3ca5182df452f8fdd9963e361ad16fe69f85217",
+      "subject": "Present encrypted subagent replies as evidence in Guardian reviews (#63926)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 19,
+      "sha": "ecb223f52533dd692f9e916c4468378218d3c614",
+      "subject": "Remove the connector dependency from `codex-tools` (#63929)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 20,
+      "sha": "44eb0838df815b9ef45a7da7465edbc88070a61d",
+      "subject": "Limit the sandbox’s `codex-otel` dependency to Windows (#63937)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 21,
+      "sha": "34fcbc8caf26e17fd8cea45df8b7047126f965e7",
+      "subject": "Keep Guardian V3 verdicts valid across unrelated context updates (#63940)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 22,
+      "sha": "d1e982d7eb9ee5524226dac24dbd1b2c5db723ff",
+      "subject": "Let Guardian V3 review actions while evidence routing is pending (#63941)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 23,
+      "sha": "b144e0e239008baff5216a43e382d08552be22d9",
+      "subject": "Remove unused Guardian evidence write acknowledgments (#63942)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 24,
+      "sha": "cc6e8a968de32f83552eef9854151782d6db0db6",
+      "subject": "Use reset checks for attached Guardian V3 reviews (#63948)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 25,
+      "sha": "06f334aa4b053023c5b4199dde0ba9c004d64820",
+      "subject": "Add opt-in shadow intake for Guardian V3 (#63949)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 26,
+      "sha": "c6bbf8a413d38a8a24b9c6f4fc05d2e90d96a948",
+      "subject": "Extract shared network policy types from the proxy crate (#63986)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 27,
+      "sha": "1c1e383a7ba3deab78966d648f7f844cf2e307e0",
+      "subject": "Harden Guardian v2 hosted messaging tests (#63987)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 28,
+      "sha": "d800b00e886a77181baf03e9e9aa2ea3445d9a4b",
+      "subject": "Restart Guardian v3 shadow intake when Auto Review resumes (#63988)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 29,
+      "sha": "ceed625df96fe3ca7107fe16d282aef25c57b85e",
+      "subject": "Keep TUI tool groups independent when results arrive late (#63989)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 30,
+      "sha": "a089ec6a93dbf6e00fa5f3a66e068e8ce9bacdcd",
+      "subject": "Use lightweight settings for app-server thread metadata (#63990)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 31,
+      "sha": "db360f8b002039b3b54108a1432b724b0bff9c20",
+      "subject": "Suppress Kitty graphics replies on every pet image chunk (#63992)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 32,
+      "sha": "06c718ae68a305e45ed322d80dd89da24791542f",
+      "subject": "Remove the shadow skill ranking experiment (#63993)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 33,
+      "sha": "71cf244137e9a8e0dc1c47f9ccd374819106d581",
+      "subject": "Avoid cloning thread metadata during rollout read repair (#63994)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 34,
+      "sha": "9938ffba35f731c08603e1bf60cd0bcb88048388",
+      "subject": "Notify extensions when Guardian policy changes the approvals reviewer (#63995)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 35,
+      "sha": "76696132f04983e6283fdc97d8e7b11a4ca59f9b",
+      "subject": "Fix clipboard notices in the transcript overlay (#63996)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 36,
+      "sha": "03f4f4e6b75858cb529432fa28d9b44c7151055f",
+      "subject": "Make TUI workspace divider drags more responsive (#63997)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 37,
+      "sha": "fd95d89146661880b8ccb0b70d89658679b2adc5",
+      "subject": "Skip reasoning effort animations during TUI thread replay (#63998)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_29_fd95d89146.md"
+    },
+    {
+      "order": 38,
+      "sha": "b420c7ca54e1caa01ebbba608b95495aaa304f69",
+      "subject": "Preserve sidebar clicks when the terminal gains focus (#63999)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 39,
+      "sha": "f3c6076ac262569dfe8e69f0df601759b6d42211",
+      "subject": "Skip `SessionEnd` hooks when child threads shut down (#64000)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 40,
+      "sha": "f39c3c78d732a2650c9a747a47ae084d6ea4eb43",
+      "subject": "Initialize Statsig feature gates across Codex launch modes (#64001)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 41,
+      "sha": "44d359767fa12b5c75f0b6f57a5c795428c3ec6f",
+      "subject": "Preserve initial turn input when suspension races with startup (#64002)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 42,
+      "sha": "30d71606a18878a05f91538a19f15eedc50ce26d",
+      "subject": "Allow callers to redact encoded JSON request bodies from logs (#64003)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 43,
+      "sha": "9b6a7e3d0ed9297c5829d4ac0aedaaeedaa91969",
+      "subject": "Update the TUI thread replay snapshot to include composer borders (#64004)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 44,
+      "sha": "897d47ac95f0abaf6cb459da6aa0f4e82dd54363",
+      "subject": "Batch native scrollback replays during history refill (#64005)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 45,
+      "sha": "7d0d2ac81adbd8df84af3761704cc41b414135ed",
+      "subject": "Update the Bazel `zstd` dependency to 1.6.0 (#64006)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_29_7d0d2ac81a.md"
+    },
+    {
+      "order": 46,
+      "sha": "b8498ada1c02f829057e5e171a0db2d6913d9329",
+      "subject": "Add `maxLines` to statusline text blocks (#64007)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 47,
+      "sha": "163c555f18b7616b40f7466c039ec5614a787b46",
+      "subject": "Add a directional `box` element for custom status lines (#64008)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 48,
+      "sha": "8d8de8f693fbbb494583371cc97248287ef93036",
+      "subject": "Add flexible spacers to custom statusline layouts (#64009)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 49,
+      "sha": "09b1cfd3371e546dacb290a3fcc56f32a86dccf0",
+      "subject": "Add inline badges to custom statuslines (#64010)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 50,
+      "sha": "3d5a786a205b19b96c640d4eb2e4e8313fae1229",
+      "subject": "Clean up abandoned MCP sessions during HTTP recovery (#64011)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 51,
+      "sha": "e54baff042954a4462e9f1a522fd1872b32c777b",
+      "subject": "Move environment selection tests into a dedicated file (#64012)",
+      "status": "documented_not_applicable",
+      "rawStatus": "n/a (Go carrier absent, audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "N/A - pure move: a 1194-line inline #[cfg(test)] module is split out of core/src/environment_selection.rs into environment_selection_tests.rs. Go already keeps tests in per-package _test.go files (environment selection coverage lives in app/ and appserver/), so there is no inline module to split."
+    },
+    {
+      "order": 52,
+      "sha": "653def34fbbe123cf06710afcdcd61011eb8cb8f",
+      "subject": "Preserve native exit codes in Windows PowerShell hooks (#64013)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 53,
+      "sha": "2f83e4843fddcf15fb451224d973773a387254e9",
+      "subject": "Surface session lookup errors in the TUI (#64014)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 54,
+      "sha": "ad07f04e470afd3ed700d591c58f8ab7ae57b94f",
+      "subject": "Show background command launches and late results in the TUI (#64015)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 55,
+      "sha": "80ea5901ad7f53b1f6478a33f5fd51ffc2676d33",
+      "subject": "Bundle the Statsig client key in release builds (#64016)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 56,
+      "sha": "58b14699ec8dcd9f6efd27ef776036c2ae1b943b",
+      "subject": "Keep interrupt guidance visible during TUI streaming (#64018)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 57,
+      "sha": "2055a99af459a503509828abd579e34668d345b6",
+      "subject": "Support numeric MCP elicitation fields in the TUI (#64023)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 58,
+      "sha": "dbb9b2e31ee5dbaac391a422d3f8b25b88fc8d5c",
+      "subject": "Show TUI shortcut hints for the focused pane (#64024)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 59,
+      "sha": "1d05b9851ca29721fef85f9261ed050706c6b0ca",
+      "subject": "Show Command Center shortcuts that match focus and input (#64025)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 60,
+      "sha": "5148e3d6421c3adb9991b712b85f973ac33b9e50",
+      "subject": "Show status for subagent waits without targets in the TUI (#64026)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 61,
+      "sha": "963d4f57179b579bc24d5270019e857a80a7f0de",
+      "subject": "Honor per-executor plugin settings in capability discovery (#64052)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 62,
+      "sha": "2a3f7da44529617e4f65d776e985d1e49cf89e4e",
+      "subject": "Extract TUI sidebar input routing into its own module (#64053)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 63,
+      "sha": "57a49fc013732d85fb51ce88d994e4be0e038b38",
+      "subject": "Refactor TUI sidebar chooser input handling (#64054)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 64,
+      "sha": "06023b038f642a2290a9ab53392342c18c5b4f39",
+      "subject": "Add mouse controls to hide and restore the TUI sidebar (#64055)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 65,
+      "sha": "f79875c21bd77d23e36e6dbe6505226f2961f270",
+      "subject": "Fix Unicode fuzzy matching and slash popup activation (#64058)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 66,
+      "sha": "cc6d3e58679dcaa4dd69be5f6d61107814545040",
+      "subject": "Fix code fence tracking in the TUI streaming preview (#64067)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 67,
+      "sha": "9e51c745e2943abf8ab5cc7fc241a907672042f0",
+      "subject": "Prevent Kitty pet animation flicker in tmux (#64069)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 68,
+      "sha": "af71942309704997f4bdc86c020717646423c080",
+      "subject": "Resolve TUI image attachments relative to the file search root (#64071)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 69,
+      "sha": "8727186a0a0e097f5e4496ba830f5d59c235b88c",
+      "subject": "Test hosted root turn suspension before roster preparation (#64128)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 70,
+      "sha": "923c098613c492d15464a043ea01a99683336b0f",
+      "subject": "Drop the child session during Statsig startup test cleanup (#64152)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 71,
+      "sha": "ad7176f7878c17d62f92ec201d1e7a3938758565",
+      "subject": "Use Guardian V3 to assess recorded tool calls (#64157)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 72,
+      "sha": "7ca4eada90ca552eb98a2639409364e3130cf1f1",
+      "subject": "Simplify tool executor lifetimes (#64159)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 73,
+      "sha": "61369c4e95c37ebd3a8cbe8437e3c060d132bc5d",
+      "subject": "Verify manual approval provenance in Guardian transcripts (#64160)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 74,
+      "sha": "42c320991eb0b8c8042341eb7dcea4711d31bfa0",
+      "subject": "Add compact filesystem context for workspace-write profiles (#64164)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 75,
+      "sha": "d0b140efb5d326ae481d77aaf40b925226a74cae",
+      "subject": "Cap evidence stored on Guardian v3 shadow boards (#64166)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 76,
+      "sha": "dd6d2c3d66fbd04963cb62a16d80213846242b90",
+      "subject": "Test and document MCP message board notification delivery (#64179)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 77,
+      "sha": "a705e0bb699b12996414a17e00b0bb2c625c0bbc",
+      "subject": "Add metrics for Statsig updates and evaluations (#64184)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 78,
+      "sha": "58961aa3a29d9ecf0fe73c4530c6d97c0cd4fd31",
+      "subject": "Configure Guardian V3 shadow reviews from the root thread (#64187)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 79,
+      "sha": "1f9549e265e3ed7604710aae4d12eb82557a7a0c",
+      "subject": "Support PRIMARY selection in Wayland sessions (#64192)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 80,
+      "sha": "f22991559734f2d7e0c1306a741fcfe9e08565f4",
+      "subject": "Keep TUI tool calls grouped across hidden reasoning (#64193)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 81,
+      "sha": "bdc07646607cd9c30b65655525188e106ae9b343",
+      "subject": "Preserve TUI row shading across redraws in Apple Terminal (#64195)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 82,
+      "sha": "d7ebabf7b7bbd2b4b1004ba2fdd908a7c67971d1",
+      "subject": "Fix TUI prompt editing with partially loaded history (#64199)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 83,
+      "sha": "58cb1ccf8def3b8e93407352f3aa5b46d3e4a3d5",
+      "subject": "Smooth transitions between TUI reasoning headings (#64202)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 84,
+      "sha": "a9d7206f8fc32593cd4703b13b0cdd3ada180cd2",
+      "subject": "Batch terminal writes when inserting TUI history (#64204)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 85,
+      "sha": "475e13ab1ace6c63275ee66149c951befc685c96",
+      "subject": "Save and cycle through side chats in TUI scrollback mode (#64207)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 86,
+      "sha": "c13a107f0e40e0164109b6de92926547fce6383e",
+      "subject": "Open and highlight file line ranges in the TUI (#64211)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 87,
+      "sha": "df0654213864c75c8f8ab10451bbcd01b608af58",
+      "subject": "Fix Unicode highlighting in fuzzy file search (#64214)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 88,
+      "sha": "4e19f0f20b487c9c38c3b4bc6cc5551730d62b26",
+      "subject": "Focus the sidebar chooser when clicking empty space (#64219)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 89,
+      "sha": "c587ff1f0b2bfc083deb2224319c2a1e3fd55612",
+      "subject": "Keep MCP startup from showing the TUI as working (#64221)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 90,
+      "sha": "588439645d154fe7da38f46a064f36ed8c663553",
+      "subject": "Render matching file link labels once in the TUI (#64230)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 91,
+      "sha": "b9e830fb986ae478ce59c3c97408bdfa1bd5ddab",
+      "subject": "Consolidate TUI tests and prune snapshots (#64232)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 92,
+      "sha": "ad0ab3d832ffe22e70321e7d219275aa25070b7f",
+      "subject": "Fix `fd` search summaries in the terminal UI (#64235)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_29_ad0ab3d832.md"
+    },
+    {
+      "order": 93,
+      "sha": "bee5dc55ac118d9136171fed55ffd89af26f8d21",
+      "subject": "Clear stale turn and review state when the TUI resumes (#64236)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 94,
+      "sha": "0ea76be91e8dca2dbd021ebf75b7b84cae46d393",
+      "subject": "Restore hidden sidebars with the workspace shortcut (#64253)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 95,
+      "sha": "c7005a3d84c3f5ede86f7131c9621ebf1537259a",
+      "subject": "Render local Markdown images inline in TUI replies (#64254)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 96,
+      "sha": "fe6dca34229d9db8f5be09f7dc4b99c2de9ee44e",
+      "subject": "Keep the TUI status timer ticking with animations disabled (#64256)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 97,
+      "sha": "cd30214700a69a3f6acc75ef0eb113d8ab6aaa5a",
+      "subject": "Open `/diff` in a TUI sidebar tab (#64258)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 98,
+      "sha": "afe555b9d3e95b4f58b247212565070f1555bc5d",
+      "subject": "Resolve Command Center worktree groups in the background (#64259)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 99,
+      "sha": "181d051417b3d5a4af558a188897e4c90f8eb5a8",
+      "subject": "Fix lifecycle hook dispatch for hosted subagents (#64310)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 100,
+      "sha": "57b493a648aa44547f5debf6e3344fcd2b2af529",
+      "subject": "Compute the Responses WebSocket privacy flag before building the request (#64324)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_27.md"
+    },
+    {
+      "order": 101,
+      "sha": "6bf1e3e68765e1c91e031f692e2b918dcd10365c",
+      "subject": "Persist command completions when approval is declined or fails (#64341)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_30ffdd0619.md"
+    },
+    {
+      "order": 102,
+      "sha": "1a1f005766a841ec5741a51833e2adde8e15ed65",
+      "subject": "Gate hosted Guardian test helpers to non-Windows builds (#64345)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 103,
+      "sha": "c8cb4e36ed39e49e837ab918e8aeeba9388f72b8",
+      "subject": "Drain unified exec launch failure events before session shutdown (#64346)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_30ffdd0619.md"
+    },
+    {
+      "order": 104,
+      "sha": "30ffdd0619a74f8ad74b8a5393b82bbc1592627c",
+      "subject": "Preserve command approval items through turn interruption (#64349)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_30ffdd0619.md"
+    },
+    {
+      "order": 105,
+      "sha": "18c09f20ce44d9e2dfb3c77b49a5800231c5ad47",
+      "subject": "Share tool approval logic across initial attempts and retries (#64355)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 106,
+      "sha": "187f00e805cbe5ec57fbd07625a2798f1affb6ac",
+      "subject": "Finish approved remote one-shot commands after startup interruption (#64367)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 107,
+      "sha": "005a57e890a997faa0096b2729cddc3c8e4af537",
+      "subject": "Interrupt running commands promptly when approval is canceled (#64368)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_30ffdd0619.md"
+    },
+    {
+      "order": 108,
+      "sha": "045a11fe2c701df09dd31d55e8c3f05e79cc4a77",
+      "subject": "Respect sandbox read restrictions in remote plugin approvals (#64369)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 109,
+      "sha": "e2e7dabd4587c7b0fbf934e6a93b6cec8245751d",
+      "subject": "Clean up unused TUI image paste files on exit (#64382)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 110,
+      "sha": "372947d9369a6c608dde98742a9130a3198a66fe",
+      "subject": "Report pending startup dialogs through terminal program status (#64384)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 111,
+      "sha": "5729aca45d5ca8115527cab833163543b2a72069",
+      "subject": "Bind Linux sandbox paths before shell snapshot replay (#64388)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 112,
+      "sha": "7d8506410c78e38f60e013d80874012ec97a2603",
+      "subject": "Remove dim styling from hook details in the TUI (#64391)",
+      "status": "documented_equivalent",
+      "rawStatus": "equivalent (audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "Equivalent by construction - the upstream change drops ratatui .dim() from hooks_browser_render detail_line and detail_wrapped_lines so hook detail values render unstyled. Go hookDetailLine/wrapHookDetail (tui/bottom_pane/hooks_browser_view.go) build plain prefix+value strings and never apply dim, so the post-change Rust rendering is already what Go emits; only the Rust test gained an explicit unstyled assertion."
+    },
+    {
+      "order": 113,
+      "sha": "8cd512c85fb58612bdd8fd240723cff4f4a6c9cb",
+      "subject": "Track server-confirmed thread permissions in the TUI (#64393)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 114,
+      "sha": "d2be907d4db2a53acf54148037a7793940a3ed50",
+      "subject": "Show confirmed thread permissions in TUI status (#64396)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 115,
+      "sha": "d96685f508b5fa1c2ce53373790b268d4d3846dd",
+      "subject": "Seal synthetic mounts in read-restricted Linux sandboxes (#64398)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 116,
+      "sha": "246e5bae5a370ab2ef7e379c2074ccd9f72817dc",
+      "subject": "Fix TUI Markdown line breaks before inline code (#64400)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 117,
+      "sha": "717dbefdb93874a1f0b877b9f39ba25a29cf6148",
+      "subject": "Fit the Agent Command Center grouping header to the panel (#64411)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 118,
+      "sha": "df8dd9a56bf389b6067e5f9cb05d3595981647c3",
+      "subject": "Preserve Linux sandbox restrictions across writable symlink aliases (#64415)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 119,
+      "sha": "8cae463a69aced7705440acaaa9c9cba2d36e056",
+      "subject": "Honor declared filesystem permissions in Windows sandboxes (#64416)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 120,
+      "sha": "965ee845b1f11e32fd9e7e359bb8cfe13002234b",
+      "subject": "Require a resolved filesystem policy before probing Bubblewrap (#64422)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 121,
+      "sha": "065e18b04021008e2e7d504db8dc50275f589f73",
+      "subject": "Keep MCP guardian elicitation fixtures local in remote tests (#64425)",
+      "status": "documented_not_applicable",
+      "rawStatus": "n/a (Go carrier absent, audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "N/A - the upstream change adds cwd to the python MCP elicitation fixture and switches to build_with_remote_and_local_env in core/tests/suite/guardian_mcp_elicitation.rs. Go elicitation coverage is a broker unit test (app/app_test.go::TestInteractiveElicitationBrokerReturnsMCPResponse) using a synthetic request, with no MCP server fixture and no remote/local environment builder to relocate."
+    },
+    {
+      "order": 122,
+      "sha": "dfd76bb740dbe54d1e8015245d9758ba5debfad5",
+      "subject": "Filter MCP server status tools by connector ID (#64527)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 123,
+      "sha": "8b2a4a40a9fd10b7371ceaaf4d9b3d2cdcdef4df",
+      "subject": "Limit per-stream buffering in the Noise relay (#64540)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 124,
+      "sha": "0c28cdec2bf05c19938a6fe58a251d1cfc1b4eb2",
+      "subject": "Fix untracked file handling in the TUI Git diff (#64616)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06; final shape superseded by #65094)",
+      "goTarget": "tui/get_git_diff.go",
+      "source": "plan_2026_12_06_slash_diff_alignment.md"
+    },
+    {
+      "order": 125,
+      "sha": "4999d8167b3c3c3204e3fd2c32779740952c5e9c",
+      "subject": "Make Ctrl+C quit the startup folder trust prompt (#64629)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_30ffdd0619.md"
+    },
+    {
+      "order": 126,
+      "sha": "0435890df97d8f5808fd8fbacc56317b9c85bd4c",
+      "subject": "Build TUI startup preferences from the final config layers (#64641)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 127,
+      "sha": "16022fda855cf6270f4a82a2eebc66467f93f6f6",
+      "subject": "Carry local TUI settings through startup (#64643)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 128,
+      "sha": "b2d7473520b77938d7bd306afb19f39a197075c1",
+      "subject": "Reload TUI preferences from configuration layers (#64645)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 129,
+      "sha": "ba431841b4b4993ccf63dcaecb8e3eea5492cd2c",
+      "subject": "Load TUI client preferences from configuration layers (#64650)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 130,
+      "sha": "fd7f1f0346ece314bdb4ba6b3e416be42c9ad125",
+      "subject": "Add metadata-only reads to the thread store (#64651)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 131,
+      "sha": "ab95e048b26593ebcb497e748d6b799961cb39a1",
+      "subject": "Verify Guardian network approvals against a mock origin (#64653)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 132,
+      "sha": "86581fdabe4435738486951288f72c9cc52b2996",
+      "subject": "Ignore `RUSTSEC-2026-0620` in Cargo advisory checks (#64659)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 133,
+      "sha": "f0f10409318a54d0195eabe31eb33473e9b7619b",
+      "subject": "Allow local MCP HTTP header helpers to receive selected env vars (#64672)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 134,
+      "sha": "0b255ab85388c0c3b7882291268d63e203d5b9d2",
+      "subject": "Clarify the Code Mode result default and scope the Bazel test helper (#64678)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 135,
+      "sha": "39e7013b3fe7639f6f64e5dd3c0f9ed16729dc4c",
+      "subject": "Wake sleeping hosted roots on injected agent mail (#64680)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_39e7013b3f.md"
+    },
+    {
+      "order": 136,
+      "sha": "ae78265f08244e7543e783f217a8b07102653208",
+      "subject": "Streamline rollout history handling for thread forks (#64704)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_7caec30d71.md"
+    },
+    {
+      "order": 137,
+      "sha": "acd1a3794b73bee141702281cabc0f042d30c8c8",
+      "subject": "Frame pending native multi-agent calls in Guardian reviews (#64729)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_7caec30d71.md"
+    },
+    {
+      "order": 138,
+      "sha": "bda8fc3c042a6035e2349500e625633be0eeb454",
+      "subject": "Centralize multi-agent V2 runtime checks (#64731)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_7caec30d71.md"
+    },
+    {
+      "order": 139,
+      "sha": "808f3345e9abdb091f73d6cf467bbbde96af5396",
+      "subject": "Support the V3 multi-agent selector on the V2 runtime (#64735)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_7caec30d71.md"
+    },
+    {
+      "order": 140,
+      "sha": "7caec30d71274a454258e7cd8e24327225269e25",
+      "subject": "Honor Stop while recording a declined command approval (#64740)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_11_30_7caec30d71.md"
+    },
+    {
+      "order": 141,
+      "sha": "6c7f53890f9078f375869e8d34ec6df70cc6bf55",
+      "subject": "Assert the turn stays active after declining exec approval (#64744)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 142,
+      "sha": "31d8ed6d0fa087fad0bb3adf0b7882449ec8bd4a",
+      "subject": "Resume idle V3 workers with `send_message` (#64750)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 143,
+      "sha": "f62d4836b866ec5ad9a8cc8e2179c1639f80ccef",
+      "subject": "Avoid unnecessary TUI redraws on terminal focus changes (#64752)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 144,
+      "sha": "9baf9789e1b0db1d12080020017b73311950723e",
+      "subject": "Honor interrupts during resumable `exec_command` startup (#64753)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 145,
+      "sha": "3506461cf43f0829204add092a6c2bc57c83cf5b",
+      "subject": "Separate TUI transcript rendering from input handling (#64765)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 146,
+      "sha": "ed33bb35af89338536c7bbb385da6fdf9eb031c8",
+      "subject": "Enable `/archive` in TUI side chats (#64767)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 147,
+      "sha": "f7184ab8493eee998df5920d8f27d4c204e04536",
+      "subject": "Recover cloud conversation history on idle TUI reconnect (#64770)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 148,
+      "sha": "f92681791d5a4db78ffc5ccb8f25348dbd58998e",
+      "subject": "Open `/status` in an interactive TUI modal (#64772)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 149,
+      "sha": "f57352c536e143cc3bbb7b609ccab618c56da73b",
+      "subject": "Add list elements to custom status lines (#64773)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 150,
+      "sha": "e860a9809003dafec42f7f5d683bf8ce7c83a2a7",
+      "subject": "Add named icons to custom statuslines (#64774)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 151,
+      "sha": "81425480f1e0a28939d3598da4e682ea1a37277b",
+      "subject": "Fix blank gaps and backgrounds in TUI flex rows (#64775)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 152,
+      "sha": "1b06a7002eb9610ddbe3c1a489f1b19f126bf580",
+      "subject": "Preserve Git root casing in the folder trust prompt (#64777)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 153,
+      "sha": "e3694f5cba2491ff8e18c6915e69abc9eb2ac4de",
+      "subject": "Keep one-shot command timeouts active after approval decisions (#64781)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 154,
+      "sha": "457ea27b0b2b7b7fff950cc1f65f58be1380cc0d",
+      "subject": "Shadow fresh Guardian V2 approvals with Guardian V3 (#64782)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 155,
+      "sha": "6984bcc0c29da1b85ec0aa7ae33bef614b7f8b18",
+      "subject": "Measure Guardian v3 shadow review outcomes and latency (#64783)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 156,
+      "sha": "10a8d4ff153f9da28594eda7eddb5eb435e0b81a",
+      "subject": "Retire Guardian V3 shadow boards when intake stops (#64784)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 157,
+      "sha": "89a5bb31f4361320383befc586c1c596893c6f7c",
+      "subject": "Keep hosted agent corrections behind pending follow-up tasks (#64785)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 158,
+      "sha": "dac56a1ca21a31ce29501061ed7b2a131733e3f7",
+      "subject": "Remove special-case instructions from the web search tool (#64788)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 159,
+      "sha": "4c82954eb0f1b3a47a4124107874a8b5c721d27a",
+      "subject": "Select the Amazon Bedrock Runtime provider during TUI onboarding (#64790)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 160,
+      "sha": "945cf1400b04cdd6a1e4079ac13c2acc72c0a8bf",
+      "subject": "Enable the gateway setup wizard by default (#64791)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 161,
+      "sha": "6324dcf85d37d249e6103f1662ed8ae9b6e38186",
+      "subject": "Enable the Google Cloud Vertex AI setup wizard by default (#64795)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 162,
+      "sha": "069804e02122112567dd9d3050aa0b2f39924302",
+      "subject": "Reject mid-turn service tier overrides for hosted children (#64796)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 163,
+      "sha": "da92371925e4c82b5ff584a0033d96b633e77c3e",
+      "subject": "Use an in-memory clipboard in TUI tests (#64797)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 164,
+      "sha": "e251a64500dd605f1c218fb878b7e3e137b37c13",
+      "subject": "Reject positional arrays for TUI tree elements and props (#64798)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 165,
+      "sha": "9b64b432076a135b3d9f5a743b1d23ad7dbb4d2c",
+      "subject": "Record pre-sampling overhead in turn telemetry (#64799)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 166,
+      "sha": "89bc4351be09a2fe5f4f94da78c14a57945fd7ef",
+      "subject": "Trace MCP runtime refresh contention (#64800)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 167,
+      "sha": "b26c32c84315c0a103ca619843d90fc015987458",
+      "subject": "Record model attribution in persisted token usage (#64804)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 168,
+      "sha": "829ddd44421131abd7fb2ffdf6ee905c0efd2e35",
+      "subject": "Honor the skill installation named in an explicit mention (#64805)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 169,
+      "sha": "8860825f868b18792bbbbd2e715e940d269dc70d",
+      "subject": "Make agent center help scrollable and status tabs clickable (#64807)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 170,
+      "sha": "8fe26467051adad56c329bb400ab628b489dacb1",
+      "subject": "Enable mouse-wheel scrolling in the Agent command center (#64808)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 171,
+      "sha": "1108cbcbef9e7fb6397005b9624786e0c0714bd4",
+      "subject": "Require fresh Guardian review after tool input rewrites (#64810)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 172,
+      "sha": "7d60863a4a7440d25b47c74c000d75071419bca5",
+      "subject": "Include direct MCP screenshots in synchronous Guardian reviews (#64811)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 173,
+      "sha": "fd36cdebbe92a2955318cd27aa808ec2adffb75b",
+      "subject": "Extract Guardian review evaluation from approval handling (#64812)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 174,
+      "sha": "02a15f12440de2f2c8efb1b43d48555e489c3626",
+      "subject": "Cancel Guardian V3 shadow reviews on interruption (#64813)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 175,
+      "sha": "1843a4df93dfb8fc3a3a6380e886e89b46d52bac",
+      "subject": "Expand the bundled MCP statusline authoring guide (#64814)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 176,
+      "sha": "4e6aae20fa304789c20c721ff073c38a88133cab",
+      "subject": "Keep TUI launch model overrides independent (#64819)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 177,
+      "sha": "5eb0253e6fb5245fb663b10cf2aad4c53e23c05a",
+      "subject": "Preserve service tier intent when starting, resuming, and forking (#64820)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 178,
+      "sha": "debcc796211848f6deb4e6d50a00242dc2f58af2",
+      "subject": "Use destination app-server defaults for new TUI sessions (#64821)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 179,
+      "sha": "3496c2f99ca91eb90c8d83cb79bbfa824253d6c9",
+      "subject": "Prompt before replacing an existing transcript export (#64822)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 180,
+      "sha": "6b599f7a8e86d05f98808457b6b1db7e7cfa85ae",
+      "subject": "Use `then_some` for Notes metadata in the multi-environment MCP test (#64823)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 181,
+      "sha": "2c13cb27f5ae0a36b7b1309b10aa22408d25d1c7",
+      "subject": "Add test-only JWT claim disclosure for network proxy aliases (#64826)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 182,
+      "sha": "515cfeceba7a3a254eda0af00d0181f79fa0a589",
+      "subject": "Skip host skill discovery in the remote command approval test (#64827)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 183,
+      "sha": "b0b5cfcab87f5ad0c8a44072a1268ae76de9b996",
+      "subject": "Connect plugin MCP servers over launcher-provided Unix sockets (#64828)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 184,
+      "sha": "6dab58d9f793687f9ec1425f0cc4362b9741ba6c",
+      "subject": "Preserve read-only permissions across repeated thread resumes (#64829)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 185,
+      "sha": "51bcfc3768156c164cce901eb3b56c678dac806a",
+      "subject": "Fix cleanup when unified exec startup is canceled (#64833)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 186,
+      "sha": "6aa4504d66399815b0c4625a364c58a175ae700c",
+      "subject": "Add refreshable JWT bearer grants for network proxy tests (#64834)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 187,
+      "sha": "404eb8b39aaaaff17d1471f816369a8d1e62aedf",
+      "subject": "Track whether Guardian v3 shadow verdicts are ready by v2 (#64836)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 188,
+      "sha": "83545f351497540aa2ca4dffecdbc204fc8c0eb6",
+      "subject": "Allow model catalogs to omit writable-root sentences (#64837)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 189,
+      "sha": "8c04e2529c7793ab55d4d29457f2aef3fbdb4125",
+      "subject": "Support prepared creation of persisted threads (#64839)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 190,
+      "sha": "01cb49749203958ad8b85d598d1df32e34f4262f",
+      "subject": "Size the transcript layout cache to the viewport (#64882)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 191,
+      "sha": "333bcaa7ff593a75c1da7c76ff1a6024e30d3227",
+      "subject": "Preserve line breaks in plugin detail descriptions (#64891)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 192,
+      "sha": "3fe546357c63846e9fdbc8a81e206fa0aca42d24",
+      "subject": "Reject colon-containing plugin archive paths on Windows (#64893)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 193,
+      "sha": "bbfa6761531eb7e7895ac6b86209ae8f9c2e1e0b",
+      "subject": "Enable unified exec process tests on non-Unix platforms (#64894)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 194,
+      "sha": "092fc09d9a5cfa67a512b4af673cc0ba7dc4402a",
+      "subject": "Use the current MCP runtime context for skill dependency OAuth (#64899)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 195,
+      "sha": "976c0fbbfc19dec7340b1d81d56d20930c880d89",
+      "subject": "Stabilize span assertions in spawn publication tests (#64915)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 196,
+      "sha": "c1eee5132155859bfa3e3c0dd4d9b264c4d5678a",
+      "subject": "Trace capability discovery and cloud catalog refresh (#64917)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 197,
+      "sha": "410b21c0036f190385b4501d87fdf2f58004f528",
+      "subject": "Add a crate for one-shot turn milestone watches (#64920)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 198,
+      "sha": "2c2a945de223ebb8467da856e97b0f42f5f2a88d",
+      "subject": "Record why Responses WebSockets fall back to HTTP (#64923)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 199,
+      "sha": "0ee8daa55005623ad1e744c440562a39fc8e734f",
+      "subject": "Discover local and cloud tasks together in the agents overview (#64930)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 200,
+      "sha": "1ba4c7b4fb7f6e89b702c5bc496b127e2172ad5f",
+      "subject": "Recover Cloud sessions with paginated TUI history (#64932)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 201,
+      "sha": "936ac6dbe6139a0b41a2c99a9dbeb77210c5efb7",
+      "subject": "Add critical-path snapshots for turn milestones (#64935)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 202,
+      "sha": "a54018ff36e7e5a374c069093348eaa1c4244016",
+      "subject": "Expose TypeScript signatures in Code Mode's `ALL_TOOLS` (#64939)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 203,
+      "sha": "494c43b0c53d946a7e9ea7226116413fa5b74af5",
+      "subject": "Bind JWT bearer grants to HTTPS proxy hooks (#64942)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 204,
+      "sha": "51957a2da59d330260046b92d5bed01b5a42d7b1",
+      "subject": "Handle Stop after multiple command approval declines (#64960)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 205,
+      "sha": "9a8b299471fb645d2c2b6d6191d465bdfe4642e3",
+      "subject": "Fix relative `TMPDIR` resolution in the Linux filesystem sandbox (#64976)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 206,
+      "sha": "33aab1f2c6d14a2caf30450a73e5f4cbbf2117ba",
+      "subject": "Always track retained command sessions in world state (#64993)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_01_8c04e2529c.md"
+    },
+    {
+      "order": 207,
+      "sha": "187affbce3cb908f9a94c0dbcb529e8b65bf0474",
+      "subject": "Wait for the Command Center grouping header in the startup test (#65004)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 208,
+      "sha": "8a8708c65773acdc42183bcd5f3b2a063fe8f610",
+      "subject": "Preview large JPEGs in the TUI sidebar (#65007)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 209,
+      "sha": "aadf113445c7d94ba8c5956332fd99a9d917a017",
+      "subject": "Wait for V3 workers to release their slots when stopped (#65008)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 210,
+      "sha": "55c37f6b8034b27e48bf689a38292b80aa504e5c",
+      "subject": "Wait for an attached thread in TUI job-control tests (#65012)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 211,
+      "sha": "30c23ded92d2460d508ff1417701c1586fe6c424",
+      "subject": "Avoid delaying sandboxed process exits after output closes (#65017)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 212,
+      "sha": "697f9e5a5ea7d3288c76e5f320c5341943f8f650",
+      "subject": "Wait for complete PTY input in the TUI startup test (#65021)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 213,
+      "sha": "eb1c5108a3da797f6af7e631adf43463b4779ab7",
+      "subject": "Reject oversized remote sidebar file previews before reading (#65022)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 214,
+      "sha": "18cf9ef6e741ffacfcc70dc9787289641e3fadd7",
+      "subject": "Let V3 workers stop after their tool calls finish (#65025)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 215,
+      "sha": "1b3eee5af31e9f4f9b5c6c6c77dba8a52e1302be",
+      "subject": "Make Guardian V3 housekeeper batch size configurable (#65027)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 216,
+      "sha": "8ea32990bcfc47f8c50c7aaa5ea456afd3b677ae",
+      "subject": "Add message-count batching to the Guardian v3 housekeeper (#65028)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 217,
+      "sha": "791cf84282c47ee5627281b2ee7d447a5962032d",
+      "subject": "Accept LF and CRLF checksums for SQLite migrations (#65029)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 218,
+      "sha": "dcafb4c96fc5a2348d6c4863d8a1132bc985d072",
+      "subject": "Honor the session directory when resuming after `/cd` (#65030)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 219,
+      "sha": "5c865592f432c078c7153a8a1be1957f9e33f996",
+      "subject": "Remember the TUI's Cloud environment choice per project (#65033)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 220,
+      "sha": "949cdb56ef5765ae4c80fc5bb0562ace10d67c43",
+      "subject": "Rank TUI slash commands by recent usage (#65034)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 221,
+      "sha": "214b9007dd7e957532820137d670bad2f07414e2",
+      "subject": "Restore token usage after compaction on paginated thread resume (#65035)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 222,
+      "sha": "3da5a55b5b0b78ce71b2e610113e7509f4105845",
+      "subject": "Abort pending terminal writes when their turn is cancelled (#65036)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 223,
+      "sha": "e14750e0b926b497500fd2aee82191c10c2f6304",
+      "subject": "Preserve the exit summary when Ctrl+C is pressed again on Windows (#65038)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 224,
+      "sha": "51f546979edaa4a595b955ea13d928e7949fb871",
+      "subject": "Keep Sixel pets visible during composer sparkle redraws (#65040)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 225,
+      "sha": "09984ca85d8430c8777fbe7e0833b05894c0eec1",
+      "subject": "Fix app-server daemon startup with BusyBox `ps` (#65043)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 226,
+      "sha": "b6087365cd786142f5ba5574e5373bf0808890a8",
+      "subject": "Repair app-server daemon packages with `update --from-cli` (#65046)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 227,
+      "sha": "b6a53810dbc3340bb0f7acc6fd055a4c3b8a6f4d",
+      "subject": "Add failure stages and OS error kinds to daemon startup metrics (#65049)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 228,
+      "sha": "4bc6a0ea93e15f73622b2af514c880d9ea177240",
+      "subject": "Render web URLs in TUI file citations as hyperlinks (#65052)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 229,
+      "sha": "312c85a399a2387ee777bb37eca063c34aedde10",
+      "subject": "Allow hosts to bind JWT bearer grants to proxy routes (#65054)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 230,
+      "sha": "71f99fca5dbae8ccc6e9a8305998eb04cc6c8f7c",
+      "subject": "Overlap Noise handshakes with remote environment provisioning (#65057)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 231,
+      "sha": "278dd6cafd17a6eb55e9c978b1698ba56066d770",
+      "subject": "Trace each MCP tool-list page and its retries (#65060)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 232,
+      "sha": "9f02599a9a6cd6c8f5b5fc87aa1a224225521607",
+      "subject": "Add `stop_agent` for multi-agent V3 (#65061)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 233,
+      "sha": "78f1e86b448ed428138247c25361e3640ffe7470",
+      "subject": "Trace per-server MCP startup waits during binding capture (#65062)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 234,
+      "sha": "854e7238828cf732069befb2d16c47b8aae97521",
+      "subject": "Add `--cloud` to launch interactive Codex sessions on Cloud (#65063)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 235,
+      "sha": "4c75131c9c71b9db08d75b27dc0b6bd50fd6ed99",
+      "subject": "Validate config server policy before replacing login credentials (#65066)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 236,
+      "sha": "848d7ffbe3c03097225eb9782d6e707dea6cd870",
+      "subject": "Trace per-step preparation for each tool contributor (#65067)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 237,
+      "sha": "18e2471c33e2d9f7f38d034b07dfb274994587c3",
+      "subject": "Reduce repeated work in filesystem sandbox path checks (#65069)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 238,
+      "sha": "808630f1b3c7b23206b6476360a43857d6c0ba7e",
+      "subject": "Allow OTLP HTTP exports to approved destinations (#65070)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 239,
+      "sha": "84b853b217c6d43cef0b79391bd7d80f26680de3",
+      "subject": "Allow larger text entries in Guardian context budgets (#65071)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 240,
+      "sha": "b9cbe0d97702c210f54e79583b2eb7811a890e61",
+      "subject": "Require V3 workers to report results with `send_message` (#65076)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 241,
+      "sha": "624fdeeceef695398d120bbcac02eb5e67d6ce7b",
+      "subject": "Run patch hooks for intercepted `apply_patch` commands (#65077)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 242,
+      "sha": "eb79af452e3e831d7ffbbcb9acb98e139a338e61",
+      "subject": "Load TUI image previews in the background and downscale large JPEGs (#65079)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 243,
+      "sha": "10cab5fad3461928ff7526df920aa402c4608546",
+      "subject": "Keep the TUI responsive during WSL image paste (#65083)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 244,
+      "sha": "be972c162ca343a90c279c800cf044b874d04914",
+      "subject": "Preserve the thread's selected workspace when the TUI starts a turn (#65084)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 245,
+      "sha": "1e832a92c2982086ed5c4bcaad00883f308c5322",
+      "subject": "Fix granular approval defaults at projectless TUI startup (#65086)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_02_b6a53810db.md"
+    },
+    {
+      "order": 246,
+      "sha": "6801507507252aeac986aacdb50960a956151eef",
+      "subject": "Preserve `--add-dir` when starting local TUI threads (#65087)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 247,
+      "sha": "a0676149ffcc711d87876dd4127e450df2ee5846",
+      "subject": "Show custom provider rate limits in `/status` (#65091)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 248,
+      "sha": "a183b449e61679f41b48a3468164d71ef38cd1a5",
+      "subject": "Use model-specific speeds for `/model --speed` (#65092)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 249,
+      "sha": "30fdd9bd68b2961ef87377177cf11fad53e3a6f1",
+      "subject": "Fix Codex keyboard input when launching from a piped installer (#65093)",
+      "status": "documented_not_applicable",
+      "rawStatus": "n/a (Go carrier absent, audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "N/A - the upstream change only edits scripts/install/install.sh:maybe_launch_codex_now so a piped installer reattaches a TTY before launching Codex. Go ships scripts/install.sh (1.6 KB) that builds a local binary and ends with --version; it never offers an interactive launch, so the bug and the fix have no Go carrier."
+    },
+    {
+      "order": 250,
+      "sha": "997204b7f9e54013dd4881fe3091481ca21f6e4c",
+      "subject": "Make `/diff` worktree-wide from subdirectories (#65094)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06)",
+      "goTarget": "tui/get_git_diff.go, tui/git_path_decode.go",
+      "source": "plan_2026_12_06_slash_diff_alignment.md"
+    },
+    {
+      "order": 251,
+      "sha": "6cc6cee6c501e3d319c0014f0394f78af897353d",
+      "subject": "Make local `codex exec` interruptible when output blocks (#65099)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 252,
+      "sha": "1aeab9e3d5cd0c50e37c83d5dfd296abbd1ec936",
+      "subject": "Overlap remote MCP config reads with capability discovery (#65101)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 253,
+      "sha": "75c48af16f344d266955a7f7fa5ac12e463950cf",
+      "subject": "Support `--search` with the shared background server (#65103)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 254,
+      "sha": "47e1cf4fe4d25f814879cd0422f1e6529000149d",
+      "subject": "Link startup prewarm to the first turn's OpenTelemetry trace (#65105)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 255,
+      "sha": "80d0a67185fade317799e70f7ab676d3aa6a1861",
+      "subject": "Share runtime registration across app-server startup clients (#65106)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 256,
+      "sha": "fbb04fca5fc99071ecbd5f8d4ff3bf794ddc4bab",
+      "subject": "Share composer copy handling across keyboard and mouse input (#65107)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 257,
+      "sha": "7b680b178acc16483ebf47ecf3321b8fd92ab8fd",
+      "subject": "Keep TUI background work tied to its originating app server (#65108)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 258,
+      "sha": "b6065c6128e7633d511bbf7a4e848a56952422d5",
+      "subject": "Stabilize the TUI worktree test during fork startup (#65109)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 259,
+      "sha": "1640c74f1f68f012244c6accb9db485ad006c27e",
+      "subject": "Count remote model catalog ETag hint outcomes (#65110)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 260,
+      "sha": "a1deffb5b27d967095bb825e573f33b2314e5210",
+      "subject": "Pass the last inherited turn ID when creating a fork (#65111)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 261,
+      "sha": "98e240bbf77d4ad6528094d17c37837f699676ba",
+      "subject": "Show modifier layers and action labels in the TUI shortcut guide (#65112)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 262,
+      "sha": "88eff82bd798397f1f869068763d65d6889c03a5",
+      "subject": "Wait for reader cancellation in the RPC delay test (#65113)",
+      "status": "documented_not_applicable",
+      "rawStatus": "n/a (Go carrier absent, audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "N/A - the upstream test rewrites app-server/tests/common/rpc_delay_tests.rs::write_error_cancels_reader to await reader cancellation through Notify. Go has no RPC-delay harness surface (no rpc_delay / burst_chunks tests), so the harness fix has no carrier."
+    },
+    {
+      "order": 263,
+      "sha": "33811295ff3102db65c5ab2a9642328a46320e7e",
+      "subject": "Treat Noise relay handshake failures as retryable disconnects (#65114)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 264,
+      "sha": "5d32c09b5b11f1b6b892d31c6276489bfda0044a",
+      "subject": "Add a multiplexed stdio transport to the exec server (#65115)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 265,
+      "sha": "c4fcff5e97dae868e1a1902d976cbb0f4cf48cf1",
+      "subject": "Preserve primary authentication for OAuth gateways (#65117)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 266,
+      "sha": "7131f15461cac46fa1f49ba4ac9e44a34d6d7a01",
+      "subject": "Include the host subagent roster in initial environment context (#65118)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 267,
+      "sha": "607f7efdfbbd2ceb74630589540ce223340c48f0",
+      "subject": "Require a local runtime for MCP HTTP headers helpers (#65119)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 268,
+      "sha": "cd9a09e7f655bda4044bba9a87cb81c249f8fa32",
+      "subject": "Record why MCP runtimes refresh (#65120)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 269,
+      "sha": "6adca62116a3cf3ecb36bc1c815df5b848b6e0f6",
+      "subject": "Measure model catalog lookups and HTTP GET attempts (#65123)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 270,
+      "sha": "4487f684803e4832c77cd1f5d05005530b78970c",
+      "subject": "Show task-opening progress inline in the Codex TUI (#65126)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 271,
+      "sha": "0cc45695559474974d4a8297c15df1e48d9a4e20",
+      "subject": "Avoid stale GitHub release asset redirects (#65127)",
+      "status": "documented_not_applicable",
+      "rawStatus": "n/a (Go carrier absent, audited 2026-12-06)",
+      "goTarget": "",
+      "source": "",
+      "resolution": "N/A - the upstream change adds cache-busting query strings to GitHub release asset downloads in .github/actions/setup-rusty-v8/action.yml, .github/scripts/setup-voice-windows.ps1, scripts/codex_package/dotslash.py and scripts/codex_package/v8.py. None of those carriers exist in Go: .github holds only publish-github-release.sh and the Go workflows, and scripts/ has no codex_package directory, so there is no v8/voice download path to bust."
+    },
+    {
+      "order": 272,
+      "sha": "b1387dd6cc9480eb654c394ed66c652eb3afd64b",
+      "subject": "Preserve active input context order during compaction (#65128)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 273,
+      "sha": "b444ea738cee0b3fab060a1bc979edc85ac2984a",
+      "subject": "List account skills and Cloud-compatible plugin installations (#65130)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 274,
+      "sha": "cf24cd5a93ec4d03f55dbe20972ee1fa55a776ca",
+      "subject": "Centralize CLI config flag expansion (#65134)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 275,
+      "sha": "55ea9a4620be7ee5ac4bc383195d87c447e16b00",
+      "subject": "Standardize response request IDs across Codex clients (#65135)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 276,
+      "sha": "e1e967cd46c2321cd032ae9728ade0b4ae6d8ece",
+      "subject": "Add session-scoped aliases for registered environment IDs (#65140)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 277,
+      "sha": "b6743d7ea8e952e675c847fd29326e06e33a4855",
+      "subject": "Report workload identity authentication in `codex doctor` (#65142)",
+      "status": "mentioned_only",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 278,
+      "sha": "3fef28219c1f7e2f860b408088ca2da21fde96b8",
+      "subject": "Surface TLS failures during workload identity sign-in (#65145)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06)",
+      "goTarget": "auth/workload_identity.go",
+      "source": "plan_2026_12_06_workload_identity.md"
+    },
+    {
+      "order": 279,
+      "sha": "028590df7d16f834ee659629017da4d925630bff",
+      "subject": "Preserve deferred tool declarations in prediction forks (#65146)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`turn`/`appserver` world-state tool declarations",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 280,
+      "sha": "ed3ccd4c217d3c22eb963467fc87c5e4bd054642",
+      "subject": "Scope TUI reconnect recovery to the affected backend (#65154)",
+      "status": "documented_partial",
+      "rawStatus": "partial 2026-12-06: reconnect scoped to the affected backend for parked requests and the approval queue, plus the voice-call switch guard; residual = connection-generation envelope, user-verification lifecycle, background request resolution into the overview, per-thread event tables",
+      "goTarget": "`tui/tea` backend_switch, thread_approvals_reconnect",
+      "source": "plan_2026_12_06_backend_scoped_reconnect.md"
+    },
+    {
+      "order": 281,
+      "sha": "9f33c83cb6e0aa06b87ecbeed6f9c77569139b41",
+      "subject": "Reuse the transcript overlay's interaction check for its browsing footer (#65156)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 282,
+      "sha": "ed3678a2a950253bda696bc94ae2e43601bbda86",
+      "subject": "Reuse discovered OAuth for managed gateway inference (#65157)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`auth`, `cloudclient`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 283,
+      "sha": "abb3701f4ce0c445ca45f72de9ca57f1d7f3faee",
+      "subject": "Refresh workspace Git status before sending WebSocket turn frames (#65158)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` WS turn path",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 284,
+      "sha": "258e04a50ad3a60f37d3c300fc12dc1a87256842",
+      "subject": "Handle delayed terminal color replies without swallowing TUI input (#65159)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06)",
+      "goTarget": "`tui` color_reply_gate/pending_color_replies, `tui/tea` terminal_replay_input",
+      "source": "plan_2026_12_06_startup_color_replies.md"
+    },
+    {
+      "order": 285,
+      "sha": "7fbe0a8018eb3ea4db1cefa7cd37005c83b24bbc",
+      "subject": "Fix TUI Ctrl+C and Ctrl+D on non-ASCII keyboard layouts (#65162)",
+      "status": "documented_complete",
+      "rawStatus": "done (re-audited 2026-12-06): tui/keymsg/base_layout.go base_layout_shortcut + base_layout_like_rust_test.go; 22 code refs",
+      "goTarget": "`tui` keymap",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 286,
+      "sha": "fad661242b21a739d24407d9053c4a2b91d2768b",
+      "subject": "Filter hosted TUI thread discovery by originator (#65164)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06, doc residual: none)",
+      "goTarget": "`app` hosted_thread_discovery/remote_tui/agents_dashboard/agents_overview_tui/session",
+      "source": "plan_2026_12_06_hosted_thread_discovery.md"
+    },
+    {
+      "order": 287,
+      "sha": "350d8a47c48ab499bae884d0043461e68803b0cc",
+      "subject": "Stream provisional text from `thread/sample` (#65167)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` protocol + streaming",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 288,
+      "sha": "badc482b81637799e6e333d295c6fbfcb49e6407",
+      "subject": "Add monthly spend reads for custom model providers (#65168)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`appserver`, `model`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 289,
+      "sha": "21e643d32e5da0639724a24a0a8c9f5fedc67b7a",
+      "subject": "Remove the `codex cloud` and `codex apply` commands (#65173)",
+      "status": "documented_complete",
+      "rawStatus": "done (re-audited 2026-12-06): cli/cli.go retiredRootCommands keeps cloud/cloud-tasks/apply/a reserved at the root position",
+      "goTarget": "`cli`",
+      "source": "plan_2026_12_06_alignment_backlog.md"
+    },
+    {
+      "order": 290,
+      "sha": "0d17a47212eeee4ccc6e20830af6100bb3577b5c",
+      "subject": "Support Unicode characters in TUI keybindings (#65176)",
+      "status": "documented_complete",
+      "rawStatus": "done 2026-12-06: normalizeKeyName accepts any single printable rune, matching the event side that already emits unicode specs; plan_2026_12_06_unicode_keybindings.md",
+      "goTarget": "`keymapschema`, `tui`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 291,
+      "sha": "f20d485ea2fbd9911a848c4c5b48d9d92314cd4a",
+      "subject": "Send the installation ID header on authenticated Responses requests (#65183)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`model` Responses request headers",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 292,
+      "sha": "1759ac249ad405ba201a134a2d4b434223f99b20",
+      "subject": "Inherit bundled tool capabilities on Amazon Bedrock (#65184)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`model` provider",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 293,
+      "sha": "d8ccc0f051aa0c363578f11ea2c09c5d2507133e",
+      "subject": "Enable Responses Lite for Amazon Bedrock Runtime profiles (#65185)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`model` provider",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 294,
+      "sha": "7f7a1aa16d5fe1632733460fdc592ec3a51ab0b0",
+      "subject": "Add Cloud voice signaling and protect realtime diagnostics (#65186)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`voicehost`, `realtime`, `cloudclient`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 295,
+      "sha": "283fca1c98d1b5278679067edef674d82b1fd97b",
+      "subject": "Extend OAuth configuration for managed gateways (#65188)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`config`, `auth`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 296,
+      "sha": "a3bca8a1b5f78c745e5a68c78b0aaabf493bea41",
+      "subject": "Validate thread identity across TUI backends (#65190)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 297,
+      "sha": "986dc881be1b9c87e23ef45ffdc1fb2c33b2c285",
+      "subject": "Expose gateway spend in app-server account rate limits (#65193)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`appserver` rate limits",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 298,
+      "sha": "d62166e0c83029d2be914c8debbaa9b9a2b37833",
+      "subject": "Require a client ID for config server OAuth discovery (#65200)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`auth`, `config`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 299,
+      "sha": "aa433cb350196c63264f3dc0a48b6cccd90b994e",
+      "subject": "Show staged changes in `/diff` (#65211)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06; per-file failure now aborts like Rust)",
+      "goTarget": "tui/get_git_diff.go",
+      "source": "plan_2026_12_06_slash_diff_alignment.md"
+    },
+    {
+      "order": 300,
+      "sha": "07753325c6b92deb9c0ef8e350db91cf6ac7a041",
+      "subject": "Add WebSocket fallback for OAuth SSH tunnels (#65212)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`tcptunnel`, `websocketauth`, `cli`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 301,
+      "sha": "18059127763b49d0624d94c619e9c78ca0c36824",
+      "subject": "Add a configurable maximum width for TUI conversations (#65216)",
+      "status": "documented_complete",
+      "rawStatus": "done (2026-12-06)",
+      "goTarget": "config/config_toml_schema.go, app/tui_conversation_width.go, tui/tea/conversation_width.go",
+      "source": "plan_2026_12_06_conversation_width.md"
+    },
+    {
+      "order": 302,
+      "sha": "065513215b579e12e6a825b7c9dcedc49143520f",
+      "subject": "Support model-facing IDs in environment context (#65218)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`modelfacingid`, environment world state",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 303,
+      "sha": "fc8cd2442b328bd435f35415a2de926a1b5f1e48",
+      "subject": "Refresh TUI terminal colors after returning from an external editor (#65221)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06)",
+      "goTarget": "`tui` palette_source/terminal_live_palette, `tui/tea` live_palette",
+      "source": "plan_2026_12_06_live_palette.md"
+    },
+    {
+      "order": 304,
+      "sha": "6b36f44a934e7f73132781230186114521ddbb4a",
+      "subject": "Describe exec-only tools in mixed Code Mode (#65223)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`codemode`, `turn` tool specs",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 305,
+      "sha": "a7e4b42b4a609a3403a7a12ebd2bdfb0390b06fa",
+      "subject": "Decouple local provider setup from `codex-core` (#65234)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "structural; verify `--oss` wiring",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 306,
+      "sha": "258cae077888ed3ab46612d9b4f0233ef44393c2",
+      "subject": "Default eligible OpenAI sessions to automatic approval review (#65236)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` reviewer default + `thread/start` response",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 307,
+      "sha": "a5484adce07ecebd383ea4b7f45b173b49d58ef1",
+      "subject": "Resolve approval reviewers from destination thread settings (#65237)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 308,
+      "sha": "3a3b34c74a80c0e47f46e14f9d9cba7308818d27",
+      "subject": "Refresh TUI colors on terminal theme changes and focus regain (#65238)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06)",
+      "goTarget": "`tui` palette_source/terminal_live_palette, `tui/tea` live_palette",
+      "source": "plan_2026_12_06_live_palette.md"
+    },
+    {
+      "order": 309,
+      "sha": "ac2a31a717f0f082400be0f7f3a9c2823d636059",
+      "subject": "Prefetch Git attribution policy when a thread starts (#65241)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`gitutils`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 310,
+      "sha": "76d282ae2ee10d1f8bd297eb29ffb2a3809dd3b8",
+      "subject": "Use reported token usage for Guardian v2 soft resets (#65244)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 311,
+      "sha": "ba4148faafaa9868d6b0fa74b570ec97ad0869c4",
+      "subject": "Continue MCP callback traces into Guardian reviews (#65254)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`tracehook`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 312,
+      "sha": "1df7f6d42bbd503a21da85e3af91d60e497921d3",
+      "subject": "Freeze the clock in permission and skill history tests (#65262)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "test-only hygiene",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 313,
+      "sha": "1396b2e0e72648cb63530dd2e968ee8dd8508da3",
+      "subject": "Correlate Guardian failure reports with review and response IDs (#65276)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 314,
+      "sha": "01192c6e192ddfb4cc8d587017544c1372986924",
+      "subject": "Enforce session ownership in V1 multi-agent tools (#65287)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` V1 agent tools",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 315,
+      "sha": "4e2490ec8269ddabf72217ca7ee600f1902f5ad6",
+      "subject": "Introduce a request type for enqueueing thread messages (#65297)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no Go counterpart)",
+      "goTarget": "none: Rust-internal `ext/queue` refactor",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 316,
+      "sha": "d67d903b613126ac331b3e2ed27e9fb0b8d12fcd",
+      "subject": "Rebuild Guardian classifier history when the transcript profile changes (#65299)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no prepared-conversation reuse key)",
+      "goTarget": "none: Go re-resolves the transcript profile per review and never keeps a cursor keyed on it",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 317,
+      "sha": "0e9c6552dad62ba3b9f14c984c134cbf31315e26",
+      "subject": "Limit Computer Use cleanup notifications to turn metadata (#65311)",
+      "status": "documented_complete",
+      "rawStatus": "done 2026-12-06: already implemented in appserver/legacy_notify.go (helper gets turn metadata only, --previous-notify chains unwrapped, both children spawned without waiting); added the missing process-level proof, plan_2026_12_06_computer_use_notify.md",
+      "goTarget": "`tracehook`/hooks",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 318,
+      "sha": "a5d572b651efd0f61c613b5822e8ac22d015e17a",
+      "subject": "Record Guardian token usage on the requesting turn (#65312)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`appserver`, `rollout`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 319,
+      "sha": "55c21d760bc85e60726822af8be1303d55dabf37",
+      "subject": "Record input truncation in Guardian review reports (#65313)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`guardiancontext`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 320,
+      "sha": "ce1c27aa01f8806c45ccc0e573e991126e2cce63",
+      "subject": "Link accepted steer requests to active turn spans (#65315)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`turn`, `otelinit`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 321,
+      "sha": "f85a6e05eb566baf74cddc8927a79ba0ee789804",
+      "subject": "Support explicitly declared hooks in Agent Plugins (#65316)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`plugin`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 322,
+      "sha": "0f5e7be1a72a27341597f4ddf71ed90983e11093",
+      "subject": "Show workload identity account details in login status (#65317)",
+      "status": "documented_complete",
+      "rawStatus": "done (audited 2026-12-06)",
+      "goTarget": "auth/workload_identity_status.go, app/app.go",
+      "source": "plan_2026_12_06_workload_identity.md"
+    },
+    {
+      "order": 323,
+      "sha": "1bca83f82054a20192e75039a92f8f30ef244822",
+      "subject": "Reuse Guardian v2 async history after large fresh reviews (#65318)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`agentboard`, `features`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 324,
+      "sha": "923ced7a315029e473df791a36069dc3a02cc1a5",
+      "subject": "Expose pagination cursors in history and notes tool schemas (#65319)",
+      "status": "undocumented",
+      "rawStatus": "",
+      "goTarget": "",
+      "source": ""
+    },
+    {
+      "order": 325,
+      "sha": "0d36af203960823731a5ea8de638d13cbf4b3f77",
+      "subject": "Guide Guardian to reuse topic channel names (#65323)",
+      "status": "documented_complete",
+      "rawStatus": "done in `plan_2026_12_04` (#65479 prompt rewrite)",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 326,
+      "sha": "587c15118849b176cc99ae25c6d0dd1733045ac4",
+      "subject": "Keep cumulative summaries in Guardian evidence channels (#65324)",
+      "status": "documented_complete",
+      "rawStatus": "done in `plan_2026_12_04` (#65479 prompt rewrite)",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 327,
+      "sha": "ea5f6b303c720e47f390f2fefa28277904957fef",
+      "subject": "Recognize host-selected MCP handoffs in Guardian context (#65325)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`guardiancontext`, `history`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 328,
+      "sha": "5592958044d829c8deffd6ec42ac5288a06604eb",
+      "subject": "Preserve attached Guardian reviewer sessions across retries (#65328)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 329,
+      "sha": "7670578418503a5d8f259cdf8295891ea901d607",
+      "subject": "Report remote plugin archive verification in install telemetry (#65330)",
+      "status": "documented_complete",
+      "rawStatus": "done 2026-12-06 from upstream patch 7670578: telemetry metadata carries archive_verification and plugin_release_id, archive failures classify as remote_bundle_archive_verification with the bounded code as sub_error_type; plugin_release_id and the CLI export remain open (see plan_2026_12_06_plugin_archive_telemetry.md)",
+      "goTarget": "`plugin`, `install`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 330,
+      "sha": "56f63e4f1fd34f8a89719c1509aa29e0e13b84cc",
+      "subject": "Simplify local thread reads and rollout metadata resolution (#65332)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust-internal thread-store refactor)",
+      "goTarget": "none: no cached rollout path, metadata read already bounded, no suffix-only paginated read",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 331,
+      "sha": "d57d72b3b79700c98862203bebd3279de0bc42f4",
+      "subject": "Return Guardian channel summaries on first subscription (#65335)",
+      "status": "documented_complete",
+      "rawStatus": "done in `plan_2026_12_04` (prompt text with #65479, subscription and `get_channels` behaviour on its own row)",
+      "goTarget": "`agentboard`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 332,
+      "sha": "2b282f5c01723670b1acb9ae6ef93ca3ac0f3498",
+      "subject": "Consolidate retained TUI conversation state in `BackendThreads` (#65340)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`tui`/`retainedctx`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 333,
+      "sha": "cffa2fddadf6768693712c2c1d722d4d67c4dcab",
+      "subject": "Omit the turn-aborted marker when a turn goes to sleep (#65341)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` conditional interruption",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 334,
+      "sha": "04ea445ecd12ac2b1e3b6eab2ba0dae30c2e809d",
+      "subject": "Overlap MCP refresh with executor capability discovery (#65343)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` MCP refresh, `execserver` environment config read",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 335,
+      "sha": "40c425a380d5bf66808036a7c075934766c06dc2",
+      "subject": "Support conversation-scoped MCP tool approvals (#65348)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`mcp`, `appserver` approvals",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 336,
+      "sha": "d374369121043fa3e15ff860fb7315b0b313c01c",
+      "subject": "Deliver oversized Guardian inbox posts as truncated evidence (#65351)",
+      "status": "documented_complete",
+      "rawStatus": "done (re-audited 2026-12-06): agentboard/guardian_evidence_fit.go delivers oversized posts truncated; guardian_evidence_fit_test.go",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 337,
+      "sha": "411e0f62356ab93ebf316431ef9e8967897c3ddb",
+      "subject": "Trim Guardian evidence by serialized JSON size (#65352)",
+      "status": "documented_complete",
+      "rawStatus": "done (re-audited 2026-12-06): agentboard/guardian_evidence_fit.go ranks evidence by serialized JSON size; guardian_evidence_fit_test.go",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 338,
+      "sha": "40f961b069b0a64df138a55ab393fc4803b76778",
+      "subject": "Expose the managed local Codex policy to clients (#65353)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`appserver` protocol",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 339,
+      "sha": "5b3615f1fec4897a351e6b41fd64ec791ea0addb",
+      "subject": "Use `mcp` as a `--strict-config` rejection example (#65355)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (comment-only)",
+      "goTarget": "`config`, `cli`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 340,
+      "sha": "3a6ecd736629753da4fe1cbb2e9d0dc4ec873c2e",
+      "subject": "Record provider error subreasons in turn analytics (#65356)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`codexapi` + `model` + `telemetry` + `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 341,
+      "sha": "7aa5d4ea3a5fd5b5e9aed0e19b92ffa335334f9c",
+      "subject": "Deprecate `--config` and limit it to legacy keys (#65357)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`cli`, `config`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 342,
+      "sha": "39b9b74ef2fe94f8f9608a610f31022a31d84a5a",
+      "subject": "Allow parent-aware thread ID allocation for local child agents (#65359)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver`, `session`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 343,
+      "sha": "e6a7862259f202b94bee752e717eb5ea0ca63ff3",
+      "subject": "Fix clipboard image paste in WSL terminals (#65362)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`tui` clipboard",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 344,
+      "sha": "53052950cb8564d5d570eb3121a686f491d50820",
+      "subject": "Load initial Cloud history concurrently when switching threads (#65364)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`tui`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 345,
+      "sha": "779a54fd26c6f6d9d21dd6642d5b2b08f040df5d",
+      "subject": "Enable bracketed paste in the Windows TUI (#65367)",
+      "status": "documented_complete",
+      "rawStatus": "done (re-audited 2026-12-06): provided by the runtime instead of app code - bubbletea v2 enables bracketed paste by default (only DisableBracketedPasteMode exists) and tty_windows.go sets ENABLE_VIRTUAL_TERMINAL_INPUT plus VT processing on the output console",
+      "goTarget": "`tui` runtime",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 346,
+      "sha": "5fa0bf091be6dfd0ad40ad437248f4d78d084ecf",
+      "subject": "Support Vim editing in opt-in TUI list filters (#65368)",
+      "status": "documented_complete",
+      "rawStatus": "done 2026-12-06: transcript find filter gained cursor-based vim editing (insert/normal, i a I A h l 0 $ x r) opted in from the composer /vim setting; plan_2026_12_06_find_filter_vim.md",
+      "goTarget": "`tui` list filters",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 347,
+      "sha": "50372d4b24e7237949b9567b9a3be506e7c87101",
+      "subject": "Preserve client turn IDs across queueing and recovery (#65369)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`turn`, `appserver`, rollout",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 348,
+      "sha": "9a7a72906e37b12b40e1a2d7b9360242faeac56a",
+      "subject": "Expose realtime input origin to MCP tool lifecycle hooks (#65370)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`protocol`, `mcp`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 349,
+      "sha": "a8d2c1cada8ed316602f7714d517b2dab3534a2e",
+      "subject": "Add feature flags for pets and custom pet creation (#65371)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`features`, `config`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 350,
+      "sha": "c8fa4de470b5dc22530f5f7fb812ed826c917161",
+      "subject": "Use `x-request-id` in the route rate limit test (#65374)",
+      "status": "resolved_locally",
+      "rawStatus": "pending",
+      "goTarget": "`codexapi` test hygiene",
+      "source": "update/plan_2026_12_03_ec746e0366.md",
+      "resolution": "Go carrier was model/responses_agent_test.go: provider now sends the literal x-request-id header instead of responsesRequestIDHeader, so the test pins the wire name independently of the constant (upstream #65374). Mutation check: renaming responsesRequestIDHeader in model/responses_stream.go fails TestResponsesAgentRunnerPostsResponsesRequest and friends; go test ./model is green with the literal."
+    },
+    {
+      "order": 351,
+      "sha": "c32c14c4a745f1cfe5ff4b654ceb051f71eab5ec",
+      "subject": "Report the first matching assistant text milestone at publication (#65376)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no Go milestone watch)",
+      "goTarget": "none: Go has no host milestone-watch crate",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 352,
+      "sha": "8b95df2a1ec2f92e463d9030e131e6b5ca04f8a2",
+      "subject": "Allow model catalog overrides for async user messages (#65401)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`model`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 353,
+      "sha": "1e4364fc73d16394ada603b3d7fb5618c53fe637",
+      "subject": "Track world-state contributor latency before first sampling (#65403)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no contributor registry)",
+      "goTarget": "none: Go writes world state with inline section edits, so there is no contributor wait to attribute",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 354,
+      "sha": "c3bef1e9ccd418f58ffd60064f67b0c378784818",
+      "subject": "Support `--oss` with the shared background server (#65406)",
+      "status": "documented_pending",
+      "rawStatus": "pending",
+      "goTarget": "`cli`, `appserverdaemon`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 355,
+      "sha": "c4c02a3b7aadb7e6ad5b2ad1f27c0851dc80943b",
+      "subject": "Keep TUI runtime overrides scoped to each backend (#65410)",
+      "status": "documented_complete",
+      "rawStatus": "done 2026-12-06 from upstream patch c4c02a3b: per-backend RuntimeOverrides (cwd/approval/reviewer/profile), destination overrides prepare the resume, adopted only after success; plan_2026_12_06_backend_runtime_overrides.md",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 356,
+      "sha": "081295be9d4f8733980d003ed84ec17b47834d8b",
+      "subject": "Preserve accepted assistant output metadata in rollout traces (#65420)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (no Go trace capture/reducer model)",
+      "goTarget": "`rollout`, `turn`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 357,
+      "sha": "5d4f487e643d17c7eb0d04617631866998b44823",
+      "subject": "Require explicit tool targets in multi-environment turns (#65434)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`protocol`, `tool`, `turn`, `appserver`",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 358,
+      "sha": "ec746e0366ab26dae37f3a24d46fc081238e4c05",
+      "subject": "Preserve model-facing ID aliases across workers and forks (#65438)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`state`, `session`, fork hydration",
+      "source": "update/plan_2026_12_03_ec746e0366.md"
+    },
+    {
+      "order": 359,
+      "sha": "d763241fc3e5da9f99592fa777ea5804cf67f9a1",
+      "subject": "Share setup for managed permission profile tests (#65463)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 360,
+      "sha": "854d10d553c75b248cbec5abf42f93b241d2d78c",
+      "subject": "Reuse ConfigFixture in permission profile loader tests (#65469)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 361,
+      "sha": "36d5516e40f1cd00f6e1f582ff0a0fa4cb15ecf2",
+      "subject": "Exclude the config fixture from Bazel core library sources (#65472)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Bazel source list)",
+      "goTarget": "none: Bazel source list",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 362,
+      "sha": "1b8b5560bc2892be957af68878033219b46c9b7a",
+      "subject": "Respect thread auto-compaction settings in background compaction (#65473)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`session`, `appserver`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 363,
+      "sha": "307309b6bc2a00b77196de28b1b310016b50e982",
+      "subject": "Ground Guardian v3 authorization in original instructions (#65479)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 364,
+      "sha": "7a5b1372492de2753bc4dcc45eabc9fc29ae3e41",
+      "subject": "Move TUI config parsing tests to `codex-config` (#65483)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 365,
+      "sha": "454aa73d3a2778a849a2cbb19d82b49cb87d3768",
+      "subject": "Move `ConfigToml` parsing tests into `codex-config` (#65484)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 366,
+      "sha": "ccda77895f83ac80205680493468c896090feaf3",
+      "subject": "Move MCP and permission profile TOML tests to `codex-config` (#65486)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 367,
+      "sha": "7c4944daedb2399ceacacb16a8e9e4995d2000c4",
+      "subject": "Move config diagnostic tests into `codex-config` (#65488)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 368,
+      "sha": "b97be81c5a394e5b5c1b3aa61b5ee9b0e4c0780e",
+      "subject": "Move managed requirements unit tests into codex-config (#65492)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 369,
+      "sha": "f43e3d3d4d1fbfbb294bf601a0d1f2193ba62af1",
+      "subject": "Expose the startup tool allowlist on `CodexThread` (#65493)",
+      "status": "documented_complete",
+      "rawStatus": "done: accessor already modelled, live-thread test added",
+      "goTarget": "`appserver` protocol",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 370,
+      "sha": "c59e7d456b8a367f16a885216379138e1cd737b3",
+      "subject": "Move config layer precedence tests to `codex-config` (#65494)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 371,
+      "sha": "13db2c48e4a6f82c28a185aee67cb0c9801d0291",
+      "subject": "Move macOS managed preferences loader tests to `codex-config` (#65496)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 372,
+      "sha": "a335307c68917d8be4fbee4d650046a559c7e3f4",
+      "subject": "Move cloud config layer tests into `codex-config` (#65498)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 373,
+      "sha": "edc53cada1b23765c06e991e6f37eb36e41b46e9",
+      "subject": "Move config layer selection and discovery tests to codex-config (#65499)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 374,
+      "sha": "4321dc5d261b8e331186fee4b468a0ec04f7b918",
+      "subject": "Move project trust tests into the config loader (#65500)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 375,
+      "sha": "3837981e8fa0e5d47553deaad61ae3b1711ea36b",
+      "subject": "Move worktree hook tests into the config loader crate (#65505)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 376,
+      "sha": "8eb705b5b3a06a26387635d0ad7b74acd06deca8",
+      "subject": "Deduplicate config layer loader test setup (#65510)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 377,
+      "sha": "9dead36360bcdf559f1bf2def557fe3cd1b28b3e",
+      "subject": "Split core configuration tests into focused modules (#65511)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 378,
+      "sha": "ef309a5654edeb9e262307ee2aa691aee465949b",
+      "subject": "Group core configuration tests by behavior (#65514)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 379,
+      "sha": "d605bb0aaf6710121924e0841cba5236569a02a5",
+      "subject": "Organize configuration tests by behavior in `codex-config` (#65517)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 380,
+      "sha": "b44f6e7ba9399162c5fd7d35c5d9d642cc1f1e19",
+      "subject": "Wait for Codex CLI exit in the TypeScript turn failure test (#65518)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: SDK test fixture",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 381,
+      "sha": "09219a1a28d5d4514cbe09f97d9f41594f6014e4",
+      "subject": "Truncate oversized Guardian channel descriptions (#65520)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 382,
+      "sha": "2505835d0871f5a039d722c2df98ea09bfe8a95d",
+      "subject": "Ignore unrouted channel descriptions in Guardian housekeeping (#65522)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 383,
+      "sha": "60598b4ff67b7fe034fb7f2dac61445f18bedf45",
+      "subject": "Keep the last duplicate channel description in Guardian routing (#65527)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 384,
+      "sha": "571493b97e97928f049c2e17304fc3f873424967",
+      "subject": "Skip guardian history checkpoints in reviewer compaction (#65531)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 385,
+      "sha": "113012ddfc2eaedf216227253a0d9881b4fd4a67",
+      "subject": "Simplify requirements and TUI config test fixtures (#65533)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 386,
+      "sha": "dfb47a5a3652e2ecfdd818178c4d9ddeec7caefa",
+      "subject": "Share base configuration loaders across core tests (#65540)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 387,
+      "sha": "377e78e2e4b3d907615a498c4995397d01a9c9fb",
+      "subject": "Deduplicate agent and MCP configuration tests (#65544)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 388,
+      "sha": "0310f1f05301630da4255a269282af5ccbbe4832",
+      "subject": "Simplify permission profile test setup (#65545)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 389,
+      "sha": "c982a11c77d60eecb896409242310488913ca175",
+      "subject": "Deduplicate setup in managed config tests (#65550)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 390,
+      "sha": "0f08efa0a8e853dd80d98e387311b3f084bac7ec",
+      "subject": "Keep hosted multi-agent skill guidance with custom mode hints (#65551)",
+      "status": "documented_complete",
+      "rawStatus": "done: guidance appended to every custom mode text",
+      "goTarget": "`prompts`, `skills`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 391,
+      "sha": "3a4ecf41b86927e2b7e4052b42d3c74f1f33938f",
+      "subject": "Parameterize web search and service tier config tests (#65552)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 392,
+      "sha": "f65d99d6628d5c030a2dd61edd47d1fda70254e2",
+      "subject": "Consolidate network permission configuration tests (#65554)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 393,
+      "sha": "497e9134ab73c7a10ce34c3debb170fca1a19f8b",
+      "subject": "Simplify MCP config tests with shared fixtures (#65555)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 394,
+      "sha": "487bb12aa21bc403bbf1ceef1d76ce4da7ac605f",
+      "subject": "Emit a turn milestone when a matching direct Apps tool starts (#65560)",
+      "status": "documented_complete",
+      "rawStatus": "done: watch subsystem, capture and delivery landed",
+      "goTarget": "`mcp`, `turn`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 395,
+      "sha": "f671c95228bf910f6de0e95b0088a4d5d8f400de",
+      "subject": "Consolidate keymap and notice config edit tests (#65561)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 396,
+      "sha": "a042c601ddf65e17ee94723d41516fbedf2fb678",
+      "subject": "Consolidate configuration layer tests (#65562)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 397,
+      "sha": "595ea7464c17d0f08e9768da325604d1ddcbc8bb",
+      "subject": "Scope `--approve-for-me` to the initial conversation (#65563)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`cli`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 398,
+      "sha": "202bb2e64f5c8f468cd9118c67b34ccd6f172843",
+      "subject": "Allow per-model overrides of the Code Mode tool catalog format (#65564)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`model`, `codemode`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 399,
+      "sha": "9309df7baceebe252bd77df39d2798dff97595b3",
+      "subject": "Skip Guardian history checkpoints for reviewer forks (#65569)",
+      "status": "documented_complete",
+      "rawStatus": "done with #65531 (shared checkpoint helper)",
+      "goTarget": "guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 400,
+      "sha": "864c5025382a559bcb87001985c4555ba394c1da",
+      "subject": "Record request authorization denials in turn analytics (#65570)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`telemetry`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 401,
+      "sha": "d42d81588620c003b19dc9b43bd1082eaa9fe6da",
+      "subject": "Lay groundwork for caching web search metadata per turn (#65571)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 402,
+      "sha": "a10bce9e98fb548dcfa7579071f6efbdb4e21c71",
+      "subject": "Show long first WebSocket retry waits (#65572)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 403,
+      "sha": "c5f1874e70529a39ca718ef366fe4abc633bcfcc",
+      "subject": "Deduplicate agent configuration tests (#65575)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust test layout)",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 404,
+      "sha": "01931b93e31adc8c664258b47859b1ba71a60835",
+      "subject": "Cap MCP planned actions in synchronous Guardian reviews (#65577)",
+      "status": "documented_complete",
+      "rawStatus": "done: entry cap, preview, refusal and sticky flag landed",
+      "goTarget": "`mcp`, guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 405,
+      "sha": "5f506768efd4fd11a2017493bbe016b4a7a8f020",
+      "subject": "Track legacy CLI config override usage (#65578)",
+      "status": "documented_complete",
+      "rawStatus": "done: capture, launch/key counters and daemon classification landed",
+      "goTarget": "`telemetry`, `cli`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 406,
+      "sha": "b5f14a17b37bfe554022d900ba130227377fc5f1",
+      "subject": "Refresh custom status lines on input changes and retry reads (#65580)",
+      "status": "documented_complete",
+      "rawStatus": "done: input debounce, retry loop and category-only labels landed",
+      "goTarget": "`skills`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 407,
+      "sha": "83d22437ad68c8ece067498f33e9dc97be6f63b0",
+      "subject": "Ignore late interrupts in the Guardian V2 WebSocket mock (#65585)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (test-only mock)",
+      "goTarget": "none: test-only mock",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 408,
+      "sha": "0fce23f169002c1a4c81b8b5ee21aba831f8e523",
+      "subject": "Support non-interactive Cloud runs in `codex exec` (#65586)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`exec`, cloud",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 409,
+      "sha": "aca4e410404da2fca27aa5420fba02969e7ab225",
+      "subject": "Derive `Clone` for critical path analytics event parameters (#65588)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (Rust derive)",
+      "goTarget": "none: Rust type derive",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 410,
+      "sha": "8259e7cda143e81b6249419da6f9edafc24ca911",
+      "subject": "Allow image edits to use references from multiple environments (#65589)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`turn` image generation, environments",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 411,
+      "sha": "cf53f302f5b311702b042270c8693abf154550ac",
+      "subject": "Drain pending mouse reports on exit when startup DA1 times out (#65590)",
+      "status": "documented_complete",
+      "rawStatus": "done: active mouse capture falls back to a DSR 5 exit barrier so delayed DA1 cannot acknowledge it",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 412,
+      "sha": "d258ee61879462f4697a34e3bc3612c4511a0df7",
+      "subject": "Show clearer file preview messages in the TUI sidebar (#65591)",
+      "status": "documented_complete",
+      "rawStatus": "done: typed preview failures get distinct wrapped headings and omit empty hint rows",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 413,
+      "sha": "fe2e7caf80683d3a26e7430ebe06d2e01d25bd43",
+      "subject": "Extract model lookup and reasoning effort validation into protocol (#65592)",
+      "status": "documented_complete",
+      "rawStatus": "done: helpers already shared, Rust unit tests ported",
+      "goTarget": "`model`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 414,
+      "sha": "9a02cfab4a2dfc574174b9b4ceff7aa2e6943575",
+      "subject": "Parse each app-server stdio message only once (#65596)",
+      "status": "documented_complete",
+      "rawStatus": "done: one parse per line, shared by stdio and WebSocket",
+      "goTarget": "`appserver` transport",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 415,
+      "sha": "4b674622b22152795fe57c4c32ef8217cc676663",
+      "subject": "Preserve JSON Schema constraints in Code Mode signatures (#65597)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`codemode`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 416,
+      "sha": "5364d3a80e08998a55f1d7929c4d8c1568475430",
+      "subject": "Refresh skill lists when effective plugins change (#65599)",
+      "status": "documented_complete",
+      "rawStatus": "done: change notification and late-startup guard landed",
+      "goTarget": "`skills`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 417,
+      "sha": "b5b9123319e5aec90133d24729a0711838dc3ca0",
+      "subject": "Preserve integer precision in MCP elicitation forms (#65600)",
+      "status": "documented_complete",
+      "rawStatus": "done: numbers stay exact through the app-server round trip",
+      "goTarget": "`appserver` protocol",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 418,
+      "sha": "ce060afc64b171413b9956a812cffb5dc937b41c",
+      "subject": "Reduce oversized legacy notify payloads on Windows (#65601)",
+      "status": "documented_complete",
+      "rawStatus": "done: legacy notify hook ported with the Windows reduction",
+      "goTarget": "`hooks`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 419,
+      "sha": "8dc13d36b40602ae638e32e4ef8301bc83c73ded",
+      "subject": "Fail early when codex exec needs OpenAI credentials (#65604)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`exec`, `cli`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 420,
+      "sha": "02703997cb6a9af85fcb8728a731da3bfcc8a054",
+      "subject": "Preserve agent message phases in `codex exec --json` (#65606)",
+      "status": "documented_complete",
+      "rawStatus": "done: already modelled, JSON contract pinned",
+      "goTarget": "`exec`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 421,
+      "sha": "69cde679bde6644d63b5ce62422a4f830242fac6",
+      "subject": "Honor workspace permissions for TUI pull request lookups (#65607)",
+      "status": "documented_complete",
+      "rawStatus": "done: PR-only `gh` lookups carry the active named/full-access profile, verify application-network requirements before remote execution, and stale cwd/thread/profile results cannot replace a newer request",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 422,
+      "sha": "8d3f0ef9de9847351c22334303e948cd2eec8992",
+      "subject": "Add outbound MCP request hooks for extension servers (#65608)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`mcp`, extensions",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 423,
+      "sha": "5885d57549f0b58b5e876d41142a510fed9e5dea",
+      "subject": "Enforce `allow_local` when initializing Codex sessions (#65609)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver`, `session`",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 424,
+      "sha": "8e5955ebab2f6a9d8a7d531cd2791d478d44b5ac",
+      "subject": "Recover from route count mismatches in Guardian v3 housekeeping (#65610)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_04.md"
+    },
+    {
+      "order": 425,
+      "sha": "5a11878364b2e6bf9abcf7be520b71e4da88fd38",
+      "subject": "Retain Guardian housekeeper history as complete batches (#65630)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: whole-batch retention already modelled; the commit refactors Rust sampler internals",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 426,
+      "sha": "a83c6dd5d3867f067d841ac4ba234fd57a88d16f",
+      "subject": "Match Guardian v3 evidence routes by source ID (#65644)",
+      "status": "documented_complete",
+      "rawStatus": "done: routes carry id.ordinal, missing/empty split, no count retry",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 427,
+      "sha": "592e0c28f25ad311d957f64cfcbec4a6ee73d44f",
+      "subject": "Keep live replies streaming when switching threads in the TUI (#65646)",
+      "status": "documented_complete",
+      "rawStatus": "done: centrally routed events stay subscribed; running-thread snapshots preserve the visible prefix and background events replay on return",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 428,
+      "sha": "a2deec82639d1f5fda7689f0d949f84537103fe8",
+      "subject": "Reject `--output-schema` in `codex exec review` (#65650)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `ebd548fef` plus root empty-value/completion follow-up",
+      "goTarget": "`exec`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 429,
+      "sha": "586e656b493527bfa27338307f6fc96b1ff8af85",
+      "subject": "Hide plugin and connector install tools in `codex exec` (#65651)",
+      "status": "documented_complete",
+      "rawStatus": "done: an exec turn exposes neither install tool",
+      "goTarget": "`exec`, `tool`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 430,
+      "sha": "828fa3c2d43427c29213560df861468ae7a10081",
+      "subject": "Find and restore archived tasks in Agent Center (#65659)",
+      "status": "documented_complete",
+      "rawStatus": "done: empty and filtered history searches include archived roots below active results; selection restores before opening and preserves the result on failure",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 431,
+      "sha": "c69fa8fee98a768903ac168e698a098964642eea",
+      "subject": "Use a single query for thread history search candidates (#65662)",
+      "status": "documented_complete",
+      "rawStatus": "done: one joined SELECT covers user, partial and selected final answers, including legacy empty item types",
+      "goTarget": "`session`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 432,
+      "sha": "af56f33794bd15b657cd740ec5de6d4c2d713941",
+      "subject": "Release unused startup sessions after switching tasks (#65665)",
+      "status": "documented_complete",
+      "rawStatus": "done: successful switches hide and unsubscribe untouched launch threads; drafts/activity/pins preserve them and raced activity restores hidden rows",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 433,
+      "sha": "f5089a5a6a9c07719eaf648e8fb0f896ccdfc685",
+      "subject": "Preview the first typed character during TUI paste detection (#65667)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A adaptation: Go never holds the first rune; it is committed and rendered immediately, pinned by regression test",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 434,
+      "sha": "92ed0761082c16b2304530324b6894e059c55793",
+      "subject": "Report remote environment outages to the model (#65679)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`tool`, `turn` world state",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 435,
+      "sha": "902eb4c08d10aea938a829d06a0ceeb065aea952",
+      "subject": "Add names-only hints for deferred tool namespaces (#65680)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`turn` tools, world state",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 436,
+      "sha": "c09b45049748b499096a042e1e2f84ce4a59e3e8",
+      "subject": "Remove the fixed delay after terminal stdin writes (#65686)",
+      "status": "documented_complete",
+      "rawStatus": "done: accepted write opens the output window immediately",
+      "goTarget": "`exec`, `tool`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 437,
+      "sha": "0192da5b9ba0973d6582a93de1a396e46d449cc4",
+      "subject": "Reuse authenticated connections for busy exec-server resumes (#65688)",
+      "status": "documented_complete",
+      "rawStatus": "done: automatic recovery retries busy initialize on one authenticated socket with fresh IDs; explicit resume remains one-shot",
+      "goTarget": "`execserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 438,
+      "sha": "ad2073c094f044b87e615fca048be08857b86b99",
+      "subject": "Add terminal retirement for remote environment connections (#65695)",
+      "status": "documented_complete",
+      "rawStatus": "done: direct Go client ownership exposes terminal, idempotent `RetireConnection` over the existing close lifecycle",
+      "goTarget": "`execserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 439,
+      "sha": "39071d768b31a4390b4c2b89d38d54af3e3460e2",
+      "subject": "Allow hosts to disable local MCP OAuth credential storage (#65700)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`mcp`, `config`, `cli`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 440,
+      "sha": "ec70888b9cf26069e10d4dc245b9425f17212b35",
+      "subject": "Preserve full MCP resource results in Code Mode (#65701)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: Go never truncates the resource body; regression tests pin the split",
+      "goTarget": "`tool`, `codemode`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 441,
+      "sha": "5d16c890efa1cfc915825ad62d1be0e5ad8d889f",
+      "subject": "Simplify core configuration tests and sharpen override coverage (#65708)",
+      "status": "documented_complete",
+      "rawStatus": "done: override and web-search assertions already hold, both pinned",
+      "goTarget": "`config`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 442,
+      "sha": "3af5b3e42324bf9bfa535be36a302f3a23f313a2",
+      "subject": "Wait for the tool dependency in critical-path runtime tests (#65711)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: only `core/tests/suite/critical_path_runtime.rs`; Go gates its own timing fixtures on the tool dependency",
+      "goTarget": "none: Rust test harness",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 443,
+      "sha": "bbf8782c142d4b2718eb78bdb55d5ec3ba751d05",
+      "subject": "Skip parent-context checks when restoring independent Guardian reviews (#65712)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: Go derives the review mode from config, so the skipped restore scan does not exist",
+      "goTarget": "`state` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 444,
+      "sha": "8451bd865f1d023c38231278b79c53fe5a06c96a",
+      "subject": "Skip unused `PostToolUse` payloads for function tools (#65714)",
+      "status": "documented_complete",
+      "rawStatus": "done: default payload gated on success and a real match",
+      "goTarget": "`tool`, `hooks`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 445,
+      "sha": "325ec45857fa9969a5c5e512e251310226342f3a",
+      "subject": "Consolidate app-server and core plugin tests (#65715)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: only Rust app-server plugin test files and their fixtures changed",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 446,
+      "sha": "460c589244808f6be679cffa15570af94b8c35df",
+      "subject": "Split plugin manager tests into focused modules (#65716)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: only Rust test modules moved under `core-plugins/src/manager/`",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 447,
+      "sha": "cfa7aabcf8c5670d773dfec7dc9be6f9bc09963b",
+      "subject": "Share session start parameters across realtime conversation tests (#65719)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: only `core/tests/suite/realtime_conversation.rs`; no production code",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 448,
+      "sha": "91819e340c017d6cdff898cb24c97d5e9b097015",
+      "subject": "Retain basenames for pasted images in the TUI (#65720)",
+      "status": "documented_complete",
+      "rawStatus": "done: staged file images retain their source basename and clipboard bitmaps use `image.png`",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 449,
+      "sha": "62396726d82b6c7718e58e078116d4b35bbff871",
+      "subject": "Raise agent message board channel and response limits (#65721)",
+      "status": "documented_complete",
+      "rawStatus": "done: 512-byte names, 1,600-byte descriptions, 11,900-byte responses",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 450,
+      "sha": "906c97adca78d67e0e9852c7178a305131b94c8f",
+      "subject": "Bound Guardian v3 retry keys for long channel names (#65722)",
+      "status": "documented_complete",
+      "rawStatus": "done: ordinal plus channel digest, retries pinned",
+      "goTarget": "`agentboard` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 451,
+      "sha": "5b0a85e4815b8310603ab18132ccfebf52b37616",
+      "subject": "Give Guardian v3 more room for channel names and summaries (#65725)",
+      "status": "documented_complete",
+      "rawStatus": "done: shared 256-byte and 800-byte guidance, schema half N/A",
+      "goTarget": "`agentboard` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 452,
+      "sha": "c45d358b97f08c530101514045f786698faa9b3f",
+      "subject": "Measure generated Guardian v3 channel description sizes (#65727)",
+      "status": "documented_complete",
+      "rawStatus": "done: decider reports raw description bytes, bounded histogram pinned",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 453,
+      "sha": "2be2394913febc6a95ffcb43ebf382f0ddbe6e19",
+      "subject": "Simplify thread history and rollout reconstruction tests (#65728)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: test modules moved; the one protocol file change drops `#[cfg(test)]` imports only",
+      "goTarget": "none: Rust test layout",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 454,
+      "sha": "aa7be69374b9e49cf1937981a081f26e234a51eb",
+      "subject": "Make live palette timeout tests quit reliably (#65729)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: Rust-only test shutdown/timing changes; no production behavior or Go fixture counterpart",
+      "goTarget": "`tui` tests",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 455,
+      "sha": "469ec223ce8b2ea161ff57886174fc772297b04a",
+      "subject": "Honor app-server notification filters during initialization (#65730)",
+      "status": "documented_complete",
+      "rawStatus": "done: filters publish before registration, retry and duplicate handshakes pinned",
+      "goTarget": "`appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 456,
+      "sha": "47a65c74572c6156238300abe60740550772d839",
+      "subject": "Fall back to legacy MCP initialization on stdio discovery errors (#65734)",
+      "status": "documented_complete",
+      "rawStatus": "done: error tool results fall back, successful ones surface",
+      "goTarget": "`mcp`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 457,
+      "sha": "434f7df89a138309c4bc5f4a33f5c4bd5cd23aec",
+      "subject": "Enforce managed permission allowlists on legacy sandbox overrides (#65735)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver`, `sandbox`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 458,
+      "sha": "1f6e831669648ac3cecdbb850fa54b40f8ce28c6",
+      "subject": "Share the app-server connection delivery policy (#65738)",
+      "status": "documented_complete",
+      "rawStatus": "done",
+      "goTarget": "`appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 459,
+      "sha": "3fc0431db420ad4e033911c761ca87d09e18ff5b",
+      "subject": "Include uploaded audio transcripts in Guardian review (#65739)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `2d9679247` from reviewed Windows DeepSeek commit; host provider wiring follow-up included",
+      "goTarget": "`state` guardian, `appserver`, history",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 460,
+      "sha": "6898ded2bd2c00353b50135155184811b6dfd93b",
+      "subject": "Allow config writes alongside stale managed feature values (#65740)",
+      "status": "documented_complete",
+      "rawStatus": "landed in this worktree: BatchWrite validates written feature keys plus full-candidate normalization/runtime auth; targeted config/appserver tests pass",
+      "goTarget": "`config`, `appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 461,
+      "sha": "ea633dab48322b36f82aa625e3baaf4576398d08",
+      "subject": "Honor the effective `pets` feature setting in the TUI (#65742)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: effective gate controls completion/dispatch/startup and invalidates cross-widget async loads while preserving the saved selection",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 462,
+      "sha": "6943c606257ab7c04937708cbd88bfc47fc725ef",
+      "subject": "Unify app-server outbound recipient selection (#65745)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: targeted/broadcast selection captures eligibility and experimental settings before writes; per-recipient notification gates and additionalPermissions filtering covered across remote and stream sinks",
+      "goTarget": "`appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 463,
+      "sha": "6c80942328a3fc62b7d72da9cd2425929d3fb173",
+      "subject": "Make command session world-state updates configurable (#65746)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: stable/default-on feature, explicit false suppresses live session projection and clears prior handles; covered by Rust-backed parity contract",
+      "goTarget": "`tool`, `turn` world state",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 464,
+      "sha": "44d12036a1f3982905710e776e14094b32ab309f",
+      "subject": "Include full HTTP endpoints in MCP server status (#65748)",
+      "status": "documented_complete",
+      "rawStatus": "implemented in current root batch: optional `httpUrl`, null stdio, debug-redaction regression",
+      "goTarget": "`mcp`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 465,
+      "sha": "b520d1d748cb7bf64fbbfb252be56b86cb40fbfd",
+      "subject": "Remove the exec server's unsandboxed filesystem wrapper (#65750)",
+      "status": "documented_complete",
+      "rawStatus": "audited satisfied: Go has no `UnsandboxedFileSystem` type or stored unsandboxed delegate; `LocalFileSystem` already calls the concrete wire operations directly",
+      "goTarget": "`execserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 466,
+      "sha": "ee3e35fbdea4dc0a009b2bcf700cbe473d3b3596",
+      "subject": "Reuse the exec declaration when enabling incremental tool updates (#65751)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: WithExec state, granular definitions/helper hashes and feature wiring reuse an unchanged exec declaration; changed catalogs still send a full declaration",
+      "goTarget": "`turn` tools, `codemode`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 467,
+      "sha": "a9b93141d36e5a8b6289f1310818d7dc1d38e916",
+      "subject": "Fix legacy fallback after MCP HTTP discovery errors (#65753)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: correlated numeric/string IDs, original discovery/fallback causes, exact negotiation codes and strict modern/legacy offers",
+      "goTarget": "`mcp`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 468,
+      "sha": "019afb2562abed3e06c1a4f71d13409d799af9b2",
+      "subject": "Handle legacy HTTP rejections during MCP discovery (#65754)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: HTTP/RPC rejection classifier, eligible 4xx/null/server-error fallback, auth/redirect/challenge barriers",
+      "goTarget": "`mcp`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 469,
+      "sha": "b49a38d6dbc5f8e1c5bc58582ecbd7c8f6731898",
+      "subject": "Fix MCP discovery fallback and HTTP startup diagnostics (#65755)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: final-5xx fallback, handshake-scoped modern offers, fallback-status priority and bounded UTF-8 diagnostics",
+      "goTarget": "`mcp`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 470,
+      "sha": "c3a0b0bdd3cd6df6ec0aca4c4b677d542cff2768",
+      "subject": "Load goal tools on demand by default (#65757)",
+      "status": "documented_complete",
+      "rawStatus": "done: stable default plus deferred `tool_search` discovery and execution",
+      "goTarget": "`features`, `tool`, `appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 471,
+      "sha": "df8e8640cf03593ff319ed666b0d4f8e381f6065",
+      "subject": "Remove redundant Guardian shadow intake tracking (#65759)",
+      "status": "documented_complete",
+      "rawStatus": "audited satisfied: Go has no `ShadowIntake`, `intake_stopped` branch, or skip metric; shadow start already keys off reviewer availability/cancellation",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 472,
+      "sha": "6cc7213bfe77e9f5082eb0293992b523285c6512",
+      "subject": "Add HTTP status to Statsig update failure metrics (#65760)",
+      "status": "documented_complete",
+      "rawStatus": "implemented in current root batch: bootstrap/refresh count+duration tags include HTTP status; production account bootstrap wires runtime auth; wrapped auth/policy categories retained",
+      "goTarget": "`statsig`, `metrics`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 473,
+      "sha": "12cd0d87566d4218bd7d6d6d77c7e900ef35af12",
+      "subject": "Skip thread store reads for loaded ephemeral threads (#65767)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `21522690d`; in-memory thread/read/includeTurns/fork skip the store",
+      "goTarget": "`appserver` threads",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 474,
+      "sha": "a47d23ad7ad0a4fdc6b2a5b8d78cbd9e52e9e6b7",
+      "subject": "Skip stored title lookups when starting ephemeral threads (#65770)",
+      "status": "documented_complete",
+      "rawStatus": "landed with #65767 in `21522690d`; new ephemeral starts do zero store reads",
+      "goTarget": "`appserver` threads",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 475,
+      "sha": "3345ba01d121319f3cff949abf8bba484e4bcb12",
+      "subject": "Add configurable row scrolling shortcuts to fullscreen chat (#65774)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `4bbfbbcd1` from reviewed Windows DeepSeek commit; complete TUI/config/vet gates pass",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 476,
+      "sha": "b77175f9229434d7c1aad0235ee5a1551548d825",
+      "subject": "Honor explicit enablement overrides for plugin MCP servers (#65775)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `5760f456a`; explicit booleans override bundled values, omission preserves them",
+      "goTarget": "`mcp`, `config`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 477,
+      "sha": "30df62b823e62280a9a3bfc8624c693ae2c640cb",
+      "subject": "Add a managed allowlist for inference providers (#65776)",
+      "status": "documented_complete",
+      "rawStatus": "landed in current root batch with #65810: wire/read/list/write/start enforcement and managed-route replacement tests",
+      "goTarget": "`config`, `model`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 478,
+      "sha": "bb5c56d92697bf3f81982fc09adcba37367a095a",
+      "subject": "Keep Guardian housekeeper routing after unusable model replies (#65777)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `3e2130619`; skipped replies retain committed history and valid destinations survive mixed-invalid routes",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 479,
+      "sha": "9e1d570ea374dfbbb7ca18a8cbea5fc7eee66d1d",
+      "subject": "Mock model discovery in plugin archive verification tests (#65778)",
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A: Rust-only plugin test harness mock; no production behavior or Go model-discovery dependency",
+      "goTarget": "none: Rust test harness",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 480,
+      "sha": "d73145b0f9e0c87b7d16578af4283890a0ce563b",
+      "subject": "Allow colons in metric tag values (#65782)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `64a6e4e73`; values preserve `provider:model:rev`, while keys/names still reject colons",
+      "goTarget": "`telemetry`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 481,
+      "sha": "001c10c561a4d158169423d862505633871baec7",
+      "subject": "Group selected thread presentation state in the TUI (#65785)",
+      "status": "documented_complete",
+      "rawStatus": "landed (`23b4e7856`; pending-backend parity follow-up included)",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 482,
+      "sha": "938b777722a8c3d2cd3c1f408015328d46e73122",
+      "subject": "Support long Git paths in Windows plugin checkouts (#65786)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: every plugin Git process on Windows receives `-c core.longpaths=true`; a real >MAX_PATH reset/clean regression overrides repository-local false",
+      "goTarget": "`plugins`, `config`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 483,
+      "sha": "573bd1e1bd57ac977742f6c11159b02a48a01602",
+      "subject": "Show readable hosted plugin skill names in model prompts (#65788)",
+      "status": "documented_complete",
+      "rawStatus": "implemented: generated hosted-cloud names gain collision-safe display-name prompt labels while canonical list/read names remain unchanged",
+      "goTarget": "`skills`, prompts",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 484,
+      "sha": "75ed70fb8c90b118e8c910a5a5561a5d4013dbf0",
+      "subject": "Compress reconstructible host skill paths in prompts (#65791)",
+      "status": "documented_complete",
+      "rawStatus": "landed in integration branch; compact host rows, exact prompt explanation, budget/fingerprint accounting and one-shot delta explanation covered",
+      "goTarget": "`skills`, `config` feature",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 485,
+      "sha": "396cf6b0d1c84b426aa6c7b5771d4e111393d12d",
+      "subject": "Add full-content export for local message boards (#65792)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `8263757`; paged full-content/order/read-only tests pass",
+      "goTarget": "`agentboard`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 486,
+      "sha": "805efed48509a2956ef2648ee6bc31515606b911",
+      "subject": "Attach the live Guardian message board to user reports (#65797)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `8263757`; root/child board attachment and no-consent omission tests pass",
+      "goTarget": "`appserver` guardian",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 487,
+      "sha": "2e0b97875813f52bc024e5cf375a8c662d276203",
+      "subject": "Support host-provided persistence for Apps MCP catalogs (#65798)",
+      "status": "documented_complete",
+      "rawStatus": "landed in this batch: host persistence interface, prefetch/cache-first catalog, revision-safe live stores, cached server metadata, failed-startup fallback and concurrency tests",
+      "goTarget": "`mcp`, `appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 488,
+      "sha": "86b516bd89f1badc82e07d1fc4f4581bb6f7c564",
+      "subject": "Bump `zstd-sys` to `2.2.0+zstd.1.6.0` in Cargo and Bazel lockfiles (#65803)",
+      "status": "documented_complete",
+      "rawStatus": "audited: Rust C/Bazel dependency only; Go uses `klauspost/compress v1.18.6`",
+      "goTarget": "dependency audit",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 489,
+      "sha": "32370a6b9c216215666ce45501d42438c9da1e0f",
+      "subject": "Preserve client turn IDs in lifecycle events and history (#65807)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `14679e4d4` (from reviewed worker commit `2778e2c355`)",
+      "goTarget": "`appserver`, history",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 490,
+      "sha": "0b89b42398174ecbca5586b1037660ac7be7d8b8",
+      "subject": "Move TUI transcript history edits into `ThreadView` (#65808)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `e3b0e996b` plus root cursor repair; full TUI suite passes",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 491,
+      "sha": "97df242212f7239998ebab201e570a3d585afac4",
+      "subject": "Allow approved inference providers with managed gateway enrollment (#65810)",
+      "status": "documented_complete",
+      "rawStatus": "landed in current root batch with #65776: gateway-first allowlist, cloud defaults/pins and stale-enrollment rejection",
+      "goTarget": "`config`, auth/model",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 492,
+      "sha": "b3771f9335e0cf53510a369282d506ee191c834d",
+      "subject": "Default to compact standalone web search instructions (#65811)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `86ab6085d`",
+      "goTarget": "prompts, web search",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 493,
+      "sha": "30a9e69edd5c433dce81f5b81f16f141e27d546f",
+      "subject": "Omit skill descriptions from model-facing catalogs by default (#65812)",
+      "status": "documented_complete",
+      "rawStatus": "done: stable default and end-to-end catalog projection",
+      "goTarget": "`features`, `appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 494,
+      "sha": "978b5db05ac60abab83ef443fd6aff492c2b856d",
+      "subject": "Report messages from `UserPromptSubmit` hooks that allow prompts (#65814)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `c75682ead`",
+      "goTarget": "`appserver` hooks",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 495,
+      "sha": "1d219ebce2a82687c153ba2bf21dd591e7d00077",
+      "subject": "Let app-server clients choose a web search backend per thread (#65815)",
+      "status": "documented_complete",
+      "rawStatus": "done: tri-state persistence, native suppression, exposure policy, raw-call rejection, trusted model-call admission and Search context metadata",
+      "goTarget": "`appserver`, `config`, `mcp`, `turn`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 496,
+      "sha": "c29b9840f65983f4b23aca30ff84fb55c2b94208",
+      "subject": "Show staged Cloud model selections in the TUI status line (#65816)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `fb9f31aab`, receipt guard follow-up `0d272acfa`",
+      "goTarget": "`tui`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 497,
+      "sha": "e6944d088c925336f95bab7e9903c26674d58969",
+      "subject": "Include file-backed tool audio transcripts in Guardian context (#65817)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `ec5702e61`; targeted tests/vet/parity/build pass",
+      "goTarget": "guardian/history",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 498,
+      "sha": "363d8bcd70aaffe2285a8f2750265d5c18b2439b",
+      "subject": "Reuse the thread setup helper in the cloud model selection test (#65820)",
+      "status": "documented_complete",
+      "rawStatus": "audited: Rust TUI test refactor only; no production behavior",
+      "goTarget": "test-only audit",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 499,
+      "sha": "443bf281ecd6191f515a00c9a6f4a9943b463c6a",
+      "subject": "Group goal tools under the `goals` namespace (#65829)",
+      "status": "documented_complete",
+      "rawStatus": "done: namespaced specs, deferred discovery, execution and serialization",
+      "goTarget": "`tool`, `appserver`",
+      "source": "update/plan_2026_12_05.md"
+    },
+    {
+      "order": 500,
+      "sha": "3ce8141ab3590a1afb0e5845e2e1e90647f36910",
+      "subject": "Explain how to fix workload identity and helper setup errors (#65835)",
+      "status": "documented_complete",
+      "rawStatus": "landed: `a42809cad`",
+      "goTarget": "auth/error UX",
+      "source": "update/plan_2026_12_05.md"
+    }
+  ]
+}

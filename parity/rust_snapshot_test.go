@@ -162,9 +162,6 @@ func rustWorkspaceMembersSnapshot() []string {
 		"plugin-host",
 		"codex-home",
 		"cloud-config",
-		"cloud-tasks",
-		"cloud-tasks-client",
-		"cloud-tasks-mock-client",
 		"cli",
 		"collaboration-mode-templates",
 		"connectors",
@@ -185,6 +182,7 @@ func rustWorkspaceMembersSnapshot() []string {
 		"http-client",
 		"http-headers-helper",
 		"secrets",
+		"environment-id",
 		"exec",
 		"file-system",
 		"exec-server-protocol",
@@ -246,6 +244,7 @@ func rustWorkspaceMembersSnapshot() []string {
 		"otel-trace-websocket",
 		"tcp-tunnel",
 		"tui",
+		"turn-milestones",
 		"user-input",
 		"user-verification",
 		"tool-call-id",
@@ -372,7 +371,7 @@ func rustCriticalFileHashSnapshot() []rustCriticalFileHash {
 		// Re-anchored to upstream a0d5b0a661 (#63621): app-server-protocol/src/protocol/common.rs gained MESSAGE_BOARD_CLIENT_NAME; every other pin below is unchanged at that head.
 		// Re-anchored to upstream afe555b9d3: Cargo.toml gained the
 		// network-policy-types workspace member; the LF-normalized digest moved.
-		{Path: "Cargo.toml", SHA256: "92928a489db7363dec1ef6dfc2a31798346fc096847567acdc7ea3bd337dc7c5"},
+		{Path: "Cargo.toml", SHA256: "34cf85526425d7f0ef1307e8adcd0bfda993ff1b2334cc747407d4fe4baf3d75"},
 		{Path: "cli/src/lib.rs", SHA256: "4b67417ded45ae654415e1b46c18c2716810f5fc58be141766da64427e1522ed"},
 		// Re-pinned to upstream 8ae55c863d (#47411): the shared network policy
 		// runs through embedded Codex startup.
@@ -382,10 +381,10 @@ func rustCriticalFileHashSnapshot() []rustCriticalFileHash {
 		// thread/list exclusion field; Go side already landed as sync551).
 		// Re-anchored to upstream 59ac39addb: exec input preparation moved
 		// behind the shared user-input helpers (#61949/#61962).
-		{Path: "exec/src/lib.rs", SHA256: "d13ad24010c38052acda46d3b75eef4009367e3d8477ac4a82d46707bda4f292"},
+		{Path: "exec/src/lib.rs", SHA256: "21ab1575122ecc00f9d3f3fcfea11cf6fdffe8f6fcff519d0dd9f77e64975482"},
 		// Re-pinned to upstream 7498521d (#46319): exec JSON web-search items
 		// now carry the structured results array.
-		{Path: "exec/src/exec_events.rs", SHA256: "dafa872d7e86a099e56e28a329dcb9c03db90ed768c3b88cca8c91d46dc1d0e5"},
+		{Path: "exec/src/exec_events.rs", SHA256: "7d038a36dfb2c63f36feb2cb295be718c13f28559f7d2b5cf6560a02ce92ad19"},
 		{Path: "prompts/templates/review/rubric.md", SHA256: "ec60e7f36a1d1c2679ce095c0205ecc56f7dd8fb57707a13ef362072390f219f"},
 		// Re-pinned to upstream 8ae55c863d (#47745/#47758/#47957): the startup
 		// prewarm, tool-observation and message-budget client changes.
@@ -405,19 +404,19 @@ func rustCriticalFileHashSnapshot() []rustCriticalFileHash {
 		// runtime authentication through ProviderAuthContext (#57607).
 		// Re-anchored to upstream 59ac39addb: the client gained the
 		// user-input snapshot path for tool outputs (#61962).
-		{Path: "core/src/client.rs", SHA256: "cc62a16922f09369bf458db09da0b63508a9006d41d505569ba70dd13f65c570"},
+		{Path: "core/src/client.rs", SHA256: "64b9770183d760cee89f7a09f78dcc8aa2b38ed1205cf2fb61b9df831702c3f8"},
 		// Re-pinned to upstream 8ae55c863d (#47207/#47248/#47377/#47648): the
 		// gateway OAuth, MCP resource-target, realtime reasoning-status and
 		// executor bearer-token requests.
 		// Round-112 re-anchor to 8196bcdc18: thread/sample/cancel joined the
 		// client request definitions.
-		{Path: "app-server-protocol/src/protocol/common.rs", SHA256: "0e30e991cb640a198c6df55d58b21bac3eb18b6ab18c096b6bda7f768bdb06c1"},
+		{Path: "app-server-protocol/src/protocol/common.rs", SHA256: "f04c85941b2bd4d5a9ae73810ddbfb1fea360c05a21ddad5b201e1233f39c246"},
 		// Re-pinned to upstream 8ae55c863d (#46917/#47028/#47207/#47407): the
 		// provider-requirements, message-board, gateway-auth and network-policy
 		// suites joined the module list.
 		// Re-pinned to upstream 8c076942 (#54930/#54949/#54961): the
 		// WebSocket-compression and agent-message-wake suites joined the list.
-		{Path: "app-server/tests/suite/v2/mod.rs", SHA256: "be8402b1726044a276b4dfe19aca31ac84edb985fe21f83876059a926083e938"},
+		{Path: "app-server/tests/suite/v2/mod.rs", SHA256: "37b4bd512b260d35731b4e204ce06c63c87f012682d68d2347bf44926d2e3182"},
 		// Re-pinned to upstream 8ae55c863d (#47407/#47679/#47819/#47820/#47879):
 		// the network-policy, extension-hook, guardian-authorization,
 		// agent-controller and macOS patch-permission suites joined the module
@@ -427,7 +426,7 @@ func rustCriticalFileHashSnapshot() []rustCriticalFileHash {
 		// that file to core/tests/windows_sandbox.rs.
 		// Re-anchored to upstream e8e6a922c0: the reserved-child spawn suite
 		// joined the module list (#57586).
-		{Path: "core/tests/suite/mod.rs", SHA256: "de43184e86a8bf57dfab3e433d5174dae016cc813ed1e65d65788f5c73e9145b"},
+		{Path: "core/tests/suite/mod.rs", SHA256: "1d36b689e923d0496ee9aab8b89e52118367b3726922bd7c9e1e182771b5c1e8"},
 	}
 }
 

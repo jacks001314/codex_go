@@ -787,8 +787,8 @@ func latestRemoteSession(ctx context.Context, client *remoteAppServerTUIClient, 
 	if cwd := latestSessionCWD(opts); cwd != "" {
 		params.CWD = &appserver.ThreadListCwdFilter{Values: []string{cwd}}
 	}
-	var response appserver.ThreadListResponse
-	if err := remoteSessionRequest(ctx, client, appserver.MethodThreadList, params, &response); err != nil {
+	response, err := client.discoverThreads(ctx, params)
+	if err != nil {
 		return nil, err
 	}
 	if len(response.Data) == 0 {
@@ -857,8 +857,8 @@ func listRemoteSessionPickerRecords(ctx context.Context, client *remoteAppServer
 
 func remoteSessionRecordsByArchived(ctx context.Context, client *remoteAppServerTUIClient, opts *cli.SessionOptions, archived bool, limit int) ([]session.Record, error) {
 	params := remoteThreadListParams(opts, archived, limit)
-	var response appserver.ThreadListResponse
-	if err := remoteSessionRequest(ctx, client, appserver.MethodThreadList, params, &response); err != nil {
+	response, err := client.discoverThreads(ctx, params)
+	if err != nil {
 		return nil, err
 	}
 	records := make([]session.Record, 0, len(response.Data))

@@ -649,8 +649,10 @@ type SessionOpened struct {
 	OutputTruncation *OutputTruncation `protobuf:"varint,2,opt,name=output_truncation,json=outputTruncation,proto3,enum=codex.code_mode.v1.OutputTruncation,oneof" json:"output_truncation,omitempty"`
 	// Clients may send ExecuteRequest.catalog_revision when advertised.
 	SupportsCatalogRevision bool `protobuf:"varint,3,opt,name=supports_catalog_revision,json=supportsCatalogRevision,proto3" json:"supports_catalog_revision,omitempty"`
-	unknownFields           protoimpl.UnknownFields
-	sizeCache               protoimpl.SizeCache
+	// Whether the host exposes a separate signature on ALL_TOOLS entries.
+	SupportsToolCatalogSignature bool `protobuf:"varint,4,opt,name=supports_tool_catalog_signature,json=supportsToolCatalogSignature,proto3" json:"supports_tool_catalog_signature,omitempty"`
+	unknownFields                protoimpl.UnknownFields
+	sizeCache                    protoimpl.SizeCache
 }
 
 func (x *SessionOpened) Reset() {
@@ -700,6 +702,13 @@ func (x *SessionOpened) GetOutputTruncation() OutputTruncation {
 func (x *SessionOpened) GetSupportsCatalogRevision() bool {
 	if x != nil {
 		return x.SupportsCatalogRevision
+	}
+	return false
+}
+
+func (x *SessionOpened) GetSupportsToolCatalogSignature() bool {
+	if x != nil {
+		return x.SupportsToolCatalogSignature
 	}
 	return false
 }
@@ -2475,6 +2484,7 @@ type ToolDefinition struct {
 	Kind             ToolKind               `protobuf:"varint,4,opt,name=kind,proto3,enum=codex.code_mode.v1.ToolKind" json:"kind,omitempty"`
 	InputSchemaJson  []byte                 `protobuf:"bytes,5,opt,name=input_schema_json,json=inputSchemaJson,proto3,oneof" json:"input_schema_json,omitempty"`
 	OutputSchemaJson []byte                 `protobuf:"bytes,6,opt,name=output_schema_json,json=outputSchemaJson,proto3,oneof" json:"output_schema_json,omitempty"`
+	Signature        *string                `protobuf:"bytes,8,opt,name=signature,proto3,oneof" json:"signature,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -2549,6 +2559,13 @@ func (x *ToolDefinition) GetOutputSchemaJson() []byte {
 		return x.OutputSchemaJson
 	}
 	return nil
+}
+
+func (x *ToolDefinition) GetSignature() string {
+	if x != nil && x.Signature != nil {
+		return *x.Signature
+	}
+	return ""
 }
 
 type ToolName struct {
@@ -2876,12 +2893,13 @@ const file_codex_code_mode_v1_proto_rawDesc = "" +
 	"\vcell_closed\x18\x05 \x01(\v2\x1e.codex.code_mode.v1.CellClosedH\x00R\n" +
 	"cellClosed\x12C\n" +
 	"\theartbeat\x18\x06 \x01(\v2#.codex.code_mode.v1.StreamHeartbeatH\x00R\theartbeatB\a\n" +
-	"\x05event\"\xd8\x01\n" +
+	"\x05event\"\x9f\x02\n" +
 	"\rSessionOpened\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12V\n" +
 	"\x11output_truncation\x18\x02 \x01(\x0e2$.codex.code_mode.v1.OutputTruncationH\x00R\x10outputTruncation\x88\x01\x01\x12:\n" +
-	"\x19supports_catalog_revision\x18\x03 \x01(\bR\x17supportsCatalogRevisionB\x14\n" +
+	"\x19supports_catalog_revision\x18\x03 \x01(\bR\x17supportsCatalogRevision\x12E\n" +
+	"\x1fsupports_tool_catalog_signature\x18\x04 \x01(\bR\x1csupportsToolCatalogSignatureB\x14\n" +
 	"\x12_output_truncation\"4\n" +
 	"\x13CloseSessionRequest\x12\x1d\n" +
 	"\n" +
@@ -3013,16 +3031,19 @@ const file_codex_code_mode_v1_proto_rawDesc = "" +
 	"\x12ExecutionCompleted\x12\"\n" +
 	"\n" +
 	"error_text\x18\x01 \x01(\tH\x00R\terrorText\x88\x01\x01B\r\n" +
-	"\v_error_text\"\xc4\x02\n" +
+	"\v_error_text\"\xfb\x02\n" +
 	"\x0eToolDefinition\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x129\n" +
 	"\ttool_name\x18\x02 \x01(\v2\x1c.codex.code_mode.v1.ToolNameR\btoolName\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x120\n" +
 	"\x04kind\x18\x04 \x01(\x0e2\x1c.codex.code_mode.v1.ToolKindR\x04kind\x12/\n" +
 	"\x11input_schema_json\x18\x05 \x01(\fH\x00R\x0finputSchemaJson\x88\x01\x01\x121\n" +
-	"\x12output_schema_json\x18\x06 \x01(\fH\x01R\x10outputSchemaJson\x88\x01\x01B\x14\n" +
+	"\x12output_schema_json\x18\x06 \x01(\fH\x01R\x10outputSchemaJson\x88\x01\x01\x12!\n" +
+	"\tsignature\x18\b \x01(\tH\x02R\tsignature\x88\x01\x01B\x14\n" +
 	"\x12_input_schema_jsonB\x15\n" +
-	"\x13_output_schema_json\"O\n" +
+	"\x13_output_schema_jsonB\f\n" +
+	"\n" +
+	"_signatureJ\x04\b\a\x10\b\"O\n" +
 	"\bToolName\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12!\n" +
 	"\tnamespace\x18\x02 \x01(\tH\x00R\tnamespace\x88\x01\x01B\f\n" +

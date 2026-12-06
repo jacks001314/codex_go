@@ -1436,6 +1436,7 @@ var knownTuiConfigFields = map[string]struct{}{
 	"collapse_turn_details":           {},
 	"mouse_scroll_speed":              {},
 	"sidebar_width_percent":           {},
+	"max_conversation_width":          {},
 	"copy_on_select":                  {},
 	"right_click_paste":               {},
 	"alternate_screen":                {},

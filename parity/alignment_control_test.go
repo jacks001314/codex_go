@@ -16,77 +16,6 @@ const (
 	candidateGoStart  = "3e02afa789243b32efc163b65bebae132aa4c25d"
 )
 
-type alignmentBaseline struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	FrozenAt      string `json:"frozenAt"`
-	Plan          string `json:"plan"`
-	Verified      struct {
-		RustCommit     string `json:"rustCommit"`
-		ParityManifest string `json:"parityManifest"`
-	} `json:"verified"`
-	Target struct {
-		RustCommit    string `json:"rustCommit"`
-		RustBranch    string `json:"rustBranch"`
-		GoStartCommit string `json:"goStartCommit"`
-	} `json:"target"`
-	Requirements struct {
-		MinimumSQLiteVersion                string   `json:"minimumSQLiteVersion"`
-		ZeroExceptions                      bool     `json:"zeroExceptions"`
-		RequiredPlatforms                   []string `json:"requiredPlatforms"`
-		RequiredConsecutiveDifferentialRuns int      `json:"requiredConsecutiveDifferentialRuns"`
-		RequiredConsecutiveSDKRuns          int      `json:"requiredConsecutiveSDKRuns"`
-	} `json:"requirements"`
-	CertificationReady bool `json:"certificationReady"`
-}
-
-type alignmentCommitLedger struct {
-	SchemaVersion     int               `json:"schemaVersion"`
-	RustFromExclusive string            `json:"rustFromExclusive"`
-	RustToInclusive   string            `json:"rustToInclusive"`
-	Commits           []alignmentCommit `json:"commits"`
-}
-
-type alignmentCommit struct {
-	SHA      string   `json:"sha"`
-	Subject  string   `json:"subject"`
-	Kind     string   `json:"kind"`
-	Domains  []string `json:"domains"`
-	Status   string   `json:"status"`
-	Evidence []string `json:"evidence"`
-}
-
-type alignmentDomainManifest struct {
-	SchemaVersion    int               `json:"schemaVersion"`
-	TargetRustCommit string            `json:"targetRustCommit"`
-	Domains          []alignmentDomain `json:"domains"`
-}
-
-type alignmentDomain struct {
-	ID         string   `json:"id"`
-	Severity   string   `json:"severity"`
-	Phase      string   `json:"phase"`
-	Owner      string   `json:"owner"`
-	Status     string   `json:"status"`
-	Acceptance string   `json:"acceptance"`
-	Evidence   []string `json:"evidence"`
-}
-
-type alignmentContractManifest struct {
-	SchemaVersion    int                 `json:"schemaVersion"`
-	TargetRustCommit string              `json:"targetRustCommit"`
-	Contracts        []alignmentContract `json:"contracts"`
-}
-
-type alignmentContract struct {
-	ID        string   `json:"id"`
-	Kind      string   `json:"kind"`
-	RustPaths []string `json:"rustPaths"`
-	GoPaths   []string `json:"goPaths"`
-	Phase     string   `json:"phase"`
-	Status    string   `json:"status"`
-	Verifier  string   `json:"verifier"`
-}
-
 func TestAlignmentBaselineIsFrozenAndTraceable(t *testing.T) {
 	baseline := readAlignmentJSON[alignmentBaseline](t, "baseline.json")
 	if baseline.SchemaVersion != 1 || baseline.FrozenAt == "" || baseline.Plan == "" {
@@ -269,6 +198,13 @@ func TestAlignmentContractInventoryIsTraceable(t *testing.T) {
 		if contract.Status == "complete" && contract.Verifier == "pending" {
 			t.Fatalf("complete contract %q has no verifier", contract.ID)
 		}
+		// An open contract that does not state its residual is opaque: the gate
+		// can only see that something is unfinished, not what. Requiring the gap
+		// in the manifest keeps the ledger self-describing and stops a partial
+		// from being parked with no recorded reason.
+		if contract.Status != "complete" && strings.TrimSpace(contract.Residual) == "" {
+			t.Fatalf("open contract %q records no residual; a %s contract must state the gap it is judged against", contract.ID, contract.Status)
+		}
 	}
 }
 
@@ -309,4 +245,27 @@ func readRepoFile(t *testing.T, path string) []byte {
 		t.Fatalf("ReadFile(%s): %v", path, err)
 	}
 	return data
+}
+
+func TestAlignmentCertificationBlockersMatchLedger(t *testing.T) {
+	baseline := readAlignmentJSON[alignmentBaseline](t, "baseline.json")
+	ledger := readAlignmentJSON[alignmentCommitLedger](t, "commits.json")
+	domains := readAlignmentJSON[alignmentDomainManifest](t, "domains.json")
+	contracts := readAlignmentJSON[alignmentContractManifest](t, filepath.Join("contracts", "manifest.json"))
+
+	derived := deriveCertificationBlockers(ledger, domains, contracts)
+	recorded := baseline.CertificationBlockers
+	if len(recorded) != len(derived) {
+		t.Fatalf("baseline records %d certification blockers, the ledgers derive %d\nrecorded:\n  %s\nderived:\n  %s",
+			len(recorded), len(derived),
+			strings.Join(recorded, "\n  "), strings.Join(derived, "\n  "))
+	}
+	for i := range derived {
+		if recorded[i] != derived[i] {
+			t.Fatalf("certification blocker %d drifted from the ledgers\nrecorded: %s\nderived:  %s", i, recorded[i], derived[i])
+		}
+	}
+	if baseline.CertificationReady == (len(derived) > 0) {
+		t.Fatalf("certificationReady=%v but the ledgers derive %d blockers", baseline.CertificationReady, len(derived))
+	}
 }

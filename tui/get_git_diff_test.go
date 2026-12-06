@@ -40,15 +40,37 @@ func TestBuildGitDiffCommandMatchesRust(t *testing.T) {
 }
 
 func TestGitDiffArgsMatchRust(t *testing.T) {
-	wantTracked := []string{"diff", "--no-textconv", "--no-ext-diff", "--submodule=short", "--ignore-submodules=dirty", "--color"}
-	if got := GitTrackedDiffArgs(); !reflect.DeepEqual(got, wantTracked) {
+	wantDiff := []string{"diff", "--no-textconv", "--no-ext-diff", "--submodule=short", "--ignore-submodules=dirty", "--color"}
+	if got := GitDiffArgs(); !reflect.DeepEqual(got, wantDiff) {
+		t.Fatalf("shared diff args = %#v", got)
+	}
+	if got := GitTrackedDiffArgs(); !reflect.DeepEqual(got, wantDiff) {
 		t.Fatalf("tracked args = %#v", got)
 	}
+	// The staged comparison is the shared flags plus --cached, and the untracked
+	// comparison adds only its own --no-index tail (Rust #65211).
+	if got := GitStagedDiffArgs(); !reflect.DeepEqual(got, append(append([]string{}, wantDiff...), "--cached")) {
+		t.Fatalf("staged args = %#v", got)
+	}
 
-	wantUntracked := append([]string{}, wantTracked...)
-	wantUntracked = append(wantUntracked, "--no-index", "--", GitNullDevice(), "new.txt")
-	if got := GitUntrackedDiffArgs(" new.txt "); !reflect.DeepEqual(got, wantUntracked) {
+	wantUntracked := []string{"--no-index", "--", "/dev/null", "new.txt"}
+	if got := GitUntrackedDiffArgs("new.txt"); !reflect.DeepEqual(got, wantUntracked) {
 		t.Fatalf("untracked args = %#v, want %#v", got, wantUntracked)
+	}
+	// Git reads /dev/null on every platform, and the name reaches diff exactly
+	// as the decoded listing reported it (Rust #64616, #65094).
+	if got := GitUntrackedDiffArgs(" café.txt"); got[len(got)-1] != " café.txt" {
+		t.Fatalf("untracked arg for a spaced name = %q", got[len(got)-1])
+	}
+	// The listing keeps Git's quoting so every pathname stays ASCII until it is
+	// decoded in the TUI (Rust #65094).
+	wantListing := []string{"-c", "core.quotePath=true", "ls-files", "--others", "--exclude-standard"}
+	if got := GitUntrackedListArgs(); !reflect.DeepEqual(got, wantListing) {
+		t.Fatalf("untracked listing args = %#v, want %#v", got, wantListing)
+	}
+	wantProbe := []string{"rev-parse", "--is-inside-work-tree", "--show-cdup", "--absolute-git-dir"}
+	if got := GitWorktreeProbeArgs(); !reflect.DeepEqual(got, wantProbe) {
+		t.Fatalf("worktree probe args = %#v, want %#v", got, wantProbe)
 	}
 }
 
@@ -75,19 +97,55 @@ func TestGitCaptureStatusHandlingMatchesRust(t *testing.T) {
 	if err == nil || err.Error() != `git ["diff", "--no-textconv", "--no-ext-diff", "--submodule=short", "--ignore-submodules=dirty", "--color"] failed with status 2` {
 		t.Fatalf("diff exit 2 err = %v", err)
 	}
+	_, err = GitCaptureDiff(GitStagedDiffArgs(), GitCommandResult{ExitCode: 128})
+	if err == nil || err.Error() != `git ["diff", "--no-textconv", "--no-ext-diff", "--submodule=short", "--ignore-submodules=dirty", "--color", "--cached"] failed with status 128` {
+		t.Fatalf("staged exit 128 err = %v", err)
+	}
 	_, err = GitCaptureStdout(GitUntrackedListArgs(), GitCommandResult{ExitCode: 1})
-	if err == nil || err.Error() != `git ["ls-files", "--others", "--exclude-standard"] failed with status 1` {
+	if err == nil || err.Error() != `git ["-c", "core.quotePath=true", "ls-files", "--others", "--exclude-standard"] failed with status 1` {
 		t.Fatalf("stdout exit 1 err = %v", err)
 	}
 }
 
 func TestParseUntrackedAndComposeGitDiffMatchesRust(t *testing.T) {
-	files := ParseUntrackedGitFiles(" new.txt\n\nnested/file.go \n")
-	if !reflect.DeepEqual(files, []string{"new.txt", "nested/file.go"}) {
+	// Git quotes the names it cannot print as-is; untracked nested repositories
+	// are listed as directories and skipped (Rust #65094).
+	files, warnings := ParseUntrackedGitFiles("\" caf\\303\\251.txt\"\nnested/\nplain file.txt\n")
+	if want := []string{" café.txt", "plain file.txt"}; !reflect.DeepEqual(files, want) {
 		t.Fatalf("files = %#v", files)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %#v", warnings)
+	}
+	// A path that cannot be decoded is reported instead of being dropped.
+	files, warnings = ParseUntrackedGitFiles("ok.txt\n\"bad-\\351\"\n")
+	if want := []string{"ok.txt"}; !reflect.DeepEqual(files, want) {
+		t.Fatalf("files = %#v", files)
+	}
+	if want := []string{"Warning: incomplete diff. Unsupported untracked path \"bad-\\351\".\n"}; !reflect.DeepEqual(warnings, want) {
+		t.Fatalf("warnings = %#v, want %#v", warnings, want)
+	}
+	if files, _ := ParseUntrackedGitFiles(""); len(files) != 0 {
+		t.Fatalf("empty listing = %#v", files)
 	}
 	if got := ComposeGitDiff("tracked\n", []string{"untracked-a\n", "untracked-b\n"}); got != "tracked\nuntracked-a\nuntracked-b\n" {
 		t.Fatalf("composed diff = %q", got)
+	}
+}
+
+// TestFormatGitDiffMatchesRust covers Rust #65211's two sections: the staged
+// patch leads under its own header, and the remaining patches follow only when
+// there are any.
+func TestFormatGitDiffMatchesRust(t *testing.T) {
+	if got := FormatGitDiff("", "working\n"); got != "working\n" {
+		t.Fatalf("unstaged only = %q", got)
+	}
+	if got := FormatGitDiff("staged\n", ""); got != "\x1b[1mStaged\x1b[0m\nstaged\n" {
+		t.Fatalf("staged only = %q", got)
+	}
+	want := "\x1b[1mStaged\x1b[0m\nstaged\n\n\x1b[1mUnstaged and untracked\x1b[0m\nworking\n"
+	if got := FormatGitDiff("staged\n", "working\n"); got != want {
+		t.Fatalf("both sections = %q, want %q", got, want)
 	}
 }
 
@@ -99,13 +157,14 @@ func TestReadGitDiffWithRunnerMatchesRustCommandFlow(t *testing.T) {
 		{Key: "filter.evil.required", Value: "false"},
 	}
 	runner := newScriptedGitDiffRunner(t, []scriptedGitDiffResponse{
-		{command: BuildGitProbeCommand(cwd, "rev-parse", "--is-inside-work-tree"), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "true\n"}},
+		{command: BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "true\n"}},
 		{command: BuildGitProbeCommand(cwd, "config", "--null", "--get", "core.fsmonitor"), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "/tmp/fsmonitor-helper\x00"}},
 		{command: BuildGitProbeCommand(cwd, "config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", "/tmp/fsmonitor-helper"), output: WorkspaceCommandOutput{ExitCode: 128}},
 		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, "config", "--null", "--name-only", "--get-regexp", ExecutableFilterConfigPattern), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "filter.evil.clean\x00filter.evil.process\x00"}},
-		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, overrides, GitTrackedDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "tracked\n"}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, overrides, GitDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "tracked\n"}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, overrides, GitStagedDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 0}},
 		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitUntrackedListArgs()...), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "new.txt\n"}},
-		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, overrides, GitUntrackedDiffArgs("new.txt")...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "untracked\n"}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, overrides, append(GitDiffArgs(), GitUntrackedDiffArgs("new.txt")...)...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "untracked\n"}},
 	})
 
 	diff, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, cwd)
@@ -121,7 +180,7 @@ func TestReadGitDiffWithRunnerMatchesRustCommandFlow(t *testing.T) {
 func TestReadGitDiffWithRunnerReturnsNoRepoLikeRust(t *testing.T) {
 	cwd := "/workspace"
 	runner := newScriptedGitDiffRunner(t, []scriptedGitDiffResponse{
-		{command: BuildGitProbeCommand(cwd, "rev-parse", "--is-inside-work-tree"), output: WorkspaceCommandOutput{ExitCode: 128}},
+		{command: BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...), output: WorkspaceCommandOutput{ExitCode: 128}},
 	})
 
 	diff, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, cwd)
@@ -132,6 +191,110 @@ func TestReadGitDiffWithRunnerReturnsNoRepoLikeRust(t *testing.T) {
 		t.Fatalf("result = (%v, %q), want no repo", isRepo, diff)
 	}
 	runner.assertComplete()
+}
+
+// `/diff` compares the index with HEAD and the working tree with the index, and
+// labels both groups when the staged side has a patch (Rust #65211).
+func TestReadGitDiffWithRunnerShowsStagedChangesLikeRust(t *testing.T) {
+	cwd := "/workspace"
+	runner := newScriptedGitDiffRunner(t, []scriptedGitDiffResponse{
+		{command: BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "true\n"}},
+		{command: BuildGitProbeCommand(cwd, "config", "--null", "--get", "core.fsmonitor"), output: WorkspaceCommandOutput{ExitCode: 1}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, "config", "--null", "--name-only", "--get-regexp", ExecutableFilterConfigPattern), output: WorkspaceCommandOutput{ExitCode: 1}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "working\n"}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitStagedDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "staged\n"}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitUntrackedListArgs()...), output: WorkspaceCommandOutput{ExitCode: 0}},
+	})
+
+	diff, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, cwd)
+	if err != nil || !isRepo {
+		t.Fatalf("ReadGitDiffWithRunner = (%v, %q, %v)", isRepo, diff, err)
+	}
+	want := "\x1b[1mStaged\x1b[0m\nstaged\n\n\x1b[1mUnstaged and untracked\x1b[0m\nworking\n"
+	if diff != want {
+		t.Fatalf("diff = %q, want %q", diff, want)
+	}
+	runner.assertComplete()
+}
+
+// A partial clone may miss a HEAD blob that only the staged comparison needs, so
+// that failure is reported beside the patches that are still available
+// (Rust #65211).
+func TestReadGitDiffWithRunnerWarnsWhenStagedComparisonFailsLikeRust(t *testing.T) {
+	cwd := "/workspace"
+	runner := newScriptedGitDiffRunner(t, []scriptedGitDiffResponse{
+		{command: BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "true\n"}},
+		{command: BuildGitProbeCommand(cwd, "config", "--null", "--get", "core.fsmonitor"), output: WorkspaceCommandOutput{ExitCode: 1}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, "config", "--null", "--name-only", "--get-regexp", ExecutableFilterConfigPattern), output: WorkspaceCommandOutput{ExitCode: 1}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "working\n"}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitStagedDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 128}},
+		{command: BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitUntrackedListArgs()...), output: WorkspaceCommandOutput{ExitCode: 0}},
+	})
+
+	diff, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, cwd)
+	if err != nil || !isRepo {
+		t.Fatalf("ReadGitDiffWithRunner = (%v, %q, %v)", isRepo, diff, err)
+	}
+	want := "Warning: incomplete diff. Staged changes are unavailable.\nworking\n"
+	if diff != want {
+		t.Fatalf("diff = %q, want %q", diff, want)
+	}
+	runner.assertComplete()
+}
+
+// Running `/diff` from a subdirectory still covers the whole worktree: Git runs
+// from the discovered root with the repository pinned, and quoted untracked
+// names are decoded before their patch is requested (Rust #65094).
+func TestReadGitDiffWithRunnerUsesWorktreeRootLikeRust(t *testing.T) {
+	cwd := "/workspace/sub"
+	rootArgs := []string{"-C", "../", "--git-dir=/workspace/.git", "--work-tree=."}
+	runner := newScriptedGitDiffRunner(t, []scriptedGitDiffResponse{
+		{command: BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "true\n../\n/workspace/.git\n"}},
+		{command: BuildGitProbeCommandAt(rootArgs, cwd, "config", "--null", "--get", "core.fsmonitor"), output: WorkspaceCommandOutput{ExitCode: 1}},
+		{command: BuildGitDiffCommandAt(rootArgs, cwd, GitFsmonitorDisabled, nil, "config", "--null", "--name-only", "--get-regexp", ExecutableFilterConfigPattern), output: WorkspaceCommandOutput{ExitCode: 1}},
+		{command: BuildGitDiffCommandAt(rootArgs, cwd, GitFsmonitorDisabled, nil, GitDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "working\n"}},
+		{command: BuildGitDiffCommandAt(rootArgs, cwd, GitFsmonitorDisabled, nil, GitStagedDiffArgs()...), output: WorkspaceCommandOutput{ExitCode: 0}},
+		{command: BuildGitDiffCommandAt(rootArgs, cwd, GitFsmonitorDisabled, nil, GitUntrackedListArgs()...), output: WorkspaceCommandOutput{ExitCode: 0, Stdout: "\" caf\\303\\251.txt\"\n"}},
+		{command: BuildGitDiffCommandAt(rootArgs, cwd, GitFsmonitorDisabled, nil, append(GitDiffArgs(), GitUntrackedDiffArgs(" café.txt")...)...), output: WorkspaceCommandOutput{ExitCode: 1, Stdout: "untracked\n"}},
+	})
+
+	diff, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, cwd)
+	if err != nil || !isRepo {
+		t.Fatalf("ReadGitDiffWithRunner = (%v, %q, %v)", isRepo, diff, err)
+	}
+	if want := "working\nuntracked\n"; diff != want {
+		t.Fatalf("diff = %q, want %q", diff, want)
+	}
+	runner.assertComplete()
+}
+
+// TestGitWorktreeRootArgsMatchesRust covers the probe parse: no repository means
+// no diff, a root-level directory needs no root flags, and a subdirectory must
+// name the Git directory it was discovered through.
+func TestGitWorktreeRootArgsMatchesRust(t *testing.T) {
+	cwd := "/workspace"
+	probe := func(stdout string, exitCode int) *scriptedGitDiffRunner {
+		return newScriptedGitDiffRunner(t, []scriptedGitDiffResponse{
+			{command: BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...), output: WorkspaceCommandOutput{ExitCode: exitCode, Stdout: stdout}},
+		})
+	}
+	if args, inside, err := gitWorktreeRootArgs(context.Background(), probe("false\n", 0), cwd, ""); err != nil || inside || args != nil {
+		t.Fatalf("outside a worktree = (%#v, %v, %v)", args, inside, err)
+	}
+	if args, inside, err := gitWorktreeRootArgs(context.Background(), probe("true\n\n/workspace/.git\n", 0), cwd, ""); err != nil || !inside || len(args) != 0 {
+		t.Fatalf("worktree root = (%#v, %v, %v)", args, inside, err)
+	}
+	args, inside, err := gitWorktreeRootArgs(context.Background(), probe("true\nsub/\n/workspace/.git\n", 0), cwd, "")
+	if err != nil || !inside {
+		t.Fatalf("subdirectory = (%#v, %v, %v)", args, inside, err)
+	}
+	want := []string{"-C", "sub/", "--git-dir=/workspace/.git", "--work-tree=."}
+	if !reflect.DeepEqual(args, want) {
+		t.Fatalf("root args = %#v, want %#v", args, want)
+	}
+	if _, _, err := gitWorktreeRootArgs(context.Background(), probe("true\nsub/\n", 0), cwd, ""); err == nil {
+		t.Fatal("a missing Git directory must fail the read")
+	}
 }
 
 func TestReadGitDiffIncludesTrackedAndUntrackedWithRustNoIndexPath(t *testing.T) {
@@ -166,32 +329,46 @@ type scriptedGitDiffResponse struct {
 type scriptedGitDiffRunner struct {
 	t         *testing.T
 	responses []scriptedGitDiffResponse
-	index     int
+	mu        sync.Mutex
+	used      map[string]bool
 }
 
 func newScriptedGitDiffRunner(t *testing.T, responses []scriptedGitDiffResponse) *scriptedGitDiffRunner {
 	t.Helper()
-	return &scriptedGitDiffRunner{t: t, responses: responses}
+	return &scriptedGitDiffRunner{t: t, responses: responses, used: map[string]bool{}}
 }
 
+// RunWorkspaceCommand answers by argv rather than by call order: `/diff` runs
+// the unstaged, staged, and untracked commands together (Rust #65211 joins
+// them), so the order they reach the runner is not fixed.
 func (r *scriptedGitDiffRunner) RunWorkspaceCommand(ctx context.Context, command WorkspaceCommand) (WorkspaceCommandOutput, error) {
 	r.t.Helper()
 	_ = ctx
-	if r.index >= len(r.responses) {
-		r.t.Fatalf("unexpected command: %#v", command)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key := strings.Join(command.Argv, " ")
+	for index := range r.responses {
+		response := r.responses[index]
+		if strings.Join(response.command.Argv, " ") != key || r.used[key] {
+			continue
+		}
+		r.used[key] = true
+		if !reflect.DeepEqual(command, response.command) {
+			r.t.Fatalf("command %s = %#v, want %#v", key, command, response.command)
+		}
+		return response.output, response.err
 	}
-	response := r.responses[r.index]
-	r.index++
-	if !reflect.DeepEqual(command, response.command) {
-		r.t.Fatalf("command %d = %#v, want %#v", r.index, command, response.command)
-	}
-	return response.output, response.err
+	r.t.Fatalf("unexpected command: %s", key)
+	return WorkspaceCommandOutput{}, nil
 }
 
 func (r *scriptedGitDiffRunner) assertComplete() {
 	r.t.Helper()
-	if r.index != len(r.responses) {
-		r.t.Fatalf("unused responses = %d", len(r.responses)-r.index)
+	for _, response := range r.responses {
+		key := strings.Join(response.command.Argv, " ")
+		if !r.used[key] {
+			r.t.Fatalf("unused response: %s", key)
+		}
 	}
 }
 
@@ -247,10 +424,20 @@ type untrackedDiffRunnerOptions struct {
 	failExit map[string]bool
 	// failSpawn marks files whose git diff cannot be spawned at all.
 	failSpawn map[string]bool
+	// missing marks files that vanish between the listing and their diff: git
+	// exits 1 with no output and an error on stderr (Rust #64616).
+	missing map[string]bool
+	// stderr attaches git's diagnostics to a per-file diff, which still emits
+	// its patch when the file is readable.
+	stderr map[string]string
 	// trackedExit / untrackedListExit override the tracked diff and ls-files
 	// statuses, which keep their original failure semantics.
 	trackedExit       int
 	untrackedListExit int
+	// stagedExit / stagedStdout shape the staged comparison, which is empty by
+	// default so the tests only see the working-tree sections they ask for.
+	stagedExit   int
+	stagedStdout string
 }
 
 type untrackedDiffRunner struct {
@@ -314,8 +501,11 @@ func (r *untrackedDiffRunner) RunWorkspaceCommand(_ context.Context, command Wor
 	case subcommand == "ls-files":
 		return WorkspaceCommandOutput{
 			ExitCode: r.options.untrackedListExit,
-			Stdout:   strings.Join(r.options.files, "\n") + "\n",
+			Stdout:   strings.Join(append(append([]string{}, r.options.files...), ""), "\n"),
 		}, nil
+	case strings.Contains(joined, "--cached"):
+		// The staged comparison is empty unless a test asks for it.
+		return WorkspaceCommandOutput{ExitCode: r.options.stagedExit, Stdout: r.options.stagedStdout}, nil
 	case strings.Contains(joined, "--no-index"):
 		file := args[len(args)-1]
 		r.mu.Lock()
@@ -355,7 +545,10 @@ func (r *untrackedDiffRunner) RunWorkspaceCommand(_ context.Context, command Wor
 		if r.options.failExit[file] {
 			return WorkspaceCommandOutput{ExitCode: 2, Stdout: "failed-output\n"}, nil
 		}
-		return WorkspaceCommandOutput{ExitCode: 1, Stdout: file + "\n"}, nil
+		if r.options.missing[file] {
+			return WorkspaceCommandOutput{ExitCode: 1, Stderr: r.options.stderr[file]}, nil
+		}
+		return WorkspaceCommandOutput{ExitCode: 1, Stdout: file + "\n", Stderr: r.options.stderr[file]}, nil
 	default:
 		return WorkspaceCommandOutput{ExitCode: r.options.trackedExit, Stdout: "tracked\n"}, nil
 	}
@@ -479,25 +672,55 @@ func TestReadGitDiffPreservesUntrackedDiffOrderLikeRust(t *testing.T) {
 	}
 }
 
-// A file whose diff fails only skips that file: the collection still returns
-// the tracked patch and every other untracked patch (git-utils/src/info.rs:764-770,
-// including the failing file-04 vector of diff_tests.rs:232-257).
-func TestReadGitDiffSkipsFailedUntrackedDiffsLikeRust(t *testing.T) {
+// Rust's `/diff` loop awaits every per-file diff with `?`
+// (codex-rs/tui/src/get_git_diff.rs), so a status outside 0/1 or a diff that
+// cannot be spawned fails the whole read instead of dropping that patch. The
+// first failing file in `ls-files` order is the one Rust reaches first.
+func TestReadGitDiffFailsOnUntrackedDiffErrorLikeRust(t *testing.T) {
 	files := untrackedDiffTestFiles(12)
 	runner := newUntrackedDiffRunner(untrackedDiffRunnerOptions{
-		files:     files,
-		failExit:  map[string]bool{"file-04.txt": true, "file-08.txt": true},
-		failSpawn: map[string]bool{"file-10.txt": true},
+		files:    files,
+		failExit: map[string]bool{"file-04.txt": true, "file-08.txt": true},
+	})
+	_, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, "")
+	if err == nil || !isRepo {
+		t.Fatalf("untracked diff failure = (%v, %v), want an error", isRepo, err)
+	}
+	if !strings.Contains(err.Error(), "file-04.txt") || !strings.Contains(err.Error(), "status 2") {
+		t.Fatalf("untracked diff failure = %v, want the file-04 status 2 failure", err)
+	}
+
+	spawn := newUntrackedDiffRunner(untrackedDiffRunnerOptions{
+		files:     []string{"a.txt", "b.txt"},
+		failSpawn: map[string]bool{"b.txt": true},
+	})
+	_, isRepo, err = ReadGitDiffWithRunner(context.Background(), spawn, "")
+	if err == nil || !isRepo {
+		t.Fatalf("untracked spawn failure = (%v, %v), want an error", isRepo, err)
+	}
+	if !strings.Contains(err.Error(), "b.txt") {
+		t.Fatalf("untracked spawn failure = %v, want the b.txt failure", err)
+	}
+}
+
+// A file that vanishes between the listing and its diff is reported, and the
+// patches that could still be produced stay visible. A line-ending warning
+// alongside a real patch is not an incomplete diff (Rust #64616).
+func TestReadGitDiffWarnsOnUncomparableUntrackedFileLikeRust(t *testing.T) {
+	runner := newUntrackedDiffRunner(untrackedDiffRunnerOptions{
+		files:   []string{"gone.txt", "new.txt"},
+		missing: map[string]bool{"gone.txt": true},
+		stderr: map[string]string{
+			"gone.txt": "error: Could not access 'gone.txt'\n",
+			"new.txt":  "warning: LF will be replaced by CRLF\n",
+		},
 	})
 	diff, isRepo, err := ReadGitDiffWithRunner(context.Background(), runner, "")
-	if err != nil {
-		t.Fatalf("a failed untracked diff must not fail the collection: %v", err)
+	if err != nil || !isRepo {
+		t.Fatalf("ReadGitDiffWithRunner = (%v, %q, %v)", isRepo, diff, err)
 	}
-	if !isRepo {
-		t.Fatal("ReadGitDiffWithRunner reported a non-git repo")
-	}
-	skipped := map[string]bool{"file-04.txt": true, "file-08.txt": true, "file-10.txt": true}
-	if want := expectedUntrackedDiff(files, skipped); diff != want {
+	want := "Warning: incomplete diff. Could not compare \"gone.txt\".\ntracked\nnew.txt\n"
+	if diff != want {
 		t.Fatalf("diff = %q, want %q", diff, want)
 	}
 }

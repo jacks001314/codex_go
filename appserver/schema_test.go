@@ -220,8 +220,12 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// stable pin below is recomputed from the re-copied bytes. Both artifacts
 		// are still byte-identical to app-server-protocol/schema/precomputed/ at
 		// ed33bb35af.
-		{"stable", stablePrecomputedExports, "790f8b7def222b71e61240d8b34c102976256efed10f1f1ab40eb411339a0687"},
-		{"experimental", experimentalPrecomputedExports, "56addf94293050c4e38eb123f5ca1d2b5ef01a49ac05d02a943e2d0c92846394"},
+		// Re-vendored at the 3ce8141ab3 pin: both artifacts were copied
+		// byte-for-byte from app-server-protocol/schema/precomputed/ in that
+		// checkout (SHA-256 compared against the Rust files themselves), so the
+		// pins below are recomputed from those exact bytes.
+		{"stable", stablePrecomputedExports, "4d9e53678638f337efa97efd1a9670268942d35cef1ace6b236004849c2cd5e2"},
+		{"experimental", experimentalPrecomputedExports, "b28035980cf15a9a4d60913a013742f50b97c0318ec5c6b8b18323aca7e0702a"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

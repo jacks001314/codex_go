@@ -380,12 +380,16 @@ func (m *Model) renderFocusedPane(width int, height int) (lines []string) {
 	height = max(height, 1)
 	previousWidth := firstPositive(m.width, defaultWidth)
 	previousHeight := firstPositive(m.height, defaultHeight)
+	// Only the conversation content is capped; the split geometry and the
+	// pane's own rect keep the terminal's column budget (Rust #65216
+	// paint_companion / conversation_area).
+	contentWidth := max(m.conversationWidth(width), 1)
 	m.sidePaneRendering = true
 	defer func() {
 		m.sidePaneRendering = false
 		m.applyLayoutSize(previousWidth, previousHeight)
 	}()
-	m.applyLayoutSize(width, height)
+	m.applyLayoutSize(contentWidth, height)
 	body := m.viewString()
 	// The focused transcript viewport is the pane's, not the full frame's, so
 	// pointer bounds keep matching the painted rows after the size is restored.
@@ -430,13 +434,17 @@ func (m *Model) renderPassiveSidePane(side *activeSideConversation, sidePassive 
 		}
 	}
 	cache := &transcriptMessageCache{}
-	content := m.renderSidePaneContent(cache, threadID, messages, width)
+	// The passive pane keeps its rect but caps the content it paints, so the
+	// neighboring conversation's width stays untouched (Rust #65216
+	// paint_companion).
+	contentWidth := max(m.conversationWidth(width), 1)
+	content := m.renderSidePaneContent(cache, threadID, messages, contentWidth)
 	var rows []string
 	var clamped, maxFirst int
 	if sidePassive && watchOnlySidePane(side) {
-		rows, clamped, maxFirst = m.composeWatchOnlySidePane(content, width, height, first)
+		rows, clamped, maxFirst = m.composeWatchOnlySidePane(content, contentWidth, height, first)
 	} else {
-		rows, clamped, maxFirst = m.composeSidePane(threadID, content, m.paneStatusForThread(threadID), draft, width, height, first)
+		rows, clamped, maxFirst = m.composeSidePane(threadID, content, m.paneStatusForThread(threadID), draft, contentWidth, height, first)
 	}
 	for index := range rows {
 		// A pane must never paint past the divider, even when a transcript row

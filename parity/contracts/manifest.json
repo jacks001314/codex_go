@@ -1456,6 +1456,7 @@
    ],
    "phase": "P1",
    "status": "partial",
+   "residual": "Derivations 1 and 2 (NetworkProxySpec::mcp_network_policy to MCP network policy, and capability gating from that spec) are unimplemented: Go proxy ProxySettings exposes no writable live handle and Go execpolicy has no clone semantics. Upstream also has no production caller of NetworkProxySpec::mcp_network_policy on this pin (git grep hits tests only), so there is no ground truth to implement against. The landed half is the live safety semantics the registered verifiers cover: deny published before persist, persistMu serialisation, host-level publication table. Sources: update/plan_2026_11_08_p1_deep_dive.md section 10, update/plan_2026_11_08_current_status.md, update/README_status_index.md section 2.1.",
    "verifier": "TestMCPNetworkPolicyCapabilityOnlyAdvertisedToTrustedChatGPTOriginsLikeRust;TestEnvironmentNetworkPolicyApplyToPreservesInheritedDenials;TestNetworkPolicyAmendmentAppliesDenyBeforePersistLikeRust;TestCommandApprovalNetworkPolicyAmendmentPersistsAndPublishesLikeRust"
   },
   {
@@ -2494,11 +2495,18 @@
     "telemetry/app_event.go",
     "telemetry/hook_run_event.go",
     "appserver/analytics_retained_turns.go",
-    "appserver/tool_event_origin.go"
+    "appserver/tool_event_origin.go",
+    "appserver/mcp_dynamic_tool_analytics.go",
+    "telemetry/turn_event.go",
+    "telemetry/plugin_used_event.go",
+    "telemetry/cua_tool_call_started_event.go",
+    "telemetry/cua_tool_call_started_event_like_rust_test.go",
+    "appserver/cua_tool_call_started_analytics_test.go",
+    "mcp/tool_executor.go"
    ],
    "phase": "P2",
-   "status": "partial",
-   "verifier": "TestUsageEventParamsCarryTurnTriggerLikeRust;TestUsageEventParamsOmitAbsentTurnTriggerLikeRust;TestAnalyticsTurnTriggerRetainedForUsageEventsLikeRust"
+   "status": "complete",
+   "verifier": "TestUsageEventParamsCarryTurnTriggerLikeRust;TestUsageEventParamsOmitAbsentTurnTriggerLikeRust;TestAnalyticsTurnTriggerRetainedForUsageEventsLikeRust;TestCuaToolCallStartedEventWireShapeLikeRust;TestCuaToolCallStartedEventCarriesTurnTriggerFirstLikeRust;TestCuaToolCallStartedEventGatesOnNodeReplJSIdentityLikeRust;TestCuaToolCallStartedEventRespectsDisabledAnalyticsLikeRust"
   },
   {
    "id": "world-state-environment-roster-lazy",
@@ -3501,6 +3509,7 @@
    ],
    "phase": "P3",
    "status": "partial",
+   "residual": "Recorded residual from parity/commits.json entry a669d8ffb2 (#61919): Go does not keep Rust per-pane rendered_completion_turn_ids, so a side pane has no completion-separator dedupe across older pages, and the cloud older-page path still groups whole turns rather than the per-item split Rust performs.",
    "verifier": "TestSidebarChooserFilesGroupLikeRust;TestSidebarChooserNarrowFileRowsLikeRust;TestSidebarChooserMarkdownFilesHeaderLikeRust;TestSidebarChooserFileRowsInertWithoutPreviewLikeRust;TestSidebarChooserWheelScrollsFilesLikeRust;TestSidebarChooserFilePathViewLikeRust;TestSidebarChooserKeepsFileSelectionWhenInventoryChangesLikeRust;TestMiddleLabelKeepsBothEndsLikeRust;TestFilenameLabelKeepsExtensionLikeRust;TestDocumentLabelJoinsPartsTowardRootLikeRust;TestDocumentLabelKeepsDirectorySuffixWhenNarrowLikeRust;TestSidebarChooserListsTranscriptLinksLikeRust;TestSidebarChooserMergesHostFilesLikeRust;TestSidebarChooserPromotesPatchFilesLikeRust;TestRemoteTUIPromotesCompletedPatchToSidebarFilesLikeRust;TestRemoteTUIPromotesGeneratedImageLikeRust;TestSidebarChooserChainsSidebarFilePagesLikeRust;TestEmbeddedSidebarFilesHostPagesTheStoreLikeRust;TestEmbeddedSidebarFilesHostChainsPagesLikeRust;TestSidebarProtocolPromotionEntriesLikeRust;TestSidebarPreviewUnavailableForRemoteLikeRust;TestSidebarImageDecodeAndFitLikeRust;TestSidebarImageRejectsOversizedRasterBeforeDecodeLikeRust;TestSidebarImageWebPDecodeLikeRust;TestSidebarImagePreviewAndTerminalFallbackLikeRust;TestGeneratedImagesFollowAnswerAndDeduplicateLikeRust;TestGeneratedImageImmediateBranchesLikeRust;TestGeneratedImageFlushesOnFailedAndInterruptedTurnsLikeRust;TestEmbeddedSidebarImageBytesAndPermissionsLikeRust;TestSidebarImageDecodeFallsBackToTextLikeRust;TestRemoteSidebarImageUsesAuthorizedServerBytesLikeRust;TestRestoredGeneratedImageFollowsAnswerLikeRust"
   },
   {
@@ -3532,6 +3541,7 @@
    ],
    "phase": "P3",
    "status": "partial",
+   "residual": "Shares the #61919 pagination residual the two sidebar contracts were judged against: Go does not keep Rust per-pane rendered_completion_turn_ids, so a side pane has no completion-separator dedupe across older pages, and the cloud older-page path still groups whole turns rather than the per-item split Rust performs.",
    "verifier": "TestSidebarChooserOpensDocumentTabLikeRust;TestSidebarDocumentCodeGutterLikeRust;TestSidebarDocumentTabTitlesLikeRust;TestSidebarDocumentEscReturnsToChooserLikeRust;TestSidebarDocumentTabPaintsInStripLikeRust;TestSidebarChooserPreviewUnavailableIgnoresAcceptLikeRust;TestSidebarDocumentPaintsInWorkspaceLikeRust;TestSidebarDocumentTabStepLikeRust;TestEmbeddedSidebarDocumentHostReadsWorkspaceLikeRust;TestEmbeddedSidebarDocumentHostLimitsLikeRust;TestEmbeddedSidebarDocumentHostRejectsNonTextLikeRust;TestSidebarDocumentViewOfLocationLikeRust;TestSidebarDocumentLinkCycleAndFollowLikeRust;TestSidebarDocumentEscClearsHighlightLikeRust;TestSidebarDocumentLinkPathResolutionLikeRust;TestSidebarDocumentHoverAndClickOpenLinkLikeRust;TestSidebarDocumentRecordsOpenedFilesLikeRust;TestSidebarDocumentFindScansAndNavigatesLikeRust;TestSidebarDocumentDragSelectionCopiesLikeRust;TestSidebarImageDecodeAndFitLikeRust;TestSidebarImageRejectsOversizedRasterBeforeDecodeLikeRust;TestSidebarImageWebPDecodeLikeRust;TestSidebarImagePreviewAndTerminalFallbackLikeRust;TestGeneratedImagesFollowAnswerAndDeduplicateLikeRust;TestGeneratedImageImmediateBranchesLikeRust;TestGeneratedImageFlushesOnFailedAndInterruptedTurnsLikeRust;TestEmbeddedSidebarImageBytesAndPermissionsLikeRust;TestSidebarImageDecodeFallsBackToTextLikeRust;TestRemoteSidebarImageUsesAuthorizedServerBytesLikeRust;TestRestoredGeneratedImageFollowsAnswerLikeRust"
   },
   {

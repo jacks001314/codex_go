@@ -66,7 +66,7 @@ func (m *Model) historyWidth() int {
 	if m == nil {
 		return 20
 	}
-	return max(m.width, 20)
+	return max(m.conversationWidth(max(m.width, 20)), 20)
 }
 
 // startupWarningsPrefixLen is the number of leading transcript entries that

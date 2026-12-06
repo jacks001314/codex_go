@@ -659,6 +659,9 @@ func (m *Model) applyLocalSettingsValues(result SettingsWriteResult) {
 	if result.CollapseTurnDetails != nil {
 		m.collapseTurnDetails = *result.CollapseTurnDetails
 	}
+	if result.MaxConversationWidthSet {
+		m.adoptMaxConversationWidth(result.MaxConversationWidth)
+	}
 	if result.PromptSuggestions != nil {
 		m.promptSuggestionsEnabled = *result.PromptSuggestions
 		if !m.promptSuggestionsEnabled {

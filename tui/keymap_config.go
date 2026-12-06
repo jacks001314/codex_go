@@ -940,9 +940,11 @@ func normalizeKeyName(key string, original string) (string, error) {
 	case "del":
 		key = "delete"
 	}
-	if len(key) == 1 {
-		ch := key[0]
-		if ch >= 0x20 && ch <= 0x7e && ch != '-' {
+	// A single printable character is its own binding spec, including non-ASCII
+	// ones (Rust #65176). Control characters stay rejected, and `-` keeps its
+	// named `minus` spelling because it separates modifiers from the key.
+	if runes := []rune(key); len(runes) == 1 {
+		if ch := runes[0]; unicode.IsPrint(ch) && ch != '-' {
 			return key, nil
 		}
 	}

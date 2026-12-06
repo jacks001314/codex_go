@@ -35,11 +35,19 @@ func (m *Model) retireThreadApprovalsForReconnect() []string {
 	if m == nil {
 		return nil
 	}
+	// Rust #65154 scopes reconnect recovery to the backend that reconnected: an
+	// approval whose thread another connected backend still owns is that
+	// backend's pending work, not this connection's casualty.
+	reconnecting := m.backendID
+	ownedElsewhere := func(threadID string) bool {
+		owner, ok := m.threadBackendOwner(threadID)
+		return ok && !owner.IsZero() && owner != reconnecting
+	}
 	threadIDs := make([]string, 0, len(m.pendingApprovals)+1)
 	seen := make(map[string]bool, len(m.pendingApprovals)+1)
 	record := func(threadID string) {
 		threadID = strings.TrimSpace(threadID)
-		if threadID == "" || seen[threadID] || m.agentThreadArchived(threadID) {
+		if threadID == "" || seen[threadID] || m.agentThreadArchived(threadID) || ownedElsewhere(threadID) {
 			return
 		}
 		seen[threadID] = true
@@ -51,7 +59,7 @@ func (m *Model) retireThreadApprovalsForReconnect() []string {
 	for _, request := range m.pendingApprovals {
 		record(request.ThreadID)
 	}
-	if m.modal != nil && m.modal.kind == ModalKindApproval {
+	if m.modal != nil && m.modal.kind == ModalKindApproval && !ownedElsewhere(m.modal.threadID) {
 		// Keeping the popup would offer a decision the retired broker can never
 		// deliver; Rust rebuilds it only after the server replays the request.
 		m.modal = nil
@@ -59,7 +67,13 @@ func (m *Model) retireThreadApprovalsForReconnect() []string {
 		m.refreshTranscript()
 	}
 	if len(m.pendingApprovals) > 0 {
-		m.pendingApprovals = nil
+		kept := m.pendingApprovals[:0]
+		for _, request := range m.pendingApprovals {
+			if ownedElsewhere(request.ThreadID) {
+				kept = append(kept, request)
+			}
+		}
+		m.pendingApprovals = kept
 		m.refreshThreadApprovalViews()
 	}
 	return threadIDs

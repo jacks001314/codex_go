@@ -2194,7 +2194,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		AttestationProvider:          runConfig.AttestationProvider,
 		OutputSchema:                 params.OutputSchema,
 		PostToolInputItems:           runConfig.PostToolInputItems,
-		OnToolStarted:                r.runtimeToolStartedNotifier(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled),
+		OnToolStarted:                r.runtimeToolStartedNotifierForConnection(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled, connectionID),
 		OnToolCompleted:              onToolCompleted,
 		EmitCodeModeNestedLifecycle:  true,
 		OnWarning: func(message string) {
@@ -3394,6 +3394,14 @@ func (r *RuntimeRouter) notifyTurnPlanUpdates(threadID string, turnID string, re
 }
 
 func (r *RuntimeRouter) runtimeToolStartedNotifier(threadID string, turnID string, cwd string, unifiedExecEnabled bool) turn.ToolStartedCallback {
+	return r.runtimeToolStartedNotifierForConnection(threadID, turnID, cwd, unifiedExecEnabled, "")
+}
+
+// runtimeToolStartedNotifierForConnection is runtimeToolStartedNotifier for a run
+// that knows its app-server connection. The connection is only consumed by the
+// analytics events raised from the start notification, so callers without one
+// keep the shorter form and report no app-server client.
+func (r *RuntimeRouter) runtimeToolStartedNotifierForConnection(threadID string, turnID string, cwd string, unifiedExecEnabled bool, connectionID string) turn.ToolStartedCallback {
 	return func(ctx context.Context, invocation *tool.Invocation, startedAt time.Time) {
 		if r == nil || invocation == nil {
 			return
@@ -3474,6 +3482,7 @@ func (r *RuntimeRouter) runtimeToolStartedNotifier(threadID string, turnID strin
 				TurnID:      turnID,
 				StartedAtMS: startedAt.UTC().UnixMilli(),
 			})
+			r.emitCUAToolCallStartedAnalyticsEvent(ctx, connectionID, threadID, turnID, &item)
 			return
 		}
 		if !isClockSleepInvocation(invocation) {

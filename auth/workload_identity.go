@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -110,6 +112,7 @@ const (
 	workloadErrAssertionTooLarge         workloadIdentityError = "the workload identity assertion exceeds 16 KiB"
 	workloadErrInvalidTokenURL           workloadIdentityError = "the workload identity token URL must use HTTPS or loopback HTTP"
 	workloadErrExchangeUnavailable       workloadIdentityError = "workload identity token exchange is unavailable"
+	workloadErrExchangeTLSFailure        workloadIdentityError = "Could not establish a secure connection for workload identity sign-in. Check the trusted CA certificates on this host or container."
 	workloadErrInvalidExchangeResponse   workloadIdentityError = "the workload identity exchange returned an invalid response"
 )
 
@@ -327,7 +330,7 @@ func (e *WorkloadIdentityExchange) exchange(ctx context.Context) (WorkloadIdenti
 	request.Header.Set("content-type", "application/x-www-form-urlencoded")
 	response, err := e.client.Do(request)
 	if err != nil {
-		return WorkloadIdentityToken{}, workloadErrExchangeUnavailable
+		return WorkloadIdentityToken{}, classifyWorkloadExchangeError(err)
 	}
 	defer response.Body.Close()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -352,6 +355,49 @@ func (e *WorkloadIdentityExchange) exchange(ctx context.Context) (WorkloadIdenti
 
 type workloadExchangeRejected struct{ Status int }
 
+// classifyWorkloadExchangeError separates a broken secure connection from every
+// other request failure, so a host with the wrong trusted CA certificates is
+// told to fix them instead of seeing a generic unavailable exchange
+// (Rust #65145 classify_exchange_request_error).
+func classifyWorkloadExchangeError(err error) workloadIdentityError {
+	if workloadErrorIsTLSFailure(err) {
+		return workloadErrExchangeTLSFailure
+	}
+	return workloadErrExchangeUnavailable
+}
+
+// workloadErrorIsTLSFailure matches the transport failures Rust reports as
+// RouteFailureClass::TlsError: a failed TLS handshake, including certificate
+// verification against the host's trusted roots.
+func workloadErrorIsTLSFailure(err error) bool {
+	var verification *tls.CertificateVerificationError
+	if errors.As(err, &verification) {
+		return true
+	}
+	var unknownAuthority x509.UnknownAuthorityError
+	if errors.As(err, &unknownAuthority) {
+		return true
+	}
+	var hostname x509.HostnameError
+	if errors.As(err, &hostname) {
+		return true
+	}
+	var invalidCertificate x509.CertificateInvalidError
+	if errors.As(err, &invalidCertificate) {
+		return true
+	}
+	var systemRoots x509.SystemRootsError
+	if errors.As(err, &systemRoots) {
+		return true
+	}
+	var recordHeader tls.RecordHeaderError
+	if errors.As(err, &recordHeader) {
+		return true
+	}
+	var alert tls.AlertError
+	return errors.As(err, &alert)
+}
+
 func (e *workloadExchangeRejected) Error() string {
 	return fmt.Sprintf("workload identity token exchange rejected with status %d", e.Status)
 }
@@ -364,8 +410,8 @@ func (e *workloadExchangeRejected) IsTransient() bool {
 
 // workloadErrorIsTransient classifies exchange failures for retry handling
 // (Rust WorkloadIdentityError::is_transient): transient failures are limited
-// to unavailable exchanges, retryable HTTP statuses, and transient
-// assertion-file I/O errors.
+// to unavailable or TLS-failed exchanges, retryable HTTP statuses, and
+// transient assertion-file I/O errors.
 func workloadErrorIsTransient(err error) bool {
 	if err == nil {
 		return false
@@ -382,7 +428,9 @@ func workloadErrorIsTransient(err error) bool {
 	if errors.As(err, &spiffeRejected) {
 		return spiffeRejected.IsTransient()
 	}
-	return errors.Is(err, workloadErrExchangeUnavailable) || errors.Is(err, workloadErrSPIFFEUnavailable)
+	return errors.Is(err, workloadErrExchangeUnavailable) ||
+		errors.Is(err, workloadErrExchangeTLSFailure) ||
+		errors.Is(err, workloadErrSPIFFEUnavailable)
 }
 
 func workloadAssertionErrorIsTransient(err error) bool {

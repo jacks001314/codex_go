@@ -45,7 +45,10 @@ func TestResponsesAgentRunnerPostsResponsesRequest(t *testing.T) {
 			t.Fatalf("Decode request body error = %v", err)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set(responsesRequestIDHeader, "req-1")
+		// Pin the wire header name literally (Rust #65374): setting it through
+		// responsesRequestIDHeader would let the test pass even if the name the
+		// provider sends stopped matching what the client reads.
+		w.Header().Set("x-request-id", "req-1")
 		w.Header().Set(responsesOpenAIModelHeader, "gpt-server")
 		w.Header().Set(responsesCodexTurnStateHeader, "turn-state-1")
 		w.Header().Set(responsesModelsETagHeader, `"models-etag-1"`)

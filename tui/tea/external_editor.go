@@ -48,7 +48,9 @@ func (m *Model) openExternalEditor() bubbletea.Cmd {
 	// terminal to an external program. Bubble Tea sequences the clear write
 	// before entering its Exec command, while the completion message is handled
 	// after return where the normal update path re-emits the current status.
-	return bubbletea.Sequence(m.clearTerminalProgramStatusCmd(), cmd)
+	// Rust #65221 releases the live color subscription before the editor owns the
+	// terminal, so its reports cannot be read as this screen's input.
+	return bubbletea.Sequence(m.livePaletteHandoffCmd(), m.clearTerminalProgramStatusCmd(), cmd)
 }
 
 // defaultExternalEditor resolves a protected editor directory (Rust #38830)

@@ -28,10 +28,20 @@ type pendingResumeCWD struct {
 // thread/resume, so an Ask choice can change the server-side cwd instead of
 // only relabeling an already-resumed thread.
 func (m *Model) resolveResumeSelectionCWD(selection codextui.SessionSelection) (codextui.SessionSelection, bool, string) {
+	if m == nil {
+		return selection, false, ""
+	}
+	return m.resolveResumeSelectionCWDFrom(selection, m.sessionCWD)
+}
+
+// resolveResumeSelectionCWDFrom resolves the resume directory against an
+// explicit current directory, which cross-backend handoffs set to the
+// destination backend's own overrides (Rust #65410).
+func (m *Model) resolveResumeSelectionCWDFrom(selection codextui.SessionSelection, currentDirectory string) (codextui.SessionSelection, bool, string) {
 	if m == nil || strings.TrimSpace(selection.ResumeCWD) != "" {
 		return selection, false, ""
 	}
-	currentCWD := strings.TrimSpace(m.sessionCWD)
+	currentCWD := strings.TrimSpace(currentDirectory)
 	sessionCWD := strings.TrimSpace(selection.Target.CWD)
 	explicitCWD := strings.TrimSpace(m.explicitCWDOverride)
 	if explicitCWD == "" {

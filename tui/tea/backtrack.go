@@ -97,6 +97,16 @@ func (m *Model) restorePagerHints() {
 	)
 }
 
+// syncOverlayFindVim opts the transcript overlay's find filter into Vim
+// editing when the composer is in Vim mode (Rust #65368), so the list filter
+// follows the same /vim preference as the composer.
+func (m *Model) syncOverlayFindVim() {
+	if m == nil || m.overlay == nil {
+		return
+	}
+	m.overlay.SetFindVimEnabled(m.composerIsVimEnabled())
+}
+
 // setBrowsingDetails switches the prompt browser between compact and detailed
 // cells without leaving the preview or moving its selection.
 func (m *Model) setBrowsingDetails(details bool) {

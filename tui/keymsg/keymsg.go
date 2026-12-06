@@ -31,6 +31,12 @@ type Key struct {
 
 	Mod      tea.KeyMod
 	Code     rune
+	// BaseCode is the key's position on the standard PC-101 layout when the
+	// terminal reports it (Kitty keyboard protocol), which is how Ctrl+C and
+	// Ctrl+D survive a non-ASCII layout (Rust KeyEvent.base_layout, #65162).
+	BaseCode rune
+	// ShiftedCode is the shifted character the terminal reported for this key.
+	ShiftedCode rune
 	Text     string
 	Super    bool
 	Original tea.Msg
@@ -347,11 +353,13 @@ func FromTea(message tea.Msg) (KeyMsg, bool) {
 		key := tea.Key(msg)
 		out := KeyMsg{
 			Mod:      key.Mod,
-			Code:     key.Code,
-			Text:     key.Text,
-			Alt:      key.Mod.Contains(tea.ModAlt),
-			Super:    key.Mod.Contains(tea.ModSuper),
-			Original: message,
+			Code:        key.Code,
+			BaseCode:    key.BaseCode,
+			ShiftedCode: key.ShiftedCode,
+			Text:        key.Text,
+			Alt:         key.Mod.Contains(tea.ModAlt),
+			Super:       key.Mod.Contains(tea.ModSuper),
+			Original:    message,
 		}
 		out.Type = keyType(key)
 		if out.Type == KeyRunes {

@@ -63,12 +63,12 @@ func TestRustTUISnapshotManifestCoversPrioritySurfaces(t *testing.T) {
 	// (1579 -> 1581).
 	// Re-anchored to upstream 8e757686c1: the provider-scoped model picker
 	// (#63553) added the alternate-provider and unscoped-remote picker
-	// goldens (1581 -> 1583). Re-anchored to 8b096dce07: #63619 removed the
-	// /mcp secret-masking history snapshot (1583 -> 1582).
-	// Re-anchored to upstream afe555b9d3: the 3f65e9f131..afe555b9d3 window
-	// added one golden (1582 -> 1578 after the intervening removals).
-	if got := countSnapFilesRecursive(t, filepath.Join(root, "tui")); got != 1578 {
-		t.Fatalf("Rust TUI snapshot total drift: got %d want 1578", got)
+	// goldens (1581 -> 1583), and #63619 then removed one, leaving 1582 before
+	// this re-anchor.
+	// Re-anchored to upstream 3ce8141ab3: the 3f65e9f131..3ce8141ab3 window
+	// added goldens overall, for 1598 in the target tree.
+	if got := countSnapFilesRecursive(t, filepath.Join(root, "tui")); got != 1598 {
+		t.Fatalf("Rust TUI snapshot total drift: got %d want 1598", got)
 	}
 
 	gotDirs := rustTUISnapshotDirs(t, root)
@@ -158,7 +158,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// the sidebar/document preview work (#61920/#61922).
 			// Re-anchored to upstream afe555b9d3: the window added three app-level
 			// goldens.
-			Files:    127,
+			Files:    129,
 			Owner:    "tui/app, tui/chatwidget",
 			Focus:    "desktop history UI, cancelled-turn composer restore, and thread goal action rendering",
 			Priority: []string{"app", "composer", "history"},
@@ -197,7 +197,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// added one.
 			// Re-anchored to 6bfdc75f: the command-center ownership and Cloud
 			// reconnect work (#60929/#60969) added one app golden.
-			Files:    89,
+			Files:    90,
 			Owner:    "tui/app",
 			Focus:    "app-level catalog and migration prompts",
 			Priority: []string{"app", "model"},
@@ -235,7 +235,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// history (#61951) added one golden.
 			// Re-anchored to upstream 0c7efeb50d: the disconnected command-menu
 			// and disconnected-server command goldens (#63258) joined this dir.
-			Files:    42,
+			Files:    43,
 			Owner:    "tui/bottom_pane/chat_composer",
 			Focus:    "draft and voice composer layout snapshots",
 			Priority: []string{"composer"},
@@ -269,7 +269,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// golden moved here from bottom_pane/footer (263).
 			// Re-anchored to upstream 59ac39addb: one more bottom-pane golden.
 			// Re-anchored to upstream afe555b9d3: one more bottom-pane golden.
-			Files:    270,
+			Files:    274,
 			Owner:    "tui/bottom_pane",
 			Focus:    "composer, footer, slash popup, approval overlays, MCP elicitation, queued input, and bottom pane layout",
 			Priority: []string{"composer", "approval", "status", "mcp", "slash"},
@@ -370,7 +370,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// Re-anchored to 8e757686c1: the provider-scoped model picker added
 			// the alternate-provider and unscoped-remote picker goldens (346).
 			// Re-anchored to upstream afe555b9d3: two more chatwidget goldens.
-			Files:    346,
+			Files:    354,
 			Owner:    "tui/chatwidget, tui/tea",
 			Focus:    "main chat widget terminal snapshots for status lines, approvals, plugins, hooks, review, usage, and unified exec",
 			Priority: []string{"approval", "status", "history", "unified-exec", "review"},
@@ -389,7 +389,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// ordering snapshots; #46711/#46731 added the history-projection and
 			// dynamic-activity ones; #46732/#46734 added the transcript-copy
 			// outcomes and the completion-only replay exploration group.
-			Files:    83,
+			Files:    85,
 			Owner:    "tui/chatwidget",
 			Focus:    "chatwidget approval request modal, async question reply, and history snapshots",
 			Priority: []string{"approval", "history"},
@@ -485,7 +485,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 		},
 		{
 			Path:     "tui/src/markdown_render/snapshots",
-			Files:    28,
+			Files:    29,
 			Owner:    "tui/markdown_render, tui/mermaid",
 			Focus:    "markdown render web-link labels, Unicode math (inline/display/accents), and Mermaid text rendering",
 			Priority: []string{"markdown"},
@@ -545,7 +545,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 			// the headless gateway device-code prompt (#60662) added two.
 			// Re-anchored to upstream a394ff9cf6: one more golden.
 			// Re-anchored to upstream 59ac39addb: one more tui/src golden.
-			Files:    211,
+			Files:    213,
 			Owner:    "tui, tui/markdown, tui/app",
 			Focus:    "diff render, markdown render, keymap, resume picker, pager overlay, model migration, and status indicator snapshots",
 			Priority: []string{"diff", "markdown", "status", "session", "keymap"},
@@ -590,7 +590,7 @@ func rustTUISnapshotManifest() []rustTUISnapshotDir {
 		},
 		{
 			Path:     "tui/src/status/snapshots",
-			Files:    27,
+			Files:    26,
 			Owner:    "tui/status, tui/chatwidget",
 			Focus:    "status command snapshots for account, limits, reasoning, profiles, fork metadata, stale data, and narrow layouts",
 			Priority: []string{"status"},

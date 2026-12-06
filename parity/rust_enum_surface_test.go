@@ -213,12 +213,14 @@ func TestRustModelInfoFieldSurfaceAgainstGo(t *testing.T) {
 
 	// Re-anchored to upstream e0a6d053: #62808 removed the model-selected
 	// `web_search_provider` routing field from both trees, taking the Rust wire
-	// count from 48 to 47 (Go dropped it as well).
-	if len(rustSet) != 47 {
-		t.Fatalf("Rust ModelInfo wire field count = %d, want 47 (pinned baseline)", len(rustSet))
+	// count from 48 to 47 (Go dropped it as well). #64939 then added
+	// `code_mode_all_tools_schema: Option<bool>` to ModelInfo, which Go mirrors
+	// as `CodeModeAllToolsSchema *bool`, so both counts move up by one.
+	if len(rustSet) != 48 {
+		t.Fatalf("Rust ModelInfo wire field count = %d, want 48 (pinned baseline)", len(rustSet))
 	}
-	if len(goSet) != 49 {
-		t.Fatalf("Go ModelInfo JSON field count = %d, want 49 (pinned baseline)", len(goSet))
+	if len(goSet) != 50 {
+		t.Fatalf("Go ModelInfo JSON field count = %d, want 50 (pinned baseline)", len(goSet))
 	}
 
 	for field := range rustSet {

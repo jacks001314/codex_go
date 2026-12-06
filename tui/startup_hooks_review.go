@@ -166,7 +166,10 @@ func (s *StartupHooksReviewScreen) HandleKey(key string) {
 		if ok {
 			s.Select(selection)
 		}
-	case "esc", "escape":
+	case "esc", "escape", "ctrl-c":
+		// Rust #65162: the trust confirmation reserves Ctrl+C for "continue
+		// without trusting", including the base-layout fallback a non-ASCII
+		// keyboard layout produces.
 		s.Select(StartupHooksReviewSelectionContinueWithoutTrusting)
 	}
 }

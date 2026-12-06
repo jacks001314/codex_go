@@ -552,7 +552,7 @@ func frozenLegacyFields(path string) string {
 	case "tools.web_search.location":
 		return "city country region timezone"
 	case "tui":
-		return "agents_overview_grouping alternate_screen animations auto_recap collapse_turn_details copy_on_select copy_on_select_clear_selection default_hosts disable_paste_burst effects fullscreen_transcript keymap model_availability_nux mouse_scroll_speed notification_condition notification_method notifications pet pet_anchor presets question_esc_back raw_output_mode rendering resume_cwd right_click_paste screen_reader_detection_done session_picker_view show_server_version_notice show_tooltips sidebar_width_percent status_line status_line_provider status_line_use_colors terminal_resize_reflow_max_rows terminal_title theme vim_mode_default whimsy"
+		return "agents_overview_grouping alternate_screen animations auto_recap collapse_turn_details copy_on_select copy_on_select_clear_selection default_hosts disable_paste_burst effects fullscreen_transcript keymap max_conversation_width model_availability_nux mouse_scroll_speed notification_condition notification_method notifications pet pet_anchor presets question_esc_back raw_output_mode rendering resume_cwd right_click_paste screen_reader_detection_done session_picker_view show_server_version_notice show_tooltips sidebar_width_percent status_line status_line_provider status_line_use_colors terminal_resize_reflow_max_rows terminal_title theme vim_mode_default whimsy"
 	case "tui.default_hosts":
 		return "*"
 	case "tui.default_hosts.*":

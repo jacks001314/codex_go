@@ -312,6 +312,7 @@ func validateConfigFieldValue(kind configFieldKind, value any, path string, coll
 		if !isConfigInteger(value) {
 			return configInvalidType(value, kind.expected, path)
 		}
+		return validateConfigFieldMinimum(kind, value, path)
 	case configKindFloat:
 		switch value.(type) {
 		case float64, int64, int:
@@ -452,13 +453,15 @@ func validateConfigFieldValue(kind configFieldKind, value any, path string, coll
 				return configInvalidType(item, "a string", path)
 			}
 		}
-	case configKindUsize, configKindU64, configKindU32, configKindI32:
+	case configKindUsize, configKindU64, configKindU32, configKindU16, configKindI32:
 		expected := configIntegerExpected(kind)
 		if !isConfigInteger(value) {
 			return configInvalidType(value, expected, path)
 		}
 		if count := configIntegerValue(value); !configIntegerInRange(kind.kind, count) {
 			return &ConfigValueError{message: fmt.Sprintf("invalid value: integer `%d`, expected %s", count, expected), path: path}
+		} else if err := validateConfigFieldMinimum(kind, value, path); err != nil {
+			return err
 		}
 	case configKindNonZeroUsize, configKindNonZeroU64:
 		expected := configIntegerExpected(kind)
@@ -567,6 +570,8 @@ func configIntegerExpected(kind configFieldKind) string {
 	switch kind.kind {
 	case configKindU32:
 		return "u32"
+	case configKindU16:
+		return "u16"
 	case configKindU64:
 		return "u64"
 	case configKindI32:
@@ -577,6 +582,25 @@ func configIntegerExpected(kind configFieldKind) string {
 		return "a nonzero u64"
 	}
 	return kind.expected
+}
+
+// validateConfigFieldMinimum applies a field-level deserialize_with range
+// check (`minimum`), which reports its own message instead of serde's
+// generic `invalid value` wording (Rust #65216
+// `deserialize_max_conversation_width`).
+func validateConfigFieldMinimum(kind configFieldKind, value any, path string) error {
+	if !kind.minimum {
+		return nil
+	}
+	count := configIntegerValue(value)
+	if count >= kind.minimumValue {
+		return nil
+	}
+	message := kind.minimumMessage
+	if message == "" {
+		message = fmt.Sprintf("invalid value: integer `%d`, expected %s", count, configIntegerExpected(kind))
+	}
+	return &ConfigValueError{message: message, path: path}
 }
 
 func configIntegerValue(value any) int64 {
@@ -595,6 +619,8 @@ func configIntegerInRange(kind configValueKind, value int64) bool {
 		return value >= 0
 	case configKindU32:
 		return value >= 0 && value <= 4294967295
+	case configKindU16:
+		return value >= 0 && value <= 65535
 	case configKindI32:
 		return value >= -2147483648 && value <= 2147483647
 	}

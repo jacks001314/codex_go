@@ -123,6 +123,9 @@ var Registry = []Spec{
 	{Key: "search_tool", Stage: StageRemoved},
 	{Key: "codex_git_commit", Stage: StageRemoved},
 	{Key: "runtime_metrics", Stage: StageUnderDevelopment},
+	// Rust (codex-rs/features/src/lib.rs #65120): record why an MCP runtime
+	// refreshed. Under development and off by default.
+	{Key: "mcp_refresh_reason_telemetry", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #57201): capture internal direct-tool
 	// dependency paths for turn attribution. Under development and off by
 	// default.

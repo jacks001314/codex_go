@@ -60,6 +60,9 @@ type TranscriptOverlay struct {
 	mouseScroll codextui.MouseScrollAccumulator
 	// find is the Ctrl+T pager's find bar (Rust transcript_view::search).
 	find transcriptFind
+	// findVimEnabled opts the find filter into Vim editing (Rust #65368). It is
+	// a preference rather than session state, so cancelling a search keeps it.
+	findVimEnabled bool
 	// pinnedHeader is a presentation-only top row holding the prompt of the
 	// first visible answer (Rust transcript_view::prompt_header). It is chrome:
 	// it never joins the content, so copy, find and export stay exact.

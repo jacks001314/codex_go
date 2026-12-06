@@ -735,6 +735,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnSetModelProviderDefault:   interactiveRemoteModelProviderDefaultSetter(ctx, endpoint),
 		ModelProviderClientOverride: interactiveRemoteModelProviderClientOverride(root),
 		SidebarWidthPercent:         interactiveSidebarWidthPercent(root),
+		MaxConversationWidth:        interactiveMaxConversationWidth(root),
 		OnUpdateThreadPermissions:   interactiveRemoteUpdateThreadPermissions(ctx, endpoint),
 		// The model compares a selection's owner against the backend it displays
 		// (Rust #54681). Without this the remote TUI starts with a zero backend
@@ -1850,6 +1851,12 @@ func remoteTaskMentionSearchRunner(client *remoteAppServerTUIClient, cloud bool)
 	return func(ctx context.Context, recent appserver.ThreadListParams, filtered appserver.ThreadListParams) (
 		appserver.ThreadListResponse, error, appserver.ThreadListResponse, error,
 	) {
+		// Rust #65164: the hosted backend lists only its own originators, so the
+		// mention search asks for that allowlist on every page it reads.
+		if cloud {
+			recent.Originators = hostedDiscoveryOriginators()
+			filtered.Originators = hostedDiscoveryOriginators()
+		}
 		runCtx, cancel := context.WithTimeout(ctx, taskMentionSearchTimeout)
 		defer cancel()
 		var recentResponse appserver.ThreadListResponse
@@ -1975,6 +1982,14 @@ func interactiveRemoteSessionPickerItemPage(ctx context.Context, root *cli.RootO
 		return nil, "", "", err
 	}
 	defer client.close()
+	return sessionPickerItemPageOnClient(ctx, client, root, backendID, scope, cursor)
+}
+
+// sessionPickerItemPageOnClient is Rust's resume_picker::load_app_server_page:
+// one picker page read from a session the caller already holds, so the page
+// loader is independent of how the connection was opened (and of the #65164
+// hosted-discovery scope the session applies).
+func sessionPickerItemPageOnClient(ctx context.Context, client *remoteAppServerTUIClient, root *cli.RootOptions, backendID codextui.BackendID, scope codextea.SessionPickerScope, cursor string) ([]codextui.SessionSummary, string, string, error) {
 	archived := *scope.Archived
 	params := remoteTUIThreadListParams(root, archived)
 	if limit := scope.Limit; limit > 0 {
@@ -1989,7 +2004,7 @@ func interactiveRemoteSessionPickerItemPage(ctx context.Context, root *cli.RootO
 	if cursor != "" {
 		params.Cursor = &cursor
 	}
-	response, err := remoteThreadListWithCwdFallback(ctx, client, params)
+	response, err := client.discoverThreads(ctx, params)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -2024,7 +2039,7 @@ func interactiveRemoteSessionPickerItems(ctx context.Context, root *cli.RootOpti
 				break
 			}
 			params.Cursor = request.Cursor
-			response, err := remoteThreadListWithCwdFallback(ctx, client, params)
+			response, err := client.discoverThreads(ctx, params)
 			if err != nil {
 				catalog.FinishPage(request, codextui.SessionPage{}, err)
 				if len(items) > 0 {

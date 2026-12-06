@@ -678,6 +678,7 @@ func (m *Model) toggleVimMode() {
 		return
 	}
 	m.vimMode = !m.vimMode
+	m.syncOverlayFindVim()
 	// Rust #41921: enabling Vim starts the composer in Insert mode; the pending
 	// operator and yank state reset on every toggle.
 	m.vimInsert = m.vimMode

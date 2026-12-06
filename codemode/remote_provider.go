@@ -376,6 +376,40 @@ func (s *remoteSession) existingConnection() (*remoteConnection, error) {
 	return s.openedOn, nil
 }
 
+// protocolToolDefinitions maps the caller tools onto the wire shape. A
+// structured ALL_TOOLS entry carries its rendered TypeScript signature instead
+// of only its description, so the host can expose the typed global (Rust
+// #64939); the field is omitted when the caller rendered no signature.
+func protocolToolDefinitions(enabled []tool.CodeModeRemoteToolDefinition) []ProtocolToolDefinition {
+	definitions := make([]ProtocolToolDefinition, 0, len(enabled))
+	for _, definition := range enabled {
+		kind := ProtocolToolKindFunction
+		if definition.Kind == tool.PayloadCustom {
+			kind = ProtocolToolKindFreeform
+		}
+		var namespace *string
+		if definition.ToolName.Namespace != "" {
+			value := definition.ToolName.Namespace
+			namespace = &value
+		}
+		var signature *string
+		if definition.Signature != "" {
+			value := definition.Signature
+			signature = &value
+		}
+		definitions = append(definitions, ProtocolToolDefinition{
+			Name:                definition.Name,
+			ToolName:            ToolName{Name: definition.ToolName.Name, Namespace: namespace},
+			Description:         definition.Description,
+			Kind:                kind,
+			Signature:           signature,
+			InputSchema:         append(json.RawMessage(nil), definition.InputSchema...),
+			InputSchemaMaxBytes: definition.InputSchemaMaxBytes,
+			OutputSchema:        append(json.RawMessage(nil), definition.OutputSchema...),
+		})
+	}
+	return definitions
+}
 func (s *remoteSession) Execute(ctx context.Context, request tool.CodeModeRemoteExecuteRequest, preempt *tool.YieldSignal) (tool.CodeModeRemoteResponse, error) {
 	releaseActivity := s.holdHostActivity()
 	defer releaseActivity()
@@ -388,27 +422,7 @@ func (s *remoteSession) Execute(ctx context.Context, request tool.CodeModeRemote
 		return tool.CodeModeRemoteResponse{}, err
 	}
 	actualGeneration, _ := s.bindingGeneration()
-	definitions := make([]ProtocolToolDefinition, 0, len(request.EnabledTools))
-	for _, definition := range request.EnabledTools {
-		kind := ProtocolToolKindFunction
-		if definition.Kind == tool.PayloadCustom {
-			kind = ProtocolToolKindFreeform
-		}
-		var namespace *string
-		if definition.ToolName.Namespace != "" {
-			value := definition.ToolName.Namespace
-			namespace = &value
-		}
-		definitions = append(definitions, ProtocolToolDefinition{
-			Name:                definition.Name,
-			ToolName:            ToolName{Name: definition.ToolName.Name, Namespace: namespace},
-			Description:         definition.Description,
-			Kind:                kind,
-			InputSchema:         append(json.RawMessage(nil), definition.InputSchema...),
-			InputSchemaMaxBytes: definition.InputSchemaMaxBytes,
-			OutputSchema:        append(json.RawMessage(nil), definition.OutputSchema...),
-		})
-	}
+	definitions := protocolToolDefinitions(request.EnabledTools)
 	delegate := s.delegateForGeneration(actualGeneration)
 	wireRequest := ExecuteRequest{
 		ToolCallID: request.ToolCallID, EnabledTools: definitions, Source: request.Source,

@@ -115,11 +115,19 @@ func GitNullDevice() string {
 }
 
 func BuildGitDiffCommand(cwd string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args ...string) WorkspaceCommand {
-	argv := []string{"git", "-c", fsmonitor.GitConfigArg(), "-c", DisableHooksConfig()}
+	return BuildGitDiffCommandAt(nil, cwd, fsmonitor, configOverrides, args...)
+}
+
+// BuildGitDiffCommandAt is BuildGitDiffCommand for a run that already resolved
+// the worktree root. The root flags follow `git` so the session directory stays
+// the command cwd for permission resolution (Rust #65094 DiffCommands::command).
+func BuildGitDiffCommandAt(rootArgs []string, cwd string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args ...string) WorkspaceCommand {
+	argv := append([]string{"git"}, rootArgs...)
+	argv = append(argv, "-c", fsmonitor.GitConfigArg(), "-c", DisableHooksConfig())
 	argv = append(argv, args...)
-	command := NewWorkspaceCommand(cwd, argv...).
+	command := keepGitDiffLocal(NewWorkspaceCommand(cwd, argv...).
 		WithTimeout(GitDiffCommandTimeout).
-		WithDisabledOutputCap()
+		WithDisabledOutputCap())
 	if len(configOverrides) > 0 {
 		command = command.WithEnv("GIT_CONFIG_COUNT", fmt.Sprintf("%d", len(configOverrides)))
 		for index, override := range configOverrides {
@@ -132,8 +140,21 @@ func BuildGitDiffCommand(cwd string, fsmonitor GitFsmonitorOverride, configOverr
 }
 
 func BuildGitProbeCommand(cwd string, args ...string) WorkspaceCommand {
-	argv := append([]string{"git"}, args...)
-	return NewWorkspaceCommand(cwd, argv...)
+	return BuildGitProbeCommandAt(nil, cwd, args...)
+}
+
+func BuildGitProbeCommandAt(rootArgs []string, cwd string, args ...string) WorkspaceCommand {
+	argv := append([]string{"git"}, rootArgs...)
+	argv = append(argv, args...)
+	return keepGitDiffLocal(NewWorkspaceCommand(cwd, argv...))
+}
+
+// keepGitDiffLocal keeps `/diff` informational regardless of the session's
+// network permissions: deny every transport for older Git versions that ignore
+// GIT_NO_LAZY_FETCH, and never fetch a missing blob (Rust #65211).
+func keepGitDiffLocal(command WorkspaceCommand) WorkspaceCommand {
+	command = command.WithEnv("GIT_NO_LAZY_FETCH", "1")
+	return command.WithEnv("GIT_ALLOW_PROTOCOL", "")
 }
 
 func ReadGitDiff(cwd string) (string, bool, error) {
@@ -167,7 +188,7 @@ func ReadGitDiffWithProfile(ctx context.Context, runner WorkspaceCommandRunner, 
 		return "", false, err
 	}
 	runner = workspacePermissionProfiledRunner{runner: runner, profile: profile}
-	inside, err := insideGitRepo(ctx, runner, cwd, profile)
+	rootArgs, inside, err := gitWorktreeRootArgs(ctx, runner, cwd, profile)
 	if err != nil {
 		return "", false, err
 	}
@@ -175,36 +196,90 @@ func ReadGitDiffWithProfile(ctx context.Context, runner WorkspaceCommandRunner, 
 		return "", false, nil
 	}
 
-	fsmonitor := DetectGitFsmonitorOverride(ctx, runner, cwd)
-	overrides, err := diffFilterConfigOverridesForGit(ctx, runner, cwd, fsmonitor)
+	fsmonitor := detectGitFsmonitorOverrideWithRootArgs(ctx, runner, cwd, rootArgs)
+	overrides, err := diffFilterConfigOverridesForGit(ctx, runner, cwd, rootArgs, fsmonitor)
 	if err != nil {
 		return "", true, err
 	}
-	trackedDiff, err := runGitCaptureDiff(ctx, runner, cwd, fsmonitor, overrides, GitTrackedDiffArgs())
+
+	// Both comparisons are needed even when the working tree matches the last
+	// commit, so `/diff` runs the unstaged comparison, the staged comparison,
+	// and the untracked listing together (Rust #65211).
+	type capture struct {
+		stdout string
+		err    error
+	}
+	var unstaged, staged, untracked capture
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(3)
+	go func() {
+		defer waitGroup.Done()
+		unstaged.stdout, unstaged.err = runGitCaptureDiff(ctx, runner, cwd, rootArgs, fsmonitor, overrides, nil)
+	}()
+	go func() {
+		defer waitGroup.Done()
+		staged.stdout, staged.err = runGitCaptureDiff(ctx, runner, cwd, rootArgs, fsmonitor, overrides, []string{"--cached"})
+	}()
+	go func() {
+		defer waitGroup.Done()
+		untracked.stdout, untracked.err = runGitCaptureStdout(ctx, runner, cwd, rootArgs, fsmonitor, nil, GitUntrackedListArgs())
+	}()
+	waitGroup.Wait()
+	if unstaged.err != nil {
+		return "", true, unstaged.err
+	}
+	if untracked.err != nil {
+		return "", true, untracked.err
+	}
+
+	warnings := ""
+	stagedDiff := staged.stdout
+	if staged.err != nil {
+		// A partial clone may lack a HEAD blob needed only for the staged comparison.
+		warnings += "Warning: incomplete diff. Staged changes are unavailable.\n"
+		stagedDiff = ""
+	}
+	// The workspace runner decodes stdout as text, so the listing stays ASCII and
+	// each pathname is decoded on its own (Rust #65094).
+	untrackedFiles, decodeWarnings := ParseUntrackedGitFiles(untracked.stdout)
+	warnings += strings.Join(decodeWarnings, "")
+	untrackedDiffs, diffWarnings, err := collectUntrackedGitDiffs(ctx, runner, cwd, rootArgs, fsmonitor, overrides, untrackedFiles)
 	if err != nil {
 		return "", true, err
 	}
-	untrackedOutput, err := runGitCaptureStdout(ctx, runner, cwd, fsmonitor, nil, GitUntrackedListArgs())
-	if err != nil {
-		return "", true, err
+	// A file that vanished between the listing and its diff leaves the report
+	// incomplete, so the warning leads the diff the user sees (Rust #64616).
+	warnings += strings.Join(diffWarnings, "")
+	return warnings + FormatGitDiff(stagedDiff, ComposeGitDiff(unstaged.stdout, untrackedDiffs)), true, nil
+}
+
+// FormatGitDiff renders `/diff`: the staged patch under its own header, then the
+// working-tree and untracked patches when there are any (Rust #65211).
+func FormatGitDiff(staged string, workingTree string) string {
+	if staged == "" {
+		return workingTree
 	}
-	untrackedDiffs := collectUntrackedGitDiffs(ctx, runner, cwd, fsmonitor, overrides, ParseUntrackedGitFiles(untrackedOutput))
-	return ComposeGitDiff(trackedDiff, untrackedDiffs), true, nil
+	diff := "\x1b[1mStaged\x1b[0m\n" + staged
+	if workingTree != "" {
+		diff += "\n\x1b[1mUnstaged and untracked\x1b[0m\n" + workingTree
+	}
+	return diff
 }
 
 // collectUntrackedGitDiffs runs the per-file untracked diffs with at most
 // MaxConcurrentUntrackedDiffs in flight and returns the patches in the order of
-// files. It mirrors Rust's `stream::iter(futures_iter).buffered(..)` in
-// codex-rs/git-utils/src/info.rs:761: work over the limit queues instead of
-// being dropped, the collected order follows `ls-files`, and a file whose diff
-// fails contributes nothing instead of failing the whole collection
-// (info.rs:764-770 - a spawn failure, a timeout, a status other than 0/1, or
-// non-UTF-8 output all skip just that entry).
-func collectUntrackedGitDiffs(ctx context.Context, runner WorkspaceCommandRunner, cwd string, fsmonitor GitFsmonitorOverride, overrides []GitConfigOverride, files []string) []string {
+// files. The bound only limits live git processes; patches and failures still
+// read as Rust's sequential loop in codex-rs/tui/src/get_git_diff.rs, where a
+// per-file diff that cannot be spawned or that reports a status outside 0/1
+// fails the whole read. The first failing entry in file order wins, which is
+// the entry Rust reaches first.
+func collectUntrackedGitDiffs(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string, fsmonitor GitFsmonitorOverride, overrides []GitConfigOverride, files []string) ([]string, []string, error) {
 	if len(files) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 	diffs := make([]string, len(files))
+	warnings := make([]string, len(files))
+	failures := make([]error, len(files))
 	semaphore := make(chan struct{}, MaxConcurrentUntrackedDiffs)
 	var waitGroup sync.WaitGroup
 	for index, file := range files {
@@ -215,9 +290,21 @@ func collectUntrackedGitDiffs(ctx context.Context, runner WorkspaceCommandRunner
 		go func(index int, file string) {
 			defer waitGroup.Done()
 			defer func() { <-semaphore }()
-			diff, err := runGitCaptureDiff(ctx, runner, cwd, fsmonitor, overrides, GitUntrackedDiffArgs(file))
+			args := append(GitDiffArgs(), GitUntrackedDiffArgs(file)...)
+			output, err := runGitCommandAt(ctx, runner, cwd, rootArgs, fsmonitor, overrides, args)
 			if err != nil {
+				failures[index] = err
 				return
+			}
+			diff, err := GitCaptureDiff(args, GitCommandResult{Stdout: output.Stdout, ExitCode: output.ExitCode})
+			if err != nil {
+				failures[index] = err
+				return
+			}
+			// An input can disappear between ls-files and diff; keep the other
+			// patches visible and report the gap (Rust #64616).
+			if output.ExitCode == 1 && output.Stdout == "" && output.Stderr != "" {
+				warnings[index] = fmt.Sprintf("Warning: incomplete diff. Could not compare %q.\n", file)
 			}
 			// Index addressing keeps the patches in input order even though the
 			// diffs finish out of order.
@@ -225,11 +312,26 @@ func collectUntrackedGitDiffs(ctx context.Context, runner WorkspaceCommandRunner
 		}(index, file)
 	}
 	waitGroup.Wait()
-	return diffs
+	for _, failure := range failures {
+		if failure != nil {
+			return nil, nil, failure
+		}
+	}
+	orderedWarnings := make([]string, 0, len(warnings))
+	for _, warning := range warnings {
+		if warning != "" {
+			orderedWarnings = append(orderedWarnings, warning)
+		}
+	}
+	return diffs, orderedWarnings, nil
 }
 
 func DetectGitFsmonitorOverride(ctx context.Context, runner WorkspaceCommandRunner, cwd string) GitFsmonitorOverride {
-	configBytes, ok := runGitProbe(ctx, runner, cwd, "config", "--null", "--get", "core.fsmonitor")
+	return detectGitFsmonitorOverrideWithRootArgs(ctx, runner, cwd, nil)
+}
+
+func detectGitFsmonitorOverrideWithRootArgs(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string) GitFsmonitorOverride {
+	configBytes, ok := runGitProbeAt(ctx, runner, cwd, rootArgs, "config", "--null", "--get", "core.fsmonitor")
 	if !ok || !bytes.HasSuffix(configBytes, []byte{0}) {
 		return GitFsmonitorDisabled
 	}
@@ -245,13 +347,13 @@ func DetectGitFsmonitorOverride(ctx context.Context, runner WorkspaceCommandRunn
 	case strings.EqualFold(config, "false"), strings.EqualFold(config, "no"), strings.EqualFold(config, "off"):
 		configured = false
 	default:
-		typed, ok := runGitProbe(ctx, runner, cwd, "config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", config)
+		typed, ok := runGitProbeAt(ctx, runner, cwd, rootArgs, "config", "--null", "--type=bool", "--fixed-value", "--get", "core.fsmonitor", config)
 		configured = ok && bytes.Equal(typed, []byte("true\x00"))
 	}
 	if !configured {
 		return GitFsmonitorDisabled
 	}
-	buildOptions, ok := runGitProbe(ctx, runner, cwd, "version", "--build-options")
+	buildOptions, ok := runGitProbeAt(ctx, runner, cwd, rootArgs, "version", "--build-options")
 	if !ok {
 		return GitFsmonitorDisabled
 	}
@@ -263,7 +365,8 @@ func DetectGitFsmonitorOverride(ctx context.Context, runner WorkspaceCommandRunn
 	return GitFsmonitorDisabled
 }
 
-func GitTrackedDiffArgs() []string {
+// GitDiffArgs are the flags every `/diff` comparison shares (Rust DIFF_ARGS).
+func GitDiffArgs() []string {
 	return []string{
 		"diff",
 		"--no-textconv",
@@ -274,21 +377,59 @@ func GitTrackedDiffArgs() []string {
 	}
 }
 
-func insideGitRepo(ctx context.Context, runner WorkspaceCommandRunner, cwd string, permissionProfile string) (bool, error) {
-	output, err := runner.RunWorkspaceCommand(ctx, BuildGitProbeCommand(cwd, "rev-parse", "--is-inside-work-tree"))
+func GitTrackedDiffArgs() []string {
+	return GitDiffArgs()
+}
+
+// GitStagedDiffArgs compares the index with HEAD, which `/diff` shows on its own
+// because staged patches are absent from the working-tree comparison
+// (Rust #65211).
+func GitStagedDiffArgs() []string {
+	return append(GitDiffArgs(), "--cached")
+}
+
+// GitWorktreeProbeArgs reports whether the directory is inside a worktree, the
+// relative path back to the session directory, and the absolute Git directory
+// (Rust #65094 WORKTREE_PROBE).
+func GitWorktreeProbeArgs() []string {
+	return []string{"rev-parse", "--is-inside-work-tree", "--show-cdup", "--absolute-git-dir"}
+}
+
+// gitWorktreeRootArgs discovers the worktree root and the flags that pin it, so
+// `/diff` sees the whole worktree even when Git runs from a subdirectory. It
+// reports inside=false outside a repository (Rust #65094 worktree_root_args).
+func gitWorktreeRootArgs(ctx context.Context, runner WorkspaceCommandRunner, cwd string, permissionProfile string) ([]string, bool, error) {
+	output, err := runner.RunWorkspaceCommand(ctx, BuildGitProbeCommandAt(nil, cwd, GitWorktreeProbeArgs()...))
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	// Exit 128 also covers inaccessible worktree metadata. Recognize the
-	// ordinary discovery miss and keep other diagnostics visible (Rust #63400
-	// inside_git_repo).
+	// ordinary discovery miss and keep other diagnostics visible (Rust #63400).
 	if permissionProfile != "" && !output.Success() {
 		stderr := strings.TrimRight(strings.ReplaceAll(output.Stderr, "\r\n", "\n"), "\n")
 		if !(output.ExitCode == 128 && stderr == "fatal: not a git repository (or any of the parent directories): .git") {
-			return false, fmt.Errorf("git rev-parse failed under the session permission profile (exit %d).\n%s", output.ExitCode, stderr)
+			return nil, false, fmt.Errorf("git rev-parse failed under the session permission profile (exit %d).\n%s", output.ExitCode, stderr)
 		}
 	}
-	return output.Success(), nil
+	fields := strings.SplitN(output.Stdout, "\n", 3)
+	if !output.Success() || len(fields) == 0 || fields[0] != "true" {
+		return nil, false, nil
+	}
+	if len(fields) < 2 {
+		return nil, false, fmt.Errorf("git rev-parse did not return the worktree root")
+	}
+	cdup := fields[1]
+	if cdup == "" {
+		return nil, true, nil
+	}
+	gitDir := ""
+	if len(fields) == 3 {
+		gitDir = strings.TrimSuffix(fields[2], "\n")
+	}
+	if gitDir == "" {
+		return nil, false, fmt.Errorf("git rev-parse did not return the Git directory")
+	}
+	return []string{"-C", cdup, "--git-dir=" + gitDir, "--work-tree=."}, true, nil
 }
 
 // resolveDiffPermissionProfile decides whether the asked-for profile survives
@@ -314,10 +455,8 @@ func resolveDiffPermissionProfile(ctx context.Context, runner WorkspaceCommandRu
 }
 
 // workspacePermissionProfiledRunner attaches the session profile to every Git
-// command and keeps the profiled diff local: a thread profile can grant
-// network access outside the destination policy, so transports and lazy
-// fetching are disabled even on Git versions that ignore GIT_NO_LAZY_FETCH
-// (Rust #63400 DiffCommands::command).
+// command. Keeping the diff local is not a profile concern: every `/diff`
+// command denies transports and lazy fetches (Rust #65211).
 type workspacePermissionProfiledRunner struct {
 	runner  WorkspaceCommandRunner
 	profile string
@@ -326,15 +465,13 @@ type workspacePermissionProfiledRunner struct {
 func (r workspacePermissionProfiledRunner) RunWorkspaceCommand(ctx context.Context, command WorkspaceCommand) (WorkspaceCommandOutput, error) {
 	if r.profile != "" {
 		command.PermissionProfile = r.profile
-		command = command.WithEnv("GIT_NO_LAZY_FETCH", "1")
-		command = command.WithEnv("GIT_ALLOW_PROTOCOL", "")
 	}
 	return r.runner.RunWorkspaceCommand(ctx, command)
 }
 
-func diffFilterConfigOverridesForGit(ctx context.Context, runner WorkspaceCommandRunner, cwd string, fsmonitor GitFsmonitorOverride) ([]GitConfigOverride, error) {
+func diffFilterConfigOverridesForGit(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string, fsmonitor GitFsmonitorOverride) ([]GitConfigOverride, error) {
 	args := []string{"config", "--null", "--name-only", "--get-regexp", ExecutableFilterConfigPattern}
-	output, err := runGitCommand(ctx, runner, cwd, fsmonitor, nil, args)
+	output, err := runGitCommandAt(ctx, runner, cwd, rootArgs, fsmonitor, nil, args)
 	if err != nil {
 		return nil, err
 	}
@@ -344,50 +481,54 @@ func diffFilterConfigOverridesForGit(ctx context.Context, runner WorkspaceComman
 	return DiffFilterConfigOverrides(output.Stdout), nil
 }
 
-func runGitCaptureStdout(ctx context.Context, runner WorkspaceCommandRunner, cwd string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args []string) (string, error) {
-	output, err := runGitCommand(ctx, runner, cwd, fsmonitor, configOverrides, args)
+func runGitCaptureStdout(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args []string) (string, error) {
+	output, err := runGitCommandAt(ctx, runner, cwd, rootArgs, fsmonitor, configOverrides, args)
 	if err != nil {
 		return "", err
 	}
 	return GitCaptureStdout(args, GitCommandResult{Stdout: output.Stdout, ExitCode: output.ExitCode})
 }
 
-func runGitCaptureDiff(ctx context.Context, runner WorkspaceCommandRunner, cwd string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args []string) (string, error) {
-	output, err := runGitCommand(ctx, runner, cwd, fsmonitor, configOverrides, args)
+// runGitCaptureDiff runs one `/diff` comparison. The shared DIFF_ARGS come from
+// GitDiffArgs so staged, unstaged, and untracked patches agree (Rust #65211).
+func runGitCaptureDiff(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args []string) (string, error) {
+	fullArgs := append(GitDiffArgs(), args...)
+	output, err := runGitCommandAt(ctx, runner, cwd, rootArgs, fsmonitor, configOverrides, fullArgs)
 	if err != nil {
 		return "", err
 	}
-	return GitCaptureDiff(args, GitCommandResult{Stdout: output.Stdout, ExitCode: output.ExitCode})
+	return GitCaptureDiff(fullArgs, GitCommandResult{Stdout: output.Stdout, ExitCode: output.ExitCode})
 }
 
-func runGitCommand(ctx context.Context, runner WorkspaceCommandRunner, cwd string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args []string) (WorkspaceCommandOutput, error) {
-	return runner.RunWorkspaceCommand(ctx, BuildGitDiffCommand(cwd, fsmonitor, configOverrides, args...))
+func runGitCommandAt(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string, fsmonitor GitFsmonitorOverride, configOverrides []GitConfigOverride, args []string) (WorkspaceCommandOutput, error) {
+	return runner.RunWorkspaceCommand(ctx, BuildGitDiffCommandAt(rootArgs, cwd, fsmonitor, configOverrides, args...))
 }
 
-func runGitProbe(ctx context.Context, runner WorkspaceCommandRunner, cwd string, args ...string) ([]byte, bool) {
-	output, err := runner.RunWorkspaceCommand(ctx, BuildGitProbeCommand(cwd, args...))
+func runGitProbeAt(ctx context.Context, runner WorkspaceCommandRunner, cwd string, rootArgs []string, args ...string) ([]byte, bool) {
+	output, err := runner.RunWorkspaceCommand(ctx, BuildGitProbeCommandAt(rootArgs, cwd, args...))
 	if err != nil || !output.Success() {
 		return nil, false
 	}
 	return []byte(output.Stdout), true
 }
 
+// GitUntrackedListArgs lists untracked files with Git's quoting on, so every
+// pathname stays ASCII until DecodeGitPath can decode it losslessly
+// (Rust #65094 UNTRACKED_LIST).
 func GitUntrackedListArgs() []string {
-	return []string{"ls-files", "--others", "--exclude-standard"}
+	return []string{"-c", "core.quotePath=true", "ls-files", "--others", "--exclude-standard"}
 }
 
+// GitUntrackedDiffArgs compares one untracked file with the null device. The
+// shared DIFF_ARGS are prefixed by runGitCaptureDiff (Rust #65211).
 func GitUntrackedDiffArgs(file string) []string {
 	return []string{
-		"diff",
-		"--no-textconv",
-		"--no-ext-diff",
-		"--submodule=short",
-		"--ignore-submodules=dirty",
-		"--color",
 		"--no-index",
 		"--",
-		GitNullDevice(),
-		strings.TrimSpace(file),
+		// Git recognizes /dev/null even on Windows, and the workspace may be
+		// remote, so never substitute the platform null device here.
+		"/dev/null",
+		file,
 	}
 }
 
@@ -438,15 +579,29 @@ func GitCaptureDiff(args []string, result GitCommandResult) (string, error) {
 	return "", fmt.Errorf("git %s failed with status %d", quoteArgs(args), result.ExitCode)
 }
 
-func ParseUntrackedGitFiles(stdout string) []string {
+// ParseUntrackedGitFiles decodes Git's quoted untracked listing. A pathname that
+// cannot be represented as UTF-8 is reported instead of being dropped silently,
+// and untracked nested repositories arrive as directories, which are skipped
+// (Rust #65094).
+func ParseUntrackedGitFiles(stdout string) ([]string, []string) {
 	files := []string{}
+	warnings := []string{}
 	for _, line := range strings.Split(stdout, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			files = append(files, line)
+		line = strings.TrimSuffix(line, "\r")
+		if line == "" {
+			continue
 		}
+		file, ok := DecodeGitPath(line)
+		if !ok {
+			warnings = append(warnings, fmt.Sprintf("Warning: incomplete diff. Unsupported untracked path %s.\n", line))
+			continue
+		}
+		if strings.HasSuffix(file, "/") {
+			continue
+		}
+		files = append(files, file)
 	}
-	return files
+	return files, warnings
 }
 
 func ComposeGitDiff(trackedDiff string, untrackedDiffs []string) string {

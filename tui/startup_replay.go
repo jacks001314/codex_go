@@ -21,6 +21,16 @@ const maxReplayedOSCBytes = 1024
 // consumed. A bounded incomplete OSC prefix is preserved so an unread
 // continuation stays parser-framed.
 func StartupReplayInput(input []byte) []byte {
+	replay, _ := StartupReplayInputWithReplies(input)
+	return replay
+}
+
+// StartupReplayInputWithReplies also reports which OSC 10/11 replies remain
+// outstanding after the probe consumed the completed ones (Rust #65159's
+// PendingColorReplies). The live reader needs the set to resolve a reply's
+// leading Escape instead of reading it as a key press.
+func StartupReplayInputWithReplies(input []byte) ([]byte, PendingColorReplies) {
+	pending := ParsePendingColorReplies(input)
 	pasteStart := []byte("\x1b[200~")
 	pasteEnd := []byte("\x1b[201~")
 	replay := make([]byte, 0, len(input))
@@ -39,6 +49,13 @@ func StartupReplayInput(input []byte) []byte {
 				cursor += len(pasteEnd)
 				insidePaste = false
 			} else if skip, ok := colorReplyLen(input[cursor:]); ok {
+				// A reply consumed inside the paste is not replayed, so the live
+				// reader must not keep waiting for the same slot.
+				if bytes.HasPrefix(input[cursor:], []byte("\x1b]10;")) {
+					pending.Foreground = false
+				} else if bytes.HasPrefix(input[cursor:], []byte("\x1b]11;")) {
+					pending.Background = false
+				}
 				cursor += skip
 			} else {
 				replay = append(replay, input[cursor])
@@ -54,6 +71,14 @@ func StartupReplayInput(input []byte) []byte {
 		}
 		if bytes.HasPrefix(input[cursor:], []byte("\x1b]")) {
 			if end, terminatorLen, ok := oscReplyLen(input[cursor+2:]); ok {
+				// A complete frame settles its slot whether or not the payload is
+				// a usable color: the probe already returned with it.
+				switch {
+				case bytes.HasPrefix(input[cursor:], []byte("\x1b]10;")):
+					pending.Foreground = false
+				case bytes.HasPrefix(input[cursor:], []byte("\x1b]11;")):
+					pending.Background = false
+				}
 				cursor += 2 + end + terminatorLen
 				continue
 			}
@@ -64,7 +89,7 @@ func StartupReplayInput(input []byte) []byte {
 		replay = append(replay, input[cursor])
 		cursor++
 	}
-	return replay
+	return replay, pending
 }
 
 // oscReplyLen measures a complete OSC payload that starts just after `ESC ]`

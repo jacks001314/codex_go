@@ -26618,6 +26618,7 @@ type recordingTurnEventSink struct {
 	fileChange         chan telemetry.CodexFileChangeEventRequest
 	review             chan telemetry.CodexReviewEventRequest
 	mcpToolCall        chan telemetry.CodexMCPToolCallEventRequest
+	cuaToolCallStarted chan telemetry.CodexCuaToolCallStartedEventRequest
 	dynamicToolCall    chan telemetry.CodexDynamicToolCallEventRequest
 	collabToolCall     chan telemetry.CodexCollabAgentToolCallEventRequest
 	webSearch          chan telemetry.CodexWebSearchEventRequest
@@ -26765,6 +26766,7 @@ func newRecordingTurnEventSink() *recordingTurnEventSink {
 		fileChange:         make(chan telemetry.CodexFileChangeEventRequest, 8),
 		review:             make(chan telemetry.CodexReviewEventRequest, 8),
 		mcpToolCall:        make(chan telemetry.CodexMCPToolCallEventRequest, 8),
+		cuaToolCallStarted: make(chan telemetry.CodexCuaToolCallStartedEventRequest, 8),
 		dynamicToolCall:    make(chan telemetry.CodexDynamicToolCallEventRequest, 8),
 		collabToolCall:     make(chan telemetry.CodexCollabAgentToolCallEventRequest, 8),
 		webSearch:          make(chan telemetry.CodexWebSearchEventRequest, 8),
@@ -29776,5 +29778,36 @@ func closeNotificationTestRouter(t *testing.T, router *RuntimeRouter) {
 	waitNotificationTestTurnWorkers(t, router)
 	if err := router.Close(); err != nil {
 		t.Errorf("close notification test router: %v", err)
+	}
+}
+
+func (s *recordingTurnEventSink) TrackCodexCuaToolCallStartedEvent(ctx context.Context, event telemetry.CodexCuaToolCallStartedEventRequest) {
+	if s == nil {
+		return
+	}
+	s.cuaToolCallStarted <- event
+}
+
+func waitForCUAToolCallStartedAnalyticsEvent(t *testing.T, sink *recordingTurnEventSink, turnID string) telemetry.CodexCuaToolCallStartedEventRequest {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case event := <-sink.cuaToolCallStarted:
+			if event.EventParams.TurnID == turnID {
+				return event
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for codex_cua_tool_call_started for turn %s", turnID)
+		}
+	}
+}
+
+func assertNoCUAToolCallStartedAnalyticsEvent(t *testing.T, sink *recordingTurnEventSink) {
+	t.Helper()
+	select {
+	case event := <-sink.cuaToolCallStarted:
+		t.Fatalf("unexpected codex_cua_tool_call_started event: %#v", event)
+	default:
 	}
 }

@@ -58,13 +58,17 @@ const (
 )
 
 type ProtocolToolDefinition struct {
-	Name                string           `json:"name"`
-	ToolName            ToolName         `json:"tool_name"`
-	Description         string           `json:"description"`
-	Kind                ProtocolToolKind `json:"kind"`
-	InputSchema         json.RawMessage  `json:"input_schema"`
-	InputSchemaMaxBytes int              `json:"input_schema_max_bytes,omitempty"`
-	OutputSchema        json.RawMessage  `json:"output_schema"`
+	Name        string           `json:"name"`
+	ToolName    ToolName         `json:"tool_name"`
+	Description string           `json:"description"`
+	Kind        ProtocolToolKind `json:"kind"`
+	// Signature is the rendered TypeScript signature a structured ALL_TOOLS
+	// entry exposes separately from its description. Rust #64939 keeps it
+	// optional and omits it from the wire when absent.
+	Signature           *string         `json:"signature,omitempty"`
+	InputSchema         json.RawMessage `json:"input_schema"`
+	InputSchemaMaxBytes int             `json:"input_schema_max_bytes,omitempty"`
+	OutputSchema        json.RawMessage `json:"output_schema"`
 }
 
 type ImageDetail string

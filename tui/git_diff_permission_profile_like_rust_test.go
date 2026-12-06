@@ -34,10 +34,11 @@ func (r *profileRecordingRunner) HasPermissionProfile(ctx context.Context, cwd s
 
 func profileDiffOutputs(cwd string) map[string]WorkspaceCommandOutput {
 	return map[string]WorkspaceCommandOutput{
-		strings.Join(BuildGitProbeCommand(cwd, "rev-parse", "--is-inside-work-tree").Argv, " "):                                                                       {ExitCode: 0, Stdout: "true\n"},
+		strings.Join(BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...).Argv, " "):                                                                                   {ExitCode: 0, Stdout: "true\n"},
 		strings.Join(BuildGitProbeCommand(cwd, "config", "--null", "--get", "core.fsmonitor").Argv, " "):                                                              {ExitCode: 1},
 		strings.Join(BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, "config", "--null", "--name-only", "--get-regexp", ExecutableFilterConfigPattern).Argv, " "): {ExitCode: 1},
 		strings.Join(BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitTrackedDiffArgs()...).Argv, " "):                                                          {ExitCode: 1, Stdout: "tracked\n"},
+		strings.Join(BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitStagedDiffArgs()...).Argv, " "):                                                           {ExitCode: 0},
 		strings.Join(BuildGitDiffCommand(cwd, GitFsmonitorDisabled, nil, GitUntrackedListArgs()...).Argv, " "):                                                        {ExitCode: 0},
 	}
 }
@@ -51,8 +52,9 @@ func envValue(command WorkspaceCommand, key string) (string, bool) {
 }
 
 // TestReadGitDiffWithProfileAppliesSessionProfileLikeRust covers Rust #63400:
-// every Git command carries the session profile and stays local (no lazy fetch,
-// no transport protocols).
+// every Git command carries the session profile. Staying local is not a profile
+// concern any more: `/diff` denies transports and lazy fetches unconditionally
+// (Rust #65211).
 func TestReadGitDiffWithProfileAppliesSessionProfileLikeRust(t *testing.T) {
 	cwd := "/workspace"
 	runner := &profileRecordingRunner{outputs: profileDiffOutputs(cwd)}
@@ -97,8 +99,8 @@ func TestReadGitDiffWithProfileFallsBackWhenProfileMissingLikeRust(t *testing.T)
 		if command.PermissionProfile != "" {
 			t.Fatalf("command %s kept the missing profile %q", command.Argv, command.PermissionProfile)
 		}
-		if _, ok := command.Env["GIT_NO_LAZY_FETCH"]; ok {
-			t.Fatalf("command %s carried the profiled env", command.Argv)
+		if got, ok := envValue(command, "GIT_NO_LAZY_FETCH"); !ok || got != "1" {
+			t.Fatalf("command %s GIT_NO_LAZY_FETCH = %q, %v, want the diff kept local", command.Argv, got, ok)
 		}
 	}
 }
@@ -124,7 +126,7 @@ func TestReadGitDiffWithProfileKeepsBuiltInProfileLikeRust(t *testing.T) {
 func TestReadGitDiffWithProfileSurfacesDiscoveryErrorLikeRust(t *testing.T) {
 	cwd := "/workspace"
 	runner := &profileRecordingRunner{outputs: map[string]WorkspaceCommandOutput{
-		strings.Join(BuildGitProbeCommand(cwd, "rev-parse", "--is-inside-work-tree").Argv, " "): {
+		strings.Join(BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...).Argv, " "): {
 			ExitCode: 128,
 			Stderr:   "fatal: detected dubious ownership in repository at '/workspace'\n",
 		},
@@ -144,7 +146,7 @@ func TestReadGitDiffWithProfileSurfacesDiscoveryErrorLikeRust(t *testing.T) {
 func TestReadGitDiffWithProfileTreatsOrdinaryMissAsNoRepoLikeRust(t *testing.T) {
 	cwd := "/workspace"
 	runner := &profileRecordingRunner{outputs: map[string]WorkspaceCommandOutput{
-		strings.Join(BuildGitProbeCommand(cwd, "rev-parse", "--is-inside-work-tree").Argv, " "): {
+		strings.Join(BuildGitProbeCommand(cwd, GitWorktreeProbeArgs()...).Argv, " "): {
 			ExitCode: 128,
 			Stderr:   "fatal: not a git repository (or any of the parent directories): .git\r\n",
 		},

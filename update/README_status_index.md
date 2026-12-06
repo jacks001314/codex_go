@@ -1,6 +1,6 @@
 # 状态文档索引
 
-> 这是索引，不是口径。最后核对：2026-11-08（Windows lane）。
+> 这是索引，不是口径。最后核对：2026-12-06（Windows lane）。
 > 读契约状态请看 `parity/contracts/manifest.json`；`update/` 下所有数字都是写作当天的快照，包括本文第 2 节。
 
 ## 1. 权威来源
@@ -17,9 +17,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 契约总数 | 138 |
-| `complete` | 137 |
-| `partial` | 1 |
+| 契约总数 | 259 |
+| `complete` | 256 |
+| `partial` | 3 |
 
 本表只是索引：与 `manifest.json` 不一致时**以 manifest 为准**，并顺手改这里。
 
@@ -27,11 +27,17 @@
 
 > 同日再两条转 complete：`sidebar-chooser-list-bindings-and-hover`（条带点击的 y 原点已从常量 0 改为渲染回填的 `sidebarTabStripTop`，verifier 增补 `TestSidebarTabStripMouseHitFollowsRenderedOriginLikeRust`）、`release-prerelease-cleanup`（与 Rust 同等证据强度：Rust 自己的 `test_releases.py` 也是 `gh` 替身级证据；已落 tag 守卫 exit 5 与稳定 draft 差异用例）→ 136 / 2；随后 `typed-prompt-markdown-render` 补齐三处可见差异（prompt 底色在内层 `\x1b[0m` 后重注入、markdown 行按视口换行、修掉双 gutter `› › `）→ **137 / 1**。
 
-### 2.1 一条 partial
+### 2.1 三条 partial
+
+`manifest.json` 的 `residual` 字段是欠账口径的唯一权威来源（`parity/alignment_control_test.go` 的
+`TestAlignmentContractInventoryIsTraceable` 要求每条非 `complete` 契约都写出 residual，空值会让门禁变红）。
+下表只是索引，逐条原文见 manifest。
 
 | 契约 | 归属 | 现状 |
 | --- | --- | --- |
-| `mcp-network-policy-derivation` | ledger residual | proxy `ProxySettings` 无活句柄、execpolicy 无 clone 语义；判定为结构性 residual，不再追 |
+| `mcp-network-policy-derivation` | ledger residual | 推导 ①② 未实现（proxy `ProxySettings` 无活句柄、execpolicy 无 clone 语义），且上游本 pin 的 `NetworkProxySpec::mcp_network_policy` 无生产调用者，无 ground truth 可对齐；已落的是 deny 先发布/`persistMu` 串行/宿主级发布表这半。 |
+| `sidebar-chooser-files-and-paths` | ledger residual | #61919：缺每面板 `rendered_completion_turn_ids`（侧栏跨旧页无完成分隔去重）、cloud 旧页按 item split（Go 只按整轮分组）。 |
+| `sidebar-document-preview` | ledger residual | 同上 #61919 分页边界（两条 sidebar 契约同因判 partial）。 |
 
 ### 2.2 不进 manifest、也不算欠账的结构性 residual
 
@@ -46,6 +52,19 @@
 | 文档 | 作用 |
 | --- | --- |
 | `README_status_index.md` | 本文件：索引与计数口径 |
+| `plan_2026_12_06_slash_diff_alignment.md` | 2026-12-06 `/diff` 三提交落地（#64616 / #65094 / #65211）：worktree root、`core.quotePath` 解码、暂存段，以及"单文件失败即中止"的语义纠正 |
+| `plan_2026_12_06_workload_identity.md` | 2026-12-06 workload identity 登录 TLS 失败暴露（#65145）：证书指引文案 + transient 口径 |
+| `plan_2026_12_06_live_palette.md` | 2026-12-06 终端实时配色刷新（#65221 / #65238）：palette source 六相位状态机、2031 订阅、焦点/主题刷新、编辑器与挂起交接 |
+| `plan_2026_12_06_startup_color_replies.md` | 2026-12-06 启动期配色回复延迟到达（#65159）：歧义 ESC 门控、两秒窗口到期放行、经 ultraviolet 解析器不漏按键/不漏文本 |
+| `plan_2026_12_06_backend_scoped_reconnect.md` | 2026-12-06 重连恢复范围收窄（#65154，**partial**）：停放请求与审批队列按 backend 收窄、跨 backend 切换的语音守卫；残差见文内第 3 节 |
+| `plan_2026_12_06_alignment_backlog.md` | 2026-12-06 对 Rust 的功能缺口清单与分批对齐计划：原始 38 条 pending 按域分组、6 项结构性残差、270 条未登记面、9 个批次与完成定义；含批次 0 复核结果（5 条已落地改判）与真值可得性说明 |
+| `plan_2026_12_06_conversation_width.md` | 2026-12-06 对话区最大宽度（#65216）：`tui.max_conversation_width`（20..=65535，低于下限的自定义报错）、transcript/composer 按 cap 布局而终端宽度不变、热重载重排历史、分屏只收窄内容、agents overview 与居中对话框不受限 |
+| `plan_2026_12_06_unicode_keybindings.md` | 2026-12-06 #65176：`normalizeKeyName` 放开到可打印 Unicode，连带改写 #65162 的「不支持」断言为「落库 ctrl-с」 |
+| `plan_2026_12_06_find_filter_vim.md` | 2026-12-06 #65368：transcript 查找栏改为按光标的 Vim 编辑（i/a/I/A/h/l/0/$/x/r），由 composer 的 `/vim` opt-in |
+| `plan_2026_12_06_backend_runtime_overrides.md` | 2026-12-06 #65410：按 backend 保存/采纳 cwd/approval/reviewer/profile，目的地覆盖用于准备恢复、成功后才采纳；附真值仓库说明 |
+| `plan_2026_12_06_plugin_archive_telemetry.md` | 2026-12-06 #65330：安装遥测扁平字段 archive_verification/plugin_release_id，archive 失败分类为 remote_bundle_archive_verification + sub_error_type；残差见文 |
+| `plan_2026_12_06_computer_use_notify.md` | 2026-12-06 #65311：复核确认 Go 已实现（helper 只收 turn 元数据、链式解包、不等待清理），补齐缺失的进程级证据 |
+| `plan_2026_12_06_hosted_thread_discovery.md` | 2026-12-06 托管线程发现按 originator 过滤（#65164）：`discoverThreads` 赋值语义、pinned/overview/mention/picker/最近会话统一接线、picker 分页加载解耦；余量见文内第 4 节 |
 | `plan_2026_11_08_partial_closeout.md` | 2026-11-08 partial 收口改动集（**文件中计数已过期**，见第 4 节） |
 | `partial_contract_verdicts_2026_11_08.json` | 逐条 partial 的判定与红行原文（`source` 计数已于 2026-11-08 同步到 136 / 2；判定与红行仍是写作当天原文） |
 | `partial_contract_mutation_evidence_2026_11_08.json` | 变异证据：把实现改回旧行为后的红行（同上，`source` 已同步） |
