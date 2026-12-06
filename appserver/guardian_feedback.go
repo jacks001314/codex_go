@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"codex_go/model"
 	"codex_go/state"
 )
 
@@ -23,19 +24,24 @@ const (
 	guardianFeedbackMaxRecordBytes = 4 * 1024 * 1024
 )
 
-// guardianReviewFeedbackRecord mirrors Rust's ReviewFeedbackRecord.
+// guardianReviewFeedbackRecord mirrors Rust's ReviewFeedbackRecord. Rust
+// serializes the correlation fields unconditionally, so an unknown review or
+// provider identifier stays null instead of dropping the key (Rust #65276).
 type guardianReviewFeedbackRecord struct {
-	ReviewedThreadID string            `json:"reviewed_thread_id"`
-	ReviewedTurnID   string            `json:"reviewed_turn_id"`
-	ReviewerThreadID string            `json:"reviewer_thread_id"`
-	Model            string            `json:"model"`
-	Status           string            `json:"status"`
-	Decision         *string           `json:"decision,omitempty"`
-	Action           string            `json:"action"`
-	ActionTruncated  bool              `json:"action_truncated"`
-	Instructions     *string           `json:"instructions,omitempty"`
-	History          []json.RawMessage `json:"history"`
-	ContextOmitted   bool              `json:"context_omitted"`
+	ReviewID           *string           `json:"review_id"`
+	ReviewedThreadID   string            `json:"reviewed_thread_id"`
+	ReviewedTurnID     string            `json:"reviewed_turn_id"`
+	ReviewerThreadID   string            `json:"reviewer_thread_id"`
+	ReviewerRequestID  *string           `json:"reviewer_request_id"`
+	ReviewerResponseID *string           `json:"reviewer_response_id"`
+	Model              string            `json:"model"`
+	Status             string            `json:"status"`
+	Decision           *string           `json:"decision,omitempty"`
+	Action             string            `json:"action"`
+	ActionTruncated    bool              `json:"action_truncated"`
+	Instructions       *string           `json:"instructions,omitempty"`
+	History            []json.RawMessage `json:"history"`
+	ContextOmitted     bool              `json:"context_omitted"`
 }
 
 type guardianFeedbackStoredRecord struct {
@@ -286,7 +292,31 @@ type guardianReviewFeedbackCapture struct {
 	model        string
 	instructions string
 	history      []any
+	// reviewID is the approval ID assigned when preparation started; direct
+	// transcript replays without a stored review leave it empty.
+	reviewID string
+	// decisionText and the provider identifiers below always describe the same
+	// response, so a denial kept after a failed reconsideration reports the
+	// identifiers of the denial that actually stands (Rust #65276).
 	decisionText string
+	requestID    string
+	responseID   string
+}
+
+// selectResponse records the response whose text becomes the reported decision
+// together with the provider identifiers that produced it.
+func (c *guardianReviewFeedbackCapture) selectResponse(response *model.AgentResponse) {
+	if c == nil {
+		return
+	}
+	c.decisionText = guardianAssessmentText(response)
+	c.requestID = ""
+	c.responseID = ""
+	if response == nil {
+		return
+	}
+	c.requestID = strings.TrimSpace(response.RequestID)
+	c.responseID = strings.TrimSpace(response.ResponseID)
 }
 
 func (c *guardianReviewFeedbackCapture) record(threadID, turnID string, attribution guardianReviewMetricAttribution, action state.Action) []byte {
@@ -299,15 +329,18 @@ func (c *guardianReviewFeedbackCapture) record(threadID, turnID string, attribut
 		return nil
 	}
 	record := guardianReviewFeedbackRecord{
-		ReviewedThreadID: threadID,
-		ReviewedTurnID:   turnID,
-		ReviewerThreadID: threadID,
-		Model:            c.model,
-		Status:           status,
-		Decision:         decision,
-		Action:           formatted,
-		ActionTruncated:  truncated,
-		History:          guardianFeedbackHistory(c.history),
+		ReviewID:           guardianFeedbackOptional(c.reviewID),
+		ReviewedThreadID:   threadID,
+		ReviewedTurnID:     turnID,
+		ReviewerThreadID:   threadID,
+		ReviewerRequestID:  guardianFeedbackOptional(c.requestID),
+		ReviewerResponseID: guardianFeedbackOptional(c.responseID),
+		Model:              c.model,
+		Status:             status,
+		Decision:           decision,
+		Action:             formatted,
+		ActionTruncated:    truncated,
+		History:            guardianFeedbackHistory(c.history),
 	}
 	if c.instructions != "" {
 		instructions := c.instructions
@@ -352,11 +385,17 @@ func guardianFeedbackStatus(attribution guardianReviewMetricAttribution, decisio
 }
 
 func guardianFeedbackDecision(decisionText string) *string {
-	if decisionText == "" {
+	return guardianFeedbackOptional(decisionText)
+}
+
+// guardianFeedbackOptional keeps a present value and reports an unknown one as
+// null, matching the optional fields Rust serializes.
+func guardianFeedbackOptional(value string) *string {
+	if value == "" {
 		return nil
 	}
-	value := decisionText
-	return &value
+	out := value
+	return &out
 }
 
 func guardianFeedbackHistory(items []any) []json.RawMessage {

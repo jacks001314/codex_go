@@ -1629,6 +1629,9 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 		emitReviewMetrics()
 		return state.DecisionAborted, nil, "", err
 	}
+	// The stored review is the approval ID preparation assigned; the failure
+	// report carries it so a turn with several reviews stays attributable.
+	feedbackCapture.reviewID = strings.TrimSpace(event.ID)
 	event.GuardianContextMode = attribution.ContextMode.String()
 	store.SetGuardianContextMode(event.ID, event.GuardianContextMode)
 	event.ReviewedActionRootTurnID = r.reviewedActionRootTurnID(threadID, turnID, ctx)
@@ -2481,7 +2484,7 @@ reviewAttempt:
 		goto reviewAttempt
 	}
 	if err != nil {
-		feedbackCapture.decisionText = guardianAssessmentText(response)
+		feedbackCapture.selectResponse(response)
 		rationale := guardianReviewFailureRationale(err.Error())
 		message := guardianReviewFailureMessage(err.Error())
 		failedClosed, _ := store.FailClosed(event.ID, rationale)
@@ -2566,7 +2569,7 @@ reviewAttempt:
 	emitReviewMetrics()
 	rationale := assessment.Rationale
 	if decision == state.DecisionDenied {
-		feedbackCapture.decisionText = guardianAssessmentText(response)
+		feedbackCapture.selectResponse(response)
 		rationale = guardianRejectionMessage(plan.AutoReview, rationale)
 	}
 	return decision, assessment, rationale, nil

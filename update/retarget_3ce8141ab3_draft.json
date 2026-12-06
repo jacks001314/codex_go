@@ -6,15 +6,15 @@
     "generatedFor": "3ce8141ab3590a1afb0e5845e2e1e90647f36910",
     "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
     "windowCommits": 500,
-    "documentedComplete": 145,
+    "documentedComplete": 151,
     "documentedNotApplicable": 56,
-    "documentedPending": 26,
+    "documentedPending": 19,
     "documentedPartial": 1,
     "documentedOther": 0,
     "mentionedOnly": 209,
     "undocumented": 61,
     "resolvedLocally": 1,
-    "documentedEquivalent": 1
+    "documentedEquivalent": 2
   },
   "commits": [
     {
@@ -2836,10 +2836,10 @@
       "order": 313,
       "sha": "1396b2e0e72648cb63530dd2e968ee8dd8508da3",
       "subject": "Correlate Guardian failure reports with review and response IDs (#65276)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`agentboard`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_complete",
+      "rawStatus": "complete",
+      "goTarget": "`appserver/guardian_feedback.go`, `appserver/guardian_reviewer.go`",
+      "source": "plan_2026_12_07_guardian_feedback_ids.md"
     },
     {
       "order": 314,
