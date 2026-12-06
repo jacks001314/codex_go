@@ -170,3 +170,87 @@ func TestGuardianReviewReportsAcceptedInputTruncationsLikeRust(t *testing.T) {
 		t.Fatalf("a fitting request reported %d truncations: %#v", len(counters), counters)
 	}
 }
+
+// guardianTruncationBucket returns the truncation counter for one component and
+// disposition, or nil when the accepted input recorded none.
+func guardianTruncationBucket(metrics *state.TaskMetrics, component, disposition string) *state.TaskMetric {
+	for _, record := range guardianMetricRecords(metrics, telemetry.GuardianReviewTruncationMetric) {
+		if record.Tags["component"] == component && record.Tags["disposition"] == disposition {
+			return record
+		}
+	}
+	return nil
+}
+
+// guardianTruncationBucketBytes reads the original and retained byte totals of
+// one bucket back from its measurements.
+func guardianTruncationBucketBytes(metrics *state.TaskMetrics, component, disposition string) (int, int) {
+	originalBytes, retainedBytes := 0, 0
+	for _, record := range guardianMetricRecords(metrics, telemetry.GuardianReviewTruncationBytesMetric) {
+		if record.Tags["component"] != component || record.Tags["disposition"] != disposition {
+			continue
+		}
+		switch record.Tags["measurement"] {
+		case "original":
+			originalBytes = record.Value
+		case "retained":
+			retainedBytes = record.Value
+		}
+	}
+	return originalBytes, retainedBytes
+}
+
+// Rust #65313 reports image selection as transcript_image omitted bytes, so the
+// fixed-budget fallbacks must surface what they dropped.
+func TestGuardianImageSelectionReportsOmittedBytesLikeRust(t *testing.T) {
+	image := func(url string) any {
+		return map[string]any{"type": "image", "image_url": url}
+	}
+	items := []any{
+		map[string]any{"type": "message", "content": "text evidence"},
+		image("first-image"),
+		image("second-image"),
+		map[string]any{"type": "message", "content": "later text"},
+	}
+	kept, refs, omitted := guardianRetainLastImageItem(items)
+	if len(kept) != 3 || len(refs) != 1 || refs[0].Ref != "second-image" {
+		t.Fatalf("retain last = %#v refs %#v, want only the last image kept", kept, refs)
+	}
+	if omitted != len("first-image") {
+		t.Fatalf("omitted bytes = %d, want the dropped reference's bytes", omitted)
+	}
+	dropped, omitted := guardianDropImageItems(kept)
+	if len(dropped) != 2 || omitted != len("second-image") {
+		t.Fatalf("drop images = %#v (omitted %d), want the text evidence kept", dropped, omitted)
+	}
+	if _, _, none := guardianRetainLastImageItem(dropped); none != 0 {
+		t.Fatalf("image-free items omitted %d bytes, want 0", none)
+	}
+}
+
+// merge folds the entry-level reductions into the composition's buckets, which
+// is how one accepted request reports both stages.
+func TestGuardianTruncationMergeLikeRust(t *testing.T) {
+	composition := &guardianReviewTruncations{}
+	composition.record("conversation_transcript", 100, 60)
+	entries := &guardianReviewTruncations{}
+	entries.record("conversation_transcript", 40, 0)
+	composition.merge(entries)
+
+	metrics := state.NewTaskMetrics()
+	(&modelGuardianReviewer{metrics: metrics}).emitGuardianReviewTruncationMetrics(composition)
+	if bucket := guardianTruncationBucket(metrics, "conversation_transcript", "truncated"); bucket == nil {
+		t.Fatal("merged composition lost its truncated bucket")
+	}
+	if bucket := guardianTruncationBucket(metrics, "conversation_transcript", "omitted"); bucket == nil {
+		t.Fatal("merged entry reductions lost their omitted bucket")
+	}
+	if original, retained := guardianTruncationBucketBytes(metrics, "conversation_transcript", "truncated"); original != 100 || retained != 60 {
+		t.Fatalf("truncated bytes = %d/%d, want the composition's totals", retained, original)
+	}
+
+	// Merging into a nil sibling is a no-op rather than a panic.
+	var nilTruncations *guardianReviewTruncations
+	nilTruncations.merge(composition)
+	composition.merge(nil)
+}

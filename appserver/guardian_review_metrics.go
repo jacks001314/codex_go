@@ -288,6 +288,22 @@ func (t *guardianReviewTruncations) recordElastic(observations []state.GuardianE
 	}
 }
 
+// merge folds another collector's buckets into this one.
+func (t *guardianReviewTruncations) merge(other *guardianReviewTruncations) {
+	if t == nil || other == nil {
+		return
+	}
+	for key, totals := range other.totals {
+		combined := t.totals[key]
+		combined[0] = guardianSaturatingBytes(combined[0], totals[0])
+		combined[1] = guardianSaturatingBytes(combined[1], totals[1])
+		if t.totals == nil {
+			t.totals = make(map[guardianReviewTruncationKey][2]int)
+		}
+		t.totals[key] = combined
+	}
+}
+
 // reset drops the totals so a rebuilt request does not inherit the reductions
 // of the composition it replaced.
 func (t *guardianReviewTruncations) reset() {

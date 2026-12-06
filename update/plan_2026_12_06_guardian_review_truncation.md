@@ -36,4 +36,17 @@ Go 早就算出了截断观测，但全部丢弃：
   - `TestGuardianReviewReportsAcceptedInputTruncationsLikeRust`：真实弹性评审（`sync_elastic_budgeting` + 分区最小配额合计 128000）在小配额下产出 `conversation_transcript/truncated` counter；配额放宽到条目完整时零上报。
 - 反向验证：注释掉发射调用 → 集成用例报「no conversation_transcript truncation reported」；只停掉弹性观测收集 → 同样失败；恢复后全绿。
 - 绿：`go test ./appserver -run Truncation -count=1`、`go test ./state ./telemetry ./config -count=1`、`go build ./...`、`gofmt`、`go vet ./appserver ./state ./telemetry`。`go test ./appserver` 全量仅剩 3 条与本条无关的既有环境失败（`TestSkillsServiceIncludesBundledSystemSkillsRoot`、`TestExecutorCapabilityDiscoveryV2AcquiresInertInventoryAndReusesTurnCacheLikeRust`、`TestRuntimeRouterStandaloneWebSearchLegacyLiveModeMatchesRustFixture`），已在 `24b2f782e` 的独立 worktree 上复现。
-- 佐证边界：Rust 的 `component` 取值是它自己的 section id 集合（`conversation_transcript`、`retained_user_instructions`、`transcript_image` …），Go 沿用本仓 `state` 已产生的组件名，未逐条改名对照。Rust 同步路径还会为「被丢弃的图片」和「历史指令缩短」记观测，Go 的这两处目前不产生观测（`guardianDropImageItems` 与 `guardianShortenOldestHistoricalEvidence` 未记录 original/retained 字节），故这些削减仍不会出现在指标里——留作后续残差，不并入本条。
+- 佐证边界：Rust 的 `component` 取值是它自己的 section id 集合（`conversation_transcript`、`retained_user_instructions`、`transcript_image` …），Go 沿用本仓 `state` 已产生的组件名与同步段的 section id，未逐条改名对照。
+
+## 五、残余补做（同一轮后续提交）
+
+Rust 的同步汇总口径是「覆盖全部削减阶段」，首版只接了 profile 保留与弹性分配两处，另有四处削减在 Go 不产生观测。补做如下：
+
+- 可选证据丢弃（`guardianDropOldestOptionalEvidence`）→ `component = conversation_transcript`、`original = 被丢弃条目载荷字节`、`retained = 0`（Rust `retain_content`）。
+- 历史缩短（`guardianShortenOldestHistoricalEvidence`）→ 同 component，`original/retained` 取缩短前后的文本字节（Rust `HistoryTruncation::Allow` 臂）。
+- 图片省略（`guardianRetainLastImageItem` / `guardianDropImageItems`）→ `component = transcript_image`、`retained = 0`，`original` 为被丢弃图片引用的字节数（Rust `TranscriptImages.omitted_bytes`）。
+- 固定档条目上限（`applyGuardianFixedTranscriptCaps`）**不记录**，与 Rust `prepare_fixed_content` 一致（该处本就只做截断、不推观测）。
+
+收集器相应拆成两份：`promptTruncations` 每次重建请求重置（承载当次组合的观测），`entryTruncations` 按 attempt 累积（承载对 transcript 条目本身的削减，条目本身不会被重建），发射前 `merge` 合并。
+
+补做用例：既有集成用例 `TestGuardianReviewShortensOldestAuthorizationEvidenceLikeRust` / `TestGuardianReviewOmitsOptionalEvidenceToFitCompleteRequestLikeRust` 接上指标并断言 `conversation_transcript` 的 `truncated` / `omitted` 桶与字节；新增 `TestGuardianImageSelectionReportsOmittedBytesLikeRust`（图片引用字节）、`TestGuardianTruncationMergeLikeRust`（合并与非空判定）。反向验证：分别短路两处 `recordTranscript` 后，两条集成用例各自报「no … bucket」失败。

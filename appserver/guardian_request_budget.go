@@ -98,7 +98,9 @@ func guardianCompleteRequestTokens(prompt string, items []any, outputSchema any,
 // never drops required evidence. It reports false once only historical and
 // required evidence remains; the caller then allows bounded history shortening
 // before failing closed with the input-budget message.
-func guardianDropOldestOptionalEvidence(entries []state.GuardianTranscriptEntry) ([]state.GuardianTranscriptEntry, bool) {
+func guardianDropOldestOptionalEvidence(
+	entries []state.GuardianTranscriptEntry,
+) ([]state.GuardianTranscriptEntry, state.TranscriptTruncationObservation, bool) {
 	for index, entry := range entries {
 		if !entry.Optional {
 			continue
@@ -106,9 +108,28 @@ func guardianDropOldestOptionalEvidence(entries []state.GuardianTranscriptEntry)
 		reduced := make([]state.GuardianTranscriptEntry, 0, len(entries)-1)
 		reduced = append(reduced, entries[:index]...)
 		reduced = append(reduced, entries[index+1:]...)
-		return reduced, true
+		// Rust's retain_content records the removal as an omission of the
+		// section that owned the evidence (#65313).
+		return reduced, state.TranscriptTruncationObservation{
+			Component:     guardianTranscriptComponent,
+			OriginalBytes: guardianTranscriptEntryEvidenceBytes(entry),
+		}, true
 	}
-	return entries, false
+	return entries, state.TranscriptTruncationObservation{}, false
+}
+
+// guardianTranscriptComponent is the section the synchronous reviewer's
+// transcript evidence belongs to (Rust's conversation_transcript section id).
+const guardianTranscriptComponent = "conversation_transcript"
+
+// guardianTranscriptEntryEvidenceBytes measures the payload a transcript entry
+// contributes, which is what Rust's evidence_bytes reports for the reduction
+// observations.
+func guardianTranscriptEntryEvidenceBytes(entry state.GuardianTranscriptEntry) int {
+	if len(entry.Native) > 0 {
+		return len(entry.Native)
+	}
+	return len(entry.Text)
 }
 
 // guardianShortenOldestHistoricalEvidence mirrors Rust #44570's
@@ -122,9 +143,10 @@ func guardianShortenOldestHistoricalEvidence(
 	entries []state.GuardianTranscriptEntry,
 	format state.GuardianTranscriptFormat,
 	excess int64,
-) bool {
+) (state.TranscriptTruncationObservation, bool) {
+	noObservation := state.TranscriptTruncationObservation{}
 	if excess <= 0 {
-		return false
+		return noObservation, false
 	}
 	for index := range entries {
 		entry := &entries[index]
@@ -166,9 +188,14 @@ func guardianShortenOldestHistoricalEvidence(
 			continue
 		}
 		entry.RetainedSource = nil
-		return true
+		// Rust's history arm records what the shortened evidence kept (#65313).
+		return state.TranscriptTruncationObservation{
+			Component:     guardianTranscriptComponent,
+			OriginalBytes: len(original),
+			RetainedBytes: len(best),
+		}, true
 	}
-	return false
+	return noObservation, false
 }
 
 // guardianBudgetOmissionNote combines the profile's retention note with the

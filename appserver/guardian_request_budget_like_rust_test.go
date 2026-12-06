@@ -7,6 +7,7 @@ import (
 
 	"codex_go/model"
 	"codex_go/state"
+	"codex_go/telemetry"
 	"codex_go/utils"
 )
 
@@ -95,19 +96,27 @@ func TestGuardianDropOldestOptionalEvidenceLikeRust(t *testing.T) {
 		{Author: "tool", LineRole: "tool shell result", Text: "ok", Optional: true},
 		{Author: "developer", LineRole: "developer", Text: "approved action"},
 	}
-	reduced, dropped := guardianDropOldestOptionalEvidence(entries)
+	reduced, omission, dropped := guardianDropOldestOptionalEvidence(entries)
 	if !dropped || len(reduced) != 3 || reduced[1].Text != "ok" {
 		t.Fatalf("first drop = %#v (dropped %v), want the older commentary omitted", reduced, dropped)
 	}
-	reduced, dropped = guardianDropOldestOptionalEvidence(reduced)
+	// Rust's retain_content reports the removal as an omission of the section
+	// that owned the evidence (#65313).
+	if omission.Component != guardianTranscriptComponent || omission.OriginalBytes != len("older commentary") || omission.RetainedBytes != 0 {
+		t.Fatalf("omission = %#v, want the dropped commentary as an omission", omission)
+	}
+	reduced, omission, dropped = guardianDropOldestOptionalEvidence(reduced)
 	if !dropped || len(reduced) != 2 || reduced[0].Text != "do not edit files" || reduced[1].Text != "approved action" {
 		t.Fatalf("second drop = %#v (dropped %v), want the tool entry omitted", reduced, dropped)
 	}
-	if reduced, dropped = guardianDropOldestOptionalEvidence(reduced); dropped || len(reduced) != 2 {
+	if omission.OriginalBytes != len("ok") || omission.RetainedBytes != 0 {
+		t.Fatalf("second omission = %#v, want the dropped tool entry", omission)
+	}
+	if reduced, _, dropped = guardianDropOldestOptionalEvidence(reduced); dropped || len(reduced) != 2 {
 		t.Fatalf("required evidence was dropped: %#v", reduced)
 	}
-	if got, dropped := guardianDropOldestOptionalEvidence(nil); dropped || got != nil {
-		t.Fatalf("empty evidence = %#v (dropped %v), want no drop", got, dropped)
+	if got, omission, dropped := guardianDropOldestOptionalEvidence(nil); dropped || got != nil || omission != (state.TranscriptTruncationObservation{}) {
+		t.Fatalf("empty evidence = %#v (dropped %v, omission %#v), want no drop", got, dropped, omission)
 	}
 }
 
@@ -140,8 +149,19 @@ func TestGuardianShortenOldestHistoricalEvidenceLikeRust(t *testing.T) {
 		{Author: "assistant", LineRole: "assistant", Text: "complete action"},
 	}
 	excess := int64(utils.ApproxTokenCount(older) / 2)
-	if !guardianShortenOldestHistoricalEvidence(entries, state.GuardianTranscriptFormatLine, excess) {
+	shortening, shortened := guardianShortenOldestHistoricalEvidence(entries, state.GuardianTranscriptFormatLine, excess)
+	if !shortened {
 		t.Fatal("historical evidence was not shortened")
+	}
+	// Rust's history arm records what the shortened evidence kept (#65313).
+	if shortening.Component != guardianTranscriptComponent ||
+		shortening.OriginalBytes != len(older) ||
+		shortening.RetainedBytes != len(entries[0].Text) ||
+		shortening.RetainedBytes >= shortening.OriginalBytes {
+		t.Fatalf("shortening = %#v, want the shortened historical entry", shortening)
+	}
+	if got, ok := guardianShortenOldestHistoricalEvidence(entries, state.GuardianTranscriptFormatLine, 0); ok || got != (state.TranscriptTruncationObservation{}) {
+		t.Fatalf("zero excess = %#v (%v), want no observation", got, ok)
 	}
 	if !strings.HasPrefix(entries[0].Text, "older instruction") || !strings.HasSuffix(entries[0].Text, "original suffix") {
 		t.Fatalf("shortened historical entry lost an end: %q", entries[0].Text)
@@ -200,12 +220,14 @@ func TestGuardianReviewShortensOldestAuthorizationEvidenceLikeRust(t *testing.T)
 	budget := requiredTokens - 1_500
 
 	var captured *model.AgentRequest
+	metrics := state.NewTaskMetrics()
 	reviewer := &modelGuardianReviewer{
 		agent: guardianAgentFunc(func(_ context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
 			captured = request
 			return &model.AgentResponse{Message: guardianDecisionDurationAssessment}, nil
 		}),
-		store: state.NewReviewStore(),
+		store:   state.NewReviewStore(),
+		metrics: metrics,
 		transcriptSelection: func(string, guardianTranscriptBudgeting) guardianTranscriptSelection {
 			return guardianTranscriptSelection{Entries: entries}
 		},
@@ -241,6 +263,16 @@ func TestGuardianReviewShortensOldestAuthorizationEvidenceLikeRust(t *testing.T)
 	if total := guardianCompleteRequestTokens(captured.Prompt, captured.InputItems, guardianAssessmentOutputSchema(), 0); total > budget {
 		t.Fatalf("delivered request tokens = %d, want within the %d-token budget", total, budget)
 	}
+	// Rust #65313: the shortened historical evidence is reported as a truncated
+	// bucket of the section that owned it.
+	shortened := guardianTruncationBucket(metrics, guardianTranscriptComponent, "truncated")
+	if shortened == nil {
+		t.Fatalf("no shortened transcript bucket: %#v", guardianMetricRecords(metrics, telemetry.GuardianReviewTruncationMetric))
+	}
+	originalBytes, retainedBytes := guardianTruncationBucketBytes(metrics, guardianTranscriptComponent, "truncated")
+	if retainedBytes <= 0 || retainedBytes >= originalBytes {
+		t.Fatalf("shortened bytes = %d/%d, want a partial retention", retainedBytes, originalBytes)
+	}
 }
 
 // Mirrors Rust #44281 review_respects_complete_context_budget: evidence that
@@ -274,12 +306,14 @@ func TestGuardianReviewOmitsOptionalEvidenceToFitCompleteRequestLikeRust(t *test
 	commentary := strings.Repeat("optional old commentary ", 900)
 
 	var captured *model.AgentRequest
+	omissionMetrics := state.NewTaskMetrics()
 	reviewer := &modelGuardianReviewer{
 		agent: guardianAgentFunc(func(_ context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
 			captured = request
 			return &model.AgentResponse{Message: guardianDecisionDurationAssessment}, nil
 		}),
-		store: state.NewReviewStore(),
+		store:   state.NewReviewStore(),
+		metrics: omissionMetrics,
 		transcriptSelection: func(string, guardianTranscriptBudgeting) guardianTranscriptSelection {
 			return guardianTranscriptSelection{Entries: guardianBudgetTestEntries(commentary)}
 		},
@@ -311,6 +345,15 @@ func TestGuardianReviewOmitsOptionalEvidenceToFitCompleteRequestLikeRust(t *test
 	}
 	if total := guardianCompleteRequestTokens(captured.Prompt, captured.InputItems, guardianAssessmentOutputSchema(), 0); total > budget {
 		t.Fatalf("delivered request tokens = %d, want within the %d-token budget", total, budget)
+	}
+	// Rust #65313: dropping optional evidence is reported as an omission of the
+	// component that owned it, with the dropped payload's bytes.
+	if guardianTruncationBucket(omissionMetrics, guardianTranscriptComponent, "omitted") == nil {
+		t.Fatalf("no omission bucket: %#v", guardianMetricRecords(omissionMetrics, telemetry.GuardianReviewTruncationMetric))
+	}
+	originalBytes, retainedBytes := guardianTruncationBucketBytes(omissionMetrics, guardianTranscriptComponent, "omitted")
+	if originalBytes <= 0 || retainedBytes != 0 {
+		t.Fatalf("omitted bytes = %d/%d, want the whole payload omitted", retainedBytes, originalBytes)
 	}
 }
 

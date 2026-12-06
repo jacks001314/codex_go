@@ -1873,6 +1873,10 @@ reviewAttempt:
 	// promptTruncations carries the reductions of the composition currently in
 	// prompt, so the accepted request reports the evidence it lost.
 	promptTruncations := &guardianReviewTruncations{}
+	// entryTruncations carries the reductions applied to the transcript entries
+	// themselves (dropped optional evidence, shortened history). They are not
+	// rebuilt per request, so they accumulate once per attempt.
+	entryTruncations := &guardianReviewTruncations{}
 	historyTokens := int64(0)
 	if session != nil {
 		historyTokens = session.lastUsageTokens()
@@ -2055,12 +2059,16 @@ reviewAttempt:
 			if len(admittedImages) > 1 && !guardianAdmitImages(guardianInputItemsTokenCount(inputItems), historyTokens, contextWindow, windowKnown) {
 				// Rust #64811: overflow leaves only the last image in prompt order,
 				// and that image is kept when the reduced prompt now fits.
-				inputItems, admittedImages = guardianRetainLastImageItem(inputItems)
+				var omitted int
+				inputItems, admittedImages, omitted = guardianRetainLastImageItem(inputItems)
+				promptTruncations.record(guardianTranscriptImageComponent, omitted, 0)
 			}
 			if !guardianAdmitImages(guardianInputItemsTokenCount(inputItems), historyTokens, contextWindow, windowKnown) {
 				// Rust prepare_sync_images: without an image budget every image is
 				// dropped while the text evidence stays.
-				inputItems = guardianDropImageItems(inputItems)
+				var omitted int
+				inputItems, omitted = guardianDropImageItems(inputItems)
+				promptTruncations.record(guardianTranscriptImageComponent, omitted, 0)
 				admittedLedger = nil
 				admittedImages = nil
 			}
@@ -2143,8 +2151,9 @@ reviewAttempt:
 			budgetNoteApplied = true
 			continue
 		}
-		reduced, dropped := guardianDropOldestOptionalEvidence(transcriptEntries)
+		reduced, omission, dropped := guardianDropOldestOptionalEvidence(transcriptEntries)
 		if dropped {
+			entryTruncations.recordTranscript([]state.TranscriptTruncationObservation{omission})
 			transcriptEntries = reduced
 			if transcriptEntries != nil {
 				transcript = state.RenderGuardianTranscript(transcriptEntries, transcriptFormat)
@@ -2154,7 +2163,8 @@ reviewAttempt:
 		// Optional evidence is exhausted. Rust may now shorten older user
 		// instructions and manual approvals, oldest first, while later
 		// restrictions stay complete whenever older entries can supply room.
-		if guardianShortenOldestHistoricalEvidence(transcriptEntries, transcriptFormat, requestTokens-budgetLimit) {
+		if shortening, shortened := guardianShortenOldestHistoricalEvidence(transcriptEntries, transcriptFormat, requestTokens-budgetLimit); shortened {
+			entryTruncations.recordTranscript([]state.TranscriptTruncationObservation{shortening})
 			transcript = state.RenderGuardianTranscript(transcriptEntries, transcriptFormat)
 			continue
 		}
@@ -2184,6 +2194,7 @@ reviewAttempt:
 	r.emitGuardianContextMetrics(promptCosts, prompt, plan.Instructions, inputItems)
 	// Rust #65313 reports the reductions of the accepted input next to its
 	// section costs, tagged by the component that lost evidence.
+	promptTruncations.merge(entryTruncations)
 	r.emitGuardianReviewTruncationMetrics(promptTruncations)
 	reviewRequest := &model.AgentRequest{
 		Prompt:          prompt,
@@ -4566,6 +4577,10 @@ func guardianAdmitImages(promptTokens, historyTokens, contextWindow int64, windo
 	return promptTokens+historyTokens <= contextWindow
 }
 
+// guardianTranscriptImageComponent is the component Rust reports when the
+// synchronous reviewer's image selection omits evidence (#65313).
+const guardianTranscriptImageComponent = "transcript_image"
+
 // guardianImageItemURL reports the data URL of a Guardian image input item.
 func guardianImageItemURL(item any) (string, bool) {
 	entry, ok := item.(map[string]any)
@@ -4583,7 +4598,7 @@ func guardianImageItemURL(item any) (string, bool) {
 // guardianRetainLastImageItem drops every image item except the last one in
 // prompt order and returns the retained image's reference, mirroring Rust
 // #64811's fixed-budget retry.
-func guardianRetainLastImageItem(items []any) ([]any, []codexctx.GuardianImageRef) {
+func guardianRetainLastImageItem(items []any) ([]any, []codexctx.GuardianImageRef, int) {
 	last := -1
 	for index, item := range items {
 		if _, ok := guardianImageItemURL(item); ok {
@@ -4591,30 +4606,38 @@ func guardianRetainLastImageItem(items []any) ([]any, []codexctx.GuardianImageRe
 		}
 	}
 	if last < 0 {
-		return items, nil
+		return items, nil, 0
 	}
 	kept := make([]any, 0, len(items))
+	omittedBytes := 0
 	for index, item := range items {
-		if _, ok := guardianImageItemURL(item); ok && index != last {
-			continue
+		if url, ok := guardianImageItemURL(item); ok {
+			if index != last {
+				// Rust's image selection accumulates the reference bytes it
+				// omitted, which the accepted input reports (#65313).
+				omittedBytes += len(url)
+				continue
+			}
 		}
 		kept = append(kept, item)
 	}
 	url, _ := guardianImageItemURL(items[last])
-	return kept, []codexctx.GuardianImageRef{{Source: codexctx.GuardianImageSourceInline, Ref: url}}
+	return kept, []codexctx.GuardianImageRef{{Source: codexctx.GuardianImageSourceInline, Ref: url}}, omittedBytes
 }
 
 // guardianDropImageItems removes every image item, mirroring Rust's
 // retain_images(|_, _| false) fallback when no image budget fits.
-func guardianDropImageItems(items []any) []any {
+func guardianDropImageItems(items []any) ([]any, int) {
 	kept := make([]any, 0, len(items))
+	omittedBytes := 0
 	for _, item := range items {
-		if _, ok := guardianImageItemURL(item); ok {
+		if url, ok := guardianImageItemURL(item); ok {
+			omittedBytes += len(url)
 			continue
 		}
 		kept = append(kept, item)
 	}
-	return kept
+	return kept, omittedBytes
 }
 
 // guardianReviewRetryDelay mirrors wait_before_guardian_retry's service
