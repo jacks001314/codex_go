@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -660,6 +661,10 @@ type HookSource struct {
 	PluginDataRoot     string
 	SourcePath         string
 	SourceRelativePath string
+	// InlineHooks carries hook documents declared inside the plugin manifest
+	// (Rust #65316 PluginManifestHooks::Inline). Every element is one hooks.json
+	// shaped object, so discovery parses it exactly like a file-backed bundle.
+	InlineHooks [][]byte
 }
 
 type AppSummary struct {
@@ -2966,25 +2971,107 @@ func (s *PluginService) EnabledHookSources() []HookSource {
 		if pluginRoot == "" {
 			continue
 		}
-		sourcePath := filepath.Join(pluginRoot, "hooks", "hooks.json")
 		if detail.Hooks != nil && len(detail.Hooks) == 0 {
 			continue
 		}
 		if detail.Summary.ID == "" {
 			continue
 		}
-		sources = append(sources, HookSource{
-			PluginID:           detail.Summary.ID,
-			PluginRoot:         pluginRoot,
-			PluginDataRoot:     filepath.Join(pluginRoot, "data"),
-			SourcePath:         sourcePath,
-			SourceRelativePath: filepath.ToSlash(filepath.Join("hooks", "hooks.json")),
-		})
+		declared, explicit := declaredPluginHookSources(pluginRoot)
+		if !explicit {
+			// No manifest declaration: the conventional bundle stays in charge.
+			declared = []HookSource{{
+				SourcePath:         filepath.Join(pluginRoot, "hooks", "hooks.json"),
+				SourceRelativePath: filepath.ToSlash(filepath.Join("hooks", "hooks.json")),
+			}}
+		}
+		for _, source := range declared {
+			source.PluginID = detail.Summary.ID
+			source.PluginRoot = pluginRoot
+			source.PluginDataRoot = filepath.Join(pluginRoot, "data")
+			sources = append(sources, source)
+		}
 	}
 	sort.SliceStable(sources, func(i int, j int) bool {
-		return sources[i].PluginID < sources[j].PluginID
+		if sources[i].PluginID != sources[j].PluginID {
+			return sources[i].PluginID < sources[j].PluginID
+		}
+		return sources[i].SourceRelativePath < sources[j].SourceRelativePath
 	})
 	return sources
+}
+
+// declaredPluginHookSources reads the plugin manifest and returns the hook
+// sources it declares (Rust #65316). explicit is false when the manifest has no
+// `hooks` field, which leaves the conventional hooks/hooks.json discovery in
+// charge; an explicit declaration owns the result, so a path that escapes the
+// plugin root is dropped rather than replaced by the conventional bundle
+// (Rust's resource mapping refuses such a manifest).
+func declaredPluginHookSources(pluginRoot string) ([]HookSource, bool) {
+	pluginRoot = strings.TrimSpace(pluginRoot)
+	if pluginRoot == "" {
+		return nil, false
+	}
+	manifest, err := loadPluginManifest(pluginRoot)
+	if err != nil || manifest == nil {
+		return nil, false
+	}
+	hooks := manifest.Manifest
+	if !hooks.hooksDeclared {
+		return nil, false
+	}
+	sources := make([]HookSource, 0, len(hooks.hookPaths)+1)
+	for _, declaredPath := range hooks.hookPaths {
+		resolved := resolvePluginHookPath(pluginRoot, declaredPath)
+		if resolved == "" {
+			continue
+		}
+		relative, ok := pluginRelativeHookPath(pluginRoot, resolved)
+		if !ok {
+			continue
+		}
+		sources = append(sources, HookSource{SourcePath: resolved, SourceRelativePath: relative})
+	}
+	if len(hooks.inlineHooks) > 0 {
+		inline := make([][]byte, 0, len(hooks.inlineHooks))
+		for _, raw := range hooks.inlineHooks {
+			inline = append(inline, append([]byte(nil), raw...))
+		}
+		relative, ok := pluginRelativeHookPath(pluginRoot, manifest.Path)
+		if !ok {
+			relative = filepath.ToSlash(filepath.Base(manifest.Path))
+		}
+		sources = append(sources, HookSource{SourcePath: manifest.Path, SourceRelativePath: relative, InlineHooks: inline})
+	}
+	return sources, true
+}
+
+func resolvePluginHookPath(pluginRoot string, declared string) string {
+	declared = strings.TrimSpace(declared)
+	// A hook path is relative to the plugin root. Rooted spellings are refused on
+	// every host, not only where filepath.IsAbs recognizes them, so a POSIX-rooted
+	// path in a manifest cannot become an in-root file on Windows.
+	if declared == "" || filepath.IsAbs(declared) || path.IsAbs(declared) ||
+		filepath.VolumeName(declared) != "" || strings.HasPrefix(declared, `\\`) {
+		return ""
+	}
+	resolved := filepath.Join(pluginRoot, filepath.FromSlash(declared))
+	if !pathWithinRoot(pluginRoot, resolved) {
+		return ""
+	}
+	return filepath.Clean(resolved)
+}
+
+func pluginRelativeHookPath(pluginRoot string, target string) (string, bool) {
+	relative, err := filepath.Rel(pluginRoot, target)
+	if err != nil {
+		return "", false
+	}
+	relative = filepath.ToSlash(relative)
+	if relative == "." || relative == ".." || strings.HasPrefix(relative, "../") {
+		return "", false
+	}
+	return relative, true
 }
 
 // pluginRootUsesAgentPluginManifest reports whether the plugin at pluginRoot is

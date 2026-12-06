@@ -2,10 +2,10 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**147 complete / 24 pending / 1 partial / 56 not-applicable / 1 equivalent**
+> 账本口径：**148 complete / 23 pending / 1 partial / 56 not-applicable / 1 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
-> `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴）：账本 147 complete / 24 pending），
+> `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴、`#65316` 清单显式 hooks）：账本 148 complete / 23 pending），
 > 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐）。
 
 ## 1. 已登记待办（原始 38 条，按域分组；批次 0 复核后 4 条已移出，见第 6 节）
@@ -61,7 +61,7 @@
 
 | 提交 | 缺口 |
 | --- | --- |
-| `f85a6e05` #65316 | Agent Plugins 支持显式声明的 hooks |
+| ~~`f85a6e05` #65316~~ | Agent Plugins 支持显式声明的 hooks —— **已落地**（`plugin/manifest.go`、`plugin/api.go`、`appserver/hooks_discovery.go`），见 `plan_2026_12_06_plugin_manifest_hooks.md` |
 | `76705784` #65330 | 远端插件归档校验写入安装遥测 |
 | ~~`40f961b0` #65353~~ | 向客户端暴露托管的本地 Codex 策略 —— **已落地**（`config/api.go` 的 `UnmarshalJSON`、`tui/debug_config.go`），见 `plan_2026_12_06_allow_local_client_exposure.md` |
 
@@ -204,7 +204,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `1bca83f8` #65318 | v2 异步历史复用 | 仍缺 | 无对应符号 |
 | `ea5f6b30` #65325 | MCP handoff 识别 | 仍缺 | 无 `mcpHandoff` |
 | `55929580` #65328 | reviewer 会话跨重试保留 | 相邻待复核 | `guardian_retry_like_rust_test.go` 覆盖 #53797/#53987，非本条语义 |
-| `f85a6e05` #65316 | 插件清单显式 hooks | 相邻待复核 | `appserver/hooks_discovery.go` 是 MCP hooks，不是插件清单 hooks |
+| `f85a6e05` #65316 | 插件清单显式 hooks | **已落地（2026-12-06 补做）** | 清单 `hooks` 解析 + 多源/内联投递，`plugin/manifest.go`、`appserver/hooks_discovery.go` |
 | `76705784` #65330 | 归档校验写入安装遥测 | 相邻待复核 | `plugin/archive_verification.go`（#63487/#63489）无安装遥测上报 |
 | `40f961b0` #65353 | 托管本地策略暴露 | **已落地（2026-12-06 补做）** | 服务端已投影 `allowLocal`；本轮补客户端解码与诊断，`config/api.go`、`tui/debug_config.go` |
 | `badc482b` #65168 | 月度花费读取 | 仍缺 | 无 `monthlySpend` |
@@ -270,7 +270,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `7f7a1aa1` #65186 | Add Cloud voice signaling and protect realtime diagnostics | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `0e9c6552` #65311 | Limit Computer Use cleanup notifications to turn metadata | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `ac2a31a7` #65241 | Prefetch Git attribution policy when a thread starts | pending | `update/plan_2026_12_03_ec746e0366.md` |
-| `f85a6e05` #65316 | Support explicitly declared hooks in Agent Plugins | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `f85a6e05` #65316 | Support explicitly declared hooks in Agent Plugins | complete | `plan_2026_12_06_plugin_manifest_hooks.md` |
 | `76705784` #65330 | Report remote plugin archive verification in install telemetry | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `40f961b0` #65353 | Expose the managed local Codex policy to clients | complete | `plan_2026_12_06_allow_local_client_exposure.md` |
 | `badc482b` #65168 | Add monthly spend reads for custom model providers | pending | `update/plan_2026_12_03_ec746e0366.md` |
@@ -283,4 +283,4 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `c3bef1e9` #65406 | Support `--oss` with the shared background server | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | pending | `update/plan_2026_12_03_ec746e0366.md` |
 
-**本节计数**：complete 15、pending 24（合计 39 条登记项）。
+**本节计数**：complete 16、pending 23（合计 39 条登记项）。

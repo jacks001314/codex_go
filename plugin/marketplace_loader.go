@@ -61,10 +61,21 @@ type pluginManifestFile struct {
 	// OnboardingSkill is the declared relative skill path
 	// (`extensions["com.openai"].onboardingSkill`, Rust #46544).
 	OnboardingSkill string `json:"onboardingSkill"`
-	ManifestPath    string `json:"-"`
-	SkillsPath      string `json:"-"`
-	MCPServersPath  string `json:"-"`
-	AgentPlugin     bool   `json:"-"`
+	// Hooks is the manifest's declared hook bundle (Rust #65316
+	// PluginManifestPaths.hooks): either relative JSON paths or inline hook
+	// files. parsePluginManifestHooks turns it into hookPaths/inlineHooks and
+	// clears the raw value, so it never reaches consumers.
+	Hooks          json.RawMessage `json:"hooks"`
+	ManifestPath   string          `json:"-"`
+	SkillsPath     string          `json:"-"`
+	MCPServersPath string          `json:"-"`
+	AgentPlugin    bool            `json:"-"`
+	hookPaths      []string
+	inlineHooks    []json.RawMessage
+	// hooksDeclared records that the manifest carried a `hooks` field, even an
+	// empty one, so the conventional bundle never overrides an explicit
+	// declaration (Rust #65316).
+	hooksDeclared bool
 }
 
 func loadMarketplacePlugins(marketplaces []Marketplace, cache *manifestCache) ([]PluginDetail, []MarketplaceLoadErrorInfo) {

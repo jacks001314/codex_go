@@ -388,7 +388,7 @@ func (s *HookDiscoveryService) appendPluginHooks(entry *HookListEntry) {
 				fingerprints[pluginRoot] = fingerprint
 			}
 		}
-		appendHooksJSONWithMessagePrefix(entry, &hookDiscoverySource{
+		discoveredSource := &hookDiscoverySource{
 			Path:                sourcePath,
 			KeySource:           pluginID + ":" + filepath.ToSlash(relativePath),
 			Source:              HookSourcePlugin,
@@ -405,7 +405,18 @@ func (s *HookDiscoveryService) appendPluginHooks(entry *HookListEntry) {
 				"PLUGIN_DATA":        pluginDataRoot,
 				"CLAUDE_PLUGIN_DATA": pluginDataRoot,
 			},
-		}, "plugin hooks config")
+		}
+		// Rust #65316: a manifest may inline its hook documents instead of
+		// pointing at files, so each inline bundle is parsed like its own file
+		// while keeping the plugin's fingerprint and environment.
+		if len(source.InlineHooks) > 0 {
+			for index, inline := range source.InlineHooks {
+				discoveredSource.KeySource = fmt.Sprintf("%s:%s#%d", pluginID, filepath.ToSlash(relativePath), index)
+				appendHooksJSONData(entry, discoveredSource, inline, "plugin hooks config")
+			}
+			continue
+		}
+		appendHooksJSONWithMessagePrefix(entry, discoveredSource, "plugin hooks config")
 	}
 }
 
@@ -532,6 +543,16 @@ func appendHooksJSONWithMessagePrefix(entry *HookListEntry, source *hookDiscover
 	data, err := os.ReadFile(source.Path)
 	if err != nil {
 		entry.Warnings = append(entry.Warnings, fmt.Sprintf("failed to read %s %s: %v", label, source.Path, err))
+		return
+	}
+	appendHooksJSONData(entry, source, data, label)
+}
+
+// appendHooksJSONData adds one hooks.json shaped document. It is shared by
+// file-backed sources and the inline bundles a plugin manifest declares
+// (Rust #65316 PluginManifestHooks::Inline).
+func appendHooksJSONData(entry *HookListEntry, source *hookDiscoverySource, data []byte, label string) {
+	if entry == nil || source == nil {
 		return
 	}
 	var file hooksJSONFileWire

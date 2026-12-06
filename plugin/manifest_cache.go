@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"sync"
 
 	"codex_go/utils"
@@ -124,6 +125,14 @@ func clonePluginManifestFile(manifest pluginManifestFile) pluginManifestFile {
 	clone.Apps = cloneAppSummaries(manifest.Apps)
 	clone.AppTemplates = cloneAppTemplateSummaries(manifest.AppTemplates)
 	clone.AppTemplatesSnake = cloneAppTemplateSummaries(manifest.AppTemplatesSnake)
+	clone.Hooks = append(json.RawMessage(nil), manifest.Hooks...)
+	clone.hookPaths = append([]string(nil), manifest.hookPaths...)
+	if len(manifest.inlineHooks) > 0 {
+		clone.inlineHooks = make([]json.RawMessage, 0, len(manifest.inlineHooks))
+		for _, raw := range manifest.inlineHooks {
+			clone.inlineHooks = append(clone.inlineHooks, append(json.RawMessage(nil), raw...))
+		}
+	}
 	if manifest.Interface != nil {
 		interfaceClone := *manifest.Interface
 		clone.Interface = &interfaceClone

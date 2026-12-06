@@ -2908,10 +2908,10 @@
       "order": 321,
       "sha": "f85a6e05eb566baf74cddc8927a79ba0ee789804",
       "subject": "Support explicitly declared hooks in Agent Plugins (#65316)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
+      "status": "documented_complete",
+      "rawStatus": "done (2026-12-06): plugin manifests can declare their hook bundle. parsePluginManifestHooks treats the field as Rust's untagged PluginManifestHooks - a list of relative paths or a list of inline hook files - and rejects mixed, empty or non-array declarations; an explicit empty list declares no hooks instead of falling back. EnabledHookSources emits one source per declared path (rooted or escaping paths dropped, conventional hooks/hooks.json only when nothing is declared) or one source carrying InlineHooks, and hook discovery parses each inline bundle like a file with a plugin.json#<index> key while keeping the plugin fingerprint and env. Tests: manifest_hooks_like_rust_test.go and plugin_inline_hooks_like_rust_test.go, both mutation-checked.",
       "goTarget": "`plugin`, `appserver`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "source": "plan_2026_12_06_plugin_manifest_hooks.md"
     },
     {
       "order": 322,
