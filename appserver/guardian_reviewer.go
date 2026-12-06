@@ -1753,10 +1753,14 @@ reviewAttempt:
 	if r.transcriptFormat != nil {
 		transcriptFormat = r.transcriptFormat(threadID)
 	}
+	// The fixed view's retention observations belong to this attempt's accepted
+	// request; Rust #65313 reports whatever the prepared input lost.
+	var fixedTranscriptTruncations []state.TranscriptTruncationObservation
 	if r.transcriptSelection != nil || transcriptSnapshot != nil {
 		selection := r.transcriptSelectionForSnapshot(threadID, transcriptSnapshot, guardianTranscriptBudgetingFixed)
 		transcriptEntries = selection.Entries
 		transcriptOmissionNote = selection.OmissionNote
+		fixedTranscriptTruncations = selection.Truncations
 		transcript = state.RenderGuardianTranscript(transcriptEntries, transcriptFormat)
 	} else if r.transcript != nil {
 		transcript = r.transcript(threadID)
@@ -1866,6 +1870,9 @@ reviewAttempt:
 	var prompt string
 	var promptParts []state.GuardianPromptPart
 	var promptCosts []state.GuardianPromptSectionCost
+	// promptTruncations carries the reductions of the composition currently in
+	// prompt, so the accepted request reports the evidence it lost.
+	promptTruncations := &guardianReviewTruncations{}
 	historyTokens := int64(0)
 	if session != nil {
 		historyTokens = session.lastUsageTokens()
@@ -1880,6 +1887,7 @@ reviewAttempt:
 			if r.transcriptSelection != nil || transcriptSnapshot != nil {
 				selection := r.transcriptSelectionForSnapshot(threadID, transcriptSnapshot, guardianTranscriptBudgetingElastic)
 				entries = selection.Entries
+				promptTruncations.recordTranscript(selection.Truncations)
 				if omittedCallID != "" {
 					entries = r.transcriptWithoutProposedCall(threadID, entries, omittedCallID)
 				}
@@ -1900,7 +1908,8 @@ reviewAttempt:
 				return fmt.Errorf("guardian sync elastic budgeting is enabled without a section policy")
 			}
 			var buildErr error
-			promptParts, promptCosts, buildErr = state.BuildGuardianElasticPromptPartsWithSectionCosts(
+			var elasticTruncations []state.GuardianElasticTruncation
+			promptParts, promptCosts, elasticTruncations, buildErr = state.BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
 				action,
 				entries,
 				options,
@@ -1911,6 +1920,9 @@ reviewAttempt:
 				},
 				state.GuardianBudgetOmissionNotice,
 			)
+			if buildErr == nil {
+				promptTruncations.recordElastic(elasticTruncations)
+			}
 			return buildErr
 		}
 		if entries != nil || nativeToolCall {
@@ -1973,6 +1985,12 @@ reviewAttempt:
 	outputSchema := guardianAssessmentOutputSchema()
 	elasticMaxTokens = budgetLimit
 	composeRequest := func() (string, []any, error) {
+		// A rebuilt request replaces the previous composition, so only the
+		// reductions of the accepted build are reported.
+		promptTruncations.reset()
+		if contextBudgeting != codexctx.GuardianContextBudgetingElastic {
+			promptTruncations.recordTranscript(fixedTranscriptTruncations)
+		}
 		if buildErr := buildPrompt(); buildErr != nil {
 			return "", nil, buildErr
 		}
@@ -2150,6 +2168,7 @@ reviewAttempt:
 			previousLedger, previousImages := admittedLedger, admittedImages
 			previousPrompt, previousParts, previousCosts := prompt, promptParts, promptCosts
 			previousItems := append([]any(nil), inputItems...)
+			previousTruncations := promptTruncations.snapshot()
 			candidatePrompt, candidateItems, candidateErr := composeRequest()
 			if candidateErr == nil && guardianCompleteRequestTokens(candidatePrompt, candidateItems, outputSchema, historyTokens) <= budgetLimit && len(admittedImages) >= len(previousImages) {
 				prompt, inputItems = candidatePrompt, candidateItems
@@ -2158,10 +2177,14 @@ reviewAttempt:
 				prompt, promptParts, promptCosts = previousPrompt, previousParts, previousCosts
 				inputItems = previousItems
 				admittedLedger, admittedImages = previousLedger, previousImages
+				promptTruncations.restore(previousTruncations)
 			}
 		}
 	}
 	r.emitGuardianContextMetrics(promptCosts, prompt, plan.Instructions, inputItems)
+	// Rust #65313 reports the reductions of the accepted input next to its
+	// section costs, tagged by the component that lost evidence.
+	r.emitGuardianReviewTruncationMetrics(promptTruncations)
 	reviewRequest := &model.AgentRequest{
 		Prompt:          prompt,
 		Instructions:    "",

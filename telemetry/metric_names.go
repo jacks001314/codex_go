@@ -78,6 +78,13 @@ const (
 	GuardianReviewRetryWaitMetric               = "codex.guardian.review.retry_wait_ms"
 	GuardianReviewRetryMetric                   = "codex.guardian.review.retry"
 	GuardianReviewRouteMetric                   = "codex.guardian.review.route"
+	// GuardianReviewTruncationMetric counts one accepted Guardian review input
+	// per component and disposition (omitted or truncated), while
+	// GuardianReviewTruncationBytesMetric reports that input's original,
+	// retained and omitted byte totals (Rust #65313,
+	// core/src/guardian/input_budget.rs::finalize).
+	GuardianReviewTruncationMetric      = "codex.guardian.review.truncation"
+	GuardianReviewTruncationBytesMetric = "codex.guardian.review.truncation.bytes"
 	// GuardianV2FastDecisionMetric counts Guardian v2 decisions that skipped the
 	// synchronous review, tagged by decision and reason (Rust #41666's
 	// `codex.guardian_v2.fast_decision`).

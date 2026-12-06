@@ -20,17 +20,35 @@ func BuildGuardianElasticPromptPartsWithSectionCosts(
 	budget GuardianElasticRequestBudget,
 	omissionNotice string,
 ) ([]GuardianPromptPart, []GuardianPromptSectionCost, error) {
+	parts, costs, _, err := BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
+		action, transcript, options, config, budget, omissionNotice,
+	)
+	return parts, costs, err
+}
+
+// BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations is the same
+// admission as BuildGuardianElasticPromptPartsWithSectionCosts and also returns
+// the reductions the accepted composition went through, so a caller can report
+// the evidence it lost (Rust #65313).
+func BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
+	action Action,
+	transcript []GuardianTranscriptEntry,
+	options BuildPromptOptions,
+	config GuardianElasticBudgetConfig,
+	budget GuardianElasticRequestBudget,
+	omissionNotice string,
+) ([]GuardianPromptPart, []GuardianPromptSectionCost, []GuardianElasticTruncation, error) {
 	if err := action.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sections, err := composeGuardianElasticPromptSections(action, transcript, options, config)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	contextValue := GuardianElasticContext{Sections: sections}
 	prepared, err := PrepareGuardianElasticEntries(contextValue, config)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	admitted, err := EnforceGuardianElasticBudgetWithDedup(
 		prepared,
@@ -42,10 +60,14 @@ func BuildGuardianElasticPromptPartsWithSectionCosts(
 		},
 	)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	admitGuardianElasticEnclosingCall(&admitted, action, options, config, budget)
-	return renderGuardianElasticPromptParts(admitted)
+	parts, costs, err := renderGuardianElasticPromptParts(admitted)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return parts, costs, admitted.Truncations, nil
 }
 
 func composeGuardianElasticPromptSections(

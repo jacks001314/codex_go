@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
+	"sort"
 	"strings"
 	"time"
 
@@ -233,6 +235,154 @@ func (r *modelGuardianReviewer) emitGuardianContextMetrics(
 			"token_bucket": telemetry.GuardianRequestTokenBucket(totalTokens),
 		},
 	)
+}
+
+// guardianReviewTruncationKey identifies one aggregation bucket of an accepted
+// Guardian review input: the evidence component and how much of it survived.
+type guardianReviewTruncationKey struct {
+	component   string
+	disposition string
+}
+
+// guardianReviewTruncations aggregates the reductions one accepted Guardian
+// review input went through. Rust #65313 keeps one count per component and
+// disposition for the accepted input, with byte totals across all reduction
+// stages (core/src/guardian/input_budget.rs::finalize).
+type guardianReviewTruncations struct {
+	totals map[guardianReviewTruncationKey][2]int
+}
+
+// record accumulates one observation. A reduction that retained every byte is
+// not a truncation, and an observation that retained nothing is an omission, so
+// the two dispositions stay separate buckets.
+func (t *guardianReviewTruncations) record(component string, originalBytes, retainedBytes int) {
+	if t == nil || originalBytes <= retainedBytes {
+		return
+	}
+	disposition := "truncated"
+	if retainedBytes == 0 {
+		disposition = "omitted"
+	}
+	key := guardianReviewTruncationKey{component: component, disposition: disposition}
+	totals := t.totals[key]
+	totals[0] = guardianSaturatingBytes(totals[0], originalBytes)
+	totals[1] = guardianSaturatingBytes(totals[1], retainedBytes)
+	if t.totals == nil {
+		t.totals = make(map[guardianReviewTruncationKey][2]int)
+	}
+	t.totals[key] = totals
+}
+
+// recordTranscript accumulates the profile's transcript retention observations.
+func (t *guardianReviewTruncations) recordTranscript(observations []state.TranscriptTruncationObservation) {
+	for _, observation := range observations {
+		t.record(observation.Component, observation.OriginalBytes, observation.RetainedBytes)
+	}
+}
+
+// recordElastic accumulates the elastic allocation's shortening and omission
+// observations.
+func (t *guardianReviewTruncations) recordElastic(observations []state.GuardianElasticTruncation) {
+	for _, observation := range observations {
+		t.record(observation.Component, observation.OriginalBytes, observation.RetainedBytes)
+	}
+}
+
+// reset drops the totals so a rebuilt request does not inherit the reductions
+// of the composition it replaced.
+func (t *guardianReviewTruncations) reset() {
+	if t == nil {
+		return
+	}
+	t.totals = nil
+}
+
+// snapshot copies the totals so an attempt that is discarded can restore the
+// composition it replaced.
+func (t *guardianReviewTruncations) snapshot() map[guardianReviewTruncationKey][2]int {
+	if t == nil || len(t.totals) == 0 {
+		return nil
+	}
+	copied := make(map[guardianReviewTruncationKey][2]int, len(t.totals))
+	for key, totals := range t.totals {
+		copied[key] = totals
+	}
+	return copied
+}
+
+// restore replaces the totals with a snapshot.
+func (t *guardianReviewTruncations) restore(totals map[guardianReviewTruncationKey][2]int) {
+	if t == nil {
+		return
+	}
+	t.totals = totals
+}
+
+// empty reports whether the accepted input lost no evidence.
+func (t *guardianReviewTruncations) empty() bool {
+	return t == nil || len(t.totals) == 0
+}
+
+// guardianSaturatingBytes adds two non-negative byte totals, saturating instead
+// of overflowing (Rust's usize::saturating_add).
+func guardianSaturatingBytes(current, add int) int {
+	if add <= 0 {
+		return current
+	}
+	if current > math.MaxInt-add {
+		return math.MaxInt
+	}
+	return current + add
+}
+
+// emitGuardianReviewTruncationMetrics reports the accepted input's reductions:
+// one counter per component and disposition, then the original, retained and
+// omitted byte totals under the shared section-cost bucket family. Rust walks a
+// BTreeMap, so the records come out in ascending component and disposition
+// order.
+func (r *modelGuardianReviewer) emitGuardianReviewTruncationMetrics(truncations *guardianReviewTruncations) {
+	if r == nil || r.metrics == nil || truncations.empty() {
+		return
+	}
+	keys := make([]guardianReviewTruncationKey, 0, len(truncations.totals))
+	for key := range truncations.totals {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].component != keys[j].component {
+			return keys[i].component < keys[j].component
+		}
+		return keys[i].disposition < keys[j].disposition
+	})
+	for _, key := range keys {
+		totals := truncations.totals[key]
+		tags := map[string]string{"component": key.component, "disposition": key.disposition}
+		r.metrics.Counter(telemetry.GuardianReviewTruncationMetric, 1, tags)
+		originalBytes, retainedBytes := totals[0], totals[1]
+		for _, sample := range []guardianTruncationByteSample{
+			{measurement: "original", bytes: originalBytes},
+			{measurement: "retained", bytes: retainedBytes},
+			{measurement: "omitted", bytes: originalBytes - retainedBytes},
+		} {
+			measurementTags := map[string]string{
+				"component":   key.component,
+				"disposition": key.disposition,
+				"measurement": sample.measurement,
+			}
+			r.metrics.HistogramWithBounds(
+				telemetry.GuardianReviewTruncationBytesMetric,
+				sample.bytes,
+				telemetry.GuardianContextSectionCostBoundaries,
+				measurementTags,
+			)
+		}
+	}
+}
+
+// guardianTruncationByteSample is one measurement of a truncation bucket.
+type guardianTruncationByteSample struct {
+	measurement string
+	bytes       int
 }
 
 // guardianContextRequestTokenEstimate conservatively mirrors the Rust sync

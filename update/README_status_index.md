@@ -68,6 +68,7 @@
 | `plan_2026_12_06_allow_local_client_exposure.md` | 2026-12-06 #65353：`configRequirements/read` 的 `allowLocal` 客户端解码（省略≠false）、`debug config` 显式行；服务端投影与 app-server / `codex exec` 强制沿用 #65609 |
 | `plan_2026_12_06_wsl_clipboard_image_paste.md` | 2026-12-06 #65362：WSL 图片粘贴经 Windows 剪贴板回退——三个 shell 名的可信解析、`Get-Clipboard -Format Image` 落 PNG、`wslpath`/mountinfo 双路映射、回退错误类别门控；GOOS=linux 构建/vet 覆盖平台接线 |
 | `plan_2026_12_06_plugin_manifest_hooks.md` | 2026-12-06 #65316：插件清单 `hooks`（路径或内联）解析、多源与内联投递、根外路径拒绝、显式空数组不回退约定路径；含反向验证结论 |
+| `plan_2026_12_06_guardian_review_truncation.md` | 2026-12-06 #65313：Guardian 同步评审汇总已算出的截断观测并发射 `codex.guardian.review.truncation{,.bytes}`（component/disposition + original/retained/omitted），弹性分配导出截断；含反向验证与残余（图片丢弃、历史缩短仍无观测） |
 | `plan_2026_11_08_partial_closeout.md` | 2026-11-08 partial 收口改动集（**文件中计数已过期**，见第 4 节） |
 | `partial_contract_verdicts_2026_11_08.json` | 逐条 partial 的判定与红行原文（`source` 计数已于 2026-11-08 同步到 136 / 2；判定与红行仍是写作当天原文） |
 | `partial_contract_mutation_evidence_2026_11_08.json` | 变异证据：把实现改回旧行为后的红行（同上，`source` 已同步） |

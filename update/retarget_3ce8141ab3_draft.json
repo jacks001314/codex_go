@@ -2890,10 +2890,10 @@
       "order": 319,
       "sha": "55c21d760bc85e60726822af8be1303d55dabf37",
       "subject": "Record input truncation in Guardian review reports (#65313)",
-      "status": "documented_pending",
+      "status": "documented_complete",
       "rawStatus": "pending",
       "goTarget": "`guardiancontext`, `appserver`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "source": "plan_2026_12_06_guardian_review_truncation.md"
     },
     {
       "order": 320,
