@@ -2457,6 +2457,14 @@ reviewAttempt:
 		if errors.Is(err, context.Canceled) || errors.Is(reviewCtx.Err(), context.Canceled) {
 			return finishAborted()
 		}
+		if session != nil && guardianReviewClassifiedNonRetryableError(err) {
+			// Rust #65328: the attached reviewer keeps the reviewer session it
+			// already populated unless the provider classified the failure as
+			// non-retryable. A retryable failure that used up the attempt budget
+			// still leaves reusable context, so the next review continues the same
+			// reviewer thread instead of replaying everything it had gathered.
+			session.discardReviewHistory()
+		}
 		rationale := guardianReviewFailureRationale(err.Error())
 		message := guardianReviewFailureMessage(err.Error())
 		failedClosed, _ := store.FailClosed(event.ID, rationale)
@@ -4734,6 +4742,19 @@ func guardianReviewRetryableError(err error) bool {
 			(apiErr.Status >= 500 && apiErr.Status <= 599)
 	}
 	return false
+}
+
+// guardianReviewClassifiedNonRetryableError reports a provider failure the
+// retry policy rejected. An unclassified error carries no retry decision, so it
+// keeps the reviewer session: a failed review that admitted its transcript still
+// reports prior review context on the next attempt (#54264). Rust's attached
+// review only forces the discard for an outcome it can classify.
+func guardianReviewClassifiedNonRetryableError(err error) bool {
+	var apiErr *codexapi.APIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	return !guardianReviewRetryableError(err)
 }
 
 // waitGuardianReviewRetry waits for the service backoff while honouring the

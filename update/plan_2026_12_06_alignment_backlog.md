@@ -2,13 +2,15 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**152 complete / 18 pending / 1 partial / 57 not-applicable / 2 equivalent**
+> 账本口径：**153 complete / 17 pending / 1 partial / 57 not-applicable / 2 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
 > `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴、`#65316` 清单显式 hooks、`#65313` 评审输入截断上报、
-> `#65312` 评审用量按 attempt 增量、`#65325` 根 handoff 复核改判 equivalent、`#65276` 失败报告关联 review/response ID）：
-> 账本 152 complete / 19 pending），
-> 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐）。
+> `#65312` 评审用量按 attempt 增量、`#65325` 根 handoff 复核改判 equivalent、`#65276` 失败报告关联 review/response ID、
+> `#65262` 判 not-applicable、`#65328` 重试间保留挂接 reviewer 会话）：账本 153 complete / 17 pending），
+> 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐），
+> 以及 `retarget_3ce8141ab3_draft.json` 的 1 条 `resolved_locally`（计入上面的 complete）。
+> 计数口径与 JSON 的关系：complete = documented_complete + resolved_locally，其余逐个状态对齐。
 
 ## 1. 已登记待办（原始 38 条，按域分组；批次 0 复核后 4 条已移出，见第 6 节）
 
@@ -31,7 +33,7 @@
 | ~~`55c21d76` #65313~~ | 评审报告记录输入截断 —— **已落地**（`telemetry/metric_names.go`、`appserver/guardian_review_metrics.go`、`appserver/guardian_reviewer.go`、`state/guardian_elastic_prompt.go`），见 `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | 大体积 fresh review 后复用 v2 异步历史 |
 | ~~`ea5f6b30` #65325~~ | Guardian 上下文识别宿主选定的 MCP handoff —— **复核为 equivalent**（`appserver/guardian_root_handoff.go`、`guardian_root_context.go`），本轮补 namespace 门控，见 `plan_2026_12_07_guardian_root_handoff.md` |
-| `55929580` #65328 | 重试间保留已挂接的 reviewer 会话 |
+| ~~`55929580` #65328~~ | 重试间保留已挂接的 reviewer 会话 —— **已落地**（`appserver/guardian_reviewer.go` 的 `guardianReviewClassifiedNonRetryableError` + `discardReviewHistory`），见 `plan_2026_12_07_guardian_retry_session.md` |
 | `d3743691` #65351 | 超大 inbox post 以截断证据投递 |
 | `411e0f62` #65352 | 按序列化 JSON 体积裁剪证据 |
 
@@ -206,7 +208,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `55c21d76` #65313 | 评审报告记输入截断 | **已落地（2026-12-06 补做）** | 聚合已算出的截断观测并发射 `codex.guardian.review.truncation{,.bytes}`，见 `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | v2 异步历史复用 | 仍缺 | 无对应符号 |
 | `ea5f6b30` #65325 | MCP handoff 识别 | **equivalent（2026-12-07 复核）** | 直接/嵌套 handoff 扫描、worker 祖先匹配、3 条窗口选择均已存在；本轮补 Rust 的 namespace 门控 |
-| `55929580` #65328 | reviewer 会话跨重试保留 | 相邻待复核 | `guardian_retry_like_rust_test.go` 覆盖 #53797/#53987，非本条语义 |
+| `55929580` #65328 | reviewer 会话跨重试保留 | **已落地（2026-12-07）** | 可重试失败（含预算耗尽）保留会话，带分类的不可重试失败丢弃；未分类失败按 #54264 保留，见 `plan_2026_12_07_guardian_retry_session.md` |
 | `f85a6e05` #65316 | 插件清单显式 hooks | **已落地（2026-12-06 补做）** | 清单 `hooks` 解析 + 多源/内联投递，`plugin/manifest.go`、`appserver/hooks_discovery.go` |
 | `76705784` #65330 | 归档校验写入安装遥测 | 相邻待复核 | `plugin/archive_verification.go`（#63487/#63489）无安装遥测上报 |
 | `40f961b0` #65353 | 托管本地策略暴露 | **已落地（2026-12-06 补做）** | 服务端已投影 `allowLocal`；本轮补客户端解码与诊断，`config/api.go`、`tui/debug_config.go` |
@@ -259,7 +261,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `55c21d76` #65313 | Record input truncation in Guardian review reports | complete | `plan_2026_12_06_guardian_review_truncation.md` |
 | `1bca83f8` #65318 | Reuse Guardian v2 async history after large fresh reviews | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `ea5f6b30` #65325 | Recognize host-selected MCP handoffs in Guardian context | equivalent | `plan_2026_12_07_guardian_root_handoff.md` |
-| `55929580` #65328 | Preserve attached Guardian reviewer sessions across retries | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `55929580` #65328 | Preserve attached Guardian reviewer sessions across retries | complete | `plan_2026_12_07_guardian_retry_session.md` |
 | `d3743691` #65351 | Deliver oversized Guardian inbox posts as truncated evidence | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `411e0f62` #65352 | Trim Guardian evidence by serialized JSON size | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `7fbe0a80` #65162 | Fix TUI Ctrl+C and Ctrl+D on non-ASCII keyboard layouts | complete | `update/plan_2026_12_03_ec746e0366.md` |

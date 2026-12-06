@@ -6,9 +6,9 @@
     "generatedFor": "3ce8141ab3590a1afb0e5845e2e1e90647f36910",
     "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
     "windowCommits": 500,
-    "documentedComplete": 151,
+    "documentedComplete": 152,
     "documentedNotApplicable": 57,
-    "documentedPending": 18,
+    "documentedPending": 17,
     "documentedPartial": 1,
     "documentedOther": 0,
     "mentionedOnly": 209,
@@ -2971,10 +2971,10 @@
       "order": 328,
       "sha": "5592958044d829c8deffd6ec42ac5288a06604eb",
       "subject": "Preserve attached Guardian reviewer sessions across retries (#65328)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`appserver` guardian",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_complete",
+      "rawStatus": "complete",
+      "goTarget": "`appserver/guardian_reviewer.go`",
+      "source": "plan_2026_12_07_guardian_retry_session.md"
     },
     {
       "order": 329,
