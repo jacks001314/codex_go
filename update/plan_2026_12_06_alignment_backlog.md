@@ -2,13 +2,14 @@
 
 > 权威依据：`update/retarget_3ce8141ab3_draft.json`（pin `3ce8141ab3`，窗口 500 提交）
 > 与 `parity/contracts/manifest.json`。本文件只做汇总与排序，逐条判定仍在各自的 `plan_*.md`。
-> 账本口径：**153 complete / 15 pending / 1 partial / 59 not-applicable / 2 equivalent**
+> 账本口径：**153 complete / 14 pending / 1 partial / 60 not-applicable / 2 equivalent**
 > （2026-12-06 批次 0 复核后：`#65173`/`#65162`/`#65351`/`#65352`/`#65367` 实际已落地，由 pending 改判 complete；
 > 其后逐条落地（`#65216` 对话区最大宽度、`#65156` 浏览页脚交互判定、`#65364` Cloud 首屏历史并发、
 > `#65353` 客户端读到 `allowLocal`、`#65362` WSL 图片粘贴、`#65316` 清单显式 hooks、`#65313` 评审输入截断上报、
 > `#65312` 评审用量按 attempt 增量、`#65325` 根 handoff 复核改判 equivalent、`#65276` 失败报告关联 review/response ID、
-> `#65262` 判 not-applicable、`#65328` 重试间保留挂接 reviewer 会话、`#65244`/`#65318` 判 not-applicable（无异步评分器））：
-> 账本 153 complete / 15 pending），
+> `#65262` 判 not-applicable、`#65328` 重试间保留挂接 reviewer 会话、`#65244`/`#65318` 判 not-applicable（无异步评分器）、
+> `#65340` 判 not-applicable（纯状态搬迁））：
+> 账本 153 complete / 14 pending），
 > 另 **209 mentioned-only + 61 undocumented**（未判定，不算缺口也不算已对齐），
 > 以及 `retarget_3ce8141ab3_draft.json` 的 1 条 `resolved_locally`（计入上面的 complete）。
 > 计数口径与 JSON 的关系：complete = documented_complete + resolved_locally，其余逐个状态对齐。
@@ -43,14 +44,14 @@
 | 提交 | 缺口 |
 | --- | --- |
 | `7fbe0a80` #65162 | 非 ASCII 键盘布局下的 Ctrl+C / Ctrl+D |
-| `0d17a472` #65176 | 键位支持 Unicode 字符 |
+| ~~`0d17a472` #65176~~ | 键位支持 Unicode 字符 —— **已落地**（账本 complete） |
 | ~~`18059127` #65216~~ | 对话区可配置最大宽度 —— **已落地**（`tui/tea/conversation_width.go`、`app/tui_conversation_width.go`），见 `plan_2026_12_06_conversation_width.md` |
 | ~~`e6a78622` #65362~~ | WSL 终端剪贴板图片粘贴 —— **已落地**（`tui/tea/clipboard_image_wsl*.go`），见 `plan_2026_12_06_wsl_clipboard_image_paste.md` |
-| `779a54fd` #65367 | Windows TUI 开启 bracketed paste |
-| `5fa0bf09` #65368 | opt-in 列表过滤器支持 Vim 编辑 |
-| `2b282f5c` #65340 | `BackendThreads` 收敛保留的会话状态 |
-| `c4c02a3b` #65410 | runtime override 按 backend 隔离 |
-| `9f33c83c` #65156 | 复用 overlay 交互判定（上游为行为等价重构，Go 无重复判定，宜判 equivalant/not-applicable） |
+| ~~`779a54fd` #65367~~ | Windows TUI 开启 bracketed paste —— **已落地**（bubbletea v2 默认开 paste） |
+| ~~`5fa0bf09` #65368~~ | opt-in 列表过滤器支持 Vim 编辑 —— **已落地**（账本 complete） |
+| ~~`2b282f5c` #65340~~ | `BackendThreads` 收敛保留的会话状态 —— **判 not-applicable**（纯状态搬迁，见 `plan_2026_12_07_backend_threads_container.md`） |
+| ~~`c4c02a3b` #65410~~ | runtime override 按 backend 隔离 —— **已落地**（账本 complete） |
+| ~~`9f33c83c` #65156~~ | 复用 overlay 交互判定 —— **已判定**（上游为行为等价重构，Go 无重复判定） |
 
 ### 1.4 Cloud / 多后端 / 线程（5）
 
@@ -59,7 +60,7 @@
 | `a3bca8a1` #65190 | 跨 TUI backend 校验线程身份 |
 | `53052950` #65364 | 切换线程时并发加载 Cloud 历史 |
 | `7f7a1aa1` #65186 | Cloud 语音信令与 realtime 诊断保护 |
-| `0e9c6552` #65311 | Computer Use 清理通知限定在 turn 元数据 |
+| ~~`0e9c6552` #65311~~ | Computer Use 清理通知限定在 turn 元数据 —— **已落地**（账本 complete） |
 | `ac2a31a7` #65241 | 线程启动时预取 Git attribution 策略 |
 
 ### 1.5 插件 / 工具 / 策略（3）
@@ -67,7 +68,7 @@
 | 提交 | 缺口 |
 | --- | --- |
 | ~~`f85a6e05` #65316~~ | Agent Plugins 支持显式声明的 hooks —— **已落地**（`plugin/manifest.go`、`plugin/api.go`、`appserver/hooks_discovery.go`），见 `plan_2026_12_06_plugin_manifest_hooks.md` |
-| `76705784` #65330 | 远端插件归档校验写入安装遥测 |
+| ~~`76705784` #65330~~ | 远端插件归档校验写入安装遥测 —— **已落地**（账本 complete） |
 | ~~`40f961b0` #65353~~ | 向客户端暴露托管的本地 Codex 策略 —— **已落地**（`config/api.go` 的 `UnmarshalJSON`、`tui/debug_config.go`），见 `plan_2026_12_06_allow_local_client_exposure.md` |
 
 ### 1.6 模型 provider / 计费（5）
@@ -132,7 +133,7 @@ OAuth 认证 9、app-server 协议 6。**这些「未被文档判定」，既不
 
 ### 批次 2：TUI 状态与多后端
 
-`2b282f5c` #65340 → `c4c02a3b` #65410 → `a3bca8a1` #65190 → `53052950` #65364 → `ac2a31a7` #65241。
+`a3bca8a1` #65190 → `53052950` #65364 → `ac2a31a7` #65241（`#65340`/`#65410` 已出队）。
 
 验收：涉及 backend 隔离的条目要覆盖「切换/重连不污染另一 backend」的双 backend 用例。
 
@@ -192,7 +193,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `779a54fd` #65367 | Windows bracketed paste | **已落地（运行时等价）** | bubbletea v2 默认开 paste（仅有 `DisableBracketedPasteMode`），`tty_windows.go` 设 `ENABLE_VIRTUAL_TERMINAL_INPUT` 与输出 VT 处理 |
 | `e6a78622` #65362 | WSL 图片粘贴 | **已落地（2026-12-06 补做）** | `tui/tea/clipboard_image_wsl.go`（映射/顺序）、`clipboard_image_wsl_linux.go`（接线） |
 | `5fa0bf09` #65368 | 列表过滤器 Vim 编辑 | 相邻待复核 | `tui/bottom_pane/textarea/vim.go` 存在，过滤器未接入 |
-| `2b282f5c` #65340 | `BackendThreads` 收敛 | 仍缺 | 无 `BackendThreads` 类型 |
+| `2b282f5c` #65340 | `BackendThreads` 收敛 | **N/A（2026-12-07 判定）** | 纯状态搬迁无行为增量；Go 无每线程 live 通道，路径改写无宿主 |
 | `c4c02a3b` #65410 | override 按 backend 隔离 | 仍缺 | 无对应符号 |
 | `a3bca8a1` #65190 | 跨 backend 线程身份 | 仍缺 | 无校验入口 |
 | `53052950` #65364 | 并发加载 Cloud 历史 | 仍缺 | 无 `PrefetchHistory` |
@@ -271,7 +272,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `e6a78622` #65362 | Fix clipboard image paste in WSL terminals | complete | `plan_2026_12_06_wsl_clipboard_image_paste.md` |
 | `779a54fd` #65367 | Enable bracketed paste in the Windows TUI | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `5fa0bf09` #65368 | Support Vim editing in opt-in TUI list filters | complete | `update/plan_2026_12_03_ec746e0366.md` |
-| `2b282f5c` #65340 | Consolidate retained TUI conversation state in `BackendThreads` | pending | `update/plan_2026_12_03_ec746e0366.md` |
+| `2b282f5c` #65340 | Consolidate retained TUI conversation state in `BackendThreads` | not-applicable | `plan_2026_12_07_backend_threads_container.md` |
 | `c4c02a3b` #65410 | Keep TUI runtime overrides scoped to each backend | complete | `update/plan_2026_12_03_ec746e0366.md` |
 | `9f33c83c` #65156 | Reuse the transcript overlay's interaction check for its browsing footer | complete | `plan_2026_12_06_browsing_footer_interaction.md` |
 | `a3bca8a1` #65190 | Validate thread identity across TUI backends | pending | `update/plan_2026_12_03_ec746e0366.md` |
@@ -292,7 +293,7 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `c3bef1e9` #65406 | Support `--oss` with the shared background server | pending | `update/plan_2026_12_03_ec746e0366.md` |
 | `1df7f6d4` #65262 | Freeze the clock in permission and skill history tests | not-applicable | `plan_2026_12_07_frozen_clock_tests.md` |
 
-**本节计数**：complete 16、pending 23（合计 39 条登记项）。
+**本节计数**：complete 20、pending 14、not-applicable 4、equivalent 1（合计 39 条登记项）。
 
 ## 9. 真值受阻项（2026-12-06 复核）
 
@@ -304,5 +305,5 @@ appliable/N-A），按域推进：TUI → 执行/沙箱 → 插件 → CLI。
 | `7aa5d4ea` #65357 `--config` 弃用 | `utils/cli/src/config_override.rs` 仍是正常文案，无弃用提示 | 「限制到 legacy keys」已由 `config/legacy_override_keys.go`（#65578）实现；差的是弃用提示文案，无可抄依据 |
 | `1759ac24` #65184 Bedrock 继承内置工具能力 | 有 aws-auth / Bedrock 测试套件，但脱敏后找不到能力继承符号 | 需上游源码；`appserver/bedrock.go` 无可对照实现 |
 
-其余 pending 项（OAuth 网关四条、Guardian v2 六条、模型 provider 计费四条、`#65340`/`#65190`/`#65186`/`#65234`/`#65406`/`#65262`）
+其余 pending 项（OAuth 网关四条、Guardian v2 六条、模型 provider 计费四条、`#65190`/`#65186`/`#65234`/`#65406`/`#65262`）
 本轮未逐一复核，仍按 §8 的账本状态排队。

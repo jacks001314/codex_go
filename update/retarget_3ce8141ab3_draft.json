@@ -7,8 +7,8 @@
     "fromExclusive": "3f65e9f13165d85d1b1fbe20ce06c55758f927b9",
     "windowCommits": 500,
     "documentedComplete": 152,
-    "documentedNotApplicable": 59,
-    "documentedPending": 15,
+    "documentedNotApplicable": 60,
+    "documentedPending": 14,
     "documentedPartial": 1,
     "documentedOther": 0,
     "mentionedOnly": 209,
@@ -3007,10 +3007,10 @@
       "order": 332,
       "sha": "2b282f5c01723670b1acb9ae6ef93ca3ac0f3498",
       "subject": "Consolidate retained TUI conversation state in `BackendThreads` (#65340)",
-      "status": "documented_pending",
-      "rawStatus": "pending",
-      "goTarget": "`tui`/`retainedctx`",
-      "source": "update/plan_2026_12_03_ec746e0366.md"
+      "status": "documented_not_applicable",
+      "rawStatus": "N/A (state relocation only; both guarded behaviors predate the commit)",
+      "goTarget": "none: Go has no per-thread live event channel (ThreadEventStore is the bounded replay buffer) and no message-history pagination; see tui/app/thread_event_enqueue_like_rust_test.go",
+      "source": "plan_2026_12_07_backend_threads_container.md"
     },
     {
       "order": 333,
