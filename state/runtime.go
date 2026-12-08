@@ -105,8 +105,19 @@ type StateRuntime struct {
 	// several of them queue on SQLite's own write lock only lengthens the wait a
 	// reader behind them sees, so admission happens before the snapshot is taken.
 	historyWriter chan struct{}
-	metrics       *TaskMetrics
-	closed        bool
+	// turnChangeMu guards the single committed-history subscriber and the
+	// per-thread stop flags a batch that broke continuity sets (Rust #66364
+	// 	hread-store 	urn_sources).
+	turnChangeMu      sync.Mutex
+	turnChangeSend    func(TurnChange)
+	turnChangeStopped map[string]bool
+	// closeHooks release resources owned through this runtime, so a derived cache
+	// never outlives the history database it observes (Rust #66364 ties the cache
+	// to the store it was started with).
+	closeHooksMu sync.Mutex
+	closeHooks   []func() error
+	metrics      *TaskMetrics
+	closed       bool
 	// logsMaintenanceMu guards the background diagnostic-log pruning tasks
 	// (Rust #49425, upstream 8ea2c0e0d4).
 	logsMaintenanceMu   sync.Mutex
@@ -281,6 +292,12 @@ func (r *StateRuntime) Close() error {
 	if r == nil || !r.ownsDBs {
 		return nil
 	}
+	var hookErrs []error
+	for _, hook := range r.takeCloseHooks() {
+		if err := hook(); err != nil {
+			hookErrs = append(hookErrs, err)
+		}
+	}
 	r.threadHistoryMu.Lock()
 	historyDB := r.threadHistoryDB
 	alreadyClosed := r.closed
@@ -307,14 +324,14 @@ func (r *StateRuntime) Close() error {
 	memoriesV2DB := r.memoriesV2DB
 	r.memoriesV2DB = nil
 	r.memoriesV2Mu.Unlock()
-	return errors.Join(
+	return errors.Join(append(hookErrs,
 		closeSQLiteDB(memoriesV2DB),
 		closeSQLiteDB(historyDB),
 		closeSQLiteDB(r.memoriesDB),
 		closeSQLiteDB(r.goalsDB),
 		closeSQLiteDB(r.logsDB),
 		closeSQLiteDB(r.stateDB),
-	)
+	)...)
 }
 
 // acquireHistoryWriter takes the single thread-history write permit. The wait

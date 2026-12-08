@@ -103,7 +103,7 @@ WHERE thread_id = ?`, threadID).Scan(&byteOffset, &ordinal)
 // runtime must use StateRuntime.MaterializeThreadHistory so their write is
 // admitted like every other thread-history writer (Rust #60006(b)).
 func MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
-	return materializeThreadHistory(ctx, db, nil, threadID, rolloutPath, func() (uint64, *uint64, error) {
+	return materializeThreadHistory(ctx, db, nil, nil, threadID, rolloutPath, func() (uint64, *uint64, error) {
 		return initialOrdinal, subagentHistoryStartOrdinal, nil
 	}, nil)
 }
@@ -113,7 +113,7 @@ func MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, 
 func (r *StateRuntime) MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
 	ctx, cancel := r.historyAcquireContext(ctx)
 	defer cancel()
-	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, threadID, rolloutPath, func() (uint64, *uint64, error) {
+	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(threadID, rolloutPath), threadID, rolloutPath, func() (uint64, *uint64, error) {
 		return initialOrdinal, subagentHistoryStartOrdinal, nil
 	}, nil)
 }
@@ -123,7 +123,7 @@ func (r *StateRuntime) MaterializeThreadHistory(ctx context.Context, db *sql.DB,
 // the call returns after one checkpoint read, so a flush with no new durable
 // bytes neither opens the rollout nor reads its metadata (Rust #62085).
 func MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, flushedLen *uint64) error {
-	return materializeThreadHistory(ctx, db, nil, threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
+	return materializeThreadHistory(ctx, db, nil, nil, threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
 }
 
 // MaterializeThreadHistoryDurableSuffix projects one flushed rollout suffix
@@ -131,7 +131,7 @@ func MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, thre
 func (r *StateRuntime) MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, flushedLen *uint64) error {
 	ctx, cancel := r.historyAcquireContext(ctx)
 	defer cancel()
-	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
+	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(threadID, rolloutPath), threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
 }
 
 // threadHistoryOrdinalsFromRollout mirrors Rust's in-materializer metadata read:
@@ -156,7 +156,7 @@ func projectionCoversFlushedLength(checkpoint *ThreadHistoryProjectionState, flu
 	return checkpoint != nil && checkpoint.NextRolloutByteOffset > 0 && flushedLen != nil && *flushedLen == checkpoint.NextRolloutByteOffset
 }
 
-func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), threadID string, rolloutPath string, loadOrdinals func() (uint64, *uint64, error), flushedLen *uint64) error {
+func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, threadID string, rolloutPath string, loadOrdinals func() (uint64, *uint64, error), flushedLen *uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -203,7 +203,7 @@ func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(contex
 	if len(steps) == 0 && startOffset == nextOffset {
 		return nil
 	}
-	return applyThreadHistoryProjection(ctx, db, admit, threadID, rolloutPath, startOffset, nextOffset, initialOrdinal, subagentHistoryStartOrdinal, steps)
+	return applyThreadHistoryProjection(ctx, db, admit, sink, threadID, rolloutPath, startOffset, nextOffset, initialOrdinal, subagentHistoryStartOrdinal, steps)
 }
 
 // ErrThreadHistoryNotFound reports a projection batch whose thread no longer
@@ -241,7 +241,7 @@ func readThreadHistoryProjectionSteps(ctx context.Context, rolloutPath string, s
 	})
 }
 
-func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), threadID string, rolloutPath string, startOffset uint64, nextOffset uint64, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64, steps []rollout.ProjectionStep) (err error) {
+func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, threadID string, rolloutPath string, startOffset uint64, nextOffset uint64, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64, steps []rollout.ProjectionStep) (err error) {
 	if startOffset > maxSQLiteInteger || nextOffset > maxSQLiteInteger || initialOrdinal > maxSQLiteInteger {
 		return errors.New("thread history projection checkpoint exceeds SQLite integer range")
 	}
@@ -310,6 +310,12 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 		return nil
 	}
 	nextOrdinal := committedOrdinal
+	// Rust #66364: only a continuous, gap-free stream of decoded lines can be
+	// published to the turn-metadata subscriber, so track the bytes this batch
+	// verified in order and remember the ordinals that actually changed.
+	verified := sink != nil
+	verifiedEnd := expectedOffset
+	var changed []TurnChangeOrdinal
 	for _, step := range steps {
 		switch step.Kind {
 		case rollout.ProjectionSkippedOrdinalRange:
@@ -320,6 +326,8 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 				return fmt.Errorf("thread history projection for %s has an invalid skipped ordinal range", threadID)
 			}
 			nextOrdinal = step.EndOrdinalExclusive
+			// A skipped line may belong to a later turn.
+			verified = false
 		case rollout.ProjectionLine:
 			if replaying && step.EndByteOffset <= expectedOffset {
 				continue
@@ -328,7 +336,8 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 				return fmt.Errorf("thread history projection for %s expected ordinal %d, got %d", threadID, nextOrdinal, step.Ordinal)
 			}
 			changes := threadHistoryChanges{}
-			if subagentHistoryStartOrdinal == nil || step.Ordinal >= *subagentHistoryStartOrdinal {
+			verifiable := subagentHistoryStartOrdinal == nil || step.Ordinal >= *subagentHistoryStartOrdinal
+			if verifiable {
 				changes, err = projectThreadHistoryLine(step.Line)
 				if err != nil {
 					return err
@@ -336,6 +345,18 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 			}
 			if err := applyThreadHistoryChanges(ctx, conn, threadID, step, changes); err != nil {
 				return err
+			}
+			// Inherited subagent history and a rollback marker describe history this
+			// batch cannot vouch for (Rust `verifiable`).
+			if verifiable && step.Line.ThreadRolledBack != nil {
+				verifiable = false
+			}
+			if verified {
+				verified = verifiable && verifiedEnd == step.StartByteOffset
+			}
+			verifiedEnd = step.EndByteOffset
+			if verified && (len(changes.Turns) > 0 || len(changes.Items) > 0) {
+				changed = append(changed, TurnChangeOrdinal{Ordinal: step.Ordinal, Turns: changes.Turns, Items: changes.Items})
 			}
 			if step.Ordinal == ^uint64(0) {
 				return errors.New("rollout ordinal exceeds integer range")
@@ -355,6 +376,18 @@ ON CONFLICT(thread_id) DO UPDATE SET
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
 		return fmt.Errorf("commit thread history projection: %w", err)
+	}
+	if sink != nil {
+		if !verified || verifiedEnd != nextOffset {
+			sink.stop()
+		} else {
+			sink.publish(TurnChange{
+				Rollout:         threadID,
+				StartByteOffset: expectedOffset,
+				EndByteOffset:   nextOffset,
+				Changes:         changed,
+			})
+		}
 	}
 	return nil
 }

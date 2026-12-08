@@ -93,7 +93,7 @@ func TestThreadHistoryProjectionReplaysCommittedPrefixLikeRust(t *testing.T) {
 	}
 	// The caller read from the beginning while the checkpoint already covered
 	// the first two lines.
-	if err := applyThreadHistoryProjection(context.Background(), db, nil, "thread-1", path, 0, nextOffset, 0, nil, steps); err != nil {
+	if err := applyThreadHistoryProjection(context.Background(), db, nil, nil, "thread-1", path, 0, nextOffset, 0, nil, steps); err != nil {
 		t.Fatalf("replayed projection error = %v", err)
 	}
 	after := requireProjectionState(t, db)
@@ -105,7 +105,7 @@ func TestThreadHistoryProjectionReplaysCommittedPrefixLikeRust(t *testing.T) {
 	}
 
 	// Replaying the whole file again changes nothing.
-	if err := applyThreadHistoryProjection(context.Background(), db, nil, "thread-1", path, 0, nextOffset, 0, nil, steps); err != nil {
+	if err := applyThreadHistoryProjection(context.Background(), db, nil, nil, "thread-1", path, 0, nextOffset, 0, nil, steps); err != nil {
 		t.Fatalf("fully covered projection error = %v", err)
 	}
 	if got := requireProjectionState(t, db); got != after {
@@ -120,7 +120,7 @@ func TestThreadHistoryProjectionRejectsStaleBatchLikeRust(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatalf("remove rollout: %v", err)
 	}
-	err := applyThreadHistoryProjection(context.Background(), db, nil, "thread-1", path, 0, 3, 0, nil, nil)
+	err := applyThreadHistoryProjection(context.Background(), db, nil, nil, "thread-1", path, 0, 3, 0, nil, nil)
 	if !errors.Is(err, ErrThreadHistoryNotFound) {
 		t.Fatalf("stale batch error = %v, want ErrThreadHistoryNotFound", err)
 	}

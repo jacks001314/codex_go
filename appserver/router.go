@@ -39,6 +39,9 @@ type Router struct {
 	spawnGraph agent.Store
 	threads    *ThreadManager
 	state      *state.StateRuntime
+	// turnMetadata stages per-turn facts from committed thread history (Rust
+	// #66364). It is nil until the router is given a state runtime.
+	turnMetadata *TurnMetadataCache
 	// modelIDs is the session alias authority the runtime installs when it owns
 	// a thread store (Rust #65438). Forks created through the lower-level
 	// router copy aliases from it.
@@ -325,7 +328,9 @@ func (r *Router) Close() error {
 	if r == nil {
 		return nil
 	}
-	return r.threadManager().CloseLiveThreads()
+	// Rust #66364 ties the cache to the store it observes, so closing the router
+	// releases the cache database too.
+	return errors.Join(r.threadManager().CloseLiveThreads(), r.turnMetadata.Close())
 }
 
 func (r *Router) threadManager() *ThreadManager {
@@ -585,9 +590,13 @@ func (r *Router) SetSpawnGraph(store agent.Store) {
 }
 
 func (r *Router) SetStateRuntime(runtime *state.StateRuntime) {
-	if r != nil {
-		r.state = runtime
+	if r == nil {
+		return
 	}
+	r.state = runtime
+	// Rust #66364 starts the cache with the thread store the app server uses, so
+	// its worker observes committed history in writer order.
+	r.turnMetadata = StartTurnMetadataCache(runtime)
 }
 
 func (r *Router) createThreadRollout(record *session.Record, now time.Time) error {

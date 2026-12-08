@@ -136,7 +136,13 @@ func (r *StateRuntime) DeleteThreadHistory(ctx context.Context, threadID string)
 	if err != nil {
 		return err
 	}
-	return deleteThreadHistoryRows(ctx, db, threadID)
+	if err := deleteThreadHistoryRows(ctx, db, threadID); err != nil {
+		return err
+	}
+	// Rust #66364 notifies the committed-history subscriber after the delete
+	// commits, so a derived cache drops the thread it can no longer verify.
+	r.publishTurnDeletion(threadID)
+	return nil
 }
 
 // EnsureThreadHistoryDB opens an existing history database without changing it.
