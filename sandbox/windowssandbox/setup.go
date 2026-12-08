@@ -395,13 +395,36 @@ func BuildPayloadRootsForRuntime(request *SandboxSetupRequest, overrides SetupRo
 	for _, root := range writeRoots {
 		writeSet[CanonicalPathKey(root)] = true
 	}
+	denyReadKeys := make([]string, 0, len(overrides.DenyReadPaths))
+	for _, path := range overrides.DenyReadPaths {
+		denyReadKeys = append(denyReadKeys, CanonicalPathKey(path))
+	}
 	filtered := readRoots[:0]
 	for _, root := range readRoots {
-		if !writeSet[CanonicalPathKey(root)] {
-			filtered = append(filtered, root)
+		if writeSet[CanonicalPathKey(root)] {
+			continue
 		}
+		if isUnderCanonicalKey(CanonicalPathKey(root), denyReadKeys) {
+			continue
+		}
+		filtered = append(filtered, root)
 	}
 	return filtered, writeRoots
+}
+
+// isUnderCanonicalKey reports whether key equals or lives under any denied key,
+// matching Rust `Path::starts_with` on canonical path keys component by
+// component so "doc" never matches "documents" (Rust build_payload_roots).
+func isUnderCanonicalKey(key string, deniedKeys []string) bool {
+	for _, denied := range deniedKeys {
+		if denied == "" {
+			continue
+		}
+		if key == denied || strings.HasPrefix(key, denied+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func BuildPayloadDenyWritePaths(request *SandboxSetupRequest, explicitDenyWritePaths []string) []string {

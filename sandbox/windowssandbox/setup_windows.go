@@ -345,7 +345,28 @@ func runSetupRefreshForRequest(req *SandboxSetupRequest) error {
 		RefreshOnly:       true,
 		Runtime:           setupPayloadRuntime(),
 	}
-	return runSetupExe(payload, false, req.CodexHome, true, nil)
+	launchReads, _ := PartitionLaunchReadRoots(req, req.Overrides, readRoots)
+	if err := runSetupExe(payload, false, req.CodexHome, true, nil); err != nil {
+		return err
+	}
+	// The read ACL helper runs in the background and may still be busy with an
+	// earlier command, so the roots this launch needs are granted here instead
+	// (Rust #66296).
+	return grantLaunchReadACLs(sbxDir, launchReads)
+}
+
+// grantLaunchReadACLs applies the launch-time read grants Rust performs right
+// after the setup refresh, logging to the same daily sandbox log the helper uses.
+func grantLaunchReadACLs(sbxDir string, launchReads []string) error {
+	if len(launchReads) == 0 {
+		return nil
+	}
+	log, err := os.OpenFile(CurrentLogFilePathForBaseDir(sbxDir), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return fmt.Errorf("open daily sandbox log: %w", err)
+	}
+	defer func() { _ = log.Close() }()
+	return GrantReadACLsForLaunch(launchReads, log)
 }
 
 func runSetupExe(payload *setupElevationPayload, needsElevation bool, codexHome string, verifyComplete bool, retained []windows.Handle) error {
