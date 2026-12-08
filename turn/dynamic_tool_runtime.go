@@ -230,6 +230,7 @@ func newDynamicToolExecutor(options *DynamicToolRegistryOptions, namespace *Dyna
 		Description:              function.Description,
 		InputSchema:              inputSchema,
 		InputSchemaInferredTypes: inferredTypes,
+		OutputSchema:             dynamicToolOutputSchema(function.OutputSchema),
 		Exposure:                 exposure,
 		ThirdParty:               true,
 		// Rust DynamicToolHandler overrides `supports_parallel_tool_calls` with
@@ -484,6 +485,28 @@ func dynamicToolInputSchema(value any) (map[string]any, bool) {
 // dynamicToolInputSchemaWithInferredTypes also reports the JSON pointers whose
 // `type` the subset policy inferred for Responses compatibility, which Code Mode
 // omits from a composed signature (Rust #65597).
+// dynamicToolOutputSchema converts a dynamic tool's declared result schema
+// into the Code Mode output type (Rust #66371). Code Mode renders object
+// schemas, so a value that is not an object is dropped rather than rejected: Rust
+// keeps any JsonValue but only reads `properties` from it.
+func dynamicToolOutputSchema(value any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	if schema, ok := value.(map[string]any); ok {
+		return cloneMapAny(schema)
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(data, &schema); err != nil {
+		return nil
+	}
+	return schema
+}
+
 func dynamicToolInputSchemaWithInferredTypes(value any) (map[string]any, []string, bool) {
 	if value == nil {
 		return map[string]any{"type": "object", "properties": map[string]any{}}, nil, true

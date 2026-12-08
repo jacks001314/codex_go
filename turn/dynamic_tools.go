@@ -37,6 +37,7 @@ type DynamicToolSpec struct {
 	Name         string                    `json:"name,omitempty"`
 	Description  string                    `json:"description,omitempty"`
 	InputSchema  any                       `json:"inputSchema,omitempty"`
+	OutputSchema any                       `json:"outputSchema,omitempty"`
 	DeferLoading bool                      `json:"deferLoading,omitempty"`
 	Tools        []DynamicToolFunctionSpec `json:"tools,omitempty"`
 }
@@ -73,6 +74,7 @@ func (s *DynamicToolSpec) MarshalJSON() ([]byte, error) {
 			Name:         s.Name,
 			Description:  s.Description,
 			InputSchema:  s.InputSchema,
+			OutputSchema: s.OutputSchema,
 			DeferLoading: s.DeferLoading,
 		}
 	}
@@ -81,12 +83,14 @@ func (s *DynamicToolSpec) MarshalJSON() ([]byte, error) {
 		Name         string `json:"name"`
 		Description  string `json:"description"`
 		InputSchema  any    `json:"inputSchema"`
+		OutputSchema any    `json:"outputSchema,omitempty"`
 		DeferLoading bool   `json:"deferLoading,omitempty"`
 	}{
 		Type:         "function",
 		Name:         tool.Name,
 		Description:  tool.Description,
 		InputSchema:  tool.InputSchema,
+		OutputSchema: tool.OutputSchema,
 		DeferLoading: tool.DeferLoading,
 	})
 }
@@ -95,6 +99,9 @@ type DynamicToolFunctionSpec struct {
 	Name         string `json:"name"`
 	Description  string `json:"description,omitempty"`
 	InputSchema  any    `json:"inputSchema,omitempty"`
+	// OutputSchema is the JSON Schema for the structuredContent payload a
+	// Code Mode call returns (Rust #66371).
+	OutputSchema any    `json:"outputSchema,omitempty"`
 	DeferLoading bool   `json:"deferLoading,omitempty"`
 }
 
@@ -121,12 +128,14 @@ func (t *DynamicToolNamespaceTool) MarshalJSON() ([]byte, error) {
 		Name         string `json:"name"`
 		Description  string `json:"description"`
 		InputSchema  any    `json:"inputSchema"`
+		OutputSchema any    `json:"outputSchema,omitempty"`
 		DeferLoading bool   `json:"deferLoading,omitempty"`
 	}{
 		Type:         toolType,
 		Name:         t.Name,
 		Description:  t.Description,
 		InputSchema:  t.InputSchema,
+		OutputSchema: t.OutputSchema,
 		DeferLoading: t.DeferLoading,
 	})
 }

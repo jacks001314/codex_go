@@ -1840,6 +1840,7 @@ type legacyDynamicToolSpec struct {
 	Name            string  `json:"name"`
 	Description     string  `json:"description"`
 	InputSchema     any     `json:"inputSchema"`
+	OutputSchema    any     `json:"outputSchema,omitempty"`
 	DeferLoading    *bool   `json:"deferLoading,omitempty"`
 	ExposeToContext *bool   `json:"exposeToContext,omitempty"`
 }
@@ -1920,6 +1921,7 @@ func groupLegacyDynamicToolsByNamespace(legacyTools []legacyDynamicToolSpec) []t
 			Name:         legacyTool.Name,
 			Description:  legacyTool.Description,
 			InputSchema:  legacyTool.InputSchema,
+			OutputSchema: legacyTool.OutputSchema,
 			DeferLoading: legacyDynamicToolDeferLoading(legacyTool),
 		}
 		if legacyTool.Namespace == nil {
