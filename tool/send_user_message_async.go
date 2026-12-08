@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+
+	codexctx "codex_go/context"
 )
 
 // DefaultSendUserMessageAsyncToolName is the tool key the app-server runtime
@@ -141,7 +143,7 @@ func (h *SendUserMessageAsyncHandler) Execute(ctx context.Context, invocation *I
 	if h.EmitAsyncMessage != nil {
 		h.EmitAsyncMessage(message)
 	}
-	return &Output{
+	output := &Output{
 		Success: true,
 		Body:    `{"accepted":true}`,
 		Data: map[string]any{
@@ -151,5 +153,14 @@ func (h *SendUserMessageAsyncHandler) Execute(ctx context.Context, invocation *I
 				"delivery": "async",
 			},
 		},
-	}, nil
+	}
+	// Rust #66314: a successful built-in delivery keeps the text the user saw so
+	// a later reply ("Yes") still has its question in the Guardian transcript.
+	// Only the free-form built-in is trusted for this; the legacy question tool
+	// and any external tool that reuses the name never record delivery evidence.
+	if h.toolName() == PlainName(DefaultSendMessageToUserAsyncToolName) {
+		bounded, _ := codexctx.GuardianTruncateText(message, guardianDeliveredAssistantMessageTokens)
+		output.DeliveredAssistantMessage = bounded
+	}
+	return output, nil
 }
