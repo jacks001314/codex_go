@@ -392,7 +392,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	}
 	prompt, resumeContext, err := r.promptForRequestWithResume(req, cfg, resumeRecord, stdin, stderr)
 	if err != nil {
-		return nil, err
+		return nil, reportExecReviewSetupFailure(req, stdout, err)
 	}
 	var resumePermissions *execResumePermissionState
 	if req.Exec.Subcommand == "resume" && resumeContext != nil && resumeContext.Record != nil {
@@ -3213,6 +3213,26 @@ func (r *Runner) applyExecResumeWorkingDirectory(req *Request, record *session.R
 	if saved := strings.TrimSpace(record.Metadata.CWD); filepath.IsAbs(saved) {
 		req.Exec.Shared.CWD = saved
 	}
+}
+
+// reportExecReviewSetupFailure publishes the terminal events Rust's exec client
+// reports when a review target cannot be resolved (#66137). Rust announces the
+// turn before Git runs, so a setup failure still ends the stream with an error
+// and a failed turn instead of leaving `codex exec review --json` without a
+// terminal event; the command keeps exiting with the same error.
+func reportExecReviewSetupFailure(req *Request, stdout io.Writer, err error) error {
+	if err == nil || req == nil || stdout == nil || !req.Exec.JSON || req.Exec.Subcommand != "review" {
+		return err
+	}
+	kind := execInProcessErrorKind(err)
+	sink := newExecEventSink(stdout, true)
+	if emitErr := sink.Emit(protocol.ErrorEventWithKind(err.Error(), kind)); emitErr != nil {
+		return err
+	}
+	if emitErr := sink.Emit(protocol.TurnFailedWithKind(err.Error(), kind)); emitErr != nil {
+		return err
+	}
+	return err
 }
 
 func (r *Runner) promptForRequest(req *Request, cfg *config.Config, stdin io.Reader, stderr io.Writer) (string, *execResumeContext, error) {

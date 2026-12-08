@@ -3054,6 +3054,62 @@ func TestRunExecReview(t *testing.T) {
 	}
 }
 
+// TestExecReviewTargetFailureEndsTurnWithGitErrorLikeRust mirrors Rust #66137:
+// `codex exec review --json` announces the turn before Git resolves the target,
+// so a setup failure must still close the stream with an error and a failed turn
+// carrying the same Git message instead of leaving no terminal event.
+func TestExecReviewTargetFailureEndsTurnWithGitErrorLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	t.Setenv("GIT_DIR", filepath.Join(t.TempDir(), "missing"))
+	var stdout, stderr bytes.Buffer
+	_, err := NewLocalRunner(home).Run(Request{
+		Exec: cli.ExecOptions{
+			Subcommand:       "review",
+			JSON:             true,
+			SkipGitRepoCheck: true,
+			Review:           cli.ReviewOptions{Base: "main"},
+		},
+	}, strings.NewReader(""), &stdout, &stderr)
+	if err == nil {
+		t.Fatalf("Run returned nil error, want the Git target failure")
+	}
+	var events []struct {
+		Type  string         `json:"type"`
+		Error map[string]any `json:"error"`
+	}
+	for _, line := range strings.Split(strings.TrimSpace(stdout.String()), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var event struct {
+			Type  string         `json:"type"`
+			Error map[string]any `json:"error"`
+		}
+		if decodeErr := json.Unmarshal([]byte(line), &event); decodeErr != nil {
+			t.Fatalf("decode emitted event %q: %v", line, decodeErr)
+		}
+		events = append(events, event)
+	}
+	if len(events) < 2 {
+		t.Fatalf("events = %#v, want an error and a failed turn", events)
+	}
+	reported, failed := events[len(events)-2], events[len(events)-1]
+	if reported.Type != "error" || failed.Type != "turn.failed" {
+		t.Fatalf("terminal event types = %q/%q, want error/turn.failed", reported.Type, failed.Type)
+	}
+	message, _ := reported.Error["message"].(string)
+	failedMessage, _ := failed.Error["message"].(string)
+	if message == "" || message != failedMessage {
+		t.Fatalf("error messages = %q/%q, want the same Git error", message, failedMessage)
+	}
+	if !strings.Contains(message, "not a git repository") {
+		t.Fatalf("error message = %q, want the Git failure", message)
+	}
+}
 func TestRunExecReviewUsesReviewModelFromConfigLikeRust(t *testing.T) {
 	home := t.TempDir()
 	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
