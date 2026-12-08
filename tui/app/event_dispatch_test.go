@@ -146,7 +146,7 @@ func TestAppExitInfoFormatsResumeGuidanceLikeRust(t *testing.T) {
 				"Session ended",
 				"To continue this session, run:",
 				"  codex resume " + threadID,
-				"Or run codex resume and select my-thread.",
+				"Or run codex resume --all and select my-thread.",
 			},
 		},
 	} {
@@ -163,7 +163,7 @@ func TestAppExitInfoFormatsResumeGuidanceLikeRust(t *testing.T) {
 		"Session ended",
 		"To continue this session, run:",
 		"  \x1b[36mcodex resume " + threadID + "\x1b[39m",
-		"Or run \x1b[36mcodex resume\x1b[39m and select \x1b[36mmy-thread\x1b[39m.",
+		"Or run \x1b[36mcodex resume --all\x1b[39m and select \x1b[36mmy-thread\x1b[39m.",
 	}
 	if strings.Join(colored, "\n") != strings.Join(wantColored, "\n") {
 		t.Fatalf("colored resume guidance = %#v, want %#v", colored, wantColored)
