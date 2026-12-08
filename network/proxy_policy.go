@@ -76,6 +76,17 @@ func IsNonPublicProxyIP(ip net.IP) bool {
 	}
 	ip4 := ip.To4()
 	if ip4 == nil {
+		if v6 := ip.To16(); v6 != nil {
+			// Rust #66295: the well-known NAT64 prefix routes to its embedded
+			// IPv4 destination, so it is classified by that address, and the
+			// local-use prefix 64:ff9b:1::/48 is never public.
+			if embedded := nat64EmbeddedIPv4(v6); embedded != nil {
+				return IsNonPublicProxyIP(embedded)
+			}
+			if v6[0] == 0x00 && v6[1] == 0x64 && v6[2] == 0xff && v6[3] == 0x9b && v6[4] == 0x00 && v6[5] == 0x01 {
+				return true
+			}
+		}
 		return len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc
 	}
 	return ipv4InCIDR(ip4, [4]byte{0, 0, 0, 0}, 8) ||
@@ -132,6 +143,11 @@ type ProxyDomainPattern struct {
 // case folding (domain_matcher.rs:190-214).
 type ProxyDomainMatcher struct {
 	patterns []glob.Glob
+	// restrictedIPLiterals holds the canonical restriction key of every exact
+	// IP-literal pattern. Rust #66295 matches exact deny/review rules across
+	// IPv4, IPv4-mapped IPv6 and the well-known NAT64 prefix, while wildcards
+	// keep matching the route spelling itself.
+	restrictedIPLiterals map[string]struct{}
 }
 
 // proxyDomainByteMatcher is a glob.Glob over UTF-8 bytes for the wildcard subset
@@ -210,6 +226,12 @@ func CompileProxyDomainMatcher(patterns []string, rejectGlobalWildcard bool) (*P
 	seen := map[string]bool{}
 	for _, pattern := range patterns {
 		normalized := normalizeProxyConstraintPattern(pattern)
+		if key := canonicalProxyRestrictionLiteral(normalized); key != "" {
+			if matcher.restrictedIPLiterals == nil {
+				matcher.restrictedIPLiterals = map[string]struct{}{}
+			}
+			matcher.restrictedIPLiterals[key] = struct{}{}
+		}
 		parsed := ParseProxyDomainPattern(normalized)
 		if rejectGlobalWildcard && parsed.Domain == "*" {
 			return nil, fmt.Errorf("unsupported global wildcard domain pattern %q; use exact hosts or scoped wildcards like *.example.com or **.example.com", strings.TrimSpace(pattern))
@@ -243,6 +265,99 @@ func CompileProxyDomainMatcher(patterns []string, rejectGlobalWildcard bool) (*P
 	return matcher, nil
 }
 
+// RestrictsIP mirrors Rust's DomainPatternSet::restricts_ip (#66295): an exact
+// rule written for one spelling of an address restricts every spelling that
+// dials the same peer, including the well-known NAT64 prefix, while wildcards
+// only match the route spelling itself.
+func (m *ProxyDomainMatcher) RestrictsIP(ip net.IP) bool {
+	if m == nil || len(m.patterns) == 0 {
+		return false
+	}
+	if key := canonicalProxyRestrictionIP(ip); key != "" {
+		if _, ok := m.restrictedIPLiterals[key]; ok {
+			return true
+		}
+	}
+	for _, spelling := range proxyIPSpellings(proxyCanonicalRouteIP(ip)) {
+		if m.Match(spelling) {
+			return true
+		}
+	}
+	return false
+}
+
+// proxyCanonicalRouteIP is Rust's IpAddr::to_canonical: an IPv4-mapped IPv6
+// address becomes its IPv4 form, everything else keeps its route spelling.
+func proxyCanonicalRouteIP(ip net.IP) net.IP {
+	if ip == nil {
+		return nil
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4
+	}
+	return ip
+}
+
+// canonicalProxyRestrictionLiteral returns the restriction key for an exact
+// IP-literal pattern, or "" for a domain or wildcard pattern.
+func canonicalProxyRestrictionLiteral(pattern string) string {
+	value := strings.TrimSpace(pattern)
+	if value == "" || strings.ContainsAny(value, "*?[]{}\\") {
+		return ""
+	}
+	return canonicalProxyRestrictionIP(proxyIPLiteral(strings.Trim(value, "[]")))
+}
+
+// canonicalProxyRestrictionIP is Rust's canonical_ip_for_restrictions: an
+// address in the well-known NAT64 prefix 64:ff9b::/96 dials its embedded IPv4
+// destination, so both share one restriction key.
+func canonicalProxyRestrictionIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	v6 := ip.To16()
+	if v6 == nil {
+		return ""
+	}
+	if v4 := nat64EmbeddedIPv4(v6); v4 != nil {
+		return v4.String()
+	}
+	return v6.String()
+}
+
+// nat64EmbeddedIPv4 returns the IPv4 destination embedded in the well-known
+// NAT64 prefix 64:ff9b::/96, or nil for any other address.
+func nat64EmbeddedIPv4(ip net.IP) net.IP {
+	v6 := ip.To16()
+	if v6 == nil || ip.To4() != nil {
+		return nil
+	}
+	if v6[0] != 0x00 || v6[1] != 0x64 || v6[2] != 0xff || v6[3] != 0x9b {
+		return nil
+	}
+	for _, index := range []int{4, 5, 6, 7, 8, 9, 10, 11} {
+		if v6[index] != 0 {
+			return nil
+		}
+	}
+	return net.IPv4(v6[12], v6[13], v6[14], v6[15]).To4()
+}
+
+// proxyNAT64Spellings lists the textual NAT64 forms of an IPv4 destination so
+// an exact rule written either way still matches.
+func proxyNAT64Spellings(v4 net.IP) []string {
+	v4 = v4.To4()
+	if v4 == nil {
+		return nil
+	}
+	embedded := make(net.IP, net.IPv6len)
+	embedded[1], embedded[2], embedded[3] = 0x64, 0xff, 0x9b
+	copy(embedded[12:], v4)
+	return []string{"64:ff9b::" + v4.String(), embedded.String()}
+}
 func (m *ProxyDomainMatcher) Match(host string) bool {
 	if m == nil {
 		return false

@@ -1793,6 +1793,11 @@ func (s *ProxyServer) dialCheckedTargetForProtocol(ctx context.Context, network 
 		if !settings.AllowLocalBinding && IsNonPublicProxyIP(ip) {
 			return nil, fmt.Errorf("network target rejected by policy")
 		}
+		// Rust #66295: an address literal is checked against deny and review
+		// rules for every spelling that dials the same peer, including NAT64.
+		if reason := s.resolvedAddressPolicyReason(ctx, protocol, host, port, ip); reason != "" {
+			return nil, fmt.Errorf("network target rejected by policy: %s", reason)
+		}
 		return dialer.DialContext(ctx, network, address)
 	}
 	addresses, err := proxyLookupIPAddr(ctx, host)
@@ -1850,21 +1855,19 @@ func (s *ProxyServer) resolvedAddressPolicyReason(ctx context.Context, protocol 
 		Port:          port,
 		EnvironmentID: s.environmentID,
 	}
-	for _, spelling := range proxyIPSpellings(ip) {
-		if policy.denyMatcher != nil && policy.denyMatcher.Match(spelling) {
-			decision := DenyProxyDecisionWithSource(ProxyReasonDenied, ProxyDecisionSourceBaselinePolicy)
-			s.emitProxyPolicyAudit(request, decision, false)
-			s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
-			return decision.Reason
-		}
-		if policy.reviewMatcher != nil && policy.reviewMatcher.Match(spelling) {
-			// A review rule scoped to this address is not satisfied by an
-			// approval granted for the hostname, so the connection fails closed.
-			decision := DenyProxyDecisionWithSource(ProxyReasonPolicyDenied, ProxyDecisionSourceBaselinePolicy)
-			s.emitProxyPolicyAudit(request, decision, false)
-			s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
-			return decision.Reason
-		}
+	if policy.denyMatcher != nil && policy.denyMatcher.RestrictsIP(ip) {
+		decision := DenyProxyDecisionWithSource(ProxyReasonDenied, ProxyDecisionSourceBaselinePolicy)
+		s.emitProxyPolicyAudit(request, decision, false)
+		s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
+		return decision.Reason
+	}
+	if policy.reviewMatcher != nil && policy.reviewMatcher.RestrictsIP(ip) {
+		// A review rule scoped to this address is not satisfied by an
+		// approval granted for the hostname, so the connection fails closed.
+		decision := DenyProxyDecisionWithSource(ProxyReasonPolicyDenied, ProxyDecisionSourceBaselinePolicy)
+		s.emitProxyPolicyAudit(request, decision, false)
+		s.recordBlockedRequest(ctx, request, decision, policy.settings.Mode)
+		return decision.Reason
 	}
 	return ""
 }
