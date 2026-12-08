@@ -1064,6 +1064,10 @@ type ModelInfo struct {
 	// selects structured ALL_TOOLS entries, false the legacy shape, and nil
 	// defers to the runtime setting.
 	CodeModeAllToolsSchema *bool `json:"code_mode_all_tools_schema,omitempty"`
+	// CompressSkillPaths overrides the runtime `compress_skill_paths` feature
+	// for this model (Rust #66369): an explicit value enables or disables host
+	// skill path abbreviation, and nil defers to the runtime setting.
+	CompressSkillPaths *bool `json:"compress_skill_paths,omitempty"`
 	// SupportsReasoningEffortUpdates mirrors Rust
 	// ModelInfo.supports_reasoning_effort_updates (serde default false): whether
 	// the model accepts reasoning-effort `configuration_update` items. Missing
@@ -1298,6 +1302,7 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportsExperimentalContext       bool                  `json:"supports_experimental_context"`
 		UseResponsesLite                  bool                  `json:"use_responses_lite"`
 		CodeModeAllToolsSchema            *bool                 `json:"code_mode_all_tools_schema"`
+		CompressSkillPaths                *bool                 `json:"compress_skill_paths"`
 		SupportsReasoningEffortUpdates    bool                  `json:"supports_reasoning_effort_updates"`
 		NodeReplAutoReviewRequired        bool                  `json:"node_repl_auto_review_required"`
 		NodeReplDisabled                  bool                  `json:"node_repl_disabled"`
@@ -1355,6 +1360,7 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		SupportsExperimentalContext:    raw.SupportsExperimentalContext,
 		UseResponsesLite:               raw.UseResponsesLite,
 		CodeModeAllToolsSchema:         raw.CodeModeAllToolsSchema,
+		CompressSkillPaths:             raw.CompressSkillPaths,
 		SupportsReasoningEffortUpdates: raw.SupportsReasoningEffortUpdates,
 		NodeReplAutoReviewRequired:     raw.NodeReplAutoReviewRequired,
 		NodeReplDisabled:               raw.NodeReplDisabled,

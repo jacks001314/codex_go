@@ -21309,6 +21309,15 @@ func codeModeAllToolsSchemaEnabled(cfg *config.Config, info *model.ModelInfo) bo
 	return cfg != nil && features.Enabled(cfg.FeatureSettings(), "code_mode_all_tools_schema")
 }
 
+// compressSkillPathsEnabled resolves Rust #66369's model override before the
+// runtime `compress_skill_paths` feature.
+func compressSkillPathsEnabled(cfg *config.Config, info *model.ModelInfo) bool {
+	if info != nil && info.CompressSkillPaths != nil {
+		return *info.CompressSkillPaths
+	}
+	return cfg != nil && features.Enabled(cfg.FeatureSettings(), "compress_skill_paths")
+}
+
 func (r *RuntimeRouter) configBaseDirForAgents() string {
 	if r != nil && r.services.Config != nil {
 		if home := strings.TrimSpace(r.services.Config.CodexHome()); home != "" {
