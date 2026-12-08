@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"reflect"
 	"strings"
 	"time"
 
@@ -140,7 +139,7 @@ func runCloudExec(ctx context.Context, parsed *cli.Parsed, stdin io.Reader, stdo
 	if err != nil {
 		return err
 	}
-	if err := validateCloudExecConfig(loaded); err != nil {
+	if err := validateCloudExecConfig(loaded, codexHome); err != nil {
 		return err
 	}
 	if !parsed.Exec.SkipGitRepoCheck {
@@ -346,9 +345,10 @@ func cloudExecSelectsModel(parsed *cli.Parsed) bool {
 }
 
 // validateCloudExecConfig mirrors Rust cloud_backend::validate_cli_config: the
-// hosted Cloud backend cannot enforce managed execution requirements and only
-// speaks to the production ChatGPT backend.
-func validateCloudExecConfig(loaded *config.Config) error {
+// hosted Cloud backend selects its own task policy, so only client and device
+// requirements gate the connection, and it speaks only to the production
+// ChatGPT backend.
+func validateCloudExecConfig(loaded *config.Config, codexHome string) error {
 	if loaded == nil {
 		return errors.New("Failed to load the configuration for Cloud.")
 	}
@@ -358,23 +358,19 @@ func validateCloudExecConfig(loaded *config.Config) error {
 	if baseURL := strings.TrimSpace(loaded.ChatGPTBaseURL()); baseURL != "" && baseURL != config.DefaultChatGPTBaseURL {
 		return errors.New("Cloud requires the production ChatGPT backend")
 	}
-	if !cloudExecRequirementsEnforceable(loaded.Requirements) {
-		return errors.New("Cloud cannot enforce managed execution requirements")
+	if _, err := config.CloudClientRequirements(loaded.Requirements); err != nil {
+		return err
+	}
+	// Rust #66328 validates the device layers on their own so a workspace
+	// requirement cannot mask one this device cannot enforce.
+	device, err := config.LoadManagedRequirements(codexHome, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := config.CloudDeviceClientRequirements(device); err != nil {
+		return err
 	}
 	return nil
-}
-
-// cloudExecRequirementsEnforceable reports whether managed requirements hold
-// nothing beyond the login restrictions the Cloud client checks itself.
-func cloudExecRequirementsEnforceable(requirements *config.ConfigRequirements) bool {
-	if requirements == nil {
-		return true
-	}
-	scoped := *requirements
-	scoped.AllowedLoginMethods = nil
-	scoped.AllowedChatGPTWorkspaces = nil
-	scoped.CliAuthCredentialsStore = nil
-	return reflect.DeepEqual(scoped, config.ConfigRequirements{})
 }
 
 // openCloudExecClient connects the hosted Cloud backend with the saved ChatGPT
