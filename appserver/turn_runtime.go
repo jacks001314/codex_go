@@ -10328,6 +10328,11 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	}
 	instructions = r.instructionsWithMemoryToolContext(cfg, instructions)
 	sessionItems := additionalContextSessionItems(turnID, additionalContextItems, time.UnixMilli(startedAtMS).UTC())
+	// Rust #66370: a scheduled run can get its whole prompt from additional
+	// context, so keep the prompt itself ahead of the reply.
+	if item, ok := contextOnlyPromptSessionItem(turnID, params, time.UnixMilli(startedAtMS).UTC()); ok {
+		sessionItems = append(sessionItems, item)
+	}
 	sessionItems = append(sessionItems, hookEncryptedContextSessionItems(turnID, params.HookEncryptedContexts, time.UnixMilli(startedAtMS).UTC())...)
 	sessionItems = append(sessionItems, appsGuidanceItems...)
 	sessionItems = append(sessionItems, currentTimeSessionItems...)

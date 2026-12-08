@@ -369,6 +369,48 @@ func additionalContextSessionItems(turnID string, outputs []additionalContextToo
 	return items
 }
 
+// contextOnlyPromptSource names the untrusted source that supplies a whole
+// prompt through additional context alone (Rust #66370
+// `context_only_input_source("automation_run")`).
+const contextOnlyPromptSource = "automation_run"
+
+// contextOnlyPromptSessionItem records the full prompt of a context-only
+// submission. WorldState truncates long values and skips unchanged ones, so
+// neither can stand in for it when a client reloads the turn (Rust #66370).
+func contextOnlyPromptSessionItem(turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {
+	if turnStartHasUserInput(params) {
+		return session.Item{}, false
+	}
+	entry, ok := params.AdditionalContext[contextOnlyPromptSource]
+	if !ok || entry.Kind != turn.AdditionalContextUntrusted || strings.TrimSpace(entry.Value) == "" {
+		return session.Item{}, false
+	}
+	id := "context-only-prompt-" + safeIdentifier(turnID)
+	payload, _ := json.Marshal(map[string]any{
+		"id":        id,
+		"type":      "function_call_output",
+		"name":      contextOnlyPromptSource,
+		"namespace": additionalContextToolNamespace,
+		"output":    entry.Value,
+	})
+	return session.Item{
+		ID:        id,
+		Type:      "function_call_output",
+		Name:      contextOnlyPromptSource,
+		Namespace: additionalContextToolNamespace,
+		Text:      entry.Value,
+		CreatedAt: createdAt,
+		Data: map[string]any{
+			"name":      contextOnlyPromptSource,
+			"namespace": additionalContextToolNamespace,
+			"output":    entry.Value,
+		},
+		Metadata:       appTurnMetadata(turnID, nil),
+		Raw:            payload,
+		ResponseItemID: id,
+	}, true
+}
+
 // storedAdditionalContextOutput rebuilds the durable response item represented
 // by one store entry. Suspension cleanup uses this even when startup already
 // computed the in-memory context diff but was cancelled before its session
