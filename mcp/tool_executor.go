@@ -30,6 +30,12 @@ const (
 	maxSerializedMCPToolBytes = 8_000
 )
 
+// ErrEncryptedAgentPluginToolTooLarge mirrors the Rust rejection in
+// agent_plugin_mcp_tool_to_responses_api_tool: replacing an encrypted tool's
+// parameters with an accept-anything object would drop the markers Responses
+// needs, so the declaration fails instead.
+var ErrEncryptedAgentPluginToolTooLarge = errors.New("encrypted MCP tool parameters exceed the plugin tool size limit")
+
 // ActorConfirmationPolicies carries the issuing model's Browser Use and native
 // Computer Use confirmation-policy Markdown (Rust
 // protocol::openai_models::ConfirmationPolicies, #41072), forwarded verbatim in
@@ -400,6 +406,11 @@ func (e *ToolExecutor) Spec() tool.Spec {
 	// (Rust #55724), so schema normalization is not repeated for every session
 	// that sees the same catalog. Cloning keeps the shared definition immutable.
 	definition := e.resolvedToolDefinition()
+	// A failed declaration is excluded at registration (Rust drops the tool),
+	// so callers never observe a partial spec for it.
+	if err := definition.DefinitionError(); err != nil {
+		return tool.Spec{Name: name}
+	}
 	parameters := cloneAnyMap(definition.parameters)
 	return tool.Spec{
 		Name:        name,
@@ -1445,3 +1456,22 @@ var _ tool.PreToolUsePayloadProvider = (*ToolExecutor)(nil)
 var _ tool.PostToolUsePayloadProvider = (*ToolExecutor)(nil)
 var _ tool.HookEnvironmentSelector = (*ToolExecutor)(nil)
 var _ tool.HookInputUpdater = (*ToolExecutor)(nil)
+
+// DefinitionError reports whether this executor's tool declaration is unusable,
+// matching Rust create_tool_spec returning Err. Registration excludes the tool.
+func (e *ToolExecutor) DefinitionError() error {
+	if e == nil {
+		return nil
+	}
+	return e.resolvedToolDefinition().DefinitionError()
+}
+
+// EncryptedInputSchema reports this MCP tool's raw input schema so the router
+// can retain the native call when Responses encrypts its arguments
+// (Rust #66308 retain_native_call).
+func (e *ToolExecutor) EncryptedInputSchema() (map[string]any, bool) {
+	if e == nil {
+		return nil, false
+	}
+	return e.toolInfo.InputSchema, true
+}

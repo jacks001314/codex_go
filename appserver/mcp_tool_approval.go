@@ -13,6 +13,7 @@ import (
 	"codex_go/config"
 	"codex_go/features"
 	"codex_go/mcp"
+	"codex_go/plugin"
 	"codex_go/sandbox"
 	"codex_go/state"
 	"codex_go/telemetry"
@@ -90,6 +91,8 @@ func (r *RuntimeRouter) newAppserverMCPToolApprovalOptions(
 		ApprovalPolicyAllowsMCPElicitations: granularMCPElicitationsAllowed(cfg, nil),
 		// Rust mcp_tool_call.rs builds the app policy from the same config layer
 		// stack the turn uses.
+		// Rust #66308 gates encrypted tool calls on the connector allowlist.
+		PluginsConfig: pluginsConfigForValues(cfgValues),
 		AppPolicy: apps.NewAppToolPolicyEvaluatorWithRequirements(
 			apps.AppsConfigFromValues(cfgValues),
 			appsRequirementsForConfig(cfg),
@@ -727,4 +730,11 @@ func (r *RuntimeRouter) forgetMCPToolApprovals(threadID string) {
 	r.mcpToolApprovalsMu.Lock()
 	defer r.mcpToolApprovalsMu.Unlock()
 	delete(r.mcpToolApprovals, threadID)
+}
+
+// pluginsConfigForValues snapshots the effective [plugins] policy for the MCP
+// tool approval path (Rust #66308 connector allowlist).
+func pluginsConfigForValues(values map[string]any) *plugin.PluginsConfigToml {
+	policy := plugin.PluginsConfigTomlFromValues(values)
+	return &policy
 }

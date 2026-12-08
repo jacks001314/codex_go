@@ -862,6 +862,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		MCPTools:                          mcpTools,
 		MCPConnectors:                     mcpConnectors,
 		AppsConfigValues:                  cfg.Values,
+		PluginsConfigValues:               cfg.Values,
 		WebSearch:                         webSearchOptions,
 		ImageGeneration:                   imageGenerationOptions,
 		ViewImage:                         execViewImageOptions(requestCWD(req), &modelInfo, cfg.FeatureSettings()),
@@ -1386,6 +1387,7 @@ type agentRunConfig struct {
 	MCPTools                          []mcp.RuntimeToolInfo
 	MCPConnectors                     []mcp.RuntimeConnector
 	AppsConfigValues                  map[string]any
+	PluginsConfigValues               map[string]any
 	WebSearch                         *turn.WebSearchOptions
 	ImageGeneration                   *turn.ImageGenerationOptions
 	ViewImage                         *tool.ViewImageOptions
@@ -2512,6 +2514,7 @@ func (r *Runner) toolRouterForRequest(req *Request, run *agentRunConfig) (*tool.
 			// Rust #46035: the connector-level exposure omissions come from the
 			// effective [apps] config.
 			options.AppsConfigValues = run.AppsConfigValues
+			options.PluginsConfigValues = run.PluginsConfigValues
 		}
 	}
 	if run != nil {

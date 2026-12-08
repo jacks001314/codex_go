@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"codex_go/jsonschema"
 	"codex_go/sandbox"
 	"codex_go/utils"
 )
@@ -702,6 +703,33 @@ func liveDescriptionSpec(executor Executor, spec Spec) Spec {
 
 // NativeReviewRequired reports the native-review policy captured for the
 // registered tool (Rust #58040 RegisteredTool::native_review).
+// EncryptedInputSchemaProvider is implemented by executors whose declaration can
+// ask Responses to encrypt tool arguments (MCP tools). Rust #66308 retains the
+// native call for those, because only the call carries the plaintext arguments
+// the reviewer needs.
+type EncryptedInputSchemaProvider interface {
+	EncryptedInputSchema() (map[string]any, bool)
+}
+
+// EncryptedMCPArguments mirrors the encryption clause of Rust's
+// retain_native_call for the dispatch of one function call.
+func (r *Registry) EncryptedMCPArguments(name ToolName) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	executor, ok := r.executors[name.Key()]
+	r.mu.RUnlock()
+	if !ok {
+		return false
+	}
+	provider, ok := executor.(EncryptedInputSchemaProvider)
+	if !ok {
+		return false
+	}
+	schema, ok := provider.EncryptedInputSchema()
+	return ok && jsonschema.HasEncryptedArguments(schema)
+}
 func (r *Registry) NativeReviewRequired(name ToolName) bool {
 	if r == nil {
 		return false
@@ -1389,7 +1417,8 @@ func (r *Router) BuildToolCall(item ResponseItem) (*Invocation, bool, error) {
 		source = "direct_plaintext_message"
 	}
 	invocation := &Invocation{CallID: item.CallID, ToolName: name, Payload: payload, Source: source, StartedAt: r.now().UTC()}
-	if item.Type == "function_call" && r != nil && r.registry != nil && r.registry.NativeReviewRequired(name) {
+	if item.Type == "function_call" && r != nil && r.registry != nil &&
+		(r.registry.NativeReviewRequired(name) || r.registry.EncryptedMCPArguments(name)) {
 		// Rust #58040 retains the original call for native-review tools so the
 		// evidence survives even when live history no longer holds it.
 		invocation.NativeCall = cloneResponseItemRaw(item.Raw)

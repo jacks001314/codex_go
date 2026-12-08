@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	"codex_go/apps"
+	"codex_go/jsonschema"
+	"codex_go/plugin"
 	"codex_go/sandbox"
 	"codex_go/tool"
 )
@@ -386,6 +388,10 @@ type ToolApprovalOptions struct {
 	// cannot fall back to the user, so a conversation grant is neither reused
 	// nor saved (Rust #66269).
 	StrictAutoReview bool
+	// PluginsConfig is the effective [plugins] policy (Rust #66308). It decides
+	// whether a connector is cleared to send an encrypted tool call to Guardian;
+	// nil blocks every encrypted call.
+	PluginsConfig *plugin.PluginsConfigToml
 }
 
 // NormalizeAppToolApprovalMode maps the unset value to Rust's Default
@@ -727,6 +733,12 @@ func (e *ToolExecutor) preparedPermissionSource(server string) *MCPServerPermiss
 // maybe_request_mcp_tool_approval: it returns a denied tool output when the call
 // must not run, and nil when the call may proceed.
 func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID string, arguments any, linkID string) (*tool.Output, error) {
+	// Rust #66308: a text-only approval exposes only ciphertext to the reviewer,
+	// so an encrypted call is refused unless a host-owned Apps connector is
+	// cleared to send it to Guardian.
+	if jsonschema.HasEncryptedArguments(e.toolInfo.InputSchema) && !e.encryptedToolCallSupported() {
+		return blockedMCPToolOutput(e.resolvedServerName(), e.resolvedRemoteToolName()), nil
+	}
 	options := e.toolApproval
 	if options == nil || options.Handler == nil {
 		return nil, nil
@@ -757,15 +769,9 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 			OpenWorldHint:   openWorldHint,
 		})
 		if !policy.Enabled {
-			body := MCPToolCallBlockedByAppConfigurationMessage
-			return &tool.Output{
-				Success:    false,
-				Body:       body,
-				Error:      body,
-				Data:       map[string]any{"server": server, "tool": toolName, "blocked": true},
-				LogPreview: body,
-			}, nil
+			return blockedMCPToolOutput(server, toolName), nil
 		}
+
 		mode = NormalizeAppToolApprovalMode(policy.Approval)
 	}
 	var profile *sandbox.PermissionProfile
@@ -879,4 +885,27 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 			LogPreview: body,
 		}, nil
 	}
+}
+
+// blockedMCPToolOutput is the denied output for a call the configuration blocks
+// (Rust notify_mcp_tool_call_skip "MCP tool call blocked by app configuration").
+func blockedMCPToolOutput(server string, toolName string) *tool.Output {
+	body := MCPToolCallBlockedByAppConfigurationMessage
+	return &tool.Output{
+		Success:    false,
+		Body:       body,
+		Error:      body,
+		Data:       map[string]any{"server": server, "tool": toolName, "blocked": true},
+		LogPreview: body,
+	}
+}
+
+// encryptedToolCallSupported mirrors the encrypted-call conjunct of Rust's
+// mcp_tool_approval_policy: only a host-owned Apps tool whose connector is on
+// the encrypted-arguments allowlist may proceed to review.
+func (e *ToolExecutor) encryptedToolCallSupported() bool {
+	if e == nil || !e.hostOwnedApps || e.toolApproval == nil || e.toolApproval.PluginsConfig == nil {
+		return false
+	}
+	return e.toolApproval.PluginsConfig.ConnectorSupportsEncryptedArguments(e.connectorID)
 }

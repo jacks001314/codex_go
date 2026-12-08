@@ -20448,6 +20448,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	// omit_tools_from with its server's, using the effective [apps] config.
 	if cfg != nil {
 		options.AppsConfigValues = cfg.Values
+		options.PluginsConfigValues = cfg.Values
 	}
 	// Rust mcp_tool_call.rs maybe_request_mcp_tool_approval: gate custom MCP
 	// tool calls on their configured approval mode.

@@ -33,6 +33,10 @@ type mcpToolDefinition struct {
 	// inferredTypes lists the JSON pointers whose `type` the schema policy
 	// inferred for Responses compatibility (Rust #65597).
 	inferredTypes []string
+	// err reports why this tool has no usable declaration (Rust
+	// parse_mcp_tool / create_tool_spec returning Err). Callers exclude the
+	// tool instead of declaring a schema that lost what it asked for.
+	err error
 }
 
 func newSharedMCPDefinitions() *sharedMCPDefinitions {
@@ -99,17 +103,42 @@ func (d *mcpToolDefinition) matches(toolInfo MCPToolInfo, agentPlugin bool, sche
 // existing executor path (Rust create_tool_spec).
 func newMCPToolDefinition(toolInfo MCPToolInfo, agentPlugin bool, schemaMax int) *mcpToolDefinition {
 	toolInfo = cloneMCPToolInfoForDefinition(toolInfo)
-	parameters, inferredTypes := jsonschema.NormalizeWithBudgetAndInferredTypes(cloneAnyMap(toolInfo.InputSchema), schemaMax)
-	if agentPlugin && len(mustMarshalJSON(parameters)) > maxSerializedMCPToolBytes {
+	inputSchema := cloneAnyMap(toolInfo.InputSchema)
+	definition := &mcpToolDefinition{
+		toolInfo:    toolInfo,
+		agentPlugin: agentPlugin,
+		schemaMax:   schemaMax,
+	}
+	// Rust parse_external_tool_input_schema keeps an encrypted schema only when
+	// normalization preserves its markers within the size budget; otherwise the
+	// tool is dropped rather than declared without them.
+	parameters, inferredTypes, err := jsonschema.NormalizeWithBudgetChecked(inputSchema, schemaMax)
+	if err != nil {
+		definition.err = err
+		return definition
+	}
+	if agentPlugin && len(mustMarshalJSON(agentPluginDeclaration(toolInfo, parameters))) > maxSerializedMCPToolBytes {
+		// Replacing the parameters would drop the encryption the call depends on.
+		if jsonschema.HasEncryptedArguments(inputSchema) {
+			definition.err = ErrEncryptedAgentPluginToolTooLarge
+			return definition
+		}
 		parameters = map[string]any{"type": "object", "additionalProperties": true}
 		inferredTypes = nil
 	}
-	return &mcpToolDefinition{
-		toolInfo:      toolInfo,
-		agentPlugin:   agentPlugin,
-		schemaMax:     schemaMax,
-		parameters:    parameters,
-		inferredTypes: inferredTypes,
+	definition.parameters = parameters
+	definition.inferredTypes = inferredTypes
+	return definition
+}
+
+// agentPluginDeclaration mirrors the declaration Rust measures against
+// MAX_SERIALIZED_MCP_TOOL_BYTES: the whole Agent Plugin tool, not just its
+// parameter schema.
+func agentPluginDeclaration(toolInfo MCPToolInfo, parameters map[string]any) map[string]any {
+	return map[string]any{
+		"name":        toolInfo.Name,
+		"description": firstNonEmptyMCP(toolInfo.Description, toolInfo.Title),
+		"parameters":  parameters,
 	}
 }
 
@@ -123,4 +152,13 @@ func cloneMCPToolInfoForDefinition(info MCPToolInfo) MCPToolInfo {
 	out.Icons, _ = cloneJSONValue(info.Icons).([]any)
 	out.Meta = cloneJSONValue(info.Meta)
 	return out
+}
+
+// DefinitionError reports why this tool has no usable declaration, matching
+// Rust create_tool_spec returning Err. Registration excludes the tool.
+func (d *mcpToolDefinition) DefinitionError() error {
+	if d == nil {
+		return nil
+	}
+	return d.err
 }

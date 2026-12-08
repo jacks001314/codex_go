@@ -386,7 +386,13 @@ func sanitizeSchemaMapWithInferredTypes(m map[string]any) []string {
 		case hasAny(m, "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf"):
 			schemaTypes = []string{"number"}
 		default:
+			// Keep an encryption marker: Responses still needs it to decrypt this
+			// argument even when the unsupported node around it is dropped.
+			encryptedMarker := m["encrypted"] == true
 			clear(m)
+			if encryptedMarker {
+				m["encrypted"] = true
+			}
 			return inferred
 		}
 		inferred = append(inferred, "")

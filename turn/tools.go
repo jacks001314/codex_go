@@ -60,6 +60,11 @@ type ToolRegistryOptions struct {
 	// per-connector tool-exposure omissions Rust reads from the config layer
 	// stack in its tool spec plan (#46035). Nil disables connector omissions.
 	AppsConfigValues map[string]any
+	// PluginsConfigValues is the effective `[plugins]` config section. Rust #66308
+	// gates an encrypted MCP tool on an allowlisted connector whose plugin is
+	// enabled, so the exposure policy needs the same policy snapshot the plugin
+	// activation checks use. Nil means no plugin is explicitly enabled.
+	PluginsConfigValues map[string]any
 	// MCPTurnMetadata supplies the turn-metadata document every MCP tool call
 	// reports in `_meta` (Rust build_mcp_tool_call_request_meta). Nil omits the
 	// entry; the callback runs per call so live turn state is current.
@@ -1072,6 +1077,11 @@ func registerMCPTools(registry *tool.Registry, options *ToolRegistryOptions) err
 		// Rust #46035: a Codex Apps connector's own omissions are combined with
 		// the server's so app settings never drop a server restriction.
 		omit := mcpOmitToolsFromForTool(options.MCPService, options.AppsConfigValues, info)
+		if jsonschema.HasEncryptedArguments(info.Tool.InputSchema) {
+			// Rust forces direct exposure for an eligible encrypted tool: Responses
+			// needs the native declaration to decrypt its arguments.
+			omit = append(omit, "code_mode", "deferred")
+		}
 		strictThirdParty := options.CodeModeOnlyStrictThirdPartyTools && options.ToolMode == model.ToolModeCodeModeOnly
 		exposure := mcpToolExposureForSurfaces(omit, options.EnableToolSearch, strictThirdParty)
 		if err := registerMCPToolSet(registry, options, []mcp.RuntimeToolInfo{info}, exposure); err != nil {
@@ -1270,6 +1280,12 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 	parallelByServer := mcpServerParallelToolCalls(options.MCPService, tools)
 	for i := range tools {
 		info := tools[i]
+		// Rust #66308 keeps an encrypted MCP tool only for an allowlisted
+		// host-owned Apps connector; every other encrypted tool leaves the
+		// model toolset instead of being declared with plaintext parameters.
+		if !mcpEncryptedToolAllowed(options, info) {
+			continue
+		}
 		// Rust #46010: the raw result metadata is captured only when analytics is
 		// enabled and the call belongs to the host-owned apps server.
 		captureResultMetadata := mcpResultMetadataCaptureAllowed(options, info.ServerName)
@@ -1343,6 +1359,12 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			WindowID:                          options.WindowID,
 			ConnectorAuthFailureObserver:      options.MCPConnectorAuthFailureObserver,
 		})
+		// Rust drops a tool whose declaration cannot be built: an encrypted schema
+		// that would lose its markers or exceed its budget is refused rather than
+		// declared without them.
+		if err := executor.DefinitionError(); err != nil {
+			continue
+		}
 		spec := executor.Spec()
 		spec.ThirdParty = true
 		spec.NamespaceDescription = mcp.EffectiveMCPNamespaceDescription(info.NamespaceDescription, info.AgentPlugin)
@@ -1395,6 +1417,18 @@ type specOverrideExecutor struct {
 	spec tool.Spec
 }
 
+// EncryptedInputSchema forwards the wrapped MCP executor's schema so the router
+// still retains the native call for an encrypted tool (Rust #66308).
+func (e *specOverrideExecutor) EncryptedInputSchema() (map[string]any, bool) {
+	if e == nil {
+		return nil, false
+	}
+	provider, ok := e.Executor.(tool.EncryptedInputSchemaProvider)
+	if !ok {
+		return nil, false
+	}
+	return provider.EncryptedInputSchema()
+}
 func (e *specOverrideExecutor) Spec() tool.Spec {
 	if e == nil {
 		return tool.Spec{}
@@ -1452,4 +1486,22 @@ func EnsureRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		return nil, fmt.Errorf("build tool registry: %w", err)
 	}
 	return registry, nil
+}
+
+// mcpEncryptedToolAllowed mirrors the encrypted-tool gate in Rust
+// apply_mcp_tool_exposure_policy: a schema asking for encryption is declared
+// only for the host-owned Apps server of an allowlisted connector, outside
+// Code Mode Only strict third-party tool deferral.
+func mcpEncryptedToolAllowed(options *ToolRegistryOptions, info mcp.RuntimeToolInfo) bool {
+	if !jsonschema.HasEncryptedArguments(info.Tool.InputSchema) {
+		return true
+	}
+	if options == nil || !info.HostOwnedApps {
+		return false
+	}
+	if options.CodeModeOnlyStrictThirdPartyTools && options.ToolMode == model.ToolModeCodeModeOnly {
+		return false
+	}
+	plugins := plugin.PluginsConfigTomlFromValues(options.PluginsConfigValues)
+	return plugins.ConnectorSupportsEncryptedArguments(info.ConnectorID)
 }

@@ -75,6 +75,34 @@ func (c PluginsConfigToml) AllowsPlugin(pluginID string) bool {
 	return c.Default.Enabled
 }
 
+// encryptedArgumentsConnectors is the allowlist behind
+// ConnectorSupportsEncryptedArguments: connector id to owning plugin id. Rust
+// #66308 ships it empty, so no connector is cleared yet to hand an encrypted
+// tool call to Guardian for review.
+var encryptedArgumentsConnectors []struct {
+	ConnectorID string
+	PluginID    string
+}
+
+// ConnectorSupportsEncryptedArguments mirrors Rust
+// connectors::connector_supports_encrypted_arguments: the connector must be on
+// the allowlist and its plugin must be explicitly enabled and permitted. The
+// caller still verifies that the tool belongs to the host-owned Apps server.
+func (c PluginsConfigToml) ConnectorSupportsEncryptedArguments(connectorID string) bool {
+	if connectorID == "" {
+		return false
+	}
+	for _, entry := range encryptedArgumentsConnectors {
+		if entry.ConnectorID != connectorID {
+			continue
+		}
+		if enabled, ok := c.ExplicitEnabled(entry.PluginID); ok && enabled && c.AllowsPlugin(entry.PluginID) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExplicitEnabled returns the explicit per-plugin `enabled` setting and whether
 // the table declares one (Rust `PluginConfig.enabled: Option<bool>`,
 // types.rs:1074-1078).
