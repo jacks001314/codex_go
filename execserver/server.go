@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -4049,6 +4050,7 @@ func doHTTPRequest(ctx context.Context, params *HTTPRequestParams, configuredCli
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		logHTTPSendFailure(requestCtx, method, err)
 		return nil, requestError(-32603, "http/request failed: "+err.Error())
 	}
 	headers := make([]HTTPHeader, 0, len(resp.Header))
@@ -4094,6 +4096,49 @@ func doHTTPRequest(ctx context.Context, params *HTTPRequestParams, configuredCli
 	return response, nil
 }
 
+// logHTTPSendFailure mirrors Rust's route-aware client `log_send_error`
+// (exec-server/src/client/route_aware_http_client.rs): the RPC result collapses
+// every send failure into one message, so the timeout and connect classification
+// is only observable in the diagnostic log.
+func logHTTPSendFailure(ctx context.Context, method string, err error) {
+	slog.Warn("http/request send failed",
+		"http_method", method,
+		"error_is_timeout", httpSendErrorIsTimeout(ctx, err),
+		"error_is_connect", httpSendErrorIsConnect(err),
+		"error", httpSendErrorText(err),
+	)
+}
+
+// httpSendErrorIsTimeout reports whether the deadline elapsed or the transport
+// reported the failure itself as a timeout (reqwest's is_timeout).
+func httpSendErrorIsTimeout(ctx context.Context, err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// httpSendErrorIsConnect reports whether the request failed while connecting,
+// which is where DNS resolution and dial errors surface (reqwest's is_connect).
+func httpSendErrorIsConnect(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// httpSendErrorText renders the send failure without the request URL, matching
+// Rust's `without_url()` so the diagnostic never carries the full endpoint.
+func httpSendErrorText(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err.Error()
+	}
+	return err.Error()
+}
 func streamHTTPResponseBody(requestID string, body io.ReadCloser, notify processNotifier, release func(), cancel context.CancelFunc) {
 	if cancel != nil {
 		defer cancel()
