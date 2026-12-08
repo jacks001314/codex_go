@@ -5,10 +5,29 @@ package mcp
 import (
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
+
+// parentSocketHost carries no launcher handle on Unix; the peer's PID and UID
+// are checked per connection instead.
+type parentSocketHost struct{}
+
+// prepareHost is a no-op without a launcher process handle.
+func (*parentSocket) prepareHost() {}
+
+// parentSocketKeepsMalformedEndpoints drops bindings whose path did not decode,
+// as Rust's PathBuf field does outside Windows (Rust #66317).
+func parentSocketKeepsMalformedEndpoints() bool {
+	return false
+}
+
+// parentSocketIsLauncher reports whether pid is this process's parent.
+func parentSocketIsLauncher(pid int) bool {
+	return pid > 0 && pid == os.Getppid()
+}
 
 // connect checks the containing directory and the host's identity before the
 // client sends any MCP traffic (Rust #64828 parent_socket.rs).

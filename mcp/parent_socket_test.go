@@ -8,24 +8,31 @@ func TestParseLauncherParentBindingsLikeRust(t *testing.T) {
 	}
 	binding := `{"plugin_id":"plugin-1","server_name":"docs","id":"bind-1","path":"/run/user/1/mcp.sock","pid":4242}`
 
-	if bindings := parseLauncherParentBindings("windows", 4242, env(map[string]string{
+	only4242 := func(pid int) bool { return pid == 4242 }
+	// Rust #66317 drops the Unix-only platform exclusion: every platform now
+	// decides through its launcher identity check.
+	if bindings := parseLauncherParentBindings(only4242, env(map[string]string{
 		parentMCPSocketPIDEnv:     "4242",
 		parentMCPSocketBindingEnv: binding,
-	})); len(bindings.entries) != 0 {
-		t.Fatalf("windows bindings = %#v, want none", bindings.entries)
+	})); len(bindings.entries) != 1 {
+		t.Fatalf("launcher bindings = %#v, want one", bindings.entries)
 	}
-	if bindings := parseLauncherParentBindings("linux", 4243, env(map[string]string{
+	if bindings := parseLauncherParentBindings(func(int) bool { return false }, env(map[string]string{
 		parentMCPSocketPIDEnv:     "4242",
 		parentMCPSocketBindingEnv: binding,
 	})); len(bindings.entries) != 0 {
 		t.Fatalf("foreign parent bindings = %#v, want none", bindings.entries)
 	}
-	bindings := parseLauncherParentBindings("linux", 4242, env(map[string]string{
+	bindings := parseLauncherParentBindings(only4242, env(map[string]string{
 		parentMCPSocketPIDEnv:     "4242",
 		parentMCPSocketBindingEnv: binding,
 	}))
-	if len(bindings.entries) != 1 || bindings.entries[0].parentSocket != (parentSocket{Path: "/run/user/1/mcp.sock", PID: 4242}) {
+	if len(bindings.entries) != 1 {
 		t.Fatalf("single binding = %#v", bindings.entries)
+	}
+	socket := bindings.entries[0].parentSocket
+	if socket.Path != "/run/user/1/mcp.sock" || socket.PID != 4242 {
+		t.Fatalf("single binding = %#v", socket)
 	}
 	array := `[` + binding + `,{"plugin_id":"","server_name":"x","id":"y","path":"/tmp/x","pid":1}]`
 	if bindings := parentMCPBindingsFromJSON([]byte(array)); len(bindings.entries) != 1 {
@@ -33,6 +40,10 @@ func TestParseLauncherParentBindingsLikeRust(t *testing.T) {
 	}
 	if bindings := parentMCPBindingsFromJSON([]byte(`not json`)); len(bindings.entries) != 0 {
 		t.Fatalf("invalid bindings = %#v, want none", bindings.entries)
+	}
+	// One undecodable element drops only itself (Rust filters each element).
+	if bindings := parentMCPBindingsFromJSON([]byte(`[` + binding + `,42]`)); len(bindings.entries) != 1 {
+		t.Fatalf("scalar element bindings = %#v, want the decodable entry", bindings.entries)
 	}
 }
 
