@@ -25,11 +25,34 @@ type marketplaceManifestPlugin struct {
 	Name              string                  `json:"name"`
 	Source            marketplacePluginSource `json:"source"`
 	Policy            marketplacePluginPolicy `json:"policy"`
+	Category          string                  `json:"category"`
 	Interface         *PluginInterface        `json:"interface"`
 	Keywords          []string                `json:"keywords"`
 	Apps              []AppSummary            `json:"apps"`
 	AppTemplates      []AppTemplateSummary    `json:"appTemplates"`
 	AppTemplatesSnake []AppTemplateSummary    `json:"app_templates"`
+	// manifestFields carries the entry keys Rust keeps through
+	// `#[serde(flatten)]` (#28789): everything except name, source, policy and
+	// category becomes inline plugin.json metadata for the manifest fallback.
+	manifestFields map[string]json.RawMessage
+}
+
+func (p *marketplaceManifestPlugin) UnmarshalJSON(data []byte) error {
+	type alias marketplaceManifestPlugin
+	var decoded alias
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, key := range []string{"name", "source", "policy", "category"} {
+		delete(raw, key)
+	}
+	decoded.manifestFields = raw
+	*p = marketplaceManifestPlugin(decoded)
+	return nil
 }
 
 // marketplacePluginPolicy mirrors Rust MarketplacePluginPolicy. Products is
@@ -166,16 +189,20 @@ type marketplacePluginEntry struct {
 	keywords          []string
 	apps              []AppSummary
 	appTemplates      []AppTemplateSummary
+	category          string
+	manifestFields    map[string]json.RawMessage
 }
 
 func (e marketplacePluginEntry) manifestPlugin() marketplaceManifestPlugin {
 	return marketplaceManifestPlugin{
-		Name:         e.name,
-		Source:       e.source,
-		Interface:    e.interfaceOverride,
-		Keywords:     e.keywords,
-		Apps:         e.apps,
-		AppTemplates: e.appTemplates,
+		Name:           e.name,
+		Source:         e.source,
+		Category:       e.category,
+		Interface:      e.interfaceOverride,
+		Keywords:       e.keywords,
+		Apps:           e.apps,
+		AppTemplates:   e.appTemplates,
+		manifestFields: e.manifestFields,
 	}
 }
 
@@ -294,22 +321,26 @@ func readMarketplaceEntries(marketplace Marketplace, manifestPath string) (strin
 			keywords:          trimPluginInterfaceStrings(plugin.Keywords),
 			apps:              cloneAppSummaries(plugin.Apps),
 			appTemplates:      cloneAppTemplateSummaries(firstMarketplacePluginAppTemplates(plugin)),
+			category:          plugin.Category,
+			manifestFields:    plugin.manifestFields,
 		})
 	}
 	return marketplaceName, root, manifest.Interface, entries, nil
 }
 
 func loadMarketplaceEntryDetail(marketplaceName string, marketplaceRoot string, manifestPath string, entry marketplacePluginEntry, cache *manifestCache) PluginDetail {
+	plugin := entry.manifestPlugin()
+	fallback := newMarketplaceManifestFallback(entry.name, plugin)
 	var manifest *pluginManifestFile
 	if entry.sourceKind == "" || entry.sourceKind == "local" {
 		if marketplacePluginManifestLoadHook != nil {
 			marketplacePluginManifestLoadHook(entry.pluginRoot)
 		}
-		if resolved, _ := parsePluginManifestAtRoot(entry.pluginRoot, cache); resolved != nil {
-			manifest = &resolved.Manifest
-		}
+		manifest = loadLocalMarketplaceManifest(entry.pluginRoot, cache, fallback)
+	} else if fallback.hasMetadata {
+		manifest = fallback.listingManifest()
 	}
-	return marketplacePluginDetailFromManifest(entry.name, marketplaceName, marketplaceRoot, manifestPath, entry.pluginRoot, entry.manifestPlugin(), manifest)
+	return marketplacePluginDetailFromManifest(entry.name, marketplaceName, marketplaceRoot, manifestPath, entry.pluginRoot, plugin, manifest)
 }
 
 func marketplacePluginProductAllowed(products *[]string, restrictionProduct string) bool {
@@ -419,15 +450,18 @@ func loadMarketplacePluginDetail(marketplaceRoot string, marketplaceName string,
 		return PluginDetail{}, false
 	}
 	sourceKind := marketplaceManifestPluginSourceKind(&plugin.Source)
+	fallback := newMarketplaceManifestFallback(pluginName, plugin)
 	if sourceKind != "" && sourceKind != "local" {
-		return marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, "", plugin, nil), true
+		// Materialized sources have no plugin root yet, so only the entry
+		// metadata survives into the listing (Rust parse_for_listing).
+		var manifest *pluginManifestFile
+		if fallback.hasMetadata {
+			manifest = fallback.listingManifest()
+		}
+		return marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, "", plugin, manifest), true
 	}
 	pluginRoot := resolveMarketplacePluginPath(marketplaceRoot, plugin.Source.Path)
-	resolved, _ := parsePluginManifestAtRoot(pluginRoot, cache)
-	var manifest *pluginManifestFile
-	if resolved != nil {
-		manifest = &resolved.Manifest
-	}
+	manifest := loadLocalMarketplaceManifest(pluginRoot, cache, fallback)
 	return marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, pluginRoot, plugin, manifest), true
 }
 

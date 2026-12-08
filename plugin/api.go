@@ -2766,6 +2766,9 @@ func (s *PluginService) Read(params *PluginReadParams) (*PluginReadResponse, err
 	details := filterPluginDetailsByMarketplacePolicy(mergePluginDetails(storedDetails, loadedDetails, policy), marketplaces, marketplacePolicy)
 	for _, detail := range routePluginDetails(details, target) {
 		if response := readPluginDetailResponse(detail, params); response != nil {
+			if err := requireLocalMarketplaceManifest(&response.Plugin); err != nil {
+				return nil, err
+			}
 			materialized, err := s.materializeMarketplacePluginDetail(&response.Plugin)
 			if err != nil {
 				return nil, err
@@ -3876,6 +3879,22 @@ func mergeConfiguredPluginDetail(catalog PluginDetail, configured PluginDetail) 
 	return merged
 }
 
+// requireLocalMarketplaceManifest mirrors Rust's read_plugin_for_config
+// (#66312): a local marketplace plugin is readable only when its source yields
+// a manifest, either from disk or from the entry metadata fallback. An existing
+// but invalid manifest never falls back, so it surfaces here as well.
+func requireLocalMarketplaceManifest(detail *PluginDetail) error {
+	if detail == nil || strings.TrimSpace(detail.MarketplaceRoot) == "" {
+		return nil
+	}
+	if sourceType := strings.TrimSpace(detail.Summary.Source.Type); sourceType != "" && !strings.EqualFold(sourceType, "local") {
+		return nil
+	}
+	if strings.TrimSpace(detail.ManifestPath) != "" {
+		return nil
+	}
+	return fmt.Errorf("missing or invalid plugin.json")
+}
 func readPluginDetailResponse(detail PluginDetail, params *PluginReadParams) *PluginReadResponse {
 	pluginName := strings.TrimSpace(params.PluginName)
 	remotePluginID := strings.TrimSpace(params.RemotePluginID)
