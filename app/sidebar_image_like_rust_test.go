@@ -86,7 +86,7 @@ func TestRemoteSidebarImageUsesAuthorizedServerBytesLikeRust(t *testing.T) {
 		}
 		return nil, "unexpected method " + method
 	})
-	d := openSidebarDocument(context.Background(), client, "thread", "picture.png", -1, nil)
+	d := openSidebarDocument(context.Background(), client, "thread-source", "picture.png", -1, nil)
 	view := sidebarDocumentViewOf(d)
 	if view.Err != "" || view.Image == nil || view.Image.Width != 30 {
 		t.Fatalf("remote image: %#v", view)

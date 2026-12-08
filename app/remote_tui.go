@@ -3046,7 +3046,33 @@ func remoteThreadReadResponse(ctx context.Context, client *remoteAppServerTUICli
 	if err := remoteSessionRequest(ctx, client, appserver.MethodThreadRead, params, &response); err != nil {
 		return nil, err
 	}
+	if err := remoteTUIValidateThreadResponse(response.Thread, params.ThreadID); err != nil {
+		return nil, err
+	}
 	return &response, nil
+}
+
+// remoteTUIValidateThreadResponse requires a read or resume payload to name the
+// thread the TUI asked for (Rust #65190).
+//
+// Two backends can hand out the same thread ID, so a response carrying another
+// thread's identity would otherwise hydrate foreign history, or apply this
+// conversation's settings - including the --approve-for-me permission write -
+// to the wrong one. Rust checks the payload inside AppServerSession before
+// history hydration and before resume permission settings are confirmed. An
+// empty payload keeps the caller's own not-found handling, and thread/start is
+// deliberately exempt: a fresh conversation takes whatever ID the server
+// assigns, and only read and resume promise a specific thread.
+func remoteTUIValidateThreadResponse(thread *appserver.Thread, requested string) error {
+	if thread == nil {
+		return nil
+	}
+	returned := strings.TrimSpace(thread.ID)
+	requested = strings.TrimSpace(requested)
+	if returned == "" || requested == "" || returned == requested {
+		return nil
+	}
+	return fmt.Errorf("server returned a different thread than requested: %s (requested %s)", returned, requested)
 }
 
 // remoteTUIReadOnlyHistoryTurnLimit bounds the summary recovery page.

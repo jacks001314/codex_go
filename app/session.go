@@ -805,6 +805,9 @@ func remoteThreadRead(ctx context.Context, client *remoteAppServerTUIClient, thr
 	if response.Thread == nil {
 		return nil, session.ErrThreadNotFound
 	}
+	if err := remoteTUIValidateThreadResponse(response.Thread, threadID); err != nil {
+		return nil, err
+	}
 	return response.Thread, nil
 }
 

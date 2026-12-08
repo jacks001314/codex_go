@@ -647,6 +647,11 @@ func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppSe
 		if err := remoteSessionRequest(ctx, client, appserver.MethodThreadResume, params, &resumed); err != nil {
 			return nil, err
 		}
+		// Rust #65190: a resume names one thread, so another thread's payload is
+		// refused before its history or settings reach the TUI.
+		if err := remoteTUIValidateThreadResponse(resumed.Thread, params.ThreadID); err != nil {
+			return nil, err
+		}
 		return &resumed, nil
 	}
 	preparer, ok := client.cloudPreparedResume()
@@ -662,6 +667,17 @@ func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppSe
 	}
 	if prepared == nil {
 		return nil, errors.New("Cloud resume did not return a prepared conversation.")
+	}
+	if settings == nil {
+		prepared.Discard()
+		return nil, errors.New("Cloud resume did not return thread settings.")
+	}
+	// Rust #65190: the server subscribed this connection even though the payload
+	// is about another thread, so release the prepared attachment instead of
+	// hydrating that thread's history as this one.
+	if err := remoteTUIValidateThreadResponse(settings.Thread, params.ThreadID); err != nil {
+		prepared.Discard()
+		return nil, err
 	}
 	turns, err := remoteTUILoadCloudInitialHistory(ctx, prepared, params.ThreadID)
 	if err != nil {
