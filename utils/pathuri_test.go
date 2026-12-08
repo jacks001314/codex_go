@@ -547,6 +547,22 @@ func TestInferredPathURILikeRust(t *testing.T) {
 	}
 }
 
+// TestPathURIKeepsTabsAndLineBreaksLikeRust mirrors Rust #66267: URL parsing
+// drops literal tabs and line breaks, so the segment conversion escapes them
+// (together with literal percent signs and backslashes) before building the
+// path.
+func TestPathURIKeepsTabsAndLineBreaksLikeRust(t *testing.T) {
+	uri := mustInferredPathURI(t, "/workspace/.\t./logo\r\n%09.png")
+	if got, want := uri.String(), "file:///workspace/.%09./logo%0D%0A%2509.png"; got != want {
+		t.Fatalf("URI = %q, want %q", got, want)
+	}
+	// The decoded bytes round-trip to the native spelling, so a tab or line
+	// break cannot silently disappear between the model and the filesystem.
+	if got, want := string(uri.DecodedPathBytes()), "/workspace/.\t./logo\r\n%09.png"; got != want {
+		t.Fatalf("decoded path = %q, want %q", got, want)
+	}
+}
+
 // mustInferredPathURI converts a native spelling into its inferred path URI,
 // failing the test when the convention cannot be resolved.
 func mustInferredPathURI(t *testing.T, native string) *PathURI {

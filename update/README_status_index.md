@@ -76,6 +76,7 @@
 | `plan_2026_12_07_guardian_retry_session.md` | 2026-12-07 #65328：可重试失败（含重试预算耗尽）保留挂接 reviewer 会话、带分类的不可重试失败丢弃；未分类失败按 #54264 保留并记录偏离依据；含三处反向验证（含 #54264 红行）与残余 |
 | `plan_2026_12_07_guardian_async_scorer_gap.md` | 2026-12-07 #65244/#65318：判 not-applicable——两处改动都在 `ext/guardian-v2/src/async_scorer`，Go 无该模块（`guardian_reviewer.go:2764` 已明记，另有结构性探针）；`async_classifier_conversation_token_limit` 在 Go 只是 legacy 键；含重判检查点 |
 | `plan_2026_12_07_backend_threads_container.md` | 2026-12-07 #65340：判 not-applicable——纯状态搬迁（111 文件全是 `self.` → `self.threads.` 路径改写），两条回归用例守护的 `try_send` 满时投递（#18753）与活跃历史批不入 buffer（#33905）都早于本提交；Go 无每线程 live 通道、也无历史分页，补 `thread_event_enqueue_like_rust_test.go` 钉住「入队不阻塞 + 溢出保留最新」；含重判触发条件 |
+| `plan_2026_12_08.md` | 2026-12-08 上游 `3ce8141ab3..46ce6355d1`（82 条）：落地 #66216（exec web search `id`/`call_id` 分离）、#66269（auto review 回退用户仍可保存 conversation grant，strict 除外）；#66267 判 equivalent 并补回归；其余 72 条按域排队，含 10 条 not-applicable 判定依据 |
 | `plan_2026_11_08_partial_closeout.md` | 2026-11-08 partial 收口改动集（**文件中计数已过期**，见第 4 节） |
 | `partial_contract_verdicts_2026_11_08.json` | 逐条 partial 的判定与红行原文（`source` 计数已于 2026-11-08 同步到 136 / 2；判定与红行仍是写作当天原文） |
 | `partial_contract_mutation_evidence_2026_11_08.json` | 变异证据：把实现改回旧行为后的红行（同上，`source` 已同步） |

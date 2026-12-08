@@ -889,7 +889,9 @@ func TestDebugPromptInput(t *testing.T) {
 		t.Fatalf("debug prompt-input returned error: %v", err)
 	}
 	output := stdout.String()
-	if !strings.HasPrefix(strings.TrimSpace(output), "[") || !strings.Contains(output, `"role": "developer"`) || !strings.Contains(output, `- demo: Demo skill.`) || !strings.Contains(output, `"role": "user"`) || !strings.Contains(output, `"text": "hello"`) || !strings.Contains(output, `"image_url": "a.png"`) {
+	// Rust #65812 made omitted skill descriptions the default, so the demo row
+	// carries its locator instead of the description text.
+	if !strings.HasPrefix(strings.TrimSpace(output), "[") || !strings.Contains(output, `"role": "developer"`) || !strings.Contains(output, `- demo: (file: `) || !strings.Contains(output, `"role": "user"`) || !strings.Contains(output, `"text": "hello"`) || !strings.Contains(output, `"image_url": "a.png"`) {
 		t.Fatalf("debug prompt-input output = %q", output)
 	}
 }
