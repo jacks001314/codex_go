@@ -155,7 +155,7 @@ func resolveConfigServerOAuth(ctx context.Context, server *config.ConfigServer, 
 	}
 	discoveryCtx, cancel := context.WithTimeout(ctx, configServerOAuthDiscoveryTimeout)
 	defer cancel()
-	metadata, err := mcp.DiscoverAuthorizationMetadata(discoveryCtx, base, client)
+	metadata, scopes, err := mcp.DiscoverConfigServerAuthorizationMetadata(discoveryCtx, base, client)
 	if err != nil {
 		if errors.Is(discoveryCtx.Err(), context.DeadlineExceeded) {
 			return nil, errors.New("OAuth discovery timed out")
@@ -170,6 +170,9 @@ func resolveConfigServerOAuth(ctx context.Context, server *config.ConfigServer, 
 		AuthorizationURL: strings.TrimSpace(metadata.AuthorizationEndpoint),
 		TokenURL:         strings.TrimSpace(metadata.TokenEndpoint),
 		ClientID:         "codex",
+		// Rust #66294: the sign-in request carries the protected resource's
+		// scopes; a resource that advertises none yields an empty list.
+		Scopes: scopes,
 	}
 	if raw, ok := metadata.AdditionalFields["device_authorization_endpoint"]; ok {
 		var endpoint string

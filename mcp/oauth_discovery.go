@@ -233,6 +233,92 @@ func DiscoverAuthorizationMetadata(ctx context.Context, rawURL string, client *h
 	return nil, nil
 }
 
+// DiscoverConfigServerAuthorizationMetadata mirrors rmcp-client's
+// discover_authorization_metadata after Rust #66294: it returns the published
+// authorization endpoints together with the login scopes of the protected
+// resource. The issuer's own scope catalog and any challenge scope hint stay
+// out of the result, because they describe a different API than this resource.
+func DiscoverConfigServerAuthorizationMetadata(ctx context.Context, rawURL string, client *http.Client) (*OAuthAuthorizationMetadata, []string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return nil, nil, errors.New("OAuth discovery URL is required")
+	}
+	if _, err := parseMCPHTTPURL(rawURL); err != nil {
+		return nil, nil, err
+	}
+	if client == nil {
+		client = http.DefaultClient
+	}
+	client = mcpOAuthDiscoveryHTTPClient(mcpHTTPClientWithDefaultHeaders(client, nil))
+
+	if metadata, found, err := resolveMCPOAuthAuthorizationServerMetadata(ctx, client, rawURL); err != nil {
+		return nil, nil, err
+	} else if found {
+		published, publishErr := publishedOAuthAuthorizationMetadata(rawURL, metadata)
+		return published, nil, publishErr
+	}
+
+	challenge := &mcpOAuthChallengeProbe{ctx: ctx, client: client, serverURL: rawURL}
+	metadataURL, _, err := challenge.resolve()
+	if err != nil {
+		return nil, nil, err
+	}
+	resource, err := discoverMCPOAuthProtectedResource(ctx, client, rawURL, metadataURL)
+	if err != nil {
+		return nil, nil, err
+	}
+	if resource == nil {
+		return nil, nil, nil
+	}
+	scopes := configServerResourceScopes(resource.ScopesSupported)
+	for _, authorizationServer := range resource.AuthorizationServers {
+		metadata, found, err := resolveMCPOAuthAuthorizationServerMetadata(ctx, client, authorizationServer)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !found {
+			continue
+		}
+		published, publishErr := publishedOAuthAuthorizationMetadata(authorizationServer, metadata)
+		return published, scopes, publishErr
+	}
+	return nil, nil, nil
+}
+
+// configServerResourceScopes keeps the distinct, well-formed scope tokens a
+// protected resource advertises (Rust #66294).
+func configServerResourceScopes(resourceScopes []string) []string {
+	normalized := normalizeMCPOAuthScopes(resourceScopes)
+	valid := make([]string, 0, len(normalized))
+	for _, scope := range normalized {
+		if validMCPOAuthScopeToken(scope) {
+			valid = append(valid, scope)
+		}
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	return valid
+}
+
+// validMCPOAuthScopeToken mirrors rmcp-client's valid_scope_token: non-empty
+// and every byte inside the RFC 6749 scope-token set.
+func validMCPOAuthScopeToken(token string) bool {
+	if token == "" {
+		return false
+	}
+	for index := 0; index < len(token); index++ {
+		value := token[index]
+		if value == '!' || (value >= '#' && value <= '[') || (value >= ']' && value <= '~') {
+			continue
+		}
+		return false
+	}
+	return true
+}
 func publishedOAuthAuthorizationMetadata(expectedIssuer string, metadata *oauthAuthorizationServerMetadata) (*OAuthAuthorizationMetadata, error) {
 	if metadata == nil {
 		return nil, nil
