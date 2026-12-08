@@ -4132,6 +4132,7 @@ func experimentalAPIMethod(method Method) bool {
 		MethodEnvironmentAdd,
 		MethodEnvironmentInfo,
 		MethodEnvironmentStatus,
+		MethodFSCreateUniqueDirectory,
 		MethodFuzzyFileSearchStart,
 		MethodFuzzyFileSearchStop,
 		MethodFuzzyFileSearchUpdate,
@@ -4707,6 +4708,8 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 		return r.handleFSWriteFile(request)
 	case MethodFSCreateDirectory:
 		return r.handleFSCreateDirectory(request)
+	case MethodFSCreateUniqueDirectory:
+		return r.handleFSCreateUniqueDirectory(request)
 	case MethodFSGetMetadata:
 		return r.handleFSGetMetadata(request)
 	case MethodFSReadDirectory:
@@ -15798,6 +15801,23 @@ func (r *RuntimeRouter) handleFSCreateDirectory(request *Request) (*CreateDirect
 		return nil, err
 	}
 	r.notifyFSChangedPath(params.Path)
+	return response, nil
+}
+
+func (r *RuntimeRouter) handleFSCreateUniqueDirectory(request *Request) (*CreateUniqueDirectoryResponse, error) {
+	var params CreateUniqueDirectoryParams
+	if err := request.DecodeParams(&params); err != nil {
+		return nil, err
+	}
+	fs, err := r.localFS()
+	if err != nil {
+		return nil, err
+	}
+	response, err := fs.CreateUniqueDirectory(&params)
+	if err != nil {
+		return nil, err
+	}
+	r.notifyFSChangedPath(response.Path)
 	return response, nil
 }
 

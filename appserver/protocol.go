@@ -166,6 +166,7 @@ const (
 	MethodFSReadFile                             Method = "fs/readFile"
 	MethodFSWriteFile                            Method = "fs/writeFile"
 	MethodFSCreateDirectory                      Method = "fs/createDirectory"
+	MethodFSCreateUniqueDirectory                Method = "fs/createUniqueDirectory"
 	MethodFSGetMetadata                          Method = "fs/getMetadata"
 	MethodFSReadDirectory                        Method = "fs/readDirectory"
 	MethodFSRemove                               Method = "fs/remove"

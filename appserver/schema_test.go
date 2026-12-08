@@ -232,8 +232,11 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// gained the hc_consumption, law and finserv workspace SKUs, which changed
 		// both precomputed exports. The pins below are recomputed from the
 		// re-copied bytes.
+		// Re-vendored at upstream ba4acf380d (#66359): `fs/createUniqueDirectory`
+		// is an experimental method, so only the experimental export changed. Both
+		// pins are recomputed from the re-copied bytes.
 		{"stable", stablePrecomputedExports, "61fbe21ed417a3496a0e54cd314ff71292a7e57efdc5322a3c564d9395d1d580"},
-		{"experimental", experimentalPrecomputedExports, "c0174a5e804a5c9f02aaa9bda68cd319967ef7c8e402eb6ec370fc17524f8ffc"},
+		{"experimental", experimentalPrecomputedExports, "ddbd2632436479ce01e9cd1b4db7ce7b0b6d346fdd4bfee4855503d1561ba504"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -564,6 +567,8 @@ func TestProtocolPayloadsValidateAgainstRustSchemas(t *testing.T) {
 		{"FsWriteFileResponse", &WriteFileResponse{}},
 		{"FsCreateDirectoryParams", &CreateDirectoryParams{Path: "D:/workspace/nested", Recursive: boolPtr(true)}},
 		{"FsCreateDirectoryResponse", &CreateDirectoryResponse{}},
+		{"FsCreateUniqueDirectoryParams", &CreateUniqueDirectoryParams{Path: "D:/workspace/nested", ResolveSymlinksThrough: stringPtr("D:/workspace"), Subdirectories: []string{"data"}}},
+		{"FsCreateUniqueDirectoryResponse", &CreateUniqueDirectoryResponse{Path: "D:/workspace/nested", SubdirectoriesCreated: true}},
 		{"FsGetMetadataParams", &GetMetadataParams{Path: "D:/workspace/note.txt"}},
 		{"FsGetMetadataResponse", &GetMetadataResponse{IsDirectory: false, IsFile: true, IsSymlink: false, CreatedAtMS: 1700000000000, ModifiedAtMS: 1700000001000}},
 		{"FsReadDirectoryParams", &ReadDirectoryParams{Path: "D:/workspace"}},
