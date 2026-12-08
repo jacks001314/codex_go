@@ -44,6 +44,12 @@ func (r *RuntimeRouter) approvedRequestPermissionsDecision(
 	}
 	if r != nil {
 		r.recordPermissionGrant(threadID, turnID, environmentID, string(scope), &normalized)
+		// Rust #66269: a strict auto-review grant must not let the turn fall
+		// back to conversation-scoped approvals. TurnGrants stores the flag with
+		// the grants so one lock publishes both.
+		if strictAutoReview {
+			r.markTurnStrictAutoReview(threadID, turnID)
+		}
 	}
 	return tool.RequestPermissionsDecision{
 		Approved:         true,

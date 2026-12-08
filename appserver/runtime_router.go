@@ -492,6 +492,11 @@ type RuntimeRouter struct {
 	// (Rust #62072 reads the invoking turn's live TurnMetadataState).
 	turnClientMetadataMu   sync.Mutex
 	turnClientMetadataDocs map[string]map[string]string
+	// strictAutoReviewMu guards strictAutoReviewTurns: turns whose permission
+	// grants require automatic review. Such a turn cannot fall back to
+	// conversation-scoped MCP approvals (Rust #66269 TurnGrants).
+	strictAutoReviewMu    sync.Mutex
+	strictAutoReviewTurns map[string]bool
 	// itemStartedTimesMu guards itemStartedTimes, the start times published on
 	// ItemStarted notifications so the matching ItemCompleted can report the
 	// same startedAtMs (Rust #57172 turn timing state).

@@ -253,6 +253,10 @@ type MCPConversationGrantEligibility struct {
 	LinkID      string
 	// ElicitationAllowed mirrors Rust's ToolCallMcpElicitation feature gate.
 	ElicitationAllowed bool
+	// StrictAutoReview mirrors Rust's turn_context.strict_auto_review_enabled():
+	// a turn that must be auto-reviewed can neither reuse nor save a
+	// conversation grant (Rust #66269).
+	StrictAutoReview bool
 	// ApprovalPolicy and PolicyAllowsMCPElicitations mirror Rust's permits_prompt.
 	ApprovalPolicy              sandbox.AskForApproval
 	PolicyAllowsMCPElicitations bool
@@ -264,6 +268,7 @@ type MCPConversationGrantEligibility struct {
 func MCPConversationGrantEligible(input MCPConversationGrantEligibility) bool {
 	return input.Store != nil &&
 		input.Key != nil &&
+		!input.StrictAutoReview &&
 		input.ElicitationAllowed &&
 		NormalizeAppToolApprovalMode(input.Mode) == apps.AppToolApprovalAuto &&
 		MCPToolApprovalPermitsPrompt(input.ApprovalPolicy, input.PolicyAllowsMCPElicitations) &&
@@ -377,6 +382,10 @@ type ToolApprovalOptions struct {
 	// ApprovalPolicyAllowsMCPElicitations carries Rust's
 	// AskForApproval::Granular::allows_mcp_elicitations.
 	ApprovalPolicyAllowsMCPElicitations bool
+	// StrictAutoReview mirrors Rust's turn-level strict auto review: the turn
+	// cannot fall back to the user, so a conversation grant is neither reused
+	// nor saved (Rust #66269).
+	StrictAutoReview bool
 }
 
 // NormalizeAppToolApprovalMode maps the unset value to Rust's Default
@@ -796,6 +805,7 @@ func (e *ToolExecutor) approveToolCallIfNeeded(ctx context.Context, callID strin
 		ConnectorID:                 e.connectorID,
 		LinkID:                      linkID,
 		ElicitationAllowed:          options.ToolCallMCPElicitationAllowed,
+		StrictAutoReview:            options.StrictAutoReview,
 		ApprovalPolicy:              options.ApprovalPolicy,
 		PolicyAllowsMCPElicitations: options.ApprovalPolicyAllowsMCPElicitations,
 	}) {

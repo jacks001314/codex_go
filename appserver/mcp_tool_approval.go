@@ -85,6 +85,7 @@ func (r *RuntimeRouter) newAppserverMCPToolApprovalOptions(
 		// thread, the elicitation feature, and (for a granular policy) the
 		// mcp-elicitations grant.
 		ConversationStore:                   r.mcpToolApprovalStoreForThread(threadID),
+		StrictAutoReview:                    r.turnStrictAutoReview(threadID, turnID),
 		ToolCallMCPElicitationAllowed:       persistent,
 		ApprovalPolicyAllowsMCPElicitations: granularMCPElicitationsAllowed(cfg, nil),
 		// Rust mcp_tool_call.rs builds the app policy from the same config layer
@@ -163,9 +164,10 @@ func (h *appserverMCPToolApprovalHandler) approveMCPToolCall(ctx context.Context
 	grant := request.ConversationGrant
 	store := request.ConversationStore
 	if grant != nil {
-		if h.mcpToolApprovalReviewer(request) != state.ReviewerUser {
-			// An auto-review turn re-evaluates the call, so the grant neither
-			// applies nor is saved.
+		if h.turnStrictAutoReview() {
+			// Rust #66269: only a strict auto-review turn refuses the grant. An
+			// auto-review reviewer that falls back to the user prompt still lets
+			// the session approval be saved with the conversation.
 			grant = nil
 			store = nil
 		} else if err := h.conversationGrantScopeError(store); err != nil {
@@ -470,6 +472,65 @@ func (h *appserverMCPToolApprovalHandler) mcpToolApprovalReviewer(request *mcp.M
 	}
 	resolved := mcpApprovalsReviewerForElicitation(cfg, string(reviewer), request.Server, request.ConnectorID, request.LinkID, model, request.Tool, request.ToolTitle)
 	return state.ReviewerFromString(resolved)
+}
+
+// turnStrictAutoReview reports whether this turn was granted permissions in
+// strict auto-review mode (Rust TurnGrants::strict_auto_review_enabled). Such a
+// turn can neither reuse nor save a conversation-scoped MCP approval.
+func (h *appserverMCPToolApprovalHandler) turnStrictAutoReview() bool {
+	if h == nil || h.router == nil {
+		return false
+	}
+	return h.router.turnStrictAutoReview(h.threadID, h.turnID)
+}
+
+// maxRetainedStrictAutoReviewTurns bounds the per-turn strict auto-review flags
+// so a long-lived router cannot grow with the turn count.
+const maxRetainedStrictAutoReviewTurns = 256
+
+func strictAutoReviewTurnKey(threadID, turnID string) string {
+	return strings.TrimSpace(threadID) + "\x00" + strings.TrimSpace(turnID)
+}
+
+// markTurnStrictAutoReview records that this turn's permission grants require
+// automatic review (Rust TurnGrants::strict_auto_review_enabled).
+func (r *RuntimeRouter) markTurnStrictAutoReview(threadID, turnID string) {
+	if r == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" || turnID == "" {
+		return
+	}
+	r.strictAutoReviewMu.Lock()
+	defer r.strictAutoReviewMu.Unlock()
+	if r.strictAutoReviewTurns == nil {
+		r.strictAutoReviewTurns = map[string]bool{}
+	}
+	if !r.strictAutoReviewTurns[strictAutoReviewTurnKey(threadID, turnID)] && len(r.strictAutoReviewTurns) >= maxRetainedStrictAutoReviewTurns {
+		for existing := range r.strictAutoReviewTurns {
+			delete(r.strictAutoReviewTurns, existing)
+			break
+		}
+	}
+	r.strictAutoReviewTurns[strictAutoReviewTurnKey(threadID, turnID)] = true
+}
+
+// turnStrictAutoReview reads the turn's strict auto-review flag. The flag is
+// published with the turn's permission grants (Rust TurnGrants).
+func (r *RuntimeRouter) turnStrictAutoReview(threadID string, turnID string) bool {
+	if r == nil {
+		return false
+	}
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" || turnID == "" {
+		return false
+	}
+	r.strictAutoReviewMu.Lock()
+	defer r.strictAutoReviewMu.Unlock()
+	return r.strictAutoReviewTurns[strictAutoReviewTurnKey(threadID, turnID)]
 }
 
 func (h *appserverMCPToolApprovalHandler) approveViaElicitation(

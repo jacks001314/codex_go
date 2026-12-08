@@ -3,13 +3,16 @@ package appserver
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 
 	"codex_go/apps"
+	"codex_go/config"
 	"codex_go/mcp"
 	"codex_go/sandbox"
 	"codex_go/session"
+	"codex_go/state"
 	"codex_go/tool"
 	"codex_go/turn"
 )
@@ -190,6 +193,90 @@ func TestMCPConversationGrantScopeChangeIsRejectedLikeRust(t *testing.T) {
 	}
 	if outcome.Message != mcp.MCPToolApprovalGrantScopeChangedMessage {
 		t.Fatalf("message = %q, want %q", outcome.Message, mcp.MCPToolApprovalGrantScopeChangedMessage)
+	}
+}
+
+// newAutoReviewGrantRouter builds the auto-review turn shape Rust #66269 uses:
+// the reviewer routes MCP calls to Guardian, which can defer to the user.
+func newAutoReviewGrantRouter(t *testing.T, threadID string, store mcp.MCPToolApprovalStore) *RuntimeRouter {
+	t.Helper()
+	home := t.TempDir()
+	cwd := t.TempDir()
+	configText := "model = \"gpt-5.4\"\napprovals_reviewer = \"auto_review\"\n"
+	if err := os.WriteFile(config.ConfigPath(home), []byte(configText), 0o600); err != nil {
+		t.Fatalf("WriteFile config error = %v", err)
+	}
+	reviewer := &fakeGuardianReviewer{decision: state.DecisionAskUser, reason: guardianInputBudgetMessage}
+	router := NewRuntimeRouter(RuntimeServices{
+		DefaultCWD:       cwd,
+		Config:           config.NewConfigService(home),
+		GuardianReviewer: reviewer,
+	})
+	t.Cleanup(func() { _ = router.Close() })
+	params := &turn.TurnStartParams{ThreadID: threadID, CWD: cwd, Model: "gpt-5.4"}
+	if err := router.threads.RegisterTurn(threadID, "turn-1", nil, 0, params); err != nil {
+		t.Fatalf("RegisterTurn() error = %v", err)
+	}
+	router.SetMCPToolApprovalStore(threadID, store)
+	return router
+}
+
+// Mirrors Rust #66269: when MCP auto review is disabled for the active model,
+// the approval falls back to the user and a session approval is still saved as
+// a conversation grant.
+func TestMCPConversationGrantSurvivesAutoReviewHumanFallbackLikeRust(t *testing.T) {
+	threadID := "thread-conversation-grant-fallback"
+	key := conversationApprovalKey()
+	store := newRecordingConversationStore()
+	router := newAutoReviewGrantRouter(t, threadID, store)
+	handler := conversationApprovalHandler(threadID, router, func(_ context.Context, _ string, args *tool.RequestUserInputArgs) (*tool.UserInputResponse, error) {
+		if len(args.Questions) != 1 {
+			t.Fatalf("prompt questions = %d, want 1", len(args.Questions))
+		}
+		questionID := args.Questions[0].ID
+		if !hasPrefix(questionID, mcp.MCPConversationGrantQuestionIDPrefix) {
+			t.Fatalf("question id = %q, want the conversation grant prefix", questionID)
+		}
+		return &tool.UserInputResponse{Answers: map[string]string{questionID: mcp.MCPToolApprovalAcceptForSession}}, nil
+	})
+
+	outcome, err := handler.ApproveMCPToolCall(context.Background(), conversationApprovalRequest(key, store))
+	if err != nil {
+		t.Fatalf("ApproveMCPToolCall() error = %v", err)
+	}
+	if outcome.Decision != mcp.MCPToolApprovalApproveForSession {
+		t.Fatalf("decision = %v, want approve-for-session", outcome.Decision)
+	}
+	if !store.Contains(threadID, key) {
+		t.Fatalf("human fallback approval did not save the conversation grant: %#v", store.grants)
+	}
+}
+
+// Mirrors Rust #66269's strict half: a turn that must be auto-reviewed cannot
+// offer or save a conversation grant.
+func TestMCPConversationGrantSkipsStrictAutoReviewLikeRust(t *testing.T) {
+	threadID := "thread-conversation-grant-strict"
+	key := conversationApprovalKey()
+	store := newRecordingConversationStore()
+	router := newAutoReviewGrantRouter(t, threadID, store)
+	router.markTurnStrictAutoReview(threadID, "turn-1")
+	handler := conversationApprovalHandler(threadID, router, func(_ context.Context, _ string, args *tool.RequestUserInputArgs) (*tool.UserInputResponse, error) {
+		questionID := args.Questions[0].ID
+		if hasPrefix(questionID, mcp.MCPConversationGrantQuestionIDPrefix) {
+			t.Fatalf("strict auto review offered a conversation grant: %q", questionID)
+		}
+		return &tool.UserInputResponse{Answers: map[string]string{questionID: mcp.MCPToolApprovalAcceptForSession}}, nil
+	})
+
+	outcome, err := handler.ApproveMCPToolCall(context.Background(), conversationApprovalRequest(key, store))
+	if err != nil {
+		t.Fatalf("ApproveMCPToolCall() error = %v", err)
+	}
+	if outcome.Decision != mcp.MCPToolApprovalApproveForSession {
+		t.Fatalf("decision = %v, want approve-for-session", outcome.Decision)
+	}
+	if store.Contains(threadID, key) {
+		t.Fatalf("strict auto review saved a conversation grant")
 	}
 }
 
