@@ -75,11 +75,11 @@ func (a *GatewayLoginAttempt) LoginWithBrowser(ctx context.Context, onURL func(s
 // LoginWithDeviceCode runs the device sign-in under this reservation. cancel is
 // checked while waiting for approval, so a canceled attempt releases the
 // reservation without saving a grant.
-func (a *GatewayLoginAttempt) LoginWithDeviceCode(ctx context.Context, onPrompt func(GatewayDeviceCodePrompt), failureMessage string) error {
+func (a *GatewayLoginAttempt) LoginWithDeviceCode(ctx context.Context, onPrompt func(GatewayDeviceCodePrompt), browserFallback func(string), failureMessage string) error {
 	if a == nil || a.manager == nil {
 		return errors.New("provider OAuth login reservation is unavailable")
 	}
-	return a.manager.loginWithDeviceCode(ctx, onPrompt, failureMessage)
+	return a.manager.loginWithDeviceCode(ctx, onPrompt, browserFallback, failureMessage)
 }
 
 // gatewaySignInFailure reports a failed sign-in. A canceled attempt keeps the
@@ -97,6 +97,7 @@ func gatewaySignInFailure(ctx context.Context, err error, failureMessage string)
 	case errors.Is(err, ErrGatewayDeviceCodeDenied),
 		errors.Is(err, ErrGatewayDeviceCodeExpired),
 		errors.Is(err, ErrGatewayDeviceVerificationURL),
+		errors.Is(err, ErrGatewayDeviceInvalidUserCode),
 		errors.Is(err, ErrGatewayLoginRequired):
 		return err
 	}

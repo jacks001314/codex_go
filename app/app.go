@@ -2798,7 +2798,9 @@ func runLogin(ctx context.Context, opts cli.LoginOptions, stdin io.Reader, stdou
 				},
 			}
 		}
-		if err := ensureConfigServerLogin(ctx, codexHome, loadedConfig.Requirements, configServerLogin); err != nil {
+		if err := ensureConfigServerLogin(ctx, codexHome, loadedConfig.Requirements, func(bool) ConfigServerLoginMethod {
+			return configServerLogin
+		}); err != nil {
 			return exitMessagef("Error logging in: %v", err)
 		}
 		reloaded, err := loadManagedLoginConfig(ctx, codexHome, opts.ConfigOverrides)

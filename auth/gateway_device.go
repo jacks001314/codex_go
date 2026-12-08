@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const gatewayDeviceResponseLimitBytes = 64 * 1024
@@ -31,6 +32,13 @@ var (
 	ErrGatewayDeviceCodeExpired = errors.New("Device authorization expired; start sign-in again")
 	// ErrGatewayDeviceVerificationURL reports an unsafe verification target.
 	ErrGatewayDeviceVerificationURL = errors.New("The authorization server returned an invalid device verification URL")
+	// ErrGatewayDeviceGrantUnsupported reports an issuer that rejects the device
+	// grant itself (unsupported_grant_type/unauthorized_client). It is the only
+	// device failure a caller may answer with a browser sign-in (Rust #66372
+	// device_grant_error maps exactly those two to io::ErrorKind::Unsupported).
+	ErrGatewayDeviceGrantUnsupported = errors.New("The authorization server does not support device authorization")
+	// ErrGatewayDeviceInvalidUserCode reports a short code that cannot be shown.
+	ErrGatewayDeviceInvalidUserCode = errors.New("The authorization server returned an invalid user code")
 )
 
 type gatewayDeviceAuthorization struct {
@@ -59,12 +67,13 @@ func (m *GatewayAuthManager) LoginWithDeviceCode(ctx context.Context, onPrompt f
 		return err
 	}
 	defer func() { _ = attempt.Close() }()
-	return attempt.LoginWithDeviceCode(ctx, onPrompt, GatewayLoginFailureMessage)
+	return attempt.LoginWithDeviceCode(ctx, onPrompt, nil, GatewayLoginFailureMessage)
 }
 
 // loginWithDeviceCode is the sign-in body shared by the direct entry point and a
-// held reservation.
-func (m *GatewayAuthManager) loginWithDeviceCode(ctx context.Context, onPrompt func(GatewayDeviceCodePrompt), failureMessage string) error {
+// held reservation. browserFallback opts in to a browser sign-in when the issuer
+// rejects the device grant itself (Rust #66372 authorize_with_device_code).
+func (m *GatewayAuthManager) loginWithDeviceCode(ctx context.Context, onPrompt func(GatewayDeviceCodePrompt), browserFallback func(string), failureMessage string) error {
 	if strings.TrimSpace(m.config.DeviceAuthorizationURL) == "" {
 		return errors.New("The configured gateway does not specify gateway_oauth.device_authorization_url")
 	}
@@ -79,6 +88,12 @@ func (m *GatewayAuthManager) loginWithDeviceCode(ctx context.Context, onPrompt f
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	accessToken, err := m.authorizeDevice(ctx, onPrompt)
+	// Only an issuer that rejects the device grant itself is recoverable, and the
+	// retry runs before the failure is mapped so the cause is still recognizable.
+	// The browser sign-in runs under the same reservation and cache lock.
+	if err != nil && browserFallback != nil && errors.Is(err, ErrGatewayDeviceGrantUnsupported) {
+		accessToken, err = m.authorizeWithURL(ctx, browserFallback)
+	}
 	if err != nil {
 		err = gatewaySignInFailure(ctx, err, failureMessage)
 		m.publishStatus(GatewayAuthStatus{Kind: GatewayAuthStatusFailed, Message: err.Error()}, "")
@@ -94,6 +109,10 @@ func (m *GatewayAuthManager) authorizeDevice(ctx context.Context, onPrompt func(
 	authorization, err := m.requestDeviceAuthorization(ctx)
 	if err != nil {
 		return "", err
+	}
+	// A short code that carries control characters must never reach the display.
+	if strings.ContainsFunc(authorization.UserCode, unicode.IsControl) {
+		return "", ErrGatewayDeviceInvalidUserCode
 	}
 	verification, err := validateGatewayDeviceVerificationURL(authorization.VerificationURI)
 	if err != nil {
@@ -167,6 +186,11 @@ func (m *GatewayAuthManager) requestDeviceAuthorization(ctx context.Context) (ga
 		return gatewayDeviceAuthorization{}, errors.New("Device authorization request failed")
 	}
 	if response.StatusCode < 200 || response.StatusCode > 299 {
+		// Only a client rejection of the device grant can warrant a browser
+		// fallback, so every other failure keeps the opaque message.
+		if gatewayDeviceGrantRejected(response.StatusCode, gatewayDeviceErrorCodeInBody(body)) {
+			return gatewayDeviceAuthorization{}, ErrGatewayDeviceGrantUnsupported
+		}
 		return gatewayDeviceAuthorization{}, errors.New("Device authorization request failed")
 	}
 	var authorization gatewayDeviceAuthorization
@@ -209,7 +233,7 @@ func (m *GatewayAuthManager) pollDeviceToken(ctx context.Context, authorization 
 		if ctx.Err() != nil {
 			return gatewayTokenResponse{}, ctx.Err()
 		}
-		switch gatewayDeviceErrorCode(err) {
+		switch code := gatewayDeviceErrorCode(err); code {
 		case "authorization_pending":
 		case "slow_down":
 			interval += 5 * time.Second
@@ -217,6 +241,11 @@ func (m *GatewayAuthManager) pollDeviceToken(ctx context.Context, authorization 
 			return gatewayTokenResponse{}, ErrGatewayDeviceCodeDenied
 		case "expired_token":
 			return gatewayTokenResponse{}, ErrGatewayDeviceCodeExpired
+		case "unsupported_grant_type", "unauthorized_client":
+			if gatewayDeviceGrantRejected(gatewayDeviceErrorStatus(err), code) {
+				return gatewayTokenResponse{}, ErrGatewayDeviceGrantUnsupported
+			}
+			return gatewayTokenResponse{}, errors.New("Device authorization failed")
 		default:
 			return gatewayTokenResponse{}, errors.New("Device authorization failed")
 		}
@@ -236,6 +265,45 @@ func gatewayDeviceErrorCode(err error) string {
 		return ""
 	}
 	return strings.TrimSpace(typed.rejection.errorCode)
+}
+
+// gatewayDeviceErrorStatus returns the issuer's HTTP status for a rejected token
+// request.
+func gatewayDeviceErrorStatus(err error) int {
+	var typed *oauthError
+	if !errors.As(err, &typed) || typed.rejection == nil {
+		return 0
+	}
+	return typed.rejection.statusCode
+}
+
+// gatewayDeviceErrorCodeInBody returns the OAuth error code an error body names.
+func gatewayDeviceErrorCodeInBody(body []byte) string {
+	var rejection struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &rejection); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(rejection.Error)
+}
+
+// gatewayDeviceGrantRejected reports a client rejection of the device grant
+// itself, which is the only device failure a browser sign-in may recover from.
+// Rust #66372 keeps an OAuth error body only for 200/400/401/403, so a server
+// error never counts as a grant rejection however it is worded.
+func gatewayDeviceGrantRejected(statusCode int, errorCode string) bool {
+	switch statusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden:
+	default:
+		return false
+	}
+	switch strings.TrimSpace(errorCode) {
+	case "unsupported_grant_type", "unauthorized_client":
+		return true
+	default:
+		return false
+	}
 }
 
 // validateGatewayDeviceVerificationURL accepts https targets and http targets

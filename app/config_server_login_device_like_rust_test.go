@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -59,6 +61,70 @@ func configServerDeviceRequirements(serverURL string, deviceAuthorization bool) 
 	}}
 }
 
+// Rust #66372: an issuer that rejects the device grant falls back to the browser
+// handoff the device sign-in opted into, and the selection sees whether the
+// config server offers device authorization.
+func TestConfigServerDeviceFallbackUsesBrowserLikeRust(t *testing.T) {
+	var tokenRequests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/device":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"unauthorized_client"}`))
+		case "/token":
+			_ = r.ParseForm()
+			tokenRequests.Add(1)
+			if r.Form.Get("grant_type") != "authorization_code" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"unsupported_grant_type"}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token": "fallback-token", "refresh_token": "fallback-refresh", "expires_in": 3600, "token_type": "Bearer",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	offeredDeviceAuth := false
+	fallbacks := 0
+	err := ensureConfigServerLoginWith(context.Background(), t.TempDir(), configServerDeviceRequirements(server.URL, true), server.Client(), newConfigServerTestStore(), func(supportsDeviceAuth bool) ConfigServerLoginMethod {
+		offeredDeviceAuth = supportsDeviceAuth
+		return ConfigServerLoginMethod{
+			DeviceCode: true,
+			Present: func(auth.GatewayDeviceCodePrompt) {
+				t.Error("a rejected device grant must not show a code")
+			},
+			BrowserFallback: func(authorizationURL string) {
+				fallbacks++
+				parsed, err := url.Parse(authorizationURL)
+				if err != nil {
+					t.Errorf("parse authorization url: %v", err)
+					return
+				}
+				go func() {
+					response, err := http.Get(parsed.Query().Get("redirect_uri") + "?code=browser-code&state=" + url.QueryEscape(parsed.Query().Get("state")))
+					if err == nil {
+						_, _ = io.ReadAll(response.Body)
+						_ = response.Body.Close()
+					}
+				}()
+			},
+		}
+	})
+	if err != nil {
+		t.Fatalf("ensureConfigServerLoginWith() error = %v", err)
+	}
+	if !offeredDeviceAuth {
+		t.Error("the selection must see that device authorization is offered")
+	}
+	if fallbacks != 1 || tokenRequests.Load() != 1 {
+		t.Fatalf("fallbacks = %d, token requests = %d, want one browser grant", fallbacks, tokenRequests.Load())
+	}
+}
+
 // Mirrors Rust #62079: a required config server signs in with device
 // authorization when the CLI selected it, presents the code, and saves the grant
 // so the next launch reuses it.
@@ -78,8 +144,8 @@ func TestConfigServerDeviceSignInLikeRust(t *testing.T) {
 		},
 		Present: func(value auth.GatewayDeviceCodePrompt) { prompt = value },
 	}
-	if err := ensureConfigServerLoginWith(context.Background(), home, requirements, server.Client(), store, method); err != nil {
-		t.Fatalf("ensureConfigServerLoginWith() error = %v", err)
+	if err := ensureConfigServerLoginForTest(context.Background(), home, requirements, server.Client(), store, method); err != nil {
+		t.Fatalf("ensureConfigServerLoginForTest() error = %v", err)
 	}
 	if prompt.UserCode != "WXYZ-9876" || !strings.HasSuffix(prompt.VerificationURL, "/activate") {
 		t.Fatalf("device prompt = %#v", prompt)
@@ -88,8 +154,8 @@ func TestConfigServerDeviceSignInLikeRust(t *testing.T) {
 		t.Fatalf("device authorization requests = %d, want 1", deviceRequests.Load())
 	}
 	// The saved grant is reused, so no second device authorization is requested.
-	if err := ensureConfigServerLoginWith(context.Background(), home, requirements, server.Client(), store, method); err != nil {
-		t.Fatalf("second ensureConfigServerLoginWith() error = %v", err)
+	if err := ensureConfigServerLoginForTest(context.Background(), home, requirements, server.Client(), store, method); err != nil {
+		t.Fatalf("second ensureConfigServerLoginForTest() error = %v", err)
 	}
 	if deviceRequests.Load() != 1 {
 		t.Fatalf("device authorization requests = %d after reuse, want 1", deviceRequests.Load())
@@ -101,12 +167,12 @@ func TestConfigServerDeviceSignInLikeRust(t *testing.T) {
 func TestConfigServerDeviceSignInRequiresEndpointLikeRust(t *testing.T) {
 	server := newConfigServerDeviceServer(t, nil)
 	defer server.Close()
-	err := ensureConfigServerLoginWith(context.Background(), t.TempDir(), configServerDeviceRequirements(server.URL, false), server.Client(), newConfigServerTestStore(), ConfigServerLoginMethod{
+	err := ensureConfigServerLoginForTest(context.Background(), t.TempDir(), configServerDeviceRequirements(server.URL, false), server.Client(), newConfigServerTestStore(), ConfigServerLoginMethod{
 		DeviceCode: true,
 		Present:    func(auth.GatewayDeviceCodePrompt) {},
 	})
 	if err == nil || !strings.Contains(err.Error(), "config_server.oauth.device_authorization_url") {
-		t.Fatalf("ensureConfigServerLoginWith() = %v, want the missing device endpoint", err)
+		t.Fatalf("ensureConfigServerLoginForTest() = %v, want the missing device endpoint", err)
 	}
 }
 
@@ -117,12 +183,12 @@ func TestConfigServerSignInFailureGuidanceLikeRust(t *testing.T) {
 		http.Error(w, "nope", http.StatusInternalServerError)
 	}))
 	defer server.Close()
-	err := ensureConfigServerLoginWith(context.Background(), t.TempDir(), configServerDeviceRequirements(server.URL, true), server.Client(), newConfigServerTestStore(), ConfigServerLoginMethod{
+	err := ensureConfigServerLoginForTest(context.Background(), t.TempDir(), configServerDeviceRequirements(server.URL, true), server.Client(), newConfigServerTestStore(), ConfigServerLoginMethod{
 		DeviceCode: true,
 		Present:    func(auth.GatewayDeviceCodePrompt) {},
 	})
 	if err == nil || err.Error() != ConfigServerLoginFailureMessage {
-		t.Fatalf("ensureConfigServerLoginWith() = %v, want %q", err, ConfigServerLoginFailureMessage)
+		t.Fatalf("ensureConfigServerLoginForTest() = %v, want %q", err, ConfigServerLoginFailureMessage)
 	}
 }
 
@@ -141,13 +207,13 @@ func TestConfigServerSignInReservesCredentialLikeRust(t *testing.T) {
 	if err != nil || held == nil {
 		t.Fatalf("LoginIfRequired() = %v, %v", held, err)
 	}
-	if err := ensureConfigServerLoginWith(context.Background(), home, requirements, server.Client(), store, method); !errors.Is(err, auth.ErrGatewayLoginInProgress) {
-		t.Fatalf("concurrent ensureConfigServerLoginWith() = %v, want a sign-in in progress", err)
+	if err := ensureConfigServerLoginForTest(context.Background(), home, requirements, server.Client(), store, method); !errors.Is(err, auth.ErrGatewayLoginInProgress) {
+		t.Fatalf("concurrent ensureConfigServerLoginForTest() = %v, want a sign-in in progress", err)
 	}
 	if err := held.Close(); err != nil {
 		t.Fatalf("Close() error = %v", err)
 	}
-	if err := ensureConfigServerLoginWith(context.Background(), home, requirements, server.Client(), store, method); err != nil {
-		t.Fatalf("ensureConfigServerLoginWith() after release error = %v", err)
+	if err := ensureConfigServerLoginForTest(context.Background(), home, requirements, server.Client(), store, method); err != nil {
+		t.Fatalf("ensureConfigServerLoginForTest() after release error = %v", err)
 	}
 }

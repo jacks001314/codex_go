@@ -42,23 +42,33 @@ type ConfigServerLoginMethod struct {
 	DeviceCode bool
 	// Present receives the device verification URL and code.
 	Present func(auth.GatewayDeviceCodePrompt)
+	// BrowserFallback runs the browser sign-in when the issuer rejects the device
+	// grant itself (Rust #66372 browser_fallback). Nil keeps the device failure.
+	BrowserFallback func(string)
+}
+
+// configServerSignInURLMessage renders the browser instruction a config-server
+// sign-in shows (Rust config_server_sign_in_message; the Go name avoids the
+// bundle loader's configServerSignInMessage constant).
+func configServerSignInURLMessage(url string) string {
+	return fmt.Sprintf("To sign in to the config server, open %s", url)
 }
 
 // configServerDeviceCodeMessage renders the prompt a config-server device sign-in
 // shows (Rust config_server_device_code_message).
 func configServerDeviceCodeMessage(prompt auth.GatewayDeviceCodePrompt) string {
-	return fmt.Sprintf("To sign in to the config server, open %s and enter code %s.", prompt.VerificationURL, prompt.UserCode)
+	return fmt.Sprintf("%s and enter code %s.", configServerSignInURLMessage(prompt.VerificationURL), prompt.UserCode)
 }
 
 // ensureConfigServerLogin reuses a stored config-server grant and otherwise
 // signs in with the selected method, leaving refresh handling to the bundle
 // loader (Rust ensure_config_server_login).
-func ensureConfigServerLogin(ctx context.Context, codexHome string, requirements *config.ConfigRequirements, method ConfigServerLoginMethod) error {
-	return ensureConfigServerLoginWith(ctx, codexHome, requirements, nil, keyring.New(), method)
+func ensureConfigServerLogin(ctx context.Context, codexHome string, requirements *config.ConfigRequirements, selectMethod func(supportsDeviceAuth bool) ConfigServerLoginMethod) error {
+	return ensureConfigServerLoginWith(ctx, codexHome, requirements, nil, keyring.New(), selectMethod)
 }
 
 // ensureConfigServerLoginWith is the dependency-injected form used by tests.
-func ensureConfigServerLoginWith(ctx context.Context, codexHome string, requirements *config.ConfigRequirements, client *http.Client, store keyring.Store, method ConfigServerLoginMethod) error {
+func ensureConfigServerLoginWith(ctx context.Context, codexHome string, requirements *config.ConfigRequirements, client *http.Client, store keyring.Store, selectMethod func(supportsDeviceAuth bool) ConfigServerLoginMethod) error {
 	if requirements == nil {
 		return nil
 	}
@@ -77,6 +87,12 @@ func ensureConfigServerLoginWith(ctx context.Context, codexHome string, requirem
 		return nil
 	}
 	defer func() { _ = attempt.Close() }()
+	// The method is chosen only once the grant is known to be missing, so a saved
+	// credential never asks the caller to pick one (Rust #66372 select_method).
+	method := ConfigServerLoginMethod{}
+	if selectMethod != nil {
+		method = selectMethod(manager.SupportsDeviceAuthorization())
+	}
 	if !method.DeviceCode {
 		if err := attempt.LoginWithBrowser(ctx, method.OnURL, ConfigServerLoginFailureMessage); err != nil {
 			return err
@@ -85,7 +101,7 @@ func ensureConfigServerLoginWith(ctx context.Context, codexHome string, requirem
 		if !manager.SupportsDeviceAuthorization() {
 			return errors.New("Device sign-in requires config_server.oauth.device_authorization_url")
 		}
-		if err := attempt.LoginWithDeviceCode(ctx, method.Present, ConfigServerLoginFailureMessage); err != nil {
+		if err := attempt.LoginWithDeviceCode(ctx, method.Present, method.BrowserFallback, ConfigServerLoginFailureMessage); err != nil {
 			return err
 		}
 	}

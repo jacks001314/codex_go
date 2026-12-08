@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -108,6 +110,116 @@ func TestGatewayAuthManagerLoginWithDeviceCodeReportsDenialLikeRust(t *testing.T
 	err := manager.LoginWithDeviceCode(context.Background(), nil)
 	if !errors.Is(err, ErrGatewayDeviceCodeDenied) {
 		t.Fatalf("LoginWithDeviceCode() error = %v, want denied", err)
+	}
+}
+
+// Rust #66372: a short code that carries terminal controls is rejected before
+// it can reach the display.
+func TestGatewayDeviceRejectsControlCharactersLikeRust(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"device_code":      "device-3",
+			"user_code":        "AB\x1b[2JCD",
+			"verification_uri": server.URL + "/activate",
+			"expires_in":       30,
+			"interval":         1,
+		})
+	}))
+	defer server.Close()
+	manager := NewGatewayAuthManager(GatewayAuthConfig{
+		DeviceAuthorizationURL: server.URL + "/device",
+		TokenURL:               server.URL + "/token",
+		ClientID:               "client-1",
+		CredentialsStore:       "file",
+	}, t.TempDir(), server.Client(), newGatewayTestStore())
+	err := manager.LoginWithDeviceCode(context.Background(), func(GatewayDeviceCodePrompt) {
+		t.Error("an unsafe code must never be shown")
+	})
+	if !errors.Is(err, ErrGatewayDeviceInvalidUserCode) {
+		t.Fatalf("LoginWithDeviceCode() = %v, want the invalid user code", err)
+	}
+}
+
+// Rust #66372: only an issuer rejection of the device grant itself may fall back
+// to a browser sign-in, and only when the caller opted in.
+func TestGatewayDeviceBrowserFallbackRequiresOptInLikeRust(t *testing.T) {
+	for _, testCase := range []struct {
+		name       string
+		status     int
+		code       string
+		fallback   bool
+		wantSigned bool
+	}{
+		{name: "unsupported grant type", status: http.StatusBadRequest, code: "unsupported_grant_type", fallback: true, wantSigned: true},
+		{name: "unauthorized client", status: http.StatusBadRequest, code: "unauthorized_client", fallback: true, wantSigned: true},
+		{name: "no opt in", status: http.StatusBadRequest, code: "unauthorized_client", fallback: false},
+		{name: "other rejection", status: http.StatusBadRequest, code: "access_denied", fallback: true},
+		{name: "server error", status: http.StatusServiceUnavailable, code: "unsupported_grant_type", fallback: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			var tokenRequests atomic.Int32
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch request.URL.Path {
+				case "/device":
+					w.WriteHeader(testCase.status)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": testCase.code})
+				case "/token":
+					_ = request.ParseForm()
+					tokenRequests.Add(1)
+					if request.Form.Get("grant_type") != "authorization_code" {
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error":"unsupported_grant_type"}`))
+						return
+					}
+					_, _ = w.Write([]byte(`{"access_token":"browser-token","token_type":"bearer","expires_in":3600,"refresh_token":"browser-refresh"}`))
+				default:
+					http.NotFound(w, request)
+				}
+			}))
+			defer server.Close()
+			manager := NewGatewayAuthManager(GatewayAuthConfig{
+				AuthorizationURL:       server.URL + "/authorize",
+				DeviceAuthorizationURL: server.URL + "/device",
+				TokenURL:               server.URL + "/token",
+				ClientID:               "client-1",
+				CredentialsStore:       "file",
+			}, t.TempDir(), server.Client(), newGatewayTestStore())
+			attempt, err := manager.LoginIfRequired()
+			if err != nil || attempt == nil {
+				t.Fatalf("LoginIfRequired() = %v, %v", attempt, err)
+			}
+			defer func() { _ = attempt.Close() }()
+			var fallback func(string)
+			if testCase.fallback {
+				fallback = func(authorizationURL string) {
+					parsed, err := url.Parse(authorizationURL)
+					if err != nil {
+						t.Errorf("parse authorization url: %v", err)
+						return
+					}
+					go func() {
+						response, err := http.Get(parsed.Query().Get("redirect_uri") + "?code=browser-code&state=" + url.QueryEscape(parsed.Query().Get("state")))
+						if err == nil {
+							_, _ = io.ReadAll(response.Body)
+							_ = response.Body.Close()
+						}
+					}()
+				}
+			}
+			err = attempt.LoginWithDeviceCode(context.Background(), func(GatewayDeviceCodePrompt) {
+				t.Error("an unexpected code was shown")
+			}, fallback, GatewayLoginFailureMessage)
+			if (err == nil) != testCase.wantSigned {
+				t.Fatalf("LoginWithDeviceCode() = %v, want signed in = %v", err, testCase.wantSigned)
+			}
+			if testCase.wantSigned && tokenRequests.Load() != 1 {
+				t.Fatalf("token requests = %d, want the browser grant", tokenRequests.Load())
+			}
+		})
 	}
 }
 

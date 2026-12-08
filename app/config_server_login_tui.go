@@ -35,12 +35,45 @@ func ensureInteractiveStartupConfigServerLogin(ctx context.Context, root *cli.Ro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	// The TUI owns the terminal, so startup always takes the browser handoff and
-	// never a device-code prompt (Rust passes ConfigServerLoginMethod::Browser).
-	return interactiveStartupConfigServerLogin(ctx, codexHome, loaded.Requirements, ConfigServerLoginMethod{OnURL: func(url string) {
+	return interactiveStartupConfigServerLogin(ctx, codexHome, loaded.Requirements, startupConfigServerLoginMethod(stderr))
+}
+
+// startupConfigServerLoginMethod mirrors Rust #66372
+// (tui/src/device_login.rs config_server_login_method): when the config server
+// offers device authorization and this terminal cannot use a browser, startup
+// prints the verification URL and code instead. An issuer that rejects the device
+// grant still falls back to the browser handoff.
+func startupConfigServerLoginMethod(stderr io.Writer) func(supportsDeviceAuth bool) ConfigServerLoginMethod {
+	return func(supportsDeviceAuth bool) ConfigServerLoginMethod {
+		if supportsDeviceAuth && preferGatewayDeviceLogin() {
+			return ConfigServerLoginMethod{
+				DeviceCode: true,
+				Present: func(prompt auth.GatewayDeviceCodePrompt) {
+					if stderr == nil {
+						return
+					}
+					fmt.Fprintln(stderr, configServerDeviceCodeMessage(prompt))
+				},
+				BrowserFallback: func(url string) {
+					if stderr == nil {
+						return
+					}
+					fmt.Fprintln(stderr, configServerSignInURLMessage(url))
+					_ = auth.OpenBrowser(url)
+				},
+			}
+		}
+		return ConfigServerLoginMethod{OnURL: configServerBrowserSignInPrompt(stderr)}
+	}
+}
+
+// configServerBrowserSignInPrompt prints the browser handoff URL for a startup
+// sign-in.
+func configServerBrowserSignInPrompt(stderr io.Writer) func(string) {
+	return func(url string) {
 		if stderr == nil {
 			return
 		}
 		fmt.Fprintf(stderr, "Sign in to the configuration server. If your browser did not open, navigate to this URL:\n\n%s\n\n", url)
-	}})
+	}
 }
