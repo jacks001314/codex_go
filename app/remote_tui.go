@@ -2501,6 +2501,21 @@ func remoteTUICompletedTurnCount(thread *appserver.Thread) int {
 
 // remoteTUIResumeConflict reports whether a resume failed because another owner
 // holds the thread's writer (Rust #43253 external writer detection).
+// remoteTUIArchivedSessionError reports the server's archived-session guidance
+// for this thread (Rust #66360 read_only_reason Archived), so an unrelated
+// failure can never open a thread read-only.
+func remoteTUIArchivedSessionError(err error, threadID string) bool {
+	if err == nil {
+		return false
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return false
+	}
+	guidance := "session " + threadID + " is archived. Run `codex unarchive "
+	return strings.Contains(err.Error(), guidance)
+}
+
 func remoteTUIResumeConflict(err error) bool {
 	if err == nil {
 		return false
@@ -2942,7 +2957,11 @@ func interactiveRemoteSwitchAgentThread(ctx context.Context, endpoint *appserver
 		return response, nil
 	}
 	providerErr := remoteTUIModelProviderError(resumeErr)
-	if !remoteTUIResumeConflict(resumeErr) && providerErr == nil {
+	// Rust #66360: a navigation the server rejects because the thread is archived
+	// opens its frozen history instead, so the user can read it and decide
+	// whether to restore it.
+	archivedReadOnly := remoteTUIArchivedSessionError(resumeErr, threadID)
+	if !remoteTUIResumeConflict(resumeErr) && providerErr == nil && !archivedReadOnly {
 		return codextea.AgentThreadSwitchResponse{}, resumeErr
 	}
 	thread, notice, olderHistory, olderCursor, err := remoteTUIReadThreadForViewing(ctx, client, threadID, metadataThread)
@@ -2953,6 +2972,9 @@ func interactiveRemoteSwitchAgentThread(ctx context.Context, endpoint *appserver
 	}
 	response := remoteTUIAgentSwitchResponseFromThread(thread)
 	response.ReadOnly = true
+	// Rust read_only_reason: the archived restriction is its own read-only view,
+	// where R restores the thread and resumes it.
+	response.Entry.Archived = archivedReadOnly
 	response.HistoryNotice = notice
 	response.HasOlderHistory = olderHistory
 	response.OlderHistoryCursor = olderCursor

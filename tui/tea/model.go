@@ -2290,6 +2290,10 @@ type Model struct {
 	// agentsOverviewOpening is the task whose resume request is in flight while
 	// the command center keeps its frame visible (Rust #63146).
 	agentsOverviewOpening string
+	// agentsOverviewSelectedSearchThread is the history search result whose
+	// open is in flight, so the query survives until it opens (Rust #66360
+	// selected_search_thread).
+	agentsOverviewSelectedSearchThread string
 	// analyticsDashboard is the retained /usage analytics view. It keeps its
 	// navigation state across open/close and cancels pending loads on close
 	// (Rust #45764 App::retained_analytics).
@@ -5527,6 +5531,10 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case AgentSwitchResultMsg:
 		opening := m.agentsOverviewOpening
 		m.applyAgentSwitchResult(msg)
+		if msg.Err == nil {
+			m.finishAgentsOverviewSelectedSearch(msg.ThreadID)
+			m.markAgentsOverviewThreadRestored(msg.ThreadID)
+		}
 		if opening != "" && opening == strings.TrimSpace(msg.ThreadID) {
 			if m.agentsOverview != nil && msg.Err != nil {
 				m.agentsOverview.ClearOpening()

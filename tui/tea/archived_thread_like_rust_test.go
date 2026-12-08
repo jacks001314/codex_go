@@ -149,3 +149,38 @@ func TestRetryArchivedResumeShowsArchivedViewLikeRust(t *testing.T) {
 		t.Fatalf("archived notice missing after retry:\n%s", utils.StripANSI(model.viewString()))
 	}
 }
+
+// Rust #66360 resume_after_unarchive: the archive transition is consumed before
+// the resume, so a failed restore leaves a read-only view that retries with R
+// instead of asking for another unarchive.
+func TestArchivedThreadRestoreFailureConsumesTransitionLikeRust(t *testing.T) {
+	model, resumed, unarchived := archivedThreadModel(t)
+	model.setComposerPrompt("kept draft")
+	model.setArchivedThread(true)
+	model.archivedAgentThreads = map[string]bool{"thread-archived": true}
+	model.onResumeSession = func(codextui.SessionSelection) (SessionResumeResponse, error) {
+		return SessionResumeResponse{}, errors.New("resume failed")
+	}
+
+	model.Update(keymsg.KeyMsg{Type: keymsg.KeyRunes, Runes: []rune{'u'}})
+	if *unarchived != 1 {
+		t.Fatalf("U unarchive=%d, want 1", *unarchived)
+	}
+	if !model.readOnlyThread || model.archivedView() {
+		t.Fatalf("restore failure read-only=%v archived=%v, want the unarchived read-only view",
+			model.readOnlyThread, model.archivedView())
+	}
+	if model.archivedAgentThreads["thread-archived"] {
+		t.Fatal("the archive flag survived the consumed transition")
+	}
+	if *resumed != 0 {
+		t.Fatalf("resumes = %d, want the failed attempt counted once", *resumed)
+	}
+	view := utils.StripANSI(model.viewString())
+	if strings.Contains(view, "u to unarchive") {
+		t.Fatalf("the unarchived view still offers U:\n%s", view)
+	}
+	if !strings.Contains(view, "r to retry") {
+		t.Fatalf("the unarchived view does not offer R:\n%s", view)
+	}
+}

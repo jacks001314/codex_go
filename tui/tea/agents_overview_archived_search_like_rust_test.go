@@ -9,9 +9,9 @@ import (
 	agentsoverview "codex_go/tui/agents_overview"
 )
 
-// Rust #65659: opening an archived history result restores it before the
-// ordinary switch path runs. A failed restore keeps the result browsable.
-func TestAgentsOverviewArchivedSearchResultRestoresBeforeOpenLikeRust(t *testing.T) {
+// Rust #66360: selecting an archived history result opens it through normal
+// thread navigation, so its history is readable before the user restores it.
+func TestAgentsOverviewArchivedResultOpensWithoutRestoringLikeRust(t *testing.T) {
 	state := codextui.NewState(nil)
 	state.SetThreadID("thread-current")
 	var calls []string
@@ -24,11 +24,13 @@ func TestAgentsOverviewArchivedSearchResultRestoresBeforeOpenLikeRust(t *testing
 		OnSwitchAgent: func(threadID string) (AgentThreadSwitchResponse, error) {
 			calls = append(calls, "open:"+threadID)
 			return AgentThreadSwitchResponse{
-				Entry:  codextui.AgentThreadEntry{ThreadID: threadID},
-				Status: "idle",
+				Entry:    codextui.AgentThreadEntry{ThreadID: threadID, Archived: true},
+				ReadOnly: true,
+				Status:   "notLoaded",
 			}, nil
 		},
 	})
+	model.featureSettings = map[string]bool{sideWorkspaceFeatureKey: false}
 	model.agentsOverview = agentsoverview.New([]agentsoverview.Row{{
 		ThreadID: "thread-archived", Archived: true, Name: "Archived task",
 	}}, "thread-archived", false)
@@ -38,41 +40,72 @@ func TestAgentsOverviewArchivedSearchResultRestoresBeforeOpenLikeRust(t *testing
 		t.Fatal("opening archived result returned no switch command")
 	}
 	runTeaCmd(t, model, cmd)
-	if got := strings.Join(calls, ","); got != "restore:thread-archived,open:thread-archived" {
-		t.Fatalf("operation order = %q", got)
+	if got := strings.Join(calls, ","); got != "open:thread-archived" {
+		t.Fatalf("operation order = %q, want only the open", got)
 	}
-	if model.agentsOverview != nil && model.agentsOverview.Rows[0].Archived {
-		t.Fatal("restored row remained archived")
+	if !model.archivedView() {
+		t.Fatal("an archived result must open the archived read-only view")
 	}
 }
 
-func TestAgentsOverviewArchivedSearchRestoreFailureStaysOpenLikeRust(t *testing.T) {
-	state := codextui.NewState(nil)
-	state.SetThreadID("thread-current")
-	switched := false
-	model := NewModel(state, Options{
-		Width: 120, Height: 40,
-		OnUnarchiveThread: func(string) error { return errors.New("restore denied") },
-		OnSwitchAgent: func(string) (AgentThreadSwitchResponse, error) {
-			switched = true
-			return AgentThreadSwitchResponse{}, nil
-		},
-	})
-	model.agentsOverview = agentsoverview.New([]agentsoverview.Row{{
-		ThreadID: "thread-archived", Archived: true, Name: "Archived task",
-	}}, "thread-archived", false)
+// Rust #66360: a failed open leaves the query and its matches in place, and a
+// successful open ends the search and clears a stale archive flag.
+func TestAgentsOverviewSearchSurvivesFailedOpenLikeRust(t *testing.T) {
+	newModel := func(switcher func(string) (AgentThreadSwitchResponse, error)) *Model {
+		state := codextui.NewState(nil)
+		state.SetThreadID("thread-current")
+		model := NewModel(state, Options{Width: 120, Height: 40, OnSwitchAgent: switcher})
+		model.featureSettings = map[string]bool{sideWorkspaceFeatureKey: true}
+		model.ownedScreen = true
+		model.refreshTranscript()
+		model.applyAgentsCommand()
+		model.agentsOverview.Rows = []agentsoverview.Row{{
+			ThreadID: "thread-archived", Archived: true, Name: "Archived task",
+		}}
+		model.agentsOverview.State.Searching = true
+		model.agentsOverview.State.Search = "task"
+		return model
+	}
 
-	if cmd := model.openAgentsOverviewThread("thread-archived"); cmd != nil {
-		t.Fatal("failed restore returned a switch command")
+	failing := newModel(func(string) (AgentThreadSwitchResponse, error) {
+		return AgentThreadSwitchResponse{}, errors.New("open failed")
+	})
+	cmd := failing.activateAgentsOverviewSelection()
+	if cmd == nil {
+		t.Fatal("failed open returned no switch command")
 	}
-	if switched {
-		t.Fatal("failed restore switched threads")
+	runTeaCmd(t, failing, cmd)
+	if failing.agentsOverview == nil {
+		t.Fatal("a failed open dropped the command center")
 	}
-	if model.agentsOverview == nil || !model.agentsOverview.Rows[0].Archived {
-		t.Fatal("failed restore removed the archived result")
+	if !failing.agentsOverview.State.Searching || failing.agentsOverview.State.Search != "task" {
+		t.Fatalf("failed open query = %q (searching %t), want it kept",
+			failing.agentsOverview.State.Search, failing.agentsOverview.State.Searching)
 	}
-	if !strings.Contains(model.notice, "restore denied") {
-		t.Fatalf("failure notice = %q", model.notice)
+	if len(failing.agentsOverview.Rows) != 1 || !failing.agentsOverview.Rows[0].Archived {
+		t.Fatalf("failed open rows = %#v, want the archived match kept", failing.agentsOverview.Rows)
+	}
+
+	succeeding := newModel(func(threadID string) (AgentThreadSwitchResponse, error) {
+		return AgentThreadSwitchResponse{
+			Entry:  codextui.AgentThreadEntry{ThreadID: threadID},
+			Status: "idle",
+		}, nil
+	})
+	cmd = succeeding.activateAgentsOverviewSelection()
+	if cmd == nil {
+		t.Fatal("open returned no switch command")
+	}
+	runTeaCmd(t, succeeding, cmd)
+	if succeeding.agentsOverview == nil {
+		t.Fatal("the docked command center closed after the open")
+	}
+	if succeeding.agentsOverview.State.Searching || succeeding.agentsOverview.State.Search != "" {
+		t.Fatalf("opened query = %q (searching %t), want the search finished",
+			succeeding.agentsOverview.State.Search, succeeding.agentsOverview.State.Searching)
+	}
+	if succeeding.agentsOverview.Rows[0].Archived {
+		t.Fatal("a resumed task stayed listed as archived")
 	}
 }
 

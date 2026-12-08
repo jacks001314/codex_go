@@ -1649,23 +1649,13 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 		m.notice = "This session is no longer available."
 		return nil
 	}
-	if m.agentsOverview != nil {
-		for index := range m.agentsOverview.Rows {
-			row := &m.agentsOverview.Rows[index]
-			if strings.TrimSpace(row.ThreadID) != threadID || !row.Archived {
-				continue
-			}
-			if m.onUnarchiveThread == nil {
-				m.notice = "Unable to restore archived task: unarchive is unavailable."
-				return nil
-			}
-			if err := m.onUnarchiveThread(threadID); err != nil && !alreadyUnarchivedThreadError(err, threadID) {
-				m.notice = "Unable to restore archived task: " + strings.TrimSpace(err.Error())
-				return nil
-			}
-			row.Archived = false
-			break
-		}
+	// Rust #66360: an archived task opens like any other, so its history is
+	// readable before the user decides to restore it. The server reports the
+	// restriction, and U in the archived view restores and resumes it.
+	if m.agentsOverview != nil && m.agentsOverview.State.Searching {
+		// Keep the query available until the destination opens; a failed open
+		// leaves the query and its matches in place.
+		m.agentsOverviewSelectedSearchThread = threadID
 	}
 	if threadID == current {
 		m.notice = "Already showing this session."
@@ -1723,6 +1713,50 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 		m.closeAgentsOverview()
 	}
 	return m.applyAgentModalOption(threadID)
+}
+
+// finishAgentsOverviewSelectedSearch ends the history query once its selected
+// result opened (Rust #66360 finish_selected_search). A failed open keeps it.
+func (m *Model) finishAgentsOverviewSelectedSearch(threadID string) {
+	if m == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" || strings.TrimSpace(m.agentsOverviewSelectedSearchThread) != threadID {
+		return
+	}
+	m.agentsOverviewSelectedSearchThread = ""
+	if m.agentsOverview == nil {
+		return
+	}
+	if m.agentsOverview.State.Searching {
+		m.agentsOverview.State.Search = ""
+		m.agentsOverview.State.Searching = false
+		m.resetAgentsOverviewCursorStyle()
+	}
+}
+
+// markAgentsOverviewThreadRestored clears a listed archive flag after the thread
+// attached, so the overview stops calling a live task archived when a restore
+// notification never arrived (Rust #66360 update_archived_thread).
+func (m *Model) markAgentsOverviewThreadRestored(threadID string) {
+	if m == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	delete(m.archivedAgentThreads, threadID)
+	if m.agentsOverview == nil {
+		return
+	}
+	for index := range m.agentsOverview.Rows {
+		row := &m.agentsOverview.Rows[index]
+		if strings.TrimSpace(row.ThreadID) == threadID && row.Archived {
+			row.Archived = false
+		}
+	}
 }
 
 // captureAgentsOverviewDraft stores the composer draft for a thread so it can

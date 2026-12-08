@@ -353,13 +353,16 @@ func (m *Model) resumeArchivedThread(threadID string) bubbletea.Cmd {
 	if threadID == "" {
 		return nil
 	}
+	// Rust #66360 resume_after_unarchive consumes the archive transition before
+	// the resume, so a queued restore notification cannot repeat an ambiguous
+	// attempt. The view stays read-only until the resume replaces it.
+	m.consumeArchivedThread(threadID)
 	response, err := m.onResumeSession(codextui.SessionSelection{
 		Kind:      codextui.SessionSelectionResume,
 		Target:    codextui.SessionTarget{BackendID: m.backendID, ThreadID: threadID, CWD: m.State.CWD},
 		ResumeCWD: m.State.CWD,
 	})
 	if err != nil {
-		// Rust keeps the archive flag when resume could not replace the view.
 		m.notice = "Failed to resume thread: " + strings.TrimSpace(err.Error())
 		m.refreshTranscript()
 		return nil
@@ -367,9 +370,31 @@ func (m *Model) resumeArchivedThread(threadID string) bubbletea.Cmd {
 	if response.Summary != nil {
 		m.upsertSessionItem(*response.Summary)
 	}
-	delete(m.archivedAgentThreads, threadID)
 	m.applyResumeResponse(threadID, response)
 	return nil
+}
+
+// consumeArchivedThread drops the archived restriction while keeping the view
+// read-only, so the retry key switches to the external-writer retry and the
+// archived-completed notification is a no-op (Rust #66360 ReadOnlyThread::Unarchived).
+func (m *Model) consumeArchivedThread(threadID string) {
+	if m == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	delete(m.archivedAgentThreads, threadID)
+	m.archivedThread = false
+	if m.agentsOverview != nil {
+		for index := range m.agentsOverview.Rows {
+			row := &m.agentsOverview.Rows[index]
+			if strings.TrimSpace(row.ThreadID) == threadID && row.Archived {
+				row.Archived = false
+			}
+		}
+	}
 }
 
 // alreadyUnarchivedThreadError reports the server's missing-archive rejection:

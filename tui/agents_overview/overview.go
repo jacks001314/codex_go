@@ -273,8 +273,8 @@ func (g Group) Dot() string {
 // Row is one root thread shown by the dashboard.
 type Row struct {
 	ThreadID string
-	// Archived marks a history-search result that must be restored before it
-	// can be opened (Rust #65659).
+	// Archived marks a history-search result that opens read-only until the
+	// user restores it (Rust #66360); selecting it no longer restores it.
 	Archived bool
 	Name     string
 	Preview  string
@@ -1837,10 +1837,9 @@ func (v *View) Activate() Action {
 		return ActionNone
 	}
 	if row := v.SelectedRow(); row != nil && !v.State.Renaming {
-		if v.State.Searching {
-			v.State.Search = ""
-			v.State.Searching = false
-		}
+		// Rust #66360 keeps the query while the open is in flight, so a failed
+		// open leaves the result in place; the caller ends the search once the
+		// destination attached.
 		v.Completion = CompletionAccepted
 		return ActionOpenThread
 	}
