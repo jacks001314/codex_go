@@ -96,7 +96,9 @@ func runRemoteExec(ctx context.Context, parsed *cli.Parsed, stdin io.Reader, std
 	if err != nil {
 		return err
 	}
-	renderer := codexexec.NewRemoteTurnRenderer(stdout, stderr, parsed.Exec.JSON, parsed.Exec.Color, parsed.Exec.LastMessageFile)
+	// Rust #66219: a blocked remote write must keep its line intact and stay
+	// interruptible, so the renderer writes through the backpressure writer.
+	renderer := codexexec.NewRemoteTurnRenderer(codexexec.WrapOutputBackpressure(ctx, stdout), codexexec.WrapOutputBackpressure(ctx, stderr), parsed.Exec.JSON, parsed.Exec.Color, parsed.Exec.LastMessageFile)
 	client, err := openRemoteExecClient(ctx, endpoint)
 	if err != nil {
 		return err

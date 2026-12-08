@@ -262,6 +262,11 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if req == nil {
 		return nil, errors.New("exec request is nil")
 	}
+	// Rust #66219: a full non-blocking stdout/stderr pipe must not truncate a
+	// line, so every exec write waits for the descriptor and resumes at the
+	// unwritten byte.
+	stdout = WrapOutputBackpressure(ctx, stdout)
+	stderr = WrapOutputBackpressure(ctx, stderr)
 	if req.Exec.Subcommand != "" && req.Exec.Subcommand != "review" && req.Exec.Subcommand != "resume" && req.Exec.Subcommand != "fork" {
 		return nil, fmt.Errorf("unknown exec subcommand %s", req.Exec.Subcommand)
 	}
