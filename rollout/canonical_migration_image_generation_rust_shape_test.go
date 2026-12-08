@@ -17,12 +17,14 @@ import (
 // the legacy session_meta rewritten with the modern defaults.
 const imageGenerationSessionMetaMigrated = `{"timestamp":"2025-01-02T03:04:05.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","timestamp":"2025-01-02T03:04:05.000Z","cwd":"C:/work","originator":"codex_cli_rs","cli_version":"0.9.0","source":"cli","model_provider":null,"base_instructions":null,"history_mode":"paginated"}}`
 
-// imageGenerationOptionalFieldsMigrated is the Windows expectation captured from
-// the Rust migration: the recorded C:/ paths are absolute there, so the item
-// keeps its normalized savedPath and inputImages.
+// imageGenerationOptionalFieldsMigrated is the Windows expectation for the Rust
+// migration: the recorded C:/ paths are absolute there, so the item keeps its
+// normalized savedPath. `inputImages[].path` is legacy path text (Rust #66311
+// LegacyAppPathString), so it replays verbatim instead of being cleaned into the
+// AbsolutePathBuf spelling the pre-#66311 binary wrote.
 const imageGenerationOptionalFieldsMigrated = `{"timestamp":"2025-01-02T03:04:05.000Z","ordinal":0,"type":"session_meta","payload":{"session_id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","timestamp":"2025-01-02T03:04:05.000Z","cwd":"C:/work","originator":"codex_cli_rs","cli_version":"0.9.0","source":"cli","model_provider":null,"base_instructions":null,"history_mode":"paginated"}}
 {"timestamp":"2025-01-02T03:04:06.000Z","ordinal":1,"type":"event_msg","payload":{"type":"task_started","turn_id":"rollout-1","started_at":1735787046,"model_context_window":null,"collaboration_mode_kind":"default"}}
-{"timestamp":"2025-01-02T03:04:06.000Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","turn_id":"rollout-1","item":{"type":"Extension","kind":"image_gen.generation","id":"i5","status":"completed","revisedPrompt":null,"result":"r","transparentBackground":true,"failure":null,"savedPath":"C:\\tmp\\image.png","inputImages":[{"path":"C:\\tmp\\a.png","sha256":"abc"},{"path":"C:\\tmp\\b.png","sha256":"def"}],"generationId":"gen-1"},"completed_at_ms":1735787046000}}
+{"timestamp":"2025-01-02T03:04:06.000Z","ordinal":2,"type":"event_msg","payload":{"type":"item_completed","thread_id":"0199a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b","turn_id":"rollout-1","item":{"type":"Extension","kind":"image_gen.generation","id":"i5","status":"completed","revisedPrompt":null,"result":"r","transparentBackground":true,"failure":null,"savedPath":"C:\\tmp\\image.png","inputImages":[{"path":"C:/tmp/./a.png","sha256":"abc"},{"path":"C:/tmp/b/../b.png","sha256":"def"}],"generationId":"gen-1"},"completed_at_ms":1735787046000}}
 {"timestamp":"2025-01-02T03:04:06.000Z","ordinal":3,"type":"event_msg","payload":{"type":"task_complete","turn_id":"rollout-1","last_agent_message":null,"completed_at":1735787046}}
 `
 
@@ -53,7 +55,9 @@ func imageGenerationRelativePathWant() string {
 // imageGenerationBytesProcessed reports the migration charge for a case. Only
 // the two path cases differ across hosts: a dropped image record processes
 // fewer bytes than one kept on a POSIX host, where the recorded path counts as
-// absolute.
+// absolute. The Windows figure for image_generation_optional_fields carries the
+// six extra bytes of the verbatim `inputImages[].path` spellings Rust #66311
+// no longer cleans.
 func imageGenerationBytesProcessed(name string, windowsValue uint64) uint64 {
 	if runtime.GOOS == "windows" {
 		return windowsValue
@@ -128,7 +132,7 @@ func TestCanonicalizeRolloutConvertsImageGenerationLikeRust(t *testing.T) {
 {"timestamp":"2025-01-02T03:04:06.000Z","type":"event_msg","payload":{"type":"image_generation_end","call_id":"i5","status":"completed","result":"r","saved_path":"C:/tmp/image.png","input_images":[{"path":"C:/tmp/./a.png","sha256":"abc"},{"path":"C:/tmp/b/../b.png","sha256":"def"}],"transparent_background":true,"generation_id":"gen-1","unknown":5}}
 `,
 			want:           imageGenerationOptionalFieldsWant(),
-			bytesProcessed: imageGenerationBytesProcessed("image_generation_optional_fields", 3445),
+			bytesProcessed: imageGenerationBytesProcessed("image_generation_optional_fields", 3451),
 		},
 		{
 			name: "image_generation_nulls",

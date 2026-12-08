@@ -391,7 +391,9 @@ func generatedImageFileRef(options ImageGenerationOptions, threadID string, resu
 }
 
 // imageGenerationInputImage mirrors Rust's ImageGenerationInputImage (#54420):
-// one local image file successfully read for this exact image-generation request.
+// one image file read for this request, with the path as it appears on the
+// source computer (Rust #66311 keeps it as a LegacyAppPathString, so a
+// foreign-host spelling survives a later read on this host).
 type imageGenerationInputImage struct {
 	Path string `json:"path"`
 	// SHA256 is the lowercase hex SHA-256 of the file bytes read before image

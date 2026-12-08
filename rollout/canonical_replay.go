@@ -2397,6 +2397,8 @@ func canonicalImageGenerationFailure(value json.RawMessage) ([]byte, bool) {
 }
 
 // canonicalImageGenerationInputImages replays the camelCase input image list.
+// Each path is legacy path text (Rust #66311 LegacyAppPathString), not an
+// AbsolutePathBuf: it is preserved as written on the source computer.
 func canonicalImageGenerationInputImages(value json.RawMessage) ([]byte, bool) {
 	var entries []json.RawMessage
 	if err := json.Unmarshal(value, &entries); err != nil {
@@ -2408,7 +2410,10 @@ func canonicalImageGenerationInputImages(value json.RawMessage) ([]byte, bool) {
 		if err != nil {
 			return nil, false
 		}
-		path, ok := canonicalAbsolutePath(fields["path"])
+		// Rust #66311 keeps `inputImages[].path` as a LegacyAppPathString, so the
+		// source computer's spelling replays verbatim: history written on another
+		// host still decodes here, without absolute-path or separator checks.
+		path, ok := canonicalStrictString(fields["path"])
 		if !ok {
 			return nil, false
 		}
