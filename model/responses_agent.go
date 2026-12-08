@@ -1715,9 +1715,9 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 			apiRequest.ClientMetadata = refreshed
 		}
 	}
-	payload := websocketResponseCreatePayload(apiRequest, request.PreviousResponseID, nil, request.Trace)
+	previousResponseID, continuationMode, continuationReason := websocketContinuationFor(request, connectionReused)
+	payload := websocketResponseCreatePayload(apiRequest, previousResponseID, nil, request.Trace)
 	requestStartedAt := time.Now()
-	continuationMode, continuationReason := websocketContinuationTags(request.PreviousResponseID, connectionReused)
 	// Rust #48812 tags the generation that consumes a prepared warmup response
 	// and clears the flag on that same attempt.
 	afterPrewarm := request.PreviousResponseFromPrewarm
@@ -2764,8 +2764,15 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 	// Amazon Bedrock that already recorded their catalog in history (Rust #60040
 	// narrowed the legacy gate from OpenAI to Bedrock). Hosted web search stays
 	// in the top-level tools field instead of the history declarations.
+	if request.GuardianReplayTool != nil && !strings.EqualFold(strings.TrimSpace(r.providerName()), OpenAIProviderName) {
+		return nil, errors.New("Encrypted MCP review requires OpenAI Responses")
+	}
+	// Rust #66308: encrypted MCP review replays its call through a deferred
+	// namespace, which only OpenAI Responses can decrypt, so that request also
+	// uses the deferred-declaration layout.
 	incrementalLayout := modelInfo.UseResponsesLite ||
-		(request.IncrementalTools && responsesProviderPublishesLegacyIncrementalTools(r.providerName()))
+		(request.IncrementalTools && responsesProviderPublishesLegacyIncrementalTools(r.providerName())) ||
+		request.GuardianReplayTool != nil
 	if incrementalLayout {
 		// Rust #51480: an existing context window keeps the tool declarations it
 		// already recorded. Only a window that has no declarations builds the
@@ -2779,6 +2786,14 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 		}
 		instructions = ""
 		tools = hostedTools
+		if request.GuardianReplayTool != nil {
+			// Responses uses the top-level deferred namespace to decrypt the replayed
+			// call, and the `additional_tools` item only permits that deferral. Both
+			// branches above leave one in the input - the window's recorded
+			// declaration or the prefix just built - so Rust's `needs_activation`
+			// never adds a second item here.
+			tools = GuardianReplayTools(request.GuardianReplayTool, inputItems)
+		}
 	} else {
 		// Rust #44249: request copies downgrade `original` image detail when the
 		// receiving model does not support it. Stored image details are left

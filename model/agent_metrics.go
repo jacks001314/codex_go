@@ -442,6 +442,21 @@ func websocketContinuationTags(previousResponseID string, connectionReused bool)
 	return "full", "initial"
 }
 
+// websocketContinuationFor mirrors Rust #66308's websocket mode selection: an
+// encrypted MCP review always sends the full request under its own reason,
+// because Responses validates deferred tools against the current frame and a
+// delta can omit the `additional_tools` item that permits the replay.
+func websocketContinuationFor(request *AgentRequest, connectionReused bool) (previousResponseID string, mode string, reason string) {
+	if request != nil && request.GuardianReplayTool != nil {
+		return "", "full", "guardian_replay"
+	}
+	if request != nil {
+		previousResponseID = request.PreviousResponseID
+	}
+	mode, reason = websocketContinuationTags(previousResponseID, connectionReused)
+	return previousResponseID, mode, reason
+}
+
 // recordWebsocketConnectRecord mirrors the record half of
 // SessionTelemetry::record_websocket_connect, which Rust reports around the
 // handshake attempt (the connect telemetry always describes a fresh connection).

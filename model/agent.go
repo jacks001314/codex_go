@@ -31,6 +31,11 @@ type AgentRequest struct {
 	// input so they follow the user message in the request.
 	PostPromptInputItems []any
 	Tools                []any
+	// GuardianReplayTool is the namespace declaration a Guardian review replays so
+	// OpenAI Responses can decrypt one historical encrypted MCP call (Rust #66308).
+	// Its presence forces the deferred-declaration layout and rejects providers
+	// other than OpenAI.
+	GuardianReplayTool map[string]any
 	// IncrementalTools reports an incremental-tool context window (Rust
 	// #59832 StepContext::incremental_tools_enabled). Regular OpenAI Responses
 	// fold their catalog into `additional_tools` history items once the window

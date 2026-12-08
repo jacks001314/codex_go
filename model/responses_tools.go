@@ -71,7 +71,7 @@ func ResponsesLoadableToolsFromSpecs(specs []tool.Spec) []any {
 			}
 			description := strings.TrimSpace(spec.NamespaceDescription)
 			if description == "" {
-				description = "Tools in the " + namespace + " namespace."
+				description = DefaultResponsesNamespaceDescription(namespace)
 			}
 			namespaceIndexes[namespace] = len(tools)
 			tools = append(tools, map[string]any{
@@ -247,6 +247,118 @@ func responsesNamespacedFunctionTool(spec *tool.Spec) map[string]any {
 	return result
 }
 
+// GuardianReplayTools mirrors Rust `client::guardian_replay_tools` (#66308): the
+// deferred namespace declaration that lets OpenAI Responses decrypt a
+// historical encrypted MCP call. Only the namespace functions the retained
+// history actually called are declared, so a replay can never activate a tool
+// the review did not use, and every declaration is deferred.
+func GuardianReplayTools(namespace map[string]any, input []any) []any {
+	if len(namespace) == 0 {
+		return nil
+	}
+	declaration := cloneMapAny(namespace)
+	// Rust compares the declaration and the call by exact strings, so a padded
+	// namespace or name is a different tool.
+	namespaceName := guardianReplayRawString(declaration, "name")
+	called := guardianReplayCalledTools(input, namespaceName)
+	children := responsesNamespaceToolChildren(declaration["tools"])
+	kept := make([]map[string]any, 0, len(children))
+	for _, child := range children {
+		if child == nil || guardianReplayRawString(child, "type") != "function" {
+			continue
+		}
+		toolName := guardianReplayRawString(child, "name")
+		if _, ok := called[toolName]; !ok {
+			continue
+		}
+		kept = append(kept, guardianDeferredReplayTool(child))
+	}
+	declaration["tools"] = kept
+	if strings.TrimSpace(stringFromAnyMap(declaration, "description")) == "" {
+		declaration["description"] = DefaultResponsesNamespaceDescription(namespaceName)
+	}
+	return []any{declaration}
+}
+
+// guardianReplayRawString reads a string field without trimming it. Rust matches
+// the replay declaration against the retained call with `==`, so surrounding
+// whitespace makes a different namespace or tool name.
+func guardianReplayRawString(data map[string]any, key string) string {
+	if data == nil {
+		return ""
+	}
+	text, _ := data[key].(string)
+	return text
+}
+
+// DefaultResponsesNamespaceDescription mirrors Rust
+// `default_namespace_description`: top-level functions need no namespace
+// description, every other namespace names itself.
+func DefaultResponsesNamespaceDescription(namespaceName string) string {
+	if namespaceName == "functions" {
+		return ""
+	}
+	return "Tools in the " + namespaceName + " namespace."
+}
+
+// guardianReplayCalledTools collects the tool names the retained history called
+// in one namespace (`ResponseItem::FunctionCall { namespace: Some(ns), name }`).
+func guardianReplayCalledTools(input []any, namespaceName string) map[string]struct{} {
+	called := map[string]struct{}{}
+	for _, raw := range input {
+		item, ok := raw.(map[string]any)
+		if !ok || item == nil {
+			continue
+		}
+		if guardianReplayRawString(item, "type") != "function_call" {
+			continue
+		}
+		if guardianReplayRawString(item, "namespace") != namespaceName {
+			continue
+		}
+		name := guardianReplayRawString(item, "name")
+		if name == "" {
+			continue
+		}
+		called[name] = struct{}{}
+	}
+	return called
+}
+
+// guardianDeferredReplayTool mirrors Rust `deferred_namespace` for one function
+// entry: deferred loading, no output schema, no MCP schema byte hint.
+func guardianDeferredReplayTool(child map[string]any) map[string]any {
+	deferred := cloneMapAny(child)
+	deferred["defer_loading"] = true
+	delete(deferred, "output_schema")
+	if parameters, ok := deferred["parameters"].(map[string]any); ok && parameters != nil {
+		if _, present := parameters["mcp_input_schema_max_bytes"]; present {
+			parameters = cloneMapAny(parameters)
+			delete(parameters, "mcp_input_schema_max_bytes")
+			deferred["parameters"] = parameters
+		}
+	}
+	return deferred
+}
+
+// responsesNamespaceToolChildren reads a namespace declaration's child tools,
+// which Go builds as either []map[string]any or []any.
+func responsesNamespaceToolChildren(value any) []map[string]any {
+	switch typed := value.(type) {
+	case []map[string]any:
+		return typed
+	case []any:
+		children := make([]map[string]any, 0, len(typed))
+		for _, raw := range typed {
+			if child, ok := raw.(map[string]any); ok {
+				children = append(children, child)
+			}
+		}
+		return children
+	default:
+		return nil
+	}
+}
 func responsesLoadableNamespacedFunctionTool(spec *tool.Spec) map[string]any {
 	if spec == nil || spec.Freeform != nil {
 		return nil
