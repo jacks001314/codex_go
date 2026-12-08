@@ -6264,6 +6264,150 @@ func TestExecV2SubAgentActivityEmitsInternalStartedAndCompletedLifecycle(t *test
 	}
 }
 
+// TestExecJSONSubAgentSpawnEmitsOneLifecycleLikeRust mirrors Rust #66223: the v2
+// app server reports a subagent only after the child thread exists, so the JSONL
+// stream emits the spawn_agent pair on first sight and never repeats it for the
+// same child in the same turn, even though the completed turn replays the item.
+func TestExecJSONSubAgentSpawnEmitsOneLifecycleLikeRust(t *testing.T) {
+	var stdout bytes.Buffer
+	sink := newExecEventSink(&stdout, true)
+	collector := &execStreamEventCollector{sink: sink}
+	execution := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "spawn-call",
+			ToolName: tool.NamespacedName(agent.MultiAgentV2Namespace, "spawn_agent"),
+			Context:  map[string]any{"thread_id": "thread-parent"},
+		},
+		Output: &tool.Output{Success: true, Data: map[string]any{
+			"subAgentActivity": map[string]any{
+				"kind": "started", "agent_thread_id": "child-thread", "agent_path": "/root/worker",
+			},
+		}},
+	}
+	collector.ToolCompleted(context.Background(), execution)
+	if err := emitCompletedResponseEvents(sink, &turn.AgentLoopResult{
+		Response:       &model.AgentResponse{},
+		ToolExecutions: []turn.ToolExecutionResult{*execution},
+	}); err != nil {
+		t.Fatalf("emitCompletedResponseEvents() error = %v", err)
+	}
+	spawns := execJSONSpawnEvents(t, stdout.String())
+	if len(spawns) != 2 {
+		t.Fatalf("spawn events = %#v, want one started/completed pair", spawns)
+	}
+	started, completed := spawns[0], spawns[1]
+	if started["type"] != "item.started" || completed["type"] != "item.completed" {
+		t.Fatalf("spawn event types = %q/%q, want item.started/item.completed", started["type"], completed["type"])
+	}
+	startedItem, _ := started["item"].(map[string]any)
+	completedItem, _ := completed["item"].(map[string]any)
+	if startedItem["id"] == nil || startedItem["id"] != completedItem["id"] {
+		t.Fatalf("spawn item ids = %v/%v, want a shared exec item id", startedItem["id"], completedItem["id"])
+	}
+	for index, event := range spawns {
+		item, ok := event["item"].(map[string]any)
+		if !ok {
+			t.Fatalf("spawn event %d item = %#v", index, event["item"])
+		}
+		receivers, _ := item["receiver_thread_ids"].([]any)
+		states, _ := item["agents_states"].(map[string]any)
+		if item["type"] != "collab_tool_call" || item["tool"] != "spawn_agent" ||
+			item["sender_thread_id"] != "thread-parent" ||
+			len(receivers) != 1 || receivers[0] != "child-thread" ||
+			len(states) != 0 {
+			t.Fatalf("spawn event %d item = %#v", index, item)
+		}
+		if prompt, present := item["prompt"]; !present || prompt != nil {
+			t.Fatalf("spawn event %d prompt = %#v (present=%v), want null", index, prompt, present)
+		}
+	}
+	if status, _ := spawns[0]["item"].(map[string]any)["status"].(string); status != "in_progress" {
+		t.Fatalf("spawn started status = %q, want in_progress", status)
+	}
+	if status, _ := spawns[1]["item"].(map[string]any)["status"].(string); status != "completed" {
+		t.Fatalf("spawn completed status = %q, want completed", status)
+	}
+}
+
+// TestExecJSONSubAgentSpawnRecoversFromCompletedTurnLikeRust covers the
+// cancellation case Rust #66223 calls out: the live activity never reached the
+// stream, so the completed turn's items still report the spawn.
+func TestExecJSONSubAgentSpawnRecoversFromCompletedTurnLikeRust(t *testing.T) {
+	var stdout bytes.Buffer
+	sink := newExecEventSink(&stdout, true)
+	execution := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "spawn-call",
+			ToolName: tool.NamespacedName(agent.MultiAgentV2Namespace, "spawn_agent"),
+			Context:  map[string]any{"thread_id": "thread-parent"},
+		},
+		Output: &tool.Output{Success: true, Data: map[string]any{
+			"subAgentActivity": map[string]any{"kind": "started", "agent_thread_id": "child-thread", "agent_path": "/root/worker"},
+		}},
+	}
+	if err := emitCompletedResponseEvents(sink, &turn.AgentLoopResult{
+		Response:       &model.AgentResponse{},
+		ToolExecutions: []turn.ToolExecutionResult{*execution},
+	}); err != nil {
+		t.Fatalf("emitCompletedResponseEvents() error = %v", err)
+	}
+	if spawns := execJSONSpawnEvents(t, stdout.String()); len(spawns) != 2 {
+		t.Fatalf("spawn events = %#v, want a recovered pair", spawns)
+	}
+}
+
+// TestExecJSONSubAgentSpawnResetsPerTurnLikeRust pins Rust's per-turn ledger:
+// the same child spawning in a later turn reports its lifecycle again.
+func TestExecJSONSubAgentSpawnResetsPerTurnLikeRust(t *testing.T) {
+	var stdout bytes.Buffer
+	sink := newExecEventSink(&stdout, true)
+	collector := &execStreamEventCollector{sink: sink}
+	execution := &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "spawn-call",
+			ToolName: tool.NamespacedName(agent.MultiAgentV2Namespace, "spawn_agent"),
+			Context:  map[string]any{"thread_id": "thread-parent"},
+		},
+		Output: &tool.Output{Success: true, Data: map[string]any{
+			"subAgentActivity": map[string]any{"kind": "started", "agent_thread_id": "child-thread", "agent_path": "/root/worker"},
+		}},
+	}
+	collector.ToolCompleted(context.Background(), execution)
+	if err := sink.Emit(protocol.TurnStarted()); err != nil {
+		t.Fatalf("Emit(TurnStarted) error = %v", err)
+	}
+	collector.ToolCompleted(context.Background(), execution)
+	spawns := execJSONSpawnEvents(t, stdout.String())
+	if len(spawns) != 4 {
+		t.Fatalf("spawn events = %#v, want one pair per turn", spawns)
+	}
+	firstItem, _ := spawns[0]["item"].(map[string]any)
+	secondItem, _ := spawns[2]["item"].(map[string]any)
+	if firstItem["id"] == secondItem["id"] {
+		t.Fatalf("spawn ids = %v/%v, want a fresh pair in the next turn", firstItem["id"], secondItem["id"])
+	}
+}
+
+// execJSONSpawnEvents decodes the JSONL stream and keeps the spawn_agent events.
+func execJSONSpawnEvents(t *testing.T, output string) []map[string]any {
+	t.Helper()
+	var spawns []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var event map[string]any
+		if err := json.Unmarshal([]byte(line), &event); err != nil {
+			t.Fatalf("decode emitted event %q: %v", line, err)
+		}
+		item, _ := event["item"].(map[string]any)
+		if item["tool"] == "spawn_agent" {
+			spawns = append(spawns, event)
+		}
+	}
+	return spawns
+}
 func TestExecToolCompletesBeforeNextCommentaryLikeRust(t *testing.T) {
 	sink := newExecEventSink(nil, false)
 	collector := &execStreamEventCollector{sink: sink}

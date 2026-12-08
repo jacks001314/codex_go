@@ -51,6 +51,16 @@ func NewRemoteTurnRenderer(stdout, stderr io.Writer, jsonOutput bool, color stri
 	}
 }
 
+// EmitJSONOnly publishes an event on the JSON stream only. Rust's JSONL
+// processor synthesizes subagent spawn lifecycles there, while the human
+// processor ignores the activity (#66223).
+func (r *RemoteTurnRenderer) EmitJSONOnly(event protocol.ThreadEvent) error {
+	if r == nil || !r.jsonOutput || r.sink == nil {
+		return nil
+	}
+	return r.sink.EmitJSONOnly(event)
+}
+
 // PrintThreadStarted emits the human `thread id: <id>` line or the JSON
 // thread.started event (Rust EventProcessor::print_thread_started).
 func (r *RemoteTurnRenderer) PrintThreadStarted(threadID string) error {

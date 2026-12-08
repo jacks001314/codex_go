@@ -39,7 +39,13 @@ type remoteExecTurn struct {
 // notification can reconcile any item whose item/completed went missing,
 // matching Rust's reconcile_unfinished_started_items.
 type remoteExecState struct {
-	started           map[string]bool
+	started map[string]bool
+	// spawnedThreads mirrors Rust's per-turn spawned_thread_ids (#66223): the
+	// child threads whose spawn_agent lifecycle this turn already reported.
+	spawnedThreads map[string]bool
+	// spawnSequence keeps each synthesized spawn item key unique, mirroring the
+	// fresh id Rust mints per spawn (#66223).
+	spawnSequence     int
 	lastCriticalError string
 	// lastAgentMessageID is the id of the last agent message whose
 	// item/completed already reached the processors. A completed turn that
@@ -352,6 +358,8 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 			}
 			mode.turnStartedEmitted = true
 		}
+		// Rust clears spawned_thread_ids on TurnStarted (#66223).
+		state.spawnedThreads = map[string]bool{}
 		return false, false, renderer.Emit(protocol.TurnStarted())
 	case appserver.NotificationItemStarted:
 		var payload appserver.ItemStartedNotification
@@ -360,6 +368,9 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		}
 		if !remoteExecThreadMatches(payload.ThreadID, current.threadID) || !remoteExecTurnMatches(payload.TurnID, current.turnID) {
 			return false, false, nil
+		}
+		if err := emitRemoteExecSpawns(renderer, payload.ThreadID, payload.Item, state); err != nil {
+			return false, false, err
 		}
 		item, ok := remoteExecItemFromPayload(payload.Item, false)
 		if !ok || item.ID == "" {
@@ -374,6 +385,9 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		}
 		if !remoteExecThreadMatches(payload.ThreadID, current.threadID) || !remoteExecTurnMatches(payload.TurnID, current.turnID) {
 			return false, false, nil
+		}
+		if err := emitRemoteExecSpawns(renderer, payload.ThreadID, payload.Item, state); err != nil {
+			return false, false, err
 		}
 		item, ok := remoteExecItemFromPayload(payload.Item, true)
 		if !ok || item.ID == "" {
@@ -504,7 +518,7 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		if err := renderer.FlushPlan(); err != nil {
 			return false, false, err
 		}
-		if err := reconcileRemoteExecItems(renderer, state, payload.Turn.Items); err != nil {
+		if err := reconcileRemoteExecItems(renderer, payload.ThreadID, state, payload.Turn.Items); err != nil {
 			return false, false, err
 		}
 		// Rust recover_final_message: a completed turn whose last agent message
@@ -731,13 +745,65 @@ func remoteExecUsage(last *appserver.TokenUsage) protocol.Usage {
 	return remoteUsageBreakdown(last.Total)
 }
 
+// emitRemoteExecSpawns mirrors Rust #66223: the v2 app server reports a subagent
+// only after the child thread exists, so the JSONL stream emits the spawn_agent
+// lifecycle on first sight instead of waiting for a completion that a
+// cancellation can suppress. The completed turn's items are replayed too, so one
+// pair per child thread per turn is enough. The human renderer never sees this
+// synthesized pair, matching Rust's human processor, which ignores the activity.
+func emitRemoteExecSpawns(renderer *codexexec.RemoteTurnRenderer, threadID string, payload appserver.ThreadItemPayload, state *remoteExecState) error {
+	if renderer == nil || state == nil || remotePayloadString(payload, "type") != "subAgentActivity" {
+		return nil
+	}
+	if remotePayloadString(payload, "kind") != "started" {
+		return nil
+	}
+	childThreadID := remoteFirstPayloadString(payload, "agentThreadId", "agent_thread_id")
+	if childThreadID == "" {
+		return nil
+	}
+	if state.spawnedThreads == nil {
+		state.spawnedThreads = map[string]bool{}
+	}
+	if state.spawnedThreads[childThreadID] {
+		return nil
+	}
+	state.spawnedThreads[childThreadID] = true
+	receivers := []string{childThreadID}
+	// Rust mints a fresh item id per spawn, so the raw key carries the sequence:
+	// the same child spawning again in a later turn must not hit the sink's
+	// duplicate guard.
+	state.spawnSequence++
+	rawID := fmt.Sprintf("%s-%d", remotePayloadString(payload, "id"), state.spawnSequence)
+	spawn := func(status string) protocol.ThreadItem {
+		return protocol.CollabToolCallItem(
+			rawID,
+			"spawn_agent",
+			strings.TrimSpace(threadID),
+			receivers,
+			nil,
+			nil,
+			status,
+		)
+	}
+	if err := renderer.EmitJSONOnly(protocol.ItemStarted(spawn("in_progress"))); err != nil {
+		return err
+	}
+	return renderer.EmitJSONOnly(protocol.ItemCompleted(spawn("completed")))
+}
+
 // reconcileRemoteExecItems completes items that started but never received an
 // item/completed notification before the turn ended.
-func reconcileRemoteExecItems(renderer *codexexec.RemoteTurnRenderer, state *remoteExecState, items []appserver.ThreadItem) error {
+func reconcileRemoteExecItems(renderer *codexexec.RemoteTurnRenderer, threadID string, state *remoteExecState, items []appserver.ThreadItem) error {
 	if state == nil {
 		return nil
 	}
 	for _, threadItem := range items {
+		// Rust #66223 replays the completed turn's items so a spawn whose live
+		// notification was lost still reaches the JSONL stream.
+		if err := emitRemoteExecSpawns(renderer, threadID, appserver.BuildThreadItemPayload(threadItem), state); err != nil {
+			return err
+		}
 		rawID := strings.TrimSpace(threadItem.ID)
 		if rawID == "" || !state.started[rawID] {
 			continue

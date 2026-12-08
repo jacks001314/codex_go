@@ -1641,6 +1641,9 @@ func (c *execStreamEventCollector) ToolCompleted(_ context.Context, execution *t
 	if item, ok := subAgentActivityProtocolItem(execution); ok {
 		c.emitInternal(protocol.ItemStarted(item))
 		c.emitInternal(protocol.ItemCompleted(item))
+		if c.sink != nil {
+			_ = c.sink.collectSubAgentSpawn(collabSenderThreadIDFromExecution(execution), item)
+		}
 	}
 	c.recordExecCommandDisplay(execution.Invocation)
 	c.recordNestedCommandExecution(execution)
@@ -1921,6 +1924,9 @@ type execEventSink struct {
 	// matching completion of non-message items.
 	nextItemID      atomic.Uint64
 	rawToExecItemID map[string]string
+	// spawnedAgentThreadIDs mirrors Rust's spawned_thread_ids (#66223): the
+	// child threads whose spawn_agent lifecycle this turn already reported.
+	spawnedAgentThreadIDs map[string]bool
 	// execCommandDisplay carries the shell-formatted argv of a command call by
 	// its raw call id. Rust's exec JSON reports
 	// CommandExecutionPresentation::from_raw (the resolved shell argv), while
@@ -1929,7 +1935,12 @@ type execEventSink struct {
 }
 
 func newExecEventSink(stdout io.Writer, encodeJSON bool) *execEventSink {
-	sink := &execEventSink{turnDiff: newExecTurnDiffState(), rawToExecItemID: map[string]string{}, execCommandDisplay: map[string]string{}}
+	sink := &execEventSink{
+		turnDiff:              newExecTurnDiffState(),
+		rawToExecItemID:       map[string]string{},
+		spawnedAgentThreadIDs: map[string]bool{},
+		execCommandDisplay:    map[string]string{},
+	}
 	if encodeJSON && stdout != nil {
 		sink.encoder = json.NewEncoder(stdout)
 		sink.encoder.SetEscapeHTML(false)
@@ -1943,6 +1954,19 @@ func (s *execEventSink) Emit(event protocol.ThreadEvent) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.emitLocked(event, true)
+}
+
+// emitLocked publishes one event. Callers that synthesize JSON-only events pass
+// false for sideEffects to skip the live-item handler and the human renderer:
+// Rust's JSONL processor synthesizes the spawn lifecycle (#66223) without
+// feeding it back into thread state or the human transcript.
+func (s *execEventSink) emitLocked(event protocol.ThreadEvent, sideEffects bool) error {
+	if event.Type == "turn.started" {
+		// Rust clears spawned_thread_ids on TurnStarted so each turn reports
+		// its own spawns.
+		s.spawnedAgentThreadIDs = map[string]bool{}
+	}
 	if (event.Type == "item.started" || event.Type == "item.completed") && event.Item != nil {
 		for i := range s.events {
 			previous := s.events[i]
@@ -1952,7 +1976,7 @@ func (s *execEventSink) Emit(event protocol.ThreadEvent) error {
 		}
 	}
 	s.events = append(s.events, event)
-	if s.internalHandler != nil {
+	if sideEffects && s.internalHandler != nil {
 		s.internalHandler(event)
 	}
 	if s.err != nil {
@@ -1971,10 +1995,64 @@ func (s *execEventSink) Emit(event protocol.ThreadEvent) error {
 			return err
 		}
 	}
-	if s.human != nil {
+	if sideEffects && s.human != nil {
 		s.human.HandleEvent(event)
 	}
 	return nil
+}
+
+// collectSubAgentSpawn mirrors Rust #66223: the v2 app server reports a subagent
+// only after the child thread exists, so the JSONL stream emits the spawn_agent
+// lifecycle on first sight instead of waiting for a completion that a
+// cancellation can suppress. The completed turn's items are replayed too, so one
+// pair per child thread per turn is enough.
+func (s *execEventSink) collectSubAgentSpawn(parentThreadID string, activity protocol.ThreadItem) error {
+	if s == nil || s.encoder == nil || activity.Type != "sub_agent_activity" || activity.ActivityKind != "started" {
+		return nil
+	}
+	childThreadID := strings.TrimSpace(activity.AgentThreadID)
+	if childThreadID == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.spawnedAgentThreadIDs[childThreadID] {
+		return s.err
+	}
+	if s.spawnedAgentThreadIDs == nil {
+		s.spawnedAgentThreadIDs = map[string]bool{}
+	}
+	s.spawnedAgentThreadIDs[childThreadID] = true
+	receivers := []string{childThreadID}
+	// Rust mints a fresh item id per spawn, so the raw key carries the sequence:
+	// the same child spawning again in a later turn must not hit the sink's
+	// duplicate guard.
+	rawID := fmt.Sprintf("%s-%d", firstNonEmpty(activity.ID, "spawn-agent-"+safeSessionItemID(childThreadID)), s.nextItemID.Load())
+	spawn := func(status string) protocol.ThreadItem {
+		return protocol.CollabToolCallItem(
+			rawID,
+			"spawn_agent",
+			strings.TrimSpace(parentThreadID),
+			receivers,
+			nil,
+			nil,
+			status,
+		)
+	}
+	if err := s.emitLocked(protocol.ItemStarted(spawn("in_progress")), false); err != nil {
+		return err
+	}
+	return s.emitLocked(protocol.ItemCompleted(spawn("completed")), false)
+}
+
+// collectSubAgentSpawnFromExecution reports the spawn_agent lifecycle carried by
+// a v2 subagent activity execution (#66223).
+func (s *execEventSink) collectSubAgentSpawnFromExecution(execution *turn.ToolExecutionResult) error {
+	activity, ok := subAgentActivityProtocolItem(execution)
+	if !ok {
+		return nil
+	}
+	return s.collectSubAgentSpawn(collabSenderThreadIDFromExecution(execution), activity)
 }
 
 // assignExecItemID mirrors event_processor_with_jsonl_output.rs: started and
@@ -2030,6 +2108,17 @@ func (s *execEventSink) nextExecItemID() string {
 	return fmt.Sprintf("item_%d", s.nextItemID.Add(1)-1)
 }
 
+// EmitJSONOnly publishes an event on the JSON stream without the live-item
+// handler or the human renderer. Rust's JSONL processor synthesizes subagent
+// spawn lifecycles that the human processor never reports (#66223).
+func (s *execEventSink) EmitJSONOnly(event protocol.ThreadEvent) error {
+	if s == nil || s.encoder == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.emitLocked(event, false)
+}
 func (s *execEventSink) EmitInternal(event protocol.ThreadEvent) {
 	if s == nil || s.internalHandler == nil {
 		return
@@ -3894,6 +3983,13 @@ func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResu
 			}
 		}
 		toolExecutions := execToolExecutionsForResponse(result.ToolExecutions, executionIndex, toolItemCount)
+		// Rust #66223 replays the completed turn's items so a spawn whose live
+		// notification was lost still reaches the JSONL stream.
+		for i := range toolExecutions {
+			if err := sink.collectSubAgentSpawnFromExecution(&toolExecutions[i]); err != nil {
+				return err
+			}
+		}
 		for i := range toolExecutions {
 			for _, event := range eventsFromToolCallExecution(&toolExecutions[i]) {
 				if err := sink.Emit(event); err != nil {
@@ -3926,6 +4022,9 @@ func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResu
 		}
 	}
 	for executionIndex < len(result.ToolExecutions) {
+		if err := sink.collectSubAgentSpawnFromExecution(&result.ToolExecutions[executionIndex]); err != nil {
+			return err
+		}
 		if isPlanUpdateExecution(&result.ToolExecutions[executionIndex]) {
 			for _, event := range todoLists.eventsForPlanUpdate(&result.ToolExecutions[executionIndex]) {
 				if err := sink.Emit(event); err != nil {
