@@ -7711,10 +7711,11 @@ func TestExecWebSearchPageActionsAndResultsSurviveJSONOutput(t *testing.T) {
 					t.Fatalf("decode web search event: %v", err)
 				}
 				wantItem := map[string]any{
-					"id":     "search-1",
-					"type":   "web_search",
-					"query":  action.wantQuery,
-					"action": action.want,
+					"id":      "search-1",
+					"type":    "web_search",
+					"call_id": "search-1",
+					"query":   action.wantQuery,
+					"action":  action.want,
 				}
 				if !resultCase.absent {
 					wantItem["results"] = resultCase.results
@@ -7725,6 +7726,60 @@ func TestExecWebSearchPageActionsAndResultsSurviveJSONOutput(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestExecWebSearchJSONKeepsItemAndCallIDsDistinctLikeRust mirrors Rust #66216:
+// the exec JSON stream numbers the thread item (`item_N`) while the provider's
+// search call id travels in `call_id`. The old shape reused `id` for both,
+// which produced duplicate `id` keys between item.started and item.completed.
+func TestExecWebSearchJSONKeepsItemAndCallIDsDistinctLikeRust(t *testing.T) {
+	var buf bytes.Buffer
+	sink := newExecEventSink(&buf, true)
+	invocation := &tool.Invocation{
+		CallID:   "search-1",
+		ToolName: tool.NamespacedName(turn.WebSearchNamespace, turn.WebSearchRunTool),
+		Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"search_query":[{"q":"rust async await"}]}`},
+	}
+	events := eventsFromToolExecution(&turn.ToolExecutionResult{
+		Invocation: invocation,
+		Output: &tool.Output{
+			CallID:   invocation.CallID,
+			ToolName: invocation.ToolName,
+			Success:  true,
+			Data:     map[string]any{"web_search_action": map[string]any{"type": "search", "query": "rust async await"}},
+		},
+	})
+	if len(events) != 1 {
+		t.Fatalf("web search events = %#v", events)
+	}
+	if err := sink.Emit(events[0]); err != nil {
+		t.Fatalf("Emit() error = %v", err)
+	}
+	line := strings.TrimSpace(buf.String())
+	var decoded struct {
+		Type string         `json:"type"`
+		Item map[string]any `json:"item"`
+	}
+	if err := json.Unmarshal([]byte(line), &decoded); err != nil {
+		t.Fatalf("decode emitted event: %v", err)
+	}
+	if decoded.Type != "item.completed" {
+		t.Fatalf("event type = %q, want item.completed", decoded.Type)
+	}
+	if decoded.Item["id"] != "item_0" || decoded.Item["call_id"] != "search-1" {
+		t.Fatalf("web search item ids = %#v, want item_0/search-1", decoded.Item)
+	}
+	var roundTrip protocol.ThreadEvent
+	if err := json.Unmarshal([]byte(line), &roundTrip); err != nil {
+		t.Fatalf("decode ThreadEvent: %v", err)
+	}
+	reencoded, err := json.Marshal(roundTrip)
+	if err != nil {
+		t.Fatalf("re-encode ThreadEvent: %v", err)
+	}
+	if string(reencoded) != line {
+		t.Fatalf("web search event changed after round trip:\n got: %s\nwant: %s", reencoded, line)
 	}
 }
 

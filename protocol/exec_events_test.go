@@ -179,7 +179,7 @@ func TestWebSearchItemJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal returned error: %v", err)
 	}
-	want := `{"type":"item.completed","item":{"id":"search-1","type":"web_search","query":"rust async await","action":{"query":"rust async await","type":"search"}}}`
+	want := `{"type":"item.completed","item":{"id":"search-1","type":"web_search","call_id":"search-1","query":"rust async await","action":{"query":"rust async await","type":"search"}}}`
 	if string(data) != want {
 		t.Fatalf("json = %s, want %s", data, want)
 	}
@@ -189,7 +189,7 @@ func TestWebSearchItemJSONShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Marshal started returned error: %v", err)
 	}
-	wantStarted := `{"type":"item.started","item":{"id":"search-1","type":"web_search","action":{"type":"other"}}}`
+	wantStarted := `{"type":"item.started","item":{"id":"search-1","type":"web_search","call_id":"search-1","query":"","action":{"type":"other"}}}`
 	if string(data) != wantStarted {
 		t.Fatalf("started json = %s, want %s", data, wantStarted)
 	}

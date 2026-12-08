@@ -832,7 +832,13 @@ func remoteExecItemFromPayload(payload appserver.ThreadItemPayload, completed bo
 				results = &list
 			}
 		}
-		return protocol.WebSearchItemWithResults(id, remotePayloadString(payload, "query"), action, results), true
+		item := protocol.WebSearchItemWithResults(id, remotePayloadString(payload, "query"), action, results)
+		// Rust #66216: the exec item id and the provider's search call id are
+		// separate fields, so a remote event keeps its own call id.
+		if callID := remoteFirstPayloadString(payload, "call_id", "callId"); callID != "" {
+			item.CallID = callID
+		}
+		return item, true
 	default:
 		return protocol.ThreadItem{}, false
 	}

@@ -554,7 +554,12 @@ func WebSearchItemWithResults(id string, query string, action map[string]any, re
 		action = map[string]any{"type": "other"}
 	}
 	return ThreadItem{
-		ID:      id,
+		ID: id,
+		// Rust #66216: the exec item id and the provider's search call id are
+		// distinct fields on the wire. The JSON sink numbers the item
+		// (`item_N`) and keeps this value as `call_id`; a provider that omits
+		// the call id falls back to the raw id.
+		CallID:  id,
 		Type:    "web_search",
 		Query:   query,
 		Action:  cloneAnyMap(action),
@@ -622,6 +627,33 @@ func (i ThreadItem) MarshalJSON() ([]byte, error) {
 			Prompt:            cloneStringPointer(i.Prompt),
 			AgentsStates:      states,
 			Status:            i.Status,
+		})
+	case "web_search":
+		// Rust #66216: `id` is the exec item id and `call_id` is the provider's
+		// search call id. Keeping them apart stops the JSON encoder from
+		// emitting duplicate `id` keys for started and completed events.
+		var results any
+		if i.Results != nil {
+			results = *i.Results
+		}
+		callID := i.CallID
+		if callID == "" {
+			callID = i.ID
+		}
+		return marshalThreadItemJSON(struct {
+			ID      string         `json:"id"`
+			Type    string         `json:"type"`
+			CallID  string         `json:"call_id"`
+			Query   string         `json:"query"`
+			Action  map[string]any `json:"action"`
+			Results any            `json:"results,omitempty"`
+		}{
+			ID:      i.ID,
+			Type:    i.Type,
+			CallID:  callID,
+			Query:   i.Query,
+			Action:  cloneAnyMap(i.Action),
+			Results: results,
 		})
 	default:
 		type threadItemAlias ThreadItem
