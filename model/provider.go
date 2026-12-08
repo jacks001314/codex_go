@@ -1062,10 +1062,9 @@ func (p *GCPProvider) ModelsManager(configCatalog *ModelsResponse) ModelsManager
 		if _, ok := allowed[item.Slug]; !ok {
 			continue
 		}
-		// Vertex supports function tools, namespaces, and client-side tool
-		// search, but not Responses Lite or custom tools.
-		item.UseResponsesLite = false
-		item.ToolMode = ToolModeDirect
+		// Vertex disables the standalone apply_patch tool (Rust #66292);
+		// Responses Lite and the catalog's tool mode are honored as configured,
+		// so Code Mode models expose tools through functions.exec.
 		item.ApplyPatchToolType = ""
 		filtered.Models = append(filtered.Models, item)
 	}

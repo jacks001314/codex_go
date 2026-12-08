@@ -238,11 +238,11 @@ func TestGCPModelsManagerFiltersAndNormalizesLikeRust(t *testing.T) {
 		if item.Slug != want[i] {
 			t.Fatalf("models[%d] = %q, want %q", i, item.Slug, want[i])
 		}
-		if item.UseResponsesLite {
-			t.Fatalf("%s kept use_responses_lite", item.Slug)
+		if !item.UseResponsesLite {
+			t.Fatalf("%s dropped use_responses_lite", item.Slug)
 		}
-		if item.ToolMode != ToolModeDirect {
-			t.Fatalf("%s tool mode = %q, want direct", item.Slug, item.ToolMode)
+		if item.ToolMode != ToolModeCodeModeOnly {
+			t.Fatalf("%s tool mode = %q, want code mode only", item.Slug, item.ToolMode)
 		}
 		if item.ApplyPatchToolType != "" {
 			t.Fatalf("%s apply_patch_tool_type = %q", item.Slug, item.ApplyPatchToolType)
@@ -329,5 +329,29 @@ func TestGCPReservedProviderIDAllowsOverrideLikeRust(t *testing.T) {
 	if _, err := ProvidersFromConfig(relative, ""); err == nil ||
 		!strings.Contains(err.Error(), "model_providers.gcp: provider credential_file must be an absolute path") {
 		t.Fatalf("relative GCP credential error = %v", err)
+	}
+}
+
+// Rust #66292: Vertex no longer forces direct tool calls or disables Responses
+// Lite. The catalog's settings survive the provider filter; only the
+// standalone apply_patch tool is cleared.
+func TestGCPProviderKeepsCatalogResponsesLiteAndToolModeLikeRust(t *testing.T) {
+	manager := (&GCPProvider{info: CreateGCPProvider()}).ModelsManager(nil)
+	got := manager.GetRemoteModels()
+	if len(got) == 0 {
+		t.Fatal("bundled Vertex catalog is empty")
+	}
+	bundled := BundledModelsResponse()
+	for _, item := range got {
+		source := bundledModelBySlug(bundled, item.Slug)
+		if !item.UseResponsesLite {
+			t.Fatalf("%s use_responses_lite = false, want true", item.Slug)
+		}
+		if item.ToolMode != source.ToolMode {
+			t.Fatalf("%s tool mode = %q, want %q", item.Slug, item.ToolMode, source.ToolMode)
+		}
+		if item.ApplyPatchToolType != "" {
+			t.Fatalf("%s apply_patch_tool_type = %q, want none", item.Slug, item.ApplyPatchToolType)
+		}
 	}
 }
