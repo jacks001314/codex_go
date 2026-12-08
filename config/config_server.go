@@ -6,6 +6,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"strings"
 )
@@ -43,7 +44,7 @@ func (s *ConfigServer) ValidatedBaseURL() (string, error) {
 	if s == nil {
 		return "", errors.New("config_server is not configured")
 	}
-	endpoint, err := validateConfigServerHTTPSURL(s.BaseURL)
+	endpoint, err := validateConfigServerEndpointURL(s.BaseURL)
 	if err != nil {
 		return "", err
 	}
@@ -77,6 +78,36 @@ func (s *ConfigServer) BundleURL() (string, error) {
 		return "", err
 	}
 	return strings.TrimSuffix(baseURL, "/") + "/" + configServerBundlePath, nil
+}
+
+// validateConfigServerEndpointURL mirrors Rust's validate_endpoint_url for the
+// trusted base URL (Rust #66319): HTTPS, or HTTP for a loopback host, without
+// embedded credentials or a fragment. OAuth endpoints stay HTTPS-only.
+func validateConfigServerEndpointURL(value string) (*url.URL, error) {
+	parsed, err := url.Parse(strings.TrimSpace(value))
+	if err != nil || parsed.Host == "" {
+		return nil, errors.New("invalid config_server URL")
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return nil, errors.New("config_server must use HTTPS (or loopback HTTP), without userinfo or a fragment")
+	}
+	switch parsed.Scheme {
+	case "https":
+		return parsed, nil
+	case "http":
+		if configServerHostIsLoopback(parsed.Hostname()) {
+			return parsed, nil
+		}
+	}
+	return nil, errors.New("config_server must use HTTPS (or loopback HTTP), without userinfo or a fragment")
+}
+
+func configServerHostIsLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	return ip != nil && ip.IsLoopback()
 }
 
 // validateConfigServerHTTPSURL mirrors Rust's
