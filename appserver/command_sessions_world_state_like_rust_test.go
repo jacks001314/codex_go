@@ -136,10 +136,10 @@ func TestCommandSessionsWorldStateTracksWithoutFlagLikeRust(t *testing.T) {
 		t.Fatal("retained session was not tracked with the default feature setting")
 	}
 	text := commandSessionsText(t, published.Item)
-	if !strings.Contains(text, "\n"+strconv.Itoa(processID)+": running\n") {
+	if !strings.Contains(text, "\nrunning "+strconv.Itoa(processID)) {
 		t.Fatalf("command sessions text = %q, missing retained session", text)
 	}
-	if !strings.Contains(text, "write_stdin is unavailable with the current tool set.") {
+	if !strings.Contains(text, "write_stdin unavailable") {
 		t.Fatalf("command sessions text = %q, missing polling-unavailable notice", text)
 	}
 
@@ -153,7 +153,7 @@ func TestCommandSessionsWorldStateTracksWithoutFlagLikeRust(t *testing.T) {
 	if cleared.Item == nil {
 		t.Fatal("cleared snapshot did not publish an update")
 	}
-	if got := commandSessionsText(t, cleared.Item); !strings.Contains(got, "None.") {
+	if got := commandSessionsText(t, cleared.Item); !strings.Contains(got, "\nnone") || strings.Contains(got, "\nrunning ") {
 		t.Fatalf("cleared command sessions text = %q, want stale handles cleared", got)
 	}
 }
@@ -198,8 +198,7 @@ func TestCommandSessionsWorldStateRendersRetainedSessionsLikeRust(t *testing.T) 
 	text := commandSessionsText(t, result.Item)
 	for _, want := range []string{
 		"<command_sessions>",
-		"Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results for write_stdin.",
-		"\n" + strconv.Itoa(processID) + ": running\n",
+		"\n" + "running " + strconv.Itoa(processID) + "\n",
 		"</command_sessions>",
 	} {
 		if !strings.Contains(text, want) {
@@ -222,7 +221,7 @@ func TestCommandSessionsWorldStateRendersRetainedSessionsLikeRust(t *testing.T) 
 	if unavailable.Item == nil {
 		t.Fatal("polling-unavailable change was not published")
 	}
-	if got := commandSessionsText(t, unavailable.Item); !strings.Contains(got, "write_stdin is unavailable with the current tool set.") {
+	if got := commandSessionsText(t, unavailable.Item); !strings.Contains(got, "running "+strconv.Itoa(processID)+" | write_stdin unavailable") {
 		t.Fatalf("polling-unavailable text = %q", got)
 	}
 
@@ -252,17 +251,42 @@ func TestCommandSessionsWorldStateBodyLimitsLikeRust(t *testing.T) {
 	snapshot := newCommandSessionsSnapshot(kept)
 	snapshot.Omitted = omitted
 	body := renderCommandSessionsBody(snapshot)
-	if !strings.Contains(body, "1001: running; in use\n") {
+	if !strings.Contains(body, "1001 (in use)") {
 		t.Fatalf("in-use session body = %q", body)
 	}
-	if strings.Contains(body, "1016: running") {
+	if strings.Contains(body, "1016") {
 		t.Fatalf("body kept more than 16 sessions: %q", body)
 	}
-	if !strings.Contains(body, "2 additional sessions omitted; this snapshot is incomplete.") {
+	if !strings.Contains(body, "2 omitted") {
 		t.Fatalf("omission notice = %q", body)
 	}
 	if strings.HasSuffix(body, "\n") {
 		t.Fatalf("body must be trimmed like Rust: %q", body)
+	}
+}
+
+// TestCommandSessionsBodyCondensesToOneLineLikeRust mirrors Rust #66229: ids are
+// grouped by lifecycle state on one line, an in-use session carries `(in use)`
+// instead of its own status line, and the omitted count and the polling notice
+// append as bars after the groups.
+func TestCommandSessionsBodyCondensesToOneLineLikeRust(t *testing.T) {
+	snapshot := newCommandSessionsSnapshot([]commandSessionSnapshot{
+		{SessionID: 1, Status: commandSessionStatusRunning, InUse: true},
+		{SessionID: 2, Status: commandSessionStatusExited},
+		{SessionID: 3, Status: commandSessionStatusRunning},
+	})
+	snapshot.PollingUnavailable = true
+	if got, want := renderCommandSessionsBody(snapshot), "running 1 (in use) 3 | exited; poll to collect 2 | write_stdin unavailable"; got != want {
+		t.Fatalf("body = %q, want %q", got, want)
+	}
+	empty := commandSessionsSnapshot{Sessions: map[string]commandSessionSnapshot{}}
+	if got, want := renderCommandSessionsBody(empty), "none"; got != want {
+		t.Fatalf("empty body = %q, want %q", got, want)
+	}
+	omitted := newCommandSessionsSnapshot([]commandSessionSnapshot{{SessionID: 4, Status: commandSessionStatusExited}})
+	omitted.Omitted = 3
+	if got, want := renderCommandSessionsBody(omitted), "exited; poll to collect 4 | 3 omitted"; got != want {
+		t.Fatalf("omitted body = %q, want %q", got, want)
 	}
 }
 
@@ -291,7 +315,7 @@ func TestCommandSessionsWorldStateReportsExitedSessionLikeRust(t *testing.T) {
 	if result.Item == nil {
 		t.Fatal("exited retained session was not published")
 	}
-	if got := commandSessionsText(t, result.Item); !strings.Contains(got, strconv.Itoa(processID)+": exited; poll to collect") {
+	if got := commandSessionsText(t, result.Item); !strings.Contains(got, "exited; poll to collect "+strconv.Itoa(processID)) {
 		t.Fatalf("exited session text = %q", got)
 	}
 }
@@ -333,7 +357,7 @@ func TestCommandSessionsWorldStateClearsStaleHandlesLikeRust(t *testing.T) {
 		t.Fatal("stale handles were not cleared")
 	}
 	text := commandSessionsText(t, result.Item)
-	if !strings.Contains(text, "None.") || strings.Contains(text, "1000: running") || strings.Contains(text, strconv.Itoa(processID)+": running") {
+	if !strings.Contains(text, "\nnone\n") || strings.Contains(text, "1000") || strings.Contains(text, strconv.Itoa(processID)) {
 		t.Fatalf("cleared command sessions text = %q", text)
 	}
 

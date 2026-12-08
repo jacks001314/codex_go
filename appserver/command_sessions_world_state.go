@@ -26,9 +26,8 @@ const (
 	commandSessionsInstructionsKind = "command_sessions_world_state"
 	commandSessionsOpenMarker       = "<command_sessions>"
 	commandSessionsCloseMarker      = "</command_sessions>"
-	commandSessionsHeader           = "Current command sessions for this thread (supersedes earlier snapshots). Exited sessions retain results for write_stdin. In-use sessions are temporarily busy with a tool interaction or result finalization.\n"
-	commandSessionsPollingNotice    = "write_stdin is unavailable with the current tool set.\n"
-	commandSessionsEmptyBody        = "None."
+	commandSessionsEmptyBody        = "none"
+	commandSessionsPollingUnavail   = "write_stdin unavailable"
 )
 
 const (
@@ -170,31 +169,44 @@ func boundedCommandSessions(sessions []commandSessionSnapshot) ([]commandSession
 }
 
 // renderCommandSessionsBody mirrors CommandSessionsState::body byte for byte,
-// minus the surrounding fragment markers.
+// minus the surrounding fragment markers. Rust #66229 condenses the snapshot
+// into one line: the repeated explanation is gone, ids are grouped by lifecycle
+// state in ascending order, and an in-use session carries `(in use)` instead of
+// its own status line.
 func renderCommandSessionsBody(snapshot commandSessionsSnapshot) string {
-	var body strings.Builder
-	body.WriteString(commandSessionsHeader)
-	if snapshot.PollingUnavailable {
-		body.WriteString(commandSessionsPollingNotice)
-	}
-	if len(snapshot.Sessions) == 0 && snapshot.Omitted == 0 {
-		body.WriteString(commandSessionsEmptyBody)
-	}
-	for _, entry := range sortedCommandSessions(snapshot) {
-		status := "running"
-		if normalizeCommandSessionStatus(entry.Status) == commandSessionStatusExited {
-			status = "exited; poll to collect"
+	parts := make([]string, 0, 4)
+	for _, group := range []struct {
+		status string
+		label  string
+	}{
+		{commandSessionStatusRunning, "running"},
+		{commandSessionStatusExited, "exited; poll to collect"},
+	} {
+		ids := make([]string, 0, len(snapshot.Sessions))
+		for _, entry := range sortedCommandSessions(snapshot) {
+			if normalizeCommandSessionStatus(entry.Status) != group.status {
+				continue
+			}
+			if entry.InUse {
+				ids = append(ids, fmt.Sprintf("%d (in use)", entry.SessionID))
+				continue
+			}
+			ids = append(ids, fmt.Sprintf("%d", entry.SessionID))
 		}
-		fmt.Fprintf(&body, "%d: %s", entry.SessionID, status)
-		if entry.InUse {
-			body.WriteString("; in use")
+		if len(ids) > 0 {
+			parts = append(parts, group.label+" "+strings.Join(ids, " "))
 		}
-		body.WriteString("\n")
+	}
+	if len(parts) == 0 {
+		parts = append(parts, commandSessionsEmptyBody)
 	}
 	if snapshot.Omitted > 0 {
-		fmt.Fprintf(&body, "%d additional sessions omitted; this snapshot is incomplete.", snapshot.Omitted)
+		parts = append(parts, fmt.Sprintf("%d omitted", snapshot.Omitted))
 	}
-	return strings.TrimRight(body.String(), "\n")
+	if snapshot.PollingUnavailable {
+		parts = append(parts, commandSessionsPollingUnavail)
+	}
+	return strings.Join(parts, " | ")
 }
 
 // commandSessionsSectionResult is the section contribution for one request:
