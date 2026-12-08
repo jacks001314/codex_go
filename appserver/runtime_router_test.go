@@ -29811,3 +29811,21 @@ func assertNoCUAToolCallStartedAnalyticsEvent(t *testing.T, sink *recordingTurnE
 	default:
 	}
 }
+
+// Rust #66340: the industry consumption SKUs map onto their own auth plans
+// instead of collapsing to unknown.
+func TestAccountPlanTypeFromBackendMapsIndustryConsumptionPlans(t *testing.T) {
+	for _, tc := range []struct {
+		backend chatgptapi.PlanType
+		want    auth.PlanType
+	}{
+		{chatgptapi.PlanHcConsumption, auth.PlanHcConsumption},
+		{chatgptapi.PlanLaw, auth.PlanLaw},
+		{chatgptapi.PlanFinServ, auth.PlanFinServ},
+	} {
+		plan := accountPlanTypeFromBackend(tc.backend)
+		if plan == nil || *plan != tc.want {
+			t.Fatalf("accountPlanTypeFromBackend(%q) = %v, want %q", tc.backend, plan, tc.want)
+		}
+	}
+}

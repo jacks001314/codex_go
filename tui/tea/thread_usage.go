@@ -85,12 +85,7 @@ func (m *Model) threadUsagePlanAllowed() bool {
 	if m == nil {
 		return false
 	}
-	switch strings.TrimSpace(m.chatGPTPlanType) {
-	case "business", "ent26", "enterprise_cbp_usage_based", "enterprise_cbp_automation":
-		return true
-	default:
-		return false
-	}
+	return tuistatus.SupportsThreadUsage(m.chatGPTPlanType)
 }
 
 // threadUsageAvailable mirrors ChatWidget::thread_usage_is_available.
@@ -349,7 +344,7 @@ func (m *Model) threadUsageSelection() (credits bool, cost bool) {
 	// with credits suppressed on ENT26, and read-only history never scans the
 	// configured built-in items.
 	if m.providerNeedsSnapshot() {
-		return !strings.EqualFold(strings.TrimSpace(m.chatGPTPlanType), tuistatus.PlanTypeEnt26), true
+		return !tuistatus.HasNativeUSDThreadUsage(m.chatGPTPlanType), true
 	}
 	if m.readOnlyThread {
 		return false, false
@@ -371,7 +366,7 @@ func (m *Model) threadUsageSelection() (credits bool, cost bool) {
 			cost = true
 		}
 	}
-	if strings.EqualFold(strings.TrimSpace(m.chatGPTPlanType), tuistatus.PlanTypeEnt26) {
+	if tuistatus.HasNativeUSDThreadUsage(m.chatGPTPlanType) {
 		credits = false
 	}
 	return credits, cost
@@ -551,7 +546,7 @@ func (m *Model) threadUsageStatusFields() []codextui.StatusExtraField {
 	if m != nil {
 		planType = m.chatGPTPlanType
 	}
-	if strings.EqualFold(strings.TrimSpace(planType), tuistatus.PlanTypeEnt26) {
+	if tuistatus.HasNativeUSDThreadUsage(planType) {
 		cost := tuistatus.ThreadCostMicros(usage.NativeUsageUSDMicros, usage.EstimatedUsageUSDMicros, planType)
 		if cost == nil {
 			return nil

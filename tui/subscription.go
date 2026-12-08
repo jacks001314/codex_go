@@ -50,7 +50,8 @@ func SubscriptionLabel(plan auth.PlanType, display SubscriptionDisplay) string {
 			return "Enterprise (Automation)"
 		}
 		return "Enterprise"
-	case auth.PlanEnterprise, auth.PlanEnt26, auth.PlanEnterpriseCBPUsageBased:
+	case auth.PlanEnterprise, auth.PlanEnt26, auth.PlanHcConsumption, auth.PlanLaw,
+		auth.PlanFinServ, auth.PlanEnterpriseCBPUsageBased:
 		return "Enterprise"
 	case auth.PlanEdu:
 		if display == SubscriptionStatus {

@@ -79,12 +79,7 @@ func (m *Model) agentsOverviewUsagePlanAllowed() bool {
 	if m == nil {
 		return false
 	}
-	switch strings.TrimSpace(m.chatGPTPlanType) {
-	case "business", "ent26", "enterprise_cbp_usage_based", "enterprise_cbp_automation":
-		return true
-	default:
-		return false
-	}
+	return tuistatus.SupportsThreadUsage(m.chatGPTPlanType)
 }
 
 // refreshAgentsOverviewUsageCmd starts a usage fetch for the selected task when
@@ -293,8 +288,7 @@ func agentsOverviewUsageLines(entry *agentsOverviewUsageEntry, planType string) 
 	}
 	if estimate := entry.estimate; estimate != nil {
 		var values []string
-		ent26 := strings.EqualFold(strings.TrimSpace(planType), tuistatus.PlanTypeEnt26)
-		if !ent26 && estimate.EstimatedCreditsMicros >= 0 {
+		if !tuistatus.HasNativeUSDThreadUsage(planType) && estimate.EstimatedCreditsMicros >= 0 {
 			values = append(values, tuistatus.FormatCreditMicros(estimate.EstimatedCreditsMicros)+" credits")
 		}
 		if costMicros := tuistatus.ThreadCostMicros(estimate.NativeUSDMicros, estimate.EstimatedUSDMicros, planType); costMicros != nil {

@@ -201,7 +201,8 @@ func usageLimitPlanCopy(planType string) usageLimitPlanCopyKind {
 	case "plus":
 		return usageLimitPlanCopyUpgradeToPro
 	case "team", "self_serve_business_prolite", "self_serve_business_usage_based",
-		"business", "ent26", "enterprise_cbp_automation", "enterprise_cbp_usage_based":
+		"business", "ent26", "hc_consumption", "law", "finserv",
+		"enterprise_cbp_automation", "enterprise_cbp_usage_based":
 		return usageLimitPlanCopyAdmin
 	case "free", "go":
 		return usageLimitPlanCopyUpgradeToPlus

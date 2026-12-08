@@ -903,3 +903,41 @@ func TestAccountLoginCompletedNotificationIncludesOnboardingEntrypointLikeRust(t
 		t.Fatalf("marshaled notification = %s, want the life_sciences entrypoint", data)
 	}
 }
+
+// TestIndustryConsumptionPlansKeepTheirSkusAsWorkspacesLikeRust pins Rust
+// #66340 (codex-rs/protocol/src/account.rs
+// `industry_consumption_plans_keep_their_skus_as_workspaces`): hc_consumption,
+// law and finserv stay distinct workspace SKUs, display as Enterprise in the
+// TUI, classify as business-like, and report native-dollar thread usage.
+func TestIndustryConsumptionPlansKeepTheirSkusAsWorkspacesLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		plan PlanType
+	}{
+		{"hc_consumption", PlanHcConsumption},
+		{"law", PlanLaw},
+		{"finserv", PlanFinServ},
+	} {
+		if got := PlanTypeFromString(tc.raw); got != tc.plan {
+			t.Fatalf("PlanTypeFromString(%q) = %q, want %q", tc.raw, got, tc.plan)
+		}
+		if string(tc.plan) != tc.raw {
+			t.Fatalf("plan wire id = %q, want %q", tc.plan, tc.raw)
+		}
+		if !tc.plan.IsWorkspaceAccount() || !tc.plan.IsBusinessLike() {
+			t.Fatalf("plan %q must be a business-like workspace account", tc.plan)
+		}
+		if tc.plan.IsTeamLike() || tc.plan.IsEducationLike() {
+			t.Fatalf("plan %q must not join the team or education groups", tc.plan)
+		}
+		if !tc.plan.SupportsThreadUsage() || !tc.plan.HasNativeUSDThreadUsage() {
+			t.Fatalf("plan %q must report native-dollar thread usage", tc.plan)
+		}
+	}
+	if !PlanEnt26.HasNativeUSDThreadUsage() {
+		t.Fatal("ent26 is billed in native dollars")
+	}
+	if PlanEnterprise.HasNativeUSDThreadUsage() || PlanPlus.SupportsThreadUsage() || PlanEnterprise.SupportsThreadUsage() {
+		t.Fatal("legacy enterprise and individual plans are outside the Rust sets")
+	}
+}

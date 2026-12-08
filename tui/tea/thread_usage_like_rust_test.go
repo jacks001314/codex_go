@@ -301,3 +301,40 @@ func TestThreadUsagePlanGateAndThreadReset(t *testing.T) {
 		t.Fatalf("thread reset retained usage state: usage=%#v pending=%d fields=%#v", model.threadUsage, model.threadUsagePendingRequestID, model.State.StatusExtraFields)
 	}
 }
+
+// TestThreadUsageIndustryConsumptionPlansUseNativeDollars covers Rust #66340:
+// hc_consumption, law and finserv behave like ENT26 in the /status surface.
+func TestThreadUsageIndustryConsumptionPlansUseNativeDollars(t *testing.T) {
+	for _, plan := range []string{"hc_consumption", "law", "finserv"} {
+		model := newThreadUsageTestModel(t, plan)
+		raw := applyThreadUsageForTest(t, model, ThreadUsageEstimate{
+			ThreadID:                    "thread-usage",
+			EstimatedUsageCreditsMicros: 50_000_000,
+			EstimatedUsageUSDMicros:     threadUsageInt64Pointer(1_820_000),
+			NativeUsageUSDMicros:        threadUsageInt64Pointer(750_000),
+			Groups: []ThreadUsageGroup{{
+				Model:                       threadUsageStringPointer("gpt-5.4"),
+				EstimatedUsageCreditsMicros: 50_000_000,
+				InputTokens:                 threadUsageInt64Pointer(120),
+			}},
+		})
+		if !strings.Contains(raw, "Thread usage:") || !strings.Contains(raw, "~$0.75") {
+			t.Fatalf("plan %q native usage missing:\n%s", plan, raw)
+		}
+		for _, unwanted := range []string{"50 credits", "~$1.82", "Models:"} {
+			if strings.Contains(raw, unwanted) {
+				t.Fatalf("plan %q rendered credit breakdown %q:\n%s", plan, unwanted, raw)
+			}
+		}
+
+		missing := newThreadUsageTestModel(t, plan)
+		raw = applyThreadUsageForTest(t, missing, ThreadUsageEstimate{
+			ThreadID:                    "thread-usage",
+			EstimatedUsageCreditsMicros: 50_000_000,
+			EstimatedUsageUSDMicros:     threadUsageInt64Pointer(1_820_000),
+		})
+		if strings.Contains(raw, "Thread usage:") {
+			t.Fatalf("plan %q invented a cost without native usage:\n%s", plan, raw)
+		}
+	}
+}

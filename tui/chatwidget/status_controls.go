@@ -907,7 +907,7 @@ func (s *StatusControlsState) StatusLineValueForItem(item bottompane.StatusLineI
 	case bottompane.StatusLineTotalOutputTokens:
 		return FormatTokensCompact(s.StatusLineTotalUsage().OutputTokens) + " out", true
 	case bottompane.StatusLineThreadCredits:
-		if strings.EqualFold(strings.TrimSpace(s.Runtime.PlanType), tuistatus.PlanTypeEnt26) {
+		if tuistatus.HasNativeUSDThreadUsage(s.Runtime.PlanType) {
 			return "", false
 		}
 		if s.Runtime.ThreadUsageCreditsMicros == nil {

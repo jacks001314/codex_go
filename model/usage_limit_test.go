@@ -98,6 +98,21 @@ func TestUsageLimitReachedMessageLikeRust(t *testing.T) {
 			want:     "You’ve hit your usage limit. To get more access now, send a request to your admin or try again later.",
 		},
 		{
+			name:     "hc_consumption",
+			evidence: usageLimitEvidence{PlanType: "hc_consumption"},
+			want:     "You’ve hit your usage limit. To get more access now, send a request to your admin or try again later.",
+		},
+		{
+			name:     "law",
+			evidence: usageLimitEvidence{PlanType: "law"},
+			want:     "You’ve hit your usage limit. To get more access now, send a request to your admin or try again later.",
+		},
+		{
+			name:     "finserv",
+			evidence: usageLimitEvidence{PlanType: "finserv"},
+			want:     "You’ve hit your usage limit. To get more access now, send a request to your admin or try again later.",
+		},
+		{
 			name:     "free",
 			evidence: usageLimitEvidence{PlanType: "free"},
 			want:     "You’ve hit your usage limit. Upgrade to Plus to continue using Codex (https://chatgpt.com/explore/plus), or try again later.",

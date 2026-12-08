@@ -186,3 +186,29 @@ func TestRateLimitSnapshotsCarryNormalModelSlugFromUsagePayload(t *testing.T) {
 		t.Fatalf("reserve slug = %v, want gpt-6-sol", reserve.NormalModelSlug)
 	}
 }
+
+// TestRateLimitPayloadPreservesIndustryConsumptionPlans covers Rust #66340:
+// the backend plan enum carries hc_consumption, law and finserv, and the rate
+// limit snapshot keeps the SKU intact.
+func TestRateLimitPayloadPreservesIndustryConsumptionPlans(t *testing.T) {
+	for _, tc := range []struct {
+		wire string
+		plan PlanType
+	}{
+		{"hc_consumption", PlanHcConsumption},
+		{"law", PlanLaw},
+		{"finserv", PlanFinServ},
+	} {
+		var payload RateLimitStatusPayload
+		if err := json.Unmarshal([]byte(`{"plan_type":"`+tc.wire+`"}`), &payload); err != nil {
+			t.Fatalf("%s: Unmarshal() error = %v", tc.wire, err)
+		}
+		if payload.PlanType != tc.plan {
+			t.Fatalf("plan = %q, want %q", payload.PlanType, tc.wire)
+		}
+		snapshots := RateLimitSnapshotsFromPayload(&payload)
+		if len(snapshots) != 1 || snapshots[0].PlanType != tc.plan {
+			t.Fatalf("%s snapshots = %#v", tc.wire, snapshots)
+		}
+	}
+}

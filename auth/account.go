@@ -26,6 +26,9 @@ const (
 	PlanSelfServeBusinessUsageBased PlanType = "self_serve_business_usage_based"
 	PlanBusiness                    PlanType = "business"
 	PlanEnt26                       PlanType = "ent26"
+	PlanHcConsumption               PlanType = "hc_consumption"
+	PlanLaw                         PlanType = "law"
+	PlanFinServ                     PlanType = "finserv"
 	PlanEnterpriseCBPAutomation     PlanType = "enterprise_cbp_automation"
 	PlanEnterpriseCBPUsageBased     PlanType = "enterprise_cbp_usage_based"
 	PlanEnterprise                  PlanType = "enterprise"
@@ -38,11 +41,33 @@ const (
 
 func (p PlanType) IsBusinessLike() bool {
 	switch p {
-	case PlanBusiness, PlanEnt26, PlanEnterpriseCBPAutomation, PlanEnterpriseCBPUsageBased:
+	case PlanBusiness, PlanEnt26, PlanHcConsumption, PlanLaw, PlanFinServ,
+		PlanEnterpriseCBPAutomation, PlanEnterpriseCBPUsageBased:
 		return true
 	default:
 		return false
 	}
+}
+
+// HasNativeUSDThreadUsage reports whether the plan is billed directly in dollars,
+// so the server-reported USD amount describes its usage
+// (Rust PlanType::has_native_usd_thread_usage, #66340).
+func (p PlanType) HasNativeUSDThreadUsage() bool {
+	switch p {
+	case PlanEnt26, PlanHcConsumption, PlanLaw, PlanFinServ:
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsThreadUsage reports whether billing estimates describe the plan
+// (Rust PlanType::supports_thread_usage, #66340).
+func (p PlanType) SupportsThreadUsage() bool {
+	return p.HasNativeUSDThreadUsage() ||
+		p == PlanBusiness ||
+		p == PlanEnterpriseCBPUsageBased ||
+		p == PlanEnterpriseCBPAutomation
 }
 
 // IsEducationLike groups education plans by workspace capabilities without
@@ -1844,6 +1869,12 @@ func planFromString(value string) PlanType {
 		return PlanBusiness
 	case string(PlanEnt26):
 		return PlanEnt26
+	case string(PlanHcConsumption):
+		return PlanHcConsumption
+	case string(PlanLaw):
+		return PlanLaw
+	case string(PlanFinServ):
+		return PlanFinServ
 	case string(PlanEnterpriseCBPAutomation):
 		return PlanEnterpriseCBPAutomation
 	case string(PlanEnterpriseCBPUsageBased):

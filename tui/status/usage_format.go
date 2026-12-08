@@ -62,15 +62,47 @@ func FormatEstimatedUSDMicros(micros int64) (string, bool) {
 	return "~$" + strconv.FormatInt(cents/100, 10) + "." + zeroPad(strconv.FormatInt(cents%100, 10), 2), true
 }
 
-// PlanTypeEnt26 is the enterprise plan that is billed directly in dollars
-// (Rust PlanType::Ent26).
-const PlanTypeEnt26 = "ent26"
+// Plan types the TUI classifies for billing surfaces. Rust keeps the same
+// classification on PlanType (#66340).
+const (
+	PlanTypeEnt26                   = "ent26"
+	PlanTypeHcConsumption           = "hc_consumption"
+	PlanTypeLaw                     = "law"
+	PlanTypeFinServ                 = "finserv"
+	PlanTypeBusiness                = "business"
+	PlanTypeEnterpriseCBPUsageBased = "enterprise_cbp_usage_based"
+	PlanTypeEnterpriseCBPAutomation = "enterprise_cbp_automation"
+)
+
+// HasNativeUSDThreadUsage reports whether the plan is billed directly in
+// dollars, so the server-reported amount describes its usage
+// (Rust PlanType::has_native_usd_thread_usage, #66340).
+func HasNativeUSDThreadUsage(planType string) bool {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
+	case PlanTypeEnt26, PlanTypeHcConsumption, PlanTypeLaw, PlanTypeFinServ:
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsThreadUsage reports whether billing estimates describe the plan
+// (Rust PlanType::supports_thread_usage, #66340).
+func SupportsThreadUsage(planType string) bool {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
+	case PlanTypeBusiness, PlanTypeEnterpriseCBPUsageBased, PlanTypeEnterpriseCBPAutomation:
+		return true
+	default:
+		return HasNativeUSDThreadUsage(planType)
+	}
+}
 
 // ThreadCostMicros selects the dollar amount that describes a thread's usage.
-// ENT26 plans report native dollars, and missing native usage means unknown
-// rather than a zero credit estimate (Rust status::thread_cost_micros, #57251).
+// Plans billed in native dollars report that amount, and missing native usage
+// means unknown rather than a zero credit estimate
+// (Rust status::thread_cost_micros, #57251/#66340).
 func ThreadCostMicros(nativeUSD, estimatedUSD *int64, planType string) *int64 {
-	if strings.EqualFold(strings.TrimSpace(planType), PlanTypeEnt26) {
+	if HasNativeUSDThreadUsage(planType) {
 		return nativeUSD
 	}
 	return estimatedUSD

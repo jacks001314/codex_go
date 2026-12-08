@@ -228,8 +228,12 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// `inputImages[].path` became a LegacyAppPathString holding the source
 		// computer's spelling, which changed both precomputed exports. The pins
 		// below are recomputed from the re-copied bytes.
-		{"stable", stablePrecomputedExports, "18f077dad13a8b8bb02c900c7c96b8b3452547d1af0b1ed7c6df856cd4d0ba8b"},
-		{"experimental", experimentalPrecomputedExports, "b9013c42addbc3c79aebf24a52a930c95176aa97d2c5b8b427f70b959321a69e"},
+		// Re-vendored at upstream c4bb39d53c (#66340): the shared PlanType enum
+		// gained the hc_consumption, law and finserv workspace SKUs, which changed
+		// both precomputed exports. The pins below are recomputed from the
+		// re-copied bytes.
+		{"stable", stablePrecomputedExports, "61fbe21ed417a3496a0e54cd314ff71292a7e57efdc5322a3c564d9395d1d580"},
+		{"experimental", experimentalPrecomputedExports, "c0174a5e804a5c9f02aaa9bda68cd319967ef7c8e402eb6ec370fc17524f8ffc"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

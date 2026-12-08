@@ -70,3 +70,38 @@ func TestThreadCostMicrosMatchesRust(t *testing.T) {
 		t.Fatalf("business cost = %v, want estimated %d", got, estimated)
 	}
 }
+
+// TestNativeUSDThreadUsagePlanSetsMatchRust covers Rust #66340: the industry
+// consumption SKUs join ENT26 as native-dollar plans, while business and the
+// Enterprise usage-based plans keep credit-weighted estimates.
+func TestNativeUSDThreadUsagePlanSetsMatchRust(t *testing.T) {
+	for _, planType := range []string{"ent26", "hc_consumption", "law", "finserv", " HC_CONSUMPTION "} {
+		if !HasNativeUSDThreadUsage(planType) {
+			t.Fatalf("plan %q must be billed in native dollars", planType)
+		}
+		if !SupportsThreadUsage(planType) {
+			t.Fatalf("plan %q must support thread usage", planType)
+		}
+		native := int64(750_000)
+		estimated := int64(1_820_000)
+		if cost := ThreadCostMicros(&native, &estimated, planType); cost == nil || *cost != native {
+			t.Fatalf("ThreadCostMicros(%q) = %v, want the native amount", planType, cost)
+		}
+		if cost := ThreadCostMicros(nil, &estimated, planType); cost != nil {
+			t.Fatalf("ThreadCostMicros(%q) invented %d without native usage", planType, *cost)
+		}
+	}
+	for _, planType := range []string{"business", "enterprise_cbp_usage_based", "enterprise_cbp_automation"} {
+		if HasNativeUSDThreadUsage(planType) {
+			t.Fatalf("plan %q is credit-weighted", planType)
+		}
+		if !SupportsThreadUsage(planType) {
+			t.Fatalf("plan %q must support thread usage", planType)
+		}
+	}
+	for _, planType := range []string{"", "free", "plus", "team", "enterprise", "unknown"} {
+		if SupportsThreadUsage(planType) {
+			t.Fatalf("plan %q must not support thread usage", planType)
+		}
+	}
+}

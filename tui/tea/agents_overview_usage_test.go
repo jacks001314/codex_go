@@ -153,7 +153,7 @@ func TestAgentsOverviewUsageGates(t *testing.T) {
 			t.Errorf("plan %q must not fetch dashboard usage", plan)
 		}
 	}
-	for _, plan := range []string{"business", "ent26", "enterprise_cbp_usage_based", "enterprise_cbp_automation"} {
+	for _, plan := range []string{"business", "ent26", "hc_consumption", "law", "finserv", "enterprise_cbp_usage_based", "enterprise_cbp_automation"} {
 		model := newUsageDashboardModel(t, plan)
 		model.onAgentsOverviewUsage = func(string) (AgentsOverviewUsageResult, error) {
 			return AgentsOverviewUsageResult{}, nil

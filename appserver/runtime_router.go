@@ -17638,6 +17638,15 @@ func accountPlanTypeFromBackend(plan chatgptapi.PlanType) *auth.PlanType {
 	case chatgptapi.PlanEnt26:
 		value := auth.PlanEnt26
 		return &value
+	case chatgptapi.PlanHcConsumption:
+		value := auth.PlanHcConsumption
+		return &value
+	case chatgptapi.PlanLaw:
+		value := auth.PlanLaw
+		return &value
+	case chatgptapi.PlanFinServ:
+		value := auth.PlanFinServ
+		return &value
 	case chatgptapi.PlanEnterpriseCbpAutomation:
 		value := auth.PlanEnterpriseCBPAutomation
 		return &value
