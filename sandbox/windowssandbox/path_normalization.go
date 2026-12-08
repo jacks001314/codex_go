@@ -13,6 +13,9 @@ func CanonicalizePath(path string) (string, error) {
 	if err != nil {
 		return filepath.Clean(path), nil
 	}
+	if final, finalErr := resolveFinalPath(abs); finalErr == nil {
+		return filepath.Clean(final), nil
+	}
 	evaluated, err := filepath.EvalSymlinks(abs)
 	if err != nil {
 		return filepath.Clean(abs), nil

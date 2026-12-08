@@ -358,10 +358,7 @@ func EffectiveWriteRootsForSetup(permissions *ResolvedWindowsSandboxPermissions,
 	} else {
 		writeRoots = GatherWriteRootsForPermissions(permissions, commandCWD, envMap)
 	}
-	writeRoots = ExpandUserProfileRoot(writeRoots)
-	writeRoots = FilterUserProfileRoot(writeRoots)
-	writeRoots = FilterUserProfileRootExclusions(writeRoots)
-	writeRoots = FilterSSHConfigDependencyRoots(writeRoots)
+	writeRoots = ResolveProfileRoots(writeRoots)
 	return FilterSensitiveWriteRoots(writeRoots, codexHome)
 }
 
@@ -387,10 +384,7 @@ func BuildPayloadRootsForRuntime(request *SandboxSetupRequest, overrides SetupRo
 	} else {
 		readRoots = GatherReadRootsForRuntime(request.CommandCWD, request.Permissions, request.Env, request.CodexHome, runtime)
 	}
-	readRoots = ExpandUserProfileRoot(readRoots)
-	readRoots = FilterUserProfileRoot(readRoots)
-	readRoots = FilterUserProfileRootExclusions(readRoots)
-	readRoots = FilterSSHConfigDependencyRoots(readRoots)
+	readRoots = ResolveProfileRoots(readRoots)
 	writeSet := map[string]bool{}
 	for _, root := range writeRoots {
 		writeSet[CanonicalPathKey(root)] = true
@@ -482,107 +476,89 @@ func ProfileReadRoots(userProfile string) []string {
 	return roots
 }
 
-func ExpandUserProfileRoot(roots []string) []string {
+// ResolveProfileRoots expands USERPROFILE into individual roots and then drops
+// the profile itself plus the configured and SSH-config-dependency exclusions.
+// Read and write roots share this one resolver
+// (Rust setup.rs resolve_profile_roots, #66345).
+func ResolveProfileRoots(roots []string) []string {
 	userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
 	if userProfile == "" {
 		return roots
 	}
-	return ExpandUserProfileRootFor(roots, userProfile)
+	return ResolveProfileRootsFor(roots, userProfile)
 }
 
+func ResolveProfileRootsFor(roots []string, userProfile string) []string {
+	expanded := ExpandUserProfileRootFor(roots, userProfile)
+	// Resolve aliases again when enforcing exclusions, including junctions
+	// discovered while enumerating the profile.
+	userProfileKey := CanonicalPathKey(userProfile)
+	profilePrefix := strings.TrimRight(userProfileKey, "/") + "/"
+	excluded := make(map[string]bool, len(UserProfileRootExclusions))
+	for _, name := range UserProfileRootExclusions {
+		excluded[strings.ToLower(name)] = true
+	}
+	for _, path := range SSHConfigDependencyPaths(userProfile) {
+		if child, ok := profileChild(CanonicalPathKey(path), profilePrefix); ok {
+			excluded[child] = true
+		}
+	}
+	out := make([]string, 0, len(expanded))
+	for _, root := range expanded {
+		key := CanonicalPathKey(root)
+		if key == userProfileKey {
+			continue
+		}
+		if child, ok := profileChild(key, profilePrefix); ok && excluded[child] {
+			continue
+		}
+		out = append(out, root)
+	}
+	return out
+}
+
+// ExpandUserProfileRootFor replaces a profile root with its individual children
+// so launch setup can recognize them (Rust expand_user_profile_root_for). The
+// children keep the spelling found during expansion, which wins over an alias
+// the caller spelled differently.
 func ExpandUserProfileRootFor(roots []string, userProfile string) []string {
-	userProfileKey := CanonicalPathKey(userProfile)
-	var expanded []string
+	byPath := make(map[string]string, len(roots))
 	for _, root := range roots {
-		if CanonicalPathKey(root) == userProfileKey {
-			expanded = append(expanded, ProfileReadRoots(userProfile)...)
-		} else {
-			expanded = append(expanded, root)
+		key := CanonicalPathKey(root)
+		if _, ok := byPath[key]; !ok {
+			byPath[key] = root
 		}
-	}
-	return dedupSortedByCanonicalKey(expanded)
-}
-
-func FilterUserProfileRoot(roots []string) []string {
-	userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
-	if userProfile == "" {
-		return roots
 	}
 	userProfileKey := CanonicalPathKey(userProfile)
-	out := roots[:0]
-	for _, root := range roots {
-		if CanonicalPathKey(root) != userProfileKey {
-			out = append(out, root)
+	if _, ok := byPath[userProfileKey]; ok {
+		delete(byPath, userProfileKey)
+		for _, child := range ProfileReadRoots(userProfile) {
+			byPath[CanonicalPathKey(child)] = child
 		}
 	}
-	return out
+	keys := make([]string, 0, len(byPath))
+	for key := range byPath {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	expanded := make([]string, 0, len(keys))
+	for _, key := range keys {
+		expanded = append(expanded, byPath[key])
+	}
+	return expanded
 }
 
-func FilterUserProfileRootExclusions(roots []string) []string {
-	userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
-	if userProfile == "" {
-		return roots
-	}
-	out := roots[:0]
-	for _, root := range roots {
-		if !IsUserProfileRootExclusion(root, userProfile) {
-			out = append(out, root)
-		}
-	}
-	return out
-}
-
-func IsUserProfileRootExclusion(root string, userProfile string) bool {
-	child := UserProfileChildName(root, userProfile)
-	if child == "" {
-		return false
-	}
-	for _, exclude := range UserProfileRootExclusions {
-		if strings.EqualFold(child, exclude) {
-			return true
-		}
-	}
-	return false
-}
-
-func FilterSSHConfigDependencyRoots(roots []string) []string {
-	userProfile := strings.TrimSpace(os.Getenv("USERPROFILE"))
-	if userProfile == "" {
-		return roots
-	}
-	dependencyPaths := SSHConfigDependencyPaths(userProfile)
-	out := roots[:0]
-	for _, root := range roots {
-		if !IsSSHConfigDependencyRoot(root, userProfile, dependencyPaths) {
-			out = append(out, root)
-		}
-	}
-	return out
-}
-
-func IsSSHConfigDependencyRoot(root string, userProfile string, dependencyPaths []string) bool {
-	child := UserProfileChildName(root, userProfile)
-	if child == "" {
-		return false
-	}
-	for _, path := range dependencyPaths {
-		if strings.EqualFold(child, UserProfileChildName(path, userProfile)) {
-			return true
-		}
-	}
-	return false
-}
-
-func UserProfileChildName(path string, userProfile string) string {
-	rootKey := CanonicalPathKey(path)
-	profileKey := strings.TrimRight(CanonicalPathKey(userProfile), "/")
-	prefix := profileKey + "/"
-	relative, ok := strings.CutPrefix(rootKey, prefix)
+// profileChild returns the first path component below the profile prefix.
+func profileChild(key string, profilePrefix string) (string, bool) {
+	relative, ok := strings.CutPrefix(key, profilePrefix)
 	if !ok {
-		return ""
+		return "", false
 	}
 	child, _, _ := strings.Cut(relative, "/")
-	return child
+	if child == "" {
+		return "", false
+	}
+	return child, true
 }
 
 func FilterSensitiveWriteRoots(roots []string, codexHome string) []string {
@@ -629,23 +605,6 @@ func canonicalExisting(paths []string) []string {
 			seen[key] = true
 			out = append(out, canonical)
 		}
-	}
-	return out
-}
-
-func dedupSortedByCanonicalKey(paths []string) []string {
-	sort.Slice(paths, func(i, j int) bool {
-		return CanonicalPathKey(paths[i]) < CanonicalPathKey(paths[j])
-	})
-	var out []string
-	last := ""
-	for _, path := range paths {
-		key := CanonicalPathKey(path)
-		if key == "" || key == last {
-			continue
-		}
-		out = append(out, path)
-		last = key
 	}
 	return out
 }
