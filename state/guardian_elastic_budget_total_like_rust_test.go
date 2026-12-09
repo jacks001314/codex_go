@@ -3,24 +3,23 @@ package state
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 )
 
 // TestGuardianElasticSectionMinimumsReserveInputBudgetLikeRust covers Rust
-// #58935: every effective section minimum, including the fallback policy for a
-// group omitted from the map, must add up to DEFAULT_MAX_INPUT_TOKENS.
+// #58935 as relaxed by #66470: every effective section minimum, including the
+// fallback policy for a group omitted from the map, must add up to at most
+// DEFAULT_MAX_INPUT_TOKENS, so lowering one reservation no longer requires
+// raising another.
 func TestGuardianElasticSectionMinimumsReserveInputBudgetLikeRust(t *testing.T) {
 	defaults := GuardianElasticBudgetConfig{}
 	if got, want := defaults.TotalMinimumTokens(), 15_900; got != want {
 		t.Fatalf("default TotalMinimumTokens() = %d, want %d", got, want)
 	}
-	if err := defaults.Validate(); err == nil {
-		t.Fatal("default Validate() = nil, want the fallback minimums to miss the input budget")
-	} else {
-		var mismatch GuardianElasticSectionMinimumTotalMismatch
-		if !errors.As(err, &mismatch) || mismatch.Total != 15_900 {
-			t.Fatalf("default Validate() error = %v, want a mismatch reporting 15900", err)
-		}
+	// Below the limit is accepted now.
+	if err := defaults.Validate(); err != nil {
+		t.Fatalf("default Validate() error = %v, want the fallback minimums accepted", err)
 	}
 
 	complete := guardianElasticCompleteMinimumBudget(t, defaults)
@@ -32,30 +31,50 @@ func TestGuardianElasticSectionMinimumsReserveInputBudgetLikeRust(t *testing.T) 
 	}
 
 	limits := complete.SectionLimits(GuardianElasticSectionTrustedSkills)
-	for _, adjustment := range []int{-1, 1} {
-		t.Run(fmt.Sprintf("offset_%d", adjustment), func(t *testing.T) {
-			adjusted, err := NewGuardianElasticSectionLimits(
-				limits.MinTotalSectionTokens+adjustment,
-				limits.MaxSectionEntryTokens,
-			)
-			if err != nil {
-				t.Fatalf("NewGuardianElasticSectionLimits() error = %v", err)
-			}
-			adjusted.WithMaxTotalSectionTokens(adjusted.MinTotalSectionTokens)
-			config := complete
-			config.Sections = map[GuardianElasticSection]GuardianElasticSectionLimits{
-				GuardianElasticSectionTrustedSkills: adjusted,
-			}
-			err = config.Validate()
-			mismatch, ok := err.(GuardianElasticSectionMinimumTotalMismatch)
-			if !ok {
-				t.Fatalf("Validate() error = %v, want GuardianElasticSectionMinimumTotalMismatch", err)
-			}
-			if want := GuardianElasticDefaultMaxInputTokens + adjustment; mismatch.Total != want {
-				t.Fatalf("mismatch total = %d, want %d", mismatch.Total, want)
-			}
-		})
+	adjusted := func(t *testing.T, adjustment int) GuardianElasticBudgetConfig {
+		t.Helper()
+		sectionLimits, err := NewGuardianElasticSectionLimits(
+			limits.MinTotalSectionTokens+adjustment,
+			limits.MaxSectionEntryTokens,
+		)
+		if err != nil {
+			t.Fatalf("NewGuardianElasticSectionLimits() error = %v", err)
+		}
+		sectionLimits.WithMaxTotalSectionTokens(sectionLimits.MinTotalSectionTokens)
+		config := complete
+		config.Sections = map[GuardianElasticSection]GuardianElasticSectionLimits{
+			GuardianElasticSectionTrustedSkills: sectionLimits,
+		}
+		return config
 	}
+
+	t.Run("below the limit is accepted", func(t *testing.T) {
+		config := adjusted(t, -1)
+		if got, want := config.TotalMinimumTokens(), GuardianElasticDefaultMaxInputTokens-1; got != want {
+			t.Fatalf("TotalMinimumTokens() = %d, want %d", got, want)
+		}
+		if err := config.Validate(); err != nil {
+			t.Fatalf("Validate() error = %v, want a reduced reservation total accepted", err)
+		}
+	})
+
+	t.Run("above the limit is rejected with the totals", func(t *testing.T) {
+		config := adjusted(t, 1)
+		err := config.Validate()
+		var exceeded GuardianElasticSectionMinimumTotalExceeded
+		if !errors.As(err, &exceeded) {
+			t.Fatalf("Validate() error = %v, want GuardianElasticSectionMinimumTotalExceeded", err)
+		}
+		if want := GuardianElasticDefaultMaxInputTokens + 1; exceeded.Total != want {
+			t.Fatalf("exceeded total = %d, want %d", exceeded.Total, want)
+		}
+		message := exceeded.Error()
+		for _, want := range []string{fmt.Sprintf("%d tokens", GuardianElasticDefaultMaxInputTokens+1), fmt.Sprintf("limit of %d", GuardianElasticDefaultMaxInputTokens)} {
+			if !strings.Contains(message, want) {
+				t.Fatalf("error = %q, want it to report %q", message, want)
+			}
+		}
+	})
 }
 
 // guardianElasticCompleteMinimumBudget funds the difference on trusted skills,

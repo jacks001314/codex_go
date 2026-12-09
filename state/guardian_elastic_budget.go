@@ -186,18 +186,19 @@ const GuardianElasticDefaultInstructionTokens = 900
 
 // GuardianElasticDefaultMaxInputTokens mirrors Rust's DEFAULT_MAX_INPUT_TOKENS
 // (guardian-context/src/budget.rs): the nominal Guardian input budget that the
-// section minimums must reserve exactly (Rust #58935).
+// section minimums cannot exceed (Rust #58935, relaxed by #66470).
 const GuardianElasticDefaultMaxInputTokens = 128_000
 
-// GuardianElasticSectionMinimumTotalMismatch reports that the section minimums,
-// including fallback policies for groups omitted from the map, do not add up to
-// GuardianElasticDefaultMaxInputTokens.
-type GuardianElasticSectionMinimumTotalMismatch struct{ Total int }
+// GuardianElasticSectionMinimumTotalExceeded reports that the section minimums,
+// including fallback policies for groups omitted from the map, reserve more than
+// GuardianElasticDefaultMaxInputTokens. Lowering one section's reservation no
+// longer requires raising another by the same amount (#66470).
+type GuardianElasticSectionMinimumTotalExceeded struct{ Total int }
 
-func (e GuardianElasticSectionMinimumTotalMismatch) Error() string {
+func (e GuardianElasticSectionMinimumTotalExceeded) Error() string {
 	return fmt.Sprintf(
-		"elastic section minimums must sum to DEFAULT_MAX_INPUT_TOKENS (%d), got %d",
-		GuardianElasticDefaultMaxInputTokens, e.Total,
+		"elastic section minimums total %d tokens, exceeding the limit of %d",
+		e.Total, GuardianElasticDefaultMaxInputTokens,
 	)
 }
 
@@ -211,13 +212,13 @@ func (c GuardianElasticBudgetConfig) TotalMinimumTokens() int {
 	return total
 }
 
-// Validate requires the effective section minimums to reserve exactly the
-// nominal Guardian input budget (Rust ElasticBudgetConfig::validate, #58935).
-// Unused required reservations fund optional evidence up to each section
-// maximum once the budget is complete.
+// Validate requires the effective section minimums to reserve at most the
+// nominal Guardian input budget (Rust ElasticBudgetConfig::validate, #58935,
+// relaxed by #66470). Unused required reservations fund optional evidence up to
+// each section maximum.
 func (c GuardianElasticBudgetConfig) Validate() error {
-	if total := c.TotalMinimumTokens(); total != GuardianElasticDefaultMaxInputTokens {
-		return GuardianElasticSectionMinimumTotalMismatch{Total: total}
+	if total := c.TotalMinimumTokens(); total > GuardianElasticDefaultMaxInputTokens {
+		return GuardianElasticSectionMinimumTotalExceeded{Total: total}
 	}
 	return nil
 }
