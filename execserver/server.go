@@ -518,6 +518,10 @@ func (c *FileSystemSandboxContext) SetLinuxSandboxPIDNamespace(mode string) {
 
 type fileHandleEntry struct {
 	file *os.File
+	// opening marks a reserved ID whose file is still being opened. The opener
+	// owns the slot until it installs the file or aborts, so closing the ID
+	// early frees the name without returning capacity (Rust #66615).
+	opening bool
 	// refs counts in-flight reads and writes that still hold the descriptor.
 	// Closing a handle releases its slot immediately, but the descriptor stays
 	// open until the last operation drops its pin (Rust #50162 Arc<File>).
@@ -1505,7 +1509,7 @@ func (s *Server) shutdown() {
 	handles := make([]*os.File, 0, len(s.handles))
 	for _, handle := range s.handles {
 		handle.retired = true
-		if handle.refs == 0 {
+		if handle.file != nil && handle.refs == 0 {
 			handles = append(handles, handle.file)
 		}
 	}
@@ -3371,6 +3375,19 @@ func (s *Server) openFile(params *FSOpenParams) (*FSOpenResponse, error) {
 	if err := validateFileHandleID(params.HandleID); err != nil {
 		return nil, err
 	}
+	// Rust #66615 reserves the handle ID before dispatch admission, so an
+	// fs/close for this ID can cancel an open that has not touched the
+	// filesystem yet instead of acknowledging a close it cannot honor.
+	registration, err := s.reserveFileHandleOpen(params.HandleID)
+	if err != nil {
+		return nil, err
+	}
+	installed := false
+	defer func() {
+		if !installed {
+			registration.abort()
+		}
+	}()
 	// Rust #50177: `replace` creates or truncates the file for positional
 	// writes; `read` (the default) preserves the read-only open.
 	mode := strings.ToLower(strings.TrimSpace(params.Mode))
@@ -3403,37 +3420,77 @@ func (s *Server) openFile(params *FSOpenParams) (*FSOpenResponse, error) {
 			return nil, requestError(-32600, fmt.Sprintf("fs/open path %s traverses symlink %s", params.Path, linkPath))
 		}
 	}
-	// Reject an obvious duplicate before reserving capacity (Rust #50162).
-	s.mu.Lock()
-	_, exists := s.handles[params.HandleID]
-	s.mu.Unlock()
-	if exists {
-		return nil, requestError(-32600, fmt.Sprintf("file handle `%s` already exists", params.HandleID))
-	}
-	// Reserve a slot before opening so in-flight opens, not just registered
-	// handles, count against the per-connection limit.
-	if !s.reserveFileSlot() {
-		return nil, requestError(-32600, fmt.Sprintf("at most %d file handles may be open per connection", maxOpenFiles))
-	}
 	openFile := openRegularFileForRead
 	if mode == fsOpenModeReplace {
 		openFile = openRegularFileForWrite
 	}
 	file, err := openFile(path)
 	if err != nil {
-		s.releaseFileSlot()
 		return nil, err
 	}
-	s.mu.Lock()
-	if _, ok := s.handles[params.HandleID]; ok {
-		s.mu.Unlock()
+	if err := registration.install(file); err != nil {
 		_ = file.Close()
-		s.releaseFileSlot()
-		return nil, requestError(-32600, fmt.Sprintf("file handle `%s` already exists", params.HandleID))
+		return nil, err
 	}
-	s.handles[params.HandleID] = &fileHandleEntry{file: file}
-	s.mu.Unlock()
+	installed = true
 	return &FSOpenResponse{HandleID: params.HandleID}, nil
+}
+
+// fileOpenRegistration mirrors Rust #66615's FileOpenRegistration: the handle
+// table owns the reserved ID and slot until the open installs its file or
+// aborts. A close in between frees the ID immediately, while the opener keeps
+// the slot until its I/O finishes.
+type fileOpenRegistration struct {
+	server   *Server
+	handleID string
+	entry    *fileHandleEntry
+}
+
+// reserveFileHandleOpen claims handleID and one file slot for a pending open.
+func (s *Server) reserveFileHandleOpen(handleID string) (*fileOpenRegistration, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.handles[handleID]; exists {
+		return nil, requestError(-32600, fmt.Sprintf("file handle `%s` already exists", handleID))
+	}
+	if !s.reserveFileSlot() {
+		return nil, requestError(-32600, fmt.Sprintf("at most %d file handles may be open per connection", maxOpenFiles))
+	}
+	entry := &fileHandleEntry{opening: true}
+	s.handles[handleID] = entry
+	return &fileOpenRegistration{server: s, handleID: handleID, entry: entry}, nil
+}
+
+// install publishes the opened file for the reserved ID. A close that retired
+// the reservation first makes this fail, so an open that started before the
+// close cannot install a handle afterwards.
+func (r *fileOpenRegistration) install(file *os.File) error {
+	server := r.server
+	server.mu.Lock()
+	current := server.handles[r.handleID] == r.entry && r.entry.opening
+	if current {
+		r.entry.file = file
+		r.entry.opening = false
+	}
+	server.mu.Unlock()
+	if current {
+		return nil
+	}
+	// The reservation was closed while the file was opening, so the opener owns
+	// the slot and returns it here.
+	server.releaseFileSlot()
+	return requestError(-32600, fmt.Sprintf("file handle `%s` was closed while opening", r.handleID))
+}
+
+// abort returns the reservation after a failed open.
+func (r *fileOpenRegistration) abort() {
+	server := r.server
+	server.mu.Lock()
+	if server.handles[r.handleID] == r.entry && r.entry.opening {
+		delete(server.handles, r.handleID)
+	}
+	server.mu.Unlock()
+	server.releaseFileSlot()
 }
 
 // reserveFileSlot reserves one of the bounded per-connection file slots.
@@ -3461,7 +3518,7 @@ func (s *Server) acquireFileHandle(handleID string) (*fileHandleEntry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	entry := s.handles[handleID]
-	if entry == nil {
+	if entry == nil || entry.file == nil {
 		return nil, requestError(-32004, fmt.Sprintf("unknown file handle `%s`", handleID))
 	}
 	entry.refs++
@@ -3506,7 +3563,11 @@ func (s *Server) retireFileHandle(handleID string) bool {
 	if entry == nil {
 		return false
 	}
-	s.releaseFileSlot()
+	// A reservation whose file is still opening keeps its slot with the opener,
+	// which returns it once its I/O finishes (Rust #66615).
+	if !entry.opening {
+		s.releaseFileSlot()
+	}
 	if closeFile != nil {
 		_ = closeFile.Close()
 	}
@@ -3526,7 +3587,9 @@ func (s *Server) retireFileHandleIfCurrent(handleID string, entry *fileHandleEnt
 	if !removed {
 		return false
 	}
-	s.releaseFileSlot()
+	if !entry.opening {
+		s.releaseFileSlot()
+	}
 	if closeFile != nil {
 		_ = closeFile.Close()
 	}
