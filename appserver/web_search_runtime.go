@@ -26,11 +26,6 @@ func (r *RuntimeRouter) webSearchOptionsForTurnWithMode(cfg *config.Config, para
 	if cfg == nil || turnStartReviewRuntime(params) || mode == codexapi.WebSearchModeDisabled {
 		return nil, nil
 	}
-	// Rust #65815: a client that selected the MCP search backend must not also
-	// receive the native standalone web-search executor.
-	if searchMCPSelected(cfg) {
-		return nil, nil
-	}
 	modelProviderConfig, err := r.appTurnModelProviderConfig(cfg, params)
 	if err != nil {
 		return nil, err
@@ -52,6 +47,12 @@ func (r *RuntimeRouter) webSearchOptionsForTurnWithMode(cfg *config.Config, para
 			return nil, nil
 		}
 		snapshot = &resolved.Auth
+	}
+	// Rust #66498: selecting Search MCP suppresses native search only when Apps
+	// is enabled for the turn and managed settings do not require standalone
+	// search. Otherwise native routing (including the hosted fallback) stays.
+	if searchMCPNativeSearchSuppressed(cfg, snapshot) {
+		return nil, nil
 	}
 	runtimeProvider := model.CreateRuntimeProviderForID(modelProviderConfig.ProviderID, *providerInfo, snapshot)
 	capabilities := runtimeProvider.Capabilities()
@@ -153,15 +154,34 @@ func modelIncludesExperimentalTool(modelInfo *model.ModelInfo, name string) bool
 	return false
 }
 
-// hostedWebSearchToolAllowed mirrors Rust hosted_model_tool_specs (#65815):
-// neither the hosted Responses web_search tool nor the standalone executor is
-// emitted when the client selected search MCP, and hosted search also gives
-// way to the standalone executor whenever one is registered.
-func hostedWebSearchToolAllowed(cfg *config.Config, standaloneRegistered bool, capabilities model.ProviderCapabilities, info *model.ModelInfo) bool {
-	if searchMCPSelected(cfg) || standaloneRegistered {
+// hostedWebSearchToolAllowed mirrors Rust hosted_model_tool_specs (#65815,
+// #66498): neither the hosted Responses web_search tool nor the standalone
+// executor is emitted when Search MCP can take over, and hosted search also
+// gives way to the standalone executor whenever one is registered.
+func hostedWebSearchToolAllowed(cfg *config.Config, standaloneRegistered bool, capabilities model.ProviderCapabilities, info *model.ModelInfo, snapshot *auth.AuthDotJSON) bool {
+	if searchMCPNativeSearchSuppressed(cfg, snapshot) || standaloneRegistered {
 		return false
 	}
 	return info != nil && !info.UseResponsesLite && capabilities.WebSearch
+}
+
+// searchMCPNativeSearchSuppressed reports Rust #66498's suppress_native_search:
+// an explicit Search MCP selection hides native search only when Apps is enabled
+// for the selected ChatGPT session and managed requirements do not force
+// standalone web search.
+func searchMCPNativeSearchSuppressed(cfg *config.Config, snapshot *auth.AuthDotJSON) bool {
+	if cfg == nil || !searchMCPSelected(cfg) {
+		return false
+	}
+	if !features.Enabled(cfg.FeatureSettings(), "apps") {
+		return false
+	}
+	if cfg.Requirements != nil {
+		if required, ok := cfg.Requirements.FeatureRequirements["standalone_web_search"]; ok && required {
+			return false
+		}
+	}
+	return snapshot != nil && snapshot.Mode() == "chatgpt"
 }
 
 func appStandaloneWebSearchEnabled(capabilities model.ProviderCapabilities, info *model.ModelInfo, featureSettings map[string]bool) bool {

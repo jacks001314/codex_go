@@ -142,7 +142,7 @@ func (r *RuntimeRouter) hostedToolsForTurn(params *turn.TurnStartParams, turnRun
 	if len(turnRuntimes) > 0 && turnRuntimes[0] != nil {
 		standaloneWebSearchRegistered = turnRuntimes[0].StandaloneWebSearchRegistered()
 	}
-	if hostedWebSearchToolAllowed(cfg, standaloneWebSearchRegistered, capabilities, modelInfo) {
+	if hostedWebSearchToolAllowed(cfg, standaloneWebSearchRegistered, capabilities, modelInfo, snapshot) {
 		// Rust #62808: hosted search uses the turn's effective web_search mode;
 		// the permission profile and provider capability resolve it (#62894).
 		mode := webSearchModeForTurn(cfg, params, webSearchModeFromConfig(cfg), webSearchModeWasExplicit(cfg, params), capabilities.ExternalWebAccess)

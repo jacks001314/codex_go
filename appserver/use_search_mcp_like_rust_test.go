@@ -6,11 +6,11 @@ import (
 	"strings"
 	"testing"
 
+	"codex_go/auth"
 	"codex_go/config"
 	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/session"
-	"codex_go/turn"
 )
 
 // Rust #65815 adds useSearchMcp to thread/start, thread/resume and thread/fork.
@@ -145,9 +145,8 @@ func TestSearchMCPSelectionSkipsNativeWebSearchToolsLikeRust(t *testing.T) {
 			if choice != nil {
 				cfg.Values[config.UseSearchMcpConfigKey] = *choice
 			}
-			got := hostedWebSearchToolAllowed(cfg, standalone, capabilities, info)
-			nativeSelected := choice == nil || !*choice
-			want := nativeSelected && !standalone
+			got := hostedWebSearchToolAllowed(cfg, standalone, capabilities, info, nil)
+			want := !standalone
 			if got != want {
 				t.Fatalf("choice=%v standalone=%v hosted allowed = %v, want %v", choiceValue(choice), standalone, got, want)
 			}
@@ -155,15 +154,29 @@ func TestSearchMCPSelectionSkipsNativeWebSearchToolsLikeRust(t *testing.T) {
 	}
 	cfg := &config.Config{Values: map[string]any{
 		"use_search_mcp": true,
-		"web_search":     "live",
-		"features":       map[string]any{"standalone_web_search": true},
+		"features":       map[string]any{"apps": true},
 	}}
-	options, err := (&RuntimeRouter{}).webSearchOptionsForTurn(cfg, &turn.TurnStartParams{})
-	if err != nil {
-		t.Fatalf("webSearchOptionsForTurn with MCP selection errored: %v", err)
+	chatGPT := &auth.AuthDotJSON{AuthMode: "chatgpt"}
+	if !searchMCPNativeSearchSuppressed(cfg, chatGPT) {
+		t.Fatal("Search MCP with Apps and ChatGPT auth must suppress native search")
 	}
-	if options != nil {
-		t.Fatalf("standalone options with MCP selection = %#v, want nil", options)
+	if searchMCPNativeSearchSuppressed(cfg, &auth.AuthDotJSON{AuthMode: "api-key"}) {
+		t.Fatal("API-key auth must keep native web search")
+	}
+	if searchMCPNativeSearchSuppressed(cfg, nil) {
+		t.Fatal("missing auth must keep native web search")
+	}
+	if searchMCPNativeSearchSuppressed(&config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"features":       map[string]any{"apps": false},
+	}}, chatGPT) {
+		t.Fatal("Apps disabled must keep native web search")
+	}
+	required := &config.Config{Values: cfg.Values, Requirements: &config.ConfigRequirements{
+		FeatureRequirements: map[string]bool{"standalone_web_search": true},
+	}}
+	if searchMCPNativeSearchSuppressed(required, chatGPT) {
+		t.Fatal("managed standalone web search must keep native web search")
 	}
 }
 
