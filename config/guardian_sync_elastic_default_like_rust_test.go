@@ -2,9 +2,11 @@ package config
 
 import (
 	"os"
+	"strings"
 	"testing"
 
 	codexctx "codex_go/context"
+	"codex_go/retainedctx"
 	"codex_go/state"
 )
 
@@ -128,4 +130,83 @@ max_section_entry_tokens = 1
 			t.Fatalf("transcript messages limits = %#v, want the fallback policy", messages)
 		}
 	})
+}
+
+// TestSynchronousDefaultBudgetCarriesLongVerifiedAnswerLikeRust closes the loop
+// Rust #66443 opened: the default configuration resolves the built-in elastic
+// policy, that policy delivers a long verified user answer to the synchronous
+// reviewer, and the explicit fixed opt-out drops it with the incomplete-evidence
+// notice.
+func TestSynchronousDefaultBudgetCarriesLongVerifiedAnswerLikeRust(t *testing.T) {
+	answer := strings.Repeat("Never publish this repository publicly. ", 200)
+	retained := &retainedctx.RetainedContext{}
+	retained.Record(retainedctx.RetainedContextEvent{
+		Answer: retainedctx.VerifiedAnswer{
+			TurnID:    "turn-1",
+			CallID:    "call-1",
+			Questions: []retainedctx.VerifiedQuestionAnswer{{Question: "Proceed?", Answer: answer}},
+		},
+	})
+	action := state.Action{Type: "command", Command: "echo hello", CWD: "/workspace"}
+	options := state.BuildPromptOptions{RetainedContext: retained, Presentation: state.ActionPresentationSyncFull}
+
+	sync, err := loadGuardianConfig(t, "[features.guardianv2]\nenabled = true\n").GuardianSyncElasticBudget()
+	if err != nil || sync == nil {
+		t.Fatalf("GuardianSyncElasticBudget() = %#v, %v, want the built-in policy", sync, err)
+	}
+	parts, _, err := state.BuildGuardianElasticPromptPartsWithSectionCosts(
+		action,
+		nil,
+		options,
+		*sync,
+		state.GuardianElasticRequestBudget{MaxInputTokens: state.GuardianElasticDefaultMaxInputTokens},
+		state.GuardianBudgetOmissionNotice,
+	)
+	if err != nil {
+		t.Fatalf("BuildGuardianElasticPromptPartsWithSectionCosts() error = %v", err)
+	}
+	prompt := renderedGuardianPrompt(parts)
+	if !strings.Contains(prompt, answer) {
+		t.Fatalf("default configuration dropped the %d byte verified answer", len(answer))
+	}
+	if strings.Contains(prompt, "some verified user answers are unavailable") {
+		t.Fatal("default configuration reported the delivered answer as unavailable")
+	}
+
+	fixedCfg := loadGuardianConfig(t, "[features.guardianv2]\nenabled = true\nsync_elastic_budgeting = false\n")
+	if budget, err := fixedCfg.GuardianSyncElasticBudget(); err != nil || budget != nil {
+		t.Fatalf("GuardianSyncElasticBudget() = %#v, %v, want nil", budget, err)
+	}
+	fixedParts, _, err := state.BuildPromptPartsWithSectionCosts(action, nil, options)
+	if err != nil {
+		t.Fatalf("BuildPromptPartsWithSectionCosts() error = %v", err)
+	}
+	fixedPrompt := renderedGuardianPrompt(fixedParts)
+	if strings.Contains(fixedPrompt, answer) {
+		t.Fatalf("fixed budgeting delivered the %d byte verified answer without the elastic policy", len(answer))
+	}
+	if !strings.Contains(fixedPrompt, "some verified user answers are unavailable") {
+		t.Fatal("fixed budgeting dropped the answer without the incomplete-evidence notice")
+	}
+}
+
+func loadGuardianConfig(t *testing.T, body string) *Config {
+	t.Helper()
+	home := t.TempDir()
+	if err := os.WriteFile(ConfigPath(home), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadWithOptions(home, nil)
+	if err != nil {
+		t.Fatalf("LoadWithOptions() error = %v", err)
+	}
+	return cfg
+}
+
+func renderedGuardianPrompt(parts []state.GuardianPromptPart) string {
+	var builder strings.Builder
+	for _, part := range parts {
+		builder.WriteString(part.Text)
+	}
+	return builder.String()
 }
