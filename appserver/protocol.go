@@ -98,6 +98,7 @@ const (
 	MethodThreadItemsList                    Method = "thread/items/list"
 	MethodThreadItemsRead                    Method = "thread/items/read"
 	MethodThreadTurnsList                    Method = "thread/turns/list"
+	MethodThreadMetadataList                 Method = "thread/metadata/list"
 	MethodThreadInjectItems                  Method = "thread/inject_items"
 	MethodThreadPrepareApprovedPlan          Method = "thread/prepareApprovedPlan"
 	MethodThreadGuardianReview               Method = "thread/guardianReview"
@@ -4027,20 +4028,28 @@ func validateTurnItemsView(value TurnItemsView) error {
 }
 
 type TurnsPage struct {
-	Data            []Turn  `json:"data"`
-	NextCursor      *string `json:"nextCursor"`
-	BackwardsCursor *string `json:"backwardsCursor"`
+	Data []Turn `json:"data"`
+	// Metadata carries the first saved-metadata page of Data[i], or nil when the
+	// turn's facts are unavailable. It is index-aligned with Data and serialized
+	// inside each entry as Rust's experimental `ThreadTurnsListTurn.metadata`.
+	Metadata        []*ThreadTurnMetadataPage `json:"-"`
+	NextCursor      *string                   `json:"nextCursor"`
+	BackwardsCursor *string                   `json:"backwardsCursor"`
 }
 
 func (p *TurnsPage) MarshalJSON() ([]byte, error) {
-	data := append([]Turn(nil), p.Data...)
-	if data == nil {
-		data = []Turn{}
+	data := make([]json.RawMessage, 0, len(p.Data))
+	for i := range p.Data {
+		entry, err := marshalTurnsListTurn(&p.Data[i], p.metadataAt(i))
+		if err != nil {
+			return nil, err
+		}
+		data = append(data, entry)
 	}
 	return json.Marshal(struct {
-		Data            []Turn  `json:"data"`
-		NextCursor      *string `json:"nextCursor"`
-		BackwardsCursor *string `json:"backwardsCursor"`
+		Data            []json.RawMessage `json:"data"`
+		NextCursor      *string           `json:"nextCursor"`
+		BackwardsCursor *string           `json:"backwardsCursor"`
 	}{
 		Data:            data,
 		NextCursor:      p.NextCursor,
@@ -4934,6 +4943,10 @@ type turnsResponseOptions struct {
 	ActiveTurn           *Turn
 	LoadedStatus         ThreadStatus
 	HasLiveRunningThread bool
+	// ExperimentalAPI reports whether the calling connection enabled
+	// experimentalApi, which is what lets summary turns carry saved metadata
+	// (Rust #66420).
+	ExperimentalAPI bool
 }
 
 func buildTurnsResponse(record *session.Record, params *ThreadTurnsListParams, options *turnsResponseOptions) (*TurnsPage, error) {

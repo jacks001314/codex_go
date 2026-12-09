@@ -1720,6 +1720,8 @@ func (r *Router) dispatch(request *Request) (any, error) {
 		return r.handleThreadItemsRead(request)
 	case MethodThreadTurnsList:
 		return r.handleThreadTurnsList(request)
+	case MethodThreadMetadataList:
+		return r.handleThreadMetadataList(request)
 	case MethodThreadRevert:
 		return r.handleThreadRevert(request)
 	case MethodThreadQueueAdd:
@@ -4952,6 +4954,23 @@ func (r *Router) handleThreadTurnsList(request *Request) (*TurnsPage, error) {
 	return BuildTurnsResponse(record, &params)
 }
 
+// handleThreadMetadataList ports Rust's experimental thread/metadata/list
+// (#66420): saved facts across a thread, newest turns first, or one turn when
+// turnId scopes the listing.
+func (r *Router) handleThreadMetadataList(request *Request) (*ThreadMetadataListResponse, error) {
+	var params ThreadMetadataListParams
+	if err := request.DecodeParams(&params); err != nil {
+		return nil, err
+	}
+	if err := params.Validate(); err != nil {
+		return nil, err
+	}
+	if r.state == nil || r.turnMetadata == nil {
+		return nil, methodNotFound("list_metadata is not supported yet")
+	}
+	return r.listThreadMetadata(params)
+}
+
 func (r *Router) threadHistoryModeWithRepair(threadID session.ThreadID) (string, bool, error) {
 	if r == nil || r.state == nil {
 		return "", false, nil
@@ -5235,17 +5254,27 @@ func (r *Router) buildPaginatedThreadTurnsResponse(params *ThreadTurnsListParams
 	if itemsView == TurnItemsSummary {
 		storedView = state.ThreadHistoryItemsSummary
 	}
+	// Only summary pages carry saved metadata, and only for connections that
+	// enabled experimentalApi (Rust #66420 thread_turns_list_response_inner).
+	experimental := options != nil && options.ExperimentalAPI && itemsView == TurnItemsSummary
 	page, err := r.state.ListThreadHistoryTurns(context.Background(), state.ThreadHistoryListTurnsParams{
-		ThreadID:      params.ThreadID,
-		Cursor:        params.Cursor,
-		PageSize:      limit,
-		SortDirection: direction,
-		ItemsView:     storedView,
+		ThreadID:       params.ThreadID,
+		Cursor:         params.Cursor,
+		PageSize:       limit,
+		SortDirection:  direction,
+		ItemsView:      storedView,
+		IncludeSources: experimental,
 	})
 	if err != nil {
 		return nil, paginatedThreadHistoryError(err, false)
 	}
 	turns := make([]Turn, 0, len(page.Turns))
+	var metadata []*ThreadTurnMetadataPage
+	var metadataDB *sql.DB
+	if experimental {
+		metadataDB = r.turnMetadata.openReader(page.Turns)
+		metadata = make([]*ThreadTurnMetadataPage, 0, len(page.Turns))
+	}
 	for _, stored := range page.Turns {
 		turn, err := stateThreadTurnToAPI(stored, itemsView)
 		if err != nil {
@@ -5259,13 +5288,16 @@ func (r *Router) buildPaginatedThreadTurnsResponse(params *ThreadTurnsListParams
 			turn.Items = items
 		}
 		turns = append(turns, turn)
+		if experimental {
+			metadata = append(metadata, turnMetadataRecords(metadataDB, params.ThreadID, stored, nil, turnMetadataEmbeddedRecords))
+		}
 	}
 	if options == nil {
 		normalizeThreadTurnsStatus(turns, IdleStatus(), false)
 	} else {
 		normalizeThreadTurnsStatus(turns, options.LoadedStatus, options.HasLiveRunningThread)
 	}
-	return &TurnsPage{Data: turns, NextCursor: page.NextCursor, BackwardsCursor: page.BackwardsCursor}, nil
+	return &TurnsPage{Data: turns, Metadata: metadata, NextCursor: page.NextCursor, BackwardsCursor: page.BackwardsCursor}, nil
 }
 
 func (r *Router) loadPaginatedTurnFullItems(threadID, turnID string) ([]ThreadItem, error) {

@@ -4174,6 +4174,7 @@ func experimentalAPIMethod(method Method) bool {
 		MethodThreadSearchOccurrences,
 		MethodThreadTimelineList,
 		MethodThreadRealtimeList,
+		MethodThreadMetadataList,
 		MethodTurnSettingsUpdate,
 		MethodProcessKill,
 		MethodProcessResizePty,
@@ -4407,6 +4408,9 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 		}
 		if request.Method == MethodThreadTurnsList {
 			return r.handleThreadTurnsListRuntime(request)
+		}
+		if request.Method == MethodThreadMetadataList {
+			return r.handleThreadMetadataListRuntime(request)
 		}
 		if request.Method == MethodThreadLoadedList {
 			return r.handleThreadLoadedListRuntime(request)
@@ -5036,6 +5040,7 @@ func (r *RuntimeRouter) handleThreadTurnsListRuntime(request *Request) (*TurnsPa
 			return r.services.ThreadRouter.buildPaginatedThreadTurnsResponse(&params, &turnsResponseOptions{
 				LoadedStatus:         r.requireThreadStatus().LoadedStatusForThread(params.ThreadID),
 				HasLiveRunningThread: activeTurn != nil && activeTurn.Status == TurnStatusInProgress,
+				ExperimentalAPI:      !r.connectionExperimentalAPIDisabled(request.normalizedConnectionID()),
 			})
 		}
 	}
@@ -5051,6 +5056,16 @@ func (r *RuntimeRouter) handleThreadTurnsListRuntime(request *Request) (*TurnsPa
 		ActiveTurn:   activeTurn,
 		LoadedStatus: r.requireThreadStatus().LoadedStatusForThread(params.ThreadID),
 	})
+}
+
+// handleThreadMetadataListRuntime serves Rust's experimental
+// thread/metadata/list (#66420) through the thread router that owns local
+// paginated history.
+func (r *RuntimeRouter) handleThreadMetadataListRuntime(request *Request) (*ThreadMetadataListResponse, error) {
+	if r.services.ThreadRouter == nil {
+		return nil, methodNotFound("list_metadata is not supported yet")
+	}
+	return r.services.ThreadRouter.handleThreadMetadataList(request)
 }
 
 func (r *RuntimeRouter) handleThreadItemsListRuntime(request *Request) (*ThreadItemsListResponse, error) {
@@ -24236,6 +24251,7 @@ func isThreadMethod(method Method) bool {
 		MethodThreadSearchStreamCancel, MethodThreadLoadedList, MethodThreadItemsList,
 		MethodThreadItemsRead, MethodThreadTimelineList, MethodThreadRealtimeList,
 		MethodThreadTurnsList, MethodThreadRevert,
+		MethodThreadMetadataList,
 		MethodThreadSample,
 		MethodThreadGuardianReview,
 		MethodThreadSampleCancel,

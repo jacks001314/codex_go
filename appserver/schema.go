@@ -348,6 +348,7 @@ func experimentalClientRequestMethods() []ProtocolMethod {
 		{Method: string(MethodThreadSearchStreamCancel), Experimental: true},
 		{Method: string(MethodThreadSearchOccurrences), Experimental: true},
 		{Method: string(MethodThreadSettingsUpdate), Experimental: true},
+		{Method: string(MethodThreadMetadataList), Experimental: true},
 		{Method: string(MethodMemoryStatus), Experimental: true},
 		{Method: string(MethodTurnSettingsUpdate), Experimental: true},
 		{Method: string(MethodUserVerificationStatus), Experimental: true},

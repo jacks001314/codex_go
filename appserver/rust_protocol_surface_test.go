@@ -218,6 +218,7 @@ func TestRustProtocolMethodSurfaceAgainstGoConstants(t *testing.T) {
 		string(MethodThreadReadStateUpdate):                  true,
 		string(MethodThreadTimelineList):                     true,
 		string(MethodThreadRealtimeList):                     true,
+		string(MethodThreadMetadataList):                     true,
 		string(MethodPluginSearch):                           true,
 	}
 	knownMissing := map[string]bool{}

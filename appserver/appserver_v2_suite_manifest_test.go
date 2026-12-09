@@ -159,6 +159,7 @@ func rustAppServerV2SuiteManifest() []rustAppServerV2SuiteCase {
 		{Module: "thread_list", Owner: "session, appserver", Focus: "thread/list RPC"},
 		{Module: "thread_loaded_list", Owner: "session, appserver", Focus: "thread/loaded/list RPC"},
 		{Module: "thread_memory_mode_set", Owner: "memories, appserver", Focus: "thread/memoryMode/set RPC"},
+		{Module: "thread_turn_metadata", Owner: "appserver, state", Focus: "saved turn metadata pages in turns-list summaries and thread/metadata/list (#66420)"},
 		{Module: "thread_metadata_update", Owner: "session, appserver", Focus: "thread/metadata/update RPC"},
 		{Module: "thread_name_persistence", Owner: "session, appserver", Focus: "persist empty paginated threads when naming them (#49785)"},
 		{Module: "thread_name_websocket", Owner: "session, appserver", Focus: "thread/name/set websocket updates"},

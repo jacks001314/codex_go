@@ -70,6 +70,10 @@ type TurnMetadataCache struct {
 
 	writerMu sync.Mutex
 	db       *sql.DB
+	// readerMu guards the read-only handle that `thread/metadata/list` and
+	// summary pages reuse instead of reopening the cache per request.
+	readerMu sync.Mutex
+	reader   *sql.DB
 	// closed stops the worker from reopening the cache after the router closes,
 	// and done ends the worker itself.
 	closed bool
@@ -228,12 +232,32 @@ func (c *TurnMetadataCache) Close() error {
 		c.done = nil
 	}
 	c.closed = true
+	c.readerMu.Lock()
+	reader := c.reader
+	c.reader = nil
+	c.readerMu.Unlock()
+	if reader != nil {
+		_ = reader.Close()
+	}
 	db := c.db
 	c.db = nil
 	if db == nil {
 		return nil
 	}
 	return db.Close()
+}
+
+// cachePath is the cache database inside the SQLite home, or empty when the
+// runtime has no home to open it from.
+func (c *TurnMetadataCache) cachePath() string {
+	if c == nil {
+		return ""
+	}
+	home := strings.TrimSpace(c.sqlite.Home())
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, turnMetadataCacheFile)
 }
 
 // delete drops every staged or published row for a deleted thread.

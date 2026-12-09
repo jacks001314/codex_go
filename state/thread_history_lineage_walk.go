@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"codex_go/rollout"
@@ -163,6 +164,24 @@ func (w *threadHistoryLineageWalk) resolveAll() ([]threadHistoryLineageSegment, 
 		out[len(w.segments)-1-i] = w.segments[i]
 	}
 	return out, nil
+}
+
+// standalone reports whether the leaf segment is the requested thread's own
+// unforked rollout: it belongs to the requested thread, starts at the first
+// record and is a plain rollout copy rather than an inherited prefix (Rust
+// #66420 `LineageWalk::is_standalone`).
+func (w *threadHistoryLineageWalk) standalone() (bool, error) {
+	segment, _, ok, err := w.atDepth(0)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, nil
+	}
+	return segment.ThreadID == w.requestedThreadID &&
+		segment.Start <= 1 &&
+		segment.Meta != nil && segment.Meta.HistoryBase == nil &&
+		strings.EqualFold(filepath.Ext(segment.Path), ".jsonl"), nil
 }
 
 // threadHistoryPageSegment is one page range plus the newer segments whose

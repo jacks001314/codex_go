@@ -87,6 +87,22 @@ type ThreadHistoryTurn struct {
 	rolloutPos   int64
 	firstUserID  *string
 	finalAgentID *string
+	// metadataPosition is the verified rollout-end ordinal of a completed turn
+	// whose cached facts still match the projected history (Rust #66420).
+	metadataPosition *int64
+	// cursor is the inclusive turn cursor thread/metadata/list continues from.
+	cursor *string
+}
+
+// MetadataPosition exposes the verified position that keys the turn's cached
+// metadata, or nil when the turn cannot be trusted to match the cache.
+func (t ThreadHistoryTurn) MetadataPosition() *int64 {
+	return t.metadataPosition
+}
+
+// Cursor exposes the inclusive turn cursor reported beside summary metadata.
+func (t ThreadHistoryTurn) Cursor() *string {
+	return t.cursor
 }
 
 type ThreadHistoryItemsPage struct {
@@ -134,6 +150,11 @@ type ThreadHistoryListTurnsParams struct {
 	PageSize      int
 	SortDirection ThreadHistorySortDirection
 	ItemsView     ThreadHistoryItemsView
+	// IncludeSources reads each completed turn's verified metadata position in
+	// the same snapshot as its summary (Rust #66420 list_turns_with_sources).
+	IncludeSources bool
+	// TurnID scopes the page to one turn and reports a missing turn as invalid.
+	TurnID *string
 }
 
 type historyCursorScope struct {
@@ -329,6 +350,10 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
 	if err != nil {
 		return nil, err
 	}
+	includeSources, err := r.listTurnsIncludesSources(walk, params.IncludeSources)
+	if err != nil {
+		return nil, err
+	}
 	rows := make([]ThreadHistoryTurn, 0, params.PageSize+1)
 	for {
 		remaining := params.PageSize + 1 - len(rows)
@@ -345,13 +370,17 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
 		segment := selected.segment
 		query := `
 SELECT turn_id, root_turn_id, rollout_ordinal, status, error_json, started_at, completed_at,
-       duration_ms, first_user_item_id, final_agent_item_id
+       duration_ms, first_user_item_id, final_agent_item_id,` + threadHistoryMetadataPositionColumn(includeSources) + `
 FROM thread_turns
 WHERE thread_id = ? AND rollout_ordinal >= ?`
 		args := []any{segment.ThreadID, sqliteInt(segment.Start)}
 		if segment.End != nil {
 			query += ` AND rollout_ordinal < ?`
 			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
+		}
+		if params.TurnID != nil {
+			query += ` AND turn_id = ?`
+			args = append(args, *params.TurnID)
 		}
 		for _, newer := range selected.newer {
 			query += ` AND NOT EXISTS (SELECT 1 FROM thread_turns AS newer_turn WHERE newer_turn.thread_id = ? AND newer_turn.turn_id = thread_turns.turn_id AND newer_turn.rollout_ordinal >= ?`
@@ -375,7 +404,8 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			var rootTurnID, errorJSON sql.NullString
 			var startedAt, completedAt, durationMS sql.NullInt64
 			var firstUserID, finalAgentID sql.NullString
-			if scanErr := result.Scan(&turn.TurnID, &rootTurnID, &ordinal, &turn.Status, &errorJSON, &startedAt, &completedAt, &durationMS, &firstUserID, &finalAgentID); scanErr != nil {
+			var metadataPosition sql.NullInt64
+			if scanErr := result.Scan(&turn.TurnID, &rootTurnID, &ordinal, &turn.Status, &errorJSON, &startedAt, &completedAt, &durationMS, &firstUserID, &finalAgentID, &metadataPosition); scanErr != nil {
 				_ = result.Close()
 				return nil, fmt.Errorf("scan thread history turn: %w", scanErr)
 			}
@@ -396,9 +426,18 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			turn.DurationMS = nullInt64Ptr(durationMS)
 			turn.firstUserID = nullStringPtr(firstUserID)
 			turn.finalAgentID = nullStringPtr(finalAgentID)
+			turn.metadataPosition = nullInt64Ptr(metadataPosition)
 			turn.physicalID = segment.ThreadID
 			turn.rolloutPos = ordinal
 			turn.ItemsView = params.ItemsView
+			if includeSources && params.TurnID == nil && params.ItemsView == ThreadHistoryItemsNotLoaded {
+				turnCursor, cursorErr := serializeHistoryCursor(params.ThreadID, historyCursorTurns, ordinal, true)
+				if cursorErr != nil {
+					_ = result.Close()
+					return nil, cursorErr
+				}
+				turn.cursor = turnCursor
+			}
 			rows = append(rows, turn)
 		}
 		if queryErr = result.Err(); queryErr != nil {
@@ -406,6 +445,12 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			return nil, fmt.Errorf("list thread history turns: %w", queryErr)
 		}
 		_ = result.Close()
+		if params.TurnID != nil && len(rows) > 0 {
+			break
+		}
+	}
+	if params.TurnID != nil && len(rows) == 0 {
+		return nil, invalidThreadHistory("turn not found: " + *params.TurnID)
 	}
 	next, backwards, rows, err := finishHistoryTurnPage(params.ThreadID, rows, params.PageSize)
 	if err != nil {
@@ -799,6 +844,38 @@ func invalidPaginatedLineage(threadID, detail string) error {
 
 func invalidThreadHistory(message string) error {
 	return &ThreadHistoryError{Kind: ThreadHistoryInvalidRequest, Message: message}
+}
+
+// threadHistoryMetadataPositionColumn is the verified saved-metadata position
+// for a turn row, or NULL when the turn's facts cannot describe the projected
+// history (Rust #66420 page_turn_rows). A turn qualifies only when it completed
+// before its rollout end, the thread projects no realtime items, and no item was
+// revised after the turn ended.
+func threadHistoryMetadataPositionColumn(includeSources bool) string {
+	if !includeSources {
+		return ` NULL`
+	}
+	return `
+       CASE WHEN status = 'completed' AND rollout_ordinal < rollout_end_ordinal
+         AND NOT EXISTS (SELECT 1 FROM thread_realtime_items WHERE thread_id = thread_turns.thread_id)
+         AND NOT EXISTS (SELECT 1 FROM thread_items
+                         WHERE thread_id = thread_turns.thread_id AND turn_id = thread_turns.turn_id
+                           AND updated_at_ordinal > thread_turns.rollout_end_ordinal)
+         THEN rollout_end_ordinal END`
+}
+
+// listTurnsIncludesSources decides whether a turn page may key saved metadata:
+// the caller asked for sources, the store can cache them, and the leaf rollout
+// is the requested thread's own unforked copy (Rust #66420 LineageWalk
+// is_standalone).
+func (r *StateRuntime) listTurnsIncludesSources(walk *threadHistoryLineageWalk, requested bool) (bool, error) {
+	if !requested || r == nil {
+		return false, nil
+	}
+	if nfs, err := r.SQLite().IsNFS(); err != nil || nfs {
+		return false, nil
+	}
+	return walk.standalone()
 }
 
 func cloneRolloutHistoryPosition(value *rollout.HistoryPosition) *rollout.HistoryPosition {
