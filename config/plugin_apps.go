@@ -79,6 +79,24 @@ func mergePluginApps(values map[string]any) bool {
 	if len(merged) == 0 {
 		return false
 	}
+	// Rust #66485: a plugin-only app inherits a disabled apps._default before
+	// deserialization defaults an omitted enabled field to true.
+	if topLevel, ok := values["apps"].(map[string]any); ok {
+		if defaults, ok := topLevel["_default"].(map[string]any); ok {
+			if enabled, ok := defaults["enabled"].(bool); ok && !enabled {
+				for id, value := range merged {
+					if _, present := topLevel[id]; present {
+						continue
+					}
+					if app, ok := value.(map[string]any); ok {
+						if _, present := app["enabled"]; !present {
+							app["enabled"] = false
+						}
+					}
+				}
+			}
+		}
+	}
 	values["apps"] = merged
 	return true
 }

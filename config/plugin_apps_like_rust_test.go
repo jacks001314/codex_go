@@ -69,6 +69,43 @@ func TestPluginAppsOverlaysSkipDisabledPluginsLikeRust(t *testing.T) {
 	}
 }
 
+// TestPluginOnlyAppsInheritDisabledDefaultLikeRust covers Rust #66485: apps
+// configured only by plugins inherit apps._default.enabled = false unless a
+// plugin explicitly enables them; a top-level app entry always wins.
+func TestPluginOnlyAppsInheritDisabledDefaultLikeRust(t *testing.T) {
+	values := map[string]any{
+		"plugins": map[string]any{
+			"a@acme": map[string]any{
+				"apps": map[string]any{
+					"calendar": map[string]any{"tools": map[string]any{"list": map[string]any{"enabled": true}}},
+					"contacts": map[string]any{"tools": map[string]any{"list": map[string]any{"enabled": true}}},
+					"mail":     map[string]any{"tools": map[string]any{"list": map[string]any{"enabled": true}}},
+				},
+			},
+			"z@acme": map[string]any{
+				"apps": map[string]any{"contacts": map[string]any{"enabled": true}},
+			},
+		},
+		"apps": map[string]any{
+			"_default": map[string]any{"enabled": false},
+			"mail":     map[string]any{"default_tools_enabled": false},
+		},
+	}
+	if !mergePluginApps(values) {
+		t.Fatal("mergePluginApps() found no overlays")
+	}
+	apps := values["apps"].(map[string]any)
+	if got := apps["calendar"].(map[string]any)["enabled"]; got != false {
+		t.Fatalf("calendar.enabled = %#v, want inherited false", got)
+	}
+	if got := apps["contacts"].(map[string]any)["enabled"]; got != true {
+		t.Fatalf("contacts.enabled = %#v, want explicit true", got)
+	}
+	if _, present := apps["mail"].(map[string]any)["enabled"]; present {
+		t.Fatalf("mail.enabled = %#v, top-level app entry must remain enabled by default", apps["mail"])
+	}
+}
+
 func TestPluginAppsOriginsProjectedLikeRust(t *testing.T) {
 	values := map[string]any{
 		"plugins": map[string]any{
