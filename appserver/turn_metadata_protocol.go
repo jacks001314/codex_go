@@ -36,10 +36,49 @@ type ThreadTurnMetadataWebSearch struct {
 type ThreadTurnMetadataRecord struct {
 	Type string `json:"type"`
 	ThreadTurnMetadataWebSearch
+	// Steer is set on a `steer` record: one steering input of a user message.
+	Steer *ThreadTurnMetadataSteer
+	// SteerInlineImage is set on a `steerInlineImage` record.
+	SteerInlineImage *ThreadTurnMetadataSteerInlineImage
+	// Attachment is set on an `attachment` record.
+	Attachment *ThreadTurnMetadataAttachment
+}
+
+// ThreadTurnMetadataSteer records one steering input together with its original
+// content index, so clients can address the input it came from (Rust #66597).
+type ThreadTurnMetadataSteer struct {
+	ContentIndex int
+	// ClientID repeats the client's message ID, carried only at index zero.
+	ClientID *string
+	// Input is the original input entry, unchanged.
+	Input any
+}
+
+// ThreadTurnMetadataSteerInlineImage marks a data-URL image input. The record
+// carries no preview bytes: clients read them from the original input at
+// ContentIndex.
+type ThreadTurnMetadataSteerInlineImage struct {
+	ContentIndex int
+	// ClientID repeats the client's message ID, carried only at index zero.
+	ClientID *string
+}
+
+// ThreadTurnMetadataAttachment records an image path supplied with the opening
+// prompt.
+type ThreadTurnMetadataAttachment struct {
+	Path string
 }
 
 // ThreadTurnMetadataWebSearchRecordType is the wire tag of a web-search record.
 const ThreadTurnMetadataWebSearchRecordType = "webSearch"
+
+// Wire tags of the supplied-source records (Rust #66597
+// `ThreadTurnMetadataRecord`).
+const (
+	ThreadTurnMetadataSteerRecordType            = "steer"
+	ThreadTurnMetadataSteerInlineImageRecordType = "steerInlineImage"
+	ThreadTurnMetadataAttachmentRecordType       = "attachment"
+)
 
 // threadTurnMetadataWebSearchFields is the flattened wire body of a web-search
 // record. Rust's `Vec` members serialize as arrays, so a Go nil slice is
@@ -79,10 +118,113 @@ type threadTurnMetadataRecordWire struct {
 	threadTurnMetadataWebSearchFields
 }
 
-// MarshalJSON emits the tagged record Rust serializes for `WebSearch`.
+// threadTurnMetadataSteerFields is the flattened wire body of a steer record.
+type threadTurnMetadataSteerFields struct {
+	Type         string  `json:"type"`
+	ContentIndex int     `json:"contentIndex"`
+	ClientID     *string `json:"clientId,omitempty"`
+	Input        any     `json:"input"`
+}
+
+// threadTurnMetadataSteerImageFields is the wire body of a data-URL image steer.
+type threadTurnMetadataSteerImageFields struct {
+	Type         string  `json:"type"`
+	ContentIndex int     `json:"contentIndex"`
+	ClientID     *string `json:"clientId,omitempty"`
+}
+
+// threadTurnMetadataAttachmentFields is the wire body of an attachment record.
+type threadTurnMetadataAttachmentFields struct {
+	Type string `json:"type"`
+	Path string `json:"path"`
+}
+
+// threadTurnMetadataTypeOnly is the wire body of an unrecognized tag: Rust's
+// serde emits nothing else before failing, so only the tag survives.
+type threadTurnMetadataTypeOnly struct {
+	Type string `json:"type"`
+}
+
+// MarshalJSON emits the tagged record Rust serializes for the record's variant.
 func (r ThreadTurnMetadataRecord) MarshalJSON() ([]byte, error) {
-	return json.Marshal(threadTurnMetadataRecordWire{
-		Type:                              r.Type,
-		threadTurnMetadataWebSearchFields: r.ThreadTurnMetadataWebSearch.wireFields(),
-	})
+	switch r.Type {
+	case ThreadTurnMetadataSteerRecordType:
+		if r.Steer == nil {
+			return json.Marshal(threadTurnMetadataTypeOnly{Type: r.Type})
+		}
+		return json.Marshal(threadTurnMetadataSteerFields{
+			Type:         r.Type,
+			ContentIndex: r.Steer.ContentIndex,
+			ClientID:     r.Steer.ClientID,
+			Input:        r.Steer.Input,
+		})
+	case ThreadTurnMetadataSteerInlineImageRecordType:
+		if r.SteerInlineImage == nil {
+			return json.Marshal(threadTurnMetadataTypeOnly{Type: r.Type})
+		}
+		return json.Marshal(threadTurnMetadataSteerImageFields{
+			Type:         r.Type,
+			ContentIndex: r.SteerInlineImage.ContentIndex,
+			ClientID:     r.SteerInlineImage.ClientID,
+		})
+	case ThreadTurnMetadataAttachmentRecordType:
+		if r.Attachment == nil {
+			return json.Marshal(threadTurnMetadataTypeOnly{Type: r.Type})
+		}
+		return json.Marshal(threadTurnMetadataAttachmentFields{Type: r.Type, Path: r.Attachment.Path})
+	default:
+		return json.Marshal(threadTurnMetadataRecordWire{
+			Type:                              r.Type,
+			threadTurnMetadataWebSearchFields: r.ThreadTurnMetadataWebSearch.wireFields(),
+		})
+	}
+}
+
+// UnmarshalJSON reads a stored record back by its `type` tag, so a page served
+// from the cache serializes exactly like the record that was stored.
+func (r *ThreadTurnMetadataRecord) UnmarshalJSON(data []byte) error {
+	var tag threadTurnMetadataTypeOnly
+	if err := json.Unmarshal(data, &tag); err != nil {
+		return err
+	}
+	*r = ThreadTurnMetadataRecord{Type: tag.Type}
+	switch tag.Type {
+	case ThreadTurnMetadataSteerRecordType:
+		var fields threadTurnMetadataSteerFields
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		r.Steer = &ThreadTurnMetadataSteer{
+			ContentIndex: fields.ContentIndex,
+			ClientID:     fields.ClientID,
+			Input:        fields.Input,
+		}
+	case ThreadTurnMetadataSteerInlineImageRecordType:
+		var fields threadTurnMetadataSteerImageFields
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		r.SteerInlineImage = &ThreadTurnMetadataSteerInlineImage{
+			ContentIndex: fields.ContentIndex,
+			ClientID:     fields.ClientID,
+		}
+	case ThreadTurnMetadataAttachmentRecordType:
+		var fields threadTurnMetadataAttachmentFields
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		r.Attachment = &ThreadTurnMetadataAttachment{Path: fields.Path}
+	default:
+		var fields threadTurnMetadataWebSearchFields
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		r.ThreadTurnMetadataWebSearch = ThreadTurnMetadataWebSearch{
+			Query:     fields.Query,
+			Queries:   fields.Queries,
+			ViewedURL: fields.ViewedURL,
+			Links:     fields.Links,
+		}
+	}
+	return nil
 }

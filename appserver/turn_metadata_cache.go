@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -25,8 +26,9 @@ import (
 // turnMetadataCacheFile is the cache database inside the SQLite home.
 const turnMetadataCacheFile = "turn_metadata_1.sqlite"
 
-// turnMetadataCacheFormat is the cache format version. Each independently
-// mergeable extractor contributes one bit (Rust `turn_metadata_extractors::FORMAT`).
+// turnMetadataCacheFormat is the storage format shared by compatible records;
+// incompatible record semantics need a new tag (Rust #66597
+// `turn_metadata_extractors::FORMAT`).
 const turnMetadataCacheFormat = 4096
 
 // Projected thread item tags the extraction supports.
@@ -452,19 +454,11 @@ func extractTurnMetadataFacts(payload []byte, inSummary bool) ([]ThreadTurnMetad
 	if turnMetadataString(item, "id") == "" {
 		return nil, false
 	}
+	clientID := turnMetadataOptionalClientID(item)
 	switch turnMetadataString(item, "type") {
 	case turnMetadataItemUserMessage:
-		// A summary prompt must carry text alone; any other input is unsupported.
-		if !inSummary {
-			return nil, false
-		}
 		content, _ := item["content"].([]any)
-		for _, entry := range content {
-			if turnMetadataString(turnMetadataObject(entry), "type") != "text" {
-				return nil, false
-			}
-		}
-		return []ThreadTurnMetadataRecord{}, true
+		return collectTurnMetadataSuppliedInputs(content, clientID, inSummary)
 	case turnMetadataItemWebSearch:
 		return collectTurnMetadataWebSearch(item), true
 	case turnMetadataItemReasoning:
@@ -481,6 +475,79 @@ func extractTurnMetadataFacts(payload []byte, inSummary bool) ([]ThreadTurnMetad
 	default:
 		return nil, false
 	}
+}
+
+// collectTurnMetadataSuppliedInputs records the sources a user message supplied.
+// The opening prompt contributes its local image paths as attachments; a steer
+// contributes one record per input, keeping the original content index so a
+// client can fetch a data-URL image's preview bytes from the input itself
+// (Rust #66597 `turn_metadata_extractors/attachments.rs`). Audio inputs are
+// unsupported, which leaves the whole turn unavailable.
+func collectTurnMetadataSuppliedInputs(content []any, clientID *string, inSummary bool) ([]ThreadTurnMetadataRecord, bool) {
+	records := []ThreadTurnMetadataRecord{}
+	// takeClientID keeps the client message ID on the first emitted record only.
+	takeClientID := func() *string {
+		taken := clientID
+		clientID = nil
+		return taken
+	}
+	for index, entry := range content {
+		if int64(index) > math.MaxUint32 {
+			return nil, false
+		}
+		input := turnMetadataObject(entry)
+		inputType := turnMetadataString(input, "type")
+		if inputType == "audio" || inputType == "localAudio" {
+			return nil, false
+		}
+		if inSummary {
+			if inputType != "localImage" {
+				continue
+			}
+			records = append(records, ThreadTurnMetadataRecord{
+				Type:       ThreadTurnMetadataAttachmentRecordType,
+				Attachment: &ThreadTurnMetadataAttachment{Path: turnMetadataString(input, "path")},
+			})
+			continue
+		}
+		if inputType == "image" && turnMetadataInlineDataURL(input) {
+			records = append(records, ThreadTurnMetadataRecord{
+				Type:             ThreadTurnMetadataSteerInlineImageRecordType,
+				SteerInlineImage: &ThreadTurnMetadataSteerInlineImage{ContentIndex: index, ClientID: takeClientID()},
+			})
+			continue
+		}
+		records = append(records, ThreadTurnMetadataRecord{
+			Type:  ThreadTurnMetadataSteerRecordType,
+			Steer: &ThreadTurnMetadataSteer{ContentIndex: index, ClientID: takeClientID(), Input: turnMetadataSteerInput(input)},
+		})
+	}
+	return records, true
+}
+
+// turnMetadataInlineDataURL reports whether an image input carries its bytes
+// inline as a data URL rather than referencing a stored path.
+func turnMetadataInlineDataURL(input map[string]any) bool {
+	url := turnMetadataString(input, "url")
+	return len(url) >= len("data:") && strings.EqualFold(url[:len("data:")], "data:")
+}
+
+// turnMetadataSteerInput returns the original input entry. Rust deserializes it
+// into `UserInput` and re-serializes it, which always emits the text input's
+// `text_elements` collection, so an input stored without it is completed here.
+func turnMetadataSteerInput(input map[string]any) map[string]any {
+	if turnMetadataString(input, "type") != "text" {
+		return input
+	}
+	if _, ok := input["text_elements"]; ok {
+		return input
+	}
+	completed := make(map[string]any, len(input)+1)
+	for key, value := range input {
+		completed[key] = value
+	}
+	completed["text_elements"] = []any{}
+	return completed
 }
 
 // collectTurnMetadataWebSearch emits each query and link separately in provider
@@ -546,6 +613,20 @@ func collectTurnMetadataWebSearch(item map[string]any) []ThreadTurnMetadataRecor
 func turnMetadataObject(value any) map[string]any {
 	object, _ := value.(map[string]any)
 	return object
+}
+
+// turnMetadataOptionalClientID reads the client message ID a user message
+// carries, or nil when the item has none. Rust #66597 surfaces it on the first
+// supplied-source record only.
+func turnMetadataOptionalClientID(item map[string]any) *string {
+	clientID := turnMetadataString(item, "clientId")
+	if clientID == "" {
+		clientID = turnMetadataString(item, "client_id")
+	}
+	if clientID == "" {
+		return nil
+	}
+	return &clientID
 }
 
 func turnMetadataString(values map[string]any, key string) string {
