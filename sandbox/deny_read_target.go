@@ -63,9 +63,37 @@ type preparedDenyEntry struct {
 // executor context: literal denials cover their subtree and globs use the
 // executor's convention. Candidates whose convention differs from the
 // executor's fail closed.
+//
+// Roots and globs are split apart at preparation time and the glob patterns are
+// converted to their match form once, so a repeated check normalizes the
+// candidate a single time instead of once per rule (Rust #66492).
 type PreparedReadDenials struct {
 	convention utils.PathConvention
-	entries    []preparedDenyEntry
+	// rootDeny is the symbolic root denial, which covers every candidate.
+	rootDeny bool
+	// deniedRoots are the literal denials in their cleaned absolute spelling.
+	deniedRoots []string
+	// denyGlobs are the materialized patterns in slash form. Windows patterns are
+	// pre-lowered because that convention matches case-insensitively.
+	denyGlobs []string
+}
+
+// add files prepared denials into the split root and glob groups.
+func (m *PreparedReadDenials) add(denials ...preparedDenyEntry) {
+	for _, denial := range denials {
+		switch {
+		case denial.rootDeny:
+			m.rootDeny = true
+		case denial.isGlob:
+			pattern := slashPathForConvention(denial.path, m.convention)
+			if m.convention == utils.ConventionWindows {
+				pattern = strings.ToLower(pattern)
+			}
+			m.denyGlobs = append(m.denyGlobs, pattern)
+		default:
+			m.deniedRoots = append(m.deniedRoots, denial.path)
+		}
+	}
 }
 
 // HasContextReadDenials mirrors Rust has_context_read_denials: a restricted
@@ -107,6 +135,7 @@ func prepareReadDenials(entries []FileSystemSandboxEntry, context DenyReadContex
 		}
 	}
 	prepared := &PreparedReadDenials{convention: convention}
+	var denials []preparedDenyEntry
 	for _, entry := range entries {
 		if entry.Access != FileSystemAccessDeny {
 			continue
@@ -117,7 +146,7 @@ func prepareReadDenials(entries []FileSystemSandboxEntry, context DenyReadContex
 			if !denyReadPathMatchesConvention(path, convention) {
 				return nil, errors.New(denyReadInvalidPathMessage)
 			}
-			prepared.entries = append(prepared.entries, preparedDenyEntry{
+			denials = append(denials, preparedDenyEntry{
 				path: cleanDenyReadPath(path, convention),
 			})
 		case "glob_pattern":
@@ -125,20 +154,21 @@ func prepareReadDenials(entries []FileSystemSandboxEntry, context DenyReadContex
 			if err != nil {
 				return nil, err
 			}
-			prepared.entries = append(prepared.entries, preparedDenyEntry{
+			denials = append(denials, preparedDenyEntry{
 				path:   pattern,
 				isGlob: true,
 			})
 		case "special":
-			denials, err := prepareSpecialDenyEntries(entry, context, convention)
+			special, err := prepareSpecialDenyEntries(entry, context, convention)
 			if err != nil {
 				return nil, err
 			}
-			prepared.entries = append(prepared.entries, denials...)
+			denials = append(denials, special...)
 		default:
 			return nil, errors.New(denyReadInvalidPathMessage)
 		}
 	}
+	prepared.add(denials...)
 	return prepared, nil
 }
 
@@ -207,24 +237,27 @@ func (m *PreparedReadDenials) IsReadDenied(path string) bool {
 	if !ok || candidateConvention != m.convention {
 		return true
 	}
+	if m.rootDeny {
+		return true
+	}
 	cleaned := cleanDenyReadPath(path, m.convention)
-	for _, entry := range m.entries {
-		if entry.rootDeny {
+	for _, root := range m.deniedRoots {
+		if pathWithinForConvention(cleaned, root, m.convention) {
 			return true
 		}
-		if entry.isGlob {
-			pattern := slashPathForConvention(entry.path, m.convention)
-			target := slashPathForConvention(cleaned, m.convention)
-			if m.convention == utils.ConventionWindows {
-				pattern = strings.ToLower(pattern)
-				target = strings.ToLower(target)
-			}
-			if matched, err := doublestar.Match(pattern, target); err == nil && matched {
-				return true
-			}
-			continue
-		}
-		if pathWithinForConvention(cleaned, entry.path, m.convention) {
+	}
+	if len(m.denyGlobs) == 0 {
+		return false
+	}
+	// The candidate is prepared once for every glob, and each pattern already
+	// carries its match form, so a policy with many rules costs one conversion
+	// per check instead of one per rule (Rust #66492).
+	target := slashPathForConvention(cleaned, m.convention)
+	if m.convention == utils.ConventionWindows {
+		target = strings.ToLower(target)
+	}
+	for _, pattern := range m.denyGlobs {
+		if matched, err := doublestar.Match(pattern, target); err == nil && matched {
 			return true
 		}
 	}
