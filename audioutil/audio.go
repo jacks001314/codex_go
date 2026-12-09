@@ -164,12 +164,35 @@ func DecodeAudioURL(audioURL string) (string, []byte, error) {
 // duration in one pass, returning the canonical URL and its token estimate
 // (Rust `prepare_and_measure_inline_audio`).
 func PrepareAndMeasureInlineAudio(audioURL string) (string, int, error) {
-	mime, data, err := DecodeAudioURL(audioURL)
+	prepared, err := PrepareInlineAudio(audioURL)
 	if err != nil {
 		return "", 0, err
 	}
-	canonical := AudioDataURL(mime, data)
-	return canonical, DecodedAudioTokenCount(mime, data, canonical), nil
+	return prepared.URL, prepared.TokenCount(), nil
+}
+
+// InlineAudio is one validated recording. The decoded bytes are kept so a
+// measurement and a later transcription share one decode (Rust `PreparedAudio`).
+type InlineAudio struct {
+	MIME string
+	Data []byte
+	// URL is the canonical `data:<mime>;base64,<payload>` form of Data.
+	URL string
+}
+
+// PrepareInlineAudio validates one inline recording and keeps its decoded
+// bytes (Rust `prepare_inline_audio`).
+func PrepareInlineAudio(audioURL string) (InlineAudio, error) {
+	mime, data, err := DecodeAudioURL(audioURL)
+	if err != nil {
+		return InlineAudio{}, err
+	}
+	return InlineAudio{MIME: mime, Data: data, URL: AudioDataURL(mime, data)}, nil
+}
+
+// TokenCount returns the recording's token charge, reusing the validated bytes.
+func (a InlineAudio) TokenCount() int {
+	return DecodedAudioTokenCount(a.MIME, a.Data, a.URL)
 }
 
 // AudioDataURL builds the canonical inline representation of decoded audio.

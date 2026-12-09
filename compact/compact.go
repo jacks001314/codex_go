@@ -1336,6 +1336,9 @@ func truncateRetainedMessageWithMedia(item Item, maxTokens int, chargeImages boo
 	// Rust #65739: media truncation may drop trailing uploaded audio, so the
 	// stored transcripts follow the audio that actually survived.
 	RetainReferencedAudioTranscripts(&item)
+	// Rust #66512: inline slots are positional, so the recordings that left with
+	// the discarded prefix take their transcripts with them.
+	DropDiscardedInlineAudioTranscripts(&item, parts)
 	return item, true
 }
 
@@ -2567,7 +2570,7 @@ func selectLocalUserMessages(items []Item, maxTokens int, selected map[int]Item)
 			// Rust #65739 clears transcript evidence for every message retained
 			// through this budget because media is never carried into the
 			// replacement history.
-			selected[candidate.position] = ItemWithoutFileAudioTranscripts(item)
+			selected[candidate.position] = ItemWithoutAudioTranscripts(item)
 			remaining -= tokens
 			continue
 		}
@@ -2601,7 +2604,7 @@ func selectLocalUserMessages(items []Item, maxTokens int, selected map[int]Item)
 		fallback.Data["content_item_kinds"] = kinds
 		// Rust #65739: discarded uploaded audio takes its transcript evidence
 		// with it.
-		ClearFileAudioTranscripts(&fallback)
+		ClearAudioTranscripts(&fallback)
 		if tokens > remaining {
 			markRetainedSourcesIncomplete(&fallback)
 		}

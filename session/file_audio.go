@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"sort"
 	"strings"
 
 	"codex_go/attachmentstore"
@@ -15,8 +16,11 @@ const (
 	toolAudioBudgetApplied                 = "tool_audio_budget_applied"
 	fileAudioTranscriptsMetadataKey        = "file_audio_transcripts"
 	omittedToolAudioTranscriptsMetadataKey = "omitted_tool_audio_transcripts"
-	toolAudioTranscriptTokenLimit          = 1_000
-	toolAudioTranscriptOmitted             = "audio content omitted because its transcript is unavailable"
+	// maxToolTranscriptBytes bounds durable source text per result independently
+	// of Guardian's per-entry review budget (Rust #66512
+	// MAX_TOOL_TRANSCRIPT_BYTES).
+	maxToolTranscriptBytes     = 64 * 1024
+	toolAudioTranscriptOmitted = "audio content omitted because its transcript is unavailable"
 )
 
 const (
@@ -96,15 +100,32 @@ func PrepareInlineToolAudio(item *Item) {
 	}
 }
 
-// PrepareFileBackedToolAudio uploads fresh inline tool audio through the
-// attachment store before persistence, mirroring Rust #61394
-// `file_audio::prepare_new_items`. Items are mutated in place. The returned
-// file IDs are the clips now resident behind the store, for duration lookup.
-func PrepareFileBackedToolAudio(items []Item, store attachmentstore.Store, threadID string, ephemeral bool, defaultTokenLimit int) []string {
-	if len(items) == 0 || store == nil {
-		return nil
+// PreparedToolAudioClip is one inline recording that survived the history
+// budget, keyed by the content-part index it occupies in the prepared result.
+type PreparedToolAudioClip struct {
+	Index int
+	Clip  audioutil.InlineAudio
+}
+
+// PreparedToolAudio reports what one preparation pass left behind: the clips
+// now resident behind the attachment store, and, per input item, the surviving
+// inline recordings a host transcriber may still resolve (Rust #66512
+// `file_audio::prepare_new_item`).
+type PreparedToolAudio struct {
+	FileIDs []string
+	Inline  [][]PreparedToolAudioClip
+}
+
+// PrepareFileBackedToolAudio validates and budgets fresh inline tool audio
+// before persistence, mirroring Rust #61394 `file_audio::prepare_new_item`.
+// Items are mutated in place. A non-nil store also uploads every retained clip
+// so history carries durable file references; without a store the recordings
+// stay inline, which is what an eligible host transcriber needs.
+func PrepareFileBackedToolAudio(items []Item, store attachmentstore.Store, threadID string, ephemeral bool, defaultTokenLimit int) PreparedToolAudio {
+	prepared := PreparedToolAudio{Inline: make([][]PreparedToolAudioClip, len(items))}
+	if len(items) == 0 {
+		return prepared
 	}
-	fileIDs := make([]string, 0, 2)
 	seen := map[string]bool{}
 	for i := range items {
 		item := &items[i]
@@ -140,37 +161,53 @@ func PrepareFileBackedToolAudio(items []Item, store attachmentstore.Store, threa
 			continue
 		}
 		producerBounded := item.ProducerBoundedToolAudio
-		measured := measureToolAudioParts(parts)
-		admitted := utils.TruncateMeasuredFunctionOutputItems(measured, utils.TokensPolicy(limit))
+		admitted := utils.TruncateMeasuredFunctionOutputPartsWithData(measureToolAudioParts(parts), utils.TokensPolicy(limit))
 		repairLimit := toolAudioRepairLimit(admitted, limit, producerBounded && !explicit)
 		replacedWithText := false
-		for j := range admitted {
-			part := &admitted[j].Item
-			if part.Kind != utils.ContentInputAudio || strings.TrimSpace(part.FileID) != "" || strings.TrimSpace(part.AudioURL) == "" {
-				continue
-			}
-			*part = storeToolAudio(store, threadID, ephemeral, part.AudioURL)
-			if part.Kind == utils.ContentInputText {
-				admitted[j].AudioTokens = 0
-				replacedWithText = true
-				continue
-			}
-			if id := strings.TrimSpace(part.FileID); id != "" && !seen[id] {
-				seen[id] = true
-				fileIDs = append(fileIDs, id)
+		if store != nil {
+			for j := range admitted {
+				part := &admitted[j].Item
+				clip := admitted[j].Data
+				if part.Kind != utils.ContentInputAudio || strings.TrimSpace(part.FileID) != "" || clip == nil {
+					continue
+				}
+				admitted[j].Data = nil
+				replacement, fallback := storeToolAudioClip(store, threadID, ephemeral, *clip, part.AudioURL)
+				*part = replacement
+				if part.Kind == utils.ContentInputText {
+					admitted[j].AudioTokens = 0
+					replacedWithText = true
+					continue
+				}
+				admitted[j].Data = fallback
 			}
 		}
 		if replacedWithText {
-			admitted = utils.TruncateMeasuredFunctionOutputItems(admitted, utils.TokensPolicy(repairLimit))
+			admitted = utils.TruncateMeasuredFunctionOutputPartsWithData(admitted, utils.TokensPolicy(repairLimit))
 		}
-		output := make([]utils.FunctionCallOutputContentItem, len(admitted))
+		output := make([]utils.FunctionCallOutputContentItem, 0, len(admitted))
+		clips := make([]PreparedToolAudioClip, 0, 2)
 		for j := range admitted {
-			output[j] = admitted[j].Item
+			if clip := admitted[j].Data; clip != nil {
+				// Storage can fall back to an inline URL after consuming its bytes;
+				// a missing payload must never shift a later recording into this
+				// slot.
+				clips = append(clips, PreparedToolAudioClip{Index: len(output), Clip: *clip})
+			}
+			part := admitted[j].Item
+			if id := strings.TrimSpace(part.FileID); id != "" && !seen[id] {
+				seen[id] = true
+				prepared.FileIDs = append(prepared.FileIDs, id)
+			}
+			output = append(output, part)
 		}
 		item.Data["content_items"] = historyContentItemsValue(output)
 		applyPreparedToolAudioLimit(item, limit, explicit, true)
+		if len(clips) > 0 {
+			prepared.Inline[i] = clips
+		}
 	}
-	return fileIDs
+	return prepared
 }
 
 // AudioTranscriptProvider reads a completed host-owned transcript for one
@@ -246,63 +283,86 @@ func userAudioFileIDs(item *Item) []string {
 	return ids
 }
 
-// CaptureToolAudioTranscripts pairs prepared tool recordings with host-owned
-// transcripts at the durable history boundary. Each result receives an
-// approximate 1,000-token transcript budget. A call-attributed result drops
-// audio that has no transcript and appends one diagnostic without displacing
-// siblings; a standalone named result may keep the recording without evidence.
-func CaptureToolAudioTranscripts(items []Item, provider AudioTranscriptProvider) {
-	if provider == nil {
+// CaptureToolAudioTranscripts pairs prepared tool recordings with completed
+// transcripts at the durable history boundary (Rust #66512
+// `capture_tool_audio`). inline carries, per item position, the transcripts
+// resolved for the surviving inline recordings keyed by content-part index.
+// Each result receives one 64KB source-text budget shared by its recordings: a
+// call-attributed result drops any recording without a transcript and appends
+// one diagnostic without displacing siblings, while a standalone named result
+// may keep the recording without evidence.
+func CaptureToolAudioTranscripts(items []Item, provider AudioTranscriptProvider, inline []map[int]string) {
+	// A non-nil inline slice means the host was eligible to transcribe this
+	// batch, so the positional slots are recorded even when no lookup exists.
+	if provider == nil && inline == nil {
 		return
 	}
+	lookup := provider
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
 	for i := range items {
-		captureToolAudioTranscript(&items[i], provider)
+		var resolved map[int]string
+		if i < len(inline) {
+			resolved = inline[i]
+		}
+		captureToolAudioTranscript(&items[i], lookup, resolved)
 	}
 }
 
-func captureToolAudioTranscript(item *Item, provider AudioTranscriptProvider) {
+func captureToolAudioTranscript(item *Item, provider AudioTranscriptProvider, inline map[int]string) {
 	if item == nil || !isFunctionOrCustomToolOutput(item) || item.Data == nil {
 		return
 	}
-	parts, ok := historyContentItemsFromValue(item.Data["content_items"])
-	if !ok || len(parts) == 0 {
+	requireTranscript, ok := toolAudioTranscriptRequirement(item)
+	if !ok {
 		return
 	}
-	hasAudio := false
+	parts, ok := historyContentItemsFromValue(item.Data["content_items"])
+	if !ok {
+		return
+	}
+	audioParts := 0
 	for _, part := range parts {
 		if part.Kind == utils.ContentInputAudio {
-			hasAudio = true
-			break
+			audioParts++
 		}
 	}
-	if !hasAudio {
+	if audioParts == 0 {
+		// Rust `checked_div(0)` returns before touching the sidecar, so a result
+		// without recordings keeps the metadata it already carried.
 		return
 	}
-	requireTranscript := strings.TrimSpace(item.CallID) != "" ||
-		strings.TrimSpace(stringValue(item.Data, "call_id")) != "" ||
-		strings.EqualFold(strings.TrimSpace(item.Type), "custom_tool_call_output") ||
-		(strings.EqualFold(strings.TrimSpace(item.Type), "tool_output") &&
-			!strings.EqualFold(strings.TrimSpace(stringValue(item.Metadata, "payloadKind")), "function"))
-
-	metadata := ItemHarnessMetadata(item)
+	bytesPerClip := maxToolTranscriptBytes / audioParts
+	metadata := harnessMetadata(item.Data)
 	preloaded := transcriptMap(metadata[fileAudioTranscriptsMetadataKey])
 	preloadedOmissions := transcriptSet(metadata[omittedToolAudioTranscriptsMetadataKey])
 	transcripts := map[string]string{}
 	omitted := map[string]bool{}
-	remaining := toolAudioTranscriptTokenLimit
+	// Slots stay positional over the retained inline recordings, in content
+	// order. A null slot marks a recording Guardian must treat as unavailable.
+	slots := make([]any, 0, audioParts)
 	kept := make([]utils.FunctionCallOutputContentItem, 0, len(parts)+1)
-	removed := false
-	for _, part := range parts {
+	dropped := false
+	for index, part := range parts {
 		if part.Kind != utils.ContentInputAudio {
 			kept = append(kept, part)
 			continue
 		}
 		fileID := strings.TrimSpace(part.FileID)
 		if fileID == "" {
-			if requireTranscript {
-				removed = true
+			text, resolved := inline[index]
+			if !resolved && requireTranscript {
+				dropped = true
 				continue
 			}
+			slot := any(nil)
+			if resolved {
+				if stored, keep := storedToolTranscript(text, bytesPerClip); keep {
+					slot = stored
+				}
+			}
+			slots = append(slots, slot)
 			kept = append(kept, part)
 			continue
 		}
@@ -321,41 +381,25 @@ func captureToolAudioTranscript(item *Item, provider AudioTranscriptProvider) {
 		}
 		if !found {
 			if requireTranscript {
-				removed = true
+				dropped = true
 				continue
 			}
 			kept = append(kept, part)
 			continue
 		}
-		if strings.TrimSpace(text) != "" && utils.ApproxTokenCount(text) > remaining {
-			text = utils.TruncateMiddleWithMarker(text, utils.ApproxBytesForTokens(remaining), "…")
-			if trimmed := strings.TrimSpace(text); trimmed == "" || trimmed == "…" {
-				omitted[fileID] = true
-				kept = append(kept, part)
-				continue
-			}
+		if stored, keep := storedToolTranscript(text, bytesPerClip); keep {
+			transcripts[fileID] = stored
+		} else {
+			omitted[fileID] = true
 		}
-		remaining -= min(remaining, utils.ApproxTokenCount(text))
-		transcripts[fileID] = text
 		kept = append(kept, part)
 	}
-	fields := map[string]any{}
-	if len(transcripts) > 0 {
-		fields[fileAudioTranscriptsMetadataKey] = transcripts
-	}
-	if len(omitted) > 0 {
-		ids := make([]string, 0, len(omitted))
-		for fileID := range omitted {
-			ids = append(ids, fileID)
-		}
-		fields[omittedToolAudioTranscriptsMetadataKey] = ids
-	}
-	if len(fields) > 0 {
-		mergeHistoryHarnessMetadata(item, fields)
-	}
-	if !removed {
+	writeToolAudioHarnessMetadata(item, transcripts, omitted, slots)
+	if !dropped {
 		return
 	}
+	// As with output truncation notices, append one bounded diagnostic after
+	// admission, so it cannot displace an already admitted sibling.
 	if len(kept) == 0 {
 		delete(item.Data, "content_items")
 		item.Data["output"] = toolAudioTranscriptOmitted
@@ -364,6 +408,77 @@ func captureToolAudioTranscript(item *Item, provider AudioTranscriptProvider) {
 	}
 	kept = append(kept, utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: toolAudioTranscriptOmitted})
 	item.Data["content_items"] = historyContentItemsValue(kept)
+}
+
+// toolAudioTranscriptRequirement reports whether the result must drop a
+// recording without a transcript. Rust requires one for a call-attributed
+// function or custom tool output, treats a standalone named result as optional,
+// and keeps every other shape out of the evidence path.
+func toolAudioTranscriptRequirement(item *Item) (bool, bool) {
+	if item == nil {
+		return false, false
+	}
+	callID := strings.TrimSpace(firstNonEmpty(item.CallID, stringValue(item.Data, "call_id")))
+	name := strings.TrimSpace(firstNonEmpty(item.Name, stringValue(item.Data, "name")))
+	switch {
+	case strings.EqualFold(strings.TrimSpace(item.Type), "custom_tool_call_output"):
+		return true, true
+	case callID != "":
+		return true, true
+	case name != "":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// storedToolTranscript bounds one durable transcript by the bytes reserved for
+// its recording. An excerpt reduced to nothing but the marker is reported as a
+// budget omission instead (Rust `stored_transcript`).
+func storedToolTranscript(text string, maxBytes int) (string, bool) {
+	if strings.TrimSpace(text) == "" {
+		return "", true
+	}
+	if len(text) <= maxBytes {
+		return text, true
+	}
+	excerpt := utils.TruncateMiddleWithMarker(text, maxBytes, "…")
+	if trimmed := strings.TrimSpace(excerpt); trimmed == "" || trimmed == "…" {
+		return "", false
+	}
+	return excerpt, true
+}
+
+// writeToolAudioHarnessMetadata replaces the three tool-audio evidence keys.
+// Rebuilding a result invalidates positional inline slots, so stale entries are
+// removed rather than merged.
+func writeToolAudioHarnessMetadata(item *Item, transcripts map[string]string, omitted map[string]bool, slots []any) {
+	if item == nil {
+		return
+	}
+	metadata := map[string]any{}
+	for key, value := range harnessMetadata(item.Data) {
+		switch key {
+		case fileAudioTranscriptsMetadataKey, omittedToolAudioTranscriptsMetadataKey, InlineAudioTranscriptsMetadataKey:
+			continue
+		}
+		metadata[key] = value
+	}
+	if len(transcripts) > 0 {
+		metadata[fileAudioTranscriptsMetadataKey] = transcripts
+	}
+	if len(omitted) > 0 {
+		ids := make([]string, 0, len(omitted))
+		for fileID := range omitted {
+			ids = append(ids, fileID)
+		}
+		sort.Strings(ids)
+		metadata[omittedToolAudioTranscriptsMetadataKey] = ids
+	}
+	if len(slots) > 0 {
+		metadata[InlineAudioTranscriptsMetadataKey] = slots
+	}
+	writeHistoryHarnessMetadata(item, metadata)
 }
 
 func transcriptMap(value any) map[string]string {
@@ -447,10 +562,14 @@ func applyPreparedToolAudioLimit(item *Item, limit int, explicit bool, budgetApp
 	item.ProducerBoundedToolAudio = false
 }
 
-func measureToolAudioParts(parts []utils.FunctionCallOutputContentItem) []utils.MeasuredFunctionCallOutputContentItem {
-	measured := make([]utils.MeasuredFunctionCallOutputContentItem, len(parts))
+// measureToolAudioParts validates and measures each part once, keeping the
+// decoded bytes of every surviving recording for a later transcription (Rust
+// `admit_tool_audio`).
+func measureToolAudioParts(parts []utils.FunctionCallOutputContentItem) []utils.MeasuredFunctionOutputPartWithData[*audioutil.InlineAudio] {
+	measured := make([]utils.MeasuredFunctionOutputPartWithData[*audioutil.InlineAudio], len(parts))
 	for i := range parts {
 		charge := 0
+		var clip *audioutil.InlineAudio
 		if parts[i].Kind == utils.ContentInputAudio {
 			switch {
 			case strings.TrimSpace(parts[i].FileID) != "":
@@ -458,21 +577,23 @@ func measureToolAudioParts(parts []utils.FunctionCallOutputContentItem) []utils.
 			case strings.TrimSpace(parts[i].AudioURL) == "":
 				parts[i] = utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: audioutil.Placeholder(audioutil.ErrInvalidDataURL)}
 			default:
-				canonical, tokens, err := audioutil.PrepareAndMeasureInlineAudio(parts[i].AudioURL)
+				prepared, err := audioutil.PrepareInlineAudio(strings.TrimSpace(parts[i].AudioURL))
 				if err != nil {
 					parts[i] = utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: audioutil.Placeholder(err)}
 				} else {
-					parts[i].AudioURL = canonical
-					charge = tokens
+					parts[i].AudioURL = prepared.URL
+					charge = prepared.TokenCount()
+					retained := prepared
+					clip = &retained
 				}
 			}
 		}
-		measured[i] = utils.MeasuredFunctionCallOutputContentItem{Item: parts[i], AudioTokens: charge}
+		measured[i] = utils.MeasuredFunctionOutputPartWithData[*audioutil.InlineAudio]{Item: parts[i], AudioTokens: charge, Data: clip}
 	}
 	return measured
 }
 
-func toolAudioRepairLimit(admitted []utils.MeasuredFunctionCallOutputContentItem, limit int, preserveProducerLimit bool) int {
+func toolAudioRepairLimit(admitted []utils.MeasuredFunctionOutputPartWithData[*audioutil.InlineAudio], limit int, preserveProducerLimit bool) int {
 	if !preserveProducerLimit {
 		return limit
 	}
@@ -490,32 +611,37 @@ func toolAudioRepairLimit(admitted []utils.MeasuredFunctionCallOutputContentItem
 	return total
 }
 
-func storeToolAudio(store attachmentstore.Store, threadID string, ephemeral bool, inlineURL string) utils.FunctionCallOutputContentItem {
-	mime, data, err := audioutil.DecodeAudioURL(inlineURL)
-	if err != nil {
-		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: audioutil.Placeholder(err)}
-	}
+// storeToolAudioClip uploads one admitted recording using the bytes already
+// decoded for measurement. The second result carries the recording a
+// transcription still needs when storage fell back to an inline URL (Rust
+// `tool_audio_after_upload`).
+func storeToolAudioClip(store attachmentstore.Store, threadID string, ephemeral bool, clip audioutil.InlineAudio, inlineURL string) (utils.FunctionCallOutputContentItem, *audioutil.InlineAudio) {
 	result, err := store.Upload(attachmentstore.UploadRequest{
 		ThreadID:  threadID,
 		Ephemeral: ephemeral,
-		Content:   attachmentstore.ToolAudioUploadContent(mime, data),
+		Content:   attachmentstore.ToolAudioUploadContent(clip.MIME, clip.Data),
 	})
 	if err == nil {
 		if fileID := strings.TrimSpace(result.FileID); fileID != "" {
-			return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputAudio, FileID: fileID}
+			return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputAudio, FileID: fileID}, nil
 		}
-		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputAudio, AudioURL: audioutil.AudioDataURL(mime, result.InlineBytes)}
+		retained := audioutil.InlineAudio{
+			MIME: clip.MIME,
+			Data: result.InlineBytes,
+			URL:  audioutil.AudioDataURL(clip.MIME, result.InlineBytes),
+		}
+		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputAudio, AudioURL: retained.URL}, &retained
 	}
 	kind, _ := attachmentstore.KindOf(err)
 	switch kind {
 	case attachmentstore.ErrorKindBackend:
 		slog.Warn("tool audio upload failed; using inline audio", "kind", kind)
-		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputAudio, AudioURL: audioutil.AudioDataURL(mime, data)}
+		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputAudio, AudioURL: inlineURL}, &clip
 	case attachmentstore.ErrorKindInvalidAttachment:
-		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: toolAudioRejectedPlaceholder}
+		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: toolAudioRejectedPlaceholder}, nil
 	default:
 		slog.Warn("could not store tool audio attachment")
-		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: toolAudioStoreFailedPlaceholder}
+		return utils.FunctionCallOutputContentItem{Kind: utils.ContentInputText, Text: toolAudioStoreFailedPlaceholder}, nil
 	}
 }
 

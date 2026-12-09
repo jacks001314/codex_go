@@ -54,6 +54,7 @@ func retainedItemsForFreshChild(parent *session.Record, now time.Time) []session
 			"tool_audio_budget_applied",
 			"image_replay_sources",
 			"file_audio_transcripts",
+			"inline_audio_transcripts",
 			"omitted_tool_audio_transcripts",
 		} {
 			if value, ok := metadata[key]; ok {

@@ -5072,17 +5072,24 @@ func (r *RuntimeRouter) runtimeUserPromptSessionItemForPersistence(turnID string
 }
 
 // captureUserAudioTranscriptsForPrompt resolves host-provided transcripts for
-// the uploaded audio carried by an admissible user prompt and stores them in
-// the prompt's durable harness metadata (Rust #65739 `capture_user_audio`).
+// the uploaded and inline recordings carried by an admissible user prompt and
+// stores them in the prompt's durable harness metadata (Rust #65739
+// `capture_user_audio`, Rust #66512 `prepare_input_items`). A mixed prompt that
+// the host cannot transcribe keeps its inline recordings but records the
+// evidence gap for Guardian.
 func (r *RuntimeRouter) captureUserAudioTranscriptsForPrompt(threadID string, item *session.Item) error {
-	if r == nil || item == nil || r.threads == nil {
+	if r == nil || item == nil {
 		return nil
 	}
-	provider := r.threads.AudioTranscriptProvider()
-	if provider == nil {
-		return nil
+	if r.threads != nil {
+		if provider := r.threads.AudioTranscriptProvider(); provider != nil {
+			if err := session.CaptureUserAudioTranscripts(item, provider, r.rejectedAudioFileIDs(threadID)); err != nil {
+				return err
+			}
+		}
 	}
-	return session.CaptureUserAudioTranscripts(item, provider, r.rejectedAudioFileIDs(threadID))
+	transcriber, _ := r.inlineAudioTranscriberForThread(threadID)
+	return session.CaptureInlineUserAudioTranscripts(context.Background(), item, transcriber)
 }
 
 func (r *RuntimeRouter) appendRuntimeUserPromptItem(threadID string, turnID string, item session.Item, params *turn.TurnStartParams, createdAt time.Time) bool {
@@ -6782,13 +6789,13 @@ func (r *RuntimeRouter) sessionItemsForTurn(turnID string, params *turn.TurnStar
 }
 
 // prepareFileBackedToolAudioForTurn mirrors Rust #61394
-// `Session::prepare_conversation_items_for_history` for fresh tool audio: when
-// the feature is enabled, inline clips are validated, budgeted, and uploaded
-// before the items are persisted. Measured durations are recorded immediately
-// so the following continuation compaction check charges the real clip size.
-// It runs at the durable history append boundary, matching Rust's
-// `record_conversation_items`; mid-turn compaction only estimates from the
-// still-inline result.
+// `Session::prepare_conversation_items_for_history` for fresh tool audio: inline
+// clips are validated and budgeted before the items are persisted, and uploaded
+// when the file-backed feature is enabled. Rust #66512 also admits recordings
+// for an eligible host transcriber, so the audio-aware budget runs even without
+// the upload feature and only the speech the model still receives is
+// transcribed. Measured durations are recorded immediately so the following
+// continuation compaction check charges the real clip size.
 func (r *RuntimeRouter) prepareFileBackedToolAudioForTurn(params *turn.TurnStartParams, items []session.Item) []session.Item {
 	if params == nil || len(items) == 0 {
 		return items
@@ -6796,7 +6803,8 @@ func (r *RuntimeRouter) prepareFileBackedToolAudioForTurn(params *turn.TurnStart
 	enabled := false
 	defaultLimit := 10_000
 	var policy *utils.TruncationPolicy
-	if cfg, err := r.effectiveConfigForTurn(params); err == nil && cfg != nil {
+	cfg, cfgErr := r.effectiveConfigForTurn(params)
+	if cfgErr == nil && cfg != nil {
 		enabled = features.Enabled(cfg.FeatureSettings(), "file_backed_tool_audio")
 		modelID := firstNonEmpty(turnParamModel(params), stringConfigValue(cfg, "model"), defaultModelForAppTurn())
 		if modelPolicy := appModelTruncationPolicy(r.modelInfoForRuntimeWithConfig(modelID, cfg)); modelPolicy != nil {
@@ -6807,7 +6815,9 @@ func (r *RuntimeRouter) prepareFileBackedToolAudioForTurn(params *turn.TurnStart
 			}
 		}
 	}
-	if !enabled {
+	threadID := strings.TrimSpace(params.ThreadID)
+	transcriber, eligible := r.inlineAudioTranscriberFor(threadID, cfg)
+	if !enabled && !eligible {
 		for i := range items {
 			if !items[i].FileBackedToolAudioPending {
 				continue
@@ -6824,18 +6834,50 @@ func (r *RuntimeRouter) prepareFileBackedToolAudioForTurn(params *turn.TurnStart
 		}
 		return items
 	}
-	store := attachmentstore.StoreOrDefault(r.attachmentStoreForAudio())
-	threadID := strings.TrimSpace(params.ThreadID)
+	var store attachmentstore.Store
+	if enabled {
+		store = attachmentstore.StoreOrDefault(r.attachmentStoreForAudio())
+	}
 	ephemeral := r.threadIsEphemeral(threadID)
-	ids := session.PrepareFileBackedToolAudio(items, store, threadID, ephemeral, defaultLimit)
-	if len(ids) > 0 {
-		audiofiles.Resolve(context.Background(), store, r.audioDurationsFor(threadID), ids)
+	prepared := session.PrepareFileBackedToolAudio(items, store, threadID, ephemeral, defaultLimit)
+	if len(prepared.FileIDs) > 0 {
+		audiofiles.Resolve(context.Background(), store, r.audioDurationsFor(threadID), prepared.FileIDs)
+	}
+	var provider session.AudioTranscriptProvider
+	if r.threads != nil {
+		provider = r.threads.AudioTranscriptProvider()
+	}
+	var inline []map[int]string
+	if transcriber != nil {
+		inline = make([]map[int]string, len(items))
+		for i := range prepared.Inline {
+			if len(prepared.Inline[i]) == 0 {
+				continue
+			}
+			inline[i] = transcribePreparedToolAudio(context.Background(), transcriber, prepared.Inline[i])
+		}
 	}
 	// Rust #65817 captures transcript evidence only after preparation has
-	// resolved the durable file IDs. The provider is host-owned and optional;
-	// without it, recordings keep their previous behavior.
-	session.CaptureToolAudioTranscripts(items, r.threads.AudioTranscriptProvider())
+	// resolved the durable file IDs; Rust #66512 also records the inline slots.
+	session.CaptureToolAudioTranscripts(items, provider, inline)
 	return items
+}
+
+// transcribePreparedToolAudio resolves the retained inline recordings of one
+// result into transcripts keyed by their content-part index.
+func transcribePreparedToolAudio(ctx context.Context, transcriber session.InlineAudioTranscriber, clips []session.PreparedToolAudioClip) map[int]string {
+	recordings := make([]session.InlineAudioClip, len(clips))
+	for i := range clips {
+		recordings[i] = session.InlineAudioClip{MIME: clips[i].Clip.MIME, Data: clips[i].Clip.Data}
+	}
+	transcripts := map[int]string{}
+	for i, slot := range transcriber(ctx, recordings) {
+		if i >= len(clips) || slot == nil {
+			continue
+		}
+		transcripts[clips[i].Index] = *slot
+	}
+	return transcripts
 }
 
 // trustedConfigurationUpdateSessionItems extracts harness-authored

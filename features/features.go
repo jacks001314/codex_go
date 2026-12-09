@@ -353,6 +353,9 @@ var Registry = []Spec{
 	// free-form send_message_to_user_async tool without model catalog support.
 	{Key: "send_message_to_user_async", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "guardian_approval", Stage: StageStable, DefaultEnabled: true},
+	// Rust #66512: capture speech from local recordings for automatic approval
+	// reviews. Under development and off by default.
+	{Key: "guardian_audio_transcription", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #59238): include standalone
 	// additional-context tool outputs in Guardian review history.
 	{Key: "guardian_include_additional_context", Stage: StageStable, DefaultEnabled: true},

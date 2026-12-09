@@ -25,6 +25,9 @@ type AudioTranscriptSource int
 const (
 	// AudioTranscriptUserInput is speech submitted on a user turn.
 	AudioTranscriptUserInput AudioTranscriptSource = iota
+	// AudioTranscriptUnavailableUserInput marks a mixed prompt whose recording
+	// lies outside the host's transcription scope.
+	AudioTranscriptUnavailableUserInput
 	// AudioTranscriptToolOutput is speech returned by a tool call.
 	AudioTranscriptToolOutput
 	// AudioTranscriptStandaloneToolOutput is speech supplied by a named tool
@@ -33,6 +36,10 @@ const (
 )
 
 const omittedToolAudioTranscript = "[Transcript omitted for additional tool audio because the result reached its transcript budget.]"
+
+// unavailableUserAudioTranscript is the evidence a mixed prompt gets when the
+// host could not transcribe one of its recordings.
+const unavailableUserAudioTranscript = "At least one recording on this turn has no transcript."
 
 // AudioTranscript is completed speech paired with the history item that
 // produced it (Rust AudioTranscript).
@@ -58,6 +65,10 @@ func userAudioTranscriptRole(turnID string) string {
 	return fmt.Sprintf("audio transcript (recording submitted on user turn %s)", strconv.Quote(turnID))
 }
 
+func unavailableUserAudioTranscriptRole(turnID string) string {
+	return fmt.Sprintf("audio unavailable (recording submitted on user turn %s)", strconv.Quote(turnID))
+}
+
 func toolAudioTranscriptRole(callID string) string {
 	return fmt.Sprintf("tool audio transcript (call %s)", strconv.Quote(callID))
 }
@@ -78,6 +89,9 @@ func CollectAudioTranscript(transcript AudioTranscript, options ConversationTran
 	switch transcript.Source {
 	case AudioTranscriptUserInput:
 		kind = UserAudioTranscriptKind(transcript.TurnID)
+	case AudioTranscriptUnavailableUserInput:
+		kind = UnavailableUserAudioTranscriptKind(transcript.TurnID)
+		transcript.Text = unavailableUserAudioTranscript
 	case AudioTranscriptToolOutput:
 		if !options.IncludeToolOutputs {
 			return nil

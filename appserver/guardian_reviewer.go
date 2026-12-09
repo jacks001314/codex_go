@@ -3595,13 +3595,19 @@ func (r *RuntimeRouter) guardianCollectTranscriptWithProfile(threadID string, pr
 	return collected
 }
 
+// guardianAudioTranscriptEntries mirrors Rust #65739/#66512
+// `audio_transcripts_for`: completed speech becomes source-attributed evidence,
+// inline slots are consumed positionally, and a recording the host could not
+// transcribe turns into an explicit evidence gap on the turn it was submitted
+// on instead of disappearing from the review.
 func guardianAudioTranscriptEntries(item *session.Item, index int, includeToolOutputs bool, rejectedAudio audiofiles.RejectedSet) []guardianCollectedTranscriptEntry {
 	if item == nil {
 		return nil
 	}
 	transcripts := session.ItemFileAudioTranscripts(item)
 	omitted := session.ItemOmittedToolAudioTranscripts(item)
-	if len(transcripts) == 0 && len(omitted) == 0 {
+	slots := session.ItemInlineAudioTranscripts(item)
+	if len(transcripts) == 0 && len(omitted) == 0 && len(slots) == 0 {
 		return nil
 	}
 	itemType := strings.ToLower(strings.TrimSpace(item.Type))
@@ -3621,35 +3627,78 @@ func guardianAudioTranscriptEntries(item *session.Item, index int, includeToolOu
 			return nil
 		}
 	}
-	entries := make([]guardianCollectedTranscriptEntry, 0, len(transcripts)+1)
+	// A standalone function result has no call to attribute speech to, so its
+	// missing slot is consumed without reporting a budget omission.
+	standaloneOutput := isTool && callID == "" && !strings.EqualFold(itemType, "custom_tool_call_output")
+	entries := make([]guardianCollectedTranscriptEntry, 0, len(slots)+1)
 	reportedOmission := false
-	for _, fileID := range session.ItemAudioFileIDs([]session.Item{*item}) {
-		transcript := guardiancontext.AudioTranscript{}
-		if isUser {
+	seenToolFiles := map[string]bool{}
+	slotIndex := 0
+	for _, audio := range session.ItemAudioParts(item) {
+		text := ""
+		resolved := false
+		if audio.Kind == session.AudioPartInline {
+			if slotIndex >= len(slots) {
+				// Rust `inline.next()?`: an item without a slot for this
+				// recording has no positional evidence to offer.
+				continue
+			}
+			slot := slots[slotIndex]
+			slotIndex++
+			if slot == nil && standaloneOutput {
+				continue
+			}
+			if slot != nil {
+				text, resolved = *slot, true
+			}
+		} else {
+			fileID := audio.FileID
 			if rejectedAudio.Has(fileID) {
 				continue
 			}
-			text, ok := transcripts[fileID]
-			if !ok {
-				continue
-			}
-			transcript = guardiancontext.AudioTranscript{Source: guardiancontext.AudioTranscriptUserInput, TurnID: turnID, Text: text}
-		} else {
-			text, ok := transcripts[fileID]
-			budgetOmitted := omitted[fileID]
-			if budgetOmitted {
-				if reportedOmission {
+			if isTool {
+				if seenToolFiles[fileID] {
 					continue
 				}
-				reportedOmission = true
-			} else if !ok {
+				seenToolFiles[fileID] = true
+				if !omitted[fileID] {
+					value, ok := transcripts[fileID]
+					if !ok {
+						// Standalone outputs can retain a recording without a
+						// cache hit.
+						continue
+					}
+					text, resolved = value, true
+				}
+			} else if value, ok := transcripts[fileID]; ok {
+				text, resolved = value, true
+			}
+		}
+		if !resolved {
+			if reportedOmission {
 				continue
 			}
-			if callID != "" {
-				transcript = guardiancontext.AudioTranscript{Source: guardiancontext.AudioTranscriptToolOutput, CallID: callID, Text: text, Omitted: budgetOmitted}
-			} else {
-				transcript = guardiancontext.AudioTranscript{Source: guardiancontext.AudioTranscriptStandaloneToolOutput, Namespace: namespace, ToolName: name, Text: text, Omitted: budgetOmitted}
-			}
+			reportedOmission = true
+		}
+		transcript := guardiancontext.AudioTranscript{Text: text}
+		switch {
+		case isUser && resolved:
+			transcript.Source = guardiancontext.AudioTranscriptUserInput
+			transcript.TurnID = turnID
+		case isUser:
+			transcript.Source = guardiancontext.AudioTranscriptUnavailableUserInput
+			transcript.TurnID = turnID
+		case callID != "":
+			transcript.Source = guardiancontext.AudioTranscriptToolOutput
+			transcript.CallID = callID
+			transcript.Omitted = !resolved
+		case name != "":
+			transcript.Source = guardiancontext.AudioTranscriptStandaloneToolOutput
+			transcript.Namespace = namespace
+			transcript.ToolName = name
+			transcript.Omitted = !resolved
+		default:
+			continue
 		}
 		entry := guardiancontext.CollectAudioTranscript(transcript, guardiancontext.ConversationTranscriptOptions{IncludeToolOutputs: includeToolOutputs})
 		if entry == nil {
@@ -4389,10 +4438,32 @@ func (r *RuntimeRouter) handleThreadInjectItemsRuntime(request *Request) (*Threa
 		return &ThreadInjectItemsResponse{}, nil
 	}
 	r.markThreadMemoryPollutedOnExternalContext(params.ThreadID, items)
+	// Rust #66512 admits injected client messages through the same check as a
+	// typed prompt, so their recordings are transcribed before they enter
+	// history.
+	admitted := false
+	for i := range items {
+		session.MaterializeInlineUserAudioContent(&items[i])
+		if !session.ItemHasInlineUserAudio(&items[i]) && len(session.ItemAudioFileIDs([]session.Item{items[i]})) == 0 {
+			continue
+		}
+		if err := r.captureUserAudioTranscriptsForPrompt(params.ThreadID, &items[i]); err != nil {
+			return nil, err
+		}
+		admitted = true
+	}
 	if _, ok := r.appendEphemeralThreadItems(session.ThreadID(params.ThreadID), items); ok {
 		return &ThreadInjectItemsResponse{}, nil
 	}
-	result, err := r.services.ThreadRouter.dispatch(request)
+	forwarded := request
+	if admitted {
+		// The router rebuilds the items from the wire payloads, which would drop
+		// the transcripts captured beside them, so hand it the admitted items.
+		copied := *request
+		copied.InternalParams = &ThreadInjectItemsParams{ThreadID: params.ThreadID, SessionItems: items}
+		forwarded = &copied
+	}
+	result, err := r.services.ThreadRouter.dispatch(forwarded)
 	if err != nil {
 		return nil, err
 	}

@@ -48,11 +48,20 @@ func (s *guardianReviewHistoryState) append(items []session.Item) {
 		if _, ok := s.seen[key]; ok {
 			continue
 		}
+		userKind := guardianReviewHistoryUserKind(item)
+		if projected, hasSlots, fits := session.ProjectItemForGuardianAudio(item, maxGuardianReviewBytesPerKind, guardianReviewItemBytes); hasSlots {
+			// Rust #66512 projects inline recordings before measuring, so the
+			// speech evidence and nearby text survive the recording's own bytes.
+			// An item that still does not fit is skipped entirely.
+			if !fits {
+				continue
+			}
+			item = projected
+		}
 		encoded, err := json.Marshal(item)
 		if err != nil {
 			continue
 		}
-		userKind := guardianReviewHistoryUserKind(item)
 		if len(encoded) > maxGuardianReviewBytesPerKind {
 			if !userKind {
 				continue
@@ -63,6 +72,17 @@ func (s *guardianReviewHistoryState) append(items []session.Item) {
 		s.items = append(s.items, cloneRuntimeSessionItem(item))
 		s.evictKind(userKind, len(encoded))
 	}
+}
+
+// guardianReviewItemBytes charges one retained item the way the per-kind byte
+// budget does. A marshal failure is charged above the budget so an unmeasurable
+// projection never counts as fitting.
+func guardianReviewItemBytes(item session.Item) int {
+	encoded, err := json.Marshal(item)
+	if err != nil {
+		return maxGuardianReviewBytesPerKind + 1
+	}
+	return len(encoded)
 }
 
 func (s *guardianReviewHistoryState) evictKind(userKind bool, appendedBytes int) {

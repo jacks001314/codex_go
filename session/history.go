@@ -127,6 +127,15 @@ func mergeHistoryHarnessMetadata(item *Item, fields map[string]any) {
 	for key, value := range fields {
 		metadata[key] = value
 	}
+	writeHistoryHarnessMetadata(item, metadata)
+}
+
+// writeHistoryHarnessMetadata replaces the whole harness sidecar so a caller can
+// drop keys whose positional alignment no longer holds.
+func writeHistoryHarnessMetadata(item *Item, metadata map[string]any) {
+	if item == nil {
+		return
+	}
 	encoded, err := json.Marshal(metadata)
 	if err != nil {
 		return

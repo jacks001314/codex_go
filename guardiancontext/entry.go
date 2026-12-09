@@ -77,6 +77,14 @@ func UserAudioTranscriptKind(turnID string) ConversationTranscriptEntryKind {
 	return ConversationTranscriptEntryKind{Kind: ConversationTranscriptUserAudio, Tool: userAudioTranscriptRole(turnID)}
 }
 
+// UnavailableUserAudioTranscriptKind labels a user-turn recording the host could
+// not transcribe. It keeps the user-audio role so the evidence gap stays
+// distinct from the typed message (Rust #66512
+// `AudioTranscript::UnavailableUserInput`).
+func UnavailableUserAudioTranscriptKind(turnID string) ConversationTranscriptEntryKind {
+	return ConversationTranscriptEntryKind{Kind: ConversationTranscriptUserAudio, Tool: unavailableUserAudioTranscriptRole(turnID)}
+}
+
 // ToolAudioTranscriptKind returns the entry kind for speech transcribed from
 // audio a tool call returned; the label names the originating call (Rust
 // ConversationTranscriptEntryKind::ToolAudioTranscript).
