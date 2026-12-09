@@ -2813,13 +2813,22 @@ func (r *RuntimeRouter) buildOtelProvider(codexHome string, options *RuntimeRout
 	// Publish the application policy before the export clients are built: an
 	// unpublished handle would fail every export closed.
 	networkPolicy, _ := r.refreshApplicationNetworkPolicy()
-	return otelinit.BuildProvider(otelinit.Options{
-		Config:                  config.NewConfigFromRead(read),
+	return otelinit.BuildProvider(appServerOtelInitOptions(config.NewConfigFromRead(read), codexHome, defaultAnalyticsEnabled, networkPolicy))
+}
+
+// appServerOtelInitOptions assembles the app-server's otel_init inputs. The
+// gateway OAuth store and the OTel headers helper both resolve under the
+// server's own CODEX_HOME, so the router's home is forwarded instead of letting
+// them fall back to the process environment (Rust #66513).
+func appServerOtelInitOptions(cfg *config.Config, codexHome string, defaultAnalyticsEnabled bool, networkPolicy network.NetworkPolicy) otelinit.Options {
+	return otelinit.Options{
+		Config:                  cfg,
 		ServiceName:             otelAppServerServiceName,
 		ServiceVersion:          appServerVersion(),
 		DefaultAnalyticsEnabled: defaultAnalyticsEnabled,
 		NetworkPolicy:           networkPolicy,
-	})
+		CodexHome:               codexHome,
+	}
 }
 
 // installOtelProvider publishes a provider's pipelines: the task metrics
