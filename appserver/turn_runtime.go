@@ -593,6 +593,20 @@ func currentTimeReminderExplicitlyConfigured(cfg *config.Config) bool {
 // config resolution (apply_persistent_defaults), which enables the
 // current_time_reminder feature and sets sleep_tool=true for the turn. Go
 // leaves the effective config untouched, so the default is synthesized here.
+// currentTimeToolExposure mirrors Rust #66580: with `defer_current_time_tool`
+// enabled, a clock tool that Code Mode can discover is exposed through
+// ALL_TOOLS instead of the model's initial tool list. The clock name is plain,
+// so `code_mode.excluded_tool_namespaces` cannot exclude it.
+func currentTimeToolExposure(cfg *config.Config, toolMode string) tool.Exposure {
+	if cfg == nil || !features.Enabled(cfg.FeatureSettings(), "defer_current_time_tool") {
+		return ""
+	}
+	if toolMode != model.ToolModeCodeMode && toolMode != model.ToolModeCodeModeOnly {
+		return ""
+	}
+	return tool.ExposureDiscoverable
+}
+
 func decideClockToolEnablement(cfg *config.Config, params *turn.TurnStartParams, modelHasClock bool) (enableCurrentTimeTool bool, enableSleepTool bool) {
 	if cfg == nil {
 		return false, false
@@ -14413,7 +14427,9 @@ func (r *RuntimeRouter) maybePromptAndInstallSkillMCPDependencies(ctx context.Co
 		Skills: skills,
 	})
 	selectedRuntimeSkills := runtimeSkillMetadataFromSelectedEntries(entries, selected)
-	if len(selectedRuntimeSkills) == 0 {
+	if len(selectedRuntimeSkills) == 0 || !runtimeSkillsHaveMCPDependencies(selectedRuntimeSkills) {
+		// Rust #66550: a mentioned skill without MCP dependencies must not
+		// trigger a lookup of the session's MCP servers.
 		return
 	}
 	missing := mcp.CollectMissingRuntimeDependencies(selectedRuntimeSkills, r.runtimeMCPServerConfigsForSkills(cfg))
@@ -14464,6 +14480,19 @@ func (r *RuntimeRouter) maybePromptAndInstallSkillMCPDependencies(ctx context.Co
 	}
 }
 
+// runtimeSkillsHaveMCPDependencies reports whether any selected skill declares an
+// MCP dependency, using the same case-insensitive match as missing dependency
+// collection (Rust #66550's `mcp_dependencies`).
+func runtimeSkillsHaveMCPDependencies(skills []mcp.RuntimeSkillMetadata) bool {
+	for _, skill := range skills {
+		for _, dependency := range skill.Dependencies {
+			if strings.EqualFold(dependency.Type, "mcp") {
+				return true
+			}
+		}
+	}
+	return false
+}
 func runtimeSkillMetadataFromSelectedEntries(entries []SkillsListEntry, selected []promptctx.InstructionsSkillMetadata) []mcp.RuntimeSkillMetadata {
 	selectedPaths := make(map[string]bool, len(selected))
 	for _, skill := range selected {
