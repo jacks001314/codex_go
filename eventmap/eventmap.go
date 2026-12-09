@@ -254,8 +254,10 @@ var contextualUserMarkedFragments = [][2]string{
 	{"<recommended_plugins>", "</recommended_plugins>"},
 }
 
-// contextualUserWarningPrefixes are the legacy warning bodies Rust still
-// recognizes as injected context.
+// contextualUserWarningPrefixes are two of the three legacy warning bodies Rust
+// still recognizes as injected context. Rust #66635 folded the three separate
+// legacy fragment types into one `is_legacy_warning` matcher without changing
+// the rules: older rollouts stored these harness warnings as user messages.
 var contextualUserWarningPrefixes = []string{
 	"Warning: The maximum number of unified exec processes you can keep open is",
 	"Warning: Your account was flagged for potentially high-risk cyber activity",
