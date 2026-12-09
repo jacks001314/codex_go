@@ -128,6 +128,36 @@ func TestResolveCommandUsesRequestedShell(t *testing.T) {
 	}
 }
 
+// TestResolveCommandReusesMatchingSessionShellLikeRust covers Rust #66442:
+// requesting the session's shell type keeps its selected executable.
+func TestResolveCommandReusesMatchingSessionShellLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		requested string
+		shellType ShellType
+		selected  string
+	}{
+		{requested: "powershell", shellType: ShellPowerShell, selected: "selected/pwsh.exe"},
+		{requested: "/bin/bash", shellType: ShellBash, selected: "selected/bash"},
+		{requested: "zsh", shellType: ShellZsh, selected: "selected/zsh"},
+		{requested: "sh", shellType: ShellBash, selected: "selected/bash"},
+		{requested: "cmd.exe", shellType: ShellCmd, selected: "selected/cmd.exe"},
+	} {
+		t.Run(tc.requested, func(t *testing.T) {
+			sessionShell := &Shell{Type: tc.shellType, Path: tc.selected}
+			resolved, err := ResolveCommand(&ExecCommandArgs{Cmd: "pwd", Shell: tc.requested}, sessionShell, true)
+			if err != nil {
+				t.Fatalf("ResolveCommand() error = %v", err)
+			}
+			if resolved.Shell.Shell != sessionShell {
+				t.Fatalf("shell = %#v, want the session shell %#v", resolved.Shell.Shell, sessionShell)
+			}
+			if got := resolved.Command[0]; got != tc.selected {
+				t.Fatalf("executable = %q, want %q", got, tc.selected)
+			}
+		})
+	}
+}
+
 func TestResolveCommandMatchesRustUnifiedExecExplicitShells(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -155,7 +185,7 @@ func TestResolveCommandMatchesRustUnifiedExecExplicitShells(t *testing.T) {
 			resolved, err := ResolveCommand(&ExecCommandArgs{
 				Cmd:   "echo hello",
 				Shell: tc.shell,
-			}, &Shell{Type: ShellBash, Path: "/bin/bash"}, true)
+			}, &Shell{Type: ShellUnknown, Path: "session-shell"}, true)
 			if err != nil {
 				t.Fatalf("ResolveCommand returned error: %v", err)
 			}

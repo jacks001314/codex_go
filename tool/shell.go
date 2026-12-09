@@ -695,7 +695,12 @@ func ResolveCommandWithOptions(args *ExecCommandArgs, sessionShell *Shell, opts 
 	if strings.TrimSpace(args.Shell) != "" {
 		// A model-provided shell path only selects the shell type; the local
 		// executable is resolved through normal discovery (Rust #39607).
-		if shellType := DetectShellType(args.Shell); shellType != ShellUnknown {
+		shellType := DetectShellType(args.Shell)
+		if shellType != ShellUnknown && sessionShell != nil && sessionShell.Type == shellType {
+			// Rust #66442: an explicit request for the active shell type keeps
+			// the session's selected executable instead of re-resolving it.
+			shell = sessionShell
+		} else if shellType != ShellUnknown {
 			shell = ResolveShellByType(shellType)
 		} else {
 			shell = nil
