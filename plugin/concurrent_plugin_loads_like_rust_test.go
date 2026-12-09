@@ -8,12 +8,20 @@ import (
 	"time"
 )
 
-// Mirrors Rust #57819: plugin loads overlap up to eight at a time and results
-// keep configured order.
-func TestConcurrentPluginLoadsBoundAndOrderLikeRust(t *testing.T) {
-	const count = maxConcurrentPluginLoads + 4
+// Mirrors Rust #66483: every configured plugin load starts before any result is
+// consumed, and results keep configured order.
+func TestConcurrentPluginLoadsUnboundedAndOrderLikeRust(t *testing.T) {
+	const count = 10
 	var active atomic.Int64
 	var maxActive atomic.Int64
+	entered := make(chan struct{}, count)
+	release := make(chan struct{})
+	go func() {
+		for index := 0; index < count; index++ {
+			<-entered
+		}
+		close(release)
+	}()
 	results := loadPluginsConcurrently(count, func(index int) int {
 		current := active.Add(1)
 		for {
@@ -22,7 +30,11 @@ func TestConcurrentPluginLoadsBoundAndOrderLikeRust(t *testing.T) {
 				break
 			}
 		}
-		time.Sleep(5 * time.Millisecond)
+		entered <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
 		active.Add(-1)
 		return index * 10
 	})
@@ -34,11 +46,8 @@ func TestConcurrentPluginLoadsBoundAndOrderLikeRust(t *testing.T) {
 			t.Fatalf("result[%d] = %d, want %d (order must be preserved)", index, result, index*10)
 		}
 	}
-	if got := maxActive.Load(); got > maxConcurrentPluginLoads {
-		t.Fatalf("max concurrent loads = %d, want <= %d", got, maxConcurrentPluginLoads)
-	}
-	if maxActive.Load() < 2 {
-		t.Fatalf("loads did not overlap (max = %d)", maxActive.Load())
+	if got := maxActive.Load(); got != count {
+		t.Fatalf("max concurrent loads = %d, want all %d", got, count)
 	}
 }
 

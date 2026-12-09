@@ -2,25 +2,17 @@ package plugin
 
 import "sync"
 
-// maxConcurrentPluginLoads mirrors Rust core-plugins/src/loader.rs
-// MAX_CONCURRENT_PLUGIN_LOADS (#57819): independent plugin filesystem/skill
-// loads overlap, but at most eight at a time.
-const maxConcurrentPluginLoads = 8
-
-// loadPluginsConcurrently runs load for indexes [0, count) with at most
-// maxConcurrentPluginLoads in flight and returns the results in index order.
-// Rust consumes its buffered stream in configured-name order because that order
-// decides duplicate MCP precedence and startup hook warning order; keeping the
-// results indexed preserves the same guarantee here.
+// loadPluginsConcurrently runs every load for indexes [0, count) concurrently
+// and returns the results in index order. Rust #66483 removed the eight-plugin
+// buffer so a slow earlier plugin cannot delay independent later loads; the
+// configured-name order still decides duplicate MCP precedence and startup hook
+// warning order, which keeping the results indexed preserves.
 func loadPluginsConcurrently[T any](count int, load func(index int) T) []T {
 	results := make([]T, count)
 	if count <= 0 {
 		return results
 	}
-	workers := maxConcurrentPluginLoads
-	if count < workers {
-		workers = count
-	}
+	workers := count
 	var next atomicIndex
 	var wg sync.WaitGroup
 	wg.Add(workers)
