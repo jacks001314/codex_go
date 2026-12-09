@@ -16,6 +16,11 @@ const (
 	persistedCommandOutputMaxBytes         = 64 * 1024
 	persistedCommandOutputTruncationMarker = "\n... command output truncated for persistence ...\n"
 	persistedMCPResultMaxBytes             = 64 * 1024
+	// Rust #66519: large arguments and error messages can inflate a paginated
+	// completion record even when the result is bounded.
+	persistedMCPArgumentsMaxBytes     = 256 * 1024
+	persistedMCPErrorMaxBytes         = 64 * 1024
+	persistedMCPErrorTruncationMarker = "\n... MCP error truncated for persistence ...\n"
 )
 
 // applyPersistedItemTruncation rewrites the persisted form of a paginated turn
@@ -46,11 +51,18 @@ func applyPersistedItemTruncation(raw json.RawMessage) json.RawMessage {
 			changed = true
 		}
 	case "McpToolCall":
+		if truncatePersistedMCPArguments(item) {
+			changed = true
+		}
 		if result, ok := item["result"]; ok && result != nil {
 			if truncated, ok := truncateMCPResultValue(result, persistedMCPResultMaxBytes); ok {
 				item["result"] = truncated
 				changed = true
 			}
+		}
+		if bounded, ok := truncatePersistedMCPError(item); ok {
+			item["error"] = bounded
+			changed = true
 		}
 	}
 	if !changed {
@@ -171,4 +183,68 @@ func mcpResultIsError(result map[string]any) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// truncatePersistedMCPArguments mirrors Rust #66519: arguments whose encoded
+// size exceeds 256 KiB are stored as JSON null. Dropping them also removes the
+// Codex Apps widget origin when the discarded arguments requested a nonblank
+// `link_id` that differs from the resolved account, so replay cannot restore the
+// widget under the wrong account.
+func truncatePersistedMCPArguments(item map[string]any) bool {
+	arguments, present := item["arguments"]
+	if !present || arguments == nil {
+		return false
+	}
+	encoded, err := json.Marshal(arguments)
+	if err != nil || len(encoded) <= persistedMCPArgumentsMaxBytes {
+		return false
+	}
+	if mcpCallHasAmbiguousAccount(item, arguments) {
+		for _, key := range []string{"mcpAppResourceUri", "mcpAppUi", "mcp_app_resource_uri", "mcp_app_ui"} {
+			delete(item, key)
+		}
+	}
+	item["arguments"] = nil
+	return true
+}
+
+func mcpCallHasAmbiguousAccount(item map[string]any, arguments any) bool {
+	if server := strings.TrimSpace(anyString(item, "server")); server != "codex_apps" {
+		return false
+	}
+	requested := strings.TrimSpace(anyString(mapFromAny(arguments), "link_id"))
+	if requested == "" {
+		return false
+	}
+	resolved := strings.TrimSpace(firstStringField(item, "linkId", "link_id"))
+	return requested != resolved
+}
+
+// truncatePersistedMCPError mirrors Rust #66519: an error message over 64 KiB is
+// truncated in the middle with an explicit marker, including calls without a
+// result.
+func truncatePersistedMCPError(item map[string]any) (any, bool) {
+	errorValue := mapFromAny(item["error"])
+	if errorValue == nil {
+		return nil, false
+	}
+	message, ok := errorValue["message"].(string)
+	if !ok || len(message) <= persistedMCPErrorMaxBytes {
+		return nil, false
+	}
+	bounded := map[string]any{"message": utils.TruncateMiddleWithMarker(
+		message,
+		persistedMCPErrorMaxBytes,
+		persistedMCPErrorTruncationMarker,
+	)}
+	return bounded, true
+}
+
+func firstStringField(values map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if value, ok := values[key].(string); ok && strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
 }
