@@ -5,6 +5,7 @@ package win
 import (
 	"bytes"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -181,7 +182,7 @@ func TestEnsureRuntimeTreeRepairsHeldRuntimeFileAndPreservesDenies(t *testing.T)
 
 	writeOrACL := uint32(windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | windows.DELETE | windows.WRITE_DAC)
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := ensureRuntimeTreeReadable(root, sid); err != nil {
+		if _, _, err := ensureRuntimeTreeReadable(root, sid); err != nil {
 			t.Fatalf("ensureRuntimeTreeReadable(attempt %d) error = %v", attempt, err)
 		}
 		for _, path := range []string{deniedDirectory, deniedChild} {
@@ -209,6 +210,46 @@ func TestEnsureRuntimeTreeRepairsHeldRuntimeFileAndPreservesDenies(t *testing.T)
 			assertMaskAllows(t, path, sid, readExecute, true, true)
 			assertMaskAllows(t, path, sid, writeOrACL, false, false)
 		}
+	}
+}
+
+// TestEnsureRuntimeTreeReadableReportsCountsLikeRust covers Rust #66462: the
+// repair reports how many paths it checked and how many needed an ACL rewrite, so
+// a slow success distinguishes an already-correct tree from one it repaired. A
+// directory junction alias stays ineligible and reports no work.
+func TestEnsureRuntimeTreeReadableReportsCountsLikeRust(t *testing.T) {
+	session := t.TempDir()
+	runtimeDir := filepath.Join(session, "runtimes")
+	if err := os.Mkdir(runtimeDir, 0o700); err != nil {
+		t.Fatalf("Mkdir(%s) error = %v", runtimeDir, err)
+	}
+	alias := filepath.Join(session, "alias")
+	cmd := exec.Command("cmd", "/c", "mklink", "/J", alias, runtimeDir)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("mklink /J failed: %v (%s)", err, output)
+	}
+	const sid = "S-1-5-21-10-20-30-40"
+
+	for _, tc := range []struct {
+		name     string
+		root     string
+		checked  int
+		repaired int
+	}{
+		{name: "first repair", root: runtimeDir, checked: 1, repaired: 1},
+		{name: "junction alias", root: alias, checked: 0, repaired: 0},
+		{name: "idempotent rerun", root: runtimeDir, checked: 1, repaired: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checked, repaired, err := ensureRuntimeTreeReadable(tc.root, sid)
+			if err != nil {
+				t.Fatalf("ensureRuntimeTreeReadable(%s) error = %v", tc.root, err)
+			}
+			if checked != tc.checked || repaired != tc.repaired {
+				t.Fatalf("ensureRuntimeTreeReadable(%s) = (%d, %d), want (%d, %d)",
+					tc.root, checked, repaired, tc.checked, tc.repaired)
+			}
+		})
 	}
 }
 

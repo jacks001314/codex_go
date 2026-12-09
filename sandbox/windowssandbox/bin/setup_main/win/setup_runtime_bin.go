@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"codex_go/sandbox/windowssandbox"
 )
@@ -51,20 +52,35 @@ func EnsureCodexAppRuntimePathsReadable(sandboxGroupSID string, refreshErrors *[
 	}
 	if strings.TrimSpace(localAppData) != "" {
 		runtimeRoot := filepath.Join(localAppData, "OpenAI", "Codex", "runtimes")
-		if err := ensureRuntimeTreeReadable(runtimeRoot, sandboxGroupSID); err != nil {
+		// Rust #66462: a slow success reports how many paths were checked and how
+		// many needed a repair, which tells an already-correct tree apart from one
+		// whose ACLs were rewritten.
+		started := time.Now()
+		checked, repaired, err := ensureRuntimeTreeReadable(runtimeRoot, sandboxGroupSID)
+		elapsedMS := time.Since(started).Milliseconds()
+		if err != nil {
 			message := fmt.Sprintf("runtime read/execute validation failed: %v", err)
 			appendRefreshError(refreshErrors, message)
 			logLine(log, message)
+		} else if elapsedMS >= slowRuntimeACLCheckMS {
+			logLine(log, fmt.Sprintf("runtime_acl elapsed_ms=%d checked=%d repaired=%d", elapsedMS, checked, repaired))
 		}
 	}
 	return nil
 }
 
-func ensureRuntimeTreeReadable(root string, sandboxGroupSID string) error {
+// slowRuntimeACLCheckMS mirrors Rust's 500 ms threshold for reporting a
+// successful runtime ACL validation.
+const slowRuntimeACLCheckMS = 500
+
+// ensureRuntimeTreeReadable repairs the runtime tree and reports how many paths
+// it visited and how many needed a repair (Rust `ensure_runtime_tree_readable`).
+func ensureRuntimeTreeReadable(root string, sandboxGroupSID string) (int, int, error) {
 	if !runtimeDirEligible(root) {
-		return nil
+		return 0, 0, nil
 	}
-	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+	checked, repaired := 0, 0
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			if os.IsNotExist(walkErr) {
 				return nil
@@ -88,6 +104,9 @@ func ensureRuntimeTreeReadable(root string, sandboxGroupSID string) error {
 		if info.IsDir() {
 			inheritance = RuntimeInheritance
 		}
+		// A readable parent does not prove that existing runtime children inherited
+		// its ACL, so every visited path is checked.
+		checked++
 		req := windowssandbox.ACLRequest{Path: path, SID: sandboxGroupSID, Mask: RuntimeReadExecuteMask}
 		changed, err := windowssandbox.GrantReadExecuteACEs(req, inheritance)
 		if err != nil {
@@ -102,6 +121,7 @@ func ensureRuntimeTreeReadable(root string, sandboxGroupSID string) error {
 		if !changed {
 			return nil
 		}
+		repaired++
 		allowed, err := windowssandbox.PathMaskAllows(req, true)
 		if err != nil {
 			if os.IsNotExist(err) {
@@ -114,6 +134,10 @@ func ensureRuntimeTreeReadable(root string, sandboxGroupSID string) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return checked, repaired, err
+	}
+	return checked, repaired, nil
 }
 
 // runtimePaths mirrors Rust runtime_paths: the Codex app root under
