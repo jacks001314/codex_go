@@ -11,9 +11,9 @@ import (
 	"codex_go/turn"
 )
 
-// Rust #65236: an unset approvals reviewer defaults to auto_review for sessions
-// using the OpenAI provider with guardian_approval enabled, workspace-write
-// permissions, and an on-request or granular approval policy.
+// Rust #66480: an unset approvals reviewer defaults to manual review even for
+// otherwise auto-review-eligible sessions. Auto review requires an explicit
+// selection or a managed requirement.
 func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 	eligible := func() *config.Config {
 		return &config.Config{Values: map[string]any{
@@ -29,18 +29,18 @@ func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 		want   string
 	}{
 		{
-			name: "eligible session defaults to auto_review",
+			name: "eligible session still defaults to manual review",
 			cfg:  eligible(),
-			want: string(config.ApprovalsReviewerAutoReview),
+			want: string(config.ApprovalsReviewerUser),
 		},
 		{
-			name: "granular approval policy is eligible",
+			name: "granular approval policy still defaults to manual review",
 			cfg: func() *config.Config {
 				cfg := eligible()
 				cfg.Values["approval_policy"] = "granular"
 				return cfg
 			}(),
-			want: string(config.ApprovalsReviewerAutoReview),
+			want: string(config.ApprovalsReviewerUser),
 		},
 		{
 			name: "explicit manual reviewer wins",
@@ -130,7 +130,7 @@ func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 			want: string(config.ApprovalsReviewerUser),
 		},
 		{
-			name: "managed allow-list accepts the eligible default",
+			name: "explicit manual reviewer is preserved",
 			cfg: func() *config.Config {
 				cfg := eligible()
 				cfg.Values["approvals_reviewer"] = string(config.ApprovalsReviewerUser)
@@ -142,6 +142,14 @@ func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 				}
 				return cfg
 			}(),
+			want: string(config.ApprovalsReviewerUser),
+		},
+		{
+			name: "explicit auto review override wins",
+			cfg:  eligible(),
+			params: &turn.TurnStartParams{
+				ApprovalsReviewer: stringPtr(string(config.ApprovalsReviewerAutoReview)),
+			},
 			want: string(config.ApprovalsReviewerAutoReview),
 		},
 		{
@@ -168,8 +176,9 @@ func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 	}
 }
 
-// TestThreadStartDefaultsApprovalsReviewerLikeRust covers Rust's thread-start
-// behavior: the served default is auto_review and a manual override still wins.
+// TestThreadStartDefaultsApprovalsReviewerLikeRust covers Rust #66480's
+// thread-start behavior: the served default is manual review and an explicit
+// auto-review override still wins.
 func TestThreadStartDefaultsApprovalsReviewerLikeRust(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(config.ConfigPath(home), []byte(""), 0o600); err != nil {
@@ -196,22 +205,22 @@ func TestThreadStartDefaultsApprovalsReviewerLikeRust(t *testing.T) {
 		t.Fatalf("thread start error = %+v", start.Error)
 	}
 	defaulted := start.Result.(*ThreadStartResponse)
-	if defaulted.ApprovalsReviewer == nil || *defaulted.ApprovalsReviewer != string(config.ApprovalsReviewerAutoReview) {
+	if defaulted.ApprovalsReviewer == nil || *defaulted.ApprovalsReviewer != string(config.ApprovalsReviewerUser) {
 		t.Fatalf("default approvals reviewer = %v", defaulted.ApprovalsReviewer)
 	}
 
-	manual := string(config.ApprovalsReviewerUser)
+	autoReview := string(config.ApprovalsReviewerAutoReview)
 	overridden := router.Handle(requestWithParams(t, IntID(2), MethodThreadStart, ThreadStartParams{
 		CWD:               home,
 		Config:            sessionConfig,
 		Permissions:       &workspace,
-		ApprovalsReviewer: &manual,
+		ApprovalsReviewer: &autoReview,
 	}))
 	if overridden.Error != nil {
 		t.Fatalf("thread start error = %+v", overridden.Error)
 	}
 	response := overridden.Result.(*ThreadStartResponse)
-	if response.ApprovalsReviewer == nil || *response.ApprovalsReviewer != manual {
-		t.Fatalf("manual approvals reviewer = %v", response.ApprovalsReviewer)
+	if response.ApprovalsReviewer == nil || *response.ApprovalsReviewer != autoReview {
+		t.Fatalf("auto-review approvals reviewer = %v", response.ApprovalsReviewer)
 	}
 }

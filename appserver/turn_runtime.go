@@ -10978,32 +10978,11 @@ func turnApprovalsReviewerForTurn(cfg *config.Config, params *turn.TurnStartPara
 	return reviewer
 }
 
-// turnDefaultApprovalsReviewer mirrors Rust #65236's reviewer default.
+// turnDefaultApprovalsReviewer mirrors Rust #66480: an unset reviewer routes
+// approvals to the user by default. Auto review only applies when the caller or
+// config selects it explicitly, or when managed requirements require it.
 func turnDefaultApprovalsReviewer(cfg *config.Config, params *turn.TurnStartParams) string {
-	if autoReviewDefaultEligible(cfg, params) {
-		return string(config.ApprovalsReviewerAutoReview)
-	}
 	return string(config.ApprovalsReviewerUser)
-}
-
-// autoReviewDefaultEligible reports Rust #65236's eligibility rule: the OpenAI
-// model provider with guardian_approval enabled, effective workspace-write
-// permissions, and an approval policy that routes to Guardian.
-func autoReviewDefaultEligible(cfg *config.Config, params *turn.TurnStartParams) bool {
-	if cfg == nil {
-		return false
-	}
-	providerID := firstNonEmpty(stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
-	if !strings.EqualFold(providerID, model.OpenAIProviderID) {
-		return false
-	}
-	if !features.Enabled(cfg.FeatureSettings(), "guardian_approval") {
-		return false
-	}
-	if !approvalPolicyRoutesToGuardian(turnApprovalPolicyForTurn(cfg, params)) {
-		return false
-	}
-	return turnPermissionsAreWorkspaceWrite(cfg, params)
 }
 
 // turnPermissionsAreWorkspaceWrite reports whether the turn's effective
