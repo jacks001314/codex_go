@@ -42,6 +42,8 @@ type ThreadTurnMetadataRecord struct {
 	SteerInlineImage *ThreadTurnMetadataSteerInlineImage
 	// Attachment is set on an `attachment` record.
 	Attachment *ThreadTurnMetadataAttachment
+	// GeneratedImage is set on a `generatedImage` record.
+	GeneratedImage *ThreadTurnMetadataGeneratedImage
 }
 
 // ThreadTurnMetadataSteer records one steering input together with its original
@@ -69,6 +71,23 @@ type ThreadTurnMetadataAttachment struct {
 	Path string
 }
 
+// ThreadTurnMetadataGeneratedImage records one image generation's status and
+// lookup details. The record deliberately carries neither the inline pixels nor
+// the revised prompt text, keeping only whether that prompt asks for a panorama
+// (Rust #66631).
+type ThreadTurnMetadataGeneratedImage struct {
+	Status string
+	// FileID is set for a file-backed image and nil for an inline one.
+	FileID *string
+	// SavedPath is the path the image was written to, when one was saved.
+	SavedPath *string
+	// HasPanoramaPrompt is nil when the item recorded no revised prompt.
+	HasPanoramaPrompt *bool
+	// Failure is the item's structured generation failure, if any.
+	Failure               any
+	TransparentBackground *bool
+}
+
 // ThreadTurnMetadataWebSearchRecordType is the wire tag of a web-search record.
 const ThreadTurnMetadataWebSearchRecordType = "webSearch"
 
@@ -78,6 +97,7 @@ const (
 	ThreadTurnMetadataSteerRecordType            = "steer"
 	ThreadTurnMetadataSteerInlineImageRecordType = "steerInlineImage"
 	ThreadTurnMetadataAttachmentRecordType       = "attachment"
+	ThreadTurnMetadataGeneratedImageRecordType   = "generatedImage"
 )
 
 // threadTurnMetadataWebSearchFields is the flattened wire body of a web-search
@@ -139,6 +159,18 @@ type threadTurnMetadataAttachmentFields struct {
 	Path string `json:"path"`
 }
 
+// threadTurnMetadataGeneratedImageFields is the wire body of a generated-image
+// record. Every member serializes, so an absent detail is an explicit null.
+type threadTurnMetadataGeneratedImageFields struct {
+	Type                  string  `json:"type"`
+	Status                string  `json:"status"`
+	FileID                *string `json:"fileId"`
+	SavedPath             *string `json:"savedPath"`
+	HasPanoramaPrompt     *bool   `json:"hasPanoramaPrompt"`
+	Failure               any     `json:"failure"`
+	TransparentBackground *bool   `json:"transparentBackground"`
+}
+
 // threadTurnMetadataTypeOnly is the wire body of an unrecognized tag: Rust's
 // serde emits nothing else before failing, so only the tag survives.
 type threadTurnMetadataTypeOnly struct {
@@ -172,6 +204,19 @@ func (r ThreadTurnMetadataRecord) MarshalJSON() ([]byte, error) {
 			return json.Marshal(threadTurnMetadataTypeOnly{Type: r.Type})
 		}
 		return json.Marshal(threadTurnMetadataAttachmentFields{Type: r.Type, Path: r.Attachment.Path})
+	case ThreadTurnMetadataGeneratedImageRecordType:
+		if r.GeneratedImage == nil {
+			return json.Marshal(threadTurnMetadataTypeOnly{Type: r.Type})
+		}
+		return json.Marshal(threadTurnMetadataGeneratedImageFields{
+			Type:                  r.Type,
+			Status:                r.GeneratedImage.Status,
+			FileID:                r.GeneratedImage.FileID,
+			SavedPath:             r.GeneratedImage.SavedPath,
+			HasPanoramaPrompt:     r.GeneratedImage.HasPanoramaPrompt,
+			Failure:               r.GeneratedImage.Failure,
+			TransparentBackground: r.GeneratedImage.TransparentBackground,
+		})
 	default:
 		return json.Marshal(threadTurnMetadataRecordWire{
 			Type:                              r.Type,
@@ -214,6 +259,19 @@ func (r *ThreadTurnMetadataRecord) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.Attachment = &ThreadTurnMetadataAttachment{Path: fields.Path}
+	case ThreadTurnMetadataGeneratedImageRecordType:
+		var fields threadTurnMetadataGeneratedImageFields
+		if err := json.Unmarshal(data, &fields); err != nil {
+			return err
+		}
+		r.GeneratedImage = &ThreadTurnMetadataGeneratedImage{
+			Status:                fields.Status,
+			FileID:                fields.FileID,
+			SavedPath:             fields.SavedPath,
+			HasPanoramaPrompt:     fields.HasPanoramaPrompt,
+			Failure:               fields.Failure,
+			TransparentBackground: fields.TransparentBackground,
+		}
 	default:
 		var fields threadTurnMetadataWebSearchFields
 		if err := json.Unmarshal(data, &fields); err != nil {

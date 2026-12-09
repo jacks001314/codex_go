@@ -33,10 +33,11 @@ const turnMetadataCacheFormat = 4096
 
 // Projected thread item tags the extraction supports.
 const (
-	turnMetadataItemUserMessage = "userMessage"
-	turnMetadataItemWebSearch   = "webSearch"
-	turnMetadataItemReasoning   = "reasoning"
-	turnMetadataItemSleep       = "sleep"
+	turnMetadataItemUserMessage     = "userMessage"
+	turnMetadataItemWebSearch       = "webSearch"
+	turnMetadataItemImageGeneration = "imageGeneration"
+	turnMetadataItemReasoning       = "reasoning"
+	turnMetadataItemSleep           = "sleep"
 )
 
 // turnMetadataChannelCapacity bounds the committed-change queue. A full queue
@@ -461,6 +462,8 @@ func extractTurnMetadataFacts(payload []byte, inSummary bool) ([]ThreadTurnMetad
 		return collectTurnMetadataSuppliedInputs(content, clientID, inSummary)
 	case turnMetadataItemWebSearch:
 		return collectTurnMetadataWebSearch(item), true
+	case turnMetadataItemImageGeneration:
+		return []ThreadTurnMetadataRecord{collectTurnMetadataGeneratedImage(item)}, true
 	case turnMetadataItemReasoning:
 		// Only a reasoning item without any summary text is supported.
 		summary, _ := item["summary"].([]any)
@@ -548,6 +551,48 @@ func turnMetadataSteerInput(input map[string]any) map[string]any {
 	}
 	completed["text_elements"] = []any{}
 	return completed
+}
+
+// collectTurnMetadataGeneratedImage keeps one image generation's display and
+// lookup facts while leaving the inline pixels and the revised prompt text on
+// the original item (Rust #66631 `turn_metadata_extractors/images.rs`).
+func collectTurnMetadataGeneratedImage(item map[string]any) ThreadTurnMetadataRecord {
+	image := &ThreadTurnMetadataGeneratedImage{
+		Status:                turnMetadataString(item, "status"),
+		FileID:                turnMetadataStringPtr(item["fileId"]),
+		SavedPath:             turnMetadataStringPtr(item["savedPath"]),
+		Failure:               item["failure"],
+		TransparentBackground: turnMetadataBoolPtr(item["transparentBackground"]),
+	}
+	if prompt, ok := item["revisedPrompt"].(string); ok {
+		lowered := strings.ToLower(prompt)
+		panorama := strings.Contains(lowered, "360") ||
+			strings.Contains(lowered, "equirectangular") ||
+			strings.Contains(lowered, "panorama")
+		image.HasPanoramaPrompt = &panorama
+	}
+	return ThreadTurnMetadataRecord{
+		Type:           ThreadTurnMetadataGeneratedImageRecordType,
+		GeneratedImage: image,
+	}
+}
+
+// turnMetadataStringPtr keeps a stored string, or nil when the field is absent.
+func turnMetadataStringPtr(value any) *string {
+	text, ok := value.(string)
+	if !ok {
+		return nil
+	}
+	return &text
+}
+
+// turnMetadataBoolPtr keeps a stored boolean, or nil when the field is absent.
+func turnMetadataBoolPtr(value any) *bool {
+	flag, ok := value.(bool)
+	if !ok {
+		return nil
+	}
+	return &flag
 }
 
 // collectTurnMetadataWebSearch emits each query and link separately in provider
