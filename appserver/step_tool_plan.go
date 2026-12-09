@@ -154,6 +154,9 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 			}
 		}
 		options.EnableCurrentTimeTool, options.EnableSleepTool = decideClockToolEnablement(inputs.cfg, &inputs.params, modelHasClock)
+		// Rust #66580: the step model's tool mode decides whether the clock is
+		// deferred behind Code Mode's ALL_TOOLS discovery.
+		options.CurrentTimeToolExposure = currentTimeToolExposure(inputs.cfg, options.ToolMode)
 		options.ClockProvider = nil
 		if options.EnableCurrentTimeTool {
 			if reminder := inputs.cfg.CurrentTimeReminder(); reminder != nil && reminder.ClockSource == config.CurrentTimeSourceExternal {

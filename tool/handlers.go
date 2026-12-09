@@ -609,6 +609,11 @@ type CurrentTimeHandler struct {
 	provider                ClockProvider
 	threadID                string
 	nonfatalClockReadErrors bool
+	// CurrentTimeExposure overrides the clock tool's exposure for this registry
+	// (Rust #66580's `add_with_exposure`): a deferred clock stays callable from
+	// Code Mode and is discoverable through `ALL_TOOLS`, but it is not part of
+	// the model's initial tool list. Empty keeps the handler's own exposure.
+	CurrentTimeExposure Exposure
 }
 
 func NewCurrentTimeHandler(provider ClockProvider, threadID string) *CurrentTimeHandler {
@@ -667,6 +672,11 @@ type ClockSleepHandler struct {
 	provider                ClockProvider
 	threadID                string
 	nonfatalClockReadErrors bool
+	// CurrentTimeExposure overrides the clock tool's exposure for this registry
+	// (Rust #66580's `add_with_exposure`): a deferred clock stays callable from
+	// Code Mode and is discoverable through `ALL_TOOLS`, but it is not part of
+	// the model's initial tool list. Empty keeps the handler's own exposure.
+	CurrentTimeExposure Exposure
 }
 
 func NewClockSleepHandler(provider ClockProvider, threadID string) *ClockSleepHandler {
@@ -792,7 +802,12 @@ type CoreHandlerOptions struct {
 	// clock and sleep failures become model-visible notices instead of fatal
 	// tool errors.
 	NonfatalClockReadErrors bool
-	NewContextWindow        func() error
+	// CurrentTimeExposure overrides the clock tool's exposure for this registry
+	// (Rust #66580's `add_with_exposure`): a deferred clock stays callable from
+	// Code Mode and is discoverable through `ALL_TOOLS`, but it is not part of
+	// the model's initial tool list. Empty keeps the handler's own exposure.
+	CurrentTimeExposure Exposure
+	NewContextWindow    func() error
 	// NewContextCatalog and GetContextRemainingCatalog carry the acting model
 	// catalog entries for the context-management tools (Rust #56313).
 	NewContextCatalog          *CatalogToolOverride
@@ -813,6 +828,7 @@ func RegisterCoreHandlersWithOptions(registry *Registry, options *CoreHandlerOpt
 		options = &CoreHandlerOptions{}
 	}
 	handlers := []Executor{}
+	exposures := map[string]Exposure{}
 	if !options.DisableRequestUserInput {
 		handler := NewRequestUserInputHandlerWithModes(options.UserInputResponder, options.RequestUserInputAvailableModes)
 		handler.callIDResponder = options.UserInputCallIDResponder
@@ -829,7 +845,12 @@ func RegisterCoreHandlersWithOptions(registry *Registry, options *CoreHandlerOpt
 		handlers = append(handlers, &SleepHandler{})
 	}
 	if options.EnableCurrentTime {
-		handlers = append(handlers, NewCurrentTimeHandlerWithOptions(options.ClockProvider, options.ThreadID, options.NonfatalClockReadErrors))
+		handler := NewCurrentTimeHandlerWithOptions(options.ClockProvider, options.ThreadID, options.NonfatalClockReadErrors)
+		if len(options.CurrentTimeExposure) != 0 {
+			name := handler.Spec().Name
+			exposures[name.Key()] = options.CurrentTimeExposure
+		}
+		handlers = append(handlers, handler)
 	}
 	if options.EnableClockSleep {
 		handlers = append(handlers, NewClockSleepHandlerWithOptions(options.ClockProvider, options.ThreadID, options.NonfatalClockReadErrors))
@@ -838,7 +859,8 @@ func RegisterCoreHandlersWithOptions(registry *Registry, options *CoreHandlerOpt
 		handlers = append(handlers, NewContextWindowHandlerWithCatalog(options.NewContextWindow, options.NewContextCatalog))
 	}
 	for _, handler := range handlers {
-		if err := registry.Register(handler); err != nil {
+		name := handler.Spec().Name
+		if err := registry.RegisterWithExposure(handler, exposures[name.Key()]); err != nil {
 			return err
 		}
 	}

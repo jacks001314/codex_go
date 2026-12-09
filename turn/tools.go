@@ -277,6 +277,9 @@ type ToolRegistryOptions struct {
 	// tools.experimental_request_user_input.enabled is false (Rust #51908).
 	DisableRequestUserInput bool
 	EnableCurrentTimeTool   bool
+	// CurrentTimeToolExposure defers the clock tool when the host selects the
+	// `defer_current_time_tool` feature and Code Mode can discover it (Rust #66580).
+	CurrentTimeToolExposure tool.Exposure
 	EnableSleepTool         bool
 	// NonfatalClockReadErrors mirrors the feature of the same name (#46006).
 	NonfatalClockReadErrors  bool
@@ -620,6 +623,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			VerifiedAnswerRecorder:         options.VerifiedAnswerRecorder,
 			ClockProvider:                  options.ClockProvider,
 			ThreadID:                       options.ThreadID,
+			CurrentTimeExposure:            options.CurrentTimeToolExposure,
 			EnableCurrentTime:              options.EnableCurrentTimeTool,
 			EnableClockSleep:               options.EnableSleepTool,
 			DisableUpdatePlan:              options.DisableUpdatePlan,

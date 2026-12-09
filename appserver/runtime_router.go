@@ -20755,6 +20755,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.MCPCyberAccessProgram = r.mcpCyberAccessProgramProvider(threadID, strings.TrimSpace(turnID))
 	options.RequestUserInputAvailableModes = requestUserInputModes
 	options.EnableCurrentTimeTool = enableCurrentTimeTool
+	options.CurrentTimeToolExposure = currentTimeToolExposure(cfg, turnToolMode)
 	options.EnableSleepTool = enableSleepTool
 	// Rust #46006: nonfatal clock read errors turn a stalled clock provider into
 	// a model-visible notice for the clock and sleep tools.

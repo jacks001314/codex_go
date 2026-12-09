@@ -565,6 +565,22 @@ func allowedToolName(allowed map[string]struct{}, name ToolName) bool {
 }
 
 func (r *Registry) register(executor Executor, skipDuplicate bool, prepend bool) (bool, error) {
+	return r.registerWithExposure(executor, skipDuplicate, prepend, "")
+}
+
+// RegisterWithExposure registers a handler whose exposure the host overrides for
+// this registry, mirroring Rust's `ToolRegistry::add_with_exposure` (#66580). A
+// deferred tool stays callable from Code Mode and discoverable through
+// `ALL_TOOLS`, but is not part of the model's initial tool list.
+func (r *Registry) RegisterWithExposure(executor Executor, exposure Exposure) error {
+	if exposure == "" {
+		return r.Register(executor)
+	}
+	_, err := r.registerWithExposure(executor, false, false, exposure)
+	return err
+}
+
+func (r *Registry) registerWithExposure(executor Executor, skipDuplicate bool, prepend bool, exposure Exposure) (bool, error) {
 	if executor == nil {
 		return false, fmt.Errorf("%w: executor is nil", ErrToolInvalidCall)
 	}
@@ -572,6 +588,9 @@ func (r *Registry) register(executor Executor, skipDuplicate bool, prepend bool)
 	key := spec.Name.Key()
 	if key == "" {
 		return false, fmt.Errorf("%w: name is required", ErrToolInvalidCall)
+	}
+	if exposure != "" {
+		spec.Exposure = exposure
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
