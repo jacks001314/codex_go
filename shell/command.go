@@ -70,6 +70,9 @@ func GetShell(shellType ShellType) *DetectedShell {
 	}
 	switch shellType {
 	case ShellPowerShell:
+		if override := configuredPowerShellOverride(); override != nil {
+			return override
+		}
 		// Rust shell_detect::get_powershell_shell: prefer pwsh on PATH, then the
 		// pwsh installer location, then legacy powershell and its system path.
 		if path := firstExecutable("pwsh"); path != "" {
