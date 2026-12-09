@@ -129,7 +129,7 @@ type OtelExporter struct {
 
 func (e OtelExporter) MarshalJSON() ([]byte, error) {
 	switch e.Kind {
-	case "none", "statsig":
+	case "none", "statsig", "gateway":
 		return json.Marshal(e.Kind)
 	case "otlp-http":
 		return json.Marshal(map[string]any{"otlp-http": e.otlpBody(true)})
@@ -374,7 +374,7 @@ func otelExporterFromAny(raw any) (OtelExporter, error) {
 	switch typed := raw.(type) {
 	case string:
 		kind := strings.TrimSpace(typed)
-		if kind != OtelExporterKindNone && kind != OtelExporterKindStatsig {
+		if kind != OtelExporterKindNone && kind != OtelExporterKindStatsig && kind != OtelExporterKindGateway {
 			return OtelExporter{}, fmt.Errorf("unknown exporter variant %q", typed)
 		}
 		return OtelExporter{Kind: kind}, nil
@@ -457,7 +457,7 @@ func (e *OtelExporter) ToConfigValue() any {
 	if e == nil {
 		return nil
 	}
-	if e.Kind == OtelExporterKindNone || e.Kind == OtelExporterKindStatsig {
+	if e.Kind == OtelExporterKindNone || e.Kind == OtelExporterKindStatsig || e.Kind == OtelExporterKindGateway {
 		return e.Kind
 	}
 	body := map[string]any{"endpoint": e.Endpoint}

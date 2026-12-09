@@ -27,7 +27,10 @@ const DefaultOtelEnvironment = "dev"
 // Otel exporter kind tags, mirroring codex_config::types::OtelExporterKind's
 // kebab-case serde representation.
 const (
-	OtelExporterKindNone     = "none"
+	OtelExporterKindNone = "none"
+	// OtelExporterKindGateway sends the signal over binary OTLP/HTTP to the
+	// managed inference gateway using its saved OAuth login (Rust #66513).
+	OtelExporterKindGateway  = "gateway"
 	OtelExporterKindStatsig  = "statsig"
 	OtelExporterKindOtlpHTTP = "otlp-http"
 	OtelExporterKindOtlpGRPC = "otlp-grpc"
@@ -250,7 +253,8 @@ func ValidateOtelConfigValues(values map[string]any) error {
 // payloads may go to an explicit OTLP log exporter.
 func (c OtelConfig) GuardianAssessmentLoggingEnabled() bool {
 	return c.LogGuardianAssessments &&
-		(c.Exporter.Kind == OtelExporterKindOtlpHTTP || c.Exporter.Kind == OtelExporterKindOtlpGRPC)
+		(c.Exporter.Kind == OtelExporterKindOtlpHTTP || c.Exporter.Kind == OtelExporterKindOtlpGRPC ||
+			c.Exporter.Kind == OtelExporterKindGateway)
 }
 
 // AgentResponseLoggingEnabled reports whether final main-agent and
@@ -258,7 +262,8 @@ func (c OtelConfig) GuardianAssessmentLoggingEnabled() bool {
 // Response text requires both the opt-in and a log destination (Rust #47649).
 func (c OtelConfig) AgentResponseLoggingEnabled() bool {
 	return c.LogAgentResponses &&
-		(c.Exporter.Kind == OtelExporterKindOtlpHTTP || c.Exporter.Kind == OtelExporterKindOtlpGRPC)
+		(c.Exporter.Kind == OtelExporterKindOtlpHTTP || c.Exporter.Kind == OtelExporterKindOtlpGRPC ||
+			c.Exporter.Kind == OtelExporterKindGateway)
 }
 
 // validateOtelExporterKind mirrors serde's externally tagged OtelExporterKind:
@@ -267,7 +272,7 @@ func (c OtelConfig) AgentResponseLoggingEnabled() bool {
 func validateOtelExporterKind(key string, value any) error {
 	switch typed := value.(type) {
 	case string:
-		if typed != OtelExporterKindNone && typed != OtelExporterKindStatsig {
+		if typed != OtelExporterKindNone && typed != OtelExporterKindStatsig && typed != OtelExporterKindGateway {
 			return fmt.Errorf("otel.%s has an unknown exporter variant %q", key, typed)
 		}
 		return nil
@@ -370,6 +375,8 @@ func otelExporterKind(value any) (OtelExporterKind, bool) {
 			return OtelExporterKind{Kind: OtelExporterKindNone}, true
 		case OtelExporterKindStatsig:
 			return OtelExporterKind{Kind: OtelExporterKindStatsig}, true
+		case OtelExporterKindGateway:
+			return OtelExporterKind{Kind: OtelExporterKindGateway}, true
 		}
 	case map[string]any:
 		if len(typed) != 1 {

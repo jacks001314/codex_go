@@ -76,14 +76,30 @@ func BuildProvider(options Options) (*telemetry.OtelProvider, error) {
 	if options.Config != nil {
 		runtimeMetrics = options.Config.FeatureSettings()["runtime_metrics"]
 	}
+	gateway, err := resolveGatewayForSignals(options, resolved.Exporter, resolved.TraceExporter, metricsExporter)
+	if err != nil {
+		return nil, err
+	}
+	logExporter, err := otelExporter(resolved.Exporter, gateway, gatewayLogs)
+	if err != nil {
+		return nil, err
+	}
+	traceExporter, err := otelExporter(resolved.TraceExporter, gateway, gatewayTraces)
+	if err != nil {
+		return nil, err
+	}
+	metricsOTLPExporter, err := otelExporter(metricsExporter, gateway, gatewayMetrics)
+	if err != nil {
+		return nil, err
+	}
 	provider, err := telemetry.NewOtelProvider(telemetry.OtelSettings{
 		HeadersHelper:   otelHeadersHelperConfig(resolved, options, managedOtelRequirements(options)),
 		Environment:     resolved.Environment,
 		ServiceName:     options.ServiceName,
 		ServiceVersion:  options.ServiceVersion,
-		Exporter:        otelExporter(resolved.Exporter),
-		TraceExporter:   otelExporter(resolved.TraceExporter),
-		MetricsExporter: otelExporter(metricsExporter),
+		Exporter:        logExporter,
+		TraceExporter:   traceExporter,
+		MetricsExporter: metricsOTLPExporter,
 		RuntimeMetrics:  runtimeMetrics,
 		SpanAttributes:  resolved.SpanAttributes,
 		Tracestate:      resolved.Tracestate,
@@ -115,11 +131,17 @@ func BuildProvider(options Options) (*telemetry.OtelProvider, error) {
 }
 
 // otelExporter maps a resolved config exporter kind onto codex-otel's
-// OtelExporter (otel_init's `to_otel_exporter`).
-func otelExporter(kind config.OtelExporterKind) telemetry.OtelExporter {
+// OtelExporter (otel_init's `to_otel_exporter`). The gateway kind resolves the
+// managed [gateway] enrollment into that signal's endpoint and OAuth session.
+func otelExporter(kind config.OtelExporterKind, gateway *gatewayExport, signal gatewaySignal) (telemetry.OtelExporter, error) {
 	switch kind.Kind {
 	case config.OtelExporterKindStatsig:
-		return telemetry.OtelExporter{Kind: telemetry.OtelExporterStatsig}
+		return telemetry.OtelExporter{Kind: telemetry.OtelExporterStatsig}, nil
+	case config.OtelExporterKindGateway:
+		if gateway == nil {
+			return telemetry.OtelExporter{Kind: telemetry.OtelExporterNone}, nil
+		}
+		return gateway.forSignal(signal), nil
 	case config.OtelExporterKindOtlpHTTP:
 		return telemetry.OtelExporter{
 			Kind:     telemetry.OtelExporterOtlpHTTP,
@@ -127,16 +149,16 @@ func otelExporter(kind config.OtelExporterKind) telemetry.OtelExporter {
 			Headers:  cloneHeaders(kind.Headers),
 			Protocol: kind.Protocol,
 			TLS:      otelTLSConfig(kind.TLS),
-		}
+		}, nil
 	case config.OtelExporterKindOtlpGRPC:
 		return telemetry.OtelExporter{
 			Kind:     telemetry.OtelExporterOtlpGRPC,
 			Endpoint: kind.Endpoint,
 			Headers:  cloneHeaders(kind.Headers),
 			TLS:      otelTLSConfig(kind.TLS),
-		}
+		}, nil
 	default:
-		return telemetry.OtelExporter{Kind: telemetry.OtelExporterNone}
+		return telemetry.OtelExporter{Kind: telemetry.OtelExporterNone}, nil
 	}
 }
 
