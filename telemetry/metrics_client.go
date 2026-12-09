@@ -88,7 +88,9 @@ type MetricsClientOptions struct {
 	// built-in route: the Statsig default resolves to the OTLP endpoint only in
 	// builds that opt in.
 	// HeaderHelper supplies refreshed collector headers for the HTTP transport.
-	HeaderHelper   *otelHeadersHelper
+	HeaderHelper *otelHeadersHelper
+	// Gateway binds OTLP/HTTP exports to one managed gateway signal endpoint.
+	Gateway        *GatewayAuth
 	StatsigEnabled bool
 	// ExportInterval is the periodic export cadence. Zero uses Rust's periodic
 	// reader default; a negative value disables the background loop so the
@@ -230,6 +232,7 @@ func NewMetricsClient(options MetricsClientOptions) *MetricsClient {
 		TLS:          options.TLS,
 		Protocol:     options.Protocol,
 		HeaderHelper: options.HeaderHelper,
+		Gateway:      options.Gateway,
 		Compression:  resolveOTLPHTTPCompression(options.Statsig),
 	}); exporter != nil {
 		client.exporter = exporter

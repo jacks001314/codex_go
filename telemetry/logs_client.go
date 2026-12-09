@@ -44,6 +44,8 @@ type LogsClientOptions struct {
 	QueueSize int
 	// HeaderHelper supplies refreshed collector headers for the HTTP transport.
 	HeaderHelper *otelHeadersHelper
+	// Gateway binds OTLP/HTTP exports to one managed gateway signal endpoint.
+	Gateway *GatewayAuth
 	// Now overrides the clock (tests).
 	Now func() time.Time
 }
@@ -101,6 +103,7 @@ func NewLogsClient(options LogsClientOptions) *LogsClient {
 			TLS:          options.TLS,
 			Protocol:     options.Protocol,
 			HeaderHelper: options.HeaderHelper,
+			Gateway:      options.Gateway,
 		})
 	}
 	if client.exporter == nil {

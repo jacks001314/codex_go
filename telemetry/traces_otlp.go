@@ -304,6 +304,10 @@ type OTLPTracesExporterOptions struct {
 	// headers override the static ones, and a failed refresh suspends exports
 	// (Rust #61028).
 	HeaderHelper *otelHeadersHelper
+	// Gateway binds the HTTP transport to one managed gateway signal endpoint. It
+	// replaces collector credentials and cannot be combined with HeaderHelper
+	// (Rust #66513).
+	Gateway *GatewayAuth
 }
 
 // OTLPTracesExporter posts encoded span batches to one OTLP/HTTP endpoint.
@@ -328,10 +332,18 @@ func NewOTLPTracesExporter(options OTLPTracesExporterOptions) *OTLPTracesExporte
 		timeout = resolveTracesExportTimeout()
 	}
 	client := options.HTTPClient
+	if options.Gateway != nil && options.HeaderHelper != nil {
+		logTracesExportFailure(fmt.Errorf("gateway OAuth cannot be combined with an OTLP headers helper"))
+		return nil
+	}
 	var requireHTTPS bool
 	if client == nil {
 		var err error
-		client, requireHTTPS, err = buildOTLPHTTPClientWithRedirects(options.TLS, timeout, options.HeaderHelper == nil)
+		if options.Gateway != nil {
+			client, requireHTTPS, err = buildGatewayOTLPHTTPClient(options.TLS, timeout, options.Gateway)
+		} else {
+			client, requireHTTPS, err = buildOTLPHTTPClientWithRedirects(options.TLS, timeout, options.HeaderHelper == nil)
+		}
 		if err != nil {
 			logTracesExportFailure(err)
 			return nil

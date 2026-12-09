@@ -39,6 +39,8 @@ type TracesClientOptions struct {
 	NewID func(size int) string
 	// HeaderHelper supplies refreshed collector headers for the HTTP transport.
 	HeaderHelper *otelHeadersHelper
+	// Gateway binds OTLP/HTTP exports to one managed gateway signal endpoint.
+	Gateway *GatewayAuth
 }
 
 // TracesClient records spans and exports them through an OTLP exporter.
@@ -104,6 +106,7 @@ func NewTracesClient(options TracesClientOptions) *TracesClient {
 			TLS:          options.TLS,
 			Protocol:     options.Protocol,
 			HeaderHelper: options.HeaderHelper,
+			Gateway:      options.Gateway,
 		})
 	}
 	if client.exporter == nil {

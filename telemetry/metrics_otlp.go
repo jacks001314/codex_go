@@ -233,6 +233,10 @@ type OTLPMetricsExporterOptions struct {
 	// headers override the static ones, and a failed refresh suspends exports
 	// (Rust #61028).
 	HeaderHelper *otelHeadersHelper
+	// Gateway binds the HTTP transport to one managed gateway signal endpoint. It
+	// replaces collector credentials and cannot be combined with HeaderHelper
+	// (Rust #66513).
+	Gateway *GatewayAuth
 	// Compression selects the OTLP/HTTP payload encoding (OtlpCompressionNone,
 	// OtlpCompressionZstd, or OtlpCompressionGzip). An empty value leaves the
 	// payload uncompressed, mirroring the exporter default.
@@ -260,10 +264,18 @@ func NewOTLPMetricsExporter(options OTLPMetricsExporterOptions) *OTLPMetricsExpo
 		timeout = resolveMetricsExportTimeout()
 	}
 	client := options.HTTPClient
+	if options.Gateway != nil && options.HeaderHelper != nil {
+		logMetricsExportFailure(fmt.Errorf("gateway OAuth cannot be combined with an OTLP headers helper"))
+		return nil
+	}
 	var requireHTTPS bool
 	if client == nil {
 		var err error
-		client, requireHTTPS, err = buildOTLPHTTPClientWithRedirects(options.TLS, timeout, options.HeaderHelper == nil)
+		if options.Gateway != nil {
+			client, requireHTTPS, err = buildGatewayOTLPHTTPClient(options.TLS, timeout, options.Gateway)
+		} else {
+			client, requireHTTPS, err = buildOTLPHTTPClientWithRedirects(options.TLS, timeout, options.HeaderHelper == nil)
+		}
 		if err != nil {
 			// Rust fails provider initialization on a TLS configuration error;
 			// the Go client has no error channel yet, so it reports the problem

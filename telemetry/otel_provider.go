@@ -36,6 +36,9 @@ type OtelExporter struct {
 	Headers  map[string]string
 	Protocol string
 	TLS      *OTLPHTTPTLSConfig
+	// Gateway binds an OTLP/HTTP exporter to one managed gateway signal endpoint
+	// and supplies its saved OAuth credential (Rust #66513).
+	Gateway *GatewayAuth
 }
 
 // ResolveOtelExporter mirrors codex-otel's resolve_exporter: the built-in
@@ -251,6 +254,7 @@ func (s OtelSettings) helperForExport(apply bool) *otelHeadersHelper {
 // the way metricsClientOptions does for metrics.
 func tracesClientOptions(settings OtelSettings, exporter OtelExporter) (TracesClientOptions, bool) {
 	common := TracesClientOptions{
+		Gateway:        exporter.Gateway,
 		Environment:    settings.Environment,
 		ServiceName:    settings.ServiceName,
 		ServiceVersion: settings.ServiceVersion,
@@ -283,6 +287,7 @@ func tracesClientOptions(settings OtelSettings, exporter OtelExporter) (TracesCl
 // metricsClientOptions does for metrics.
 func logsClientOptions(settings OtelSettings, exporter OtelExporter) (LogsClientOptions, bool) {
 	common := LogsClientOptions{
+		Gateway:        exporter.Gateway,
 		Environment:    settings.Environment,
 		ServiceName:    settings.ServiceName,
 		ServiceVersion: settings.ServiceVersion,
@@ -313,6 +318,7 @@ func logsClientOptions(settings OtelSettings, exporter OtelExporter) (LogsClient
 // metricsClientOptions maps the resolved metrics exporter onto the client.
 func metricsClientOptions(settings OtelSettings, exporter OtelExporter) (MetricsClientOptions, bool) {
 	common := MetricsClientOptions{
+		Gateway:        exporter.Gateway,
 		Environment:    settings.Environment,
 		ServiceName:    settings.ServiceName,
 		ServiceVersion: settings.ServiceVersion,
