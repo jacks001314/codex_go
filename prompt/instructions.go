@@ -22,10 +22,12 @@ const (
 	ProjectDocBudgetGuidance            = "Trim your project instructions to fit the budget. If you need to keep them all, increase `project_doc_max_bytes`."
 
 	// ProjectInstructionsTimeout mirrors Rust PROJECT_INSTRUCTIONS_TIMEOUT
-	// (codex-rs/core/src/agents_md.rs, #66435): a stalled filesystem operation
+	// (codex-rs/core/src/agents_md.rs, #66604): slow discovery or reads used to
+	// exhaust a 10-second deadline and fail thread startup or a turn, so
+	// discovery and reads now share five minutes. A stalled filesystem operation
 	// while finding or reading project instructions must not hang session
 	// startup or turn preparation.
-	ProjectInstructionsTimeout = 10 * time.Second
+	ProjectInstructionsTimeout = 5 * 60 * time.Second
 )
 
 // instructionsReadFile and instructionsStat are indirected so tests can stall a
