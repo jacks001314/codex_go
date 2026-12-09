@@ -772,7 +772,7 @@ func (d *ToolDispatcher) ExecuteToolItemsWithBatch(ctx context.Context, items []
 		}
 		d.addInvocationContext(invocation)
 		if d.executedToolCalls != nil {
-			d.executedToolCalls.RecordToolCall(invocation, d.toolMode)
+			d.executedToolCalls.RecordToolCallWithHooks(invocation, d.toolMode, d.hooks, d.router.HookTargetEnvironments(invocation))
 			if call, permit := d.executedToolCalls.PrepareDirectCall(invocation, d.toolMode); call != nil {
 				if d.preparedDirectCalls == nil {
 					d.preparedDirectCalls = map[*tool.Invocation]*model.ExecutedToolCall{}
@@ -1178,7 +1178,7 @@ func (d *ToolDispatcher) AbortToolItems(items []model.AgentItem, message string)
 		}
 		d.addInvocationContext(invocation)
 		if d.executedToolCalls != nil {
-			d.executedToolCalls.RecordToolCall(invocation, d.toolMode)
+			d.executedToolCalls.RecordToolCallWithHooks(invocation, d.toolMode, d.hooks, d.router.HookTargetEnvironments(invocation))
 			if call, permit := d.executedToolCalls.PrepareDirectCall(invocation, d.toolMode); call != nil {
 				if d.preparedDirectCalls == nil {
 					d.preparedDirectCalls = map[*tool.Invocation]*model.ExecutedToolCall{}
@@ -1286,7 +1286,7 @@ func (d *ToolDispatcher) executeToolInvocationInner(ctx context.Context, invocat
 		if d.emitCodeModeNestedLifecycle || d.executedToolCalls != nil || d.tracer != nil {
 			invocation.Context["code_mode_nested_tool_started"] = tool.CodeModeNestedToolStartedFunc(func(nestedCtx context.Context, nested *tool.Invocation, nestedStartedAt time.Time) {
 				if d.executedToolCalls != nil {
-					d.executedToolCalls.RecordToolCall(nested, d.toolMode)
+					d.executedToolCalls.RecordToolCallWithHooks(nested, d.toolMode, d.hooks, d.router.HookTargetEnvironments(nested))
 				}
 				// Rust #44661: the broker records nested receipt and dispatch
 				// before the dispatching turn is known, so the receipt omits

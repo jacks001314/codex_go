@@ -1752,7 +1752,7 @@ func (e *ShellExecutor) PreToolUsePayload(invocation *Invocation) (*PreToolUsePa
 		return nil, false
 	}
 	return &PreToolUsePayload{
-		ToolName:  bashHookToolName(),
+		ToolName:  BashHookToolName(),
 		ToolInput: shellHookInput(args),
 		ToolCWD:   e.hookToolCWD(args),
 	}, true
@@ -1804,7 +1804,7 @@ func (e *ShellExecutor) PostToolUsePayload(invocation *Invocation, output *Outpu
 		toolUseID = eventCallID
 	}
 	return &PostToolUsePayload{
-		ToolName:     bashHookToolName(),
+		ToolName:     BashHookToolName(),
 		ToolUseID:    toolUseID,
 		ToolInput:    shellHookInput(args),
 		ToolResponse: response,
@@ -1936,8 +1936,15 @@ func (e *ShellExecutor) validationOptions() ShellValidationOptions {
 	return opts
 }
 
-func bashHookToolName() *HookToolName {
-	return &HookToolName{Name: "Bash"}
+// BashHookName is the hook-facing name of shell-like tools (Rust
+// `HookToolName::bash`), which hook matchers and hook stdin both see.
+const BashHookName = "Bash"
+
+// BashHookToolName returns the hook identity for shell-like tools, which
+// serializes as `Bash` for hook matchers and hook stdin (Rust
+// `HookToolName::bash`).
+func BashHookToolName() *HookToolName {
+	return &HookToolName{Name: BashHookName}
 }
 
 // injectSessionIDEnv exposes the shared root-session identity to shell child

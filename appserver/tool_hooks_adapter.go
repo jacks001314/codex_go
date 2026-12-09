@@ -128,6 +128,17 @@ func (a *ToolHookAdapter) MatchesPostToolUse(_ *tool.Invocation, toolName *tool.
 	)
 }
 
+// MatchesBlockingPreToolUse reports whether any enabled PreToolUse hook in the
+// call's environment scope can still block or rewrite it, which is what makes
+// its arguments unsuitable for model metadata (Rust #66517
+// `Hooks::has_blocking_pre_tool_use`).
+func (a *ToolHookAdapter) MatchesBlockingPreToolUse(toolNames []string, targetEnvironments []string) bool {
+	if a == nil || a.Runner == nil {
+		return false
+	}
+	return HasBlockingPreToolUseMatch(filterHooksForTargetEnvironments(a.Hooks, targetEnvironments), toolNames)
+}
+
 func (a *ToolHookAdapter) RunPostToolUse(ctx context.Context, invocation *tool.Invocation, payload *tool.PostToolUsePayload) (*tool.PostToolUseHookOutcome, error) {
 	if a == nil || a.Runner == nil || payload == nil || payload.ToolName == nil {
 		return nil, nil

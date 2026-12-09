@@ -392,7 +392,17 @@ func (r *ExecutedToolCallRecorder) SetToolMetadataMetrics(sink model.ToolMetadat
 	r.mu.Unlock()
 }
 
+// RecordToolCall records one dispatched call when the caller has no hook
+// inventory to consult.
 func (r *ExecutedToolCallRecorder) RecordToolCall(invocation *tool.Invocation, toolMode string) {
+	r.RecordToolCallWithHooks(invocation, toolMode, nil, nil)
+}
+
+// RecordToolCallWithHooks records one dispatched call. hooks and
+// hookEnvironments carry the step's hook inventory and the call's hook scope so
+// a nested Code Mode shell or patch call is recorded without the arguments a
+// PreToolUse hook may still deny or rewrite (Rust #66517).
+func (r *ExecutedToolCallRecorder) RecordToolCallWithHooks(invocation *tool.Invocation, toolMode string, hooks tool.HookRunner, hookEnvironments []string) {
 	if r == nil || invocation == nil || strings.TrimSpace(invocation.CallID) == "" {
 		return
 	}
@@ -412,6 +422,9 @@ func (r *ExecutedToolCallRecorder) RecordToolCall(invocation *tool.Invocation, t
 		if groupID == "" {
 			return
 		}
+		if hidesHookControlledArguments(invocation, hooks, hookEnvironments) {
+			call = model.NewTruncatedExecutedToolCall(call.Name, originalBytes, 0)
+		}
 		r.recordNested(groupID, invocation.CallID, call, originalBytes)
 		return
 	}
@@ -425,6 +438,31 @@ func (r *ExecutedToolCallRecorder) RecordToolCall(invocation *tool.Invocation, t
 	// Direct records are attached to their invocation's own output, so the
 	// dispatcher records them through PrepareDirectCall instead. Only the ID
 	// observation above (which revokes completeness on reuse) remains here.
+}
+
+// hidesHookControlledArguments reports whether a shell or patch call's
+// arguments must stay out of model metadata because a PreToolUse hook can still
+// deny or rewrite it (Rust #66517). A Code Mode cell can yield while the hook
+// decides, and the next model request would otherwise carry the original
+// arguments. The patch identity is checked for both tools because exec_command
+// can reach a patch hook after shell interception.
+func hidesHookControlledArguments(invocation *tool.Invocation, hooks tool.HookRunner, hookEnvironments []string) bool {
+	matcher, ok := hooks.(tool.BlockingPreToolUseMatcher)
+	if !ok || invocation == nil || invocation.ToolName.Namespace != "" {
+		return false
+	}
+	name := tool.ResponsesAPIName(invocation.ToolName)
+	if name != tool.DefaultExecCommandToolName && name != tool.DefaultApplyPatchToolName {
+		return false
+	}
+	patch := tool.ApplyPatchHookToolName()
+	names := make([]string, 0, len(patch.MatcherAliases)+2)
+	names = append(names, patch.Name)
+	names = append(names, patch.MatcherAliases...)
+	if name == tool.DefaultExecCommandToolName {
+		names = append(names, tool.BashHookToolName().Name)
+	}
+	return matcher.MatchesBlockingPreToolUse(names, hookEnvironments)
 }
 
 // PrepareDirectCall mirrors Rust's ExecutedToolCalls::prepare_direct_call: it

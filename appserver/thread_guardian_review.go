@@ -724,7 +724,7 @@ func (r *RuntimeRouter) applyRecordedPreToolUse(ctx context.Context, params *tur
 		return nil, invalidParams(tool.PreToolUseStoppedMessage(outcome.FatalReason))
 	}
 	if outcome.Blocked {
-		return nil, invalidParams(tool.PreToolUseBlockMessage(invocation, outcome.BlockReason))
+		return nil, invalidParams(tool.PreToolUseBlockMessage(payload.ToolName, outcome.BlockReason))
 	}
 	if outcome.UpdatedInput == nil {
 		return invocation, nil

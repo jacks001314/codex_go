@@ -672,7 +672,7 @@ func (e *ApplyPatchExecutor) PreToolUsePayload(invocation *Invocation) (*PreTool
 		return nil, false
 	}
 	return &PreToolUsePayload{
-		ToolName:  applyPatchHookToolName(),
+		ToolName:  ApplyPatchHookToolName(),
 		ToolInput: map[string]any{"command": command},
 	}, true
 }
@@ -687,7 +687,7 @@ func (e *ApplyPatchExecutor) PostToolUsePayload(invocation *Invocation, output *
 		response = value
 	}
 	return &PostToolUsePayload{
-		ToolName:     applyPatchHookToolName(),
+		ToolName:     ApplyPatchHookToolName(),
 		ToolUseID:    firstNonEmptyString(output.CallID, invocation.CallID),
 		ToolInput:    map[string]any{"command": command},
 		ToolResponse: response,
@@ -796,7 +796,11 @@ func applyPatchUnsupportedPayloadMessage(invocation *Invocation) string {
 	)
 }
 
-func applyPatchHookToolName() *HookToolName {
+// ApplyPatchHookToolName returns the hook identity for file edits performed
+// through apply_patch. The serialized name stays `apply_patch`; `Write` and
+// `Edit` are matcher-only compatibility aliases (Rust
+// `HookToolName::apply_patch`).
+func ApplyPatchHookToolName() *HookToolName {
 	return &HookToolName{Name: DefaultApplyPatchToolName, MatcherAliases: []string{"Write", "Edit"}}
 }
 

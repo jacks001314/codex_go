@@ -934,6 +934,28 @@ func HasPostToolUseMatch(hooks []HookMetadata, toolName string, matcherAliases [
 	return false
 }
 
+// HasBlockingPreToolUseMatch reports whether any enabled PreToolUse hook that
+// matches one of these hook names can still block or rewrite the call (Rust
+// #66517 `Hooks::has_blocking_pre_tool_use`). Only synchronous handlers can
+// apply control effects; an asynchronous handler runs detached from the call,
+// so it cannot deny or rewrite it. An unset execution mode means the
+// synchronous default, matching the rest of the hook runner.
+func HasBlockingPreToolUseMatch(hooks []HookMetadata, toolNames []string) bool {
+	if len(toolNames) == 0 {
+		return false
+	}
+	inputs := toolMatcherInputs(toolNames[0], toolNames[1:])
+	for _, metadata := range hooks {
+		if metadata.ExecutionMode != "" && metadata.ExecutionMode != HookExecutionSync {
+			continue
+		}
+		if hookMetadataSelectable(metadata, HookEventPreToolUse, inputs) {
+			return true
+		}
+	}
+	return false
+}
+
 // verifyPluginHookTrustAtRun mirrors Rust plugin_trust.rs::verify as called by
 // command_runner.rs / mcp_runner.rs (#54619): the bundle is re-fingerprinted at
 // execution time, a changed bundle raises "plugin contents changed; hook

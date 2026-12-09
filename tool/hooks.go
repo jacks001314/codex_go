@@ -190,6 +190,17 @@ type PostToolUseMatcher interface {
 	MatchesPostToolUse(invocation *Invocation, toolName *HookToolName, targetEnvironments []string) bool
 }
 
+// BlockingPreToolUseMatcher is implemented by hook runners that can report
+// whether any enabled PreToolUse hook matching these hook tool names can still
+// block or rewrite the call (Rust #66517 `Hooks::has_blocking_pre_tool_use`).
+// Names are hook identities, so they include the matcher aliases a
+// configuration may select instead of the canonical name. Code Mode records
+// nested calls while a synchronous hook may be deciding, so the recorder
+// withholds their arguments from model metadata whenever such a hook matches.
+type BlockingPreToolUseMatcher interface {
+	MatchesBlockingPreToolUse(toolNames []string, targetEnvironments []string) bool
+}
+
 // HookEnvironmentSelector is implemented by tool executors that can name the
 // execution environments a call targets before it runs (Rust
 // `Tool::environments_for_input` and `Tool::live_environment_resolver`). The
@@ -257,7 +268,7 @@ func (r *Router) DispatchWithHooksAfterPreHooks(ctx context.Context, invocation 
 			return nil, Fatal(hookFatalMessage("PreToolUse", outcome.FatalReason))
 		}
 		if outcome != nil && outcome.Blocked {
-			return nil, RespondToModel(preToolUseBlockMessage(current, outcome.BlockReason))
+			return nil, RespondToModel(preToolUseBlockMessage(payload.ToolName, outcome.BlockReason))
 		}
 		if outcome != nil && len(outcome.AdditionalContexts) > 0 {
 			appendInvocationHookContexts(current, outcome.AdditionalContexts)
@@ -359,6 +370,21 @@ func hookTargetEnvironments(executor Executor, invocation *Invocation) []string 
 		return nil
 	}
 	return targets
+}
+
+// HookTargetEnvironments names the hook scope of one call before it is
+// dispatched (Rust `ToolInvocation::environments.hook_ids()`). The executed
+// tool-call recorder uses it so a nested Code Mode call consults exactly the
+// hooks dispatch would consult for the same call.
+func (r *Router) HookTargetEnvironments(invocation *Invocation) []string {
+	if r == nil || invocation == nil {
+		return nil
+	}
+	executor, ok := r.registry.Lookup(invocation.ToolName)
+	if !ok {
+		return nil
+	}
+	return hookTargetEnvironments(executor, invocation)
 }
 
 func preToolUsePayload(executor Executor, invocation *Invocation) (*PreToolUsePayload, bool) {
@@ -545,29 +571,31 @@ func appendStringContextValue(existing any, values []string) []string {
 	return out
 }
 
-func preToolUseBlockMessage(invocation *Invocation, reason string) string {
+func preToolUseBlockMessage(toolName *HookToolName, reason string) string {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		reason = "blocked by hook"
 	}
-	toolName := ""
-	if invocation != nil {
-		toolName = invocation.ToolName.Key()
-		if input, ok := functionHookInput(invocation.Payload.Arguments).(map[string]any); ok {
-			if command, ok := input["command"].(string); ok && strings.TrimSpace(command) != "" {
-				return fmt.Sprintf("Command blocked by PreToolUse hook: %s. Command: %s", reason, command)
-			}
-		}
+	name := ""
+	if toolName != nil {
+		name = toolName.Name
 	}
-	return fmt.Sprintf("Tool call blocked by PreToolUse hook: %s. Tool: %s", reason, toolName)
+	// Rust #66517: a denied shell or patch hook no longer echoes the blocked
+	// input, which already travels with the call the model issued.
+	if name == BashHookName || name == DefaultApplyPatchToolName {
+		return fmt.Sprintf("Command blocked by PreToolUse hook: %s", reason)
+	}
+	return fmt.Sprintf("Tool call blocked by PreToolUse hook: %s. Tool: %s", reason, name)
 }
 
 // PreToolUseBlockMessage exposes the model-facing rejection a blocked
 // pre-tool-use hook produces. Shared by the live dispatch path and direct
 // Guardian review, which applies the same hooks before checking approval
-// policy (Rust #58357/#58368 `apply_pre_tool_use`).
-func PreToolUseBlockMessage(invocation *Invocation, reason string) string {
-	return preToolUseBlockMessage(invocation, reason)
+// policy (Rust #58357/#58368 `apply_pre_tool_use`). Callers pass the call's hook
+// identity, which differs from its Responses API name for shell and patch
+// tools.
+func PreToolUseBlockMessage(toolName *HookToolName, reason string) string {
+	return preToolUseBlockMessage(toolName, reason)
 }
 
 // PreToolUseStoppedMessage exposes the fatal pre-tool-use hook message.

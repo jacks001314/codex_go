@@ -150,7 +150,7 @@ func (e *WriteStdinExecutor) PostToolUsePayload(_ *Invocation, output *Output) (
 		return nil, false
 	}
 	return &PostToolUsePayload{
-		ToolName:     bashHookToolName(),
+		ToolName:     BashHookToolName(),
 		ToolUseID:    originalCallID,
 		ToolInput:    map[string]any{"command": hookCommand},
 		ToolResponse: response,
