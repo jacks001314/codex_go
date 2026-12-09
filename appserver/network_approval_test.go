@@ -548,7 +548,11 @@ func TestNetworkApprovalPolicyAmendmentPersistsAndOverlaysStartupLikeRust(t *tes
 	}
 }
 
-func TestNetworkApprovalFailedAllowAmendmentDeniesAndPromptsAgainLikeRust(t *testing.T) {
+// Rust #66626: the proxy applies an allow rule before the policy write, so a
+// failed write still leaves the running session on that approval. The request
+// proceeds with session approval, is reported as that session approval, and is
+// not prompted again; only the durable rule is missing.
+func TestNetworkApprovalFailedAllowAmendmentProceedsWithSessionApprovalLikeRust(t *testing.T) {
 	router := newNetworkApprovalTestRouter(t, "on-request")
 	home := router.services.Config.CodexHome()
 	if err := os.WriteFile(filepath.Join(home, "rules"), []byte("not a directory"), 0o600); err != nil {
@@ -569,26 +573,29 @@ func TestNetworkApprovalFailedAllowAmendmentDeniesAndPromptsAgainLikeRust(t *tes
 	policyRequest := network.ProxyPolicyRequest{Protocol: network.ProxyProtocolHTTPSConnect, Host: "failed.example", Port: 443, EnvironmentID: "local"}
 	for attempt := 0; attempt < 2; attempt++ {
 		decision := router.networkApproval.Decide(context.Background(), policyRequest)
-		if decision.Allow || decision.Decision != network.ProxyPolicyDecisionDeny {
-			t.Fatalf("attempt %d decision = %#v, want deny", attempt+1, decision)
+		if !decision.Allow {
+			t.Fatalf("attempt %d decision = %#v, want the session approval the proxy applied", attempt+1, decision)
 		}
 	}
-	if requests.Load() != 2 {
-		t.Fatalf("approval requests = %d, want a new prompt after each failed amendment", requests.Load())
+	if requests.Load() != 1 {
+		t.Fatalf("approval requests = %d, want the failed write to keep the session approval", requests.Load())
 	}
 	key := networkApprovalKey{threadID: "thread-network", environmentID: "local", protocol: network.ProxyProtocolHTTPSConnect, host: "failed.example", port: 443}
 	router.networkApproval.mu.Lock()
 	_, allowed := router.networkApproval.allowed[key]
 	_, denied := router.networkApproval.denied[key]
 	router.networkApproval.mu.Unlock()
-	if allowed || denied {
-		t.Fatalf("failed amendment was cached: allowed=%t denied=%t", allowed, denied)
+	if !allowed || denied {
+		t.Fatalf("session approval after the failed write: allowed=%t denied=%t", allowed, denied)
+	}
+	if allow, deniedHost := router.networkApproval.hostPolicyDecision("thread-network", "failed.example"); !allow || deniedHost {
+		t.Fatalf("host policy after the failed write: allow=%t deny=%t, want the session approval", allow, deniedHost)
 	}
 	if fragments := router.networkApproval.takeNetworkRulesSaved("thread-network", "turn-network"); len(fragments) != 0 {
 		t.Fatalf("failed amendment emitted saved fragments: %#v", fragments)
 	}
-	if outcome := router.networkApproval.finishActiveCall("thread-network", "turn-network", invocation); !strings.Contains(outcome, "blocked by policy") {
-		t.Fatalf("active call outcome = %q", outcome)
+	if outcome := router.networkApproval.finishActiveCall("thread-network", "turn-network", invocation); outcome != "" {
+		t.Fatalf("active call outcome = %q, want no policy denial recorded", outcome)
 	}
 }
 
@@ -904,22 +911,17 @@ func TestNetworkApprovalDecisionTelemetryLikeRust(t *testing.T) {
 	}
 
 	cases := []struct {
-		decision         any
-		amendmentApplied bool
-		amendmentAllow   bool
-		want             string
+		decision any
+		want     string
 	}{
 		{decision: CommandExecutionApprovalAccept, want: "approved"},
 		{decision: CommandExecutionApprovalAcceptForSession, want: "approved_for_session"},
 		{decision: CommandExecutionApprovalAcceptWithExecpolicyAmendment, want: "approved_with_amendment"},
-		{decision: CommandExecutionApprovalApplyNetworkPolicyAmendment, amendmentApplied: true, amendmentAllow: true, want: "approved_with_network_policy_allow"},
-		{decision: CommandExecutionApprovalApplyNetworkPolicyAmendment, amendmentApplied: true, want: "denied_with_network_policy_deny"},
-		{decision: CommandExecutionApprovalApplyNetworkPolicyAmendment, want: "denied"},
 		{decision: CommandExecutionApprovalDecline, want: "denied"},
 		{decision: nil, want: "denied"},
 	}
 	for _, testCase := range cases {
-		got := networkApprovalUserDecision(testCase.decision, testCase.amendmentApplied, testCase.amendmentAllow)
+		got := networkApprovalUserDecision(testCase.decision)
 		if got != testCase.want {
 			t.Fatalf("decision(%v) = %q, want %q", testCase.decision, got, testCase.want)
 		}

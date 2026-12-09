@@ -262,6 +262,21 @@ func networkApprovalHostKey(threadID string, host string) string {
 	return threadID + "\x00" + host
 }
 
+// hostDeniedForThread reports whether a policy amendment denied the host. The
+// approval path reads it again after the user's decision, because an amendment
+// resolved while the review was open outranks the approval (Rust #66626
+// session_denied_hosts check inside the approved arm).
+func (s *networkApprovalService) hostDeniedForThread(threadID string, host string) bool {
+	if s == nil {
+		return false
+	}
+	hostKey := networkApprovalHostKey(threadID, host)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, denied := s.deniedHosts[hostKey]
+	return denied
+}
+
 // hostPolicyDecision reports a host-scoped decision published by a policy
 // amendment. Denials win over grants, like Rust's proxy denylist.
 func (s *networkApprovalService) hostPolicyDecision(threadID string, host string) (allow bool, denied bool) {
@@ -628,23 +643,29 @@ func (s *networkApprovalService) requestApproval(ctx context.Context, active *ne
 		return network.DenyProxyDecision(network.ProxyReasonNotAllowed), ""
 	}
 	switch approvalDecisionString(response.Decision) {
-	case string(CommandExecutionApprovalAccept):
+	case string(CommandExecutionApprovalAccept),
+		string(CommandExecutionApprovalAcceptForSession),
+		string(CommandExecutionApprovalAcceptWithExecpolicyAmendment):
+		// Rust #66626 resolves the live decision and its telemetry outcome
+		// together, so every approved decision shares this path: a host denied
+		// while the review was open outranks the approval the user just gave.
+		if s.hostDeniedForThread(key.threadID, key.host) {
+			s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
+				telemetry.ToolDecisionDenied, "")
+			s.recordPolicyDenialForThread(active.threadID, fmt.Sprintf("Network access to %q was blocked by policy.", target))
+			return network.DenyProxyDecision(network.ProxyReasonNotAllowed), ""
+		}
 		s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-			networkApprovalUserDecision(response.Decision, false, false), "")
-		return network.AllowProxyDecision(), ""
-	case string(CommandExecutionApprovalAcceptForSession):
-		s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-			networkApprovalUserDecision(response.Decision, false, false), "")
-		return network.AllowProxyDecision(), NetworkPolicyRuleAllow
-	case string(CommandExecutionApprovalAcceptWithExecpolicyAmendment):
-		s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-			networkApprovalUserDecision(response.Decision, false, false), "")
+			networkApprovalUserDecision(response.Decision), "")
+		if approvalDecisionString(response.Decision) == string(CommandExecutionApprovalAcceptForSession) {
+			return network.AllowProxyDecision(), NetworkPolicyRuleAllow
+		}
 		return network.AllowProxyDecision(), ""
 	case string(CommandExecutionApprovalApplyNetworkPolicyAmendment):
 		amendment, ok := networkPolicyAmendmentFromDecision(response.Decision)
 		if !ok || network.NormalizeProxyHost(amendment.Host) != key.host {
 			s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-				networkApprovalUserDecision(response.Decision, false, false), "")
+				networkApprovalUserDecision(response.Decision), "")
 			return network.DenyProxyDecision(network.ProxyReasonNotAllowed), ""
 		}
 		if amendment.Action == NetworkPolicyRuleDeny {
@@ -654,24 +675,35 @@ func (s *networkApprovalService) requestApproval(ctx context.Context, active *ne
 		}
 		// Rust #59917/#60046: the update lock publishes a denial before the
 		// fallible write and a grant only after it succeeded.
-		if err := s.applyNetworkPolicyAmendment(key, amendment, protocol); err != nil {
-			slog.Warn("Failed to apply network policy amendment", "error", err)
-			s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-				networkApprovalUserDecision(response.Decision, false, false), "")
-			s.recordPolicyDenialForThread(active.threadID, "Network access was blocked by policy because the approved network policy amendment could not be applied.")
-			return network.DenyProxyDecision(network.ProxyReasonNotAllowed), ""
+		saved := s.applyNetworkPolicyAmendment(key, amendment, protocol)
+		if saved != nil {
+			slog.Warn("Failed to apply network policy amendment", "error", saved)
 		}
-		s.rememberNetworkRuleSaved(active.threadID, active.turnID, amendment)
+		// Rust #66626: the live decision and the telemetry outcome are computed
+		// together from the amendment's action and whether its policy write
+		// landed. Go's only fallible step is that write, while the rule itself is
+		// applied in memory, so a failed write still leaves the running session
+		// on the amendment's decision.
+		allow, telemetryDecision := networkApprovalAmendmentResolution(amendment.Action, saved)
 		s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-			networkApprovalUserDecision(response.Decision, true, amendment.Action == NetworkPolicyRuleAllow), "")
+			telemetryDecision, "")
+		if saved == nil {
+			s.rememberNetworkRuleSaved(active.threadID, active.turnID, amendment)
+		}
 		if amendment.Action == NetworkPolicyRuleAllow {
-			return network.AllowProxyDecision(), NetworkPolicyRuleAllow
+			if allow {
+				// The session approval outranks any earlier denial of this host.
+				s.publishNetworkGrant(key)
+				return network.AllowProxyDecision(), NetworkPolicyRuleAllow
+			}
+			s.recordPolicyDenialForThread(active.threadID, fmt.Sprintf("Network access to %q was blocked by policy.", target))
+			return network.DenyProxyDecision(network.ProxyReasonNotAllowed), ""
 		}
 		s.recordUserDenialForThread(active.threadID)
 		return network.DenyProxyDecision(network.ProxyReasonNotAllowed), NetworkPolicyRuleDeny
 	default:
 		s.router.emitToolDecisionRecords(ctx, active.threadID, decisionToolName, decisionCallID,
-			networkApprovalUserDecision(response.Decision, false, false), "")
+			networkApprovalUserDecision(response.Decision), "")
 		s.recordUserDenialForThread(active.threadID)
 		return network.DenyProxyDecision(network.ProxyReasonNotAllowed), ""
 	}
@@ -791,10 +823,29 @@ func networkApprovalDecisionTelemetry(approvalID string, ownerCall *activeNetwor
 	return tool.PlainName("network_access"), strings.TrimSpace(approvalID)
 }
 
-// networkApprovalUserDecision mirrors the decision Rust reports after a network
-// approval resolves: the opaque review decision of the user's answer, with a
-// policy amendment reported as its own decision string.
-func networkApprovalUserDecision(decision any, amendmentApplied bool, amendmentAllow bool) string {
+// networkApprovalAmendmentResolution mirrors Rust #66626's per-amendment
+// `(resolved, telemetry_decision)` pair: the live decision follows the rule the
+// running session ended up enforcing, while the reported outcome is the policy
+// amendment only when its write landed. A failed write therefore reports the
+// session approval an applied allow rule still provides.
+func networkApprovalAmendmentResolution(action NetworkPolicyRuleAction, saved error) (bool, string) {
+	if action == NetworkPolicyRuleAllow {
+		if saved != nil {
+			return true, telemetry.ToolDecisionApprovedForSession
+		}
+		return true, telemetry.ToolDecisionApprovedWithNetworkPolicyAllow
+	}
+	if saved != nil {
+		return false, telemetry.ToolDecisionDenied
+	}
+	return false, telemetry.ToolDecisionDeniedWithNetworkPolicyDeny
+}
+
+// networkApprovalUserDecision mirrors the decision Rust reports for a user's
+// answer. A network policy amendment reports what the amendment's own
+// resolution decided, so this helper covers the plain answers only
+// (networkApprovalAmendmentResolution).
+func networkApprovalUserDecision(decision any) string {
 	switch approvalDecisionString(decision) {
 	case string(CommandExecutionApprovalAccept):
 		return telemetry.ToolDecisionApproved
@@ -802,16 +853,6 @@ func networkApprovalUserDecision(decision any, amendmentApplied bool, amendmentA
 		return telemetry.ToolDecisionApprovedForSession
 	case string(CommandExecutionApprovalAcceptWithExecpolicyAmendment):
 		return telemetry.ToolDecisionApprovedWithAmendment
-	case string(CommandExecutionApprovalApplyNetworkPolicyAmendment):
-		if !amendmentApplied {
-			// Rust downgrades an amendment that was not applied to the resolved
-			// decision, which Go's path resolves as a denial.
-			return telemetry.ToolDecisionDenied
-		}
-		if amendmentAllow {
-			return telemetry.ToolDecisionApprovedWithNetworkPolicyAllow
-		}
-		return telemetry.ToolDecisionDeniedWithNetworkPolicyDeny
 	default:
 		return telemetry.ToolDecisionDenied
 	}
