@@ -1801,15 +1801,7 @@ func (r *RuntimeRouter) afterAuthChanged(ownerChanged bool) {
 		// working, while the separate local bootstrap policy stays usable.
 		r.invalidateApplicationNetworkPolicy()
 	}
-	r.otelReloadMu.Lock()
-	reloadWake := r.otelReloadWake
-	r.otelReloadMu.Unlock()
-	if reloadWake != nil {
-		select {
-		case reloadWake <- struct{}{}:
-		default:
-		}
-	}
+	r.wakeOtelReloader()
 	if r.mcpRuntimes != nil {
 		r.mcpRuntimes.invalidateAll()
 	}
@@ -2786,14 +2778,34 @@ func (r *RuntimeRouter) configureOtelMetrics(codexHome string, options *RuntimeR
 	if err != nil {
 		// Rust fails app-server startup on an OTEL provider error; the Go
 		// constructor cannot, so the failure is reported and startup continues
-		// without export.
+		// without export. The reloader still starts: a build that depends on
+		// managed discovery fails before the first Gateway bundle arrives, and
+		// that bundle has to be able to complete the build (Rust #66513).
 		slog.Warn("failed to build the OTEL provider", "error", err)
-		return
+	} else {
+		r.installOtelProvider(provider, metrics)
 	}
-	r.installOtelProvider(provider, metrics)
 	// Rust spawns the reloader next to the initial provider; it rebuilds the
 	// exporters after an account change even while no exporter is configured.
 	r.startOtelReloader(codexHome, options, metrics)
+	r.watchManagedGatewayPolicy(options)
+}
+
+// watchManagedGatewayPolicy mirrors Rust #66513's `pending_gateway`: an app
+// server that started before managed OAuth discovery completed has to rebuild
+// its exporters once that policy becomes active, because the first successful
+// Gateway bundle can supply both the discovery and the `[otel]` settings.
+// Go fetches the managed bundle on each read instead of watching it, so the
+// configuration service announces every applied bundle that changed.
+func (r *RuntimeRouter) watchManagedGatewayPolicy(options *RuntimeRouterOptions) {
+	if r == nil || r.services.Config == nil || r.services.Config.CloudConfigLoader() == nil {
+		// Without a managed source no later bundle can enroll the gateway.
+		return
+	}
+	if options == nil || options.Requirements == nil || !options.Requirements.GatewayEnrolled() {
+		return
+	}
+	r.services.Config.SetManagedBundleAppliedHook(func() { r.wakeOtelReloader() })
 }
 
 // buildOtelProvider resolves the latest config into an OTEL provider
@@ -2813,7 +2825,14 @@ func (r *RuntimeRouter) buildOtelProvider(codexHome string, options *RuntimeRout
 	// Publish the application policy before the export clients are built: an
 	// unpublished handle would fail every export closed.
 	networkPolicy, _ := r.refreshApplicationNetworkPolicy()
-	return otelinit.BuildProvider(appServerOtelInitOptions(config.NewConfigFromRead(read), codexHome, defaultAnalyticsEnabled, networkPolicy))
+	// NewConfigFromRead carries the effective values only; the managed
+	// requirements decide whether a gateway signal may resolve, so attach the
+	// service's current requirements (Rust's Config keeps its layer stack).
+	cfg := config.NewConfigFromRead(read)
+	if requirements := r.services.Config.Requirements(); requirements != nil {
+		cfg.Requirements = requirements.Requirements
+	}
+	return otelinit.BuildProvider(appServerOtelInitOptions(cfg, codexHome, defaultAnalyticsEnabled, networkPolicy))
 }
 
 // appServerOtelInitOptions assembles the app-server's otel_init inputs. The
@@ -2924,6 +2943,24 @@ func (r *RuntimeRouter) startOtelReloader(codexHome string, options *RuntimeRout
 
 // otelReloadDelay mirrors otel_reloader's post-auth-change sleep.
 const otelReloadDelay = 50 * time.Millisecond
+
+// wakeOtelReloader coalesces a reload request without blocking the caller or
+// losing a request that races the reloader goroutine.
+func (r *RuntimeRouter) wakeOtelReloader() {
+	if r == nil {
+		return
+	}
+	r.otelReloadMu.Lock()
+	reloadWake := r.otelReloadWake
+	r.otelReloadMu.Unlock()
+	if reloadWake == nil {
+		return
+	}
+	select {
+	case reloadWake <- struct{}{}:
+	default:
+	}
+}
 
 // reloadOtelProvider rebuilds and installs the provider, then shuts the
 // previous one down in the background (Rust's spawn_blocking shutdown).

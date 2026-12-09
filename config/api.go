@@ -2033,11 +2033,19 @@ type ConfigService struct {
 	// cloudConfigLoader supplies the latest config-server bundle on each read
 	// (Rust ConfigManager::current_managed_config_loader).
 	cloudConfigLoader *CloudConfigLoader
-	featureDefaults   map[string]bool
-	importHistory     []ExternalAgentConfigImportHistory
-	nextImportID      int
-	externalAgentHome string
-	now               func() time.Time
+	// managedBundleApplied, when set, runs after a read applies a managed
+	// bundle that differs from the previously applied one (Rust #66513
+	// pending_gateway: the first successful Gateway bundle can supply both OAuth
+	// discovery and the exporter settings).
+	managedBundleApplied func()
+	// appliedManagedBundle is the last bundle a read merged, so repeated reads
+	// of an unchanged bundle do not re-announce the policy.
+	appliedManagedBundle *CloudConfigBundle
+	featureDefaults      map[string]bool
+	importHistory        []ExternalAgentConfigImportHistory
+	nextImportID         int
+	externalAgentHome    string
+	now                  func() time.Time
 	// memoryImportMu guards the host-supplied external-memory pipeline settings
 	// (Rust #56414/#56462); they are read while the import mutex is held.
 	memoryImportMu sync.RWMutex
@@ -2326,6 +2334,20 @@ func (s *ConfigService) CloudConfigLoader() *CloudConfigLoader {
 	return s.cloudConfigLoader
 }
 
+// SetManagedBundleAppliedHook installs a callback that runs after a read
+// applies a managed bundle that changed since the previous application
+// (Rust #66513 pending_gateway). The app server uses it to rebuild telemetry
+// exporters once managed discovery supplies the gateway enrollment, because the
+// first successful Gateway bundle can arrive after the exporters were built.
+func (s *ConfigService) SetManagedBundleAppliedHook(hook func()) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.managedBundleApplied = hook
+}
+
 // PublishGuardianPolicyRequirements replaces the Guardian-owned requirements
 // with a published snapshot's and keeps every other managed constraint, so the
 // next config read and configRequirements/read report the refreshed policy
@@ -2416,7 +2438,17 @@ func (s *ConfigService) applyCloudConfigBundle(values map[string]any) error {
 	}
 	s.mu.Lock()
 	s.requirements = cloneRequirements(merged)
+	announce := !cloudConfigBundlesEqual(s.appliedManagedBundle, bundle)
+	if announce {
+		s.appliedManagedBundle = cloneCloudConfigBundle(bundle)
+	}
+	hook := s.managedBundleApplied
 	s.mu.Unlock()
+	// Announce outside s.mu: the hook wakes the telemetry reloader, and a hook
+	// that re-entered the service would deadlock on this lock.
+	if announce && hook != nil {
+		hook()
+	}
 	return nil
 }
 
