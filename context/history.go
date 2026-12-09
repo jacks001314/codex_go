@@ -306,12 +306,7 @@ func (m *HistoryManager) ForPrompt(supportsImages bool, supportsAudio ...bool) [
 	items := cloneItems(m.items)
 	EnsureCallOutputsPresent(&items)
 	RemoveOrphanOutputs(&items)
-	if !supportsImages {
-		StripImages(&items, ImageOmittedPlaceholder)
-	}
-	if len(supportsAudio) == 0 || !supportsAudio[0] {
-		StripAudio(&items, AudioOmittedPlaceholder)
-	}
+	StripUnsupportedMedia(&items, supportsImages, len(supportsAudio) > 0 && supportsAudio[0])
 	return items
 }
 
@@ -644,6 +639,27 @@ func RemoveOrphanOutputs(items *[]HistoryItem) {
 		filtered = append(filtered, item)
 	}
 	*items = filtered
+}
+
+// StripUnsupportedMedia replaces the media a model cannot take in one pass,
+// keeping message annotations aligned with their content and clearing image
+// generation results when images are unsupported (Rust #66639).
+func StripUnsupportedMedia(items *[]HistoryItem, supportsImages bool, supportsAudio bool) {
+	if items == nil || (supportsImages && supportsAudio) {
+		return
+	}
+	for index := range *items {
+		item := &(*items)[index]
+		if !supportsImages {
+			replaceImagesInContent(item.Content, item.ContentItemKinds, ImageOmittedPlaceholder)
+			if item.Kind == eventmap.ResponseImageGeneration {
+				item.ImageResult = ""
+			}
+		}
+		if !supportsAudio {
+			replaceAudioInContent(item.Content, item.ContentItemKinds, AudioOmittedPlaceholder)
+		}
+	}
 }
 
 func StripImages(items *[]HistoryItem, placeholder string) {
