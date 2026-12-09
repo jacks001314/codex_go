@@ -282,6 +282,13 @@ func approvalPromptText(config *PermissionPromptConfig) string {
 		}
 		return *selected
 	}
+	// Rust #66456/#66514: danger-full-access only shortens the bundled `never`
+	// message when both filesystem and network access are unrestricted.
+	if config.SandboxMode == PermissionPromptDangerFullAccess &&
+		config.ApprovalPolicy == PermissionPromptApprovalNever &&
+		config.NetworkAccess == PermissionPromptNetworkEnabled {
+		return permissionPromptApprovalNeverFullAccess
+	}
 	var text string
 	switch config.ApprovalPolicy {
 	case PermissionPromptApprovalNever:

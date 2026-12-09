@@ -36,6 +36,49 @@ func TestBuildNever(t *testing.T) {
 	}
 }
 
+// TestBuildNeverFullAccessShortensOnlyWhenNetworkIsEnabledLikeRust covers Rust
+// #66456 and #66514: full disk write uses the abbreviated `never` message only
+// when network access is also unrestricted.
+func TestBuildNeverFullAccessShortensOnlyWhenNetworkIsEnabledLikeRust(t *testing.T) {
+	full := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:    PermissionPromptDangerFullAccess,
+		NetworkAccess:  PermissionPromptNetworkEnabled,
+		ApprovalPolicy: PermissionPromptApprovalNever,
+	})
+	if !strings.Contains(full, "Approval policy is currently never.\n") {
+		t.Fatalf("full-access prompt = %q, want abbreviated approval text", full)
+	}
+	if strings.Contains(full, "Do not provide the `sandbox_permissions`") {
+		t.Fatalf("full-access prompt = %q, must omit sandbox escalation guidance", full)
+	}
+
+	restricted := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:    PermissionPromptDangerFullAccess,
+		NetworkAccess:  PermissionPromptNetworkRestricted,
+		ApprovalPolicy: PermissionPromptApprovalNever,
+	})
+	if !strings.Contains(restricted, "Do not provide the `sandbox_permissions`") {
+		t.Fatalf("restricted-network prompt = %q, want sandbox escalation warning", restricted)
+	}
+}
+
+// TestBuildNeverFullAccessKeepsCustomMessageLikeRust verifies catalog approval
+// messages still take precedence over the bundled full-access shortening.
+func TestBuildNeverFullAccessKeepsCustomMessageLikeRust(t *testing.T) {
+	custom := "custom never guidance\n"
+	text := BuildPermissionPrompt(&PermissionPromptConfig{
+		SandboxMode:    PermissionPromptDangerFullAccess,
+		NetworkAccess:  PermissionPromptNetworkEnabled,
+		ApprovalPolicy: PermissionPromptApprovalNever,
+		ApprovalMessages: &PermissionPromptApprovalMessages{
+			Never: &custom,
+		},
+	})
+	if !strings.Contains(text, custom) {
+		t.Fatalf("prompt = %q, want custom approval message", text)
+	}
+}
+
 // TestSandboxPromptTextMatchesRustTemplates mirrors Rust's
 // renders_sandbox_mode_text vectors.
 func TestSandboxPromptTextMatchesRustTemplates(t *testing.T) {

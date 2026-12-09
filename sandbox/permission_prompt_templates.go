@@ -10,6 +10,11 @@ const (
 	// permissionPromptApprovalNever mirrors https://github.com/openai/codex approval_policy/never.md
 	permissionPromptApprovalNever = "Approval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.\n"
 
+	// permissionPromptApprovalNeverFullAccess mirrors
+	// approval_policy/never_full_access.md: with unrestricted filesystem and
+	// network access there is no sandbox escalation to warn about.
+	permissionPromptApprovalNeverFullAccess = "Approval policy is currently never.\n"
+
 	// permissionPromptApprovalUnlessTrusted mirrors https://github.com/openai/codex approval_policy/unless_trusted.md
 	permissionPromptApprovalUnlessTrusted = " `approval_policy` is `unless-trusted`: The harness will require user approval before running commands unless an explicit exec policy rule allows them.\n"
 
