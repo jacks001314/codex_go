@@ -86,8 +86,14 @@ unexpected = 1
 	if cfg.GuardianContextBudgeting() != codexctx.GuardianContextBudgetingElastic {
 		t.Fatalf("GuardianContextBudgeting() = %v, want elastic", cfg.GuardianContextBudgeting())
 	}
-	if (&Config{}).GuardianContextBudgeting() != codexctx.GuardianContextBudgetingFixed {
-		t.Fatal("zero config selected elastic budgeting")
+	// Rust #66443: an unconfigured host also uses the built-in synchronous
+	// policy; only a missing Config object keeps the fixed policy.
+	if got := (&Config{}).GuardianContextBudgeting(); got != codexctx.GuardianContextBudgetingElastic {
+		t.Fatalf("zero Config GuardianContextBudgeting() = %v, want elastic", got)
+	}
+	var missing *Config
+	if got := missing.GuardianContextBudgeting(); got != codexctx.GuardianContextBudgetingFixed {
+		t.Fatalf("nil Config GuardianContextBudgeting() = %v, want fixed", got)
 	}
 	if got := cfg.ValidateGuardianSyncElasticBudget(); got != nil {
 		t.Fatalf("ValidateGuardianSyncElasticBudget() error = %v", got)

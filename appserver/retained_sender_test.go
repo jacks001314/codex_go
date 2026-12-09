@@ -3,6 +3,7 @@ package appserver
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -74,6 +75,9 @@ func TestSenderDelegationSourceHandlesOrbitAttributionLikeRust(t *testing.T) {
 // envelope and lets a nested assistant notice survive as untrusted context.
 func TestRuntimeRouterCapturesSenderUserMessagesLikeRust(t *testing.T) {
 	home := t.TempDir()
+	// Rust #66443 keeps these captures on the fixed three-exchange window by
+	// clearing the built-in synchronous policy.
+	writeGuardianFixedBudgetConfig(t, home)
 	store := session.NewStore(home)
 	sender := session.ThreadID("thread-sender")
 	receiverApp := session.ThreadID("thread-receiver-app")
@@ -267,6 +271,7 @@ func TestRuntimeRouterCapturesSenderUserMessagesLikeRust(t *testing.T) {
 // as unavailable context instead of crowding out the instruction.
 func TestRuntimeRouterSenderCaptureSharesExchangeBudgetLikeRust(t *testing.T) {
 	home := t.TempDir()
+	writeGuardianFixedBudgetConfig(t, home)
 	store := session.NewStore(home)
 	sender := session.ThreadID("thread-sender")
 	receiver := session.ThreadID("thread-receiver")
@@ -669,5 +674,16 @@ func TestRuntimeRouterKeepsSenderSnapshotsOutOfTheWorkerPromptLikeRust(t *testin
 	router.retainedContextsMu.Unlock()
 	if section := state.SenderUserMessagesSectionItems(context); len(section) != 3 || section[1] != snapshot.Text {
 		t.Fatalf("reviewer section = %#v, want the framed retained snapshot", section)
+	}
+}
+
+// writeGuardianFixedBudgetConfig pins fixed Guardian budgeting for a codex home.
+// Rust #66443 defaults synchronous reviews to the built-in elastic policy, so
+// fixtures that assert the fixed windows must turn the switch off explicitly.
+func writeGuardianFixedBudgetConfig(t *testing.T, home string) {
+	t.Helper()
+	body := "[features.guardianv2]\nsync_elastic_budgeting = false\n"
+	if err := os.WriteFile(config.ConfigPath(home), []byte(body), 0o600); err != nil {
+		t.Fatalf("WriteFile(config) error = %v", err)
 	}
 }

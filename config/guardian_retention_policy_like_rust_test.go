@@ -54,7 +54,16 @@ max_section_entry_tokens = 1
 		t.Fatalf("omitted section policy = %#v, want the default retained-instruction entry limit of %d bytes", policy, wantDefault)
 	}
 
-	if fixed := load(t, "").GuardianRetentionPolicy(); fixed != nil {
+	// Rust #66443: an unconfigured host uses the built-in synchronous policy, so
+	// its retained-instruction entry limit also drives the recorder.
+	builtIn := load(t, "").GuardianRetentionPolicy()
+	builtInBytes := utils.ApproxBytesForTokens(900)
+	if builtIn == nil || builtIn.AssistantRecordBytes == nil || *builtIn.AssistantRecordBytes != builtInBytes {
+		t.Fatalf("built-in policy = %#v, want assistant_record_bytes %d", builtIn, builtInBytes)
+	}
+
+	fixedConfig := load(t, "[features.guardianv2]\nsync_elastic_budgeting = false\n")
+	if fixed := fixedConfig.GuardianRetentionPolicy(); fixed != nil {
 		t.Fatalf("fixed-mode policy = %#v, want nil", fixed)
 	}
 	if (*Config)(nil).GuardianRetentionPolicy() != nil {

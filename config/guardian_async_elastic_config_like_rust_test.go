@@ -46,7 +46,9 @@ unexpected = 1
 	}
 
 	home := t.TempDir()
-	body := "[features.guardianv2]\nasync_elastic_budgeting = true\n" + validSections
+	// Rust #66443 keeps the two switches independent: disabling synchronous
+	// budgeting is what selects the fixed capture path next to an async opt-in.
+	body := "[features.guardianv2]\nsync_elastic_budgeting = false\nasync_elastic_budgeting = true\n" + validSections
 	if err := os.WriteFile(ConfigPath(home), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}

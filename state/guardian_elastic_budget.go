@@ -178,6 +178,64 @@ type GuardianElasticBudgetConfig struct {
 	Sections              map[GuardianElasticSection]GuardianElasticSectionLimits
 }
 
+// GuardianSynchronousElasticBudget mirrors Rust's built-in
+// `ElasticBudgetConfig::synchronous` (#66443): the per-section policy a
+// synchronous Guardian review uses when the host does not override it. The
+// minimums total exactly GuardianElasticDefaultMaxInputTokens, so the policy
+// validates by construction.
+func GuardianSynchronousElasticBudget() (GuardianElasticBudgetConfig, error) {
+	sections := make(map[GuardianElasticSection]GuardianElasticSectionLimits, len(guardianElasticSectionOrder))
+	// Total-bounded groups: the reservation is also the section ceiling.
+	for _, spec := range []struct {
+		section GuardianElasticSection
+		total   int
+		entry   int
+	}{
+		{GuardianElasticSectionTranscriptMessages, 20_000, 5_000},
+		{GuardianElasticSectionTranscriptTools, 10_000, 1_000},
+		{GuardianElasticSectionRootConversationMessages, 16_000, 1_000},
+		{GuardianElasticSectionNodeReplEvidence, 12_000, 6_000},
+	} {
+		limits, err := NewGuardianElasticSectionLimits(spec.total, spec.entry)
+		if err != nil {
+			return GuardianElasticBudgetConfig{}, err
+		}
+		limits, err = limits.WithMaxTotalSectionTokens(spec.total)
+		if err != nil {
+			return GuardianElasticBudgetConfig{}, err
+		}
+		sections[spec.section] = limits
+	}
+	// Demand-only groups: the reservation is a minimum the demand-capped
+	// allocator may grow from unused required evidence.
+	for _, spec := range []struct {
+		section GuardianElasticSection
+		total   int
+		entry   int
+	}{
+		{GuardianElasticSectionRetainedUserInstructions, 16_000, 900},
+		{GuardianElasticSectionTrustedUserAnswers, 8_000, 8_000},
+		{GuardianElasticSectionSenderUserMessages, 8_000, 8_000},
+		{GuardianElasticSectionPlannedAction, 4_000, 4_000},
+		{GuardianElasticSectionPreviousReviews, 8_000, 8_000},
+		{GuardianElasticSectionTrustedTools, 2_000, 2_000},
+		{GuardianElasticSectionTrustedSkills, 2_000, 2_000},
+		{GuardianElasticSectionTranscriptImages, 20_000, 9_000},
+		{GuardianElasticSectionPermissionContext, 2_000, 2_000},
+	} {
+		limits, err := NewGuardianElasticSectionLimits(spec.total, spec.entry)
+		if err != nil {
+			return GuardianElasticBudgetConfig{}, err
+		}
+		sections[spec.section] = limits
+	}
+	config := GuardianElasticBudgetConfig{Sections: sections}
+	if err := config.Validate(); err != nil {
+		return GuardianElasticBudgetConfig{}, err
+	}
+	return config, nil
+}
+
 // GuardianElasticDefaultInstructionTokens mirrors Rust's MAX_INSTRUCTION_TOKENS
 // (guardian-context/src/preparation/mod.rs): the synchronous entry cap used as
 // the default reservation for every group that is not transcript messages or

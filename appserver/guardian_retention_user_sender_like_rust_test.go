@@ -97,6 +97,9 @@ max_section_entry_tokens = 4000
 	}
 
 	fixedHome := t.TempDir()
+	// Rust #66443: clearing the built-in synchronous policy selects the fixed
+	// sender window.
+	writeGuardianFixedBudgetConfig(t, fixedHome)
 	fixedStore := session.NewStore(t.TempDir())
 	if err := fixedStore.Create(&session.Record{
 		ID: receiver, SessionID: string(receiver), CreatedAt: now, UpdatedAt: now, RecencyAt: now,

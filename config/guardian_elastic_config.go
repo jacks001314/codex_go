@@ -10,7 +10,7 @@ import (
 	"codex_go/utils"
 )
 
-// ValidateGuardianSyncElasticBudget decodes and validates the opt-in section
+// ValidateGuardianSyncElasticBudget decodes and validates the synchronous section
 // policy. Invalid sections are ignored while the switch is off, matching the
 // typed Rust config; enabling the switch makes every error fail configuration
 // load.
@@ -33,8 +33,9 @@ func (c *Config) ValidateGuardianAsyncElasticBudget() error {
 	return err
 }
 
-// GuardianSyncElasticBudget returns the frozen synchronous Guardian section
-// policy, or nil when fixed budgeting is selected.
+// GuardianSyncElasticBudget returns the resolved synchronous Guardian section
+// policy, or nil when fixed budgeting is selected. An unset switch resolves the
+// built-in policy (Rust #66443).
 func (c *Config) GuardianSyncElasticBudget() (*state.GuardianElasticBudgetConfig, error) {
 	if c == nil {
 		return nil, nil
@@ -70,15 +71,31 @@ func (c *Config) GuardianContextBudgeting() codexctx.GuardianContextBudgeting {
 	if c == nil {
 		return codexctx.GuardianContextBudgetingFixed
 	}
-	features, _ := c.Values["features"].(map[string]any)
-	guardian, _ := features["guardianv2"].(map[string]any)
-	enabled, _ := guardian["sync_elastic_budgeting"].(bool)
-	if enabled {
+	// Rust #66443: the resolved synchronous policy decides the capture mode, so
+	// an unset switch now selects elastic budgeting and only an explicit false
+	// keeps fixed budgeting.
+	if budget, err := c.GuardianSyncElasticBudget(); err == nil && budget != nil {
 		return codexctx.GuardianContextBudgetingElastic
 	}
 	return codexctx.GuardianContextBudgetingFixed
 }
 
+// guardianV2Values returns the `features.guardianv2` table, or nil when the
+// feature is absent or written as a bare switch. Rust's `FeatureToml::Enabled`
+// carries no section policy, so both cases resolve the same way.
+func guardianV2Values(values map[string]any) map[string]any {
+	features, ok := values["features"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	guardian, ok := features["guardianv2"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return guardian
+}
+
+// guardianSyncElasticBudgetFromValues decodes the synchronous policy.
 func guardianSyncElasticBudgetFromValues(values map[string]any) (*state.GuardianElasticBudgetConfig, error) {
 	return guardianElasticBudgetFromValues(values, "sync")
 }
@@ -88,21 +105,22 @@ func guardianAsyncElasticBudgetFromValues(values map[string]any) (*state.Guardia
 }
 
 func guardianElasticBudgetFromValues(values map[string]any, prefix string) (*state.GuardianElasticBudgetConfig, error) {
-	if values == nil {
-		return nil, nil
-	}
-	features, ok := values["features"].(map[string]any)
-	if !ok || features == nil {
-		return nil, nil
-	}
-	guardian, ok := features["guardianv2"].(map[string]any)
-	if !ok || guardian == nil {
-		return nil, nil
-	}
+	guardian := guardianV2Values(values)
 	budgetingKey := prefix + "_elastic_budgeting"
 	sectionsKey := prefix + "_elastic_sections"
 	rawEnabled, present := guardian[budgetingKey]
 	if !present || rawEnabled == nil {
+		// Rust #66443: synchronous reviews use the built-in elastic policy when
+		// the switch is unset, including hosts that configure no guardianv2
+		// policy at all. Asynchronous elastic budgeting still requires an
+		// explicit opt-in.
+		if prefix == "sync" {
+			policy, err := state.GuardianSynchronousElasticBudget()
+			if err != nil {
+				return nil, err
+			}
+			return &policy, nil
+		}
 		return nil, nil
 	}
 	enabled, ok := rawEnabled.(bool)

@@ -91,3 +91,65 @@ func TestGuardianElasticSectionConfigValidatesEntryLimitsLikeRust(t *testing.T) 
 		t.Fatalf("entry cap above the part size error = %v", err)
 	}
 }
+
+// TestGuardianSynchronousElasticBudgetMatchesRustLikeRust pins the built-in
+// synchronous policy table from Rust #66443 (`ElasticBudgetConfig::synchronous`):
+// four total-bounded groups carry a section ceiling, nine demand-only groups
+// reserve a minimum, and the two opt-in-only groups stay at zero.
+func TestGuardianSynchronousElasticBudgetMatchesRustLikeRust(t *testing.T) {
+	want := map[GuardianElasticSection]struct {
+		minimum int
+		entry   int
+		maximum int
+	}{
+		GuardianElasticSectionTranscriptMessages:       {20_000, 5_000, 20_000},
+		GuardianElasticSectionTranscriptTools:          {10_000, 1_000, 10_000},
+		GuardianElasticSectionRootConversationMessages: {16_000, 1_000, 16_000},
+		GuardianElasticSectionNodeReplEvidence:         {12_000, 6_000, 12_000},
+		GuardianElasticSectionRetainedUserInstructions: {16_000, 900, 0},
+		GuardianElasticSectionTrustedUserAnswers:       {8_000, 8_000, 0},
+		GuardianElasticSectionSenderUserMessages:       {8_000, 8_000, 0},
+		GuardianElasticSectionPlannedAction:            {4_000, 4_000, 0},
+		GuardianElasticSectionPreviousReviews:          {8_000, 8_000, 0},
+		GuardianElasticSectionTrustedTools:             {2_000, 2_000, 0},
+		GuardianElasticSectionTrustedSkills:            {2_000, 2_000, 0},
+		GuardianElasticSectionTranscriptImages:         {20_000, 9_000, 0},
+		GuardianElasticSectionPermissionContext:        {2_000, 2_000, 0},
+	}
+	policy, err := GuardianSynchronousElasticBudget()
+	if err != nil {
+		t.Fatalf("GuardianSynchronousElasticBudget() error = %v", err)
+	}
+	if len(policy.Sections) != len(want) {
+		t.Fatalf("built-in policy declares %d sections, want %d", len(policy.Sections), len(want))
+	}
+	for section, limits := range want {
+		got := policy.SectionLimits(section)
+		if got.MinTotalSectionTokens != limits.minimum || got.MaxSectionEntryTokens != limits.entry {
+			t.Fatalf("%s limits = %#v, want minimum %d entry %d", section, got, limits.minimum, limits.entry)
+		}
+		switch {
+		case limits.maximum == 0 && got.MaxTotalSectionTokens != nil:
+			t.Fatalf("%s total cap = %d, want the request budget", section, *got.MaxTotalSectionTokens)
+		case limits.maximum != 0 && (got.MaxTotalSectionTokens == nil || *got.MaxTotalSectionTokens != limits.maximum):
+			t.Fatalf("%s total cap = %#v, want %d", section, got.MaxTotalSectionTokens, limits.maximum)
+		}
+	}
+	// Groups the built-in policy omits keep the zero reservation from Rust
+	// #60914/#63368 instead of the instruction fallback.
+	for _, section := range []GuardianElasticSection{
+		GuardianElasticSectionTranscriptSelectedExecResults,
+		GuardianElasticSectionTranscriptAudio,
+	} {
+		if got := policy.SectionLimits(section); got != (GuardianElasticSectionLimits{}) {
+			t.Fatalf("%s limits = %#v, want zero", section, got)
+		}
+	}
+	// The minimums spend the nominal budget exactly, so the policy validates.
+	if total := policy.TotalMinimumTokens(); total != GuardianElasticDefaultMaxInputTokens {
+		t.Fatalf("built-in minimums total = %d, want %d", total, GuardianElasticDefaultMaxInputTokens)
+	}
+	if err := policy.Validate(); err != nil {
+		t.Fatalf("built-in policy validate error = %v", err)
+	}
+}
