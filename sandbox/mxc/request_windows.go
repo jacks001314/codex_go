@@ -34,7 +34,7 @@ func BuildRequest(request *Request, commandCWD string, env map[string]string) (*
 	if err != nil {
 		return nil, fmt.Errorf("MXC requires a managed permission profile: %w", err)
 	}
-	policy, err := PrepareFileSystemPolicy(profile, request.SandboxPolicyCWD, env, commandCWD)
+	policy, err := prepareFileSystemPolicyForCommand(profile, request.SandboxPolicyCWD, env, commandCWD, request.Command[0])
 	if err != nil {
 		return nil, err
 	}

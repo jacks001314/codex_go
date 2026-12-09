@@ -22,6 +22,18 @@ func PrepareFileSystemPolicy(
 	env map[string]string,
 	commandCWD string,
 ) (*FileSystemPolicy, error) {
+	return prepareFileSystemPolicyForCommand(profile, policyCWD, env, commandCWD, "")
+}
+
+// prepareFileSystemPolicyForCommand is PrepareFileSystemPolicy plus the launch
+// log's argv0 deny-prefix diagnostic (Rust #66486).
+func prepareFileSystemPolicyForCommand(
+	profile *sandbox.PermissionProfile,
+	policyCWD string,
+	env map[string]string,
+	commandCWD string,
+	argv0 string,
+) (*FileSystemPolicy, error) {
 	if profile == nil || profile.SandboxPolicy == nil {
 		return nil, fmt.Errorf("MXC requires a managed permission profile")
 	}
@@ -115,7 +127,10 @@ func PrepareFileSystemPolicy(
 	readGrants := sortedPathKeys(expandedRead)
 	writeGrants := sortedPathKeys(expandedWrite)
 	denyGrants := deny.values()
-	logLaunch(fmt.Sprintf("filesystem grants read=%d write=%d deny=%d", len(readGrants), len(writeGrants), len(denyGrants)))
+	// Rust #66486: filesystem grant counts alone do not show whether the
+	// requested executable falls under a deny grant.
+	logLaunch(fmt.Sprintf("filesystem grants read=%d write=%d deny=%d argv0_deny_prefix=%s",
+		len(readGrants), len(writeGrants), len(denyGrants), Argv0DenyPrefix(argv0, denyGrants)))
 	return &FileSystemPolicy{
 		ReadWritePaths: writeGrants,
 		ReadOnlyPaths:  readGrants,
@@ -590,4 +605,38 @@ func uniquePathKeys(paths []string) []string {
 		set.add(path)
 	}
 	return set.values()
+}
+
+// Argv0DenyPrefix mirrors Rust's `mxc_sandbox::policy::argv0_deny_prefix`
+// (#66486). It is diagnostic only: the comparison is lexical, and only the
+// outcome is reported. "unknown" means the program argument is not an absolute
+// host path, "match" means it is equal to or under a final deny path.
+func Argv0DenyPrefix(program string, deny []string) string {
+	program = strings.TrimSpace(program)
+	if program == "" || !filepath.IsAbs(program) {
+		return "unknown"
+	}
+	for _, prefix := range deny {
+		if denyPathContains(prefix, program) {
+			return "match"
+		}
+	}
+	return "none"
+}
+
+func denyPathContains(prefix, path string) bool {
+	cleanPrefix := strings.ToLower(filepath.Clean(prefix))
+	cleanPath := strings.ToLower(filepath.Clean(path))
+	if cleanPrefix == "" {
+		return false
+	}
+	if cleanPath == cleanPrefix {
+		return true
+	}
+	separator := string(filepath.Separator)
+	trimmed := strings.TrimSuffix(cleanPrefix, separator)
+	if trimmed == "" {
+		return false
+	}
+	return strings.HasPrefix(cleanPath, trimmed+separator)
 }
