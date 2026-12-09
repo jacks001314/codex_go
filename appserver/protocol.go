@@ -99,6 +99,7 @@ const (
 	MethodThreadItemsRead                    Method = "thread/items/read"
 	MethodThreadTurnsList                    Method = "thread/turns/list"
 	MethodThreadMetadataList                 Method = "thread/metadata/list"
+	MethodThreadEnvironmentAttach             Method = "thread/environment/attach"
 	MethodThreadInjectItems                  Method = "thread/inject_items"
 	MethodThreadPrepareApprovedPlan          Method = "thread/prepareApprovedPlan"
 	MethodThreadGuardianReview               Method = "thread/guardianReview"

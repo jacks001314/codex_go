@@ -235,8 +235,14 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// Re-vendored at upstream ba4acf380d (#66359): `fs/createUniqueDirectory`
 		// is an experimental method, so only the experimental export changed. Both
 		// pins are recomputed from the re-copied bytes.
-		{"stable", stablePrecomputedExports, "d7d0d00b7e12d868c4f5e9d1a584ebda8e096d85ce1678a0e7dd1c34a2a74739"},
-		{"experimental", experimentalPrecomputedExports, "f8182154c34c8717cf177a88bf51435d495ceda0d32723223682fb495b647fb7"},
+		// Re-vendored at upstream 0861c8e3c4 (#66519, the newest Rust commit landed
+		// here; the artifacts are byte-identical at head 8162edc789): the
+		// experimental export gained `thread/environment/attach` (#66381) and the
+		// thread turn-metadata shapes (#66420, #66519), and the stable export
+		// changed with the same turn-metadata work. Both pins are recomputed from
+		// the re-copied bytes.
+		{"stable", stablePrecomputedExports, "14d8c91dec001fdae70c239fd10f69a9d2eaa65a9eb20ef1b73e88f1fe262b5c"},
+		{"experimental", experimentalPrecomputedExports, "890e46be6cc4c566cefaea9aef5d75ab4b2108a26f1f10df7d312f9da6fbdd42"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

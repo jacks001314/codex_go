@@ -4175,6 +4175,7 @@ func experimentalAPIMethod(method Method) bool {
 		MethodThreadTimelineList,
 		MethodThreadRealtimeList,
 		MethodThreadMetadataList,
+		MethodThreadEnvironmentAttach,
 		MethodTurnSettingsUpdate,
 		MethodProcessKill,
 		MethodProcessResizePty,
@@ -11890,6 +11891,8 @@ func (r *RuntimeRouter) dispatchThreadExtra(request *Request) (any, error) {
 			return nil, err
 		}
 		return r.clearThreadGoal(request, &params)
+	case MethodThreadEnvironmentAttach:
+		return r.handleThreadEnvironmentAttach(request)
 	case MethodThreadSettingsUpdate:
 		r.turnAdmissionMu.Lock()
 		admissionLocked := true
@@ -24250,7 +24253,7 @@ func isThreadMethod(method Method) bool {
 		MethodThreadSearch, MethodThreadSearchStream, MethodThreadSearchCancel,
 		MethodThreadSearchStreamCancel, MethodThreadLoadedList, MethodThreadItemsList,
 		MethodThreadItemsRead, MethodThreadTimelineList, MethodThreadRealtimeList,
-		MethodThreadTurnsList, MethodThreadRevert,
+		MethodThreadTurnsList, MethodThreadRevert, MethodThreadEnvironmentAttach,
 		MethodThreadMetadataList,
 		MethodThreadSample,
 		MethodThreadGuardianReview,
