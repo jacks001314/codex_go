@@ -13,26 +13,31 @@ import (
 
 const jobObjectLimitKillOnJobClose = 0x2000
 
-var procNtResumeProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
-
 type gitProcessTree struct {
 	cmd *exec.Cmd
 	job windows.Handle
 }
 
+var assignGitProcessToJob = windows.AssignProcessToJobObject
+
 func startGitTree(cmd *exec.Cmd, respawn func() *exec.Cmd) (*gitProcessTree, error) {
+	_ = respawn
+	// Rust #66474: start the child running, then attach containment opportunistically.
+	// A crash between spawn and resume can no longer strand a suspended git process.
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return nil, fmt.Errorf("create job object: %w", err)
+		job = 0
 	}
-	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
-		BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
-			LimitFlags: jobObjectLimitKillOnJobClose,
-		},
-	}
-	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
-		windows.CloseHandle(job)
-		return nil, fmt.Errorf("set job object limit: %w", err)
+	if job != 0 {
+		info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{
+			BasicLimitInformation: windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
+				LimitFlags: jobObjectLimitKillOnJobClose,
+			},
+		}
+		if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+			windows.CloseHandle(job)
+			job = 0
+		}
 	}
 	// Keep any flags the caller already selected (Go assigns creation flags
 	// directly, where Rust's `creation_flags` replaces them) and suppress the
@@ -41,43 +46,32 @@ func startGitTree(cmd *exec.Cmd, respawn func() *exec.Cmd) (*gitProcessTree, err
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &windows.SysProcAttr{}
 	}
-	cmd.SysProcAttr.CreationFlags |= windows.CREATE_SUSPENDED
 	envutil.SuppressConsoleWindow(cmd)
 	if err := cmd.Start(); err != nil {
-		windows.CloseHandle(job)
+		if job != 0 {
+			windows.CloseHandle(job)
+		}
 		return nil, err
+	}
+	if job == 0 {
+		return &gitProcessTree{cmd: cmd}, nil
 	}
 	processHandle, err := openGitProcessHandle(cmd.Process.Pid)
 	if err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
 		windows.CloseHandle(job)
-		return nil, err
+		return &gitProcessTree{cmd: cmd}, nil
 	}
 	defer windows.CloseHandle(processHandle)
-	if err := windows.AssignProcessToJobObject(job, processHandle); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
+	if err := assignGitProcessToJob(job, processHandle); err != nil {
 		windows.CloseHandle(job)
-		// Fall back to a plain spawn like Rust when job containment fails.
-		retry := respawn()
-		if retryErr := retry.Start(); retryErr != nil {
-			return nil, retryErr
-		}
-		return &gitProcessTree{cmd: retry, job: 0}, nil
-	}
-	if err := resumeSuspendedProcess(processHandle); err != nil {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		windows.CloseHandle(job)
-		return nil, err
+		return &gitProcessTree{cmd: cmd}, nil
 	}
 	return &gitProcessTree{cmd: cmd, job: job}, nil
 }
 
 func openGitProcessHandle(pid int) (windows.Handle, error) {
 	handle, err := windows.OpenProcess(
-		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE|windows.PROCESS_SUSPEND_RESUME,
+		windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE,
 		false,
 		uint32(pid),
 	)
@@ -112,12 +106,4 @@ func (t *gitProcessTree) kill() {
 	if t.cmd != nil && t.cmd.Process != nil {
 		_ = t.cmd.Process.Kill()
 	}
-}
-
-func resumeSuspendedProcess(handle windows.Handle) error {
-	status, _, callErr := procNtResumeProcess.Call(uintptr(handle))
-	if status != 0 {
-		return fmt.Errorf("NtResumeProcess failed with NTSTATUS %#x: %v", status, callErr)
-	}
-	return nil
 }
