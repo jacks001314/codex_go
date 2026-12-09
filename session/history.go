@@ -266,44 +266,120 @@ func InputItemsFromItems(items []Item, options *HistoryBuildOptions) []any {
 // orphan client tool outputs are removed, while calls interrupted before an
 // output was persisted receive a synthetic "aborted" output immediately after
 // the call. User and assistant messages are never removed by this pass.
+// toolPairKind mirrors Rust's `PairKey`: call IDs are scoped to their output
+// kind, and local shell calls share the function kind because upstream
+// represents them with a `function_call_output` (Rust #66636).
+type toolPairKind int
+
+const (
+	toolPairFunction toolPairKind = iota
+	toolPairCustom
+	toolPairSearch
+)
+
+type toolPairKey struct {
+	kind toolPairKind
+	id   string
+}
+
+func historyCallPairKey(item map[string]any) (toolPairKey, bool) {
+	callID := historyString(item["call_id"])
+	if callID == "" {
+		return toolPairKey{}, false
+	}
+	switch historyString(item["type"]) {
+	case "function_call", "local_shell_call":
+		return toolPairKey{kind: toolPairFunction, id: callID}, true
+	case "custom_tool_call":
+		return toolPairKey{kind: toolPairCustom, id: callID}, true
+	case "tool_search_call":
+		return toolPairKey{kind: toolPairSearch, id: callID}, true
+	default:
+		return toolPairKey{}, false
+	}
+}
+
+func historyOutputPairKey(item map[string]any) (toolPairKey, bool) {
+	callID := historyString(item["call_id"])
+	if callID == "" {
+		return toolPairKey{}, false
+	}
+	switch historyString(item["type"]) {
+	case "function_call_output":
+		return toolPairKey{kind: toolPairFunction, id: callID}, true
+	case "custom_tool_call_output":
+		return toolPairKey{kind: toolPairCustom, id: callID}, true
+	case "tool_search_output":
+		return toolPairKey{kind: toolPairSearch, id: callID}, true
+	default:
+		return toolPairKey{}, false
+	}
+}
+
+// toolPairIndex mirrors Rust's `PairIndex`: one membership set per kind.
+type toolPairIndex struct {
+	functions map[string]bool
+	custom    map[string]bool
+	searches  map[string]bool
+}
+
+func (index *toolPairIndex) add(key toolPairKey) {
+	switch key.kind {
+	case toolPairCustom:
+		if index.custom == nil {
+			index.custom = map[string]bool{}
+		}
+		index.custom[key.id] = true
+	case toolPairSearch:
+		if index.searches == nil {
+			index.searches = map[string]bool{}
+		}
+		index.searches[key.id] = true
+	default:
+		if index.functions == nil {
+			index.functions = map[string]bool{}
+		}
+		index.functions[key.id] = true
+	}
+}
+
+func (index *toolPairIndex) contains(key toolPairKey) bool {
+	switch key.kind {
+	case toolPairCustom:
+		return index.custom[key.id]
+	case toolPairSearch:
+		return index.searches[key.id]
+	default:
+		return index.functions[key.id]
+	}
+}
+
+// syntheticToolPairOutput rebuilds the output an interrupted call never
+// persisted, so the call is not left unpaired.
+func syntheticToolPairOutput(key toolPairKey) map[string]any {
+	switch key.kind {
+	case toolPairCustom:
+		return map[string]any{"type": "custom_tool_call_output", "call_id": key.id, "output": "aborted"}
+	case toolPairSearch:
+		return map[string]any{"type": "tool_search_output", "call_id": key.id, "status": "completed", "execution": "client", "tools": []any{}}
+	default:
+		return map[string]any{"type": "function_call_output", "call_id": key.id, "output": "aborted"}
+	}
+}
+
 func normalizeHistoryToolPairs(items []any) []any {
-	functionCalls := map[string]bool{}
-	customCalls := map[string]bool{}
-	toolSearchCalls := map[string]bool{}
-	functionOutputs := map[string]bool{}
-	customOutputs := map[string]bool{}
-	toolSearchOutputs := map[string]bool{}
+	calls := &toolPairIndex{}
+	outputs := &toolPairIndex{}
 	for _, value := range items {
 		item, ok := value.(map[string]any)
 		if !ok {
 			continue
 		}
-		callID := historyString(item["call_id"])
-		switch historyString(item["type"]) {
-		case "function_call", "local_shell_call":
-			if callID != "" {
-				functionCalls[callID] = true
-			}
-		case "custom_tool_call":
-			if callID != "" {
-				customCalls[callID] = true
-			}
-		case "tool_search_call":
-			if callID != "" {
-				toolSearchCalls[callID] = true
-			}
-		case "function_call_output":
-			if callID != "" {
-				functionOutputs[callID] = true
-			}
-		case "custom_tool_call_output":
-			if callID != "" {
-				customOutputs[callID] = true
-			}
-		case "tool_search_output":
-			if callID != "" {
-				toolSearchOutputs[callID] = true
-			}
+		if key, ok := historyCallPairKey(item); ok {
+			calls.add(key)
+		}
+		if key, ok := historyOutputPairKey(item); ok {
+			outputs.add(key)
 		}
 	}
 
@@ -314,23 +390,12 @@ func normalizeHistoryToolPairs(items []any) []any {
 			cleaned = append(cleaned, value)
 			continue
 		}
-		callID := historyString(item["call_id"])
-		switch historyString(item["type"]) {
-		case "function_call_output":
-			// Rust #39782: standalone named outputs (no call id) are external
-			// context and are preserved; only paired outputs without a
-			// matching call are orphans.
-			if callID != "" && !functionCalls[callID] {
-				continue
-			}
-		case "custom_tool_call_output":
-			if callID != "" && !customCalls[callID] {
-				continue
-			}
-		case "tool_search_output":
-			if historyString(item["execution"]) != "server" && callID != "" && !toolSearchCalls[callID] {
-				continue
-			}
+		// Rust #39782: standalone named outputs (no call id) are external context
+		// and are preserved; only paired outputs without a matching call are
+		// orphans. A server-executed tool search output has no client call.
+		if key, ok := historyOutputPairKey(item); ok && !calls.contains(key) &&
+			!(key.kind == toolPairSearch && historyString(item["execution"]) == "server") {
+			continue
 		}
 		cleaned = append(cleaned, value)
 	}
@@ -342,24 +407,11 @@ func normalizeHistoryToolPairs(items []any) []any {
 		if !ok {
 			continue
 		}
-		callID := historyString(item["call_id"])
-		if callID == "" {
+		key, ok := historyCallPairKey(item)
+		if !ok || outputs.contains(key) {
 			continue
 		}
-		switch historyString(item["type"]) {
-		case "function_call", "local_shell_call":
-			if !functionOutputs[callID] {
-				out = append(out, map[string]any{"type": "function_call_output", "call_id": callID, "output": "aborted"})
-			}
-		case "custom_tool_call":
-			if !customOutputs[callID] {
-				out = append(out, map[string]any{"type": "custom_tool_call_output", "call_id": callID, "output": "aborted"})
-			}
-		case "tool_search_call":
-			if !toolSearchOutputs[callID] {
-				out = append(out, map[string]any{"type": "tool_search_output", "call_id": callID, "status": "completed", "execution": "client", "tools": []any{}})
-			}
-		}
+		out = append(out, syntheticToolPairOutput(key))
 	}
 	return out
 }
