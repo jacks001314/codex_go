@@ -25,8 +25,7 @@ const (
 // append-only developer section instead of rewriting tool definitions when the
 // catalog refreshes (Rust #49560).
 func (r *RuntimeRouter) modelCatalogWorldStateInputItem(threadID string, cfg *config.Config) (any, error) {
-	if r == nil || cfg == nil ||
-		!features.Enabled(cfg.FeatureSettings(), "model_catalog_in_context") {
+	if r == nil || !modelCatalogWorldStateEnabled(cfg) {
 		return nil, nil
 	}
 	agentsConfig, err := cfg.AgentsConfig(r.configBaseDirForAgents())
@@ -154,4 +153,18 @@ func renderModelCatalog(models []model.ModelSummary, version agent.MultiAgentVer
 
 func escapeModelCatalogText(value string) string {
 	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(value)
+}
+
+// modelCatalogWorldStateEnabled mirrors Rust's world-state gate for the model
+// catalog section: the catalog is rendered only when
+// `model_catalog_in_context` is on and `hide_model_catalog_in_context` is off
+// (Rust #49560, #66478). With the #66478 defaults the prompt therefore omits the
+// catalog and the model calls `list_agent_models` instead.
+func modelCatalogWorldStateEnabled(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	settings := cfg.FeatureSettings()
+	return features.Enabled(settings, "model_catalog_in_context") &&
+		!features.Enabled(settings, "hide_model_catalog_in_context")
 }

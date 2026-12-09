@@ -55,6 +55,59 @@ func SpawnAgentModelName(available []ModelPreset, requested string, multiAgentVe
 	return "", fmt.Errorf("Unknown model `%s` for spawn_agent. Available models: %s", requested, strings.Join(names, ", "))
 }
 
+// MaxReasoningEffortCharsInSpawnAgentDescription mirrors Rust
+// MAX_REASONING_EFFORT_CHARS_IN_SPAWN_AGENT_DESCRIPTION.
+const MaxReasoningEffortCharsInSpawnAgentDescription = 64
+
+// SpawnAgentModelsDescription mirrors Rust's `spawn_agent_models_description`
+// (codex-rs/core/src/tools/handlers/multi_agents_spec.rs): the picker-visible,
+// backend-compatible spawn choices rendered as the `list_agent_models` output
+// (Rust #66478).
+func SpawnAgentModelsDescription(available []ModelPreset, multiAgentVersion string) string {
+	lines := make([]string, 0, MaxSpawnAgentModelOverrides)
+	for _, preset := range available {
+		if len(lines) == MaxSpawnAgentModelOverrides {
+			break
+		}
+		if !ModelPresetShowInPicker(preset) || !ModelPresetSupportsMultiAgentBackend(preset, multiAgentVersion) {
+			continue
+		}
+		line := "- `" + preset.Model + "`: " + preset.Description
+		if efforts := spawnAgentReasoningEfforts(preset); efforts != "" {
+			line += " Reasoning efforts: " + efforts + "."
+		}
+		if len(preset.ServiceTiers) > 0 {
+			line += " Service tiers: " + strings.Join(preset.ServiceTiers, ", ") + "."
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) == 0 {
+		return "No picker-visible model overrides are currently loaded."
+	}
+	return "Available model overrides (optional; inherited parent model is preferred):\n" +
+		strings.Join(lines, "\n")
+}
+
+func spawnAgentReasoningEfforts(preset ModelPreset) string {
+	efforts := make([]string, 0, len(preset.SupportedReasoningLevels))
+	for _, level := range preset.SupportedReasoningLevels {
+		effort := truncateReasoningEffort(level)
+		if level == preset.DefaultReasoningLevel {
+			effort += " (default)"
+		}
+		efforts = append(efforts, effort)
+	}
+	return strings.Join(efforts, ", ")
+}
+
+func truncateReasoningEffort(value string) string {
+	runes := []rune(value)
+	if len(runes) > MaxReasoningEffortCharsInSpawnAgentDescription {
+		return string(runes[:MaxReasoningEffortCharsInSpawnAgentDescription])
+	}
+	return value
+}
+
 // ValidateSpawnAgentReasoningEffort mirrors Rust's
 // `validate_spawn_agent_reasoning_effort`.
 func ValidateSpawnAgentReasoningEffort(model string, supported []string, requested string) error {

@@ -20598,6 +20598,14 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 			configureMultiAgentToolOptions(options, version, disableNativeTools, nonRootAgent, catalogVersion, delegationAllowed)
 		}
 		if options.EnableAgents {
+			// Rust #66478: an enabled model-catalog lookup exposes
+			// `list_agent_models` so the model can discover spawn choices on
+			// demand. V2 additionally requires
+			// expose_spawn_agent_model_overrides, which the agent registry
+			// applies when it decides to register the tool.
+			if features.Enabled(cfg.FeatureSettings(), "model_catalog_lookup") {
+				options.AgentModelListing = r.spawnAgentModelsListing(cfg, version)
+			}
 			// Rust #63376: `expose_spawn_agent_service_tier` gates the optional
 			// `service_tier` spawn argument for V1 and V2 alike.
 			spawnTierConfig := v2Config

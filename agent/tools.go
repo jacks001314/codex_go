@@ -354,6 +354,10 @@ type MultiAgentHandlerOptions struct {
 	// GuardianNativeMultiAgentReview opts state-changing MAv2 calls into
 	// synchronous Guardian review (Rust #57451).
 	GuardianNativeMultiAgentReview bool
+	// ListAgentModels, when set, supplies the `list_agent_models` output
+	// (Rust #66478). The caller provides it only when the model-catalog lookup
+	// feature is enabled, because the catalog lives outside this package.
+	ListAgentModels func() string
 }
 
 // MultiAgentToolOverride carries one Multi-Agent V2 tool's catalog overrides:
@@ -429,6 +433,13 @@ func RegisterMultiAgentHandlersWithOptions(registry *tool.Registry, options *Mul
 	controller := options.Controller
 	if len(options.Roles) > 0 || options.Defaults != (SpawnDefaults{}) {
 		controller = NewRoleAwareToolController(controller, options.Roles, options.Defaults)
+	}
+	// Rust #66478 registers the plain `list_agent_models` tool for a V1 tree
+	// whenever the catalog lookup feature is enabled.
+	if options.ListAgentModels != nil {
+		if err := registry.Register(&listAgentModelsExecutor{listing: options.ListAgentModels}); err != nil {
+			return err
+		}
 	}
 	for _, kind := range []MultiAgentToolKind{MultiAgentToolSpawn, MultiAgentToolSend, MultiAgentToolWait, MultiAgentToolResume, MultiAgentToolClose} {
 		if kind == MultiAgentToolWait && options.DisableWaitAgent {

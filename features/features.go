@@ -544,9 +544,16 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs 7c35e1551f #49406): explicit cyber
 	// access programs with OpenAI API keys.
 	{Key: "api_key_cyber_access_programs", Stage: StageStable, DefaultEnabled: true},
-	// Rust (codex-rs/features/src/lib.rs 2e5fea64ee #49560): opt-in model
-	// catalog in multi-agent context.
-	{Key: "model_catalog_in_context", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs 2e5fea64ee #49560): model catalog in
+	// multi-agent context. Rust b19ad2ae45 (#66478) made this stable and on by
+	// default together with the two keys below.
+	{Key: "model_catalog_in_context", Stage: StageStable, DefaultEnabled: true},
+	// Rust (codex-rs/features/src/lib.rs b19ad2ae45 #66478): let the model call
+	// `list_agent_models` instead of reading the catalog from the prompt.
+	{Key: "model_catalog_lookup", Stage: StageStable, DefaultEnabled: true},
+	// Rust (codex-rs/features/src/lib.rs b19ad2ae45 #66478): keep the full
+	// catalog out of the prompt world state now that lookup is the default.
+	{Key: "hide_model_catalog_in_context", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs 3bbf8ec3a1 #49784): requirements gate
 	// for the browser annotation API.
 	{Key: "browser_annotation_api", Stage: StageStable, DefaultEnabled: true},

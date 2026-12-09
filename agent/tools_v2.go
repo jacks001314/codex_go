@@ -278,6 +278,16 @@ func registerMultiAgentV2Handlers(registry *tool.Registry, options *MultiAgentHa
 			return err
 		}
 	}
+	// Rust #66478: on-demand catalog lookup replaces embedding the choices in
+	// the spawn_agent schema, but only when the spawn overrides are exposed.
+	if options.ListAgentModels != nil && options.ExposeSpawnModelOverrides {
+		if err := registry.Register(&listAgentModelsExecutor{
+			exposure: options.Exposure,
+			listing:  options.ListAgentModels,
+		}); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

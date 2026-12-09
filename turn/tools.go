@@ -180,6 +180,9 @@ type ToolRegistryOptions struct {
 	AgentWaitConfigured            bool
 	AgentHideSpawnMetadata         bool
 	AgentExposeSpawnModelOverrides bool
+	// AgentModelListing supplies the `list_agent_models` output when the
+	// model-catalog lookup feature is enabled (Rust #66478).
+	AgentModelListing func() string
 	// AgentExposeSpawnServiceTier exposes the optional `service_tier` spawn
 	// argument (Rust #63376).
 	AgentExposeSpawnServiceTier bool
@@ -763,6 +766,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			WaitConfigured:                 options.AgentWaitConfigured,
 			HideSpawnMetadata:              options.AgentHideSpawnMetadata,
 			ExposeSpawnModelOverrides:      options.AgentExposeSpawnModelOverrides,
+			ListAgentModels:                options.AgentModelListing,
 			ExposeSpawnServiceTier:         options.AgentExposeSpawnServiceTier,
 			Roles:                          options.AgentRoles,
 			Defaults:                       options.AgentDefaults,
