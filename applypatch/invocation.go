@@ -47,12 +47,20 @@ func ParseInterceptedCommand(argv []string, cwd string) (*InterceptedCommand, bo
 	if !ok {
 		return nil, false, nil
 	}
-	heredocBody, workdir, ok := extractApplyPatchHeredocBody(script)
-	if !ok {
+	heredocBody, workdir, status := extractApplyPatchHeredocBody(script)
+	switch status {
+	case heredocUnsupported:
+		// Rust #66440: an apply_patch whose inline `cd` cannot be read as a
+		// literal path is rejected instead of falling back to shell execution.
+		return nil, false, errors.New(unsupportedInvocationMessage)
+	case heredocNotApplyPatch:
 		return nil, false, nil
 	}
 	return parseInterceptedPatchBody(heredocBody, workdir)
 }
+
+// unsupportedInvocationMessage is Rust's MaybeApplyPatch rejection text.
+const unsupportedInvocationMessage = "Unsupported apply_patch invocation."
 
 func parseInterceptedPatchBody(body string, workdir string) (*InterceptedCommand, bool, error) {
 	action, err := Parse(body)
@@ -91,8 +99,8 @@ func isExplicitApplyPatchInvocation(argv []string, cwd string) bool {
 	if !ok {
 		return false
 	}
-	_, _, ok = extractApplyPatchHeredocBody(script)
-	return ok
+	_, _, status := extractApplyPatchHeredocBody(script)
+	return status != heredocNotApplyPatch
 }
 
 func isApplyPatchCommandName(name string) bool {
@@ -175,26 +183,45 @@ func shellBasename(shell string) string {
 //
 // The heredoc must be the only top-level statement; trailing commands make the
 // script ineligible.
-func extractApplyPatchHeredocBody(script string) (string, string, bool) {
+func extractApplyPatchHeredocBody(script string) (string, string, heredocStatus) {
 	rest := strings.TrimLeft(script, " \t\r\n")
 	workdir := ""
 	if hasShellWordPrefix(rest, "cd") {
-		afterCD := strings.TrimLeft(rest[len("cd"):], " \t")
-		if word, remaining, ok := shellWord(afterCD); ok {
-			remaining = strings.TrimLeft(remaining, " \t")
-			if strings.HasPrefix(remaining, "&&") {
-				workdir = word
-				rest = strings.TrimLeft(remaining[len("&&"):], " \t")
-			}
+		// Rust #66440: the inline `cd` must be a supported literal path. Anything
+		// else (expansion, globbing, a leading dash, extra arguments, or a
+		// missing `&&`) is an unsupported invocation rather than a command that
+		// quietly runs through the shell.
+		afterCD := strings.TrimLeft(rest[len("cd"):], " \t\r\n")
+		if afterCD == "" || afterCD[0] == ';' || afterCD[0] == '|' || afterCD[0] == '&' {
+			return "", "", heredocUnsupported
+		}
+		word, remaining, ok := shellWord(afterCD)
+		rawWord := afterCD
+		if ok {
+			rawWord = afterCD[:len(afterCD)-len(remaining)]
+		}
+		if !ok || !literalShellCDPath(rawWord, word) {
+			return "", "", heredocUnsupported
+		}
+		remaining = strings.TrimLeft(remaining, " \t")
+		if !strings.HasPrefix(remaining, "&&") {
+			return "", "", heredocUnsupported
+		}
+		workdir = word
+		rest = strings.TrimLeft(remaining[len("&&"):], " \t")
+		// A second `cd` before the patch cannot be validated statically
+		// (Rust #66440 rejects a `cd` with a preceding sibling command).
+		if hasShellWordPrefix(rest, "cd") {
+			return "", "", heredocUnsupported
 		}
 	}
 	command, remaining, ok := shellWord(rest)
 	if !ok || !isApplyPatchCommandName(command) {
-		return "", "", false
+		return "", "", heredocNotApplyPatch
 	}
 	remaining = strings.TrimLeft(remaining, " \t")
 	if !strings.HasPrefix(remaining, "<<") {
-		return "", "", false
+		return "", "", heredocNotApplyPatch
 	}
 	stripTabs := strings.HasPrefix(remaining, "<<-")
 	remaining = strings.TrimPrefix(remaining, "<<")
@@ -202,10 +229,10 @@ func extractApplyPatchHeredocBody(script string) (string, string, bool) {
 	remaining = strings.TrimLeft(remaining, " \t")
 	delimiter, remaining, ok := heredocDelimiter(remaining)
 	if !ok || delimiter == "" {
-		return "", "", false
+		return "", "", heredocNotApplyPatch
 	}
 	if !strings.HasPrefix(remaining, "\n") {
-		return "", "", false
+		return "", "", heredocNotApplyPatch
 	}
 	lines := strings.Split(remaining[1:], "\n")
 	body := make([]string, 0, len(lines))
@@ -217,13 +244,64 @@ func extractApplyPatchHeredocBody(script string) (string, string, bool) {
 		}
 		if comparison == delimiter {
 			if strings.TrimSpace(strings.Join(lines[index+1:], "\n")) != "" {
-				return "", "", false
+				return "", "", heredocNotApplyPatch
 			}
-			return strings.Join(body, "\n"), workdir, true
+			return strings.Join(body, "\n"), workdir, heredocOK
 		}
 		body = append(body, candidate)
 	}
-	return "", "", false
+	return "", "", heredocNotApplyPatch
+}
+
+// heredocStatus mirrors Rust's `ExtractHeredocError` split: a command that is
+// simply not an apply_patch invocation is ignored, while an apply_patch whose
+// inline `cd` cannot be read literally is a rejected invocation (Rust #66440).
+type heredocStatus int
+
+const (
+	heredocNotApplyPatch heredocStatus = iota
+	heredocOK
+	heredocUnsupported
+)
+
+// literalShellCDPath reports whether a `cd` target can be used without shell
+// expansion (Rust #66440 `parse_literal_shell_word`): no leading dash or tilde, no
+// expansion or globbing characters, and no embedded line breaks.
+func literalShellCDPath(raw, word string) bool {
+	if word == "" || strings.ContainsAny(word, "\t\n\r") {
+		return false
+	}
+	// A single-quoted word is literal by construction.
+	if strings.HasPrefix(raw, "'") {
+		return true
+	}
+	// Double quotes keep most punctuation literal but still expand `$` and
+	// backticks, so `cd "src$"` stays supported while `cd "packages/$PKG"` does not.
+	if strings.HasPrefix(raw, `"`) {
+		if strings.ContainsRune(word, '`') {
+			return false
+		}
+		for index := 0; index < len(word); index++ {
+			if word[index] != '$' || index+1 >= len(word) {
+				continue
+			}
+			next := word[index+1]
+			switch {
+			case next == '$', next == '{', next == '(':
+				return false
+			case next == '_',
+				next >= 'a' && next <= 'z',
+				next >= 'A' && next <= 'Z',
+				next >= '0' && next <= '9':
+				return false
+			}
+		}
+		return true
+	}
+	if strings.HasPrefix(word, "-") || strings.HasPrefix(word, "~") {
+		return false
+	}
+	return !strings.ContainsAny(word, "$`%!*?[]")
 }
 
 func hasShellWordPrefix(input string, word string) bool {
