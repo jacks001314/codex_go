@@ -69,6 +69,10 @@ type Client struct {
 	// missingWatches receives `fs/missingChanged` invalidation for the newest
 	// observation registered through WatchMissing (Rust #57598).
 	missingWatches map[uint64]chan struct{}
+	// fileOpenSlots bounds pending fs/open requests so a stalled open cannot
+	// consume the RPC capacity other work needs (Rust #66615 file_open_slots).
+	fileOpenSlots     chan struct{}
+	fileOpenSlotsOnce sync.Once
 }
 
 type inFlightMetadataRequest struct {
@@ -563,7 +567,9 @@ func DialClientWithOptions(ctx context.Context, url string, options DialClientOp
 		httpStreams:  map[string]*HTTPBodyStream{},
 		inboundIDs:   map[int64]struct{}{},
 		inboundSlots: make(chan struct{}, MaxInFlightServerRequests),
-		done:         make(chan struct{}),
+		// A stalled open must not hold the RPC capacity other work needs.
+		fileOpenSlots: make(chan struct{}, maxOpenFiles),
+		done:          make(chan struct{}),
 	}
 	client.open = func(ctx context.Context, resumeSessionID string, handleNotification func(string, json.RawMessage) error, registryRetryAttempt *int) (clientConnection, *InitializeResponse, clientConnectMetadata, error) {
 		conn, initialized, err := dialInitializedClientConnection(ctx, url, clientName, resumeSessionID, handleNotification, httpClient, headers, options.InitializeTimeout, registryRetryAttempt)
@@ -1655,10 +1661,11 @@ func (c *Client) FSReadFileStream(ctx context.Context, params *FSReadFileParams)
 		return nil, errors.New("fs/readFile params are required")
 	}
 	handleID := strings.ReplaceAll(uuid.NewString(), "-", "")
-	if _, err := c.FSOpen(ctx, &FSOpenParams{HandleID: handleID, Path: params.Path, Sandbox: params.Sandbox}); err != nil {
+	opened, err := c.openFileHandle(ctx, &FSOpenParams{HandleID: handleID, Path: params.Path, Sandbox: params.Sandbox})
+	if err != nil {
 		return nil, err
 	}
-	return &FileReadStream{client: c, handleID: handleID}, nil
+	return &FileReadStream{client: c, handleID: opened}, nil
 }
 
 func (s *FileReadStream) Next(ctx context.Context) ([]byte, bool, error) {
@@ -1840,7 +1847,7 @@ func (c *Client) WriteFileStream(ctx context.Context, path string, sandbox *File
 		return c.bufferAndWriteFile(ctx, normalized, sandbox, contents)
 	}
 
-	opened, err := c.FSOpen(ctx, &FSOpenParams{
+	handleID, err := c.openFileHandle(ctx, &FSOpenParams{
 		HandleID: strings.ReplaceAll(uuid.NewString(), "-", ""),
 		Path:     normalized,
 		Mode:     FSOpenModeReplace,
@@ -1849,7 +1856,6 @@ func (c *Client) WriteFileStream(ctx context.Context, path string, sandbox *File
 	if err != nil {
 		return 0, err
 	}
-	handleID := opened.HandleID
 	var written int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1920,6 +1926,86 @@ func (c *Client) bufferAndWriteFile(ctx context.Context, path string, sandbox *F
 		return 0, err
 	}
 	return int64(len(data)), nil
+}
+
+// pendingFileOpenSlots reports this client's pending-open budget, mirroring
+// Rust #66615's per-client `file_open_slots`: remote reads and replacements
+// share one limit so a stalled open leaves RPC capacity for other work.
+func (c *Client) pendingFileOpenSlots() chan struct{} {
+	c.fileOpenSlotsOnce.Do(func() {
+		if c.fileOpenSlots == nil {
+			c.fileOpenSlots = make(chan struct{}, maxOpenFiles)
+		}
+	})
+	return c.fileOpenSlots
+}
+
+// acquireFileOpenSlot waits for one pending-open slot. Waiting is cancellable,
+// so an open the caller abandons here is never dispatched later, which matters
+// most for a replacement that would still truncate the file.
+func (c *Client) acquireFileOpenSlot(ctx context.Context) error {
+	select {
+	case c.pendingFileOpenSlots() <- struct{}{}:
+		return nil
+	case <-c.done:
+		return errors.New("exec server client is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// releaseFileOpenSlot returns one pending-open slot.
+func (c *Client) releaseFileOpenSlot() {
+	<-c.pendingFileOpenSlots()
+}
+
+type fileOpenResult struct {
+	response *FSOpenResponse
+	err      error
+}
+
+// openFileHandle dispatches one `fs/open` through the bounded, cancellable path
+// and returns the handle the executor created. Rust #66615 keeps the open alive
+// after the caller stops waiting, so the slot stays held until that open
+// resolves and any handle it produced is closed first.
+func (c *Client) openFileHandle(ctx context.Context, params *FSOpenParams) (string, error) {
+	if c == nil {
+		return "", errors.New("exec server client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := c.acquireFileOpenSlot(ctx); err != nil {
+		return "", err
+	}
+	completed := make(chan fileOpenResult, 1)
+	// The request context outlives the caller: an open that already reached the
+	// executor must produce a handle this client can close.
+	openCtx := context.WithoutCancel(ctx)
+	go func() {
+		response, err := c.FSOpen(openCtx, params)
+		completed <- fileOpenResult{response: response, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		go func() {
+			result := <-completed
+			if result.err == nil && result.response != nil && result.response.HandleID != "" {
+				c.closeFileHandleAfterFailure(ctx, result.response.HandleID)
+			}
+			c.releaseFileOpenSlot()
+		}()
+		return "", ctx.Err()
+	case result := <-completed:
+		c.releaseFileOpenSlot()
+		if result.err != nil {
+			return "", result.err
+		}
+		if result.response == nil {
+			return "", errors.New("fs/open returned no handle")
+		}
+		return result.response.HandleID, nil
+	}
 }
 
 // closeFileHandleAfterFailure gives a failed transfer one best-effort close on a
