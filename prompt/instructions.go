@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	codexshell "codex_go/shell"
 	"codex_go/utils"
@@ -18,6 +20,19 @@ const (
 	InstructionsLocalAgentsMDFilename   = "AGENTS.override.md"
 	InstructionsAgentsMDSeparator       = "\n\n--- project-doc ---\n\n"
 	ProjectDocBudgetGuidance            = "Trim your project instructions to fit the budget. If you need to keep them all, increase `project_doc_max_bytes`."
+
+	// ProjectInstructionsTimeout mirrors Rust PROJECT_INSTRUCTIONS_TIMEOUT
+	// (codex-rs/core/src/agents_md.rs, #66435): a stalled filesystem operation
+	// while finding or reading project instructions must not hang session
+	// startup or turn preparation.
+	ProjectInstructionsTimeout = 10 * time.Second
+)
+
+// instructionsReadFile and instructionsStat are indirected so tests can stall a
+// filesystem operation and observe the deadline (Rust #66435).
+var (
+	instructionsReadFile = os.ReadFile
+	instructionsStat     = os.Stat
 )
 
 type InstructionsProvenanceKind string
@@ -162,9 +177,57 @@ type InstructionsLoadConfig struct {
 	// UntrustedProject, when set, skips project-scoped AGENTS.md discovery
 	// while preserving user-level instructions (Rust #39837).
 	UntrustedProject bool
+	// Timeout overrides ProjectInstructionsTimeout. Zero keeps the Rust
+	// default of ten seconds (Rust #66435).
+	Timeout time.Duration
 }
 
+// LoadProjectInstructions loads project-scoped and user instructions under the
+// shared discovery-and-read deadline (Rust #66435). A stalled filesystem
+// operation reports which environment and path it was working on instead of
+// blocking session startup or turn preparation.
 func LoadProjectInstructions(config InstructionsLoadConfig) (*LoadedInstructions, error) {
+	timeout := config.Timeout
+	if timeout <= 0 {
+		timeout = ProjectInstructionsTimeout
+	}
+	type loadResult struct {
+		loaded *LoadedInstructions
+		err    error
+	}
+	var currentFile atomic.Value
+	done := make(chan loadResult, 1)
+	go func() {
+		loaded, err := loadProjectInstructionsWithProgress(config, func(path string) {
+			currentFile.Store(path)
+		})
+		done <- loadResult{loaded: loaded, err: err}
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case result := <-done:
+		return result.loaded, result.err
+	case <-timer.C:
+		action := "looking for project instructions from"
+		path := config.CWD
+		if inProgress, ok := currentFile.Load().(string); ok && inProgress != "" {
+			action, path = "reading", inProgress
+		}
+		return nil, fmt.Errorf(
+			"Timed out after %ds %s `%s` in environment `%s`. Check file access, make any cloud files available offline, and try again.",
+			int(timeout/time.Second), action, path, instructionsEnvironmentLabel(config.EnvironmentID))
+	}
+}
+
+func instructionsEnvironmentLabel(environmentID string) string {
+	if strings.TrimSpace(environmentID) == "" {
+		return "local"
+	}
+	return environmentID
+}
+
+func loadProjectInstructionsWithProgress(config InstructionsLoadConfig, onRead func(path string)) (*LoadedInstructions, error) {
 	loaded := &LoadedInstructions{UserInstructions: config.UserInstructions}
 	if config.MaxBytes == 0 {
 		if loaded.IsEmpty() {
@@ -196,7 +259,10 @@ func LoadProjectInstructions(config InstructionsLoadConfig) (*LoadedInstructions
 		if config.DenyRead != nil && config.DenyRead(path) {
 			return nil, fmt.Errorf("failed to load AGENTS.md instructions: %s is not readable under the active filesystem permissions", path)
 		}
-		data, err := os.ReadFile(path)
+		if onRead != nil {
+			onRead(path)
+		}
+		data, err := instructionsReadFile(path)
 		if os.IsNotExist(err) {
 			continue
 		}
@@ -239,7 +305,7 @@ func InstructionsAgentsMDPaths(cwd string, rootMarkers []string, fallbackNames [
 	for _, dir := range dirs {
 		for _, name := range names {
 			path := filepath.Join(dir, name)
-			info, err := os.Stat(path)
+			info, err := instructionsStat(path)
 			if err == nil && !info.IsDir() {
 				paths = append(paths, path)
 				break
@@ -262,7 +328,7 @@ func FindInstructionsProjectRoot(cwd string, markers []string) string {
 			if marker == "" {
 				continue
 			}
-			if _, err := os.Stat(filepath.Join(dir, marker)); err == nil {
+			if _, err := instructionsStat(filepath.Join(dir, marker)); err == nil {
 				return dir
 			}
 		}
