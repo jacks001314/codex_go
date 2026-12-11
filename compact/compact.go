@@ -1814,7 +1814,10 @@ func compactAudioReferenceBytes(part ContentPart, durations FileAudioDurations) 
 	if strings.TrimSpace(part.AudioURL) == "" && strings.TrimSpace(part.FileID) != "" {
 		return durations.FileTokens(part.FileID) * 4
 	}
-	return audioutil.EstimateAudioTokenCount(part.AudioURL) * 4
+	// Rust #66775: an inline clip already in history is charged by duration, and
+	// an unreadable clip is capped at one full-length recording rather than its
+	// base64 size.
+	return audioutil.EstimateInlineAudioContextTokens(part.AudioURL) * 4
 }
 
 // compactTokensFromBytes mirrors Rust approx_tokens_from_byte_count_i64.

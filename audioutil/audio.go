@@ -242,6 +242,29 @@ func EstimateAudioTokenCountUncached(audioURL string) int {
 	return estimate
 }
 
+// EstimateInlineAudioContextTokens mirrors Rust #66775's
+// `estimate_inline_audio_context_tokens`: an inline clip already in history is
+// charged by its decoded duration, and an unreadable clip is capped at one
+// full-length recording instead of its base64 size. Tool admission and replay
+// keep using EstimateAudioTokenCount's encoded-size fallback.
+func EstimateInlineAudioContextTokens(audioURL string) int {
+	if seconds, ok := DurationSeconds(audioURL); ok {
+		return tokensForDurationSeconds(seconds)
+	}
+	if approx := approxTokenCount(audioURL); approx < MaxFileAudioTokens {
+		return approx
+	}
+	return MaxFileAudioTokens
+}
+
+func tokensForDurationSeconds(seconds float64) int {
+	tokens := seconds * tokensPerSecond
+	if tokens >= float64(maxInt) {
+		return maxInt
+	}
+	return int(ceil(tokens))
+}
+
 const maxInt = int(^uint(0) >> 1)
 
 func ceil(value float64) float64 {
