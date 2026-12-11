@@ -97,9 +97,10 @@ const (
 	MethodThreadTimelineList                 Method = "thread/timeline/list"
 	MethodThreadItemsList                    Method = "thread/items/list"
 	MethodThreadItemsRead                    Method = "thread/items/read"
+	MethodThreadImagesRead                   Method = "thread/images/read"
 	MethodThreadTurnsList                    Method = "thread/turns/list"
 	MethodThreadMetadataList                 Method = "thread/metadata/list"
-	MethodThreadEnvironmentAttach             Method = "thread/environment/attach"
+	MethodThreadEnvironmentAttach            Method = "thread/environment/attach"
 	MethodThreadInjectItems                  Method = "thread/inject_items"
 	MethodThreadPrepareApprovedPlan          Method = "thread/prepareApprovedPlan"
 	MethodThreadGuardianReview               Method = "thread/guardianReview"
@@ -1119,6 +1120,12 @@ type ThreadItem struct {
 	// not observed (or predates sandbox reporting), while "none" is an explicit
 	// unsandboxed execution.
 	sandboxBackend *string
+	// imageRefs replaces eligible inline user-message images with list-only
+	// references (Rust #66785). Keys are content-array positions, so the same
+	// item read back through thread/images/read still returns the inline body.
+	imageRefs map[int]*ThreadImageRef
+	// generatedImageRef replaces an inline generated image `result`.
+	generatedImageRef *ThreadImageRef
 }
 
 // UnmarshalJSON accepts the polymorphic content field emitted by Rust. User
@@ -1569,6 +1576,33 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 		// (`fileId`) or the inline base64 `result`. The `File` variant is declared
 		// first so records written during the migration, which contain both
 		// fields, keep the file reference; Go applies the same preference here.
+		if ref := i.generatedImageRef; ref != nil {
+			// Rust #66785 defers the inline result behind an image reference and
+			// keeps every other generation field on the item.
+			return json.Marshal(struct {
+				Type                  string          `json:"type"`
+				ID                    string          `json:"id"`
+				Status                string          `json:"status"`
+				RevisedPrompt         *string         `json:"revisedPrompt"`
+				ImageRef              *ThreadImageRef `json:"imageRef"`
+				TransparentBackground *bool           `json:"transparentBackground"`
+				GenerationID          *string         `json:"generationId"`
+				SavedPath             *string         `json:"savedPath,omitempty"`
+				InputImages           []any           `json:"inputImages,omitempty"`
+				ImageMetadata         map[string]any  `json:"imageMetadata,omitempty"`
+			}{
+				Type:                  "imageGeneration",
+				ID:                    i.ID,
+				Status:                status,
+				RevisedPrompt:         revisedPrompt,
+				ImageRef:              ref,
+				TransparentBackground: transparentBackground,
+				GenerationID:          generationID,
+				SavedPath:             savedPath,
+				InputImages:           inputImages,
+				ImageMetadata:         imageMetadata,
+			})
+		}
 		if fileID := threadItemStringFromData(i.Data, "fileId", "file_id"); fileID != "" {
 			return json.Marshal(struct {
 				Type                  string         `json:"type"`
@@ -3571,6 +3605,9 @@ type ThreadReadResponse struct {
 }
 
 type ThreadItemsListParams struct {
+	// DeferImages replaces eligible inline images on this page with
+	// thread/images/read references (Rust #66785). Requires experimentalApi.
+	DeferImages   bool                   `json:"deferImages,omitempty"`
 	ThreadID      string                 `json:"threadId"`
 	TurnID        *string                `json:"turnId,omitempty"`
 	Cursor        *ThreadItemsListCursor `json:"cursor,omitempty"`
@@ -3894,6 +3931,74 @@ func (r *ThreadItemsReadResponse) MarshalJSON() ([]byte, error) {
 	}{Data: data})
 }
 
+// ThreadImageRef identifies one inline history image a client deferred
+// (Rust #66785). Index is the image's position in the full user content array,
+// or zero for a generated image. Width and height are null when the bounded
+// header decode found no usable dimensions, and SourceKey is null for generated
+// images and for messages without a client message ID.
+type ThreadImageRef struct {
+	TurnID    string  `json:"turnId"`
+	ItemID    string  `json:"itemId"`
+	Index     uint32  `json:"index"`
+	Width     *uint32 `json:"width"`
+	Height    *uint32 `json:"height"`
+	SourceKey *string `json:"sourceKey"`
+}
+
+// ThreadImageReadParams mirrors Rust's ThreadImageReadParams: index selects the
+// content entry, and sourceKey, when present, must identify the expected image.
+type ThreadImageReadParams struct {
+	ThreadID  string  `json:"threadId"`
+	TurnID    string  `json:"turnId"`
+	ItemID    string  `json:"itemId"`
+	Index     *int    `json:"index"`
+	SourceKey *string `json:"sourceKey,omitempty"`
+}
+
+func (p *ThreadImageReadParams) Validate() error {
+	if p == nil {
+		return jsonRPCInvalidRequest("thread/images/read params are required")
+	}
+	if strings.TrimSpace(p.ThreadID) == "" {
+		return jsonRPCInvalidRequest("threadId is required")
+	}
+	if strings.TrimSpace(p.TurnID) == "" {
+		return jsonRPCInvalidRequest("turnId is required")
+	}
+	if strings.TrimSpace(p.ItemID) == "" {
+		return jsonRPCInvalidRequest("itemId is required")
+	}
+	if p.Index == nil {
+		return jsonRPCInvalidRequest("index is required")
+	}
+	if *p.Index < 0 {
+		return jsonRPCInvalidRequest("index must be a non-negative integer")
+	}
+	return nil
+}
+
+// ThreadImageReadResponse mirrors Rust's untagged ThreadImageReadResponse: an
+// upload answers with its original inline data URL, a generated image with its
+// inline result. Exactly one field is set.
+type ThreadImageReadResponse struct {
+	URL    *string
+	Result *string
+}
+
+func (r ThreadImageReadResponse) MarshalJSON() ([]byte, error) {
+	if r.URL != nil {
+		return json.Marshal(struct {
+			URL string `json:"url"`
+		}{URL: *r.URL})
+	}
+	if r.Result != nil {
+		return json.Marshal(struct {
+			Result string `json:"result"`
+		}{Result: *r.Result})
+	}
+	return nil, fmt.Errorf("thread image read response carries no image")
+}
+
 // BuildItemsReadResponse filters a stored record's items for
 // thread/items/read: only the requested turn, only requested ids, canonical
 // stored order, and missing ids omitted (Rust #52637).
@@ -3987,6 +4092,9 @@ type ThreadPrepareApprovedPlanResponse struct {
 }
 
 type ThreadTurnsListParams struct {
+	// DeferImages replaces eligible inline images in summary turn items with
+	// thread/images/read references (Rust #66785). Requires experimentalApi.
+	DeferImages   bool          `json:"deferImages,omitempty"`
 	ThreadID      string        `json:"threadId"`
 	Cursor        *string       `json:"cursor,omitempty"`
 	Limit         *int          `json:"limit,omitempty"`
@@ -5318,7 +5426,28 @@ func threadItemExternalID(item *ThreadItem) string {
 	return item.ID
 }
 
+// threadItemUserInputContent renders a user message's content array, replacing
+// any deferred inline image with its list-only reference (Rust #66785).
 func threadItemUserInputContent(item *ThreadItem) []map[string]any {
+	content := threadItemUserInputContentInline(item)
+	if item == nil || len(item.imageRefs) == 0 {
+		return content
+	}
+	for index := range content {
+		ref, ok := item.imageRefs[index]
+		if !ok {
+			continue
+		}
+		entry := map[string]any{"type": "image", "imageRef": ref}
+		// Rust's DeferredImageInput::Image keeps `detail` present on the wire,
+		// serializing it as null when the client sent no detail.
+		entry["detail"] = content[index]["detail"]
+		content[index] = entry
+	}
+	return content
+}
+
+func threadItemUserInputContentInline(item *ThreadItem) []map[string]any {
 	if item == nil {
 		return []map[string]any{}
 	}

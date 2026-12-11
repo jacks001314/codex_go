@@ -61,6 +61,7 @@ func TestRustProtocolMethodSurfaceAgainstGoConstants(t *testing.T) {
 		string(MethodThreadSearchOccurrences):                true,
 		string(MethodThreadLoadedList):                       true,
 		string(MethodThreadRead):                             true,
+		string(MethodThreadImagesRead):                       true,
 		string(MethodThreadItemsList):                        true,
 		string(MethodThreadTurnsList):                        true,
 		string(MethodThreadInjectItems):                      true,

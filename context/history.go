@@ -17,6 +17,7 @@ import (
 	_ "image/png"
 
 	"codex_go/eventmap"
+	"codex_go/utils"
 )
 
 const (
@@ -820,7 +821,7 @@ func estimateOriginalImageBytes(imageURL string) (int64, bool) {
 		return cached.bytes, cached.ok
 	}
 	estimate := imageEstimate{}
-	if payload, ok := parseBase64ImageDataURL(imageURL); ok {
+	if payload, ok := utils.ParseBase64ImageDataURL(imageURL); ok {
 		if raw, err := base64.StdEncoding.DecodeString(payload); err == nil {
 			if config, _, err := image.DecodeConfig(bytes.NewReader(raw)); err == nil &&
 				config.Width > 0 && config.Height > 0 {
@@ -856,36 +857,6 @@ func originalImagePatchBytes(width int64, height int64) int64 {
 		patches = originalImageMaxPatches
 	}
 	return patches * approxImageBytesPerToken
-}
-
-// parseBase64ImageDataURL mirrors Rust parse_base64_image_data_url: only an
-// `image/*;base64,` data URL can be measured, and the media type is parsed
-// without decoding so the estimator stays cheap.
-func parseBase64ImageDataURL(url string) (string, bool) {
-	if len(url) < len("data:") || !strings.EqualFold(url[:len("data:")], "data:") {
-		return "", false
-	}
-	comma := strings.IndexByte(url, ',')
-	if comma < 0 {
-		return "", false
-	}
-	metadata := url[len("data:"):comma]
-	payload := url[comma+1:]
-	parts := strings.Split(metadata, ";")
-	mimeType := parts[0]
-	hasBase64Marker := false
-	for _, part := range parts[1:] {
-		if strings.EqualFold(part, "base64") {
-			hasBase64Marker = true
-		}
-	}
-	if len(mimeType) < len("image/") || !strings.EqualFold(mimeType[:len("image/")], "image/") {
-		return "", false
-	}
-	if !hasBase64Marker {
-		return "", false
-	}
-	return payload, true
 }
 
 func ApproxTokenCount(text string) int64 {

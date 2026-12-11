@@ -4110,6 +4110,13 @@ func experimentalAPIFieldReasonForRequest(request *Request) string {
 		if rawDeferMCPToolCall(request) {
 			return "thread/items/list.deferOutput.mcpToolCall"
 		}
+		if rawDeferImages(request) {
+			return "thread/items/list.deferImages"
+		}
+	case MethodThreadTurnsList:
+		if rawDeferImages(request) {
+			return "thread/turns/list.deferImages"
+		}
 	}
 	switch request.Method {
 	case MethodThreadStart, MethodThreadResume, MethodThreadFork, MethodTurnStart, MethodThreadSettingsUpdate:
@@ -4201,6 +4208,7 @@ func experimentalAPIMethod(method Method) bool {
 		MethodProjectMove,
 		MethodProjectRead,
 		MethodProjectUpdate,
+		MethodThreadImagesRead,
 		MethodThreadItemsRead,
 		MethodThreadPredictionRequest,
 		MethodThreadSearchStream,
@@ -4271,6 +4279,17 @@ func rawDeferCommandExecution(request *Request) bool {
 
 func rawDeferMCPToolCall(request *Request) bool {
 	return rawDeferOutputOption(request, "mcpToolCall")
+}
+
+// rawDeferImages reports whether a list request opted into deferred inline
+// images (Rust #66785 `deferImages`, an experimental leaf in both list params).
+func rawDeferImages(request *Request) bool {
+	raw, ok := rawParam(request, "deferImages")
+	if !ok {
+		return false
+	}
+	var deferImages bool
+	return json.Unmarshal(raw, &deferImages) == nil && deferImages
 }
 
 func rawDeferOutputOption(request *Request, key string) bool {
@@ -4452,6 +4471,9 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 		}
 		if request.Method == MethodThreadItemsRead {
 			return r.handleThreadItemsReadRuntime(request)
+		}
+		if request.Method == MethodThreadImagesRead {
+			return r.handleThreadImagesReadRuntime(request)
 		}
 		if request.Method == MethodThreadTurnsList {
 			return r.handleThreadTurnsListRuntime(request)
@@ -5223,6 +5245,40 @@ func (r *RuntimeRouter) handleThreadRealtimeListRuntime(request *Request) (*Thre
 		return r.services.ThreadRouter.handleThreadRealtimeList(request)
 	}
 	return unsupportedThreadRealtimeResponse(), nil
+}
+
+// handleThreadImagesReadRuntime serves thread/images/read (#66785) through the
+// thread router that owns local paginated history.
+func (r *RuntimeRouter) handleThreadImagesReadRuntime(request *Request) (*ThreadImageReadResponse, error) {
+	var params ThreadImageReadParams
+	if err := request.DecodeParams(&params); err != nil {
+		return nil, err
+	}
+	if err := params.Validate(); err != nil {
+		return nil, err
+	}
+	if _, ok := r.ephemeralThreadRecord(session.ThreadID(params.ThreadID), false); ok {
+		return nil, jsonRPCInvalidRequest("ephemeral threads do not support thread/images/read")
+	}
+	if r.services.ThreadRouter != nil && r.services.StateRuntime != nil {
+		return r.services.ThreadRouter.handleThreadImagesRead(request)
+	}
+	record, err := r.threadRecord(session.ThreadID(params.ThreadID), true, true)
+	if err != nil {
+		return nil, threadItemsListReadError(params.ThreadID, err)
+	}
+	if unmaterializedThread(record) {
+		return nil, jsonRPCInvalidRequest(fmt.Sprintf("thread %s is not materialized yet; thread/images/read is unavailable before first user message", record.ID))
+	}
+	items, err := BuildItemsReadResponse(record, &ThreadItemsReadParams{
+		ThreadID: params.ThreadID,
+		TurnID:   params.TurnID,
+		ItemIDs:  []string{params.ItemID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return threadImageReadFromEntries(&params, items.Data)
 }
 
 // handleThreadItemsReadRuntime mirrors handleThreadItemsListRuntime for the
@@ -24300,7 +24356,7 @@ func isThreadMethod(method Method) bool {
 		MethodThreadAttachmentOwnerList,
 		MethodThreadSearch, MethodThreadSearchStream, MethodThreadSearchCancel,
 		MethodThreadSearchStreamCancel, MethodThreadLoadedList, MethodThreadItemsList,
-		MethodThreadItemsRead, MethodThreadTimelineList, MethodThreadRealtimeList,
+		MethodThreadItemsRead, MethodThreadImagesRead, MethodThreadTimelineList, MethodThreadRealtimeList,
 		MethodThreadTurnsList, MethodThreadRevert, MethodThreadEnvironmentAttach,
 		MethodThreadMetadataList,
 		MethodThreadSample,

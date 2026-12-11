@@ -1718,6 +1718,8 @@ func (r *Router) dispatch(request *Request) (any, error) {
 		return r.handleThreadRealtimeList(request)
 	case MethodThreadItemsRead:
 		return r.handleThreadItemsRead(request)
+	case MethodThreadImagesRead:
+		return r.handleThreadImagesRead(request)
 	case MethodThreadTurnsList:
 		return r.handleThreadTurnsList(request)
 	case MethodThreadMetadataList:
@@ -4830,7 +4832,11 @@ func (r *Router) handleThreadItemsList(request *Request) (*ThreadItemsListRespon
 			return nil, err
 		}
 		if strings.EqualFold(strings.TrimSpace(mode), string(ThreadHistoryPaginated)) {
-			return r.buildPaginatedThreadItemsResponse(&params)
+			page, err := r.buildPaginatedThreadItemsResponse(&params)
+			if err != nil {
+				return nil, err
+			}
+			return r.deferThreadItemsImages(&params, page), nil
 		}
 		return nil, methodNotFound("thread/items/list is not supported yet")
 	}
@@ -4844,7 +4850,11 @@ func (r *Router) handleThreadItemsList(request *Request) (*ThreadItemsListRespon
 	if unmaterializedThread(record) {
 		return nil, jsonRPCInvalidRequest(fmt.Sprintf("thread %s is not materialized yet; thread/items/list is unavailable before first user message", record.ID))
 	}
-	return BuildItemsResponse(record, &params)
+	page, err := BuildItemsResponse(record, &params)
+	if err != nil {
+		return nil, err
+	}
+	return r.deferThreadItemsImages(&params, page), nil
 }
 
 // handleThreadItemsRead ports Rust's experimental thread/items/read (#52637):
@@ -4854,6 +4864,35 @@ func (r *Router) handleThreadItemsRead(request *Request) (*ThreadItemsReadRespon
 	if err := request.DecodeParams(&params); err != nil {
 		return nil, err
 	}
+	return r.threadItemsRead(&params)
+}
+
+// handleThreadImagesRead ports Rust's thread/images/read (#66785): one inline
+// image from a saved item, identified by thread, turn, item and content index.
+func (r *Router) handleThreadImagesRead(request *Request) (*ThreadImageReadResponse, error) {
+	var params ThreadImageReadParams
+	if err := request.DecodeParams(&params); err != nil {
+		return nil, err
+	}
+	return r.threadImageRead(&params)
+}
+
+func (r *Router) threadImageRead(params *ThreadImageReadParams) (*ThreadImageReadResponse, error) {
+	if err := params.Validate(); err != nil {
+		return nil, err
+	}
+	page, err := r.threadItemsRead(&ThreadItemsReadParams{
+		ThreadID: params.ThreadID,
+		TurnID:   params.TurnID,
+		ItemIDs:  []string{params.ItemID},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return threadImageReadFromEntries(params, page.Data)
+}
+
+func (r *Router) threadItemsRead(params *ThreadItemsReadParams) (*ThreadItemsReadResponse, error) {
 	if err := params.Validate(); err != nil {
 		return nil, err
 	}
@@ -4863,7 +4902,7 @@ func (r *Router) handleThreadItemsRead(request *Request) (*ThreadItemsReadRespon
 			return nil, err
 		}
 		if strings.EqualFold(strings.TrimSpace(mode), string(ThreadHistoryPaginated)) {
-			return r.readPaginatedThreadItems(&params)
+			return r.readPaginatedThreadItems(params)
 		}
 	}
 	record, err := r.readThreadRecord(session.ThreadID(params.ThreadID), true, true)
@@ -4876,7 +4915,7 @@ func (r *Router) handleThreadItemsRead(request *Request) (*ThreadItemsReadRespon
 	if unmaterializedThread(record) {
 		return nil, jsonRPCInvalidRequest(fmt.Sprintf("thread %s is not materialized yet; thread/items/read is unavailable before first user message", record.ID))
 	}
-	return BuildItemsReadResponse(record, &params)
+	return BuildItemsReadResponse(record, params)
 }
 
 // readPaginatedThreadItems queries the state store with an item-id filter so a
@@ -4937,7 +4976,11 @@ func (r *Router) handleThreadTurnsList(request *Request) (*TurnsPage, error) {
 			return nil, err
 		}
 		if found && strings.EqualFold(strings.TrimSpace(mode), string(ThreadHistoryPaginated)) {
-			return r.buildPaginatedThreadTurnsResponse(&params, nil)
+			page, err := r.buildPaginatedThreadTurnsResponse(&params, nil)
+			if err != nil {
+				return nil, err
+			}
+			return r.deferThreadTurnsImages(&params, page), nil
 		}
 	}
 	record, err := r.readThreadRecord(session.ThreadID(params.ThreadID), true, true)
@@ -4951,7 +4994,11 @@ func (r *Router) handleThreadTurnsList(request *Request) (*TurnsPage, error) {
 		return nil, jsonRPCInvalidRequest(fmt.Sprintf("thread %s is not materialized yet; thread/turns/list is unavailable before first user message", record.ID))
 	}
 	r.attachRolloutTurnSnapshots(record)
-	return BuildTurnsResponse(record, &params)
+	page, err := BuildTurnsResponse(record, &params)
+	if err != nil {
+		return nil, err
+	}
+	return r.deferThreadTurnsImages(&params, page), nil
 }
 
 // handleThreadMetadataList ports Rust's experimental thread/metadata/list
