@@ -2185,6 +2185,10 @@ type ThreadResumeResponse struct {
 	InitialTurnsPage      *TurnsPage `json:"initialTurnsPage,omitempty"`
 	TurnsBackwardsCursor  *string    `json:"turnsBackwardsCursor,omitempty"`
 	ItemsBackwardsCursor  *string    `json:"itemsBackwardsCursor,omitempty"`
+	// ItemsRevision is the opaque revision of the thread's persisted items,
+	// reported by a paginated resume so item pages fetched before it can be
+	// reused when the revision is unchanged (Rust #66798).
+	ItemsRevision         *string    `json:"itemsRevision,omitempty"`
 	ApprovalPolicy        any        `json:"approvalPolicy,omitempty"`
 	ApprovalsReviewer     *string    `json:"approvalsReviewer,omitempty"`
 	CWD                   string     `json:"cwd,omitempty"`
@@ -2210,6 +2214,7 @@ func (r *ThreadResumeResponse) MarshalJSON() ([]byte, error) {
 		InitialTurnsPage        *TurnsPage                       `json:"initialTurnsPage"`
 		TurnsBackwardsCursor    *string                          `json:"turnsBackwardsCursor"`
 		ItemsBackwardsCursor    *string                          `json:"itemsBackwardsCursor"`
+		ItemsRevision           *string                          `json:"itemsRevision"`
 		ApprovalPolicy          any                              `json:"approvalPolicy"`
 		ApprovalsReviewer       string                           `json:"approvalsReviewer"`
 		CWD                     string                           `json:"cwd"`
@@ -2229,6 +2234,7 @@ func (r *ThreadResumeResponse) MarshalJSON() ([]byte, error) {
 		InitialTurnsPage:        r.InitialTurnsPage,
 		TurnsBackwardsCursor:    cloneString(r.TurnsBackwardsCursor),
 		ItemsBackwardsCursor:    cloneString(r.ItemsBackwardsCursor),
+		ItemsRevision:           cloneString(r.ItemsRevision),
 		ApprovalPolicy:          threadResponseApprovalPolicy(r.ApprovalPolicy),
 		ApprovalsReviewer:       threadResponseApprovalsReviewer(r.ApprovalsReviewer),
 		CWD:                     r.CWD,
@@ -4144,6 +4150,12 @@ type TurnsPage struct {
 	Metadata        []*ThreadTurnMetadataPage `json:"-"`
 	NextCursor      *string                   `json:"nextCursor"`
 	BackwardsCursor *string                   `json:"backwardsCursor"`
+	// ItemsRevision is the opaque revision of the thread's persisted items
+	// (Rust #66798). It is only reported for `notLoaded` pages: a client reading
+	// item pages before resuming may reuse them when the revision it read, the
+	// revision returned by `thread/resume`, and the revision read after both
+	// operations agree.
+	ItemsRevision *string `json:"itemsRevision,omitempty"`
 }
 
 func (p *TurnsPage) MarshalJSON() ([]byte, error) {
@@ -4157,10 +4169,12 @@ func (p *TurnsPage) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		Data            []json.RawMessage `json:"data"`
+		ItemsRevision   *string           `json:"itemsRevision,omitempty"`
 		NextCursor      *string           `json:"nextCursor"`
 		BackwardsCursor *string           `json:"backwardsCursor"`
 	}{
 		Data:            data,
+		ItemsRevision:   cloneString(p.ItemsRevision),
 		NextCursor:      p.NextCursor,
 		BackwardsCursor: p.BackwardsCursor,
 	})

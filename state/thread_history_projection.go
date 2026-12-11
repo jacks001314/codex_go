@@ -316,6 +316,10 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 	verified := sink != nil
 	verifiedEnd := expectedOffset
 	var changed []TurnChangeOrdinal
+	// Rust #66798 rotates the persisted-items revision only when this batch
+	// actually changed items, so a turn-only update keeps the revision clients
+	// already fetched item pages under.
+	itemsChanged := false
 	for _, step := range steps {
 		switch step.Kind {
 		case rollout.ProjectionSkippedOrdinalRange:
@@ -346,6 +350,7 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 			if err := applyThreadHistoryChanges(ctx, conn, threadID, step, changes); err != nil {
 				return err
 			}
+			itemsChanged = itemsChanged || len(changes.Items) > 0
 			// Inherited subagent history and a rollback marker describe history this
 			// batch cannot vouch for (Rust `verifiable`).
 			if verifiable && step.Line.ThreadRolledBack != nil {
@@ -366,12 +371,28 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 			return fmt.Errorf("unknown thread history projection step %q", step.Kind)
 		}
 	}
+	// Rust #66798 keeps `items_revision` opaque and rotates it when this batch
+	// changed items, or when the stored checkpoint did not describe the byte
+	// offset this batch started from (an older writer advanced it alone). The
+	// revision's byte offset always follows the new checkpoint so a reader can
+	// tell a stale revision from a current one.
 	if _, err := conn.ExecContext(ctx, `
-INSERT INTO thread_history_projection_state (thread_id, next_rollout_byte_offset, next_rollout_ordinal)
-VALUES (?, ?, ?)
+INSERT INTO thread_history_projection_state (
+    thread_id,
+    next_rollout_byte_offset,
+    next_rollout_ordinal,
+    items_revision,
+    items_revision_byte_offset
+) VALUES (?1, ?2, ?3, hex(randomblob(16)), ?2)
 ON CONFLICT(thread_id) DO UPDATE SET
+    items_revision = CASE
+        WHEN ?4 OR items_revision_byte_offset IS NOT next_rollout_byte_offset
+        THEN excluded.items_revision
+        ELSE items_revision
+    END,
+    items_revision_byte_offset = excluded.next_rollout_byte_offset,
     next_rollout_byte_offset = excluded.next_rollout_byte_offset,
-    next_rollout_ordinal = excluded.next_rollout_ordinal`, threadID, sqliteInt(nextOffset), sqliteInt(nextOrdinal)); err != nil {
+    next_rollout_ordinal = excluded.next_rollout_ordinal`, threadID, sqliteInt(nextOffset), sqliteInt(nextOrdinal), boolToInt64(itemsChanged)); err != nil {
 		return fmt.Errorf("advance thread history projection: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {

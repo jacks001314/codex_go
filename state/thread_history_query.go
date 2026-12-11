@@ -112,9 +112,23 @@ type ThreadHistoryItemsPage struct {
 }
 
 type ThreadHistoryTurnsPage struct {
-	Turns           []ThreadHistoryTurn
-	NextCursor      *string
+	Turns      []ThreadHistoryTurn
+	NextCursor *string
+	// ItemsRevision is the opaque revision of the thread's persisted items. It is
+	// only reported for `notLoaded` pages whose first segment supplies the whole
+	// history, so a client can compare it with the revision returned by resume
+	// (Rust #66798).
+	ItemsRevision   *string
 	BackwardsCursor *string
+}
+
+// ThreadHistoryHead is the newest persisted turn and item cursors plus the
+// items revision, read together so a paginated resume does not load item
+// payloads (Rust #66798 ThreadHistoryHead).
+type ThreadHistoryHead struct {
+	TurnsBackwardsCursor *string
+	ItemsBackwardsCursor *string
+	ItemsRevision        *string
 }
 
 type ThreadHistoryListItemsParams struct {
@@ -330,6 +344,89 @@ func (r *StateRuntime) ListThreadHistoryItems(ctx context.Context, params Thread
 	return &ThreadHistoryItemsPage{Items: rows, NextCursor: next, BackwardsCursor: backwards}, nil
 }
 
+// ReadThreadHistoryHead returns the newest visible turn and item cursors plus the
+// opaque revision of the thread's persisted items (Rust #66798
+// `read_history_head`). A fork can start a new turn before writing any items, so
+// the two cursors are resolved independently, and the revision is only reported
+// when the leaf rollout supplies the entire history.
+func (r *StateRuntime) ReadThreadHistoryHead(ctx context.Context, threadID string) (*ThreadHistoryHead, error) {
+	walk, db, err := r.prepareThreadHistoryPageWalk(ctx, strings.TrimSpace(threadID), "read_history_head")
+	if err != nil {
+		return nil, err
+	}
+	segments, err := newThreadHistoryPageSegments(walk, ThreadHistorySortDesc, nil)
+	if err != nil {
+		return nil, err
+	}
+	head := &ThreadHistoryHead{}
+	for {
+		selected, nextErr := segments.next()
+		if nextErr != nil {
+			return nil, nextErr
+		}
+		if selected == nil {
+			break
+		}
+		segment := selected.segment
+		// Both indexed seeks and the revision share one SQLite snapshot; no item
+		// payloads or pagination lookahead are needed for an inclusive cursor.
+		query := `
+SELECT
+  (SELECT MAX(rollout_ordinal) FROM thread_turns WHERE thread_id = ? AND rollout_ordinal >= ?` + threadHistorySegmentEndClause(segment) + `),
+  (SELECT MAX(rollout_ordinal) FROM thread_items WHERE thread_id = ? AND rollout_ordinal >= ?` + threadHistorySegmentEndClause(segment) + `),
+  (SELECT items_revision FROM thread_history_projection_state
+     WHERE thread_id = ? AND items_revision_byte_offset = next_rollout_byte_offset)`
+		args := []any{segment.ThreadID, sqliteInt(segment.Start)}
+		if segment.End != nil {
+			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
+		}
+		args = append(args, segment.ThreadID, sqliteInt(segment.Start))
+		if segment.End != nil {
+			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
+		}
+		args = append(args, segment.ThreadID)
+		var turnOrdinal, itemOrdinal sql.NullInt64
+		var revision sql.NullString
+		if scanErr := db.QueryRowContext(ctx, query, args...).Scan(&turnOrdinal, &itemOrdinal, &revision); scanErr != nil {
+			return nil, fmt.Errorf("read thread history head: %w", scanErr)
+		}
+		// Walk newest first: a parent turn only wins when no newer segment has one.
+		if head.TurnsBackwardsCursor == nil && turnOrdinal.Valid {
+			cursor, cursorErr := serializeHistoryCursor(threadID, historyCursorTurns, turnOrdinal.Int64, true)
+			if cursorErr != nil {
+				return nil, cursorErr
+			}
+			head.TurnsBackwardsCursor = cursor
+			if revision.Valid {
+				head.ItemsRevision = nullStringPtr(revision)
+			}
+		}
+		if head.ItemsBackwardsCursor == nil && itemOrdinal.Valid {
+			cursor, cursorErr := serializeHistoryCursor(threadID, historyCursorItems, itemOrdinal.Int64, true)
+			if cursorErr != nil {
+				return nil, cursorErr
+			}
+			head.ItemsBackwardsCursor = cursor
+		}
+		if head.TurnsBackwardsCursor != nil && head.ItemsBackwardsCursor != nil {
+			break
+		}
+	}
+	if !walk.leafCoversHistory() {
+		head.ItemsRevision = nil
+	}
+	return head, nil
+}
+
+// threadHistorySegmentEndClause renders a lineage segment's exclusive ordinal
+// upper bound, or nothing for the newest segment.
+func threadHistorySegmentEndClause(segment threadHistoryLineageSegment) string {
+	if segment.End == nil {
+		return ""
+	}
+	return " AND rollout_ordinal < ?"
+}
+
 func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params ThreadHistoryListTurnsParams) (*ThreadHistoryTurnsPage, error) {
 	walk, db, err := r.prepareThreadHistoryPageWalk(ctx, params.ThreadID, "list_turns")
 	if err != nil {
@@ -355,6 +452,9 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
 		return nil, err
 	}
 	rows := make([]ThreadHistoryTurn, 0, params.PageSize+1)
+	// Rust #66798 reports the revision of the segment that supplied the newest
+	// turn, so a page never mixes revisions across lineage segments.
+	var itemsRevision *string
 	for {
 		remaining := params.PageSize + 1 - len(rows)
 		if remaining <= 0 {
@@ -368,9 +468,21 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
 			break
 		}
 		segment := selected.segment
+		// Rust #66798 reads the items revision in the same statement as the turn
+		// rows, only for a `notLoaded` page whose segment has no newer sibling to
+		// shadow it. The projection state row's byte offset must still match its
+		// checkpoint, so a revision left behind by an older writer reports nothing.
+		readRevision := params.ItemsView == ThreadHistoryItemsNotLoaded && len(selected.newer) == 0
+		revisionColumn := "NULL"
+		if readRevision {
+			revisionColumn = `(SELECT items_revision FROM thread_history_projection_state
+       WHERE thread_id = thread_turns.thread_id
+         AND items_revision_byte_offset = next_rollout_byte_offset)`
+		}
 		query := `
 SELECT turn_id, root_turn_id, rollout_ordinal, status, error_json, started_at, completed_at,
-       duration_ms, first_user_item_id, final_agent_item_id,` + threadHistoryMetadataPositionColumn(includeSources) + `
+       duration_ms, first_user_item_id, final_agent_item_id,` + threadHistoryMetadataPositionColumn(includeSources) + `,
+       ` + revisionColumn + ` AS items_revision
 FROM thread_turns
 WHERE thread_id = ? AND rollout_ordinal >= ?`
 		args := []any{segment.ThreadID, sqliteInt(segment.Start)}
@@ -405,7 +517,8 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			var startedAt, completedAt, durationMS sql.NullInt64
 			var firstUserID, finalAgentID sql.NullString
 			var metadataPosition sql.NullInt64
-			if scanErr := result.Scan(&turn.TurnID, &rootTurnID, &ordinal, &turn.Status, &errorJSON, &startedAt, &completedAt, &durationMS, &firstUserID, &finalAgentID, &metadataPosition); scanErr != nil {
+			var revisionValue sql.NullString
+			if scanErr := result.Scan(&turn.TurnID, &rootTurnID, &ordinal, &turn.Status, &errorJSON, &startedAt, &completedAt, &durationMS, &firstUserID, &finalAgentID, &metadataPosition, &revisionValue); scanErr != nil {
 				_ = result.Close()
 				return nil, fmt.Errorf("scan thread history turn: %w", scanErr)
 			}
@@ -438,6 +551,9 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 				}
 				turn.cursor = turnCursor
 			}
+			if readRevision && itemsRevision == nil && revisionValue.Valid {
+				itemsRevision = nullStringPtr(revisionValue)
+			}
 			rows = append(rows, turn)
 		}
 		if queryErr = result.Err(); queryErr != nil {
@@ -465,7 +581,10 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			rows[i].Items = items
 		}
 	}
-	return &ThreadHistoryTurnsPage{Turns: rows, NextCursor: next, BackwardsCursor: backwards}, nil
+	if !walk.leafCoversHistory() {
+		itemsRevision = nil
+	}
+	return &ThreadHistoryTurnsPage{Turns: rows, NextCursor: next, BackwardsCursor: backwards, ItemsRevision: itemsRevision}, nil
 }
 
 func (r *StateRuntime) prepareThreadHistoryRead(ctx context.Context, threadID, operation string) ([]threadHistoryLineageSegment, *sql.DB, error) {

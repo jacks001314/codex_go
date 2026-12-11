@@ -63,13 +63,20 @@ func TestThreadHistoryMigrationsUseSQLxChecksums(t *testing.T) {
 		// Upstream 05229d1874 (#61480): observation-time, session and position
 		// indexes over the realtime item projection.
 		9: "4def92ea0f557ec6333bfe80798c89eb5ac3bd569058a502846fc630aed20f774cd8de3628cd8af740c1be94dd8216b1",
+		// Upstream 55011d8d92 (#66236): the caller-supplied turn ID column Rust
+		// declares ahead of using it, kept so a shared database keeps SQLx
+		// versions aligned.
+		10: "f0ba70c081b07235e8b93574a859e00aab9feae180e76c0b04ef53e20e64d96f459810bb59326e278dcbeb43597fed4f",
+		// Upstream 0f2f1d2c84 (#66798): the opaque items revision and the byte
+		// offset it was recorded at.
+		11: "a8ae0cd09a26e688167ddcc68cd0105f0ce4d25dd1e058361be35865acfec9a35d7a77d836090493a450945f1679e892",
 	}
 	migrations, err := loadRuntimeMigrations(RuntimeDBThreadHistory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(migrations) != 9 {
-		t.Fatalf("thread history migration count = %d, want 9", len(migrations))
+	if len(migrations) != 11 {
+		t.Fatalf("thread history migration count = %d, want 11", len(migrations))
 	}
 	for _, migration := range migrations {
 		var description string

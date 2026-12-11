@@ -184,6 +184,16 @@ func (w *threadHistoryLineageWalk) standalone() (bool, error) {
 		strings.EqualFold(filepath.Ext(segment.Path), ".jsonl"), nil
 }
 
+// leafCoversHistory reports whether the leaf rollout alone supplies the whole
+// history: exactly one resolved segment that starts at the first record with no
+// pending ancestor (Rust #66798 LineageWalk::leaf_covers_history).
+func (w *threadHistoryLineageWalk) leafCoversHistory() bool {
+	if w == nil || len(w.segments) != 1 || !w.done {
+		return false
+	}
+	return w.segments[0].Start <= 1
+}
+
 // threadHistoryPageSegment is one page range plus the newer segments whose
 // turns shadow it.
 type threadHistoryPageSegment struct {

@@ -2126,10 +2126,14 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 		DisabledPluginIDs:       disabledPluginIDsFromRecord(record),
 	}
 	if paginatedResume {
-		response.TurnsBackwardsCursor, response.ItemsBackwardsCursor, err = r.paginatedResumeBackwardsCursors(string(sourceID))
+		var head *state.ThreadHistoryHead
+		head, err = r.paginatedResumeHistoryHead(string(sourceID))
 		if err != nil {
 			return nil, err
 		}
+		response.TurnsBackwardsCursor = head.TurnsBackwardsCursor
+		response.ItemsBackwardsCursor = head.ItemsBackwardsCursor
+		response.ItemsRevision = head.ItemsRevision
 	} else if r.state == nil {
 		cursorRecord := record
 		if !includeTurns {
@@ -2195,20 +2199,16 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 	return response, nil
 }
 
-func (r *Router) paginatedResumeBackwardsCursors(threadID string) (*string, *string, error) {
-	turns, err := r.state.ListThreadHistoryTurns(context.Background(), state.ThreadHistoryListTurnsParams{
-		ThreadID: threadID, PageSize: 1, SortDirection: state.ThreadHistorySortDesc, ItemsView: state.ThreadHistoryItemsNotLoaded,
-	})
+// paginatedResumeHistoryHead reads the newest turn and item cursors together with
+// the persisted-items revision (Rust #66798 `read_history_head`): one store call
+// keeps the cursors and the revision on a single SQLite snapshot, and no item
+// payloads are loaded for a paginated resume.
+func (r *Router) paginatedResumeHistoryHead(threadID string) (*state.ThreadHistoryHead, error) {
+	head, err := r.state.ReadThreadHistoryHead(context.Background(), threadID)
 	if err != nil {
-		return nil, nil, paginatedThreadHistoryError(err, false)
+		return nil, paginatedThreadHistoryError(err, false)
 	}
-	items, err := r.state.ListThreadHistoryItems(context.Background(), state.ThreadHistoryListItemsParams{
-		ThreadID: threadID, PageSize: 1, SortDirection: state.ThreadHistorySortDesc,
-	})
-	if err != nil {
-		return nil, nil, paginatedThreadHistoryError(err, false)
-	}
-	return turns.BackwardsCursor, items.BackwardsCursor, nil
+	return head, nil
 }
 
 func (r *Router) buildPaginatedResumeInitialTurnsPage(threadID string, params *ThreadInitialPageParams, options *turnsResponseOptions) (*TurnsPage, error) {
@@ -5344,7 +5344,13 @@ func (r *Router) buildPaginatedThreadTurnsResponse(params *ThreadTurnsListParams
 	} else {
 		normalizeThreadTurnsStatus(turns, options.LoadedStatus, options.HasLiveRunningThread)
 	}
-	return &TurnsPage{Data: turns, Metadata: metadata, NextCursor: page.NextCursor, BackwardsCursor: page.BackwardsCursor}, nil
+	// Rust #66798 reports the revision only for a `notLoaded` page: a summary or
+	// full page already carried the items, so there is nothing to reuse.
+	var itemsRevision *string
+	if itemsView == TurnItemsNotLoaded {
+		itemsRevision = page.ItemsRevision
+	}
+	return &TurnsPage{Data: turns, Metadata: metadata, NextCursor: page.NextCursor, BackwardsCursor: page.BackwardsCursor, ItemsRevision: itemsRevision}, nil
 }
 
 func (r *Router) loadPaginatedTurnFullItems(threadID, turnID string) ([]ThreadItem, error) {
