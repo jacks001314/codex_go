@@ -1615,6 +1615,10 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 		}
 	}
 	defer detach()
+	protocolState := protocolStateFromContext(notifyCtx)
+	// Rust #67159: writes to one target are delivered in arrival order even though
+	// the rest of the connection dispatches concurrently.
+	writeOrder := &execServerWriteOrder{}
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -1632,10 +1636,13 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 		}
 		hasID, idErr := lineHasTopLevelID(requestData)
 		var envelope struct {
-			Method string `json:"method"`
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
 		}
 		_ = json.Unmarshal(requestData, &envelope)
-		if idErr != nil || !hasID || envelope.Method == MethodInitialize || !concurrentRequests {
+		// Finish the handshake before concurrent requests can observe session state
+		// (Rust request_dispatcher `method == INITIALIZE_METHOD || !initialized`).
+		if idErr != nil || !hasID || envelope.Method == MethodInitialize || !concurrentRequests || !connectionHandshakeComplete(protocolState) {
 			out, ok, timing := s.dispatchLine(notifyCtx, requestData, "exec-server stdio")
 			if !ok {
 				continue
@@ -1651,11 +1658,10 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 			}
 			continue
 		}
-		requests.Add(1)
-		go func() {
-			defer requests.Done()
+		requestDataCopy := requestData
+		dispatch := func() {
 			requestCtx, afterResponse := withAfterResponseActions(notifyCtx)
-			out, ok, timing := s.dispatchLine(requestCtx, requestData, "exec-server stdio")
+			out, ok, timing := s.dispatchLine(requestCtx, requestDataCopy, "exec-server stdio")
 			if !ok {
 				return
 			}
@@ -1671,6 +1677,26 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 				}
 				writeMu.Unlock()
 			}
+		}
+		if target, ordered := execServerWriteTargetFor(envelope.Method, envelope.Params); ordered {
+			// Chain on the read loop so the lane follows arrival order; only this
+			// target waits, so other processes and file writes still run.
+			previousWrite, writeDone := writeOrder.enqueue(target)
+			requests.Add(1)
+			go func() {
+				defer requests.Done()
+				defer writeOrder.release(target, writeDone)
+				if previousWrite != nil {
+					<-previousWrite
+				}
+				dispatch()
+			}()
+			continue
+		}
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			dispatch()
 		}()
 	}
 	detach()
