@@ -20723,6 +20723,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 				defaults.DeveloperInstructions = v2Config.SubagentDeveloperInstructions
 			}
 			options.AgentGuardianNativeMultiAgentReview = guardianNativeMultiAgentHistoryEnabled(cfg)
+			options.AgentWakeOnAgentMessages = features.Enabled(cfg.FeatureSettings(), "wake_on_agent_messages")
 			// Rust's spawn/send-input tools copy the initiating turn's
 			// cyber_access_program into the child's start options (#44893), so the
 			// delegated turn keeps the same model/program pair.

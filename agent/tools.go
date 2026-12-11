@@ -354,6 +354,9 @@ type MultiAgentHandlerOptions struct {
 	// GuardianNativeMultiAgentReview opts state-changing MAv2 calls into
 	// synchronous Guardian review (Rust #57451).
 	GuardianNativeMultiAgentReview bool
+	// WakeOnAgentMessages describes the V2 send_message wake behavior when the
+	// wake_on_agent_messages feature is enabled (Rust #67139).
+	WakeOnAgentMessages bool
 	// ListAgentModels, when set, supplies the `list_agent_models` output
 	// (Rust #66478). The caller provides it only when the model-catalog lookup
 	// feature is enabled, because the catalog lives outside this package.

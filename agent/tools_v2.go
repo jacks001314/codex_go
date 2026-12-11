@@ -157,6 +157,9 @@ type multiAgentV2ToolExecutor struct {
 	// declares; V3 keeps its own descriptions unless the catalog declares V3
 	// and supplies an override (Rust #65076).
 	catalogVersion MultiAgentVersion
+	// wakeOnAgentMessages selects the V2 send_message description that names the
+	// configured wake behavior (Rust #67139).
+	wakeOnAgentMessages bool
 }
 
 // descriptionFor selects one tool's description. V3 replaces the catalog text
@@ -271,6 +274,7 @@ func registerMultiAgentV2Handlers(registry *tool.Registry, options *MultiAgentHa
 			exposeSpawnModelOverrides:      options.ExposeSpawnModelOverrides,
 			exposeSpawnServiceTier:         options.ExposeSpawnServiceTier,
 			guardianNativeMultiAgentReview: options.GuardianNativeMultiAgentReview,
+			wakeOnAgentMessages:            options.WakeOnAgentMessages,
 			toolOverrides:                  options.ToolOverrides,
 			overrideStore:                  options.ToolOverrideStore,
 			catalogVersion:                 options.CatalogMultiAgentVersion,
@@ -362,9 +366,16 @@ func (e *multiAgentV2ToolExecutor) Spec() tool.Spec {
 	case multiAgentV2Send:
 		// Rust #64750 replaces the catalog description for V3: an idle worker
 		// resumes its conversation, while /root keeps its own wake policy.
+		bundled := "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn."
+		if e.wakeOnAgentMessages {
+			// Rust #67139: with wake_on_agent_messages enabled, mail can wake an
+			// idle root that is configured for it, and an idle worker still needs
+			// followup_task to start a turn.
+			bundled = "Send a message to an existing agent. The message is delivered promptly and can wake an idle root if configured. Use followup_task to start a turn on an idle worker."
+		}
 		spec.Description = e.descriptionFor(
 			string(e.kind),
-			"Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn.",
+			bundled,
 			multiAgentV3SendMessageDescription,
 		)
 		spec.InputSchema = targetMessageSchema("Relative or canonical task name to message (from spawn_agent).", "Message text to queue on the target agent.")

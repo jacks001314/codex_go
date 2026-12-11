@@ -5699,7 +5699,11 @@ func (r *RuntimeRouter) finishTurnWithErrorAnalytics(threadID string, turnID str
 	if isMisalignmentPolicyError(err) {
 		r.retireVoiceHandoffsForMisalignment(threadID)
 	}
-	appErr := &TurnError{Message: err.Error(), CodexErrorInfo: errorFields.TurnError, Misalignment: misalignmentDetailsFromError(err)}
+	// Rust #66969: a terminal 429 ends the turn with the retry-limit error
+	// alone, so the message carries retry guidance. The guidance is part of
+	// the message because it is replayed from history on resume.
+	message := terminalTurnErrorMessage(err)
+	appErr := &TurnError{Message: message, CodexErrorInfo: errorFields.TurnError, Misalignment: misalignmentDetailsFromError(err)}
 	// Rust #61581: an exhausted rollout budget records a neutral interruption
 	// marker before the terminal event, so a later turn knows the stop was
 	// automatic rather than a user interrupt.
@@ -5713,7 +5717,7 @@ func (r *RuntimeRouter) finishTurnWithErrorAnalytics(threadID string, turnID str
 		analytics.CodexErrorHTTPStatusCode = errorFields.HTTPStatusCode
 		analytics.UsageLimitWindowMinutes = errorFields.UsageLimitWindowMinutes
 	}
-	_ = r.appendRuntimeTurnError(threadID, err.Error(), now)
+	_ = r.appendRuntimeTurnError(threadID, message, now)
 	tokenDelta := int64(0)
 	if analytics != nil && analytics.Result != nil {
 		tokenDelta = model.AgentUsageTotalTokens(analytics.Result.Usage)

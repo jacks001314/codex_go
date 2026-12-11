@@ -194,6 +194,9 @@ type ToolRegistryOptions struct {
 	AgentToolOverrideStore *agent.MultiAgentToolOverrideStore
 	AgentRoles             map[string]agent.RoleConfig
 	AgentDefaults          agent.SpawnDefaults
+	// AgentWakeOnAgentMessages tells the V2 send_message description that the
+	// wake_on_agent_messages feature is enabled (Rust #67139).
+	AgentWakeOnAgentMessages bool
 	// AgentGuardianNativeMultiAgentReview opts state-changing MAv2 calls into
 	// synchronous Guardian review (Rust #57451).
 	AgentGuardianNativeMultiAgentReview bool
@@ -781,6 +784,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 			ToolOverrides:                  options.AgentToolOverrides,
 			ToolOverrideStore:              options.AgentToolOverrideStore,
 			GuardianNativeMultiAgentReview: options.AgentGuardianNativeMultiAgentReview,
+			WakeOnAgentMessages:            options.AgentWakeOnAgentMessages,
 		}); err != nil {
 			return nil, err
 		}
