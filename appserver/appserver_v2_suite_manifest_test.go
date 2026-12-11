@@ -62,6 +62,7 @@ func rustAppServerV2SuiteManifest() []rustAppServerV2SuiteCase {
 		{Module: "daybreak_access", Owner: "auth, appserver", Focus: "daybreak feature access gating and entitlement checks"},
 		{Module: "dynamic_tools", Owner: "tool, turn", Focus: "dynamic tool call server request"},
 		{Module: "environment_add", Owner: "appserver, execserver", Focus: "environment/add RPC"},
+		{Module: "environment_attach", Owner: "appserver, execserver, turn", Focus: "thread/environment/attach RPC (Rust #66381)"},
 		{Module: "environment_info", Owner: "appserver, execserver", Focus: "environment/info RPC"},
 		{Module: "environment_status", Owner: "appserver, execserver", Focus: "environment/status RPC"},
 		{Module: "exec_server_test_support", Owner: "execserver", Focus: "Rust exec-server suite helper parity"},
