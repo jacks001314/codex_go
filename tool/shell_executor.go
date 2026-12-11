@@ -473,7 +473,7 @@ func (e *ShellExecutor) unifiedExecSpec() Spec {
 		},
 		"max_output_tokens": map[string]any{
 			"type":        "number",
-			"description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy.",
+			"description": shellOutputBudgetDescription,
 		},
 	}
 	// Rust #50962 `include_shell_parameter`: the zsh-fork shell mode pins the
@@ -523,18 +523,59 @@ func (e *ShellExecutor) unifiedExecSpec() Spec {
 	if includeWindowsGuidance {
 		description += "\n\n" + unifiedExecWindowsShellGuidance
 	}
-	return Spec{
-		Name:        e.toolName,
-		Description: description,
-		InputSchema: map[string]any{
-			"type":                 "object",
-			"required":             []string{"cmd"},
-			"additionalProperties": false,
-			"properties":           properties,
-		},
-		OutputSchema: unifiedExecOutputSchema(),
-		Parallel:     true,
+	schema := map[string]any{
+		"type":                 "object",
+		"required":             []string{"cmd"},
+		"additionalProperties": false,
+		"properties":           properties,
 	}
+	return Spec{
+		Name:                e.toolName,
+		Description:         description,
+		InputSchema:         schema,
+		CodeModeInputSchema: codeModeShellInputSchema(schema),
+		OutputSchema:        unifiedExecOutputSchema(),
+		Parallel:            true,
+	}
+}
+
+// Direct (Responses API) shell budget documentation.
+const shellOutputBudgetDescription = "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+
+// Code Mode returns every captured byte up to policy limits when the budget is
+// omitted, so its declaration cannot advertise the direct 10,000-token default
+// (Rust #67010).
+const codeModeShellOutputBudgetDescription = "Output token budget. If omitted, return all captured output up to policy limits."
+
+// codeModeShellInputSchema builds the Code Mode variant of a shell tool input
+// schema. Rust #67010 gives `exec_command` and `write_stdin` Code Mode-specific
+// `max_output_tokens` documentation while their direct specs keep the
+// 10,000-token default; every other rule of the schema is unchanged.
+func codeModeShellInputSchema(schema map[string]any) map[string]any {
+	properties, ok := schema["properties"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	budget, ok := properties["max_output_tokens"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	clonedProperties := make(map[string]any, len(properties))
+	for name, property := range properties {
+		clonedProperties[name] = property
+	}
+	clonedBudget := make(map[string]any, len(budget))
+	for field, value := range budget {
+		clonedBudget[field] = value
+	}
+	clonedBudget["description"] = codeModeShellOutputBudgetDescription
+	clonedProperties["max_output_tokens"] = clonedBudget
+	clonedSchema := make(map[string]any, len(schema))
+	for field, value := range schema {
+		clonedSchema[field] = value
+	}
+	clonedSchema["properties"] = clonedProperties
+	return clonedSchema
 }
 
 // modelVisibleShell returns the shell that an exec_command without an explicit

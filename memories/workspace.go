@@ -727,7 +727,12 @@ func runBaselineGit(ctx context.Context, root string, args ...string) ([]byte, e
 }
 
 func runBaselineGitWithEnv(ctx context.Context, root string, extraEnv []string, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=.codex-disabled-hooks"}, args...)...)
+	// Rust #66686: replacement refs can redirect a tree to its ancestor during a
+	// baseline walk, so every baseline read ignores them.
+	command := exec.CommandContext(ctx, "git", append([]string{
+		"-c", "core.hooksPath=.codex-disabled-hooks",
+		"-c", "core.useReplaceRefs=false",
+	}, args...)...)
 	command.Dir = root
 	command.Env = append(os.Environ(), "LC_ALL=C", "LANG=C", "GIT_TERMINAL_PROMPT=0")
 	command.Env = append(command.Env, extraEnv...)

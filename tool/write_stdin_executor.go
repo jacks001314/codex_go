@@ -60,22 +60,24 @@ func RegisterWriteStdinHandlerWithOptions(registry *Registry, options *WriteStdi
 }
 
 func (e *WriteStdinExecutor) Spec() Spec {
-	return Spec{
-		Name:        PlainName(DefaultWriteStdinToolName),
-		Description: "Writes characters to an existing unified exec session and returns recent output.",
-		InputSchema: map[string]any{
-			"type":                 "object",
-			"required":             []string{"session_id"},
-			"additionalProperties": false,
-			"properties": map[string]any{
-				"session_id":        map[string]any{"type": "number", "description": "Identifier of the running unified exec session."},
-				"chars":             map[string]any{"type": "string", "description": "Bytes to write to stdin. Defaults to empty, which polls without writing."},
-				"yield_time_ms":     map[string]any{"type": "number", "description": "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."},
-				"max_output_tokens": map[string]any{"type": "number", "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."},
-			},
+	schema := map[string]any{
+		"type":                 "object",
+		"required":             []string{"session_id"},
+		"additionalProperties": false,
+		"properties": map[string]any{
+			"session_id":        map[string]any{"type": "number", "description": "Identifier of the running unified exec session."},
+			"chars":             map[string]any{"type": "string", "description": "Bytes to write to stdin. Defaults to empty, which polls without writing."},
+			"yield_time_ms":     map[string]any{"type": "number", "description": "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."},
+			"max_output_tokens": map[string]any{"type": "number", "description": shellOutputBudgetDescription},
 		},
-		OutputSchema: unifiedExecOutputSchema(),
-		Parallel:     true,
+	}
+	return Spec{
+		Name:                PlainName(DefaultWriteStdinToolName),
+		Description:         "Writes characters to an existing unified exec session and returns recent output.",
+		InputSchema:         schema,
+		CodeModeInputSchema: codeModeShellInputSchema(schema),
+		OutputSchema:        unifiedExecOutputSchema(),
+		Parallel:            true,
 	}
 }
 

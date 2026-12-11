@@ -1108,7 +1108,7 @@ func (e *codeModeExecExecutor) executeRemote(ctx context.Context, invocation *In
 			kind = PayloadCustom
 			inputSchema, _ = json.Marshal(map[string]any{"type": "grammar", "syntax": spec.Freeform.Syntax, "definition": spec.Freeform.Definition})
 		} else {
-			inputSchema, _ = json.Marshal(spec.InputSchema)
+			inputSchema, _ = json.Marshal(spec.CodeModeInput())
 		}
 		outputSchema, _ := json.Marshal(spec.OutputSchema)
 		definitions = append(definitions, CodeModeRemoteToolDefinition{Name: nested.globalName, ToolName: name, Description: spec.Description, Kind: kind, InputSchema: inputSchema, InputSchemaMaxBytes: spec.InputSchemaMaxBytes, OutputSchema: outputSchema, Signature: spec.CodeModeSignature})

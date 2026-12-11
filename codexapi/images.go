@@ -71,8 +71,10 @@ type ImageResponse struct {
 	Created    uint64           `json:"created"`
 	Data       []ImageData      `json:"data"`
 	Background *ImageBackground `json:"background,omitempty"`
-	Quality    *ImageQuality    `json:"quality,omitempty"`
-	Size       *string          `json:"size,omitempty"`
+	// Quality is intentionally absent: the image backend can report quality
+	// values outside the set Codex can request, so a response never carries one
+	// (Rust #67077 removed `ImageResponse::quality`).
+	Size *string `json:"size,omitempty"`
 }
 
 type ImageData struct {

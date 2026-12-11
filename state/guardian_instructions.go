@@ -99,8 +99,11 @@ func RenderGuardianRejection(rationale, rejectionInstructions string) string {
 // GuardianOutputContractPrompt mirrors Rust
 // guardian-reviewer::guardian_output_contract_prompt: the reviewer prompt
 // fragment that describes the JSON contract paired with the assessment schema.
+// Rust #66958 makes the prohibition explicit in every review, including the
+// incremental reviews that reuse the same contract.
 func GuardianOutputContractPrompt() string {
-	return "You may use read-only tool checks to gather any additional context you need before deciding. When you are ready to answer, your final message must be strict JSON.\n" +
+	return "Do not execute the proposed action yourself.\n" +
+		"You may use read-only tool checks to gather any additional context you need before deciding. When you are ready to answer, your final message must be strict JSON.\n" +
 		"\n" +
 		"For low-risk actions, give the final answer directly: {\"outcome\":\"allow\"}.\n" +
 		"\n" +

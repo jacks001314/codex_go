@@ -114,6 +114,11 @@ type Spec struct {
 	// the direct Responses API tool payload (Rust #57836 keeps the namespace
 	// function's output_schema out of serialization).
 	CodeModeOutputSchema map[string]any `json:"-"`
+	// CodeModeInputSchema declares Code Mode-specific parameter documentation
+	// without changing the direct Responses API tool payload. Rust builds a
+	// separate spec per `ShellToolContext` (#67010); the two schemas differ only
+	// in the `max_output_tokens` budget description today.
+	CodeModeInputSchema  map[string]any `json:"-"`
 	Freeform             *FreeformSpec  `json:"freeform,omitempty"`
 	Search               *SearchInfo    `json:"search,omitempty"`
 	Exposure             Exposure       `json:"exposure,omitempty"`
@@ -128,6 +133,16 @@ type Spec struct {
 	// ThirdParty marks MCP/app and client-supplied dynamic tools. Built-ins stay
 	// false even when a third-party tool attempts to use the same name.
 	ThirdParty bool `json:"-"`
+}
+
+// CodeModeInput returns the parameter schema Code Mode exposes for this tool:
+// the Code Mode-specific variant when one is declared, otherwise the direct
+// schema.
+func (s Spec) CodeModeInput() map[string]any {
+	if len(s.CodeModeInputSchema) != 0 {
+		return s.CodeModeInputSchema
+	}
+	return s.InputSchema
 }
 
 type FreeformSpec struct {
