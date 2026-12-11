@@ -121,32 +121,34 @@ func TestToolDispatcherParallelCallsOverlapOnceInCriticalPath(t *testing.T) {
 	}
 }
 
+// Rust #66505: the follow-up agent operations still invalidate capture, while a
+// nested Code Mode call is simply left to the exec or wait stage that started
+// it.
 func TestToolDispatcherUnsupportedDirectPathsInvalidateCapture(t *testing.T) {
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("followup_task")}, nil)); err != nil {
+		t.Fatalf("register: %v", err)
+	}
 	cases := []struct {
 		name       string
 		invocation *tool.Invocation
+		wantReason string
 	}{
-		{
-			name: "code mode source",
-			invocation: &tool.Invocation{
-				CallID:   "call-code-mode",
-				ToolName: tool.PlainName("exec_command"),
-				Source:   ToolTraceSourceCodeMode,
-			},
-		},
-		{
-			name: "code mode exec",
-			invocation: &tool.Invocation{
-				CallID:   "call-exec",
-				ToolName: tool.PlainName(tool.CodeModeExecToolName),
-			},
-		},
 		{
 			name: "multi-agent followup",
 			invocation: &tool.Invocation{
 				CallID:   "call-followup",
 				ToolName: tool.PlainName("followup_task"),
 			},
+			wantReason: CriticalPathReasonUnsupportedOperation,
+		},
+		{
+			name: "third-party collision",
+			invocation: &tool.Invocation{
+				CallID:   "call-collision",
+				ToolName: tool.NamespacedName("external", "send_message"),
+			},
+			wantReason: CriticalPathReasonUnclassified,
 		},
 	}
 	for _, tc := range cases {
@@ -154,15 +156,62 @@ func TestToolDispatcherUnsupportedDirectPathsInvalidateCapture(t *testing.T) {
 			timing := NewTimingState()
 			timing.EnableCriticalPath()
 			timing.MarkTurnStarted(time.Now())
-			dispatcher := &ToolDispatcher{criticalPathTiming: true, timingState: timing}
+			dispatcher := criticalPathDispatcher(t, timing, registry)
 			if guard := dispatcher.beginDirectTiming(tc.invocation, time.Now()); guard != nil {
 				t.Fatalf("beginDirectTiming() = %+v, want no attribution", guard)
 			}
 			if got := timing.SnapshotPath(time.Now()); got != nil {
 				t.Fatalf("SnapshotPath() = %v, want an invalidated capture", got)
 			}
-			if got := timing.CriticalPathReportSnapshot().Status; got != CriticalPathStatusIncomplete {
-				t.Fatalf("status = %q, want incomplete", got)
+			report := timing.CriticalPathReportSnapshot()
+			if report.Status != CriticalPathStatusIncomplete {
+				t.Fatalf("status = %q, want incomplete", report.Status)
+			}
+			if len(report.IncompleteReasons) != 1 || report.IncompleteReasons[0] != tc.wantReason {
+				t.Fatalf("reasons = %#v, want %q", report.IncompleteReasons, tc.wantReason)
+			}
+		})
+	}
+}
+
+// Rust #66505: an exec or wait invocation is one tool stage, and a nested Code
+// Mode call inside it neither adds a second stage nor invalidates capture.
+func TestToolDispatcherTimesCodeModeStagesLikeRust(t *testing.T) {
+	for _, name := range []string{tool.CodeModeExecToolName, tool.CodeModeWaitToolName} {
+		t.Run(name, func(t *testing.T) {
+			registry := tool.NewRegistry()
+			if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName(name)}, func(context.Context, *tool.Invocation) (*tool.Output, error) {
+				return &tool.Output{Success: true, Body: "ok"}, nil
+			})); err != nil {
+				t.Fatalf("register: %v", err)
+			}
+			timing := NewTimingState()
+			timing.EnableCriticalPath()
+			timing.MarkTurnStarted(time.Now())
+			dispatcher := criticalPathDispatcher(t, timing, registry)
+			startedAt := time.Now()
+			guard := dispatcher.beginDirectTiming(&tool.Invocation{
+				CallID:   "call-stage",
+				ToolName: tool.PlainName(name),
+			}, startedAt)
+			if guard == nil {
+				t.Fatalf("%s was not attributed to this turn", name)
+			}
+			dispatcher.finishDirectTiming(guard, dispatcher.admitDirectTiming(guard, &tool.Invocation{
+				CallID:   "call-stage",
+				ToolName: tool.PlainName(name),
+			}, startedAt))
+
+			nested := dispatcher.beginDirectTiming(&tool.Invocation{
+				CallID:   "call-nested",
+				ToolName: tool.PlainName("exec_command"),
+				Source:   ToolTraceSourceCodeMode,
+			}, startedAt)
+			if nested != nil {
+				t.Fatalf("a nested Code Mode call must not add a second stage")
+			}
+			if got := timing.SnapshotPath(time.Now()); got == nil {
+				t.Fatalf("a %s stage invalidated the capture", name)
 			}
 		})
 	}

@@ -1010,19 +1010,19 @@ func (d *ToolDispatcher) executeParallelToolInvocations(ctx context.Context, tim
 }
 
 // directPathSupported reports whether direct-tool timing can attribute this
-// invocation. Direct spawn and wait calls use this turn tool time; Code Mode and
+// invocation. Built-in exec and wait stages are timed like any other direct
+// call (Rust #66505); nested Code Mode calls run inside the outer stage, and
 // follow-up agent operations still lack runtime capture (Rust #59245).
 func (d *ToolDispatcher) directPathSupported(invocation *tool.Invocation) bool {
 	if invocation == nil {
 		return false
 	}
+	// A nested call can outlive the exec or wait stage that started it. Timing it
+	// would charge background work or count the outer stage twice.
 	if strings.TrimSpace(invocation.Source) == ToolTraceSourceCodeMode {
 		return false
 	}
 	name := invocation.ToolName
-	if name.Namespace == "" && (name.Name == tool.CodeModeExecToolName || name.Name == tool.CodeModeWaitToolName) {
-		return false
-	}
 	// Multi-agent tool namespaces can be overridden by the tool catalog.
 	switch name.Name {
 	case "send_input", "close_agent", "resume_agent",
@@ -1032,29 +1032,57 @@ func (d *ToolDispatcher) directPathSupported(invocation *tool.Invocation) bool {
 	return true
 }
 
-// directPathIncompleteReason classifies an unsupported direct-tool call for
-// critical-path analytics (Rust #62357). External tools that share a built-in
-// name fall through to the generic operation reason.
-func directPathIncompleteReason(invocation *tool.Invocation) string {
+// toolPathIncompleteReason classifies a call whose timing cannot be attributed,
+// which marks the turn's critical path incomplete (Rust #66505
+// `tool_path_incomplete_reason`). An external tool that shadows a built-in name
+// is untrusted, so its timing is unclassified; the follow-up agent operations
+// are trusted but unsupported.
+func (d *ToolDispatcher) toolPathIncompleteReason(invocation *tool.Invocation) string {
 	if invocation == nil {
 		return CriticalPathReasonUnsupportedOperation
 	}
-	if strings.TrimSpace(invocation.Source) == ToolTraceSourceCodeMode {
-		return CriticalPathReasonCodeModeUnsupported
-	}
 	name := invocation.ToolName
+	trusted := d.toolIsBuiltin(name)
 	if name.Namespace == "" && (name.Name == tool.CodeModeExecToolName || name.Name == tool.CodeModeWaitToolName) {
-		return CriticalPathReasonCodeModeUnsupported
+		if !trusted {
+			return CriticalPathReasonUnclassified
+		}
+		return ""
 	}
-	return CriticalPathReasonUnsupportedOperation
+	switch name.Name {
+	case "send_input", "close_agent", "resume_agent",
+		"list_agents", "followup_task", "interrupt_agent", "stop_agent", "send_message":
+		if trusted {
+			return CriticalPathReasonUnsupportedOperation
+		}
+		return CriticalPathReasonUnclassified
+	}
+	return ""
+}
+
+// toolIsBuiltin reports whether the registry resolves name to a first-party
+// tool. Data-driven tools marked ThirdParty can shadow a built-in name, and
+// their timing is never attributed to the built-in operation (Rust #66505
+// `RegisteredTool::is_trusted`).
+func (d *ToolDispatcher) toolIsBuiltin(name tool.ToolName) bool {
+	if d == nil || d.router == nil {
+		return false
+	}
+	spec, ok := d.router.Registry().Spec(name)
+	if !ok {
+		return false
+	}
+	return !spec.ThirdParty
 }
 
 func (d *ToolDispatcher) beginDirectTiming(invocation *tool.Invocation, startedAt time.Time) *tooltiming.ToolGuard {
 	if d == nil || !d.criticalPathTiming || d.timingState == nil {
 		return nil
 	}
+	if reason := d.toolPathIncompleteReason(invocation); reason != "" {
+		d.timingState.InvalidateCriticalPath(reason)
+	}
 	if !d.directPathSupported(invocation) {
-		d.timingState.InvalidateCriticalPath(directPathIncompleteReason(invocation))
 		return nil
 	}
 	if d.stepBatch == nil {

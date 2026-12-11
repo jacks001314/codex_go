@@ -97,21 +97,37 @@ func TestTimingStateSnapshotReportsIncompleteReasonsLikeRust(t *testing.T) {
 	}
 }
 
-// Rust #62357: external tools reusing a built-in name are not classified as
-// that built-in operation.
-func TestDirectPathIncompleteReasonClassifiesLikeRust(t *testing.T) {
+// Rust #66505: built-in exec and wait stages are attributed instead of
+// invalidating capture, and a third-party tool that shadows a built-in name is
+// unclassified rather than unsupported.
+func TestToolPathIncompleteReasonClassifiesLikeRust(t *testing.T) {
+	registry := tool.NewRegistry()
+	for _, name := range []string{tool.CodeModeExecToolName, tool.CodeModeWaitToolName, "send_input"} {
+		if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName(name)}, nil)); err != nil {
+			t.Fatalf("register %s: %v", name, err)
+		}
+	}
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{
+		Name:       tool.NamespacedName("external", "send_input"),
+		ThirdParty: true,
+	}, nil)); err != nil {
+		t.Fatalf("register collision: %v", err)
+	}
+	dispatcher := &ToolDispatcher{router: tool.NewRouter(registry)}
 	for _, testCase := range []struct {
 		name       string
 		invocation *tool.Invocation
 		want       string
 	}{
 		{name: "nil", invocation: nil, want: CriticalPathReasonUnsupportedOperation},
-		{name: "code mode source", invocation: &tool.Invocation{Source: ToolTraceSourceCodeMode}, want: CriticalPathReasonCodeModeUnsupported},
-		{name: "code mode tool", invocation: &tool.Invocation{ToolName: tool.ToolName{Name: tool.CodeModeExecToolName}}, want: CriticalPathReasonCodeModeUnsupported},
-		{name: "multi-agent name", invocation: &tool.Invocation{ToolName: tool.ToolName{Name: "send_input"}}, want: CriticalPathReasonUnsupportedOperation},
-		{name: "namespaced collision", invocation: &tool.Invocation{ToolName: tool.ToolName{Namespace: "external", Name: "send_input"}}, want: CriticalPathReasonUnsupportedOperation},
+		{name: "built-in exec", invocation: &tool.Invocation{ToolName: tool.PlainName(tool.CodeModeExecToolName)}},
+		{name: "built-in wait", invocation: &tool.Invocation{ToolName: tool.PlainName(tool.CodeModeWaitToolName)}},
+		{name: "nested exec_command", invocation: &tool.Invocation{Source: ToolTraceSourceCodeMode, ToolName: tool.PlainName("exec_command")}},
+		{name: "multi-agent followup name", invocation: &tool.Invocation{ToolName: tool.PlainName("send_input")}, want: CriticalPathReasonUnsupportedOperation},
+		{name: "third-party collision", invocation: &tool.Invocation{ToolName: tool.NamespacedName("external", "send_input")}, want: CriticalPathReasonUnclassified},
+		{name: "unregistered exec collision", invocation: &tool.Invocation{ToolName: tool.NamespacedName("mcp", tool.CodeModeExecToolName)}},
 	} {
-		if got := directPathIncompleteReason(testCase.invocation); got != testCase.want {
+		if got := dispatcher.toolPathIncompleteReason(testCase.invocation); got != testCase.want {
 			t.Fatalf("%s reason = %q, want %q", testCase.name, got, testCase.want)
 		}
 	}
