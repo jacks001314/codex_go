@@ -3717,7 +3717,11 @@ func writeFile(ctx context.Context, params *FSWriteFileParams) (*FSWriteFileResp
 	if err != nil {
 		return nil, err
 	}
-	if params != nil && params.FollowSymlinks != nil && !*params.FollowSymlinks {
+	followSymlinks := true
+	if params != nil && params.FollowSymlinks != nil {
+		followSymlinks = *params.FollowSymlinks
+	}
+	if !followSymlinks {
 		if linkPath, err := noFollowSymlinkComponent(path); err != nil {
 			return nil, err
 		} else if linkPath != "" {
@@ -3728,7 +3732,10 @@ func writeFile(ctx context.Context, params *FSWriteFileParams) (*FSWriteFileResp
 	if err != nil {
 		return nil, fmt.Errorf("fs/writeFile requires valid base64 dataBase64: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o666); err != nil {
+	// Rust #66664: both write modes use a nonblocking regular-file open and
+	// truncate only after validating it, so a FIFO destination cannot wait for a
+	// reader and a rejected replacement cannot destroy the existing file.
+	if err := writeRegularFileContents(path, data, followSymlinks); err != nil {
 		return nil, err
 	}
 	return &FSWriteFileResponse{}, nil
@@ -5166,6 +5173,11 @@ func normalizeFSSandboxForWire(sandboxContext *FileSystemSandboxContext) (*FileS
 }
 
 func copyFile(source string, destination string, mode os.FileMode) error {
+	// Rust #66664: copying into a FIFO waits for a reader, so an existing FIFO
+	// destination (including through a symlink) is rejected up front.
+	if err := rejectCopyFIFODestination(destination); err != nil {
+		return err
+	}
 	sourceFile, err := os.Open(source)
 	if err != nil {
 		return err

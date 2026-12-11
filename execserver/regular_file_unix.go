@@ -35,8 +35,24 @@ func openRegularFileForRead(path string) (*os.File, error) {
 // create a missing file or truncate an existing one for positional writes.
 // O_NOFOLLOW keeps a symlink at the final path component from redirecting the
 // write, and O_NONBLOCK mirrors the read variant's FIFO protection.
+// Rust #66664 truncates only after the opened file is validated, so a writable
+// destination whose metadata cannot be read keeps its contents.
 func openRegularFileForWrite(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_WRONLY|unix.O_CREAT|unix.O_TRUNC|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o666)
+	return openRegularFileForWriteMode(path, false)
+}
+
+// openRegularFileForWriteFollowingSymlinks is the symlink-following replacement
+// open Rust #66664 routes `fs/writeFile` through.
+func openRegularFileForWriteFollowingSymlinks(path string) (*os.File, error) {
+	return openRegularFileForWriteMode(path, true)
+}
+
+func openRegularFileForWriteMode(path string, followSymlinks bool) (*os.File, error) {
+	flags := unix.O_WRONLY | unix.O_CREAT | unix.O_NONBLOCK | unix.O_CLOEXEC
+	if !followSymlinks {
+		flags |= unix.O_NOFOLLOW
+	}
+	fd, err := unix.Open(path, flags, 0o666)
 	if err != nil {
 		return nil, err
 	}
@@ -45,5 +61,12 @@ func openRegularFileForWrite(path string) (*os.File, error) {
 		_ = unix.Close(fd)
 		return nil, os.ErrInvalid
 	}
-	return closeFileOnError(file, validateRegularFile(path, file, true))
+	if followSymlinks {
+		if err := validateOpenedRegularFile(path, file, true); err != nil {
+			return closeFileOnError(file, err)
+		}
+	} else if err := validateRegularFile(path, file, true); err != nil {
+		return closeFileOnError(file, err)
+	}
+	return closeFileOnError(file, file.Truncate(0))
 }
