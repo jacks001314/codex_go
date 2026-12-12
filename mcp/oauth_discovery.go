@@ -802,16 +802,9 @@ func mcpOAuthProbeChallenge(ctx context.Context, client *http.Client, serverURL 
 			Status:     response.Status,
 		}
 	}
-	metadataURL := ""
-	var scopes []string
-	for _, challenge := range response.Header.Values("WWW-Authenticate") {
-		if metadataURL == "" {
-			metadataURL = authChallengeParam(challenge, "resource_metadata")
-		}
-		if len(scopes) == 0 {
-			scopes = normalizeMCPOAuthScopes(strings.Fields(authChallengeParam(challenge, "scope")))
-		}
-	}
+	// Rust #67359: each Bearer challenge keeps its own scopes with its own
+	// metadata pointer, and the pointer must stay on the resource's origin.
+	metadataURL, scopes := mcpOAuthChallengeSelection(response.Header.Values("WWW-Authenticate"), serverURL)
 	return metadataURL, scopes, nil
 }
 
