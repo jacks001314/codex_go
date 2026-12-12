@@ -376,6 +376,9 @@ func listMCPHTTPToolsWithContext(ctx context.Context, client *httpClient, option
 			Meta       json.RawMessage `json:"_meta,omitempty"`
 		}
 		if err := client.CallWithOptionsContext(ctx, options, "tools/list", mcpListParamsForCursorWithConfig(client.config, cursor), &response); err != nil {
+			if mcpUnadvertisedListingNotFound(err, cursor, client.serverCapabilitiesRaw(), "tools") {
+				return nil, nil, nil, nil
+			}
 			return nil, nil, nil, err
 		}
 		// Rust #61398: Codex Apps pages may carry connector names and
@@ -439,6 +442,9 @@ func listMCPHTTPResources(client *httpClient, options *httpClientCallOptions) ([
 			NextCursor *string       `json:"nextCursor,omitempty"`
 		}
 		if err := client.CallWithOptionsContext(ctx, options, "resources/list", mcpListParamsForCursor(cursor), &response); err != nil {
+			if mcpUnadvertisedListingNotFound(err, cursor, client.serverCapabilitiesRaw(), "resources") {
+				return nil, nil, nil
+			}
 			return nil, nil, err
 		}
 		return response.Resources, response.NextCursor, nil
@@ -452,6 +458,9 @@ func listMCPHTTPResourceTemplates(client *httpClient, options *httpClientCallOpt
 			NextCursor        *string               `json:"nextCursor,omitempty"`
 		}
 		if err := client.CallWithOptionsContext(ctx, options, "resources/templates/list", mcpListParamsForCursor(cursor), &response); err != nil {
+			if mcpUnadvertisedListingNotFound(err, cursor, client.serverCapabilitiesRaw(), "resources") {
+				return nil, nil, nil
+			}
 			return nil, nil, err
 		}
 		return response.ResourceTemplates, response.NextCursor, nil

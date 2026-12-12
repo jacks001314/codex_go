@@ -1,9 +1,12 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -99,9 +102,21 @@ func (c *OAuthTokenClient) RefreshToken(ctx context.Context, options *OAuthRefre
 		RefreshToken: strings.TrimSpace(options.RefreshToken),
 		Expiry:       time.Now().Add(-time.Second),
 	}
-	token, err := config.TokenSource(oauth2Context(ctx, c.Client), current).Token()
+	// Rust #67359: refresh with the latest granted scopes. golang.org/x/oauth2
+	// never sends `scope` on a token request, so the refresh grant carries it
+	// through a scoped transport. A response that omits `scope` keeps the
+	// previous grant as the recorded value.
+	token, err := config.TokenSource(oauth2Context(ctx, c.scopedRefreshClient(options.Scopes)), current).Token()
 	if err != nil {
-		return nil, err
+		// Rust #67359: refresh with the latest granted scopes, but retry once
+		// without them when the provider explicitly refuses the parameter.
+		// Any other failure may have rotated the refresh token, so it is never
+		// replayed.
+		retryToken, retryErr := c.refreshWithoutScope(ctx, options, current, err)
+		if retryErr != nil {
+			return nil, err
+		}
+		token = retryToken
 	}
 	return oauth2TokenToSet(token, &oauthTokenSetOptions{
 		ServerName:                 options.ServerName,
@@ -112,6 +127,102 @@ func (c *OAuthTokenClient) RefreshToken(ctx context.Context, options *OAuthRefre
 		Issuer:                     options.Issuer,
 		Scopes:                     options.Scopes,
 	}), nil
+}
+
+// mcpScopeParameterUnsupported is the one refusal that justifies a scope-free
+// refresh retry: Salesforce answers a scoped refresh with HTTP 400
+// `invalid_request` and this exact description (Rust #67359, rust-sdk#1408).
+const mcpScopeParameterUnsupported = "scope parameter not supported"
+
+// refreshWithoutScope retries a refresh without the scope parameter, and only
+// when the provider explicitly rejected that parameter. The caller keeps the
+// previous grant as the scope fallback, so a response that omits `scope` still
+// retains what the provider already granted.
+func (c *OAuthTokenClient) refreshWithoutScope(ctx context.Context, options *OAuthRefreshOptions, current *oauth2.Token, cause error) (*oauth2.Token, error) {
+	if len(normalizeMCPOAuthScopes(options.Scopes)) == 0 || !mcpRefreshRejectsScopeParameter(cause) {
+		return nil, cause
+	}
+	scopeFree := *options
+	scopeFree.Scopes = nil
+	config, err := oauth2ConfigForRefresh(&scopeFree)
+	if err != nil {
+		return nil, err
+	}
+	return config.TokenSource(oauth2Context(ctx, c.Client), current).Token()
+}
+
+// mcpRefreshRejectsScopeParameter reports the explicit "scope parameter not
+// supported" refusal on a token request.
+func mcpRefreshRejectsScopeParameter(err error) bool {
+	var retrieve *oauth2.RetrieveError
+	if !errors.As(err, &retrieve) {
+		return false
+	}
+	if retrieve.Response == nil || retrieve.Response.StatusCode != http.StatusBadRequest {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(retrieve.ErrorCode), "invalid_request") {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(retrieve.ErrorDescription), mcpScopeParameterUnsupported)
+}
+
+// scopedRefreshClient returns a client whose refresh-token requests carry the
+// latest granted scopes. The caller's client is left untouched.
+func (c *OAuthTokenClient) scopedRefreshClient(scopes []string) *http.Client {
+	if c == nil || c.Client == nil {
+		return nil
+	}
+	normalized := normalizeMCPOAuthScopes(scopes)
+	if len(normalized) == 0 {
+		return c.Client
+	}
+	base := c.Client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	scoped := *c.Client
+	scoped.Transport = &refreshScopeTransport{base: base, scopes: normalized}
+	return &scoped
+}
+
+// refreshScopeTransport injects the scope parameter into a refresh-token grant.
+// Every other request the OAuth client makes is passed through untouched.
+type refreshScopeTransport struct {
+	base   http.RoundTripper
+	scopes []string
+}
+
+func (t *refreshScopeTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	if request == nil || request.Body == nil || request.Method != http.MethodPost || len(t.scopes) == 0 {
+		return t.base.RoundTrip(request)
+	}
+	body, err := io.ReadAll(request.Body)
+	_ = request.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	scoped, ok := mcpScopeAddedToRefreshBody(body, t.scopes)
+	if !ok {
+		scoped = body
+	}
+	request.Body = io.NopCloser(bytes.NewReader(scoped))
+	request.ContentLength = int64(len(scoped))
+	return t.base.RoundTrip(request)
+}
+
+// mcpScopeAddedToRefreshBody adds the scope parameter to a refresh-token form
+// body, and reports false for any other grant so the SDK's request is reused.
+func mcpScopeAddedToRefreshBody(body []byte, scopes []string) ([]byte, bool) {
+	form, err := url.ParseQuery(string(body))
+	if err != nil {
+		return nil, false
+	}
+	if form.Get("grant_type") != "refresh_token" || form.Get("scope") != "" {
+		return nil, false
+	}
+	form.Set("scope", strings.Join(scopes, " "))
+	return []byte(form.Encode()), true
 }
 
 func oauth2ConfigForCodeExchange(options *OAuthCodeExchangeOptions) (*oauth2.Config, error) {
