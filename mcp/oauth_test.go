@@ -614,8 +614,16 @@ func TestOAuthDiscoveryRejectsCrossOriginRedirects(t *testing.T) {
 	defer resource.Close()
 
 	_, err := DiscoverStreamableHTTPOAuth(context.Background(), resource.URL+"/mcp", resource.Client())
-	if err == nil || !strings.Contains(err.Error(), "OAuth discovery redirect to non-same-origin URL rejected") || !strings.Contains(err.Error(), target.URL) {
-		t.Fatalf("cross-origin discovery error = %v", err)
+	// Rust #67359: the rejected target is a server-supplied URL that may be
+	// signed, so the diagnostic names the verdict and never the target.
+	if err == nil {
+		t.Fatal("cross-origin OAuth metadata redirects must be rejected")
+	}
+	if got, want := err.Error(), "OAuth metadata discovery failed: cross-origin redirect rejected"; got != want {
+		t.Fatalf("cross-origin discovery error = %q, want %q", got, want)
+	}
+	if strings.Contains(err.Error(), target.URL) {
+		t.Fatalf("cross-origin discovery error leaked the redirect target: %v", err)
 	}
 	if targetRequests != 0 {
 		t.Fatalf("cross-origin redirect target received %d requests", targetRequests)

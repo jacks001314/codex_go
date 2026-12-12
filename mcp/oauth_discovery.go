@@ -119,6 +119,11 @@ type oauthProtectedResourceMetadata struct {
 }
 
 func DiscoverStreamableHTTPOAuth(ctx context.Context, serverURL string, client *http.Client) (*StreamableHTTPOAuthDiscovery, error) {
+	discovery, err := discoverStreamableHTTPOAuth(ctx, serverURL, client)
+	return discovery, mcpOAuthDiscoveryError(err)
+}
+
+func discoverStreamableHTTPOAuth(ctx context.Context, serverURL string, client *http.Client) (*StreamableHTTPOAuthDiscovery, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -186,8 +191,14 @@ func DiscoverStreamableHTTPOAuth(ctx context.Context, serverURL string, client *
 // metadata for a direct issuer or through its protected-resource document
 // (Rust #60578). It returns nil when no usable document is published and never
 // fabricates legacy endpoints. Discovery errors, including issuer mismatches,
-// are returned to the caller. A nil client uses net/http defaults.
+// are returned to the caller with server-supplied URLs redacted. A nil client
+// uses net/http defaults.
 func DiscoverAuthorizationMetadata(ctx context.Context, rawURL string, client *http.Client) (*OAuthAuthorizationMetadata, error) {
+	metadata, err := discoverAuthorizationMetadata(ctx, rawURL, client)
+	return metadata, mcpOAuthDiscoveryError(err)
+}
+
+func discoverAuthorizationMetadata(ctx context.Context, rawURL string, client *http.Client) (*OAuthAuthorizationMetadata, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -239,6 +250,11 @@ func DiscoverAuthorizationMetadata(ctx context.Context, rawURL string, client *h
 // resource. The issuer's own scope catalog and any challenge scope hint stay
 // out of the result, because they describe a different API than this resource.
 func DiscoverConfigServerAuthorizationMetadata(ctx context.Context, rawURL string, client *http.Client) (*OAuthAuthorizationMetadata, []string, error) {
+	metadata, scopes, err := discoverConfigServerAuthorizationMetadata(ctx, rawURL, client)
+	return metadata, scopes, mcpOAuthDiscoveryError(err)
+}
+
+func discoverConfigServerAuthorizationMetadata(ctx context.Context, rawURL string, client *http.Client) (*OAuthAuthorizationMetadata, []string, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -326,7 +342,7 @@ func publishedOAuthAuthorizationMetadata(expectedIssuer string, metadata *oauthA
 	if publishedIssuer := strings.TrimRight(strings.TrimSpace(metadata.Issuer), "/"); publishedIssuer != "" {
 		expected := strings.TrimRight(strings.TrimSpace(expectedIssuer), "/")
 		if expected != "" && !strings.EqualFold(publishedIssuer, expected) {
-			return nil, fmt.Errorf("OAuth authorization metadata issuer mismatch: expected %s, got %s", expectedIssuer, metadata.Issuer)
+			return nil, &mcpOAuthDiscoveryIssuerMismatchError{}
 		}
 	}
 	additional := make(map[string]json.RawMessage, len(metadata.AdditionalFields))
@@ -403,7 +419,10 @@ func mcpOAuthDiscoveryHTTPClient(client *http.Client) *http.Client {
 	originalCheckRedirect := client.CheckRedirect
 	cloned.CheckRedirect = func(request *http.Request, via []*http.Request) error {
 		if len(via) > 0 && !sameHTTPOrigin(via[len(via)-1].URL, request.URL) {
-			return fmt.Errorf("OAuth discovery redirect to non-same-origin URL rejected: %s", request.URL)
+			// The rejected target is server-controlled and may be signed, so the
+			// sentinel stays URL-free and the redaction step reports it as
+			// `cross-origin redirect rejected` (Rust #67359).
+			return errMCPOAuthDiscoveryCrossOriginRedirect
 		}
 		if originalCheckRedirect != nil {
 			return originalCheckRedirect(request, via)
@@ -435,6 +454,10 @@ func sameHTTPOrigin(left *url.URL, right *url.URL) bool {
 	}
 	return port(left) == port(right)
 }
+
+// errMCPOAuthDiscoveryCrossOriginRedirect marks a discovery redirect that left
+// the origin of the document being fetched.
+var errMCPOAuthDiscoveryCrossOriginRedirect = errors.New("OAuth discovery redirect to non-same-origin URL rejected")
 
 func SupportsStreamableHTTPOAuthLogin(ctx context.Context, serverURL string, client *http.Client) (bool, error) {
 	discovery, err := DiscoverStreamableHTTPOAuth(ctx, serverURL, client)
@@ -585,22 +608,20 @@ func resolveMCPOAuthAuthorizationServerMetadata(ctx context.Context, client *htt
 }
 
 // mcpOAuthMetadataHTTPStatusError carries the HTTP status of a failed metadata
-// request so callers can distinguish a recoverable 503 (Rust #44636).
+// request so callers can distinguish a recoverable 503 (Rust #44636). The
+// requested URL and the response body stay out of the error: both are
+// server-controlled and may be signed, and rmcp reports only the status
+// (Rust #67359).
 type mcpOAuthMetadataHTTPStatusError struct {
-	URL        string
 	StatusCode int
 	Status     string
-	Detail     string
 }
 
 func (e *mcpOAuthMetadataHTTPStatusError) Error() string {
 	if e == nil {
 		return ""
 	}
-	if e.Detail != "" {
-		return fmt.Sprintf("MCP OAuth metadata %s failed: %s: %s", e.URL, e.Status, e.Detail)
-	}
-	return fmt.Sprintf("MCP OAuth metadata %s failed: %s", e.URL, e.Status)
+	return fmt.Sprintf("MCP OAuth metadata request failed: %s", e.Status)
 }
 
 // mcpOAuthOIDCFallbackURLs returns the same issuer's OIDC discovery endpoints in
@@ -797,7 +818,6 @@ func mcpOAuthProbeChallenge(ctx context.Context, client *http.Client, serverURL 
 	// support" and stay silent.
 	if mcpOAuthProbeIsTransientFailure(response.StatusCode) {
 		return "", nil, &mcpOAuthMetadataHTTPStatusError{
-			URL:        strings.TrimSpace(serverURL),
 			StatusCode: response.StatusCode,
 			Status:     response.Status,
 		}
@@ -880,13 +900,12 @@ func fetchMCPOAuthMetadata(ctx context.Context, client *http.Client, metadataURL
 		return false, nil
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
-		detail := strings.TrimSpace(string(body))
+		// Drain a bounded prefix so the connection can be reused without letting
+		// a server-supplied body reach the error (Rust #67359).
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		return false, &mcpOAuthMetadataHTTPStatusError{
-			URL:        metadataURL,
 			StatusCode: response.StatusCode,
 			Status:     response.Status,
-			Detail:     detail,
 		}
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, mcpOAuthMetadataMaxBytes)).Decode(out); err != nil {
@@ -1125,10 +1144,10 @@ func parseMCPHTTPURL(raw string) (*url.URL, error) {
 		return nil, err
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return nil, fmt.Errorf("MCP OAuth discovery requires http or https URL: %s", raw)
+		return nil, &mcpOAuthDiscoveryInputError{message: fmt.Sprintf("MCP OAuth discovery requires http or https URL: %s", raw)}
 	}
 	if strings.TrimSpace(parsed.Host) == "" {
-		return nil, fmt.Errorf("MCP OAuth discovery URL is missing host: %s", raw)
+		return nil, &mcpOAuthDiscoveryInputError{message: fmt.Sprintf("MCP OAuth discovery URL is missing host: %s", raw)}
 	}
 	return parsed, nil
 }
