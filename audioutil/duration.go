@@ -55,43 +55,6 @@ func durationForMIME(mime string, data []byte) (float64, bool) {
 	}
 }
 
-// wavDuration reads the RIFF byte rate and the data chunk size.
-func wavDuration(data []byte) (float64, bool) {
-	if len(data) < 12 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WAVE" {
-		return 0, false
-	}
-	var byteRate uint32
-	var dataSize uint32
-	offset := 12
-	for offset+8 <= len(data) {
-		id := string(data[offset : offset+4])
-		size := int(binary.LittleEndian.Uint32(data[offset+4 : offset+8]))
-		body := offset + 8
-		switch id {
-		case "fmt ":
-			if body+16 <= len(data) {
-				byteRate = binary.LittleEndian.Uint32(data[body+8 : body+12])
-			}
-		case "data":
-			if size > len(data)-body {
-				size = len(data) - body
-			}
-			dataSize = uint32(size)
-		}
-		if size < 0 {
-			return 0, false
-		}
-		offset = body + size
-		if size%2 == 1 {
-			offset++
-		}
-	}
-	if byteRate == 0 || dataSize == 0 {
-		return 0, false
-	}
-	return float64(dataSize) / float64(byteRate), true
-}
-
 var (
 	mp3BitrateV1L3 = [16]int{0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}
 	mp3BitrateV2L3 = [16]int{0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0}

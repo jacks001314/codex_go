@@ -26,7 +26,9 @@ func TestEstimateInlineAudioContextTokensCapsUnreadableClipLikeRust(t *testing.T
 // A short recording is charged by duration even when its RIFF size is four bytes
 // short, because the data chunk is complete.
 func TestEstimateInlineAudioContextTokensUsesRecoveredDurationLikeRust(t *testing.T) {
-	const byteRate = 48_000 * 2
+	// wavBytes writes an 8000 Hz mono 16-bit header, so a consistent byte
+	// rate is 16000; four seconds is four byte-rate payloads.
+	const byteRate = 8_000 * 2
 	data := wavBytes(byteRate, 4*byteRate)
 	if len(data) < 12 {
 		t.Fatalf("fixture = %d bytes", len(data))
