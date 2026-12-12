@@ -57,6 +57,13 @@ func (s *guardianReviewHistoryState) append(items []session.Item) {
 				continue
 			}
 			item = projected
+		} else if projected, hadCiphertext := guardianReviewReasoningWithoutCiphertext(item); hadCiphertext {
+			// Rust #67347 drops the parent model's encrypted reasoning payload
+			// from the retained copy. Reviewers read only the summary and
+			// plaintext content, so a large ciphertext would otherwise spend the
+			// per-kind byte budget on context nothing renders. The parent keeps
+			// its own reasoning history.
+			item = projected
 		}
 		encoded, err := json.Marshal(item)
 		if err != nil {
@@ -83,6 +90,80 @@ func guardianReviewItemBytes(item session.Item) int {
 		return maxGuardianReviewBytesPerKind + 1
 	}
 	return len(encoded)
+}
+
+// guardianReviewReasoningWithoutCiphertext returns the reviewable copy of a
+// reasoning item with the parent model's encrypted payload cleared, reporting
+// whether the item was reasoning that carried one (Rust #67347). Summary,
+// plaintext content, identity and metadata all survive, so the projection reads
+// exactly like a checkpoint that never stored ciphertext.
+func guardianReviewReasoningWithoutCiphertext(item session.Item) (session.Item, bool) {
+	if !guardianReviewItemIsReasoning(item) {
+		return session.Item{}, false
+	}
+	projected := item
+	cleared := false
+	if len(item.Data) > 0 {
+		data := make(map[string]any, len(item.Data))
+		for key, value := range item.Data {
+			if guardianReviewReasoningCiphertextKey(key) {
+				cleared = true
+				continue
+			}
+			data[key] = value
+		}
+		projected.Data = data
+	}
+	if raw, ok := guardianReviewReasoningRawWithoutCiphertext(item.Raw); ok {
+		projected.Raw = raw
+		cleared = true
+	}
+	if !cleared {
+		return session.Item{}, false
+	}
+	return projected, true
+}
+
+// guardianReviewItemIsReasoning normalizes the stored type the same way
+// agentItemTypeKeepsEncryptedContent does before it decides to keep ciphertext.
+func guardianReviewItemIsReasoning(item session.Item) bool {
+	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.TrimSpace(item.Type)))
+	return normalized == "reasoning"
+}
+
+func guardianReviewReasoningCiphertextKey(key string) bool {
+	switch strings.TrimSpace(key) {
+	case "encrypted_content", "encryptedContent":
+		return true
+	}
+	return false
+}
+
+// guardianReviewReasoningRawWithoutCiphertext clears the payload from the stored
+// raw response item too, so a replay that reads Raw cannot recover it.
+func guardianReviewReasoningRawWithoutCiphertext(raw json.RawMessage) (json.RawMessage, bool) {
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, false
+	}
+	cleared := false
+	for key := range object {
+		if guardianReviewReasoningCiphertextKey(key) {
+			delete(object, key)
+			cleared = true
+		}
+	}
+	if !cleared {
+		return nil, false
+	}
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return nil, false
+	}
+	return encoded, true
 }
 
 func (s *guardianReviewHistoryState) evictKind(userKind bool, appendedBytes int) {

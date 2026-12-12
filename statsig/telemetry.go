@@ -132,6 +132,11 @@ func classifyStatsigUpdateFailure(err error) (string, int) {
 	if errors.Is(err, errNoEvaluationUpdates) {
 		return "no_values", 0
 	}
+	if errors.Is(err, errStatsigWaitingForAuth) {
+		// Rust #67338 labels the deferred credential path waiting_auth rather
+		// than a generic failure so it is distinguishable from a real error.
+		return "waiting_auth", 0
+	}
 	return "other", 0
 }
 

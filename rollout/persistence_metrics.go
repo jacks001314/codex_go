@@ -56,7 +56,12 @@ var rolloutPersistenceBytesBoundaries = []float64{
 	64 * rolloutPersistenceKiB,
 	256 * rolloutPersistenceKiB,
 	rolloutPersistenceMiB,
+	// Rust #67350 added the 1.5, 3 and 5 MiB buckets so large rollouts land in
+	// narrower bands instead of one wide 1-4 MiB bucket.
+	rolloutPersistenceMiB * 3 / 2,
+	3 * rolloutPersistenceMiB,
 	4 * rolloutPersistenceMiB,
+	5 * rolloutPersistenceMiB,
 	16 * rolloutPersistenceMiB,
 	64 * rolloutPersistenceMiB,
 }

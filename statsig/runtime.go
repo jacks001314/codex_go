@@ -43,6 +43,13 @@ const (
 // builds keep Statsig evaluations inert even when the feature is configured.
 var BundledClientKey string
 
+// errStatsigWaitingForAuth defers setup while the current credential has a
+// recorded refresh failure (Rust #67338 filters such credentials and reports
+// WAITING_AUTH, so the next update retries instead of bootstrapping with a
+// stale token).
+var errStatsigWaitingForAuth = errors.New("Statsig setup is waiting for Codex credentials to refresh")
+
+// errNoEvaluationUpdates reports that a Statsig response carried no gates.
 var errNoEvaluationUpdates = errors.New("Statsig response has no evaluation updates")
 
 // Surface identifies the Codex launch surface sent with Statsig targeting.
@@ -328,6 +335,12 @@ func (s *runtimeState) update(ctx context.Context) (resultErr error) {
 	started := time.Now()
 	operation := "bootstrap"
 	defer func() {
+		if errors.Is(resultErr, errStatsigWaitingForAuth) {
+			// Rust #67338 filters the credential before setup and skips the
+			// update telemetry entirely, so waiting on a refresh never reads as
+			// a bootstrap failure.
+			return
+		}
 		recordStatsigUpdate(operation, time.Since(started), resultErr)
 	}()
 	if ctx == nil {
@@ -373,6 +386,11 @@ func (s *runtimeState) bootstrap(ctx context.Context) (*evaluations, string, err
 	resolved, err := s.resolveAuth()
 	if err != nil {
 		return nil, "", err
+	}
+	if resolved != nil && auth.RefreshFailureForAuth(s.opts.CodexHome, &resolved.Auth) != nil {
+		// Rust #67338: leave the account identity unset so the next update
+		// bootstraps once the credential refresh succeeds.
+		return nil, "", errStatsigWaitingForAuth
 	}
 	if resolved == nil && s.opts.Identity == IdentityLocalAccount {
 		user := anonymousUser(contextBody, "anonymous")
