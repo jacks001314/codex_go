@@ -164,6 +164,7 @@ func TestRustProtocolMethodSurfaceAgainstGoConstants(t *testing.T) {
 		string(MethodAccountSessionsList):                    true,
 		string(MethodAccountSessionsLogout):                  true,
 		string(MethodAccountSessionsSwitch):                  true,
+		string(MethodAccountSessionAdd):                      true,
 		string(MethodAccountSessionList):                     true,
 		string(MethodAccountSessionSwitch):                   true,
 		string(MethodAccountVoiceSettingsRead):               true,

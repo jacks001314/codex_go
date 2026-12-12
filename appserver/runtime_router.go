@@ -4175,6 +4175,7 @@ func experimentalAPIMethod(method Method) bool {
 	switch method {
 	case MethodAccountVoiceSettingsRead,
 		MethodAccountVoiceSettingsWrite,
+		MethodAccountSessionAdd,
 		MethodAccountSessionList,
 		MethodAccountSessionSwitch,
 		MethodBedrockCheckGovCloudRequirements,
@@ -4861,6 +4862,8 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 		return r.handleAccountSessionsLogout(request)
 	case MethodAccountSessionsSwitch:
 		return r.handleAccountSessionsSwitch(request)
+	case MethodAccountSessionAdd:
+		return r.handleAccountSessionAdd(request)
 	case MethodAccountSessionList:
 		return r.handleAccountSessionList(request)
 	case MethodAccountSessionSwitch:
@@ -13360,6 +13363,9 @@ func (r *RuntimeRouter) handleExperimentalFeatureSet(request *Request) (*feature
 	// whether this request is the transition that turns it on.
 	requestedBackgroundRolloutMigration := params.Enablement["background_paginated_rollout_migration"]
 	backgroundRolloutMigrationWasEnabled := r.backgroundRolloutMigrationEnabled()
+	// Bind the saved-account policy before loading config so a slow request
+	// cannot enable a later login (Rust #67029).
+	requestedSavedAccounts, setsSavedAccounts := params.Enablement["chatgpt_account_switching"]
 	response, err := r.requireFeatures().SetEnablement(&params)
 	if err != nil {
 		return nil, err
@@ -13380,6 +13386,9 @@ func (r *RuntimeRouter) handleExperimentalFeatureSet(request *Request) (*feature
 	r.clearConfigDerivedCaches()
 	if response != nil && len(response.Enablement) > 0 {
 		r.reloadUserConfigForLoadedThreads()
+	}
+	if setsSavedAccounts {
+		auth.SetSavedAccountsPolicy(requestedSavedAccounts && r.featureEnabled("chatgpt_account_switching"))
 	}
 	if shouldStartBackgroundRolloutMigration(requestedBackgroundRolloutMigration, backgroundRolloutMigrationWasEnabled, r.backgroundRolloutMigrationEnabled()) {
 		// Start the migration against the reloaded config; the startup path and

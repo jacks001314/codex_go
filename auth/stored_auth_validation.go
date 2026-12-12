@@ -90,3 +90,19 @@ func ValidateStoredAuthCredential(snapshot *AuthDotJSON) error {
 	}
 	return nil
 }
+
+// decodeStoredAuthDocument parses a persisted payload as the complete auth
+// record. Only the root credential's auth_mode is validated, so a saved login
+// with unknown fields never blocks the active credential (Rust #67029).
+func decodeStoredAuthDocument(context string, data []byte) (*AuthDocument, error) {
+	var document AuthDocument
+	if err := json.Unmarshal(data, &document); err != nil {
+		return nil, invalidCredentialJSONContext(context, data, err)
+	}
+	if mode := strings.TrimSpace(document.Active.Auth.AuthMode); mode != "" {
+		if _, ok := knownStoredAuthModes[normalizedAuthMode(mode)]; !ok {
+			return nil, invalidCredentialJSONContext(context, data, &credentialJSONDataError{offset: authModeValueOffset(data)})
+		}
+	}
+	return &document, nil
+}

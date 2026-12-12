@@ -56,6 +56,10 @@ type OAuthOptions struct {
 	// WorkspaceLogin, when set, binds the browser callback to the managed login
 	// that requested a workspace switch (Rust #57514 WorkspaceLogin).
 	WorkspaceLogin *WorkspaceLogin
+	// AddAccountLogin, when set, stores the completed browser login as a second
+	// saved login instead of replacing the active credential (Rust #67029
+	// ServerOptions::add_account_login).
+	AddAccountLogin *AddAccountLogin
 	StoreOptions   *StoreOptions
 }
 
@@ -210,6 +214,10 @@ func BuildAuthorizeURL(opts *OAuthOptions, redirectURI string, pkce *PKCECodes, 
 		if login.Connection != "" {
 			query.Set("connection", login.Connection)
 		}
+	}
+	// A second login must let the user pick another account in the browser.
+	if opts.AddAccountLogin != nil {
+		query.Set("prompt", "select_account")
 	}
 	base.RawQuery = query.Encode()
 	return base.String(), nil
@@ -1028,6 +1036,12 @@ func handleOAuthCallback(request *http.Request, opts *OAuthOptions, redirectURI 
 	}
 	if opts.WorkspaceLogin != nil {
 		if err := opts.WorkspaceLogin.Save(tokens); err != nil {
+			return &oauthCallbackOutcome{err: fmt.Errorf("sign-in completed but credentials could not be saved locally: %w", err)}
+		}
+		return &oauthCallbackOutcome{successURL: composeOAuthSuccessURL(request, tokens)}
+	}
+	if opts.AddAccountLogin != nil {
+		if err := opts.AddAccountLogin.SaveBrowserTokens(request.Context(), tokens); err != nil {
 			return &oauthCallbackOutcome{err: fmt.Errorf("sign-in completed but credentials could not be saved locally: %w", err)}
 		}
 		return &oauthCallbackOutcome{successURL: composeOAuthSuccessURL(request, tokens)}

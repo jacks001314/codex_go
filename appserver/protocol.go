@@ -211,6 +211,7 @@ const (
 	MethodAccountSessionsSwitch                  Method = "account/sessions/switch"
 	// Experimental singular account-session API (#57514): lists and switches
 	// workspaces of the active managed ChatGPT login.
+	MethodAccountSessionAdd    Method = "accountSession/add"
 	MethodAccountSessionList   Method = "accountSession/list"
 	MethodAccountSessionSwitch Method = "accountSession/switch"
 	MethodLogoutAccount        Method = "account/logout"

@@ -283,6 +283,7 @@ func experimentalClientRequestMethods() []ProtocolMethod {
 	return []ProtocolMethod{
 		{Method: string(MethodAccountVoiceSettingsRead), Experimental: true},
 		{Method: string(MethodAccountVoiceSettingsWrite), Experimental: true},
+		{Method: string(MethodAccountSessionAdd), Experimental: true},
 		{Method: string(MethodAccountSessionList), Experimental: true},
 		{Method: string(MethodAccountSessionSwitch), Experimental: true},
 		{Method: string(MethodBedrockCheckGovCloudRequirements), Experimental: true},
@@ -545,6 +546,7 @@ func protocolMethodSignatures() map[string]protocolMethodSignature {
 		string(MethodAccountSessionsList):                    {Params: "AccountSessionsListParams", Result: "AccountSessionsResponse"},
 		string(MethodAccountSessionsLogout):                  {Params: "AccountSessionsLogoutParams", Result: "AccountSessionsResponse"},
 		string(MethodAccountSessionsSwitch):                  {Params: "AccountSessionsSwitchParams", Result: "AccountSessionsResponse"},
+		string(MethodAccountSessionAdd):                      {Params: "AccountSessionsAddParams", Result: "AccountSessionsAddResponse"},
 		string(MethodAccountSessionList):                     {Params: "AccountSessionsListParams", Result: "AccountSessionsResponse"},
 		string(MethodAccountSessionSwitch):                   {Params: "AccountSessionsSwitchParams", Result: "AccountSessionsSwitchResponse"},
 		string(MethodAccountVoiceSettingsRead):               {Result: "AccountVoiceSettingsReadResponse"},

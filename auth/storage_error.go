@@ -96,3 +96,36 @@ func jsonErrorPosition(data []byte, offset int64) (int, int) {
 	column := len(prefix) - bytes.LastIndexByte(prefix, '\n')
 	return line, column
 }
+
+// invalidCredentialJSON marks a record that was read but could not be decoded.
+// Only such a record may be replaced by an explicit sign-in (Rust #67029
+// storage_error::invalid_json).
+type invalidCredentialJSON struct {
+	cause error
+}
+
+func (e *invalidCredentialJSON) Error() string {
+	if e == nil || e.cause == nil {
+		return "invalid credential JSON"
+	}
+	return e.cause.Error()
+}
+
+func (e *invalidCredentialJSON) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
+func isInvalidCredentialJSON(err error) bool {
+	var target *invalidCredentialJSON
+	return errors.As(err, &target)
+}
+
+func invalidCredentialJSONContext(context string, data []byte, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &invalidCredentialJSON{cause: credentialStorageJSONContext(context, data, err)}
+}

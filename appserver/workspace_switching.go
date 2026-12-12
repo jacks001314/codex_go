@@ -35,6 +35,16 @@ func (r *RuntimeRouter) listAccountSessions(params *auth.AccountSessionsListPara
 		return empty, nil
 	}
 	refresh := params != nil && params.RefreshWorkspaceMetadata
+	if refresh && r.activeLoginInProgress() {
+		return nil, jsonRPCInvalidRequest("Finish or cancel the current login before refreshing workspaces")
+	}
+	// With saved accounts the listing reports every stored login; otherwise only
+	// the active credential is visible (Rust #67029 list_account_sessions).
+	if saved, ok, err := r.savedAccountSessions(refresh); err != nil {
+		return nil, err
+	} else if ok {
+		return saved, nil
+	}
 	snapshot := r.cachedAccountAuthSnapshot(refresh)
 	sessionID, ok := auth.ManagedAccountSessionID(snapshot)
 	if !ok {
@@ -74,6 +84,105 @@ func (r *RuntimeRouter) listAccountSessions(params *auth.AccountSessionsListPara
 		ActiveSessionID: &sessionID,
 		Sessions:        []auth.Session{session},
 	}, nil
+}
+
+// savedAccountSessions renders the stored login list when this process manages
+// saved accounts. It reports false so the caller falls back to the active-login
+// path when nothing is persisted or the assignment is off.
+func (r *RuntimeRouter) savedAccountSessions(refresh bool) (*auth.AccountSessionsResponse, bool, error) {
+	store := r.authStore(r.codexHomeForRollout())
+	if store == nil || !store.SavedAccountsEnabled() {
+		return nil, false, nil
+	}
+	saved, err := store.SavedAccounts()
+	if err != nil {
+		if errors.Is(err, auth.ErrSavedLoginMissing) {
+			return nil, false, nil
+		}
+		return nil, false, jsonRPCInvalidRequest(err.Error())
+	}
+	if len(saved) == 0 {
+		return nil, false, nil
+	}
+	active := saved[0]
+	sessions := make([]auth.Session, 0, len(saved))
+	for _, account := range saved {
+		sessions = append(sessions, savedAccountSession(account))
+	}
+	if refresh {
+		snapshot := r.cachedAccountAuthSnapshot(true)
+		memberships, membershipErr := r.workspaceMemberships(snapshot)
+		current := r.cachedAccountAuthSnapshot(false)
+		currentSession, _ := auth.ManagedAccountSessionID(current)
+		if currentSession != active.ID ||
+			accountIDFromPtr(active.WorkspaceID) != strings.TrimSpace(auth.AccountIDFromAuthForRestrictions(current)) {
+			return nil, false, jsonRPCInvalidRequest("Authentication changed while listing account sessions")
+		}
+		switch {
+		case membershipErr == nil:
+			refreshed := savedWorkspaces(memberships)
+			sessions[0].Workspaces = sessionWorkspacesFromSaved(refreshed)
+			_ = store.CacheSavedWorkspaces(active.ID, active.WorkspaceID, refreshed)
+		case len(active.Metadata.Workspaces) == 0:
+			return nil, false, membershipErr
+		}
+	}
+	activeSessionID := active.ID
+	return &auth.AccountSessionsResponse{
+		SupportsChatGPTAccountSwitching: true,
+		ActiveSessionID:                 &activeSessionID,
+		Sessions:                        sessions,
+	}, true, nil
+}
+
+// savedAccountSession renders one persisted login for the protocol surface.
+func savedAccountSession(account auth.SavedAccount) auth.Session {
+	workspaces := sessionWorkspacesFromSaved(account.Metadata.Workspaces)
+	if len(workspaces) == 0 && account.WorkspaceID != nil && strings.TrimSpace(*account.WorkspaceID) != "" {
+		workspaces = append(workspaces, auth.AccountSessionWorkspace{AccountID: strings.TrimSpace(*account.WorkspaceID)})
+	}
+	return auth.Session{
+		SessionID:                  account.ID,
+		Email:                      account.Email,
+		UserID:                     account.UserID,
+		LastUsedAt:                 account.Metadata.LastUsedAt.Unix(),
+		IsActive:                   account.Active,
+		SelectedWorkspaceAccountID: account.WorkspaceID,
+		Workspaces:                 workspaces,
+	}
+}
+
+func sessionWorkspacesFromSaved(saved []auth.SavedWorkspace) []auth.AccountSessionWorkspace {
+	workspaces := make([]auth.AccountSessionWorkspace, 0, len(saved))
+	for _, workspace := range saved {
+		entry := auth.AccountSessionWorkspace{
+			AccountID:                   workspace.AccountID,
+			Name:                        workspace.Name,
+			ImageURL:                    workspace.ImageURL,
+			IsDeactivated:               workspace.IsDeactivated,
+			IsFedRAMPCompliantWorkspace: workspace.IsFedRAMPCompliantWorkspace,
+			CanAccessWithSession:        workspace.CanAccessWithSession,
+		}
+		if workspace.Kind != nil {
+			switch strings.TrimSpace(*workspace.Kind) {
+			case "personal":
+				kind := auth.SessionWorkspacePersonal
+				entry.Kind = &kind
+			case "workspace":
+				kind := auth.SessionWorkspaceWorkspace
+				entry.Kind = &kind
+			}
+		}
+		workspaces = append(workspaces, entry)
+	}
+	return workspaces
+}
+
+func accountIDFromPtr(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 // cachedAccountAuthSnapshot mirrors Rust AuthManager::auth_cached: the account
@@ -148,9 +257,12 @@ func workspaceSessionEntries(accounts *chatgptapi.AccountsCheckResponse) []auth.
 	workspaces := make([]auth.AccountSessionWorkspace, 0, len(accounts.Accounts))
 	for _, account := range accounts.Accounts {
 		workspace := auth.AccountSessionWorkspace{
-			AccountID: account.ID,
-			Name:      account.Name,
-			ImageURL:  account.ProfilePictureURL,
+			AccountID:                   account.ID,
+			Name:                        account.Name,
+			ImageURL:                    account.ProfilePictureURL,
+			IsDeactivated:               account.IsDeactivated,
+			IsFedRAMPCompliantWorkspace: account.IsGovernmentWorkspace(),
+			CanAccessWithSession:        account.CanAccessWithSession,
 		}
 		switch account.Structure {
 		case "personal":

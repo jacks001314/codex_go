@@ -972,6 +972,12 @@ type SessionWorkspace struct {
 	Name      *string               `json:"name"`
 	ImageURL  *string               `json:"imageUrl"`
 	Kind      *SessionWorkspaceKind `json:"kind"`
+	// IsDeactivated, IsFedRAMPCompliantWorkspace, and CanAccessWithSession
+	// carry the membership policy accountSession/add and accountSession/switch
+	// enforce (Rust #67029).
+	IsDeactivated               bool  `json:"isDeactivated"`
+	IsFedRAMPCompliantWorkspace bool  `json:"isFedrampCompliantWorkspace"`
+	CanAccessWithSession        *bool `json:"canAccessWithSession"`
 }
 
 type Session struct {
@@ -1015,12 +1021,23 @@ func (s *Session) MarshalJSON() ([]byte, error) {
 }
 
 type SessionsResponse struct {
-	ActiveSessionID *string   `json:"activeSessionId"`
-	Sessions        []Session `json:"sessions"`
+	// SupportsChatGPTAccountSwitching reports whether this server can keep a
+	// second ChatGPT login; older servers only switch workspaces within the
+	// active login (Rust #67029).
+	SupportsChatGPTAccountSwitching bool      `json:"supportsChatgptAccountSwitching"`
+	ActiveSessionID                 *string   `json:"activeSessionId"`
+	Sessions                        []Session `json:"sessions"`
 }
 
 type AccountSessionsAddParams struct {
 	SwitchToAddedAccount bool `json:"switchToAddedAccount"`
+}
+
+// AccountSessionsAddResponse is the pending browser authorization that adds an
+// independently managed ChatGPT login (Rust #67029).
+type AccountSessionsAddResponse struct {
+	LoginID string `json:"loginId"`
+	AuthURL string `json:"authUrl"`
 }
 
 type AccountSessionsListParams struct {
@@ -1119,11 +1136,13 @@ func (r *SessionsResponse) MarshalJSON() ([]byte, error) {
 		sessions = []Session{}
 	}
 	return json.Marshal(struct {
-		ActiveSessionID *string   `json:"activeSessionId"`
-		Sessions        []Session `json:"sessions"`
+		SupportsChatGPTAccountSwitching bool      `json:"supportsChatgptAccountSwitching"`
+		ActiveSessionID                 *string   `json:"activeSessionId"`
+		Sessions                        []Session `json:"sessions"`
 	}{
-		ActiveSessionID: r.ActiveSessionID,
-		Sessions:        sessions,
+		SupportsChatGPTAccountSwitching: r.SupportsChatGPTAccountSwitching,
+		ActiveSessionID:                 r.ActiveSessionID,
+		Sessions:                        sessions,
 	})
 }
 

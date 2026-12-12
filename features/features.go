@@ -64,6 +64,10 @@ var Registry = []Spec{
 	{Key: "undo", Stage: StageRemoved},
 	{Key: "shell_tool", Stage: StageStable, DefaultEnabled: true},
 	{Key: "secret_auth_storage", Stage: StageStable, DefaultEnabled: runtime.GOOS == "windows"},
+	// Rust #67029: allow managing multiple saved ChatGPT logins. Under
+	// development and off by default; the app-server binds the credential-store
+	// policy to this key.
+	{Key: "chatgpt_account_switching", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs d8d7ca73f8 #38625): unified exec is
 	// enabled by default on every platform, including Windows.
 	{Key: "unified_exec", Stage: StageStable, DefaultEnabled: true},

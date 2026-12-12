@@ -183,9 +183,38 @@ type authStorageBackend interface {
 	// LoadAccountGrant loads the credential for an account grant check, where an
 	// unavailable secure store is an error instead of a fallback (Rust #55546).
 	LoadAccountGrant() (*AuthDotJSON, error)
+	// LoadDocument reads the complete record including saved logins
+	// (Rust #67029 AuthStorageBackend::load_document).
+	LoadDocument() (*AuthDocument, error)
 	Save(auth AuthDotJSON) error
+	// SaveDocument writes the complete record, second login included.
+	SaveDocument(document *AuthDocument) error
 	Delete() (bool, error)
+	// DeleteForLogout removes this store's record and appends every grant it
+	// held after the deletion succeeded, decoding credentials separately so
+	// damaged session metadata cannot prevent revocation (Rust #67029).
+	DeleteForLogout(grants *[]AuthDotJSON) (bool, error)
 	Source() string
+}
+
+// DeleteForLogout removes the credential and reports the grants of a single
+// store that holds no saved logins.
+func deleteStoreForLogout(delete func() (bool, error), read func() ([]byte, error), grants *[]AuthDotJSON) (bool, error) {
+	if grants == nil {
+		return delete()
+	}
+	record, err := read()
+	if err != nil {
+		record = nil
+	}
+	removed, err := delete()
+	if err != nil {
+		return false, err
+	}
+	if removed && len(record) > 0 {
+		collectLogoutGrants(grants, record)
+	}
+	return removed, nil
 }
 
 func NewStore(codexHome string) *Store {
@@ -281,7 +310,24 @@ func (g *authWriteGuard) release() {
 func (s *Store) Load() (*AuthDotJSON, error) {
 	authStorageCommitMu.Lock()
 	defer authStorageCommitMu.Unlock()
-	return s.loadLocked()
+	return s.loadActiveLocked()
+}
+
+// loadActiveLocked returns the active credential. With saved accounts enabled
+// the complete record is decoded first, so a damaged saved login surfaces
+// instead of being silently ignored (Rust #67029 load_active).
+func (s *Store) loadActiveLocked() (*AuthDotJSON, error) {
+	if !s.SavedAccountsEnabled() {
+		return s.loadLocked()
+	}
+	document, err := s.backend().LoadDocument()
+	if err != nil {
+		return nil, err
+	}
+	if document == nil {
+		return nil, nil
+	}
+	return &document.Active.Auth, nil
 }
 
 func (s *Store) loadLocked() (auth *AuthDotJSON, err error) {
@@ -321,7 +367,7 @@ func (s *Store) Resolve() (*ResolvedAuth, error) {
 		return resolved, nil
 	}
 	authStorageCommitMu.Lock()
-	loaded, err := s.loadLocked()
+	loaded, err := s.loadActiveLocked()
 	authStorageCommitMu.Unlock()
 	if err != nil || loaded == nil {
 		return nil, err
@@ -374,7 +420,7 @@ func (s *Store) Save(auth AuthDotJSON) error {
 		return err
 	}
 	defer commit.release()
-	return s.saveLocked(auth)
+	return s.saveCommitted(auth)
 }
 
 // ReplaceIfCurrent writes updated only while the stored account grant is still
@@ -392,6 +438,23 @@ func (s *Store) ReplaceIfCurrent(expected *AuthDotJSON, updated AuthDotJSON) err
 		return err
 	}
 	defer commit.release()
+	// A managed ChatGPT refresh replaces only the active grant, so a second
+	// login survives it unless the assignment explicitly disabled saved
+	// accounts (Rust #67029 CommittedStorage::compare_and_save).
+	if expected != nil && expected.Mode() == "chatgpt" && updated.Mode() == "chatgpt" &&
+		s.options.Mode != AuthCredentialsStoreEphemeral && !savedAccountsExplicitlyDisabled() {
+		document, err := s.backend().LoadDocument()
+		if err != nil {
+			return err
+		}
+		if err := ReplaceGrant(document, *expected, updated); err != nil {
+			return err
+		}
+		if len(document.OtherSessions) == 0 {
+			return s.saveLocked(updated)
+		}
+		return s.saveDocumentLocked(document)
+	}
 	current, err := s.backend().LoadAccountGrant()
 	if err != nil {
 		return err
@@ -467,24 +530,7 @@ func (s *Store) saveRefreshedFallbackLocked(auth AuthDotJSON, keyringErr error) 
 // Delete removes the stored credential atomically with other in-process
 // commits.
 func (s *Store) Delete() (bool, error) {
-	// A missing file-store home contains no credentials to delete; never create
-	// one just to leave a lock behind (Rust #58251).
-	if s.options.Mode == AuthCredentialsStoreFile {
-		if _, err := os.Stat(s.CodexHome); errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-	}
-	guard, err := s.lockForWrite()
-	if err != nil {
-		return false, err
-	}
-	defer guard.release()
-	commit, err := s.lockCommit()
-	if err != nil {
-		return false, err
-	}
-	defer commit.release()
-	return s.deleteLocked()
+	return s.deleteRecord(nil)
 }
 
 func (s *Store) deleteLocked() (removed bool, err error) {
@@ -574,6 +620,10 @@ func (s *fileAuthStorage) Save(auth AuthDotJSON) error {
 		return err
 	}
 	return writeAuthFileAtomically(s.store.Path(), append(data, '\n'))
+}
+
+func (s *fileAuthStorage) DeleteForLogout(grants *[]AuthDotJSON) (bool, error) {
+	return deleteStoreForLogout(s.Delete, func() ([]byte, error) { return os.ReadFile(s.store.Path()) }, grants)
 }
 
 func (s *fileAuthStorage) Delete() (bool, error) {
@@ -680,6 +730,22 @@ func (s *keyringAuthStorage) Save(auth AuthDotJSON) error {
 	return nil
 }
 
+func (s *keyringAuthStorage) DeleteForLogout(grants *[]AuthDotJSON) (bool, error) {
+	return deleteStoreForLogout(s.Delete, func() ([]byte, error) {
+		if err := s.keyringUnavailable(); err != nil {
+			return nil, err
+		}
+		value, err := s.keyring.Get(authKeyringService, authStoreKey(s.codexHome))
+		if errors.Is(err, ErrKeyringSecretNotFound) {
+			return nil, os.ErrNotExist
+		}
+		if err != nil {
+			return nil, err
+		}
+		return []byte(value), nil
+	}, grants)
+}
+
 func (s *keyringAuthStorage) Delete() (bool, error) {
 	if err := s.keyringUnavailable(); err != nil {
 		return false, err
@@ -757,6 +823,27 @@ func (s *autoAuthStorage) Save(auth AuthDotJSON) error {
 	return err
 }
 
+func (s *autoAuthStorage) DeleteForLogout(grants *[]AuthDotJSON) (bool, error) {
+	attempt := newStorageAttempt(AuthCredentialsStoreAuto, s.keyring.backend, "delete", s.originator)
+	defer attempt.finish()
+	keyringRemoved, keyringErr := s.keyring.DeleteForLogout(grants)
+	fileRemoved, fileErr := s.file.DeleteForLogout(grants)
+	if keyringErr != nil && fileErr != nil {
+		attempt.recordDeleteAttempt("multiple", false, keyringErr)
+		return false, keyringErr
+	}
+	if fileErr != nil {
+		attempt.recordDeleteAttempt("multiple", false, fileErr)
+		return false, fileErr
+	}
+	if keyringErr != nil {
+		attempt.recordDeleteAttempt("multiple", fileRemoved, nil)
+		return fileRemoved, nil
+	}
+	attempt.recordDeleteAttempt("multiple", keyringRemoved || fileRemoved, nil)
+	return keyringRemoved || fileRemoved, nil
+}
+
 func (s *autoAuthStorage) Delete() (bool, error) {
 	attempt := newStorageAttempt(AuthCredentialsStoreAuto, s.keyring.backend, "delete", s.originator)
 	defer attempt.finish()
@@ -817,6 +904,16 @@ func (s *ephemeralAuthStorage) Save(auth AuthDotJSON) error {
 	defer ephemeralAuthStore.Unlock()
 	ephemeralAuthStore.values[authStoreKey(s.codexHome)] = *cloneAuthDotJSON(&auth)
 	return nil
+}
+
+func (s *ephemeralAuthStorage) DeleteForLogout(grants *[]AuthDotJSON) (bool, error) {
+	return deleteStoreForLogout(s.Delete, func() ([]byte, error) {
+		auth, err := s.Load()
+		if err != nil || auth == nil {
+			return nil, os.ErrNotExist
+		}
+		return json.Marshal(auth)
+	}, grants)
 }
 
 func (s *ephemeralAuthStorage) Delete() (bool, error) {
