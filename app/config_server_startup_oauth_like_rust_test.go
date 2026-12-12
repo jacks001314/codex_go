@@ -28,7 +28,7 @@ func TestStartupGatewayOAuthCancelsPendingBrowserLoginLikeRust(t *testing.T) {
 		"",
 	}, "\n"))
 	var stdout bytes.Buffer
-	if err := serveAppServerStartupOAuth(context.Background(), cli.AppServerOptions{StartupOAuth: true}, &cli.RootOptions{}, stdin, &stdout); err != nil {
+	if err := serveAppServerStartupOAuth(context.Background(), cli.AppServerOptions{StartupOAuth: true}, &cli.RootOptions{}, nil, stdin, &stdout); err != nil {
 		t.Fatalf("serve error = %v", err)
 	}
 	messages := startupOAuthTestMessages(t, stdout.Bytes())
@@ -85,7 +85,7 @@ func TestStartupGatewayOAuthCompletesLoginLikeRust(t *testing.T) {
 
 	stdin := strings.NewReader(`{"id":7,"method":"account/gatewayOAuth/login","params":{"target":{"kind":"configServer"}}}` + "\n")
 	var stdout bytes.Buffer
-	if err := serveAppServerStartupOAuth(context.Background(), cli.AppServerOptions{StartupOAuth: true}, &cli.RootOptions{}, stdin, &stdout); err != nil {
+	if err := serveAppServerStartupOAuth(context.Background(), cli.AppServerOptions{StartupOAuth: true}, &cli.RootOptions{}, nil, stdin, &stdout); err != nil {
 		t.Fatalf("serve error = %v", err)
 	}
 	messages := startupOAuthTestMessages(t, stdout.Bytes())
@@ -128,7 +128,7 @@ func TestStartupGatewayOAuthRejectsBadRequestsLikeRust(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var stdout bytes.Buffer
-			if err := serveAppServerStartupOAuth(context.Background(), cli.AppServerOptions{StartupOAuth: true}, &cli.RootOptions{}, strings.NewReader(tc.request+"\n"), &stdout); err != nil {
+			if err := serveAppServerStartupOAuth(context.Background(), cli.AppServerOptions{StartupOAuth: true}, &cli.RootOptions{}, nil, strings.NewReader(tc.request+"\n"), &stdout); err != nil {
 				t.Fatalf("serve error = %v", err)
 			}
 			messages := startupOAuthTestMessages(t, stdout.Bytes())

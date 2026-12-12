@@ -1901,6 +1901,10 @@ func printMigrateRolloutsOutcome(outcome rollout.MigrationOutcome, stdout io.Wri
 }
 
 func runAppServer(ctx context.Context, opts cli.AppServerOptions, root *cli.RootOptions, stdout io.Writer, stderr io.Writer, stdin io.Reader) error {
+	// Rust #67348 validates the launch's explicit overrides before the early
+	// startup modes run, so --print-startup-config and --startup-oauth report a
+	// configLoad failure instead of skipping the check.
+	overrideErr := validateAppServerOverrides(opts, root)
 	if opts.PrintStartupConfig || opts.StartupOAuth {
 		if len(opts.Subcommand) > 0 {
 			// clap parses the subcommand, so the flag reaches Rust's runtime
@@ -1908,9 +1912,9 @@ func runAppServer(ctx context.Context, opts cli.AppServerOptions, root *cli.Root
 			return errors.New("startup configuration modes cannot run a subcommand")
 		}
 		if opts.StartupOAuth {
-			return serveAppServerStartupOAuth(ctx, opts, root, stdin, stdout)
+			return serveAppServerStartupOAuth(ctx, opts, root, overrideErr, stdin, stdout)
 		}
-		return printAppServerStartupConfig(opts, root, stdout)
+		return printAppServerStartupConfig(opts, root, overrideErr, stdout)
 	}
 	if len(opts.Subcommand) > 0 {
 		switch opts.Subcommand[0] {
@@ -1954,8 +1958,8 @@ func runAppServer(ctx context.Context, opts cli.AppServerOptions, root *cli.Root
 			return fmt.Errorf("unknown app-server subcommand %s", opts.Subcommand[0])
 		}
 	}
-	if err := validateAppServerOverrides(opts, root); err != nil {
-		return err
+	if overrideErr != nil {
+		return overrideErr
 	}
 	serverCtx, cancelServer := context.WithCancel(ctx)
 	defer cancelServer()

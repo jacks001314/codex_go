@@ -17,26 +17,38 @@ import (
 // printAppServerStartupConfig validates configuration and emits the app-server
 // version plus effective requirements without initializing environments, thread
 // storage, or plugins (Rust #55300).
-func printAppServerStartupConfig(opts cli.AppServerOptions, root *cli.RootOptions, stdout io.Writer) error {
+func printAppServerStartupConfig(opts cli.AppServerOptions, root *cli.RootOptions, overrideErr error, stdout io.Writer) error {
+	if overrideErr != nil {
+		// Rust #67348 reports an override failure through the startup report
+		// as a configLoad error instead of an unstructured diagnostic.
+		return writeAppServerStartupConfigError(stdout, newAppServerStartupConfigLoadError(overrideErr))
+	}
 	result, err := readAppServerStartupConfig(opts, root)
 	if err != nil {
-		body := map[string]any{
-			"code":    -32600,
-			"message": err.Error(),
-		}
-		if data := appServerStartupConfigServerErrorData(err); data != nil {
-			body["data"] = data
-		}
-		payload := map[string]any{"error": body}
-		encoded, _ := json.Marshal(payload)
-		_, _ = fmt.Fprintln(stdout, string(encoded))
-		return err
+		return writeAppServerStartupConfigError(stdout, err)
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
 		return err
 	}
 	_, err = fmt.Fprintln(stdout, string(encoded))
+	return err
+}
+
+// writeAppServerStartupConfigError emits Rust's startup report error envelope:
+// one JSON object whose error carries the invalid-request code, the diagnostic
+// message and any structured data.
+func writeAppServerStartupConfigError(stdout io.Writer, err error) error {
+	body := map[string]any{
+		"code":    -32600,
+		"message": err.Error(),
+	}
+	if data := appServerStartupConfigServerErrorData(err); data != nil {
+		body["data"] = data
+	}
+	payload := map[string]any{"error": body}
+	encoded, _ := json.Marshal(payload)
+	_, _ = fmt.Fprintln(stdout, string(encoded))
 	return err
 }
 
@@ -121,6 +133,10 @@ func appServerStartupConfigServerErrorData(err error) map[string]any {
 	if errors.As(err, &actionErr) {
 		return actionErr.data
 	}
+	var overrideLoadErr *appServerStartupConfigLoadError
+	if errors.As(err, &overrideLoadErr) {
+		return overrideLoadErr.data
+	}
 	var loadErr *config.CloudConfigLoadError
 	if !errors.As(err, &loadErr) || loadErr.Code != config.CloudConfigLoadAuth {
 		return nil
@@ -129,6 +145,38 @@ func appServerStartupConfigServerErrorData(err error) map[string]any {
 		return map[string]any{"reason": "configServer", "errorCode": "LoginFailed"}
 	}
 	return map[string]any{"reason": "configServer", "errorCode": "Auth", "action": "configServerLogin"}
+}
+
+// appServerStartupConfigLoadError mirrors Rust's startup_error wrapping a
+// launcher's override failure: the message gains the configuration prefix and
+// data carries configLoad with the original detail (Rust #67348).
+type appServerStartupConfigLoadError struct {
+	detail string
+	data   map[string]any
+}
+
+func newAppServerStartupConfigLoadError(err error) *appServerStartupConfigLoadError {
+	detail := ""
+	if err != nil {
+		detail = err.Error()
+	}
+	return &appServerStartupConfigLoadError{
+		detail: detail,
+		data: map[string]any{
+			"reason":   "configLoad",
+			"filePath": nil,
+			"line":     nil,
+			"column":   nil,
+			"detail":   detail,
+		},
+	}
+}
+
+func (e *appServerStartupConfigLoadError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return "failed to load configuration: " + e.detail
 }
 
 type appServerStartupConfig struct {

@@ -122,6 +122,19 @@ func startupOAuthInvalidRequest(message string) *startupOAuthErrorBody {
 	return &startupOAuthErrorBody{Code: -32600, Message: message}
 }
 
+// startupOAuthConfigLoad renders the override failure as Rust's configLoad
+// JSON-RPC error body.
+func startupOAuthConfigLoad(err *appServerStartupConfigLoadError) *startupOAuthErrorBody {
+	if err == nil {
+		return startupOAuthInvalidRequest(startupOAuthInvalidParamsMessage)
+	}
+	return &startupOAuthErrorBody{
+		Code:    -32600,
+		Message: err.Error(),
+		Data:    err.data,
+	}
+}
+
 func startupOAuthMethodNotFound(message string) *startupOAuthErrorBody {
 	return &startupOAuthErrorBody{Code: -32601, Message: message}
 }
@@ -148,7 +161,7 @@ func startupOAuthResult(err error) (any, *startupOAuthErrorBody) {
 
 // serveAppServerStartupOAuth reads one JSON request per line from stdin and
 // answers on stdout, without an initialize handshake (Rust #62867).
-func serveAppServerStartupOAuth(ctx context.Context, opts cli.AppServerOptions, root *cli.RootOptions, stdin io.Reader, stdout io.Writer) error {
+func serveAppServerStartupOAuth(ctx context.Context, opts cli.AppServerOptions, root *cli.RootOptions, overrideErr error, stdin io.Reader, stdout io.Writer) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -217,6 +230,16 @@ func serveAppServerStartupOAuth(ctx context.Context, opts cli.AppServerOptions, 
 			var message startupOAuthMessage
 			if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &message); err != nil {
 				return fmt.Errorf("invalid startup OAuth request: %w", err)
+			}
+			if overrideErr != nil {
+				// Rust #67348 answers every startup OAuth request with the
+				// configLoad failure while the launch's overrides are invalid,
+				// preserving the request id.
+				loadErr := newAppServerStartupConfigLoadError(overrideErr)
+				if err := writeStartupOAuthReply(stdout, message.ID, nil, startupOAuthConfigLoad(loadErr)); err != nil {
+					return err
+				}
+				continue
 			}
 			switch appserver.Method(message.Method) {
 			case appserver.MethodGatewayOAuthLogin:
