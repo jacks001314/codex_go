@@ -3893,6 +3893,12 @@ type ThreadItemsReadParams struct {
 	ThreadID string   `json:"threadId"`
 	TurnID   string   `json:"turnId"`
 	ItemIDs  []string `json:"itemIds"`
+	// DeferImages replaces eligible inline images with thread/images/read
+	// references, exactly like a turn-scoped item list (Rust #67260).
+	DeferImages bool `json:"deferImages,omitempty"`
+	// DeferOutput selects saved outputs to omit from this read. Unset returns
+	// the full saved output (Rust #67260).
+	DeferOutput *ThreadItemOutputDeferral `json:"deferOutput,omitempty"`
 }
 
 // MaxThreadItemsReadIDs bounds one thread/items/read request (Rust #52637).
@@ -4152,10 +4158,11 @@ type TurnsPage struct {
 	NextCursor      *string                   `json:"nextCursor"`
 	BackwardsCursor *string                   `json:"backwardsCursor"`
 	// ItemsRevision is the opaque revision of the thread's persisted items
-	// (Rust #66798). It is only reported for `notLoaded` pages: a client reading
-	// item pages before resuming may reuse them when the revision it read, the
-	// revision returned by `thread/resume`, and the revision read after both
-	// operations agree.
+	// (Rust #66798). It is reported for `notLoaded` pages and, since Rust #67279,
+	// for eligible local experimental `summary` pages. A client reading item pages
+	// before resuming may reuse them, or reuse completed turns' summary items and
+	// saved metadata, when the revision it read, the revision returned by
+	// `thread/resume`, and the revision read after both operations agree.
 	ItemsRevision *string `json:"itemsRevision,omitempty"`
 }
 
@@ -4947,6 +4954,18 @@ func applyThreadItemOutputDeferral(entries []ThreadItemEntry, params *ThreadItem
 		}
 	}
 	return entries
+}
+
+// applyThreadItemsReadOutputDeferral removes eligible saved output from a
+// thread/items/read page (Rust #67260). A read is always turn-scoped, so it
+// accepts the same deferOutput options as a turn-scoped item list.
+func applyThreadItemsReadOutputDeferral(page *ThreadItemsReadResponse, params *ThreadItemsReadParams) *ThreadItemsReadResponse {
+	if page == nil || params == nil || params.DeferOutput == nil {
+		return page
+	}
+	turnID := strings.TrimSpace(params.TurnID)
+	page.Data = applyThreadItemOutputDeferral(page.Data, &ThreadItemsListParams{TurnID: &turnID, DeferOutput: params.DeferOutput})
+	return page
 }
 
 func deferThreadItemCommandOutput(item *ThreadItem) bool {

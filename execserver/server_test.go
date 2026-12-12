@@ -938,7 +938,7 @@ func TestStdioProcessStartReadAndWriteClosed(t *testing.T) {
 		`{"id":3,"method":"process/write","params":{"processId":"proc-1","chunk":"` + base64.StdEncoding.EncodeToString([]byte("ignored\n")) + `","writeId":"w1"}}` + "\n" +
 		`{"id":4,"method":"process/read","params":{"processId":"proc-1","afterSeq":0}}` + "\n"
 	var stdout bytes.Buffer
-	if err := NewServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
+	if err := newSequentialStdioServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
 	output := stdout.String()
@@ -1310,7 +1310,7 @@ func TestStdioFileSystemMethods(t *testing.T) {
 		`{"id":8,"method":"fs/readBlock","params":{"handleId":"h1","offset":1,"len":3}}` + "\n" +
 		`{"id":9,"method":"fs/close","params":{"handleId":"h1"}}` + "\n"
 	var stdout bytes.Buffer
-	if err := NewServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
+	if err := newSequentialStdioServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
 	output := stdout.String()
@@ -1686,7 +1686,7 @@ func TestStdioProcessReadWaitsForOutput(t *testing.T) {
 	input += `],"cwd":` + quote(cwd) + `,"env":{},"tty":false,"pipeStdin":false}}` + "\n" +
 		`{"id":2,"method":"process/read","params":{"processId":"proc-wait","afterSeq":0,"waitMs":1500}}` + "\n"
 	var stdout bytes.Buffer
-	if err := NewServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
+	if err := newSequentialStdioServer().Serve(context.Background(), strings.NewReader(input), &stdout); err != nil {
 		t.Fatalf("Serve() error = %v", err)
 	}
 	var read *ReadResponse
@@ -2072,6 +2072,15 @@ func TestWriteFileInvalidBase64Message(t *testing.T) {
 func quote(value string) string {
 	data, _ := json.Marshal(value)
 	return string(data)
+}
+
+// newSequentialStdioServer dispatches one request at a time. The legacy stdio
+// tests pipeline dependent requests and read their replies in order, so they
+// select sequential dispatch explicitly (Rust #67263: `--concurrent-requests 1`).
+func newSequentialStdioServer() *Server {
+	server := NewServer()
+	server.SetConcurrentRequests(1)
+	return server
 }
 
 func mustCurrentPathURI(t *testing.T) string {

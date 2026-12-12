@@ -61,8 +61,9 @@ func TestReadThreadHistoryHeadTracksCursorsAndRevisionLikeRust(t *testing.T) {
 		t.Fatalf("full head = %#v, want both cursors and a revision", full)
 	}
 
-	// Only a `notLoaded` turn page carries the revision: a summary or full page
-	// already delivered the items, so there is nothing to reuse.
+	// A stable summary page carries no metadata to reuse, so it still omits the
+	// revision; Rust #67279 keeps it off ineligible pages.
+	// An experimental summary page reports it so completed turns can reuse items.
 	summary, err := runtime.ListThreadHistoryTurns(ctx, ThreadHistoryListTurnsParams{
 		ThreadID: "revision-full", PageSize: 1, SortDirection: ThreadHistorySortDesc, ItemsView: ThreadHistoryItemsSummary,
 	})
@@ -70,7 +71,16 @@ func TestReadThreadHistoryHeadTracksCursorsAndRevisionLikeRust(t *testing.T) {
 		t.Fatal(err)
 	}
 	if summary.ItemsRevision != nil {
-		t.Fatalf("summary page revision = %v, want none", *summary.ItemsRevision)
+		t.Fatalf("stable summary page revision = %v, want none", *summary.ItemsRevision)
+	}
+	experimentalSummary, err := runtime.ListThreadHistoryTurns(ctx, ThreadHistoryListTurnsParams{
+		ThreadID: "revision-full", PageSize: 1, SortDirection: ThreadHistorySortDesc, ItemsView: ThreadHistoryItemsSummary, IncludeSources: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if experimentalSummary.ItemsRevision == nil || *experimentalSummary.ItemsRevision != *full.ItemsRevision {
+		t.Fatalf("experimental summary revision = %v, want the head revision %q", experimentalSummary.ItemsRevision, *full.ItemsRevision)
 	}
 	notLoaded, err := runtime.ListThreadHistoryTurns(ctx, ThreadHistoryListTurnsParams{
 		ThreadID: "revision-full", PageSize: 1, SortDirection: ThreadHistorySortDesc, ItemsView: ThreadHistoryItemsNotLoaded,

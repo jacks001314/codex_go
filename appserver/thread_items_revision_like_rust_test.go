@@ -129,6 +129,26 @@ func TestPaginatedHistoryItemsRevisionLikeRust(t *testing.T) {
 		}
 	}
 
+	// Rust #67279: an experimental summary page reports the same revision, so a
+	// client can reuse completed turns' summary items and saved metadata.
+	summaryLimit := 1
+	experimentalSummary, err := router.buildPaginatedThreadTurnsResponse(&ThreadTurnsListParams{
+		ThreadID: threadID, Limit: &summaryLimit, SortDirection: SortDesc, ItemsView: TurnItemsSummary,
+	}, &turnsResponseOptions{ExperimentalAPI: true})
+	if err != nil {
+		t.Fatalf("experimental summary page error = %v", err)
+	}
+	if experimentalSummary.ItemsRevision == nil || *experimentalSummary.ItemsRevision != first {
+		t.Fatalf("experimental summary revision = %v, want %q", experimentalSummary.ItemsRevision, first)
+	}
+	summaryJSON, marshalErr := json.Marshal(experimentalSummary)
+	if marshalErr != nil {
+		t.Fatal(marshalErr)
+	}
+	if !strings.Contains(string(summaryJSON), `"itemsRevision":"`+first+`"`) {
+		t.Fatalf("experimental summary wire = %s, want itemsRevision %q", summaryJSON, first)
+	}
+
 	loaded := resume(t)
 	if loaded.ItemsRevision == nil || *loaded.ItemsRevision != first {
 		t.Fatalf("revision after re-resume = %v, want %q", loaded.ItemsRevision, first)

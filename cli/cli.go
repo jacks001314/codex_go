@@ -446,7 +446,8 @@ type ExecServerOptions struct {
 	// bubblewrap planner owns the per-platform effect.
 	LinuxSandboxPIDNamespace string
 	// ConcurrentRequests mirrors `--concurrent-requests <COUNT>`, the
-	// RequestDispatchMode clap parses as a NonZeroUsize (1 = inline).
+	// RequestDispatchMode clap parses as a NonZeroUsize: 1 dispatches inline and
+	// anything higher bounds per-connection concurrency (Rust #67263 defaults to 32).
 	ConcurrentRequests int
 	WebSocketAuthOptions
 }
@@ -3654,7 +3655,9 @@ func setExecServerRemoteTransport(execServer *ExecServerOptions, value string) e
 
 func parseExecServer(args []string, execServer *ExecServerOptions) error {
 	var deferred error
-	execServer.ConcurrentRequests = 1
+	// Rust #67263: the exec-server processes up to 32 requests per connection by
+	// default; `--concurrent-requests 1` keeps sequential dispatch.
+	execServer.ConcurrentRequests = 32
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if value, next, handled, err := clapConfigOverrideArg(args, i); handled {

@@ -4859,12 +4859,18 @@ func (r *Router) handleThreadItemsList(request *Request) (*ThreadItemsListRespon
 
 // handleThreadItemsRead ports Rust's experimental thread/items/read (#52637):
 // persisted items from one turn, filtered by id, in canonical stored order.
+// Clients may defer inline images and saved output the same way a
+// turn-scoped item list does (Rust #67260).
 func (r *Router) handleThreadItemsRead(request *Request) (*ThreadItemsReadResponse, error) {
 	var params ThreadItemsReadParams
 	if err := request.DecodeParams(&params); err != nil {
 		return nil, err
 	}
-	return r.threadItemsRead(&params)
+	page, err := r.threadItemsRead(&params)
+	if err != nil {
+		return nil, err
+	}
+	return r.deferThreadItemsReadImages(&params, page), nil
 }
 
 // handleThreadImagesRead ports Rust's thread/images/read (#66785): one inline
@@ -4892,7 +4898,19 @@ func (r *Router) threadImageRead(params *ThreadImageReadParams) (*ThreadImageRea
 	return threadImageReadFromEntries(params, page.Data)
 }
 
+// threadItemsRead loads one by-id item page and applies the read's output
+// deferral (Rust #67260 applies it where the entries are built).
 func (r *Router) threadItemsRead(params *ThreadItemsReadParams) (*ThreadItemsReadResponse, error) {
+	page, err := r.readThreadItemsPage(params)
+	if err != nil {
+		return nil, err
+	}
+	return applyThreadItemsReadOutputDeferral(page, params), nil
+}
+
+// readThreadItemsPage serves one thread/items/read page with the full saved
+// payloads; deferral is applied by the caller.
+func (r *Router) readThreadItemsPage(params *ThreadItemsReadParams) (*ThreadItemsReadResponse, error) {
 	if err := params.Validate(); err != nil {
 		return nil, err
 	}
@@ -5344,10 +5362,13 @@ func (r *Router) buildPaginatedThreadTurnsResponse(params *ThreadTurnsListParams
 	} else {
 		normalizeThreadTurnsStatus(turns, options.LoadedStatus, options.HasLiveRunningThread)
 	}
-	// Rust #66798 reports the revision only for a `notLoaded` page: a summary or
-	// full page already carried the items, so there is nothing to reuse.
+	// Rust #66798 reports the revision for a `notLoaded` page. Rust #67279 also
+	// reports it on an eligible local experimental `summary` page, where a client
+	// may reuse completed turns' summary items once the summary, resume and a fresh
+	// `notLoaded` read all return the same non-null revision. A stable summary page
+	// carries no metadata to reuse, so it still omits the revision.
 	var itemsRevision *string
-	if itemsView == TurnItemsNotLoaded {
+	if itemsView == TurnItemsNotLoaded || experimental {
 		itemsRevision = page.ItemsRevision
 	}
 	return &TurnsPage{Data: turns, Metadata: metadata, NextCursor: page.NextCursor, BackwardsCursor: page.BackwardsCursor, ItemsRevision: itemsRevision}, nil

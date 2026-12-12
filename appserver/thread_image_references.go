@@ -141,17 +141,24 @@ func threadItemsHaveInlineImages(entries []ThreadItemEntry) bool {
 	return false
 }
 
+// threadProjectEntriesImageRefs projects a page of entries without touching
+// the stored items.
+func threadProjectEntriesImageRefs(entries []ThreadItemEntry) []ThreadItemEntry {
+	projected := make([]ThreadItemEntry, 0, len(entries))
+	for _, entry := range entries {
+		entry.Item = threadProjectItemImageRefs(entry.TurnID, entry.Item)
+		projected = append(projected, entry)
+	}
+	return projected
+}
+
 // threadProjectItemsPageImageRefs mirrors Rust's project_items.
 func threadProjectItemsPageImageRefs(page *ThreadItemsListResponse) *ThreadItemsListResponse {
 	if page == nil {
 		return page
 	}
 	projected := *page
-	projected.Data = make([]ThreadItemEntry, 0, len(page.Data))
-	for _, entry := range page.Data {
-		entry.Item = threadProjectItemImageRefs(entry.TurnID, entry.Item)
-		projected.Data = append(projected.Data, entry)
-	}
+	projected.Data = threadProjectEntriesImageRefs(page.Data)
 	return &projected
 }
 
@@ -207,6 +214,21 @@ func (r *Router) deferThreadItemsImages(params *ThreadItemsListParams, page *Thr
 		return page
 	}
 	return threadProjectItemsPageImageRefs(page)
+}
+
+// deferThreadItemsReadImages replaces inline images on an opted-in
+// thread/items/read page (Rust #67260), matching the deferred form the same
+// items take on a turn-scoped list.
+func (r *Router) deferThreadItemsReadImages(params *ThreadItemsReadParams, page *ThreadItemsReadResponse) *ThreadItemsReadResponse {
+	if params == nil || !params.DeferImages || page == nil {
+		return page
+	}
+	if !threadItemsHaveInlineImages(page.Data) || !r.canDeferThreadImages() {
+		return page
+	}
+	projected := *page
+	projected.Data = threadProjectEntriesImageRefs(page.Data)
+	return &projected
 }
 
 // deferThreadTurnsImages replaces inline images on an opted-in summary turn

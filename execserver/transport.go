@@ -246,6 +246,12 @@ func (s *Server) serveWebSocketConnection(ctx context.Context, conn *websocket.C
 	}
 	requestsSender := newServerRequestSender(writeJSON)
 	defer requestsSender.close()
+	// Rust #67263: each connection processes up to `--concurrent-requests`
+	// requests at once (32 by default).
+	var dispatchSlots chan struct{}
+	if limit := s.concurrentRequestsLimit(); limit > 1 {
+		dispatchSlots = make(chan struct{}, limit)
+	}
 	notify := processNotifier(func(method string, params any) {
 		if err := writeJSON(map[string]any{"jsonrpc": "2.0", "method": method, "params": params}); err != nil {
 			reportError(err)
@@ -311,8 +317,10 @@ func (s *Server) serveWebSocketConnection(ctx context.Context, conn *websocket.C
 			}
 			continue
 		}
+		releaseSlot := acquireDispatchSlot(dispatchSlots)
 		requests.Add(1)
 		go func() {
+			defer releaseSlot()
 			defer requests.Done()
 			requestCtx, afterResponse := withAfterResponseActions(connectionCtx)
 			out, ok, timing := s.dispatchLine(requestCtx, requestData, "exec-server websocket")

@@ -469,10 +469,13 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
 		}
 		segment := selected.segment
 		// Rust #66798 reads the items revision in the same statement as the turn
-		// rows, only for a `notLoaded` page whose segment has no newer sibling to
-		// shadow it. The projection state row's byte offset must still match its
-		// checkpoint, so a revision left behind by an older writer reports nothing.
-		readRevision := params.ItemsView == ThreadHistoryItemsNotLoaded && len(selected.newer) == 0
+		// rows, only for a page whose segment has no newer sibling to shadow it. The
+		// projection state row's byte offset must still match its checkpoint, so a
+		// revision left behind by an older writer reports nothing. Rust #67279 also
+		// reports it for experimental `summary` pages, whose completed turns can
+		// reuse cached items when the summary, resume and item reads agree.
+		readRevision := (params.ItemsView == ThreadHistoryItemsNotLoaded ||
+			(params.ItemsView == ThreadHistoryItemsSummary && params.IncludeSources)) && len(selected.newer) == 0
 		revisionColumn := "NULL"
 		if readRevision {
 			revisionColumn = `(SELECT items_revision FROM thread_history_projection_state

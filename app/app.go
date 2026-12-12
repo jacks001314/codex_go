@@ -1111,6 +1111,9 @@ func runExecServer(ctx context.Context, opts *cli.ExecServerOptions, root *cli.R
 	}
 	httpClient := policyHTTPClient(loadedConfig, codexnetwork.NewHTTPClient(loadedConfig.RespectSystemProxyEnabled(), 0))
 	server := execserver.NewServerWithHTTPClient(httpClient)
+	// Rust #67263: `--concurrent-requests` bounds per-connection dispatch, 32 by
+	// default and 1 for sequential processing.
+	server.SetConcurrentRequests(opts.ConcurrentRequests)
 	server.SetPreferMXC(preferMXC)
 	server.SetAllowedSymlinkedCodexHome(loadedConfig.AllowedSymlinkedCodexHome())
 	if executable, err := os.Executable(); err == nil {

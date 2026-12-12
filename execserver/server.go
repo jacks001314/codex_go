@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_go/envutil"
@@ -243,6 +244,12 @@ type Server struct {
 	registryMu         sync.Mutex
 	sessions           map[string]*serverSessionEntry
 	detachedSessionTTL time.Duration
+
+	// dispatchLimit is the maximum number of client requests processed
+	// concurrently on one connection (Rust #67263's `--concurrent-requests`, 32 by
+	// default; 1 keeps sequential dispatch). Filesystem mutations still follow
+	// arrival order through the write-order lanes.
+	dispatchLimit atomic.Int32
 
 	// forwardDestination mirrors Rust's exec-server Forwarder destination: when
 	// set, every accepted Noise relay stream is bridged to that WebSocket
@@ -1285,6 +1292,7 @@ func NewServerWithHTTPClient(httpClient *http.Client) *Server {
 		v2Discovery:        newV2DiscoveryManager(),
 		shellSnapshots:     newShellSnapshotManager(),
 	}
+	server.SetConcurrentRequests(DefaultConcurrentRequests)
 	server.shellSnapshots.captureCommand = server.prepareShellSnapshotCaptureCommand
 	return server
 }
@@ -1560,15 +1568,38 @@ func (s *Server) shutdownSessions() {
 	}
 }
 
+// DefaultConcurrentRequests is the exec-server CLI's default for
+// `--concurrent-requests` (Rust #67263 RequestDispatchMode::DEFAULT_CONCURRENT_REQUESTS).
+const DefaultConcurrentRequests = 32
+
+// SetConcurrentRequests configures how many client requests one connection
+// processes concurrently. A limit of 1 dispatches them sequentially, which is
+// what `--concurrent-requests 1` selects (Rust #67263).
+func (s *Server) SetConcurrentRequests(limit int) {
+	if limit < 1 {
+		limit = 1
+	}
+	s.dispatchLimit.Store(int32(limit))
+}
+
+// concurrentRequestsLimit reports the configured per-connection limit,
+// falling back to the CLI default for a zero-value server.
+func (s *Server) concurrentRequestsLimit() int {
+	if limit := int(s.dispatchLimit.Load()); limit > 0 {
+		return limit
+	}
+	return DefaultConcurrentRequests
+}
+
 func (s *Server) Serve(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
-	return s.serveStream(ctx, stdin, stdout, true, false)
+	return s.serveStream(ctx, stdin, stdout, true, s.concurrentRequestsLimit())
 }
 
 func (s *Server) serveConnectionStream(ctx context.Context, stdin io.Reader, stdout io.Writer) error {
-	return s.serveStream(ctx, stdin, stdout, false, true)
+	return s.serveStream(ctx, stdin, stdout, false, s.concurrentRequestsLimit())
 }
 
-func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Writer, shutdownSessions bool, concurrentRequests bool) error {
+func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Writer, shutdownSessions bool, dispatchLimit int) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1619,6 +1650,14 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 	// Rust #67159: writes to one target are delivered in arrival order even though
 	// the rest of the connection dispatches concurrently.
 	writeOrder := &execServerWriteOrder{}
+	// Rust #67263: the CLI processes up to `--concurrent-requests` requests per
+	// connection (32 by default) and only dispatches inline when it is 1 or when
+	// the handshake has not finished yet.
+	concurrentDispatch := dispatchLimit > 1
+	var dispatchSlots chan struct{}
+	if concurrentDispatch {
+		dispatchSlots = make(chan struct{}, dispatchLimit)
+	}
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -1642,7 +1681,7 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 		_ = json.Unmarshal(requestData, &envelope)
 		// Finish the handshake before concurrent requests can observe session state
 		// (Rust request_dispatcher `method == INITIALIZE_METHOD || !initialized`).
-		if idErr != nil || !hasID || envelope.Method == MethodInitialize || !concurrentRequests || !connectionHandshakeComplete(protocolState) {
+		if idErr != nil || !hasID || envelope.Method == MethodInitialize || !concurrentDispatch || !connectionHandshakeComplete(protocolState) {
 			out, ok, timing := s.dispatchLine(notifyCtx, requestData, "exec-server stdio")
 			if !ok {
 				continue
@@ -1682,8 +1721,10 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 			// Chain on the read loop so the lane follows arrival order; only this
 			// target waits, so other processes and file writes still run.
 			previousWrite, writeDone := writeOrder.enqueue(target)
+			releaseSlot := acquireDispatchSlot(dispatchSlots)
 			requests.Add(1)
 			go func() {
+				defer releaseSlot()
 				defer requests.Done()
 				defer writeOrder.release(target, writeDone)
 				if previousWrite != nil {
@@ -1693,8 +1734,10 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 			}()
 			continue
 		}
+		releaseSlot := acquireDispatchSlot(dispatchSlots)
 		requests.Add(1)
 		go func() {
+			defer releaseSlot()
 			defer requests.Done()
 			dispatch()
 		}()
@@ -1707,6 +1750,16 @@ func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Wri
 	writeMu.Lock()
 	defer writeMu.Unlock()
 	return notifyErr
+}
+
+// acquireDispatchSlot waits for a per-connection dispatch permit and returns
+// the release function. A nil channel means unbounded dispatch.
+func acquireDispatchSlot(slots chan struct{}) func() {
+	if slots == nil {
+		return func() {}
+	}
+	slots <- struct{}{}
+	return func() { <-slots }
 }
 
 func clientMessageClosesConnection(ctx context.Context, line []byte) bool {

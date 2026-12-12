@@ -5308,7 +5308,13 @@ func (r *RuntimeRouter) handleThreadItemsReadRuntime(request *Request) (*ThreadI
 	if unmaterializedThread(record) {
 		return nil, jsonRPCInvalidRequest(fmt.Sprintf("thread %s is not materialized yet; thread/items/read is unavailable before first user message", record.ID))
 	}
-	return BuildItemsReadResponse(record, &params)
+	page, err := BuildItemsReadResponse(record, &params)
+	if err != nil {
+		return nil, err
+	}
+	// Rust #67260: a read without state-backed deferral still omits the
+	// requested saved outputs.
+	return applyThreadItemsReadOutputDeferral(page, &params), nil
 }
 
 // runInterruptHook discovers and runs the managed Interrupt hooks for a turn
