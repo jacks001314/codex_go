@@ -156,11 +156,11 @@ func TestBuildAvailableModelsPreservesReasoningFields(t *testing.T) {
 
 func TestFallbackBundledModelsMatchCurrentRustDefault(t *testing.T) {
 	manager := NewStaticModelsManager(fallbackBundledModelsResponse())
-	if got := manager.GetDefaultModel("", true, RefreshOffline); got != "gpt-6.2-sol" {
+	if got := manager.GetDefaultModel("", true, RefreshOffline); got != "gpt-6.3-astra" {
 		t.Fatalf("default model = %q", got)
 	}
-	info := manager.GetModelInfo("gpt-6.2-sol", nil)
-	if info.DefaultReasoningLevel != "low" || info.ContextWindow != 500000 || info.ToolMode != ToolModeCodeModeOnly || !info.UseResponsesLite {
+	info := manager.GetModelInfo("gpt-6.3-astra", nil)
+	if info.DefaultReasoningLevel != "low" || info.ContextWindow != 272000 || info.ToolMode != ToolModeCodeModeOnly || !info.UseResponsesLite {
 		t.Fatalf("default model info = %#v", info)
 	}
 }
@@ -175,16 +175,17 @@ func TestFallbackBundledCatalogCarriesGPT6FamilyLikeRust(t *testing.T) {
 	manager := NewStaticModelsManager(fallbackBundledModelsResponse())
 
 	wantPriority := map[string]int{
-		"gpt-6.2-sol":   1,
-		"gpt-6.2-astra": 2,
-		"gpt-6.1-terra": 3,
-		"gpt-6.1-sol":   4,
-		"gpt-6-astra":   5,
-		"gpt-6-sol":     6,
-		"gpt-6-luna":    7,
-		"gpt-5.6-sol":   8,
-		"gpt-5.6-terra": 9,
-		"gpt-5.6-luna":  10,
+		"gpt-6.3-astra": 1,
+		"gpt-6.2-sol":   2,
+		"gpt-6.2-astra": 3,
+		"gpt-6.1-terra": 4,
+		"gpt-6.1-sol":   5,
+		"gpt-6-astra":   6,
+		"gpt-6-sol":     7,
+		"gpt-6-luna":    8,
+		"gpt-5.6-sol":   9,
+		"gpt-5.6-terra": 10,
+		"gpt-5.6-luna":  11,
 	}
 	for slug, priority := range wantPriority {
 		info := manager.GetModelInfo(slug, nil)
@@ -231,7 +232,7 @@ func TestFallbackBundledCatalogCarriesGPT6FamilyLikeRust(t *testing.T) {
 		}
 	}
 	wantLeading := []string{
-		"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
+		"gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra",
 		"gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
 	}
 	if len(leading) < len(wantLeading) {
@@ -242,11 +243,11 @@ func TestFallbackBundledCatalogCarriesGPT6FamilyLikeRust(t *testing.T) {
 			t.Fatalf("picker order[%d] = %q, want %q (all %#v)", i, leading[i], want, leading)
 		}
 	}
-	if len(presets) == 0 || !presets[0].IsDefault || presets[0].Model != "gpt-6.2-sol" {
-		t.Fatalf("default preset = %#v, want gpt-6.2-sol", presets)
+	if len(presets) == 0 || !presets[0].IsDefault || presets[0].Model != "gpt-6.3-astra" {
+		t.Fatalf("default preset = %#v, want gpt-6.3-astra", presets)
 	}
-	if got := manager.GetDefaultModel("", true, RefreshOffline); got != "gpt-6.2-sol" {
-		t.Fatalf("GetDefaultModel = %q, want gpt-6.2-sol", got)
+	if got := manager.GetDefaultModel("", true, RefreshOffline); got != "gpt-6.3-astra" {
+		t.Fatalf("GetDefaultModel = %q, want gpt-6.3-astra", got)
 	}
 }
 
@@ -344,7 +345,7 @@ func TestBedrockGPT56ModelsUseLongContextWindowLikeRust(t *testing.T) {
 	for _, model := range catalog.Models {
 		want := int64(272000)
 		switch model.Slug {
-		case AmazonBedrockGPT62SolModelID, AmazonBedrockGPT62AstraModelID,
+		case AmazonBedrockGPT63AstraModelID, AmazonBedrockGPT62SolModelID, AmazonBedrockGPT62AstraModelID,
 			AmazonBedrockGPT61SolModelID, AmazonBedrockGPT6AstraModelID, AmazonBedrockGPT61TerraModelID,
 			AmazonBedrockGPT6SolModelID, AmazonBedrockGPT6LunaModelID, AmazonBedrockGPT56SolModelID,
 			AmazonBedrockGPT56TerraModelID, AmazonBedrockGPT56LunaModelID:
@@ -1653,6 +1654,7 @@ func TestAmazonBedrockModelCatalog(t *testing.T) {
 	manager := NewStaticModelsManager(AmazonBedrockModelCatalog())
 	models := manager.ListModels(RefreshOffline)
 	want := []string{
+		AmazonBedrockGPT63AstraModelID,
 		AmazonBedrockGPT62SolModelID,
 		AmazonBedrockGPT62AstraModelID,
 		AmazonBedrockGPT61TerraModelID,
@@ -1683,6 +1685,7 @@ func TestAmazonBedrockModelCatalog(t *testing.T) {
 	// from it), so GPT-6.* and GPT-5.6 Sol/Terra stay V2 while GPT-5.6 Luna
 	// stays V1 — the same preservation rule Rust applies.
 	wantVersion := map[string]string{
+		AmazonBedrockGPT63AstraModelID: "v2",
 		AmazonBedrockGPT62SolModelID:   "v2",
 		AmazonBedrockGPT62AstraModelID: "v2",
 		AmazonBedrockGPT61SolModelID:   "v2",
@@ -1780,7 +1783,8 @@ func TestBedrockCatalogKeepsUltraReasoningLikeRust(t *testing.T) {
 				hasUltra = true
 			}
 		}
-		want := model.Slug == AmazonBedrockGPT61SolModelID || model.Slug == AmazonBedrockGPT6AstraModelID ||
+		want := model.Slug == AmazonBedrockGPT63AstraModelID ||
+			model.Slug == AmazonBedrockGPT61SolModelID || model.Slug == AmazonBedrockGPT6AstraModelID ||
 			model.Slug == AmazonBedrockGPT62SolModelID || model.Slug == AmazonBedrockGPT62AstraModelID ||
 			model.Slug == AmazonBedrockGPT61TerraModelID ||
 			model.Slug == AmazonBedrockGPT6SolModelID ||
@@ -2115,17 +2119,18 @@ func TestAmazonBedrockModelCatalogLikeRust(t *testing.T) {
 		displayName string
 		priority    int
 	}{
-		{AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol", 0},
-		{AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra", 1},
-		{AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra", 2},
-		{AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol", 3},
-		{AmazonBedrockGPT6AstraModelID, "GPT-6-Astra", 4},
-		{AmazonBedrockGPT6SolModelID, "GPT-6 Sol", 5},
-		{AmazonBedrockGPT6LunaModelID, "GPT-6 Luna", 6},
-		{AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol", 7},
-		{AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra", 8},
-		{AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna", 9},
-		{AmazonBedrockGPT55ModelID, "GPT-5.5", 10},
+		{AmazonBedrockGPT63AstraModelID, "GPT-6.3 Astra", 0},
+		{AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol", 1},
+		{AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra", 2},
+		{AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra", 3},
+		{AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol", 4},
+		{AmazonBedrockGPT6AstraModelID, "GPT-6-Astra", 5},
+		{AmazonBedrockGPT6SolModelID, "GPT-6 Sol", 6},
+		{AmazonBedrockGPT6LunaModelID, "GPT-6 Luna", 7},
+		{AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol", 8},
+		{AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra", 9},
+		{AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna", 10},
+		{AmazonBedrockGPT55ModelID, "GPT-5.5", 11},
 	}
 	if len(catalog.Models) != len(wantMetadata) {
 		t.Fatalf("bedrock catalog len = %d, want %d", len(catalog.Models), len(wantMetadata))
@@ -2155,7 +2160,7 @@ func TestAmazonBedrockModelCatalogLikeRust(t *testing.T) {
 		}
 		wantMax := int64(272000)
 		switch model.Slug {
-		case AmazonBedrockGPT62SolModelID, AmazonBedrockGPT62AstraModelID,
+		case AmazonBedrockGPT63AstraModelID, AmazonBedrockGPT62SolModelID, AmazonBedrockGPT62AstraModelID,
 			AmazonBedrockGPT61SolModelID, AmazonBedrockGPT6AstraModelID, AmazonBedrockGPT61TerraModelID,
 			AmazonBedrockGPT6SolModelID, AmazonBedrockGPT6LunaModelID, AmazonBedrockGPT56SolModelID,
 			AmazonBedrockGPT56TerraModelID, AmazonBedrockGPT56LunaModelID:
@@ -2214,26 +2219,28 @@ func TestAmazonBedrockRuntimeModelCatalogLikeRust(t *testing.T) {
 		displayName string
 		priority    int
 	}{
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol (Global)", 0},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra (Global)", 1},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra (Global)", 2},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol (Global)", 3},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT6AstraModelID, "GPT-6-Astra (Global)", 4},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT6SolModelID, "GPT-6 Sol (Global)", 5},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT6LunaModelID, "GPT-6 Luna (Global)", 6},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol (Global)", 7},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra (Global)", 8},
-		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna (Global)", 9},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol (US cross-region)", 10},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra (US cross-region)", 11},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra (US cross-region)", 12},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol (US cross-region)", 13},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT6AstraModelID, "GPT-6-Astra (US cross-region)", 14},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT6SolModelID, "GPT-6 Sol (US cross-region)", 15},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT6LunaModelID, "GPT-6 Luna (US cross-region)", 16},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol (US cross-region)", 17},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra (US cross-region)", 18},
-		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna (US cross-region)", 19},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT63AstraModelID, "GPT-6.3 Astra (Global)", 0},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol (Global)", 1},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra (Global)", 2},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra (Global)", 3},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol (Global)", 4},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT6AstraModelID, "GPT-6-Astra (Global)", 5},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT6SolModelID, "GPT-6 Sol (Global)", 6},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT6LunaModelID, "GPT-6 Luna (Global)", 7},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol (Global)", 8},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra (Global)", 9},
+		{bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna (Global)", 10},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT63AstraModelID, "GPT-6.3 Astra (US cross-region)", 11},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol (US cross-region)", 12},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra (US cross-region)", 13},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra (US cross-region)", 14},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol (US cross-region)", 15},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT6AstraModelID, "GPT-6-Astra (US cross-region)", 16},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT6SolModelID, "GPT-6 Sol (US cross-region)", 17},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT6LunaModelID, "GPT-6 Luna (US cross-region)", 18},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol (US cross-region)", 19},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra (US cross-region)", 20},
+		{bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna (US cross-region)", 21},
 	}
 	if len(catalog.Models) != len(want) {
 		t.Fatalf("runtime catalog len = %d, want %d", len(catalog.Models), len(want))
@@ -2325,7 +2332,7 @@ func TestAmazonBedrockRuntimeCatalogDisablesWebSearchLikeRust(t *testing.T) {
 		// matching Rust's pinned runtime table.
 		wantVersion := ""
 		switch base {
-		case AmazonBedrockGPT62SolModelID, AmazonBedrockGPT62AstraModelID,
+		case AmazonBedrockGPT63AstraModelID, AmazonBedrockGPT62SolModelID, AmazonBedrockGPT62AstraModelID,
 			AmazonBedrockGPT61SolModelID, AmazonBedrockGPT6AstraModelID, AmazonBedrockGPT61TerraModelID,
 			AmazonBedrockGPT6SolModelID, AmazonBedrockGPT6LunaModelID,
 			AmazonBedrockGPT56SolModelID, AmazonBedrockGPT56TerraModelID:
@@ -2345,12 +2352,12 @@ func TestAmazonBedrockRuntimeCatalogDisablesWebSearchLikeRust(t *testing.T) {
 // resolves to the cross-region catalog.
 func TestAmazonBedrockCatalogForProviderIDLikeRust(t *testing.T) {
 	mantle := AmazonBedrockCatalogForProviderID(AmazonBedrockProviderID)
-	if len(mantle.Models) != len(AmazonBedrockModelCatalog().Models) || mantle.Models[0].Slug != AmazonBedrockGPT62SolModelID {
+	if len(mantle.Models) != len(AmazonBedrockModelCatalog().Models) || mantle.Models[0].Slug != AmazonBedrockGPT63AstraModelID {
 		t.Fatalf("mantle catalog = %#v", mantle.Models)
 	}
 	runtimeCatalog := AmazonBedrockCatalogForProviderID(AmazonBedrockRuntimeProviderID)
 	if len(runtimeCatalog.Models) != len(AmazonBedrockRuntimeModelCatalog().Models) ||
-		runtimeCatalog.Models[0].Slug != bedrockRuntimeGlobalSlugPrefix+AmazonBedrockGPT62SolModelID {
+		runtimeCatalog.Models[0].Slug != bedrockRuntimeGlobalSlugPrefix+AmazonBedrockGPT63AstraModelID {
 		t.Fatalf("runtime catalog = %#v", runtimeCatalog.Models)
 	}
 }
@@ -2369,6 +2376,7 @@ func TestBundledFallbackCarriesCatalogJSONBooleans(t *testing.T) {
 	// Verbatim from codex-rs/models-manager/models.json @ b17c74cfd5, restricted
 	// to the entries the Go fallback catalog mirrors.
 	const catalogJSON = `{"models":[
+		{"slug":"gpt-6.3-astra","supports_reasoning_summary_parameter":true,"include_apps_usage_instructions":false},
 		{"slug":"gpt-6.2-sol","supports_reasoning_summary_parameter":true,"include_apps_usage_instructions":false},
 		{"slug":"gpt-6.2-astra","supports_reasoning_summary_parameter":true,"include_apps_usage_instructions":false},
 		{"slug":"gpt-6.1-sol","supports_reasoning_summary_parameter":true,"include_apps_usage_instructions":false},

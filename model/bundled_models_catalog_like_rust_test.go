@@ -2,6 +2,7 @@ package model
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -21,14 +22,15 @@ func TestBundledModelsCatalogMatchesRustSnapshot(t *testing.T) {
 	if err := json.Unmarshal(raw, &response); err != nil {
 		t.Fatalf("Unmarshal bundled catalog error = %v", err)
 	}
-	if len(response.Models) != 14 {
-		t.Fatalf("bundled catalog has %d models, want upstream models.json's 14", len(response.Models))
+	if len(response.Models) != 15 {
+		t.Fatalf("bundled catalog has %d models, want upstream models.json's 15", len(response.Models))
 	}
 	bySlug := map[string]ModelInfo{}
 	for _, info := range response.Models {
 		bySlug[info.Slug] = info
 	}
 	for _, slug := range []string{
+		"gpt-6.3-astra",
 		"gpt-6.2-sol",
 		"gpt-6.2-astra",
 		"gpt-6-astra",
@@ -41,6 +43,14 @@ func TestBundledModelsCatalogMatchesRustSnapshot(t *testing.T) {
 		if _, ok := bySlug[slug]; !ok {
 			t.Fatalf("bundled catalog is missing %s", slug)
 		}
+	}
+	// Rust #67276 makes GPT-6.3 Astra the catalog's highest-priority model and
+	// demotes the previous generation that led the list before it.
+	if got := bySlug["gpt-6.3-astra"].Priority; got != 1 {
+		t.Fatalf("gpt-6.3-astra priority = %d, want the top priority 1", got)
+	}
+	if got := bySlug["gpt-6.2-astra"]; got.Priority != 3 || !strings.Contains(got.Description, "Previous generation") {
+		t.Fatalf("gpt-6.2-astra = {priority %d, description %q}, want the demoted priority 3", got.Priority, got.Description)
 	}
 	// The catalog stores reasoning levels as {effort, description} objects;
 	// the runtime keeps the ordered effort list.

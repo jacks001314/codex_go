@@ -133,11 +133,11 @@ func TestThreadStartBedrockModelCarriesCatalogEntryLikeRust(t *testing.T) {
 		t.Fatalf("thread start error: %+v", start.Error)
 	}
 	result := start.Result.(*ThreadStartResponse)
-	if result.Model != model.AmazonBedrockGPT62SolModelID {
+	if result.Model != model.AmazonBedrockGPT63AstraModelID {
 		t.Fatalf("start model = %q, want the Bedrock catalog default", result.Model)
 	}
 	info := result.Thread.SelectedModelInfo
-	if info == nil || info.Slug != model.AmazonBedrockGPT62SolModelID || info.DisplayName != "GPT-6.2 Sol" {
+	if info == nil || info.Slug != model.AmazonBedrockGPT63AstraModelID || info.DisplayName != "GPT-6.3 Astra" {
 		t.Fatalf("start selected model info = %#v", info)
 	}
 	read := router.Handle(requestWithParams(t, IntID(2), MethodThreadRead, ThreadReadParams{ThreadID: result.Thread.ID}))

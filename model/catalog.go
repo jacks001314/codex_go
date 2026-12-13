@@ -1676,8 +1676,20 @@ func fallbackBundledModelsResponse() ModelsResponse {
 	response := ModelsResponse{
 		Models: []ModelInfo{
 			{
-				Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2-Sol", Description: "Fast, go-to model for coding and everyday work.",
+				Slug: "gpt-6.3-astra", DisplayName: "GPT-6.3-Astra", Description: "Our most capable and intuitive model.",
 				Visibility: VisibilityList, SupportedInAPI: true, Priority: 1, BaseInstructions: BaseInstructions,
+				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
+				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra", persistentReasoningEffort},
+				ServiceTiers:             []string{"priority"},
+				SupportVerbosity:         true, DefaultVerbosity: "low", WebSearchToolType: "text_and_image",
+				TruncationPolicy: TruncationPolicy{Mode: TruncationModeTokens, Limit: 10000}, SupportsImageDetailOriginal: true,
+				UseResponsesLite: true, DefaultReasoningSummary: "none", SupportsReasoningEffortUpdates: true,
+				ContextWindow: 272000, MaxContextWindow: 872000, EffectiveContextWindowPercent: 95,
+				InputModalities: []string{"text", "image", "audio"}, SupportsParallelToolCalls: true,
+			},
+			{
+				Slug: "gpt-6.2-sol", DisplayName: "GPT-6.2-Sol", Description: "Fast, go-to model for coding and everyday work.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 2, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1688,8 +1700,8 @@ func fallbackBundledModelsResponse() ModelsResponse {
 				InputModalities: []string{"text", "image"}, SupportsParallelToolCalls: true,
 			},
 			{
-				Slug: "gpt-6.2-astra", DisplayName: "GPT-6.2-Astra", Description: "Our most capable model for complex coding and professional work.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 2, BaseInstructions: BaseInstructions,
+				Slug: "gpt-6.2-astra", DisplayName: "GPT-6.2-Astra", Description: "Previous generation model for complex coding and professional work.",
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 3, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1701,7 +1713,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-6-astra", DisplayName: "GPT-6-Astra", Description: "Previous generation model for complex coding and professional work.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 5, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 6, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1713,7 +1725,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-6.1-sol", DisplayName: "GPT-6.1-Sol", Description: "Previous generation model for coding and everyday work.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 4, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 5, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1725,7 +1737,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-6.1-terra", DisplayName: "GPT-6.1 Terra", Description: "Efficient model that excels at visual understanding and computer use.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 3, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 4, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1737,7 +1749,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-6-sol", DisplayName: "GPT-6-Sol", Description: "Legacy model for coding and everyday work.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 6, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 7, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1749,7 +1761,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-6-luna", DisplayName: "GPT-6-Luna", Description: "Fast and affordable model for easier tasks.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 7, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 8, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"},
 				ServiceTiers:             []string{"priority"},
@@ -1761,7 +1773,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-5.6-sol", DisplayName: "GPT-5.6-Sol", Description: "Legacy model for coding and everyday work.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 8, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 9, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "low",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1773,7 +1785,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-5.6-terra", DisplayName: "GPT-5.6-Terra", Description: "Legacy balanced model for agentic coding.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 9, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 10, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v2", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max", "ultra"},
 				ServiceTiers:             []string{"priority"},
@@ -1785,7 +1797,7 @@ func fallbackBundledModelsResponse() ModelsResponse {
 			},
 			{
 				Slug: "gpt-5.6-luna", DisplayName: "GPT-5.6-Luna", Description: "Legacy fast model for simpler tasks.",
-				Visibility: VisibilityList, SupportedInAPI: true, Priority: 10, BaseInstructions: BaseInstructions,
+				Visibility: VisibilityList, SupportedInAPI: true, Priority: 11, BaseInstructions: BaseInstructions,
 				ToolMode: ToolModeCodeModeOnly, MultiAgentVersion: "v1", DefaultReasoningLevel: "medium",
 				SupportedReasoningLevels: []string{"low", "medium", "high", "xhigh", "max"},
 				ServiceTiers:             []string{"priority"},
@@ -1909,20 +1921,22 @@ func AmazonBedrockModelCatalog() ModelsResponse {
 	bundled := BundledModelsResponse()
 	return normalizeBundledBedrockCatalog(ModelsResponse{
 		Models: []ModelInfo{
-			// Rust #62106: GPT-6.2 Sol leads the Bedrock Mantle catalog and is the
-			// default (priority 0); #49339 supplied GPT-6.1 Sol and #47347 the
-			// older GPT-6 Sol/Luna entries.
-			bedrockModel(bundled, "gpt-6.2-sol", AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol", 0),
-			bedrockModel(bundled, "gpt-6.2-astra", AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra", 1),
-			bedrockModel(bundled, "gpt-6.1-terra", AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra", 2),
-			bedrockModel(bundled, "gpt-6.1-sol", AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol", 3),
-			bedrockModel(bundled, "gpt-6-astra", AmazonBedrockGPT6AstraModelID, "GPT-6-Astra", 4),
-			bedrockModel(bundled, "gpt-6-sol", AmazonBedrockGPT6SolModelID, "GPT-6 Sol", 5),
-			bedrockModel(bundled, "gpt-6-luna", AmazonBedrockGPT6LunaModelID, "GPT-6 Luna", 6),
-			bedrockModel(bundled, "gpt-5.6-sol", AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol", 7),
-			bedrockModel(bundled, "gpt-5.6-terra", AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra", 8),
-			bedrockModel(bundled, "gpt-5.6-luna", AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna", 9),
-			gpt5BedrockModel(bundled, "gpt-5.5", AmazonBedrockGPT55ModelID, "GPT-5.5", 10),
+			// Rust #67276: GPT-6.3 Astra leads the Bedrock Mantle catalog and is
+			// the default (priority 0), demoting every earlier entry by one.
+			// #62106 supplied GPT-6.2 Sol/Astra, #49339 GPT-6.1 Sol and #47347
+			// the older GPT-6 Sol/Luna entries.
+			bedrockModel(bundled, "gpt-6.3-astra", AmazonBedrockGPT63AstraModelID, "GPT-6.3 Astra", 0),
+			bedrockModel(bundled, "gpt-6.2-sol", AmazonBedrockGPT62SolModelID, "GPT-6.2 Sol", 1),
+			bedrockModel(bundled, "gpt-6.2-astra", AmazonBedrockGPT62AstraModelID, "GPT-6.2 Astra", 2),
+			bedrockModel(bundled, "gpt-6.1-terra", AmazonBedrockGPT61TerraModelID, "GPT-6.1 Terra", 3),
+			bedrockModel(bundled, "gpt-6.1-sol", AmazonBedrockGPT61SolModelID, "GPT-6.1 Sol", 4),
+			bedrockModel(bundled, "gpt-6-astra", AmazonBedrockGPT6AstraModelID, "GPT-6-Astra", 5),
+			bedrockModel(bundled, "gpt-6-sol", AmazonBedrockGPT6SolModelID, "GPT-6 Sol", 6),
+			bedrockModel(bundled, "gpt-6-luna", AmazonBedrockGPT6LunaModelID, "GPT-6 Luna", 7),
+			bedrockModel(bundled, "gpt-5.6-sol", AmazonBedrockGPT56SolModelID, "GPT-5.6 Sol", 8),
+			bedrockModel(bundled, "gpt-5.6-terra", AmazonBedrockGPT56TerraModelID, "GPT-5.6 Terra", 9),
+			bedrockModel(bundled, "gpt-5.6-luna", AmazonBedrockGPT56LunaModelID, "GPT-5.6 Luna", 10),
+			gpt5BedrockModel(bundled, "gpt-5.5", AmazonBedrockGPT55ModelID, "GPT-5.5", 11),
 		},
 	}, bedrockEndpointMantle)
 }
@@ -2012,6 +2026,7 @@ const (
 // static_runtime_model_catalog: every Bedrock catalog entry except GPT-5.5 has
 // a Bedrock Runtime variant.
 var bedrockRuntimeBaseSlugs = map[string]bool{
+	AmazonBedrockGPT63AstraModelID: true,
 	AmazonBedrockGPT62SolModelID:   true,
 	AmazonBedrockGPT62AstraModelID: true,
 	AmazonBedrockGPT61SolModelID:   true,
@@ -2027,6 +2042,51 @@ var bedrockRuntimeBaseSlugs = map[string]bool{
 // bedrockUltrafastServiceTierID is the service tier Rust #50472 advertises for
 // the Bedrock GPT-6 Astra entry.
 const bedrockUltrafastServiceTierID = "ultrafast"
+
+// removePersistentReasoningEffort ports Rust's `remove_persistent_effort`
+// (#67276): Bedrock and Vertex lack the `disabled` reasoning effort Persistent
+// relies on, so the level is dropped along with a Persistent default.
+func removePersistentReasoningEffort(model *ModelInfo) {
+	if model == nil {
+		return
+	}
+	model.SupportedReasoningLevels = removeStringValue(model.SupportedReasoningLevels, persistentReasoningEffort)
+	if model.DefaultReasoningLevel == persistentReasoningEffort {
+		model.DefaultReasoningLevel = ""
+	}
+}
+
+// persistentReasoningEffort is the catalog effort value Rust's
+// ReasoningEffort::Persistent serializes to.
+const persistentReasoningEffort = "persistent"
+
+// bedrockGPT63AstraSlug reports whether slug names GPT-6.3 Astra, either by its
+// bundled name or by one of the Bedrock spellings a configured catalog can use
+// (Rust #67276 keeps all four in the audio-stripping match).
+func bedrockGPT63AstraSlug(slug string) bool {
+	switch slug {
+	case "gpt-6.3-astra",
+		AmazonBedrockGPT63AstraModelID,
+		bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT63AstraModelID,
+		bedrockRuntimeUSSlugPrefix + AmazonBedrockGPT63AstraModelID:
+		return true
+	}
+	return false
+}
+
+// removeStringValue returns values without every occurrence of target.
+func removeStringValue(values []string, target string) []string {
+	if len(values) == 0 {
+		return values
+	}
+	kept := make([]string, 0, len(values))
+	for _, value := range values {
+		if value != target {
+			kept = append(kept, value)
+		}
+	}
+	return kept
+}
 
 // bedrockEndpoint mirrors Rust BedrockEndpoint
 // (codex-rs/model-provider/src/amazon_bedrock/mod.rs, #38470): the Mantle
@@ -2080,6 +2140,12 @@ func normalizeBundledBedrockCatalog(catalog ModelsResponse, endpoint bedrockEndp
 func normalizeBedrockCatalog(catalog ModelsResponse) ModelsResponse {
 	for i := range catalog.Models {
 		model := &catalog.Models[i]
+		// Rust #67276: Bedrock has no `disabled` reasoning effort, so Persistent
+		// is not offered, and GPT-6.3 Astra launches with text and image only.
+		removePersistentReasoningEffort(model)
+		if bedrockGPT63AstraSlug(model.Slug) {
+			model.InputModalities = removeStringValue(model.InputModalities, "audio")
+		}
 		model.WebSearchToolType = "text"
 	}
 	return catalog

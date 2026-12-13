@@ -392,6 +392,49 @@ func TestAgentLoopMidTurnCompactionRollsOverLikeRust(t *testing.T) {
 	}
 }
 
+func TestAgentLoopMidTurnCompactionRequiresToolProgressBeforeRepeating(t *testing.T) {
+	agent := &toolPerStepLoopAgent{}
+	registry := tool.NewRegistry()
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("echo")}, func(context.Context, *tool.Invocation) (*tool.Output, error) {
+		return &tool.Output{Success: true, Body: "ok"}, nil
+	})); err != nil {
+		t.Fatalf("register echo: %v", err)
+	}
+	loop := NewAgentLoop(&AgentLoopOptions{
+		Agent:      agent,
+		Dispatcher: NewToolDispatcher(&ToolDispatcherOptions{Router: tool.NewRouter(registry)}),
+		MaxTurns:   3,
+	})
+	compactionCalls := 0
+	replacement := []any{map[string]any{
+		"type": "message", "role": "user",
+		"content": []map[string]any{{"type": "input_text", "text": "compacted context"}},
+	}}
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "run",
+		Model:  "gpt-test",
+		SamplingCompaction: func(*SamplingCompactionContext) (*SamplingCompactionResult, error) {
+			compactionCalls++
+			return &SamplingCompactionResult{Compacted: true, InputItems: replacement}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if compactionCalls != 1 {
+		t.Fatalf("compaction calls = %d, want 1 before post-compaction tool progress", compactionCalls)
+	}
+	if result.Compactions != 1 || len(result.ToolExecutions) != 1 {
+		t.Fatalf("result compactions/tools = %d/%d, want 1/1", result.Compactions, len(result.ToolExecutions))
+	}
+	if result.Response == nil || result.Response.Message != "done" {
+		t.Fatalf("final response = %#v, want done", result.Response)
+	}
+	if len(agent.requests) != 3 {
+		t.Fatalf("agent requests = %d, want compacted retry, tool follow-up, and final", len(agent.requests))
+	}
+}
+
 func TestAgentLoopMidTurnCompactionSkipsWhenNotNeeded(t *testing.T) {
 	agent := &fakeLoopAgent{}
 	executedToolCalls := NewExecutedToolCallRecorder()

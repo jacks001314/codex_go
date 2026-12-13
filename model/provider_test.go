@@ -270,15 +270,15 @@ func TestAmazonBedrockProviderCapabilitiesAndModels(t *testing.T) {
 // are preserved.
 func TestAmazonBedrockProviderModelsManagerUsesRuntimeCatalogLikeRust(t *testing.T) {
 	mantleManager := CreateRuntimeProvider(CreateAmazonBedrockProvider(nil), nil).ModelsManager(nil)
-	if got := mantleManager.GetDefaultModel("", true, RefreshOffline); got != AmazonBedrockGPT62SolModelID {
-		t.Fatalf("mantle default model = %q, want %q", got, AmazonBedrockGPT62SolModelID)
+	if got := mantleManager.GetDefaultModel("", true, RefreshOffline); got != AmazonBedrockGPT63AstraModelID {
+		t.Fatalf("mantle default model = %q, want %q", got, AmazonBedrockGPT63AstraModelID)
 	}
 	if got := mantleManager.GetDefaultModel(AmazonBedrockGPT56SolModelID, true, RefreshOffline); got != AmazonBedrockGPT56SolModelID {
 		t.Fatalf("mantle supported model = %q, want %q", got, AmazonBedrockGPT56SolModelID)
 	}
 
 	runtimeManager := CreateRuntimeProvider(CreateAmazonBedrockRuntimeProvider(nil), nil).ModelsManager(nil)
-	globalSol := bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT62SolModelID
+	globalSol := bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT63AstraModelID
 	if got := runtimeManager.GetDefaultModel("", true, RefreshOffline); got != globalSol {
 		t.Fatalf("runtime default model = %q, want %q", got, globalSol)
 	}
@@ -370,7 +370,7 @@ func TestAmazonBedrockGovCloudMantleCatalogLikeRust(t *testing.T) {
 	runtimeInfo := CreateAmazonBedrockRuntimeProvider(nil)
 	runtimeInfo.BaseURL = "https://bedrock-mantle.us-gov-west-1.api.aws/openai/v1"
 	runtimeManager := CreateRuntimeProvider(runtimeInfo, nil).ModelsManager(nil)
-	wantRuntime := bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT62SolModelID
+	wantRuntime := bedrockRuntimeGlobalSlugPrefix + AmazonBedrockGPT63AstraModelID
 	if got := runtimeManager.GetDefaultModel("", true, RefreshOffline); got != wantRuntime {
 		t.Fatalf("runtime default model = %q, want %q", got, wantRuntime)
 	}

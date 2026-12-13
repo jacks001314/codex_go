@@ -564,6 +564,12 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 	clientMetadata := transformClientMetadata(request.ClientMetadata, request.ClientMetadataTransform)
 	refreshClientMetadata := request.RefreshClientMetadata
 	stopHookActive := false
+	// A replacement compaction discards the pending tool calls that triggered it
+	// and asks the model to plan again from the compacted history. If that fresh
+	// request is still above the proactive token limit, compacting it again before
+	// dispatching any tool makes no progress and can loop forever. Require one
+	// successful post-compaction tool batch before another replacement compaction.
+	postCompactionToolProgressRequired := false
 	// Rust records the legacy notify messages from the turn's first prompt, so a
 	// Stop hook's continuation never rewrites them.
 	var firstPromptInput []any
@@ -1198,7 +1204,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			endSamplingRequestSpan()
 			continue
 		}
-		if len(toolItems) > 0 && request.SamplingCompaction != nil && workBudgetAllowsNewWork(request) {
+		if len(toolItems) > 0 && request.SamplingCompaction != nil && workBudgetAllowsNewWork(request) && !postCompactionToolProgressRequired {
 			// Rust #49262/#59245: the automatic compaction runs in its own
 			// `codex.compaction` phase span and timing segment.
 			compactionSpan := startTurnPhaseSpan(ctx, request, samplingSpan, CompactionPhaseSpanName, TurnPhaseCompaction, request.ThreadID, request.TurnID)
@@ -1231,6 +1237,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 					result.Responses = nil
 					result.ToolExecutions = nil
 					previousResponseID = compacted.PreviousResponseID
+					postCompactionToolProgressRequired = true
 				}
 				result.Compactions++
 				if request.SamplingInterrupt.Requested() {
@@ -1334,6 +1341,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			return result, err
 		}
 		result.ToolExecutions = append(result.ToolExecutions, executions...)
+		postCompactionToolProgressRequired = false
 		for i := range executions {
 			if executions[i].Response != nil {
 				result.InputItems = append(result.InputItems, executions[i].Response)
