@@ -2866,7 +2866,7 @@ func TestModelDoesNotMarkUpdatePlanFailedOnTurnFailure(t *testing.T) {
 	}
 }
 
-func TestModelFailsRunningToolCellsAndClearsUnconfirmedThread(t *testing.T) {
+func TestModelFailsRunningToolCellsAndKeepsUnconfirmedThread(t *testing.T) {
 	state := codextui.NewState(nil)
 	model := NewModel(state, Options{Width: 80, Height: 24})
 
@@ -2876,8 +2876,11 @@ func TestModelFailsRunningToolCellsAndClearsUnconfirmedThread(t *testing.T) {
 	model.Update(ThreadEventMsg{Event: protocol.ToolCallInputDelta("fc-1", "call-1", `{"cmd":"pwd"}`)})
 	model.Update(ThreadEventMsg{Event: protocol.TurnFailed("network boom")})
 
-	if state.ThreadID != "" {
-		t.Fatalf("ThreadID after failed first turn = %q, want cleared", state.ThreadID)
+	// Rust ChatWidget::on_error keeps the chat's thread for every turn failure,
+	// so a failed first turn stays in its conversation instead of silently
+	// starting a new one on the next submit.
+	if state.ThreadID != "thread-new" {
+		t.Fatalf("ThreadID after failed first turn = %q, want thread-new", state.ThreadID)
 	}
 	if state.Status != "error" {
 		t.Fatalf("Status = %q, want error", state.Status)

@@ -10159,6 +10159,12 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		m.captureTurnElapsed()
 		m.setStatus("idle")
 		m.turnTips.observeTurnCompleted(firstNonEmpty(event.ThreadID, m.State.ThreadID), strings.TrimSpace(event.TurnID), true, m.turnFinalAnswerSeen)
+		// Rust ChatWidget::on_task_complete -> finalize_turn ->
+		// maybe_send_next_queued_input releases locally queued prompts when a
+		// turn ends. The in-process TurnCompletedMsg path batches the same call;
+		// without it an app-server client parks every prompt queued during a
+		// turn until the user touches the composer again.
+		cmd = bubbletea.Batch(cmd, m.submitNextQueued())
 	case "turn.failed", "error":
 		if event.Type == "turn.failed" {
 			m.Transcript.finishAssistantStream()

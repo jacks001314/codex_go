@@ -157,7 +157,14 @@ func (t *ThreadView) markThreadCompleted(threadID string) {
 	t.completedThreadIDs[threadID] = true
 }
 
-// clearCurrentThreadAfterFailure cleans up thread tracking after a fatal error.
+// clearCurrentThreadAfterFailure drops the bound thread only when the app
+// server no longer has it. Rust's ChatWidget::on_error
+// (tui/src/chatwidget/turn_runtime.rs) finalizes the turn, adds the error cell
+// and keeps the chat's thread id, so the next submission continues the same
+// conversation; only the `thread not found:` reply of a resume or a removed
+// thread ends the binding (tui/src/app/side.rs). Dropping the thread for an
+// ordinary terminal failure - a provider 5xx, a stream reset, an interrupted
+// first turn - silently starts a new session and loses the conversation.
 func (t *ThreadView) clearCurrentThreadAfterFailure(state *codextui.State, message string) {
 	if t == nil || state == nil {
 		return
@@ -167,11 +174,12 @@ func (t *ThreadView) clearCurrentThreadAfterFailure(state *codextui.State, messa
 		return
 	}
 	lower := strings.ToLower(strings.TrimSpace(message))
-	if strings.Contains(lower, "thread not found") || (t.startedThreadIDs[threadID] && !t.completedThreadIDs[threadID]) {
-		state.SetThreadID("")
-		delete(t.startedThreadIDs, threadID)
-		delete(t.completedThreadIDs, threadID)
+	if !strings.Contains(lower, "thread not found") {
+		return
 	}
+	state.SetThreadID("")
+	delete(t.startedThreadIDs, threadID)
+	delete(t.completedThreadIDs, threadID)
 }
 
 // addHistoryCell appends a history cell and updates the State messages.
