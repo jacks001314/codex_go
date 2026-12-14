@@ -8,8 +8,8 @@ import (
 )
 
 // Rust agents.next_group / previous_group default to shift+down|shift+j and
-// shift+up|shift+k and jump to the first task of an adjacent group
-// (keymap.rs:2206, agents_overview_view.rs:726).
+// shift+up|shift+k and jump to the first task of an adjacent group, stopping at
+// the list ends when no further group exists (#67996, keymap.rs:2206).
 func TestModelAgentsSectionKeysLikeRust(t *testing.T) {
 	model := NewModel(nil, Options{
 		Width:  120,
@@ -33,12 +33,24 @@ func TestModelAgentsSectionKeysLikeRust(t *testing.T) {
 		t.Fatalf("shift+down selected %q, want the next group's first task", got)
 	}
 	model.Update(keymsg.KeyMsg{Type: keymsg.KeyShiftDown})
+	if got := model.agentsOverview.SelectedThreadID(); got != "b2" {
+		t.Fatalf("shift+down past the last group selected %q, want the last row", got)
+	}
+	model.Update(keymsg.KeyMsg{Type: keymsg.KeyShiftDown})
+	if got := model.agentsOverview.SelectedThreadID(); got != "b2" {
+		t.Fatalf("shift+down at the end selected %q, want the last row", got)
+	}
+	model.Update(keymsg.KeyMsg{Type: keymsg.KeyShiftUp})
 	if got := model.agentsOverview.SelectedThreadID(); got != "b1" {
-		t.Fatalf("shift+down at the end selected %q, want to clamp", got)
+		t.Fatalf("shift+up selected %q, want this group's heading", got)
 	}
 	model.Update(keymsg.KeyMsg{Type: keymsg.KeyShiftUp})
 	if got := model.agentsOverview.SelectedThreadID(); got != "a1" {
 		t.Fatalf("shift+up selected %q, want the previous group's first task", got)
+	}
+	model.Update(keymsg.KeyMsg{Type: keymsg.KeyShiftUp})
+	if got := model.agentsOverview.SelectedThreadID(); got != "a1" {
+		t.Fatalf("shift+up at the top selected %q, want the first row", got)
 	}
 
 	// The letter bindings resolve from the uppercase rune, like Rust's

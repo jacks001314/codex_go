@@ -141,45 +141,50 @@ func (v *View) SelectableIndices() []int {
 }
 
 // SelectSection moves the selection to the first task of the next or previous
-// rendered group, clamping at either end like Rust
-// agent_center::navigation::select_section. The "Show more" row counts as the
-// position after the last group, so moving up from it lands on that group.
+// rendered group (Rust #67996 agent_center::navigation::select_section). A
+// group heading that points at the selected row is skipped, and either end of
+// the selectable list becomes the target when no further group exists, so
+// repeated presses settle on the first or last row instead of stopping inside
+// the current group.
 func (v *View) SelectSection(forward bool) {
 	if v == nil || v.renameTargetIndex() >= 0 {
 		return
 	}
 	indices := v.SelectableIndices()
-	grouping := v.State.Grouping
-	sections := make([]int, 0, len(indices))
-	current := -1
-	previous := -1
-	for _, index := range indices {
-		if index == ShowMoreIndex {
-			if v.Selected == ShowMoreIndex {
-				current = len(sections)
-			}
-			continue
-		}
-		if previous < 0 || !v.sameGroup(grouping, previous, index) {
-			sections = append(sections, index)
-		}
+	position := -1
+	for i, index := range indices {
 		if index == v.Selected {
-			current = len(sections) - 1
-		}
-		previous = index
-	}
-	target := -1
-	if current >= 0 {
-		if forward {
-			target = current + 1
-		} else {
-			target = current - 1
+			position = i
+			break
 		}
 	}
-	if target < 0 || target >= len(sections) {
+	if position < 0 {
 		return
 	}
-	v.Selected = sections[target]
+	groupStart := func(i int) bool {
+		index := indices[i]
+		if index == ShowMoreIndex || index == v.Selected {
+			return false
+		}
+		return i == 0 || !v.sameGroup(v.State.Grouping, indices[i-1], index)
+	}
+	if forward {
+		for i := position + 1; i < len(indices); i++ {
+			if groupStart(i) {
+				v.Selected = indices[i]
+				return
+			}
+		}
+		v.Selected = indices[len(indices)-1]
+		return
+	}
+	for i := position - 1; i >= 0; i-- {
+		if groupStart(i) {
+			v.Selected = indices[i]
+			return
+		}
+	}
+	v.Selected = indices[0]
 }
 
 // NextBatch publishes up to one more page of retained tasks and reports how
