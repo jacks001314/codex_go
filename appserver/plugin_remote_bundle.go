@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"codex_go/plugin"
 )
@@ -47,9 +48,14 @@ func ensureRemoteInstalledPluginCache(ctx context.Context, client interface {
 func ensureRemoteInstalledPluginCacheWithKeys(ctx context.Context, client interface {
 	Do(*http.Request) (*http.Response, error)
 }, codexHome string, marketplaceName string, candidate remoteInstalledPlugin, signing remotePluginArchiveSigningContext, signingKeys *plugin.SigningKeyCache) (string, error) {
+	unlock := lockRemotePluginCache(codexHome)
+	defer unlock()
 	name := strings.TrimSpace(candidate.Name)
 	pluginBase := filepath.Join(codexHome, "plugins", "cache", marketplaceName, name)
 	activeRoot := activeRemotePluginRoot(pluginBase)
+	if len(strings.TrimSpace(candidate.ID)) > plugin.MaxRemotePluginIDBytes {
+		return activeRoot, fmt.Errorf("remote plugin ID exceeds its byte limit")
+	}
 	version := ""
 	if candidate.Release.Version != nil {
 		version = strings.TrimSpace(*candidate.Release.Version)
@@ -631,6 +637,9 @@ func writeRemotePluginInstallMetadata(pluginBase string, remotePluginID string) 
 	if remotePluginID == "" {
 		return fmt.Errorf("remote plugin id must not be blank")
 	}
+	if len(remotePluginID) > plugin.MaxRemotePluginIDBytes {
+		return fmt.Errorf("remote plugin ID exceeds its byte limit")
+	}
 	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
 		return err
 	}
@@ -659,25 +668,37 @@ func writeRemotePluginInstallMetadata(pluginBase string, remotePluginID string) 
 // readRemotePluginInstallMetadata returns the cached remote identity. An empty
 // string with a nil error means the cache predates install receipts.
 func readRemotePluginInstallMetadata(pluginBase string) (string, error) {
-	data, err := os.ReadFile(filepath.Join(pluginBase, remotePluginInstallMetadataFilename))
-	if os.IsNotExist(err) {
-		return "", nil
-	}
+	remotePluginID, found, err := plugin.ReadRemotePluginIDFile(filepath.Join(pluginBase, remotePluginInstallMetadataFilename))
 	if err != nil {
 		return "", err
 	}
-	var metadata struct {
-		SchemaVersion  int    `json:"schema_version"`
-		RemotePluginID string `json:"remote_plugin_id"`
+	if !found {
+		return "", nil
 	}
-	if err := json.Unmarshal(data, &metadata); err != nil {
-		return "", err
-	}
-	if metadata.SchemaVersion != 1 {
-		return "", fmt.Errorf("unsupported remote plugin install metadata schema version: %d", metadata.SchemaVersion)
-	}
-	return strings.TrimSpace(metadata.RemotePluginID), nil
+	return remotePluginID, nil
 }
+
+// lockRemotePluginCache serializes remote plugin cache writes per codex home
+// (Rust #68024). Go performs the blocking download and extraction inline, so
+// holding the lock for the whole pass keeps a second writer from changing the
+// same cache while the first is still running.
+func lockRemotePluginCache(codexHome string) func() {
+	key := filepath.Clean(codexHome)
+	remotePluginCacheGate.Lock()
+	writer := remotePluginCacheGate.writers[key]
+	if writer == nil {
+		writer = &sync.Mutex{}
+		remotePluginCacheGate.writers[key] = writer
+	}
+	remotePluginCacheGate.Unlock()
+	writer.Lock()
+	return writer.Unlock
+}
+
+var remotePluginCacheGate = struct {
+	sync.Mutex
+	writers map[string]*sync.Mutex
+}{writers: map[string]*sync.Mutex{}}
 
 func removeStaleRemoteInstalledPluginCaches(codexHome string, installed map[string]map[string]struct{}) error {
 	for _, marketplaceName := range []string{

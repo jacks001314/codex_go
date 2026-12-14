@@ -3,6 +3,7 @@ package plugin
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -261,24 +262,16 @@ func (s *PluginStore) RemotePluginID(pluginID *PluginId) (string, error) {
 		return "", pluginStoreInvalidError(fmt.Sprintf("plugin %q is not installed", pluginID.Key()))
 	}
 	path := s.remotePluginInstallMetadataPath(pluginID)
-	data, err := os.ReadFile(path)
-	if os.IsNotExist(err) {
-		return "", nil
-	}
+	remoteID, found, err := ReadRemotePluginIDFile(path)
 	if err != nil {
+		var invalid *RemotePluginMetadataInvalidError
+		if errors.As(err, &invalid) {
+			return "", pluginStoreInvalidError(err.Error())
+		}
 		return "", pluginStoreIOError("failed to read remote plugin install metadata", err)
 	}
-	var metadata remotePluginInstallMetadata
-	if err := json.Unmarshal(data, &metadata); err != nil {
-		return "", pluginStoreInvalidError(fmt.Sprintf("failed to parse remote plugin install metadata: %v", err))
-	}
-	if metadata.SchemaVersion != RemotePluginInstallMetadataSchemaVersion {
-		return "", pluginStoreInvalidError(fmt.Sprintf(
-			"unsupported remote plugin install metadata schema version: %d", metadata.SchemaVersion))
-	}
-	remoteID := strings.TrimSpace(metadata.RemotePluginID)
-	if remoteID == "" {
-		return "", pluginStoreInvalidError("invalid remote plugin install metadata: remote plugin id must not be blank")
+	if !found {
+		return "", nil
 	}
 	return remoteID, nil
 }
@@ -292,6 +285,9 @@ func (s *PluginStore) WriteRemotePluginID(pluginID *PluginId, remotePluginID str
 	remotePluginID = strings.TrimSpace(remotePluginID)
 	if remotePluginID == "" {
 		return pluginStoreInvalidError("invalid remote plugin install metadata: remote plugin id must not be blank")
+	}
+	if len(remotePluginID) > MaxRemotePluginIDBytes {
+		return pluginStoreInvalidError("remote plugin ID exceeds its byte limit")
 	}
 	path := s.remotePluginInstallMetadataPath(pluginID)
 	parent := filepath.Dir(path)
