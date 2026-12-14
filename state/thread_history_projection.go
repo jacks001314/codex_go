@@ -611,14 +611,28 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
     item_json = excluded.item_json`, threadID, item.TurnID, item.ItemID, ordinal, ordinal, *item.StartedAtMS, nullableInt64(item.StartedAtMS), nullableInt64(item.CompletedAtMS), item.ItemType, string(item.ItemJSON)); err != nil {
 			return fmt.Errorf("project thread item: %w", err)
 		}
-		switch item.ItemType {
-		case "userMessage":
-			_, err := conn.ExecContext(ctx, `
+		// Rust #67995: a delegated or scheduled turn opens with the tool output
+		// that delivered its prompt, and only a leading compaction may precede it.
+		if isPrompt, isUserMessage := threadHistoryPromptItem(item.ItemType, item.ItemJSON); isPrompt {
+			query := `
 UPDATE thread_turns SET first_user_item_id = COALESCE(first_user_item_id, ?)
-WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`, item.ItemID, threadID, item.TurnID)
-			if err != nil {
+WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`
+			args := []any{item.ItemID, threadID, item.TurnID}
+			if !isUserMessage {
+				query += `
+  AND NOT EXISTS (
+    SELECT 1 FROM thread_items
+    WHERE thread_id = ? AND turn_id = ? AND rollout_ordinal < ?
+      AND NOT (item_type IN ('contextCompaction', 'context_compaction')
+               OR (item_type = '' AND json_extract(item_json, '$.type') IN ('contextCompaction', 'context_compaction')))
+  )`
+				args = append(args, threadID, item.TurnID, ordinal)
+			}
+			if _, err := conn.ExecContext(ctx, query, args...); err != nil {
 				return fmt.Errorf("update first user item: %w", err)
 			}
+		}
+		switch item.ItemType {
 		case "agentMessage":
 			var value map[string]any
 			_ = json.Unmarshal(item.ItemJSON, &value)

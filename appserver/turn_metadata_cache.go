@@ -88,10 +88,12 @@ type turnMetadataActiveTurn struct {
 	id string
 	// start is the ordinal of the turn's in-progress change, and nextByte is
 	// the rollout byte its last staged batch ended at.
-	start     int64
-	nextByte  uint64
-	count     int64
-	sawPrompt bool
+	start    int64
+	nextByte uint64
+	count    int64
+	// promptID is the item the history writer treats as the turn's opening prompt.
+	// Completion must confirm that exact ID before publishing (Rust #67995).
+	promptID *string
 }
 
 // turnMetadataItem is one projected item waiting to be extracted.
@@ -375,7 +377,7 @@ func (c *TurnMetadataCache) apply(runtime *state.StateRuntime, active map[string
 			if turn.Status != string(TurnStatusCompleted) {
 				continue
 			}
-			end, finalAgentOrdinal, found, err := runtime.CompletedTurnMetadata(ctx, change.Rollout, done.id, done.start, int64(at.Ordinal), done.count)
+			end, finalAgentOrdinal, found, err := runtime.CompletedTurnMetadata(ctx, change.Rollout, done.id, done.start, int64(at.Ordinal), done.count, done.promptID)
 			if err != nil || !found {
 				continue
 			}
@@ -386,9 +388,15 @@ func (c *TurnMetadataCache) apply(runtime *state.StateRuntime, active map[string
 				continue
 			}
 			current.count++
-			prompt := item.ItemType == turnMetadataItemUserMessage
-			inSummary := prompt && !current.sawPrompt
-			current.sawPrompt = current.sawPrompt || prompt
+			// Only the history writer knows whether a first tool output delivered a prompt,
+			// so the first item is a candidate either way and completion confirms the ID.
+			inSummary := current.promptID == nil &&
+				(item.ItemType == turnMetadataItemUserMessage ||
+					(current.count == 1 && turnMetadataItemIsFunctionCallOutput(item.ItemJSON)))
+			if inSummary {
+				itemID := item.ItemID
+				current.promptID = &itemID
+			}
 			items = append(items, turnMetadataItem{
 				ordinal:   at.Ordinal,
 				itemID:    item.ItemID,
@@ -418,6 +426,11 @@ func extractTurnMetadataItems(items []turnMetadataItem) []turnMetadataContributi
 	}
 	out := make([]turnMetadataContribution, 0, len(items))
 	for _, item := range items {
+		if item.inSummary && turnMetadataItemIsFunctionCallOutput(item.payload) {
+			// Rust #67995: an output that delivered the prompt is not a tool receipt,
+			// so it contributes no facts of its own.
+			continue
+		}
 		itemID := item.itemID
 		if embedded := turnMetadataItemID(item.payload); embedded != "" {
 			itemID = embedded
@@ -433,6 +446,18 @@ func extractTurnMetadataItems(items []turnMetadataItem) []turnMetadataContributi
 		out = append(out, turnMetadataContribution{ordinal: item.ordinal, itemID: itemID, records: records})
 	}
 	return out
+}
+
+// turnMetadataItemIsFunctionCallOutput reports whether a projected payload is a
+// standalone function-call output.
+func turnMetadataItemIsFunctionCallOutput(payload []byte) bool {
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(payload, &probe) != nil {
+		return false
+	}
+	return probe.Type == "functionCallOutput" || probe.Type == "function_call_output"
 }
 
 // turnMetadataItemID reads the canonical item's own id.

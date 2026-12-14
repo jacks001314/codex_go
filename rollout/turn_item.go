@@ -237,6 +237,10 @@ func PublicThreadItemJSONFromCore(raw json.RawMessage) (json.RawMessage, string,
 	case "McpToolCall":
 		populatePublicMCP(out, core)
 	case "ContextCompaction":
+	case "FunctionCallOutput":
+		out["name"] = anyString(core, "name")
+		out["namespace"] = nullableAny(core, "namespace")
+		out["output"] = firstAny(core, "output")
 	default:
 		return nil, "", "", fmt.Errorf("unsupported core turn item type %q", kind)
 	}
@@ -273,6 +277,8 @@ func existingPublicType(kind string) string {
 		return "sleep"
 	case "imagegeneration":
 		return "imageGeneration"
+	case "functioncalloutput":
+		return "functionCallOutput"
 	case "enteredreviewmode":
 		return "enteredReviewMode"
 	case "exitedreviewmode":
@@ -389,6 +395,8 @@ func publicTypeForCore(core map[string]any) string {
 		return "mcpToolCall"
 	case "ContextCompaction":
 		return "contextCompaction"
+	case "FunctionCallOutput":
+		return "functionCallOutput"
 	case "Extension":
 		switch anyString(core, "kind") {
 		case "clock.sleep":

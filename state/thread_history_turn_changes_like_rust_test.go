@@ -2,6 +2,7 @@ package state
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"strconv"
@@ -80,7 +81,20 @@ func TestCommittedProjectionDeliversOneOrderedBatchLikeRust(t *testing.T) {
 	}
 
 	// The completion boundaries the cache publishes come from this same batch.
-	end, finalAgentOrdinal, found, err := runtime.CompletedTurnMetadata(ctx, "thread-batch", "turn", 1, 43, 41)
+	historyDB, err := runtime.ThreadHistoryDB(ctx)
+	if err != nil {
+		t.Fatalf("ThreadHistoryDB() error = %v", err)
+	}
+	var storedPrompt sql.NullString
+	if err := historyDB.QueryRow(`SELECT first_user_item_id FROM thread_turns WHERE thread_id = ? AND turn_id = ?`, "thread-batch", "turn").Scan(&storedPrompt); err != nil {
+		t.Fatalf("read first_user_item_id: %v", err)
+	}
+	var promptID *string
+	if storedPrompt.Valid {
+		value := storedPrompt.String
+		promptID = &value
+	}
+	end, finalAgentOrdinal, found, err := runtime.CompletedTurnMetadata(ctx, "thread-batch", "turn", 1, 43, 41, promptID)
 	if err != nil {
 		t.Fatalf("CompletedTurnMetadata() error = %v", err)
 	}
@@ -90,8 +104,14 @@ func TestCommittedProjectionDeliversOneOrderedBatchLikeRust(t *testing.T) {
 	if finalAgentOrdinal == nil || *finalAgentOrdinal != 42 {
 		t.Fatalf("CompletedTurnMetadata() final agent ordinal = %v, want 42", finalAgentOrdinal)
 	}
+	// Rust #67995: the published completion must confirm the opening prompt the
+	// history writer stored, so a different prompt ID never publishes.
+	wrongPrompt := "not-the-prompt"
+	if _, _, found, err := runtime.CompletedTurnMetadata(ctx, "thread-batch", "turn", 1, 43, 41, &wrongPrompt); err != nil || found {
+		t.Fatalf("CompletedTurnMetadata() with a different prompt = (found=%t, err=%v), want not found", found, err)
+	}
 	// A count that does not match indexed history never publishes.
-	if _, _, found, err := runtime.CompletedTurnMetadata(ctx, "thread-batch", "turn", 1, 43, 40); err != nil || found {
+	if _, _, found, err := runtime.CompletedTurnMetadata(ctx, "thread-batch", "turn", 1, 43, 40, promptID); err != nil || found {
 		t.Fatalf("CompletedTurnMetadata() with a short count = (found=%t, err=%v), want not found", found, err)
 	}
 }

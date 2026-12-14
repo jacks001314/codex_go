@@ -1090,21 +1090,25 @@ type MisalignmentSteer struct {
 }
 
 type ThreadItem struct {
-	ID         string              `json:"id"`
-	Type       string              `json:"type"`
-	Role       string              `json:"role,omitempty"`
-	Text       string              `json:"text,omitempty"`
-	Name       string              `json:"name,omitempty"`
-	Namespace  string              `json:"namespace,omitempty"`
-	CallID     string              `json:"callId,omitempty"`
-	Status     string              `json:"status,omitempty"`
-	TurnID     string              `json:"turnId,omitempty"`
-	CreatedAt  int64               `json:"createdAt"`
-	Delivery   string              `json:"delivery,omitempty"`
-	Content    []ThreadItemContent `json:"content,omitempty"`
-	Data       map[string]any      `json:"data,omitempty"`
-	Raw        json.RawMessage     `json:"raw,omitempty"`
-	ResponseID string              `json:"responseId,omitempty"`
+	ID        string              `json:"id"`
+	Type      string              `json:"type"`
+	Role      string              `json:"role,omitempty"`
+	Text      string              `json:"text,omitempty"`
+	Name      string              `json:"name,omitempty"`
+	Namespace string              `json:"namespace,omitempty"`
+	CallID    string              `json:"callId,omitempty"`
+	Status    string              `json:"status,omitempty"`
+	TurnID    string              `json:"turnId,omitempty"`
+	CreatedAt int64               `json:"createdAt"`
+	Delivery  string              `json:"delivery,omitempty"`
+	Content   []ThreadItemContent `json:"content,omitempty"`
+	Data      map[string]any      `json:"data,omitempty"`
+	// Output carries the text body of a standalone functionCallOutput item (Rust
+	// #41002 FunctionCallOutput.output). It stays raw because the wire form may
+	// also be a content list.
+	Output     json.RawMessage `json:"output,omitempty"`
+	Raw        json.RawMessage `json:"raw,omitempty"`
+	ResponseID string          `json:"responseId,omitempty"`
 	// Moderation carries the final-answer moderation result the model stream
 	// reported for this item (Rust #59842). It is only set on the completed
 	// answer item of a turn, and only for agent messages, so item/completed
@@ -1150,6 +1154,7 @@ func (i *ThreadItem) UnmarshalJSON(data []byte) error {
 		Delivery      string          `json:"delivery,omitempty"`
 		Content       json.RawMessage `json:"content,omitempty"`
 		Data          map[string]any  `json:"data,omitempty"`
+		Output        json.RawMessage `json:"output,omitempty"`
 		Raw           json.RawMessage `json:"raw,omitempty"`
 		ResponseID    string          `json:"responseId,omitempty"`
 		Moderation    json.RawMessage `json:"moderation,omitempty"`
@@ -1172,6 +1177,7 @@ func (i *ThreadItem) UnmarshalJSON(data []byte) error {
 		CreatedAt:     wire.CreatedAt,
 		Delivery:      wire.Delivery,
 		Data:          wire.Data,
+		Output:        append(json.RawMessage(nil), wire.Output...),
 		Raw:           append(json.RawMessage(nil), wire.Raw...),
 		ResponseID:    wire.ResponseID,
 		StartedAtMS:   cloneInt64(wire.StartedAtMS),
@@ -5202,11 +5208,25 @@ func summarizeTurnItems(items []ThreadItem, status TurnStatus) []ThreadItem {
 	if len(items) == 0 {
 		return []ThreadItem{}
 	}
+	// Rust #67995: a delegated or scheduled turn opens with the tool output that
+	// delivered its prompt, and only a leading context compaction may precede it.
+	// Otherwise the first user message stays the opening item.
 	var firstUser *ThreadItem
 	for i := range items {
-		if threadItemIsUserMessage(items[i]) {
+		if threadItemIsContextCompaction(items[i]) {
+			continue
+		}
+		if threadItemIsDeliveredPrompt(items[i]) {
 			firstUser = &items[i]
-			break
+		}
+		break
+	}
+	if firstUser == nil {
+		for i := range items {
+			if threadItemIsUserMessage(items[i]) {
+				firstUser = &items[i]
+				break
+			}
 		}
 	}
 	var finalAgent *ThreadItem
@@ -5236,6 +5256,22 @@ func summarizeTurnItems(items []ThreadItem, status TurnStatus) []ThreadItem {
 	}
 }
 
+// threadItemIsContextCompaction reports whether the item is a context compaction
+// marker, the only item a delivered prompt may follow (Rust #67995).
+func threadItemIsContextCompaction(item ThreadItem) bool {
+	return normalizeThreadItemType(item.Type) == "contextCompaction"
+}
+
+// threadItemIsDeliveredPrompt reports whether a standalone function-call output
+// delivered the turn's prompt instead of returning a tool receipt.
+func threadItemIsDeliveredPrompt(item ThreadItem) bool {
+	switch normalizeThreadItemType(item.Type) {
+	case "functionCallOutput", "function_call_output":
+	default:
+		return false
+	}
+	return rollout.IsDeliveredPrompt(threadItemNamespace(&item), threadItemName(&item), threadItemOutputText(&item))
+}
 func threadItemMessagePhase(item ThreadItem) string {
 	value := threadItemAnyFromData(item.Data, "phase", "messagePhase")
 	phase, _ := value.(string)
@@ -5683,6 +5719,14 @@ func threadItemOutputText(item *ThreadItem) string {
 	}
 	if output := threadItemStringFromData(item.Data, "output"); strings.TrimSpace(output) != "" {
 		return output
+	}
+	// Stored thread items keep the standalone output body on the item itself,
+	// because its wire form is either text or a content list.
+	if len(item.Output) > 0 {
+		var text string
+		if json.Unmarshal(item.Output, &text) == nil && strings.TrimSpace(text) != "" {
+			return text
+		}
 	}
 	return strings.TrimSpace(item.Text)
 }

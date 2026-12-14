@@ -151,7 +151,7 @@ var ErrCompletedTurnMetadataUnavailable = errors.New("thread history database is
 // (fewer stored rows than observed completions) without reading item bodies.
 // The returned rollout-end ordinal and final agent item ordinal are only
 // meaningful when found is true.
-func (r *StateRuntime) CompletedTurnMetadata(ctx context.Context, rollout string, turnID string, start int64, end int64, count int64) (int64, *int64, bool, error) {
+func (r *StateRuntime) CompletedTurnMetadata(ctx context.Context, rollout string, turnID string, start int64, end int64, count int64, promptID *string) (int64, *int64, bool, error) {
 	if r == nil {
 		return 0, nil, false, errors.New("state runtime is nil")
 	}
@@ -172,9 +172,10 @@ LEFT JOIN thread_items f
       AND f.item_id = t.final_agent_item_id AND f.item_type = 'agentMessage'
 WHERE t.thread_id = ? AND t.turn_id = ? AND t.status = 'completed'
   AND t.rollout_ordinal = ? AND t.rollout_end_ordinal = ?
+  AND t.first_user_item_id IS ?
   AND NOT EXISTS (SELECT 1 FROM thread_items WHERE thread_id = t.thread_id AND turn_id = t.turn_id AND rollout_ordinal < ?)
   AND (SELECT count(*) FROM thread_items WHERE thread_id = t.thread_id AND turn_id = t.turn_id AND rollout_ordinal < ?) = ?`,
-		rollout, turnID, start, end, start, end, count).Scan(&rolloutEnd, &finalAgentOrdinal)
+		rollout, turnID, start, end, promptID, start, end, count).Scan(&rolloutEnd, &finalAgentOrdinal)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil, false, nil
 	}
