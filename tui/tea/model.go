@@ -579,6 +579,10 @@ type SettingsWriteResult struct {
 	// `tui.agents_overview_grouping` value (Rust #50786). Empty keeps the current
 	// Command Center grouping.
 	AgentsOverviewGrouping string
+	// CloseCommandCenterOnChatSwitch carries the configured
+	// `tui.close_command_center_on_chat_switch` value (Rust #67936). Nil keeps
+	// the current preference.
+	CloseCommandCenterOnChatSwitch *bool
 	// QuickDials carries the configured `tui.presets` entries (Rust #54379),
 	// keyed by a single digit from 0 to 9. Nil keeps the current set; an empty
 	// non-nil map clears it.
@@ -1452,6 +1456,11 @@ type Options struct {
 	SessionPickerItems      []codextui.SessionSummary
 	SessionPickerCWD        string
 	SessionPickerView       string
+	// CloseCommandCenterOnChatSwitch seeds the /config
+	// `tui.close_command_center_on_chat_switch` toggle (Rust #67936): the
+	// Command Center sidebar closes once a chat picked in /agents is on screen.
+	// Nil defaults to disabled.
+	CloseCommandCenterOnChatSwitch *bool
 	// OnListSessionPickerItems lists sessions from the connected backend when
 	// the picker opens, so in-app resumes see sessions created after startup
 	// (Rust #58280). scope mirrors ThreadListCwdFilter plus
@@ -2290,6 +2299,13 @@ type Model struct {
 	// agentsOverviewOpening is the task whose resume request is in flight while
 	// the command center keeps its frame visible (Rust #63146).
 	agentsOverviewOpening string
+	// agentsOverviewDockGeneration identifies the current Command Center dock
+	// (Rust #67936 workspace dock_id). A selection snapshots it so a sidebar the
+	// user reopened in the meantime is not closed by that selection.
+	agentsOverviewDockGeneration uint64
+	// agentsOverviewPendingDockSelection carries the auto-close snapshot for the
+	// resume request in flight.
+	agentsOverviewPendingDockSelection *agentsOverviewDockedSelection
 	// agentsOverviewSelectedSearchThread is the history search result whose
 	// open is in flight, so the query survives until it opens (Rust #66360
 	// selected_search_thread).
@@ -2605,6 +2621,11 @@ type Model struct {
 	// (Rust #60554): the full-screen transcript summarizes tool calls and
 	// collapses completed turns. The config default is disabled.
 	collapseTurnDetails bool
+	// closeCommandCenterOnChatSwitch is the live
+	// `tui.close_command_center_on_chat_switch` preference (Rust #67936): the
+	// Command Center sidebar closes once a chat picked in /agents is on screen.
+	// The config default is disabled.
+	closeCommandCenterOnChatSwitch bool
 	// tuiModeWrite holds the pending `/tui` save value so a failed write never
 	// changes the stored preference.
 	tuiModeWrite *bool
@@ -4369,6 +4390,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 	model.showServerVersionNotice = options.ShowServerVersionNotice == nil || *options.ShowServerVersionNotice
 	model.fullscreenTranscript = options.FullscreenTranscript == nil || *options.FullscreenTranscript
 	model.collapseTurnDetails = options.CollapseTurnDetails != nil && *options.CollapseTurnDetails
+	model.closeCommandCenterOnChatSwitch = options.CloseCommandCenterOnChatSwitch != nil && *options.CloseCommandCenterOnChatSwitch
 	model.statusTimer = codextui.NewStatusTimer(model.currentTime())
 	model.sessionHeaderEnabled = options.ShowSessionHeader
 	model.sessionHeaderVersion = strings.TrimSpace(options.SessionHeaderVersion)
@@ -5536,9 +5558,13 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			m.markAgentsOverviewThreadRestored(msg.ThreadID)
 		}
 		if opening != "" && opening == strings.TrimSpace(msg.ThreadID) {
+			pending := m.agentsOverviewPendingDockSelection
+			m.agentsOverviewPendingDockSelection = nil
 			if m.agentsOverview != nil && msg.Err != nil {
 				m.agentsOverview.ClearOpening()
 				m.agentsOverviewOpening = ""
+			} else if pending != nil && m.agentsOverviewWorkspaceOpen() {
+				m.finishAgentsOverviewDockedSelection(*pending)
 			} else if !m.keepDockedAgentsOverviewAfterOpen() {
 				m.closeAgentsOverview()
 			}

@@ -3496,6 +3496,8 @@ func interactiveSettingsFromConfig(loaded *config.Config) codextea.SettingsWrite
 		TUITheme:                   interactiveTUIStringFromConfig(values, "theme"),
 		TUIPet:                     interactiveTUIStringFromConfig(values, "pet"),
 		SessionPickerView:          interactiveTUIStringFromConfig(values, "session_picker_view"),
+		// Rust #67936: close the Command Center sidebar after switching chats.
+		CloseCommandCenterOnChatSwitch: interactiveCloseCommandCenterOnChatSwitch(values),
 		// Rust #50786: remember the Command Center grouping across launches.
 		AgentsOverviewGrouping: interactiveTUIStringFromConfig(values, "agents_overview_grouping"),
 		// Rust #54379: `tui.presets` ride along in the TUI local settings.
@@ -3579,6 +3581,19 @@ func interactiveFullscreenTranscript(values map[string]any) *bool {
 func interactiveCollapseTurnDetails(values map[string]any) *bool {
 	enabled := false
 	if raw, ok := interactiveTUIConfig(values)["collapse_turn_details"]; ok {
+		if configured, ok := raw.(bool); ok {
+			enabled = configured
+		}
+	}
+	return &enabled
+}
+
+// interactiveCloseCommandCenterOnChatSwitch resolves
+// `tui.close_command_center_on_chat_switch` (Rust #67936). The config default
+// is disabled.
+func interactiveCloseCommandCenterOnChatSwitch(values map[string]any) *bool {
+	enabled := false
+	if raw, ok := interactiveTUIConfig(values)["close_command_center_on_chat_switch"]; ok {
 		if configured, ok := raw.(bool); ok {
 			enabled = configured
 		}

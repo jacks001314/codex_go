@@ -60,6 +60,7 @@ const (
 	configActionRightClickPaste
 	configActionAutomaticRecaps
 	configActionCollapseTurnDetails
+	configActionAutoCloseCommandCenter
 	configActionSessionPicker
 	configActionResumeCWD
 	configActionModelProviders
@@ -75,6 +76,9 @@ type configPanelRow struct {
 	description string
 	keywords    string
 	action      configPanelAction
+	// workspaceOnly hides the row unless the owned-transcript workspace is
+	// available (Rust #67936 ConfigPanelStatus::workspace_enabled).
+	workspaceOnly bool
 }
 
 // configPanelRows mirrors Rust config_panel::mod::settings(): the label,
@@ -235,6 +239,14 @@ var configPanelRows = []configPanelRow{
 		keywords:    "clipboard mouse paste automatic",
 		action:      configActionRightClickPaste,
 	},
+	{
+		section:       configSectionSessions,
+		label:         "Auto-close Command Center",
+		description:   "Close the sidebar after you switch chats in /agents",
+		keywords:      "close_command_center_on_chat_switch agents sidebar auto close task",
+		action:        configActionAutoCloseCommandCenter,
+		workspaceOnly: true,
+	},
 }
 
 type configPanelState struct {
@@ -315,8 +327,9 @@ func (m *Model) configPanelFilteredRows() []configPanelRow {
 		}
 	}
 	query := strings.ToLower(strings.TrimSpace(panel.query))
-	rows := make([]configPanelRow, 0, len(configPanelRows))
-	for _, row := range configPanelRows {
+	allRows := m.configPanelAllRows()
+	rows := make([]configPanelRow, 0, len(allRows))
+	for _, row := range allRows {
 		if query == "" {
 			if row.section != panel.section {
 				continue
@@ -340,6 +353,30 @@ func configPanelToggleValue(on bool) string {
 		return "[x] On"
 	}
 	return "[ ] Off"
+}
+
+// configPanelWorkspaceEnabled mirrors Rust #67936's ConfigPanelStatus::
+// workspace_enabled: the owned transcript renderer plus the workspace feature,
+// independent of whether the Command Center happens to be open.
+func (m *Model) configPanelWorkspaceEnabled() bool {
+	return m != nil && m.sideWorkspaceEnabled() && m.ownedScreen
+}
+
+// configPanelAllRows is Rust's settings(tui, status) list for this app: only
+// rows available to the current transcript mode and workspace are included.
+func (m *Model) configPanelAllRows() []configPanelRow {
+	workspace := m.configPanelWorkspaceEnabled()
+	if workspace {
+		return configPanelRows
+	}
+	rows := make([]configPanelRow, 0, len(configPanelRows))
+	for _, row := range configPanelRows {
+		if row.workspaceOnly {
+			continue
+		}
+		rows = append(rows, row)
+	}
+	return rows
 }
 
 // rightClickPastePlatformDefault mirrors Rust PasteEnvironment::detect's
@@ -403,6 +440,8 @@ func (m *Model) configPanelValue(row configPanelRow) string {
 		return configPanelToggleValue(!m.disableAutoRecap)
 	case configActionCollapseTurnDetails:
 		return configPanelToggleValue(m.collapseTurnDetails)
+	case configActionAutoCloseCommandCenter:
+		return configPanelToggleValue(m.closeCommandCenterOnChatSwitch)
 	case configActionSessionPicker:
 		if m.sessionPickerDensity == codextui.SessionDensityComfortable {
 			return "Comfortable \u203a"
@@ -856,6 +895,9 @@ func (m *Model) activateConfigRow(row configPanelRow) bubbletea.Cmd {
 	case configActionCollapseTurnDetails:
 		m.collapseTurnDetails = !m.collapseTurnDetails
 		return m.saveConfigPanelPreference("tui.collapse_turn_details", m.collapseTurnDetails)
+	case configActionAutoCloseCommandCenter:
+		m.closeCommandCenterOnChatSwitch = !m.closeCommandCenterOnChatSwitch
+		return m.saveConfigPanelPreference("tui.close_command_center_on_chat_switch", m.closeCommandCenterOnChatSwitch)
 	case configActionModelProviders:
 		// Rust opens the browsing picker instead of changing the provider.
 		return m.openConfigProviderBrowser()
@@ -1389,9 +1431,9 @@ func configPanelEffectiveValue(result SettingsWriteResult, keyPath string) (any,
 
 // configPanelMaxSectionRows mirrors Rust's max_visible_rows: the largest group
 // height, which also reserves the search result viewport.
-func configPanelMaxSectionRows() int {
+func configPanelMaxSectionRows(m *Model) int {
 	counts := make([]int, configSectionCount)
-	for _, row := range configPanelRows {
+	for _, row := range m.configPanelAllRows() {
 		counts[row.section]++
 	}
 	largest := 0
@@ -1404,12 +1446,12 @@ func configPanelMaxSectionRows() int {
 // configPanelDescriptionColumn mirrors Rust's compute_desc_col for the config
 // picker: the name column is the widest label (AutoAllRows) narrowed by the
 // explicit name_column_width, plus the selection prefix and a two-cell gap.
-func configPanelDescriptionColumn(rows []configPanelRow, width int) int {
+func configPanelDescriptionColumn(m *Model, rows []configPanelRow, width int) int {
 	if width <= 1 {
 		return 0
 	}
 	nameColumnWidth := 0
-	for _, row := range configPanelRows {
+	for _, row := range m.configPanelAllRows() {
 		nameColumnWidth = max(nameColumnWidth, codextui.DisplayWidth(row.label))
 	}
 	maxNameWidth := 0
@@ -1496,7 +1538,7 @@ func (m *Model) renderConfigPanel() string {
 	// Rust renders the active tab's own items while the search query is empty;
 	// only actual query results carry their group tag.
 	tagging := searching && strings.TrimSpace(panel.query) != ""
-	resultRows := max(configPanelMaxSectionRows(), 1)
+	resultRows := max(configPanelMaxSectionRows(m), 1)
 	optionBudget := min(max(m.height-12, 1), resultRows)
 	title := m.modal.title
 	subtitle := strings.TrimSpace(panel.notice)
@@ -1537,7 +1579,7 @@ func (m *Model) renderConfigPanel() string {
 		}
 		footer += " \u00b7 esc clear search/close"
 	}
-	descCol := configPanelDescriptionColumn(rows, rowWidth)
+	descCol := configPanelDescriptionColumn(m, rows, rowWidth)
 	narrow := rowWidth-descCol < configPanelInlineDescriptionMinWidth
 	start, visible, above, below := modalOptionWindow(len(rows), panel.selected, panel.scrollTop, optionBudget)
 	panel.scrollTop = start
@@ -1696,7 +1738,7 @@ func configPanelAcceptLabel(row configPanelRow) string {
 	switch row.action {
 	case configActionTips, configActionStatusLineColors, configActionComposerStars, configActionNotifications,
 		configActionStartInVimMode, configActionPasteDetection, configActionAutomaticRecaps,
-		configActionCollapseTurnDetails, configActionCopyOnSelectClear:
+		configActionCollapseTurnDetails, configActionAutoCloseCommandCenter, configActionCopyOnSelectClear:
 		return "toggle"
 	case configActionNotificationTest:
 		return "test"

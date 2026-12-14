@@ -159,6 +159,9 @@ func (m *Model) applyAgentsCommand() bubbletea.Cmd {
 	m.agentsOverviewPendingDraft = nil
 	m.agentsOverviewPendingDraftShellMode = nil
 	m.agentsOverview = agentsoverview.New(nil, "", false)
+	// Rust #67936: every open creates a new dock identity, so a selection made
+	// before this reopen cannot close it.
+	m.agentsOverviewDockGeneration++
 	if m.agentsOverviewWorkspaceGroups == nil {
 		m.agentsOverviewWorkspaceGroups = agentsoverview.NewWorkspaceGroups()
 	}
@@ -1639,6 +1642,9 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 	// Rust #63146: the destination's replay can outlast the press window, so
 	// extend the held-key guard before the switch stops painting the dashboard.
 	m.rearmActivationKeyGuard()
+	// Rust #67936: snapshot the auto-close decision before the resume replaces
+	// the local settings, and before the dashboard can be reopened.
+	selection := m.agentsOverviewDockedSelection(threadID)
 	// Rust #44424: explicitly resuming a task clears its local hide.
 	if m.agentsOverview != nil {
 		m.agentsOverview.UnhideThread(threadID)
@@ -1696,8 +1702,11 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 		// agents_overview.blank_sessions).
 		if !m.keepDockedAgentsOverviewAfterOpen() {
 			m.closeAgentsOverview()
+			m.applyAgentSwitchResult(AgentSwitchResultMsg{ThreadID: threadID, Response: blank})
+			return m.refreshStatusControlsCmd()
 		}
 		m.applyAgentSwitchResult(AgentSwitchResultMsg{ThreadID: threadID, Response: blank})
+		m.finishAgentsOverviewDockedSelection(selection)
 		return m.refreshStatusControlsCmd()
 	}
 	if m.onSwitchAgent != nil {
@@ -1707,9 +1716,12 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 			m.agentsOverview.MarkOpening(threadID)
 		}
 		m.agentsOverviewOpening = threadID
+		m.agentsOverviewPendingDockSelection = &selection
 		return m.applyAgentModalOption(threadID)
 	}
-	if !m.keepDockedAgentsOverviewAfterOpen() {
+	if m.keepDockedAgentsOverviewAfterOpen() {
+		m.agentsOverviewPendingDockSelection = &selection
+	} else {
 		m.closeAgentsOverview()
 	}
 	return m.applyAgentModalOption(threadID)

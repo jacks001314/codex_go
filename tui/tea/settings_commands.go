@@ -733,6 +733,9 @@ func (m *Model) applyLocalSettingsValues(result SettingsWriteResult) {
 	if strings.TrimSpace(result.SessionPickerView) != "" {
 		m.sessionPickerDensity = normalizeSessionPickerDensityTea(result.SessionPickerView)
 	}
+	if result.CloseCommandCenterOnChatSwitch != nil {
+		m.closeCommandCenterOnChatSwitch = *result.CloseCommandCenterOnChatSwitch
+	}
 	if strings.TrimSpace(result.AgentsOverviewGrouping) != "" {
 		// Rust #50786: a reloaded `tui.agents_overview_grouping` restores the
 		// remembered Command Center grouping, live dashboard included.

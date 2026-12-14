@@ -151,6 +151,67 @@ func (m *Model) keepDockedAgentsOverviewAfterOpen() bool {
 	return true
 }
 
+// agentsOverviewDockedSelection snapshots the auto-close decision made when
+// the user picked a chat in the Command Center (Rust #67936 DockedSelection).
+// Resuming a thread can replace the local settings, so the preference that was
+// active at selection time travels with the selection.
+type agentsOverviewDockedSelection struct {
+	threadID  string
+	closeDock bool
+	dockID    uint64
+}
+
+// agentsOverviewDockedSelection captures the dock generation and the live
+// `tui.close_command_center_on_chat_switch` value for one selection.
+func (m *Model) agentsOverviewDockedSelection(threadID string) agentsOverviewDockedSelection {
+	selection := agentsOverviewDockedSelection{threadID: strings.TrimSpace(threadID)}
+	if m == nil || m.agentsOverview == nil {
+		return selection
+	}
+	current := ""
+	if m.State != nil {
+		current = strings.TrimSpace(m.State.ThreadID)
+	}
+	selection.closeDock = m.closeCommandCenterOnChatSwitch &&
+		m.agentsOverviewWorkspaceOpen() &&
+		m.agentsOverviewCenterOwnsInput() &&
+		current != selection.threadID
+	selection.dockID = m.agentsOverviewDockGeneration
+	return selection
+}
+
+// viewingAgentsOverviewThread reports whether the selected chat is actually on
+// screen (Rust #67936 viewing_overview_thread): the displayed thread matches,
+// and a replay-only conversation still counts when it is read-only.
+func (m *Model) viewingAgentsOverviewThread(threadID string) bool {
+	if m == nil || m.State == nil {
+		return false
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" || strings.TrimSpace(m.State.ThreadID) != threadID {
+		return false
+	}
+	return !m.threadUnavailable || m.readOnlyThread
+}
+
+// finishAgentsOverviewDockedSelection dismisses the sidebar once the selected
+// conversation is on screen. A failed or cancelled switch never reaches this
+// point, and a dock the user reopened in the meantime keeps its new dock id.
+func (m *Model) finishAgentsOverviewDockedSelection(selection agentsOverviewDockedSelection) {
+	if m == nil || m.agentsOverview == nil || !m.agentsOverviewWorkspaceOpen() {
+		return
+	}
+	if !m.viewingAgentsOverviewThread(selection.threadID) {
+		return
+	}
+	if selection.closeDock && m.agentsOverviewDockGeneration == selection.dockID {
+		m.closeAgentsOverview()
+		m.refreshTranscript()
+		return
+	}
+	m.focusAgentsOverviewDockConversation()
+}
+
 // handleDockedAgentsOverviewKey routes keys while the dock is open. The center
 // keeps the dashboard's own handling; focus_main_composer or focus_pane_right
 // moves input to the conversation, and focus_pane_left or open_agents moves it
