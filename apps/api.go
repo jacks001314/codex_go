@@ -498,21 +498,22 @@ func (r *AppListResponse) MarshalJSON() ([]byte, error) {
 }
 
 type AppService struct {
-	mu                     sync.Mutex
-	apps                   []AppEntry
-	directoryProvider      AppDirectoryProvider
-	accessibleProvider     AppAccessibleProvider
-	directoryProviderKey   string
-	accessibleProviderKey  string
-	pluginConnectors       []PluginConnector
-	configValues           map[string]any
-	directoryCache         []AppEntry
-	directoryCacheValid    bool
-	directoryAllLoaded     bool
-	accessibleCaches       map[string]appAccessibleCacheEntry
-	lastAccessibleCacheKey string
-	metadataProvider       AppMetadataProvider
-	metadataCache          map[string]ConnectorMetadata
+	mu                        sync.Mutex
+	apps                      []AppEntry
+	directoryProvider         AppDirectoryProvider
+	accessibleProvider        AppAccessibleProvider
+	directoryProviderKey      string
+	accessibleProviderKey     string
+	pluginConnectors          []PluginConnector
+	configValues              map[string]any
+	directoryCache            []AppEntry
+	directoryCacheValid       bool
+	directoryAllLoaded        bool
+	accessibleCaches          map[string]appAccessibleCacheEntry
+	accessibleConnectorCaches map[string][]AppAccessibleConnector
+	lastAccessibleCacheKey    string
+	metadataProvider          AppMetadataProvider
+	metadataCache             map[string]ConnectorMetadata
 }
 
 type appAccessibleCacheEntry struct {
@@ -581,6 +582,7 @@ func (s *AppService) SetAccessibleProviderWithKey(provider AppAccessibleProvider
 	s.accessibleProvider = provider
 	s.accessibleProviderKey = key
 	s.accessibleCaches = nil
+	s.accessibleConnectorCaches = nil
 	s.lastAccessibleCacheKey = ""
 }
 
@@ -603,6 +605,7 @@ func (s *AppService) ClearCache() {
 	s.directoryCacheValid = false
 	s.directoryAllLoaded = false
 	s.accessibleCaches = nil
+	s.accessibleConnectorCaches = nil
 	s.lastAccessibleCacheKey = ""
 	s.metadataCache = nil
 }

@@ -1024,7 +1024,7 @@ func codeModeOnlyExecPromptSpecsWithFormat(visibleSpecs []tool.Spec, nestedSpecs
 // Code Mode variant. In mixed mode only tools without a direct declaration are
 // listed, because the direct tools carry their own (Rust #65223).
 func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []tool.Spec, indirectPrefixes *tool.IndirectNamespacePrefixes, messages *model.CodeModeToolMessages, defaultYieldTime time.Duration, imageDetailHidden bool, codeModeOnly bool, catalogFormat codemode.ToolCatalogFormat) []tool.Spec {
-	enabledSpecs, deferredSpecs, namespaces := codeModeExecDefinitionInputs(nestedSpecs, codeModeOnly)
+	enabledSpecs, deferredToolsAvailable, namespaces := codeModeExecDefinitionInputs(nestedSpecs, codeModeOnly)
 	if indirectPrefixes != nil {
 		if prefix := indirectPrefixes.PrefixForNamespace("functions"); prefix != "" {
 			namespaces[""] = codemode.NamespaceDescription{Name: "functions", Description: prefix}
@@ -1036,10 +1036,12 @@ func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []
 	}
 	description := codemode.BuildExecToolDescriptionWithCatalogFormat(
 		codemode.CollectPromptDefinitions(enabledSpecs),
-		codemode.CollectPromptDefinitions(deferredSpecs),
+		// Deferred tools need an execution route, but the prompt only describes
+		// how to discover them (Rust #68023).
+		nil,
 		namespaces,
 		codeModeOnly,
-		len(deferredSpecs) > 0,
+		deferredToolsAvailable,
 		messages,
 		defaultYieldMS,
 		imageDetailHidden,
@@ -1056,13 +1058,13 @@ func codeModeExecPromptSpecsWithOptions(visibleSpecs []tool.Spec, nestedSpecs []
 	return out
 }
 
-func codeModeExecDefinitionInputs(nestedSpecs []tool.Spec, codeModeOnly bool) ([]tool.Spec, []tool.Spec, map[string]codemode.NamespaceDescription) {
+func codeModeExecDefinitionInputs(nestedSpecs []tool.Spec, codeModeOnly bool) ([]tool.Spec, bool, map[string]codemode.NamespaceDescription) {
 	enabledSpecs := make([]tool.Spec, 0, len(nestedSpecs))
-	deferredSpecs := make([]tool.Spec, 0)
+	deferredToolsAvailable := false
 	namespaces := map[string]codemode.NamespaceDescription{}
 	for _, spec := range nestedSpecs {
 		if tool.IsDeferred(spec.Exposure) {
-			deferredSpecs = append(deferredSpecs, spec)
+			deferredToolsAvailable = true
 			continue
 		}
 		if !codeModeOnly && tool.IsModelVisible(spec.Exposure) {
@@ -1080,7 +1082,7 @@ func codeModeExecDefinitionInputs(nestedSpecs []tool.Spec, codeModeOnly bool) ([
 			namespaces[namespace] = codemode.NamespaceDescription{Name: namespace, Description: description}
 		}
 	}
-	return enabledSpecs, deferredSpecs, namespaces
+	return enabledSpecs, deferredToolsAvailable, namespaces
 }
 
 // containsCodeModeToolSearch reports whether any nested tool renders as the Code

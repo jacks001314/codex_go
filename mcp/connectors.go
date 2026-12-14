@@ -161,12 +161,7 @@ func ConnectorToolInfoFromMCPTool(serverName string, tool *MCPToolInfo) *Connect
 	if metadata == nil {
 		metadata = firstConnectorMetaMap(annotationNested, annotationMeta, "metadata", "connector_metadata", "connectorMetadata")
 	}
-	connectorID := firstNonEmpty(
-		connectorMetaString(toolNested, "connector_id", "connectorId", "connectorID"),
-		connectorMetaString(toolMeta, "connector_id", "connectorId", "connectorID"),
-		connectorMetaString(annotationNested, "connector_id", "connectorId", "connectorID"),
-		connectorMetaString(annotationMeta, "connector_id", "connectorId", "connectorID"),
-	)
+	connectorID := connectorIDFromMaps(annotationNested, annotationMeta, toolNested, toolMeta)
 	if strings.TrimSpace(connectorID) == "" {
 		return nil
 	}
@@ -204,6 +199,44 @@ func ConnectorToolInfoFromMCPTool(serverName string, tool *MCPToolInfo) *Connect
 		PluginDisplayNames: mergeStrings(mergeStrings(connectorMetaStrings(annotationNested, "plugin_display_names", "pluginDisplayNames"), connectorMetaStrings(annotationMeta, "plugin_display_names", "pluginDisplayNames")), mergeStrings(connectorMetaStrings(toolNested, "plugin_display_names", "pluginDisplayNames"), connectorMetaStrings(toolMeta, "plugin_display_names", "pluginDisplayNames"))),
 		Meta:               meta,
 	}
+}
+
+// connectorIDFromMaps resolves a connector id from nested and flat metadata,
+// preferring tool-provided values over annotation values.
+func connectorIDFromMaps(annotationNested, annotationMeta, toolNested, toolMeta map[string]any) string {
+	return firstNonEmpty(
+		connectorMetaString(toolNested, "connector_id", "connectorId", "connectorID"),
+		connectorMetaString(toolMeta, "connector_id", "connectorId", "connectorID"),
+		connectorMetaString(annotationNested, "connector_id", "connectorId", "connectorID"),
+		connectorMetaString(annotationMeta, "connector_id", "connectorId", "connectorID"),
+	)
+}
+
+// AccessibleConnectorState returns the connector id and source enablement for a
+// Codex Apps MCP tool without materializing connector display metadata.
+// Rust #68023 scans the same tools and stops at the first enabled connector
+// instead of building and sorting the full app catalog.
+func AccessibleConnectorState(serverName string, tool *MCPToolInfo) (string, bool, bool) {
+	if tool == nil || !IsCodexAppsMCPServerName(serverName) {
+		return "", false, false
+	}
+	annotationMeta := connectorMetaMap(tool.Annotations)
+	toolMeta := connectorMetaMap(tool.Meta)
+	if isSyntheticLink(mergeConnectorMetaMaps(annotationMeta, toolMeta)) {
+		return "", false, false
+	}
+	connectorID := strings.TrimSpace(connectorIDFromMaps(
+		nestedConnectorMetaMap(annotationMeta), annotationMeta,
+		nestedConnectorMetaMap(toolMeta), toolMeta,
+	))
+	if connectorID == "" {
+		return "", false, false
+	}
+	enabled := true
+	if flag := firstConnectorMetaBool(nestedConnectorMetaMap(toolMeta), toolMeta, "is_enabled", "isEnabled", "enabled", "connector_enabled", "connectorEnabled"); flag != nil {
+		enabled = *flag
+	}
+	return connectorID, enabled, true
 }
 
 func mergeConnectorToolMetadata(connector *ConnectorAppInfo, tool *ConnectorToolInfo) {

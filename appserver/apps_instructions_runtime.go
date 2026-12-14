@@ -22,19 +22,13 @@ func (r *RuntimeRouter) appsGuidanceWorldStateItem(threadID string, cfg *config.
 		}
 	}
 	if available {
-		available = false
 		service := r.requireApps()
 		r.configureAppAccessibleProvider(service)
-		connectors, err := service.AvailableForGuidance(threadID, cfg.Values)
+		enabled, err := service.HasEnabledAccessibleConnector(threadID, cfg.Values)
 		if err != nil {
 			return nil, err
 		}
-		for _, app := range connectors {
-			if app.IsAccessible && app.IsEnabled {
-				available = true
-				break
-			}
-		}
+		available = enabled
 	}
 	var messages *model.AppsMessages
 	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "catalog_apps_instructions") && info != nil && info.ModelMessages != nil {

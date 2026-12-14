@@ -75,6 +75,21 @@ func (e *AppToolPolicyEvaluator) AppEnabled(connectorID string) bool {
 	return AppIsEnabled(e.config, connectorID)
 }
 
+// enabledAfterPolicy mirrors ApplyAppEnabledState for a single entry without
+// allocating a slice: configured apps follow policy while unconfigured apps
+// keep the enablement reported by their source.
+func (e *AppToolPolicyEvaluator) enabledAfterPolicy(entry AppEntry) bool {
+	if e == nil || e.config == nil {
+		return entry.IsEnabled
+	}
+	if e.config.Default == nil {
+		if _, ok := e.config.Apps[strings.TrimSpace(entry.ID)]; !ok {
+			return entry.IsEnabled
+		}
+	}
+	return e.AppEnabled(entry.ID)
+}
+
 // ApplyAppEnabledState applies app policy without overriding source state for
 // unconfigured apps (Rust AppToolPolicyEvaluator::apply_app_enabled_state).
 func (e *AppToolPolicyEvaluator) ApplyAppEnabledState(entries []AppEntry) []AppEntry {

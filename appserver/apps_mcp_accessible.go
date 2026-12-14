@@ -47,16 +47,7 @@ func (p *mcpAccessibleAppsProvider) ListAccessibleApps(params *apps.AppAccessibl
 // When failOnEmpty is set a failed Apps server without a retained catalog is
 // reported so a forced refresh does not publish an empty catalog.
 func (p *mcpAccessibleAppsProvider) accessibleAppsFromStatus(threadID string, failOnEmpty bool) (*apps.AppAccessibleListResponse, error) {
-	statusParams := &mcp.MCPListServerStatusParams{
-		Detail: &mcp.MCPServerStatusDetail{
-			Mode:         mcp.MCPServerStatusDetailToolsAndAuthOnly,
-			IncludeTools: true,
-		},
-	}
-	if threadID != "" {
-		statusParams.ThreadID = &threadID
-	}
-	status, err := p.service.ListStatusChecked(statusParams)
+	status, err := p.listStatus(threadID)
 	if err != nil {
 		return nil, err
 	}
@@ -79,6 +70,64 @@ func (p *mcpAccessibleAppsProvider) accessibleAppsFromStatus(threadID string, fa
 		}
 	}
 	return &apps.AppAccessibleListResponse{Apps: entries, CodexAppsReady: ready}, nil
+}
+
+func (p *mcpAccessibleAppsProvider) listStatus(threadID string) (*mcp.MCPListServerStatusResponse, error) {
+	statusParams := &mcp.MCPListServerStatusParams{
+		Detail: &mcp.MCPServerStatusDetail{
+			Mode:         mcp.MCPServerStatusDetailToolsAndAuthOnly,
+			IncludeTools: true,
+		},
+	}
+	if threadID != "" {
+		statusParams.ThreadID = &threadID
+	}
+	return p.service.ListStatusChecked(statusParams)
+}
+
+// ListAccessibleConnectors enumerates Codex Apps connectors and their source
+// enablement without rendering the display catalog (Rust #68023). Connector
+// metadata only contributes the id, and a connector is enabled when every tool
+// that mentions it is enabled, matching ConnectorAccessibleFromMCPTools.
+func (p *mcpAccessibleAppsProvider) ListAccessibleConnectors(params *apps.AppAccessibleListParams) ([]apps.AppAccessibleConnector, error) {
+	if p == nil || p.service == nil {
+		return nil, nil
+	}
+	threadID := ""
+	if params != nil {
+		threadID = strings.TrimSpace(params.ThreadID)
+	}
+	status, err := p.listStatus(threadID)
+	if err != nil {
+		return nil, err
+	}
+	connectors := make([]apps.AppAccessibleConnector, 0)
+	indexByID := map[string]int{}
+	if status != nil {
+		for i := range status.Data {
+			serverName := status.Data[i].Name
+			if serverName == "" {
+				serverName = status.Data[i].Server.Name
+			}
+			if !mcp.IsCodexAppsMCPServerName(serverName) {
+				continue
+			}
+			for j := range status.Data[i].Tools {
+				id, enabled, ok := mcp.AccessibleConnectorState(serverName, &status.Data[i].Tools[j])
+				if !ok {
+					continue
+				}
+				index, exists := indexByID[id]
+				if !exists {
+					indexByID[id] = len(connectors)
+					connectors = append(connectors, apps.AppAccessibleConnector{ID: id, Enabled: enabled})
+					continue
+				}
+				connectors[index].Enabled = connectors[index].Enabled && enabled
+			}
+		}
+	}
+	return connectors, nil
 }
 
 // mcpAccessibleAppEntries renders raw Codex Apps tools as installable app
