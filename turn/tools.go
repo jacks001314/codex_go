@@ -850,7 +850,10 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	// removed. They are independent of tool search, so models can list or read
 	// resources even when the servers' other tools are deferred.
 	if options.MCPService.HasServers() || options.ToolMode == model.ToolModeCodeModeOnly {
-		if err := registerMCPResourceHandlers(registry, options.MCPService, options.MCPResourceMessages, options.ThreadID); err != nil {
+		// Rust #67955: an opted-in model gets the helpers grouped under mcp_utils so
+		// tool search and Code Mode discover them; every other model keeps the direct
+		// functions, including one whose MCP server already claims that namespace.
+		if err := registerMCPResourceHandlersWithNamespace(registry, options.MCPService, options.MCPResourceMessages, mcpResourceToolNamespaceFor(options), options.ThreadID); err != nil {
 			return nil, err
 		}
 	}

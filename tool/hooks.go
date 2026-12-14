@@ -463,6 +463,12 @@ func normalizeOutput(invocation *Invocation, output *Output, now func() time.Tim
 }
 
 func hookToolName(name ToolName) *HookToolName {
+	// Rust #67955 keeps a built-in's hook identity when it moves out of the default
+	// namespace: a resource helper grouped under `mcp_utils` still matches hooks
+	// written for `list_mcp_resources`.
+	if IsNamespacedMCPResourceTool(name) {
+		return &HookToolName{Name: name.Name}
+	}
 	return &HookToolName{Name: name.Key()}
 }
 

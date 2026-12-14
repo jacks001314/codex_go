@@ -16,6 +16,49 @@ import (
 // three built-in resource helpers take their catalog entries from
 // model_messages.tools.mcp_resources for the current model.
 func registerMCPResourceHandlers(registry *tool.Registry, service *mcp.MCPService, messages *model.McpResourceToolMessages, threadID ...string) error {
+	return registerMCPResourceHandlersWithNamespace(registry, service, messages, mcpResourceToolNamespaceFunctions, threadID...)
+}
+
+// MCP resource tool namespaces (Rust #67955). Models that advertise
+// `deferred_mcp_resource_tools` get the three helpers grouped under
+// `mcp_utils` so tool search and Code Mode can discover them instead of the
+// model carrying them as direct functions every step.
+const (
+	mcpResourceToolsNamespace = "mcp_utils"
+	// DeferredMCPResourceToolsCapability is the model opt-in Rust #67955 reads
+	// from `model_info.experimental_supported_tools`.
+	DeferredMCPResourceToolsCapability   = "deferred_mcp_resource_tools"
+	listMCPResourcesToolName             = "list_mcp_resources"
+	listMCPResourceTemplatesToolName     = "list_mcp_resource_templates"
+	readMCPResourceToolName              = "read_mcp_resource"
+	mcpResourceToolsNamespaceDescription = "Discover MCP resources and resource templates, and read resource contents."
+)
+
+type mcpResourceToolNamespace int
+
+const (
+	mcpResourceToolNamespaceFunctions mcpResourceToolNamespace = iota
+	mcpResourceToolNamespaceMcpUtils
+)
+
+func (n mcpResourceToolNamespace) toolName(name string) tool.ToolName {
+	if n == mcpResourceToolNamespaceMcpUtils {
+		return tool.NamespacedName(mcpResourceToolsNamespace, name)
+	}
+	return tool.PlainName(name)
+}
+
+// applyNamespace stamps the namespace description and discoverable exposure a
+// grouped resource tool needs; direct functions keep their previous shape.
+func (n mcpResourceToolNamespace) applyNamespace(spec tool.Spec) tool.Spec {
+	if n == mcpResourceToolNamespaceMcpUtils {
+		spec.NamespaceDescription = mcpResourceToolsNamespaceDescription
+		spec.Exposure = tool.ExposureDiscoverable
+	}
+	return spec
+}
+
+func registerMCPResourceHandlersWithNamespace(registry *tool.Registry, service *mcp.MCPService, messages *model.McpResourceToolMessages, namespace mcpResourceToolNamespace, threadID ...string) error {
 	if service == nil {
 		return nil
 	}
@@ -32,7 +75,7 @@ func registerMCPResourceHandlers(registry *tool.Registry, service *mcp.MCPServic
 		readMessages = messages.ReadMCPResource
 	}
 	for _, executor := range []tool.Executor{
-		&mcpResourceListExecutor{service: service, threadID: id, message: listMessages}, &mcpResourceListExecutor{service: service, templates: true, threadID: id, message: templateMessages}, &mcpResourceReadExecutor{service: service, threadID: id, message: readMessages},
+		&mcpResourceListExecutor{service: service, threadID: id, message: listMessages, namespace: namespace}, &mcpResourceListExecutor{service: service, templates: true, threadID: id, message: templateMessages, namespace: namespace}, &mcpResourceReadExecutor{service: service, threadID: id, message: readMessages, namespace: namespace},
 	} {
 		if err := registry.Register(executor); err != nil {
 			return err
@@ -41,11 +84,38 @@ func registerMCPResourceHandlers(registry *tool.Registry, service *mcp.MCPServic
 	return nil
 }
 
+// mcpResourceToolNamespaceFor mirrors Rust #67955 add_mcp_resource_tools: a
+// model opts in through `experimental_supported_tools`, and an MCP server that
+// already claims `mcp_utils` keeps the helpers as direct functions so the
+// namespace never mixes built-ins with third-party tools.
+func mcpResourceToolNamespaceFor(options *ToolRegistryOptions) mcpResourceToolNamespace {
+	if options == nil {
+		return mcpResourceToolNamespaceFunctions
+	}
+	optedIn := false
+	for _, supported := range options.ExperimentalSupportedTools {
+		if supported == DeferredMCPResourceToolsCapability {
+			optedIn = true
+			break
+		}
+	}
+	if !optedIn {
+		return mcpResourceToolNamespaceFunctions
+	}
+	for _, info := range options.MCPTools {
+		if strings.TrimSpace(info.CallableNamespace) == mcpResourceToolsNamespace {
+			return mcpResourceToolNamespaceFunctions
+		}
+	}
+	return mcpResourceToolNamespaceMcpUtils
+}
+
 type mcpResourceListExecutor struct {
 	service   *mcp.MCPService
 	templates bool
 	threadID  string
 	message   *model.ToolMessage
+	namespace mcpResourceToolNamespace
 }
 
 func (h *mcpResourceListExecutor) Spec() tool.Spec {
@@ -59,7 +129,7 @@ func (h *mcpResourceListExecutor) Spec() tool.Spec {
 	}
 	// Rust's MCP resource list handlers override
 	// `supports_parallel_tool_calls` with true.
-	return applyMCPResourceCatalogMessage(tool.Spec{Name: tool.PlainName(name), Description: description, Parallel: true, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"server": map[string]any{"type": "string", "description": "MCP server name. Omit to list resources from every configured server."}, "cursor": map[string]any{"type": "string", "description": cursor}}, "additionalProperties": false}}, h.message)
+	return h.namespace.applyNamespace(applyMCPResourceCatalogMessage(tool.Spec{Name: h.namespace.toolName(name), Description: description, Parallel: true, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"server": map[string]any{"type": "string", "description": "MCP server name. Omit to list resources from every configured server."}, "cursor": map[string]any{"type": "string", "description": cursor}}, "additionalProperties": false}}, h.message))
 }
 func (h *mcpResourceListExecutor) Execute(ctx context.Context, inv *tool.Invocation) (*tool.Output, error) {
 	_ = ctx
@@ -136,13 +206,15 @@ func mcpDeferredServerNames(statuses []mcp.MCPServerStatus, server string) []str
 }
 
 type mcpResourceReadExecutor struct {
-	service  *mcp.MCPService
-	threadID string
-	message  *model.ToolMessage
+	service   *mcp.MCPService
+	threadID  string
+	message   *model.ToolMessage
+	namespace mcpResourceToolNamespace
 }
 
 func (h *mcpResourceReadExecutor) Spec() tool.Spec {
-	return applyMCPResourceCatalogMessage(tool.Spec{Name: tool.PlainName("read_mcp_resource"), Description: "Read a specific resource from an MCP server given the server name and resource URI.", Parallel: true, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"server": map[string]any{"type": "string", "description": "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources."}, "uri": map[string]any{"type": "string", "description": "Resource URI to read. Must be one of the URIs returned by list_mcp_resources."}}, "required": []string{"server", "uri"}, "additionalProperties": false}}, h.message)
+	spec := tool.Spec{Name: h.namespace.toolName(readMCPResourceToolName), Description: "Read a specific resource from an MCP server given the server name and resource URI.", Parallel: true, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"server": map[string]any{"type": "string", "description": "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources."}, "uri": map[string]any{"type": "string", "description": "Resource URI to read. Must be one of the URIs returned by list_mcp_resources."}}, "required": []string{"server", "uri"}, "additionalProperties": false}}
+	return h.namespace.applyNamespace(applyMCPResourceCatalogMessage(spec, h.message))
 }
 func (h *mcpResourceReadExecutor) Execute(ctx context.Context, inv *tool.Invocation) (*tool.Output, error) {
 	_ = ctx
