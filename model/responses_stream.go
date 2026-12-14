@@ -839,7 +839,66 @@ func (r *ResponsesAgentRunner) runStreamingOnce(ctx context.Context, request *Ag
 	if err != nil {
 		return nil, err
 	}
+	if responsesStreamChunked(httpResponse) {
+		// Rust #68027: response.completed can precede the HTTP/1.1 terminator.
+		// Consume a late [DONE] plus terminator so the socket returns to the pool.
+		drainResponsesStreamBody(httpResponse.Body)
+	}
 	return applyResponsesHeaderMetadata(response, httpResponse.Header), nil
+}
+
+const (
+	responsesFinalChunkTimeout = 100 * time.Millisecond
+	responsesFinalChunkLimit   = int64(len("data: [DONE]\r\n\r\n"))
+)
+
+// responsesStreamChunked reports whether HTTP/1.1 framed the response as
+// chunked, the only case where a late terminator can remain after completion.
+func responsesStreamChunked(response *http.Response) bool {
+	if response == nil {
+		return false
+	}
+	for _, encoding := range response.TransferEncoding {
+		if strings.EqualFold(strings.TrimSpace(encoding), "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+// drainResponsesStreamBody mirrors Rust #68027: after the event channel closes,
+// read at most one [DONE] marker's worth of late bytes and stop after 100 ms.
+// Bytes already buffered by the SSE parser were consumed from the connection
+// earlier, so only newly read body bytes count toward the limit. The caller's
+// deferred Close unblocks the read when the timeout wins.
+func drainResponsesStreamBody(body io.Reader) {
+	if body == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		remaining := responsesFinalChunkLimit
+		buffer := make([]byte, int(remaining+1))
+		for remaining >= 0 {
+			limit := int64(len(buffer))
+			if remaining+1 < limit {
+				limit = remaining + 1
+			}
+			read, err := body.Read(buffer[:limit])
+			if int64(read) > remaining {
+				return
+			}
+			remaining -= int64(read)
+			if err != nil || read == 0 {
+				return
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(responsesFinalChunkTimeout):
+	}
 }
 
 // shouldReportFirstWebsocketRetry mirrors Rust #65572's
