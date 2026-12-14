@@ -6732,11 +6732,12 @@ func (m *Model) renderConversationBody() string {
 	// Rust paints the side conversation context label on the passive hint row,
 	// so a steady-state label does not claim a row of its own.
 	sideOnFooter := footerVisible && m.footerRowCarriesSideLabel(footerLine, footerAlreadyStyled)
-	sideLabel := strings.TrimSpace(m.sideContextLabel())
+	sideLabel := strings.TrimSpace(m.visibleSideContextLabel())
+	sideBase := strings.TrimSpace(m.sideContextLabel())
 	notice := strings.TrimSpace(m.notice)
 	// A notice shares the composer's rows, so a bottom-pane view (modal or
-	// picker) replaces it entirely.
-	if notice != "" && m.modal == nil && !(sideOnFooter && notice == sideLabel) {
+	// picker) replaces it entirely. The stored notice keeps the full label.
+	if notice != "" && m.modal == nil && !(sideOnFooter && notice == sideBase) {
 		sections = append(sections, m.noticeRow(m.notice))
 	}
 	if sideLabel != "" && sideLabel != notice && !sideOnFooter {
@@ -6941,7 +6942,7 @@ func (m *Model) composerIsAgentCommand() bool {
 // label (Kind order: Agents, Shortcuts, Action, Side).
 func (m *Model) passiveFooterHintSegmentsWithSide() []string {
 	segments := m.passiveFooterHintSegments()
-	if label := strings.TrimSpace(m.sideContextLabel()); label != "" {
+	if label := strings.TrimSpace(m.visibleSideContextLabel()); label != "" {
 		segments = append(segments, label)
 	}
 	return segments
@@ -6954,7 +6955,7 @@ func (m *Model) footerRowCarriesSideLabel(footerLine string, alreadyStyled bool)
 	if m == nil || alreadyStyled || footerLine == "" {
 		return false
 	}
-	if strings.TrimSpace(m.sideContextLabel()) == "" {
+	if strings.TrimSpace(m.visibleSideContextLabel()) == "" {
 		return false
 	}
 	return footerLine == strings.Join(m.passiveFooterHintSegmentsWithSide(), " \u00b7 ")
@@ -6967,7 +6968,7 @@ func (m *Model) renderFooterHelpSection(footerLine string, alreadyStyled bool) s
 	if !alreadyStyled {
 		segments := m.passiveFooterHintSegmentsWithSide()
 		if len(segments) > 0 && strings.Join(segments, " \u00b7 ") == footerLine {
-			if label := strings.TrimSpace(m.sideContextLabel()); label != "" && segments[len(segments)-1] == label {
+			if label := strings.TrimSpace(m.visibleSideContextLabel()); label != "" && segments[len(segments)-1] == label {
 				return m.renderSideFooterHintRow(segments[:len(segments)-1], label, width)
 			}
 			rows := renderFooterHintRows(segments, width, m.footerHintRowBudget())
@@ -14253,10 +14254,11 @@ func (m *Model) trailingBottomRowsExceptVoice() int {
 		footerVisible = m.shouldRenderFooterHintRow(m.statusLineContent(), footerLine)
 	}
 	sideOnFooter := footerVisible && m.footerRowCarriesSideLabel(footerLine, footerAlreadyStyled)
-	sideLabel := strings.TrimSpace(m.sideContextLabel())
+	sideLabel := strings.TrimSpace(m.visibleSideContextLabel())
+	sideBase := strings.TrimSpace(m.sideContextLabel())
 	notice := strings.TrimSpace(m.notice)
 	rows := 0
-	if notice != "" && !(sideOnFooter && notice == sideLabel) {
+	if notice != "" && !(sideOnFooter && notice == sideBase) {
 		rows++
 	}
 	if sideLabel != "" && sideLabel != notice && !sideOnFooter {

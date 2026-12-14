@@ -1081,10 +1081,17 @@ func (m *Model) sideContextLabel() string {
 	parentID := strings.TrimSpace(m.activeSide.ParentThreadID)
 	parentIsMain := m.sideParentIsMain(parentID)
 	parts := make([]string, 0, 4)
+	// Rust #67979: a saved side chat rendered into scrollback drops the " thread"
+	// suffix, so "Ctrl+C to stop & leave" stays short.
+	savedInline := !m.ownedScreen && m.activeSide.Storage.Attached()
+	suffix := " thread"
+	if savedInline {
+		suffix = ""
+	}
 	if parentIsMain {
-		parts = append(parts, "from main thread")
+		parts = append(parts, "from main"+suffix)
 	} else {
-		parts = append(parts, "from parent thread ("+m.threadLabel(parentID)+")")
+		parts = append(parts, "from parent"+suffix+" ("+m.threadLabel(parentID)+")")
 	}
 	if statusLabel := m.activeSide.ParentSideStatus.label(parentIsMain); statusLabel != "" {
 		parts = append(parts, statusLabel)
@@ -1097,9 +1104,40 @@ func (m *Model) sideContextLabel() string {
 	action := "close"
 	if m.activeSide.Storage.Attached() && m.sideWorkspaceEnabled() {
 		action = "archive"
+	} else if savedInline {
+		// A saved inline side chat is left, not closed: Ctrl+C only stops it while
+		// the composer is empty (Rust #67979).
+		action = "stop & leave"
 	}
 	parts = append(parts, codextui.ModifierLabelPrefix(codextui.ControlKeyLabel())+"c to "+action)
 	return "Side " + strings.Join(parts, " \u00b7 ")
+}
+
+// visibleSideContextLabel mirrors Rust's
+// ChatComposer::visible_side_conversation_context_label (#67979): Ctrl+C only
+// stops and leaves a saved inline side chat while the composer is empty, and a
+// popup or footer override owns the keys. Reconnects keep their own footer.
+func (m *Model) visibleSideContextLabel() string {
+	label := strings.TrimSpace(m.sideContextLabel())
+	if !strings.HasSuffix(label, " to stop & leave") {
+		return label
+	}
+	stopIndex := strings.LastIndex(label, " \u00b7 ")
+	if stopIndex < 0 {
+		return label
+	}
+	withoutStop := label[:stopIndex]
+	if m.footerHintOverride != "" || m.popupRowCount() > 0 || m.appServerDisconnected {
+		if switchIndex := strings.LastIndex(withoutStop, " \u00b7 "); switchIndex >= 0 && strings.HasSuffix(withoutStop, " to switch") {
+			return withoutStop[:switchIndex]
+		}
+		return withoutStop
+	}
+	// Match the empty-composer check for leaving, including uncommitted typing.
+	if strings.TrimSpace(m.composerText()) != "" || m.composerPasteBurstActive(m.currentTime()) {
+		return withoutStop
+	}
+	return label
 }
 
 // sideToggleBindingLabel returns the keymap's primary hint for the side-chat
@@ -1138,8 +1176,15 @@ func (m *Model) noticeRow(text string) string {
 		return text
 	}
 	trimmed := strings.TrimSpace(text)
-	if trimmed != "" && m.activeSide != nil && trimmed == strings.TrimSpace(m.sideContextLabel()) {
-		return m.renderSideContextLine(trimmed, m.width)
+	// A stored notice keeps the full label, so the row renders whichever form of
+	// the side context label it is showing (Rust #67979).
+	if trimmed != "" && m.activeSide != nil &&
+		(trimmed == strings.TrimSpace(m.sideContextLabel()) || trimmed == strings.TrimSpace(m.visibleSideContextLabel())) {
+		visible := m.visibleSideContextLabel()
+		if visible == "" {
+			return ""
+		}
+		return m.renderSideContextLine(visible, m.width)
 	}
 	return m.footerStyle.Render(text)
 }
@@ -1147,7 +1192,7 @@ func (m *Model) noticeRow(text string) string {
 // sideActionSuffixes are the footer segments Rust treats as key hints: the
 // leading text is a key binding and the suffix is the action it performs
 // (bottom_pane/footer.rs side_conversation_context_line).
-var sideActionSuffixes = []string{" to switch", " to close", " to archive", " for side"}
+var sideActionSuffixes = []string{" to switch", " to close", " to archive", " to stop & leave", " for side"}
 
 // renderSideContextLine paints the side-chat context label the way Rust's
 // `side_conversation_context_line` does: "Side" is bold magenta, separators and
