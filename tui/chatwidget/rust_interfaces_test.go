@@ -149,3 +149,29 @@ func TestLifecycleHooksReplayRenderingAndStreaming(t *testing.T) {
 		t.Fatalf("stream = %#v", stream)
 	}
 }
+
+// Rust #68003: a thread rename or a goal refresh on resume must not restore the
+// previous status header while a retry is pending; streaming resumes do.
+func TestRetryStatusHeaderPreservedAcrossRenamesAndGoalRefreshLikeRust(t *testing.T) {
+	for _, testCase := range []struct {
+		name         string
+		notification ProtocolNotification
+		replay       ReplayKind
+		wantRestore  bool
+	}{
+		{name: "retry error", notification: ProtocolNotification{Kind: NotificationError, WillRetry: true}, wantRestore: false},
+		{name: "thread rename", notification: ProtocolNotification{Kind: NotificationThreadNameUpdated}, wantRestore: false},
+		{name: "goal cleared", notification: ProtocolNotification{Kind: NotificationThreadGoalCleared}, wantRestore: false},
+		{name: "goal updated without turn", notification: ProtocolNotification{Kind: NotificationThreadGoalUpdated}, wantRestore: false},
+		{name: "goal updated with turn", notification: ProtocolNotification{Kind: NotificationThreadGoalUpdated, TurnID: "turn-1"}, wantRestore: true},
+		{name: "stream resumes", notification: ProtocolNotification{Kind: NotificationAgentMessageDelta, TurnID: "turn-1"}, wantRestore: true},
+		{name: "resume initial replay", notification: ProtocolNotification{Kind: NotificationThreadNameUpdated}, replay: ReplayResumeInitialMessages, wantRestore: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			decision := DecideProtocolNotification("thread-1", testCase.notification, testCase.replay)
+			if !decision.Handle || decision.RestoreRetryStatusHeader != testCase.wantRestore {
+				t.Fatalf("decision = %#v, want restore=%v", decision, testCase.wantRestore)
+			}
+		})
+	}
+}

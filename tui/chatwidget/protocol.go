@@ -79,12 +79,17 @@ func DecideProtocolNotification(currentThreadID string, notification ProtocolNot
 	}
 	fromReplay := replay != ReplayNone
 	resumeInitial := replay == ReplayResumeInitialMessages
-	isRetryError := notification.Kind == NotificationError && notification.WillRetry
+	// Rust #68003: a rename or a goal refresh on resume says nothing about the
+	// pending retry, so those updates must not restore the previous status header.
+	isRetryUpdate := (notification.Kind == NotificationError && notification.WillRetry) ||
+		notification.Kind == NotificationThreadNameUpdated ||
+		notification.Kind == NotificationThreadGoalCleared ||
+		(notification.Kind == NotificationThreadGoalUpdated && strings.TrimSpace(notification.TurnID) == "")
 	return ProtocolNotificationDecision{
 		Handle:                   true,
 		FromReplay:               fromReplay,
 		ResumeInitialReplay:      resumeInitial,
-		RestoreRetryStatusHeader: !resumeInitial && !isRetryError,
+		RestoreRetryStatusHeader: !resumeInitial && !isRetryUpdate,
 	}
 }
 
