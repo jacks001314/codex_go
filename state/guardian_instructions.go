@@ -36,6 +36,13 @@ func GuardianPolicyTemplate() string {
 	return bundledGuardianPolicyTemplate
 }
 
+// GuardianTemplateHasTenantPolicy reports whether a reviewer prompt template
+// carries the tenant-policy slot. Rust #67735 only accepts a managed reviewer's
+// own template when it can receive the managed policy text.
+func GuardianTemplateHasTenantPolicy(template string) bool {
+	return strings.Contains(template, guardianPolicyPlaceholder)
+}
+
 // GuardianNodeReplPolicy returns the bundled node-REPL review rules
 // (Rust prompts::ResolvedAutoReviewMessages::node_repl_policy).
 func GuardianNodeReplPolicy() string {

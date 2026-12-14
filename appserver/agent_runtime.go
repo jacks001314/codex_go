@@ -877,6 +877,28 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 		cloned := *catalogInfo.ModelMessages.AutoReview
 		autoReview = &cloned
 	}
+	// Rust #67735: an enterprise-managed Guardian policy verifies the parent's
+	// reviewer assignment against the live first-party catalog and takes the
+	// reviewer's metadata from that same response, because cached metadata can
+	// carry a stale template even when the reviewer slug is unchanged.
+	parentOrigin := model.ModelOrigin("")
+	if active.RunConfig != nil {
+		parentOrigin = active.RunConfig.ModelOrigin
+	}
+	if parentOrigin == "" {
+		parentOrigin = r.guardianCatalogModelOrigin(cfg, parentModel)
+	}
+	selectedOrigin := r.guardianCatalogModelOrigin(cfg, selection.Model)
+	verifiedManagedTemplate := false
+	if managedReviewer := r.guardianManagedReviewer(cfg, parentInfo, parentOrigin, catalogInfo, selectedOrigin, guardianProviderSelected); managedReviewer != nil {
+		autoReview = nil
+		if managedReviewer.ModelMessages != nil && managedReviewer.ModelMessages.AutoReview != nil {
+			cloned := *managedReviewer.ModelMessages.AutoReview
+			autoReview = &cloned
+			verifiedManagedTemplate = cloned.PolicyTemplate != nil &&
+				state.GuardianTemplateHasTenantPolicy(*cloned.PolicyTemplate)
+		}
+	}
 	reasoningSummary := strings.TrimSpace(active.RunConfig.ReasoningSummary)
 	if active.Params != nil {
 		reasoningSummary = firstNonEmpty(reasoningSummary, stringPtrValue(active.Params.Summary))
@@ -884,7 +906,7 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 	plan := guardianReviewPlan{
 		Selection:          selection,
 		AutoReview:         autoReview,
-		Instructions:       guardianReviewInstructions(cfg, autoReview, GuardianConversationHistoryRetrieval, guardianProviderSelected),
+		Instructions:       guardianReviewInstructionsFor(cfg, autoReview, GuardianConversationHistoryRetrieval, guardianProviderSelected, verifiedManagedTemplate),
 		NodeReplPolicy:     guardianNodeReplPolicy(autoReview),
 		CyberAccessProgram: model.GuardianCyberAccessProgram(active.RunConfig.CyberAccessProgram),
 		ReasoningSummary:   reasoningSummary,
@@ -901,7 +923,7 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 		ParentModel:                     parentModel,
 		ReviewerModel:                   selection.Model,
 		ReviewerEffort:                  selection.ReasoningEffort,
-		BaseInstructions:                guardianReviewBaseInstructions(cfg, autoReview, guardianProviderSelected),
+		BaseInstructions:                guardianReviewBaseInstructionsFor(cfg, autoReview, guardianProviderSelected, verifiedManagedTemplate),
 		ParentPermissionProfile:         r.guardianParentPermissionProfileForTurn(active, cfg),
 		PreserveClientDeveloperMessages: nodeReplAutoReviewRequiredForModel(parentInfo),
 		Ephemeral:                       active.RunConfig.Ephemeral,
@@ -1019,6 +1041,14 @@ func guardianNodeReplPolicy(autoReview *model.AutoReviewMessages) string {
 // policy wins over both. This is the value the prepared reviewer config stores
 // as `base_instructions` (#40742).
 func guardianReviewBaseInstructions(cfg *config.Config, autoReview *model.AutoReviewMessages, managedPolicyOnly bool) string {
+	return guardianReviewBaseInstructionsFor(cfg, autoReview, managedPolicyOnly, false)
+}
+
+// guardianReviewBaseInstructionsFor is guardianReviewBaseInstructions with the
+// Rust #67735 precedence for a reviewer whose template came from the verified
+// managed-reviewer catalog entry. Host templates still win; only then may the
+// verified template keep its tenant-policy slot instead of the bundled one.
+func guardianReviewBaseInstructionsFor(cfg *config.Config, autoReview *model.AutoReviewMessages, managedPolicyOnly bool, verifiedManagedTemplate bool) string {
 	policy, policyTemplate := state.GuardianPolicy(), state.GuardianPolicyTemplate()
 	if autoReview != nil {
 		if autoReview.Policy != nil {
@@ -1041,7 +1071,7 @@ func guardianReviewBaseInstructions(cfg *config.Config, autoReview *model.AutoRe
 		}
 		if value, ok := cfg.GuardianPolicyTemplate(); ok {
 			policyTemplate = value
-		} else if managedGuardianRulesPresent(cfg) {
+		} else if managedGuardianRulesPresent(cfg) && !verifiedManagedTemplate {
 			// Model catalogs are user configuration and can omit policy slots
 			// or add conflicting instructions. Managed rules always use the
 			// bundled trusted template unless the host supplies its own
@@ -1077,7 +1107,13 @@ func managedGuardianRulesPresent(cfg *config.Config) bool {
 // guidance for the retrieval tools this session installed and the JSON
 // transcript grammar) to the base instructions.
 func guardianReviewInstructions(cfg *config.Config, autoReview *model.AutoReviewMessages, retrieval GuardianReviewRetrieval, managedPolicyOnly bool) string {
-	instructions := guardianReviewBaseInstructions(cfg, autoReview, managedPolicyOnly)
+	return guardianReviewInstructionsFor(cfg, autoReview, retrieval, managedPolicyOnly, false)
+}
+
+// guardianReviewInstructionsFor is guardianReviewInstructions with the verified
+// managed-reviewer template precedence (#67735).
+func guardianReviewInstructionsFor(cfg *config.Config, autoReview *model.AutoReviewMessages, retrieval GuardianReviewRetrieval, managedPolicyOnly bool, verifiedManagedTemplate bool) string {
+	instructions := guardianReviewBaseInstructionsFor(cfg, autoReview, managedPolicyOnly, verifiedManagedTemplate)
 	if guidance := retrieval.guidance(cfg); guidance != "" {
 		instructions += "\n" + guidance
 	}

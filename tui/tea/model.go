@@ -13537,6 +13537,14 @@ func (m *Model) applyVoiceCommand(args string) bubbletea.Cmd {
 		m.stopVoiceConversation()
 		return nil
 	}
+	// Rust #67743: a Cloud conversation has no local voice session, so the
+	// toggle explains why before any call setup or audio capture starts.
+	if m.serverOwnedSettings {
+		m.notice = cloudVoiceUnavailableMessage
+		m.addErrorHistoryMessage(cloudVoiceUnavailableMessage)
+		m.refreshTranscript()
+		return nil
+	}
 	// Rust #59330: an already locked session never opens audio.
 	if m.voiceSessionInitiallyLocked() {
 		m.recordVoiceCommandResult(voiceSessionLockedMessage)
