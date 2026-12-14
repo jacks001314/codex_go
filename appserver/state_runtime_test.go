@@ -1100,7 +1100,7 @@ func TestRouterLegacyThreadItemsListIsMethodNotFoundWithRustStateRuntime(t *test
 	}
 }
 
-func TestRouterRolloutLookupRepairsStaleMissingAndMismatchedState(t *testing.T) {
+func TestRouterRolloutLookupKeepsExistingSelectionLikeRust(t *testing.T) {
 	ctx := context.Background()
 	home := t.TempDir()
 	config, err := state.NewSqliteConfig(home)
@@ -1140,7 +1140,9 @@ func TestRouterRolloutLookupRepairsStaleMissingAndMismatchedState(t *testing.T) 
 	if got, err := router.findThreadRolloutPath("repair-a", false); err != nil || got != pathA {
 		t.Fatalf("stale path fallback = %q, %v", got, err)
 	}
-	assertStateRolloutPath(t, runtime, "repair-a", pathA)
+	// Rust #68009: SQLite's selection is authoritative, so a lookup returns the
+	// discovered rollout without reassigning the stale row.
+	assertStateRolloutPath(t, runtime, "repair-a", filepath.Join(home, "missing.jsonl"))
 
 	if _, err := runtime.StateDB().ExecContext(ctx, `DELETE FROM threads WHERE id = 'repair-a'`); err != nil {
 		t.Fatal(err)
@@ -1156,7 +1158,7 @@ func TestRouterRolloutLookupRepairsStaleMissingAndMismatchedState(t *testing.T) 
 	if got, err := router.findThreadRolloutPath("repair-a", false); err != nil || got != pathA {
 		t.Fatalf("mismatched path fallback = %q, %v", got, err)
 	}
-	assertStateRolloutPath(t, runtime, "repair-a", pathA)
+	assertStateRolloutPath(t, runtime, "repair-a", pathB)
 }
 
 func TestRouterThreadListUsesStateRowsAndScanRepairWithoutSnapshots(t *testing.T) {

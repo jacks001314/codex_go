@@ -48,6 +48,61 @@ func (r *StateRuntime) FindRolloutPathByID(ctx context.Context, threadID string,
 	return filepath.Clean(path), true, nil
 }
 
+// SelectedRolloutPath returns the rollout path a thread's state row selects and
+// reports whether such a row exists.
+func (r *StateRuntime) SelectedRolloutPath(ctx context.Context, threadID string) (string, bool, error) {
+	if r == nil || r.stateDB == nil {
+		return "", false, errors.New("state runtime is nil")
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return "", false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var path string
+	err := r.stateDB.QueryRowContext(ctx, `SELECT rollout_path FROM threads WHERE id = ?`, threadID).Scan(&path)
+	if err == sql.ErrNoRows {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("selected rollout path for thread %s: %w", threadID, err)
+	}
+	return filepath.Clean(path), true, nil
+}
+
+// RepairArchivedRollout finishes an archive interrupted after the rollout file
+// moved: the row still selects the missing active path, so point it at the
+// archived copy without overwriting a newer selection or chat metadata
+// (Rust #68009 repair_archived_rollout).
+func (r *StateRuntime) RepairArchivedRollout(ctx context.Context, threadID, selectedPath, archivedPath string) (bool, error) {
+	if r == nil || r.stateDB == nil {
+		return false, errors.New("state runtime is nil")
+	}
+	threadID = strings.TrimSpace(threadID)
+	selectedPath = filepath.Clean(strings.TrimSpace(selectedPath))
+	archivedPath = filepath.Clean(strings.TrimSpace(archivedPath))
+	if threadID == "" || selectedPath == "." || archivedPath == "." {
+		return false, errors.New("thread id and rollout paths are required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := ExecWrite(ctx, r.stateDB, `
+UPDATE threads
+SET rollout_path = ?, archived = 1, archived_at = updated_at
+WHERE id = ? AND rollout_path = ? AND archived = 0`, archivedPath, threadID, selectedPath)
+	if err != nil {
+		return false, fmt.Errorf("repair archived rollout %s: %w", threadID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
 // ReadRepairRolloutPath updates only SQLite-owned lookup fields when a row
 // exists, and rebuilds the row from JSONL only when it is absent.
 func (r *StateRuntime) ReadRepairRolloutPath(ctx context.Context, threadID, rolloutPath string, archived bool) error {
@@ -62,6 +117,15 @@ func (r *StateRuntime) ReadRepairRolloutPath(ctx context.Context, threadID, roll
 	canonicalPath := filepath.Clean(strings.TrimSpace(rollout.PlainRolloutPath(sourcePath)))
 	if threadID == "" || sourcePath == "." || sourcePath == "" || canonicalPath == "." || canonicalPath == "" {
 		return errors.New("thread id and rollout path are required")
+	}
+	selected, found, err := r.SelectedRolloutPath(ctx, threadID)
+	if err != nil {
+		return err
+	}
+	if found && selected != canonicalPath {
+		// SQLite's selection is authoritative: a scan can see several immutable
+		// rollouts for one thread after thread/revert (Rust #68009).
+		return nil
 	}
 	result, err := ExecWrite(ctx, r.stateDB, `
 UPDATE threads

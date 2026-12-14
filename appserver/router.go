@@ -4488,9 +4488,47 @@ func (r *Router) repairStateThreadListing(fullReconcile bool) {
 				_ = r.state.ReconcileRollout(context.Background(), path, archived)
 			} else {
 				_ = r.state.ReadRepairRolloutPath(context.Background(), threadID, path, archived)
+				if archived {
+					r.repairInterruptedThreadArchive(codexHome, path)
+				}
 			}
 		}
 	}
+}
+
+// repairInterruptedThreadArchive finishes an archive whose selected active rollout
+// is gone and whose archived copy is this thread's file (Rust #68009
+// repair_moved_archive). Archive and unarchive can restore the same row, so the
+// selected file stays pinned under the thread's writer lock; a scan retries later
+// and therefore skips a live writer.
+func (r *Router) repairInterruptedThreadArchive(codexHome, archivedPath string) {
+	if r == nil || r.state == nil || r.store == nil {
+		return
+	}
+	home := filepath.Clean(codexHome)
+	archivedPath = filepath.Clean(archivedPath)
+	threadID, err := rollout.ThreadIDFromPath(archivedPath)
+	if err != nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	selected, found, err := r.state.SelectedRolloutPath(context.Background(), threadID)
+	if err != nil || !found || selected == archivedPath {
+		return
+	}
+	active := filepath.Clean(rollout.PlainRolloutPath(selected))
+	if !strings.HasPrefix(active, filepath.Join(home, rollout.SessionsSubdir)+string(filepath.Separator)) ||
+		filepath.Clean(rollout.PlainRolloutPath(archivedPath)) != filepath.Join(home, rollout.ArchivedSessionsSubdir, filepath.Base(active)) {
+		return
+	}
+	lock, err := r.store.TryAcquireForPublication(session.ThreadID(threadID))
+	if err != nil {
+		return
+	}
+	defer func() { _ = lock.Release() }()
+	if _, exists := rollout.ExistingRolloutPath(active); exists {
+		return
+	}
+	_, _ = r.state.RepairArchivedRollout(context.Background(), threadID, selected, archivedPath)
 }
 
 // stateThreadListRequiresPreview mirrors Rust's `push_thread_filters_with_preview`
