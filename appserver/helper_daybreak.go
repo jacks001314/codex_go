@@ -24,7 +24,12 @@ type helperDaybreakIntent struct {
 	choice    modelpkg.SavedDaybreakChoice
 	accountID string
 	inherited string
-	recorded  bool
+	// parentBound marks an inherited program the parent resolved from its own
+	// saved intent, which may stand in for a helper model without catalog
+	// metadata (Rust #67965 InheritedProgram). An explicit turn override never
+	// sets it.
+	parentBound bool
+	recorded    bool
 }
 
 // recordHelperDaybreakIntent keeps the spawn-time intent for one helper thread.
@@ -184,7 +189,17 @@ func (c *runtimeAgentController) resolveHelperDaybreakProgram(threadID string, r
 		if !eligible || accountID != intent.accountID {
 			return "", errors.New(helperDaybreakAccountChanged)
 		}
-		return helperDaybreakSelectProgram(info, intent.choice)
+		program, err := helperDaybreakSelectProgram(info, intent.choice)
+		if err != nil {
+			return "", err
+		}
+		// Rust #67965: a helper that inherits the parent's saved choice keeps the
+		// account-bound program the parent resolved when its own model carries no
+		// catalog metadata to select from.
+		if program == "" && intent.parentBound && helperDaybreakCatalogLacksPrograms(info) {
+			return inherited, nil
+		}
+		return program, nil
 	}
 	return helperDaybreakAdaptInherited(info, inherited), nil
 }
@@ -205,10 +220,34 @@ func (c *runtimeAgentController) recordSpawnHelperDaybreakIntent(threadID string
 	} else if err != nil && strings.TrimSpace(c.cyberAccessProgram) == "" {
 		return fmt.Errorf("Could not read the Daybreak preference for thread %s: %v", c.parentID, err)
 	}
+	intent.parentBound = c.parentHelperDaybreakProgramBound(intent)
 	c.router.recordHelperDaybreakIntent(threadID, intent)
 	return nil
 }
 
+// parentHelperDaybreakProgramBound mirrors Rust's InheritedProgram::from_turn:
+// the parent's program may stand in for a child model without catalog metadata
+// only when the parent turn resolved it from its own saved intent. A program the
+// turn request selected explicitly has independent, turn-scoped semantics.
+func (c *runtimeAgentController) parentHelperDaybreakProgramBound(intent helperDaybreakIntent) bool {
+	if strings.TrimSpace(intent.inherited) == "" || intent.choice == modelpkg.SavedDaybreakChoiceUnset {
+		return false
+	}
+	active := c.router.threads.ActiveTurn(c.parentID)
+	if active == nil || active.Params == nil {
+		return false
+	}
+	return active.Params.CyberAccessProgram == nil
+}
+
+// helperDaybreakCatalogLacksPrograms reports a model the catalog did not
+// describe, so no saved choice can select a program from it.
+func helperDaybreakCatalogLacksPrograms(info *modelpkg.ModelInfo) bool {
+	return info == nil || info.AvailableAccessPrograms == nil
+}
+
+// helperDaybreakModelSlug reports the model a saved choice had to be checked
+// against.
 func helperDaybreakModelSlug(info *modelpkg.ModelInfo) string {
 	if info == nil {
 		return ""
