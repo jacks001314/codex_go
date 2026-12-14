@@ -19,7 +19,12 @@ func threadReadStateEligible(thread *Thread) bool {
 	if source == string(SessionSourceUnknown) || strings.HasPrefix(source, "subagent") || strings.HasPrefix(source, "internal_") {
 		return false
 	}
-	return thread.ThreadSource == nil || *thread.ThreadSource == ThreadSourceUser
+	// Rust #68010: agent-created chats follow ordinary turn visibility, so their
+	// read state stays durable; other feature-owned threads keep their own
+	// notification policy and stay ineligible.
+	return thread.ThreadSource == nil ||
+		*thread.ThreadSource == ThreadSourceUser ||
+		*thread.ThreadSource == ThreadSourceAgentCreated
 }
 
 func apiThreadReadState(value state.ThreadReadState) ThreadReadState {

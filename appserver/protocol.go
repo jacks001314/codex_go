@@ -686,6 +686,10 @@ const (
 	ThreadSourceSubagent            ThreadSource = "subagent"
 	ThreadSourceGuardianReview      ThreadSource = "guardian_review"
 	ThreadSourceMemoryConsolidation ThreadSource = "memory_consolidation"
+	// ThreadSourceAgentCreated mirrors Rust ThreadSource::Feature("agent_created_thread")
+	// (#68010): agent-created chats follow ordinary turn visibility, including read
+	// state, while other feature-owned threads keep their own notification policy.
+	ThreadSourceAgentCreated ThreadSource = "agent_created_thread"
 )
 
 type ThreadHistoryMode string

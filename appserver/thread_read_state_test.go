@@ -120,6 +120,11 @@ func TestThreadReadStateEligibilityLikeRust(t *testing.T) {
 		{name: "unknown source", thread: &Thread{Source: SessionSourceUnknown}, want: false},
 		{name: "subagent", thread: &Thread{Source: SessionSource(session.GuardianReviewSource)}, want: false},
 		{name: "non-user thread source", thread: &Thread{Source: SessionSourceCli, ThreadSource: threadSourcePtr(string(ThreadSourceSubagent))}, want: false},
+		// Rust #68010: agent-created chats follow ordinary turn visibility, unlike
+		// other feature-owned threads.
+		{name: "agent-created chat", thread: &Thread{Source: SessionSourceCli, ThreadSource: threadSourcePtr(string(ThreadSourceAgentCreated))}, want: true},
+		{name: "guardian review thread source", thread: &Thread{Source: SessionSourceCli, ThreadSource: threadSourcePtr(string(ThreadSourceGuardianReview))}, want: false},
+		{name: "memory consolidation thread source", thread: &Thread{Source: SessionSourceCli, ThreadSource: threadSourcePtr(string(ThreadSourceMemoryConsolidation))}, want: false},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			if got := threadReadStateEligible(testCase.thread); got != testCase.want {
@@ -302,4 +307,43 @@ func mustThreadReadStateForApp(t *testing.T, ctx context.Context, runtime *state
 		t.Fatalf("missing state for %s", threadID)
 	}
 	return value
+}
+
+// Rust #68010: an agent-created chat gets the same durable read receipt as an
+// ordinary user thread, while other feature-owned threads stay out of receipts.
+func TestThreadReadStateAgentCreatedChatGetsReceiptLikeRust(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	config, err := state.NewSqliteConfig(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stateRuntime, err := state.InitStateRuntime(ctx, config, "openai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stateRuntime.Close() })
+	const threadID = "0192f0aa-0000-7000-8000-000000000456"
+	path := writeMemoryStartupTestRollout(t, home, threadID, time.Date(2026, 10, 18, 13, 0, 0, 0, time.UTC))
+	if err := stateRuntime.ReconcileRollout(ctx, path, false); err != nil {
+		t.Fatal(err)
+	}
+
+	agentCreated := ThreadSourceAgentCreated
+	review := ThreadSourceGuardianReview
+	receipts := threadReadStatesForThreads(stateRuntime, []*Thread{
+		{ID: threadID, Source: SessionSourceCli, ThreadSource: &agentCreated},
+		{ID: threadID, Source: SessionSourceCli, ThreadSource: &review},
+	})
+	receipt, ok := receipts[threadID]
+	if !ok || receipt.Revision != "initial:"+threadID {
+		t.Fatalf("agent-created chat read receipt = %#v", receipts)
+	}
+	single := threadReadStateForThread(stateRuntime, &Thread{ID: threadID, Source: SessionSourceCli, ThreadSource: &agentCreated})
+	if single == nil || single.Revision != receipt.Revision {
+		t.Fatalf("threadReadStateForThread(agent-created) = %#v", single)
+	}
+	if rejected := threadReadStateForThread(stateRuntime, &Thread{ID: threadID, Source: SessionSourceCli, ThreadSource: &review}); rejected != nil {
+		t.Fatalf("guardian review thread read state = %#v, want nil", rejected)
+	}
 }
