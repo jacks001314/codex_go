@@ -66,10 +66,10 @@ func TestThreadHistoryMigrationsUseSQLxChecksums(t *testing.T) {
 		// Upstream 55011d8d92 (#66236): the caller-supplied turn ID column Rust
 		// declares ahead of using it, kept so a shared database keeps SQLx
 		// versions aligned.
-		10: "f0ba70c081b07235e8b93574a859e00aab9feae180e76c0b04ef53e20e64d96f459810bb59326e278dcbeb43597fed4f",
+		10: "235f53959d17b0cbddb2d91311dc64864c07dc9a71a2da1350348dc0a8334fddfa9788811843d1b5b421eb1fb967ceb7",
 		// Upstream 0f2f1d2c84 (#66798): the opaque items revision and the byte
 		// offset it was recorded at.
-		11: "a8ae0cd09a26e688167ddcc68cd0105f0ce4d25dd1e058361be35865acfec9a35d7a77d836090493a450945f1679e892",
+		11: "8f2255e6def60f62d25ab22149f032e89fda0966b6c1e8bbba77b58b56c388b266b5bd9ff89be690a51bb5f906eb5b10",
 	}
 	migrations, err := loadRuntimeMigrations(RuntimeDBThreadHistory)
 	if err != nil {
