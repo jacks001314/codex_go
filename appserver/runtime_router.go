@@ -21013,6 +21013,9 @@ func (r *RuntimeRouter) refreshCloudPluginCatalogForTurn(ctx context.Context, cf
 	if r == nil || r.services.Plugins == nil {
 		return
 	}
+	// Rust #68000: a starting turn ends any idle prewarm extension, so the refresh
+	// this turn needs is not queued behind it.
+	r.endCloudPluginPrewarmIdle(threadID)
 	if cfg == nil || !features.Enabled(cfg.FeatureSettings(), "plugins") || r.services.PluginCatalogProvider == nil {
 		hadCatalog := r.services.Plugins.CloudPluginCatalogKey() != "" || r.services.Plugins.CloudPluginCatalog() != nil
 		r.services.Plugins.SetCloudPluginCatalog(nil, "")

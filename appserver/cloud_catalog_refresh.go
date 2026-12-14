@@ -79,8 +79,14 @@ func (s *cloudCatalogRefreshStore) forThread(threadID string) *cloudCatalogRefre
 func (s *cloudCatalogRefreshStore) dropThread(threadID string) {
 	key := strings.TrimSpace(threadID)
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	state := s.byThread[key]
 	delete(s.byThread, key)
+	s.mu.Unlock()
+	// A released runtime must not publish a catalog it discovered while unloading
+	// (Rust #68000 Session::cancel_cloud_catalog_refreshes).
+	if state != nil {
+		state.cancelRefreshes()
+	}
 }
 
 // cloudCatalogRefreshAcquireLockSpanName mirrors Rust's
@@ -97,6 +103,8 @@ const (
 	cloudCatalogPrepareLockedSpanName       = "cloud_catalog.prepare_locked"
 	cloudCatalogRefreshSpanName             = "cloud_catalog.refresh"
 	cloudPluginsRefreshCloudCatalogSpanName = "plugins.cloud.refresh_cloud_catalog"
+	// cloudCatalogPrewarmSpanName traces the idle prewarm wrapper (Rust #68000).
+	cloudCatalogPrewarmSpanName = "cloud_catalog.prewarm"
 )
 
 // cloudCatalogSpan opens one cloud-catalog span as a child of the span carried
@@ -160,6 +168,131 @@ type cloudCatalogRefreshState struct {
 	// protected by mu and mirrors Rust's CatalogRefreshState (#62876).
 	startupRetryPending bool
 	now                 func() time.Time
+	// idlePrewarm is the running idle catalog prewarm, if any (Rust #68000).
+	idlePrewarm *cloudCatalogIdlePrewarm
+	// shutdownCh closes when the thread stops serving catalog refreshes.
+	shutdownCh   chan struct{}
+	shutdownOnce sync.Once
+}
+
+// cloudCatalogIdlePrewarm tracks one idle prewarm so input or shutdown can end
+// the extension immediately (Rust #68000 prewarm_idle_ended).
+type cloudCatalogIdlePrewarm struct {
+	cancel   context.CancelFunc
+	extended bool
+}
+
+func (s *cloudCatalogRefreshState) shutdownChannel() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdownCh == nil {
+		s.shutdownCh = make(chan struct{})
+	}
+	return s.shutdownCh
+}
+
+func cloudCatalogChannelClosed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+// cancelRefreshes cancels the idle prewarm and any refresh lookup in flight or
+// waiting on the catalog lock, and refuses later ones (Rust #68000
+// Session::cancel_cloud_catalog_refreshes).
+func (s *cloudCatalogRefreshState) cancelRefreshes() {
+	if s == nil {
+		return
+	}
+	shutdown := s.shutdownChannel()
+	s.shutdownOnce.Do(func() { close(shutdown) })
+	s.mu.Lock()
+	prewarm := s.idlePrewarm
+	s.mu.Unlock()
+	if prewarm != nil {
+		prewarm.cancel()
+	}
+}
+
+func (s *cloudCatalogRefreshState) refreshesCanceled() bool {
+	return s != nil && cloudCatalogChannelClosed(s.shutdownChannel())
+}
+
+// refreshContext ties one refresh to the thread's shutdown signal and, for a
+// prewarm, gives the lookup a full budget measured from the lock acquisition.
+func (s *cloudCatalogRefreshState) refreshContext(ctx context.Context, lookupBudget time.Duration) (context.Context, context.CancelFunc) {
+	shutdown := s.shutdownChannel()
+	derived, cancel := context.WithCancel(ctx)
+	if cloudCatalogChannelClosed(shutdown) {
+		cancel()
+		return derived, cancel
+	}
+	go func() {
+		select {
+		case <-shutdown:
+			cancel()
+		case <-derived.Done():
+		}
+	}()
+	if lookupBudget <= 0 {
+		return derived, cancel
+	}
+	timed, cancelTimed := context.WithTimeout(derived, lookupBudget)
+	return timed, func() {
+		cancelTimed()
+		cancel()
+	}
+}
+
+func (s *cloudCatalogRefreshState) beginIdlePrewarm(cancel context.CancelFunc) *cloudCatalogIdlePrewarm {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prewarm := &cloudCatalogIdlePrewarm{cancel: cancel}
+	s.idlePrewarm = prewarm
+	return prewarm
+}
+
+func (s *cloudCatalogRefreshState) finishIdlePrewarm(prewarm *cloudCatalogIdlePrewarm) {
+	if s == nil || prewarm == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.idlePrewarm == prewarm {
+		s.idlePrewarm = nil
+	}
+	s.mu.Unlock()
+}
+
+// endIdlePrewarm stops the current idle prewarm. Rust ends the extension when a
+// turn starts or a newer refresh is scheduled (#68000).
+func (s *cloudCatalogRefreshState) endIdlePrewarm() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	prewarm := s.idlePrewarm
+	s.mu.Unlock()
+	if prewarm != nil {
+		prewarm.cancel()
+	}
+}
+
+// markIdlePrewarmExtended records that this prewarm outlived its deadline while
+// the thread stayed idle, and reports whether it is still the current one.
+func (s *cloudCatalogRefreshState) markIdlePrewarmExtended(prewarm *cloudCatalogIdlePrewarm) bool {
+	if s == nil || prewarm == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.idlePrewarm != prewarm {
+		return false
+	}
+	prewarm.extended = true
+	return true
 }
 
 // queueMCPStartupRetry marks the current catalog refresh as responsible for
@@ -325,6 +458,72 @@ func (r *RuntimeRouter) finishCloudCatalogStartup(threadID string, state *cloudC
 // refreshes for one thread are serialized (Rust #55957/#55968), and MCP startup
 // is queued as soon as publication changes the contributor set (Rust #62876).
 func (r *RuntimeRouter) refreshCloudPluginCatalogForStep(ctx context.Context, cfg *config.Config, threadID string, turnID string) {
+	r.refreshCloudPluginCatalog(ctx, cfg, threadID, turnID, 0)
+}
+
+// prewarmCloudPluginCatalogWhileIdle discovers the cloud plugin catalog while a
+// thread is idle (Rust #68000). Waiting for the catalog lock can outlive the
+// prewarm deadline, so the lookup keeps a full budget once the lock is won. Input
+// arriving before the deadline keeps its own deadline, and ending the idle period
+// or shutting the thread down cancels the lookup immediately.
+func (r *RuntimeRouter) prewarmCloudPluginCatalogWhileIdle(ctx context.Context, cfg *config.Config, threadID string, turnID string, budget time.Duration) {
+	if r == nil || budget <= 0 || r.services.Plugins == nil {
+		return
+	}
+	state := r.cloudCatalogs.forThread(threadID)
+	if state.refreshesCanceled() {
+		return
+	}
+	span := r.cloudCatalogSpan(ctx, cloudCatalogPrewarmSpanName)
+	defer endTelemetrySpan(span)
+	prewarmCtx, cancel := context.WithCancel(ctx)
+	prewarm := state.beginIdlePrewarm(cancel)
+	defer func() {
+		state.finishIdlePrewarm(prewarm)
+		cancel()
+	}()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r.refreshCloudPluginCatalog(prewarmCtx, cfg, threadID, turnID, budget)
+	}()
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+	}
+	if state.markIdlePrewarmExtended(prewarm) {
+		span.SetAttribute("extended", "true")
+	}
+	select {
+	case <-done:
+	case <-prewarmCtx.Done():
+	}
+}
+
+// endCloudPluginPrewarmIdle ends the idle extension when a turn starts or a newer
+// catalog refresh is scheduled (Rust #68000 end_cloud_plugin_prewarm_idle).
+func (r *RuntimeRouter) endCloudPluginPrewarmIdle(threadID string) {
+	if r == nil {
+		return
+	}
+	r.cloudCatalogs.forThread(threadID).endIdlePrewarm()
+}
+
+// cancelCloudCatalogRefreshes stops the thread's catalog refreshes when its
+// session shuts down (Rust #68000 cancel_cloud_catalog_refreshes).
+func (r *RuntimeRouter) cancelCloudCatalogRefreshes(threadID string) {
+	if r == nil {
+		return
+	}
+	r.cloudCatalogs.forThread(threadID).cancelRefreshes()
+}
+
+// refreshCloudPluginCatalog discovers and publishes one thread's cloud plugin
+// catalog. A non-zero lookupBudget bounds the discovery once the lock is held.
+func (r *RuntimeRouter) refreshCloudPluginCatalog(ctx context.Context, cfg *config.Config, threadID string, turnID string, lookupBudget time.Duration) {
 	if r == nil || r.services.Plugins == nil {
 		return
 	}
@@ -353,6 +552,12 @@ func (r *RuntimeRouter) refreshCloudPluginCatalogForStep(ctx context.Context, cf
 	stepSpan := r.cloudCatalogSpan(ctx, cloudCatalogStepAcquireLockSpanName)
 	r.lockCloudCatalogRefresh(ctx, state)
 	defer state.refreshMu.Unlock()
+	if state.refreshesCanceled() {
+		return
+	}
+	// A prewarm lookup gets a full budget once the catalog lock is won (Rust #68000).
+	lookupCtx, cancelLookup := state.refreshContext(ctx, lookupBudget)
+	defer cancelLookup()
 	prepareSpan := r.cloudCatalogSpan(ctx, cloudCatalogPrepareLockedSpanName)
 	r.finishCloudCatalogStartup(threadID, state)
 	endTelemetrySpan(prepareSpan)
@@ -366,7 +571,7 @@ func (r *RuntimeRouter) refreshCloudPluginCatalogForStep(ctx context.Context, cf
 	// Rust #64917 traces the refresh work and the contributor discovery it runs.
 	refreshSpan := r.cloudCatalogSpan(ctx, cloudCatalogRefreshSpanName)
 	discoverSpan := r.cloudCatalogSpan(ctx, cloudPluginsRefreshCloudCatalogSpanName)
-	catalog, err := plugin.ListPluginCatalog(ctx, r.services.PluginCatalogProvider, plugin.PluginListQuery{
+	catalog, err := plugin.ListPluginCatalog(lookupCtx, r.services.PluginCatalogProvider, plugin.PluginListQuery{
 		ThreadID: strings.TrimSpace(threadID),
 		TurnID:   strings.TrimSpace(turnID),
 	})
