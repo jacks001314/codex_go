@@ -122,6 +122,60 @@ voice = "cove"
 	}
 }
 
+// Rust #67960: the sideband endpoint is resolved before the auth context is
+// built, and sideband auth uses the same credential source as the selected
+// provider even when inference runs on a custom provider.
+func TestRealtimeStartOptionsFollowProviderCredentialsForSidebandLikeRust(t *testing.T) {
+	home := t.TempDir()
+	configBody := `model_provider = "custom"
+experimental_realtime_ws_base_url = "https://realtime.example.test/custom/v1"
+
+[features]
+realtime_conversation = true
+
+[model_providers.custom]
+name = "custom"
+base_url = "https://inference.example.test/v1"
+env_key = "CUSTOM_REALTIME_KEY"
+`
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(configBody), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	t.Setenv("CUSTOM_REALTIME_KEY", "sk-custom-provider")
+	// The OpenAI default key must not leak into a custom provider's sideband.
+	t.Setenv(auth.OpenAIAPIKeyEnv, "sk-openai-default")
+
+	router := NewRuntimeRouter(RuntimeServices{Config: config.NewConfigService(home)})
+	t.Cleanup(func() { _ = router.Close() })
+	options, err := router.realtimeStartOptions(&realtime.StartParams{
+		ThreadID:       "thread-custom-provider",
+		OutputModality: realtime.OutputAudio,
+	})
+	if err != nil {
+		t.Fatalf("realtimeStartOptions: %v", err)
+	}
+	if options == nil || options.Backend == nil {
+		t.Fatal("realtimeStartOptions returned no backend")
+	}
+	if got := options.Backend.SidebandBaseURL; got != "https://realtime.example.test/custom/v1" {
+		t.Fatalf("sideband base URL = %q, want the configured realtime endpoint", got)
+	}
+	if got := options.Backend.Headers.Get("Authorization"); got != "Bearer sk-custom-provider" {
+		t.Fatalf("websocket Authorization = %q, want the custom provider key", got)
+	}
+	request, err := http.NewRequest(http.MethodPost, options.Backend.WebRTCCallBaseURL, strings.NewReader("offer"))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	request.Header = options.Backend.CallHeaders.Clone()
+	if err := options.Backend.PrepareCall(context.Background(), request, []byte("offer")); err != nil {
+		t.Fatalf("PrepareCall: %v", err)
+	}
+	if got := request.Header.Get("Authorization"); got != "Bearer sk-custom-provider" {
+		t.Fatalf("WebRTC Authorization = %q, want the custom provider key", got)
+	}
+}
+
 // Mirrors Rust #57178: realtime WebSocket startup routes a FedRAMP API key to
 // the government host and sends the routing header with the unchanged key.
 func TestRealtimeStartOptionsRouteFedrampAPIKeyLikeRust(t *testing.T) {
