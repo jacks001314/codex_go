@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
@@ -909,8 +910,14 @@ type MCPService struct {
 	// failed transition can report its elapsed time (Rust #63613
 	// McpServerStatusUpdatedNotification durationMs).
 	startupStartedAt map[string]time.Time
-	httpClients      map[string]*cachedMCPHTTPClient
-	stdioClients     map[string]*cachedMCPStdioClient
+	// transientStartupFailures records servers whose last startup was rejected
+	// with an explicit transient HTTP status (Rust #67948
+	// StartupOutcomeError::Failed { retryable_since }). While an entry is
+	// pending the server must fetch its own catalog instead of answering from
+	// the process-scoped cache, because the retry may use different credentials.
+	transientStartupFailures map[string]time.Time
+	httpClients              map[string]*cachedMCPHTTPClient
+	stdioClients             map[string]*cachedMCPStdioClient
 	// discoverLocalStdio mirrors Rust McpConfig::discover_local_stdio: it gates
 	// both local stdio protocol discovery (#57210) and connection sharing
 	// (#57211).
@@ -2393,9 +2400,11 @@ func retainedToolCatalogInventory(status MCPServerStatus) *stdioInventory {
 // mcpServerHasFixedStatusCredentials mirrors Rust #61738's
 // McpServerConnectionIdentity::has_fixed_status_credentials: a status read may
 // answer from a connection's published catalog only when no credential source
-// can change between reads. Runtime auth (Go's ApplyHTTPRequest), EMA, stored
-// OAuth, and environment-driven transport credentials all disqualify reuse.
-func mcpServerHasFixedStatusCredentials(config *ServerConfig) bool {
+// can change between reads. Runtime auth (Go's ApplyHTTPRequest), EMA,
+// environment-driven transport credentials, and a *live* local OAuth store all
+// disqualify reuse. Rust #67948: a store whose mode is Disabled cannot change
+// between reads, so host-supplied credentials count as fixed.
+func (s *MCPService) mcpServerHasFixedStatusCredentials(config *ServerConfig) bool {
 	if config == nil || config.Auth == ServerAuthEMAAuth || config.ApplyHTTPRequest != nil || config.RequestAuthSession != nil {
 		return false
 	}
@@ -2403,9 +2412,13 @@ func mcpServerHasFixedStatusCredentials(config *ServerConfig) bool {
 		if config.BearerTokenEnvVar != "" || len(config.EnvHTTPHeaders) > 0 || config.HTTPHeadersHelper != "" {
 			return false
 		}
+		if mcpHasStaticAuthorizationHeader(config.HTTPHeaders) {
+			return true
+		}
 		// Without a static Authorization header the connection resolves stored
-		// OAuth credentials, which Rust excludes from status reuse.
-		return mcpHasStaticAuthorizationHeader(config.HTTPHeaders)
+		// OAuth credentials, which Rust excludes from status reuse unless the
+		// local store is disabled (Rust #67948).
+		return s.oauthStorageDisabled(config)
 	}
 	return len(config.EnvVars) == 0
 }
@@ -2435,7 +2448,7 @@ func mcpHasStaticAuthorizationHeader(headers map[string]string) bool {
 // catalog instead of repeating initialize/tools/list (Rust #61738
 // McpConnectionSet::has_reusable_status_catalog).
 func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfig, status MCPServerStatus) bool {
-	if !mcpServerHasFixedStatusCredentials(config) || status.State != MCPServerReady || len(status.Tools) == 0 {
+	if !s.mcpServerHasFixedStatusCredentials(config) || status.State != MCPServerReady || len(status.Tools) == 0 {
 		return false
 	}
 	s.mu.Lock()
@@ -2859,6 +2872,9 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		}
 		status.State = MCPServerReady
 		status.Error = nil
+		// Rust #67948: a startup that now succeeds clears the transient
+		// rejection that made later turns retry this server.
+		s.clearTransientStartupFailure(name)
 		// A connection that negotiated the modern protocol records that
 		// generation before publishing, so a discovery client never reuses a
 		// catalog that predates this handshake (Rust #60037).
@@ -2882,6 +2898,9 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		status.State = MCPServerFailed
 		status.Error = &message
 		status.ToolsError = &message
+		// Rust #67948: only an explicit transient HTTP rejection of this
+		// initialize/discovery attempt is retried on a later turn.
+		s.recordTransientStartupFailure(name, err)
 		if !errors.Is(err, context.Canceled) {
 			// Rust #42370: log exactly once per startup attempt, including
 			// attempts whose optional-startup result is dropped before any
@@ -3108,6 +3127,75 @@ func (s *MCPService) markServerStartupStarted(name string) {
 	}
 	s.mu.Unlock()
 	s.notifyStartupStatus(name, MCPServerStarting, nil, nil, nil)
+}
+
+// isTransientMCPHTTPStartupError mirrors Rust #67948's
+// is_transient_http_initialize_error: only an explicit transient HTTP status
+// returned while initializing or discovering qualifies for a later-turn retry.
+func isTransientMCPHTTPStartupError(err error) bool {
+	var statusErr *mcpHTTPStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	switch statusErr.StatusCode {
+	case http.StatusRequestTimeout,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// recordTransientStartupFailure marks a server whose startup was rejected with
+// a transient HTTP status so later turns retry it and do not answer from the
+// process-scoped catalog cache (Rust #67948).
+func (s *MCPService) recordTransientStartupFailure(name string, err error) {
+	if s == nil || !isTransientMCPHTTPStartupError(err) {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.transientStartupFailures == nil {
+		s.transientStartupFailures = map[string]time.Time{}
+	}
+	s.transientStartupFailures[name] = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *MCPService) clearTransientStartupFailure(name string) {
+	if s == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	s.mu.Lock()
+	delete(s.transientStartupFailures, name)
+	s.mu.Unlock()
+}
+
+// hasPendingTransientStartupFailure reports whether this server's last startup
+// was a transient HTTP rejection that a later turn may retry.
+func (s *MCPService) hasPendingTransientStartupFailure(name string) bool {
+	if s == nil {
+		return false
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, pending := s.transientStartupFailures[name]
+	return pending
 }
 
 // AddStartupStatusListener registers a startup observer and returns a function
