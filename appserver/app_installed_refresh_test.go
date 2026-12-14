@@ -175,7 +175,11 @@ func TestAppInstalledForceRefreshReplacesThreadToolsLikeRust(t *testing.T) {
 		t.Fatalf("threadless refresh tools = %#v, want only search_v3 for the existing thread", tools)
 	}
 
+	// Rust #67900: clear the fixture's tools before forcing a refresh failure.
+	// A stray reconnect would then replace the committed catalog with an empty
+	// one, so the assertions below prove the failed refresh publishes nothing.
 	mu.Lock()
+	currentTools = nil
 	failing = true
 	mu.Unlock()
 	response := router.Handle(requestWithParams(t, IntID(5), MethodAppInstalled, apps.AppsInstalledParams{
@@ -188,6 +192,10 @@ func TestAppInstalledForceRefreshReplacesThreadToolsLikeRust(t *testing.T) {
 	preserved := response.Result.(*apps.AppsInstalledResponse)
 	if len(preserved.Apps) != 1 || preserved.Apps[0].ID != "mail" {
 		t.Fatalf("failed refresh dropped the last working tools: %#v", preserved.Apps)
+	}
+	// The committed catalog stays authoritative for later reads too.
+	if followUp := installed(6, false); len(followUp.Apps) != 1 || followUp.Apps[0].ID != "mail" {
+		t.Fatalf("failed refresh replaced the committed catalog: %#v", followUp.Apps)
 	}
 }
 

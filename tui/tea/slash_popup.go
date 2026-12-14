@@ -267,6 +267,9 @@ func (m *Model) slashPopupCatalog() []slashCommandPopupItem {
 	if daybreakVisible {
 		flags.DaybreakCommandDescription = &daybreakDescription
 	}
+	if description := m.modelCommandDescription(); description != "" {
+		flags.ModelCommandDescription = &description
+	}
 	commands := bottompane.CommandsForPopup(flags, m.serviceTierCommands)
 	items := make([]slashCommandPopupItem, 0, len(commands))
 	for _, command := range commands {
@@ -285,6 +288,24 @@ func (m *Model) slashPopupCatalog() []slashCommandPopupItem {
 	}
 	rankSlashPopupItemsByUsage(items, m.commandUsage.frequencies())
 	return items
+}
+
+// modelCommandDescription mirrors Rust #67878: the /model row shows the
+// selected model's display name so the current choice is visible without
+// opening the picker. An empty selection keeps the default description, and a
+// model change while the menu is open is picked up by the next catalog build.
+func (m *Model) modelCommandDescription() string {
+	if m == nil || m.State == nil {
+		return ""
+	}
+	// A staged Cloud choice wins until its turn is admitted, matching Rust's
+	// selected_model_and_effort (service_tiers.rs sync_model_commands).
+	selected, _, _ := m.selectedModelAndEffortForStatus()
+	selected = strings.TrimSpace(selected)
+	if selected == "" {
+		return ""
+	}
+	return m.modelDisplayName(selected) + " · choose model and reasoning effort"
 }
 
 // slashCommandUsageAliases maps the hidden alias rows in the menu to the

@@ -177,6 +177,9 @@ func (m *Model) reconcileCloudStagedModel() {
 	if strings.TrimSpace(m.cloudStagedSubmissionThreadID) == strings.TrimSpace(m.State.ThreadID) {
 		m.cloudStagedSubmissionThreadID = ""
 	}
+	// The /model row follows the staged choice (#67878), so dropping one must
+	// refresh the label if the slash menu is open.
+	m.refreshSlashPopup()
 }
 
 // cloudSelectionAppliesToSubmission mirrors Rust's gate on staged Cloud

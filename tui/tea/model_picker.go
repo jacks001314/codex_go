@@ -472,6 +472,10 @@ func (m *Model) refreshServiceTierCommands() {
 	if m == nil || m.State == nil {
 		return
 	}
+	// Rust #67878 sync_model_commands: every model-selection path (including a
+	// staged Cloud choice) refreshes the /model row label while the slash menu
+	// is open, not only its service-tier rows.
+	defer m.refreshSlashPopup()
 	m.syncModelPickerCatalogBackend()
 	options := m.modelPickerOpts
 	if len(options) == 0 {

@@ -116,10 +116,15 @@ type BuiltinCommandFlags struct {
 	// row text. A nil value hides the command (Rust
 	// BuiltinCommandFlags::daybreak_command_description).
 	DaybreakCommandDescription *string
-	GoalCommandEnabled         bool
-	PetsCommandEnabled         bool
-	AllowElevateSandbox        bool
-	SideConversationActive     bool
+	// ModelCommandDescription overrides the /model row text with the selected
+	// model's display name (Rust #67878
+	// BuiltinCommandFlags::model_command_description). A nil value keeps the
+	// default description when no model is selected.
+	ModelCommandDescription *string
+	GoalCommandEnabled      bool
+	PetsCommandEnabled      bool
+	AllowElevateSandbox     bool
+	SideConversationActive  bool
 }
 
 func BuiltinsForInput(flags BuiltinCommandFlags) []SlashCommandItem {
@@ -339,6 +344,11 @@ func builtinFrameAvailable(frame codextui.SlashCommandFrame, flags BuiltinComman
 func builtinFrameDescription(frame codextui.SlashCommandFrame, flags BuiltinCommandFlags) string {
 	if frame.Command == codextui.CommandDaybreak && flags.DaybreakCommandDescription != nil {
 		if description := *flags.DaybreakCommandDescription; description != "" {
+			return description
+		}
+	}
+	if frame.Command == codextui.CommandModel && flags.ModelCommandDescription != nil {
+		if description := *flags.ModelCommandDescription; description != "" {
 			return description
 		}
 	}
