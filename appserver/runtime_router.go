@@ -4099,6 +4099,9 @@ func experimentalAPIFieldReasonForRequest(request *Request) string {
 		if rawParamArrayNonEmpty(request, "dynamicTools") {
 			return "thread/start.dynamicTools"
 		}
+		if rawParamTrue(request, "isolatedDynamicTools") {
+			return "thread/start.isolatedDynamicTools"
+		}
 	case MethodTurnStart:
 		if rawParamArrayNonEmpty(request, "dynamicTools") {
 			return "turn/start.dynamicTools"
@@ -4316,6 +4319,13 @@ func rawParamPresentNonNull(request *Request, key string) bool {
 		return false
 	}
 	return strings.TrimSpace(string(raw)) != "null"
+}
+
+// rawParamTrue reports whether the raw request carries a JSON true for key,
+// which is what opts a client into an experimental boolean field.
+func rawParamTrue(request *Request, key string) bool {
+	raw, ok := rawParam(request, key)
+	return ok && strings.EqualFold(strings.TrimSpace(string(raw)), "true")
 }
 
 func rawParamArrayNonEmpty(request *Request, key string) bool {
@@ -7109,6 +7119,7 @@ func (r *RuntimeRouter) handleEphemeralThreadStartRuntime(request *Request) (*Th
 		ActivePermissionProfile: activePermissionProfileFromID(params.Permissions),
 		ServiceTier:             stringPtrIfNotEmpty(serviceTier),
 		DisabledPluginIDs:       disabledPluginIDsFromRecord(record),
+		IsolatedDynamicTools:    threadStartRequestsIsolation(&params),
 	}, true, nil
 }
 
@@ -7404,6 +7415,23 @@ func (r *RuntimeRouter) applyThreadStartInstructionSources(response *ThreadStart
 	}
 	var params ThreadStartParams
 	if err := request.DecodeParams(&params); err != nil {
+		return nil
+	}
+	// Rust #67966: an isolated thread takes its instructions from the host only.
+	// Local prompts, workspace context and AGENTS.md never enter the thread, so
+	// no instruction sources are reported or remembered.
+	if threadStartRequestsIsolation(&params) {
+		record, err := r.threadRecord(session.ThreadID(response.Thread.ID), true, true)
+		if err != nil || record == nil {
+			return nil
+		}
+		response.InstructionSources = nil
+		if params.BaseInstructions != nil {
+			record.Metadata.BaseInstructions = *params.BaseInstructions
+		}
+		record.Metadata.BaseInstructionsProvenance = &session.BaseInstructionsProvenance{Type: session.BaseInstructionsProvenanceCustom}
+		setThreadRecordInstructionSources(record, nil)
+		_ = r.runtimeSaveThreadRecord(record)
 		return nil
 	}
 	var cfg *config.Config
@@ -11890,6 +11918,11 @@ func (r *RuntimeRouter) handleReviewStart(request *Request) (*review.StartRespon
 	if err := params.Validate(); err != nil {
 		return nil, err
 	}
+	// Rust #67973: a delegated review launches another thread, which an
+	// isolated session policy does not support.
+	if record, recordErr := r.threadRecord(session.ThreadID(strings.TrimSpace(params.ThreadID)), true, false); recordErr == nil && threadRecordIsolatedDynamicTools(record) {
+		return nil, jsonRPCInvalidRequest(isolatedDelegatedReviewMessage)
+	}
 	// Rust #44944: reviews run on the parent thread's retained provider route.
 	if err := r.checkThreadModelProviderForID(params.ThreadID); err != nil {
 		return nil, err
@@ -12996,6 +13029,11 @@ func (r *RuntimeRouter) dispatchRealtime(request *Request) (any, error) {
 		var params realtime.StartParams
 		if err := request.DecodeParams(&params); err != nil {
 			return nil, err
+		}
+		// Rust #67966: realtime startup can inherit workspace context, which an
+		// explicitly isolated session never has.
+		if r.threadIsIsolatedByID(params.ThreadID) {
+			return nil, jsonRPCInvalidRequest(realtimeUnderIsolationMessage)
 		}
 		// Rust #59754: realtime requests cannot carry a required access program.
 		if len(r.requiredCyberAccessProgramsForThread(params.ThreadID)) > 0 {
@@ -20183,6 +20221,12 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		threadID = strings.TrimSpace(params.ThreadID)
 	}
 	allowedTools := r.threadAllowedToolsForThread(threadID)
+	// Rust #67966: an explicitly isolated session never reads the workspace or
+	// starts configured servers; only the host-supplied tools stay visible.
+	isolatedSession := r.threadIsIsolatedByID(threadID)
+	if isolatedSession {
+		allowedTools = isolatedDynamicToolsAllowlist(allowedTools, params)
+	}
 	cfg, err := r.effectiveConfigForTurn(params)
 	if err != nil {
 		return nil, err
@@ -20233,9 +20277,17 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	mcpService := r.mcpServiceForThread(threadID, cfg)
 	requiredMCPServers := r.requiredMCPServersForTurn(threadID, cfg, params)
 	requiredPlugins := r.requiredPluginsForTurn(threadID, cfg, params)
+	if isolatedSession {
+		requiredMCPServers = nil
+		requiredPlugins = nil
+	}
 	candidates, mcpTools, mcpConnectors, _, err := r.prepareTurnToolInputs(ctx, threadID, cfg, mcpService, requiredMCPServers, requiredPlugins)
 	if err != nil {
 		return nil, err
+	}
+	if isolatedSession {
+		// Rust #67966/#67973: the model sees exactly the dynamic tools the host sent.
+		candidates, mcpTools, mcpConnectors = nil, nil, nil
 	}
 	permissionProfile, err := turnSandboxPermissionProfile(cfg, cwd, params)
 	if err != nil {
@@ -20321,7 +20373,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	}
 	goalToolExecutors := r.goalToolExecutorsForTurnWithExposure(cfg, threadID, strings.TrimSpace(turnID), goalToolExposure)
 	catalogEnablesApplyPatch := catalogModelInfo != nil && strings.TrimSpace(catalogModelInfo.ApplyPatchToolType) != ""
-	if allowedTools == nil && catalogEnablesApplyPatch && r != nil && r.services.ToolRouter != nil && turnToolMode != model.ToolModeCodeModeOnly && turn.SupportsLegacyShellCommand(selectedEnvironmentIDs(params)) && executorSkillProviders == nil && r.services.CloudSkills == nil && !requestUserInputDefaultMode && !waitForEnvironmentEnabled && !enableCurrentTimeTool && !enableSleepTool && !disableUpdatePlan && !disableWaitAgent && webSearchOptions == nil && imageGenerationOptions == nil && len(goalToolExecutors) == 0 && (params == nil || len(params.DynamicTools) == 0) && len(candidates) == 0 && len(mcpTools) == 0 && (params == nil || params.DirectOnlyToolNamespaces == nil) {
+	if !isolatedSession && allowedTools == nil && catalogEnablesApplyPatch && r != nil && r.services.ToolRouter != nil && turnToolMode != model.ToolModeCodeModeOnly && turn.SupportsLegacyShellCommand(selectedEnvironmentIDs(params)) && executorSkillProviders == nil && r.services.CloudSkills == nil && !requestUserInputDefaultMode && !waitForEnvironmentEnabled && !enableCurrentTimeTool && !enableSleepTool && !disableUpdatePlan && !disableWaitAgent && webSearchOptions == nil && imageGenerationOptions == nil && len(goalToolExecutors) == 0 && (params == nil || len(params.DynamicTools) == 0) && len(candidates) == 0 && len(mcpTools) == 0 && (params == nil || params.DirectOnlyToolNamespaces == nil) {
 		return r.services.ToolRouter, nil
 	}
 	options := turn.DefaultToolRegistryOptions(cwd)

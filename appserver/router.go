@@ -1500,6 +1500,7 @@ func threadStartExtra(params *ThreadStartParams) map[string]any {
 		}
 	}
 	applyThreadAllowedToolsExtra(extra, params.AllowedTools)
+	threadStartIsolationExtra(extra, params)
 	configOverrides := threadConfigOverridesWithUseSearchMcp(params.Config, params.UseSearchMcp)
 	if len(configOverrides) > 0 {
 		extra = ensureRecordExtra(extra)
@@ -1852,6 +1853,7 @@ func (r *Router) handleThreadStart(request *Request) (*ThreadStartResponse, erro
 		ActivePermissionProfile: activePermissionProfileFromID(params.Permissions),
 		ServiceTier:             stringPtrIfNotEmpty(serviceTier),
 		DisabledPluginIDs:       disabledPluginIDsFromRecord(record),
+		IsolatedDynamicTools:    threadStartRequestsIsolation(&params),
 	}, nil
 }
 
@@ -1984,6 +1986,11 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 		if err := r.resumeModelProviderCheck(record, &params); err != nil {
 			return nil, err
 		}
+	}
+	// Rust #67973: an isolated thread has no saved context to rebuild, so it
+	// cannot be resumed.
+	if r.threadIsIsolated(record) {
+		return nil, jsonRPCInvalidRequest(cannotResumeIsolatedThreadMessage)
 	}
 	paginatedResume := false
 	if r.state != nil {

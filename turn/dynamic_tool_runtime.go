@@ -652,3 +652,32 @@ func cloneMapAny(values map[string]any) map[string]any {
 	}
 	return out
 }
+
+// DynamicToolSpecNames reports the registry names the host-supplied dynamic
+// tools register under. Rust #67973 keeps an explicitly isolated session to
+// exactly these tools, so the caller needs the same names the registry will
+// hold.
+func DynamicToolSpecNames(specs []DynamicToolSpec) []string {
+	names := make([]string, 0, len(specs))
+	for i := range specs {
+		spec := &specs[i]
+		if spec.Namespace != nil || strings.EqualFold(spec.Type, "namespace") {
+			namespace := spec.Namespace
+			if namespace == nil {
+				namespace = &DynamicToolNamespaceSpec{Name: spec.Name, Description: spec.Description, Tools: spec.Tools}
+			}
+			for j := range namespace.Tools {
+				name := tool.NamespacedName(namespace.Name, namespace.Tools[j].Name)
+				names = append(names, name.Key())
+			}
+			continue
+		}
+		function := spec.Function
+		if function == nil {
+			function = &DynamicToolFunctionSpec{Name: spec.Name}
+		}
+		name := tool.PlainName(function.Name)
+		names = append(names, name.Key())
+	}
+	return names
+}

@@ -1787,7 +1787,11 @@ type ThreadStartParams struct {
 	RuntimeWorkspaceRoots              []string                 `json:"runtimeWorkspaceRoots,omitempty"`
 	SelectedCapabilityRoots            []SelectedCapabilityRoot `json:"selectedCapabilityRoots,omitempty"`
 	Environments                       []map[string]any         `json:"environments,omitempty"`
-	DynamicTools                       []json.RawMessage        `json:"dynamicTools,omitempty"`
+	// IsolatedDynamicTools starts a fresh ephemeral thread that sees only the
+	// host-supplied instructions and dynamic tools (Rust #67966/#67973
+	// thread/start.isolatedDynamicTools). Requires experimentalApi.
+	IsolatedDynamicTools *bool             `json:"isolatedDynamicTools,omitempty"`
+	DynamicTools         []json.RawMessage `json:"dynamicTools,omitempty"`
 	// AllowedTools restricts the thread's tool inventory for its lifetime. An
 	// empty list disables all tools; nil preserves ordinary setup (Rust #45711).
 	AllowedTools *[]string `json:"allowedTools,omitempty"`
@@ -1817,6 +1821,11 @@ func (p *ThreadStartParams) UnmarshalJSON(data []byte) error {
 func (p *ThreadStartParams) Validate() error {
 	if p == nil {
 		return fmt.Errorf("%w: params are nil", ErrInvalidRequest)
+	}
+	// Rust #67966/#67973: isolated dynamic tools require host instructions and a
+	// fresh ephemeral thread without environments or capability roots.
+	if err := threadStartIsolationError(p); err != nil {
+		return err
 	}
 	if err := validateThreadStartSessionStartSource(p.SessionStartSource); err != nil {
 		return err
@@ -2032,6 +2041,10 @@ type ThreadStartResponse struct {
 	ServiceTier             *string                          `json:"serviceTier,omitempty"`
 	// DisabledPluginIDs is the saved per-thread selection (Rust #44905).
 	DisabledPluginIDs []string `json:"disabledPluginIds,omitempty"`
+	// IsolatedDynamicTools reports that the host applied the requested
+	// dynamic-only startup policy (Rust #67973). It is absent when the
+	// policy was not requested, so older clients keep their shape.
+	IsolatedDynamicTools bool `json:"isolatedDynamicTools,omitempty"`
 }
 
 func (r *ThreadStartResponse) MarshalJSON() ([]byte, error) {
@@ -2050,6 +2063,7 @@ func (r *ThreadStartResponse) MarshalJSON() ([]byte, error) {
 		MultiAgentMode          MultiAgentMode                   `json:"multiAgentMode"`
 		ServiceTier             *string                          `json:"serviceTier"`
 		DisabledPluginIDs       []string                         `json:"disabledPluginIds"`
+		IsolatedDynamicTools    bool                             `json:"isolatedDynamicTools,omitempty"`
 	}{
 		Thread:                  r.Thread,
 		ApprovalPolicy:          threadResponseApprovalPolicy(r.ApprovalPolicy),
@@ -2065,6 +2079,7 @@ func (r *ThreadStartResponse) MarshalJSON() ([]byte, error) {
 		MultiAgentMode:          threadResponseMultiAgentMode(r.MultiAgentMode),
 		ServiceTier:             cloneString(r.ServiceTier),
 		DisabledPluginIDs:       stringSliceForJSON(r.DisabledPluginIDs),
+		IsolatedDynamicTools:    r.IsolatedDynamicTools,
 	})
 }
 
@@ -2182,22 +2197,22 @@ func (p *ThreadInitialPageParams) Validate() error {
 }
 
 type ThreadResumeResponse struct {
-	Thread                *Thread    `json:"thread"`
-	InitialTurnsPage      *TurnsPage `json:"initialTurnsPage,omitempty"`
-	TurnsBackwardsCursor  *string    `json:"turnsBackwardsCursor,omitempty"`
-	ItemsBackwardsCursor  *string    `json:"itemsBackwardsCursor,omitempty"`
+	Thread               *Thread    `json:"thread"`
+	InitialTurnsPage     *TurnsPage `json:"initialTurnsPage,omitempty"`
+	TurnsBackwardsCursor *string    `json:"turnsBackwardsCursor,omitempty"`
+	ItemsBackwardsCursor *string    `json:"itemsBackwardsCursor,omitempty"`
 	// ItemsRevision is the opaque revision of the thread's persisted items,
 	// reported by a paginated resume so item pages fetched before it can be
 	// reused when the revision is unchanged (Rust #66798).
-	ItemsRevision         *string    `json:"itemsRevision,omitempty"`
-	ApprovalPolicy        any        `json:"approvalPolicy,omitempty"`
-	ApprovalsReviewer     *string    `json:"approvalsReviewer,omitempty"`
-	CWD                   string     `json:"cwd,omitempty"`
-	RuntimeWorkspaceRoots []string   `json:"runtimeWorkspaceRoots,omitempty"`
-	InstructionSources    []string   `json:"instructionSources,omitempty"`
-	Model                 string     `json:"model,omitempty"`
-	ModelProvider         string     `json:"modelProvider,omitempty"`
-	ReasoningEffort       *string    `json:"reasoningEffort,omitempty"`
+	ItemsRevision         *string  `json:"itemsRevision,omitempty"`
+	ApprovalPolicy        any      `json:"approvalPolicy,omitempty"`
+	ApprovalsReviewer     *string  `json:"approvalsReviewer,omitempty"`
+	CWD                   string   `json:"cwd,omitempty"`
+	RuntimeWorkspaceRoots []string `json:"runtimeWorkspaceRoots,omitempty"`
+	InstructionSources    []string `json:"instructionSources,omitempty"`
+	Model                 string   `json:"model,omitempty"`
+	ModelProvider         string   `json:"modelProvider,omitempty"`
+	ReasoningEffort       *string  `json:"reasoningEffort,omitempty"`
 	// CollaborationMode is the effective collaboration mode restored on resume
 	// (Rust #45519); absent when resuming from an older server.
 	CollaborationMode       *CollaborationMode               `json:"collaborationMode,omitempty"`
