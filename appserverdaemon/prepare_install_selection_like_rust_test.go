@@ -112,7 +112,7 @@ func TestPrepareDaemonBrokenSelectionRequiresExplicitRepairLikeRust(t *testing.T
 
 	daemon := NewDaemonForCodexHome(home, "codex-go-test")
 	err := prepareDaemonInstall(daemon, &DaemonSettings{})
-	if err == nil || !strings.Contains(err.Error(), "codex app-server daemon update --from-cli") {
+	if err == nil || !strings.Contains(err.Error(), "gcode app-server daemon update --from-cli") {
 		t.Fatalf("prepareDaemonInstall() error = %v", err)
 	}
 	current := filepath.Join(root, "current")

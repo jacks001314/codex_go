@@ -261,11 +261,11 @@ func runDaemonMigration(ctx context.Context, daemon *Daemon, options *MigrationO
 	var runningVersion *string
 	if running {
 		if err := options.StartBackend(selected, settings); err != nil {
-			return nil, fmt.Errorf("daemon migrated but could not start; retry with `codex app-server daemon start`: %w", err)
+			return nil, fmt.Errorf("daemon migrated but could not start; retry with `gcode app-server daemon start`: %w", err)
 		}
 		ready, err := options.WaitReady(selected)
 		if err != nil {
-			return nil, fmt.Errorf("daemon migrated but is not ready; retry with `codex app-server daemon start`: %w", err)
+			return nil, fmt.Errorf("daemon migrated but is not ready; retry with `gcode app-server daemon start`: %w", err)
 		}
 		runningVersion = &ready
 	}

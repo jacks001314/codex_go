@@ -167,7 +167,7 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 		// Rust #65046: repairing a missing or dangling selection only proceeds
 		// once nothing can still be running from the previous package.
 		if running {
-			return errors.New("stop the daemon with `codex app-server daemon stop` before repairing its package")
+			return errors.New("stop the daemon with `gcode app-server daemon stop` before repairing its package")
 		}
 		if previousRoot == root && !previousLinkKnown && pathExistsNoFollow(current) {
 			return fmt.Errorf("cannot replace %s; move the incomplete selection aside before retrying", current)
@@ -425,7 +425,7 @@ func prepareDaemonPackage(daemon *Daemon, settings *DaemonSettings, mode daemonI
 	if running {
 		daemon.refreshInstallation()
 		if _, err := startPIDBackend(NewPIDBackend(daemon.BackendPaths(settings))); err != nil {
-			return fmt.Errorf("%w: daemon package selected but could not start; retry with `codex app-server daemon start`", err)
+			return fmt.Errorf("%w: daemon package selected but could not start; retry with `gcode app-server daemon start`", err)
 		}
 		if err := waitForAppServerReady(daemon); err != nil {
 			return err

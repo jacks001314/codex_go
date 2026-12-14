@@ -858,7 +858,7 @@ func EnsureManagedCodexBin(path string) error {
 		}
 		return nil
 	}
-	return fmt.Errorf("daemon executable not found at %s; run `codex app-server daemon update --from-cli` from a complete CLI package to repair and pin the daemon", path)
+	return fmt.Errorf("daemon executable not found at %s; run `gcode app-server daemon update --from-cli` from a complete CLI package to repair and pin the daemon", path)
 }
 
 func ManagedCodexVersionBestEffort(path string) *string {

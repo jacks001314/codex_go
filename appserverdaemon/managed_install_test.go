@@ -154,7 +154,7 @@ func TestEnsureManagedCodexBinReportsRustMessage(t *testing.T) {
 	if err == nil {
 		t.Fatal("EnsureManagedCodexBin( missing ) error = nil")
 	}
-	want := "daemon executable not found at " + missing + "; run `codex app-server daemon update --from-cli` from a complete CLI package to repair and pin the daemon"
+	want := "daemon executable not found at " + missing + "; run `gcode app-server daemon update --from-cli` from a complete CLI package to repair and pin the daemon"
 	if err.Error() != want {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
 	}

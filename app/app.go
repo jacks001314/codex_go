@@ -2395,7 +2395,7 @@ func describeDaemonInstall(request *appserverdaemon.DaemonInstallRequest) string
 		installed = strings.TrimSpace(*request.InstalledVersion)
 	}
 	message := fmt.Sprintf(
-		"Replace installed daemon version %s with CLI version %s from %s.\nThe daemon package will be installed in %s.\nThe selected package will be pinned. Run `codex app-server daemon update` to return to production updates.",
+		"Replace installed daemon version %s with CLI version %s from %s.\nThe daemon package will be installed in %s.\nThe selected package will be pinned. Run `gcode app-server daemon update` to return to production updates.",
 		installed, request.Version, request.Source, request.Destination)
 	if request.RestartRequired {
 		message += "\nThe running daemon will restart; active or queued work may be interrupted."

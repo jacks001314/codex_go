@@ -371,7 +371,7 @@ func requireCurrentDaemonVersion(output *appserverdaemon.LifecycleOutput, cliVer
 			continue
 		}
 		return fmt.Errorf(
-			"%s version %s does not match CLI version %s; run `codex app-server daemon update --from-cli --yes` or use `--no-daemon`",
+			"%s version %s does not match CLI version %s; run `gcode app-server daemon update --from-cli --yes` or use `--no-daemon`",
 			label, strings.TrimSpace(*version), cliVersion,
 		)
 	}

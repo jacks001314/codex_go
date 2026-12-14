@@ -103,7 +103,7 @@ func UpdateFromCLI(codexHome string, confirm func(*DaemonInstallRequest) (bool, 
 		ManagedCodexPath: managedCodexPath,
 		InstalledVersion: &installedVersion,
 		RunningVersion:   runningVersion,
-		Message:          "The CLI package is selected and pinned. Run `codex app-server daemon update` to return to production updates.",
+		Message:          "The CLI package is selected and pinned. Run `gcode app-server daemon update` to return to production updates.",
 	}, nil
 }
 
