@@ -1,6 +1,10 @@
 package tea
 
-import bubbletea "charm.land/bubbletea/v2"
+import (
+	bubbletea "charm.land/bubbletea/v2"
+
+	mousemsg "codex_go/tui/mousemsg"
+)
 
 // Rust parity: codex-rs/tui/src/tui.rs `MouseCapture::{Inherit, Enabled,
 // Disabled}` and `MouseCapture::captures_mouse` (#57284).
@@ -31,6 +35,21 @@ func (p mouseCapturePolicy) captures(ownedScreen bool) bool {
 	default:
 		return ownedScreen
 	}
+}
+
+// forwardsMouseEvent mirrors Rust event_stream::should_forward_mouse (#67596):
+// a terminal pane can still report wheel input while capture is off, so the
+// vertical wheel keeps scrolling, but a queued press, release, drag or motion
+// belongs to the terminal's own gesture and is discarded.
+func (m *Model) forwardsMouseEvent(msg mousemsg.MouseMsg) bool {
+	if m == nil || m.mouseCapturePolicy != mouseCaptureDisabled {
+		return true
+	}
+	switch msg.Button {
+	case mousemsg.MouseButtonWheelUp, mousemsg.MouseButtonWheelDown:
+		return true
+	}
+	return false
 }
 
 // desiredMouseCapture resolves the active surface's policy. Overlays own the

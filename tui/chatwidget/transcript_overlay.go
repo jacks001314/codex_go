@@ -670,6 +670,17 @@ func (o *TranscriptOverlay) wheelRows(msg mousemsg.MouseMsg) (int, bool) {
 	}
 }
 
+// EndPointerDrag drops a live pointer drag (Rust TranscriptView::end_drag). A
+// wheel report can arrive before the draw that cancels a lost drag, so the
+// scroll ends the gesture instead of letting a queued drag resume it (#67596).
+func (o *TranscriptOverlay) EndPointerDrag() {
+	if o == nil {
+		return
+	}
+	o.dragActive = false
+	o.dragOriginRow = 0
+	o.dragMovedVertically = false
+}
 func (o *TranscriptOverlay) Update(message bubbletea.Msg) bubbletea.Cmd {
 	if o == nil {
 		return nil

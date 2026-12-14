@@ -6236,6 +6236,16 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			return m, m.insertComposerNewline()
 		}
 	case mousemsg.MouseMsg:
+		// Rust #67596: wheel reports still arrive while capture is off, so the
+		// vertical wheel keeps scrolling, but a queued press, release, drag or
+		// motion belongs to the terminal's own gesture and is dropped.
+		if !m.forwardsMouseEvent(msg) {
+			return m, nil
+		}
+		if m.mouseCapturePolicy == mouseCaptureDisabled {
+			// A wheel can arrive before the draw that cancels a lost drag.
+			m.overlay.EndPointerDrag()
+		}
 		if m.agentsOverview != nil {
 			// Rust #62986: the dock owns presses over its own pane and the
 			// divider; the conversation column keeps its usual handling.
