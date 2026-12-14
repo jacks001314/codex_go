@@ -854,7 +854,8 @@ func (m *Model) activateConfigRow(row configPanelRow) bubbletea.Cmd {
 			return nil
 		}
 		m.animationsEnabled = !m.animationsEnabled
-		return m.saveConfigPanelPreference("tui.animations", m.animationsEnabled)
+		// Rust #67981: re-enabling animations restarts the status row's own clock.
+		return bubbletea.Batch(m.saveConfigPanelPreference("tui.animations", m.animationsEnabled), m.ensureStatusRowTick())
 	case configActionComposerStars:
 		if !m.animationsEnabled {
 			m.notice = "Turn on Animations to show Astra task stars"

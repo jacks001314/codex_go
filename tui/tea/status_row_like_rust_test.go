@@ -50,8 +50,13 @@ func TestStatusRowFrameCadenceLikeRust(t *testing.T) {
 	reduced.now = func() time.Time { return now }
 	reduced.State.SetStatus("running")
 	reduced.syncTaskRunningTimer()
-	if got := reduced.statusRowFrameInterval(); got != statusRowStaticFrame {
-		t.Fatalf("reduced-motion interval = %v, want %v", got, statusRowStaticFrame)
+	// Rust #67981: reduced motion schedules no timer redraw at all, so the
+	// interval is never consulted.
+	if reduced.statusRowTimerRedraws() {
+		t.Fatal("reduced motion kept the status row on a clock")
+	}
+	if got := reduced.statusRowTickCmd(); got != nil {
+		t.Fatal("reduced motion scheduled a status-row frame")
 	}
 
 	effects := DefaultEffectsSettings()
@@ -67,16 +72,21 @@ func TestStatusRowFrameCadenceLikeRust(t *testing.T) {
 	}
 }
 
-// TestStatusRowStaticFrameTracksDisplayedSecondLikeRust mirrors #64256:
-// reduced motion still redraws exactly when the displayed elapsed second
-// changes, independent of decorative animation frames.
+// TestStatusRowStaticFrameTracksDisplayedSecondLikeRust mirrors #64256: a row
+// whose effects stay still redraws exactly when the displayed elapsed second
+// changes, independent of decorative animation frames. Rust #67981 keeps that
+// cadence only while animations are enabled.
 func TestStatusRowStaticFrameTracksDisplayedSecondLikeRust(t *testing.T) {
 	now := time.Unix(1_500, 0)
-	animationsOff := false
+	effects := DefaultEffectsSettings()
+	effects.Progress = false
+	effects.Shimmer = false
+	animationsOn := true
 	model := NewModel(codextui.NewState(nil), Options{
 		Width:             100,
 		Height:            30,
-		AnimationsEnabled: &animationsOff,
+		AnimationsEnabled: &animationsOn,
+		Effects:           &effects,
 	})
 	model.now = func() time.Time { return now }
 	model.State.SetStatus("running")
@@ -84,7 +94,7 @@ func TestStatusRowStaticFrameTracksDisplayedSecondLikeRust(t *testing.T) {
 	model.statusTimer.ResetAt(250*time.Millisecond, now)
 
 	if got, want := model.statusRowFrameInterval(), 750*time.Millisecond; got != want {
-		t.Fatalf("reduced-motion next displayed-second frame = %v, want %v", got, want)
+		t.Fatalf("static-row next displayed-second frame = %v, want %v", got, want)
 	}
 }
 
@@ -224,5 +234,55 @@ func TestStatusRowTickReschedulesLikeRust(t *testing.T) {
 	model.syncTaskRunningTimer()
 	if _, cmd := model.Update(statusRowTickMsg{}); cmd == nil {
 		t.Fatalf("status row tick did not schedule the next frame")
+	}
+}
+
+// Rust #67981: a row without animations schedules no timer redraw, keeps the
+// chain stopped across ticks, and restarts it on the next input or content
+// update once animations are back on.
+func TestStatusRowTickSkipsTimerRedrawsWithoutAnimationsLikeRust(t *testing.T) {
+	now := time.Unix(6_000, 0)
+	animationsOff := false
+	model := NewModel(codextui.NewState(nil), Options{Width: 100, Height: 30, AnimationsEnabled: &animationsOff})
+	model.now = func() time.Time { return now }
+	model.State.SetStatus("running")
+	model.syncTaskRunningTimer()
+	if model.statusRowTickActive {
+		t.Fatal("reduced motion started the status-row chain")
+	}
+	if _, cmd := model.Update(statusRowTickMsg{}); cmd != nil {
+		t.Fatal("a stopped chain rescheduled a frame while animations were off")
+	}
+	if model.statusRowTickActive {
+		t.Fatal("a stopped chain re-armed itself while animations were off")
+	}
+
+	model.animationsEnabled = true
+	if _, cmd := model.Update(statusRowTickMsg{}); cmd == nil {
+		t.Fatal("enabling animations did not restart the status-row chain")
+	}
+	if !model.statusRowTickActive {
+		t.Fatal("the restarted chain did not record itself as live")
+	}
+}
+
+// Rust #67981: turning animations back on restarts the row's clock from the
+// settings record, without waiting for another status or input update.
+func TestStatusRowTickRestartsWhenAnimationsReenabledLikeRust(t *testing.T) {
+	animationsOff := false
+	model := NewModel(codextui.NewState(nil), Options{Width: 100, Height: 30, AnimationsEnabled: &animationsOff})
+	model.State.SetStatus("running")
+	model.syncTaskRunningTimer()
+	if model.statusRowTickActive {
+		t.Fatal("reduced motion started the status-row chain")
+	}
+
+	animationsOn := true
+	_, cmd := model.Update(SettingsWriteResultMsg{Result: SettingsWriteResult{AnimationsEnabled: &animationsOn}})
+	if !model.animationsEnabled {
+		t.Fatal("the settings record did not enable animations")
+	}
+	if cmd == nil || !model.statusRowTickActive {
+		t.Fatal("enabling animations did not restart the status-row chain")
 	}
 }

@@ -38,12 +38,33 @@ const (
 // second otherwise.
 type statusRowTickMsg struct{}
 
-// statusRowTickCmd schedules the next status-row frame. The chain stays alive
-// for the life of the program; the interval carries the cadence.
+// statusRowTickCmd schedules the next status-row frame and records that the
+// chain is live. Rust #67981: with animations disabled the indicator schedules
+// no timer redraw at all, so timer-only frames cannot make screen readers repeat
+// the status line; elapsed time catches up on the next content or input redraw.
 func (m *Model) statusRowTickCmd() bubbletea.Cmd {
+	if !m.statusRowTimerRedraws() {
+		m.statusRowTickActive = false
+		return nil
+	}
+	m.statusRowTickActive = true
 	return bubbletea.Tick(m.statusRowFrameInterval(), func(time.Time) bubbletea.Msg {
 		return statusRowTickMsg{}
 	})
+}
+
+// statusRowTimerRedraws reports whether the row needs clock-driven frames.
+func (m *Model) statusRowTimerRedraws() bool {
+	return m != nil && m.animationsEnabled
+}
+
+// ensureStatusRowTick restarts the frame chain after it stopped, either because
+// animations were disabled or because the row had nothing left to animate.
+func (m *Model) ensureStatusRowTick() bubbletea.Cmd {
+	if m == nil || m.statusRowTickActive {
+		return nil
+	}
+	return m.statusRowTickCmd()
 }
 
 // statusRowFrameInterval reports Rust's frame cadence for the live status row.

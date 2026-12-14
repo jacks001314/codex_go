@@ -3734,6 +3734,9 @@ type Model struct {
 	// statusTimer is the pause-aware clock independent of the optional status
 	// row (Rust #41913).
 	statusTimer codextui.StatusTimer
+	// statusRowTickActive is true while the status row's frame chain is live.
+	// Rust #67981 stops it entirely while animations are disabled.
+	statusRowTickActive bool
 	// hookRunDeadlines tracks each hook's 300ms reveal delay so fast hooks stay
 	// hidden and concurrent hooks share one summary (Rust #42118).
 	hookRunDeadlines map[string]time.Time
@@ -4909,7 +4912,8 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		dashboard.pollReports()
 		return m, dashboard.nextPollCmd()
 	case statusRowTickMsg:
-		return m, m.statusRowTickCmd()
+		m.statusRowTickActive = false
+		return m, m.ensureStatusRowTick()
 	case rateLimitPollTickMsg:
 		if !m.rateLimitPollEnabled() {
 			return m, nil
@@ -5411,7 +5415,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, m.updateGoalStatusTick()
 	case SettingsWriteResultMsg:
 		m.applySettingsWriteResult(msg)
-		return m, bubbletea.Batch(m.refreshStatusControlsCmd(), m.takePendingPetLoadCmd())
+		// Rust #67981: a row that stopped its clock while animations were off restarts
+		// as soon as the settings record turns them back on.
+		return m, bubbletea.Batch(m.refreshStatusControlsCmd(), m.takePendingPetLoadCmd(), m.ensureStatusRowTick())
 	case ModelSelectionSyncMsg:
 		m.applyModelSelectionSync(msg)
 		return m, m.refreshStatusControlsCmd()
