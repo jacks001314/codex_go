@@ -1,29 +1,116 @@
 package tea
 
 // Rust parity: codex-rs/tui/src/clipboard_paste.rs try_wsl_clipboard_fallback
-// (#65362). Under WSL the native selection helpers cannot reach the Windows
-// clipboard, so the paste asks the Windows side to save the clipboard image to
-// a temporary PNG and maps the resulting Windows path back into the distro.
+// (#65362, #67665). Under WSL the native selection helpers cannot reach the
+// Windows clipboard, so the paste asks the Windows side for the clipboard image.
+// The helper answers with PNG bytes rather than a temporary file, and falls back
+// to the raw image/png and PNG clipboard formats when WinForms reports no
+// bitmap, so a redirected clipboard still pastes.
 //
-// The helpers live here, without a build tag, so the path mapping and the
-// shell-selection order stay testable on every host; the platform wiring that
+// The helpers live here, without a build tag, so the shell-selection order and
+// the payload validation stay testable on every host; the platform wiring that
 // runs them is in clipboard_image_wsl_linux.go.
 
 import (
 	"context"
 	"errors"
-	"path"
-	"strings"
 
 	codextui "codex_go/tui"
 	"codex_go/tui/imagedecode"
 )
 
-// wslClipboardDumpScript saves the clipboard image to a temporary PNG and
-// prints the Windows path. Output is forced to UTF-8 so powershell.exe and pwsh
-// agree on the encoding. Like Rust, the script never evaluates clipboard
-// contents and exits non-zero when the clipboard holds no image.
-const wslClipboardDumpScript = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $img = Get-Clipboard -Format Image; if ($img -ne $null) { $p = [System.IO.Path]::ChangeExtension([System.IO.Path]::GetTempFileName(), 'png'); $img.Save($p, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output $p } else { exit 1 }`
+// wslClipboardImageScript reads the Windows clipboard image and writes PNG
+// bytes to stdout (Rust assets/wsl_clipboard_image.ps1). The bitmap path stays
+// first; a redirected clipboard that only carries PNG bytes is copied without
+// deserializing clipboard objects, and its payload is size, signature and pixel
+// checked before decoding. A truncated first format falls through to the second.
+const wslClipboardImageScript = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$img = [System.Windows.Forms.Clipboard]::GetImage()
+$source = $null
+$png = $null
+try {
+    if ($null -eq $img) {
+        # A redirected clipboard may supply PNG bytes even when Bitmap is unavailable.
+        # Copy the native data while the clipboard is open, without deserializing objects.
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class ClipboardPng
+{
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern uint RegisterClipboardFormat(string name);
+    [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
+    [DllImport("kernel32.dll")] static extern UIntPtr GlobalSize(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
+
+    public static MemoryStream Read(string name)
+    {
+        uint format = RegisterClipboardFormat(name);
+        if (format == 0 || !OpenClipboard(IntPtr.Zero)) return null;
+        try {
+            IntPtr handle = GetClipboardData(format);
+            if (handle == IntPtr.Zero) return null;
+            IntPtr data = GlobalLock(handle);
+            if (data == IntPtr.Zero) return null;
+            try {
+                return Copy(data, GlobalSize(handle).ToUInt64());
+            } finally {
+                GlobalUnlock(handle);
+            }
+        } finally {
+            CloseClipboard();
+        }
+    }
+
+    public static MemoryStream Copy(IntPtr data, ulong length)
+    {
+        if (length < 33 || length > 1024UL * 1024 * 1024) return null;
+        byte[] bytes = new byte[(int)length];
+        Marshal.Copy(data, bytes, 0, bytes.Length);
+        // PNG signature, then the mandatory 13-byte IHDR chunk.
+        if (BitConverter.ToString(bytes, 0, 16) != "89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52")
+            return null;
+        int width = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(bytes, 16));
+        int height = System.Net.IPAddress.NetworkToHostOrder(BitConverter.ToInt32(bytes, 20));
+        // Allow at most 512 MiB of pixels even for 16-bit RGBA.
+        if (width <= 0 || height <= 0 || (long)width * height > 512L * 1024 * 1024 / 8)
+            return null;
+        return new MemoryStream(bytes, false);
+    }
+}
+'@
+        foreach ($format in 'image/png', 'PNG') {
+            $source = [ClipboardPng]::Read($format)
+            if ($null -eq $source) { continue }
+            try {
+                $img = [System.Drawing.Image]::FromStream($source, $false, $true)
+                if ($img.RawFormat.Guid -eq [System.Drawing.Imaging.ImageFormat]::Png.Guid) { break }
+            } catch {
+                # A valid header can precede a truncated image. Try the other format.
+            }
+            if ($null -ne $img) { $img.Dispose(); $img = $null }
+            $source.Dispose()
+            $source = $null
+        }
+        if ($null -eq $img) { exit 1 }
+    }
+    $png = [System.IO.MemoryStream]::new()
+    $img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+    if ($png.Length -gt 1GB) { exit 1 }
+    $png.WriteTo([Console]::OpenStandardOutput())
+} finally {
+    if ($null -ne $png) { $png.Dispose() }
+    if ($null -ne $img) { $img.Dispose() }
+    if ($null -ne $source) { $source.Dispose() }
+}
+`
 
 // wslClipboardImageNames lists the Windows shells Rust tries, in order.
 var wslClipboardImageNames = []string{"powershell.exe", "pwsh", "powershell"}
@@ -38,137 +125,41 @@ type wslClipboardImageOptions struct {
 	WindowsExecutable func(name string) (string, bool)
 	// Run executes one Windows shell and returns its stdout.
 	Run func(ctx context.Context, executable string, args []string) ([]byte, error)
-	// WSLPathExists reports whether /bin/wslpath is installed.
-	WSLPathExists func() bool
-	// RunWSLPath runs `/bin/wslpath -u <windowsPath>` and returns its stdout.
-	RunWSLPath func(ctx context.Context, windowsPath string) ([]byte, error)
-	// ReadMountInfo returns /proc/self/mountinfo for the default-mount fallback.
-	ReadMountInfo func() ([]byte, error)
-	// DecodeFile rejects a mapped path that is not a decodable image.
-	DecodeFile func(path string) error
+	// DecodeBytes rejects a payload that is not a decodable image.
+	DecodeBytes func(data []byte) error
 }
 
 // pasteWSLClipboardImage asks the Windows side for the clipboard image and
-// returns the mapped distro path. ok is false whenever the host is not WSL, no
-// trusted shell is installed, the clipboard holds no image, or the saved file
-// does not map back into this distro.
-func pasteWSLClipboardImage(ctx context.Context, opts wslClipboardImageOptions) (string, bool) {
+// returns its PNG bytes. ok is false whenever the host is not WSL, no trusted
+// shell is installed, the clipboard holds no image, or every candidate payload
+// is not a decodable image.
+func pasteWSLClipboardImage(ctx context.Context, opts wslClipboardImageOptions) ([]byte, bool) {
 	if opts.IsWSL == nil || !opts.IsWSL() {
-		return "", false
+		return nil, false
 	}
 	if opts.WindowsExecutable == nil || opts.Run == nil {
-		return "", false
+		return nil, false
 	}
-	args := []string{"-NoProfile", "-Command", wslClipboardDumpScript}
+	args := []string{"-NoProfile", "-Command", wslClipboardImageScript}
 	for _, name := range wslClipboardImageNames {
 		executable, ok := opts.WindowsExecutable(name)
 		if !ok {
 			continue
 		}
 		output, err := opts.Run(ctx, executable, args)
-		if err != nil {
+		if err != nil || len(output) == 0 {
 			continue
 		}
-		windowsPath := strings.TrimSpace(string(output))
-		if windowsPath == "" {
-			continue
-		}
-		mapped, ok := convertWindowsPathToWSL(ctx, windowsPath, opts)
-		if !ok {
-			continue
-		}
-		// Rust validates the dimensions before handing the path over; the Go
+		// Rust checks the PNG dimensions before handing the payload over; the Go
 		// contract needs a decodable image for the same reason.
-		if opts.DecodeFile != nil {
-			if err := opts.DecodeFile(mapped); err != nil {
+		if opts.DecodeBytes != nil {
+			if err := opts.DecodeBytes(output); err != nil {
 				continue
 			}
 		}
-		return mapped, true
+		return output, true
 	}
-	return "", false
-}
-
-// convertWindowsPathToWSL maps a `C:\...` path into the distro (Rust
-// convert_windows_path_to_wsl): /bin/wslpath when installed, otherwise the
-// default `/mnt/<drive>` mount proven by /proc/self/mountinfo.
-func convertWindowsPathToWSL(ctx context.Context, input string, opts wslClipboardImageOptions) (string, bool) {
-	if !isWindowsDrivePath(input) {
-		return "", false
-	}
-	if opts.WSLPathExists != nil && opts.WSLPathExists() && opts.RunWSLPath != nil {
-		output, err := opts.RunWSLPath(ctx, input)
-		if err != nil {
-			return "", false
-		}
-		// wslpath ends its answer with a newline; an empty or relative answer
-		// means the mapping failed.
-		mapped := strings.TrimSuffix(string(output), "\n")
-		if !strings.HasPrefix(mapped, "/") {
-			return "", false
-		}
-		return mapped, true
-	}
-	if opts.ReadMountInfo == nil {
-		return "", false
-	}
-	mountinfo, err := opts.ReadMountInfo()
-	if err != nil {
-		return "", false
-	}
-	return windowsPathOnDefaultMount(input, mountinfo)
-}
-
-// windowsPathOnDefaultMount maps a drive path to `/mnt/<drive>` only when that
-// mount point actually exists in this mount namespace.
-func windowsPathOnDefaultMount(input string, mountinfo []byte) (string, bool) {
-	if !isWindowsDrivePath(input) {
-		return "", false
-	}
-	drive := strings.ToLower(input[:1])
-	mountPoint := "/mnt/" + drive
-	if !mountInfoHasMountPoint(mountinfo, mountPoint) {
-		return "", false
-	}
-	mapped := mountPoint
-	for _, component := range strings.FieldsFunc(input[2:], func(r rune) bool { return r == '\\' || r == '/' }) {
-		switch component {
-		case "", ".":
-			continue
-		case "..":
-			if mapped == mountPoint {
-				return "", false
-			}
-			mapped = path.Dir(mapped)
-		default:
-			mapped = path.Join(mapped, component)
-		}
-	}
-	return mapped, true
-}
-
-// mountInfoHasMountPoint reports whether field five of any mountinfo line is
-// the mount point; an ordinary directory at the same path is not enough.
-func mountInfoHasMountPoint(mountinfo []byte, mountPoint string) bool {
-	for _, line := range strings.Split(string(mountinfo), "\n") {
-		fields := strings.Split(line, " ")
-		if len(fields) > 4 && fields[4] == mountPoint {
-			return true
-		}
-	}
-	return false
-}
-
-// isWindowsDrivePath matches `C:\...` and `C:/...` (Rust is_windows_drive_path).
-func isWindowsDrivePath(input string) bool {
-	if len(input) < 3 {
-		return false
-	}
-	drive := input[0]
-	if (drive < 'a' || drive > 'z') && (drive < 'A' || drive > 'Z') {
-		return false
-	}
-	return input[1] == ':' && (input[2] == '\\' || input[2] == '/')
+	return nil, false
 }
 
 // wslClipboardImageFallbackApplies mirrors Rust's guard: only clipboard
@@ -186,8 +177,9 @@ func wslClipboardImageFallbackApplies(err error) bool {
 	return false
 }
 
-// decodeClipboardImageFile validates a mapped clipboard path.
-func decodeClipboardImageFile(imagePath string) error {
-	_, err := imagedecode.DecodeFile(imagePath, 0)
+// decodeClipboardImageBytes validates a clipboard payload before it becomes an
+// attachment.
+func decodeClipboardImageBytes(data []byte) error {
+	_, err := imagedecode.DecodeBytes(data, 0)
 	return err
 }

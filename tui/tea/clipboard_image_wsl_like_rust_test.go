@@ -12,10 +12,10 @@ import (
 
 type wslImageCalls struct {
 	shells   []string
-	paths    []string
 	executed []string
 }
 
+// wslImageOptions wires the fallback to fake shells that answer with PNG bytes.
 func wslImageOptions(calls *wslImageCalls, isWSL bool) wslClipboardImageOptions {
 	return wslClipboardImageOptions{
 		IsWSL: func() bool { return isWSL },
@@ -31,38 +31,34 @@ func wslImageOptions(calls *wslImageCalls, isWSL bool) wslClipboardImageOptions 
 		},
 		Run: func(_ context.Context, executable string, args []string) ([]byte, error) {
 			calls.executed = append(calls.executed, executable)
-			want := []string{"-NoProfile", "-Command", wslClipboardDumpScript}
+			want := []string{"-NoProfile", "-Command", wslClipboardImageScript}
 			if !reflect.DeepEqual(args, want) {
 				return nil, errors.New("unexpected arguments")
 			}
-			return []byte("C:\\Users\\me\\AppData\\Local\\Temp\\tmpAB12.png\r\n"), nil
+			return []byte("PNGDATA"), nil
 		},
-		WSLPathExists: func() bool { return true },
-		RunWSLPath: func(_ context.Context, windowsPath string) ([]byte, error) {
-			calls.paths = append(calls.paths, windowsPath)
-			return []byte("/mnt/c/Users/me/AppData/Local/Temp/tmpAB12.png\n"), nil
+		DecodeBytes: func(data []byte) error {
+			if string(data) != "PNGDATA" {
+				return errors.New("unexpected payload")
+			}
+			return nil
 		},
-		DecodeFile: func(string) error { return nil },
 	}
 }
 
-// Rust #65362: the Windows fallback resolves a trusted shell, dumps the
-// clipboard image, and returns the distro path for it.
-func TestPasteWSLClipboardImageMapsTrustedShellOutputLikeRust(t *testing.T) {
+// Rust #67665: the Windows fallback resolves a trusted shell, asks it for the
+// clipboard image, and hands back the PNG bytes it printed.
+func TestPasteWSLClipboardImageReturnsPayloadLikeRust(t *testing.T) {
 	var calls wslImageCalls
 	pasted, ok := pasteWSLClipboardImage(context.Background(), wslImageOptions(&calls, true))
 	if !ok {
-		t.Fatal("pasteWSLClipboardImage() = false, want the mapped clipboard image")
+		t.Fatal("pasteWSLClipboardImage() = false, want the clipboard payload")
 	}
-	if pasted != "/mnt/c/Users/me/AppData/Local/Temp/tmpAB12.png" {
+	if string(pasted) != "PNGDATA" {
 		t.Fatalf("pasted = %q", pasted)
 	}
 	if !reflect.DeepEqual(calls.executed, []string{"/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"}) {
 		t.Fatalf("executed = %#v, want only the first trusted shell", calls.executed)
-	}
-	wantPaths := []string{"C:\\Users\\me\\AppData\\Local\\Temp\\tmpAB12.png"}
-	if !reflect.DeepEqual(calls.paths, wantPaths) {
-		t.Fatalf("mapped inputs = %#v, want %#v", calls.paths, wantPaths)
 	}
 }
 
@@ -80,7 +76,7 @@ func TestPasteWSLClipboardImageTriesShellsInOrderLikeRust(t *testing.T) {
 		if strings.HasSuffix(executable, "powershell.exe") {
 			return nil, errors.New("interop stalled")
 		}
-		return []byte("C:\\Temp\\clip.png"), nil
+		return []byte("PNGDATA"), nil
 	}
 	if _, ok := pasteWSLClipboardImage(context.Background(), options); !ok {
 		t.Fatal("pasteWSLClipboardImage() = false, want the second shell to succeed")
@@ -118,60 +114,59 @@ func TestPasteWSLClipboardImageSkipsUntrustedHostsLikeRust(t *testing.T) {
 	}
 }
 
-// Rust #65362 validates the mapped file before handing it over, and keeps
+// Rust #67665 validates the payload before handing it over, and keeps
 // searching when a candidate is not a decodable image.
-func TestPasteWSLClipboardImageRequiresDecodableFileLikeRust(t *testing.T) {
+func TestPasteWSLClipboardImageRequiresDecodablePayloadLikeRust(t *testing.T) {
 	var calls wslImageCalls
 	options := wslImageOptions(&calls, true)
-	options.DecodeFile = func(path string) error { return errors.New("not an image") }
+	options.DecodeBytes = func([]byte) error { return errors.New("not an image") }
 	if _, ok := pasteWSLClipboardImage(context.Background(), options); ok {
-		t.Fatal("undecodable clipboard file was accepted")
+		t.Fatal("undecodable clipboard payload was accepted")
 	}
 	if len(calls.executed) != 2 {
 		t.Fatalf("executed = %#v, want both candidate shells tried", calls.executed)
 	}
+
+	var empty wslImageCalls
+	emptyOptions := wslImageOptions(&empty, true)
+	emptyOptions.Run = func(context.Context, string, []string) ([]byte, error) { return nil, nil }
+	if _, ok := pasteWSLClipboardImage(context.Background(), emptyOptions); ok {
+		t.Fatal("an empty payload produced a clipboard image")
+	}
 }
 
-// Rust #65362 maps drive paths with /bin/wslpath when installed and only falls
-// back to the default mount when it is absent.
-func TestConvertWindowsPathToWSLLikeRust(t *testing.T) {
-	mountinfo := []byte("173 22 0:28 / /mnt/c rw,relatime - 9p C:\\134 rw\n")
-	cases := []struct {
-		name       string
-		input      string
-		wslpath    bool
-		wslpathOut string
-		mountinfo  []byte
-		want       string
-		wantOK     bool
-	}{
-		{name: "wslpath", input: "C:\\Temp\\clip.png", wslpath: true, wslpathOut: "/mnt/c/Temp/clip.png\n", want: "/mnt/c/Temp/clip.png", wantOK: true},
-		{name: "wslpath empty answer", input: "C:\\Temp\\clip.png", wslpath: true, wslpathOut: "\n"},
-		{name: "wslpath relative answer", input: "C:\\Temp\\clip.png", wslpath: true, wslpathOut: "Temp/clip.png\n"},
-		{name: "default mount", input: "C:\\Temp\\clip.png", mountinfo: mountinfo, want: "/mnt/c/Temp/clip.png", wantOK: true},
-		{name: "default mount normalizes", input: "C:/Temp/./sub/../clip.png", mountinfo: mountinfo, want: "/mnt/c/Temp/clip.png", wantOK: true},
-		{name: "default mount escape", input: "C:\\..\\clip.png", mountinfo: mountinfo},
-		{name: "unc path", input: "\\\\server\\share\\clip.png", mountinfo: mountinfo},
-		{name: "unmounted drive", input: "D:\\Temp\\clip.png", mountinfo: mountinfo},
-		{name: "mount point is a plain directory", input: "C:\\Temp\\clip.png", mountinfo: []byte("173 22 0:28 / /mnt/c-old rw - 9p C:\\134 rw\n")},
+// Rust #67665 keeps the bitmap path first and only falls back to the raw
+// clipboard formats when WinForms reports no image, validating the payload
+// before decoding and trying the second format when the first is truncated.
+func TestWSLClipboardImageScriptReadsRawPNGLikeRust(t *testing.T) {
+	script := wslClipboardImageScript
+	bitmap := strings.Index(script, "Clipboard]::GetImage()")
+	rawPNG := strings.Index(script, "foreach ($format in 'image/png', 'PNG')")
+	if bitmap < 0 || rawPNG < 0 {
+		t.Fatalf("script lost the bitmap or the raw-PNG fallback:\n%s", script)
 	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			options := wslClipboardImageOptions{
-				WSLPathExists: func() bool { return testCase.wslpath },
-				RunWSLPath: func(_ context.Context, value string) ([]byte, error) {
-					if value != testCase.input {
-						return nil, errors.New("unexpected input")
-					}
-					return []byte(testCase.wslpathOut), nil
-				},
-				ReadMountInfo: func() ([]byte, error) { return testCase.mountinfo, nil },
-			}
-			got, ok := convertWindowsPathToWSL(context.Background(), testCase.input, options)
-			if ok != testCase.wantOK || got != testCase.want {
-				t.Fatalf("convertWindowsPathToWSL(%q) = %q, %v; want %q, %v", testCase.input, got, ok, testCase.want, testCase.wantOK)
-			}
-		})
+	if bitmap > rawPNG {
+		t.Fatal("the raw clipboard formats must only be read when the bitmap path is empty")
+	}
+	if strings.Index(script, "'image/png'") > strings.Index(script, "'PNG'") {
+		t.Fatal("image/png must be tried before PNG")
+	}
+	// The payload is checked for its size, PNG signature and pixel count before
+	// any decode, so a corrupt or hostile clipboard cannot exhaust the decoder.
+	for _, want := range []string{
+		"length < 33",
+		"length > 1024UL * 1024 * 1024",
+		"89-50-4E-47-0D-0A-1A-0A-00-00-00-0D-49-48-44-52",
+		"(long)width * height > 512L * 1024 * 1024 / 8",
+		"ImageFormat]::Png.Guid",
+		"[Console]::OpenStandardOutput()",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("script is missing %q:\n%s", want, script)
+		}
+	}
+	if strings.Contains(script, "[System.Windows.Forms.Clipboard]::GetData") {
+		t.Fatal("the raw formats must be copied natively, without deserializing clipboard objects")
 	}
 }
 

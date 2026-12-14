@@ -5,7 +5,6 @@ package tea
 import (
 	"bytes"
 	"context"
-	"os"
 	"os/exec"
 	"syscall"
 	"time"
@@ -22,22 +21,14 @@ func defaultWSLClipboardImageOptions() wslClipboardImageOptions {
 		IsWSL:             codextui.IsProbablyWSL,
 		WindowsExecutable: envutil.TrustedExecutable,
 		Run:               runWSLClipboardDump,
-		WSLPathExists:     wslpathInstalled,
-		RunWSLPath:        runWSLPath,
-		ReadMountInfo:     func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") },
-		DecodeFile:        decodeClipboardImageFile,
+		DecodeBytes:       decodeClipboardImageBytes,
 	}
 }
 
 // pasteWSLClipboardImagePlatform runs the Windows clipboard fallback with the
-// real platform hooks.
-func pasteWSLClipboardImagePlatform(ctx context.Context) (string, bool) {
+// real platform hooks and returns the PNG payload the shell printed.
+func pasteWSLClipboardImagePlatform(ctx context.Context) ([]byte, bool) {
 	return pasteWSLClipboardImage(ctx, defaultWSLClipboardImageOptions())
-}
-
-func wslpathInstalled() bool {
-	info, err := os.Stat("/bin/wslpath")
-	return err == nil && !info.IsDir()
 }
 
 // runWSLClipboardDump spawns the Windows shell through /bin/sh: spawning a
@@ -64,21 +55,6 @@ func runWSLClipboardDump(ctx context.Context, executable string, args []string) 
 		}
 		return nil
 	}
-	if err := command.Run(); err != nil {
-		return nil, err
-	}
-	return stdout.Bytes(), nil
-}
-
-// runWSLPath maps one Windows path with the WSL-installed helper. wslpath reads
-// its working directory even for absolute paths, so the child starts at /.
-func runWSLPath(ctx context.Context, windowsPath string) ([]byte, error) {
-	command := exec.CommandContext(ctx, "/bin/wslpath", "-u", windowsPath)
-	command.Dir = "/"
-	command.WaitDelay = 100 * time.Millisecond
-	var stdout bytes.Buffer
-	command.Stdout = &stdout
-	command.Stderr = nil
 	if err := command.Run(); err != nil {
 		return nil, err
 	}

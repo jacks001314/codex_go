@@ -76,8 +76,8 @@ func pasteImageFromClipboardPlatform() (string, error) {
 	// Rust #65362: WSL cannot reach the Windows clipboard through the selection
 	// helpers, so the same failure kinds retry through the Windows side.
 	if wslClipboardImageFallbackApplies(err) {
-		if mapped, ok := pasteWSLClipboardImagePlatform(ctx); ok {
-			return mapped, nil
+		if data, ok := pasteWSLClipboardImagePlatform(ctx); ok {
+			return writeClipboardImagePNG(data, "image/png")
 		}
 	}
 	return "", err
