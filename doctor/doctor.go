@@ -3811,6 +3811,11 @@ func websocketProbeErrorDetail(probeErr *codexapi.ResponsesWebsocketProbeError) 
 	if probeErr.Status == http.StatusSwitchingProtocols {
 		return "handshake stream error: [redacted]"
 	}
+	if probeErr.Kind == codexapi.ErrorStrongSessionRequired {
+		// Rust #67964: a rejected upgrade that requires a stronger sign-in
+		// names that requirement and hides the body.
+		return "handshake error: stronger sign-in required"
+	}
 	if probeErr.Kind == codexapi.ErrorInvalidAudioInput {
 		// Rust #58434: a rejected upgrade whose body carries an audio
 		// validation code names that classification and hides the body.

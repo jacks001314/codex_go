@@ -313,6 +313,17 @@ func terminalProviderError(body *responsesAgentAPIErrorBody, status int) *codexa
 			message = AccessProgramNotEnabledFallbackMessage
 		}
 		return &codexapi.APIError{Kind: codexapi.ErrorAccessProgramNotEnabled, Status: status, Message: message}
+	case "daybreak_red_strong_session_required":
+		// Rust #67964: the statusless streamed form is terminal here; an HTTP
+		// 403 keeps its response details in the API bridge.
+		if status != 0 {
+			return nil
+		}
+		message := strings.TrimSpace(body.Message)
+		if message == "" {
+			message = StrongSessionGuidance
+		}
+		return &codexapi.APIError{Kind: codexapi.ErrorStrongSessionRequired, Status: status, Message: message}
 	}
 	return nil
 }
@@ -907,6 +918,7 @@ func isRetryableResponsesStreamError(err error) bool {
 			// access-program rejections and content-policy refusals are
 			// terminal, so the stream spends no retry on them.
 			codexapi.ErrorWorkspaceAccessDenied, codexapi.ErrorAccessProgramNotEnabled,
+			codexapi.ErrorStrongSessionRequired,
 			codexapi.ErrorContentPolicyViolation, codexapi.ErrorInferenceHookDenied:
 			return false
 		default:

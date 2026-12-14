@@ -6137,6 +6137,14 @@ func turnAnalyticsErrorFieldsFromAPIError(err *codexapi.APIError) turnAnalyticsE
 		// Rust #60476: the access-program rejection maps to
 		// CodexErrorInfo::HttpConnectionFailed too.
 		return fields(codexErrorInfoWithHTTPStatus("httpConnectionFailed", status), "access_program_not_enabled")
+	case codexapi.ErrorStrongSessionRequired:
+		// Rust #67964: an HTTP stronger-sign-in rejection maps to
+		// CodexErrorInfo::HttpConnectionFailed; the statusless streamed form
+		// falls through Rust's catch-all to CodexErrorInfo::Other.
+		if status == nil {
+			return fields("other", "strong_session_required")
+		}
+		return fields(codexErrorInfoWithHTTPStatus("httpConnectionFailed", status), "strong_session_required")
 	case codexapi.ErrorInferenceHookDenied:
 		// Rust #60511: a workspace inference-hook denial has its own
 		// app-server variant and analytics kind; the provider status is not
@@ -6175,7 +6183,7 @@ func analyticsErrorHTTPStatus(kind codexapi.APIErrorKind, status *uint16) *uint1
 	case codexapi.ErrorModelNotFound:
 		// Rust reports the ModelNotFound status only when the error carried one.
 		return status
-	case codexapi.ErrorWorkspaceAccessDenied, codexapi.ErrorAccessProgramNotEnabled, codexapi.ErrorContentPolicyViolation:
+	case codexapi.ErrorWorkspaceAccessDenied, codexapi.ErrorAccessProgramNotEnabled, codexapi.ErrorStrongSessionRequired, codexapi.ErrorContentPolicyViolation:
 		// Rust #60475/#60476/#60479: these kinds report the status they arrived
 		// with; a statusless streamed rejection reports none.
 		return status

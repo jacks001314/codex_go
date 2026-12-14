@@ -111,6 +111,7 @@ func TestStreamedTerminalProviderCodesLikeRust(t *testing.T) {
 		{name: "invalid access program streamed", code: "invalid_access_program", status: 0, wantKind: codexapi.ErrorInvalidRequest, wantText: AccessProgramUnsupportedFallbackMessage},
 		{name: "unsupported access program streamed", code: "unsupported_access_program", status: 0, wantKind: codexapi.ErrorInvalidRequest, wantText: AccessProgramUnsupportedFallbackMessage},
 		{name: "access program streamed", code: "access_program_not_enabled", status: 0, wantKind: codexapi.ErrorAccessProgramNotEnabled, wantText: AccessProgramNotEnabledFallbackMessage},
+		{name: "stronger sign-in streamed", code: "daybreak_red_strong_session_required", status: 0, wantKind: codexapi.ErrorStrongSessionRequired, wantText: StrongSessionGuidance},
 		{name: "context length streamed", code: "context_length_exceeded", status: 0, wantKind: codexapi.ErrorContextWindowExceeded},
 		{name: "context length 400", code: "context_length_exceeded", status: http.StatusBadRequest, wantKind: codexapi.ErrorContextWindowExceeded},
 	}
@@ -140,5 +141,46 @@ func TestStreamedTerminalProviderCodesLikeRust(t *testing.T) {
 	}
 	if got := terminalProviderError(body("access_program_not_enabled", ""), http.StatusBadRequest); got != nil {
 		t.Fatalf("400 access program must keep the HTTP bridge path, got %#v", got)
+	}
+}
+
+// TestStrongSessionRequiredIsTerminalLikeRust mirrors Rust #67964: a 403 naming
+// `daybreak_red_strong_session_required` is a terminal failure that keeps the
+// provider's message, and a Retry-After header cannot revive the retry.
+func TestStrongSessionRequiredIsTerminalLikeRust(t *testing.T) {
+	headers := http.Header{}
+	headers.Set("retry-after", "30")
+	err := responsesHTTPError("openai", http.StatusForbidden, headers, []byte(`{"error":{"code":"daybreak_red_strong_session_required","message":"Passkey required."}}`))
+	var apiErr *codexapi.APIError
+	if !errors.As(err, &apiErr) || apiErr.Kind != codexapi.ErrorStrongSessionRequired {
+		t.Fatalf("403 stronger sign-in = %v, want ErrorStrongSessionRequired", err)
+	}
+	if !strings.Contains(apiErr.Error(), "Passkey required.") {
+		t.Fatalf("display = %q, want the provider message", apiErr.Error())
+	}
+	if isRetryableResponsesStreamError(err) {
+		t.Fatal("a stronger sign-in requirement must not retry, even with Retry-After")
+	}
+
+	var blank *codexapi.APIError
+	bodyErr := responsesHTTPError("openai", http.StatusForbidden, http.Header{}, []byte(`{"error":{"code":"daybreak_red_strong_session_required"}}`))
+	if !errors.As(bodyErr, &blank) || blank.Kind != codexapi.ErrorStrongSessionRequired {
+		t.Fatalf("code-only 403 = %v, want ErrorStrongSessionRequired", bodyErr)
+	}
+	if !strings.Contains(blank.Error(), StrongSessionGuidance) {
+		t.Fatalf("display = %q, want the sign-in guidance", blank.Error())
+	}
+}
+
+// Rust #67964 types the stronger sign-in code only on 403; every other status
+// keeps the ordinary unexpected-status handling and its retry policy.
+func TestStrongSessionRequiredOtherStatusesKeepRetryPolicyLikeRust(t *testing.T) {
+	err := responsesHTTPError("openai", http.StatusServiceUnavailable, http.Header{}, []byte(`{"error":{"code":"daybreak_red_strong_session_required"}}`))
+	var apiErr *codexapi.APIError
+	if errors.As(err, &apiErr) && apiErr.Kind == codexapi.ErrorStrongSessionRequired {
+		t.Fatal("a 503 must keep the generic unexpected-status handling")
+	}
+	if !isRetryableResponsesStreamError(err) {
+		t.Fatal("a 503 stronger-sign-in response keeps the retryable path")
 	}
 }

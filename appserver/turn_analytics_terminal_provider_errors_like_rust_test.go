@@ -26,6 +26,8 @@ func TestTurnAnalyticsClassifiesTerminalProviderRejectionsLikeRust(t *testing.T)
 		{name: "workspace access denied streamed", kind: codexapi.ErrorWorkspaceAccessDenied, status: 0, wantInfo: `{"httpConnectionFailed":{"httpStatusCode":null}}`, wantKind: "workspace_access_denied", wantStatus: 0},
 		{name: "access program not enabled http", kind: codexapi.ErrorAccessProgramNotEnabled, status: http.StatusForbidden, wantInfo: `{"httpConnectionFailed":{"httpStatusCode":403}}`, wantKind: "access_program_not_enabled", wantStatus: http.StatusForbidden},
 		{name: "content policy", kind: codexapi.ErrorContentPolicyViolation, status: http.StatusBadRequest, wantInfo: `"other"`, wantKind: "content_policy_violation", wantStatus: http.StatusBadRequest},
+		{name: "stronger sign-in http", kind: codexapi.ErrorStrongSessionRequired, status: http.StatusForbidden, wantInfo: `{"httpConnectionFailed":{"httpStatusCode":403}}`, wantKind: "strong_session_required", wantStatus: http.StatusForbidden},
+		{name: "stronger sign-in streamed", kind: codexapi.ErrorStrongSessionRequired, status: 0, wantInfo: `"other"`, wantKind: "strong_session_required", wantStatus: 0},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

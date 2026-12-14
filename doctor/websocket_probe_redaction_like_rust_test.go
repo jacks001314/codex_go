@@ -64,6 +64,14 @@ func TestWebsocketProbeErrorDetailsRedactWireValuesLikeRust(t *testing.T) {
 	if audioDetail != "handshake error: invalid audio input: [redacted]" {
 		t.Fatalf("audio detail = %q", audioDetail)
 	}
+	// Rust #67964 names a stronger sign-in requirement without the body.
+	signInDetail := websocketProbeErrorDetail(&codexapi.ResponsesWebsocketProbeError{
+		Status: http.StatusForbidden,
+		Kind:   codexapi.ErrorStrongSessionRequired,
+	})
+	if signInDetail != "handshake error: stronger sign-in required" {
+		t.Fatalf("stronger sign-in detail = %q", signInDetail)
+	}
 	if got := closeReasonDetail(""); got != "empty" {
 		t.Fatalf("empty close reason detail = %q", got)
 	}

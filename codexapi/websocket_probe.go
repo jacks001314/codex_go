@@ -103,7 +103,11 @@ func (e *ResponsesWebsocketProbeError) String() string {
 // HTTP 400 (Rust #58434). Only the classification leaves this helper; the body
 // never reaches diagnostics.
 func terminalProviderErrorKindFromResponse(response *http.Response) APIErrorKind {
-	if response == nil || response.Body == nil || response.StatusCode != http.StatusBadRequest {
+	if response == nil || response.Body == nil {
+		return ""
+	}
+	status := response.StatusCode
+	if status != http.StatusBadRequest && status != http.StatusForbidden {
 		return ""
 	}
 	// The WebSocket client retains at most the first kilobyte of the body for
@@ -123,7 +127,14 @@ func terminalProviderErrorKindFromResponse(response *http.Response) APIErrorKind
 	switch *payload.Error.Code {
 	case "audio_too_large", "audio_too_short", "invalid_audio", "invalid_audio_data",
 		"invalid_audio_format", "missing_audio_sample_rate":
-		return ErrorInvalidAudioInput
+		if status == http.StatusBadRequest {
+			return ErrorInvalidAudioInput
+		}
+	case "daybreak_red_strong_session_required":
+		// Rust #67964: a rejected upgrade can demand a stronger sign-in.
+		if status == http.StatusForbidden {
+			return ErrorStrongSessionRequired
+		}
 	}
 	return ""
 }

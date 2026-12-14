@@ -55,6 +55,11 @@ const (
 	// `access_program_not_enabled` (Rust #60476): the provider denied the access
 	// program required by the request.
 	ErrorAccessProgramNotEnabled APIErrorKind = "accessProgramNotEnabled"
+	// ErrorStrongSessionRequired is the terminal failure for
+	// `daybreak_red_strong_session_required` (Rust #67964). The current sign-in
+	// cannot authorize the requested access program, so retrying with the same
+	// session cannot succeed.
+	ErrorStrongSessionRequired APIErrorKind = "strongSessionRequired"
 	// ErrorInferenceHookDenied is the terminal failure for a workspace
 	// inference-hook denial (Rust #60511). Retries, compaction model fallbacks
 	// and guardian review stop on it.
@@ -224,7 +229,7 @@ func (e *APIError) Error() string {
 		// Rust's CodexErrorDetails::InvalidAudioInput displays the provider
 		// message verbatim; classification supplies the fallback text.
 		return e.Message
-	case ErrorWorkspaceAccessDenied, ErrorAccessProgramNotEnabled, ErrorContentPolicyViolation, ErrorInferenceHookDenied:
+	case ErrorWorkspaceAccessDenied, ErrorAccessProgramNotEnabled, ErrorStrongSessionRequired, ErrorContentPolicyViolation, ErrorInferenceHookDenied:
 		// Rust's CodexErrorDetails::WorkspaceAccessDenied,
 		// AccessProgramNotEnabled and ContentPolicyViolation all display the
 		// provider message verbatim, matching #[error("{0}")].

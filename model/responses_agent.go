@@ -5544,6 +5544,12 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 	// access-program rejection becomes a typed terminal error that keeps the
 	// UnexpectedResponseError display, status and retry state untouched.
 	if kind := forbiddenProviderErrorKind(statusCode, body, headers); kind != "" {
+		if kind == codexapi.ErrorStrongSessionRequired {
+			// Rust #67964 sets the unexpected-response user message to the
+			// provider's own text and falls back to sign-in guidance when the
+			// body names none.
+			apiError.UserMessage = fallbackPolicyMessage(extractUnexpectedResponseErrorMessage(bodyText), StrongSessionGuidance)
+		}
 		return &codexapi.APIError{Kind: kind, Status: statusCode, Message: apiError.Error()}
 	}
 	// Rust #65570 (api_bridge.rs): a 403 whose provider code is
@@ -5627,6 +5633,8 @@ func forbiddenProviderErrorKind(status int, body []byte, headers http.Header) co
 		return codexapi.ErrorWorkspaceAccessDenied
 	case "access_program_not_enabled":
 		return codexapi.ErrorAccessProgramNotEnabled
+	case "daybreak_red_strong_session_required":
+		return codexapi.ErrorStrongSessionRequired
 	}
 	return ""
 }
@@ -5646,6 +5654,10 @@ const (
 	ContentPolicyFallbackMessage = "The input was rejected by the content policy."
 	// AccessProgramNotEnabledFallbackMessage mirrors Rust #60476.
 	AccessProgramNotEnabledFallbackMessage = "The requested access program is not enabled."
+	// StrongSessionGuidance mirrors Rust #67964's STRONG_SESSION_GUIDANCE: the
+	// copy shown when a stronger sign-in is required and the provider says
+	// nothing more specific.
+	StrongSessionGuidance = "Sign in again with a passkey or SSO, then reconnect the app and retry."
 	// InferenceHookDeniedFallbackMessage mirrors Rust #60511.
 	InferenceHookDeniedFallbackMessage = "Your workspace inference hook blocked this request."
 	// AccessProgramUnsupportedFallbackMessage mirrors Rust #60481.
