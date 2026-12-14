@@ -203,7 +203,7 @@ func TestHTTPStartupDisabledOAuthStoreHasFixedCredentialsLikeRust(t *testing.T) 
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service := NewMCPService(&RuntimeConfig{CodexHome: home, OAuthCredentialsStoreMode: tc.mode})
-			if got := service.mcpServerHasFixedStatusCredentials(&config); got != tc.want {
+			if got := service.mcpServerHasFixedCredentialsForConfig(&config); got != tc.want {
 				t.Fatalf("hasFixedStatusCredentials = %v, want %v", got, tc.want)
 			}
 		})

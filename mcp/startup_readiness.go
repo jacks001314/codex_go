@@ -47,7 +47,7 @@ func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig
 	}
 	if !IsCodexAppsMCPServerName(name) &&
 		s.hasPendingTransientStartupFailure(name) &&
-		!s.mcpServerHasFixedStatusCredentials(config) {
+		!s.mcpServerHasFixedCredentialsForConfig(config) {
 		// Rust #67948: a retried startup may use different credentials, so the
 		// process-scoped catalog must not satisfy it. The Apps server keeps its
 		// host-prefetched connection-scoped fallback (Rust #65798).

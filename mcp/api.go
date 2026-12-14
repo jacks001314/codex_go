@@ -2397,14 +2397,14 @@ func retainedToolCatalogInventory(status MCPServerStatus) *stdioInventory {
 	}
 }
 
-// mcpServerHasFixedStatusCredentials mirrors Rust #61738's
-// McpServerConnectionIdentity::has_fixed_status_credentials: a status read may
-// answer from a connection's published catalog only when no credential source
+// mcpServerHasFixedCredentialsForConfig mirrors Rust #61738's
+// McpServerConnectionIdentity::has_fixed_credentials_for_config: a retry or
+// startup read reuses the same configuration, so only a live credential source
 // can change between reads. Runtime auth (Go's ApplyHTTPRequest), EMA,
-// environment-driven transport credentials, and a *live* local OAuth store all
+// environment-driven transport credentials, and a live local OAuth store all
 // disqualify reuse. Rust #67948: a store whose mode is Disabled cannot change
 // between reads, so host-supplied credentials count as fixed.
-func (s *MCPService) mcpServerHasFixedStatusCredentials(config *ServerConfig) bool {
+func (s *MCPService) mcpServerHasFixedCredentialsForConfig(config *ServerConfig) bool {
 	if config == nil || config.Auth == ServerAuthEMAAuth || config.ApplyHTTPRequest != nil || config.RequestAuthSession != nil {
 		return false
 	}
@@ -2421,6 +2421,26 @@ func (s *MCPService) mcpServerHasFixedStatusCredentials(config *ServerConfig) bo
 		return s.oauthStorageDisabled(config)
 	}
 	return len(config.EnvVars) == 0
+}
+
+// mcpServerHasFixedStatusCredentials mirrors Rust #67978's
+// McpServerConnectionIdentity::has_fixed_status_credentials: a status request
+// can select a different OAuth store than the live connection, so an
+// OAuth-backed connection stays reusable only while both select the disabled
+// store. Servers whose credentials are independent of the store keep their
+// catalogs across a store change.
+func (s *MCPService) mcpServerHasFixedStatusCredentials(connection *ServerConfig, requested *ServerConfig) bool {
+	if !s.mcpServerHasFixedCredentialsForConfig(requested) {
+		return false
+	}
+	if requested.URL == "" || mcpHasStaticAuthorizationHeader(requested.HTTPHeaders) {
+		return true
+	}
+	if connection == nil {
+		return false
+	}
+	return connection.OAuthCredentialsStoreMode == OAuthCredentialsStoreDisabled &&
+		requested.OAuthCredentialsStoreMode == OAuthCredentialsStoreDisabled
 }
 
 // mcpHasStaticAuthorizationHeader reports whether the headers carry an
@@ -2448,7 +2468,7 @@ func mcpHasStaticAuthorizationHeader(headers map[string]string) bool {
 // catalog instead of repeating initialize/tools/list (Rust #61738
 // McpConnectionSet::has_reusable_status_catalog).
 func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfig, status MCPServerStatus) bool {
-	if !s.mcpServerHasFixedStatusCredentials(config) || status.State != MCPServerReady || len(status.Tools) == 0 {
+	if status.State != MCPServerReady || len(status.Tools) == 0 {
 		return false
 	}
 	s.mu.Lock()
@@ -2456,11 +2476,13 @@ func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfi
 	if s.starting[key] > 0 {
 		return false
 	}
+	// Rust #67978: the live connection, not the request alone, decides whether
+	// its credentials can change, so compare the stores they select.
 	if cached := s.httpClients[key]; cached != nil && cached.client != nil && !cached.client.isClosed() {
-		return true
+		return s.mcpServerHasFixedStatusCredentials(cached.client.config, config)
 	}
 	if cached := s.stdioClients[key]; cached != nil && cached.client != nil && !cached.client.isClosed() {
-		return true
+		return s.mcpServerHasFixedCredentialsForConfig(config)
 	}
 	return false
 }
