@@ -42,11 +42,12 @@ func TestSandboxDenialRetryApprovalCarriesRustRetryReason(t *testing.T) {
 			context.Background(),
 			&tool.ShellApprovalRequest{
 				Request: &tool.ShellRequest{
-					HookCommand:      "git fetch origin main",
-					CWD:              cwd,
-					ApprovalReason:   sandboxDenialRetryReasonForTest,
-					Justification:    sandboxDenialRetryReasonForTest,
-					ApprovalRequired: true,
+					HookCommand:        "git fetch origin main",
+					CWD:                cwd,
+					ApprovalReason:     sandboxDenialRetryReasonForTest,
+					Justification:      sandboxDenialRetryReasonForTest,
+					ApprovalRequired:   true,
+					SandboxDenialRetry: true,
 				},
 				Invocation: &tool.Invocation{CallID: "call-retry"},
 			},
@@ -70,6 +71,14 @@ func TestSandboxDenialRetryApprovalCarriesRustRetryReason(t *testing.T) {
 	}
 	if approval.Reason == nil || strings.TrimSpace(*approval.Reason) != sandboxDenialRetryReasonForTest {
 		t.Fatalf("reason = %#v", approval.Reason)
+	}
+	// Rust #67933: the retry reviews the same command item under its own approval
+	// id, so a late answer to the first prompt cannot authorize it.
+	if approval.ApprovalID == nil || !strings.HasPrefix(*approval.ApprovalID, sandboxRetryApprovalPrefix) {
+		t.Fatalf("approval id = %#v, want a %q-prefixed retry id", approval.ApprovalID, sandboxRetryApprovalPrefix)
+	}
+	if approval.ItemID != "call-retry" {
+		t.Fatalf("item id = %q, want the original command item", approval.ItemID)
 	}
 	if approval.AdditionalPermissions != nil {
 		t.Fatalf("retry carried the sandboxed attempt's permissions: %#v", approval.AdditionalPermissions)

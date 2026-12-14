@@ -22433,13 +22433,16 @@ func (r *RuntimeRouter) shellApprovalForTurn(threadID string, turnID string, ign
 		// must be detected before session-wide approval or hook allows can short
 		// circuit it.
 		humanReason, humanOnce := r.managedHumanApprovalCheckpoint(threadID, command)
+		// Rust #67933: dropping the sandbox is a different authority than the approved
+		// command, so the retry needs its own decision and its own approval id.
+		sandboxRetry := request.Request.SandboxDenialRetry
 		if humanOnce {
 			if reason, rejected := r.humanApprovalRejectionForTurn(threadID, turnID); rejected {
 				r.emitToolDecisionRecords(ctx, threadID, shellApprovalToolName(invocation), itemID,
 					telemetry.ToolDecisionDenied, telemetry.ToolDecisionSourceUser)
 				return tool.ShellApprovalDecision{DenyReason: reason}, nil
 			}
-		} else if r.commandApprovalForSession(threadID, request.Request) {
+		} else if !sandboxRetry && r.commandApprovalForSession(threadID, request.Request) {
 			return tool.ShellApprovalDecision{Approved: true, AllowSession: true}, nil
 		}
 		userWaitOwner := r.userWaitTimingOwner(threadID, turnID, itemID)
@@ -22506,11 +22509,21 @@ func (r *RuntimeRouter) shellApprovalForTurn(threadID string, turnID string, ign
 				return tool.ShellApprovalDecision{DenyReason: outcome.DenyReason}, nil
 			}
 		}
+		// Rust #67933: a retry that removes the sandbox reviews the same command item
+		// under its own approval id, so a late answer to the first prompt cannot
+		// authorize it.
+		if sandboxRetry && !humanOnce {
+			approvalID := sandboxRetryApprovalPrefix + uuid.NewString()
+			params.ApprovalID = &approvalID
+		}
 		if humanOnce {
 			// Rust #58045: a managed checkpoint uses a unique approval id, keeps
 			// its own reason, and never proposes reusable amendments or network
 			// policy changes.
 			approvalID := uuid.NewString()
+			if sandboxRetry {
+				approvalID = sandboxRetryApprovalPrefix + approvalID
+			}
 			params.Kind = ExecApprovalKindHumanCommand
 			params.ApprovalID = &approvalID
 			params.ProposedExecPolicyAmendment = nil
@@ -24199,6 +24212,10 @@ func shellPermissionRequestToolInput(request *tool.ShellRequest) map[string]any 
 	}
 	if description := strings.TrimSpace(request.Justification); description != "" {
 		input["description"] = description
+	}
+	// Rust #67933: a permission hook sees that the review asks to drop the sandbox.
+	if request.SandboxPermissions == sandbox.SandboxPermissionsRequireEscalated {
+		input["sandbox_permissions"] = string(request.SandboxPermissions)
 	}
 	if len(input) == 0 {
 		return nil

@@ -2,6 +2,12 @@ package appserver
 
 import "strings"
 
+// sandboxRetryApprovalPrefix mirrors Rust's SANDBOX_RETRY_APPROVAL_PREFIX
+// (codex-rs/protocol/src/approvals.rs): a review with this prefix requests more
+// access for an existing command, so a late answer to the first prompt cannot
+// authorize the retry.
+const sandboxRetryApprovalPrefix = "sandbox-retry:"
+
 // commandExecutionAvailableDecisions mirrors Rust's
 // ExecApprovalRequestEvent::effective_available_decisions. The app-server
 // sends the ordered list so every client renders the same approval choices;

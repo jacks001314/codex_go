@@ -147,12 +147,17 @@ type ShellRequest struct {
 	ApprovalRequired                bool
 	ApprovalReason                  string
 	Justification                   string
-	PrefixRule                      []string
-	UnifiedExecEventSink            UnifiedExecEventSink
-	UnifiedExecThreadID             string
-	UnifiedExecTurnID               string
-	UnifiedExecRemoteURL            string
-	UnifiedExecNoiseProvider        execserver.NoiseRendezvousConnectProvider
+	// SandboxDenialRetry marks the escalated re-attempt of a command the sandbox
+	// denied (Rust #67933 ApprovalContext.retry_reason). The retry reviews the
+	// same command item but needs its own decision, so its approval is keyed
+	// separately from the first prompt and hook payloads report the escalation.
+	SandboxDenialRetry       bool
+	PrefixRule               []string
+	UnifiedExecEventSink     UnifiedExecEventSink
+	UnifiedExecThreadID      string
+	UnifiedExecTurnID        string
+	UnifiedExecRemoteURL     string
+	UnifiedExecNoiseProvider execserver.NoiseRendezvousConnectProvider
 	// UnifiedExecInitializeTimeout bounds the Noise handshake and initialize
 	// RPC for this environment (Rust #42623). Zero keeps the client default.
 	UnifiedExecInitializeTimeout time.Duration

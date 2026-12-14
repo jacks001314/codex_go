@@ -82,6 +82,11 @@ func TestShellExecutorRetriesSandboxDeniedCommandAfterApprovalLikeRust(t *testin
 	if !approvalRequest.Request.ApprovalRequired || approvalRequest.Request.ApprovalReason != sandboxDenialRetryReason {
 		t.Fatalf("approval request = %#v reason=%q", approvalRequest.Request, approvalRequest.Request.ApprovalReason)
 	}
+	// Rust #67933: the retry is marked so the app-server keys its approval
+	// separately from the first prompt.
+	if !approvalRequest.Request.SandboxDenialRetry {
+		t.Fatalf("retry approval is not marked as a sandbox retry: %#v", approvalRequest.Request)
+	}
 	if len(runner.requests) != 2 {
 		t.Fatalf("attempts = %d, want 2", len(runner.requests))
 	}
@@ -94,6 +99,10 @@ func TestShellExecutorRetriesSandboxDeniedCommandAfterApprovalLikeRust(t *testin
 	}
 	if retry.ApprovalRequired {
 		t.Fatalf("retry still requires approval: %#v", retry)
+	}
+	// The launched attempt is a plain escalated command, not another review.
+	if retry.SandboxDenialRetry {
+		t.Fatalf("launched retry kept the review marker: %#v", retry)
 	}
 	if retry.PermissionProfileID != sandbox.BuiltInPermissionProfileDangerFullAccess {
 		t.Fatalf("retry permission profile = %q", retry.PermissionProfileID)

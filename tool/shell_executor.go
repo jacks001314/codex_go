@@ -1307,6 +1307,7 @@ func (e *ShellExecutor) retrySandboxDenied(
 	retry.ApprovalRequired = true
 	retry.ApprovalReason = sandboxDenialRetryReason
 	retry.Justification = sandboxDenialRetryReason
+	retry.SandboxDenialRetry = true
 	decision, err := e.approval(ctx, &ShellApprovalRequest{Request: &retry, Invocation: invocation})
 	if err != nil || !decision.Approved {
 		return nil, nil
@@ -1328,6 +1329,7 @@ func (e *ShellExecutor) retrySandboxDenied(
 	launch.SandboxProfile = buildShellSandboxProfile(profile, nil, launch.CWD)
 	launch.ApprovalRequired = false
 	launch.ApprovalReason = ""
+	launch.SandboxDenialRetry = false
 	// The retried launch reports the backend it really runs under so a later
 	// permission-denied line is not classified against the sandbox it left.
 	noSandbox := sandbox.SandboxTypeNone
