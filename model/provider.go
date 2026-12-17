@@ -423,6 +423,9 @@ func (p *ConfiguredProvider) ModelsManager(configCatalog *ModelsResponse) Models
 		ExplicitProviderCatalog:         strings.TrimSpace(p.info.ModelCatalogURL) != "",
 		HasAuth:                         p.auth != nil,
 		CommandAuth:                     p.info.HasCommandAuth(),
+		// Rust #68087: a trusted Codex endpoint keeps tool search when the
+		// model catalog has no entry for the requested slug.
+		ToolSearchFallback: p.info.SupportsToolSearchFallback(p.providerID, authSnapshotUsesCodexBackend(p.auth)),
 	})
 }
 

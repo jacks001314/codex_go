@@ -291,7 +291,10 @@ type RemoteModelsManager struct {
 	// partition so a runtime policy change reaches existing catalogs (#56284).
 	apiKeyModelDiscovery    *apiKeyModelDiscoveryPolicy
 	explicitProviderCatalog bool
-	now                     func() time.Time
+	// toolSearchFallback marks a Codex inference route where a synthetic
+	// catalog entry keeps tool search (Rust #68087).
+	toolSearchFallback bool
+	now                func() time.Time
 	// providerModelIDs holds the slugs the provider response, or the catalog
 	// loaded from its cache, advertised before merging, so catalog origins
 	// survive merges, cache reloads, and empty responses (Rust #57770
@@ -345,6 +348,10 @@ type RemoteModelsManagerOptions struct {
 	// The provider catalog is authoritative: bundled models are not used as a
 	// seed or fallback, and model metadata lookup requires an exact slug match.
 	ExplicitProviderCatalog bool
+	// ToolSearchFallback enables tool search for synthetic entries on a Codex
+	// inference route (Rust #68087). Without it, a model missing from the
+	// catalog sends every tool schema up front.
+	ToolSearchFallback bool
 }
 
 func NewRemoteModelsManager(modelCatalog *ModelsResponse, endpoint ModelsEndpoint) *RemoteModelsManager {
@@ -379,6 +386,7 @@ func NewRemoteModelsManagerWithOptions(options *RemoteModelsManagerOptions) *Rem
 		apiKeyDiscoveryDisabled:         options.DisableAPIKeyDiscovery,
 		apiKeyModelDiscovery:            &apiKeyModelDiscoveryPolicy{},
 		explicitProviderCatalog:         options.ExplicitProviderCatalog,
+		toolSearchFallback:              options.ToolSearchFallback,
 		now:                             time.Now,
 		initialModels:                   cloneModelInfos(models),
 		originatorManagers:              map[ModelCatalogOriginator]*RemoteModelsManager{},
@@ -630,10 +638,20 @@ func (m *RemoteModelsManager) GetModelInfo(model string, config *ModelsManagerCo
 // is Synthetic even after config overrides.
 func (m *RemoteModelsManager) GetCatalogModel(model string, config *ModelsManagerConfig) CatalogModel {
 	origin := m.modelOrigin(model)
+	var resolved CatalogModel
 	if m != nil && m.explicitProviderCatalog {
-		return ConstructCatalogModelFromExactCandidate(model, m.GetRemoteModels(), origin, config)
+		resolved = ConstructCatalogModelFromExactCandidate(model, m.GetRemoteModels(), origin, config)
+	} else {
+		resolved = ConstructCatalogModelFromCandidates(model, m.GetRemoteModels(), origin, config)
 	}
-	return ConstructCatalogModelFromCandidates(model, m.GetRemoteModels(), origin, config)
+	// Rust #68087: on a Codex inference route a slug with no catalog entry keeps
+	// tool search, so a catalog miss cannot force every tool schema up front.
+	// An explicitly configured catalog is authoritative and stays untouched.
+	if m != nil && m.toolSearchFallback && resolved.Origin == ModelOriginSynthetic &&
+		(config == nil || config.ModelCatalog == nil) {
+		resolved.Model.SupportsSearchTool = true
+	}
+	return resolved
 }
 
 // modelOrigin reports the catalog state that owns the requested slug.

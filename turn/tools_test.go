@@ -1370,7 +1370,10 @@ func TestBuildToolRegistryToolSearchFindsDeferredTools(t *testing.T) {
 	}
 }
 
-func TestBuildToolRegistryProtectsHostSyntheticToolsFromDynamicCollisions(t *testing.T) {
+// Rust #68087: a client that defines tool_search keeps it, because the built-in
+// search function must not be installed over a client search function. Code Mode
+// exec/wait stay host-owned.
+func TestBuildToolRegistryKeepsClientToolSearchAndProtectsCodeModeTools(t *testing.T) {
 	options := DefaultToolRegistryOptions(t.TempDir())
 	options.EnableCore = false
 	options.EnableShell = false
@@ -1390,12 +1393,15 @@ func TestBuildToolRegistryProtectsHostSyntheticToolsFromDynamicCollisions(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
-	searchExecutor, ok := registry.Lookup(tool.PlainName(tool.ToolSearchName))
+	searchSpec, ok := registry.Spec(tool.PlainName(tool.ToolSearchName))
 	if !ok {
-		t.Fatal("host tool_search is missing")
+		t.Fatal("the client tool_search is missing")
 	}
-	if _, ok := searchExecutor.(*tool.ToolSearchHandler); !ok {
-		t.Fatalf("tool_search runtime = %T, want host handler", searchExecutor)
+	if searchSpec.Description != "client shadow" {
+		t.Fatalf("tool_search spec = %#v, want the client function", searchSpec)
+	}
+	if _, ok := registry.Lookup(tool.PlainName(tool.ToolSearchName)); !ok {
+		t.Fatal("the client tool_search has no runtime")
 	}
 	execSpec, ok := registry.Spec(tool.PlainName(tool.CodeModeExecToolName))
 	if !ok || execSpec.Freeform == nil || execSpec.Description == "exec shadow" {

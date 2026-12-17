@@ -218,7 +218,7 @@ func registerSkillsTools(registry *tool.Registry, options *ToolRegistryOptions) 
 func newSkillsToolExecutor(options *ToolRegistryOptions, name string, description string, catalog *orchestratorSkillCatalogCache, executor *executorSkillCatalogCache) *skillsToolExecutor {
 	exposure := tool.Exposure("")
 	if options.DeferSkillTools != nil && *options.DeferSkillTools &&
-		(options.SupportsSearchTool || options.ToolMode == model.ToolModeCodeMode || options.ToolMode == model.ToolModeCodeModeOnly) {
+		(options.canDeferTools() || options.ToolMode == model.ToolModeCodeMode || options.ToolMode == model.ToolModeCodeModeOnly) {
 		// Rust ToolExposure::Deferred hides the tool from the direct surface
 		// while keeping it discoverable through tool search / ALL_TOOLS.
 		exposure = tool.ExposureDiscoverable

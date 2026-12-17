@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -508,6 +509,11 @@ type ProviderCapabilitiesOverride struct {
 	// CustomToolGrammar turns the grammar encoding for free-form custom tools
 	// off for providers that only accept free-form text custom tools.
 	CustomToolGrammar *bool `json:"custom_tool_grammar,omitempty"`
+	// ToolSearchFallback lets a trusted host opt its Codex endpoint into tool
+	// search when the model catalog has no entry for the requested slug (Rust
+	// #68087 ModelProviderCapabilities::tool_search_fallback). Like Rust's
+	// `#[serde(skip)]`, configuration cannot set it: only host code may.
+	ToolSearchFallback bool `json:"-"`
 }
 
 // SupportsCyberAccessPrograms mirrors Rust
@@ -529,6 +535,61 @@ func (p ProviderInfo) SupportsCustomToolGrammar() bool {
 		return *p.Capabilities.CustomToolGrammar
 	}
 	return true
+}
+
+// UsesFirstPartyAuthPath mirrors Rust `provider_uses_first_party_auth_path`:
+// the provider authenticates solely through the first-party OpenAI login.
+func (p ProviderInfo) UsesFirstPartyAuthPath() bool {
+	return p.RequiresOpenAIAuth &&
+		strings.TrimSpace(p.EnvKey) == "" &&
+		strings.TrimSpace(p.ExperimentalBearerToken) == "" &&
+		p.Auth == nil && p.AWS == nil
+}
+
+// SupportsToolSearchFallback mirrors Rust #68087
+// `OpenAiModelsEndpoint::supports_tool_search_fallback`: tool search may stand
+// in for missing catalog metadata on the default ChatGPT Codex inference
+// route, or on a Codex endpoint a trusted host opted in through
+// `capabilities.tool_search_fallback`. Either way the credential must be a
+// Codex backend session, so API-key providers never pick it up.
+func (p ProviderInfo) SupportsToolSearchFallback(providerID string, codexBackendAuth bool) bool {
+	if !p.UsesFirstPartyAuthPath() || !codexBackendAuth {
+		return false
+	}
+	if p.Capabilities != nil && p.Capabilities.ToolSearchFallback {
+		return true
+	}
+	if strings.TrimSpace(providerID) != OpenAIProviderID {
+		return false
+	}
+	return normalCodexInferenceBaseURL(p.BaseURL) == ChatGPTCodexBaseURL
+}
+
+// normalCodexInferenceBaseURL normalizes a provider base URL the way Rust's
+// `url::Url` round-trip does before comparing it with CHATGPT_CODEX_BASE_URL:
+// an explicit default port and a trailing `/.` still name the same route.
+func normalCodexInferenceBaseURL(baseURL string) string {
+	baseURL = strings.TrimSpace(baseURL)
+	if baseURL == "" {
+		return ChatGPTCodexBaseURL
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Scheme == "" || parsed.Hostname() == "" {
+		return ""
+	}
+	authority := parsed.Hostname()
+	port := parsed.Port()
+	if (parsed.Scheme == "https" && port == "443") || (parsed.Scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		authority += ":" + port
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(parsed.Path, "/"))
+	if cleaned == "/" {
+		cleaned = ""
+	}
+	return parsed.Scheme + "://" + authority + cleaned
 }
 
 type ProviderInfo struct {

@@ -929,7 +929,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 	// Rust prepares function guidance before the search index and the Code
 	// Mode exec/wait wrappers capture their specifications (#62534).
 	registry.ApplyFunctionsNamespaceFunctionDescriptionPrefixes(options.FunctionDescriptionPrefixes)
-	if options.EnableToolSearch {
+	if options.EnableToolSearch && !dynamicToolsDefineToolSearch(options.DynamicTools) {
 		// Rust only adds tool_search when at least one deferred executor is
 		// searchable. Advertising an empty search tool causes models to emit a
 		// useless tool_search_call/output pair which is then persisted into
@@ -1033,6 +1033,38 @@ func SupportsLegacyShellCommand(environmentIDs []string) bool {
 		return true
 	}
 	return len(environmentIDs) == 1 && strings.EqualFold(strings.TrimSpace(environmentIDs[0]), "local")
+}
+
+// canDeferTools mirrors Rust `can_defer_tools` (#68087): the model supports
+// native tool search and the client did not define its own `tool_search`, so
+// the built-in search tool may stand in for direct exposure of deferrable
+// tools. A client search function is never replaced just to defer tools that
+// could be exposed directly.
+func (o *ToolRegistryOptions) canDeferTools() bool {
+	return o != nil && o.SupportsSearchTool && !dynamicToolsDefineToolSearch(o.DynamicTools)
+}
+
+// dynamicToolsDefineToolSearch reports whether a client dynamic tool already
+// claims the `tool_search` name, matching Rust's DynamicToolSpec check.
+func dynamicToolsDefineToolSearch(tools []DynamicToolSpec) bool {
+	for i := range tools {
+		spec := &tools[i]
+		switch {
+		case spec.Namespace != nil:
+			if strings.TrimSpace(spec.Namespace.Name) == tool.ToolSearchName {
+				return true
+			}
+		case spec.Function != nil:
+			if strings.TrimSpace(spec.Function.Name) == tool.ToolSearchName {
+				return true
+			}
+		default:
+			if strings.TrimSpace(spec.Name) == tool.ToolSearchName {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func registryHasSearchableDeferredTool(registry *tool.Registry) bool {
