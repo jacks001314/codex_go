@@ -1578,6 +1578,14 @@ func (r *RuntimeRouter) realtimeHistoryRecoveryRequired(threadID string) bool {
 	return r.realtimeHistoryRecovery[threadID]
 }
 
+// RealtimeHistoryRecoveryRequired exposes the thread's realtime history
+// recovery state to hosts (Rust CodexThread::realtime_history_recovery_required,
+// #68030). A true result means the thread must be reloaded before new input is
+// accepted; an already accepted turn may still be running.
+func (r *RuntimeRouter) RealtimeHistoryRecoveryRequired(threadID string) bool {
+	return r.realtimeHistoryRecoveryRequired(threadID)
+}
+
 // ClearRealtimeHistoryRecovery drops the recovery requirement after a reload
 // verified the thread's history.
 func (r *RuntimeRouter) ClearRealtimeHistoryRecovery(threadID string) {

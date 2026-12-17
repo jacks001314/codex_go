@@ -20380,6 +20380,47 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.AllowedTools = allowedTools
 	options.CodexVersion = appServerVersion()
 	options.ToolMode = turnToolMode
+	if turnModelInfo != nil {
+		// Rust #68032: skill tool deferral and description length follow the
+		// active model catalog, independently of the skill catalog layout.
+		options.SupportsSearchTool = turnModelInfo.SupportsSearchTool
+		options.DeferSkillTools = turnModelInfo.DeferSkillTools
+		options.ShortSkillToolDescriptions = turnModelInfo.ShortSkillToolDescriptions
+		// Rust #68048: a model that defers environment context sees environment
+		// IDs in the prompt and looks up details through environment_info.
+		if turnModelInfo.DeferEnvironmentContext && (cfg == nil || cfg.IncludeEnvironmentContext()) {
+			options.DeferEnvironmentContext = true
+			var environmentNetworkRequirements *config.NetworkRequirements
+			if cfg != nil && cfg.Requirements != nil {
+				environmentNetworkRequirements = cfg.Requirements.Network
+			}
+			options.EnvironmentInfo = func(environmentID string) (map[string]any, bool) {
+				section := r.environmentWorldStateSectionForTurn(ctx, params, nil, "", "", false, false, true, sandbox.FileSystemContextFull, environmentNetworkRequirements)
+				for registered, environment := range section.Environments {
+					displayID := environmentDisplayName(registered, environment)
+					if displayID != environmentID && registered != environmentID {
+						continue
+					}
+					info := map[string]any{
+						"id":     displayID,
+						"status": environmentStatusForModel(environment.Status),
+						"cwd":    environment.CWD,
+					}
+					if environment.Shell != "" {
+						info["shell"] = environment.Shell
+					}
+					if environment.Error != "" {
+						info["error"] = environment.Error
+					}
+					if environment.NetworkAccess != "" {
+						info["network"] = map[string]any{"access": environment.NetworkAccess}
+					}
+					return info, true
+				}
+				return nil, false
+			}
+		}
+	}
 	options.SafeImageDecoder = cfg != nil && features.Enabled(cfg.FeatureSettings(), "safe_image_decoder")
 	// The model catalog decides whether apply_patch is advertised (Rust
 	// core/src/tools/spec_plan.rs:1483

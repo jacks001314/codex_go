@@ -2869,14 +2869,23 @@ func (r *ResponsesAgentRunner) buildResponsesAgentRequest(request *AgentRequest,
 	return apiRequest, nil
 }
 
-// responsesClientMetadataForRequest copies the request's client metadata. Rust
-// #62589 removed the cumulative `mcp_attribution` document from Responses
-// requests, so nothing is appended here.
+// responsesClientMetadataForRequest copies the request's client metadata and
+// stamps the ModelClient originator. Rust #62589 removed the cumulative
+// `mcp_attribution` document from Responses requests; Rust #68053 carries the
+// originator inside client_metadata on both HTTP and WebSocket transports,
+// independently of include_internal.
 func responsesClientMetadataForRequest(request *AgentRequest) map[string]string {
 	if request == nil {
 		return nil
 	}
-	return cloneStringMap(request.ClientMetadata)
+	metadata := cloneStringMap(request.ClientMetadata)
+	if originator := requestOriginator(request); originator != "" && !strings.ContainsAny(originator, "\r\n") {
+		if metadata == nil {
+			metadata = map[string]string{}
+		}
+		metadata[codexapi.OriginatorKey] = originator
+	}
+	return metadata
 }
 
 func (r *ResponsesAgentRunner) runHTTP(ctx context.Context, request *AgentRequest) (response *AgentResponse, err error) {

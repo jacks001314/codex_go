@@ -9,7 +9,10 @@ import (
 )
 
 const (
-	InstallationIDKey      = "installation_id"
+	InstallationIDKey = "installation_id"
+	// OriginatorKey carries the client originator inside Responses
+	// client_metadata on both HTTP and WebSocket requests (Rust #68053).
+	OriginatorKey          = "originator"
 	SessionIDKey           = "session_id"
 	ThreadIDKey            = "thread_id"
 	TurnIDKey              = "turn_id"

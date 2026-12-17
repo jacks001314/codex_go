@@ -10745,6 +10745,13 @@ func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurn(ctx context.Conte
 	}
 	params = r.environmentContextParams(threadID, params)
 	shellVersion := r.powershellShellVersionForTurn(ctx, cfg, params)
+	deferEnvironmentContext := false
+	if params != nil {
+		modelID := firstNonEmpty(strings.TrimSpace(params.Model), stringConfigValue(cfg, "model"))
+		if modelInfo := r.modelInfoForRuntimeWithConfigAndOriginator(modelID, cfg, params.Originator); modelInfo != nil {
+			deferEnvironmentContext = modelInfo.DeferEnvironmentContext
+		}
+	}
 	perEnvironment := cfg != nil && features.Enabled(cfg.FeatureSettings(), "per_environment_context")
 	filesystemFormat := sandbox.FileSystemContextFull
 	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "compact_filesystem_context") {
@@ -10756,6 +10763,12 @@ func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurn(ctx context.Conte
 	}
 	utcEnvironmentDate := features.Enabled(cfg.FeatureSettings(), "utc_environment_date")
 	section := r.environmentWorldStateSectionForTurn(ctx, params, current, localTimezoneName(), shellVersion, cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, perEnvironment, filesystemFormat, managedNetwork)
+	if deferEnvironmentContext {
+		// Rust #68048: the active model's catalog entry decides whether the
+		// prompt carries environment IDs only; details stay behind
+		// environment_info.
+		section = section.rosterSection()
+	}
 	// Rust reads the host roster only after the environment diff selected its
 	// updates (WorldState::resolve_host_roster), so a turn whose environment
 	// context did not change must not consult the agent session reader.

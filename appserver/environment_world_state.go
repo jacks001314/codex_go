@@ -57,6 +57,11 @@ type environmentWorldStateEnvironment struct {
 type environmentWorldStateSection struct {
 	Environments   map[string]environmentWorldStateEnvironment `json:"environments"`
 	PerEnvironment bool                                        `json:"per_environment,omitempty"`
+	// Roster holds the model-facing environment IDs when the active model
+	// defers environment context (Rust #68048 EnvironmentContextMode::Roster).
+	// Non-nil switches the section to the roster snapshot shape; the inline
+	// environment fields are then omitted.
+	Roster []string `json:"roster,omitempty"`
 	// UsesModelIDs records whether this snapshot named environments with
 	// model-facing aliases. Removal updates need the recorded names, and the
 	// mode survives when the last environment detaches (Rust #65218).
@@ -98,6 +103,7 @@ type environmentWorldStateUpdate struct {
 // already-diffed values that go inside `<environment_context>`.
 type renderedEnvironmentWorldState struct {
 	updates             map[string]environmentWorldStateUpdate
+	roster              []string
 	legacySingle        bool
 	includePrimary      bool
 	shellVersion        string
@@ -397,6 +403,12 @@ func environmentWorldStateNetwork(requirements *config.NetworkRequirements, perE
 // diff filtering. The compaction window uses it so a missing value is explicit
 // rather than reported as unavailable.
 func (s environmentWorldStateSection) renderFull(removals environmentWorldStateRemovals, subagents string) string {
+	if s.Roster != nil {
+		return renderedEnvironmentWorldState{
+			roster:    append([]string(nil), s.Roster...),
+			subagents: strings.TrimSpace(subagents),
+		}.body()
+	}
 	updates := make(map[string]environmentWorldStateUpdate, len(s.Environments))
 	for id, environment := range s.Environments {
 		updates[environmentDisplayName(id, environment)] = environmentWorldStateUpdate{environment: environment}
@@ -436,6 +448,23 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 		previous = environmentWorldStateSection{}
 	} else if !previous.modelIDsConsistent() {
 		// An inconsistent saved section cannot tell us which names to remove.
+		previous = environmentWorldStateSection{}
+	}
+	if current.Roster != nil {
+		// Rust #68048 roster mode only re-renders when the displayed IDs
+		// change; inline snapshots have no roster and always differ.
+		if previous.Roster != nil && sameEnvironmentRoster(previous.Roster, current.Roster) {
+			return current, ""
+		}
+		roster := ""
+		if subagents != nil {
+			roster = strings.TrimSpace(subagents())
+		}
+		return current, renderedEnvironmentWorldState{roster: append([]string(nil), current.Roster...), subagents: roster}.body()
+	}
+	if previous.Roster != nil {
+		// Returning from roster mode restates every inline value.
+		initial = true
 		previous = environmentWorldStateSection{}
 	}
 	shellVersionAdded := current.ShellVersion != "" && previous.ShellVersion == ""
@@ -514,6 +543,9 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 // isEmpty mirrors Rust's RenderedEnvironments::is_empty: no environment
 // updates, no turn-context values, and no host roster.
 func (r renderedEnvironmentWorldState) isEmpty() bool {
+	if r.roster != nil {
+		return false
+	}
 	return len(r.updates) == 0 &&
 		r.shellVersion == "" &&
 		!r.shellVersionRemoved &&
@@ -591,6 +623,40 @@ func allEnvironmentUpdatesCurrent(updates map[string]environmentWorldStateUpdate
 	return true
 }
 
+// sameEnvironmentRoster compares the displayed IDs of two roster snapshots.
+func sameEnvironmentRoster(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for index := range a {
+		if a[index] != b[index] {
+			return false
+		}
+	}
+	return true
+}
+
+// environmentStatusForModel mirrors Rust's model-facing status serialization:
+// the session snapshot calls a healthy environment "available", while the
+// model sees "ready" (Rust #68048 EnvironmentStatus::serialize_for_model).
+func environmentStatusForModel(status string) string {
+	if status == environmentStatusAvailable {
+		return "ready"
+	}
+	return status
+}
+
+// rosterSection converts an inline environment snapshot into the roster shape
+// used when the model defers environment context (Rust #68048).
+func (s environmentWorldStateSection) rosterSection() environmentWorldStateSection {
+	ids := make([]string, 0, len(s.Environments))
+	for registered, environment := range s.Environments {
+		ids = append(ids, environmentDisplayName(registered, environment))
+	}
+	sort.Strings(ids)
+	return environmentWorldStateSection{Roster: ids}
+}
+
 func sortedEnvironmentIDs(environments map[string]environmentWorldStateEnvironment) []string {
 	ids := make([]string, 0, len(environments))
 	for id := range environments {
@@ -613,7 +679,15 @@ func sortedEnvironmentUpdateIDs(updates map[string]environmentWorldStateUpdate) 
 // markers enclose Rust's exact `<environment_context>\n  ...` layout.
 func (r renderedEnvironmentWorldState) body() string {
 	var b strings.Builder
-	b.WriteString("\n")
+	if r.roster != nil {
+		for _, id := range r.roster {
+			b.WriteString("<environment id=\"")
+			pushEnvironmentXMLEscaped(&b, id)
+			b.WriteString("\"/>")
+		}
+	} else {
+		b.WriteString("\n")
+	}
 	if r.legacySingle {
 		for _, id := range sortedEnvironmentUpdateIDs(r.updates) {
 			update := r.updates[id]
@@ -672,6 +746,9 @@ func (r renderedEnvironmentWorldState) body() string {
 		b.WriteByte('\n')
 	}
 	if r.subagents != "" {
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+			b.WriteByte('\n')
+		}
 		b.WriteString("  <subagents>\n")
 		for _, line := range strings.Split(r.subagents, "\n") {
 			b.WriteString("    ")

@@ -182,6 +182,11 @@ type ServerConfig struct {
 	// non-nil it wins over the default and host-owned-Apps modes; nil preserves
 	// the existing default.
 	ProtocolModeOverride *MCPProtocolMode `json:"-"`
+	// DiscoveryTags captures the session protocol flag and configured
+	// transport for protocol discovery metrics before any override or local
+	// stdio discovery changes the effective mode (Rust #68038). Nil leaves the
+	// metric without session tags.
+	DiscoveryTags *ProtocolDiscoveryTags `json:"-"`
 	// OAuthCredentialsStoreMode carries the process-wide
 	// `mcp_oauth_credentials_store` value down to this server so OAuth
 	// refreshes use the configured credential store (Rust

@@ -749,6 +749,15 @@ func (c *stdioClient) ensureInitialized(ctx context.Context, options *stdioCallO
 	}
 }
 
+// discoveryTags returns the session-level protocol discovery tags captured for
+// this server before overrides (Rust #68038).
+func (c *stdioClient) discoveryTags() *ProtocolDiscoveryTags {
+	if c == nil || c.config == nil {
+		return nil
+	}
+	return c.config.DiscoveryTags
+}
+
 func (c *stdioClient) startAndInitialize(ctx context.Context, options *stdioCallOptions) (err error) {
 	started := time.Now()
 	negotiatedModern := false
@@ -762,7 +771,7 @@ func (c *stdioClient) startAndInitialize(ctx context.Context, options *stdioCall
 				outcome = "legacy"
 			}
 		}
-		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(configuredMode), outcome, time.Since(started))
+		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(configuredMode), outcome, time.Since(started), c.discoveryTags())
 	}()
 	defer func() {
 		// Start auth-change notifications only after initialization succeeds so

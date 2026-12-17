@@ -254,7 +254,20 @@ type ToolRegistryOptions struct {
 	// ToolMode is the turn's resolved tool mode (Rust `effective_tool_mode`).
 	// CodeModeOnly keeps the MCP resource helpers registered even without
 	// configured servers (Rust #50546).
-	ToolMode         string
+	ToolMode string
+	// DeferSkillTools and ShortSkillToolDescriptions carry the active model's
+	// skill tool options (Rust ModelInfo.defer_skill_tools /
+	// short_skill_tool_descriptions, #68032). Deferral applies only when the
+	// model also supports tool search or runs Code Mode.
+	DeferSkillTools            *bool
+	ShortSkillToolDescriptions *bool
+	SupportsSearchTool         bool
+	// DeferEnvironmentContext registers environment_info when the active model
+	// defers environment context (Rust #68048).
+	DeferEnvironmentContext bool
+	// EnvironmentInfo returns the model-visible facts for one selected
+	// environment. Nil disables the environment_info tool.
+	EnvironmentInfo  func(environmentID string) (map[string]any, bool)
 	EnableApplyPatch bool
 	EnableMCP        bool
 	// EnableMultiEnvCopyFile mirrors the default-off `multi_env_copy_file`
@@ -758,6 +771,9 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if err := registerSkillsTools(registry, options); err != nil {
+		return nil, err
+	}
+	if err := registerEnvironmentInfoTool(registry, options); err != nil {
 		return nil, err
 	}
 	if options.EnableAgents {

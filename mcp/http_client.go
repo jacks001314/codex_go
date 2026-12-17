@@ -1064,6 +1064,15 @@ func (c *httpClient) applyCallOptions(options *httpClientCallOptions) {
 	c.progress = options.Progress
 }
 
+// discoveryTags returns the session-level protocol discovery tags captured for
+// this server before overrides (Rust #68038).
+func (c *httpClient) discoveryTags() *ProtocolDiscoveryTags {
+	if c == nil || c.config == nil {
+		return nil
+	}
+	return c.config.DiscoveryTags
+}
+
 func (c *httpClient) initialize(ctx context.Context) (string, error) {
 	started := time.Now()
 	c.capabilitiesMu.Lock()
@@ -1071,7 +1080,7 @@ func (c *httpClient) initialize(ctx context.Context) (string, error) {
 	c.capabilitiesMu.Unlock()
 	response, requestID, err := c.doRPC(ctx, "initialize", mcpClientInitializeParamsForFeatures(c.clientFeatures()), "", true)
 	if err != nil {
-		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), "failure", time.Since(started), c.discoveryTags())
 		return "", err
 	}
 	defer response.Body.Close()
@@ -1079,11 +1088,11 @@ func (c *httpClient) initialize(ctx context.Context) (string, error) {
 	c.trackHandshakeSession(sessionID)
 	rpc, err := c.readRPCResponse(ctx, response, requestID, sessionID)
 	if err != nil {
-		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), "failure", time.Since(started), c.discoveryTags())
 		return sessionID, err
 	}
 	if rpc.Error != nil {
-		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), "failure", time.Since(started), c.discoveryTags())
 		return sessionID, newMCPRemoteError("initialize", rpc.Error)
 	}
 	var initialized struct {
@@ -1096,7 +1105,7 @@ func (c *httpClient) initialize(ctx context.Context) (string, error) {
 	if c.negotiatedProtocolVersion == modernMCPProtocol {
 		outcome = "modern"
 	}
-	recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), outcome, time.Since(started))
+	recordProtocolDiscoveryMetrics(mcpProtocolDiscoveryModeLabel(c.protocolMode), outcome, time.Since(started), c.discoveryTags())
 	c.supportsSandboxStateMetaCapability = checkSandboxStateMetaCapability(rpc.Result)
 	c.capabilitiesMu.Lock()
 	c.serverCapabilities = mcpServerCapabilitiesFromInitializeResult(rpc.Result)
@@ -1111,7 +1120,7 @@ func (c *httpClient) discover(ctx context.Context) (string, error) {
 	c.capabilitiesMu.Unlock()
 	response, requestID, err := c.doRPC(ctx, "server/discover", map[string]any{}, "", true)
 	if err != nil {
-		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started), c.discoveryTags())
 		return "", err
 	}
 	defer response.Body.Close()
@@ -1119,7 +1128,7 @@ func (c *httpClient) discover(ctx context.Context) (string, error) {
 	c.trackHandshakeSession(sessionID)
 	rpc, err := c.readRPCResponse(ctx, response, requestID, sessionID)
 	if err != nil {
-		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started), c.discoveryTags())
 		return sessionID, err
 	}
 	if rpc.Error != nil {
@@ -1129,17 +1138,17 @@ func (c *httpClient) discover(ctx context.Context) (string, error) {
 			c.modernVersionOffered.Store(true)
 		}
 		if c.modernVersionOffered.Load() && isMCPDiscoveryFallbackError(classified) {
-			recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
+			recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started), c.discoveryTags())
 			return sessionID, fmt.Errorf("server rejected discovery after offering a modern protocol: %s", rpc.Error.Message)
 		}
-		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started), c.discoveryTags())
 		return sessionID, classified
 	}
 	if err := validateMCPModernDiscovery(rpc.Result); err != nil {
-		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started))
+		recordProtocolDiscoveryMetrics("auto", "failure", time.Since(started), c.discoveryTags())
 		return sessionID, err
 	}
-	recordProtocolDiscoveryMetrics("auto", "modern", time.Since(started))
+	recordProtocolDiscoveryMetrics("auto", "modern", time.Since(started), c.discoveryTags())
 	c.supportsSandboxStateMetaCapability = checkSandboxStateMetaCapability(rpc.Result)
 	c.capabilitiesMu.Lock()
 	c.serverCapabilities = mcpServerCapabilitiesFromInitializeResult(rpc.Result)

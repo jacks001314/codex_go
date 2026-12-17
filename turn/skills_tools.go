@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"codex_go/mcp"
+	"codex_go/model"
 	"codex_go/skillprovider"
 	"codex_go/tool"
 )
@@ -38,6 +39,12 @@ const (
 	maxCatalogSkillDescriptionChars      = 1024
 	skillDescriptionTruncatedSuffix      = "..."
 	skillOversizedEntryWarning           = "Some skills were omitted because their metadata is too large."
+	// Concise skill tool descriptions (Rust #68032
+	// short_skill_tool_descriptions).
+	skillsListShortDescription          = "List skills by owner (authority). Pass the returned package to skills.read."
+	skillsReadShortDescription          = "Read SKILL.md by package or alias. For other files, pass the full skill:// resource. If the package is not provided, use skills.list to find it."
+	skillsReadShortDiscoveryDescription = "Read SKILL.md by package or alias. For other files, pass the full skill:// resource. Use source to choose a location. If the package is not provided, use skills.list to find it."
+	skillsInstallationsShortDescription = "List enabled locations for a package or alias, optionally by source. Cloud returns package and resource for skills.read. Executors return environment_id and skill_root."
 )
 
 type skillsToolAuthority struct {
@@ -177,27 +184,51 @@ func registerSkillsTools(registry *tool.Registry, options *ToolRegistryOptions) 
 	}
 	catalog := &orchestratorSkillCatalogCache{}
 	executor := &executorSkillCatalogCache{}
-	list := newSkillsToolExecutor(options, skillsToolListName, "List skills owned by the requested authority. Returns the exact authority, package, and main_resource values required by skills.read. Pass next_cursor back as cursor to continue.", catalog, executor)
+	shortDescriptions := options.ShortSkillToolDescriptions != nil && *options.ShortSkillToolDescriptions
+	listDescription := "List skills owned by the requested authority. Returns the exact authority, package, and main_resource values required by skills.read. Pass next_cursor back as cursor to continue."
+	if shortDescriptions {
+		listDescription = skillsListShortDescription
+	}
+	list := newSkillsToolExecutor(options, skillsToolListName, listDescription, catalog, executor)
 	if err := registry.Register(list); err != nil {
 		return err
 	}
-	read := newSkillsToolExecutor(options, skillsToolReadName, "Read one page from a skill. Pass its provided package directly; root aliases are resolved automatically. Omit resource to read SKILL.md; to read another file, use the same package and pass the file's complete skill:// identifier as resource. For executor-backed skills, skill_root is the skill's absolute directory in the executor filesystem and can be used to locate bundled scripts. If the package is not provided, use skills.list to find it. Pass next_cursor back as cursor to continue.", catalog, executor)
+	readDescription := "Read one page from a skill. Pass its provided package directly; root aliases are resolved automatically. Omit resource to read SKILL.md; to read another file, use the same package and pass the file's complete skill:// identifier as resource. For executor-backed skills, skill_root is the skill's absolute directory in the executor filesystem and can be used to locate bundled scripts. If the package is not provided, use skills.list to find it. Pass next_cursor back as cursor to continue."
+	if shortDescriptions {
+		readDescription = skillsReadShortDescription
+		if options.DiscoveryV2Skills {
+			readDescription = skillsReadShortDiscoveryDescription
+		}
+	}
+	read := newSkillsToolExecutor(options, skillsToolReadName, readDescription, catalog, executor)
 	if err := registry.Register(read); err != nil {
 		return err
 	}
 	if options.DiscoveryV2Skills {
-		installations := newSkillsToolExecutor(options, skillsToolInstallationsName, "Find a skill's enabled Cloud and executor locations, including those omitted by skills.read. Pass its provided package directly; root aliases are resolved automatically. Use source {kind: cloud} for Cloud or {kind: executor, environment_id: ...} for one environment. Omit source for all locations. Cloud locations return package and resource: pass both directly to skills.read to read the main instruction file, usually SKILL.md. Executor locations return environment_id and skill_root, the absolute directory containing instructions and supporting files such as scripts. Pass next_cursor back as cursor with the same package and source to continue listing locations.", catalog, executor)
+		installationsDescription := "Find a skill's enabled Cloud and executor locations, including those omitted by skills.read. Pass its provided package directly; root aliases are resolved automatically. Use source {kind: cloud} for Cloud or {kind: executor, environment_id: ...} for one environment. Omit source for all locations. Cloud locations return package and resource: pass both directly to skills.read to read the main instruction file, usually SKILL.md. Executor locations return environment_id and skill_root, the absolute directory containing instructions and supporting files such as scripts. Pass next_cursor back as cursor with the same package and source to continue listing locations."
+		if shortDescriptions {
+			installationsDescription = skillsInstallationsShortDescription
+		}
+		installations := newSkillsToolExecutor(options, skillsToolInstallationsName, installationsDescription, catalog, executor)
 		return registry.Register(installations)
 	}
 	return nil
 }
 
 func newSkillsToolExecutor(options *ToolRegistryOptions, name string, description string, catalog *orchestratorSkillCatalogCache, executor *executorSkillCatalogCache) *skillsToolExecutor {
+	exposure := tool.Exposure("")
+	if options.DeferSkillTools != nil && *options.DeferSkillTools &&
+		(options.SupportsSearchTool || options.ToolMode == model.ToolModeCodeMode || options.ToolMode == model.ToolModeCodeModeOnly) {
+		// Rust ToolExposure::Deferred hides the tool from the direct surface
+		// while keeping it discoverable through tool search / ALL_TOOLS.
+		exposure = tool.ExposureDiscoverable
+	}
 	return &skillsToolExecutor{
 		spec: tool.Spec{
 			Name:        tool.NamespacedName(skillsToolNamespace, name),
 			Description: description,
 			InputSchema: skillsToolInputSchema(name),
+			Exposure:    exposure,
 			// Rust #52245: skills list/read are read-only and parallel-safe.
 			Parallel:             true,
 			NamespaceDescription: fmt.Sprintf("Tools in the %s namespace.", skillsToolNamespace),

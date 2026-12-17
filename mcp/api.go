@@ -922,6 +922,9 @@ type MCPService struct {
 	// both local stdio protocol discovery (#57210) and connection sharing
 	// (#57211).
 	discoverLocalStdio bool
+	// discoveryProtocolMode is the session default protocol mode captured for
+	// protocol discovery metrics before per-server overrides (Rust #68038).
+	discoveryProtocolMode MCPProtocolMode
 	// toolCatalogCache is the process-scoped catalog cache a new chat reuses to
 	// start without launching the server (Rust ToolCatalogCache). It is an
 	// interface so a later batch can persist entries to disk.
@@ -1084,6 +1087,7 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 		service.sharedHTTPClientKey = mcpHTTPDoerIdentity(runtime.HTTPClient)
 		service.refreshToolListOnNotifications = runtime.RefreshToolListOnNotifications
 		service.discoverLocalStdio = runtime.DiscoverLocalStdio
+		service.discoveryProtocolMode = runtime.ProtocolMode
 		service.lazyStdioStartup = runtime.LazyStdioStartup
 		service.appsCatalogPersistence = runtime.AppsCatalogPersistence
 		if service.appsCatalogPersistence != nil {
@@ -1111,6 +1115,10 @@ func NewMCPService(runtime *RuntimeConfig) *MCPService {
 			service.serverNames[key] = name
 			info := MCPServerInfo{Name: name, Command: firstNonEmptyMCP(registration.Config.Command, registration.Config.URL), Args: append([]string(nil), registration.Config.Args...)}
 			config := cloneServerConfig(&registration.Config)
+			// Capture the session policy and configured transport before
+			// overrides or local stdio discovery change the effective mode
+			// (Rust #68038).
+			config.DiscoveryTags = protocolDiscoveryTags(service.discoveryProtocolMode, name, &config)
 			// Rust #65119: a host without a local runtime may not run a
 			// locally configured HTTP headers helper.
 			config.LocalRuntimeUnavailable = runtime.LocalRuntimeAvailable != nil && !*runtime.LocalRuntimeAvailable
@@ -1640,6 +1648,9 @@ func (s *MCPService) SetServerConfig(name string, config *ServerConfig) {
 	}
 	delete(s.disabledConfigs, key)
 	cloned := cloneServerConfig(config)
+	if cloned.DiscoveryTags == nil {
+		cloned.DiscoveryTags = protocolDiscoveryTags(s.discoveryProtocolMode, name, &cloned)
+	}
 	if strings.TrimSpace(cloned.OAuthServerName) == "" {
 		cloned.OAuthServerName = name
 	}

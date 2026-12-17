@@ -1054,6 +1054,10 @@ type ModelInfo struct {
 	InputModalities               []string `json:"input_modalities"`
 	UsedFallbackModelMetadata     bool     `json:"-"`
 	SupportsSearchTool            bool     `json:"supports_search_tool"`
+	// DeferEnvironmentContext keeps environment IDs in the prompt and exposes
+	// details through the environment_info tool (Rust #68048). The former
+	// defer_environment_context feature no longer controls this behavior.
+	DeferEnvironmentContext bool `json:"defer_environment_context"`
 	// SupportsExperimentalContext mirrors Rust ModelInfo.supports_experimental_context
 	// (serde default false): whether experimental context management may be
 	// activated at session startup for this model.
@@ -1068,6 +1072,13 @@ type ModelInfo struct {
 	// for this model (Rust #66369): an explicit value enables or disables host
 	// skill path abbreviation, and nil defers to the runtime setting.
 	CompressSkillPaths *bool `json:"compress_skill_paths,omitempty"`
+	// DeferSkillTools defers native skill tools when the model supports tool
+	// search or uses Code Mode (Rust #68032). Nil (or false) keeps the tools
+	// directly available.
+	DeferSkillTools *bool `json:"defer_skill_tools,omitempty"`
+	// ShortSkillToolDescriptions selects concise skill tool descriptions
+	// independently of catalog layout and exposure (Rust #68032).
+	ShortSkillToolDescriptions *bool `json:"short_skill_tool_descriptions,omitempty"`
 	// SupportsReasoningEffortUpdates mirrors Rust
 	// ModelInfo.supports_reasoning_effort_updates (serde default false): whether
 	// the model accepts reasoning-effort `configuration_update` items. Missing
@@ -1299,10 +1310,13 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		EffectiveContextWindowPercent     int                   `json:"effective_context_window_percent"`
 		InputModalities                   []string              `json:"input_modalities"`
 		SupportsSearchTool                bool                  `json:"supports_search_tool"`
+		DeferEnvironmentContext           bool                  `json:"defer_environment_context"`
 		SupportsExperimentalContext       bool                  `json:"supports_experimental_context"`
 		UseResponsesLite                  bool                  `json:"use_responses_lite"`
 		CodeModeAllToolsSchema            *bool                 `json:"code_mode_all_tools_schema"`
 		CompressSkillPaths                *bool                 `json:"compress_skill_paths"`
+		DeferSkillTools                   *bool                 `json:"defer_skill_tools"`
+		ShortSkillToolDescriptions        *bool                 `json:"short_skill_tool_descriptions"`
 		SupportsReasoningEffortUpdates    bool                  `json:"supports_reasoning_effort_updates"`
 		NodeReplAutoReviewRequired        bool                  `json:"node_repl_auto_review_required"`
 		NodeReplDisabled                  bool                  `json:"node_repl_disabled"`
@@ -1357,10 +1371,13 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		EffectiveContextWindowPercent:  raw.EffectiveContextWindowPercent,
 		InputModalities:                cloneStrings(raw.InputModalities),
 		SupportsSearchTool:             raw.SupportsSearchTool,
+		DeferEnvironmentContext:        raw.DeferEnvironmentContext,
 		SupportsExperimentalContext:    raw.SupportsExperimentalContext,
 		UseResponsesLite:               raw.UseResponsesLite,
 		CodeModeAllToolsSchema:         raw.CodeModeAllToolsSchema,
 		CompressSkillPaths:             raw.CompressSkillPaths,
+		DeferSkillTools:                raw.DeferSkillTools,
+		ShortSkillToolDescriptions:     raw.ShortSkillToolDescriptions,
 		SupportsReasoningEffortUpdates: raw.SupportsReasoningEffortUpdates,
 		NodeReplAutoReviewRequired:     raw.NodeReplAutoReviewRequired,
 		NodeReplDisabled:               raw.NodeReplDisabled,
