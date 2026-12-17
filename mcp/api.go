@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -4530,6 +4531,10 @@ func mcpConnectionCacheKeyWithFeatures(config *ServerConfig, openAIForm bool, us
 	}
 	key := fmt.Sprintf("%s|openaiForm=%t|userVerification=%t|requestAuth=%t|protocolMode=%d|readOnlyTools=%t|credentialPolicy=%s|emaStore=%s", data, openAIForm, userVerification, applyHTTPRequest, config.ProtocolMode, config.RequiresReadOnlyTools, credentialPolicy, emaStore)
 	key += "|appsOwner=" + config.appsDiscoveryOwner
+	if config.UpstreamURL != "" {
+		upstream := sha256.Sum256([]byte(config.UpstreamURL))
+		key += fmt.Sprintf("|upstream=%x", upstream)
+	}
 	if config.RequestAuthSession != nil {
 		// Rust #63532: the in-process provider and its bound owner are part of
 		// the connection identity. A credential refresh keeps the same scope, so

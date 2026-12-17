@@ -349,18 +349,20 @@ func runPluginAdd(ctx *pluginCLIContext, opts *cli.PluginOptions, stdout io.Writ
 		if err != nil {
 			return err
 		}
-		if detail.Release.BundleDownloadURL == nil || strings.TrimSpace(*detail.Release.BundleDownloadURL) == "" {
-			return fmt.Errorf("remote plugin %q did not provide a bundle download URL", remote.Name)
-		}
 		version := stringValueOrEmptyLocal(detail.Release.Version)
 		root, err := appserver.InstallRemotePluginBundle(context.Background(), codexnetwork.NewHTTPClient(true, 0), &appserver.RemotePluginBundleInstallParams{
-			CodexHome:         ctx.codexHome,
-			MarketplaceName:   selection.MarketplaceName,
-			PluginName:        remote.Name,
-			Version:           version,
-			RemotePluginID:    remote.ID,
-			BundleDownloadURL: *detail.Release.BundleDownloadURL,
-			AppManifest:       detail.Release.AppManifest,
+			CodexHome:           ctx.codexHome,
+			MarketplaceName:     selection.MarketplaceName,
+			PluginName:          remote.Name,
+			Version:             version,
+			RemotePluginID:      remote.ID,
+			BundleDownloadURL:   stringValueOrEmptyLocal(detail.Release.BundleDownloadURL),
+			BundleDownloadError: detail.Release.BundleDownloadError,
+			Scope:               firstNonEmptyLocal(detail.Scope, remote.Scope, options.Scope),
+			ReleaseID:           detail.Release.ReleaseID,
+			Signing:             detail.Release.Signing,
+			Catalog:             options,
+			AppManifest:         detail.Release.AppManifest,
 		})
 		if err != nil {
 			return err

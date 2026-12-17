@@ -54,11 +54,32 @@ type RemoteCatalogRelease struct {
 	DisplayName       string  `json:"display_name"`
 	Description       string  `json:"description"`
 	BundleDownloadURL *string `json:"bundle_download_url"`
+	// Download diagnostics are supplied by the live Plugin Service response.
+	BundleDownloadError string `json:"-"`
+	ReleaseID           string `json:"-"`
 	// Signing is the release archive signing metadata; missing metadata keeps
 	// the legacy unsigned install path (Rust #63487).
 	Signing     json.RawMessage `json:"signing"`
 	AppManifest json.RawMessage `json:"app_manifest"`
 	Keywords    []string        `json:"keywords"`
+}
+
+func (r *RemoteCatalogRelease) UnmarshalJSON(data []byte) error {
+	type release RemoteCatalogRelease
+	var resolved release
+	wire := struct {
+		*release
+		ID            json.RawMessage `json:"id"`
+		DownloadError json.RawMessage `json:"bundle_download_error"`
+	}{release: &resolved}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	_ = json.Unmarshal(wire.ID, &resolved.ReleaseID)
+	_ = json.Unmarshal(wire.DownloadError, &resolved.BundleDownloadError)
+	resolved.BundleDownloadError = NormalizeBundleDownloadError(resolved.BundleDownloadError)
+	*r = RemoteCatalogRelease(resolved)
+	return nil
 }
 
 // RemoteCatalogPlugin is one remote plugin directory entry.

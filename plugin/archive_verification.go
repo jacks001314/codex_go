@@ -98,6 +98,15 @@ func pluginArchiveFailure(code string, message string) *PluginArchiveVerificatio
 	return &PluginArchiveVerificationError{code: code, message: message}
 }
 
+// PluginArchivePreparationFailure classifies a failure before a verifier can
+// use the authenticated signing-key response.
+func PluginArchivePreparationFailure(code string) error {
+	if code == PluginArchiveMalformedMetadataCode {
+		return errPluginArchiveMalformedMetadata
+	}
+	return errPluginArchiveKeysUnavailable
+}
+
 var (
 	errPluginArchiveMalformedMetadata = pluginArchiveFailure("malformed_metadata", "archive signature metadata is malformed")
 	errPluginArchiveUnsupportedAlgo   = pluginArchiveFailure("unsupported_archive_algorithm", "archive signature algorithm is unsupported")

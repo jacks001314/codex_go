@@ -318,6 +318,9 @@ func mcpToolCatalogIdentity(name string, config *ServerConfig) (ToolCatalogIdent
 		"httpHeaders":       config.HTTPHeaders,
 		"envHttpHeaders":    config.EnvHTTPHeaders,
 	}
+	if config.UpstreamURL != "" {
+		transport["upstreamURL"] = string(config.UpstreamURL)
+	}
 	encoded, err := json.Marshal(transport)
 	if err != nil {
 		return ToolCatalogIdentity{}, false

@@ -89,6 +89,8 @@ func (m McpOAuthRefreshMode) String() string {
 type ServerConfig struct {
 	// appsDiscoveryOwner is trusted runtime identity, never accepted from config JSON.
 	appsDiscoveryOwner string
+	// UpstreamURL is supplied by the host after layer resolution for proxied HTTP MCP.
+	UpstreamURL RedactedString `json:"-"`
 	// LocalRuntimeUnavailable records that the host has no local runtime, so a
 	// locally configured http_headers_helper must not run on the host
 	// (Rust #65119). It is runtime state and never parses from config JSON.
@@ -907,7 +909,46 @@ func managedMCPRequirementMatches(requirement managedconfig.MCPServerRequirement
 	if server == nil {
 		return false
 	}
-	return requirement.Matches(strings.TrimSpace(server.Command), server.Args, strings.TrimSpace(server.URL))
+	destination := strings.TrimSpace(server.URL)
+	if destination != "" && strings.TrimSpace(server.Command) == "" && server.UpstreamURL != "" {
+		destination = string(server.UpstreamURL)
+	}
+	return requirement.Matches(strings.TrimSpace(server.Command), server.Args, destination)
+}
+
+// BindHTTPUpstream records the destination that a host-owned HTTP proxy
+// forwards to, then reapplies the managed requirements to the runtime config.
+// It is a host API. Config files cannot declare this identity.
+func (c *RuntimeConfig) BindHTTPUpstream(registrationKey, upstreamURL string) error {
+	if c == nil {
+		return errors.New("MCP runtime config is unavailable")
+	}
+	registration, found := c.Servers[registrationKey]
+	if !found || SourceFromRegistration(&registration) != CatalogSourceConfig ||
+		registration.Config.EffectiveEnvironmentID() != DefaultMCPServerEnvironmentID ||
+		strings.TrimSpace(registration.Config.Command) != "" || mcpServerHTTPURL(&registration.Config) == nil {
+		return errors.New("MCP upstream requires an HTTP server registration")
+	}
+	upstreamURL = strings.TrimSpace(upstreamURL)
+	if upstreamURL != "" && mcpServerHTTPURL(&ServerConfig{URL: upstreamURL}) == nil {
+		return errors.New("MCP upstream must be an HTTP URL")
+	}
+	registration.Config.UpstreamURL = RedactedString(upstreamURL)
+	if c.Requirements != nil {
+		name := firstNonEmptyMCP(registration.Name, registrationKey)
+		if requirement, allowed := c.Requirements.MCPServers[name]; allowed && managedMCPRequirementMatches(requirement, &registration.Config) {
+			switch registration.Config.DisabledReason {
+			case managedconfig.MCPDisabledByRequirements:
+				registration.Config.Enabled = true
+				registration.Config.DisabledReason = ""
+			case managedconfig.MCPDisabledByExplicitAndRequirements:
+				registration.Config.DisabledReason = ""
+			}
+		}
+	}
+	c.Servers[registrationKey] = registration
+	applyManagedMCPRequirements(c.Servers, c.Requirements)
+	return nil
 }
 
 // disableMCPRegistrationByRequirements mirrors McpServerConfig::disable_by_requirements

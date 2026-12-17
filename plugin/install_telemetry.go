@@ -1,6 +1,11 @@
 package plugin
 
-import "strings"
+import (
+	"log/slog"
+	"strings"
+
+	"codex_go/metrics"
+)
 
 // RemoteBundleArchiveVerificationErrorType is the install error type Rust
 // reports when a remote bundle fails archive verification (#65330).
@@ -15,6 +20,59 @@ type PluginInstallTelemetry struct {
 	ArchiveVerification string
 	// PluginReleaseID attributes a verification failure to one release.
 	PluginReleaseID string
+	PluginScope     string
+	FailureReason   string
+}
+
+// RemoteBundleDownloadFailure describes an error before archive verification.
+type RemoteBundleDownloadFailure struct {
+	MissingURL bool
+	Reason     string
+	Scope      string
+	ReleaseID  string
+	Cause      error
+}
+
+func (e *RemoteBundleDownloadFailure) Error() string { return e.Cause.Error() }
+func (e *RemoteBundleDownloadFailure) Unwrap() error { return e.Cause }
+
+func NormalizeBundleDownloadError(code string) string {
+	switch code {
+	case "unsigned_blocked", "signature_rejected", "invalid_metadata", "url_unavailable":
+		return code
+	default:
+		return ""
+	}
+}
+
+func NewRemoteBundleDownloadFailure(cause error, missingURL bool, reason, scope, releaseID string) *RemoteBundleDownloadFailure {
+	switch strings.ToUpper(strings.TrimSpace(scope)) {
+	case RemoteCatalogScopeGlobal:
+		scope = "marketplace"
+	case RemoteCatalogScopeWorkspace:
+		scope = "workspace"
+	case RemoteCatalogScopeUser:
+		scope = "user"
+	default:
+		scope = ""
+	}
+	if len(releaseID) > 512 || strings.ContainsAny(releaseID, "\r\n\x00") {
+		releaseID = ""
+	}
+	code := "download_error"
+	if missingURL {
+		reason = NormalizeBundleDownloadError(reason)
+		code = reason
+		if code == "" {
+			code = "unknown"
+		}
+	} else {
+		reason = ""
+	}
+	const event = "codex.plugins.archive_download_failed"
+	metrics.Counter(event, 1, map[string]string{"plugin_scope": scope, "failure_reason": code})
+	slog.Info(event, "plugin_scope", scope, "failure_reason", code, "plugin_release_id", releaseID)
+	return &RemoteBundleDownloadFailure{MissingURL: missingURL, Reason: reason, Scope: scope, ReleaseID: releaseID, Cause: cause}
 }
 
 // PluginInstallTelemetryInstalled reports the verification outcome of a

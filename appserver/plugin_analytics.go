@@ -32,6 +32,8 @@ func (r *RuntimeRouter) emitPluginStateAnalyticsEventWithTelemetry(ctx context.C
 	metadata := pluginAnalyticsMetadataFromDetail(detail, r.analyticsProductClientID(connectionID))
 	metadata.ArchiveVerification = stringPtrIfNotEmpty(installTelemetry.ArchiveVerification)
 	metadata.PluginReleaseID = stringPtrIfNotEmpty(installTelemetry.PluginReleaseID)
+	metadata.PluginScope = stringPtrIfNotEmpty(installTelemetry.PluginScope)
+	metadata.FailureReason = stringPtrIfNotEmpty(installTelemetry.FailureReason)
 	event := telemetry.NewCodexPluginEvent(eventType, metadata)
 	switch event.EventType {
 	case telemetry.CodexPluginInstalledEventType:
@@ -60,6 +62,8 @@ func (r *RuntimeRouter) emitPluginInstallFailedAnalyticsEvent(ctx context.Contex
 	errorType, subErrorType, installTelemetry := pluginAnalyticsInstallFailure(installErr)
 	metadata.ArchiveVerification = stringPtrIfNotEmpty(installTelemetry.ArchiveVerification)
 	metadata.PluginReleaseID = stringPtrIfNotEmpty(installTelemetry.PluginReleaseID)
+	metadata.PluginScope = stringPtrIfNotEmpty(installTelemetry.PluginScope)
+	metadata.FailureReason = stringPtrIfNotEmpty(installTelemetry.FailureReason)
 	event := telemetry.NewCodexPluginInstallFailedEvent(metadata, errorType)
 	event.EventParams.SubErrorType = stringPtrIfNotEmpty(subErrorType)
 	sink.TrackCodexPluginInstallFailedEvent(ctx, event)
@@ -235,6 +239,16 @@ func pluginAnalyticsMetadataWithProductClientID(productClientID string) telemetr
 // bounded failure code as the sub-error type, and the release id when the
 // bundle metadata supplied one. Every other error keeps the store categories.
 func pluginAnalyticsInstallFailure(err error) (string, string, plugin.PluginInstallTelemetry) {
+	var download *plugin.RemoteBundleDownloadFailure
+	if errors.As(err, &download) {
+		category := "remote_bundle_download_request"
+		if download.MissingURL {
+			category = "remote_bundle_missing_download_url"
+		}
+		return category, "", plugin.PluginInstallTelemetry{
+			PluginReleaseID: download.ReleaseID, PluginScope: download.Scope, FailureReason: download.Reason,
+		}
+	}
 	var verificationErr *plugin.PluginArchiveVerificationError
 	if errors.As(err, &verificationErr) {
 		return plugin.PluginInstallTelemetryArchiveFailed(verificationErr.Code(), "")

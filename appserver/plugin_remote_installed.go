@@ -51,14 +51,7 @@ type remoteInstalledPlugin struct {
 	DisabledReason     *plugin.PluginDisabledReason `json:"disabled_reason"`
 	EligiblePlanTypes  *[]string                    `json:"eligible_plan_types"`
 	DisabledSkillNames []string                     `json:"disabled_skill_names"`
-	Release            struct {
-		Version           *string         `json:"version"`
-		DisplayName       string          `json:"display_name"`
-		Description       string          `json:"description"`
-		BundleDownloadURL *string         `json:"bundle_download_url"`
-		Signing           json.RawMessage `json:"signing"`
-		AppManifest       json.RawMessage `json:"app_manifest"`
-	} `json:"release"`
+	Release            plugin.RemoteCatalogRelease  `json:"release"`
 }
 
 func (r *RuntimeRouter) startInstalledRemotePluginSync() {

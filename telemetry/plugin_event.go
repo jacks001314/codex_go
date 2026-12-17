@@ -167,6 +167,8 @@ type CodexPluginMetadata struct {
 	// through a remote bundle.
 	ArchiveVerification *string  `json:"archive_verification,omitempty"`
 	PluginReleaseID     *string  `json:"plugin_release_id,omitempty"`
+	PluginScope         *string  `json:"plugin_scope,omitempty"`
+	FailureReason       *string  `json:"failure_reason,omitempty"`
 	PluginID            *string  `json:"plugin_id"`
 	RemotePluginID      *string  `json:"remote_plugin_id"`
 	PluginName          *string  `json:"plugin_name"`

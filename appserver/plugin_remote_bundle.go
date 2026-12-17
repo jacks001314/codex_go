@@ -80,6 +80,9 @@ func ensureRemoteInstalledPluginCacheWithKeys(ctx context.Context, client interf
 	}
 	if version == "" || candidate.Release.BundleDownloadURL == nil || strings.TrimSpace(*candidate.Release.BundleDownloadURL) == "" {
 		if activeRoot == "" {
+			if version != "" {
+				return "", plugin.NewRemoteBundleDownloadFailure(fmt.Errorf("remote plugin %q did not provide a bundle download URL", name), true, candidate.Release.BundleDownloadError, candidate.Scope, candidate.Release.ReleaseID)
+			}
 			return "", nil
 		}
 		if err := validateCachedRemotePluginRoot(activeRoot, name); err != nil {
@@ -98,11 +101,11 @@ func ensureRemoteInstalledPluginCacheWithKeys(ctx context.Context, client interf
 	}
 	bundleURL := strings.TrimSpace(*candidate.Release.BundleDownloadURL)
 	if err := validateRemotePluginBundleURL(bundleURL); err != nil {
-		return activeRoot, err
+		return activeRoot, plugin.NewRemoteBundleDownloadFailure(err, false, "", candidate.Scope, candidate.Release.ReleaseID)
 	}
 	bundle, err := downloadRemotePluginBundle(ctx, client, bundleURL)
 	if err != nil {
-		return activeRoot, err
+		return activeRoot, plugin.NewRemoteBundleDownloadFailure(err, false, "", candidate.Scope, candidate.Release.ReleaseID)
 	}
 	if err := verifyRemotePluginArchiveBundle(ctx, client, signing, signingKeys, candidate.Release.Signing, bundle); err != nil {
 		return activeRoot, err
@@ -138,18 +141,18 @@ func verifyRemotePluginArchiveBundle(ctx context.Context, client interface {
 		// credential scope instead of fetching the keys for every archive.
 		key, err := signingKeys.LookupPluginArchiveSigningKey(ctx, plugin.HTTPDoer(client), baseURL, signing.Headers, metadata.KeyID)
 		if err != nil {
-			return pluginArchiveVerificationError(plugin.PluginArchiveFailureCode(err))
+			return wrapPluginArchiveVerificationFailure(err)
 		}
 		keys = []plugin.PluginArchiveSigningKey{key}
 	} else {
 		fetched, err := plugin.FetchPluginArchiveSigningKeys(ctx, plugin.HTTPDoer(client), baseURL+plugin.PluginArchiveSigningKeysPath, signing.Headers)
 		if err != nil {
-			return pluginArchiveVerificationError(plugin.PluginArchiveFailureCode(err))
+			return wrapPluginArchiveVerificationFailure(err)
 		}
 		keys = fetched
 	}
 	if _, _, err := plugin.VerifyPluginArchive(archive, metadata, keys); err != nil {
-		return pluginArchiveVerificationError(plugin.PluginArchiveFailureCode(err))
+		return wrapPluginArchiveVerificationFailure(err)
 	}
 	return nil
 }
@@ -157,7 +160,11 @@ func verifyRemotePluginArchiveBundle(ctx context.Context, client interface {
 // pluginArchiveVerificationError reports one bounded failure category so the
 // install error never carries signature or key material.
 func pluginArchiveVerificationError(code string) error {
-	return fmt.Errorf("plugin archive verification failed: %s", code)
+	return wrapPluginArchiveVerificationFailure(plugin.PluginArchivePreparationFailure(code))
+}
+
+func wrapPluginArchiveVerificationFailure(err error) error {
+	return fmt.Errorf("plugin archive verification failed: %s (%w)", plugin.PluginArchiveFailureCode(err), err)
 }
 
 func activeRemotePluginRoot(pluginBase string) string {
@@ -542,13 +549,18 @@ func installRemotePluginBundle(codexHome string, marketplaceName string, pluginN
 // RemotePluginBundleInstallParams describes one catalog-driven remote bundle
 // install for CLI callers (Rust #42150).
 type RemotePluginBundleInstallParams struct {
-	CodexHome         string
-	MarketplaceName   string
-	PluginName        string
-	Version           string
-	RemotePluginID    string
-	BundleDownloadURL string
-	AppManifest       json.RawMessage
+	CodexHome           string
+	MarketplaceName     string
+	PluginName          string
+	Version             string
+	RemotePluginID      string
+	BundleDownloadURL   string
+	BundleDownloadError string
+	Scope               string
+	ReleaseID           string
+	Signing             json.RawMessage
+	Catalog             *plugin.RemoteCatalogOptions
+	AppManifest         json.RawMessage
 }
 
 // InstallRemotePluginBundle downloads and materializes one remote plugin
@@ -559,12 +571,38 @@ func InstallRemotePluginBundle(ctx context.Context, client interface {
 	if params == nil {
 		return "", fmt.Errorf("remote plugin bundle install params are required")
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	bundleURL := strings.TrimSpace(params.BundleDownloadURL)
 	if bundleURL == "" {
-		return "", fmt.Errorf("remote plugin bundle download URL is required")
+		return "", plugin.NewRemoteBundleDownloadFailure(fmt.Errorf("remote plugin %q did not provide a bundle download URL", params.PluginName), true, params.BundleDownloadError, params.Scope, params.ReleaseID)
+	}
+	if err := validateRemotePluginBundleURL(bundleURL); err != nil {
+		return "", plugin.NewRemoteBundleDownloadFailure(err, false, "", params.Scope, params.ReleaseID)
 	}
 	bundle, err := downloadRemotePluginBundle(ctx, client, bundleURL)
 	if err != nil {
+		return "", plugin.NewRemoteBundleDownloadFailure(err, false, "", params.Scope, params.ReleaseID)
+	}
+	var signing remotePluginArchiveSigningContext
+	if params.Catalog != nil && plugin.ParsePluginArchiveSigning(params.Signing).Present {
+		signing.ServiceBaseURL = strings.TrimRight(strings.TrimSpace(params.Catalog.BaseURL), "/")
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, signing.ServiceBaseURL+plugin.PluginArchiveSigningKeysPath, nil)
+		if err != nil {
+			return "", pluginArchiveVerificationError(plugin.PluginArchiveSigningKeysUnavailableCode)
+		}
+		request.Header.Set("Authorization", "Bearer "+strings.TrimSpace(params.Catalog.AccessToken))
+		if account := strings.TrimSpace(params.Catalog.AccountID); account != "" {
+			request.Header.Set("ChatGPT-Account-ID", account)
+		}
+		request.Header.Set("OAI-Product-Sku", firstNonEmpty(params.Catalog.ProductSKU, plugin.CODEXProductSKU))
+		if err := plugin.ApplyRuntimeAuth(ctx, request, params.Catalog.RuntimeAuth); err != nil {
+			return "", pluginArchiveVerificationError(plugin.PluginArchiveSigningKeysUnavailableCode)
+		}
+		signing.Headers = request.Header
+	}
+	if err := verifyRemotePluginArchiveBundle(ctx, client, signing, nil, params.Signing, bundle); err != nil {
 		return "", err
 	}
 	return installRemotePluginBundle(
