@@ -815,6 +815,7 @@ type TurnCompletedMsg struct {
 }
 
 type TurnInterruptedMsg struct {
+	TurnID   string
 	ThreadID string
 	Err      error
 }
@@ -3730,6 +3731,8 @@ type Model struct {
 	threadQueuedInput            map[string]queuedThreadInput
 	resumedQueueThreadID         string
 	pendingSteers                []pendingSteerSubmission
+	steerInterruptThreadID       string
+	steerInterruptTurnID         string
 	// cloudResyncThreadID is the Cloud conversation whose history is being
 	// refetched; live events for it wait in cloudResyncHeldEvents instead of
 	// repainting a transcript the fetch is about to replace (Rust #63211).
@@ -5175,6 +5178,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		if m.applyInactiveThreadTurnInterrupted(msg) {
 			return m, m.refreshStatusControlsCmd()
 		}
+		if msg.TurnID != "" && m.currentTurnID != "" && msg.TurnID != m.currentTurnID {
+			return m, nil
+		}
 		m.applyTurnInterrupted(msg)
 		return m, bubbletea.Batch(m.refreshStatusControlsCmd(), m.submitNextQueued(), m.noteRecapTurnFinished(appserver.TurnStatusInterrupted), m.refreshThreadUsageAfterTurn())
 	case ApprovalDecisionMsg:
@@ -6195,6 +6201,13 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		if m.isTaskRunning() && m.keyMatches("chat", "interrupt_turn", keySpec) {
 			m.clearComposerPasteWindow()
+			for _, pending := range m.pendingSteers {
+				if !pending.NeedsConfirmation && (pending.TurnID == "" || pending.TurnID == m.currentTurnID) {
+					m.steerInterruptThreadID = m.currentThreadID()
+					m.steerInterruptTurnID = m.currentTurnID
+					break
+				}
+			}
 			return m, m.interruptRunningTask()
 		}
 		if m.keyMatches("chat", "toggle_voice_mute", keySpec) {
@@ -9856,6 +9869,10 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	}
 	m.flushComputerActivityGroup()
 	m.flushActiveExecCell()
+	retryRequested := m.steerInterruptThreadID != "" && m.steerInterruptThreadID == m.currentThreadID() &&
+		m.steerInterruptTurnID == firstNonEmpty(message.TurnID, m.currentTurnID)
+	m.steerInterruptThreadID, m.steerInterruptTurnID = "", ""
+	previousRejected := len(m.rejectedSteers)
 	m.deferPendingSteersForTurn(m.currentTurnID)
 	// Rust #54114: cancellation is idle, not a failed task.
 	m.programStatusAfterTurn = codextui.ProgramStatus{}
@@ -9877,9 +9894,15 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	// "tell the model what to do differently" wording and the
 	// `interrupted_turn_message` helper. Mirrors the Rust assertion in
 	// chatwidget/tests/review_mode.rs::interrupted_turn_error_message_snapshot.
-	m.applyHistoryCell(historycell.NewPlainHistoryCell([]string{
-		"\x1b[2m" + chatwidget.ConversationInterruptedNotice + "\x1b[0m",
-	}))
+	interruptNotice := chatwidget.ConversationInterruptedNotice
+	if retryRequested && !m.readOnlyThread && m.cloudStreamDisconnectedThreadID != m.currentThreadID() {
+		if len(m.rejectedSteers) > previousRejected {
+			interruptNotice = chatwidget.SteerRetryInterruptNotice
+		} else {
+			interruptNotice = chatwidget.AcknowledgedSteerInterruptNotice(len(m.pendingSteers)+len(m.rejectedSteers)+len(m.queued) > 0)
+		}
+	}
+	m.applyHistoryCell(historycell.NewPlainHistoryCell([]string{"\x1b[2m" + interruptNotice + "\x1b[0m"}))
 	m.flushDeferredSubAgentActivity()
 	m.refreshTranscript()
 	m.appendQuestionDrafts(questionDrafts)
@@ -10561,10 +10584,11 @@ func (m *Model) applyItemCompleted(item *protocol.ThreadItem) bubbletea.Cmd {
 				// transcripts carry the identical fields, so both surfaces share
 				// this rendering path.
 				m.State.AddHistoryMessage(codextui.Message{
-					Role:           codextui.RoleAssistant,
-					Text:           item.Text,
-					RawText:        item.Text,
-					AsyncQuestions: messageAsyncQuestions(questions),
+					Role:            codextui.RoleAssistant,
+					Text:            item.Text,
+					RawText:         item.Text,
+					AsyncQuestions:  messageAsyncQuestions(questions),
+					FileEnvironment: item.FileEnvironment,
 				})
 				m.refreshTranscript()
 				previousCount := m.asyncQuestions.UnansweredCount()
@@ -10627,6 +10651,7 @@ func (m *Model) applyItemCompleted(item *protocol.ThreadItem) bubbletea.Cmd {
 				m.ensureStatusIndicator()
 			}
 		}
+		m.setAssistantMessageFileEnvironment(item.ID, item.FileEnvironment)
 	case "plan":
 		m.completeProposedPlan(item)
 	case "dynamic_tool_call", "dynamicToolCall":
@@ -15630,6 +15655,30 @@ func (m *Model) mergeAssistantFinal(text string) {
 		output.overlayRefresh = true
 	})
 	m.flushDeferredSubAgentActivity()
+}
+
+func (m *Model) setAssistantMessageFileEnvironment(itemID string, environment *protocol.MessageFileEnvironment) {
+	if m == nil || m.State == nil || environment == nil {
+		return
+	}
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return
+	}
+	changed := -1
+	for index := range m.State.Messages {
+		message := &m.State.Messages[index]
+		if message.Role != codextui.RoleAssistant || strings.TrimSpace(message.ItemID) != itemID {
+			continue
+		}
+		message.FileEnvironment = environment
+		if changed < 0 {
+			changed = index
+		}
+	}
+	if changed >= 0 {
+		m.State.BumpMessagesRevisionFrom(changed)
+	}
 }
 
 func (m *Model) mergeAssistantFinalForItem(itemID string, text string) {

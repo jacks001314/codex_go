@@ -30,6 +30,9 @@ team = "core"
 [otel.tracestate."acme.com"]
 tenant = "t1"
 
+[otel.resource_attributes]
+cluster = "managed"
+
 [otel.exporter."otlp-http"]
 endpoint = "https://collector.example/v1/logs"
 protocol = "json"
@@ -72,6 +75,7 @@ authorization = "Bearer secret"
 		"trace_exporter":                     true,
 		"metrics_exporter":                   true,
 		"span_attributes":                    true,
+		"resource_attributes":                true,
 		"tracestate":                         true,
 	}
 	for key := range otel {
@@ -86,6 +90,9 @@ authorization = "Bearer secret"
 	}
 	if otel["environment"] != "prod" {
 		t.Fatalf("environment = %#v", otel["environment"])
+	}
+	if attributes, ok := otel["resource_attributes"].(map[string]any); !ok || attributes["cluster"] != "managed" {
+		t.Fatalf("resource_attributes = %#v", otel["resource_attributes"])
 	}
 	toolResult, ok := otel["tool_result"].(map[string]any)
 	if !ok || toolResult["max_bytes"] != float64(4096) {

@@ -52,6 +52,9 @@ type Message struct {
 	// "commentary") when the transcript knows it. Title suggestions omit
 	// commentary messages, matching Rust #40495.
 	Phase string
+	// FileEnvironment identifies the remote computer that wrote an assistant
+	// message. It is used to resolve that message's file links.
+	FileEnvironment *protocol.MessageFileEnvironment
 	// UserPrompt carries the original submitted prompt for a user message so
 	// backtracking can restore it exactly (Rust UserHistoryCell's
 	// message/local_image_paths/remote_image_urls/text_elements). Text above is

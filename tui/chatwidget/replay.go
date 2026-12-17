@@ -5,6 +5,7 @@ import (
 
 	"codex_go/appserver"
 	"codex_go/context"
+	"codex_go/promptdelivery"
 	historycell "codex_go/tui/history_cell"
 )
 
@@ -171,26 +172,39 @@ func ReplayDelegatedToolOutput(item appserver.ThreadItem) (string, string, bool)
 	if !strings.EqualFold(normalized, "functioncalloutput") {
 		return "", "", false
 	}
-	output := ""
-	if item.Data != nil {
-		if value, ok := item.Data["output"].(string); ok {
-			output = value
-		}
-	}
-	if output == "" {
-		output = item.Text
-	}
+	output := replayFunctionCallOutputText(item)
 	return context.ParseDelegatedToolOutput(item.Name, item.Namespace, output)
 }
 
 // ReplayDelegatedToolOutputCell returns the history cell Rust renders for a
 // replayed delegated tool output, reporting whether the item was one (#41046).
 func ReplayDelegatedToolOutputCell(item appserver.ThreadItem) (historycell.HistoryCell, bool) {
+	if instructions, ok := promptdelivery.AutomationInstructions(
+		threadItemKindFromData(item.Data), item.Namespace, item.Name, replayFunctionCallOutputText(item),
+	); ok {
+		return historycell.NewDeliveredPromptCell("Sent by scheduled task", instructions), true
+	}
 	sourceThreadID, prompt, ok := ReplayDelegatedToolOutput(item)
 	if !ok {
 		return nil, false
 	}
 	return historycell.NewDelegatedPromptCell(sourceThreadID, prompt), true
+}
+
+func replayFunctionCallOutputText(item appserver.ThreadItem) string {
+	if item.Data != nil {
+		if value, ok := item.Data["output"].(string); ok {
+			return value
+		}
+	}
+	return item.Text
+}
+
+func threadItemKindFromData(data map[string]any) string {
+	if value, ok := data["kind"].(string); ok {
+		return strings.TrimSpace(value)
+	}
+	return ""
 }
 
 func isReplayInProgressStatus(status string) bool {

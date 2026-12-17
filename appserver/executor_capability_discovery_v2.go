@@ -153,7 +153,7 @@ func (r *RuntimeRouter) executorCapabilityDiscoveryV2ForStep(ctx context.Context
 		if environmentID == "" || environmentID == execserverclient.LocalEnvironmentID {
 			continue
 		}
-		if _, ok := r.services.Environment.Record(environmentID); ok {
+		if _, ok := r.environmentRecordForSelection(selection); ok {
 			remoteEnvironmentCount++
 		}
 	}
@@ -170,7 +170,7 @@ func (r *RuntimeRouter) executorCapabilityDiscoveryV2ForStep(ctx context.Context
 		if environmentID == "" || environmentID == execserverclient.LocalEnvironmentID {
 			continue
 		}
-		record, ok := r.services.Environment.Record(environmentID)
+		record, ok := r.environmentRecordForSelection(selection)
 		if !ok || record == nil {
 			continue
 		}

@@ -19,6 +19,8 @@ type ServingAuthorization struct {
 	// PolicyFingerprint identifies the model, approval policy, and permission
 	// mode in effect when the assessment was issued.
 	PolicyFingerprint string
+	// ModelSelection changes whenever the active sampling model selection changes.
+	ModelSelection uint64
 	// UserMessageRevision is the host-owned user-input/reset revision of the
 	// reviewed history (Rust #41660's GuardianAuthorizationVersion). Compaction
 	// preserves it; genuine user input and history resets advance it, so a
@@ -35,6 +37,7 @@ func (a ServingAuthorization) Matches(b ServingAuthorization) bool {
 		slices.Equal(a.DeniedGlobs, b.DeniedGlobs) &&
 		a.RetainedContextComplete == b.RetainedContextComplete &&
 		a.PolicyFingerprint == b.PolicyFingerprint &&
+		a.ModelSelection == b.ModelSelection &&
 		a.UserMessageRevision == b.UserMessageRevision
 }
 

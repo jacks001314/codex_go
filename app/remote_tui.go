@@ -227,7 +227,7 @@ func (c *remoteTUIInterruptController) interruptCommand() bubbletea.Cmd {
 		if err := c.interrupt(); err != nil {
 			return codextea.TurnInterruptedMsg{Err: err}
 		}
-		return codextea.TurnInterruptedMsg{}
+		return nil
 	}
 }
 
@@ -3689,15 +3689,16 @@ func remoteTUIMessageFromThreadItemInTurn(item appserver.ThreadItem, projection 
 			// invisible placeholder at this position so its completion replaces
 			// it here rather than at the end of the transcript.
 			if itemID != "" && !remoteTUIThreadItemFinished(item, turnStatus) {
-				return codextui.Message{Role: codextui.RoleAssistant, ItemID: itemID}, true
+				return codextui.Message{Role: codextui.RoleAssistant, ItemID: itemID, FileEnvironment: item.FileEnvironment}, true
 			}
 			return codextui.Message{}, false
 		}
 		return codextui.Message{
-			Role:           codextui.RoleAssistant,
-			Text:           text,
-			RawText:        text,
-			AsyncQuestions: tuiMessageAsyncQuestions(item.Data["questions"]),
+			Role:            codextui.RoleAssistant,
+			Text:            text,
+			RawText:         text,
+			AsyncQuestions:  tuiMessageAsyncQuestions(item.Data["questions"]),
+			FileEnvironment: item.FileEnvironment,
 			// Rust #60335: keep the restored item identity so the live
 			// completion replaces this message instead of appending a copy.
 			ItemID: itemID,
@@ -6544,7 +6545,7 @@ func (c *remoteAppServerTUIClient) handleNotification(message remoteAppServerMes
 		}
 		if payload.Turn.Status == appserver.TurnStatusInterrupted {
 			c.turnInterrupted = true
-			c.send(codextea.TurnInterruptedMsg{})
+			c.send(codextea.TurnInterruptedMsg{ThreadID: payload.ThreadID, TurnID: payload.Turn.ID})
 			return nil
 		}
 		c.send(codextea.ThreadEventMsg{Event: protocol.TurnCompletedWithStatus(

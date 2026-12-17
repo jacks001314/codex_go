@@ -1,11 +1,11 @@
 package appserver
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 
 	codexctx "codex_go/context"
-	"codex_go/features"
 	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/state"
@@ -144,6 +144,10 @@ func nodeReplImageMimeType(item map[string]any) string {
 // recordNodeReplReviewEvidence captures accepted, successful node_repl
 // code-mode results for Guardian review evidence (Rust #38397).
 func (r *RuntimeRouter) recordNodeReplReviewEvidence(threadID, turnID string, execution *turn.ToolExecutionResult) {
+	r.recordNodeReplReviewEvidenceForStep(context.Background(), threadID, turnID, execution)
+}
+
+func (r *RuntimeRouter) recordNodeReplReviewEvidenceForStep(ctx context.Context, threadID, turnID string, execution *turn.ToolExecutionResult) {
 	if r == nil || execution == nil || execution.Invocation == nil || execution.Output == nil {
 		return
 	}
@@ -153,7 +157,13 @@ func (r *RuntimeRouter) recordNodeReplReviewEvidence(threadID, turnID string, ex
 	if !r.nodeReplBackedInvocation(execution.Invocation) {
 		return
 	}
-	mode := r.nodeReplEvidenceModeForTurn(strings.TrimSpace(threadID), turnID)
+	step := guardianIssuingStepFor(ctx, threadID, turnID)
+	var mode codexctx.NodeReplReviewEvidenceMode
+	if step != nil {
+		mode = step.evidenceMode
+	} else {
+		mode = r.nodeReplEvidenceModeForTurn(threadID, turnID)
+	}
 	if mode == codexctx.NodeReplEvidenceDisabled {
 		return
 	}
@@ -163,7 +173,10 @@ func (r *RuntimeRouter) recordNodeReplReviewEvidence(threadID, turnID string, ex
 		// Rust #64811 never records evidence for DirectPlaintextMessage calls.
 		return
 	}
-	imageURLs := nodeReplReviewImageURLs(execution.Output)
+	var imageURLs []string
+	if mode == codexctx.NodeReplEvidenceMultimodal {
+		imageURLs = nodeReplReviewImageURLs(execution.Output)
+	}
 	if direct {
 		// Rust #64811: an accepted direct node_repl/cua_repl result contributes
 		// its screenshots only when multimodal review evidence is enabled, and
@@ -229,17 +242,16 @@ func (r *RuntimeRouter) nodeReplEvidenceModeForTurn(threadID, turnID string) cod
 	if active == nil || active.Params == nil {
 		return codexctx.NodeReplEvidenceDisabled
 	}
-	cfg, err := r.effectiveConfigForTurn(active.Params)
-	if err != nil || cfg == nil {
-		return codexctx.NodeReplEvidenceDisabled
+	cfg := r.guardianTurnConfig(active)
+	modelID := strings.TrimSpace(active.Params.Model)
+	if active.RunConfig != nil {
+		modelID = firstNonEmpty(active.RunConfig.Model, modelID)
 	}
-	modelInfo := r.modelInfoForRuntimeWithConfig(strings.TrimSpace(active.Params.Model), cfg)
-	settings := cfg.FeatureSettings()
-	return codexctx.NodeReplReviewEvidenceModeFor(
-		nodeReplAutoReviewRequiredForModel(modelInfo),
-		features.Enabled(settings, "guardian_enhanced_node_repl_transcripts"),
-		features.Enabled(settings, "guardian_node_repl_transcript_images"),
-	)
+	info := capturedModelInfoForRunConfig(active.RunConfig, modelID)
+	if info == nil && cfg != nil {
+		info = r.modelInfoForRuntimeWithConfig(modelID, cfg)
+	}
+	return guardianNodeReplEvidenceMode(cfg, info)
 }
 
 // guardianNodeReplResultTokenLimit mirrors Rust's node_repl_result_token_limit

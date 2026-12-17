@@ -2,8 +2,33 @@ package telemetry
 
 import (
 	"context"
+	"slices"
 	"testing"
 )
+
+func TestOtelResourceAttributesReachExplicitSignals(t *testing.T) {
+	attributes := map[string]string{"deployment": "test", "service.name": "shadowed", "env": "shadowed", "host.name": "shadowed"}
+	explicit := OtelExporter{Kind: OtelExporterOtlpHTTP, Endpoint: "http://127.0.0.1:4318"}
+	provider, err := NewOtelProvider(OtelSettings{
+		ServiceName: "codex", Environment: "dev", ResourceAttributes: attributes,
+		Exporter: explicit, TraceExporter: explicit, MetricsExporter: explicit,
+	})
+	if err != nil || provider == nil {
+		t.Fatalf("NewOtelProvider: %v", err)
+	}
+	want := []MetricTagValue{{Key: "service.name", Value: "codex"}, {Key: "env", Value: "dev"}, {Key: "deployment", Value: "test"}}
+	for signal, got := range map[string][]MetricTagValue{
+		"logs": provider.Logs().resourceAttributes(), "traces": provider.Traces().resourceAttributes(), "metrics": provider.Metrics().resourceAttributes(),
+	} {
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s resource attributes = %v, want %v", signal, got, want)
+		}
+	}
+	_ = provider.Shutdown(context.Background())
+	if got := explicitOtelResourceAttributes(attributes, OtelExporter{Kind: OtelExporterStatsig}); len(got) != 0 {
+		t.Fatalf("built-in metrics received %v", got)
+	}
+}
 
 // resolve_exporter: the built-in Statsig route is only resolved by a build that
 // opts into it (Rust's cfg!(debug_assertions) guard), and otherwise becomes

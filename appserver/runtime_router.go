@@ -544,7 +544,8 @@ type RuntimeRouter struct {
 	// agentWakeMu serializes the decision to drain queued agent mail and start
 	// its automatic root turn. Without it, concurrent deliveries could both
 	// observe an idle thread and race to consume the same queue.
-	agentWakeMu sync.Mutex
+	agentWakeMu       sync.Mutex
+	agentWakeShutdown atomic.Bool
 	// agentWakeStateMu guards agentWakeStopped, the in-memory "interrupted"
 	// status an interrupted wake reservation installs. It is separate from
 	// agentWakeMu because turn admission holds agentWakeMu while it starts the
@@ -3413,6 +3414,8 @@ func (r *RuntimeRouter) BeginDraining() {
 }
 
 func (r *RuntimeRouter) close() error {
+	r.agentWakeShutdown.Store(true)
+	r.BeginDraining()
 	r.cancelServerRequestReplays()
 	r.closeGuardianV3Host()
 	// Rust #59725: graceful shutdown waits for outstanding host outcome handoffs
@@ -7559,7 +7562,18 @@ func (r *RuntimeRouter) effectiveThreadStartApprovalsReviewer(cfg *config.Config
 		SandboxPolicy:         params.Sandbox,
 		Permissions:           cloneString(params.Permissions),
 		RuntimeWorkspaceRoots: append([]string(nil), runtimeWorkspaceRoots...),
+		Environments:          r.threadStartReviewerEnvironments(params),
 	})
+}
+
+func (r *RuntimeRouter) threadStartReviewerEnvironments(params *ThreadStartParams) []map[string]any {
+	if params.Environments != nil {
+		return params.Environments
+	}
+	if r.services.Environment != nil && len(r.services.Environment.DefaultEnvironmentIDs()) > 1 {
+		return []map[string]any{}
+	}
+	return nil
 }
 
 func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResponse, request *Request) {
@@ -9962,6 +9976,9 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 	if err != nil {
 		return nil, err
 	}
+	if !request.Internal {
+		stripEnvironmentExecutorInstances(params.Environments)
+	}
 	if !request.Internal && r.hostTierChild(params.ThreadID) && (params.ServiceTierForTurn != nil || params.ServiceTierSet || params.ServiceTier != nil) {
 		return nil, jsonRPCInvalidRequest(hostSharedServiceTierOverrideRejection)
 	}
@@ -10177,6 +10194,7 @@ func (r *RuntimeRouter) persistTurnEnvironmentSelections(params *turn.TurnStartP
 		return nil
 	}
 	params.Environments = r.adoptTurnEnvironmentBindings(params.ThreadID, params.Environments)
+	params.Environments = r.captureEnvironmentExecutorInstances(params.Environments)
 	return r.persistThreadEnvironmentSelections(params.ThreadID, params.Environments)
 }
 
@@ -10215,6 +10233,9 @@ func (r *RuntimeRouter) adoptTurnEnvironmentBindings(threadID string, environmen
 			// Only the identity of a workspace that is still selected carries
 			// forward. Client-supplied values never choose a binding.
 			binding = currentBinding
+			if instance := environmentSelectionExecutorInstance(current); instance != "" && environmentSelectionExecutorInstance(next) == "" {
+				next[runtimeEnvironmentExecutorInstanceKey] = instance
+			}
 			break
 		}
 		if binding == "" {
@@ -11641,6 +11662,9 @@ func (r *RuntimeRouter) handleTurnSettingsUpdate(request *Request) (*turn.TurnSe
 		return nil, jsonRPCInvalidRequest(err.Error())
 	}
 	if params.Environments != nil {
+		if !request.Internal {
+			stripEnvironmentExecutorInstances(params.Environments)
+		}
 		if err := r.validateTurnEnvironmentSelections(params.Environments); err != nil {
 			return nil, jsonRPCInvalidRequest(err.Error())
 		}
@@ -11725,7 +11749,11 @@ func (r *RuntimeRouter) updateActiveTurnRuntimeSettings(params *turn.TurnSetting
 			}
 		}
 		if params.Environments != nil {
-			active.Params.Environments = cloneMapSlice(params.Environments)
+			environments := params.Environments
+			if active.Params.ParentTurnID != "" {
+				environments = r.carryEnvironmentExecutorInstances(active.Params.Environments, environments)
+			}
+			active.Params.Environments = cloneMapSlice(r.captureEnvironmentExecutorInstances(environments))
 		}
 		if params.RequestCountry != nil {
 			if country, err := protocol.ParseRequestCountry(*params.RequestCountry); err == nil {
@@ -12310,7 +12338,12 @@ func (r *RuntimeRouter) persistThreadSettingsUpdate(params *SettingsUpdateParams
 		} else {
 			// An explicit settings list is a reselection: give every entry a new
 			// binding generation even when the workspace values are unchanged.
-			bound := reselectedEnvironmentBindings(*params.Environments)
+			bound := cloneMapSlice(*params.Environments)
+			stripEnvironmentExecutorInstances(bound)
+			if strings.TrimSpace(string(record.ParentThreadID)) != "" {
+				bound = r.carryEnvironmentExecutorInstances(environmentSelectionsFromAny(record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey]), bound)
+			}
+			bound = reselectedEnvironmentBindings(bound)
 			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = bound
 			*params.Environments = cloneMapSlice(bound)
 		}
@@ -21673,7 +21706,7 @@ func (r *RuntimeRouter) unifiedExecEnvironmentsForTurn(params *turn.TurnStartPar
 		if state.Kind == EnvironmentConfigPending || state.Kind == EnvironmentConfigFailed {
 			continue
 		}
-		record, ok := r.services.Environment.Record(environmentID)
+		record, ok := r.environmentRecordForSelection(selected)
 		if !ok || record == nil {
 			continue
 		}
@@ -21759,7 +21792,7 @@ func (r *RuntimeRouter) turnEnvironmentHasPowerShell(params *turn.TurnStartParam
 			}
 			continue
 		}
-		record, ok := r.services.Environment.Record(environmentID)
+		record, ok := r.environmentRecordForSelection(selected)
 		if !ok || record == nil {
 			continue
 		}
@@ -24440,7 +24473,9 @@ func (r *RuntimeRouter) startTurnRuntimeAsync(params *turn.TurnStartParams, resp
 	}
 	// Rust replaces AgentStatus::Interrupted with Running when a turn starts,
 	// so an explicit follow-up re-enables later automatic wakes.
-	r.clearRuntimeAgentWakeStopped(params.ThreadID)
+	if !params.AutomaticWake {
+		r.clearRuntimeAgentWakeStopped(params.ThreadID)
+	}
 	r.updateActiveRuntimeTurnAnalytics(params.ThreadID, response.Turn.ID, connectionID, nil)
 	go func() {
 		defer r.threads.TurnWorkerDone()

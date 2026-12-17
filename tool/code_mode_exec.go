@@ -136,10 +136,10 @@ type codeModeExecExecutor struct {
 	// entry's description (Rust `augment_tool_definition`). It is nil until the
 	// Code Mode renderer installs it.
 	descriptionAugmenter func(Spec) string
-	disableFallback   bool
-	warningEmitted    atomic.Bool
-	remoteCellsMu     sync.RWMutex
-	remoteCells       map[string]*Registry
+	disableFallback      bool
+	warningEmitted       atomic.Bool
+	remoteCellsMu        sync.RWMutex
+	remoteCells          map[string]*Registry
 	// remoteCellOrigins retains the Responses item and conversation window that
 	// started each Code Mode cell (Rust `cell_originating_call`, #45409), so a
 	// nested call after a wait or a compaction still reports the cell's origin
@@ -1546,6 +1546,9 @@ func (d *codeModeRemoteDelegate) Invoke(ctx context.Context, call CodeModeRemote
 		invocationContext = cloneInvocationContext(parent.Context)
 	}
 	invocation := &Invocation{CallID: call.RuntimeToolCallID, ToolName: call.ToolName, Payload: payload, Source: "code_mode", Context: invocationContext}
+	if parent != nil {
+		invocation.StepAttribution = parent.StepAttribution
+	}
 	if invocation.Context == nil {
 		invocation.Context = map[string]any{}
 	}
@@ -1887,6 +1890,7 @@ func (e *codeModeExecExecutor) executeScript(ctx context.Context, invocation *In
 						CellID: strings.TrimSpace(cellID),
 						CallID: strings.TrimSpace(callID),
 					})
+					nestedInvocation.StepAttribution = invocation.StepAttribution
 					applySpecInvocationContext(nestedInvocation, toolSpec)
 					startedAt := time.Now().UTC()
 					if started, ok := invocation.Context["code_mode_nested_tool_started"].(CodeModeNestedToolStartedFunc); ok {

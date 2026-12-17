@@ -73,6 +73,7 @@ type OtelConfig struct {
 	TraceExporter          OtelExporterKind
 	MetricsExporter        OtelExporterKind
 	SpanAttributes         map[string]string
+	ResourceAttributes     map[string]string
 	Tracestate             map[string]map[string]string
 	// HeadersHelper is the command that prints collector headers for the
 	// explicit OTLP HTTP exporters; it runs from CODEX_HOME (Rust #61028).
@@ -142,6 +143,7 @@ func ResolveOtelConfig(values map[string]any) (OtelConfig, []string) {
 	}
 	metadata, warnings := ResolveOtelTraceMetadata(values)
 	resolved.SpanAttributes = metadata.SpanAttributes
+	resolved.ResourceAttributes = metadata.ResourceAttributes
 	resolved.Tracestate = metadata.Tracestate
 	return resolved, warnings
 }
@@ -209,14 +211,18 @@ func ValidateOtelConfigValues(values map[string]any) error {
 			}
 		}
 	}
-	if value, ok := otel["span_attributes"]; ok && value != nil {
+	for _, field := range []string{"span_attributes", "resource_attributes"} {
+		value := otel[field]
+		if value == nil {
+			continue
+		}
 		table, isTable := value.(map[string]any)
 		if !isTable {
-			return errors.New("otel.span_attributes must be a table")
+			return fmt.Errorf("otel.%s must be a table", field)
 		}
 		for _, key := range sortedStringKeys(table) {
 			if _, isString := table[key].(string); !isString {
-				return fmt.Errorf("otel.span_attributes.%s must be a string", key)
+				return fmt.Errorf("otel.%s.%s must be a string", field, key)
 			}
 		}
 	}
@@ -491,7 +497,8 @@ func otelConfigIntValue(value any) (int, bool) {
 // OtelTraceMetadata is the resolved trace metadata after Rust's filtering.
 type OtelTraceMetadata struct {
 	// SpanAttributes are the valid `otel.span_attributes` entries.
-	SpanAttributes map[string]string
+	SpanAttributes     map[string]string
+	ResourceAttributes map[string]string
 	// Tracestate holds the valid tracestate members and their fields.
 	Tracestate map[string]map[string]string
 }
@@ -516,15 +523,20 @@ func ResolveOtelTraceMetadata(values map[string]any) (OtelTraceMetadata, []strin
 	}
 	var warnings []string
 	metadata.SpanAttributes = resolveOtelSpanAttributes(otelStringMap(otel["span_attributes"]), &warnings)
+	metadata.ResourceAttributes = resolveOtelAttributes(otelStringMap(otel["resource_attributes"]), "otel.resource_attributes", "resource", &warnings)
 	metadata.Tracestate = resolveOtelTracestate(otelTracestateMap(otel["tracestate"]), &warnings)
 	return metadata, warnings
 }
 
 func resolveOtelSpanAttributes(attributes map[string]string, warnings *[]string) map[string]string {
+	return resolveOtelAttributes(attributes, "otel.span_attributes", "span", warnings)
+}
+
+func resolveOtelAttributes(attributes map[string]string, field, attributeKind string, warnings *[]string) map[string]string {
 	valid := map[string]string{}
 	for _, key := range sortedStringKeys(attributes) {
-		if err := validateOtelSpanAttribute(key); err != nil {
-			pushInvalidOtelConfigWarning("otel.span_attributes", err, warnings)
+		if key == "" {
+			pushInvalidOtelConfigWarning(field, fmt.Errorf("configured %s attribute key must not be empty", attributeKind), warnings)
 			continue
 		}
 		valid[key] = attributes[key]
@@ -569,14 +581,6 @@ func resolveOtelTracestateMemberFields(memberKey string, fields map[string]strin
 
 func pushInvalidOtelConfigWarning(configKey string, err error, warnings *[]string) {
 	*warnings = append(*warnings, fmt.Sprintf("Ignoring invalid `%s` config: %v", configKey, err))
-}
-
-// validateOtelSpanAttribute mirrors codex-otel's validate_span_attributes.
-func validateOtelSpanAttribute(key string) error {
-	if key == "" {
-		return fmt.Errorf("configured span attribute key must not be empty")
-	}
-	return nil
 }
 
 // validateOtelTracestateMember mirrors codex-otel's validate_tracestate_member.

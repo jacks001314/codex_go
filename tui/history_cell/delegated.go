@@ -15,6 +15,8 @@ import (
 type DelegatedPromptCell struct {
 	SourceThreadID string
 	Prompt         string
+	// Heading overrides the delegated attribution for scheduled prompts.
+	Heading string
 }
 
 // NewDelegatedPromptCell mirrors the Rust replay/transcript cell for a delegated
@@ -23,12 +25,23 @@ func NewDelegatedPromptCell(sourceThreadID string, prompt string) DelegatedPromp
 	return DelegatedPromptCell{SourceThreadID: sourceThreadID, Prompt: prompt}
 }
 
+// NewDeliveredPromptCell renders a task body with an explicit attribution.
+func NewDeliveredPromptCell(heading string, prompt string) DelegatedPromptCell {
+	return DelegatedPromptCell{Heading: heading, Prompt: prompt}
+}
+
+func (c DelegatedPromptCell) heading() string {
+	if strings.TrimSpace(c.Heading) != "" {
+		return strings.TrimSpace(c.Heading)
+	}
+	return strings.TrimSpace(context.DelegatedToolOutputNotice(c.SourceThreadID, ""))
+}
+
 // DisplayLines paints the attribution bullet, then the delegated body as
 // Markdown indented under it.
 func (c DelegatedPromptCell) DisplayLines(width int) []string {
 	width = max(width, 1)
-	attribution := context.DelegatedToolOutputNotice(c.SourceThreadID, "")
-	attribution = strings.TrimRight(attribution, "\n")
+	attribution := c.heading()
 	lines := []string{tui.TruncateWithEllipsis("\u2022 "+attribution, width)}
 	body := markdownRows(c.Prompt, max(width-2, 1), "", "")
 	if len(body) == 0 {
@@ -42,7 +55,10 @@ func (c DelegatedPromptCell) DisplayLines(width int) []string {
 
 // RawLines keeps the readable attribution and the original message text.
 func (c DelegatedPromptCell) RawLines() []string {
-	text := context.DelegatedToolOutputNotice(c.SourceThreadID, c.Prompt)
+	text := c.heading()
+	if c.Prompt != "" {
+		text += "\n" + c.Prompt
+	}
 	return strings.Split(strings.TrimRight(text, "\n"), "\n")
 }
 

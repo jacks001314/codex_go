@@ -161,11 +161,7 @@ func (r *RuntimeRouter) primaryTurnOpenAIFileSystem(params *turn.TurnStartParams
 	if r == nil || selection == nil || r.services.Environment == nil {
 		return nil
 	}
-	environmentID := strings.TrimSpace(firstNonEmpty(
-		threadItemStringFromAnyMap(selection, "environmentId"),
-		threadItemStringFromAnyMap(selection, "environment_id"),
-	))
-	record, ok := r.services.Environment.Record(environmentID)
+	record, ok := r.environmentRecordForSelection(selection)
 	if !ok || record == nil || (strings.TrimSpace(record.ExecServerURL) == "" && record.NoiseProvider == nil) {
 		return nil
 	}

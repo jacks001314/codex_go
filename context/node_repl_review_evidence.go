@@ -332,6 +332,19 @@ func (f *NodeReplReviewEvidenceFragment) HasImages() bool {
 	return false
 }
 
+// WithoutImages projects the snapshot for a text-only review.
+func (f *NodeReplReviewEvidenceFragment) WithoutImages() *NodeReplReviewEvidenceFragment {
+	if f == nil || !f.HasImages() {
+		return f
+	}
+	projected := *f
+	projected.responses = append([]nodeReplReviewResponse(nil), f.responses...)
+	for i := range projected.responses {
+		projected.responses[i].imageURLs = nil
+	}
+	return &projected
+}
+
 // ImageRefs returns the snapshot's retained image references in source order,
 // without their detail. Rust compares exactly this identity when deduplicating
 // prepared images against admitted history (#54278).

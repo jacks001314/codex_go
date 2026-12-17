@@ -1105,8 +1105,15 @@ func (c *runtimeAgentController) SuspendAgentTree(ctx context.Context, target st
 	type stoppedTurn struct {
 		threadID string
 		turnID   string
+		cancel   context.CancelFunc
 	}
 	stopped := make([]stoppedTurn, 0, len(threadIDs))
+	// Serialize with automatic root wake reservation before cancelling a turn.
+	// Late mail stays queued while the tree is suspended.
+	c.router.agentWakeMu.Lock()
+	for _, threadID := range threadIDs {
+		c.router.markRuntimeAgentWakesStopped(threadID)
+	}
 	for _, threadID := range threadIDs {
 		active := c.router.threads.ActiveTurn(threadID)
 		if active == nil || strings.TrimSpace(active.TurnID) == "" {
@@ -1120,9 +1127,12 @@ func (c *runtimeAgentController) SuspendAgentTree(ctx context.Context, target st
 			}
 			suspended.ChildTurns[threadID] = active.TurnID
 		}
-		stopped = append(stopped, stoppedTurn{threadID: threadID, turnID: active.TurnID})
-		if active.Cancel != nil {
-			active.Cancel()
+		stopped = append(stopped, stoppedTurn{threadID: threadID, turnID: active.TurnID, cancel: active.Cancel})
+	}
+	c.router.agentWakeMu.Unlock()
+	for _, turn := range stopped {
+		if turn.cancel != nil {
+			turn.cancel()
 		}
 	}
 	for _, turn := range stopped {
@@ -1311,6 +1321,10 @@ func (c *runtimeAgentController) SendMessage(ctx context.Context, args *agent.Se
 // triggering one.
 func (c *runtimeAgentController) startAgentWorkerWake(threadID string, item map[string]any) {
 	if c == nil || c.router == nil {
+		return
+	}
+	if c.router.agentWakeShutdown.Load() || c.router.runtimeAgentWakesStopped(threadID) {
+		c.router.enqueueRuntimeAgentMessage(threadID, item)
 		return
 	}
 	queued := c.router.drainRuntimeAgentMessages(threadID)
@@ -1737,6 +1751,9 @@ func (r *RuntimeRouter) maybeWakeRootForPendingAgentMessages(threadID string) {
 // startAutomaticWakeTurn reserves Rust's automatic wake turn with the previous
 // turn's settings and the given additional input.
 func (r *RuntimeRouter) startAutomaticWakeTurn(threadID string, record *session.Record, items []any) error {
+	if r.agentWakeShutdown.Load() {
+		return ErrServerDraining
+	}
 	params := &turn.TurnStartParams{
 		ThreadID:             threadID,
 		AdditionalInputItems: items,
@@ -1928,6 +1945,9 @@ func (r *RuntimeRouter) runtimeAgentMessageWakeEligible(threadID string, record 
 	// `TurnAborted`; mail recorded in that window must wait for the terminal
 	// event before it can start a wake turn.
 	if r.threadHasFinishingTurn(threadID) {
+		return false
+	}
+	if r.agentWakeShutdown.Load() {
 		return false
 	}
 	// Rust's SessionSource::is_non_root_agent keeps child agents queue-only.
@@ -2129,6 +2149,10 @@ func (r *RuntimeRouter) revalidateAutomaticWakeTurn(ctx context.Context, threadI
 	active := r.threads.ActiveTurn(threadID)
 	if active == nil || active.TurnID != turnID {
 		// An interrupt already rejected the reservation and preserved its mail.
+		return false
+	}
+	if r.runtimeAgentWakesStopped(threadID) || r.agentWakeShutdown.Load() {
+		r.rejectAutomaticWakeReservation(threadID, turnID, false)
 		return false
 	}
 	if runtimeCollaborationModeIsPlan(r.threadSettingsForTurn(threadID)) {

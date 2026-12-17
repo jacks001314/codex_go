@@ -485,27 +485,20 @@ func (r *modelGuardianReviewer) reviewTurnTiming(threadID, turnID string) *turn.
 	return r.turnTiming(strings.TrimSpace(threadID), strings.TrimSpace(turnID))
 }
 
-func (r *modelGuardianReviewer) beginApprovalToolCall(threadID, toolCallID string) *guardianScoreProgress {
+func (r *modelGuardianReviewer) beginApprovalToolCall(threadID, toolCallID string, selection *guardianModelSelection) int {
 	if r == nil || strings.TrimSpace(threadID) == "" {
-		return nil
+		return 0
 	}
 	threadID = strings.TrimSpace(threadID)
 	toolCallID = strings.TrimSpace(toolCallID)
 	r.scoreMu.Lock()
 	defer r.scoreMu.Unlock()
-	if r.scoreProgress == nil {
-		r.scoreProgress = map[string]*guardianScoreProgress{}
-	}
-	progress := r.scoreProgress[threadID]
-	if progress == nil {
-		progress = &guardianScoreProgress{}
-		r.scoreProgress[threadID] = progress
-	}
+	progress := r.ensureScoreProgressLocked(threadID, selection)
 	// Tool lifecycle normally records the call before its executor requests an
 	// approval. Direct review callers without lifecycle metadata retain the old
 	// counting behavior instead of losing the current call from score lag.
-	if toolCallID != "" && progress.hasWrapperStartLocked(toolCallID) {
-		return progress
+	if position := progress.wrapperStartIndexLocked(toolCallID); position > 0 {
+		return position
 	}
 	progress.latestToolCall++
 	if toolCallID != "" {
@@ -514,19 +507,19 @@ func (r *modelGuardianReviewer) beginApprovalToolCall(threadID, toolCallID strin
 			index:  progress.latestToolCall,
 		})
 	}
-	return progress
+	return progress.latestToolCall
 }
 
-func (r *modelGuardianReviewer) scoreLag(threadID, toolCallID string) int {
+func (r *modelGuardianReviewer) scoreLag(threadID, toolCallID string, selections ...*guardianModelSelection) int {
 	if r == nil || strings.TrimSpace(threadID) == "" {
 		return 0
 	}
 	r.scoreMu.Lock()
 	defer r.scoreMu.Unlock()
-	if r.scoreProgress == nil {
-		return 0
-	}
 	progress := r.scoreProgress[threadID]
+	if len(selections) > 0 && selections[0] != nil {
+		progress = &selections[0].scoreProgress
+	}
 	if progress == nil {
 		return 0
 	}
@@ -541,13 +534,16 @@ func (r *modelGuardianReviewer) scoreLag(threadID, toolCallID string) int {
 	return lag
 }
 
-func (r *modelGuardianReviewer) markScored(threadID string) {
+func (r *modelGuardianReviewer) markScored(threadID string, selection *guardianModelSelection, position int) {
 	if r == nil || strings.TrimSpace(threadID) == "" {
 		return
 	}
 	r.scoreMu.Lock()
 	defer r.scoreMu.Unlock()
-	if progress := r.scoreProgress[threadID]; progress != nil {
+	if selection != nil {
+		progress := &selection.scoreProgress
+		progress.latestScoredToolCall = max(progress.latestScoredToolCall, position)
+	} else if progress := r.scoreProgress[threadID]; progress != nil {
 		progress.latestScoredToolCall = progress.latestToolCall
 	}
 }
@@ -1474,7 +1470,16 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 	// than max_tool_call_lag tool calls. The Go simplified reviewer fails closed
 	// (no stale-score auto-approval), mirroring the stale-data guard while
 	// keeping the established refuse-approval convention.
-	if lag := r.maxToolCallLagValue(threadID, turnID); lag > 0 && r.scoreLag(threadID, targetItemID) > lag {
+	step := guardianIssuingStepFor(ctx, threadID, turnID)
+	var selection *guardianModelSelection
+	maxToolLag := 0
+	if step != nil {
+		selection = step.selection
+		maxToolLag = step.maxToolLag
+	} else {
+		maxToolLag = r.maxToolCallLagValue(threadID, turnID)
+	}
+	if maxToolLag > 0 && r.scoreLag(threadID, targetItemID, selection) > maxToolLag {
 		return state.DecisionDenied, nil, "guardian review skipped: risk score lag exceeds max_tool_call_lag", nil
 	}
 	if r.fullAccess != nil && r.fullAccess(threadID, turnID) {
@@ -1488,8 +1493,13 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 	// setup/reset tools do not consume the allowance, so every later execution
 	// follows the normal policy.
 	if guardianInitialCUAExecution(action) {
-		if executions := r.observeNodeReplJSExecution(threadID, targetItemID); executions == 1 &&
-			r.allowsInitialCUACall != nil && r.allowsInitialCUACall(threadID, turnID) {
+		allowsInitialCUA := false
+		if step != nil {
+			allowsInitialCUA = step.selection.info.AllowsInitialCUACall()
+		} else if r.allowsInitialCUACall != nil {
+			allowsInitialCUA = r.allowsInitialCUACall(threadID, turnID)
+		}
+		if executions := r.observeNodeReplJSExecution(threadID, targetItemID); executions == 1 && allowsInitialCUA {
 			if r.fastDecision != nil {
 				r.fastDecision(ctx, threadID, turnID, targetItemID)
 			}
@@ -1544,9 +1554,15 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 			if requiredReview {
 				reviewReason = state.GuardianReviewReasonFreshRequired
 			}
-			if !requiredReview && ownerPermissionsMatch && assessment.AllowsSynchronousReviewSkip(current) {
-				r.beginApprovalToolCall(threadID, targetItemID)
-				r.markScored(threadID)
+			// A delayed tool keeps its original reviewer, but its old serving score
+			// cannot authorize an action after the active selection has changed.
+			if r.servingAuthorization != nil {
+				current = r.servingAuthorization(threadID, turnID)
+			}
+			selectionMatches := step == nil || step.selection.generation == current.ModelSelection
+			if !requiredReview && selectionMatches && ownerPermissionsMatch && assessment.AllowsSynchronousReviewSkip(current) {
+				position := r.beginApprovalToolCall(threadID, targetItemID, selection)
+				r.markScored(threadID, selection, position)
 				if r.fastDecision != nil {
 					r.fastDecision(ctx, threadID, turnID, targetItemID)
 				}
@@ -1580,7 +1596,7 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 		}
 		return state.DecisionApproved, nil, "user approval mode", nil
 	}
-	r.beginApprovalToolCall(threadID, targetItemID)
+	scorePosition := r.beginApprovalToolCall(threadID, targetItemID, selection)
 	// The review attempt starts here: Rust builds ReviewReport/tracking before
 	// the prompt, and the metrics duration is measured from that point.
 	if r.metrics != nil {
@@ -1685,6 +1701,7 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 	}
 	reviewCtx, cancel := guardianReviewContext(ctx, timeout)
 	defer cancel()
+	issuingStep := guardianIssuingStepFor(reviewCtx, threadID, turnID)
 	// Rust #62309: the attached reviewer pins the authorization its preparation
 	// began with, so a verdict issued after that authorization changed is stale
 	// even when the transcript itself is unchanged.
@@ -1787,6 +1804,12 @@ func (r *modelGuardianReviewer) reviewOutcome(ctx context.Context, threadID, tur
 	if r.transcriptSnapshot != nil {
 		transcriptSnapshot = r.transcriptSnapshot(threadID)
 	}
+	if issuingStep != nil && transcriptSnapshot != nil {
+		transcriptSnapshot = &guardianReviewTranscriptSnapshot{
+			profile: transcriptSnapshot.profile, collected: transcriptSnapshot.collected,
+		}
+		transcriptSnapshot.profile.Transcript.EntryLimits.NodeReplOutputTokens = guardianNodeReplResultTokenLimitForMode(issuingStep.evidenceMode)
+	}
 	attempts := 0
 	var assessment *state.Assessment
 	var response *model.AgentResponse
@@ -1845,12 +1868,17 @@ reviewAttempt:
 		transcript = append(transcript, guardianDeliveredEvidenceLines(deliveredEvidence)...)
 	}
 	nodeReplAutoReviewRequired := false
-	if r.nodeReplAutoReviewRequired != nil {
+	if issuingStep != nil {
+		nodeReplAutoReviewRequired = nodeReplAutoReviewRequiredForModel(issuingStep.selection.info)
+	} else if r.nodeReplAutoReviewRequired != nil {
 		nodeReplAutoReviewRequired = r.nodeReplAutoReviewRequired(threadID, turnID)
 	}
 	var nodeReplEvidence *codexctx.NodeReplReviewEvidenceFragment
-	if r.nodeReplEvidence != nil {
+	if r.nodeReplEvidence != nil && (issuingStep == nil || issuingStep.evidenceMode != codexctx.NodeReplEvidenceDisabled) {
 		nodeReplEvidence = r.nodeReplEvidence(threadID, r.guardianReviewedEvidenceSequence(threadID))
+	}
+	if issuingStep != nil && issuingStep.evidenceMode == codexctx.NodeReplEvidenceTextOnly {
+		nodeReplEvidence = nodeReplEvidence.WithoutImages()
 	}
 	promptNodeReplEvidence := nodeReplEvidence
 	if nodeReplEvidence != nil && nodeReplEvidence.HasImages() {
@@ -2554,7 +2582,7 @@ reviewAttempt:
 	}
 	decision := state.DecisionFromEvent(completed)
 	r.recordDecision(threadID, turnID, decision, assessment.Rationale)
-	r.markScored(threadID)
+	r.markScored(threadID, selection, scorePosition)
 	riskLevel := assessment.RiskLevel
 	userAuthorization := assessment.UserAuthorization
 	outcome := assessment.Outcome
@@ -4852,7 +4880,11 @@ func (r *modelGuardianReviewer) guardianServingAuthorizationChanged(threadID, tu
 	if r == nil || r.servingAuthorization == nil || !pinnedSet {
 		return false
 	}
-	return !reflect.DeepEqual(r.servingAuthorization(threadID, turnID), pinned)
+	current := r.servingAuthorization(threadID, turnID)
+	// A synchronous verdict covers the original action's pinned model. Continue
+	// checking the live permission, reviewer, and user-authorization fields.
+	current.ModelSelection = pinned.ModelSelection
+	return !reflect.DeepEqual(current, pinned)
 }
 
 // guardianReviewContextChanged mirrors Rust #53797's widened invalidation

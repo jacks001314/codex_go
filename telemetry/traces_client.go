@@ -19,18 +19,19 @@ const DefaultTracesQueueSize = 2048
 
 // TracesClientOptions configures the tracing pipeline.
 type TracesClientOptions struct {
-	Environment    string
-	ServiceName    string
-	ServiceVersion string
-	Endpoint       string
-	Headers        map[string]string
-	HTTPClient     HTTPDoer
-	TLS            *OTLPHTTPTLSConfig
-	Protocol       string
-	Transport      string
-	ExportInterval time.Duration
-	Timeout        time.Duration
-	QueueSize      int
+	Environment        string
+	ResourceAttributes map[string]string
+	ServiceName        string
+	ServiceVersion     string
+	Endpoint           string
+	Headers            map[string]string
+	HTTPClient         HTTPDoer
+	TLS                *OTLPHTTPTLSConfig
+	Protocol           string
+	Transport          string
+	ExportInterval     time.Duration
+	Timeout            time.Duration
+	QueueSize          int
 	// SpanAttributes are the configured `otel.span_attributes`, applied to every
 	// exported span (Rust's build_tracer_provider).
 	SpanAttributes map[string]string
@@ -45,15 +46,16 @@ type TracesClientOptions struct {
 
 // TracesClient records spans and exports them through an OTLP exporter.
 type TracesClient struct {
-	exporter       TracesExporter
-	scope          OTLPScope
-	environment    string
-	serviceName    string
-	serviceVersion string
-	spanAttributes []MetricTagValue
-	queueSize      int
-	now            func() time.Time
-	newID          func(size int) string
+	exporter                 TracesExporter
+	scope                    OTLPScope
+	environment              string
+	serviceName              string
+	serviceVersion           string
+	customResourceAttributes []MetricTagValue
+	spanAttributes           []MetricTagValue
+	queueSize                int
+	now                      func() time.Time
+	newID                    func(size int) string
 
 	mu       sync.Mutex
 	queue    []OTLPSpan
@@ -68,13 +70,14 @@ type TracesClient struct {
 // it disabled.
 func NewTracesClient(options TracesClientOptions) *TracesClient {
 	client := &TracesClient{
-		environment:    options.Environment,
-		serviceName:    options.ServiceName,
-		serviceVersion: options.ServiceVersion,
-		spanAttributes: sortedMetricTags(options.SpanAttributes),
-		queueSize:      options.QueueSize,
-		now:            options.Now,
-		newID:          options.NewID,
+		environment:              options.Environment,
+		serviceName:              options.ServiceName,
+		serviceVersion:           options.ServiceVersion,
+		customResourceAttributes: customOtelResourceAttributes(options.ResourceAttributes),
+		spanAttributes:           sortedMetricTags(options.SpanAttributes),
+		queueSize:                options.QueueSize,
+		now:                      options.Now,
+		newID:                    options.NewID,
 	}
 	// Rust builds the tracer with the service name as its instrumentation scope
 	// (provider.rs: `provider.tracer(settings.service_name)`), so every exported
@@ -267,7 +270,7 @@ func (c *TracesClient) resourceAttributes() []MetricTagValue {
 	if environment := c.environment; environment != "" {
 		attributes = append(attributes, MetricTagValue{Key: "env", Value: environment})
 	}
-	return attributes
+	return append(attributes, c.customResourceAttributes...)
 }
 
 // Tracer starts spans for one client.

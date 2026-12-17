@@ -619,7 +619,11 @@ type EnvironmentManager struct {
 	defaultShell EnvironmentShellInfo
 	defaultCWD   *string
 	records      map[string]EnvironmentRecord
-	httpClient   *http.Client
+	// capturedInstances retains executor records captured by turn selections.
+	// A later registration may replace an environment with the same ID, while
+	// inherited child threads continue using the original executor instance.
+	capturedInstances map[string]EnvironmentRecord
+	httpClient        *http.Client
 	// providerDefault is the default environment selected by the configured
 	// provider (environments.toml `default`), applied to turns that select no
 	// environment (Rust EnvironmentManager::default_environment).
@@ -661,6 +665,7 @@ func NewEnvironmentManagerWithHTTPClient(defaultShell EnvironmentShellInfo, defa
 		defaultShell:        defaultShell,
 		defaultCWD:          pathURI(defaultCWD),
 		records:             map[string]EnvironmentRecord{},
+		capturedInstances:   map[string]EnvironmentRecord{},
 		httpClient:          httpClient,
 		connectionObservers: map[string]*connectionAttemptObserver{},
 		infoCache:           map[string]*EnvironmentInfoResponse{},
@@ -1500,6 +1505,57 @@ func (m *EnvironmentManager) List() []EnvironmentRecord {
 		out[j+1] = current
 	}
 	return out
+}
+
+// CaptureExecutor records the current executor instance selected by a turn.
+// The returned instance ID is internal selection metadata and lets descendants
+// keep using this executor even if the registry later replaces the same ID.
+func (m *EnvironmentManager) CaptureExecutor(environmentID string) (*EnvironmentRecord, string, bool) {
+	if m == nil {
+		return nil, "", false
+	}
+	environmentID = strings.TrimSpace(environmentID)
+	if environmentID == "" {
+		return nil, "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, ok := m.records[environmentID]
+	if !ok {
+		return nil, "", false
+	}
+	if strings.TrimSpace(record.InstanceID) == "" {
+		record.InstanceID = uuid.NewString()
+		m.records[environmentID] = record
+	}
+	instanceID := strings.TrimSpace(record.InstanceID)
+	if m.capturedInstances == nil {
+		m.capturedInstances = map[string]EnvironmentRecord{}
+	}
+	m.capturedInstances[instanceID] = cloneEnvironmentRecord(record)
+	cloned := cloneEnvironmentRecord(record)
+	return &cloned, instanceID, true
+}
+
+// RecordInstance returns a captured executor instance. An empty instance ID
+// falls back to the current registration for older selections.
+func (m *EnvironmentManager) RecordInstance(environmentID, instanceID string) (*EnvironmentRecord, bool) {
+	if m == nil {
+		return nil, false
+	}
+	environmentID = strings.TrimSpace(environmentID)
+	instanceID = strings.TrimSpace(instanceID)
+	if instanceID == "" {
+		return m.Record(environmentID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	record, ok := m.capturedInstances[instanceID]
+	if !ok || strings.TrimSpace(record.EnvironmentID) != environmentID {
+		return nil, false
+	}
+	cloned := cloneEnvironmentRecord(record)
+	return &cloned, true
 }
 
 func (m *EnvironmentManager) Record(environmentID string) (*EnvironmentRecord, bool) {

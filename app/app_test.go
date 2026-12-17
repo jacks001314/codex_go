@@ -4752,8 +4752,8 @@ func TestInteractiveRemoteTurnInterruptSendsTurnInterrupt(t *testing.T) {
 		t.Fatal("remote turn did not start")
 	}
 	waitForRemoteTUIInterruptActive(t, interrupts, "thread-interrupt", "turn-interrupt")
-	if interrupted, ok := interrupts.interruptCommand()().(codextea.TurnInterruptedMsg); !ok || interrupted.Err != nil {
-		t.Fatalf("interrupt command = %#v ok=%v", interrupted, ok)
+	if msg := interrupts.interruptCommand()(); msg != nil {
+		t.Fatalf("interrupt acknowledgement emitted a terminal message: %#v", msg)
 	}
 	interrupt := remoteTUITestReadCapturedRequest(t, interruptRequests)
 	if interrupt.Method != string(appserver.MethodTurnInterrupt) {
@@ -4773,7 +4773,7 @@ func TestInteractiveRemoteTurnInterruptSendsTurnInterrupt(t *testing.T) {
 	}
 	sawInterrupted := false
 	for message := range messages {
-		if _, ok := message.(codextea.TurnInterruptedMsg); ok {
+		if interrupted, ok := message.(codextea.TurnInterruptedMsg); ok && interrupted.ThreadID == "thread-interrupt" && interrupted.TurnID == "turn-interrupt" {
 			sawInterrupted = true
 		}
 	}

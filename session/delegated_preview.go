@@ -1,6 +1,10 @@
 package session
 
-import "strings"
+import (
+	"strings"
+
+	"codex_go/promptdelivery"
+)
 
 // Display-only previews for recognized delegated inputs; model content is never
 // rewritten.
@@ -16,22 +20,7 @@ import "strings"
 // any other non-blank body is returned unchanged (escapes are intentionally left
 // alone); a blank body yields no preview.
 func DelegatedOutputPreview(namespace, name, text string) (string, bool) {
-	if namespace != "codex_app" && namespace != "codex_tui" {
-		return "", false
-	}
-	if name != "create_thread" && name != "send_message_to_thread" {
-		return "", false
-	}
-	// The Rust implementation unwraps only when the exact wrapper shape matches
-	// and otherwise falls back to the raw text via `unwrap_or(text)`.
-	preview := text
-	if input, ok := unwrapCodexDelegation(text); ok {
-		preview = decodeCodexDelegationEntities(input)
-	}
-	if strings.TrimSpace(preview) == "" {
-		return "", false
-	}
-	return preview, true
+	return promptdelivery.Preview("", namespace, name, text)
 }
 
 const (
@@ -91,7 +80,14 @@ func DelegatedItemPreview(item *Item) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return DelegatedOutputPreview(namespace, name, text)
+	kind := stringValue(item.Data, "kind")
+	return promptdelivery.Preview(kind, namespace, name, text)
+}
+
+// DeliveredItemPreview is the generalized Rust delivered_prompt_preview entry
+// point used for scheduled as well as delegated turns.
+func DeliveredItemPreview(item *Item) (string, bool) {
+	return DelegatedItemPreview(item)
 }
 
 // delegatedItemOutputText is the Go counterpart of

@@ -63,12 +63,13 @@ var StatsigDisabledMetrics = []string{
 // MetricsClientOptions configures the metrics client. An empty Endpoint (or a
 // nil exporter) leaves the client disabled.
 type MetricsClientOptions struct {
-	Environment    string
-	ServiceName    string
-	ServiceVersion string
-	Endpoint       string
-	Headers        map[string]string
-	HTTPClient     HTTPDoer
+	Environment        string
+	ResourceAttributes map[string]string
+	ServiceName        string
+	ServiceVersion     string
+	Endpoint           string
+	Headers            map[string]string
+	HTTPClient         HTTPDoer
 	// TLS configures the OTLP HTTP transport when no HTTPClient is supplied.
 	TLS *OTLPHTTPTLSConfig
 	// Protocol selects the OTLP HTTP payload encoding (json by default, or
@@ -109,12 +110,13 @@ type MetricsClient struct {
 	exporter MetricsExporter
 	scope    OTLPScope
 
-	hostName       string
-	environment    string
-	serviceVersion string
-	serviceName    string
-	defaultTags    map[string]string
-	disabled       map[string]bool
+	hostName                 string
+	environment              string
+	serviceVersion           string
+	customResourceAttributes []MetricTagValue
+	serviceName              string
+	defaultTags              map[string]string
+	disabled                 map[string]bool
 	// requiresAnalyticsConsent mirrors Rust's MetricsClientInner field: the
 	// consent check applies to the active exporter even after a provider
 	// replacement.
@@ -172,6 +174,9 @@ func NewMetricsClient(options MetricsClientOptions) *MetricsClient {
 		requiresAnalyticsConsent: options.RequiresAnalyticsConsent,
 		scope:                    OTLPScope{Name: MetricsMeterName},
 		now:                      options.Now,
+	}
+	if !options.Statsig && !options.RequiresAnalyticsConsent {
+		client.customResourceAttributes = customOtelResourceAttributes(options.ResourceAttributes)
 	}
 	if client.now == nil {
 		client.now = time.Now
@@ -643,7 +648,7 @@ func (c *MetricsClient) resourceAttributes() []MetricTagValue {
 	if environment := c.environment; environment != "" {
 		attributes = append(attributes, MetricTagValue{Key: "env", Value: environment})
 	}
-	return attributes
+	return append(attributes, c.customResourceAttributes...)
 }
 
 func metricTagSetID(tags []MetricTagValue) string {

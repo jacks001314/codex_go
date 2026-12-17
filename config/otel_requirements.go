@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"runtime"
 	"strings"
@@ -30,6 +31,7 @@ type OtelRequirements struct {
 	TraceExporter                  *OtelExporter                `json:"trace_exporter"`
 	MetricsExporter                *OtelExporter                `json:"metrics_exporter"`
 	SpanAttributes                 map[string]string            `json:"span_attributes"`
+	ResourceAttributes             map[string]string            `json:"resource_attributes"`
 	Tracestate                     map[string]map[string]string `json:"tracestate"`
 
 	// managedHelperTargets is computed during composition: a policy cannot
@@ -200,7 +202,7 @@ func otelMetadataPresent(value *OtelRequirements) bool {
 	if value == nil {
 		return false
 	}
-	if len(value.SpanAttributes) > 0 {
+	if len(value.SpanAttributes) > 0 || len(value.ResourceAttributes) > 0 {
 		return true
 	}
 	for _, fields := range value.Tracestate {
@@ -293,21 +295,31 @@ func otelRequirementsFromMap(values map[string]any) (*OtelRequirements, error) {
 		}
 		*field.dst = &parsed
 	}
-	if raw, ok := anyKey(values, "span_attributes", "spanAttributes"); ok && raw != nil {
+	for _, field := range []struct {
+		key, camel  string
+		destination *map[string]string
+	}{
+		{"span_attributes", "spanAttributes", &out.SpanAttributes},
+		{"resource_attributes", "resourceAttributes", &out.ResourceAttributes},
+	} {
+		raw, ok := anyKey(values, field.key, field.camel)
+		if !ok || raw == nil {
+			continue
+		}
 		nested, valid := raw.(map[string]any)
 		if !valid {
-			return nil, fmt.Errorf("otel.span_attributes must be a table")
+			return nil, fmt.Errorf("otel.%s must be a table", field.key)
 		}
 		attributes := map[string]string{}
 		for key, raw := range nested {
 			value, ok := raw.(string)
 			if !ok {
-				return nil, fmt.Errorf("otel.span_attributes.%s must be a string", key)
+				return nil, fmt.Errorf("otel.%s.%s must be a string", field.key, key)
 			}
 			attributes[key] = value
 		}
 		if len(attributes) > 0 {
-			out.SpanAttributes = attributes
+			*field.destination = attributes
 		}
 	}
 	if raw, ok := anyKey(values, "tracestate"); ok && raw != nil {
@@ -362,6 +374,7 @@ func rejectUnknownOtelRequirementKeys(values map[string]any) error {
 			"environment",
 			"exporter", "trace_exporter", "metrics_exporter",
 			"span_attributes", "spanAttributes",
+			"resource_attributes", "resourceAttributes",
 			"tracestate":
 		default:
 			return fmt.Errorf("otel: unknown field `%s`", key)
@@ -587,15 +600,18 @@ func applyManagedOtelOverrides(values map[string]any, requirements *ConfigRequir
 	if req.MetricsExporter != nil {
 		otel["metrics_exporter"] = req.MetricsExporter.ToConfigValue()
 	}
-	if len(req.SpanAttributes) > 0 {
-		attributes, _ := otel["span_attributes"].(map[string]any)
+	for key, managed := range map[string]map[string]string{"span_attributes": req.SpanAttributes, "resource_attributes": req.ResourceAttributes} {
+		if len(managed) == 0 {
+			continue
+		}
+		attributes, _ := otel[key].(map[string]any)
 		if attributes == nil {
 			attributes = map[string]any{}
 		}
-		for key, value := range req.SpanAttributes {
+		for key, value := range managed {
 			attributes[key] = value
 		}
-		otel["span_attributes"] = attributes
+		otel[key] = attributes
 	}
 	if len(req.Tracestate) > 0 {
 		tracestate, _ := otel["tracestate"].(map[string]any)
@@ -679,10 +695,12 @@ func otelRequirementsConflict(values map[string]any, requirements *OtelRequireme
 			conflict = true
 		}
 	}
-	for key, value := range requirements.SpanAttributes {
-		attributes, _ := otel["span_attributes"].(map[string]any)
-		if configured, ok := attributes[key]; ok && configured != value {
-			conflict = true
+	for field, managed := range map[string]map[string]string{"span_attributes": requirements.SpanAttributes, "resource_attributes": requirements.ResourceAttributes} {
+		attributes, _ := otel[field].(map[string]any)
+		for key, value := range managed {
+			if configured, ok := attributes[key]; ok && configured != value {
+				conflict = true
+			}
 		}
 	}
 	for member, fields := range requirements.Tracestate {
@@ -735,6 +753,11 @@ func otelRequirementForConfigPath(requirements *OtelRequirements, segments []str
 		}
 		if _, ok := requirements.SpanAttributes[segments[2]]; ok {
 			return "otel.span_attributes"
+		}
+	}
+	for key := range requirements.ResourceAttributes {
+		if configPathOverlaps(segments, []string{"otel", "resource_attributes", key}) {
+			return "otel.resource_attributes"
 		}
 	}
 	if len(segments) >= 2 && segments[1] == "tracestate" {
@@ -812,12 +835,8 @@ func cloneOtelRequirements(value *OtelRequirements) *OtelRequirements {
 	out.Exporter = cloneOtelExporter(value.Exporter)
 	out.TraceExporter = cloneOtelExporter(value.TraceExporter)
 	out.MetricsExporter = cloneOtelExporter(value.MetricsExporter)
-	if len(value.SpanAttributes) > 0 {
-		out.SpanAttributes = map[string]string{}
-		for key, attribute := range value.SpanAttributes {
-			out.SpanAttributes[key] = attribute
-		}
-	}
+	out.SpanAttributes = maps.Clone(value.SpanAttributes)
+	out.ResourceAttributes = maps.Clone(value.ResourceAttributes)
 	if len(value.Tracestate) > 0 {
 		out.Tracestate = map[string]map[string]string{}
 		for member, fields := range value.Tracestate {
@@ -906,6 +925,12 @@ func mergeOtelRequirements(lower, higher *OtelRequirements) *OtelRequirements {
 			out.SpanAttributes[key] = value
 		}
 	}
+	if len(higher.ResourceAttributes) > 0 {
+		if out.ResourceAttributes == nil {
+			out.ResourceAttributes = map[string]string{}
+		}
+		maps.Copy(out.ResourceAttributes, higher.ResourceAttributes)
+	}
 	for member, fields := range higher.Tracestate {
 		if len(fields) == 0 {
 			continue
@@ -941,6 +966,7 @@ type wireOtelRequirements struct {
 	TraceExporter                  *OtelExporter                `json:"trace_exporter"`
 	MetricsExporter                *OtelExporter                `json:"metrics_exporter"`
 	SpanAttributes                 map[string]string            `json:"span_attributes"`
+	ResourceAttributes             map[string]string            `json:"resource_attributes"`
 	Tracestate                     map[string]map[string]string `json:"tracestate"`
 }
 
@@ -963,6 +989,7 @@ func otelRequirementsForWire(value *OtelRequirements) *wireOtelRequirements {
 		TraceExporter:                  redacted.TraceExporter,
 		MetricsExporter:                redacted.MetricsExporter,
 		SpanAttributes:                 cloneStringMap(redacted.SpanAttributes),
+		ResourceAttributes:             cloneStringMap(redacted.ResourceAttributes),
 		Tracestate:                     cloneTracestate(redacted.Tracestate),
 	}
 	if redacted.ToolResult != nil {

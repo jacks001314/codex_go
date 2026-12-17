@@ -57,7 +57,7 @@ func (r *RuntimeRouter) discoverExecutorHTTPMCPServers(ctx context.Context, thre
 			(state.Kind == EnvironmentConfigPending || state.Kind == EnvironmentConfigFailed) {
 			continue
 		}
-		record, ok := r.services.Environment.Record(environmentID)
+		record, ok := r.environmentRecordForSelection(selection)
 		if !ok || record == nil {
 			continue
 		}
@@ -310,7 +310,7 @@ func (s *runtimeCapabilityDiscoveryV2Cache) applyExecutorMCPServers(router *Runt
 		if router == nil || router.services.Environment == nil {
 			continue
 		}
-		record, ok := router.services.Environment.Record(environmentID)
+		record, ok := router.environmentRecordForSelection(selection)
 		if !ok || record == nil {
 			continue
 		}

@@ -96,7 +96,8 @@ type activeRuntimeTurn struct {
 	// StepCapabilities is the capability snapshot used by the current sampling
 	// step. Mid-turn environment updates replace it only when the next step is
 	// captured, so an in-flight step's model context and skills tools agree.
-	StepCapabilities *runtimeStepCapabilitySnapshot
+	StepCapabilities       *runtimeStepCapabilitySnapshot
+	GuardianModelSelection *guardianModelSelection
 	// Runtime is this turn's assembled runtime. A mid-turn dynamic-tool
 	// replacement publishes the new catalog here so the next sampling step uses
 	// it while calls from the previous step keep their executors (Rust #57553).
@@ -644,7 +645,7 @@ func activeTurnDiffKey(threadID string, turnID string) string {
 
 func (r *RuntimeRouter) responsesStreamHandler(threadID string, turnID string, params *turn.TurnStartParams) model.ResponsesStreamHandler {
 	if turnStartReviewRuntime(params) {
-		return func(event *model.ResponsesStreamEvent) {}
+		return nil
 	}
 	state := newResponsesStreamNotificationState(turnStartPlanMode(params), turnID)
 	state.planIdentities = r.planIdentitiesForTurn(threadID, turnID)
@@ -1969,6 +1970,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// context window and compacts before the next user turn.
 	// Do this before persisting/sending the new prompt so the prompt is retained
 	// and the sampling request sees the compacted history.
+	compactedPreviousModel := false
 	if record, recErr := r.threadRecord(session.ThreadID(threadID), true, false); recErr == nil && record != nil {
 		ran, previousErr := r.runPreviousModelInlineCompact(ctx, threadID, turnID, connectionID, params, runConfig, record)
 		if previousErr != nil {
@@ -1980,6 +1982,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			return
 		}
 		if ran {
+			compactedPreviousModel = true
 			// appTurnConfig contains the session history; reload it after
 			// compaction.
 			if runConfig, err = r.appTurnConfig(ctx, threadID, turnID, connectionID, params, startedAtMS, runtime); err != nil {
@@ -1994,10 +1997,19 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// Rust core/src/session/turn.rs (#65473): the inline pre-sampling compaction
 	// honors the thread's automatic-compaction policy.
 	allowsAutoCompaction := r.allowsAutoCompactionForThread(threadID)
-	if preTurnRecord, preTurnErr := r.threadRecord(session.ThreadID(threadID), true, false); preTurnErr == nil && preTurnRecord != nil {
-		r.maybeStartBackgroundCompaction(ctx, threadID, turnID, params, runConfig, compactItemsFromSessionItems(preTurnRecord.Items), compact.PhasePreTurn, &preTurnStatus)
+	pendingTokens := 0
+	if preTurnRecord, preTurnErr := r.threadRecord(session.ThreadID(threadID), true, true); preTurnErr == nil && preTurnRecord != nil {
+		history := compactItemsFromSessionItems(preTurnRecord.Items)
+		r.maybeStartBackgroundCompaction(ctx, threadID, turnID, params, runConfig, history, compact.PhasePreTurn, &preTurnStatus)
+		if allowsAutoCompaction && !runConfig.TokenBudgetFeatureEnabled && pendingInputCanTriggerCompaction(preTurnRecord, history) {
+			estimate := pendingUserTextTokens(params)
+			windowLimit := r.compactPolicyForTurn(runConfig.Model, params, preTurnRecord.Metadata.Extra).WindowTokens
+			if pendingInputReachesCompactionLimit(preTurnStatus, windowLimit, estimate, compactedPreviousModel) && !r.hasSynchronousUserPromptHook(params) {
+				pendingTokens = estimate
+			}
+		}
 	}
-	if allowsAutoCompaction && preTurnStatus.ShouldCompact {
+	if allowsAutoCompaction && (preTurnStatus.ShouldCompact || pendingTokens > 0) {
 		_, compactErr := r.compactThread(ctx, &runtimeCompactRequest{
 			ThreadID: threadID, TurnID: turnID, ConnectionID: connectionID,
 			Trigger: compact.TriggerAuto, Reason: compact.ReasonContextWindowExceeded,
@@ -2008,6 +2020,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			ReplacementCyberAccessProgram: appCyberAccessProgramForTurnPointer(params, runConfig.ProviderID),
 			BaseInstructions:              appStringPointer(runConfig.Instructions),
 			WindowModel:                   runConfig.Model,
+			PendingUserTextTokens:         pendingTokens,
 		})
 		if compactErr != nil {
 			r.persistCompactionFailure(threadID, compactErr)
@@ -2204,6 +2217,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		OnModelRequest:               r.modelRequestHookCallback(threadID, firstNonEmpty(runConfig.SessionID, threadID), firstNonEmpty(params.CWD, r.services.DefaultCWD)),
 		RefreshClientMetadata:        r.turnWorkspaceRefresh(threadID, turnID),
 		StepSettingsContext:          r.hostTurnStepSettingsProvider(threadID, turnID),
+		SamplingStepContext:          r.runtimeSamplingStepContext(threadID, turnID),
+		ProjectModelItem:             projectAgentItemFileEnvironment,
 		StepInputItems:               r.turnStepInputItemsProvider(threadID, turnID, runConfig),
 		AttestationProvider:          runConfig.AttestationProvider,
 		OutputSchema:                 params.OutputSchema,
@@ -2979,6 +2994,8 @@ func (r *RuntimeRouter) runReviewRuntime(ctx context.Context, params *turn.TurnS
 		RefreshClientMetadata:        r.turnWorkspaceRefresh(threadID, turnID),
 		PostToolInputItems:           runConfig.PostToolInputItems,
 		DisableHostedImageGeneration: true,
+		SamplingStepContext:          r.runtimeSamplingStepContext(threadID, turnID),
+		ProjectModelItem:             projectAgentItemFileEnvironment,
 		OnToolStarted:                r.runtimeToolStartedNotifier(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled),
 		OnToolCompleted:              r.runtimeToolCompletedNotifier(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled),
 		EmitCodeModeNestedLifecycle:  true,
@@ -3116,6 +3133,13 @@ func reviewRuntimeSessionItems(turnID string, output *review.OutputEvent, result
 		profile = result.TimingProfile
 	}
 	metadata := appResponseMetadata(turnID, response, &usage, profile)
+	// Match the formatted review text to the review agent's raw final reply
+	// before inheriting its location. An earlier comment must not supply the
+	// environment for the final review item.
+	if environment := messageFileEnvironmentFromAgentLoopResult(result); environment != nil &&
+		assistantMessage == reviewFinalAgentMessage(result) {
+		metadata["fileEnvironment"] = *environment
+	}
 	exitedReviewText := review.FallbackMessage
 	if output != nil {
 		exitedReviewText = review.RenderOutputText(output)
@@ -3420,7 +3444,7 @@ func (r *RuntimeRouter) runtimeToolStartedNotifierForConnection(threadID string,
 		if r == nil || invocation == nil {
 			return
 		}
-		r.recordGuardianToolStart(threadID, invocation)
+		r.recordGuardianToolStart(ctx, threadID, turnID, invocation)
 		if r.networkApproval != nil {
 			r.networkApproval.registerActiveCallWithContext(ctx, threadID, turnID, invocation)
 		}
@@ -3554,7 +3578,7 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 		// The same call emits the diagnostic log record and the trace-safe span
 		// event; the wrapper's context carries the span the turn runs inside.
 		r.emitToolResultRecords(ctx, threadID, execution)
-		r.recordNodeReplReviewEvidence(threadID, turnID, execution)
+		r.recordNodeReplReviewEvidenceForStep(ctx, threadID, turnID, execution)
 		r.accountGoalToolProgressForCompletion(threadID, turnID, execution)
 		if item, ok := collaborationCompletedThreadItem(execution, threadID, turnID); ok {
 			completedAt := execution.FinishedAt
@@ -8464,6 +8488,8 @@ type runtimeCompactRequest struct {
 	// model (Rust's V2 auto-compaction path has no local fallback, #46324).
 	RemoteOnly                bool
 	ActiveContextTokensBefore int64
+	PendingUserTextTokens     int
+	skipBackground            bool
 	// History overrides the persisted thread history for mid-turn
 	// compaction, which must include the items accumulated by the current
 	// turn before they are persisted.
@@ -8587,7 +8613,7 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	// Rust `async_compaction::take_ready` / `wait_for_pending` consult
 	// `enabled(sess, turn_context)`, so a thread that disables automatic
 	// compaction (#65473) never installs a speculative result.
-	if r.threads != nil && threadAllowsAutoCompaction(record) {
+	if !params.skipBackground && r.threads != nil && threadAllowsAutoCompaction(record) {
 		if state := r.threads.existingAsyncCompactionState(request.ThreadID); state != nil {
 			modelSlug := firstNonEmpty(strings.TrimSpace(params.Model), strings.TrimSpace(record.Metadata.Model))
 			compactionHash := r.modelCompHash(modelSlug)
@@ -8836,6 +8862,16 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	// the next sampling request re-establishes the selected effort without a
 	// redundant configuration update.
 	r.markReasoningEffortPinCompacted(request.ThreadID)
+	if backgroundCompacted != nil && params.PendingUserTextTokens > 0 {
+		status := r.compactTokenStatusForTurn(request.ThreadID, params.WindowModel, params.ReplacementParams)
+		windowLimit := r.compactPolicyForTurn(params.WindowModel, params.ReplacementParams, record.Metadata.Extra).WindowTokens
+		if status.ShouldCompact || pendingInputReachesCompactionLimit(status, windowLimit, params.PendingUserTextTokens, true) {
+			followup := *params
+			followup.skipBackground = true
+			followup.ActiveContextTokensBefore = int64(status.ActiveContextTokens)
+			return r.compactThreadWithHistory(ctx, &followup, nil)
+		}
+	}
 	return &ContextCompactedNotification{
 		ThreadID:    request.ThreadID,
 		TurnID:      request.TurnID,
@@ -11059,10 +11095,21 @@ func turnApprovalsReviewerForTurn(cfg *config.Config, params *turn.TurnStartPara
 	return reviewer
 }
 
-// turnDefaultApprovalsReviewer mirrors Rust #66480: an unset reviewer routes
-// approvals to the user by default. Auto review only applies when the caller or
-// config selects it explicitly, or when managed requirements require it.
+// turnDefaultApprovalsReviewer mirrors Rust #68884 for first-party
+// workspace-write sessions whose approval policy can use Guardian.
 func turnDefaultApprovalsReviewer(cfg *config.Config, params *turn.TurnStartParams) string {
+	if cfg == nil || !features.Enabled(cfg.FeatureSettings(), "guardian_approval") ||
+		!approvalPolicyRoutesToGuardian(turnApprovalPolicyForTurn(cfg, params)) {
+		return string(config.ApprovalsReviewerUser)
+	}
+	providerID := firstNonEmpty(providerFromTurnStart(params), stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
+	if providerID != model.OpenAIProviderID {
+		return string(config.ApprovalsReviewerUser)
+	}
+	provider, err := model.ProviderForConfigID(cfg.Values, providerID, stringConfigValue(cfg, "openai_base_url"))
+	if err == nil && (provider.BaseURL == "" || runtimeauth.IsOpenAIAPIURL(provider.BaseURL)) && turnPermissionsAreWorkspaceWrite(cfg, params) {
+		return string(config.ApprovalsReviewerAutoReview)
+	}
 	return string(config.ApprovalsReviewerUser)
 }
 
@@ -11075,7 +11122,18 @@ func turnPermissionsAreWorkspaceWrite(cfg *config.Config, params *turn.TurnStart
 	if params != nil {
 		cwd = strings.TrimSpace(params.CWD)
 	}
-	resolution, err := turnSandboxPermissionProfile(cfg, cwd, params)
+	var roots []string
+	if params != nil {
+		roots = params.RuntimeWorkspaceRoots
+		if params.Environments != nil {
+			roots = []string{}
+			if len(params.Environments) == 1 {
+				selection := params.Environments[0]
+				roots = append(roots, stringSliceFromAny(firstNonNil(selection["workspaceRoots"], selection["workspace_roots"]))...)
+			}
+		}
+	}
+	resolution, err := threadDefaultSandboxPermissionProfileWithRoots(cfg, cwd, params, roots)
 	if err != nil || resolution == nil {
 		return false
 	}
@@ -11128,7 +11186,23 @@ func requirementApprovalsReviewerDefault(cfg *config.Config) (string, bool) {
 // session may still prefer auto_review when the allow-list accepts it.
 func approvalsReviewerIsRequirementDefault(cfg *config.Config, value string) bool {
 	fallback, ok := requirementApprovalsReviewerDefault(cfg)
-	return ok && strings.EqualFold(strings.TrimSpace(value), fallback)
+	if !ok || !strings.EqualFold(strings.TrimSpace(value), fallback) {
+		return false
+	}
+	layers := cfg.ConfigLayers()
+	if len(layers) == 0 {
+		return false
+	}
+	for _, layer := range layers {
+		if layer.DisabledReason != nil {
+			continue
+		}
+		values, _ := layer.Config.(map[string]any)
+		if firstNonEmpty(stringFromAny(values["approvals_reviewer"]), stringFromAny(values["approvalsReviewer"])) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func approvalsReviewerInList(allowed []config.ApprovalsReviewer, reviewer string) bool {
@@ -11293,6 +11367,10 @@ func (r *RuntimeRouter) emitCodexTurnAnalyticsEvent(ctx context.Context, connect
 	if !ok {
 		return
 	}
+	var granular *telemetry.GranularApprovalConfig
+	if runConfig.ApprovalPolicy == string(sandbox.ApprovalGranular) {
+		granular = (*telemetry.GranularApprovalConfig)(granularApprovalConfigForTurn(runConfig.Config, params))
+	}
 	event := telemetry.NewCodexTurnEvent(telemetry.CodexTurnEventInput{
 		ThreadID:                             params.ThreadID,
 		SessionID:                            firstNonEmpty(runConfig.SessionID, params.ThreadID),
@@ -11316,6 +11394,7 @@ func (r *RuntimeRouter) emitCodexTurnAnalyticsEvent(ctx context.Context, connect
 		ReasoningSummary:                     stringPtrIfNotEmpty(analyticsOptionalModeString(runConfig.ReasoningSummary)),
 		ServiceTier:                          runConfig.ServiceTier,
 		ApprovalPolicy:                       firstNonEmpty(runConfig.ApprovalPolicy, string(sandbox.ApprovalOnRequest)),
+		GranularApprovalConfig:               granular,
 		ApprovalsReviewer:                    firstNonEmpty(runConfig.ApprovalsReviewer, "user"),
 		GuardianV2Enabled:                    runConfig.GuardianV2Enabled,
 		MultiAgentVersion:                    runConfig.MultiAgentVersion,

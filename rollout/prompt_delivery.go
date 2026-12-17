@@ -1,6 +1,10 @@
 package rollout
 
-import "strings"
+import (
+	"strings"
+
+	"codex_go/promptdelivery"
+)
 
 // IsDeliveredPrompt reports whether a standalone function-call output carries a
 // delegated, scheduled, or automation prompt (Rust #67995
@@ -37,4 +41,25 @@ func IsDeliveredPrompt(namespace, name, output string) bool {
 			strings.HasSuffix(trimmed, "</heartbeat>")
 	}
 	return false
+}
+
+
+// DeliveredPromptPreview returns the displayable task body for scheduled and
+// delegated outputs. Scheduling metadata is never exposed as preview text.
+func DeliveredPromptPreview(kind, namespace, name, output string) (string, bool) {
+	return promptdelivery.Preview(kind, namespace, name, output)
+}
+
+// IsDeliveredPromptWithKind applies the output kind before falling back to the
+// legacy namespace/name classification used by older senders.
+func IsDeliveredPromptWithKind(kind, namespace, name, output string) bool {
+	if strings.TrimSpace(kind) != "" {
+		switch strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(kind), "_", ""), "-", "")) {
+		case "automation", "delegation":
+			return true
+		case "toolresult":
+			return false
+		}
+	}
+	return IsDeliveredPrompt(namespace, name, output)
 }

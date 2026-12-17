@@ -1094,19 +1094,22 @@ type MisalignmentSteer struct {
 }
 
 type ThreadItem struct {
-	ID        string              `json:"id"`
-	Type      string              `json:"type"`
-	Role      string              `json:"role,omitempty"`
-	Text      string              `json:"text,omitempty"`
-	Name      string              `json:"name,omitempty"`
-	Namespace string              `json:"namespace,omitempty"`
-	CallID    string              `json:"callId,omitempty"`
-	Status    string              `json:"status,omitempty"`
-	TurnID    string              `json:"turnId,omitempty"`
-	CreatedAt int64               `json:"createdAt"`
-	Delivery  string              `json:"delivery,omitempty"`
-	Content   []ThreadItemContent `json:"content,omitempty"`
-	Data      map[string]any      `json:"data,omitempty"`
+	ID        string `json:"id"`
+	Type      string `json:"type"`
+	Role      string `json:"role,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
+	CallID    string `json:"callId,omitempty"`
+	Status    string `json:"status,omitempty"`
+	TurnID    string `json:"turnId,omitempty"`
+	CreatedAt int64  `json:"createdAt"`
+	Delivery  string `json:"delivery,omitempty"`
+	// FileEnvironment is present on an agent message written in a remote
+	// environment and omitted for local or older history.
+	FileEnvironment *protocol.MessageFileEnvironment `json:"fileEnvironment,omitempty"`
+	Content         []ThreadItemContent              `json:"content,omitempty"`
+	Data            map[string]any                   `json:"data,omitempty"`
 	// Output carries the text body of a standalone functionCallOutput item (Rust
 	// #41002 FunctionCallOutput.output). It stays raw because the wire form may
 	// also be a content list.
@@ -1145,47 +1148,49 @@ func (i *ThreadItem) UnmarshalJSON(data []byte) error {
 		return errors.New("cannot unmarshal thread item into nil pointer")
 	}
 	var wire struct {
-		ID            string          `json:"id"`
-		Type          string          `json:"type"`
-		Role          string          `json:"role,omitempty"`
-		Text          string          `json:"text,omitempty"`
-		Name          string          `json:"name,omitempty"`
-		Namespace     string          `json:"namespace,omitempty"`
-		CallID        string          `json:"callId,omitempty"`
-		Status        string          `json:"status,omitempty"`
-		TurnID        string          `json:"turnId,omitempty"`
-		CreatedAt     int64           `json:"createdAt"`
-		Delivery      string          `json:"delivery,omitempty"`
-		Content       json.RawMessage `json:"content,omitempty"`
-		Data          map[string]any  `json:"data,omitempty"`
-		Output        json.RawMessage `json:"output,omitempty"`
-		Raw           json.RawMessage `json:"raw,omitempty"`
-		ResponseID    string          `json:"responseId,omitempty"`
-		Moderation    json.RawMessage `json:"moderation,omitempty"`
-		StartedAtMS   *int64          `json:"startedAtMs"`
-		CompletedAtMS *int64          `json:"completedAtMs"`
+		ID              string                           `json:"id"`
+		Type            string                           `json:"type"`
+		Role            string                           `json:"role,omitempty"`
+		Text            string                           `json:"text,omitempty"`
+		Name            string                           `json:"name,omitempty"`
+		Namespace       string                           `json:"namespace,omitempty"`
+		CallID          string                           `json:"callId,omitempty"`
+		Status          string                           `json:"status,omitempty"`
+		TurnID          string                           `json:"turnId,omitempty"`
+		CreatedAt       int64                            `json:"createdAt"`
+		Delivery        string                           `json:"delivery,omitempty"`
+		FileEnvironment *protocol.MessageFileEnvironment `json:"fileEnvironment,omitempty"`
+		Content         json.RawMessage                  `json:"content,omitempty"`
+		Data            map[string]any                   `json:"data,omitempty"`
+		Output          json.RawMessage                  `json:"output,omitempty"`
+		Raw             json.RawMessage                  `json:"raw,omitempty"`
+		ResponseID      string                           `json:"responseId,omitempty"`
+		Moderation      json.RawMessage                  `json:"moderation,omitempty"`
+		StartedAtMS     *int64                           `json:"startedAtMs"`
+		CompletedAtMS   *int64                           `json:"completedAtMs"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
 	*i = ThreadItem{
-		ID:            wire.ID,
-		Type:          wire.Type,
-		Role:          wire.Role,
-		Text:          wire.Text,
-		Name:          wire.Name,
-		Namespace:     wire.Namespace,
-		CallID:        wire.CallID,
-		Status:        wire.Status,
-		TurnID:        wire.TurnID,
-		CreatedAt:     wire.CreatedAt,
-		Delivery:      wire.Delivery,
-		Data:          wire.Data,
-		Output:        append(json.RawMessage(nil), wire.Output...),
-		Raw:           append(json.RawMessage(nil), wire.Raw...),
-		ResponseID:    wire.ResponseID,
-		StartedAtMS:   cloneInt64(wire.StartedAtMS),
-		CompletedAtMS: cloneInt64(wire.CompletedAtMS),
+		ID:              wire.ID,
+		Type:            wire.Type,
+		Role:            wire.Role,
+		Text:            wire.Text,
+		Name:            wire.Name,
+		Namespace:       wire.Namespace,
+		CallID:          wire.CallID,
+		Status:          wire.Status,
+		TurnID:          wire.TurnID,
+		CreatedAt:       wire.CreatedAt,
+		Delivery:        wire.Delivery,
+		FileEnvironment: cloneThreadItemFileEnvironment(wire.FileEnvironment),
+		Data:            wire.Data,
+		Output:          append(json.RawMessage(nil), wire.Output...),
+		Raw:             append(json.RawMessage(nil), wire.Raw...),
+		ResponseID:      wire.ResponseID,
+		StartedAtMS:     cloneInt64(wire.StartedAtMS),
+		CompletedAtMS:   cloneInt64(wire.CompletedAtMS),
 	}
 	if len(wire.Moderation) > 0 && !bytes.Equal(bytes.TrimSpace(wire.Moderation), []byte("null")) {
 		var moderation any
@@ -1245,8 +1250,8 @@ func (i *ThreadItem) UnmarshalJSON(data []byte) error {
 func threadItemStructuralJSONField(key string) bool {
 	switch key {
 	case "id", "type", "role", "text", "name", "namespace", "callId", "status",
-		"turnId", "createdAt", "delivery", "content", "data", "raw", "responseId",
-		"moderation", "startedAtMs", "completedAtMs":
+		"turnId", "createdAt", "delivery", "fileEnvironment", "file_environment",
+		"content", "data", "raw", "responseId", "moderation", "startedAtMs", "completedAtMs":
 		return true
 	default:
 		return false
@@ -1340,25 +1345,27 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 		})
 	case "agentMessage":
 		return json.Marshal(struct {
-			Type           string `json:"type"`
-			ID             string `json:"id"`
-			Text           string `json:"text"`
-			Phase          any    `json:"phase"`
-			MemoryCitation any    `json:"memoryCitation"`
-			Delivery       any    `json:"delivery"`
-			Questions      any    `json:"questions"`
-			ResponseID     string `json:"responseId,omitempty"`
-			Moderation     any    `json:"moderation,omitempty"`
+			Type            string                           `json:"type"`
+			ID              string                           `json:"id"`
+			Text            string                           `json:"text"`
+			Phase           any                              `json:"phase"`
+			MemoryCitation  any                              `json:"memoryCitation"`
+			Delivery        any                              `json:"delivery"`
+			FileEnvironment *protocol.MessageFileEnvironment `json:"fileEnvironment"`
+			Questions       any                              `json:"questions"`
+			ResponseID      string                           `json:"responseId,omitempty"`
+			Moderation      any                              `json:"moderation,omitempty"`
 		}{
-			Type:           "agentMessage",
-			ID:             i.ID,
-			Text:           i.Text,
-			Phase:          threadItemAnyFromData(i.Data, "phase", "messagePhase"),
-			MemoryCitation: threadItemAnyFromData(i.Data, "memoryCitation", "memory_citation"),
-			Delivery:       agentMessageDelivery(i),
-			Questions:      threadItemAnyFromData(i.Data, "questions"),
-			ResponseID:     i.ResponseID,
-			Moderation:     i.moderation(),
+			Type:            "agentMessage",
+			ID:              i.ID,
+			Text:            i.Text,
+			Phase:           threadItemAnyFromData(i.Data, "phase", "messagePhase"),
+			MemoryCitation:  threadItemAnyFromData(i.Data, "memoryCitation", "memory_citation"),
+			Delivery:        agentMessageDelivery(i),
+			FileEnvironment: threadItemFileEnvironment(i),
+			Questions:       threadItemAnyFromData(i.Data, "questions"),
+			ResponseID:      i.ResponseID,
+			Moderation:      i.moderation(),
 		})
 	case "plan":
 		return json.Marshal(struct {
@@ -1432,12 +1439,14 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 			ID        string `json:"id"`
 			Name      string `json:"name"`
 			Namespace string `json:"namespace,omitempty"`
+			Kind      any    `json:"kind"`
 			Output    string `json:"output"`
 		}{
 			Type:      "functionCallOutput",
 			ID:        threadItemExternalID(i),
 			Name:      threadItemName(i),
 			Namespace: threadItemNamespace(i),
+			Kind:      threadItemAnyFromData(i.Data, "kind"),
 			Output:    threadItemOutputText(i),
 		})
 	case "mcpToolCall":
@@ -5274,7 +5283,12 @@ func threadItemIsDeliveredPrompt(item ThreadItem) bool {
 	default:
 		return false
 	}
-	return rollout.IsDeliveredPrompt(threadItemNamespace(&item), threadItemName(&item), threadItemOutputText(&item))
+	return rollout.IsDeliveredPromptWithKind(
+		threadItemStringFromData(item.Data, "kind"),
+		threadItemNamespace(&item),
+		threadItemName(&item),
+		threadItemOutputText(&item),
+	)
 }
 func threadItemMessagePhase(item ThreadItem) string {
 	value := threadItemAnyFromData(item.Data, "phase", "messagePhase")
@@ -5298,6 +5312,67 @@ func threadItemIsAgentMessage(item ThreadItem) bool {
 		return true
 	}
 	return normalizeThreadItemType(item.Type) == "agentMessage" || strings.TrimSpace(item.Type) == "assistant_message"
+}
+
+func cloneThreadItemFileEnvironment(environment *protocol.MessageFileEnvironment) *protocol.MessageFileEnvironment {
+	if environment == nil {
+		return nil
+	}
+	clone := *environment
+	clone.WorkspaceRoots = append([]string(nil), environment.WorkspaceRoots...)
+	if environment.CWD != nil {
+		cwd := *environment.CWD
+		clone.CWD = &cwd
+	}
+	return &clone
+}
+
+func threadItemFileEnvironment(item *ThreadItem) *protocol.MessageFileEnvironment {
+	if item == nil {
+		return nil
+	}
+	if item.FileEnvironment != nil {
+		return cloneThreadItemFileEnvironment(item.FileEnvironment)
+	}
+	return threadItemMessageFileEnvironment(item.Data)
+}
+
+func threadItemMessageFileEnvironment(data map[string]any) *protocol.MessageFileEnvironment {
+	if data == nil {
+		return nil
+	}
+	value := data["fileEnvironment"]
+	if value == nil {
+		value = data["file_environment"]
+	}
+	switch typed := value.(type) {
+	case *protocol.MessageFileEnvironment:
+		return cloneThreadItemFileEnvironment(typed)
+	case protocol.MessageFileEnvironment:
+		return cloneThreadItemFileEnvironment(&typed)
+	case map[string]any:
+		environmentID := strings.TrimSpace(firstNonEmpty(
+			threadItemStringFromAnyMap(typed, "environmentId"),
+			threadItemStringFromAnyMap(typed, "environment_id"),
+		))
+		if environmentID == "" {
+			return nil
+		}
+		roots := stringSliceFromAny(firstNonNil(typed["workspaceRoots"], typed["workspace_roots"]))
+		if roots == nil {
+			return nil
+		}
+		out := &protocol.MessageFileEnvironment{
+			EnvironmentID:  environmentID,
+			WorkspaceRoots: append([]string(nil), roots...),
+		}
+		if cwd := strings.TrimSpace(threadItemStringFromAnyMap(typed, "cwd")); cwd != "" {
+			out.CWD = &cwd
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func BuildThreadItem(item session.Item) ThreadItem {
@@ -5331,23 +5406,24 @@ func BuildThreadItem(item session.Item) ThreadItem {
 	}
 	startedAtMS, completedAtMS := threadItemLifecycleTimes(data)
 	return ThreadItem{
-		ID:            item.ID,
-		Type:          item.Type,
-		Role:          item.Role,
-		Text:          item.Text,
-		Delivery:      threadItemDelivery(item),
-		Name:          item.Name,
-		Namespace:     item.Namespace,
-		CallID:        item.CallID,
-		Status:        item.Status,
-		TurnID:        turnID,
-		CreatedAt:     unixOrZero(item.CreatedAt),
-		Content:       threadItemContentFromSession(item.Content),
-		Data:          data,
-		Raw:           append(json.RawMessage(nil), item.Raw...),
-		ResponseID:    item.ResponseID,
-		StartedAtMS:   startedAtMS,
-		CompletedAtMS: completedAtMS,
+		ID:              item.ID,
+		Type:            item.Type,
+		Role:            item.Role,
+		Text:            item.Text,
+		Delivery:        threadItemDelivery(item),
+		Name:            item.Name,
+		Namespace:       item.Namespace,
+		CallID:          item.CallID,
+		Status:          item.Status,
+		TurnID:          turnID,
+		CreatedAt:       unixOrZero(item.CreatedAt),
+		Content:         threadItemContentFromSession(item.Content),
+		Data:            data,
+		Raw:             append(json.RawMessage(nil), item.Raw...),
+		ResponseID:      item.ResponseID,
+		FileEnvironment: threadItemMessageFileEnvironment(data),
+		StartedAtMS:     startedAtMS,
+		CompletedAtMS:   completedAtMS,
 	}
 }
 

@@ -125,6 +125,15 @@ type CommandAction struct {
 	Query   string `json:"query,omitempty"`
 }
 
+// MessageFileEnvironment identifies the environment from which an agent
+// message was written. Paths use that computer's native syntax and grant no
+// access to its files.
+type MessageFileEnvironment struct {
+	EnvironmentID  string   `json:"environmentId"`
+	CWD            *string  `json:"cwd"`
+	WorkspaceRoots []string `json:"workspaceRoots"`
+}
+
 type ThreadItem struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
@@ -135,16 +144,19 @@ type ThreadItem struct {
 	Summary []string `json:"summary,omitempty"`
 	Content []string `json:"content,omitempty"`
 
-	Message  string         `json:"message,omitempty"`
-	Text     string         `json:"text,omitempty"`
-	Phase    string         `json:"phase,omitempty"`
-	Delivery string         `json:"delivery,omitempty"`
-	ToolName string         `json:"tool_name,omitempty"`
-	CallID   string         `json:"call_id,omitempty"`
-	Input    string         `json:"input,omitempty"`
-	Output   string         `json:"output,omitempty"`
-	Query    string         `json:"query,omitempty"`
-	Action   map[string]any `json:"action,omitempty"`
+	Message  string `json:"message,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Phase    string `json:"phase,omitempty"`
+	Delivery string `json:"delivery,omitempty"`
+	// FileEnvironment is captured on agent messages written in a remote
+	// environment. Older history and local messages omit it.
+	FileEnvironment *MessageFileEnvironment `json:"-"`
+	ToolName        string                  `json:"tool_name,omitempty"`
+	CallID          string                  `json:"call_id,omitempty"`
+	Input           string                  `json:"input,omitempty"`
+	Output          string                  `json:"output,omitempty"`
+	Query           string                  `json:"query,omitempty"`
+	Action          map[string]any          `json:"action,omitempty"`
 	// Path carries the local artifact of an imageView item (Rust
 	// ThreadItem::ImageView { id, path }).
 	Path string `json:"path,omitempty"`

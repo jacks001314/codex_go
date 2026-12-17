@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -64,15 +65,16 @@ func ResolveOtelExporter(exporter OtelExporter) OtelExporter {
 // attributes are the sanitized config values; the tracing/log paths that would
 // consume them are not implemented in Go.
 type OtelSettings struct {
-	Environment     string
-	ServiceName     string
-	ServiceVersion  string
-	Exporter        OtelExporter
-	TraceExporter   OtelExporter
-	MetricsExporter OtelExporter
-	RuntimeMetrics  bool
-	SpanAttributes  map[string]string
-	Tracestate      map[string]map[string]string
+	Environment        string
+	ServiceName        string
+	ServiceVersion     string
+	Exporter           OtelExporter
+	TraceExporter      OtelExporter
+	MetricsExporter    OtelExporter
+	RuntimeMetrics     bool
+	SpanAttributes     map[string]string
+	ResourceAttributes map[string]string
+	Tracestate         map[string]map[string]string
 	// NetworkPolicy is the application policy the OTLP HTTP export clients
 	// enforce (Rust #47408 makes managed HTTP exports cancellable).
 	NetworkPolicy network.NetworkPolicy
@@ -151,6 +153,9 @@ func validateOtelProviderSignals(settings OtelSettings, allowed otelProviderSign
 func newOtelProviderWithSignals(settings OtelSettings, allowed otelProviderSignals) (*OtelProvider, error) {
 	if err := validateOtelProviderSignals(settings, allowed); err != nil {
 		return nil, err
+	}
+	if _, emptyKey := settings.ResourceAttributes[""]; emptyKey {
+		return nil, errors.New("configured resource attribute key must not be empty")
 	}
 	// Every OTLP HTTP export client built below enforces this generation.
 	setOTLPExportPolicy(settings.NetworkPolicy)
@@ -254,15 +259,16 @@ func (s OtelSettings) helperForExport(apply bool) *otelHeadersHelper {
 // the way metricsClientOptions does for metrics.
 func tracesClientOptions(settings OtelSettings, exporter OtelExporter) (TracesClientOptions, bool) {
 	common := TracesClientOptions{
-		Gateway:        exporter.Gateway,
-		Environment:    settings.Environment,
-		ServiceName:    settings.ServiceName,
-		ServiceVersion: settings.ServiceVersion,
-		Endpoint:       exporter.Endpoint,
-		Headers:        exporter.Headers,
-		TLS:            exporter.TLS,
-		SpanAttributes: settings.SpanAttributes,
-		HeaderHelper:   settings.helperForExport(settings.HeadersHelper.appliesToTraces()),
+		Gateway:            exporter.Gateway,
+		Environment:        settings.Environment,
+		ServiceName:        settings.ServiceName,
+		ServiceVersion:     settings.ServiceVersion,
+		Endpoint:           exporter.Endpoint,
+		Headers:            exporter.Headers,
+		TLS:                exporter.TLS,
+		SpanAttributes:     settings.SpanAttributes,
+		ResourceAttributes: explicitOtelResourceAttributes(settings.ResourceAttributes, settings.TraceExporter),
+		HeaderHelper:       settings.helperForExport(settings.HeadersHelper.appliesToTraces()),
 	}
 	switch exporter.Kind {
 	case OtelExporterOtlpHTTP:
@@ -287,14 +293,15 @@ func tracesClientOptions(settings OtelSettings, exporter OtelExporter) (TracesCl
 // metricsClientOptions does for metrics.
 func logsClientOptions(settings OtelSettings, exporter OtelExporter) (LogsClientOptions, bool) {
 	common := LogsClientOptions{
-		Gateway:        exporter.Gateway,
-		Environment:    settings.Environment,
-		ServiceName:    settings.ServiceName,
-		ServiceVersion: settings.ServiceVersion,
-		Endpoint:       exporter.Endpoint,
-		Headers:        exporter.Headers,
-		TLS:            exporter.TLS,
-		HeaderHelper:   settings.helperForExport(settings.HeadersHelper.appliesToLogs()),
+		ResourceAttributes: explicitOtelResourceAttributes(settings.ResourceAttributes, settings.Exporter),
+		Gateway:            exporter.Gateway,
+		Environment:        settings.Environment,
+		ServiceName:        settings.ServiceName,
+		ServiceVersion:     settings.ServiceVersion,
+		Endpoint:           exporter.Endpoint,
+		Headers:            exporter.Headers,
+		TLS:                exporter.TLS,
+		HeaderHelper:       settings.helperForExport(settings.HeadersHelper.appliesToLogs()),
 	}
 	switch exporter.Kind {
 	case OtelExporterOtlpHTTP:
@@ -318,14 +325,15 @@ func logsClientOptions(settings OtelSettings, exporter OtelExporter) (LogsClient
 // metricsClientOptions maps the resolved metrics exporter onto the client.
 func metricsClientOptions(settings OtelSettings, exporter OtelExporter) (MetricsClientOptions, bool) {
 	common := MetricsClientOptions{
-		Gateway:        exporter.Gateway,
-		Environment:    settings.Environment,
-		ServiceName:    settings.ServiceName,
-		ServiceVersion: settings.ServiceVersion,
-		Endpoint:       exporter.Endpoint,
-		Headers:        exporter.Headers,
-		TLS:            exporter.TLS,
-		HeaderHelper:   settings.helperForExport(settings.HeadersHelper.appliesToMetrics()),
+		ResourceAttributes: explicitOtelResourceAttributes(settings.ResourceAttributes, settings.MetricsExporter),
+		Gateway:            exporter.Gateway,
+		Environment:        settings.Environment,
+		ServiceName:        settings.ServiceName,
+		ServiceVersion:     settings.ServiceVersion,
+		Endpoint:           exporter.Endpoint,
+		Headers:            exporter.Headers,
+		TLS:                exporter.TLS,
+		HeaderHelper:       settings.helperForExport(settings.HeadersHelper.appliesToMetrics()),
 	}
 	switch exporter.Kind {
 	case OtelExporterOtlpHTTP:
@@ -344,6 +352,30 @@ func metricsClientOptions(settings OtelSettings, exporter OtelExporter) (Metrics
 	default:
 		return MetricsClientOptions{}, false
 	}
+}
+
+func explicitOtelResourceAttributes(attributes map[string]string, exporter OtelExporter) map[string]string {
+	if exporter.Kind == OtelExporterOtlpHTTP || exporter.Kind == OtelExporterOtlpGRPC {
+		return attributes
+	}
+	return nil
+}
+
+func customOtelResourceAttributes(attributes map[string]string) []MetricTagValue {
+	keys := make([]string, 0, len(attributes))
+	for key := range attributes {
+		switch key {
+		case "", "service.name", "service.version", "env", "host.name":
+		default:
+			keys = append(keys, key)
+		}
+	}
+	slices.Sort(keys)
+	filtered := make([]MetricTagValue, 0, len(keys))
+	for _, key := range keys {
+		filtered = append(filtered, MetricTagValue{Key: key, Value: attributes[key]})
+	}
+	return filtered
 }
 
 // Metrics returns the provider's metrics client, or nil when metrics are

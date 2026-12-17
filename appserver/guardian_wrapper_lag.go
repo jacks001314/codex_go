@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"context"
 	"strings"
 
 	"codex_go/tool"
@@ -19,7 +20,7 @@ type guardianWrapperStart struct {
 
 // recordToolStart records one lifecycle start for Guardian score freshness.
 // The index is the same monotonic tool-call position used by scoreLag.
-func (r *modelGuardianReviewer) recordToolStart(threadID string, invocation *tool.Invocation) {
+func (r *modelGuardianReviewer) recordToolStart(threadID string, invocation *tool.Invocation, selections ...*guardianModelSelection) {
 	if r == nil || invocation == nil || strings.TrimSpace(threadID) == "" {
 		return
 	}
@@ -28,7 +29,7 @@ func (r *modelGuardianReviewer) recordToolStart(threadID string, invocation *too
 	source := strings.TrimSpace(invocation.Source)
 	r.scoreMu.Lock()
 	defer r.scoreMu.Unlock()
-	progress := r.ensureScoreProgressLocked(threadID)
+	progress := r.ensureScoreProgressLocked(threadID, selections...)
 	progress.latestToolCall++
 	start := guardianWrapperStart{
 		callID:        strings.TrimSpace(invocation.CallID),
@@ -56,7 +57,7 @@ func (r *modelGuardianReviewer) recordToolStart(threadID string, invocation *too
 
 // recordGuardianToolStart feeds lifecycle provenance into the active model
 // reviewer. A custom reviewer owns its own lag policy and is left untouched.
-func (r *RuntimeRouter) recordGuardianToolStart(threadID string, invocation *tool.Invocation) {
+func (r *RuntimeRouter) recordGuardianToolStart(ctx context.Context, threadID, turnID string, invocation *tool.Invocation) {
 	if r == nil {
 		return
 	}
@@ -64,10 +65,17 @@ func (r *RuntimeRouter) recordGuardianToolStart(threadID string, invocation *too
 	if !ok || reviewer == nil {
 		return
 	}
+	if issuing := guardianIssuingStepFor(ctx, threadID, turnID); issuing != nil {
+		reviewer.recordToolStart(threadID, invocation, issuing.selection)
+		return
+	}
 	reviewer.recordToolStart(threadID, invocation)
 }
 
-func (r *modelGuardianReviewer) ensureScoreProgressLocked(threadID string) *guardianScoreProgress {
+func (r *modelGuardianReviewer) ensureScoreProgressLocked(threadID string, selections ...*guardianModelSelection) *guardianScoreProgress {
+	if len(selections) > 0 && selections[0] != nil {
+		return &selections[0].scoreProgress
+	}
 	if r.scoreProgress == nil {
 		r.scoreProgress = map[string]*guardianScoreProgress{}
 	}
@@ -90,16 +98,16 @@ func (p *guardianScoreProgress) appendWrapperStartLocked(start guardianWrapperSt
 	p.wrapperStarts = append(p.wrapperStarts, start)
 }
 
-func (p *guardianScoreProgress) hasWrapperStartLocked(callID string) bool {
+func (p *guardianScoreProgress) wrapperStartIndexLocked(callID string) int {
 	if p == nil || callID == "" {
-		return false
+		return 0
 	}
 	for index := len(p.wrapperStarts) - 1; index >= 0; index-- {
 		if p.wrapperStarts[index].callID == callID {
-			return true
+			return p.wrapperStarts[index].index
 		}
 	}
-	return false
+	return 0
 }
 
 func (p *guardianScoreProgress) wrapperDiscountLocked(callID string, latestScored int) int {

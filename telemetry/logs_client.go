@@ -21,12 +21,13 @@ const DefaultLogsQueueSize = 2048
 // LogsClientOptions configures the log pipeline. An empty Endpoint (or an
 // exporter that cannot be built) leaves the client disabled.
 type LogsClientOptions struct {
-	Environment    string
-	ServiceName    string
-	ServiceVersion string
-	Endpoint       string
-	Headers        map[string]string
-	HTTPClient     HTTPDoer
+	Environment        string
+	ResourceAttributes map[string]string
+	ServiceName        string
+	ServiceVersion     string
+	Endpoint           string
+	Headers            map[string]string
+	HTTPClient         HTTPDoer
 	// TLS configures the OTLP HTTP transport when no HTTPClient is supplied.
 	TLS *OTLPHTTPTLSConfig
 	// Protocol selects the OTLP HTTP payload encoding (json by default, or
@@ -52,13 +53,14 @@ type LogsClientOptions struct {
 
 // LogsClient records log records and exports them through an OTLP exporter.
 type LogsClient struct {
-	exporter       LogsExporter
-	scope          OTLPScope
-	environment    string
-	serviceName    string
-	serviceVersion string
-	queueSize      int
-	now            func() time.Time
+	exporter                 LogsExporter
+	scope                    OTLPScope
+	environment              string
+	serviceName              string
+	serviceVersion           string
+	customResourceAttributes []MetricTagValue
+	queueSize                int
+	now                      func() time.Time
 
 	mu       sync.Mutex
 	queue    []OTLPLogRecord
@@ -73,12 +75,13 @@ type LogsClient struct {
 // disabled, which is what an all-disabled exporter resolves to.
 func NewLogsClient(options LogsClientOptions) *LogsClient {
 	client := &LogsClient{
-		scope:          OTLPScope{Name: LogsScopeName},
-		environment:    options.Environment,
-		serviceName:    options.ServiceName,
-		serviceVersion: options.ServiceVersion,
-		queueSize:      options.QueueSize,
-		now:            options.Now,
+		scope:                    OTLPScope{Name: LogsScopeName},
+		environment:              options.Environment,
+		serviceName:              options.ServiceName,
+		serviceVersion:           options.ServiceVersion,
+		customResourceAttributes: customOtelResourceAttributes(options.ResourceAttributes),
+		queueSize:                options.QueueSize,
+		now:                      options.Now,
 	}
 	if client.now == nil {
 		client.now = time.Now
@@ -275,7 +278,7 @@ func (c *LogsClient) resourceAttributes() []MetricTagValue {
 	if environment := c.environment; environment != "" {
 		attributes = append(attributes, MetricTagValue{Key: "env", Value: environment})
 	}
-	return attributes
+	return append(attributes, c.customResourceAttributes...)
 }
 
 // LogsSlogHandler forwards slog records whose tracing target is exported to an

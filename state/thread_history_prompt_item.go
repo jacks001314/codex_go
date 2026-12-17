@@ -28,6 +28,7 @@ func threadHistoryPromptItem(itemType string, payload []byte) (isPrompt bool, is
 	}
 	var value struct {
 		Type      string          `json:"type"`
+		Kind      string          `json:"kind"`
 		Namespace string          `json:"namespace"`
 		Name      string          `json:"name"`
 		Output    json.RawMessage `json:"output"`
@@ -43,7 +44,7 @@ func threadHistoryPromptItem(itemType string, payload []byte) (isPrompt bool, is
 	if json.Unmarshal(output, &text) != nil {
 		return false, false
 	}
-	return rollout.IsDeliveredPrompt(value.Namespace, value.Name, text), false
+	return rollout.IsDeliveredPromptWithKind(value.Kind, value.Namespace, value.Name, text), false
 }
 
 // threadHistoryContextCompactionItem reports whether a stored row is a context

@@ -32,15 +32,21 @@ func (r *RuntimeRouter) guardianServingAuthorization(threadID, turnID string) st
 		(!retained.VerifiedAnswersComplete() || !retained.UserMessagesComplete() || retained.HasOmittedAssistantMessages()) {
 		authorization.RetainedContextComplete = false
 	}
-	authorization.PolicyFingerprint = r.guardianServingPolicyFingerprint(threadID, turnID)
+	active := r.activeRuntimeTurnStateSnapshot(threadID, turnID)
+	if active != nil && active.GuardianModelSelection != nil {
+		authorization.ModelSelection = active.GuardianModelSelection.generation
+	}
+	authorization.PolicyFingerprint = r.guardianServingPolicyFingerprint(threadID, turnID, active)
 	authorization.UserMessageRevision = r.guardianUserMessageRevision(threadID)
 	return authorization
 }
 
-func (r *RuntimeRouter) guardianServingPolicyFingerprint(threadID, turnID string) string {
+func (r *RuntimeRouter) guardianServingPolicyFingerprint(threadID, turnID string, active *activeRuntimeTurn) string {
 	parts := []string{}
-	if active := r.activeRuntimeTurnStateSnapshot(threadID, turnID); active != nil && active.Params != nil {
-		parts = append(parts, strings.TrimSpace(active.Params.Model))
+	if active != nil && active.Params != nil {
+		if active.GuardianModelSelection == nil {
+			parts = append(parts, strings.TrimSpace(active.Params.Model))
+		}
 		if raw, err := json.Marshal(active.Params.ApprovalPolicy); err == nil {
 			parts = append(parts, string(raw))
 		}

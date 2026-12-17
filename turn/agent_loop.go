@@ -286,6 +286,10 @@ type AgentLoopRequest struct {
 	// StepSettingsContext awaits host I/O at later step boundaries. It takes
 	// precedence over StepSettings and can abort capture with ctx cancellation.
 	StepSettingsContext func(context.Context) (*AgentStepSettings, error)
+	// SamplingStepContext captures host settings shared by sampling and its tools.
+	SamplingStepContext func(context.Context, string, string) context.Context
+	// ProjectModelItem attaches host metadata from the issuing sampling step.
+	ProjectModelItem func(context.Context, *model.AgentItem)
 	// StepInputItems, when set, rebuilds request-scoped context for the model
 	// selected for this step (Rust context/world_state built from StepContext).
 	StepInputItems               StepInputItemsProvider
@@ -738,6 +742,9 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		// Rust instruments the sampling request with `run_sampling_request`, so the
 		// client's spans and records land inside the turn's span tree.
 		stepCtx, samplingSpan := startSamplingRequestSpan(ctx, request, stepModel)
+		if request.SamplingStepContext != nil {
+			stepCtx = request.SamplingStepContext(stepCtx, stepModel, stepReasoningEffort)
+		}
 		// Rust #49262: `codex.sampling` brackets the sampling phase and ends
 		// before the step's tools drain, so a blocked tool does not keep
 		// sampling open.
@@ -833,6 +840,17 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		sampleCtx := stepCtx
 		toolCtx := stepCtx
 		streamHandler := combineResponsesStreamHandlers(request.StreamHandler, timingStreamHandler(timing, l.now))
+		if project := request.ProjectModelItem; project != nil {
+			next := streamHandler
+			streamHandler = func(event *model.ResponsesStreamEvent) {
+				if event != nil && (event.Kind == model.ResponsesStreamEventOutputAdded || event.Kind == model.ResponsesStreamEventOutputDone) {
+					project(stepCtx, event.Item)
+				}
+				if next != nil {
+					next(event)
+				}
+			}
+		}
 		var boundary *sampledItemBoundary
 		var cancelSample context.CancelFunc
 		if request.SamplingInterrupt != nil {
@@ -940,6 +958,11 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		if request.SamplingInterrupt.Requested() {
 			response = boundary.retain(response)
 			err = nil
+		}
+		if project := request.ProjectModelItem; project != nil && response != nil {
+			for i := range response.Items {
+				project(stepCtx, &response.Items[i])
+			}
 		}
 		sampling.CloseAt(l.now())
 		if response != nil && sampledThrough != nil {

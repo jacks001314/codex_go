@@ -289,8 +289,9 @@ var configOtelFields = map[string]configFieldKind{
 		structVariants:        map[string]string{"otlp-http": "OtelExporterKind::OtlpHttp", "otlp-grpc": "OtelExporterKind::OtlpGrpc"},
 		structVariantRequired: []string{"endpoint"},
 	},
-	"span_attributes": {kind: configKindStringMap},
-	"tracestate":      {kind: configKindStringMapOfMaps},
+	"span_attributes":     {kind: configKindStringMap},
+	"resource_attributes": {kind: configKindStringMap},
+	"tracestate":          {kind: configKindStringMapOfMaps},
 }
 
 var configPermissionsNetworkFields = map[string]configFieldKind{

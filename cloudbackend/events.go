@@ -7,6 +7,7 @@ import (
 
 	"codex_go/appserver"
 	"codex_go/cloudclient"
+	"codex_go/protocol"
 )
 
 // forwardEvent turns one attached-thread event into app-server notifications,
@@ -189,7 +190,18 @@ func threadItemFromSummary(item cloudclient.ItemSummary) (appserver.ThreadItem, 
 		if phase := cloudAgentMessagePhase(item.Agent.Phase); phase != "" {
 			data["phase"] = phase
 		}
-		threadItem = appserver.ThreadItem{ID: item.Agent.ID, Type: "agentMessage", Text: item.Agent.Text, Data: data}
+		var fileEnvironment *protocol.MessageFileEnvironment
+		if item.Agent.FileEnvironment != nil {
+			fileEnvironment = &protocol.MessageFileEnvironment{
+				EnvironmentID:  item.Agent.FileEnvironment.EnvironmentID,
+				WorkspaceRoots: append([]string(nil), item.Agent.FileEnvironment.WorkspaceRoots...),
+				CWD:            cloneStringPointer(item.Agent.FileEnvironment.CWD),
+			}
+		}
+		threadItem = appserver.ThreadItem{
+			ID: item.Agent.ID, Type: "agentMessage", Text: item.Agent.Text,
+			FileEnvironment: fileEnvironment, Data: data,
+		}
 	default:
 		return appserver.ThreadItem{}, false
 	}

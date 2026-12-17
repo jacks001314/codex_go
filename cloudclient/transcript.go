@@ -134,9 +134,20 @@ type AgentMessageSummary struct {
 	Text         string
 	Questions    []AgentQuestion
 	HasQuestions bool
+	// FileEnvironment identifies the remote computer that produced the message.
+	// An incomplete protobuf location is ignored without hiding the message.
+	FileEnvironment *MessageFileEnvironment
 	// Phase is the phase the server recorded for a native agent message. Rust
 	// #61737 keeps it unset for missing or unrecognized wire values.
 	Phase AgentMessagePhase
+}
+
+// MessageFileEnvironment carries file-link resolution paths from the computer
+// that wrote an agent message (Rust cloud_client::MessageFileEnvironment).
+type MessageFileEnvironment struct {
+	EnvironmentID  string
+	WorkspaceRoots []string
+	CWD            *string
 }
 
 // AgentMessagePhase mirrors Rust cloud_client::AgentMessagePhase: the phase a
@@ -739,7 +750,40 @@ func decodeAgentMessageSummary(data []byte) (ItemSummary, bool, error) {
 			questions = append(questions, entry)
 		}
 	}
-	return ItemSummary{Kind: ItemAgentMessage, Agent: AgentMessageSummary{ID: id, Text: text, Questions: questions, HasQuestions: hasQuestions, Phase: decodeAgentMessagePhase(data)}}, true, nil
+	return ItemSummary{Kind: ItemAgentMessage, Agent: AgentMessageSummary{
+		ID:              id,
+		Text:            text,
+		Questions:       questions,
+		HasQuestions:    hasQuestions,
+		FileEnvironment: decodeMessageFileEnvironment(data),
+		Phase:           decodeAgentMessagePhase(data),
+	}}, true, nil
+}
+
+// decodeMessageFileEnvironment reads the optional field 9 location. The
+// environment id and workspace-root list are required as a pair; an incomplete
+// location is dropped while the reply remains readable.
+func decodeMessageFileEnvironment(data []byte) *MessageFileEnvironment {
+	encoded, ok := bytesField(data, 9)
+	if !ok {
+		return nil
+	}
+	environmentID, ok := stringField(encoded, 1)
+	if !ok {
+		return nil
+	}
+	roots, ok := bytesField(encoded, 2)
+	if !ok {
+		return nil
+	}
+	location := &MessageFileEnvironment{
+		EnvironmentID:  environmentID,
+		WorkspaceRoots: repeatedStrings(roots, 1),
+	}
+	if cwd, ok := stringField(encoded, 3); ok {
+		location.CWD = &cwd
+	}
+	return location
 }
 
 // decodeAgentMessagePhase reads the optional phase message (field 4) and maps

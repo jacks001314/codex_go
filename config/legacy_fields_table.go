@@ -298,7 +298,7 @@ func frozenLegacyFields(path string) string {
 	case "orchestrator.skills":
 		return "enabled"
 	case "otel":
-		return "environment exporter headers_helper headers_helper_refresh_interval_ms log_agent_responses log_guardian_assessments log_sse_deltas log_user_prompt metrics_exporter span_attributes tool_result trace_exporter tracestate"
+		return "environment exporter headers_helper headers_helper_refresh_interval_ms log_agent_responses log_guardian_assessments log_sse_deltas log_user_prompt metrics_exporter resource_attributes span_attributes tool_result trace_exporter tracestate"
 	case "otel.exporter":
 		return "otlp-grpc otlp-http"
 	case "otel.exporter.otlp-grpc":
@@ -327,7 +327,7 @@ func frozenLegacyFields(path string) string {
 		return "*"
 	case "otel.metrics_exporter.otlp-http.tls":
 		return "ca-certificate client-certificate client-private-key"
-	case "otel.span_attributes":
+	case "otel.resource_attributes", "otel.span_attributes":
 		return "*"
 	case "otel.tool_result":
 		return "max_bytes"

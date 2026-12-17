@@ -794,7 +794,12 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 	// falls back to the parent model; only a separately selected reviewer is
 	// resolved against the current catalog.
 	parentInfo := capturedModelInfoForRunConfig(active.RunConfig, parentModel)
-	if parentInfo == nil {
+	issuingStep := guardianIssuingStepFor(ctx, threadID, turnID)
+	if issuingStep != nil {
+		parentModel = issuingStep.selection.slug
+		parentInfo = issuingStep.selection.info
+	}
+	if parentInfo == nil && issuingStep == nil {
 		parentInfo = r.modelInfoForRuntimeWithConfig(parentModel, cfg)
 	}
 	if parentInfo == nil {
@@ -804,6 +809,9 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 		}
 	}
 	parentEffort := appReasoningEffortForTurn(cfg, active.Params)
+	if issuingStep != nil {
+		parentEffort = issuingStep.effort
+	}
 	preferredReviewModel := r.guardianReviewPreferredModel(cfg, active.Params)
 	// Rust #57789: check before resolving, so a refresh that finished during the
 	// lookup still forces one reread while later calls resolve the catalog only
@@ -882,7 +890,9 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 	// reviewer's metadata from that same response, because cached metadata can
 	// carry a stale template even when the reviewer slug is unchanged.
 	parentOrigin := model.ModelOrigin("")
-	if active.RunConfig != nil {
+	if issuingStep != nil {
+		parentOrigin = issuingStep.selection.origin
+	} else if active.RunConfig != nil {
 		parentOrigin = active.RunConfig.ModelOrigin
 	}
 	if parentOrigin == "" {

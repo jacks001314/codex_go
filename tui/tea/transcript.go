@@ -895,17 +895,27 @@ func applyBufferedThreadItemToMessages(messages []codextui.Message, item *protoc
 	case "agent_message":
 		if questions := bottompane.ParseAsyncUserInputQuestions(item.Metadata["questions"]); len(questions) > 0 {
 			message := codextui.Message{
-				Role:           codextui.RoleAssistant,
-				Text:           strings.TrimSpace(item.Text),
-				RawText:        strings.TrimSpace(item.Text),
-				AsyncQuestions: messageAsyncQuestions(questions),
+				Role:            codextui.RoleAssistant,
+				Text:            strings.TrimSpace(item.Text),
+				RawText:         strings.TrimSpace(item.Text),
+				AsyncQuestions:  messageAsyncQuestions(questions),
+				FileEnvironment: item.FileEnvironment,
 			}
 			if strings.TrimSpace(message.Text) != "" {
 				return append(messages, message)
 			}
 			return messages
 		}
-		return mergeAssistantFinalToMessages(messages, item.Text)
+		merged := mergeAssistantFinalToMessages(messages, item.Text)
+		if item.FileEnvironment != nil {
+			for index := len(merged) - 1; index >= 0; index-- {
+				if merged[index].Role == codextui.RoleAssistant {
+					merged[index].FileEnvironment = item.FileEnvironment
+					break
+				}
+			}
+		}
+		return merged
 	case "plan":
 		return mergeAssistantFinalToMessages(messages, item.Text)
 	case "command_execution":

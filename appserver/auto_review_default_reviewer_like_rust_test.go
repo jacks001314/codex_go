@@ -11,9 +11,7 @@ import (
 	"codex_go/turn"
 )
 
-// Rust #66480: an unset approvals reviewer defaults to manual review even for
-// otherwise auto-review-eligible sessions. Auto review requires an explicit
-// selection or a managed requirement.
+// Rust #68884 defaults eligible workspace-write sessions to automatic review.
 func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 	eligible := func() *config.Config {
 		return &config.Config{Values: map[string]any{
@@ -29,18 +27,18 @@ func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 		want   string
 	}{
 		{
-			name: "eligible session still defaults to manual review",
+			name: "eligible session defaults to automatic review",
 			cfg:  eligible(),
-			want: string(config.ApprovalsReviewerUser),
+			want: string(config.ApprovalsReviewerAutoReview),
 		},
 		{
-			name: "granular approval policy still defaults to manual review",
+			name: "granular approval policy defaults to automatic review",
 			cfg: func() *config.Config {
 				cfg := eligible()
 				cfg.Values["approval_policy"] = "granular"
 				return cfg
 			}(),
-			want: string(config.ApprovalsReviewerUser),
+			want: string(config.ApprovalsReviewerAutoReview),
 		},
 		{
 			name: "explicit manual reviewer wins",
@@ -176,9 +174,8 @@ func TestTurnApprovalsReviewerDefaultsLikeRust(t *testing.T) {
 	}
 }
 
-// TestThreadStartDefaultsApprovalsReviewerLikeRust covers Rust #66480's
-// thread-start behavior: the served default is manual review and an explicit
-// auto-review override still wins.
+// TestThreadStartDefaultsApprovalsReviewerLikeRust covers the started thread's
+// resolved reviewer and its explicit override.
 func TestThreadStartDefaultsApprovalsReviewerLikeRust(t *testing.T) {
 	home := t.TempDir()
 	if err := os.WriteFile(config.ConfigPath(home), []byte(""), 0o600); err != nil {
@@ -205,22 +202,22 @@ func TestThreadStartDefaultsApprovalsReviewerLikeRust(t *testing.T) {
 		t.Fatalf("thread start error = %+v", start.Error)
 	}
 	defaulted := start.Result.(*ThreadStartResponse)
-	if defaulted.ApprovalsReviewer == nil || *defaulted.ApprovalsReviewer != string(config.ApprovalsReviewerUser) {
+	if defaulted.ApprovalsReviewer == nil || *defaulted.ApprovalsReviewer != string(config.ApprovalsReviewerAutoReview) {
 		t.Fatalf("default approvals reviewer = %v", defaulted.ApprovalsReviewer)
 	}
 
-	autoReview := string(config.ApprovalsReviewerAutoReview)
+	userReview := string(config.ApprovalsReviewerUser)
 	overridden := router.Handle(requestWithParams(t, IntID(2), MethodThreadStart, ThreadStartParams{
 		CWD:               home,
 		Config:            sessionConfig,
 		Permissions:       &workspace,
-		ApprovalsReviewer: &autoReview,
+		ApprovalsReviewer: &userReview,
 	}))
 	if overridden.Error != nil {
 		t.Fatalf("thread start error = %+v", overridden.Error)
 	}
 	response := overridden.Result.(*ThreadStartResponse)
-	if response.ApprovalsReviewer == nil || *response.ApprovalsReviewer != autoReview {
-		t.Fatalf("auto-review approvals reviewer = %v", response.ApprovalsReviewer)
+	if response.ApprovalsReviewer == nil || *response.ApprovalsReviewer != userReview {
+		t.Fatalf("explicit approvals reviewer = %v", response.ApprovalsReviewer)
 	}
 }

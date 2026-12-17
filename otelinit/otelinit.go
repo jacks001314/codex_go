@@ -93,17 +93,18 @@ func BuildProvider(options Options) (*telemetry.OtelProvider, error) {
 		return nil, err
 	}
 	provider, err := telemetry.NewOtelProvider(telemetry.OtelSettings{
-		HeadersHelper:   otelHeadersHelperConfig(resolved, options, managedOtelRequirements(options)),
-		Environment:     resolved.Environment,
-		ServiceName:     options.ServiceName,
-		ServiceVersion:  options.ServiceVersion,
-		Exporter:        logExporter,
-		TraceExporter:   traceExporter,
-		MetricsExporter: metricsOTLPExporter,
-		RuntimeMetrics:  runtimeMetrics,
-		SpanAttributes:  resolved.SpanAttributes,
-		Tracestate:      resolved.Tracestate,
-		NetworkPolicy:   options.NetworkPolicy,
+		HeadersHelper:      otelHeadersHelperConfig(resolved, options, managedOtelRequirements(options)),
+		Environment:        resolved.Environment,
+		ServiceName:        options.ServiceName,
+		ServiceVersion:     options.ServiceVersion,
+		Exporter:           logExporter,
+		TraceExporter:      traceExporter,
+		MetricsExporter:    metricsOTLPExporter,
+		RuntimeMetrics:     runtimeMetrics,
+		SpanAttributes:     resolved.SpanAttributes,
+		ResourceAttributes: resolved.ResourceAttributes,
+		Tracestate:         resolved.Tracestate,
+		NetworkPolicy:      options.NetworkPolicy,
 	})
 	if err != nil {
 		return nil, err

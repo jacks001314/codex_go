@@ -112,6 +112,7 @@ type CodexTurnEventParams struct {
 	ReasoningSummary                     *string                      `json:"reasoning_summary"`
 	ServiceTier                          string                       `json:"service_tier"`
 	ApprovalPolicy                       string                       `json:"approval_policy"`
+	GranularApprovalConfig               *GranularApprovalConfig      `json:"granular_approval_config,omitempty"`
 	ApprovalsReviewer                    string                       `json:"approvals_reviewer"`
 	GuardianV2Enabled                    bool                         `json:"guardian_v2_enabled"`
 	SandboxNetworkAccess                 bool                         `json:"sandbox_network_access"`
@@ -196,6 +197,7 @@ type CodexTurnEventInput struct {
 	ReasoningSummary                     *string
 	ServiceTier                          string
 	ApprovalPolicy                       string
+	GranularApprovalConfig               *GranularApprovalConfig
 	ApprovalsReviewer                    string
 	GuardianV2Enabled                    bool
 	SandboxNetworkAccess                 bool
@@ -234,6 +236,14 @@ type CodexTurnToolCounts struct {
 	SubagentToolCall int
 	WebSearch        int
 	ImageGeneration  int
+}
+
+type GranularApprovalConfig struct {
+	SandboxApproval    bool `json:"sandbox_approval"`
+	Rules              bool `json:"rules"`
+	SkillApproval      bool `json:"skill_approval"`
+	RequestPermissions bool `json:"request_permissions"`
+	MCPElicitations    bool `json:"mcp_elicitations"`
 }
 
 type CodexTurnTokenUsage struct {
@@ -334,6 +344,7 @@ func NewCodexTurnEvent(input CodexTurnEventInput) CodexTurnEventRequest {
 			ReasoningSummary:                     input.ReasoningSummary,
 			ServiceTier:                          serviceTier,
 			ApprovalPolicy:                       input.ApprovalPolicy,
+			GranularApprovalConfig:               input.GranularApprovalConfig,
 			ApprovalsReviewer:                    input.ApprovalsReviewer,
 			GuardianV2Enabled:                    input.GuardianV2Enabled,
 			MultiAgentVersion:                    multiAgentVersionValue(input.MultiAgentVersion),

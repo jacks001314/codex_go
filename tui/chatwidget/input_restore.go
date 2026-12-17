@@ -33,12 +33,21 @@ const (
 	// ConversationInterruptedNotice is the neutral interrupted-turn notice;
 	// the "\u25a0" marker is part of the cell's literal text.
 	ConversationInterruptedNotice = "\u25a0 Conversation interrupted - use /feedback if something went wrong"
+	SteerRetryInterruptNotice     = "Model interrupted to submit steer instructions."
 )
 
+func AcknowledgedSteerInterruptNotice(hasOutstandingInput bool) string {
+	if hasOutstandingInput {
+		return "Interrupted."
+	}
+	return "Interrupted. Send a follow-up to continue."
+}
+
 type InterruptedTurnRestoreOptions struct {
-	Reason     TurnAbortReason
-	Composer   ThreadComposerState
-	NoticeMode InterruptedTurnNoticeMode
+	Reason              TurnAbortReason
+	Composer            ThreadComposerState
+	NoticeMode          InterruptedTurnNoticeMode
+	HasOutstandingInput bool
 }
 
 type InterruptedTurnRestoreResult struct {
@@ -243,16 +252,21 @@ func (s *InputQueueState) OnInterruptedTurn(cancelEdit *CancelEditState, options
 		result.CancelledPrompt = &copy
 	}
 
-	sendPendingSteersImmediately := s.SubmitPendingSteersAfterInterrupt
+	retryRequested := s.SubmitPendingSteersAfterInterrupt
 	s.SubmitPendingSteersAfterInterrupt = false
+	retry := retryRequested && len(s.PendingSteers) > 0
 	if !cancelled && options.NoticeMode != InterruptedTurnNoticeSuppress {
-		if sendPendingSteersImmediately {
+		switch {
+		case retry:
 			result.NoticeKind = InterruptedTurnNoticeInfo
-			result.NoticeMessage = "Model interrupted to submit steer instructions."
-		} else if options.Reason == TurnAbortBudgetLimited {
+			result.NoticeMessage = SteerRetryInterruptNotice
+		case options.Reason == TurnAbortBudgetLimited:
 			result.NoticeKind = InterruptedTurnNoticeError
 			result.NoticeMessage = goalBudgetReachedNotice
-		} else {
+		case retryRequested:
+			result.NoticeKind = InterruptedTurnNoticeInfo
+			result.NoticeMessage = AcknowledgedSteerInterruptNotice(options.HasOutstandingInput || len(s.QueuedUserMessages) > 0)
+		default:
 			// Rust #48830: an interrupted turn renders a neutral notice
 			// rather than an error event.
 			result.NoticeKind = InterruptedTurnNoticeInfo
@@ -260,13 +274,11 @@ func (s *InputQueueState) OnInterruptedTurn(cancelEdit *CancelEditState, options
 		}
 	}
 
-	if sendPendingSteersImmediately {
+	if retry {
 		if message, record, ok := s.DrainPendingSteersForSubmit(); ok {
 			copy := message
 			result.SubmittedMessage = &copy
 			result.SubmittedHistoryRecord = record
-		} else if restored, ok := s.DrainPendingMessagesForRestore(options.Composer); ok {
-			result.RestoredComposer = &restored
 		}
 	} else if restored, ok := s.DrainPendingMessagesForRestore(options.Composer); ok {
 		result.RestoredComposer = &restored
