@@ -2808,7 +2808,8 @@ func canonicalUserMessageItem(source json.RawMessage, itemID string) []byte {
 	fields, _ := canonicalRawFields(source)
 	content := make([][]byte, 0, 2)
 	message := canonicalRawString(source, "message")
-	if strings.TrimSpace(message) != "" {
+	textElements := fields["text_elements"]
+	if strings.TrimSpace(message) != "" || rolloutTextElementsPresent(textElements) {
 		entry := newCanonicalJSONObject()
 		_ = entry.field("type", "text")
 		_ = entry.field("text", message)

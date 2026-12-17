@@ -2744,3 +2744,24 @@ func TestLocalEnvironmentInfoReportsPackagedPathDirLikeRust(t *testing.T) {
 		t.Fatalf("environment/info should omit an empty prependPathDirs: %s", emptyWire)
 	}
 }
+
+func TestSuccessfulSandboxProcessSkipsDenialInferenceLikeRust(t *testing.T) {
+	state := &processState{
+		id:          "successful-sandbox",
+		nextSeq:     1,
+		sandboxType: sandbox.SandboxTypeLinuxSeccomp,
+	}
+	state.cond = sync.NewCond(&state.mu)
+	state.mu.Lock()
+	state.appendLocked("stderr", []byte("bash: /workspace/locked: Permission denied"))
+	state.mu.Unlock()
+	exitCode := 0
+	state.finishWithCode(nil, &exitCode)
+
+	state.mu.Lock()
+	response := state.readLocked(0, nil)
+	state.mu.Unlock()
+	if !response.Exited || response.SandboxDenied || response.ExitCode == nil || *response.ExitCode != 0 {
+		t.Fatalf("successful sandbox response = %#v", response)
+	}
+}

@@ -2444,6 +2444,7 @@ func remoteTUIResumeResponseFromThread(thread *appserver.Thread) codextea.Sessio
 		Summary:                remoteTUISessionSummaryFromThread(thread, false),
 		Messages:               remoteTUIThreadMessagesFromThread(thread, reasoningProjectionChatWidget, false),
 		Status:                 remoteTUIStatusFromThread(thread),
+		Turns:                  remoteTUIResumeTurns(thread),
 		TokenUsage:             remoteThreadTokenUsageFromThread(thread),
 		WorkingStatusHeader:    remoteTUIThreadActiveReasoningHeading(thread),
 		WorkingTurnStartedAtMS: remoteTUIThreadInProgressTurnStartedAtMS(thread),
@@ -2451,6 +2452,23 @@ func remoteTUIResumeResponseFromThread(thread *appserver.Thread) codextea.Sessio
 		WorkingReasoningItemID: remoteTUIThreadActiveReasoningItemID(thread),
 		CompletedTurns:         remoteTUICompletedTurnCount(thread),
 	}
+}
+
+// remoteTUIResumeTurns carries each restored turn's status so the TUI can
+// reconcile queued input after a disconnect (Rust #68767).
+func remoteTUIResumeTurns(thread *appserver.Thread) []codextea.SessionResumeTurn {
+	if thread == nil || len(thread.Turns) == 0 {
+		return nil
+	}
+	out := make([]codextea.SessionResumeTurn, 0, len(thread.Turns))
+	for _, turn := range thread.Turns {
+		id := strings.TrimSpace(turn.ID)
+		if id == "" {
+			continue
+		}
+		out = append(out, codextea.SessionResumeTurn{ID: id, Status: string(turn.Status)})
+	}
+	return out
 }
 
 // remoteTUIThreadInProgressTurnStartedAtMS returns the wall clock (Unix

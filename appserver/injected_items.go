@@ -70,6 +70,19 @@ func parseInjectedResponseItems(rawItems []json.RawMessage) ([]injectedResponseI
 	return items, nil
 }
 
+// parseInjectedItems groups item deserialization and uploaded-file URL checks
+// in the app-server boundary, mirroring Rust parse_injected_items.
+func parseInjectedItems(rawItems []json.RawMessage) ([]injectedResponseItem, error) {
+	items, err := parseInjectedResponseItems(rawItems)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateInjectedResponseItems(items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 // injectedAgentMailBatch reports whether an injection batch is plaintext agent
 // mail that the native mailbox can carry (Rust #62292/#62537): every item is an
 // agent_message with exactly one input_text block, valid author and recipient
@@ -193,11 +206,8 @@ func injectedSessionItemsForRequest(params *ThreadInjectItemsParams, now time.Ti
 	if params == nil {
 		return nil, nil, jsonRPCInvalidRequest("thread/injectItems requires a request")
 	}
-	parsed, err := parseInjectedResponseItems(params.Items)
+	parsed, err := parseInjectedItems(params.Items)
 	if err != nil {
-		return nil, nil, err
-	}
-	if err := validateInjectedResponseItems(parsed); err != nil {
 		return nil, nil, err
 	}
 	if err := validateRetainedToolAdjacency(parsed); err != nil {

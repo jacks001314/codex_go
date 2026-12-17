@@ -905,6 +905,7 @@ func (m *Model) applyResumeResponseWithCWD(threadID string, response SessionResu
 	// while this view was away. Drop exactly those by client message id so
 	// uncertain input is neither resent nor silently lost.
 	m.reconcileConfirmedSessionInput(threadID, response.Messages)
+	m.reconcileReopenedQueue(response.Turns)
 	m.seedRecapProgress(response.CompletedTurns)
 	if response.Summary != nil {
 		m.State.SetThreadName(response.Summary.Title)
@@ -1002,6 +1003,9 @@ func (m *Model) applyResumeResponseWithCWD(threadID string, response SessionResu
 	// Rust #59319: replayed command history must not become live terminals; the
 	// displayed thread's own terminals come from the app server after replay.
 	m.requestBackgroundTerminalRestore()
+	// Skill catalogs follow the connection, so a backend switch restores the
+	// destination's cache instead of reusing the previous backend's list.
+	m.restoreSkillsCatalogForCurrentConnection()
 	m.resumedQueueThreadID = m.currentThreadID()
 }
 

@@ -235,11 +235,24 @@ type queuedSubmission struct {
 	Request      SubmitRequest
 	ParseCommand bool
 	Literal      bool
+	// OwnerTurnID is the turn that was running when the input was queued. A
+	// reopened Cloud thread uses it to keep input from an interrupted turn
+	// available for review (Rust #68767).
+	OwnerTurnID string
+	// ProtectDraftOnRecall prevents recalling recovered input over a live
+	// draft, and holds it from automatic resubmission.
+	ProtectDraftOnRecall bool
 }
 
 type pendingSteerSubmission struct {
 	ID      string
 	Request SubmitRequest
+	// TurnID is the turn this steer was admitted to. A steer for another turn
+	// survives an interruption of the current one (Rust #68767).
+	TurnID string
+	// NeedsConfirmation marks a steer recovered from a stream gap. Only a
+	// matching receipt may release follow-ups queued behind it.
+	NeedsConfirmation bool
 }
 
 type SessionActionFunc func(selection codextui.SessionSelection) (*codextui.SessionSummary, error)
@@ -308,10 +321,19 @@ type DaybreakUpdateFunc func(threadID string, enabled bool) error
 
 type LogoutFunc func() error
 
+// SessionResumeTurn carries the status of one restored turn. The TUI needs the
+// status of the turn that owned queued input before it can resume follow-ups
+// (Rust #68767).
+type SessionResumeTurn struct {
+	ID     string
+	Status string
+}
+
 type SessionResumeResponse struct {
 	Summary    *codextui.SessionSummary
 	Messages   []codextui.Message
 	Status     string
+	Turns      []SessionResumeTurn
 	TokenUsage *protocol.ThreadTokenUsage
 	// WorkingStatusHeader seeds the live reasoning summary heading for a resumed
 	// in-progress turn (Rust #43921).
@@ -898,9 +920,11 @@ type StartupConfigWarningMsg struct {
 // skill inventory and the invalid SKILL.md warnings (Rust
 // AppEvent::SkillsListLoaded).
 type StartupSkillsListMsg struct {
-	CWD      string
-	Response appserver.SkillsListResponse
-	Err      error
+	CWD        string
+	Scope      string
+	Generation uint64
+	Response   appserver.SkillsListResponse
+	Err        error
 }
 
 type MCPInventoryResultMsg struct {
@@ -1363,9 +1387,11 @@ type ExternalAgentImportCompletedResultMsg struct {
 }
 
 type SkillsInventoryResultMsg struct {
-	CWD      string
-	Response appserver.SkillsListResponse
-	Err      error
+	CWD        string
+	Scope      string
+	Generation uint64
+	Response   appserver.SkillsListResponse
+	Err        error
 }
 
 type LogoutResultMsg struct {
@@ -2796,12 +2822,21 @@ type Model struct {
 	// runtime workspace roots (Rust #46494). Client config paths belong to the
 	// client host, so a Session-sourced fork must forward the roots the server
 	// already resolved for the active session instead of the local config.
-	sessionWorkspaceRoots        []string
-	sessionPickerDensity         codextui.SessionListDensity
-	skillsInventory              *appserver.SkillsListResponse
-	skillsInventoryCWD           string
-	skillsInventoryErr           string
-	skillsInventoryLoading       bool
+	sessionWorkspaceRoots  []string
+	sessionPickerDensity   codextui.SessionListDensity
+	skillsInventory        *appserver.SkillsListResponse
+	skillsInventoryCWD     string
+	skillsInventoryErr     string
+	skillsInventoryLoading bool
+	// skillsInventoryScope identifies the connection/account the catalog was
+	// read through, and generation discards responses that arrive after the
+	// account changed (Rust #68763).
+	skillsInventoryScope      string
+	skillsInventoryGeneration uint64
+	skillsInventoryCache      map[string]*appserver.SkillsListResponse
+	// skillPopupRefreshKey records the one background refresh requested for the
+	// open popup, so typing does not start a lookup per keystroke.
+	skillPopupRefreshKey         string
 	agentItems                   []codextui.AgentThreadEntry
 	archivedAgentThreads         map[string]bool
 	activeAgentLabel             string
@@ -6098,6 +6133,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		if m.keyMatches("global", "open_agents", keySpec) {
 			return m, m.applyAgentsCommand()
 		}
+		if m.canHideAllSidebars() && m.keyMatches("global", "hide_all_sidebars", keySpec) {
+			return m, m.hideAllSidebars()
+		}
 		if m.keyMatches("global", "open_warnings", keySpec) {
 			m.openWarningsView()
 			return m, nil
@@ -8419,7 +8457,7 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 	// Rust #60969: a lost Cloud reply stream holds submissions in the composer
 	// queue instead of rejecting them, and the quiet reopen drains the queue.
 	if m.cloudStreamDisconnectedThreadID != "" && m.cloudStreamDisconnectedThreadID == m.currentThreadID() {
-		m.queued = append(m.queued, queuedSubmission{Request: cloneSubmitRequest(request), ParseCommand: parseCommand, Literal: request.LiteralInput})
+		m.queued = append(m.queued, m.newQueuedSubmission(request, parseCommand))
 		m.notice = "Reconnecting to the Cloud conversation\u2026"
 		m.refreshTranscript()
 		return nil
@@ -8427,7 +8465,7 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 	// Rust holds a user turn while the session waits for the Reserve switch, so
 	// the queued prompt is not sent on the blocked model.
 	if m.rateLimitRecoveryPending {
-		m.queued = append(m.queued, queuedSubmission{Request: cloneSubmitRequest(request), ParseCommand: parseCommand, Literal: request.LiteralInput})
+		m.queued = append(m.queued, m.newQueuedSubmission(request, parseCommand))
 		m.notice = "Waiting for the usage-limit model switch\u2026"
 		m.refreshTranscript()
 		return nil
@@ -8435,7 +8473,7 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 	// Rust #57363 queues submitted input while a safety explanation is pending,
 	// so the blocked turn is never extended with a new prompt.
 	if m.pendingSafetyRecourse != nil {
-		m.queued = append(m.queued, queuedSubmission{Request: cloneSubmitRequest(request), ParseCommand: parseCommand, Literal: request.LiteralInput})
+		m.queued = append(m.queued, m.newQueuedSubmission(request, parseCommand))
 		m.refreshTranscript()
 		return nil
 	}
@@ -8635,10 +8673,7 @@ func (m *Model) queueComposer(parseCommand bool) bubbletea.Cmd {
 	if _, ok := codextui.ParseCommand(input); !ok {
 		m.clearAsyncQuestionsForNewPrompt()
 	}
-	m.queued = append(m.queued, queuedSubmission{
-		Request:      cloneSubmitRequest(request),
-		ParseCommand: parseCommand,
-	})
+	m.queued = append(m.queued, m.newQueuedSubmission(request, parseCommand))
 	m.notice = ""
 	m.refreshTranscript()
 	return nil
@@ -8693,7 +8728,7 @@ func (m *Model) steerComposerWithSource(source SubmitSource) bubbletea.Cmd {
 	clientID := uuid.NewString()
 	request.ClientID = clientID
 	m.setPendingSteerThread(m.currentThreadID())
-	m.pendingSteers = append(m.pendingSteers, pendingSteerSubmission{ID: clientID, Request: cloneSubmitRequest(request)})
+	m.pendingSteers = append(m.pendingSteers, pendingSteerSubmission{ID: clientID, Request: cloneSubmitRequest(request), TurnID: strings.TrimSpace(m.currentTurnID)})
 	if strings.TrimSpace(request.Prompt) != "" {
 		m.inputHistory = append(m.inputHistory, request.Prompt)
 		m.inputHistoryElements = append(m.inputHistoryElements, cloneComposerTextElements(request.TextElements))
@@ -8942,14 +8977,32 @@ func pendingSteerReceiptCompareKey(item *protocol.ThreadItem) chatwidget.Pending
 }
 
 func (m *Model) deferPendingSteers() {
+	m.deferPendingSteersForTurn("")
+}
+
+// deferPendingSteersForTurn returns only the steers admitted to the turn that
+// just ended to the retry queue. Steers for another turn, or recovered steers
+// waiting for a receipt, stay pending (Rust #68767).
+func (m *Model) deferPendingSteersForTurn(turnID string) {
 	if m == nil || len(m.pendingSteers) == 0 {
 		return
 	}
+	turnID = strings.TrimSpace(turnID)
+	kept := make([]pendingSteerSubmission, 0, len(m.pendingSteers))
 	deferred := make([]queuedSubmission, 0, len(m.pendingSteers))
 	for _, pending := range m.pendingSteers {
-		deferred = append(deferred, queuedSubmission{Request: cloneSubmitRequest(pending.Request), ParseCommand: true})
+		owner := strings.TrimSpace(pending.TurnID)
+		if pending.NeedsConfirmation || (turnID != "" && owner != "" && owner != turnID) {
+			kept = append(kept, pending)
+			continue
+		}
+		submission := queuedSubmission{Request: cloneSubmitRequest(pending.Request), ParseCommand: true}
+		if owner != "" {
+			submission.OwnerTurnID = owner
+		}
+		deferred = append(deferred, submission)
 	}
-	m.pendingSteers = nil
+	m.pendingSteers = kept
 	m.rejectedSteers = append(m.rejectedSteers, deferred...)
 }
 
@@ -8991,6 +9044,26 @@ func (m *Model) applyCloudStreamReconnected(msg CloudStreamReconnectedMsg) bubbl
 	return m.submitNextQueued()
 }
 
+// newQueuedSubmission records the turn that owned the input when it was
+// queued. Input from an interrupted restored turn stays protected for review.
+func (m *Model) newQueuedSubmission(request SubmitRequest, parseCommand bool) queuedSubmission {
+	submission := queuedSubmission{
+		Request:      cloneSubmitRequest(request),
+		ParseCommand: parseCommand,
+		Literal:      request.LiteralInput,
+	}
+	if m != nil {
+		submission.OwnerTurnID = strings.TrimSpace(m.currentTurnID)
+	}
+	return submission
+}
+
+// queuedSubmissionNeedsReview reports whether recovered input must wait for the
+// user instead of being submitted automatically.
+func queuedSubmissionNeedsReview(submission queuedSubmission) bool {
+	return submission.ProtectDraftOnRecall
+}
+
 func (m *Model) submitNextQueued() bubbletea.Cmd {
 	if m == nil || !m.isIdle() {
 		return nil
@@ -8998,6 +9071,18 @@ func (m *Model) submitNextQueued() bubbletea.Cmd {
 	// Submitted steers remain uncertain until a matching receipt arrives (#61216).
 	if m.readOnlyThread || m.userTurnPendingStart || len(m.pendingSteers) > 0 {
 		return nil
+	}
+	// Rust #68767: input owned by an interrupted restored turn stays in the
+	// queue for the user to review before anything else is sent.
+	for _, submission := range m.rejectedSteers {
+		if queuedSubmissionNeedsReview(submission) {
+			return nil
+		}
+	}
+	for _, submission := range m.queued {
+		if queuedSubmissionNeedsReview(submission) {
+			return nil
+		}
 	}
 	// Rust #55682: a permissions selection holds queued prompts until the
 	// settings settle; the turn-completion path must not bypass that hold.
@@ -9093,9 +9178,11 @@ func (m *Model) startupSkillsCmd() bubbletea.Cmd {
 	}
 	reader := m.onReadSkills
 	cwd := strings.TrimSpace(m.sessionCWD)
+	scope := m.skillsCatalogScope()
+	generation := m.skillsInventoryGeneration
 	return func() bubbletea.Msg {
 		response, err := reader(cwd, false)
-		return StartupSkillsListMsg{CWD: cwd, Response: response, Err: err}
+		return StartupSkillsListMsg{CWD: cwd, Scope: scope, Generation: generation, Response: response, Err: err}
 	}
 }
 
@@ -9106,6 +9193,9 @@ func (m *Model) startupSkillsCmd() bubbletea.Cmd {
 // the startup window is open, and the window closes afterwards.
 func (m *Model) applyStartupSkillsList(message StartupSkillsListMsg) {
 	if m == nil {
+		return
+	}
+	if !m.skillsResultMatchesScope(message.Scope, message.Generation) {
 		return
 	}
 	if m.skillLoadWarningsComplete {
@@ -9125,8 +9215,11 @@ func (m *Model) applyStartupSkillsList(message StartupSkillsListMsg) {
 		return
 	}
 	response := message.Response
-	m.skillsInventory = &response
-	m.skillsInventoryCWD = cwd
+	scope := strings.TrimSpace(message.Scope)
+	if scope == "" {
+		scope = m.skillsCatalogScope()
+	}
+	m.installSkillsCatalog(scope, cwd, response)
 	m.skillsInventoryErr = ""
 	m.skillsInventoryLoading = false
 	m.applySkillLoadWarnings(cwd, response)
@@ -9631,7 +9724,7 @@ func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
 	m.userTurnPendingStart = false
 	m.flushComputerActivityGroup()
 	m.flushActiveExecCell()
-	m.deferPendingSteers()
+	m.deferPendingSteersForTurn(m.currentTurnID)
 	if message.Err != nil {
 		// Rust #54114: a live failure is a terminal result, not idle.
 		m.programStatusAfterTurn = codextui.ProgramStatus{State: codextui.ProgramStatusError}
@@ -9763,7 +9856,7 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	}
 	m.flushComputerActivityGroup()
 	m.flushActiveExecCell()
-	m.deferPendingSteers()
+	m.deferPendingSteersForTurn(m.currentTurnID)
 	// Rust #54114: cancellation is idle, not a failed task.
 	m.programStatusAfterTurn = codextui.ProgramStatus{}
 	m.setStatus("idle")
@@ -15461,6 +15554,12 @@ func (m *Model) applyEditQueuedMessageKey(msg keymsg.KeyMsg, keySpec string) boo
 		return false
 	}
 	last := m.queued[len(m.queued)-1]
+	if last.ProtectDraftOnRecall && strings.TrimSpace(m.composer.Value()) != "" {
+		// Recovered input must not overwrite a live draft (Rust #68767).
+		m.notice = "Finish or clear the current draft before editing recovered input."
+		m.refreshTranscript()
+		return true
+	}
 	m.queued = m.queued[:len(m.queued)-1]
 	// Rust #58412: a queued literal bang keeps its literal text when edited.
 	m.setComposerPromptWithMode(last.Request.Prompt, strings.HasPrefix(strings.TrimSpace(last.Request.Prompt), "!") && !last.Request.LiteralInput)

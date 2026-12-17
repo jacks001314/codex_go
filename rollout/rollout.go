@@ -2165,6 +2165,14 @@ func cloneUint64Ptr(value *uint64) *uint64 {
 	return &clone
 }
 
+// ParseRolloutLine decodes one raw rollout line. It mirrors Rust's public
+// parse_rollout_line helper used by bounded history scans.
+func ParseRolloutLine(raw []byte) (Line, error) {
+	var line Line
+	err := unmarshalLine(bytes.TrimRight(raw, "\r\n"), &line)
+	return line, err
+}
+
 func Load(path string) ([]Line, int, error) {
 	// Rust's `open_rollout_line_reader` resolves the current representation and
 	// retries a not-found transition, recording one read metric per reader.

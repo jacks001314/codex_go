@@ -85,13 +85,31 @@ type RolloutLineReader struct {
 // a line reader, retrying a not-found resolution within Rust's retry budget. The
 // caller must Close the reader; the read metric is recorded on Close.
 func OpenRolloutLineReader(path string) (*RolloutLineReader, error) {
+	return openRolloutLineReader(path, nil)
+}
+
+// ErrRolloutTooLarge reports that a bounded read exceeded its decoded byte
+// budget. Go mirrors Rust's io::ErrorKind::FileTooLarge with a sentinel.
+var ErrRolloutTooLarge = errors.New("decoded rollout exceeds the size limit")
+
+// OpenBoundedRolloutLineReader opens a rollout whose decoded bytes, including
+// line delimiters, may not exceed maxBytes. The first read after the exact
+// budget probes one more byte so equality succeeds and an excess is reported.
+func OpenBoundedRolloutLineReader(path string, maxBytes int64) (*RolloutLineReader, error) {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	return openRolloutLineReader(path, &maxBytes)
+}
+
+func openRolloutLineReader(path string, maxBytes *int64) (*RolloutLineReader, error) {
 	startedAt := time.Now()
 	var (
 		reader *RolloutLineReader
 		err    error
 	)
 	for attempt := 0; attempt < rolloutLineReaderMaxNotFoundRetries; attempt++ {
-		reader, err = openRolloutLineReaderOnce(path)
+		reader, err = openRolloutLineReaderOnce(path, maxBytes)
 		if err == nil {
 			reader.duration = time.Since(startedAt)
 			return reader, nil
@@ -125,7 +143,7 @@ func OpenRolloutLineReader(path string) (*RolloutLineReader, error) {
 	return nil, err
 }
 
-func openRolloutLineReaderOnce(path string) (*RolloutLineReader, error) {
+func openRolloutLineReaderOnce(path string, maxBytes *int64) (*RolloutLineReader, error) {
 	resolved := strings.TrimSpace(path)
 	if existing, ok := ExistingRolloutPath(path); ok {
 		resolved = existing
@@ -134,26 +152,60 @@ func openRolloutLineReaderOnce(path string) (*RolloutLineReader, error) {
 	if err != nil {
 		return nil, err
 	}
+	var source io.Reader = file
+	closers := []func() error{file.Close}
+	format := rolloutReadFormatPlain
 	if strings.HasSuffix(strings.ToLower(resolved), ".zst") {
 		decoder, decodeErr := newDiagnosticZstdDecoder(file)
 		if decodeErr != nil {
 			_ = file.Close()
 			return nil, decodeErr
 		}
-		return &RolloutLineReader{
-			reader: bufio.NewReader(decoder),
-			closers: []func() error{
-				func() error { decoder.Close(); return nil },
-				file.Close,
-			},
-			format: rolloutReadFormatZstd,
-		}, nil
+		source = decoder
+		closers = []func() error{
+			func() error { decoder.Close(); return nil },
+			file.Close,
+		}
+		format = rolloutReadFormatZstd
+	}
+	if maxBytes != nil {
+		source = &decodedByteLimitReader{reader: source, remaining: *maxBytes}
 	}
 	return &RolloutLineReader{
-		reader:  bufio.NewReader(file),
-		closers: []func() error{file.Close},
-		format:  rolloutReadFormatPlain,
+		reader:  bufio.NewReader(source),
+		closers: closers,
+		format:  format,
 	}, nil
+}
+
+// decodedByteLimitReader returns the complete byte budget before probing for
+// excess, matching Rust compression::reader::LimitedRead.
+type decodedByteLimitReader struct {
+	reader    io.Reader
+	remaining int64
+}
+
+func (r *decodedByteLimitReader) Read(buffer []byte) (int, error) {
+	if r == nil {
+		return 0, io.EOF
+	}
+	if len(buffer) == 0 {
+		return 0, nil
+	}
+	if r.remaining == 0 {
+		var probe [1]byte
+		n, err := r.reader.Read(probe[:])
+		if n > 0 {
+			return 0, ErrRolloutTooLarge
+		}
+		return 0, err
+	}
+	if int64(len(buffer)) > r.remaining {
+		buffer = buffer[:int(r.remaining)]
+	}
+	n, err := r.reader.Read(buffer)
+	r.remaining -= int64(n)
+	return n, err
 }
 
 // ReadLine returns the next raw line (newline included). It reports io.EOF once
@@ -179,7 +231,9 @@ func (r *RolloutLineReader) ReadLine() ([]byte, error) {
 		// Partial data delivered together with an error is not a completed line:
 		// Rust's reader surfaces the error and keeps `read_any_line` as-is.
 		r.fail("read", err)
-		if len(raw) == 0 {
+		if len(raw) == 0 || errors.Is(err, ErrRolloutTooLarge) {
+			// Rust's `BufRead::lines` drops the partial string when a bounded
+			// read hits the limit, so the truncated tail is never a record.
 			return nil, err
 		}
 		return raw, nil

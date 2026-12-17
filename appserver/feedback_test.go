@@ -68,10 +68,56 @@ func TestApplyFeedbackMetadataRejectsClientPromptTagsLikeRust(t *testing.T) {
 		t.Fatalf("tags without rollout metadata = %#v", tags)
 	}
 	tags = applyFeedbackTurnMetadata(map[string]string{"prompt_hash": "unverified"}, feedbackTurnMetadata{
-		Model: "reported-model", Effort: "Some(High)", PromptHash: "rollout-hash",
+		Model: "reported-model", Effort: "Some(High)", PromptHash: "rollout-hash", HasModel: true,
 	}, true)
 	if tags["model"] != "reported-model" || tags["effort"] != "Some(High)" || tags["prompt_hash"] != "rollout-hash" {
 		t.Fatalf("derived tags = %#v", tags)
+	}
+}
+
+func TestFeedbackMetadataPartialScanKeepsOnlyPromptHashLikeRust(t *testing.T) {
+	prompt := "actual  developer" + string(rune(13)) + string(rune(10)) + "prompt" + string(rune(9))
+	promptHash := normalizedFeedbackPromptHash(prompt)
+	promptJSON, err := json.Marshal(prompt)
+	if err != nil {
+		t.Fatalf("Marshal(prompt) error = %v", err)
+	}
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	newline := string(rune(10))
+	contents := strings.Join([]string{
+		`{"timestamp":"2026-07-29T00:00:00Z","type":"session_meta","payload":{"id":"thread-1","base_instructions":` + string(promptJSON) + `}}`,
+		`{"timestamp":"2026-07-29T00:00:00Z","type":"turn_context","payload":{"turn_id":"turn-1","model":"reported-model","effort":"high"}}`,
+		`{"timestamp":"2026-07-29T00:00:01Z","type":"turn_context","payload":{"turn_id":"turn-2","model":"latest-model","effort":"ultra"}}`,
+	}, newline) + newline
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	// Stop midway through the second turn. Rust keeps the session prompt hash
+	// and an explicitly matched turn, and cannot identify the latest turn.
+	limit := int64(len(contents)) - 2
+	turnOne := "turn-1"
+	metadata, ok := feedbackTurnMetadataFromRolloutBounded(path, &turnOne, limit)
+	if !ok || !metadata.HasModel || metadata.Model != "reported-model" || metadata.Effort != "Some(High)" || metadata.PromptHash != promptHash {
+		t.Fatalf("matched partial turn = metadata %#v ok %t", metadata, ok)
+	}
+
+	turnTwo := "turn-2"
+	for name, selected := range map[string]*string{"latest": nil, "partial turn": &turnTwo} {
+		metadata, ok := feedbackTurnMetadataFromRolloutBounded(path, selected, limit)
+		if !ok || metadata.HasModel || metadata.Model != "" || metadata.PromptHash != promptHash {
+			t.Fatalf("%s partial scan = metadata %#v ok %t", name, metadata, ok)
+		}
+		tags := applyFeedbackTurnMetadata(map[string]string{"prompt_hash": "client"}, metadata, ok)
+		if _, exists := tags["model"]; exists {
+			t.Fatalf("%s partial scan wrote model tag %#v", name, tags)
+		}
+		if _, exists := tags["effort"]; exists {
+			t.Fatalf("%s partial scan wrote effort tag %#v", name, tags)
+		}
+		if tags["prompt_hash"] != promptHash {
+			t.Fatalf("%s partial scan prompt hash = %#v", name, tags)
+		}
 	}
 }
 

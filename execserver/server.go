@@ -4422,7 +4422,7 @@ func (p *processState) finishWithCode(waitErr error, explicitCode *int) {
 		code := p.cmd.ProcessState.ExitCode()
 		p.exitCode = &code
 	}
-	if p.exitCode != nil {
+	if p.exitCode != nil && *p.exitCode != 0 {
 		p.sandboxDenied = sandbox.IsLikelySandboxDenied(p.sandboxType, p.sandboxExecOutputLocked(*p.exitCode))
 	}
 	p.exited = true

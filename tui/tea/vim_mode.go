@@ -346,6 +346,12 @@ func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 		m.yankVimLine()
 	case m.keyMatches("vim_normal", "paste_after", keySpec):
 		m.pasteVimAfterCursor()
+	case m.keyMatches("vim_normal", "paste_before", keySpec):
+		m.pasteVimBeforeCursor()
+	case m.keyMatches("vim_normal", "delete_char_backward", keySpec):
+		m.deleteVimCharBeforeCursor()
+	case m.keyMatches("vim_normal", "substitute_line", keySpec):
+		m.substituteVimLine()
 	case m.keyMatches("vim_normal", "start_delete_operator", keySpec):
 		m.vimPendingOp = "d"
 	case m.keyMatches("vim_normal", "start_yank_operator", keySpec):
@@ -843,6 +849,61 @@ func (m *Model) pasteVimAfterCursorWithRecord(record bool) {
 	if record {
 		m.recordVimPaste()
 	}
+	m.vimFinishEdit(startedEdit)
+}
+
+// pasteVimBeforeCursor inserts the yank buffer before the cursor (P). A
+// linewise yank pastes above the current line.
+func (m *Model) pasteVimBeforeCursor() {
+	if m == nil || m.vimYank == "" {
+		return
+	}
+	startedEdit := m.vimBeginEdit()
+	if m.vimYankLinewise {
+		lineStart := m.vimLineStartByteOffset()
+		text := strings.TrimRight(m.vimYank, "\n")
+		_, contentStart := m.insertComposerRegisterText(text, m.vimRegisterSpans(text), lineStart, "", "\n")
+		m.vimSetCursorAtByteOffset(contentStart)
+		m.recordVimPaste()
+		m.vimFinishEdit(startedEdit)
+		return
+	}
+	offset := m.vimValueByteOffset()
+	m.insertComposerRegisterText(m.vimYank, m.vimRegisterSpans(m.vimYank), offset, "", "")
+	m.recordVimPaste()
+	m.vimFinishEdit(startedEdit)
+}
+
+// deleteVimCharBeforeCursor removes the grapheme before the cursor (X). At the
+// start of a line Vim leaves the line break alone.
+func (m *Model) deleteVimCharBeforeCursor() {
+	if m == nil {
+		return
+	}
+	offset := m.vimValueByteOffset()
+	lineStart := m.vimLineStartByteOffset()
+	if offset <= lineStart || offset > len(m.composer.Value()) {
+		return
+	}
+	_, size := utf8.DecodeLastRuneInString(m.composer.Value()[:offset])
+	startedEdit := m.vimBeginEdit()
+	m.replaceVimText(offset-size, offset, "")
+	m.vimSetCursorAtByteOffset(offset - size)
+	m.vimFinishEdit(startedEdit)
+}
+
+// substituteVimLine replaces the current line with an empty one and enters
+// insert mode (S).
+func (m *Model) substituteVimLine() {
+	if m == nil {
+		return
+	}
+	startedEdit := m.vimBeginEdit()
+	lineStart := m.vimLineStartByteOffset()
+	lineEnd := lineStart + len(m.vimCurrentLine())
+	m.replaceVimText(lineStart, lineEnd, "")
+	m.vimSetCursorAtByteOffset(lineStart)
+	m.vimInsert = true
 	m.vimFinishEdit(startedEdit)
 }
 

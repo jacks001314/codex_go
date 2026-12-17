@@ -33,7 +33,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 
 	all := keymapPageTabByLabel(t, tabs, "All")
 	// composer.undo/composer.redo (#61954) join the picker.
-	if all.Summary != "177 actions, 0 customized, 24 unbound." {
+	if all.Summary != "181 actions, 0 customized, 25 unbound." {
 		t.Fatalf("all summary = %q (rows=%d)", all.Summary, len(rows))
 	}
 	if got := keymapPageTabByLabel(t, tabs, "Common").Summary; got != "21 actions." {
@@ -43,14 +43,14 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	if customized.Summary != "0 actions." || len(customized.Rows) != 0 {
 		t.Fatalf("customized tab = %q rows:%d", customized.Summary, len(customized.Rows))
 	}
-	unbound := keymapPageTabByLabel(t, tabs, "Unbound (24)")
-	if unbound.Summary != "24 actions." || len(unbound.Rows) != 24 {
+	unbound := keymapPageTabByLabel(t, tabs, "Unbound (25)")
+	if unbound.Summary != "25 actions." || len(unbound.Rows) != 25 {
 		t.Fatalf("unbound tab = %q rows:%d", unbound.Summary, len(unbound.Rows))
 	}
 	wantUnbound := []string{
 		"Open Agents", "Toggle Vim Mode", "Toggle Fast Mode", "Close Sidebar Tab", "Sidebar Up", "Sidebar Down",
 		"Focus Main Composer", "Focus Sidebar Tabs", "Focus Sidebar Content", "Focus Pane Left",
-		"Focus Pane Right", "Hide Pane", "Toggle Pane Zoom",
+		"Focus Pane Right", "Hide Pane", "Hide All Sidebars", "Toggle Pane Zoom",
 		"Minimize Pane Width", "Maximize Pane Width", "Equalize Pane Widths",
 		"Resize Panes", "Move Divider Left", "Move Divider Right",
 		"Previous Permission Mode", "Next Permission Mode", "Scroll Up", "Scroll Down", "Kill Whole Line",
@@ -62,7 +62,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	}
 
 	counts := map[string]int{
-		"App": 41, "Composer": 7, "Editor": 17, "Vim": 69,
+		"App": 42, "Composer": 7, "Editor": 17, "Vim": 72,
 		"Navigation": 22, "Agents": 13, "Approval": 8,
 	}
 	for label, want := range counts {
@@ -109,7 +109,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	for index, tab := range tabs {
 		labels[index] = tab.Label
 	}
-	wantLabels := []string{"All", "Common", "Customized (0)", "Unbound (24)", "App", "Composer", "Editor", "Vim", "Navigation", "Agents", "Approval", "Debug"}
+	wantLabels := []string{"All", "Common", "Customized (0)", "Unbound (25)", "App", "Composer", "Editor", "Vim", "Navigation", "Agents", "Approval", "Debug"}
 	if len(labels) != len(wantLabels) {
 		t.Fatalf("tabs = %#v", labels)
 	}
@@ -127,8 +127,8 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 func TestKeymapPageVimTabLikeRust(t *testing.T) {
 	rows := KeymapPageRows(KeymapActionFilter{FastModeEnabled: true}, nil)
 	vim := keymapPageTabByLabel(t, KeymapPageTabs(rows), "Vim")
-	if len(vim.Rows) != 69 {
-		t.Fatalf("Vim rows = %d, want 69", len(vim.Rows))
+	if len(vim.Rows) != 72 {
+		t.Fatalf("Vim rows = %d, want 72", len(vim.Rows))
 	}
 	want := []struct {
 		contextLabel string
@@ -176,17 +176,17 @@ func TestKeymapPageVimTabLikeRust(t *testing.T) {
 		{"Previous", "shift-n"},
 	}
 	for offset, tc := range search {
-		index := 36 + offset
+		index := 39 + offset
 		row := vim.Rows[index]
 		if row.Context != "vim_search" || row.ContextLabel != "Vim search" || row.Label != tc.label || row.BindingSummary != tc.summary {
 			t.Fatalf("Vim row %d = %s %q / %q, want vim_search %q / %q", index, row.Context, row.Label, row.BindingSummary, tc.label, tc.summary)
 		}
 	}
-	if row := vim.Rows[40]; row.Context != "vim_operator" || row.Label != "Delete Line" {
-		t.Fatalf("Vim row 40 = %s %q, want the first Vim operator action", row.Context, row.Label)
+	if row := vim.Rows[43]; row.Context != "vim_operator" || row.Label != "Delete Line" {
+		t.Fatalf("Vim row 43 = %s %q, want the first Vim operator action", row.Context, row.Label)
 	}
-	if row := vim.Rows[55]; row.Context != "vim_operator" || row.Label != "Motion Jump Top" || row.BindingSummary != "g g" {
-		t.Fatalf("Vim row 55 = %s %q / %q, want Motion Jump Top with the implicit g g chord", row.Context, row.Label, row.BindingSummary)
+	if row := vim.Rows[58]; row.Context != "vim_operator" || row.Label != "Motion Jump Top" || row.BindingSummary != "g g" {
+		t.Fatalf("Vim row 58 = %s %q / %q, want Motion Jump Top with the implicit g g chord", row.Context, row.Label, row.BindingSummary)
 	}
 }
 

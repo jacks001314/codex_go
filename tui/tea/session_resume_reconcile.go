@@ -53,6 +53,64 @@ func (m *Model) reconcileConfirmedSessionInput(threadID string, messages []codex
 	m.rejectedSteers = withoutConfirmedQueuedSubmissions(m.rejectedSteers, confirmed)
 }
 
+// reconcileReopenedQueue checks the turn that owned restored input before the
+// resumed view releases its queue (Rust #68767). Input owned by an interrupted
+// turn is kept for review instead of being submitted or retried automatically.
+// A steer whose turn is still running stays pending until a receipt arrives.
+func (m *Model) reconcileReopenedQueue(turns []SessionResumeTurn) {
+	if m == nil || len(turns) == 0 {
+		return
+	}
+	statuses := make(map[string]string, len(turns))
+	for _, turn := range turns {
+		id := strings.TrimSpace(turn.ID)
+		if id == "" {
+			continue
+		}
+		statuses[id] = strings.ToLower(strings.TrimSpace(turn.Status))
+	}
+	if len(statuses) == 0 {
+		return
+	}
+	interrupted := func(turnID string) bool {
+		return statuses[strings.TrimSpace(turnID)] == "interrupted"
+	}
+	for index := range m.queued {
+		if interrupted(m.queued[index].OwnerTurnID) {
+			m.queued[index].ProtectDraftOnRecall = true
+		}
+	}
+	for index := range m.rejectedSteers {
+		if interrupted(m.rejectedSteers[index].OwnerTurnID) {
+			m.rejectedSteers[index].ProtectDraftOnRecall = true
+		}
+	}
+	if len(m.pendingSteers) == 0 {
+		return
+	}
+	kept := make([]pendingSteerSubmission, 0, len(m.pendingSteers))
+	for index := range m.pendingSteers {
+		pending := m.pendingSteers[index]
+		owner := strings.TrimSpace(pending.TurnID)
+		if owner == "" || !interrupted(owner) {
+			if owner != "" {
+				pending.NeedsConfirmation = true
+			}
+			kept = append(kept, pending)
+			continue
+		}
+		// The turn ended without confirming this steer. Keep it in front of
+		// follow-ups for review; a late receipt still removes it by client id.
+		m.queued = append([]queuedSubmission{{
+			Request:              cloneSubmitRequest(pending.Request),
+			ParseCommand:         true,
+			OwnerTurnID:          owner,
+			ProtectDraftOnRecall: true,
+		}}, m.queued...)
+	}
+	m.pendingSteers = kept
+}
+
 // confirmedUserMessageIDs mirrors Rust's confirmed_user_message_ids: only user
 // message items confirm a submission. Assistant text that happens to repeat a
 // client id must not acknowledge pending input.

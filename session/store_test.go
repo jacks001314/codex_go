@@ -1522,3 +1522,22 @@ func TestCloneMetadataDeepCopiesDaybreakEnabled(t *testing.T) {
 		t.Fatalf("original DaybreakEnabled = %#v, want true", original.DaybreakEnabled)
 	}
 }
+
+func TestListRecordsSearchIgnoresUserRipgrepConfigLikeRust(t *testing.T) {
+	config := t.TempDir() + string(filepath.Separator) + "ripgreprc"
+	if err := os.WriteFile(config, []byte("--max-filesize=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("RIPGREP_CONFIG_PATH", config)
+	records := []Record{{
+		ID: "thread-search", Title: "Unrelated title",
+		Items: []Item{{Type: "message", Role: "user", Text: "needle survives user ripgrep settings"}},
+	}}
+	page, err := ListRecords(records, ListOptions{Search: "needle", PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Records) != 1 || page.Records[0].ID != "thread-search" {
+		t.Fatalf("native search records = %#v", page.Records)
+	}
+}

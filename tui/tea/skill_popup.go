@@ -47,6 +47,7 @@ func (m *Model) refreshSkillPopup() bubbletea.Cmd {
 	if m.threadUnavailable {
 		m.skillPopup = skillPopupState{}
 		m.mentionPopup = nil
+		m.skillPopupRefreshKey = ""
 		return nil
 	}
 	// Rust #63054: `$` and `@` tokens in a `!` shell command are literal
@@ -55,21 +56,33 @@ func (m *Model) refreshSkillPopup() bubbletea.Cmd {
 	if m.isBangShellCommand() {
 		m.skillPopup = skillPopupState{}
 		m.mentionPopup = nil
+		m.skillPopupRefreshKey = ""
 		return nil
 	}
 	query, ok := skillPopupQuery(m.composer.Value())
 	if !ok && features.Enabled(m.featureSettings, "mentions_v2") {
 		m.skillPopup = skillPopupState{}
+		m.skillPopupRefreshKey = ""
 		return m.refreshMentionPopup()
 	}
 	if !ok {
 		m.skillPopup = skillPopupState{}
 		m.mentionPopup = nil
+		m.skillPopupRefreshKey = ""
 		return nil
 	}
 	m.mentionPopup = nil
 	cwd := strings.TrimSpace(m.sessionCWD)
-	inventoryReady := m.skillsInventory != nil && m.skillsInventoryCWD == cwd
+	scope := m.skillsCatalogScope()
+	cacheKey := skillsCatalogCacheKey(scope, cwd)
+	// A cached catalog for this connection appears immediately. Lookups for a
+	// previous backend or account are never shown (Rust #68763).
+	if !m.skillsInventoryMatchesCurrentConnection(cwd) {
+		if cached, ok := m.cachedSkillsCatalog(scope, cwd); ok {
+			m.installSkillsCatalog(scope, cwd, *cached)
+		}
+	}
+	inventoryReady := m.skillsInventoryMatchesCurrentConnection(cwd)
 	inventoryError := m.skillsInventoryErr != "" && m.skillsInventoryCWD == cwd
 	if !inventoryReady && !inventoryError {
 		m.skillPopup = skillPopupState{
@@ -82,10 +95,12 @@ func (m *Model) refreshSkillPopup() bubbletea.Cmd {
 			return nil
 		}
 		m.skillsInventoryLoading = true
+		m.skillPopupRefreshKey = cacheKey
 		reader := m.onReadSkills
+		generation := m.skillsInventoryGeneration
 		return func() bubbletea.Msg {
 			response, err := reader(cwd, false)
-			return SkillsInventoryResultMsg{CWD: cwd, Response: response, Err: err}
+			return SkillsInventoryResultMsg{CWD: cwd, Scope: scope, Generation: generation, Response: response, Err: err}
 		}
 	}
 	pluginRoots := skillPluginCacheRoots(m.codexHome)
@@ -110,7 +125,19 @@ func (m *Model) refreshSkillPopup() bubbletea.Cmd {
 		ScrollTop: skillPopupScrollTop(m.skillPopup, query),
 		Err:       m.skillsInventoryErr,
 	}
-	return nil
+	if m.onReadSkills == nil || m.skillPopupRefreshKey == cacheKey {
+		return nil
+	}
+	// Opening the picker shows the cached suggestions and refreshes once in the
+	// background (Rust #68763).
+	m.skillPopupRefreshKey = cacheKey
+	m.skillsInventoryLoading = true
+	reader := m.onReadSkills
+	generation := m.skillsInventoryGeneration
+	return func() bubbletea.Msg {
+		response, err := reader(cwd, true)
+		return SkillsInventoryResultMsg{CWD: cwd, Scope: scope, Generation: generation, Response: response, Err: err}
+	}
 }
 
 // skillPopupScrollTop keeps the popup window in place while the list is
@@ -386,22 +413,36 @@ func (m *Model) applySkillsInventoryResult(message SkillsInventoryResultMsg) {
 	if m == nil {
 		return
 	}
+	// Rust #68763: ignore a lookup that started against an earlier account or
+	// connection.
+	if !m.skillsResultMatchesScope(message.Scope, message.Generation) {
+		return
+	}
 	m.skillsInventoryLoading = false
 	// Rust #54050: a queued skills refresh for a directory that is no longer
 	// current must not replace the active inventory.
 	if !m.skillsResultMatchesCurrentCWD(message.CWD) {
 		return
 	}
+	cwd := strings.TrimSpace(message.CWD)
 	if message.Err != nil {
-		m.skillsInventoryCWD = strings.TrimSpace(message.CWD)
-		m.skillsInventoryErr = strings.TrimSpace(message.Err.Error())
-		if m.skillsInventoryErr == "" {
-			m.skillsInventoryErr = "failed to load skills"
+		// Keep the previous entries when a refresh fails; only report the error
+		// when there is nothing cached to show (Rust #68763).
+		if m.skillsInventoryMatchesCurrentConnection(cwd) {
+			m.skillsInventoryErr = ""
+		} else {
+			m.skillsInventoryCWD = cwd
+			m.skillsInventoryErr = strings.TrimSpace(message.Err.Error())
+			if m.skillsInventoryErr == "" {
+				m.skillsInventoryErr = "failed to load skills"
+			}
 		}
 	} else {
-		response := message.Response
-		m.skillsInventory = &response
-		m.skillsInventoryCWD = strings.TrimSpace(message.CWD)
+		scope := strings.TrimSpace(message.Scope)
+		if scope == "" {
+			scope = m.skillsCatalogScope()
+		}
+		m.installSkillsCatalog(scope, cwd, message.Response)
 		m.skillsInventoryErr = ""
 	}
 	m.refreshSkillPopup()
@@ -426,6 +467,7 @@ func (m *Model) updateSkillPopupKey(msg keymsg.KeyMsg) (bubbletea.Cmd, bool) {
 		return nil, true
 	case keymsg.KeyEsc:
 		m.skillPopup = skillPopupState{}
+		m.skillPopupRefreshKey = ""
 		return nil, true
 	case keymsg.KeyEnter, keymsg.KeyTab:
 		if m.insertSelectedSkillPopupItem() {
@@ -552,6 +594,7 @@ func (m *Model) insertSelectedSkillPopupItem() bool {
 	m.addComposerSkillMentionBinding(item)
 	m.mentionUsage.record(item.Path)
 	m.skillPopup = skillPopupState{}
+	m.skillPopupRefreshKey = ""
 	return true
 }
 

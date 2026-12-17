@@ -10176,7 +10176,69 @@ func (r *RuntimeRouter) persistTurnEnvironmentSelections(params *turn.TurnStartP
 	if params == nil || params.Environments == nil {
 		return nil
 	}
+	params.Environments = r.adoptTurnEnvironmentBindings(params.ThreadID, params.Environments)
 	return r.persistThreadEnvironmentSelections(params.ThreadID, params.Environments)
+}
+
+// runtimeEnvironmentBindingKey is internal thread metadata. Rust #68802 gives
+// every delegated selection a distinct identity even when a reselection uses
+// the same workspace, so a pending configuration reply from an earlier owner
+// binding cannot follow the new selection. Protocol snapshots project known
+// keys, so this value never reaches clients.
+const runtimeEnvironmentBindingKey = "_binding"
+
+func environmentSelectionBinding(selection map[string]any) string {
+	if selection == nil {
+		return ""
+	}
+	return strings.TrimSpace(threadItemStringFromAnyMap(selection, runtimeEnvironmentBindingKey))
+}
+
+// adoptTurnEnvironmentBindings keeps the identity of a workspace that is still
+// selected and gives a freshly added workspace its own identity. A turn adopts
+// the binding persisted by the latest thread settings reselection even when
+// the selection values are unchanged (Rust #68802).
+func (r *RuntimeRouter) adoptTurnEnvironmentBindings(threadID string, environments []map[string]any) []map[string]any {
+	if r == nil || len(environments) == 0 {
+		return environments
+	}
+	existing := r.threadEnvironmentSelections(threadID)
+	out := make([]map[string]any, 0, len(environments))
+	for _, selection := range environments {
+		next := cloneAnyMap(selection)
+		binding := ""
+		for _, current := range existing {
+			currentBinding := environmentSelectionBinding(current)
+			if currentBinding == "" || !sameEnvironmentAttachment(current, next) {
+				continue
+			}
+			// Only the identity of a workspace that is still selected carries
+			// forward. Client-supplied values never choose a binding.
+			binding = currentBinding
+			break
+		}
+		if binding == "" {
+			binding = uuid.NewString()
+		}
+		next[runtimeEnvironmentBindingKey] = binding
+		out = append(out, next)
+	}
+	return out
+}
+
+// reselectedEnvironmentBindings starts a new binding generation for an
+// explicit settings reselection, including identical values (Rust #68802).
+func reselectedEnvironmentBindings(environments []map[string]any) []map[string]any {
+	if len(environments) == 0 {
+		return environments
+	}
+	out := make([]map[string]any, 0, len(environments))
+	for _, selection := range environments {
+		next := cloneAnyMap(selection)
+		next[runtimeEnvironmentBindingKey] = uuid.NewString()
+		out = append(out, next)
+	}
+	return out
 }
 
 func (r *RuntimeRouter) persistThreadEnvironmentSelections(threadID string, environments []map[string]any) error {
@@ -12246,7 +12308,11 @@ func (r *RuntimeRouter) persistThreadSettingsUpdate(params *SettingsUpdateParams
 		if len(*params.Environments) == 0 {
 			delete(record.Metadata.Extra, runtimeEnvironmentSelectionsExtraKey)
 		} else {
-			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = cloneMapSlice(*params.Environments)
+			// An explicit settings list is a reselection: give every entry a new
+			// binding generation even when the workspace values are unchanged.
+			bound := reselectedEnvironmentBindings(*params.Environments)
+			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = bound
+			*params.Environments = cloneMapSlice(bound)
 		}
 	}
 	configOverrides := threadRecordConfigOverrides(record)

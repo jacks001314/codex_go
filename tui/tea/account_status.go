@@ -40,6 +40,9 @@ func (m *Model) applyAccountStatusUpdated(message AccountStatusUpdatedMsg) bubbl
 		// Rust #63553 clears the cached model catalogs on an account change;
 		// each provider list belongs to the account the server authenticated.
 		m.clearModelPickerCatalogs()
+		// Rust #68763 discards the skill catalog when the account changes or
+		// Cloud access is lost, and drops pending lookups with it.
+		m.invalidateSkillsCatalog()
 		// Rust #63553 settings.rs: a non-Cloud server with no models left
 		// refetches the account-scoped catalog instead of waiting for /model.
 		if !m.serverOwnedSettings && m.onListModels != nil && !m.modelProviderWriteChanged[m.backendID] {

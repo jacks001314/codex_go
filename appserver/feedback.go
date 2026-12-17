@@ -1,10 +1,12 @@
 package appserver
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -466,44 +468,76 @@ type feedbackTurnMetadata struct {
 	Model      string
 	Effort     string
 	PromptHash string
+	// HasModel records an explicit turn-context match. A bounded scan may retain
+	// only the prompt hash when it cannot prove which turn was last.
+	HasModel bool
 }
 
 func feedbackTurnMetadataFromRollout(path string, turnID *string) (feedbackTurnMetadata, bool) {
+	return feedbackTurnMetadataFromRolloutBounded(path, turnID, FeedbackMaxDecodedUploadBytes)
+}
+
+// feedbackTurnMetadataFromRolloutBounded is the testable form of the bounded
+// scan. Rust's read_bounded_rollout_lines accepts the byte budget per call.
+func feedbackTurnMetadataFromRolloutBounded(path string, turnID *string, maxBytes int64) (feedbackTurnMetadata, bool) {
 	// A thread without a rollout is a normal outcome for feedback upload, so
 	// probe for the file rather than paying the reader's retry budget.
 	if _, ok := rollout.ExistingRolloutPath(path); !ok {
 		return feedbackTurnMetadata{}, false
 	}
-	lines, _, err := rollout.Load(path)
+	reader, err := rollout.OpenBoundedRolloutLineReader(path, maxBytes)
 	if err != nil {
 		return feedbackTurnMetadata{}, false
 	}
-	promptHash := ""
-	for i := range lines {
-		if lines[i].Meta == nil || strings.TrimSpace(lines[i].Meta.BaseInstructions) == "" {
+	defer reader.Close()
+	metadata := feedbackTurnMetadata{}
+	partial := false
+	for {
+		raw, readErr := reader.ReadLine()
+		if readErr != nil {
+			switch {
+			case errors.Is(readErr, io.EOF):
+			case errors.Is(readErr, rollout.ErrRolloutTooLarge):
+				partial = true
+				if turnID == nil {
+					metadata.Model = ""
+					metadata.Effort = ""
+					metadata.HasModel = false
+				}
+			default:
+				return feedbackTurnMetadata{}, false
+			}
+			break
+		}
+		line, parseErr := rollout.ParseRolloutLine(bytes.TrimRight(raw, "\r\n"))
+		if parseErr != nil {
 			continue
 		}
-		promptHash = normalizedFeedbackPromptHash(lines[i].Meta.BaseInstructions)
-		break
-	}
-	for index := len(lines) - 1; index >= 0; index-- {
-		if len(lines[index].TurnContext) == 0 {
+		if line.Meta != nil && metadata.PromptHash == "" && strings.TrimSpace(line.Meta.BaseInstructions) != "" {
+			metadata.PromptHash = normalizedFeedbackPromptHash(line.Meta.BaseInstructions)
+			continue
+		}
+		if len(line.TurnContext) == 0 {
 			continue
 		}
 		var context feedbackTurnContext
-		if err := json.Unmarshal(lines[index].TurnContext, &context); err != nil {
+		if err := json.Unmarshal(line.TurnContext, &context); err != nil {
 			continue
 		}
 		if turnID != nil && (context.TurnID == nil || *context.TurnID != *turnID) {
 			continue
 		}
-		return feedbackTurnMetadata{
-			Model:      context.Model,
-			Effort:     feedbackReasoningEffortTag(context.Effort),
-			PromptHash: promptHash,
-		}, true
+		metadata.Model = context.Model
+		metadata.Effort = feedbackReasoningEffortTag(context.Effort)
+		metadata.HasModel = true
 	}
-	return feedbackTurnMetadata{}, false
+	if !partial && !metadata.HasModel {
+		return feedbackTurnMetadata{}, false
+	}
+	if partial && !metadata.HasModel && metadata.PromptHash == "" {
+		return feedbackTurnMetadata{}, false
+	}
+	return metadata, true
 }
 
 func applyFeedbackTurnMetadata(tags map[string]string, metadata feedbackTurnMetadata, ok bool) map[string]string {
@@ -515,8 +549,12 @@ func applyFeedbackTurnMetadata(tags map[string]string, metadata feedbackTurnMeta
 	if !ok {
 		return tags
 	}
-	tags["model"] = metadata.Model
-	tags["effort"] = metadata.Effort
+	// Rust only inserts model/effort for an explicit turn-context match. A
+	// partial scan may retain just the prompt hash.
+	if metadata.HasModel {
+		tags["model"] = metadata.Model
+		tags["effort"] = metadata.Effort
+	}
 	if metadata.PromptHash != "" {
 		tags["prompt_hash"] = metadata.PromptHash
 	}

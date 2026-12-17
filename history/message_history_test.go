@@ -72,3 +72,23 @@ func TestLookupMessageHistoryEntriesReadsOffsetsInOneBatch(t *testing.T) {
 		t.Fatalf("entries = %#v", entries)
 	}
 }
+
+func TestMessageHistoryMetadataMissingAndSplitBufferLikeRust(t *testing.T) {
+	config := NewMessageHistoryConfig(t.TempDir(), MessageHistoryPersistenceSaveAll, nil)
+	if logID, count := MessageHistoryMetadata(config); logID != 0 || count != 0 {
+		t.Fatalf("missing metadata = %d, %d, want 0, 0", logID, count)
+	}
+	contents := make([]byte, 3*64*1024+1)
+	for i := range contents {
+		contents[i] = 'x'
+	}
+	for _, offset := range []int{0, 64*1024 - 1, 64 * 1024, 2 * 64 * 1024, len(contents) - 1} {
+		contents[offset] = '\n'
+	}
+	if err := os.WriteFile(config.HistoryPath(), contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, count := MessageHistoryMetadata(config); count != 5 {
+		t.Fatalf("split-buffer metadata count = %d, want 5", count)
+	}
+}

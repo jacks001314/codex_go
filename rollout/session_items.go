@@ -2378,7 +2378,11 @@ func normalizeRolloutEventType(value string) string {
 
 func rolloutUserMessageContent(payload rolloutEventPayload) []session.ContentPart {
 	content := []session.ContentPart{}
-	if strings.TrimSpace(payload.Message) != "" {
+	textElements := payload.TextElements
+	if !rolloutTextElementsPresent(textElements) {
+		textElements = payload.TextElementsCamel
+	}
+	if strings.TrimSpace(payload.Message) != "" || rolloutTextElementsPresent(textElements) {
 		content = append(content, session.ContentPart{Type: "input_text", Text: payload.Message})
 	}
 	imageDetails := payload.ImageDetails
@@ -2392,6 +2396,20 @@ func rolloutUserMessageContent(payload rolloutEventPayload) []session.ContentPar
 		content = append(content, session.ContentPart{Type: "input_image", ImageURL: strings.TrimSpace(image), Detail: stringPtrFromAnyAt(imageDetails, i)})
 	}
 	return content
+}
+
+// rolloutTextElementsPresent reports whether a legacy payload carries at least
+// one text element. Blank prose with an element must remain a text content item.
+func rolloutTextElementsPresent(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false
+	}
+	var elements []json.RawMessage
+	if err := json.Unmarshal(trimmed, &elements); err == nil {
+		return len(elements) > 0
+	}
+	return true
 }
 
 func firstNonNilInt64(values ...*int64) *int64 {

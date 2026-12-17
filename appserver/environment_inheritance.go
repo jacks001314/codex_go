@@ -53,6 +53,18 @@ func environmentSelectionWorkspaceRoots(selection map[string]any) []string {
 	return stringSliceFromAny(firstNonNil(selection["workspaceRoots"], selection["workspace_roots"]))
 }
 
+// sameEnvironmentBinding scopes an owner configuration result to the
+// delegated selection it belongs to (Rust #68802). Legacy records predate the
+// internal binding key, so their value match is still honored.
+func sameEnvironmentBinding(left, right map[string]any) bool {
+	leftBinding := environmentSelectionBinding(left)
+	rightBinding := environmentSelectionBinding(right)
+	if leftBinding == "" || rightBinding == "" {
+		return true
+	}
+	return leftBinding == rightBinding
+}
+
 // sameEnvironmentAttachment mirrors Rust's `update_environment_configuration`
 // matcher: environment id, cwd and workspace roots must all agree before an
 // owner result applies to a descendant's attachment.
@@ -148,7 +160,7 @@ func (r *RuntimeRouter) applyInheritedEnvironmentConfigurations(threadID string,
 			continue
 		}
 		for index, selection := range updated {
-			if !sameEnvironmentAttachment(selection, candidate) {
+			if !sameEnvironmentAttachment(selection, candidate) || !sameEnvironmentBinding(selection, candidate) {
 				continue
 			}
 			current, err := environmentConfigStateFromAnyMap(selection)

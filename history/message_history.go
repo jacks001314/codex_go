@@ -2,12 +2,14 @@ package history
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -151,7 +153,7 @@ func MessageHistoryTrimTargetBytes(maxBytes int, newestEntryLen int) int {
 func MessageHistoryMetadata(config *MessageHistoryConfig) (uint64, int) {
 	path := config.HistoryPath()
 	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) || err != nil {
+	if err != nil {
 		return 0, 0
 	}
 	id := logIdentity(info)
@@ -160,13 +162,26 @@ func MessageHistoryMetadata(config *MessageHistoryConfig) (uint64, int) {
 		return id, 0
 	}
 	defer file.Close()
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
+	// Count delimiters directly so one scan covers every read buffer and a
+	// history entry larger than bufio.Scanner's token limit is still counted.
+	buffer := make([]byte, 64*1024)
 	count := 0
-	for scanner.Scan() {
-		count++
+	for {
+		n, readErr := file.Read(buffer)
+		if n > 0 {
+			count += bytes.Count(buffer[:n], []byte{'\n'})
+		}
+		switch {
+		case readErr == nil:
+			continue
+		case errors.Is(readErr, io.EOF):
+			return id, count
+		case errors.Is(readErr, syscall.EINTR):
+			continue
+		default:
+			return id, 0
+		}
 	}
-	return id, count
 }
 
 func LookupMessageHistoryEntry(logID uint64, offset int, config *MessageHistoryConfig) (*MessageHistoryEntry, bool) {
