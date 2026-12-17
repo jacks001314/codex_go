@@ -824,28 +824,55 @@ func (e *skillsToolExecutor) skillReadAuthorityForPackage(ctx context.Context, p
 	type namedInstallation struct {
 		authority skillsToolAuthority
 		pkg       string
+		visible   bool
 	}
 	named := make([]namedInstallation, 0, 1)
-	seen := map[namedInstallation]bool{}
-	addNamed := func(authority skillsToolAuthority, pkg string) {
-		installation := namedInstallation{authority: authority, pkg: pkg}
-		if seen[installation] {
+	seen := map[struct {
+		authority skillsToolAuthority
+		pkg       string
+	}]bool{}
+	addNamed := func(authority skillsToolAuthority, pkg string, visible bool) {
+		key := struct {
+			authority skillsToolAuthority
+			pkg       string
+		}{authority: authority, pkg: pkg}
+		if seen[key] {
+			if visible {
+				for i := range named {
+					if named[i].authority == authority && named[i].pkg == pkg {
+						named[i].visible = true
+					}
+				}
+			}
 			return
 		}
-		seen[installation] = true
-		named = append(named, installation)
+		seen[key] = true
+		named = append(named, namedInstallation{authority: authority, pkg: pkg, visible: visible})
 	}
 	for _, skill := range cloud.Skills {
-		if skillListedNameMatches(skill.Name, packageArg) {
-			addNamed(skillsToolAuthority{Kind: "orchestrator"}, skill.Package)
+		// Rust #68274: reads may address an unlisted skill by its exact name.
+		if skillPackageMatchesLookupName(cloudEntries, skill.Package, packageArg, /*allowUnlisted*/ true) {
+			addNamed(skillsToolAuthority{Kind: "orchestrator"}, skill.Package, skill.PromptVisible)
 		}
 	}
 	for _, entry := range executor.Entries {
-		if !entry.Enabled || !entry.PromptVisible || entry.Authority.Kind != skillprovider.SourceExecutor || entry.Authority.ID == "" {
+		if !entry.Enabled || entry.Authority.Kind != skillprovider.SourceExecutor || entry.Authority.ID == "" {
 			continue
 		}
-		if skillListedNameMatches(entry.Name, packageArg) {
-			addNamed(skillsToolAuthority{Kind: "executor", ID: entry.Authority.ID}, entry.PackageID)
+		if skillPackageMatchesLookupName(executor.Entries, entry.PackageID, packageArg, /*allowUnlisted*/ true) {
+			addNamed(skillsToolAuthority{Kind: "executor", ID: entry.Authority.ID}, entry.PackageID, entry.PromptVisible)
+		}
+	}
+	if len(named) > 1 {
+		// A hidden skill must not make an advertised name ambiguous.
+		visible := make([]namedInstallation, 0, len(named))
+		for _, installation := range named {
+			if installation.visible {
+				visible = append(visible, installation)
+			}
+		}
+		if len(visible) > 0 {
+			named = visible
 		}
 	}
 	switch len(named) {
@@ -999,6 +1026,11 @@ func (e *skillsToolExecutor) listedSkills(ctx context.Context, kind string) ([]l
 		catalog := e.orchestratorSkillCatalog()
 		listed := make([]listedSkill, 0, len(catalog.Skills))
 		for _, skill := range catalog.Skills {
+			// Rust #68274: an unlisted skill stays readable by exact name but is
+			// never advertised by the prompt or skills.list.
+			if !skill.PromptVisible {
+				continue
+			}
 			listed = append(listed, listedSkill{
 				Authority:    skillsToolAuthority{Kind: "orchestrator"},
 				Package:      skill.Package,
@@ -1049,8 +1081,7 @@ func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authorit
 	if aliasSource == "executor" && authority.Kind != "executor" {
 		return listedSkill{}, false, nil
 	}
-	listed, _ := e.listedSkills(ctx, authority.Kind)
-	candidates := make([]listedSkill, 0, len(listed))
+	candidates := make([]listedSkill, 0, 8)
 	var entries []skillprovider.CatalogEntry
 	if authority.Kind == "executor" {
 		catalog := e.executorSkillCatalog(ctx)
@@ -1068,10 +1099,19 @@ func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authorit
 			})
 		}
 	} else {
-		entries = orchestratorCatalogAsSkillProviderEntries(e.orchestratorSkillCatalog())
-		candidates = append(candidates, listed...)
+		catalog := e.orchestratorSkillCatalog()
+		entries = orchestratorCatalogAsSkillProviderEntries(catalog)
+		for _, skill := range catalog.Skills {
+			candidates = append(candidates, listedSkill{
+				Authority:    skillsToolAuthority{Kind: "orchestrator"},
+				Package:      skill.Package,
+				Name:         truncateUTF8Bytes(skill.Name, maxOrchestratorQualifiedNameChars),
+				Description:  truncateCatalogSkillDescription(skill.Description),
+				MainResource: skill.MainResource,
+			})
+		}
 	}
-	return resolveListedSkill(candidates, entries, pkg)
+	return resolveListedSkill(candidates, entries, pkg, /*allowUnlisted*/ true)
 }
 
 // resolveListedSkill applies Rust #59954's three-level resolution to the
@@ -1079,7 +1119,11 @@ func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authorit
 // `skill://` short-circuit, then the short alias or model-visible display name.
 // Several distinct entries matching one name are reported as ambiguous instead
 // of silently resolving to the first.
-func resolveListedSkill(candidates []listedSkill, entries []skillprovider.CatalogEntry, pkg string) (listedSkill, bool, error) {
+//
+// Rust #68274: a read may also address an enabled but unlisted skill by its
+// exact name, and a hidden match never makes a name the prompt or skills.list
+// advertised ambiguous.
+func resolveListedSkill(candidates []listedSkill, entries []skillprovider.CatalogEntry, pkg string, allowUnlisted bool) (listedSkill, bool, error) {
 	for _, candidate := range candidates {
 		if candidate.Package != "" && candidate.Package == pkg {
 			return candidate, true, nil
@@ -1101,7 +1145,7 @@ func resolveListedSkill(candidates []listedSkill, entries []skillprovider.Catalo
 	matches := make([]listedSkill, 0, 1)
 	seen := map[string]bool{}
 	for _, candidate := range candidates {
-		if !skillPackageMatchesListedName(entries, candidate.Package, pkg) {
+		if !skillPackageMatchesLookupName(entries, candidate.Package, pkg, allowUnlisted) {
 			continue
 		}
 		key := candidate.Authority.Kind + "\x00" + candidate.Authority.ID + "\x00" + candidate.Package
@@ -1110,6 +1154,17 @@ func resolveListedSkill(candidates []listedSkill, entries []skillprovider.Catalo
 		}
 		seen[key] = true
 		matches = append(matches, candidate)
+	}
+	if len(matches) > 1 {
+		visible := make([]listedSkill, 0, len(matches))
+		for _, match := range matches {
+			if skillEntryPromptVisible(entries, match) {
+				visible = append(visible, match)
+			}
+		}
+		if len(visible) > 0 {
+			matches = visible
+		}
 	}
 	switch len(matches) {
 	case 0:
@@ -1169,6 +1224,49 @@ func skillPackageMatchesListedName(entries []skillprovider.CatalogEntry, package
 	for _, entry := range entries {
 		if entry.Enabled && entry.PromptVisible && entry.PackageID == packageID &&
 			skillListedNameMatches(entry.Name, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// skillPackageMatchesLookupName resolves a name for one tool surface: reads
+// accept the exact name of an enabled-but-unlisted skill, while every lookup
+// only accepts the listed (possibly truncated) form of a prompt-visible skill
+// (Rust #68274).
+func skillPackageMatchesLookupName(entries []skillprovider.CatalogEntry, packageID string, candidate string, allowUnlisted bool) bool {
+	if !allowUnlisted {
+		return skillPackageMatchesListedName(entries, packageID, candidate)
+	}
+	candidate = strings.TrimSpace(candidate)
+	if packageID == "" || candidate == "" {
+		return false
+	}
+	for _, entry := range entries {
+		if !entry.Enabled || entry.PackageID != packageID {
+			continue
+		}
+		if entry.Name == candidate {
+			return true
+		}
+		if entry.PromptVisible && skillListedNameMatches(entry.Name, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// skillEntryPromptVisible reports whether the catalog still advertises the
+// entry a candidate resolved to.
+func skillEntryPromptVisible(entries []skillprovider.CatalogEntry, candidate listedSkill) bool {
+	for _, entry := range entries {
+		if !entry.Enabled || entry.PackageID != candidate.Package {
+			continue
+		}
+		if string(entry.Authority.Kind) != candidate.Authority.Kind || entry.Authority.ID != candidate.Authority.ID {
+			continue
+		}
+		if entry.PromptVisible {
 			return true
 		}
 	}
@@ -1289,9 +1387,11 @@ func orchestratorCatalogAsSkillProviderEntries(catalog OrchestratorSkillCatalog)
 		entries = append(entries, skillprovider.CatalogEntry{
 			PackageID:     skill.Package,
 			Authority:     skillprovider.Authority{Kind: skillprovider.SourceOrchestrator},
-			AliasRoot:     skill.AliasRoot,
-			Enabled:       true,
-			PromptVisible: true,
+			Name:          skill.Name,
+			AliasRoot: skill.AliasRoot,
+			Enabled:   true,
+			// Rust #68274: a cloud snapshot may keep an enabled skill unlisted.
+			PromptVisible: skill.PromptVisible,
 			MainResource:  skill.MainResource,
 		})
 	}

@@ -26,24 +26,24 @@ func TestSkillsReadResolvesListedDisplayNameLikeRust(t *testing.T) {
 	}
 
 	// Display name resolves to its package.
-	if resolved, ok, err := resolveListedSkill(candidates, entries, "writer"); err != nil || !ok || resolved.Package != "skill://root-1/skills/foo/SKILL.md" {
+	if resolved, ok, err := resolveListedSkill(candidates, entries, "writer", false); err != nil || !ok || resolved.Package != "skill://root-1/skills/foo/SKILL.md" {
 		t.Fatalf("display name resolved to %#v ok=%t err=%v, want the writer package", resolved, ok, err)
 	}
 	// The name skills.list returned (truncated on a character boundary) resolves
 	// to the same package as the untruncated name.
-	byListed, ok, err := resolveListedSkill(candidates, entries, listedName)
+	byListed, ok, err := resolveListedSkill(candidates, entries, listedName, false)
 	if err != nil || !ok || byListed.Package != "skill://root-1/skills/long/SKILL.md" {
 		t.Fatalf("listed name resolved to %#v ok=%t err=%v, want the long-name package", byListed, ok, err)
 	}
-	if byFull, ok, err := resolveListedSkill(candidates, entries, longName); err != nil || !ok || byFull.Package != byListed.Package {
+	if byFull, ok, err := resolveListedSkill(candidates, entries, longName, false); err != nil || !ok || byFull.Package != byListed.Package {
 		t.Fatalf("full name resolved to %#v ok=%t err=%v, want the same package", byFull, ok, err)
 	}
 	// The short alias still wins before the display name (regression guard).
-	if resolved, ok, err := resolveListedSkill(candidates, entries, "e0/foo/SKILL.md"); err != nil || !ok || resolved.Package != "skill://root-1/skills/foo/SKILL.md" {
+	if resolved, ok, err := resolveListedSkill(candidates, entries, "e0/foo/SKILL.md", false); err != nil || !ok || resolved.Package != "skill://root-1/skills/foo/SKILL.md" {
 		t.Fatalf("alias resolved to %#v ok=%t err=%v", resolved, ok, err)
 	}
 	// A `skill://` locator never falls through to looser matching.
-	if resolved, ok, err := resolveListedSkill(candidates, entries, "skill://root-1/skills/missing/SKILL.md"); err != nil || ok {
+	if resolved, ok, err := resolveListedSkill(candidates, entries, "skill://root-1/skills/missing/SKILL.md", false); err != nil || ok {
 		t.Fatalf("skill:// miss resolved to %#v ok=%t err=%v, want not found", resolved, ok, err)
 	}
 
@@ -56,13 +56,13 @@ func TestSkillsReadResolvesListedDisplayNameLikeRust(t *testing.T) {
 		{Authority: skillsToolAuthority{Kind: "executor", ID: "root-1"}, Package: "skill://root-1/skills/a/SKILL.md", Name: "shared-name"},
 		{Authority: skillsToolAuthority{Kind: "executor", ID: "root-1"}, Package: "skill://root-1/skills/b/SKILL.md", Name: "shared-name"},
 	}
-	if resolved, ok, err := resolveListedSkill(ambiguous, shared, "shared-name"); err == nil || ok {
+	if resolved, ok, err := resolveListedSkill(ambiguous, shared, "shared-name", false); err == nil || ok {
 		t.Fatalf("ambiguous name resolved to %#v ok=%t err=%v, want an ambiguity error", resolved, ok, err)
 	} else if err.Error() != skillNameAmbiguousMessage {
 		t.Fatalf("ambiguity error = %q, want %q", err.Error(), skillNameAmbiguousMessage)
 	}
 	// Naming the package directly is unambiguous.
-	if resolved, ok, err := resolveListedSkill(ambiguous, shared, "skill://root-1/skills/b/SKILL.md"); err != nil || !ok || resolved.Package != "skill://root-1/skills/b/SKILL.md" {
+	if resolved, ok, err := resolveListedSkill(ambiguous, shared, "skill://root-1/skills/b/SKILL.md", false); err != nil || !ok || resolved.Package != "skill://root-1/skills/b/SKILL.md" {
 		t.Fatalf("exact package resolved to %#v ok=%t err=%v", resolved, ok, err)
 	}
 }

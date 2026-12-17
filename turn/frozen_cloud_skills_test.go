@@ -56,11 +56,10 @@ func TestFrozenCloudSkillsListAndReadUseTheNativeCatalogLikeRust(t *testing.T) {
 	if err := json.Unmarshal([]byte(output.Body), &listed); err != nil {
 		t.Fatalf("skills.list body = %q: %v", output.Body, err)
 	}
-	if len(listed.Skills) != 2 {
-		t.Fatalf("skills.list returned %d skills, want 2: %s", len(listed.Skills), output.Body)
-	}
-	if listed.Skills[0].Package != "skill://demo/hidden" || listed.Skills[1].Package != "skill://demo/work" {
-		t.Fatalf("skills.list order = %#v", listed.Skills)
+	// Rust #68274: a prompt-invisible skill stays readable but is no longer
+	// advertised by skills.list.
+	if len(listed.Skills) != 1 || listed.Skills[0].Package != "skill://demo/work" {
+		t.Fatalf("skills.list = %#v, want only the visible skill", listed.Skills)
 	}
 	for _, skill := range listed.Skills {
 		if skill.Authority.Kind != "orchestrator" {
@@ -97,5 +96,20 @@ func TestFrozenCloudSkillsListAndReadUseTheNativeCatalogLikeRust(t *testing.T) {
 	}
 	if result.Contents != "hidden contents" {
 		t.Fatalf("hidden contents = %q", result.Contents)
+	}
+
+	byName, err := router.Dispatch(context.Background(), &tool.Invocation{
+		CallID:   "read-hidden-name",
+		ToolName: tool.NamespacedName("skills", "read"),
+		Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"package":"demo:hidden"}`},
+	})
+	if err != nil {
+		t.Fatalf("hidden skills.read by exact name error = %v", err)
+	}
+	if err := json.Unmarshal([]byte(byName.Body), &result); err != nil {
+		t.Fatalf("hidden skills.read body = %q: %v", byName.Body, err)
+	}
+	if result.Contents != "hidden contents" {
+		t.Fatalf("hidden exact-name contents = %q", result.Contents)
 	}
 }
