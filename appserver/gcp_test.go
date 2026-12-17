@@ -114,7 +114,9 @@ func writeGCPModelCatalog(t *testing.T, home string) (string, model.ModelsRespon
 	t.Helper()
 	catalog := model.ModelsResponse{Models: []model.ModelInfo{
 		{Slug: "gpt-6.1-sol", DisplayName: "GPT-6.1 Sol", Visibility: model.VisibilityList, SupportedInAPI: true, Priority: 1},
-		{Slug: "test-non-vertex-model", DisplayName: "Unsupported", Visibility: model.VisibilityList, SupportedInAPI: true, Priority: 2},
+		// Rust #68303: a configured catalog keeps a custom slug after the GCP
+		// switch, so the fixture makes it the user's preferred default.
+		{Slug: "custom-vertex-model", DisplayName: "Custom Vertex", Visibility: model.VisibilityList, SupportedInAPI: true, Priority: 0, AdditionalSpeedTiers: []string{"fast"}},
 	}}
 	encoded, err := json.Marshal(catalog)
 	if err != nil {
@@ -193,8 +195,12 @@ func TestGCPSetupSavesOverridesRestoresADCRefreshesCatalogLikeRust(t *testing.T)
 	if before.Error != nil {
 		t.Fatalf("model/list before setup = %+v", before.Error)
 	}
-	if got := len(before.Result.(*model.ModelListResponse).Data); got != 2 {
-		t.Fatalf("models before setup = %d, want 2", got)
+	beforeModels := before.Result.(*model.ModelListResponse).Data
+	if len(beforeModels) != 2 {
+		t.Fatalf("models before setup = %d, want 2", len(beforeModels))
+	}
+	if beforeModels[0].Model != "custom-vertex-model" || len(beforeModels[0].AdditionalSpeedTiers) != 1 {
+		t.Fatalf("models before setup = %+v, want the custom default with Fast", beforeModels[0])
 	}
 
 	response := gcpSetupResponse(t, router, 2, map[string]any{
@@ -236,8 +242,12 @@ func TestGCPSetupSavesOverridesRestoresADCRefreshesCatalogLikeRust(t *testing.T)
 		t.Fatalf("model/list after setup = %+v", after.Error)
 	}
 	afterModels := after.Result.(*model.ModelListResponse).Data
-	if len(afterModels) != 1 || afterModels[0].Model != "gpt-6.1-sol" {
-		t.Fatalf("models after setup = %+v, want only gpt-6.1-sol", afterModels)
+	// Rust #68303: switching providers keeps the custom default and drops Fast.
+	if len(afterModels) != 2 || afterModels[0].Model != "custom-vertex-model" || afterModels[1].Model != "gpt-6.1-sol" {
+		t.Fatalf("models after setup = %+v, want the custom default then gpt-6.1-sol", afterModels)
+	}
+	if !afterModels[0].IsDefault || len(afterModels[0].AdditionalSpeedTiers) != 0 {
+		t.Fatalf("custom default after setup = %+v, want default without Fast", afterModels[0])
 	}
 
 	response = gcpSetupResponse(t, router, 4, map[string]any{"projectId": "other-project"})

@@ -219,7 +219,9 @@ func TestGCPProviderAccountStateLikeRust(t *testing.T) {
 	}
 }
 
-func TestGCPModelsManagerFiltersAndNormalizesLikeRust(t *testing.T) {
+// Rust #68303: the Vertex allowlist trims only the bundled catalog, so a
+// caller-supplied catalog keeps every slug it configures.
+func TestGCPConfiguredCatalogKeepsCustomSlugsLikeRust(t *testing.T) {
 	catalog := ModelsResponse{Models: []ModelInfo{
 		{Slug: "gpt-6-sol", UseResponsesLite: true, ToolMode: ToolModeCodeModeOnly, ApplyPatchToolType: "freeform"},
 		{Slug: "gpt-6.1-sol", UseResponsesLite: true, ToolMode: ToolModeCodeModeOnly, ApplyPatchToolType: "freeform"},
@@ -230,7 +232,7 @@ func TestGCPModelsManagerFiltersAndNormalizesLikeRust(t *testing.T) {
 	}}
 	manager := (&GCPProvider{info: CreateGCPProvider()}).ModelsManager(&catalog)
 	got := manager.GetRemoteModels()
-	want := []string{"gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"}
+	want := []string{"gpt-6-sol", "gpt-6.1-sol", "gpt-6.1-sol-extra", "gpt-6.1-terra", "gpt-6-luna", "gpt-6-astra"}
 	if len(got) != len(want) {
 		t.Fatalf("models = %v, want %v", got, want)
 	}
@@ -238,15 +240,64 @@ func TestGCPModelsManagerFiltersAndNormalizesLikeRust(t *testing.T) {
 		if item.Slug != want[i] {
 			t.Fatalf("models[%d] = %q, want %q", i, item.Slug, want[i])
 		}
-		if !item.UseResponsesLite {
-			t.Fatalf("%s dropped use_responses_lite", item.Slug)
-		}
-		if item.ToolMode != ToolModeCodeModeOnly {
-			t.Fatalf("%s tool mode = %q, want code mode only", item.Slug, item.ToolMode)
-		}
 		if item.ApplyPatchToolType != "" {
 			t.Fatalf("%s apply_patch_tool_type = %q", item.Slug, item.ApplyPatchToolType)
 		}
+		if i == 5 || i == 4 || i == 3 || i == 1 {
+			if !item.UseResponsesLite {
+				t.Fatalf("%s dropped use_responses_lite", item.Slug)
+			}
+			if item.ToolMode != ToolModeCodeModeOnly {
+				t.Fatalf("%s tool mode = %q, want code mode only", item.Slug, item.ToolMode)
+			}
+		}
+	}
+}
+
+func TestGCPBundledCatalogKeepsOnlyVertexSlugsLikeRust(t *testing.T) {
+	manager := (&GCPProvider{info: CreateGCPProvider()}).ModelsManager(nil)
+	for _, item := range manager.GetRemoteModels() {
+		switch item.Slug {
+		case "gpt-6-astra", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra",
+			"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra":
+		default:
+			t.Fatalf("bundled Vertex catalog kept unsupported slug %q", item.Slug)
+		}
+	}
+}
+
+// Rust #68303 keeps normalizing both catalogs: Vertex does not support Fast and
+// expects no standalone apply_patch tool.
+func TestGCPConfiguredCatalogNormalizesCapabilitiesLikeRust(t *testing.T) {
+	catalog := ModelsResponse{Models: []ModelInfo{{
+		Slug:                   "custom-vertex-model",
+		ApplyPatchToolType:     "freeform",
+		AdditionalSpeedTiers:   []string{"fast", "batch"},
+		ServiceTiers:           []string{"priority", "batch"},
+		ServiceTierDefinitions: []ModelServiceTier{{ID: "priority"}, {ID: "batch"}},
+		DefaultServiceTier:     "priority",
+		SupportedReasoningLevels: []string{"low", persistentReasoningEffort},
+		DefaultReasoningLevel:    persistentReasoningEffort,
+	}}}
+	got := (&GCPProvider{info: CreateGCPProvider()}).ModelsManager(&catalog).GetRemoteModels()
+	if len(got) != 1 || got[0].Slug != "custom-vertex-model" {
+		t.Fatalf("models = %#v, want the custom slug", got)
+	}
+	model := got[0]
+	if model.ApplyPatchToolType != "" || model.DefaultServiceTier != "" {
+		t.Fatalf("custom model normalization = %+v", model)
+	}
+	if len(model.AdditionalSpeedTiers) != 1 || model.AdditionalSpeedTiers[0] != "batch" {
+		t.Fatalf("additional speed tiers = %v, want [batch]", model.AdditionalSpeedTiers)
+	}
+	if len(model.ServiceTiers) != 1 || model.ServiceTiers[0] != "batch" {
+		t.Fatalf("service tiers = %v, want [batch]", model.ServiceTiers)
+	}
+	if len(model.ServiceTierDefinitions) != 1 || model.ServiceTierDefinitions[0].ID != "batch" {
+		t.Fatalf("service tier definitions = %#v", model.ServiceTierDefinitions)
+	}
+	if len(model.SupportedReasoningLevels) != 1 || model.SupportedReasoningLevels[0] != "low" || model.DefaultReasoningLevel != "" {
+		t.Fatalf("reasoning levels = %v default = %q", model.SupportedReasoningLevels, model.DefaultReasoningLevel)
 	}
 }
 

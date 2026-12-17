@@ -1048,28 +1048,78 @@ func (p *GCPProvider) GatewayAuthManager() (*auth.GatewayAuthManager, error) {
 }
 
 func (p *GCPProvider) ModelsManager(configCatalog *ModelsResponse) ModelsManager {
-	catalog := BundledModelsResponse()
 	// Rust GcpModelProvider::models_manager (#57770): a configured catalog is
 	// ExplicitConfig, the provider's own Vertex catalog is Provider.
 	origin := ModelOriginProvider
+	var catalog ModelsResponse
 	if configCatalog != nil {
-		catalog = *configCatalog
+		// Rust #68303: a configured catalog is authoritative, so the Vertex
+		// allowlist only trims the bundled one and a custom slug stays the
+		// default instead of silently disappearing after switching to GCP.
+		catalog = cloneModelsResponse(*configCatalog)
 		origin = ModelOriginExplicitConfig
+	} else {
+		bundled := BundledModelsResponse()
+		allowed := map[string]struct{}{
+			"gpt-6-astra": {}, "gpt-6-luna": {}, "gpt-6.1-sol": {}, "gpt-6.1-terra": {},
+			"gpt-6.2-sol": {}, "gpt-6.2-astra": {}, "gpt-6.3-astra": {},
+		}
+		catalog = ModelsResponse{Models: make([]ModelInfo, 0, len(bundled.Models))}
+		for _, item := range bundled.Models {
+			if _, ok := allowed[item.Slug]; !ok {
+				continue
+			}
+			catalog.Models = append(catalog.Models, item)
+		}
 	}
-	allowed := map[string]struct{}{
-		"gpt-6-astra": {}, "gpt-6-luna": {}, "gpt-6.1-sol": {}, "gpt-6.1-terra": {},
-		"gpt-6.2-sol": {}, "gpt-6.2-astra": {}, "gpt-6.3-astra": {},
-	}
-	filtered := ModelsResponse{Models: make([]ModelInfo, 0, len(catalog.Models))}
-	for _, item := range catalog.Models {
-		if _, ok := allowed[item.Slug]; !ok {
-			continue
+	for i := range catalog.Models {
+		model := &catalog.Models[i]
+		// Rust #67276: Vertex has no `disabled` reasoning effort, so Persistent
+		// is not offered, and GPT-6.3 Astra launches with text and image only.
+		removePersistentReasoningEffort(model)
+		// Vertex does not support Fast, advertised as `fast` or `priority`.
+		model.AdditionalSpeedTiers = removeFastServiceTiers(model.AdditionalSpeedTiers)
+		model.ServiceTiers = removeFastServiceTiers(model.ServiceTiers)
+		if len(model.ServiceTierDefinitions) > 0 {
+			definitions := make([]ModelServiceTier, 0, len(model.ServiceTierDefinitions))
+			for _, definition := range model.ServiceTierDefinitions {
+				if isFastServiceTierValue(definition.ID) {
+					continue
+				}
+				definitions = append(definitions, definition)
+			}
+			model.ServiceTierDefinitions = definitions
+		}
+		if isFastServiceTierValue(model.DefaultServiceTier) {
+			model.DefaultServiceTier = ""
+		}
+		if model.Slug == "gpt-6.3-astra" {
+			model.InputModalities = removeStringValue(model.InputModalities, "audio")
 		}
 		// Vertex disables the standalone apply_patch tool (Rust #66292);
 		// Responses Lite and the catalog's tool mode are honored as configured,
 		// so Code Mode models expose tools through functions.exec.
-		item.ApplyPatchToolType = ""
-		filtered.Models = append(filtered.Models, item)
+		model.ApplyPatchToolType = ""
 	}
-	return NewStaticModelsManagerWithOrigin(filtered, origin)
+	return NewStaticModelsManagerWithOrigin(catalog, origin)
+}
+
+// isFastServiceTierValue reports whether a tier names Fast, which Rust accepts
+// as either `fast` or `priority`.
+func isFastServiceTierValue(tier string) bool {
+	return normalizeServiceTierRequestValue(tier) == "priority"
+}
+
+func removeFastServiceTiers(tiers []string) []string {
+	if len(tiers) == 0 {
+		return tiers
+	}
+	kept := make([]string, 0, len(tiers))
+	for _, tier := range tiers {
+		if isFastServiceTierValue(tier) {
+			continue
+		}
+		kept = append(kept, tier)
+	}
+	return kept
 }
