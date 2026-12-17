@@ -73,3 +73,50 @@ func TestServerRequestResolvedLeavesLocalViewsLikeRust(t *testing.T) {
 		t.Fatal("unrelated local view released the permissions hold")
 	}
 }
+
+// TestServerRequestResolvedScopesReusedAppSignInIDByThreadLikeRust pins Rust
+// #68751: separate subagent connections can reuse an app sign-in request id, so
+// a resolution from another thread must not dismiss the visible prompt.
+func TestServerRequestResolvedScopesReusedAppSignInIDByThreadLikeRust(t *testing.T) {
+	model := builtinPermissionModel(nil)
+	model.openModal(ModalRequestMsg{
+		ID:              "app-sign-in-github",
+		ServerRequestID: "request-9",
+		ThreadID:        "thread-github",
+		Kind:            ModalKindElicitation,
+		Title:           "Reconnect GitHub",
+		Options:         []ModalOption{{ID: "accept", Label: "Allow"}},
+	})
+
+	model.applyServerRequestResolved(ServerRequestResolvedMsg{ThreadID: "thread-calendar", RequestID: "request-9"})
+	if model.modal == nil {
+		t.Fatal("a different thread's reused request id dismissed the visible sign-in prompt")
+	}
+
+	model.applyServerRequestResolved(ServerRequestResolvedMsg{ThreadID: "thread-github", RequestID: "request-9"})
+	if model.modal != nil {
+		t.Fatal("the owning thread's resolution did not dismiss its sign-in prompt")
+	}
+}
+
+// TestServerRequestResolvedScopesParkedReusedIDsByThreadLikeRust keeps a
+// request parked for a background backend when another thread resolves a
+// request with the same RPC id.
+func TestServerRequestResolvedScopesParkedReusedIDsByThreadLikeRust(t *testing.T) {
+	model := NewModel(nil, Options{})
+	model.pendingBackendRequests = []pendingBackendRequest{
+		{Approval: &ApprovalRequestMsg{ID: "approval-calendar", ServerRequestID: "request-9", ThreadID: "thread-calendar"}},
+		{Modal: &ModalRequestMsg{ID: "sign-in-github", ServerRequestID: "request-9", ThreadID: "thread-github", Kind: ModalKindElicitation}},
+	}
+
+	model.applyServerRequestResolved(ServerRequestResolvedMsg{ThreadID: "thread-github", RequestID: "request-9"})
+	if len(model.pendingBackendRequests) != 1 || model.pendingBackendRequests[0].Approval == nil ||
+		model.pendingBackendRequests[0].Approval.ThreadID != "thread-calendar" {
+		t.Fatalf("parked requests after GitHub resolution = %#v, want Calendar approval", model.pendingBackendRequests)
+	}
+
+	model.applyServerRequestResolved(ServerRequestResolvedMsg{ThreadID: "thread-calendar", RequestID: "request-9"})
+	if len(model.pendingBackendRequests) != 0 {
+		t.Fatalf("parked requests after Calendar resolution = %#v, want none", model.pendingBackendRequests)
+	}
+}

@@ -80,6 +80,7 @@ func (m *Model) openElicitationModal(message ElicitationRequestMsg) bubbletea.Cm
 		m.openModal(ModalRequestMsg{
 			ID:              firstNonEmpty(message.ID, message.RequestID),
 			ServerRequestID: message.ServerRequestID,
+			ThreadID:        message.ThreadID,
 			Kind:            ModalKindElicitation,
 			Title:           title,
 			Body:            body,
@@ -98,6 +99,7 @@ func (m *Model) openElicitationModal(message ElicitationRequestMsg) bubbletea.Cm
 		m.openModal(ModalRequestMsg{
 			ID:              firstNonEmpty(message.ID, message.RequestID),
 			ServerRequestID: message.ServerRequestID,
+			ThreadID:        message.ThreadID,
 			Kind:            ModalKindElicitation,
 			Title:           title,
 			Body:            elicitationURLBody(message),
@@ -114,6 +116,7 @@ func (m *Model) openElicitationModal(message ElicitationRequestMsg) bubbletea.Cm
 		m.openModal(ModalRequestMsg{
 			ID:              firstNonEmpty(message.ID, message.RequestID),
 			ServerRequestID: message.ServerRequestID,
+			ThreadID:        message.ThreadID,
 			Kind:            ModalKindElicitation,
 			Title:           title,
 			Body:            "Unable to render MCP request: " + err.Error(),
@@ -147,6 +150,7 @@ func (m *Model) openElicitationModal(message ElicitationRequestMsg) bubbletea.Cm
 	m.openModal(ModalRequestMsg{
 		ID:              firstNonEmpty(message.ID, message.RequestID),
 		ServerRequestID: message.ServerRequestID,
+		ThreadID:        message.ThreadID,
 		Kind:            ModalKindElicitation,
 		Title:           title,
 		Body:            body,
@@ -187,6 +191,7 @@ func (m *Model) openAppLinkModal(message ElicitationRequestMsg, form *bottompane
 	m.openModal(ModalRequestMsg{
 		ID:              firstNonEmpty(message.ID, message.RequestID),
 		ServerRequestID: message.ServerRequestID,
+		ThreadID:        message.ThreadID,
 		Kind:            ModalKindElicitation,
 		Title:           title,
 		Body:            strings.Join(view.Rows(firstPositive(m.width-4, 76)), "\n"),

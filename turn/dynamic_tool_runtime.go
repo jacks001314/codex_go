@@ -217,7 +217,7 @@ func newDynamicToolExecutor(options *DynamicToolRegistryOptions, namespace *Dyna
 	if namespace != nil {
 		name = tool.NamespacedName(namespace.Name, function.Name)
 	}
-	inputSchema, inferredTypes, ok := dynamicToolInputSchemaWithInferredTypes(function.InputSchema)
+	inputSchema, inferredTypes, schemaHints, ok := dynamicToolInputSchemaWithCodeModeHints(function.InputSchema)
 	if !ok {
 		return nil, tool.Spec{}, fmt.Errorf("%w: dynamic tool input schema is not an object: %s", ErrInvalidTurnRequest, function.Name)
 	}
@@ -230,6 +230,7 @@ func newDynamicToolExecutor(options *DynamicToolRegistryOptions, namespace *Dyna
 		Description:              function.Description,
 		InputSchema:              inputSchema,
 		InputSchemaInferredTypes: inferredTypes,
+		CodeModeSchemaHints:      schemaHints,
 		OutputSchema:             dynamicToolOutputSchema(function.OutputSchema),
 		Exposure:                 exposure,
 		ThirdParty:               true,
@@ -478,13 +479,15 @@ func (e *dynamicToolExecutor) timeNow() time.Time {
 }
 
 func dynamicToolInputSchema(value any) (map[string]any, bool) {
-	schema, _, ok := dynamicToolInputSchemaWithInferredTypes(value)
+	schema, _, _, ok := dynamicToolInputSchemaWithCodeModeHints(value)
 	return schema, ok
 }
 
-// dynamicToolInputSchemaWithInferredTypes also reports the JSON pointers whose
-// `type` the subset policy inferred for Responses compatibility, which Code Mode
-// omits from a composed signature (Rust #65597).
+func dynamicToolInputSchemaWithInferredTypes(value any) (map[string]any, []string, bool) {
+	schema, inferred, _, ok := dynamicToolInputSchemaWithCodeModeHints(value)
+	return schema, inferred, ok
+}
+
 // dynamicToolOutputSchema converts a dynamic tool's declared result schema
 // into the Code Mode output type (Rust #66371). Code Mode renders object
 // schemas, so a value that is not an object is dropped rather than rejected: Rust
@@ -507,27 +510,31 @@ func dynamicToolOutputSchema(value any) map[string]any {
 	return schema
 }
 
-func dynamicToolInputSchemaWithInferredTypes(value any) (map[string]any, []string, bool) {
+// dynamicToolInputSchemaWithCodeModeHints also reports the inferred type paths
+// and provider constraints removed from the Responses schema subset. Code Mode
+// uses the inferred paths in compositions (Rust #65597) and the constraints in
+// input signatures (Rust #68753).
+func dynamicToolInputSchemaWithCodeModeHints(value any) (map[string]any, []string, []jsonschema.CodeModeSchemaHint, bool) {
 	if value == nil {
-		return map[string]any{"type": "object", "properties": map[string]any{}}, nil, true
+		return map[string]any{"type": "object", "properties": map[string]any{}}, nil, nil, true
 	}
 	if schema, ok := value.(map[string]any); ok {
 		// Mirrors Rust parse_dynamic_tool: the model-visible parameters go
 		// through the JsonSchema subset policy (sanitize, prune unreachable
 		// $defs, drop non-subset fields, compact oversized schemas).
-		normalized, inferred := jsonschema.NormalizeWithBudgetAndInferredTypes(cloneMapAny(schema), 0)
-		return normalized, inferred, true
+		normalized, inferred, hints := jsonschema.NormalizeWithBudgetAndCodeModeHints(cloneMapAny(schema), 0)
+		return normalized, inferred, hints, true
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
 	var schema map[string]any
 	if err := json.Unmarshal(data, &schema); err != nil {
-		return nil, nil, false
+		return nil, nil, nil, false
 	}
-	normalized, inferred := jsonschema.NormalizeWithBudgetAndInferredTypes(schema, 0)
-	return normalized, inferred, true
+	normalized, inferred, hints := jsonschema.NormalizeWithBudgetAndCodeModeHints(schema, 0)
+	return normalized, inferred, hints, true
 }
 
 func dynamicToolNamespaceName(namespace *DynamicToolNamespaceSpec) *string {

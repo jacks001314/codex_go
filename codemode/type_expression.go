@@ -17,13 +17,18 @@ const (
 // literals and other delimited types stay opaque atoms, so only unions and
 // intersections need the parentheses their nesting requires.
 type typeExpression struct {
-	kind  typeExpressionKind
-	atom  string
-	terms []typeExpression
+	kind       typeExpressionKind
+	atom       string
+	annotation string
+	terms      []typeExpression
 }
 
 func typeAtom(source string) typeExpression {
 	return typeExpression{kind: typeExpressionAtom, atom: source}
+}
+
+func typeAnnotatedAtom(source string, annotation string) typeExpression {
+	return typeExpression{kind: typeExpressionAtom, atom: source, annotation: annotation}
 }
 
 func typeUnknown() typeExpression {
@@ -75,13 +80,27 @@ func (e typeExpression) String() string {
 		}
 		return builder.String()
 	default:
+		if e.annotation != "" {
+			return e.atom + " /* " + e.annotation + " */"
+		}
 		return e.atom
 	}
 }
 
+// includes reports whether the expression already carries want. A typed union
+// branch can repeat its base with a constraint, and only the plain base is
+// redundant because dropping the annotation would lose the limit.
+func (e typeExpression) includes(other typeExpression) bool {
+	if e.kind == typeExpressionAtom && e.annotation != "" &&
+		other.kind == typeExpressionAtom && other.annotation == "" && e.atom == other.atom {
+		return true
+	}
+	return e.equal(other)
+}
+
 // equal compares two expressions structurally, like Rust's PartialEq derive.
 func (e typeExpression) equal(other typeExpression) bool {
-	if e.kind != other.kind || e.atom != other.atom || len(e.terms) != len(other.terms) {
+	if e.kind != other.kind || e.atom != other.atom || e.annotation != other.annotation || len(e.terms) != len(other.terms) {
 		return false
 	}
 	for index := range e.terms {
@@ -96,6 +115,9 @@ func (e typeExpression) equal(other typeExpression) bool {
 func (e typeExpression) renderedLen() int {
 	switch e.kind {
 	case typeExpressionAtom:
+		if e.annotation != "" {
+			return len(e.atom) + len(e.annotation) + 7
+		}
 		return len(e.atom)
 	default:
 		length := 0

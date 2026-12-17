@@ -36,6 +36,26 @@ func ChromaFormatterForLevel(level StdoutColorLevel) string {
 }
 
 func HighlightBashANSI(script string, themeID string) string {
+	// Bash's variable assignment grammar can backtrack excessively on long
+	// tokens with '=' later on the line. Shell commands fall back to plain text
+	// for these inputs (Rust #68748).
+	const maxShellHighlightTokenBytes = 256
+	start := -1
+	for index := 0; index <= len(script); index++ {
+		asciiWhitespace := index == len(script) ||
+			script[index] == ' ' || script[index] == '\t' || script[index] == '\n' ||
+			script[index] == '\r' || script[index] == '\v' || script[index] == '\f'
+		if !asciiWhitespace {
+			if start < 0 {
+				start = index
+			}
+			continue
+		}
+		if start >= 0 && index-start > maxShellHighlightTokenBytes {
+			return script
+		}
+		start = -1
+	}
 	return HighlightCodeANSI(script, "bash", themeID)
 }
 

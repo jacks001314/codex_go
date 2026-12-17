@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 
+	"codex_go/jsonschema"
 	"codex_go/tool"
 	"codex_go/utils"
 )
@@ -421,6 +422,7 @@ func (e *ToolExecutor) Spec() tool.Spec {
 		// schemas); the raw schema stays on the executor for calls.
 		InputSchema:              parameters,
 		InputSchemaInferredTypes: append([]string(nil), definition.inferredTypes...),
+		CodeModeSchemaHints:      append([]jsonschema.CodeModeSchemaHint(nil), definition.codeModeSchemaHints...),
 		InputSchemaMaxBytes:      maxIntMCP(tool.DefaultCodeModeInputSchemaMaxBytes, e.codeModeInputSchemaMaxBytes),
 		Search:                   e.searchInfo(),
 		Parallel:                 e.parallel,

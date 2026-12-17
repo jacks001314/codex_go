@@ -57,6 +57,24 @@ func TestHandleServerNotificationEventDecisionSpecialCasesMatchRust(t *testing.T
 	}
 }
 
+func TestHandleServerRequestResolvedScopesReusedSignInIDByThreadLikeRust(t *testing.T) {
+	pending := NewPendingAppServerRequests()
+	requestID := "request-9"
+	pending.NoteServerRequest(ServerRequest{ID: requestID, Kind: ServerRequestMcpElicitation, ThreadID: rustThreadID1, ServerName: "codex_apps"})
+	pending.NoteServerRequest(ServerRequest{ID: requestID, Kind: ServerRequestMcpElicitation, ThreadID: rustThreadID2, ServerName: "codex_apps"})
+
+	resolved := HandleServerNotificationEventDecision(rustThreadID2, pending, ServerEvent{
+		Name:      ServerNotificationServerRequestResolved,
+		ThreadID:  rustThreadID2,
+		RequestID: requestID,
+	})
+	if resolved.DismissResolvedRequest == nil ||
+		resolved.DismissResolvedRequest.ThreadID != canonicalApprovalThreadID(rustThreadID2) ||
+		pending.PendingCount() != 1 {
+		t.Fatalf("resolved decision = %#v pending=%d", resolved, pending.PendingCount())
+	}
+}
+
 func TestHandleServerNotificationEventDecisionRoutesMatchRust(t *testing.T) {
 	primary := HandleServerNotificationEventDecision(rustThreadID1, nil, ServerEvent{Name: ServerNotificationTurnCompleted, ThreadID: rustThreadID1})
 	if primary.NotificationRoute != ServerEventRoutePrimary || primary.ThreadID != rustThreadID1 {

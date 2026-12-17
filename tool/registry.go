@@ -100,6 +100,10 @@ type Spec struct {
 	// policy inferred for Responses compatibility (Rust #65597). A composed
 	// Code Mode signature omits them.
 	InputSchemaInferredTypes []string `json:"-"`
+	// CodeModeSchemaHints restores provider constraints that the Responses
+	// schema subset drops, including numeric bounds shown in Code Mode input
+	// signatures (Rust #68753).
+	CodeModeSchemaHints []jsonschema.CodeModeSchemaHint `json:"-"`
 	// CodeModeSignature is the TypeScript signature a structured ALL_TOOLS
 	// entry exposes separately from the description (Rust #64939). Empty leaves
 	// the entry at the legacy `{ name, description }` shape.

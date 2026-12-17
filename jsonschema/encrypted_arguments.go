@@ -86,23 +86,15 @@ func NormalizeChecked(input map[string]any) (map[string]any, []string, error) {
 // schema that would lose a marker or stay over the budget is an error instead
 // of a silent declaration, which drops the owning tool.
 func NormalizeWithBudgetChecked(input map[string]any, maxBytes int) (map[string]any, []string, error) {
-	if maxBytes <= 0 {
-		maxBytes = DefaultCompactToolSchemaBytes
-	}
-	value := cloneJSON(input)
-	obj, ok := value.(map[string]any)
-	if !ok {
-		return subsetFilter(value).(map[string]any), nil, nil
-	}
-	_, inferred := sanitizeJSONSchemaWithInferredTypes(obj)
-	pruneUnreachableDefinitions(obj)
-	compactLargeToolSchema(obj, maxBytes)
-	inferred = retainInferredTypePaths(obj, inferred)
-	normalized := subsetFilter(obj).(map[string]any)
-	if err := validateEncryptedSchema(input, normalized, maxBytes); err != nil {
-		return nil, nil, err
-	}
-	return normalized, inferred, nil
+	normalized, inferred, _, err := normalizeWithBudgetAndCodeModeHints(input, maxBytes, true)
+	return normalized, inferred, err
+}
+
+// NormalizeWithBudgetCheckedAndCodeModeHints is the checked external-schema
+// path with the provider constraints Code Mode needs after Responses
+// normalization.
+func NormalizeWithBudgetCheckedAndCodeModeHints(input map[string]any, maxBytes int) (map[string]any, []string, []CodeModeSchemaHint, error) {
+	return normalizeWithBudgetAndCodeModeHints(input, maxBytes, true)
 }
 
 // validateEncryptedSchema mirrors Rust validate_tool_input_schema's encryption

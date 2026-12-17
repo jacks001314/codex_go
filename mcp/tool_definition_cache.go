@@ -33,6 +33,9 @@ type mcpToolDefinition struct {
 	// inferredTypes lists the JSON pointers whose `type` the schema policy
 	// inferred for Responses compatibility (Rust #65597).
 	inferredTypes []string
+	// codeModeSchemaHints restores constraints, including numeric bounds, that
+	// the Responses schema subset drops (Rust #68753).
+	codeModeSchemaHints []jsonschema.CodeModeSchemaHint
 	// err reports why this tool has no usable declaration (Rust
 	// parse_mcp_tool / create_tool_spec returning Err). Callers exclude the
 	// tool instead of declaring a schema that lost what it asked for.
@@ -112,7 +115,7 @@ func newMCPToolDefinition(toolInfo MCPToolInfo, agentPlugin bool, schemaMax int)
 	// Rust parse_external_tool_input_schema keeps an encrypted schema only when
 	// normalization preserves its markers within the size budget; otherwise the
 	// tool is dropped rather than declared without them.
-	parameters, inferredTypes, err := jsonschema.NormalizeWithBudgetChecked(inputSchema, schemaMax)
+	parameters, inferredTypes, hints, err := jsonschema.NormalizeWithBudgetCheckedAndCodeModeHints(inputSchema, schemaMax)
 	if err != nil {
 		definition.err = err
 		return definition
@@ -125,9 +128,11 @@ func newMCPToolDefinition(toolInfo MCPToolInfo, agentPlugin bool, schemaMax int)
 		}
 		parameters = map[string]any{"type": "object", "additionalProperties": true}
 		inferredTypes = nil
+		hints = nil
 	}
 	definition.parameters = parameters
 	definition.inferredTypes = inferredTypes
+	definition.codeModeSchemaHints = hints
 	return definition
 }
 

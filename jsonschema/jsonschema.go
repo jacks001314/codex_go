@@ -46,6 +46,52 @@ var jsonSchemaSubsetKeys = map[string]bool{
 	"definitions":          true,
 }
 
+// CodeModeSchemaHint preserves provider-only constraints that the Responses
+// schema subset drops. Rust keeps the same information on JsonSchema after
+// normalization so Code Mode input signatures can show numeric bounds.
+type CodeModeSchemaHint struct {
+	Path         string
+	InferredType bool
+	Minimum      string
+	Maximum      string
+}
+
+// NumericBoundText renders a decoded JSON number for a Code Mode input
+// annotation. It reports false for values that are not JSON numbers.
+func NumericBoundText(value any) (string, bool) {
+	switch typed := value.(type) {
+	case json.Number:
+		if _, err := typed.Float64(); err == nil {
+			return typed.String(), true
+		}
+	case float64:
+		return strconv.FormatFloat(typed, 'g', -1, 64), true
+	case float32:
+		return strconv.FormatFloat(float64(typed), 'g', -1, 32), true
+	case int:
+		return strconv.Itoa(typed), true
+	case int8:
+		return strconv.FormatInt(int64(typed), 10), true
+	case int16:
+		return strconv.FormatInt(int64(typed), 10), true
+	case int32:
+		return strconv.FormatInt(int64(typed), 10), true
+	case int64:
+		return strconv.FormatInt(typed, 10), true
+	case uint:
+		return strconv.FormatUint(uint64(typed), 10), true
+	case uint8:
+		return strconv.FormatUint(uint64(typed), 10), true
+	case uint16:
+		return strconv.FormatUint(uint64(typed), 10), true
+	case uint32:
+		return strconv.FormatUint(uint64(typed), 10), true
+	case uint64:
+		return strconv.FormatUint(typed, 10), true
+	}
+	return "", false
+}
+
 const (
 	DefaultCompactToolSchemaBytes = 5_000
 	maxCompactToolSchemaDepth     = 3
@@ -203,19 +249,40 @@ func NormalizeWithBudget(input map[string]any, maxBytes int) map[string]any {
 // from a composed signature (Rust #65597). Paths dropped by compaction are
 // filtered out, so every pointer addresses a node of the returned schema.
 func NormalizeWithBudgetAndInferredTypes(input map[string]any, maxBytes int) (map[string]any, []string) {
+	schema, inferred, _ := NormalizeWithBudgetAndCodeModeHints(input, maxBytes)
+	return schema, inferred
+}
+
+// NormalizeWithBudgetAndCodeModeHints also returns the constraints removed
+// from the normalized Responses schema but needed by Code Mode input
+// signatures. Paths dropped by compaction are filtered out.
+func NormalizeWithBudgetAndCodeModeHints(input map[string]any, maxBytes int) (map[string]any, []string, []CodeModeSchemaHint) {
+	schema, inferred, hints, _ := normalizeWithBudgetAndCodeModeHints(input, maxBytes, false)
+	return schema, inferred, hints
+}
+
+func normalizeWithBudgetAndCodeModeHints(input map[string]any, maxBytes int, checked bool) (map[string]any, []string, []CodeModeSchemaHint, error) {
 	if maxBytes <= 0 {
 		maxBytes = DefaultCompactToolSchemaBytes
 	}
 	value := cloneJSON(input)
 	obj, ok := value.(map[string]any)
 	if !ok {
-		return subsetFilter(value).(map[string]any), nil
+		return subsetFilter(value).(map[string]any), nil, nil, nil
 	}
 	_, inferred := sanitizeJSONSchemaWithInferredTypes(obj)
+	hints := collectCodeModeSchemaHints(obj, inferred)
 	pruneUnreachableDefinitions(obj)
 	compactLargeToolSchema(obj, maxBytes)
 	inferred = retainInferredTypePaths(obj, inferred)
-	return subsetFilter(obj).(map[string]any), inferred
+	hints = retainCodeModeSchemaHints(obj, hints)
+	normalized := subsetFilter(obj).(map[string]any)
+	if checked {
+		if err := validateEncryptedSchema(input, normalized, maxBytes); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return normalized, inferred, hints, nil
 }
 
 // retainInferredTypePaths keeps the pointers that still address a schema
@@ -239,6 +306,87 @@ func retainInferredTypePaths(schema map[string]any, pointers []string) []string 
 	// Rust stores the pointers in a tree map, so sort them here as well and keep
 	// the report deterministic.
 	sort.Strings(retained)
+	return retained
+}
+
+// collectCodeModeSchemaHints records inferred types and numeric bounds before
+// subsetFilter drops minimum/maximum. Paths use the same JSON pointer form as
+// inferred type paths so both reports retain their ordering semantics.
+func collectCodeModeSchemaHints(schema map[string]any, inferredPaths []string) []CodeModeSchemaHint {
+	inferred := make(map[string]bool, len(inferredPaths))
+	for _, pointer := range inferredPaths {
+		inferred[pointer] = true
+	}
+	hints := make([]CodeModeSchemaHint, 0, len(inferredPaths))
+	collectCodeModeSchemaHintsAt(schema, "", inferred, &hints)
+	sort.Slice(hints, func(i, j int) bool {
+		return hints[i].Path < hints[j].Path
+	})
+	return hints
+}
+
+func collectCodeModeSchemaHintsAt(value any, pointer string, inferred map[string]bool, hints *[]CodeModeSchemaHint) {
+	switch typed := value.(type) {
+	case []any:
+		for index, child := range typed {
+			collectCodeModeSchemaHintsAt(child, pointer+"/"+strconv.Itoa(index), inferred, hints)
+		}
+	case map[string]any:
+		minimum, hasMinimum := NumericBoundText(typed["minimum"])
+		maximum, hasMaximum := NumericBoundText(typed["maximum"])
+		// sanitize returns before recording a local hint when a ref or
+		// composition has no explicit type, so require the sanitized node to
+		// carry a type before preserving its bounds.
+		_, hasType := typed["type"]
+		if hasType && (inferred[pointer] || hasMinimum || hasMaximum) {
+			*hints = append(*hints, CodeModeSchemaHint{
+				Path:         pointer,
+				InferredType: inferred[pointer],
+				Minimum:      minimum,
+				Maximum:      maximum,
+			})
+		}
+		if properties, ok := typed["properties"].(map[string]any); ok {
+			for name, child := range properties {
+				collectCodeModeSchemaHintsAt(child, pointer+"/properties/"+escapeSchemaPointerToken(name), inferred, hints)
+			}
+		}
+		for _, key := range append(append([]string(nil), schemaChildKeys...), "prefixItems") {
+			if child, ok := typed[key]; ok {
+				collectCodeModeSchemaHintsAt(child, pointer+"/"+key, inferred, hints)
+			}
+		}
+		if additional, ok := typed["additionalProperties"]; ok {
+			if _, isBoolean := additional.(bool); !isBoolean {
+				collectCodeModeSchemaHintsAt(additional, pointer+"/additionalProperties", inferred, hints)
+			}
+		}
+		for _, table := range definitionTableKeys {
+			definitions, ok := typed[table].(map[string]any)
+			if !ok {
+				continue
+			}
+			for name, child := range definitions {
+				collectCodeModeSchemaHintsAt(child, pointer+"/"+table+"/"+escapeSchemaPointerToken(name), inferred, hints)
+			}
+		}
+	}
+}
+
+func retainCodeModeSchemaHints(schema map[string]any, hints []CodeModeSchemaHint) []CodeModeSchemaHint {
+	if len(hints) == 0 {
+		return nil
+	}
+	retained := make([]CodeModeSchemaHint, 0, len(hints))
+	for _, hint := range hints {
+		node, ok := schemaPointer(schema, hint.Path)
+		if !ok {
+			continue
+		}
+		if object, ok := node.(map[string]any); ok && len(object) > 0 {
+			retained = append(retained, hint)
+		}
+	}
 	return retained
 }
 

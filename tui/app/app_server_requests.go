@@ -61,11 +61,13 @@ type pendingApprovalKey struct {
 }
 
 type pendingUserInputRequest struct {
+	ThreadID  string
 	ItemID    string
 	RequestID string
 }
 
 type mcpRequestKey struct {
+	ThreadID   string
 	ServerName string
 	RequestID  string
 }
@@ -105,11 +107,16 @@ func (p *PendingAppServerRequests) NoteServerRequest(request ServerRequest) *Uns
 		p.permissionsApprovals[pendingApprovalKey{threadID: canonicalApprovalThreadID(request.ThreadID), itemID: request.ItemID}] = request.ID
 	case ServerRequestUserInput:
 		p.userInputs[request.TurnID] = append(p.userInputs[request.TurnID], pendingUserInputRequest{
+			ThreadID:  canonicalApprovalThreadID(request.ThreadID),
 			ItemID:    request.ItemID,
 			RequestID: request.ID,
 		})
 	case ServerRequestMcpElicitation:
-		key := mcpRequestKey{ServerName: request.ServerName, RequestID: request.ID}
+		key := mcpRequestKey{
+			ThreadID:   canonicalApprovalThreadID(request.ThreadID),
+			ServerName: request.ServerName,
+			RequestID:  request.ID,
+		}
 		p.mcpRequests[key] = request.ID
 	case ServerRequestDynamicToolCall:
 		return &UnsupportedAppServerRequest{RequestID: request.ID, Message: "Dynamic tool calls are not available in TUI yet."}
@@ -144,14 +151,21 @@ func (p *PendingAppServerRequests) ContainsServerRequest(request ServerRequest) 
 	case ServerRequestUserInput:
 		for _, queue := range p.userInputs {
 			for _, pending := range queue {
-				if pending.RequestID == request.ID {
+				if pending.RequestID == request.ID &&
+					(request.ThreadID == "" || pending.ThreadID == canonicalApprovalThreadID(request.ThreadID)) {
 					return true
 				}
 			}
 		}
 		return false
 	case ServerRequestMcpElicitation:
-		return mapContainsValueMCP(p.mcpRequests, request.ID)
+		for key, pendingRequestID := range p.mcpRequests {
+			if pendingRequestID == request.ID &&
+				(request.ThreadID == "" || key.ThreadID == canonicalApprovalThreadID(request.ThreadID)) {
+				return true
+			}
+		}
+		return false
 	case ServerRequestDynamicToolCall,
 		ServerRequestChatGPTAuthTokensRefresh,
 		ServerRequestAttestationGenerate,
@@ -164,35 +178,60 @@ func (p *PendingAppServerRequests) ContainsServerRequest(request ServerRequest) 
 }
 
 func (p *PendingAppServerRequests) ResolveNotification(requestID string) (ResolvedAppServerRequest, bool) {
+	return p.resolveNotification(requestID, "", false)
+}
+
+// ResolveNotificationForThread scopes subagent app sign-in prompts to the
+// thread named by serverRequest/resolved. Distinct connections can reuse a
+// request id, so resolving one prompt must leave the others visible (Rust
+// #68751).
+func (p *PendingAppServerRequests) ResolveNotificationForThread(threadID string, requestID string) (ResolvedAppServerRequest, bool) {
+	threadID = canonicalApprovalThreadID(threadID)
+	return p.resolveNotification(requestID, threadID, threadID != "")
+}
+
+func (p *PendingAppServerRequests) resolveNotification(requestID string, threadID string, scoped bool) (ResolvedAppServerRequest, bool) {
 	if p == nil {
 		return ResolvedAppServerRequest{}, false
 	}
 	p.ensure()
 	for key, pendingRequestID := range p.execApprovals {
 		if pendingRequestID == requestID {
+			if scoped && key.threadID != threadID {
+				continue
+			}
 			delete(p.execApprovals, key)
 			return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestExecApproval, ID: key.itemID, ThreadID: key.threadID, RequestID: requestID}, true
 		}
 	}
 	for key, pendingRequestID := range p.fileChangeApprovals {
 		if pendingRequestID == requestID {
+			if scoped && key.threadID != threadID {
+				continue
+			}
 			delete(p.fileChangeApprovals, key)
 			return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestFileChangeApproval, ID: key.itemID, ThreadID: key.threadID, RequestID: requestID}, true
 		}
 	}
 	for key, pendingRequestID := range p.permissionsApprovals {
 		if pendingRequestID == requestID {
+			if scoped && key.threadID != threadID {
+				continue
+			}
 			delete(p.permissionsApprovals, key)
 			return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestPermissionsApproval, ID: key.itemID, ThreadID: key.threadID, RequestID: requestID}, true
 		}
 	}
-	if pending, ok := p.removeUserInputRequest(requestID); ok {
-		return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestUserInput, CallID: pending.ItemID, RequestID: requestID}, true
+	if pending, ok := p.removeUserInputRequest(requestID, threadID, scoped); ok {
+		return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestUserInput, ThreadID: pending.ThreadID, CallID: pending.ItemID, RequestID: requestID}, true
 	}
 	for key, pendingRequestID := range p.mcpRequests {
 		if pendingRequestID == requestID {
+			if scoped && key.ThreadID != threadID {
+				continue
+			}
 			delete(p.mcpRequests, key)
-			return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestMcpElicitation, ServerName: key.ServerName, RequestID: key.RequestID}, true
+			return ResolvedAppServerRequest{Kind: ResolvedAppServerRequestMcpElicitation, ThreadID: key.ThreadID, ServerName: key.ServerName, RequestID: key.RequestID}, true
 		}
 	}
 	return ResolvedAppServerRequest{}, false
@@ -229,10 +268,10 @@ func (p *PendingAppServerRequests) PendingCount() int {
 	return count
 }
 
-func (p *PendingAppServerRequests) removeUserInputRequest(requestID string) (pendingUserInputRequest, bool) {
+func (p *PendingAppServerRequests) removeUserInputRequest(requestID string, threadID string, scoped bool) (pendingUserInputRequest, bool) {
 	for turnID, queue := range p.userInputs {
 		for i, pending := range queue {
-			if pending.RequestID == requestID {
+			if pending.RequestID == requestID && (!scoped || pending.ThreadID == threadID) {
 				queue = append(queue[:i], queue[i+1:]...)
 				if len(queue) == 0 {
 					delete(p.userInputs, turnID)
@@ -275,15 +314,6 @@ func canonicalApprovalThreadID(threadID string) string {
 }
 
 func mapContainsValue(values map[pendingApprovalKey]string, value string) bool {
-	for _, candidate := range values {
-		if candidate == value {
-			return true
-		}
-	}
-	return false
-}
-
-func mapContainsValueMCP(values map[mcpRequestKey]string, value string) bool {
 	for _, candidate := range values {
 		if candidate == value {
 			return true

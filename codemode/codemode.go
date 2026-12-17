@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"codex_go/jsonschema"
 	"codex_go/model"
 	"codex_go/tool"
 )
@@ -181,6 +182,9 @@ type ToolDefinition struct {
 	// policy inferred for Responses compatibility (Rust #65597). A composed
 	// signature omits them, because they would exclude every non-object value.
 	InputSchemaInferredTypes []string `json:"-"`
+	// CodeModeSchemaHints restores constraints the Responses schema subset
+	// removes before the input signature is rendered (Rust #68753).
+	CodeModeSchemaHints []jsonschema.CodeModeSchemaHint `json:"-"`
 	// Composition selects how composed schemas render in this definition's
 	// signature (Rust #65597). The zero value keeps the legacy rendering.
 	Composition SchemaComposition `json:"-"`
@@ -612,18 +616,66 @@ func compositionForFlag(enabled bool) SchemaComposition {
 	return SchemaCompositionLegacy
 }
 
-// codeModeInputSchema drops the types Responses compatibility inferred from
-// object keywords (Rust #65597). Inside a composition an inferred `type` would
-// incorrectly exclude null and every other non-object value.
+// codeModeInputSchema restores provider constraints removed by the Responses
+// schema subset and drops types inferred for Responses compatibility inside a
+// composition. An inferred `type` would incorrectly exclude null and every
+// other non-object value (Rust #65597/#68753).
 func codeModeInputSchema(definition ToolDefinition) any {
-	if definition.Composition != SchemaCompositionIntersectSiblings || len(definition.InputSchemaInferredTypes) == 0 {
+	if len(definition.CodeModeSchemaHints) == 0 &&
+		(definition.Composition != SchemaCompositionIntersectSiblings || len(definition.InputSchemaInferredTypes) == 0) {
 		return definition.InputSchema
 	}
 	schema := cloneSchemaValue(definition.InputSchema)
-	for _, pointer := range definition.InputSchemaInferredTypes {
-		removeSchemaTypeAtPointer(schema, pointer)
+	for _, hint := range definition.CodeModeSchemaHints {
+		node, ok := schemaObjectAtPointer(schema, hint.Path)
+		if !ok {
+			continue
+		}
+		if hint.InferredType && definition.Composition == SchemaCompositionIntersectSiblings {
+			delete(node, "type")
+		}
+		if hint.Minimum != "" {
+			node["minimum"] = json.Number(hint.Minimum)
+		}
+		if hint.Maximum != "" {
+			node["maximum"] = json.Number(hint.Maximum)
+		}
+	}
+	if definition.Composition == SchemaCompositionIntersectSiblings {
+		for _, pointer := range definition.InputSchemaInferredTypes {
+			removeSchemaTypeAtPointer(schema, pointer)
+		}
 	}
 	return schema
+}
+
+func schemaObjectAtPointer(schema any, pointer string) (map[string]any, bool) {
+	segments := []string{}
+	if pointer != "" {
+		segments = strings.Split(pointer[1:], "/")
+	}
+	current := schema
+	for _, rawSegment := range segments {
+		segment := strings.ReplaceAll(strings.ReplaceAll(rawSegment, "~1", "/"), "~0", "~")
+		switch container := current.(type) {
+		case map[string]any:
+			next, exists := container[segment]
+			if !exists {
+				return nil, false
+			}
+			current = next
+		case []any:
+			position, err := strconv.Atoi(segment)
+			if err != nil || position < 0 || position >= len(container) {
+				return nil, false
+			}
+			current = container[position]
+		default:
+			return nil, false
+		}
+	}
+	object, ok := current.(map[string]any)
+	return object, ok
 }
 
 // cloneSchemaValue copies the JSON values the renderer mutates so omitting an
@@ -715,8 +767,9 @@ func RenderSignature(definition ToolDefinition) string {
 func renderSignatureParts(definition ToolDefinition) (string, string, string) {
 	inputName := "args"
 	inputType := RenderJSONSchemaToTypeScriptWithOptions(codeModeInputSchema(definition), SchemaRenderOptions{
-		MaxBytes:    definition.InputSchemaMaxBytes,
-		Composition: definition.Composition,
+		MaxBytes:          definition.InputSchemaMaxBytes,
+		Composition:       definition.Composition,
+		ShowNumericBounds: true,
 	})
 	if definition.Kind == ToolKindFreeform {
 		inputName = "input"
@@ -783,6 +836,7 @@ func toolDefinitionForSpec(spec tool.Spec) ToolDefinition {
 		InputSchema:              spec.CodeModeInput(),
 		InputSchemaMaxBytes:      spec.InputSchemaMaxBytes,
 		InputSchemaInferredTypes: spec.InputSchemaInferredTypes,
+		CodeModeSchemaHints:      spec.CodeModeSchemaHints,
 		Composition:              compositionForFlag(spec.CodeModeSchemaComposition),
 		OutputSchema:             outputSchema,
 	}
@@ -853,6 +907,9 @@ type SchemaRenderOptions struct {
 	MaxBytes int
 	// Composition selects the composition rendering mode.
 	Composition SchemaComposition
+	// ShowNumericBounds annotates number and integer input types with the
+	// minimum and maximum provider constraints (Rust #68753).
+	ShowNumericBounds bool
 }
 
 // RenderJSONSchemaToTypeScriptWithOptions renders a JSON Schema as a TypeScript
@@ -862,7 +919,9 @@ func RenderJSONSchemaToTypeScriptWithOptions(schema any, options SchemaRenderOpt
 	if maxBytes <= 0 {
 		maxBytes = maxRenderedSchemaBytes
 	}
-	rendered := newJSONSchemaTypeRendererWithOptions(schema, maxBytes, options.Composition).render(schema)
+	renderer := newJSONSchemaTypeRendererWithOptions(schema, maxBytes, options.Composition)
+	renderer.showNumericBounds = options.ShowNumericBounds
+	rendered := renderer.render(schema)
 	if rendered.renderedLen() > maxBytes {
 		return "unknown"
 	}
@@ -891,6 +950,7 @@ type jsonSchemaTypeRenderer struct {
 	remainingLocalRefExpansions int
 	remainingRenderWorkBytes    int
 	renderWorkBudgetExhausted   bool
+	showNumericBounds           bool
 }
 
 func newJSONSchemaTypeRenderer(root any) *jsonSchemaTypeRenderer {
@@ -1221,6 +1281,18 @@ func (r *jsonSchemaTypeRenderer) renderTypeKeyword(object map[string]any, schema
 	case "string":
 		return typeAtom("string")
 	case "number", "integer":
+		if r.showNumericBounds {
+			minimum, hasMinimum := jsonschema.NumericBoundText(object["minimum"])
+			maximum, hasMaximum := jsonschema.NumericBoundText(object["maximum"])
+			switch {
+			case hasMinimum && hasMaximum:
+				return typeAnnotatedAtom("number", "minimum: "+minimum+", maximum: "+maximum)
+			case hasMinimum:
+				return typeAnnotatedAtom("number", "minimum: "+minimum)
+			case hasMaximum:
+				return typeAnnotatedAtom("number", "maximum: "+maximum)
+			}
+		}
 		return typeAtom("number")
 	case "boolean":
 		return typeAtom("boolean")
@@ -1505,7 +1577,7 @@ func dedupeTypeExpressions(terms []typeExpression) []typeExpression {
 
 func containsTypeExpression(terms []typeExpression, want typeExpression) bool {
 	for _, term := range terms {
-		if term.equal(want) {
+		if term.includes(want) {
 			return true
 		}
 	}
@@ -1764,6 +1836,7 @@ func CollectPromptDefinitionsWithFormat(specs []tool.Spec, format ToolCatalogFor
 			Kind:                     ToolKindFunction,
 			InputSchema:              spec.CodeModeInput(),
 			InputSchemaInferredTypes: spec.InputSchemaInferredTypes,
+			CodeModeSchemaHints:      spec.CodeModeSchemaHints,
 			Composition:              compositionForFlag(spec.CodeModeSchemaComposition),
 			OutputSchema:             spec.OutputSchema,
 		}

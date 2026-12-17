@@ -580,7 +580,7 @@ func (m *Model) flushBackendRequests() {
 
 // dropBackendRequest forgets parked requests the server resolved elsewhere
 // (Rust BackendSessions::next_event ServerRequestResolved cleanup).
-func (m *Model) dropBackendRequest(requestID string) {
+func (m *Model) dropBackendRequest(requestID string, threadID string) {
 	if m == nil || len(m.pendingBackendRequests) == 0 {
 		return
 	}
@@ -588,12 +588,17 @@ func (m *Model) dropBackendRequest(requestID string) {
 	if requestID == "" {
 		return
 	}
+	threadID = strings.TrimSpace(threadID)
 	kept := m.pendingBackendRequests[:0]
 	for _, pending := range m.pendingBackendRequests {
-		if pending.Approval != nil && matchesBackendRequest(pending.Approval.ServerRequestID, pending.Approval.ID, requestID) {
+		if pending.Approval != nil &&
+			matchesBackendRequest(pending.Approval.ServerRequestID, pending.Approval.ID, requestID) &&
+			(threadID == "" || strings.TrimSpace(pending.Approval.ThreadID) == threadID) {
 			continue
 		}
-		if pending.Modal != nil && matchesBackendRequest(pending.Modal.ServerRequestID, pending.Modal.ID, requestID) {
+		if pending.Modal != nil &&
+			matchesBackendRequest(pending.Modal.ServerRequestID, pending.Modal.ID, requestID) &&
+			(threadID == "" || strings.TrimSpace(pending.Modal.ThreadID) == threadID) {
 			continue
 		}
 		kept = append(kept, pending)

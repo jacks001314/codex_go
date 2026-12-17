@@ -95,6 +95,38 @@ func TestPendingAppServerRequestsMcpResolveMatchRust(t *testing.T) {
 	}
 }
 
+func TestPendingAppServerRequestsMcpResolveScopesAppSignInByThreadLikeRust(t *testing.T) {
+	pending := NewPendingAppServerRequests()
+	requestID := "request-9"
+	pending.NoteServerRequest(ServerRequest{
+		ID:         requestID,
+		Kind:       ServerRequestMcpElicitation,
+		ThreadID:   rustThreadID1,
+		ServerName: "codex_apps",
+	})
+	pending.NoteServerRequest(ServerRequest{
+		ID:         requestID,
+		Kind:       ServerRequestMcpElicitation,
+		ThreadID:   rustThreadID2,
+		ServerName: "codex_apps",
+	})
+	if pending.PendingCount() != 2 {
+		t.Fatalf("PendingCount() = %d, want 2", pending.PendingCount())
+	}
+
+	resolved, ok := pending.ResolveNotificationForThread(rustThreadID2, requestID)
+	if !ok || resolved.Kind != ResolvedAppServerRequestMcpElicitation || resolved.ThreadID != canonicalApprovalThreadID(rustThreadID2) {
+		t.Fatalf("ResolveNotificationForThread(thread B) = %#v/%v", resolved, ok)
+	}
+	if pending.PendingCount() != 1 {
+		t.Fatalf("PendingCount() after thread B resolution = %d, want 1", pending.PendingCount())
+	}
+	resolved, ok = pending.ResolveNotificationForThread(rustThreadID1, requestID)
+	if !ok || resolved.ThreadID != canonicalApprovalThreadID(rustThreadID1) {
+		t.Fatalf("ResolveNotificationForThread(thread A) = %#v/%v", resolved, ok)
+	}
+}
+
 func TestPendingAppServerRequestsUnsupportedMatchRust(t *testing.T) {
 	cases := []struct {
 		kind string

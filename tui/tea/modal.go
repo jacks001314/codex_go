@@ -92,7 +92,11 @@ type ModalRequestMsg struct {
 	// BackendID identifies the backend that sent the request when the host
 	// multiplexes several connections (Rust #58457 pending_requests). Zero
 	// means the displayed backend.
-	BackendID         codextui.BackendID
+	BackendID codextui.BackendID
+	// ThreadID identifies the thread that owns a server request. Reused RPC
+	// ids across subagent connections must only dismiss the matching prompt
+	// (Rust #68751).
+	ThreadID          string
 	Kind              ModalKind
 	Title             string
 	Body              string
@@ -394,11 +398,14 @@ func (m *Model) openNextPendingApproval() bubbletea.Cmd {
 	return m.openNextThreadApproval()
 }
 
-func (m *Model) removePendingApproval(requestID string) bool {
+func (m *Model) removePendingApproval(requestID string, threadID string) bool {
 	if m == nil || requestID == "" {
 		return false
 	}
 	for index, pending := range m.pendingApprovals {
+		if threadID != "" && strings.TrimSpace(pending.ThreadID) != threadID {
+			continue
+		}
 		if strings.TrimSpace(pending.ServerRequestID) != requestID && strings.TrimSpace(pending.ID) != requestID {
 			continue
 		}
@@ -427,6 +434,7 @@ func (m *Model) openModal(message ModalRequestMsg) {
 	m.replaceModal(&modalState{
 		id:                strings.TrimSpace(message.ID),
 		serverRequestID:   strings.TrimSpace(message.ServerRequestID),
+		threadID:          strings.TrimSpace(message.ThreadID),
 		kind:              message.Kind,
 		title:             firstNonEmpty(message.Title, "Select an option"),
 		body:              strings.TrimSpace(message.Body),

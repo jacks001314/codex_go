@@ -28,10 +28,11 @@ func (m *Model) applyServerRequestResolved(message ServerRequestResolvedMsg) bub
 	if requestID == "" {
 		return nil
 	}
-	// Rust #58457: a resolved request leaves a background backend's parked
-	// queue, so it cannot replay after a switch.
-	m.dropBackendRequest(requestID)
-	if m.removePendingApproval(requestID) {
+	threadID := strings.TrimSpace(message.ThreadID)
+	// Rust #58457 and #68751: a resolved request leaves a background backend's
+	// parked queue, but a reused id on another thread stays queued.
+	m.dropBackendRequest(requestID, threadID)
+	if m.removePendingApproval(requestID, threadID) {
 		m.refreshThreadApprovalViews()
 		return nil
 	}
@@ -39,6 +40,9 @@ func (m *Model) applyServerRequestResolved(message ServerRequestResolvedMsg) bub
 		return nil
 	}
 	if strings.TrimSpace(m.modal.serverRequestID) != requestID && strings.TrimSpace(m.modal.id) != requestID {
+		return nil
+	}
+	if threadID != "" && strings.TrimSpace(m.modal.threadID) != "" && strings.TrimSpace(m.modal.threadID) != threadID {
 		return nil
 	}
 	switch m.modal.kind {

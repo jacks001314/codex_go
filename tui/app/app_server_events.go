@@ -75,7 +75,7 @@ func HandleServerNotificationEventDecision(primaryThreadID string, pending *Pend
 	switch notification.Name {
 	case ServerNotificationServerRequestResolved:
 		if pending != nil {
-			if resolved, ok := pending.ResolveNotification(notification.RequestID); ok {
+			if resolved, ok := pending.ResolveNotificationForThread(notification.ThreadID, notification.RequestID); ok {
 				decision.DismissResolvedRequest = &resolved
 			}
 		}
