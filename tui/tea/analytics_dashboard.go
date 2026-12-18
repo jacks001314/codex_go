@@ -49,6 +49,7 @@ type analyticsDashboard struct {
 	taskLister           analytics.AnalyticsTaskDescendantLister
 	chatMetric           int
 	profile              analytics.AnalyticsLoad[chatgptapi.AccountProfile]
+	plan                 analytics.PlanState
 	showZeroCreditGroups bool
 	account              analytics.AnalyticsLoad[auth.PlanType]
 	reportsStarted       bool
@@ -74,6 +75,7 @@ func newAnalyticsDashboard() *analyticsDashboard {
 		chats:           analytics.UnavailableAnalyticsLoad[analytics.AnalyticsChats](),
 		tasks:           analytics.UnavailableAnalyticsLoad[analytics.AnalyticsTaskChats](),
 		profile:         analytics.UnavailableAnalyticsLoad[chatgptapi.AccountProfile](),
+		plan:            analytics.DefaultPlanState(),
 		section:         analytics.AnalyticsSectionSummary,
 		zoomed:          true,
 		followSelection: true,
@@ -84,6 +86,7 @@ func newAnalyticsDashboard() *analyticsDashboard {
 		dashboard.sections[index] = analytics.DefaultAnalyticsSectionState()
 	}
 	dashboard.sections[analytics.AnalyticsSectionUsage].Group = 1
+	dashboard.sections[analytics.AnalyticsSectionPlan].Group = 1
 	dashboard.sections[analytics.AnalyticsSectionActivity].Group = 2
 	dashboard.sections[analytics.AnalyticsSectionChats].Cursor = 0
 	return dashboard
@@ -180,6 +183,7 @@ func (d *analyticsDashboard) refresh() {
 	d.chats.Invalidate()
 	d.tasks.Invalidate()
 	d.profile.Invalidate()
+	d.plan.Report.Invalidate()
 	d.account.Invalidate()
 	if d.live != nil {
 		live := d.live
@@ -208,6 +212,7 @@ func (d *analyticsDashboard) cancelLoads() {
 	d.chats.Invalidate()
 	d.tasks.Invalidate()
 	d.profile.Invalidate()
+	d.plan.Report.Invalidate()
 	d.account.Invalidate()
 	d.live = nil
 	d.liveFactory = nil
@@ -236,6 +241,9 @@ func (d *analyticsDashboard) finish() {
 	}
 	if d.profile.State() == analytics.AnalyticsLoadStateLoading {
 		d.profile.Invalidate()
+	}
+	if d.plan.Report.State() == analytics.AnalyticsLoadStateLoading {
+		d.plan.Report.Invalidate()
 	}
 	d.account.Invalidate()
 	d.live = nil
@@ -286,6 +294,25 @@ func (d *analyticsDashboard) loadSummary() {
 	d.profile = *analytics.StartAnalyticsLoad(context.Background(), func(ctx context.Context) (*chatgptapi.AccountProfile, error) {
 		return analytics.LoadAnalyticsProfile(ctx, live)
 	}, nil)
+}
+
+// loadPlan starts consumer allowance history independently of the daily
+// reports (Rust AnalyticsView::start_reports, #68950). A missing reader, an
+// undeployed endpoint, or a failed request leaves only this tab unavailable.
+func (d *analyticsDashboard) loadPlan() {
+	if d == nil {
+		return
+	}
+	d.plan.Report.Cancel()
+	live := d.live
+	if live == nil {
+		d.plan.Report = analytics.UnavailableAnalyticsLoad[analytics.Report]()
+		return
+	}
+	started := analytics.StartAnalyticsLoad(context.Background(), func(ctx context.Context) (*analytics.Report, error) {
+		return live.PlanHistory(ctx)
+	}, nil)
+	d.plan.Report = *started
 }
 
 func (d *analyticsDashboard) business() bool {
@@ -343,6 +370,7 @@ func (d *analyticsDashboard) pollReports() {
 	d.chats.Poll()
 	d.tasks.Poll()
 	d.profile.Poll()
+	d.plan.Poll()
 	d.account.Poll()
 	d.startReports()
 	if !d.business() && !d.consumerAttribution() {
@@ -401,6 +429,9 @@ func (d *analyticsDashboard) startReports() {
 	for _, section := range visible {
 		d.loadReport(section)
 	}
+	if analyticsSectionVisible(visible, analytics.AnalyticsSectionPlan) {
+		d.loadPlan()
+	}
 	if analyticsSectionVisible(visible, analytics.AnalyticsSectionChats) {
 		if !d.business() {
 			if d.live != nil && d.chatLister != nil && d.taskLister != nil {
@@ -436,7 +467,8 @@ func (d *analyticsDashboard) changeRange() {
 	d.ranges[group] ^= 1
 	toThirty := d.ranges[group] == 1
 	for _, section := range d.visibleSections() {
-		if section.RangeGroup(d.business()) != group {
+		if section == analytics.AnalyticsSectionChats || section == analytics.AnalyticsSectionPlan ||
+			section == analytics.AnalyticsSectionSummary || section.RangeGroup(d.business()) != group {
 			continue
 		}
 		state := &d.sections[section]
@@ -570,7 +602,7 @@ func (d *analyticsDashboard) anyLoading() bool {
 	if d.profile.State() == analytics.AnalyticsLoadStateLoading {
 		return true
 	}
-	return false
+	return d.plan.Report.State() == analytics.AnalyticsLoadStateLoading
 }
 
 func analyticsSectionVisible(visible []analytics.AnalyticsSection, section analytics.AnalyticsSection) bool {
@@ -692,6 +724,64 @@ func (d *analyticsDashboard) setScrollOffsetForRender(offset int) {
 	d.scrollOffset = offset
 }
 
+// planAction mirrors Rust AnalyticsView::plan_action. Left and right switch
+// allowance windows; up and down select periods independently per window;
+// accept expands or collapses a period by its snapshot-scoped ID.
+func (d *analyticsDashboard) planAction(action string) {
+	if d == nil {
+		return
+	}
+	window := d.plan.Window
+	if window < 0 || window > analytics.PlanWindowWeekly {
+		window = analytics.PlanWindowFiveHour
+	}
+	count := 0
+	if report, ready := d.plan.Report.Ready(); ready && window < len(report.Periods) {
+		count = len(report.Periods[window])
+	}
+	cursor := &d.plan.Cursor[window]
+	previousCursor := *cursor
+	switch action {
+	case "move_left", "move_right":
+		d.plan.Window = window ^ 1
+	case "move_up":
+		*cursor = analyticsMax(*cursor-1, 0)
+	case "move_down":
+		*cursor = analyticsMin(*cursor+1, analyticsMax(count-1, 0))
+	case "jump_top":
+		*cursor = 0
+	case "jump_bottom":
+		*cursor = analyticsMax(count-1, 0)
+	case "accept":
+		if report, ready := d.plan.Report.Ready(); ready && window < len(report.Periods) &&
+			*cursor >= 0 && *cursor < len(report.Periods[window]) {
+			periodID := report.Periods[window][*cursor].ID
+			if d.plan.Expanded[window] != nil && *d.plan.Expanded[window] == periodID {
+				d.plan.Expanded[window] = nil
+			} else {
+				value := periodID
+				d.plan.Expanded[window] = &value
+			}
+		}
+	case "cancel":
+		if d.plan.Expanded[window] != nil {
+			d.plan.Expanded[window] = nil
+		} else {
+			d.finish()
+			return
+		}
+	case "page_down":
+		d.setScrollOffsetForRender(d.scrollOffsetForRender() + d.viewportHeight)
+		d.followSelection = false
+	case "page_up":
+		d.setScrollOffsetForRender(analyticsMax(d.scrollOffsetForRender()-d.viewportHeight, 0))
+		d.followSelection = false
+	}
+	if *cursor != previousCursor {
+		d.plan.Expanded[window] = nil
+	}
+}
+
 // summaryAction scrolls the Summary body. A missing action leaves the view
 // unchanged (Rust AnalyticsView::summary_action, #45769).
 func (d *analyticsDashboard) summaryAction(action string) {
@@ -735,6 +825,7 @@ const (
 	analyticsControlModel
 	analyticsControlTaskMetric
 	analyticsControlDashboard
+	analyticsControlPlanWindow
 	analyticsControlZeroCreditGroups
 )
 
@@ -755,6 +846,8 @@ func (d *analyticsDashboard) analyticsControlAvailable(control analyticsControl)
 		return d.section == analytics.AnalyticsSectionChats && !d.business()
 	case analyticsControlDashboard:
 		return true
+	case analyticsControlPlanWindow:
+		return d.section == analytics.AnalyticsSectionPlan
 	case analyticsControlZeroCreditGroups:
 		return d.section == analytics.AnalyticsSectionChats && d.business() && d.sections[d.section].Detail != nil
 	default:
@@ -803,6 +896,9 @@ func (d *analyticsDashboard) activateAnalyticsControl(m *Model, control analytic
 	case analyticsControlDashboard:
 		d.zoomed = !d.zoomed
 		d.scrollOffset = 0
+		d.followSelection = true
+	case analyticsControlPlanWindow:
+		d.planAction("move_right")
 		d.followSelection = true
 	case analyticsControlZeroCreditGroups:
 		d.showZeroCreditGroups = !d.showZeroCreditGroups
@@ -989,6 +1085,10 @@ func (d *analyticsDashboard) handleKey(m *Model, msg keymsg.KeyMsg) bool {
 	}
 	if d.section == analytics.AnalyticsSectionSummary {
 		d.summaryAction(action)
+		return true
+	}
+	if d.section == analytics.AnalyticsSectionPlan {
+		d.planAction(action)
 		return true
 	}
 	if (d.section == analytics.AnalyticsSectionPlugins ||
@@ -1286,6 +1386,27 @@ func (d *analyticsDashboard) analyticsControlsLines(m *Model, width, height int)
 			metric := analytics.AnalyticsTaskMetric(d.chatMetric, loaded)
 			rows[0] = append(rows[0], key("s")+dim(" sort: ")+analytics.AnalyticsTaskMetricNames[metric])
 		}
+		if d.analyticsControlAvailable(analyticsControlPlanWindow) {
+			planRow := 0
+			if width < 100 {
+				planRow = 1
+			}
+			hint := analyticsHintLabel(m, "move_left") + "/" + analyticsHintLabel(m, "move_right")
+			if hint == "/" {
+				hint = ""
+			}
+			if hint != "" {
+				hint += " "
+			}
+			fiveHour := dim("5-hour")
+			weekly := dim("Weekly")
+			if d.plan.Window == analytics.PlanWindowFiveHour {
+				fiveHour = accent("5-hour")
+			} else {
+				weekly = accent("Weekly")
+			}
+			rows[planRow] = append(rows[planRow], hint+fiveHour+dim(" / ")+weekly)
+		}
 		rows[height-1] = nil
 		if updated := d.analyticsUpdatedLabel(); updated != "" {
 			rows[height-1] = append(rows[height-1], dim("Updated · "+updated))
@@ -1335,12 +1456,14 @@ func (d *analyticsDashboard) analyticsFooterLines(m *Model, width int, scrollabl
 	} else {
 		switch d.section {
 		case analytics.AnalyticsSectionSummary:
+		case analytics.AnalyticsSectionPlan:
+			actions = append(actions, hint{pair(analyticsHintLabel(m, "move_up"), analyticsHintLabel(m, "move_down")), "period"})
 		case analytics.AnalyticsSectionChats:
 			actions = append(actions, hint{pair(analyticsHintLabel(m, "move_up"), analyticsHintLabel(m, "move_down")), "row"})
 		default:
 			actions = append(actions, hint{pair(analyticsHintLabel(m, "move_left"), analyticsHintLabel(m, "move_right")), "day"})
 		}
-		if d.dayHasDetails(d.section, d.sections[d.section].Cursor) || d.chatHasDetails() {
+		if d.planHasDetails() || d.dayHasDetails(d.section, d.sections[d.section].Cursor) || d.chatHasDetails() {
 			actions = append(actions, hint{analyticsHintLabel(m, "accept"), "details"})
 		}
 	}
@@ -1411,6 +1534,16 @@ func (d *analyticsDashboard) analyticsFooterLines(m *Model, width int, scrollabl
 		return analyticsStyledControls(m.styles(), builder.String())
 	}
 	return []string{join(actions), join(navigation)}
+}
+
+// planHasDetails reports whether the selected Plan row can expand a
+// breakdown.
+func (d *analyticsDashboard) planHasDetails() bool {
+	if d == nil || d.section != analytics.AnalyticsSectionPlan {
+		return false
+	}
+	_, ok := d.plan.SelectedPeriod()
+	return ok
 }
 
 // chatHasDetails reports whether the selected chat row can open details.
@@ -1487,6 +1620,12 @@ func (d *analyticsDashboard) bodyLines(width, height int) ([]string, int, int) {
 	}
 	taskMessage, _ := d.tasks.Message()
 	profile, profileMessage, profileReady, planPtr := d.summaryProfile()
+	planReport, planReady := d.plan.Report.Ready()
+	var loadedPlan *analytics.Report
+	if planReady {
+		loadedPlan = &planReport
+	}
+	planMessage, _ := d.plan.Report.Message()
 	lines, start, end := analytics.AnalyticsDashboardLines(analytics.AnalyticsDashboardOptions{
 		Width:               width,
 		Height:              height,
@@ -1508,8 +1647,14 @@ func (d *analyticsDashboard) bodyLines(width, height int) ([]string, int, int) {
 		ProfileMessage:      profileMessage,
 		ProfileReady:        profileReady,
 		Plan:                planPtr,
+		PlanHistory:         loadedPlan,
+		PlanState:           &d.plan,
+		PlanMessage:         planMessage,
+		PlanReady:           planReady,
+		TwentyFourHour:      codextui.SystemClockFormat() == codextui.ClockFormatTwentyFourHour,
 		Theme:               d.theme,
 		EndDate:             d.endDate,
+		ModelName:           d.modelName,
 		History:             d.historyLines,
 	})
 	return lines, start, end
@@ -1534,6 +1679,12 @@ func (d *analyticsDashboard) panel(section analytics.AnalyticsSection, width, ch
 	}
 	taskMessage, _ := d.tasks.Message()
 	profile, profileMessage, profileReady, planPtr := d.summaryProfile()
+	planReport, planReady := d.plan.Report.Ready()
+	var loadedPlan *analytics.Report
+	if planReady {
+		loadedPlan = &planReport
+	}
+	planMessage, _ := d.plan.Report.Message()
 	return analytics.AnalyticsPanelLines(analytics.AnalyticsPanelOptions{
 		Section:              section,
 		State:                d.sections[section],
@@ -1549,6 +1700,11 @@ func (d *analyticsDashboard) panel(section analytics.AnalyticsSection, width, ch
 		ProfileMessage:       profileMessage,
 		ProfileReady:         profileReady,
 		Plan:                 planPtr,
+		PlanHistory:          loadedPlan,
+		PlanState:            &d.plan,
+		PlanMessage:          planMessage,
+		PlanReady:            planReady,
+		TwentyFourHour:       codextui.SystemClockFormat() == codextui.ClockFormatTwentyFourHour,
 		ShowZeroCreditGroups: d.showZeroCreditGroups,
 		ViewportHeight:       d.viewportHeight,
 		Width:                width,
@@ -1563,6 +1719,25 @@ func (d *analyticsDashboard) panel(section analytics.AnalyticsSection, width, ch
 }
 
 func (d *analyticsDashboard) historyLines(section analytics.AnalyticsSection, width, height int) []string {
+	if section == analytics.AnalyticsSectionPlan {
+		report, ready := d.plan.Report.Ready()
+		var loaded *analytics.Report
+		if ready {
+			loaded = &report
+		}
+		message, _ := d.plan.Report.Message()
+		return analytics.AnalyticsPlanPanelLines(analytics.AnalyticsPlanPanelOptions{
+			Report:         loaded,
+			State:          &d.plan,
+			Message:        message,
+			Ready:          ready,
+			ModelName:      d.modelName,
+			Width:          width,
+			Zoomed:         d.zoomed,
+			TwentyFourHour: codextui.SystemClockFormat() == codextui.ClockFormatTwentyFourHour,
+			Group:          d.sections[section].Group,
+		}).Lines
+	}
 	history, ok := d.sections[section].History.Ready()
 	var loaded *analytics.AccountAnalyticsHistory
 	if ok {

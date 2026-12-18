@@ -30,6 +30,11 @@ type AnalyticsPanelOptions struct {
 	ProfileMessage       string
 	ProfileReady         bool
 	Plan                 *auth.PlanType
+	PlanHistory          *Report
+	PlanState            *PlanState
+	PlanMessage          string
+	PlanReady            bool
+	TwentyFourHour       bool
 	ShowZeroCreditGroups bool
 	ViewportHeight       int
 	Width                int
@@ -79,6 +84,21 @@ func AnalyticsPanelLines(opts AnalyticsPanelOptions) AnalyticsPanel {
 			Width:   width,
 			Theme:   opts.Theme,
 		})...)
+	} else if opts.Section == AnalyticsSectionPlan {
+		panel := AnalyticsPlanPanelLines(AnalyticsPlanPanelOptions{
+			Report:         opts.PlanHistory,
+			State:          opts.PlanState,
+			Message:        opts.PlanMessage,
+			Ready:          opts.PlanReady,
+			ModelName:      opts.ModelName,
+			Width:          width,
+			Zoomed:         true,
+			TwentyFourHour: opts.TwentyFourHour,
+			Group:          opts.State.Group,
+		})
+		selectionStart = len(lines) + panel.SelectionStart
+		selectionEnd = len(lines) + panel.SelectionEnd
+		lines = append(lines, panel.Lines...)
 	} else if opts.Section == AnalyticsSectionChats {
 		var panel AnalyticsChatPanel
 		if opts.Business {

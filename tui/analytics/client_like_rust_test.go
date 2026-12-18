@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -911,5 +912,43 @@ func TestPanickingLoadReportsInterruptionLikeRust(t *testing.T) {
 	message, ok := load.Message()
 	if !ok || message != analyticsInterruptedMessage {
 		t.Fatalf("Message() = %q/%v, want %q", message, ok, analyticsInterruptedMessage)
+	}
+}
+
+func TestAnalyticsPlanHistoryRejectsAccountChangeLikeRust(t *testing.T) {
+	home := t.TempDir()
+	analyticsSignIn(t, home, "account-a", "user-a", "plus")
+	server, _ := analyticsTestServer(t, func(w http.ResponseWriter, request *http.Request) {
+		if request.URL.Path == analyticsAccountsCheckPath {
+			analyticsWriteJSON(w, analyticsAccountsCheckBody("account-a", "plus"))
+			return
+		}
+		if err := analyticsWriteSignIn(home, "account-b", "user-a", "plus"); err != nil {
+			t.Errorf("switch account: %v", err)
+		}
+		analyticsWriteJSON(w, `{"data_as_of":"2026-09-02T12:00:00Z","periods":[]}`)
+	})
+	live := NewLive(AnalyticsSessionConfig{CodexHome: home, BaseURL: server.URL + "/backend-api"}, analyticsTestEndDate)
+	if _, err := live.PlanHistory(context.Background()); err == nil || err.Error() != analyticsAccountChangedMessage {
+		t.Fatalf("PlanHistory() error = %v, want %q", err, analyticsAccountChangedMessage)
+	}
+}
+
+func TestAnalyticsPlanHistoryIsConsumerOnlyLikeRust(t *testing.T) {
+	server, recorder := analyticsTestServer(t, func(w http.ResponseWriter, request *http.Request) {
+		if analyticsServeAccountsCheck(w, request, "account-a", "business") {
+			return
+		}
+		analyticsWriteJSON(w, `{"data":[]}`)
+	})
+	_, live := analyticsLiveForTest(t, server, "business")
+	report, err := live.PlanHistory(context.Background())
+	if err != nil || report != nil {
+		t.Fatalf("PlanHistory() = (%#v, %v), want (nil, nil)", report, err)
+	}
+	for _, request := range recorder.reportRequests() {
+		if strings.HasSuffix(request.path, "/usage/plan_limit_history") {
+			t.Fatalf("business account requested plan history: %s", request.path)
+		}
 	}
 }

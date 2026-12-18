@@ -53,6 +53,7 @@ var ignoredFeatureKeys = map[string]bool{
 	"skill_env_var_dependency_prompt": true,
 	"skill_search":                    true,
 	"terminal_resize_reflow":          true,
+	"analytics_plan_history":          true,
 }
 
 // CanonicalKey returns the canonical feature key for a canonical key or accepted
@@ -75,7 +76,7 @@ func CanonicalKey(key string) (string, bool) {
 // startup warning.
 func RetiredRequirementKey(key string) bool {
 	switch strings.TrimSpace(key) {
-	case "worktrees", "realtime_conversation":
+	case "worktrees", "realtime_conversation", "analytics_plan_history":
 		return true
 	default:
 		return false

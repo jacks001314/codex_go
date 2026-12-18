@@ -57,6 +57,10 @@ func analyticsLegendHistory(t *testing.T, dashboard *analyticsDashboard) analyti
 	}
 }
 
+func analyticsVisibleTabLabel(dashboard *analyticsDashboard) string {
+	return analytics.AnalyticsSectionTabLabel(dashboard.section, dashboard.business())
+}
+
 // TestAnalyticsNavigationKeepsItsRowLikeRust covers Rust #45770: the range row
 // keeps a stable height so the section tabs never shift between sections.
 func TestAnalyticsNavigationKeepsItsRowLikeRust(t *testing.T) {
@@ -78,19 +82,19 @@ func TestAnalyticsNavigationKeepsItsRowLikeRust(t *testing.T) {
 			dashboard.selectSection(section)
 			position := -1
 			for index, line := range strings.Split(stripAnalyticsTestANSI(model.viewString()), "\n") {
-				if strings.Contains(line, "Overview") && strings.Contains(line, "Usage") {
+				if index < 3 && strings.Contains(line, "Usage") {
 					position = index
 					break
 				}
 			}
 			if position < 0 {
-				t.Fatalf("width=%d section %v missing the tab row", width, section)
+				t.Fatalf("width=%d section %v missing the tab row:\n%s", width, section, stripAnalyticsTestANSI(model.viewString()))
 			}
 			positions = append(positions, position)
 		}
 		for _, position := range positions {
 			if position != positions[0] {
-				t.Fatalf("width=%d tab rows = %v, want all %d", width, positions, positions[0])
+				t.Fatalf("width=%d tab rows = %v, want all %d\n%s", width, positions, positions[0], stripAnalyticsTestANSI(model.viewString()))
 			}
 		}
 	}

@@ -164,6 +164,7 @@ func TestUsageMenuOpensAnalyticsLikeRust(t *testing.T) {
 	want := []analytics.AnalyticsSection{
 		analytics.AnalyticsSectionSummary,
 		analytics.AnalyticsSectionUsage,
+		analytics.AnalyticsSectionPlan,
 		analytics.AnalyticsSectionActivity,
 		analytics.AnalyticsSectionPlugins,
 		analytics.AnalyticsSectionSkills,
@@ -173,7 +174,7 @@ func TestUsageMenuOpensAnalyticsLikeRust(t *testing.T) {
 		t.Fatalf("consumer sections = %v, want %v", got, want)
 	}
 	view := model.viewString()
-	for _, want := range []string{"Usage · Plus", "analytics@example.test", "tab/1–6", "1 Overview", "Overview"} {
+	for _, want := range []string{"Usage · Plus", "analytics@example.test", "tab/1–7", "1 Overview", "Overview"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("dashboard view missing %q:\n%s", want, view)
 		}
@@ -399,9 +400,9 @@ func TestAnalyticsSectionsSwitchAndDetailsLikeRust(t *testing.T) {
 	waitForAnalyticsLoads(t, model)
 
 	dashboard := model.analyticsDashboard
-	model.Update(runes("3"))
+	model.Update(runes("4"))
 	if dashboard.section != analytics.AnalyticsSectionActivity {
-		t.Fatalf("section after 3 = %v, want activity", dashboard.section)
+		t.Fatalf("section after 4 = %v, want activity", dashboard.section)
 	}
 	model.Update(runes("2"))
 	if dashboard.section != analytics.AnalyticsSectionUsage {
@@ -455,7 +456,7 @@ func TestAnalyticsSectionLoadFailuresAreIndependentLikeRust(t *testing.T) {
 	if state := dashboard.sections[analytics.AnalyticsSectionPlugins].History.State(); state != analytics.AnalyticsLoadStateError {
 		t.Fatalf("plugins state = %v, want error", state)
 	}
-	model.Update(runes("4"))
+	model.Update(runes("5"))
 	if view := model.viewString(); !strings.Contains(view, "Report request failed") {
 		t.Fatalf("plugin panel missing the failure message:\n%s", view)
 	}

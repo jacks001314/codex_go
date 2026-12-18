@@ -47,6 +47,56 @@ type Report struct {
 	Periods          [2][]Period
 }
 
+// PlanState mirrors Rust analytics/plan.rs State. Each allowance window keeps
+// an independent selection and optional expanded period. A later snapshot
+// resets selections so a period-scoped ID never applies to another snapshot.
+type PlanState struct {
+	Report   AnalyticsLoad[Report]
+	Window   int
+	Cursor   [2]int
+	Expanded [2]*string
+	snapshot time.Time
+}
+
+// DefaultPlanState starts on the five-hour window with no selected details.
+func DefaultPlanState() PlanState {
+	return PlanState{Report: UnavailableAnalyticsLoad[Report]()}
+}
+
+// Poll advances the plan request and resets period navigation when the report
+// snapshot changes (Rust plan::State::poll).
+func (s *PlanState) Poll() {
+	if s == nil {
+		return
+	}
+	s.Report.Poll()
+	var snapshot time.Time
+	if report, ready := s.Report.Ready(); ready {
+		snapshot = report.AsOf
+	}
+	if !snapshot.Equal(s.snapshot) {
+		s.snapshot = snapshot
+		s.Cursor = [2]int{}
+		s.Expanded = [2]*string{}
+	}
+}
+
+// SelectedPeriod returns the currently highlighted allowance period.
+func (s *PlanState) SelectedPeriod() (*Period, bool) {
+	if s == nil {
+		return nil, false
+	}
+	report, ready := s.Report.Ready()
+	if !ready || s.Window < 0 || s.Window >= len(report.Periods) {
+		return nil, false
+	}
+	cursor := s.Cursor[s.Window]
+	if cursor < 0 || cursor >= len(report.Periods[s.Window]) {
+		return nil, false
+	}
+	return &report.Periods[s.Window][cursor], true
+}
+
 // ParsePlanHistory validates a server snapshot. A snapshot without
 // data_as_of has no report, matching Rust.
 func ParsePlanHistory(history *chatgptapi.PlanLimitHistory) (*Report, error) {
@@ -100,6 +150,11 @@ func ParsePlanHistory(history *chatgptapi.PlanLimitHistory) (*Report, error) {
 			Complete:   period.AccountingComplete,
 			Used:       period.UsedBasisPoints,
 			Breakdowns: period.Breakdowns,
+		})
+	}
+	for window := range report.Periods {
+		sort.SliceStable(report.Periods[window], func(left, right int) bool {
+			return report.Periods[window][left].Start.After(report.Periods[window][right].Start)
 		})
 	}
 	return report, nil
@@ -250,4 +305,221 @@ func truncateLine(line string, width int) string {
 		return string(runes[:width])
 	}
 	return string(runes[:width-3]) + "..."
+}
+
+// AnalyticsPlanPanelOptions configures the allowance-history panel shared by
+// the maximized Plan tab and its overview card.
+type AnalyticsPlanPanelOptions struct {
+	Report         *Report
+	State          *PlanState
+	Message        string
+	Ready          bool
+	ModelName      func(string) string
+	Width          int
+	Zoomed         bool
+	TwentyFourHour bool
+	Group          int
+}
+
+// AnalyticsPlanPanel is the rendered allowance table and its selectable row.
+type AnalyticsPlanPanel struct {
+	Lines          []string
+	SelectionStart int
+	SelectionEnd   int
+}
+
+// AnalyticsPlanPanelLines renders the five-hour and weekly allowance history
+// in the layout used by the Analytics Plan tab. In the overview each table
+// shows its newest period; the maximized view shows every sorted period and
+// expands only the selected row.
+func AnalyticsPlanPanelLines(opts AnalyticsPlanPanelOptions) AnalyticsPlanPanel {
+	width := opts.Width
+	if width < 1 {
+		width = 1
+	}
+	sideBySide := width >= 100
+	tableWidth := width
+	if sideBySide {
+		tableWidth = (width - 4) / 2
+		if tableWidth < 1 {
+			tableWidth = 1
+		}
+	}
+	state := opts.State
+	if state == nil {
+		state = &PlanState{Window: PlanWindowFiveHour}
+	}
+	window := state.Window
+	if window < 0 || window > PlanWindowWeekly {
+		window = PlanWindowFiveHour
+	}
+	dimension := chatgptapi.PlanLimitDimensionSurface
+	if opts.Group == 1 {
+		dimension = chatgptapi.PlanLimitDimensionThreadSource
+	} else if opts.Group == 2 {
+		dimension = chatgptapi.PlanLimitDimensionModel
+	} else if opts.Group == 3 {
+		dimension = chatgptapi.PlanLimitDimensionTurnTrigger
+	}
+	tables := make([][]string, 2)
+	selections := [][2]int{{0, 2}, {0, 2}}
+	for index, title := range []string{"5-hour limits", "Weekly limits"} {
+		marker := " "
+		if window == index {
+			marker = "›"
+		}
+		lines := []string{marker + " " + title, ""}
+		selectionStart, selectionEnd := 0, 2
+		if opts.Ready && opts.Report != nil {
+			periods := opts.Report.Periods[index]
+			if len(periods) == 0 {
+				if opts.Report.CoverageComplete {
+					lines = append(lines, "No limit periods in this date range")
+				} else {
+					lines = append(lines, "Limit history isn't available yet")
+				}
+			}
+			limit := len(periods)
+			if !opts.Zoomed && limit > 1 {
+				limit = 1
+			}
+			for periodIndex := 0; periodIndex < limit; periodIndex++ {
+				period := periods[periodIndex]
+				start := len(lines)
+				selected := state.Cursor[index] == periodIndex
+				labelMarker := " "
+				if selected && window == index {
+					labelMarker = "›"
+				}
+				label := fmt.Sprintf("%s %s – %s", labelMarker,
+					formatPlanClock(period.Start, opts.TwentyFourHour),
+					formatPlanClock(period.End, opts.TwentyFourHour))
+				if !period.Start.After(opts.Report.AsOf) && period.End.After(opts.Report.AsOf) {
+					label += " *"
+				}
+				amount := "Not available"
+				if period.Used != nil {
+					amount = analyticsAmount(*period.Used/100) + "%"
+				}
+				lines = append(lines, analyticsColumns(label, amount, tableWidth))
+				expanded := state.Expanded[index] != nil && *state.Expanded[index] == period.ID
+				if opts.Zoomed && expanded {
+					if !period.Complete {
+						lines = append(lines, "  Some usage is unavailable; this period may be incomplete")
+					}
+					hasBreakdown := false
+					for _, breakdown := range period.Breakdowns {
+						if breakdown.Dimension != dimension {
+							continue
+						}
+						hasBreakdown = true
+						for _, breakdownRow := range breakdown.Rows {
+							key := breakdownRow.Key
+							if dimension == chatgptapi.PlanLimitDimensionTurnTrigger {
+								key = "start-" + key
+							}
+							rowLabel := key
+							if dimension == chatgptapi.PlanLimitDimensionModel {
+								if opts.ModelName != nil {
+									rowLabel = opts.ModelName(key)
+								}
+							} else {
+								rowLabel = AccountAnalyticsLabel(key)
+							}
+							lines = append(lines, analyticsColumns("  "+rowLabel,
+								analyticsAmount(breakdownRow.BasisPoints/100)+"%", tableWidth))
+						}
+					}
+					if !hasBreakdown {
+						lines = append(lines, "  Breakdown isn't available for this period")
+					}
+				}
+				if selected {
+					selectionStart, selectionEnd = start, len(lines)
+				}
+			}
+		} else if !opts.Ready {
+			message := opts.Message
+			if message == "" || message == analyticsUnavailableMessage {
+				message = "Limit history isn't available yet"
+			}
+			lines = append(lines, message)
+		}
+		wrapped := make([]string, 0, len(lines))
+		wrappedSelection := [2]int{}
+		for lineIndex, line := range lines {
+			if lineIndex == selectionStart {
+				wrappedSelection[0] = len(wrapped)
+			}
+			for _, part := range analyticsWrap(line, tableWidth) {
+				wrapped = append(wrapped, analyticsTruncateToWidth(part, tableWidth))
+			}
+			if lineIndex+1 == selectionEnd {
+				wrappedSelection[1] = len(wrapped)
+			}
+		}
+		tables[index] = wrapped
+		selections[index] = wrappedSelection
+	}
+	selection := selections[window]
+	var lines []string
+	if sideBySide {
+		lines = analyticsJoinColumns(tables[0], tables[1], tableWidth)
+	} else {
+		if window == 1 {
+			offset := len(tables[0]) + 1
+			selection[0] += offset
+			selection[1] += offset
+		}
+		lines = append(lines, tables[0]...)
+		lines = append(lines, "")
+		lines = append(lines, tables[1]...)
+	}
+	if opts.Group == 3 {
+		lines = append(lines, "By turn start includes Tasks only; percentages use the full period limit")
+	}
+	if opts.Ready && opts.Report != nil {
+		if !opts.Report.CoverageComplete {
+			lines = append(lines, "Some periods aren't available yet")
+		}
+		lines = append(lines, "Usage as of "+formatPlanUTCLabel(opts.Report.AsOf, opts.TwentyFourHour)+" UTC · * current at last update")
+		if opts.Report.CoverageStart != nil {
+			lines = append(lines, "Available since "+formatPlanUTCLabel(*opts.Report.CoverageStart, opts.TwentyFourHour)+" UTC")
+		}
+		if opts.Report.Approximate {
+			lines = append(lines, "Amounts and period boundaries are approximate; recent activity may be delayed")
+		}
+	}
+	if selection[0] < 0 {
+		selection[0] = 0
+	}
+	if selection[1] > len(lines) {
+		selection[1] = len(lines)
+	}
+	wrapped := make([]string, 0, len(lines))
+	wrappedStart, wrappedEnd := 0, 0
+	for index, line := range lines {
+		if index == selection[0] {
+			wrappedStart = len(wrapped)
+		}
+		wrapped = append(wrapped, analyticsWrap(line, width)...)
+		if index+1 == selection[1] {
+			wrappedEnd = len(wrapped)
+		}
+	}
+	return AnalyticsPlanPanel{Lines: wrapped, SelectionStart: wrappedStart, SelectionEnd: wrappedEnd}
+}
+
+func formatPlanClock(value time.Time, twentyFourHour bool) string {
+	if twentyFourHour {
+		return value.Format("Jan 2 15:04")
+	}
+	return value.Format("Jan 2 3:04 PM")
+}
+
+func formatPlanUTCLabel(value time.Time, twentyFourHour bool) string {
+	if twentyFourHour {
+		return value.Format("Jan 2 15:04")
+	}
+	return value.Format("Jan 2 3:04 PM")
 }

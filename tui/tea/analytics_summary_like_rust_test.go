@@ -81,7 +81,7 @@ func TestAnalyticsSummaryTabLoadsProfileAndScrollsLikeRust(t *testing.T) {
 		"142.3B",
 		"Token activity",
 		"Daily",
-		"tab/1–6",
+		"tab/1–7",
 		"scroll",
 	} {
 		if !strings.Contains(view, want) {

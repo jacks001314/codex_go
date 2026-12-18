@@ -34,21 +34,24 @@ func planHistoryTestReport(t *testing.T) *analytics.Report {
 	return report
 }
 
-func TestUsagePlanRequiresFeatureGateLikeRust(t *testing.T) {
+func TestUsagePlanDoesNotRequireFeatureGateLikeRust(t *testing.T) {
 	state := codextui.NewState(nil)
+	called := false
 	model := NewModel(state, Options{
 		Width: 80, Height: 24, HasChatGPTAccount: true,
 		OnReadPlanHistory: func() (*analytics.Report, error) {
-			t.Fatal("reader called while analytics_plan_history is disabled")
-			return nil, nil
+			called = true
+			return planHistoryTestReport(t), nil
 		},
 	})
 	typeText(t, model, "/usage plan")
-	if _, cmd := model.Update(key(keymsg.KeyEnter)); cmd != nil {
-		t.Fatal("disabled plan history must not start a request")
+	_, cmd := model.Update(key(keymsg.KeyEnter))
+	if cmd == nil {
+		t.Fatal("plan history did not start a request without a feature opt-in")
 	}
-	if model.notice != "Plan usage history is not enabled." {
-		t.Fatalf("notice = %q", model.notice)
+	model.Update(cmd())
+	if !called || model.notice == "Plan usage history is not enabled." {
+		t.Fatalf("called=%v notice=%q", called, model.notice)
 	}
 }
 
@@ -56,8 +59,7 @@ func TestUsagePlanRendersReportLikeRust(t *testing.T) {
 	state := codextui.NewState(nil)
 	model := NewModel(state, Options{
 		Width: 100, Height: 30, HasChatGPTAccount: true,
-		PlanHistoryEnabled: true,
-		OnReadPlanHistory:  func() (*analytics.Report, error) { return planHistoryTestReport(t), nil },
+		OnReadPlanHistory: func() (*analytics.Report, error) { return planHistoryTestReport(t), nil },
 	})
 	typeText(t, model, "/usage plan")
 	_, cmd := model.Update(key(keymsg.KeyEnter))
@@ -78,8 +80,7 @@ func TestUsagePlanReaderFailureRendersUnavailableLikeRust(t *testing.T) {
 	state := codextui.NewState(nil)
 	model := NewModel(state, Options{
 		Width: 100, Height: 30, HasChatGPTAccount: true,
-		PlanHistoryEnabled: true,
-		OnReadPlanHistory:  func() (*analytics.Report, error) { return nil, errors.New("boom") },
+		OnReadPlanHistory: func() (*analytics.Report, error) { return nil, errors.New("boom") },
 	})
 	typeText(t, model, "/usage plan")
 	_, cmd := model.Update(key(keymsg.KeyEnter))
@@ -93,7 +94,7 @@ func TestUsagePlanReaderFailureRendersUnavailableLikeRust(t *testing.T) {
 func TestUsagePlanIgnoresStaleResultsLikeRust(t *testing.T) {
 	state := codextui.NewState(nil)
 	model := NewModel(state, Options{
-		Width: 80, Height: 24, HasChatGPTAccount: true, PlanHistoryEnabled: true,
+		Width: 80, Height: 24, HasChatGPTAccount: true,
 	})
 	model.pendingPlanHistoryRequestID = 7
 	before := len(state.Messages)

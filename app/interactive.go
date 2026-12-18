@@ -2038,7 +2038,6 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		OnDiscoverStatuslineProviders: discoverStatuslineProviders,
 
 		OnReadPlanHistory:   interactivePlanHistoryReader(root),
-		PlanHistoryEnabled:  features.Enabled(settings.FeatureSettings, "analytics_plan_history"),
 		OnReadBackendBanner: interactiveLocalBackendBannerReader(),
 		OnReadSecuritySetup: interactiveLocalSecuritySetupReader(root),
 

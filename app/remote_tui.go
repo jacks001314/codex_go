@@ -901,7 +901,6 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnDiscoverStatuslineProviders: discoverStatuslineProviders,
 
 		OnReadPlanHistory:                  interactivePlanHistoryReader(root),
-		PlanHistoryEnabled:                 features.Enabled(settings.FeatureSettings, "analytics_plan_history"),
 		OnReadBackendBanner:                interactiveRemoteBackendBannerReader(ctx, endpoint),
 		OnReadGatewayOrganizationNotice:    interactiveRemoteGatewayOrganizationNotice(ctx, endpoint),
 		OnDismissGatewayOrganizationNotice: interactiveDismissRemoteGatewayOrganizationNotice(ctx, endpoint),

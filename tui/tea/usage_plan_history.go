@@ -16,17 +16,11 @@ type PlanHistoryResultMsg struct {
 	Err       error
 }
 
-// openPlanHistory renders /usage plan behind the analytics_plan_history
-// feature gate. Unknown usage stays unknown; an unavailable endpoint renders
-// the "unavailable" line instead of failing the whole command.
+// openPlanHistory renders /usage plan. Consumer plan history is always
+// available (Rust #68950). Unknown usage stays unknown; an unavailable endpoint
+// renders the "unavailable" line instead of failing the whole command.
 func (m *Model) openPlanHistory() bubbletea.Cmd {
 	if m == nil {
-		return nil
-	}
-	if !m.planHistoryEnabled {
-		m.notice = "Plan usage history is not enabled."
-		m.State.AddHistoryLines([]string{m.notice}, []string{m.notice})
-		m.refreshTranscript()
 		return nil
 	}
 	width := m.width

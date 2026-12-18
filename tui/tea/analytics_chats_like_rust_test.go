@@ -305,7 +305,7 @@ func TestAnalyticsConsumerChatsTableAndSortCyclingLikeRust(t *testing.T) {
 	openAnalyticsFromUsageMenu(t, model)
 	waitForAnalyticsLoads(t, model)
 	dashboard := model.analyticsDashboard
-	model.Update(runes("6"))
+	model.Update(runes("7"))
 	if dashboard.section != analytics.AnalyticsSectionChats {
 		t.Fatalf("section after 5 = %v, want chats", dashboard.section)
 	}

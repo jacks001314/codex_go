@@ -527,6 +527,33 @@ func (l *Live) TokenModels() []string {
 	return append([]string(nil), l.tokenModels...)
 }
 
+// PlanHistory loads the consumer account's seven-day allowance history through
+// the same account-bound, bounded-recovery session as every analytics report
+// (Rust Live::plan_history, #68950). Non-consumer accounts return no report
+// without sending a request.
+func (l *Live) PlanHistory(ctx context.Context) (*Report, error) {
+	if l == nil {
+		return nil, errors.New(analyticsSignInRequiredMessage)
+	}
+	session, err := l.Session(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if session.Kind != AccountKindConsumer {
+		return nil, nil
+	}
+	history, requestErr := RequestAnalytics(ctx, session.Backend, func(ctx context.Context, client *chatgptapi.CloudClient) (*chatgptapi.PlanLimitHistory, error) {
+		return client.GetPlanLimitHistory(ctx)
+	})
+	if err := session.Backend.EnsureIdentity(); err != nil {
+		return nil, err
+	}
+	if requestErr != nil {
+		return nil, errors.New(analyticsRequestErrorMessage(requestErr))
+	}
+	return ParsePlanHistory(history)
+}
+
 // History loads one report for the view's end date (Rust Live::history).
 func (l *Live) History(ctx context.Context, report AccountAnalyticsReport, days uint32, grouping AccountAnalyticsGrouping) (*AccountAnalyticsHistory, error) {
 	return l.FilteredHistory(ctx, report, days, grouping, nil)

@@ -30,6 +30,8 @@ func AnalyticsGroupOptions(section AnalyticsSection, business, consumerAttributi
 		return []int{2, 0}
 	case section == AnalyticsSectionSummary:
 		return []int{0, 1, 2}
+	case section == AnalyticsSectionPlan:
+		return []int{1, 2, 0, 3}
 	default:
 		return nil
 	}
@@ -65,6 +67,8 @@ func AnalyticsSectionTabLabel(section AnalyticsSection, business bool) string {
 		return "Skills"
 	case AnalyticsSectionChats:
 		return "Chats"
+	case AnalyticsSectionPlan:
+		return "Plan"
 	default:
 		return ""
 	}
@@ -97,13 +101,21 @@ type AnalyticsDashboardOptions struct {
 	ProfileMessage string
 	ProfileReady   bool
 	Plan           *auth.PlanType
+	// PlanHistory and PlanState supply the separate allowance-history tab.
+	// They are independent of the daily report History callback.
+	PlanHistory    *Report
+	PlanState      *PlanState
+	PlanMessage    string
+	PlanReady      bool
+	TwentyFourHour bool
 	// Theme supplies the activity accent for the Summary token calendar
 	// (Rust #46897).
 	Theme string
 	// EndDate anchors the Summary token calendar; an unset value would place
 	// every bucket in the future and render an empty grid.
-	EndDate time.Time
-	History func(section AnalyticsSection, width, height int) []string
+	EndDate   time.Time
+	ModelName func(string) string
+	History   func(section AnalyticsSection, width, height int) []string
 }
 
 // AnalyticsDashboardLines renders the bordered overview cards and returns the
@@ -181,7 +193,7 @@ func analyticsDashboardCard(
 ) []string {
 	focused := section == opts.Section
 	content := []string{""}
-	if section != AnalyticsSectionChats && section != AnalyticsSectionSummary {
+	if section != AnalyticsSectionChats && section != AnalyticsSectionSummary && section != AnalyticsSectionPlan {
 		rangeDays := 7
 		if opts.Ranges[section.RangeGroup(opts.Business)] != 0 {
 			rangeDays = 30
@@ -196,8 +208,13 @@ func analyticsDashboardCard(
 		}
 		content[0] = header
 	}
-	if section == AnalyticsSectionUsage || section == AnalyticsSectionCredits || section == AnalyticsSectionActivity {
-		content = append(content, "By "+strings.ToLower(section.GroupLabel(opts.Groups[section], opts.ConsumerAttribution)))
+	if section == AnalyticsSectionUsage || section == AnalyticsSectionCredits || section == AnalyticsSectionActivity || section == AnalyticsSectionPlan {
+		groupLabel := "By " + strings.ToLower(section.GroupLabel(opts.Groups[section], opts.ConsumerAttribution))
+		if section == AnalyticsSectionPlan {
+			content[0] = groupLabel
+		} else {
+			content = append(content, groupLabel)
+		}
 	}
 	if section == AnalyticsSectionSummary {
 		content = AnalyticsSummaryLines(AnalyticsSummaryOptions{
@@ -223,6 +240,18 @@ func analyticsDashboardCard(
 				Width:   innerWidth,
 			}).Lines
 		}
+	} else if section == AnalyticsSectionPlan {
+		content = append(content, AnalyticsPlanPanelLines(AnalyticsPlanPanelOptions{
+			Report:         opts.PlanHistory,
+			State:          opts.PlanState,
+			Message:        opts.PlanMessage,
+			Ready:          opts.PlanReady,
+			ModelName:      opts.ModelName,
+			Width:          innerWidth,
+			Zoomed:         false,
+			TwentyFourHour: opts.TwentyFourHour,
+			Group:          opts.Groups[section],
+		}).Lines...)
 	} else if opts.History != nil {
 		historyHeight := innerHeight - 13
 		if historyHeight < 1 {

@@ -31,7 +31,7 @@ func TestAnalyticsToolNameMatchesRust(t *testing.T) {
 // order.
 func TestAnalyticsVisibleSectionsMatchRust(t *testing.T) {
 	consumer := AnalyticsVisibleSections(auth.PlanPlus, true)
-	want := []AnalyticsSection{AnalyticsSectionSummary, AnalyticsSectionUsage, AnalyticsSectionActivity, AnalyticsSectionPlugins, AnalyticsSectionSkills, AnalyticsSectionChats}
+	want := []AnalyticsSection{AnalyticsSectionSummary, AnalyticsSectionUsage, AnalyticsSectionPlan, AnalyticsSectionActivity, AnalyticsSectionPlugins, AnalyticsSectionSkills, AnalyticsSectionChats}
 	if !analyticsSameSections(consumer, want) {
 		t.Fatalf("consumer sections = %v, want %v", consumer, want)
 	}
@@ -164,6 +164,12 @@ func TestAnalyticsConsumerAttributionAndTitlesMatchRust(t *testing.T) {
 	if got := AnalyticsSectionTabLabel(AnalyticsSectionSkills, false); got != "Skills" {
 		t.Fatalf("skills tab = %q", got)
 	}
+	if got := AnalyticsSectionTabLabel(AnalyticsSectionPlan, false); got != "Plan" {
+		t.Fatalf("plan tab = %q", got)
+	}
+	if got := AnalyticsGroupOptions(AnalyticsSectionPlan, false, true, nil); len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 0 || got[3] != 3 {
+		t.Fatalf("plan groupings = %v", got)
+	}
 }
 
 // TestAnalyticsRangeSwitchMovesSelectionLikeRust covers Rust's change_range
@@ -219,8 +225,8 @@ func TestAnalyticsDashboardLayoutMatchesRust(t *testing.T) {
 		History:  func(section AnalyticsSection, width, height int) []string { return []string{"7d", "chart"} },
 	}
 	lines, start, end := AnalyticsDashboardLines(opts)
-	if len(lines) != 50 {
-		t.Fatalf("two-column rows = %d, want 50", len(lines))
+	if len(lines) != 67 {
+		t.Fatalf("two-column rows = %d, want 67", len(lines))
 	}
 	if start != 0 || end != 16 {
 		t.Fatalf("focused range = (%d,%d), want (0,16)", start, end)
@@ -233,8 +239,12 @@ func TestAnalyticsDashboardLayoutMatchesRust(t *testing.T) {
 	}
 	for index, line := range lines {
 		if strings.HasPrefix(line, "╭") || strings.HasPrefix(line, "│") || strings.HasPrefix(line, "╰") {
-			if got := analyticsDisplayWidth(line); got != 120 {
-				t.Fatalf("line %d width = %d, want 120 (%q)", index, got, line)
+			wantWidth := 120
+			if index >= 3*16+3 {
+				wantWidth = 58 // final odd card occupies only the left column
+			}
+			if got := analyticsDisplayWidth(line); got != wantWidth {
+				t.Fatalf("line %d width = %d, want %d (%q)", index, got, wantWidth, line)
 			}
 		}
 	}
@@ -242,8 +252,8 @@ func TestAnalyticsDashboardLayoutMatchesRust(t *testing.T) {
 	narrow.Width = 80
 	narrow.Height = 40
 	lines, _, _ = AnalyticsDashboardLines(narrow)
-	if len(lines) != 6*16+5 {
-		t.Fatalf("single-column rows = %d, want %d", len(lines), 6*16+5)
+	if len(lines) != 7*16+6 {
+		t.Fatalf("single-column rows = %d, want %d", len(lines), 7*16+6)
 	}
 }
 

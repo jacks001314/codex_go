@@ -1722,10 +1722,8 @@ type Options struct {
 	OnClipboardWriteRich func(html string, text string) error
 	OnReadTokenActivity  TokenActivityReaderFunc
 	// OnReadPlanHistory reads seven days of consumer allowance history for
-	// /usage plan (Rust #45766). PlanHistoryEnabled mirrors the
-	// analytics_plan_history feature gate.
+	// /usage plan (Rust #45766/#68950). It is always available.
 	OnReadPlanHistory             func() (*analytics.Report, error)
-	PlanHistoryEnabled            bool
 	OnReadRateLimitResetCredits   RateLimitResetCreditsReaderFunc
 	OnConsumeRateLimitResetCredit RateLimitResetCreditConsumerFunc
 	OnReadRateLimits              RateLimitsReaderFunc
@@ -3224,7 +3222,6 @@ type Model struct {
 	showRawReasoning              bool
 	onReadTokenActivity           TokenActivityReaderFunc
 	onReadPlanHistory             func() (*analytics.Report, error)
-	planHistoryEnabled            bool
 	pendingPlanHistoryRequestID   uint64
 	onReadRateLimitResetCredits   RateLimitResetCreditsReaderFunc
 	onConsumeRateLimitResetCredit RateLimitResetCreditConsumerFunc
@@ -4256,7 +4253,6 @@ func NewModel(state *codextui.State, options Options) *Model {
 		showRawReasoning:                   options.ShowRawReasoning,
 		onReadTokenActivity:                options.OnReadTokenActivity,
 		onReadPlanHistory:                  options.OnReadPlanHistory,
-		planHistoryEnabled:                 options.PlanHistoryEnabled,
 		onReadRateLimitResetCredits:        options.OnReadRateLimitResetCredits,
 		onConsumeRateLimitResetCredit:      options.OnConsumeRateLimitResetCredit,
 		onReadRateLimits:                   options.OnReadRateLimits,

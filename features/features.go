@@ -37,14 +37,9 @@ type Spec struct {
 
 var Registry = []Spec{
 	{Key: "catalog_apps_instructions", Stage: StageUnderDevelopment, DefaultEnabled: false},
-	// Rust (codex-rs/features/src/lib.rs #45766): preview five-hour and weekly
-	// allowance history for consumer accounts in /analytics.
-	{
-		Key:                         "analytics_plan_history",
-		Stage:                       StageExperimental,
-		ExperimentalName:            "Analytics plan history",
-		ExperimentalMenuDescription: "Preview five-hour and weekly allowance history for consumer accounts in /analytics.",
-	},
+	// Removed compatibility flag (Rust #68950): consumer plan history is always
+	// available in Analytics. The key remains parse-compatible and is ignored.
+	{Key: "analytics_plan_history", Stage: StageRemoved, DefaultEnabled: true},
 	// Rust #63780/#64001: fetching Statsig decisions is an opt-in,
 	// under-development capability. Release builds may bundle the public client
 	// SDK key; empty-key local builds remain inert even when this is enabled.

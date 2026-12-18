@@ -24,10 +24,13 @@ const (
 	// AnalyticsSectionSummary appends the account Summary tab without
 	// renumbering the existing sections (Rust Section::Summary, #45769).
 	AnalyticsSectionSummary
+	// AnalyticsSectionPlan appends the consumer allowance-history tab without
+	// renumbering the existing sections (Rust Section::Plan, #68950).
+	AnalyticsSectionPlan
 )
 
 // AnalyticsSectionCount is the number of dashboard sections.
-const AnalyticsSectionCount = 7
+const AnalyticsSectionCount = 8
 
 // Report maps a section onto the report it renders. Every section has one.
 func (s AnalyticsSection) Report() AccountAnalyticsReport {
@@ -45,11 +48,12 @@ func (s AnalyticsSection) Report() AccountAnalyticsReport {
 	}
 }
 
-// HasReport reports whether the section loads an account analytics report.
-// Summary loads the account profile, and Top chats loads local roots and
-// per-thread estimates instead (Rust Section::report returning None).
+// HasReport reports whether the section loads a daily account analytics
+// report. Summary loads the account profile, Top chats loads local roots and
+// per-thread estimates, and Plan loads the separate allowance-history endpoint
+// (Rust Section::report returning None).
 func (s AnalyticsSection) HasReport() bool {
-	return s != AnalyticsSectionChats && s != AnalyticsSectionSummary
+	return s != AnalyticsSectionChats && s != AnalyticsSectionSummary && s != AnalyticsSectionPlan
 }
 
 // AnalyticsSectionState is one section's report and its selection. Each section
@@ -97,6 +101,8 @@ func (s AnalyticsSection) RangeGroup(business bool) AnalyticsRangeGroup {
 		return AnalyticsRangeGroupUsage
 	case AnalyticsSectionSummary:
 		return AnalyticsRangeGroupUsage
+	case AnalyticsSectionPlan:
+		return AnalyticsRangeGroupUsage
 	case AnalyticsSectionActivity:
 		return AnalyticsRangeGroupActivity
 	default:
@@ -133,6 +139,7 @@ func AnalyticsVisibleSections(plan auth.PlanType, resolved bool) []AnalyticsSect
 		return []AnalyticsSection{
 			AnalyticsSectionSummary,
 			AnalyticsSectionUsage,
+			AnalyticsSectionPlan,
 			AnalyticsSectionActivity,
 			AnalyticsSectionPlugins,
 			AnalyticsSectionSkills,
