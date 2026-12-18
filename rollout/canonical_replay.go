@@ -397,6 +397,11 @@ func marshalCanonicalSessionMeta(meta *SessionMeta) ([]byte, error) {
 	if meta == nil {
 		return out.finish(), nil
 	}
+	if meta.AccountScoped {
+		if err := out.field("account_scoped", true); err != nil {
+			return nil, err
+		}
+	}
 	if meta.CreatorUserID != "" {
 		if err := out.field("creator_user_id", meta.CreatorUserID); err != nil {
 			return nil, err

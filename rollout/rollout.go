@@ -119,6 +119,9 @@ type ContentPart struct {
 }
 
 type SessionMeta struct {
+	// AccountScoped marks rollouts whose creator identity must match the active
+	// local account. Older unscoped rollouts remain visible to every account.
+	AccountScoped bool   `json:"account_scoped,omitempty"`
 	ID            string `json:"id"`
 	SessionID     string `json:"session_id"`
 	SessionPrefix string `json:"session_prefix,omitempty"`

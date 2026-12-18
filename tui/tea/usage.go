@@ -8,9 +8,11 @@ import (
 
 	bubbletea "charm.land/bubbletea/v2"
 
+	"codex_go/auth"
 	codextui "codex_go/tui"
 	bottompane "codex_go/tui/bottom_pane"
 	chatwidget "codex_go/tui/chatwidget"
+	"codex_go/tui/recap"
 )
 
 const usageChatGPTLoginRequired = "Sign in with ChatGPT to use /usage."
@@ -39,8 +41,20 @@ func (m *Model) applyUsageCommand(args string) bubbletea.Cmd {
 		// (Rust #45769).
 		return m.openAnalyticsSummary(&view)
 	}
+	recapAccount := recap.Account{}
+	authHome := strings.TrimSpace(m.codexHome)
+	if authHome != "" {
+		authStore := auth.NewStore(authHome)
+		if snapshot, err := authStore.Load(); err == nil && snapshot != nil {
+			recapAccount.UserID = auth.ChatGPTAccountUserIDFromAuth(snapshot)
+			recapAccount.AccountID = auth.AccountIDFromAuthForRestrictions(snapshot)
+		}
+	}
+	m.recapAccount = recapAccount
+	m.recapShownAt = m.currentTime()
 	view := chatwidget.NewUsageMenuView(chatwidget.UsageMenuState{
 		HasChatGPTAccount:                m.hasChatGPTAccount,
+		ShowYearRecap:                    m.yearRecapAvailable() && recapAccount.UserID != "" && recapAccount.AccountID != "",
 		AvailableRateLimitResetCredits:   cloneInt64PtrTea(m.availableRateLimitResetCredits),
 		RefreshWhenKnownResetCreditsZero: true,
 	})
@@ -61,6 +75,8 @@ func (m *Model) applyUsageModalOption(optionID string) bubbletea.Cmd {
 		return m.openTokenActivity(chatwidget.TokenActivityDaily)
 	case chatwidget.UsageMenuActionOpenAnalytics:
 		return m.openAnalyticsDashboard()
+	case chatwidget.UsageMenuActionOpenYearRecap:
+		return m.openYearRecap()
 	case chatwidget.UsageMenuActionOpenRateLimitReset:
 		return m.openRateLimitResetView()
 	case chatwidget.UsageMenuActionConsumeRateLimitReset, chatwidget.UsageMenuActionRetryRateLimitReset:

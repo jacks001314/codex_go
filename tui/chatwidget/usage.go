@@ -26,6 +26,7 @@ type UsageMenuAction string
 const (
 	UsageMenuActionShowTokenActivity       UsageMenuAction = "show_token_activity"
 	UsageMenuActionOpenAnalytics           UsageMenuAction = "open_analytics"
+	UsageMenuActionOpenYearRecap           UsageMenuAction = "open_year_recap"
 	UsageMenuActionOpenRateLimitReset      UsageMenuAction = "open_rate_limit_reset"
 	UsageMenuActionConsumeRateLimitReset   UsageMenuAction = "consume_rate_limit_reset"
 	UsageMenuActionRetryRateLimitReset     UsageMenuAction = "retry_rate_limit_reset"
@@ -75,6 +76,7 @@ type SelectionView struct {
 
 type UsageMenuState struct {
 	HasChatGPTAccount                bool
+	ShowYearRecap                    bool
 	AvailableRateLimitResetCredits   *int64
 	NextRefreshResetAvailabilityID   uint64
 	RefreshWhenKnownResetCreditsZero bool
@@ -145,13 +147,25 @@ func NewUsageMenuView(state UsageMenuState) SelectionView {
 			Action:          UsageMenuActionOpenAnalytics,
 			DismissOnSelect: true,
 		},
-		{
-			Name:            "Redeem reset",
-			Description:     resetDescription,
-			Disabled:        !resetActionEnabled,
-			Action:          UsageMenuActionOpenRateLimitReset,
+	}
+	items = append(items, SelectionItem{
+		Name:            "Redeem reset",
+		Description:     resetDescription,
+		Disabled:        !resetActionEnabled,
+		Action:          UsageMenuActionOpenRateLimitReset,
+		DismissOnSelect: true,
+	})
+	if state.ShowYearRecap {
+		_itemsWithRecap := make([]SelectionItem, 0, len(items)+1)
+		_itemsWithRecap = append(_itemsWithRecap, items[:1]...)
+		_itemsWithRecap = append(_itemsWithRecap, SelectionItem{
+			Name:            "Watch 2026 recap",
+			Description:     "Your year in Codex",
+			Action:          UsageMenuActionOpenYearRecap,
 			DismissOnSelect: true,
-		},
+		})
+		_itemsWithRecap = append(_itemsWithRecap, items[1:]...)
+		items = _itemsWithRecap
 	}
 	return SelectionView{
 		ViewID:   UsageMenuViewID,

@@ -50,6 +50,7 @@ import (
 	"codex_go/tui/keymsg"
 	"codex_go/tui/markdown"
 	"codex_go/tui/overlay"
+	"codex_go/tui/recap"
 	pets "codex_go/tui/pets"
 	streamingpkg "codex_go/tui/streaming"
 	"codex_go/tui/styles"
@@ -2345,6 +2346,13 @@ type Model struct {
 	// navigation state across open/close and cancels pending loads on close
 	// (Rust #45764 App::retained_analytics).
 	analyticsDashboard *analyticsDashboard
+	// recapPlayer owns the annual recap while it is playing. Local history is
+	// read asynchronously before the player is created.
+	recapPlayer         yearRecapPlayer
+	recapTestLoader     func() bubbletea.Cmd
+	recapAccount        recap.Account
+	recapShownAt        time.Time
+	recapLoadGeneration uint64
 	// analyticsLive builds the account analytics client. It is nil in normal
 	// use, which signs in through the local ChatGPT store.
 	analyticsLive func(endDate time.Time) *analytics.Live
@@ -4959,7 +4967,16 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			return m, m.overlays.Update(message)
 		}
 	}
+	if next, cmd, handled := m.updateYearRecap(message); handled {
+		nextModel, ok := next.(*Model)
+		if ok && nextModel != nil {
+			return nextModel, cmd
+		}
+		return next, cmd
+	}
 	switch msg := message.(type) {
+	case yearRecapLoadMsg:
+		return m, m.applyYearRecapLoaded(msg)
 	case analyticsPollMsg:
 		dashboard := m.analyticsDashboard
 		if dashboard == nil || !dashboard.active || dashboard.generation != msg.generation {
@@ -6544,6 +6561,12 @@ func (m *Model) composerCursorStyleSequence() string {
 func (m *Model) View() bubbletea.View {
 	if m == nil {
 		return bubbletea.NewView("")
+	}
+	if m.recapPlayer != nil {
+		view := m.recapPlayer.View()
+		view.AltScreen = true
+		view.Cursor = nil
+		return view
 	}
 	content := m.frameOutput()
 	m.suppressPetForTerminalSurface()
