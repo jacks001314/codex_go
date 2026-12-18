@@ -135,6 +135,8 @@ type MessageFileEnvironment struct {
 }
 
 type ThreadItem struct {
+	execItem bool
+
 	ID   string `json:"id"`
 	Type string `json:"type"`
 
@@ -145,6 +147,8 @@ type ThreadItem struct {
 	Content []string `json:"content,omitempty"`
 
 	Message  string `json:"message,omitempty"`
+	Severity string `json:"severity,omitempty"`
+	Name     string `json:"name,omitempty"`
 	Text     string `json:"text,omitempty"`
 	Phase    string `json:"phase,omitempty"`
 	Delivery string `json:"delivery,omitempty"`
@@ -537,6 +541,39 @@ func ErrorItem(id string, message string) ThreadItem {
 	}
 }
 
+func WarningItem(id string, message string) ThreadItem {
+	item := ErrorItem(id, message)
+	item.Severity = "warning"
+	return item
+}
+
+// ExecToolName follows the Responses wire namespace, which includes any
+// separator it needs. Top-level tools may carry the default namespace.
+func ExecToolName(namespace, name string) string {
+	if namespace == "functions" {
+		return name
+	}
+	return namespace + name
+}
+
+// ExecToolCallItem is the public JSONL record for a tool attempt that has no
+// dedicated item. Its wire representation contains only the tool name.
+func ExecToolCallItem(id, name string) ThreadItem {
+	return ThreadItem{ID: id, Type: "tool_call", Tool: name, execItem: true}
+}
+
+func ExecFunctionCallOutputItem(id, name string) ThreadItem {
+	return ThreadItem{ID: id, Type: "function_call_output", Name: name}
+}
+
+func ExecHookPromptItem(id string) ThreadItem {
+	return ThreadItem{ID: id, Type: "hook_prompt"}
+}
+
+func ExecSubAgentActivityItem(id, kind string) ThreadItem {
+	return ThreadItem{ID: id, Type: "sub_agent_activity", ActivityKind: kind, execItem: true}
+}
+
 func FileChangeItem(id string, changes []FileChange, status string) ThreadItem {
 	copied := append([]FileChange(nil), changes...)
 	return ThreadItem{
@@ -581,6 +618,30 @@ func WebSearchItemWithResults(id string, query string, action map[string]any, re
 
 func (i ThreadItem) MarshalJSON() ([]byte, error) {
 	switch i.Type {
+	case "tool_call":
+		if !i.execItem {
+			break
+		}
+		return marshalThreadItemJSON(struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+			Tool string `json:"tool"`
+		}{i.ID, i.Type, i.Tool})
+	case "function_call_output":
+		return marshalThreadItemJSON(struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+			Name string `json:"name"`
+		}{i.ID, i.Type, i.Name})
+	case "sub_agent_activity":
+		if !i.execItem {
+			break
+		}
+		return marshalThreadItemJSON(struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+			Kind string `json:"kind"`
+		}{i.ID, i.Type, i.ActivityKind})
 	case "mcp_tool_call":
 		var arguments any
 		if i.Arguments != nil {
@@ -667,10 +728,9 @@ func (i ThreadItem) MarshalJSON() ([]byte, error) {
 			Action:  cloneAnyMap(i.Action),
 			Results: results,
 		})
-	default:
-		type threadItemAlias ThreadItem
-		return marshalThreadItemJSON(threadItemAlias(i))
 	}
+	type threadItemAlias ThreadItem
+	return marshalThreadItemJSON(threadItemAlias(i))
 }
 
 func marshalThreadItemJSON(value any) ([]byte, error) {

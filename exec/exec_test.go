@@ -1555,15 +1555,15 @@ func TestRunJSONRustToolCallGolden(t *testing.T) {
 		t.Fatalf("Run returned error: %v stderr=%q stdout=%q", err, stderr.String(), stdout.String())
 	}
 	events := decodeExecJSONLines(t, stdout.String())
-	want := []string{"thread.started", "turn.started", "item.started", "item.completed", "item.completed", "item.completed", "turn.completed"}
+	want := []string{"thread.started", "turn.started", "item.completed", "item.completed", "turn.completed"}
 	if got := execEventTypes(events); strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("event types = %#v, want %#v stdout=%q", got, want, stdout.String())
 	}
-	if events[2].Item == nil || events[2].Item.Type != "tool_call" || events[2].Item.CallID != "call-1" {
-		t.Fatalf("tool call started = %#v", events[2])
+	if events[2].Item == nil || events[2].Item.Type != "tool_call" || events[2].Item.Tool != "echo" {
+		t.Fatalf("tool call completed = %#v", events[2])
 	}
-	if events[4].Item == nil || events[4].Item.Type != "tool_output" || events[4].Item.Output != "tool says hi" {
-		t.Fatalf("tool output completed = %#v", events[4])
+	if strings.Contains(stdout.String(), "tool says hi") || strings.Contains(stdout.String(), "call-1") {
+		t.Fatalf("JSONL exposed raw tool output or call ID: %s", stdout.String())
 	}
 }
 
@@ -1607,7 +1607,9 @@ func TestRunJSONCodeModeLegacyShellCommandEmitsLifecycleBeforeSingleFinal(t *tes
 	}
 	events := decodeExecJSONLines(t, stdout.String())
 	commandStarted, commandCompleted, finalCompleted, turnCompleted := -1, -1, -1, -1
+	codeStarted, codeCompleted := -1, -1
 	commandID := ""
+	codeID := ""
 	commandStarts, commandCompletions, finalCompletions := 0, 0, 0
 	for i := range events {
 		event := events[i]
@@ -1618,6 +1620,16 @@ func TestRunJSONCodeModeLegacyShellCommandEmitsLifecycleBeforeSingleFinal(t *tes
 			continue
 		}
 		switch {
+		case event.Item.Type == "tool_call" && event.Item.Tool == "exec" && event.Type == "item.started":
+			if codeStarted >= 0 {
+				t.Fatal("duplicate Code Mode start")
+			}
+			codeStarted, codeID = i, event.Item.ID
+		case event.Item.Type == "tool_call" && event.Item.Tool == "exec" && event.Type == "item.completed":
+			if codeCompleted >= 0 || event.Item.ID != codeID {
+				t.Fatalf("Code Mode completion = %#v, started ID = %q", event.Item, codeID)
+			}
+			codeCompleted = i
 		case event.Item.Type == "command_execution" && event.Type == "item.started":
 			commandStarts++
 			commandStarted = i
@@ -1638,6 +1650,9 @@ func TestRunJSONCodeModeLegacyShellCommandEmitsLifecycleBeforeSingleFinal(t *tes
 	}
 	if commandStarted < 0 || commandCompleted <= commandStarted || finalCompleted <= commandCompleted || turnCompleted <= finalCompleted {
 		t.Fatalf("event order: command started=%d completed=%d final=%d turn completed=%d events=%#v", commandStarted, commandCompleted, finalCompleted, turnCompleted, events)
+	}
+	if codeStarted < 0 || codeStarted >= commandStarted || codeCompleted <= commandCompleted || codeCompleted >= finalCompleted {
+		t.Fatalf("Code Mode lifecycle did not enclose the delegated command: start=%d end=%d events=%#v", codeStarted, codeCompleted, events)
 	}
 }
 

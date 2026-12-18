@@ -1,6 +1,7 @@
 package exec
 
 import (
+	"encoding/json"
 	"fmt"
 	"io"
 	"strings"
@@ -88,6 +89,25 @@ func (r *RemoteTurnRenderer) Emit(event protocol.ThreadEvent) error {
 	return r.sink.Emit(event)
 }
 
+func (r *RemoteTurnRenderer) ObserveRawResponseItem(item json.RawMessage) error {
+	if r == nil || !r.jsonOutput {
+		return nil
+	}
+	var raw execRawResponseItem
+	if err := json.Unmarshal(item, &raw); err != nil {
+		return nil
+	}
+	return r.sink.observeRawResponseItem(raw)
+}
+
+func (r *RemoteTurnRenderer) PreferTypedTool(callID string) {
+	r.sink.preferTypedTool(callID)
+}
+
+func (r *RemoteTurnRenderer) FlushRawTools() error {
+	return r.sink.flushRawTools()
+}
+
 // PrintWarning renders a server warning: a human warning line, or the
 // item.completed error item the JSONL contract uses for warnings.
 func (r *RemoteTurnRenderer) PrintWarning(message string) error {
@@ -99,7 +119,7 @@ func (r *RemoteTurnRenderer) PrintWarning(message string) error {
 		return nil
 	}
 	if r.jsonOutput {
-		return r.sink.Emit(protocol.ItemCompleted(protocol.ErrorItem("", message)))
+		return r.sink.Emit(protocol.ItemCompleted(protocol.WarningItem("", message)))
 	}
 	if r.stderr != nil {
 		fmt.Fprintf(r.stderr, "warning: %s\n", message)
@@ -122,7 +142,7 @@ func (r *RemoteTurnRenderer) PrintDeprecation(summary string, details *string) e
 		if detailText != "" {
 			message = fmt.Sprintf("%s (%s)", summary, detailText)
 		}
-		return r.sink.Emit(protocol.ItemCompleted(protocol.ErrorItem("", message)))
+		return r.sink.Emit(protocol.ItemCompleted(protocol.WarningItem("", message)))
 	}
 	if r.stderr != nil {
 		fmt.Fprintf(r.stderr, "deprecated: %s\n", summary)

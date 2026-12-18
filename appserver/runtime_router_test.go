@@ -21035,8 +21035,9 @@ func TestRuntimeRouterDynamicToolCallEmitsAnalyticsLikeRust(t *testing.T) {
 		t.Fatalf("initialize error: %+v", response.Error)
 	}
 	threadStart := requestWithParams(t, IntID(2), MethodThreadStart, ThreadStartParams{
-		CWD:          cwd,
-		ThreadSource: threadSourcePtr(string(ThreadSourceUser)),
+		CWD:                   cwd,
+		ThreadSource:          threadSourcePtr(string(ThreadSourceUser)),
+		ExperimentalRawEvents: true,
 	})
 	threadStart.ConnectionID = "conn-dynamic-analytics"
 	response := router.Handle(threadStart)
@@ -21084,6 +21085,22 @@ func TestRuntimeRouterDynamicToolCallEmitsAnalyticsLikeRust(t *testing.T) {
 	dynamicItemID := "tool-output-" + safeIdentifier(turnID) + "-dynamic-analytics"
 	waitForItemCompleted(t, sink, dynamicItemID)
 	waitForTurnCompletedStatus(t, sink, turnID, TurnStatusCompleted)
+	typedIndex, rawIndex := -1, -1
+	for index, notification := range sink.List() {
+		switch payload := notification.Params.(type) {
+		case *ItemCompletedNotification:
+			if payload.Item["id"] == dynamicItemID && payload.Item["type"] == "dynamicToolCall" {
+				typedIndex = index
+			}
+		case *RawResponseItemCompletedNotification:
+			if item, ok := payload.Item.(map[string]any); ok && item["id"] == dynamicItemID && item["call_id"] == "dynamic-analytics" {
+				rawIndex = index
+			}
+		}
+	}
+	if typedIndex < 0 || rawIndex <= typedIndex {
+		t.Fatalf("dynamic tool notifications out of order: typed=%d, raw=%d", typedIndex, rawIndex)
+	}
 
 	event := waitForDynamicToolCallAnalyticsEvent(t, analyticsSink, turnID)
 	eventParams := event.EventParams

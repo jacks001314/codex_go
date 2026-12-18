@@ -2371,7 +2371,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	}
 	r.attributeSessionCommandItems(threadID, turnID, items)
 	if len(items) > 0 {
-		if _, err := r.runtimeAppendItems(session.ThreadID(threadID), items); err != nil {
+		if _, err := r.runtimeAppendItemsWithRawEvents(session.ThreadID(threadID), items, false); err != nil {
 			r.unifiedExecPersistMu.Unlock()
 			r.finishTurnWithErrorAnalytics(threadID, turnID, startedAtMS, err, &turnCompletionAnalyticsContext{
 				ConnectionID: connectionID,
@@ -2441,6 +2441,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			r.emitImageGenerationAnalyticsEvent(ctx, connectionID, threadID, turnID, &threadItem, runConfig)
 		}
 	}
+	// Typed items take precedence over raw tool results in exec JSONL. Publish
+	// both after recording succeeds, with the typed items first.
+	r.emitRecordedRawResponseItems(session.ThreadID(threadID), items)
 	// Rust flushes a turn's tool-response state once the turn closes, so its
 	// sampled call-id evidence cannot classify a later turn's events.
 	r.flushPendingToolEvents(threadID, turnID)

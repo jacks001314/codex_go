@@ -14163,6 +14163,10 @@ func (r *RuntimeRouter) runtimeAppendItem(threadID session.ThreadID, item sessio
 }
 
 func (r *RuntimeRouter) runtimeAppendItems(threadID session.ThreadID, items []session.Item) (*session.Record, error) {
+	return r.runtimeAppendItemsWithRawEvents(threadID, items, true)
+}
+
+func (r *RuntimeRouter) runtimeAppendItemsWithRawEvents(threadID session.ThreadID, items []session.Item, emitRawEvents bool) (*session.Record, error) {
 	r.markThreadMemoryPollutedOnExternalContext(string(threadID), items)
 	// Rust notes the current-time reminder boundary on every recorded batch
 	// (record_conversation_items and record_inter_agent_communication), before
@@ -14170,7 +14174,9 @@ func (r *RuntimeRouter) runtimeAppendItems(threadID session.ThreadID, items []se
 	r.noteCurrentTimeReminderRecordedItems(string(threadID), items)
 	if record, ok := r.appendEphemeralThreadItems(threadID, items); ok {
 		r.recordGuardianReviewHistoryAppend(string(threadID), items)
-		r.emitRecordedRawResponseItems(threadID, items)
+		if emitRawEvents {
+			r.emitRecordedRawResponseItems(threadID, items)
+		}
 		return record, nil
 	}
 	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
@@ -14188,14 +14194,18 @@ func (r *RuntimeRouter) runtimeAppendItems(threadID session.ThreadID, items []se
 		record, err := liveThread.AppendItems(items)
 		if err == nil {
 			r.recordGuardianReviewHistoryAppend(string(threadID), items)
-			r.emitRecordedRawResponseItems(threadID, items)
+			if emitRawEvents {
+				r.emitRecordedRawResponseItems(threadID, items)
+			}
 		}
 		return record, err
 	}
 	record, err := r.services.ThreadRouter.store.AppendItems(threadID, items)
 	if err == nil {
 		r.recordGuardianReviewHistoryAppend(string(threadID), items)
-		r.emitRecordedRawResponseItems(threadID, items)
+		if emitRawEvents {
+			r.emitRecordedRawResponseItems(threadID, items)
+		}
 	}
 	return record, err
 }

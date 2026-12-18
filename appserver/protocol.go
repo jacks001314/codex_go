@@ -5571,6 +5571,7 @@ func threadItemWireType(item *ThreadItem) string {
 		// pairing a call) is surfaced as a distinct functionCallOutput thread
 		// item rather than a generic tool output.
 		if (strings.TrimSpace(item.Type) == "function_call_output" || strings.TrimSpace(item.Type) == "custom_tool_call_output" || strings.TrimSpace(item.Type) == "tool_output") &&
+			strings.TrimSpace(item.CallID) == "" && threadItemStringFromData(item.Data, "callId", "call_id") == "" &&
 			strings.TrimSpace(threadItemName(item)) != "" {
 			return "functionCallOutput"
 		}

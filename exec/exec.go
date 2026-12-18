@@ -954,6 +954,9 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 					return nil, emitErr
 				}
 			}
+		}
+		_ = eventSink.flushRawTools()
+		if !cancelled {
 			kind := execInProcessErrorKind(err)
 			_ = eventSink.Emit(protocol.ErrorEventWithKind(err.Error(), kind))
 			_ = eventSink.Emit(protocol.TurnFailedWithKind(err.Error(), kind))
@@ -966,6 +969,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if turnResult.SamplingInterrupted && turnResult.Response == nil {
 		// The checkpoint is already durable; no post-compaction sample ran.
 		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled, cfg.AgentInterruptMessageEnabled())
+		_ = eventSink.flushRawTools()
 		return nil, context.Canceled
 	}
 	r.emitTurnMetrics(turnResult, threadID, modelID, false, runConfig.ToolRouter)
@@ -982,6 +986,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 
 	if turnResult.SamplingInterrupted {
 		_ = r.persistInterruptedSession(threadID, turnID, context.Canceled, cfg.AgentInterruptMessageEnabled())
+		_ = eventSink.flushRawTools()
 		return nil, context.Canceled
 	}
 	if req.Exec.LastMessageFile != "" {
@@ -1527,6 +1532,9 @@ func (c *execStreamEventCollector) Handle(event *model.ResponsesStreamEvent) {
 		c.streamedAgentText[itemID] += event.Delta
 		c.emit(protocol.AgentMessageDelta(itemID, event.Delta))
 	case model.ResponsesStreamEventOutputDone:
+		if event.Item != nil && c.sink != nil {
+			_ = c.sink.observeAgentItem(*event.Item)
+		}
 		if !c.streamAssistantDeltas && c.sink != nil && c.sink.encoder != nil {
 			return
 		}
@@ -1602,6 +1610,10 @@ func (c *execStreamEventCollector) ToolStarted(_ context.Context, invocation *to
 		return
 	}
 	if isExecImageGenerationInvocation(invocation) {
+		if c.sink != nil {
+			c.sink.preferTypedTool(invocation.CallID)
+			_ = c.sink.EmitJSONOnly(protocol.ItemStarted(protocol.ExecToolCallItem("image-generation-"+invocation.CallID, "image_generation")))
+		}
 		c.emit(protocol.ItemStarted(protocol.ImageGenerationItem(
 			firstNonEmpty(invocation.CallID, "image-generation"),
 			"in_progress",
@@ -1656,6 +1668,9 @@ func (c *execStreamEventCollector) ToolCompleted(_ context.Context, execution *t
 	c.recordNestedCommandExecution(execution)
 	for _, event := range eventsFromToolExecution(execution) {
 		c.emit(event)
+	}
+	if c.sink != nil {
+		_ = c.sink.emitLocalToolDetails(execution)
 	}
 }
 
@@ -1757,7 +1772,13 @@ func (c *execStreamEventCollector) recordNestedCommandOuterCallID(callID string)
 // collaboration calls. Tool outputs follow from recordLiveToolExecution; a
 // call recorded here is deduped by call id there.
 func (c *execStreamEventCollector) CompletedResponseItem(item model.AgentItem) {
-	if c == nil || c.live == nil || strings.TrimSpace(c.liveTurnID) == "" {
+	if c == nil {
+		return
+	}
+	if c.sink != nil {
+		_ = c.sink.observeAgentItem(item)
+	}
+	if c.live == nil || strings.TrimSpace(c.liveTurnID) == "" {
 		return
 	}
 	if strings.TrimSpace(item.ID) == "" && strings.TrimSpace(item.CallID) == "" && strings.TrimSpace(item.Text) == "" {
@@ -1811,7 +1832,7 @@ func (c *execStreamEventCollector) Warning(message string) {
 		return
 	}
 	c.warningCount++
-	c.emit(protocol.ItemCompleted(protocol.ErrorItem(fmt.Sprintf("warning-%d", c.warningCount), message)))
+	c.emit(protocol.ItemCompleted(protocol.WarningItem(fmt.Sprintf("warning-%d", c.warningCount), message)))
 }
 
 func (c *execStreamEventCollector) AuthRecovery(event model.ProviderAuthRecoveryEvent) {
@@ -1925,12 +1946,13 @@ type execEventSink struct {
 	turnDiff        *execTurnDiffState
 	internalHandler func(protocol.ThreadEvent)
 	err             error
+	rawTools        execRawTools
 	// nextItemID / rawToExecItemID mirror Rust's
 	// EventProcessorWithJsonOutput: the exec JSON stream numbers every thread
 	// item from one counter (`item_N`) and reuses the started id for the
 	// matching completion of non-message items.
 	nextItemID      atomic.Uint64
-	rawToExecItemID map[string]string
+	rawToExecItemID map[[2]string]string
 	// spawnedAgentThreadIDs mirrors Rust's spawned_thread_ids (#66223): the
 	// child threads whose spawn_agent lifecycle this turn already reported.
 	spawnedAgentThreadIDs map[string]bool
@@ -1944,7 +1966,7 @@ type execEventSink struct {
 func newExecEventSink(stdout io.Writer, encodeJSON bool) *execEventSink {
 	sink := &execEventSink{
 		turnDiff:              newExecTurnDiffState(),
-		rawToExecItemID:       map[string]string{},
+		rawToExecItemID:       map[[2]string]string{},
 		spawnedAgentThreadIDs: map[string]bool{},
 		execCommandDisplay:    map[string]string{},
 	}
@@ -1974,7 +1996,7 @@ func (s *execEventSink) emitLocked(event protocol.ThreadEvent, sideEffects bool)
 		// its own spawns.
 		s.spawnedAgentThreadIDs = map[string]bool{}
 	}
-	if (event.Type == "item.started" || event.Type == "item.completed") && event.Item != nil {
+	if (event.Type == "item.started" || event.Type == "item.completed") && event.Item != nil && event.Item.ID != "" {
 		for i := range s.events {
 			previous := s.events[i]
 			if previous.Type == event.Type && previous.Item != nil && previous.Item.ID == event.Item.ID && previous.Item.Type == event.Item.Type {
@@ -1989,7 +2011,13 @@ func (s *execEventSink) emitLocked(event protocol.ThreadEvent, sideEffects bool)
 	if s.err != nil {
 		return s.err
 	}
-	if s.encoder != nil {
+	if s.encoder != nil && execJSONPublishes(event) {
+		if event.Item != nil {
+			switch event.Item.Type {
+			case "command_execution", "mcp_tool_call", "collab_tool_call", "web_search":
+				s.preferTypedToolLocked(event.Item.ID)
+			}
+		}
 		encoded := s.assignExecItemID(event)
 		var err error
 		if payload, ok := execJSONCommandExecutionPayload(encoded); ok {
@@ -2006,6 +2034,20 @@ func (s *execEventSink) emitLocked(event protocol.ThreadEvent, sideEffects bool)
 		s.human.HandleEvent(event)
 	}
 	return nil
+}
+
+func execJSONPublishes(event protocol.ThreadEvent) bool {
+	if event.Item == nil {
+		return true
+	}
+	switch event.Item.Type {
+	case "tool_call":
+		return event.Item.Tool != ""
+	case "tool_output", "image_generation", "local_shell_call", "tool_search_call", "tool_search_output", "custom_tool_call_output":
+		return false
+	default:
+		return true
+	}
 }
 
 // collectSubAgentSpawn mirrors Rust #66223: the v2 app server reports a subagent
@@ -2077,6 +2119,7 @@ func (s *execEventSink) assignExecItemID(event protocol.ThreadEvent) protocol.Th
 	}
 	item := *event.Item
 	rawID := item.ID
+	itemKey := [2]string{item.Type, rawID}
 	if item.Type == "command_execution" {
 		// Rust's exec JSON item type (exec/src/exec_events.rs) has no metadata
 		// field, and its command is the shlex-joined argv core resolved for the
@@ -2095,17 +2138,17 @@ func (s *execEventSink) assignExecItemID(event protocol.ThreadEvent) protocol.Th
 		event.Item = &item
 		return event
 	}
-	if mapped, ok := s.rawToExecItemID[rawID]; ok && rawID != "" {
+	if mapped, ok := s.rawToExecItemID[itemKey]; ok && rawID != "" {
 		item.ID = mapped
 		if event.Type == "item.completed" {
-			delete(s.rawToExecItemID, rawID)
+			delete(s.rawToExecItemID, itemKey)
 		}
 		event.Item = &item
 		return event
 	}
 	item.ID = s.nextExecItemID()
-	if rawID != "" {
-		s.rawToExecItemID[rawID] = item.ID
+	if rawID != "" && event.Type != "item.completed" {
+		s.rawToExecItemID[itemKey] = item.ID
 	}
 	event.Item = &item
 	return event
@@ -3968,6 +4011,9 @@ func emitFinalEventsFromAgentResult(sink *execEventSink, result *turn.AgentLoopR
 	if err := emitCompletedResponseEvents(sink, result); err != nil {
 		return err
 	}
+	if err := sink.flushRawTools(); err != nil {
+		return err
+	}
 	usage := agentUsageForResult(result)
 	return sink.Emit(protocol.TurnCompleted(protocol.Usage{
 		InputTokens:           usage.InputTokens,
@@ -3998,8 +4044,17 @@ func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResu
 		toolItemCount := 0
 		for i := range response.Items {
 			item := response.Items[i]
+			if err := sink.observeAgentItem(item); err != nil {
+				return err
+			}
 			if isToolAgentItemForExecEvents(&item) {
 				toolItemCount++
+				continue
+			}
+			if sink.encoder != nil && item.Type == "tool_search_call" {
+				if item.Execution == "client" {
+					toolItemCount++
+				}
 				continue
 			}
 			protocolItem := protocolItemFromStreamAgentItem(&item)
@@ -4026,18 +4081,23 @@ func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResu
 			}
 		}
 		for i := range toolExecutions {
+			execution := &toolExecutions[i]
 			if isPlanUpdateExecution(&toolExecutions[i]) {
 				for _, event := range todoLists.eventsForPlanUpdate(&toolExecutions[i]) {
 					if err := sink.Emit(event); err != nil {
 						return err
 					}
 				}
+				sink.preferTypedTool(execution.Invocation.CallID)
 				continue
 			}
 			if event, ok := eventFromToolOutputExecution(&toolExecutions[i]); ok {
 				if err := sink.Emit(event); err != nil {
 					return err
 				}
+			}
+			if err := sink.emitLocalToolDetails(execution); err != nil {
+				return err
 			}
 			sink.emitTurnDiffForExecution(&toolExecutions[i])
 		}
@@ -4059,6 +4119,7 @@ func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResu
 					return err
 				}
 			}
+			sink.preferTypedTool(result.ToolExecutions[executionIndex].Invocation.CallID)
 			executionIndex++
 			continue
 		}
@@ -4066,6 +4127,9 @@ func emitCompletedResponseEvents(sink *execEventSink, result *turn.AgentLoopResu
 			if err := sink.Emit(event); err != nil {
 				return err
 			}
+		}
+		if err := sink.emitLocalToolDetails(&result.ToolExecutions[executionIndex]); err != nil {
+			return err
 		}
 		sink.emitTurnDiffForExecution(&result.ToolExecutions[executionIndex])
 		executionIndex++
@@ -4387,6 +4451,13 @@ func protocolItemFromStreamAgentItem(item *model.AgentItem) protocol.ThreadItem 
 		return protocol.ThreadItem{}
 	}
 	switch item.Type {
+	case "hook_prompt":
+		return protocol.ExecHookPromptItem(item.ID)
+	case "function_call_output":
+		if item.Name == "" || item.CallID != "" {
+			return protocol.ThreadItem{}
+		}
+		return protocol.ExecFunctionCallOutputItem(item.ID, protocol.ExecToolName(item.Namespace, item.Name))
 	case "tool_search_call", "web_search_call":
 		return protocolWebSearchItemFromAgentItem(item)
 	case "function_call", "custom_tool_call":

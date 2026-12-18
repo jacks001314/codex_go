@@ -123,7 +123,8 @@ func runRemoteExec(ctx context.Context, parsed *cli.Parsed, stdin io.Reader, std
 		// A fresh remote thread keeps the server's configured approvals. Sending
 		// never here was the bug fixed by Rust #63515.
 		if err := remoteSessionRequest(ctx, client, appserver.MethodThreadStart, appserver.ThreadStartParams{
-			Model: model,
+			Model:                 model,
+			ExperimentalRawEvents: parsed.Exec.JSON,
 		}, &started); err != nil {
 			return err
 		}
@@ -378,6 +379,7 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		if !ok || item.ID == "" {
 			return false, false, nil
 		}
+		preferRemoteExecTypedTool(renderer, payload.Item, item)
 		state.started[item.ID] = true
 		return false, false, renderer.Emit(protocol.ItemStarted(item))
 	case appserver.NotificationItemCompleted:
@@ -395,12 +397,26 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		if !ok || item.ID == "" {
 			return false, false, nil
 		}
+		preferRemoteExecTypedTool(renderer, payload.Item, item)
 		delete(state.started, item.ID)
 		if item.Type == "agent_message" {
 			state.lastAgentMessageID = item.ID
 			renderer.SetFinalMessage(item.Text)
 		}
 		return false, false, renderer.Emit(protocol.ItemCompleted(item))
+	case appserver.NotificationRawResponseItemCompleted:
+		var payload struct {
+			ThreadID string          `json:"threadId"`
+			TurnID   string          `json:"turnId"`
+			Item     json.RawMessage `json:"item"`
+		}
+		if err := json.Unmarshal(message.Params, &payload); err != nil {
+			return false, false, err
+		}
+		if !remoteExecThreadMatches(payload.ThreadID, current.threadID) || !remoteExecTurnMatches(payload.TurnID, current.turnID) || len(payload.Item) == 0 {
+			return false, false, nil
+		}
+		return false, false, renderer.ObserveRawResponseItem(payload.Item)
 	case appserver.NotificationError:
 		var payload appserver.ErrorNotification
 		if err := json.Unmarshal(message.Params, &payload); err != nil {
@@ -527,6 +543,9 @@ func handleRemoteExecNotification(ctx context.Context, client *remoteAppServerTU
 		// never reached the processors still emits that item, so JSONL consumers
 		// see the recovered reply exactly once.
 		if err := recoverRemoteAgentMessage(renderer, state, payload.Turn.Items); err != nil {
+			return false, false, err
+		}
+		if err := renderer.FlushRawTools(); err != nil {
 			return false, false, err
 		}
 		switch payload.Turn.Status {
@@ -771,6 +790,7 @@ func emitRemoteExecSpawns(renderer *codexexec.RemoteTurnRenderer, threadID strin
 		return nil
 	}
 	state.spawnedThreads[childThreadID] = true
+	renderer.PreferTypedTool(remoteFirstPayloadString(payload, "callId", "call_id", "id"))
 	receivers := []string{childThreadID}
 	// Rust mints a fresh item id per spawn, so the raw key carries the sequence:
 	// the same child spawning again in a later turn must not hit the sink's
@@ -825,9 +845,15 @@ func reconcileRemoteExecItems(renderer *codexexec.RemoteTurnRenderer, threadID s
 	return nil
 }
 
+func preferRemoteExecTypedTool(renderer *codexexec.RemoteTurnRenderer, payload appserver.ThreadItemPayload, item protocol.ThreadItem) {
+	switch item.Type {
+	case "tool_call", "file_change", "sub_agent_activity", "function_call_output", "hook_prompt":
+		renderer.PreferTypedTool(remoteFirstPayloadString(payload, "callId", "call_id", "id"))
+	}
+}
+
 // remoteExecItemFromPayload maps app-server thread items onto the exec JSONL
 // item set (Rust exec/src/event_processor_with_jsonl_output.rs map_item_with_id).
-// Items outside that set are ignored so the remote stream matches local exec.
 func remoteExecItemFromPayload(payload appserver.ThreadItemPayload, completed bool) (protocol.ThreadItem, bool) {
 	id := remotePayloadString(payload, "id")
 	switch remotePayloadString(payload, "type") {
@@ -873,6 +899,27 @@ func remoteExecItemFromPayload(payload appserver.ThreadItemPayload, completed bo
 			remoteExecMCPStatus(remotePayloadString(payload, "status"), completed),
 		)
 		return item, true
+	case "dynamicToolCall":
+		name := protocol.ExecToolName(remotePayloadString(payload, "namespace"), remotePayloadString(payload, "tool"))
+		return protocol.ExecToolCallItem(id, name), true
+	case "imageView":
+		return protocol.ExecToolCallItem(id, "view_image"), true
+	case "imageGeneration":
+		return protocol.ExecToolCallItem(id, "image_generation"), true
+	case "sleep":
+		return protocol.ExecToolCallItem(id, "sleep"), true
+	case "functionCallOutput":
+		name := protocol.ExecToolName(remotePayloadString(payload, "namespace"), remotePayloadString(payload, "name"))
+		return protocol.ExecFunctionCallOutputItem(id, name), true
+	case "hookPrompt":
+		return protocol.ExecHookPromptItem(id), true
+	case "subAgentActivity":
+		switch kind := remotePayloadString(payload, "kind"); kind {
+		case "interacted", "interrupted", "completed":
+			return protocol.ExecSubAgentActivityItem(id, kind), true
+		default:
+			return protocol.ThreadItem{}, false
+		}
 	case "collabAgentToolCall":
 		tool, ok := remoteExecCollabTool(remotePayloadString(payload, "tool"))
 		if !ok {
@@ -962,6 +1009,14 @@ func remoteExecCollabTool(raw string) (string, bool) {
 		return "spawn_agent", true
 	case "sendInput":
 		return "send_input", true
+	case "sendMessage":
+		return "send_message", true
+	case "followupTask":
+		return "followup_task", true
+	case "interruptAgent":
+		return "interrupt_agent", true
+	case "listAgents":
+		return "list_agents", true
 	case "resumeAgent", "wait":
 		return "wait", true
 	case "closeAgent":
@@ -980,6 +1035,8 @@ func remoteExecCollabStatus(raw string, completed bool) (string, bool) {
 		return "completed", true
 	case "failed":
 		return "failed", true
+	case "interrupted":
+		return "interrupted", true
 	default:
 		return "", false
 	}
