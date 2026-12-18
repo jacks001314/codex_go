@@ -25,17 +25,16 @@ func newCaretComposerModel(t *testing.T, width int, height int) *Model {
 	return NewModel(codextui.NewState(nil), Options{Width: width, Height: height})
 }
 
-// TestComposerCaretUsesThinBarLikeRust pins the terminal cursor Rust uses for
-// the composer: the draft text keeps its own cells instead of turning the
-// character under the caret into a reverse-video block.
-func TestComposerCaretUsesThinBarLikeRust(t *testing.T) {
+// TestComposerCaretUsesDefaultUserShapeLikeRust keeps the draft's own cells
+// and leaves non-Vim input at the terminal's default user shape.
+func TestComposerCaretUsesDefaultUserShapeLikeRust(t *testing.T) {
 	model := newCaretComposerModel(t, 80, 24)
 	model.composer.SetValue("ni hao a")
 	model.composer.CursorEnd()
 
 	cursor := composerCursor(t, model)
-	if cursor.Shape != bubbletea.CursorBar {
-		t.Fatalf("caret shape = %v, want the thin bar cursor", cursor.Shape)
+	if cursor.Shape != composerCursorDefaultShape || cursor.Blink {
+		t.Fatalf("caret = (%v, blink=%v), want the default user shape", cursor.Shape, cursor.Blink)
 	}
 	if got, want := cursor.X, codextui.DisplayWidth(model.composer.Prompt)+len("ni hao a"); got != want {
 		t.Fatalf("caret column = %d, want %d", got, want)

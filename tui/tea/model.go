@@ -6483,6 +6483,52 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	return m, bubbletea.Batch(cmd, composerCmd, skillPopupCmd)
 }
 
+// composerCursorShape mirrors Rust ChatComposer::cursor_style_with_options.
+// A focused Vim Normal draft uses a steady block; Insert and interactive
+// footers keep a steady bar. Bubble Tea has no default-shape constant, but its
+// cursor encoder maps shape -1 with Blink=false to DECSCUSR 0 (DefaultUserShape).
+const composerCursorDefaultShape = bubbletea.CursorShape(-1)
+
+func (m *Model) composerCursorShape() (bubbletea.CursorShape, bool) {
+	if m == nil {
+		return composerCursorDefaultShape, false
+	}
+	if m.composerFooterOwnsCursor() || (m.vimMode && m.vimInsert) {
+		return bubbletea.CursorBar, false
+	}
+	if m.composerCursorUsesSteadyBlock() {
+		return bubbletea.CursorBlock, false
+	}
+	return composerCursorDefaultShape, false
+}
+
+// composerFooterOwnsCursor mirrors Rust TranscriptFooter::is_interactive for
+// the shell surfaces that replace the composer footer and take input focus.
+func (m *Model) composerFooterOwnsCursor() bool {
+	return m != nil && (m.activityFocus.active || m.mainFind.active() ||
+		m.transcriptSelection.active || m.sideResize != nil ||
+		m.sidebarReaderFind.active())
+}
+
+func (m *Model) composerCursorUsesSteadyBlock() bool {
+	return m != nil && m.terminalFocused && m.vimMode && !m.vimInsert &&
+		!m.vimSearchMode && !m.vimReplaceMode &&
+		(m.historySearch == nil || !m.historySearch.Active)
+}
+
+// composerCursorStyleSequence returns the DECSCUSR sequence that Bubble Tea's
+// cursor encoder produces for the selected shape and blink state. Keeping this
+// mapping next to the cursor choice makes the default-user-shape reset explicit
+// in tests instead of relying on a display-text block.
+func (m *Model) composerCursorStyleSequence() string {
+	shape, blink := m.composerCursorShape()
+	style := int(shape)*2 + 1
+	if !blink {
+		style++
+	}
+	return fmt.Sprintf("\x1b[%d q", style)
+}
+
 func (m *Model) View() bubbletea.View {
 	if m == nil {
 		return bubbletea.NewView("")
@@ -6494,7 +6540,7 @@ func (m *Model) View() bubbletea.View {
 	v := bubbletea.NewView(content)
 	if m.composerCaretVisible && m.composerCaretRow >= 0 && m.composerCaretRow < strings.Count(v.Content, "\n")+1 {
 		cursor := bubbletea.NewCursor(m.composerCaretX, m.composerCaretRow)
-		cursor.Shape = bubbletea.CursorBar
+		cursor.Shape, cursor.Blink = m.composerCursorShape()
 		v.Cursor = cursor
 	}
 	v.AltScreen = !m.noAltScreen && (m.ownedScreen || m.overlayAltScreen || m.sessionPickerAltScreen)
