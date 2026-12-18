@@ -154,7 +154,7 @@ func RenderOcean(scene Scene, time, progress float64) []RGB {
 		paintRays(canvas, time)
 	case SceneBells:
 		positions := [...][3]float64{
-			{300, 24, 11}, {288, 43, 16}, {269, 55, 21}, {240, 74, 27}, {268, 99, 49},
+			{300, 24, 10}, {288, 43, 15}, {269, 55, 21}, {240, 74, 25}, {268, 99, 49},
 		}
 		for index, item := range positions {
 			clock := time + float64(index)*1.44
@@ -167,15 +167,14 @@ func RenderOcean(scene Scene, time, progress float64) []RGB {
 	case SceneColony:
 		paintColony(canvas, time)
 	case SceneCurl:
-		paintCurl(canvas, time)
-	case SceneFarewell:
-		paintRays(canvas, time)
+		paintCurlScene(canvas, time)
+	case SceneFarewell, SceneOpening:
 	}
 
 	seed := uint32(61317)
 	random := func() float64 {
 		seed = seed*1664525 + 1013904223
-		return float64(seed) / float64(^uint32(0))
+		return float64(float32(seed) / float32(^uint32(0)))
 	}
 	for i := 0; i < 138; i++ {
 		depth := random()
@@ -184,8 +183,8 @@ func RenderOcean(scene Scene, time, progress float64) []RGB {
 		canvas.glow(x, y, 0.7+depth, RGB{156, 207, 203}, 0.18+0.5*depth)
 	}
 	for y := 0; y < OceanHeight; y++ {
-		for x := 0; x < OceanWidth; x++ {
-			vignette := 0.2 + 0.8*math.Max(0, math.Min(1, (float64(x)-80)/330))
+		for x := 0; x < 190; x++ {
+			vignette := 0.2 + 0.8*math.Max(0, math.Min(1, (float64(x*3)-240)/330))
 			pixel := &canvas.pixels[y*OceanWidth+x]
 			for channel := 0; channel < 3; channel++ {
 				pixel[channel] = uint8(float64(pixel[channel]) * vignette)
@@ -195,150 +194,318 @@ func RenderOcean(scene Scene, time, progress float64) []RGB {
 	return canvas.pixels
 }
 
-func paintRays(canvas *oceanCanvas, time float64) {
-	outline := []point{{0, 0}, {8, 0}, {15, 3}, {18, 12}, {34, 8}, {70, 2}, {88, 7}, {72, 16}, {38, 22}, {18, 19}, {12, 28}, {5, 30}, {0, 25}}
-	for index, course := range []struct{ x, y, span, speed, tilt, phase float64 }{
-		{205, 28, 18, 0.7, -0.85, 3.3},
-		{282, 112, 26, 0.9, -0.8, 1.8},
-		{256, 70, 62, 1.15, -0.95, -0.2},
+type mantaPose struct {
+	center         point
+	span           float64
+	yawX, yawY     float64
+	rollX, rollY   float64
+	pitchX, pitchY float64
+	phase          float64
+}
+
+func (p mantaPose) project(q point) point {
+	r := math.Max(math.Abs(q.X)-17, 0)
+	wave := math.Sin(p.phase - 0.0062*(r+q.Y))
+	sweep := (0.055 + 0.0024*r) * wave * (1.24 - 0.24*wave*wave)
+	s, c := math.Sincos(sweep)
+	sign := 0.0
+	if q.X > 0 {
+		sign = 1
+	} else if q.X < 0 {
+		sign = -1
+	}
+	l := q.X + sign*r*(c-1)
+	belly := r * s
+	a := p.rollY*l - p.rollX*belly
+	b := p.rollY*belly + p.rollX*l
+	depth := b*p.pitchY - q.Y*p.pitchX
+	aft := q.Y*p.pitchY + b*p.pitchX
+	w := p.span / (100 - 0.163*depth)
+	return point{
+		X: p.center.X + w*(a*p.yawY-aft*p.yawX),
+		Y: p.center.Y + w*0.75*(aft*p.yawY+a*p.yawX),
+	}
+}
+
+func (p mantaPose) path(hand float64, shape []point) []point {
+	out := make([]point, len(shape))
+	for i, q := range shape {
+		out[i] = p.project(point{X: q.X * hand, Y: q.Y})
+	}
+	return out
+}
+
+func paintRays(canvas *oceanCanvas, t float64) {
+	rim := cubicBezier([]point{{0, -42}, {4, -42}, {8, -42}, {10, -45}, {13, -51}, {10, -62}, {15, -62}, {20, -61}, {16, -42}, {20, -37}, {36, -29}, {97, -6}, {100, 17}, {69, 6}, {40, 16}, {10, 42}, {10, 49}, {5, 53}, {0, 51}})
+	plane := cubicBezier([]point{{0, -40}, {9, -40}, {15, -35}, {21, -34}, {48, -23}, {79, -7}, {93, 11}, {47, -2}, {19, 21}, {0, 44}})
+	stripe := cubicBezier([]point{{12, -32}, {38, -23}, {71, -8}, {80, 4}, {47, -11}, {23, -13}, {17, 11}, {20, -18}, {25, -20}, {12, -32}})
+	for _, course := range []struct{ x, y, size, speed, heading, roll, offset float64 }{
+		{201, 26, 15, 0.57, -53, 2, 3.35},
+		{272, 121, 21, 0.82, -52, -3, 1.8},
+		{261, 71, 65, 1.16, -54, -5, -0.25},
 	} {
-		centerX := course.x + 6*course.speed*time
-		centerY := course.y - 3*course.speed*time*0.4
-		ink := RGB{11, 45, 60}
-		if course.span > 40 {
+		near := course.size > 40
+		phase := t*0.99 + course.offset
+		heading := course.heading * math.Pi / 180
+		yawX, yawY := math.Sincos(heading)
+		roll := course.roll * math.Pi / 180
+		rollX, rollY := math.Sincos(roll)
+		pitchX, pitchY := math.Sincos(0.51)
+		p := mantaPose{
+			center: point{course.x + 3.2*course.speed*yawX*t, course.y - 2.4*course.speed*yawY*t},
+			span:   course.size, yawX: yawX, yawY: yawY, rollX: rollX, rollY: rollY, pitchX: pitchX, pitchY: pitchY, phase: phase,
+		}
+		ink := RGB{16, 53, 65}
+		if near {
 			ink = RGB{5, 29, 43}
-		} else if index == 1 {
+		} else if course.y > 70 {
 			ink = RGB{4, 20, 32}
 		}
+		tail := cubicBezier([]point{{0, 41}, {1, 76}, {-4, 100}, {3 + 4*math.Sin(0.74*t+course.offset-1.2), 122}})
+		tailInk := ink
+		if near {
+			tailInk = RGB{3, 17, 30}
+		}
+		canvas.line(p.path(1, tail), tailInk, 1)
 		for _, hand := range []float64{-1, 1} {
-			polygon := make([]point, len(outline))
-			for i, vertex := range outline {
-				bend := math.Sin(time*0.9 + course.phase - vertex.X*0.02)
-				x := vertex.X * hand
-				y := vertex.Y + 0.012*math.Abs(x)*bend
-				polygon[i] = point{
-					X: centerX + x*math.Cos(course.tilt) - y*math.Sin(course.tilt),
-					Y: centerY + x*math.Sin(course.tilt) + y*math.Cos(course.tilt),
-				}
+			silhouette := p.path(hand, rim)
+			canvas.fill(silhouette, ink, 1)
+			canvas.line(silhouette, ink, 0.85)
+			if !near {
+				continue
 			}
-			canvas.fill(polygon, ink, 1)
-			canvas.line(polygon, RGB{20, 79, 91}, 0.35)
-			if course.span > 40 {
-				lit := append([]point(nil), polygon...)
-				for i := range lit {
-					lit[i].X -= 3 * hand
-					lit[i].Y += 4
-				}
-				canvas.fill(lit, RGB{68, 132, 139}, 0.38)
+			lit := 0.79 - 0.046*hand - 0.032*math.Sin(phase-0.57)
+			canvas.fill(p.path(hand, plane), RGB{68, 132, 139}, lit)
+			canvas.fill(p.path(hand, stripe), RGB{102, 173, 169}, 0.56*lit)
+			canvas.line(silhouette[25:39], RGB{98, 162, 165}, 0.74*lit)
+			canvas.line(p.path(hand, []point{{14, -59}, {13, -48}, {10, -43}, {14.5, -47}, {15.5, -58}}), RGB{126, 188, 177}, lit)
+			for i := 0; i < 5; i++ {
+				k := float64(i)
+				q := -23 + 5.9*k
+				canvas.line(p.path(hand, []point{{9 - 0.7*k, q}, {15 - 0.8*k, q - 0.7}, {21 - 1.14*k, q + 1}}), ink, 0.61)
 			}
 		}
-		tail := cubicBezier([]point{
-			{centerX, centerY + 12},
-			{centerX + 8, centerY + 52},
-			{centerX - 10, centerY + 82},
-			{centerX + 8*math.Sin(time*0.7+course.phase), centerY + 112},
-		})
-		canvas.line(tail, ink, 0.6)
+		if near {
+			for _, m := range [][3]float64{{-1, -6, 4}, {-3, -12, 1.9}, {1, -17, 1.7}, {4, 10, 3}, {-2, 14, 3}, {-10, 16, 1.7}, {-22, 8, 4.2}, {-33, 4, 2}, {-41, 0, 3}, {-47, 4, 1.8}, {19, 11, 2}, {25, 5, 4}, {33, 6, 1.9}, {39, 1, 3}, {45, 0, 2}} {
+				x, y, r := m[0], m[1], m[2]
+				canvas.fill(p.path(1, []point{{x - r, y}, {x - 0.35*r, y - r}, {x + r, y - 0.6*r}, {x + 0.7*r, y + r}, {x - 0.6*r, y + 0.9*r}}), ink, 1)
+			}
+		}
 	}
 }
 
-func paintJelly(canvas *oceanCanvas, x, y, radius, clock, light float64) {
+var (
+	jellySilk  = RGB{255, 228, 181}
+	jellyHoney = RGB{255, 171, 68}
+	jellyPearl = RGB{192, 225, 207}
+)
+
+func jellyEase(t float64) float64 {
+	a := math.Max(0, math.Min(1, t))
+	return a * a * (3 - 2*a)
+}
+
+func jellyBeat(t, start, peak, end float64) float64 {
+	d := math.Mod(t-start, 6)
+	if d < 0 {
+		d += 6
+	}
+	return jellyEase(d/(peak-start)) * (1 - jellyEase((d-peak+start)/(end-peak)))
+}
+
+func paintJelly(canvas *oceanCanvas, x, y, r, clock, light float64) {
 	light *= light
-	breathe := 0.5 + 0.5*math.Sin(clock*1.3)
-	width := radius * (0.82 + 0.12*breathe)
-	height := radius * (0.42 + 0.08*breathe)
-	bell := make([]point, 0, 64)
-	for i := 0; i <= 32; i++ {
-		t := math.Pi * float64(i) / 32
-		bell = append(bell, point{x + width*math.Cos(t), y - height*math.Sin(t)})
+	t := clock + 0.09*math.Sin(clock*0.92)
+	crown := jellyBeat(t, 0.76, 2.12, 5.32)
+	tuck := jellyBeat(t, 1.85, 314.0/100.0, 5.98)
+	flare := jellyBeat(t, 0.92, 1.82, 2.87)
+	h := 0.324 + 0.205*crown
+	w := 0.96 - 0.315*tuck + 0.028*flare
+	drop := 0.203*tuck - 0.041*flare
+	depth := 0.146 - 0.031*tuck
+	tilt := 0.148 + 0.058*math.Sin(0.68*clock+0.54)
+	rise := 0.024 * jellyBeat(t, 1.47, 3.42, 6.70)
+	p := func(u, v float64) point {
+		return point{X: x + r*(u+tilt*v), Y: y + r*(v-0.563*tilt*u-rise)}
 	}
-	for i := 32; i >= 0; i-- {
-		t := math.Pi * float64(i) / 32
-		ripple := 0.91 + 0.09*math.Sin(9*t+clock*2)
-		bell = append(bell, point{x + width*math.Cos(t)*ripple, y + height*0.22*math.Sin(t) + 0.12*height*math.Cos(7*t)})
-	}
-	canvas.glow(x, y, radius*1.15, RGB{234, 112, 55}, 0.14*light)
-	canvas.fill(bell, RGB{242, 190, 132}, 0.31*light)
-	canvas.line(bell, RGB{255, 228, 181}, 0.67*light)
-	for strand := 0; strand < 7; strand++ {
-		baseX := x + width*(float64(strand)-3)/4.3
-		var path []point
-		for step := 0; step <= 16; step++ {
-			fraction := float64(step) / 16
-			path = append(path, point{
-				X: baseX + math.Sin(clock*1.1+float64(strand)*0.8+fraction*4)*radius*0.05*fraction,
-				Y: y + height*0.25 + fraction*radius*(1.05+0.22*math.Cos(float64(strand)+clock)),
-			})
-		}
-		canvas.line(path, RGB{255, 224, 169}, 0.22*light)
-	}
-	for ray := 0; ray < 4; ray++ {
-		angle := (float64(ray) + 0.5) * math.Pi / 4
-		canvas.line([]point{
-			{x + width*0.72*math.Cos(angle), y + 2},
-			{x + width*1.02*math.Cos(angle), y + height*0.23},
-		}, RGB{255, 239, 190}, 0.28*light)
-	}
-}
-
-func paintColony(canvas *oceanCanvas, time float64) {
-	baseY := 112.0
-	sway := math.Sin(time * 0.35)
-	for cluster := 0; cluster < 7; cluster++ {
-		center := 62 + float64(cluster)*36 + math.Sin(time*0.2+float64(cluster))*5
-		height := 35 + 12*math.Sin(float64(cluster)*1.7+time*0.25)
-		lift := 5*sway + float64(cluster)*2
-		stem := cubicBezier([]point{
-			{center, baseY},
-			{center - 10, baseY - height*0.35},
-			{center + 12, baseY - height*0.72},
-			{center + lift, baseY - height},
+	side := func(sideValue float64) []point {
+		return cubicBezier([]point{
+			p(0, -h),
+			p(sideValue*(0.415-0.119*tuck), -h),
+			p(sideValue*(0.55-0.045*tuck), -h+0.046+0.101*flare+0.065*tuck+0.012*sideValue*crown),
+			p(sideValue*(0.75-0.197*tuck-0.09*flare), -0.213-0.026*crown+0.023*sideValue*crown),
+			p(sideValue*(0.99-0.304*tuck-0.239*flare), -0.178+0.132*flare),
+			p(sideValue*(1.01-0.29*tuck+0.02*flare), -0.09+0.169*tuck+0.118*flare),
+			p(sideValue*w, drop),
 		})
-		canvas.line(stem, RGB{65, 158, 161}, 0.7)
-		canvas.line(stem, RGB{192, 251, 224}, 0.24)
-		for bud := 0; bud < 3; bud++ {
-			fraction := 0.42 + float64(bud)*0.23
-			index := int(fraction * float64(len(stem)-1))
-			position := stem[index]
-			radius := 4.5 + 2*math.Sin(float64(bud+cluster)+time*0.8)
-			canvas.glow(position.X, position.Y, radius*2.3, RGB{255, 152, 57}, 0.26)
-			canvas.fill(circlePolygon(position.X, position.Y, radius), RGB{255, 185, 101}, 0.83)
-			canvas.glow(position.X-radius*0.25, position.Y-radius*0.25, radius*0.47, RGB{255, 232, 164}, 0.8)
+	}
+	rim := func(a float64) point {
+		near, across := math.Sincos(a)
+		return p(w*across, drop+near*(depth+0.021*math.Sin(16*a)+0.009*math.Cos(32*a)))
+	}
+	close := r > 30
+	left := side(-1)
+	for i, j := 0, len(left)-1; i < j; i, j = i+1, j-1 {
+		left[i], left[j] = left[j], left[i]
+	}
+	shell := append(left, side(1)...)
+	path := func(sign float64) []point {
+		result := make([]point, 65)
+		result[0] = p(w, drop)
+		result[64] = p(-w, drop)
+		for i := 1; i < 64; i++ {
+			result[i] = rim(sign * math.Pi * float64(i) / 64)
+		}
+		return result
+	}
+	lip, tail := path(1), path(-1)
+	if close {
+		for _, q := range shell[1:40] {
+			canvas.glow(q.X, q.Y, 5.2, RGB{3, 15, 27}, 0.78)
 		}
 	}
-}
-
-func paintCurl(canvas *oceanCanvas, time float64) {
-	for strand := 0; strand < 9; strand++ {
-		baseX := 52 + float64(strand)*27
-		phase := float64(strand)*0.81 + time*0.24
-		path := make([]point, 0, 60)
-		length := 65 + float64(strand%3)*18
-		for step := 0; step < 60; step++ {
-			fraction := float64(step) / 59
-			curl := 4.0 * math.Pow(1+0.5*math.Sin(phase+float64(strand)), 2)
-			angle := phase + fraction*curl + fraction*1.9
-			radius := length * (1 - 0.58*fraction)
-			path = append(path, point{
-				X: baseX + radius*math.Cos(angle) + 6*math.Sin(time*0.6+float64(strand)),
-				Y: 28 + radius*math.Sin(angle)*0.55 + fraction*78,
-			})
+	canvas.glow(p(0, -0.045).X, p(0, -0.045).Y, r*1.09, RGB{234, 112, 55}, 0.124*light)
+	canvas.line(tail, jellyPearl, 0.36*light)
+	curtain := func(front bool) {
+		groups, count := 4, 1
+		if close {
+			groups, count = 8, 3
 		}
-		canvas.line(path, RGB{112, 177, 207}, 0.34)
-		canvas.line(path[:30], RGB{245, 130, 101}, 0.43)
-		for bead := 8; bead < len(path); bead += 9 {
-			position := path[bead]
-			canvas.glow(position.X, position.Y, 5.5, RGB{255, 152, 57}, 0.24)
-			canvas.fill(circlePolygon(position.X, position.Y, 2.4), RGB{255, 199, 103}, 0.8)
+		for k := 0; k < groups; k++ {
+			a := (float64(k) + 0.6) * (math.Pi / float64(groups))
+			if !front {
+				a = -a
+			}
+			near, across := math.Sincos(a)
+			for j := 0; j < count; j++ {
+				seed := a*5.77 + float64(j)*2.57
+				length := 1.92 + 0.38*math.Cos(seed)
+				root := across*0.91 + 0.024*math.Sin(seed)
+				slack := 0.12 + 0.88*jellyEase(-2.96*across-1.83)
+				thread := make([]point, 57)
+				for i := range thread {
+					z := float64(i) / 56 * length
+					d := t - (0.75+0.09*math.Sin(seed))*z
+					tight := jellyBeat(d, 1.85, 3.14, 5.98)
+					open := jellyBeat(d, 0.92, 1.82, 2.87)
+					bend := jellyEase(z * 3.5)
+					roll := jellyBeat(d+0.126*math.Sin(seed), 2.06, 2.91, 4.19) * bend * slack * (1 - 0.84*jellyEase(z-0.31))
+					curl := seed*0.19 + 11.7*z - clock*2.094 + 1.02
+					drift := z*(0.074+0.067*math.Sin(clock*0.89-z*2.1+seed)) + 0.097*z*math.Sin(0.91*clock-3.5*z+across)
+					wave := 0.045 * math.Sin(clock*1.07-5.7*z+seed) * bend
+					u := root*(0.96-0.315*tight+0.028*open)*(1-0.49*math.Min(z, 1.4)) + drift + wave + roll*(0.153*across+0.132*math.Cos(curl))
+					v := z + 0.203*tight - 0.041*open + near*0.11 - 0.030 + roll*0.178*math.Sin(curl)
+					thread[i] = p(u, v)
+				}
+				power := 0.143
+				color := jellyPearl
+				if front {
+					power, color = 0.383, jellySilk
+				}
+				power *= light * (1 - 0.23*float64(j)) * (0.68 + 0.32*math.Abs(across))
+				canvas.line(thread[:24], color, power)
+				canvas.line(thread[23:42], color, power*0.66)
+				canvas.line(thread[41:], color, power*0.34)
+			}
 		}
 	}
-}
-
-func circlePolygon(x, y, radius float64) []point {
-	polygon := make([]point, 0, 16)
-	for i := 0; i < 16; i++ {
-		angle := 2 * math.Pi * float64(i) / 16
-		polygon = append(polygon, point{x + radius*math.Cos(angle), y + radius*math.Sin(angle)})
+	curtain(false)
+	crownLen := len(shell)
+	shellAll := append(append([]point{}, shell...), tail...)
+	canvas.fill(shellAll, RGB{233, 165, 113}, 0.22*light)
+	for _, k := range []int{0, 3, 2, 1} {
+		f := float64(k)
+		root := (f - 1.5) * 0.185
+		length := []float64{0.89, 1.14, 0.99, 0.85}[k]
+		var folds, border []point
+		for i := 0; i <= 34; i++ {
+			z := float64(i) / 34
+			sweep := jellyBeat(t-0.8*z, 1.45, 2.70, 5.70)
+			turn := 0.96*clock + 2.37*f - 13.1*z
+			fan := 1.08 + 0.3*math.Sin(math.Pi*z) - 0.58*z - 0.19*sweep
+			u := root*fan + 0.072*z*z + 0.065*z*math.Cos(0.71*clock+f-4*z) + 0.054*math.Sin(turn)
+			v := length*z - 0.16 - 0.031*crown + 0.029*math.Cos(2*turn)
+			size := (0.109 + 0.029*math.Cos(2.9*turn+f) + 0.029*math.Sin(turn+1.7)) * (1 - jellyEase((z-0.62)/0.38))
+			folds = append(folds, p(u-size, v+0.032*math.Cos(turn)))
+			border = append(border, p(u+size, v-0.029*math.Cos(turn)))
+		}
+		for i := len(border) - 1; i >= 0; i-- {
+			folds = append(folds, border[i])
+		}
+		near := k == 1 || k == 2
+		ll := light
+		if !close {
+			ll *= 0.59
+		}
+		color := RGB{212, 126, 58}
+		if near {
+			color = jellyHoney
+		}
+		alpha := 0.36 * ll
+		if near {
+			alpha = 0.53 * ll
+		}
+		canvas.fill(folds, color, alpha)
+		lineColor := jellyHoney
+		if near {
+			lineColor = jellySilk
+		}
+		lineAlpha := 0.53 * ll
+		if near {
+			lineAlpha = 0.64 * ll
+		}
+		canvas.line(folds, lineColor, lineAlpha)
 	}
-	return polygon
+	coreY := -0.110 - 0.095*crown + 0.038*tuck
+	canvas.glow(p(0, coreY).X, p(0, coreY).Y, r*0.465, jellyHoney, 0.45*light)
+	for _, k := range []int{2, 0, 3, 1} {
+		f := float64(k)
+		cx := (f - 1.5) * (0.188 - 0.034*crown)
+		cy := coreY + 0.044*math.Sin(f*4.7) + 0.036*math.Abs(cx)
+		rx := 0.202 - 0.031*crown
+		ry := 0.102 + 0.052*crown
+		mass := make([]point, 33)
+		for i := range mass {
+			a := math.Pi * float64(i) / 16
+			b := 1 + 0.09*math.Sin(4*a+f) + 0.056*math.Sin(9*a-f)
+			mass[i] = p(cx+rx*b*math.Cos(a), cy+ry*b*math.Sin(a))
+		}
+		canvas.fill(mass, RGB{255, 157, 38}, 0.79*light)
+		canvas.line(mass[16:], jellySilk, 0.58*light)
+		q := p(cx-0.035, cy-0.036)
+		canvas.glow(q.X, q.Y, r*0.138, RGB{255, 232, 126}, 0.73*light)
+	}
+	curtain(true)
+	shell = append(shell, lip...)
+	canvas.fill(shell, RGB{250, 214, 171}, 0.171*light)
+	canvas.line(shell, jellySilk, 0.8*light)
+	_ = crownLen
+	if close {
+		for k := 0; k < 8; k++ {
+			a := (float64(k) + 0.59) * math.Pi / 8
+			q := math.Cos(a)
+			channel := cubicBezier([]point{p(q*0.408, -h+0.101), p(q*0.74, -h+0.174), p(q*w*1.12, drop+0.015), rim(a)})
+			canvas.line(channel, jellySilk, 0.33*light)
+		}
+	}
+	canvas.line(lip, jellySilk, 0.43*light)
+	canvas.line(shell[6:28], jellyPearl, 0.91*light)
+	if close {
+		for i := 0; i < 8; i++ {
+			a := math.Pi * (float64(i) + 0.25) / 8
+			glint := 0.48 + 0.26*math.Sin(a+0.46)
+			q := rim(a)
+			canvas.glow(q.X, q.Y, 2.56, jellySilk, light*glint)
+		}
+		for _, q := range shell[3:11] {
+			canvas.glow(q.X+0.82, q.Y, 2.3, jellyPearl, 0.51*light)
+		}
+	}
+	for _, q := range shell[4:28] {
+		radius := 1.36
+		if close {
+			radius = 2.57
+		}
+		canvas.glow(q.X, q.Y, radius, RGB{255, 225, 169}, 0.265*light)
+	}
 }

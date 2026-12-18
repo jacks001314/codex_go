@@ -12,7 +12,6 @@ import (
 	codextui "codex_go/tui"
 	bottompane "codex_go/tui/bottom_pane"
 	chatwidget "codex_go/tui/chatwidget"
-	"codex_go/tui/recap"
 )
 
 const usageChatGPTLoginRequired = "Sign in with ChatGPT to use /usage."
@@ -41,16 +40,15 @@ func (m *Model) applyUsageCommand(args string) bubbletea.Cmd {
 		// (Rust #45769).
 		return m.openAnalyticsSummary(&view)
 	}
-	recapAccount := recap.Account{}
-	authHome := strings.TrimSpace(m.codexHome)
-	if authHome != "" {
-		authStore := auth.NewStore(authHome)
-		if snapshot, err := authStore.Load(); err == nil && snapshot != nil {
-			recapAccount.UserID = auth.ChatGPTAccountUserIDFromAuth(snapshot)
-			recapAccount.AccountID = auth.AccountIDFromAuthForRestrictions(snapshot)
+	recapAccount := m.recapAccount
+	if recapAccount.UserID == "" || recapAccount.AccountID == "" {
+		home := strings.TrimSpace(m.codexHome)
+		if home == "" {
+			home = auth.DefaultCodexHome()
 		}
+		recapAccount = loadRecapAccount(home)
+		m.recapAccount = recapAccount
 	}
-	m.recapAccount = recapAccount
 	m.recapShownAt = m.currentTime()
 	view := chatwidget.NewUsageMenuView(chatwidget.UsageMenuState{
 		HasChatGPTAccount:                m.hasChatGPTAccount,

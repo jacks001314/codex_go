@@ -1,10 +1,13 @@
 package recap
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"codex_go/rollout"
 )
 
 func TestCollectExcludesNonInteractiveHistoryAndDeduplicatesLikeRust(t *testing.T) {
@@ -45,5 +48,59 @@ func TestCollectExcludesNonInteractiveHistoryAndDeduplicatesLikeRust(t *testing.
 	}
 	if !stats.Eligible() {
 		t.Fatal("expected eligible stats")
+	}
+}
+
+func TestShouldInviteRequiresTenConsecutiveNamedThreadsOnFiveDays(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, rollout.SessionsSubdir, "2026", "12", "18")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		day := time.Date(2026, 12, 1+i%5, 12, 0, 0, 0, time.UTC)
+		name := fmt.Sprintf("rollout-%s-%08d-0000-0000-0000-%012d.jsonl", day.Format("2006-01-02T15-04-05"), i, i+1)
+		if err := os.WriteFile(filepath.Join(home, rollout.SessionsSubdir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The helper above flattens directories; move to the canonical nested path.
+	entries, _ := os.ReadDir(filepath.Join(home, rollout.SessionsSubdir))
+	for i, entry := range entries {
+		targetDir := filepath.Join(home, rollout.SessionsSubdir, "2026", "12", fmt.Sprintf("%02d", 1+i%5))
+		_ = os.MkdirAll(targetDir, 0o755)
+		_ = os.Rename(filepath.Join(home, rollout.SessionsSubdir, entry.Name()), filepath.Join(targetDir, entry.Name()))
+	}
+	if !ShouldInvite(home, 2026) {
+		t.Fatal("expected invitation for ten threads over five days")
+	}
+}
+
+func TestShouldInviteDeduplicatesRevertedRolloutByThreadID(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, rollout.SessionsSubdir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Ten distinct threads over only two days do not satisfy the five-day gate.
+	for i := 0; i < 10; i++ {
+		day := "2026-12-01"
+		if i >= 5 {
+			day = "2026-12-02"
+		}
+		write(fmt.Sprintf("rollout-%sT12-00-00-thread-%d.jsonl", day, i))
+	}
+	// Reverted rollouts for the same thread must not add a new active day.
+	write("rollout-2026-12-03T12-00-00-thread-0_reverted.jsonl")
+	write("rollout-2026-12-04T12-00-00-thread-1_reverted.jsonl")
+	write("rollout-2026-12-05T12-00-00-thread-2_reverted.jsonl")
+	if ShouldInvite(home, 2026) {
+		t.Fatal("reverted rollouts must not count as additional threads or days")
 	}
 }

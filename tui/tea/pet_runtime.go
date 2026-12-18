@@ -300,6 +300,7 @@ func (r *petRuntime) appendPayloadLocked() {
 type petOutputWriter struct {
 	runtime *petRuntime
 	images  *transcriptImageRuntime
+	recap   func() string
 	// repaint asks Bubble Tea to rewrite every text row. tmux image
 	// placeholders live in the text buffer, so releasing one leaves blank
 	// cells behind until the frame is rewritten (Rust invalidate_viewport).
@@ -338,6 +339,11 @@ func (w *petOutputWriter) writeFrame(p []byte) (int, error) {
 	w.runtime.appendPayloadLocked()
 	if w.images != nil {
 		w.images.afterWrite()
+	}
+	if w.recap != nil {
+		if payload := w.recap(); payload != "" {
+			_, _ = io.WriteString(w.runtime.out, payload)
+		}
 	}
 	return n, nil
 }

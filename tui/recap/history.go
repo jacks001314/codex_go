@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"codex_go/rollout"
@@ -57,6 +58,11 @@ func newThreadStats() *threadStats {
 // Collect scans local rollouts for the recap year. It returns only aggregates;
 // transcript text never leaves this function.
 func Collect(home string, account Account, now time.Time) (Stats, error) {
+	return CollectWithProgress(home, account, now, nil)
+}
+
+// CollectWithProgress reports completed rollout files as collection advances.
+func CollectWithProgress(home string, account Account, now time.Time, progress func(completed, total int)) (Stats, error) {
 	var stats Stats
 	stats.Days = map[time.Time]struct{}{}
 	stats.Models = map[string]ModelUsage{}
@@ -64,30 +70,115 @@ func Collect(home string, account Account, now time.Time) (Stats, error) {
 	if len(paths) == 0 {
 		return stats, nil
 	}
+	if progress != nil {
+		progress(0, len(paths))
+	}
 	originals := originalRollouts(paths)
+	type readResult struct {
+		index     int
+		id        string
+		rolloutID string
+		thread    *threadStats
+	}
+	results := make(chan readResult, len(paths))
+	workers := 4
+	if workers > len(paths) {
+		workers = len(paths)
+	}
+	jobs := make(chan int)
+	var group sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for index := range jobs {
+				path := paths[index]
+				id, _ := rollout.ThreadIDFromRolloutPath(path)
+				header := headers[path]
+				if header == nil || header.ID != id || !interactive(header) {
+					results <- readResult{index: index}
+					continue
+				}
+				parsed, ok := rollout.ParseRolloutFileName(path)
+				if !ok || !accountIncludes(account, header, parsed, originals, headers) {
+					results <- readResult{index: index}
+					continue
+				}
+				thread, _ := readRecapThread(path, header, now)
+				results <- readResult{index: index, id: id, rolloutID: parsed.RolloutID, thread: thread}
+			}
+		}()
+	}
+	go func() {
+		for index := range paths {
+			jobs <- index
+		}
+		close(jobs)
+		group.Wait()
+		close(results)
+	}()
+	ordered := make([]readResult, len(paths))
+	completed := 0
+	for result := range results {
+		ordered[result.index] = result
+		completed++
+		if progress != nil {
+			progress(completed, len(paths))
+		}
+	}
 	seen := map[string]struct{}{}
 	activity := map[string]*threadActivity{}
-	for _, path := range paths {
-		id, _ := rollout.ThreadIDFromRolloutPath(path)
-		header := headers[path]
-		if header == nil || header.ID != id || !interactive(header) {
+	for _, result := range ordered {
+		if result.thread == nil {
 			continue
 		}
-		parsed, ok := rollout.ParseRolloutFileName(path)
-		if !ok || !accountIncludes(account, header, parsed, originals, headers) {
+		if _, duplicate := seen[result.rolloutID]; duplicate {
 			continue
 		}
-		thread, err := readRecapThread(path, header, now)
-		if err != nil || thread == nil {
-			continue
-		}
-		if _, duplicate := seen[parsed.RolloutID]; duplicate {
-			continue
-		}
-		seen[parsed.RolloutID] = struct{}{}
-		addThread(&stats, id, thread, activity)
+		seen[result.rolloutID] = struct{}{}
+		addThread(&stats, result.id, result.thread, activity)
 	}
 	return stats, nil
+}
+
+// ShouldInvite implements the cheap filename-only invitation heuristic. It
+// counts unique interactive rollout filenames for the recap year, without
+// decoding any rollout contents.
+func ShouldInvite(home string, year int) bool {
+	return ShouldInviteCancel(home, year, nil)
+}
+
+// ShouldInviteCancel is ShouldInvite with cooperative cancellation during the
+// filename walk.
+func ShouldInviteCancel(home string, year int, cancel <-chan struct{}) bool {
+	threads := map[string]struct{}{}
+	days := map[[2]int]struct{}{}
+	for _, subdir := range []string{rollout.ArchivedSessionsSubdir, rollout.SessionsSubdir} {
+		root := filepath.Join(home, subdir)
+		_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+			if cancel != nil {
+				select {
+				case <-cancel:
+					return filepath.SkipAll
+				default:
+				}
+			}
+			if err != nil || entry.IsDir() {
+				return nil
+			}
+			parsed, ok := rollout.ParseRolloutFileName(path)
+			if !ok || parsed.ThreadID != parsed.RolloutID || parsed.Timestamp.Year() != year {
+				return nil
+			}
+			if _, seen := threads[parsed.ThreadID]; seen {
+				return nil
+			}
+			threads[parsed.ThreadID] = struct{}{}
+			days[[2]int{int(parsed.Timestamp.Month()), parsed.Timestamp.Day()}] = struct{}{}
+			return nil
+		})
+	}
+	return len(threads) >= 10 && len(days) >= 5
 }
 
 func recapRolloutPaths(home string) ([]string, map[string]*rollout.SessionMeta) {
@@ -200,6 +291,15 @@ func readRecapThread(path string, expected *rollout.SessionMeta, now time.Time) 
 		}
 		if !verified {
 			continue
+		}
+		if line.Type == "compacted" || line.Type == "world_state" || line.Type == "retained_context" {
+			continue
+		}
+		if line.Type == "response_item" || line.Type == "event_msg" {
+			payloadType := compactPayloadType(line.Payload)
+			if compactSkipPayload(line.Type, payloadType) {
+				continue
+			}
 		}
 		at, err := time.Parse(time.RFC3339Nano, line.Timestamp)
 		if err != nil || at.After(now) {
@@ -539,4 +639,34 @@ func saturatingAdd(a, b int64) int64 {
 func nonemptyJSON(raw json.RawMessage) bool {
 	value := strings.TrimSpace(string(raw))
 	return value != "" && value != "null" && value != "[]" && value != "{}"
+}
+
+func compactPayloadType(raw json.RawMessage) string {
+	var envelope struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &envelope) != nil {
+		return ""
+	}
+	return envelope.Type
+}
+
+func compactSkipPayload(lineType, payloadType string) bool {
+	if lineType == "response_item" {
+		switch payloadType {
+		case "function_call", "custom_tool_call", "web_search_call", "tool_search_call", "local_shell_call", "image_generation_call":
+			return false
+		default:
+			return payloadType != ""
+		}
+	}
+	if lineType == "event_msg" {
+		switch payloadType {
+		case "mcp_tool_call_end", "patch_apply_end", "web_search_end", "token_count", "item_completed", "user_message", "task_started", "turn_started", "thread_goal_updated", "sub_agent_activity", "image_generation_end":
+			return false
+		default:
+			return payloadType != ""
+		}
+	}
+	return false
 }

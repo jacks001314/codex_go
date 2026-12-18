@@ -442,6 +442,13 @@ func (m *Model) applySettingsWriteResult(msg SettingsWriteResultMsg) {
 			m.applyTUIModeWriteResult(false, msg.Err.Error())
 			return
 		} else if msg.Kind == settingsWriteKindConfig {
+			if m.pendingConfigPanelSave != nil && m.pendingConfigPanelSave.keyPath == "tui.recap_2026_seen" {
+				m.pendingConfigPanelSave = nil
+				m.notice = ""
+				m.addErrorHistoryMessage("Couldn’t save your recap preference.")
+				m.refreshTranscript()
+				return
+			}
 			m.notice = "Failed to save configuration: " + msg.Err.Error() +
 				"\nThe task can continue. Resolve the error above and try again."
 			m.pendingConfigPanelSave = nil
@@ -655,6 +662,9 @@ func (m *Model) applyLocalSettingsValues(result SettingsWriteResult) {
 	}
 	if result.AutoRecap != nil {
 		m.disableAutoRecap = !*result.AutoRecap
+	}
+	if result.Recap2026Seen {
+		m.recapPreferenceSeen = true
 	}
 	if result.CollapseTurnDetails != nil {
 		m.collapseTurnDetails = *result.CollapseTurnDetails

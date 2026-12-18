@@ -1862,6 +1862,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		TerminalTitleItems:         optionalTUISettingList(settings.TerminalTitleItems),
 		QuestionEscBack:            settings.QuestionEscBack,
 		AutoRecap:                  settings.AutoRecap,
+		Recap2026Seen:              settings.Recap2026Seen,
 		PromptSuggestions:          settings.PromptSuggestions,
 		MouseScrollSpeed:           settings.MouseScrollSpeed,
 		RightClickPaste:            interactiveRightClickPasteValue(settings.RightClickPaste),
@@ -3480,6 +3481,7 @@ func interactiveSettingsFromConfig(loaded *config.Config) codextea.SettingsWrite
 		TerminalTitleItems:         interactiveTUIStringListFromConfig(values, "terminal_title"),
 		QuestionEscBack:            interactiveQuestionEscBack(values),
 		AutoRecap:                  interactiveAutoRecap(values),
+		Recap2026Seen:              interactiveBoolFromTUIConfig(values, "recap_2026_seen", false),
 		PromptSuggestions:          interactivePromptSuggestions(values),
 		MouseScrollSpeed:           interactiveMouseScrollSpeed(values),
 		RightClickPaste:            interactiveRightClickPaste(values),
@@ -3697,6 +3699,15 @@ func interactiveQuestionEscBack(values map[string]any) *bool {
 // interactiveAutoRecap resolves the configured `tui.auto_recap` value (Rust
 // local_settings). The TUI config default is enabled, matching Rust's
 // `Tui::default` (`auto_recap: true`).
+func interactiveBoolFromTUIConfig(values map[string]any, key string, fallback bool) bool {
+	if raw, ok := interactiveTUIConfig(values)[key]; ok {
+		if value, ok := raw.(bool); ok {
+			return value
+		}
+	}
+	return fallback
+}
+
 func interactiveAutoRecap(values map[string]any) *bool {
 	enabled := true
 	if raw, ok := interactiveTUIConfig(values)["auto_recap"]; ok {

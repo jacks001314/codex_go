@@ -383,3 +383,16 @@ func petTestSpritesheet(t *testing.T) []byte {
 	}
 	return buffer.Bytes()
 }
+
+func TestRecapGraphicsStayOutOfBubbleTeaFrameBuffer(t *testing.T) {
+	var output bytes.Buffer
+	rt := newPetRuntime(&output, nil)
+	payload := "\x1b_Ga=T,z=-1;AAAA\x1b\\"
+	writer := &petOutputWriter{runtime: rt, recap: func() string { return payload }}
+	if _, err := writer.Write([]byte("frame")); err != nil {
+		t.Fatal(err)
+	}
+	if got := output.String(); got != "frame"+payload {
+		t.Fatalf("output = %q", got)
+	}
+}

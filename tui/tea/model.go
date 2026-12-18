@@ -50,8 +50,8 @@ import (
 	"codex_go/tui/keymsg"
 	"codex_go/tui/markdown"
 	"codex_go/tui/overlay"
-	"codex_go/tui/recap"
 	pets "codex_go/tui/pets"
+	"codex_go/tui/recap"
 	streamingpkg "codex_go/tui/streaming"
 	"codex_go/tui/styles"
 	"codex_go/tui/transcript_image"
@@ -528,6 +528,8 @@ type SettingsWriteResult struct {
 	// AutoRecap is the configured `tui.auto_recap` value (Rust local_settings).
 	// Nil preserves the current value; the config default is enabled.
 	AutoRecap *bool
+	// Recap2026Seen records whether the 2026 recap was watched or dismissed.
+	Recap2026Seen bool
 	// PromptSuggestions is the configured `tui.prompt_suggestions` value.
 	// Nil preserves the current value; the config default is disabled.
 	PromptSuggestions *bool
@@ -1617,6 +1619,8 @@ type Options struct {
 	// AutoRecap is the configured `tui.auto_recap` value (Rust local_settings).
 	// Nil keeps scheduled recaps enabled, matching Rust's config default.
 	AutoRecap *bool
+	// Recap2026Seen is the persisted tui.recap_2026_seen preference.
+	Recap2026Seen bool
 	// PromptSuggestions is the configured `tui.prompt_suggestions` value.
 	// Nil keeps follow-up suggestions disabled, matching Rust's config default.
 	PromptSuggestions *bool
@@ -2348,11 +2352,18 @@ type Model struct {
 	analyticsDashboard *analyticsDashboard
 	// recapPlayer owns the annual recap while it is playing. Local history is
 	// read asynchronously before the player is created.
-	recapPlayer         yearRecapPlayer
-	recapTestLoader     func() bubbletea.Cmd
-	recapAccount        recap.Account
-	recapShownAt        time.Time
-	recapLoadGeneration uint64
+	recapPlayer          yearRecapPlayer
+	recapTestLoader      func() bubbletea.Cmd
+	recapAccount         recap.Account
+	recapShownAt         time.Time
+	recapOffered         bool
+	recapBannerSelection int
+	recapPreferenceSeen  bool
+	recapChecking        bool
+	recapCheckGeneration uint64
+	recapCheckCancel     chan struct{}
+	recapLoadGeneration  uint64
+	recapGraphics        string
 	// analyticsLive builds the account analytics client. It is nil in normal
 	// use, which signs in through the local ChatGPT store.
 	analyticsLive func(endDate time.Time) *analytics.Live
@@ -4261,6 +4272,8 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onAcknowledgeSessionRead:           options.OnAcknowledgeSessionRead,
 		onListSessionPickerItems:           options.OnListSessionPickerItems,
 		disableAutoRecap:                   options.AutoRecap != nil && !*options.AutoRecap,
+		recapPreferenceSeen:                options.Recap2026Seen,
+		recapCheckCancel:                   make(chan struct{}),
 		promptSuggestionsEnabled:           options.PromptSuggestions != nil && *options.PromptSuggestions,
 		composerPlaceholder:                firstNonEmpty(options.Placeholder, "Ask Codex to do anything"),
 		showRawReasoning:                   options.ShowRawReasoning,
@@ -4526,7 +4539,7 @@ func newProgramWithModel(ctx context.Context, state *codextui.State, options Opt
 			// the OSC directly through the frame-output lock.
 			model.terminalTitleWriter = model.writeTerminalTitleSequence
 		}
-		writer := &petOutputWriter{runtime: model.petRuntime, images: model.transcriptImages}
+		writer := &petOutputWriter{runtime: model.petRuntime, images: model.transcriptImages, recap: func() string { value := model.recapGraphics; model.recapGraphics = ""; return value }}
 		// A released tmux placeholder mirrors Rust's invalidate_viewport: the
 		// next frame must rewrite every text row. Re-sending the current size
 		// makes Bubble Tea's renderer repaint without changing the layout.
@@ -4784,6 +4797,13 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 		m.keyUpdate = false
 		return model, cmd
 	}
+	if next.recapOffered && next.recapPreferenceSeen {
+		next.recapOffered = false
+		next.recapBannerSelection = 0
+	}
+	if offerCmd := next.prepareYearRecapOffer(); offerCmd != nil {
+		cmd = bubbletea.Batch(cmd, offerCmd)
+	}
 	next.keyUpdate = false
 	// Frame requests are delivered through the Program (Rust FrameRequester),
 	// so this never rewrites the command the message handler returned.
@@ -4968,13 +4988,19 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 	}
 	if next, cmd, handled := m.updateYearRecap(message); handled {
-		nextModel, ok := next.(*Model)
-		if ok && nextModel != nil {
-			return nextModel, cmd
-		}
 		return next, cmd
 	}
 	switch msg := message.(type) {
+	case yearRecapOfferMsg:
+		if msg.generation == m.recapCheckGeneration {
+			m.recapChecking = false
+			m.recapCheckCancel = nil
+			if msg.offer && !m.recapPreferenceSeen && m.modal == nil && m.overlay == nil && m.composerIsEmpty() && !m.isTaskRunning() && m.yearRecapIdle() {
+				m.recapOffered = true
+				m.recapBannerSelection = 0
+			}
+		}
+		return m, nil
 	case yearRecapLoadMsg:
 		return m, m.applyYearRecapLoaded(msg)
 	case analyticsPollMsg:
@@ -5025,12 +5051,19 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case petTickMsg:
 		return m, bubbletea.Batch(m.petDrawCmd(), m.petTickCmd())
 	case BackendBannerResultMsg:
+		m.retireYearRecap()
 		return m, bubbletea.Batch(m.applyBackendBannerResult(msg), m.applyBackendBannerFallbackCmd())
 	case SecuritySetupResultMsg:
+		m.retireYearRecap()
 		m.applySecuritySetupResult(msg)
 		return m, nil
 	case GatewayOrganizationNoticeResultMsg:
-		return m, m.applyGatewayOrganizationNoticeResult(msg)
+		noticeBefore := m.gatewayOrganizationBannerVisible()
+		cmd := m.applyGatewayOrganizationNoticeResult(msg)
+		if m.gatewayOrganizationBannerVisible() && !noticeBefore {
+			m.retireYearRecap()
+		}
+		return m, cmd
 	case gatewayOrganizationNoticePollMsg:
 		if !m.terminalFocused {
 			return m, nil
@@ -6070,6 +6103,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		if cmd, handled := m.handleBackendBannerKey(msg); handled {
 			return m, cmd
 		}
+		if cmd, handled := m.handleYearRecapBannerKey(msg); handled {
+			return m, cmd
+		}
 		if cmd, handled := m.handleGatewayOrganizationNoticeKey(msg); handled {
 			return m, cmd
 		}
@@ -6563,7 +6599,11 @@ func (m *Model) View() bubbletea.View {
 		return bubbletea.NewView("")
 	}
 	if m.recapPlayer != nil {
+		m.recapGraphics = ""
 		view := m.recapPlayer.View()
+		if graphics, ok := m.recapPlayer.(interface{ TakeGraphicsPayload() string }); ok {
+			m.recapGraphics = graphics.TakeGraphicsPayload()
+		}
 		view.AltScreen = true
 		view.Cursor = nil
 		return view
@@ -6805,6 +6845,8 @@ func (m *Model) renderConversationBody() string {
 		} else if banner := m.renderSecuritySetupBanner(); banner != "" {
 			sections = append(sections, m.bottomStyle.Render(banner))
 		} else if banner := m.renderGatewayOrganizationBanner(); banner != "" {
+			sections = append(sections, m.bottomStyle.Render(banner))
+		} else if banner := m.renderYearRecapBanner(); banner != "" {
 			sections = append(sections, m.bottomStyle.Render(banner))
 		}
 		// Rust folds hook activity into the status row (inline, or a
@@ -10307,6 +10349,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 			cmd = bubbletea.Batch(cmd, m.prepareGoalSet(objective))
 		}
 	case "turn.started":
+		m.retireYearRecap()
 		m.markUnusedStartupUsed(firstNonEmpty(event.ThreadID, m.currentThreadID()))
 		m.pendingApprovalDecisions = nil
 		// Rust sidebar_agent_status::observe marks the acting thread Running; the

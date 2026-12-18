@@ -36,7 +36,9 @@ const (
 	// BannerActionContinueReserve is the model-local "Continue with Luna
 	// Reserve" choice Rust adds to the focused Reserve picker while the current
 	// model is Reserve; it dismisses the notice without a backend CTA.
-	BannerActionContinueReserve BackendBannerActionKind = "continue_reserve"
+	BannerActionContinueReserve  BackendBannerActionKind = "continue_reserve"
+	BannerActionWatchYearRecap   BackendBannerActionKind = "watch_year_recap"
+	BannerActionDismissYearRecap BackendBannerActionKind = "dismiss_year_recap"
 )
 
 // BackendBannerAction is one resolved CTA: the app resolves the backend action
