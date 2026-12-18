@@ -176,6 +176,7 @@ func TestRustProtocolMethodSurfaceAgainstGoConstants(t *testing.T) {
 		string(MethodConsumeAccountRateLimitResetCredit):     true,
 		string(MethodGetAccountTokenUsage):                   true,
 		string(MethodGetWorkspaceMessages):                   true,
+		string(MethodDismissOrganizationMessage):             true,
 		string(MethodSendAddCreditsNudgeEmail):               true,
 		string(MethodProcessSpawn):                           true,
 		string(MethodProcessWriteStdin):                      true,

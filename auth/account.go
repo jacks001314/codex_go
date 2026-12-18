@@ -893,9 +893,22 @@ type WorkspaceMessage struct {
 	ArchivedAt  *int64               `json:"archivedAt"`
 }
 
+type GatewayOrganizationMessageState struct {
+	ScopeID            string  `json:"scopeId"`
+	DismissedMessageID *string `json:"dismissedMessageId"`
+}
+
+type DismissOrganizationMessageParams struct {
+	ScopeID   string `json:"scopeId"`
+	MessageID string `json:"messageId"`
+}
+
+type DismissOrganizationMessageResponse struct{}
+
 type GetWorkspaceMessagesResponse struct {
-	FeatureEnabled bool               `json:"featureEnabled"`
-	Messages       []WorkspaceMessage `json:"messages"`
+	Gateway        *GatewayOrganizationMessageState `json:"gateway,omitempty"`
+	FeatureEnabled bool                             `json:"featureEnabled"`
+	Messages       []WorkspaceMessage               `json:"messages"`
 }
 
 func (r *GetWorkspaceMessagesResponse) MarshalJSON() ([]byte, error) {
@@ -904,9 +917,11 @@ func (r *GetWorkspaceMessagesResponse) MarshalJSON() ([]byte, error) {
 		messages = []WorkspaceMessage{}
 	}
 	return json.Marshal(struct {
-		FeatureEnabled bool               `json:"featureEnabled"`
-		Messages       []WorkspaceMessage `json:"messages"`
+		Gateway        *GatewayOrganizationMessageState `json:"gateway,omitempty"`
+		FeatureEnabled bool                             `json:"featureEnabled"`
+		Messages       []WorkspaceMessage               `json:"messages"`
 	}{
+		Gateway:        r.Gateway,
 		FeatureEnabled: r.FeatureEnabled,
 		Messages:       messages,
 	})
@@ -1677,6 +1692,11 @@ func cloneUsage(usage GetAccountTokenUsageResponse) GetAccountTokenUsageResponse
 }
 
 func cloneWorkspaceMessages(response GetWorkspaceMessagesResponse) GetWorkspaceMessagesResponse {
+	if response.Gateway != nil {
+		gateway := *response.Gateway
+		gateway.DismissedMessageID = cloneStringPtr(response.Gateway.DismissedMessageID)
+		response.Gateway = &gateway
+	}
 	response.Messages = append([]WorkspaceMessage(nil), response.Messages...)
 	for i := range response.Messages {
 		response.Messages[i].CreatedAt = cloneInt64Ptr(response.Messages[i].CreatedAt)

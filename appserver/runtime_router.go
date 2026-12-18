@@ -4899,6 +4899,8 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 		return r.handleAccountVoiceSettingsWrite(request)
 	case MethodGetWorkspaceMessages:
 		return r.handleGetWorkspaceMessages(request)
+	case MethodDismissOrganizationMessage:
+		return r.handleDismissOrganizationMessage(request)
 	case MethodSendAddCreditsNudgeEmail:
 		return r.handleSendAddCreditsNudgeEmail(request)
 	case MethodGatewayOAuthRead:
@@ -17700,6 +17702,12 @@ func (r *RuntimeRouter) handleGetWorkspaceMessages(request *Request) (*auth.GetW
 		if err := request.DecodeParams(&params); err != nil {
 			return nil, err
 		}
+	}
+	if gateway, handled, err := r.organizationMessagesResponse(context.Background()); handled {
+		if err != nil {
+			return nil, &organizationMessageLoadError{err: err}
+		}
+		return gateway, nil
 	}
 	snapshot, err := r.requireCodexBackendAuthForAccountRead("workspace messages")
 	if err != nil {

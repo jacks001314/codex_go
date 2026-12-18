@@ -31,6 +31,8 @@ const (
 	BannerActionOpenURL     BackendBannerActionKind = "open_url"
 	BannerActionNotifyOwner BackendBannerActionKind = "notify_owner"
 	BannerActionResetUsage  BackendBannerActionKind = "reset_usage"
+	// BannerActionOpenOrganizationAnnouncement opens the full gateway notice.
+	BannerActionOpenOrganizationAnnouncement BackendBannerActionKind = "open_organization_announcement"
 	// BannerActionContinueReserve is the model-local "Continue with Luna
 	// Reserve" choice Rust adds to the focused Reserve picker while the current
 	// model is Reserve; it dismisses the notice without a backend CTA.

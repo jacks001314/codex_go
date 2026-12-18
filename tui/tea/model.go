@@ -1753,6 +1753,12 @@ type Options struct {
 	// OnReadSecuritySetup reads the optional account-security reminder for the
 	// verified local ChatGPT identity (Rust #49715). Nil disables the surface.
 	OnReadSecuritySetup func() (string, *SecuritySetupNotice, error)
+	// OnReadGatewayOrganizationNotice reads the enrolled gateway's announcement
+	// and local dismissal state (Rust #68916). Nil disables this surface.
+	OnReadGatewayOrganizationNotice func() (*codextui.GetWorkspaceMessagesResponse, error)
+	// OnDismissGatewayOrganizationNotice saves an explicit local dismissal via
+	// app-server. It is not called when a turn or other UI dismisses a banner.
+	OnDismissGatewayOrganizationNotice func(scopeID string, messageID string) error
 	// OnBackendBannerAction dispatches a selected CTA by backend order. The app
 	// resolves the action (open URL / credits nudge / reset credits).
 	OnBackendBannerAction func(action BackendBannerAction) bubbletea.Cmd
@@ -3246,6 +3252,9 @@ type Model struct {
 	threadUsageSettlementBaselineCreditsMicros int64
 	threadUsageSettlementBaselineUSDMicros     *int64
 	onReadSecuritySetup                        func() (string, *SecuritySetupNotice, error)
+	onReadGatewayOrganizationNotice            func() (*codextui.GetWorkspaceMessagesResponse, error)
+	onDismissGatewayOrganizationNotice         func(scopeID string, messageID string) error
+	gatewayOrganization                        gatewayOrganizationNoticeState
 	onReadBackendBanner                        func() (BackendBannerRead, error)
 	onBackendBannerAction                      func(action BackendBannerAction) bubbletea.Cmd
 	requiresOpenAIAuthOverride                 *bool
@@ -4255,6 +4264,8 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onReadThreadUsage:                  options.OnReadThreadUsage,
 		onReadBackendBanner:                options.OnReadBackendBanner,
 		onReadSecuritySetup:                options.OnReadSecuritySetup,
+		onReadGatewayOrganizationNotice:    options.OnReadGatewayOrganizationNotice,
+		onDismissGatewayOrganizationNotice: options.OnDismissGatewayOrganizationNotice,
 		onBackendBannerAction:              options.OnBackendBannerAction,
 		requiresOpenAIAuthOverride:         options.RequiresOpenAIAuth,
 		pendingStatusRateLimitRequests:     map[uint64]pendingStatusRateLimitRequest{},
@@ -4704,6 +4715,9 @@ func (m *Model) Init() bubbletea.Cmd {
 	if m.onReadSecuritySetup != nil {
 		commands = append(commands, m.securitySetupCmd())
 	}
+	if m.onReadGatewayOrganizationNotice != nil {
+		commands = append(commands, m.gatewayOrganizationNoticeCmd())
+	}
 	if m.onReadSkills != nil {
 		// Rust refresh_startup_skills: the initial skills refresh runs in the
 		// background so the first frame is not delayed.
@@ -4994,6 +5008,13 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case SecuritySetupResultMsg:
 		m.applySecuritySetupResult(msg)
 		return m, nil
+	case GatewayOrganizationNoticeResultMsg:
+		return m, m.applyGatewayOrganizationNoticeResult(msg)
+	case gatewayOrganizationNoticePollMsg:
+		if !m.terminalFocused {
+			return m, nil
+		}
+		return m, m.gatewayOrganizationNoticeCmd()
 	case ModelCatalogResultMsg:
 		m.applyModelCatalogResult(msg)
 		return m, m.applyBackendBannerFallbackCmd()
@@ -5023,6 +5044,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		m.clearLeaderChord()
 		codextui.InvalidateTerminalProgramStatus()
 		m.terminalFocused = true
+		pollCmd := m.resetGatewayOrganizationNoticePoll()
 		// Rust #64752 redraws on focus gain, so the composer sparkle only has to
 		// resume painting here.
 		m.sparkle.blurred = false
@@ -5035,7 +5057,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		// Rust #44879: frame scheduling resumes on focus, but the sparkle
 		// deadline keeps running on wall-clock time while unfocused.
-		return m, bubbletea.Batch(refreshPalette, m.animEngine.EnsureRunning())
+		return m, bubbletea.Batch(refreshPalette, m.animEngine.EnsureRunning(), pollCmd)
 	case bubbletea.BlurMsg:
 		m.clearLeaderChord()
 		m.terminalFocused = false
@@ -6023,6 +6045,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		if cmd, handled := m.handleBackendBannerKey(msg); handled {
 			return m, cmd
 		}
+		if cmd, handled := m.handleGatewayOrganizationNoticeKey(msg); handled {
+			return m, cmd
+		}
 		// Rust #45454: an unmodified Tab inside a paste burst is captured before
 		// any popup or shortcut dispatch, so pasted indentation is never mistaken
 		// for a completion, submit, or queue action.
@@ -6701,6 +6726,8 @@ func (m *Model) renderConversationBody() string {
 		if banner := m.renderBackendBanner(); banner != "" {
 			sections = append(sections, m.bottomStyle.Render(banner))
 		} else if banner := m.renderSecuritySetupBanner(); banner != "" {
+			sections = append(sections, m.bottomStyle.Render(banner))
+		} else if banner := m.renderGatewayOrganizationBanner(); banner != "" {
 			sections = append(sections, m.bottomStyle.Render(banner))
 		}
 		// Rust folds hook activity into the status row (inline, or a

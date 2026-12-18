@@ -28,9 +28,15 @@ type WorkspaceMessage struct {
 	ArchivedAt  *int64               `json:"archivedAt,omitempty"`
 }
 
+type GatewayOrganizationMessageState struct {
+	ScopeID            string  `json:"scopeId"`
+	DismissedMessageID *string `json:"dismissedMessageId"`
+}
+
 type GetWorkspaceMessagesResponse struct {
-	FeatureEnabled bool               `json:"featureEnabled"`
-	Messages       []WorkspaceMessage `json:"messages"`
+	Gateway        *GatewayOrganizationMessageState `json:"gateway,omitempty"`
+	FeatureEnabled bool                             `json:"featureEnabled"`
+	Messages       []WorkspaceMessage               `json:"messages"`
 }
 
 type WorkspaceHeadlineFetchKind string
@@ -63,4 +69,36 @@ func WorkspaceHeadlineFromResponse(response GetWorkspaceMessagesResponse) Worksp
 		}
 	}
 	return WorkspaceHeadlineFetchResult{Kind: WorkspaceHeadlineFetchAvailable}
+}
+
+// GatewayOrganizationNotice is a validated announcement for one management
+// gateway, workspace and user.
+type GatewayOrganizationNotice struct {
+	ScopeID   string
+	MessageID string
+	Body      string
+}
+
+// PendingGatewayOrganizationNotice selects the unarchived announcement that
+// the shared CODEX_HOME dismissal file has not acknowledged yet.
+func PendingGatewayOrganizationNotice(response GetWorkspaceMessagesResponse) *GatewayOrganizationNotice {
+	if response.Gateway == nil {
+		return nil
+	}
+	for _, message := range response.Messages {
+		if message.ArchivedAt != nil || (response.Gateway.DismissedMessageID != nil &&
+			*response.Gateway.DismissedMessageID == message.MessageID) {
+			continue
+		}
+		body := strings.Map(func(r rune) rune {
+			if r < 0x20 && r != '\n' && r != '\t' || r == 0x7f {
+				return -1
+			}
+			return r
+		}, message.MessageBody)
+		return &GatewayOrganizationNotice{
+			ScopeID: response.Gateway.ScopeID, MessageID: message.MessageID, Body: body,
+		}
+	}
+	return nil
 }

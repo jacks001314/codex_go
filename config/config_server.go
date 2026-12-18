@@ -80,6 +80,15 @@ func (s *ConfigServer) BundleURL() (string, error) {
 	return strings.TrimSuffix(baseURL, "/") + "/" + configServerBundlePath, nil
 }
 
+// OrganizationMessagesURL returns the management gateway's announcement route.
+func (s *ConfigServer) OrganizationMessagesURL() (string, error) {
+	baseURL, err := s.ValidatedBaseURL()
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(baseURL, "/") + "/v1/organization-messages", nil
+}
+
 // validateConfigServerEndpointURL mirrors Rust's validate_endpoint_url for the
 // trusted base URL (Rust #66319): HTTPS, or HTTP for a loopback host, without
 // embedded credentials or a fragment. OAuth endpoints stay HTTPS-only.

@@ -900,9 +900,11 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnReadStatuslineProvider:      readStatuslineProvider,
 		OnDiscoverStatuslineProviders: discoverStatuslineProviders,
 
-		OnReadPlanHistory:   interactivePlanHistoryReader(root),
-		PlanHistoryEnabled:  features.Enabled(settings.FeatureSettings, "analytics_plan_history"),
-		OnReadBackendBanner: interactiveRemoteBackendBannerReader(ctx, endpoint),
+		OnReadPlanHistory:                  interactivePlanHistoryReader(root),
+		PlanHistoryEnabled:                 features.Enabled(settings.FeatureSettings, "analytics_plan_history"),
+		OnReadBackendBanner:                interactiveRemoteBackendBannerReader(ctx, endpoint),
+		OnReadGatewayOrganizationNotice:    interactiveRemoteGatewayOrganizationNotice(ctx, endpoint),
+		OnDismissGatewayOrganizationNotice: interactiveDismissRemoteGatewayOrganizationNotice(ctx, endpoint),
 		OnBackendBannerAction: interactiveBackendBannerActionHandler(
 			interactiveRemoteAddCreditsNudgeSender(ctx, endpoint),
 		),
@@ -4748,6 +4750,15 @@ func (e *remoteRPCError) Error() string {
 		return ""
 	}
 	return e.Message
+}
+
+// JSONRPCErrorData lets callers retain structured app-server failures through
+// the remote TUI request path (for example organizationMessageLoadFailed).
+func (e *remoteRPCError) JSONRPCErrorData() map[string]any {
+	if e == nil {
+		return nil
+	}
+	return e.Data
 }
 
 func (c *remoteAppServerTUIClient) waitResponse(ctx context.Context, id int64, target any) error {

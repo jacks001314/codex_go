@@ -225,6 +225,7 @@ const (
 	MethodAccountVoiceSettingsRead           Method = "account/voiceSettings/read"
 	MethodAccountVoiceSettingsWrite          Method = "account/voiceSettings/write"
 	MethodGetWorkspaceMessages               Method = "account/workspaceMessages/read"
+	MethodDismissOrganizationMessage         Method = "account/organizationMessages/dismiss"
 	MethodSendAddCreditsNudgeEmail           Method = "account/sendAddCreditsNudgeEmail"
 	MethodGatewayOAuthRead                   Method = "account/gatewayOAuth/read"
 	MethodGatewayOAuthLogin                  Method = "account/gatewayOAuth/login"
