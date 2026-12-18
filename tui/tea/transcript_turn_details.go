@@ -4,7 +4,6 @@ import (
 	"strings"
 
 	codextui "codex_go/tui"
-	"codex_go/utils"
 )
 
 // Turn details in the full-screen transcript mirror Rust #60554/#60556
@@ -21,10 +20,12 @@ func transcriptToolActivity(message codextui.Message) bool {
 	if message.Role != codextui.RoleHistory {
 		return false
 	}
+	if message.ToolCallLabelsKnown && len(message.ToolCallLabels) == 0 {
+		return false
+	}
 	// Rust #60555: restored tool cells (MCP, dynamic, patch, image, agent)
-	// report no activity ids, so the producer marks them as tool activity
-	// and the summary label alone identifies the row.
-	if len(message.ActivityIDs) == 0 && !message.ToolActivity {
+	// report no activity ids, so the summary label alone identifies the row.
+	if len(message.ActivityIDs) == 0 && !message.ToolActivity && len(message.ToolCallLabels) == 0 {
 		return false
 	}
 	if message.TranscriptOnly || message.StartupTip || message.Recap || message.TurnDetailSummary {
@@ -33,35 +34,42 @@ func transcriptToolActivity(message codextui.Message) bool {
 	return strings.TrimSpace(message.Text) != "" || strings.TrimSpace(message.TranscriptText) != ""
 }
 
-// transcriptToolActivityLabel returns the output-free invocation label Rust's
-// tool_call_labels() reports: the cell's first line, never its output.
+// transcriptToolActivityLabel returns the display text fallback for legacy
+// messages that predate explicit cell labels. Rust's real tool_call_labels()
+// come from the producing cell and are supplied through Message.ToolCallLabels.
+// Display output must stay out of the label: only its first line is used.
 func transcriptToolActivityLabel(message codextui.Message) string {
 	text := message.Text
-	if strings.TrimSpace(text) == "" {
+	if text == "" {
 		text = message.TranscriptText
 	}
-	for _, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		label := strings.TrimSpace(utils.StripANSI(line))
-		if label == "" {
-			continue
-		}
-		return sanitizeTurnDetailLabel(label)
-	}
-	return ""
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	return sanitizeTurnDetailControl(strings.TrimSuffix(lines[0], "\r"))
 }
 
-// sanitizeTurnDetailLabel keeps a label on one printable line, matching Rust's
-// control-character replacement in TurnRow::layout.
-func sanitizeTurnDetailLabel(label string) string {
-	var builder strings.Builder
-	for _, r := range label {
-		if r < 0x20 || r == 0x7f {
-			builder.WriteByte(' ')
-			continue
-		}
-		builder.WriteRune(r)
+// transcriptToolActivityLabels returns a cell's chronological labels. A known
+// empty slice is authoritative; nil marks an old message needing the display
+// fallback. This distinguishes a multi-line display from a multi-line label.
+func transcriptToolActivityLabels(message codextui.Message) []string {
+	if message.ToolCallLabelsKnown {
+		return append([]string(nil), message.ToolCallLabels...)
 	}
-	return strings.TrimSpace(builder.String())
+	return []string{transcriptToolActivityLabel(message)}
+}
+
+// turnDetailLatestLabel mirrors ToolGroup::label's final-line treatment of the
+// newest invocation label: control characters become spaces and a label with a
+// second line gets an ellipsis. Empty is preserved as Some("") in Rust.
+func turnDetailLatestLabel(labels []string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(labels[len(labels)-1], "\r\n", "\n"), "\n")
+	label := sanitizeTurnDetailControl(strings.TrimSuffix(lines[0], "\r"))
+	if len(lines) > 1 {
+		label += " …"
+	}
+	return label
 }
 
 // turnDetailExplored reports whether a label describes reading or searching
@@ -74,6 +82,83 @@ func turnDetailExplored(label string) bool {
 		}
 	}
 	return false
+}
+
+// sanitizeTurnDetailControl matches Rust's replace(char::is_control, " "):
+// control characters become spaces while meaningful leading whitespace stays.
+func sanitizeTurnDetailControl(label string) string {
+	var builder strings.Builder
+	for _, r := range label {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			builder.WriteByte(' ')
+			continue
+		}
+		builder.WriteRune(r)
+	}
+	return builder.String()
+}
+
+// turnDetailCollapsedLabel mirrors ToolGroup's call_count/last_call summary.
+// Counts are accumulated per call while only the newest cell's final label is
+// retained. A cell can explicitly report zero labels and contribute no calls.
+func turnDetailCollapsedLabel(messages []codextui.Message, start, end int) string {
+	count, explored, ran := 0, 0, 0
+	var latest []string
+	for index := start; index <= end; index++ {
+		message := messages[index]
+		labels := transcriptToolActivityLabels(message)
+		if message.ToolCallLabelsKnown && len(labels) == 0 {
+			continue
+		}
+		count += len(labels)
+		if message.ToolCallLabelsKnown {
+			if message.ToolCallSummaryClass == codextui.ToolCallSummaryExplored {
+				explored += len(labels)
+			} else if message.ToolCallSummaryClass == codextui.ToolCallSummaryRan {
+				ran += len(labels)
+			}
+		} else {
+			for _, label := range labels {
+				if turnDetailExplored(label) {
+					explored++
+				} else {
+					ran++
+				}
+			}
+		}
+		if len(labels) > 0 {
+			latest = labels
+		}
+	}
+	if count == 0 {
+		return ""
+	}
+	if count > 1 && explored+ran == count {
+		return turnDetailSummaryLabelCounts(explored, ran)
+	}
+	label := turnDetailLatestLabel(latest)
+	if count > 1 {
+		return itoaTurnDetail(count) + " tool calls · " + label
+	}
+	return label
+}
+
+func turnDetailSummaryLabelCounts(explored, ran int) string {
+	if explored+ran <= 1 {
+		return ""
+	}
+	noun := "commands"
+	if ran == 1 {
+		noun = "command"
+	}
+	switch {
+	case ran == 0:
+		return "Explored files"
+	case explored == 0:
+		return "Ran " + itoaTurnDetail(ran) + " " + noun
+	default:
+		return "Explored files · ran " + itoaTurnDetail(ran) + " " + noun
+	}
 }
 
 // TurnDetailSummaryLabel mirrors Rust's ToolGroup::label(): multiple calls
@@ -182,16 +267,12 @@ func CollapseTurnDetails(messages []codextui.Message, expanded func(index int) b
 			index = end
 			continue
 		}
-		labels := make([]string, 0, end-index+1)
 		ids := make([]string, 0, end-index+1)
 		for member := index; member <= end; member++ {
-			if label := transcriptToolActivityLabel(messages[member]); label != "" {
-				labels = append(labels, label)
-			}
 			ids = append(ids, messages[member].ActivityIDs...)
 		}
 		summary := messages[index]
-		summary.Text = "\u25b8 " + TurnDetailSummaryLabel(labels)
+		summary.Text = "\u25b8 " + turnDetailCollapsedLabel(messages, index, end)
 		summary.RawText = ""
 		summary.TranscriptText = ""
 		summary.ActivityIDs = ids

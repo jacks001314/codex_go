@@ -31,6 +31,11 @@ func NewPlanUpdate(explanation string, plan []PlanItemArg) PlanUpdateCell {
 	return PlanUpdateCell{Explanation: explanation, Plan: append([]PlanItemArg(nil), plan...)}
 }
 
+// ToolCallLabels returns the output-free plan update label.
+func (c PlanUpdateCell) ToolCallLabels() []string {
+	return []string{"Updated plan"}
+}
+
 func (c PlanUpdateCell) DisplayLines(width int) []string {
 	lines := []string{"\u2022 Updated Plan"}
 	indented := []string{}

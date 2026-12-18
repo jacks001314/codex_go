@@ -59,6 +59,56 @@ func (c *WebSearchCell) Complete() {
 	}
 }
 
+// ToolCallLabels returns only the search summary, without decoration.
+func (c WebSearchCell) ToolCallLabels() []string {
+	return []string{c.webSearchSummaryText()}
+}
+
+func (c WebSearchCell) webSearchSummaryText() string {
+	detail := webSearchDetail(c.Action, c.Query)
+	header, separator := "Searching the web", " for "
+	if c.Completed {
+		header = "Searched the web"
+	}
+	if c.Action != nil {
+		switch c.Action.Kind {
+		case WebSearchActionOpenPage:
+			if c.Completed {
+				header, separator = "Opened", " "
+				if detail == "" {
+					header = "Opened page"
+				}
+			} else {
+				header, separator = "Opening", " "
+				if detail == "" {
+					header = "Opening page"
+				}
+			}
+		case WebSearchActionFindInPage:
+			if c.Completed {
+				header = "Searched page"
+				if c.Action.Pattern != "" {
+					header = "Searched for"
+				}
+			} else {
+				header = "Searching page"
+				if c.Action.Pattern != "" {
+					header = "Searching for"
+				}
+			}
+			separator = " "
+		case WebSearchActionOther:
+			if c.Action.Kind == WebSearchActionOther && detail == "" && !c.Completed {
+				header, separator = "Browsing the web", " "
+			}
+		}
+	}
+	if detail == "" {
+		return header
+	}
+	return header + separator + detail
+}
+
 func (c WebSearchCell) DisplayLines(width int) []string {
 	text := c.rawLine()
 	return tui.AdaptiveWrapLine(text, tui.WrapOptions{

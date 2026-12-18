@@ -266,6 +266,62 @@ func (t *ThreadView) upsertHistoryMessageWithTranscript(state *codextui.State, i
 // transcript overlay in step with the new revision (Rust
 // ThreadView::replace_activity_group).
 func (t *ThreadView) upsertHistoryMessageWithActivity(state *codextui.State, index int, displayLines []string, rawLines []string, transcriptLines []string, disclosure codextui.ActivityDisclosure, activityIDs ...[]string) int {
+	return t.upsertHistoryMessageWithMetadata(state, index, displayLines, rawLines, transcriptLines, disclosure, historyCellToolCallMetadata{}, activityIDs...)
+}
+
+// historyCellToolCallMetadata is the output-free tool summary data copied
+// from a producing cell into its retained transcript message.
+type historyCellToolCallMetadata struct {
+	labels       []string
+	known        bool
+	summaryClass codextui.ToolCallSummaryClass
+}
+
+func toolCallMetadataFromCell(cell historycell.HistoryCell) historyCellToolCallMetadata {
+	metadata := historyCellToolCallMetadata{
+		summaryClass: historycell.ToolCallSummaryClassFor(cell),
+	}
+	if _, ok := cell.(historycell.ToolCallLabelCell); ok {
+		metadata.known = true
+		metadata.labels = historycell.ToolCallLabelsFor(cell)
+		if metadata.labels == nil {
+			metadata.labels = []string{}
+		}
+	}
+	return metadata
+}
+
+// upsertHistoryCell records a history cell through the same renderer metadata
+// as historyMessageFromCell, including output-free tool labels.
+func (t *ThreadView) upsertHistoryCell(state *codextui.State, index int, cell historycell.HistoryCell, width int) int {
+	transcript := []string(nil)
+	if transcriptCell, ok := cell.(historycell.TranscriptLinesCell); ok {
+		transcript = transcriptCell.TranscriptLines(width)
+	}
+	var activityIDs []string
+	if activityCell, ok := cell.(historycell.ActivityIDCell); ok {
+		activityIDs = activityCell.ActivityIDs()
+	}
+	return t.upsertHistoryCellWithActivity(
+		state,
+		index,
+		cell,
+		cell.DisplayLines(width),
+		cell.RawLines(),
+		transcript,
+		historycell.ActivityDisclosureFor(cell, width),
+		activityIDs,
+	)
+}
+
+// upsertHistoryCellWithActivity retains a cell together with its tool labels
+// and completed execution summary class in addition to the supplied display,
+// transcript, disclosure, and activity identity data.
+func (t *ThreadView) upsertHistoryCellWithActivity(state *codextui.State, index int, cell historycell.HistoryCell, displayLines []string, rawLines []string, transcriptLines []string, disclosure codextui.ActivityDisclosure, activityIDs ...[]string) int {
+	return t.upsertHistoryMessageWithMetadata(state, index, displayLines, rawLines, transcriptLines, disclosure, toolCallMetadataFromCell(cell), activityIDs...)
+}
+
+func (t *ThreadView) upsertHistoryMessageWithMetadata(state *codextui.State, index int, displayLines []string, rawLines []string, transcriptLines []string, disclosure codextui.ActivityDisclosure, toolMetadata historyCellToolCallMetadata, activityIDs ...[]string) int {
 	if t == nil || state == nil {
 		return -1
 	}
@@ -294,6 +350,12 @@ func (t *ThreadView) upsertHistoryMessageWithActivity(state *codextui.State, ind
 		ActivityHiddenLines:     disclosure.HiddenLines,
 		ActivityGenericDetails:  disclosure.Generic,
 		ActivityDisclosureKnown: true,
+		ToolCallLabels:          append([]string(nil), toolMetadata.labels...),
+		ToolCallLabelsKnown:     toolMetadata.known,
+		ToolCallSummaryClass:    toolMetadata.summaryClass,
+	}
+	if toolMetadata.known && message.ToolCallLabels == nil {
+		message.ToolCallLabels = []string{}
 	}
 	if index >= 0 && index < len(state.Messages) {
 		message.ImagePath = state.Messages[index].ImagePath
@@ -434,4 +496,35 @@ func (m *Model) upsertHistoryMessageWithActivity(index int, displayLines []strin
 		output.overlayRefresh = true
 	})
 	return updated
+}
+
+func (m *Model) upsertHistoryCellWithActivity(index int, cell historycell.HistoryCell, displayLines []string, rawLines []string, transcriptLines []string, disclosure codextui.ActivityDisclosure, activityIDs ...[]string) int {
+	updated := -1
+	m.updateHistory(func(view *ThreadView, output *historyOutput) {
+		updated = view.upsertHistoryCellWithActivity(m.State, index, cell, displayLines, rawLines, transcriptLines, disclosure, activityIDs...)
+		output.overlayRefresh = true
+	})
+	return updated
+}
+
+// upsertHistoryCell derives the ordinary renderer metadata from a history
+// cell and retains its output-free tool labels with the resulting message.
+func (m *Model) upsertHistoryCell(index int, cell historycell.HistoryCell, width int) int {
+	transcript := []string(nil)
+	if transcriptCell, ok := cell.(historycell.TranscriptLinesCell); ok {
+		transcript = transcriptCell.TranscriptLines(width)
+	}
+	var activityIDs []string
+	if activityCell, ok := cell.(historycell.ActivityIDCell); ok {
+		activityIDs = activityCell.ActivityIDs()
+	}
+	return m.upsertHistoryCellWithActivity(
+		index,
+		cell,
+		cell.DisplayLines(width),
+		cell.RawLines(),
+		transcript,
+		historycell.ActivityDisclosureFor(cell, width),
+		activityIDs,
+	)
 }

@@ -58,6 +58,18 @@ func (c PatchHistoryCell) ActivityDisclosure(int) tui.ActivityDisclosure {
 	return tui.ActivityDisclosure{Generic: true}
 }
 
+// ToolCallLabels returns the concise edited-file summary used by Rust's
+// collapsed transcript row.
+func (c PatchHistoryCell) ToolCallLabels() []string {
+	if len(c.Changes) == 1 {
+		for path := range c.Changes {
+			name := filepath.Base(path)
+			return []string{"Edited " + name}
+		}
+	}
+	return []string{"Edited files"}
+}
+
 func (c PatchHistoryCell) DisplayLines(width int) []string {
 	// Rust #42107: TUI history renders the complete patch inline.
 	return tui.CreateDiffSummary(c.Changes, c.CWD, width, c.Theme)
@@ -68,7 +80,7 @@ func (c PatchHistoryCell) RawLines() []string {
 }
 
 func NewPatchApplyFailure(stderr string) PlainHistoryCell {
-	return NewPlainHistoryCell(patchApplyFailureLines(stderr, 5))
+	return NewPlainHistoryCell(patchApplyFailureLines(stderr, 5)).WithToolCallLabel("Failed to apply patch")
 }
 
 func patchApplyFailureLines(stderr string, lineLimit int) []string {
@@ -179,6 +191,15 @@ func (c ViewImageHistoryCell) DisplayHyperlinkLines(width int) []HyperlinkLine {
 	return []HyperlinkLine{line}
 }
 
+// ToolCallLabels returns the original path, not the compact display filename.
+func (c ViewImageHistoryCell) ToolCallLabels() []string {
+	path := strings.TrimSpace(c.Label)
+	if path == "" {
+		path = strings.TrimSpace(c.Path)
+	}
+	return []string{"Viewed image " + path}
+}
+
 func (c ViewImageHistoryCell) DisplayLines(width int) []string {
 	return RenderHyperlinkLines(c.DisplayHyperlinkLines(width))
 }
@@ -257,6 +278,7 @@ func (c ViewImageHistoryCell) ImagePath() string {
 type ImageGenerationHistoryCell struct {
 	Lines     []string
 	SavedPath string
+	failed    bool
 }
 
 // NewImageGenerationCall creates a generated-image cell. Failed generations
@@ -276,7 +298,20 @@ func NewImageGenerationCall(callID string, status string, revisedPrompt string, 
 			previewPath = absoluteImagePath(savedPath, "")
 		}
 	}
-	return ImageGenerationHistoryCell{Lines: lines, SavedPath: previewPath}
+	return ImageGenerationHistoryCell{Lines: lines, SavedPath: previewPath, failed: failed}
+}
+
+// ToolCallLabels reports one invocation only for a failed or unsaved result.
+// A completed generation with an artifact belongs to the answer, so Rust does
+// not include it in a tool summary.
+func (c ImageGenerationHistoryCell) ToolCallLabels() []string {
+	if c.SavedPath != "" {
+		return nil
+	}
+	if c.failed {
+		return []string{"Image generation failed"}
+	}
+	return []string{"Generated image"}
 }
 
 func (c ImageGenerationHistoryCell) DisplayLines(width int) []string {

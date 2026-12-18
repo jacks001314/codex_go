@@ -1,6 +1,7 @@
 package execcell
 
 import (
+	"strconv"
 	"strings"
 	"time"
 
@@ -128,6 +129,74 @@ func (c ExecCell) CompactDisplayLinesWithTheme(width int, themeID string) []stri
 		return c.DisplayLinesWithTheme(width, themeID)
 	}
 	return commandCallDisplayLinesStyledMode(width, c.Calls[0], themeID, strings.TrimSpace(themeID) != "", true, c.AnimationsEnabled, time.Now())
+}
+
+// ToolCallLabels returns the output-free invocation descriptions of this cell
+// in chronological order (Rust ExecCell::tool_call_labels). User shells are
+// excluded and a nonmatching parsed action falls back to the command.
+func (c ExecCell) ToolCallLabels() []string {
+	labels := make([]string, 0, len(c.Calls))
+	for _, call := range c.Calls {
+		if call.IsUserShellCommand() {
+			continue
+		}
+		active := call.Duration == nil
+		label := execCallToolCallLabel(call, active)
+		if call.Output != nil && call.Output.ExitCode != 0 {
+			label += " (exit " + strconv.Itoa(call.Output.ExitCode) + ")"
+		}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func execCallToolCallLabel(call ExecCall, active bool) string {
+	readVerb, searchVerb, searchFilesVerb, listVerb, runVerb := "Read", "Searched for", "Searched files in", "Listed files in", "Ran"
+	if active {
+		readVerb, searchVerb, searchFilesVerb, listVerb, runVerb = "Reading", "Searching for", "Searching files in", "Listing files in", "Running"
+	}
+	if len(call.Parsed) == 1 {
+		parsed := call.Parsed[0]
+		switch parsed.Kind {
+		case ParsedRead:
+			return readVerb + " " + parsed.Name
+		case ParsedSearch:
+			if parsed.Query != "" {
+				target := parsed.Query
+				if parsed.Path != "" {
+					target += " in " + parsed.Path
+				}
+				return searchVerb + " " + target
+			}
+			if parsed.Path != "" {
+				return searchFilesVerb + " " + parsed.Path
+			}
+		case ParsedListFiles:
+			target := parsed.Path
+			if target == "" {
+				target = "."
+			}
+			return listVerb + " " + target
+		}
+	}
+	return runVerb + " " + StripShellCommand(call.Command)
+}
+
+// ToolCallSummaryClass reports completed, successful ExecCells to the
+// transcript's explored/ran counters (Rust ToolGroup::index_turn).
+func (c ExecCell) ToolCallSummaryClass() tui.ToolCallSummaryClass {
+	if len(c.Calls) == 0 || c.IsActive() {
+		return tui.ToolCallSummaryNone
+	}
+	for _, call := range c.Calls {
+		if call.Output == nil || call.Output.ExitCode != 0 {
+			return tui.ToolCallSummaryNone
+		}
+	}
+	if c.IsExploringCell() {
+		return tui.ToolCallSummaryExplored
+	}
+	return tui.ToolCallSummaryRan
 }
 
 // ActivityDisclosure reports the inline detail control for this group. Rust

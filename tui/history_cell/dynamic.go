@@ -75,6 +75,12 @@ func (c DynamicToolCallCell) outputLines() []string {
 	return lines
 }
 
+// ToolCallLabels returns the dynamic call header without its output/details
+// (Rust DynamicToolCallCell::tool_call_labels).
+func (c DynamicToolCallCell) ToolCallLabels() []string {
+	return []string{strings.TrimPrefix(strings.TrimPrefix(c.header(), "\u2022 "), "• ")}
+}
+
 func (c DynamicToolCallCell) DisplayLines(width int) []string {
 	lines := []string{truncateDynamicLine(c.header(), width)}
 	output := c.outputLines()

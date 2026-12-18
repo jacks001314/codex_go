@@ -175,3 +175,54 @@ func TestTranscriptOverlayCollapsesCompletedTurnActivityLikeRust(t *testing.T) {
 		t.Fatalf("expanded transcript did not restore the details:\n%s", expanded)
 	}
 }
+
+// TestTurnDetailCollapsedSummaryKeepsOnlyNewestCellLabelLikeRust covers
+// Rust #68927: count every call, classify only completed successful ExecCells,
+// and keep just the newest cell's final chronological label.
+func TestTurnDetailCollapsedSummaryKeepsOnlyNewestCellLabelLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "inspect and run"},
+		{Role: codextui.RoleHistory, Text: "Ran # older", ToolCallLabels: []string{"Ran # older"}, ToolCallLabelsKnown: true},
+		{Role: codextui.RoleHistory, Text: "Searching for a\nb", ToolCallLabels: []string{"Read file", "Searching for a\nb"}, ToolCallLabelsKnown: true},
+		{Role: codextui.RoleAssistant, Text: "done"},
+	}
+	collapsed := CollapseTurnDetails(messages, nil)
+	if collapsed == nil || collapsed[1].Text != "\u25b8 3 tool calls · Searching for a …" {
+		t.Fatalf("multi-line newest label = %#v", collapsed)
+	}
+
+	messages[2].Text = "Searching for"
+	messages[2].ToolCallLabels = []string{"Read file", ""}
+	collapsed = CollapseTurnDetails(messages, nil)
+	if collapsed == nil || collapsed[1].Text != "\u25b8 3 tool calls · " {
+		t.Fatalf("empty newest label = %#v", collapsed)
+	}
+}
+
+// TestTurnDetailSummaryUsesCellClassificationLikeRust ensures a failed command
+// keeps the generic call count and latest label instead of the command summary.
+func TestTurnDetailSummaryUsesCellClassificationLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "run"},
+		{Role: codextui.RoleHistory, Text: "Ran old", ToolCallLabels: []string{"Ran old"}, ToolCallLabelsKnown: true, ToolCallSummaryClass: codextui.ToolCallSummaryRan},
+		{Role: codextui.RoleHistory, Text: "Ran failing", ToolCallLabels: []string{"Ran failing (exit 1)"}, ToolCallLabelsKnown: true},
+		{Role: codextui.RoleAssistant, Text: "done"},
+	}
+	collapsed := CollapseTurnDetails(messages, nil)
+	if collapsed == nil || collapsed[1].Text != "\u25b8 2 tool calls · Ran failing (exit 1)" {
+		t.Fatalf("failed command summary = %#v", collapsed)
+	}
+}
+
+// TestTurnDetailSummaryKeepsExplicitLabelLessCellsOutLikeRust covers generated
+// artifacts that belong to the answer and therefore report no tool labels.
+func TestTurnDetailSummaryKeepsExplicitLabelLessCellsOutLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "draw"},
+		{Role: codextui.RoleHistory, Text: "Generated Image:\n  └ prompt", ToolCallLabels: []string{}, ToolCallLabelsKnown: true},
+		{Role: codextui.RoleAssistant, Text: "done"},
+	}
+	if collapsed := CollapseTurnDetails(messages, nil); collapsed != nil {
+		t.Fatalf("label-less generated artifact was collapsed: %#v", collapsed)
+	}
+}

@@ -61,6 +61,32 @@ func (c *McpToolCallCell) MarkFailed(message string) {
 	c.Result = &McpToolResult{Error: firstNonEmptyHistory(strings.TrimSpace(message), "interrupted"), IsError: true}
 }
 
+// ToolCallLabels returns this call's status and compact invocation name
+// without any result text (Rust McpToolCallCell::tool_call_labels).
+func (c McpToolCallCell) ToolCallLabels() []string {
+	verb := "Calling"
+	if c.Result != nil {
+		verb = "Called"
+		if c.Result.IsError || strings.TrimSpace(c.Result.Error) != "" {
+			verb = "Failed"
+		}
+	}
+	return []string{verb + " " + c.compactToolName()}
+}
+
+func (c McpToolCallCell) compactToolName() string {
+	name := strings.TrimSpace(c.Invocation.Server) + "." + strings.TrimSpace(c.Invocation.Tool)
+	if (c.Invocation.Server == "node_repl" && c.Invocation.Tool == "js") || IsComputerActivityServer(c.Invocation.Server) {
+		if title := mcpNodeREPLTitle(c.Invocation.Arguments); title != "" {
+			name = title
+		}
+	}
+	if environment := strings.TrimSpace(c.Invocation.EnvironmentID); environment != "" {
+		name += " (environment " + environment + ")"
+	}
+	return name
+}
+
 func (c McpToolCallCell) DisplayLines(width int) []string {
 	return c.renderLines(width, false)
 }

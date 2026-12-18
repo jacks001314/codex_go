@@ -44,6 +44,37 @@ type ActivityDisclosureCell interface {
 	ActivityDisclosure(width int) tui.ActivityDisclosure
 }
 
+// ToolCallLabelCell exposes output-free descriptions of its tool invocations
+// in chronological order (Rust HistoryCell::tool_call_labels). A cell with no
+// labels returns nil.
+type ToolCallLabelCell interface {
+	ToolCallLabels() []string
+}
+
+// ToolCallSummaryCell identifies completed, successful ExecCells whose calls
+// contribute to Rust ToolGroup::explored and ToolGroup::ran.
+type ToolCallSummaryCell interface {
+	ToolCallSummaryClass() tui.ToolCallSummaryClass
+}
+
+// ToolCallLabelsFor resolves a cell's invocation labels without falling back
+// to rendered output. Cells without a tool label contribute none.
+func ToolCallLabelsFor(cell HistoryCell) []string {
+	if labelCell, ok := cell.(ToolCallLabelCell); ok {
+		return append([]string(nil), labelCell.ToolCallLabels()...)
+	}
+	return nil
+}
+
+// ToolCallSummaryClassFor resolves whether this cell can contribute to Rust's
+// explored/ran counts. Only completed, successful ExecCells qualify.
+func ToolCallSummaryClassFor(cell HistoryCell) tui.ToolCallSummaryClass {
+	if summaryCell, ok := cell.(ToolCallSummaryCell); ok {
+		return summaryCell.ToolCallSummaryClass()
+	}
+	return tui.ToolCallSummaryNone
+}
+
 // ActivityDisclosureFor resolves a cell's disclosure metadata; cells without
 // the optional interface have no inline detail control.
 func ActivityDisclosureFor(cell HistoryCell, width int) tui.ActivityDisclosure {
@@ -60,6 +91,25 @@ type HyperlinkLine struct {
 
 type PlainHistoryCell struct {
 	Lines []string
+	// ToolCallLabels optionally carries explicit invocation labels for restored
+	// or synthetic tool rows that otherwise render as plain text.
+	ToolCallLabelsValue []string
+	LabelKnown          bool
+}
+
+// WithToolCallLabel attaches one output-free label while keeping the rendered
+// lines separate (Rust LabeledToolCell::with_tool_label).
+func (c PlainHistoryCell) WithToolCallLabel(label string) PlainHistoryCell {
+	c.ToolCallLabelsValue = []string{label}
+	c.LabelKnown = true
+	return c
+}
+
+func (c PlainHistoryCell) ToolCallLabels() []string {
+	if !c.LabelKnown {
+		return nil
+	}
+	return append([]string(nil), c.ToolCallLabelsValue...)
 }
 
 func NewPlainHistoryCell(lines []string) PlainHistoryCell {

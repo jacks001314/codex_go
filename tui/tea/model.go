@@ -7857,8 +7857,9 @@ func (m *Model) rerenderComputerActivityGroup() {
 	}
 	width := m.transcriptWidth()
 	cell := *m.computerActivityGroup
-	m.computerActivityMessageIndex = m.upsertHistoryMessageWithActivity(
+	m.computerActivityMessageIndex = m.upsertHistoryCellWithActivity(
 		m.computerActivityMessageIndex,
+		*m.computerActivityGroup,
 		cell.DisplayLines(width),
 		cell.RawLines(),
 		cell.TranscriptLinesWithReasoning(width, m.renderActivityReasoning),
@@ -11201,7 +11202,7 @@ func (m *Model) renderProposedPlanState(state *proposedPlanDisplayState) {
 	// Rust #65808 ConsolidateProposedPlan replaces the streamed plan cells in
 	// the ThreadView and regroups the overlay at the same position.
 	m.updateHistory(func(view *ThreadView, output *historyOutput) {
-		state.MessageIndex = view.upsertHistoryMessage(m.State, state.MessageIndex, cell.DisplayLines(width), cell.RawLines())
+		state.MessageIndex = view.upsertHistoryCell(m.State, state.MessageIndex, cell, width)
 		output.overlayRefresh = true
 	})
 }
@@ -11455,8 +11456,9 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		// The active group still has running calls: render this orphan as its
 		// own history cell without disturbing the group (Rust
 		// OrphanHistoryWhileActiveExec).
-		state.MessageIndex = m.upsertHistoryMessageWithActivity(
+		state.MessageIndex = m.upsertHistoryCellWithActivity(
 			state.MessageIndex,
+			cell,
 			m.execCellDisplayLines(cell, width),
 			cell.RawLines(),
 			nil,
@@ -11479,8 +11481,9 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		return
 	}
 	m.flushActiveExecCell()
-	state.MessageIndex = m.upsertHistoryMessageWithActivity(
+	state.MessageIndex = m.upsertHistoryCellWithActivity(
 		state.MessageIndex,
+		cell,
 		m.execCellDisplayLines(cell, width),
 		cell.RawLines(),
 		nil,
@@ -11599,8 +11602,9 @@ func (m *Model) rerenderActiveExecCell() {
 	}
 	width := m.transcriptWidth()
 	cell := *m.activeExecCell
-	m.activeExecCellMessageIndex = m.upsertHistoryMessageWithActivity(
+	m.activeExecCellMessageIndex = m.upsertHistoryCellWithActivity(
 		m.activeExecCellMessageIndex,
+		cell,
 		m.execCellDisplayLines(cell, width),
 		cell.RawLines(),
 		cell.TranscriptLinesWithReasoning(width, m.renderActivityReasoning),
@@ -11648,8 +11652,9 @@ func (m *Model) completePendingBackgroundCommand(call execcell.ExecCall, state *
 	}
 	index := historyMessageIndexWithActivity(m.State.Messages, call.CallID)
 	width := m.transcriptWidth()
-	record.MessageIndex = m.upsertHistoryMessageWithActivity(
+	record.MessageIndex = m.upsertHistoryCellWithActivity(
 		index,
+		record.Cell,
 		m.execCellDisplayLines(record.Cell, width),
 		record.Cell.RawLines(),
 		record.Cell.TranscriptLinesWithReasoning(width, m.renderActivityReasoning),
@@ -11753,8 +11758,9 @@ func (m *Model) appendComputerActivityCall(item *protocol.ThreadItem) {
 	if width < 20 {
 		width = 20
 	}
-	m.computerActivityMessageIndex = m.upsertHistoryMessageWithActivity(
+	m.computerActivityMessageIndex = m.upsertHistoryCellWithActivity(
 		m.computerActivityMessageIndex,
+		*m.computerActivityGroup,
 		m.computerActivityGroup.DisplayLines(width),
 		m.computerActivityGroup.RawLines(),
 		m.computerActivityGroup.TranscriptLinesWithReasoning(width, m.renderActivityReasoning),
@@ -11854,7 +11860,7 @@ func (m *Model) renderMCPToolCallItem(item *protocol.ThreadItem, completed bool)
 	if width < 20 {
 		width = 20
 	}
-	state.MessageIndex = m.upsertHistoryMessage(state.MessageIndex, cell.DisplayLines(width), cell.RawLines())
+	state.MessageIndex = m.upsertHistoryCell(state.MessageIndex, cell, width)
 }
 
 func mcpToolCallInProgress(status string) bool {
@@ -11902,7 +11908,7 @@ func (m *Model) renderWebSearchItem(item *protocol.ThreadItem, completed bool) {
 	if width < 20 {
 		width = 20
 	}
-	state.MessageIndex = m.upsertHistoryMessage(state.MessageIndex, cell.DisplayLines(width), cell.RawLines())
+	state.MessageIndex = m.upsertHistoryCell(state.MessageIndex, cell, width)
 }
 
 func webSearchActionFromProtocolItem(item *protocol.ThreadItem) historycell.WebSearchAction {
@@ -12072,7 +12078,7 @@ func (m *Model) renderPlanUpdateToolCall(state *toolCallDisplayState) bool {
 		width = 20
 	}
 	cell := historycell.NewPlanUpdate(explanation, plan)
-	state.MessageIndex = m.upsertHistoryMessage(state.MessageIndex, cell.DisplayLines(width), cell.RawLines())
+	state.MessageIndex = m.upsertHistoryCell(state.MessageIndex, cell, width)
 	state.Completed = true
 	return true
 }
@@ -12156,8 +12162,9 @@ func (m *Model) renderToolCallState(state *toolCallDisplayState, outputItem *pro
 		call.StartTime = &started
 	}
 	cell := execcell.NewExecCell(call, m.progressEffectsEnabled())
-	state.MessageIndex = m.upsertHistoryMessageWithActivity(
+	state.MessageIndex = m.upsertHistoryCellWithActivity(
 		state.MessageIndex,
+		cell,
 		m.execCellDisplayLines(cell, width),
 		cell.RawLines(),
 		nil,
@@ -12182,8 +12189,9 @@ func (m *Model) markActiveToolCallsFailed(message string) {
 			if width < 20 {
 				width = 20
 			}
-			m.computerActivityMessageIndex = m.upsertHistoryMessageWithActivity(
+			m.computerActivityMessageIndex = m.upsertHistoryCellWithActivity(
 				m.computerActivityMessageIndex,
+				*m.computerActivityGroup,
 				m.computerActivityGroup.DisplayLines(width),
 				m.computerActivityGroup.RawLines(),
 				m.computerActivityGroup.TranscriptLinesWithReasoning(width, m.renderActivityReasoning),
@@ -12258,8 +12266,9 @@ func (m *Model) renderToolCallFailure(state *toolCallDisplayState, message strin
 		Duration: duration,
 	}
 	cell := execcell.NewExecCell(call, m.progressEffectsEnabled())
-	state.MessageIndex = m.upsertHistoryMessageWithActivity(
+	state.MessageIndex = m.upsertHistoryCellWithActivity(
 		state.MessageIndex,
+		cell,
 		m.execCellDisplayLines(cell, width),
 		cell.RawLines(),
 		nil,
@@ -13003,6 +13012,14 @@ func historyMessageFromCell(cell historycell.HistoryCell, width int) codextui.Me
 	if activityCell, ok := cell.(historycell.ActivityIDCell); ok {
 		message.ActivityIDs = normalizeActivityIDs(activityCell.ActivityIDs())
 	}
+	if _, ok := cell.(historycell.ToolCallLabelCell); ok {
+		message.ToolCallLabelsKnown = true
+		message.ToolCallLabels = historycell.ToolCallLabelsFor(cell)
+		if message.ToolCallLabels == nil {
+			message.ToolCallLabels = []string{}
+		}
+	}
+	message.ToolCallSummaryClass = historycell.ToolCallSummaryClassFor(cell)
 	if recapCell, ok := cell.(historycell.RecapCell); ok && recapCell.IsRecap() {
 		message.Recap = true
 	}

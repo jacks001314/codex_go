@@ -97,6 +97,17 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 	default:
 		return PlainHistoryCell{}, false
 	}
+	labelText := strings.TrimPrefix(line, "• ")
+	if tool == "resumeAgent" || tool == "resume_agent" {
+		if completed {
+			labelText = "Resumed " + label
+		} else {
+			labelText = "Resuming " + label
+		}
+		if !completed && strings.EqualFold(strings.TrimSpace(item.Status), "failed") {
+			labelText = "Failed to resume agent"
+		}
+	}
 	lines := []string{line}
 	if prompt != "" && completed && (tool == "spawnAgent" || tool == "spawn_agent" || tool == "sendInput" || tool == "send_input") {
 		lines = append(lines, "  └ "+prompt)
@@ -130,7 +141,7 @@ func NewCollabAgentToolCallWithResolver(item *protocol.ThreadItem, completed boo
 			lines = append(lines, "  └ "+collabAgentLabel(key, resolve)+": "+detail)
 		}
 	}
-	return NewPlainHistoryCell(lines), true
+	return NewPlainHistoryCell(lines).WithToolCallLabel(labelText), true
 }
 
 func NewSubAgentActivity(kind string, agentPath string) (PlainHistoryCell, bool) {

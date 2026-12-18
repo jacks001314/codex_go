@@ -126,11 +126,11 @@ func (b *ResumeTranscriptBuilder) projectCommand(item protocol.ThreadItem) []cod
 		// Declined commands never ran, terminal interactions do not carry stdin
 		// details, and a pending command retains its last known state without a
 		// running clock (Rust historical_tool_fallback).
-		return b.flushThenPlain(resumeCommandFallbackLines(item, source, status))
+		return b.flushThen(resumeCommandFallbackCell(item, source, status))
 	}
 	args := resumeCommandArgs(item)
 	if len(args) == 0 {
-		return b.flushThenPlain(resumeCommandFallbackLines(item, source, status))
+		return b.flushThen(resumeCommandFallbackCell(item, source, status))
 	}
 	exitCode := 0
 	if item.ExitCode != nil {
@@ -382,6 +382,15 @@ func resumeCommandArgs(item protocol.ThreadItem) []string {
 		return nil
 	}
 	return args
+}
+
+func resumeCommandFallbackCell(item protocol.ThreadItem, source execcell.ExecCommandSource, status string) historycell.PlainHistoryCell {
+	cell := historycell.NewPlainHistoryCell(resumeCommandFallbackLines(item, source, status))
+	label := resumeStatusLabel(status)
+	if source == execcell.ExecSourceUnifiedExecInteraction {
+		label = "Terminal interaction · " + label
+	}
+	return cell.WithToolCallLabel(label)
 }
 
 func resumeCommandFallbackLines(item protocol.ThreadItem, source execcell.ExecCommandSource, status string) []string {

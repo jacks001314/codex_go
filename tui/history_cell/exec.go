@@ -19,6 +19,18 @@ func NewUnifiedExecInteraction(commandDisplay string, stdin string) UnifiedExecI
 	return UnifiedExecInteractionCell{CommandDisplay: commandDisplay, Stdin: stdin}
 }
 
+// ToolCallLabels returns the background-terminal action without stdin.
+func (c UnifiedExecInteractionCell) ToolCallLabels() []string {
+	action := "Waited for terminal"
+	if c.Stdin != "" {
+		action = "Sent terminal input"
+	}
+	if c.CommandDisplay != "" {
+		action += " · " + c.CommandDisplay
+	}
+	return []string{action}
+}
+
 func (c UnifiedExecInteractionCell) DisplayLines(width int) []string {
 	if width <= 0 {
 		return nil

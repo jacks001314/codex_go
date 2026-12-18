@@ -50,6 +50,16 @@ func (c ComputerActivityCell) ActivityIDs() []string {
 	return ids
 }
 
+// ToolCallLabels returns each grouped MCP call's output-free label in order
+// (Rust ComputerActivityCell::tool_call_labels).
+func (c ComputerActivityCell) ToolCallLabels() []string {
+	labels := make([]string, 0, len(c.Calls))
+	for _, call := range c.Calls {
+		labels = append(labels, call.ToolCallLabels()...)
+	}
+	return labels
+}
+
 // ActivityDisclosure reports generic transcript details for a grouped computer
 // activity (Rust's default HistoryCell::activity_disclosure).
 func (c ComputerActivityCell) ActivityDisclosure(int) tui.ActivityDisclosure {

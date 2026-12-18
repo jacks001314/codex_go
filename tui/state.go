@@ -13,6 +13,17 @@ import (
 
 type MessageRole string
 
+// ToolCallSummaryClass records how a history cell's invocation labels count
+// toward the full-screen transcript's explored/ran summary (Rust
+// ToolGroup::index_turn). Only completed, successful ExecCells contribute.
+type ToolCallSummaryClass uint8
+
+const (
+	ToolCallSummaryNone ToolCallSummaryClass = iota
+	ToolCallSummaryExplored
+	ToolCallSummaryRan
+)
+
 const planModeDefaultReasoningEffort = "medium"
 
 const (
@@ -90,6 +101,20 @@ type Message struct {
 	// renders only its summary line; expanding the group restores the original
 	// cells (Rust #60554/#60556, turn_details::TurnRow::Tools).
 	TurnDetailSummary bool
+	// ToolCallLabels are the output-free invocation descriptions a producing
+	// history cell reports in chronological order (Rust
+	// HistoryCell::tool_call_labels). A nil slice means the entry predates this
+	// metadata and the transcript falls back to its rendered first line. A
+	// non-nil slice is authoritative even when its newest element is empty.
+	ToolCallLabels []string
+	// ToolCallLabelsKnown distinguishes an explicitly label-less cell (for
+	// example a generated image that belongs to the turn output) from legacy
+	// entries whose labels must be recovered from display text.
+	ToolCallLabelsKnown bool
+	// ToolCallSummaryClass identifies completed successful ExecCells whose
+	// calls belong to Rust's explored/ran summary counters. Other tool cells
+	// still contribute to the generic call count and latest label.
+	ToolCallSummaryClass ToolCallSummaryClass
 	// ToolActivity marks a history entry that renders one tool invocation even
 	// when the producing cell reports no activity ids (restored MCP, dynamic,
 	// patch, image and agent cells). Rust #60555 summarizes those cells too:
