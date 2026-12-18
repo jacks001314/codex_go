@@ -88,7 +88,7 @@ func TestSlashCommandCapabilityTablesMatchRust(t *testing.T) {
 			t.Fatalf("%s should be available during task", command)
 		}
 	}
-	for _, command := range []codextui.Command{codextui.CommandPlan, codextui.CommandPets, codextui.CommandReview, codextui.CommandClear} {
+	for _, command := range []codextui.Command{codextui.CommandPlan, codextui.CommandReview, codextui.CommandClear, codextui.CommandFork} {
 		if CommandAvailableDuringTask(command) {
 			t.Fatalf("%s should be blocked during task", command)
 		}
@@ -145,10 +145,19 @@ func TestSlashCommandGuardsMatchRust(t *testing.T) {
 	if !runningRaw.Allowed {
 		t.Fatalf("raw should be allowed during task: %#v", runningRaw)
 	}
+	runningResume := GuardSlashCommandDispatch(SlashCommandGuardContext{
+		Command:          codextui.CommandResume,
+		CommandName:      "resume",
+		TaskRunning:      true,
+		AgentTurnRunning: true,
+	})
+	if !runningResume.Allowed {
+		t.Fatalf("running resume = %#v, want allowed while a turn runs", runningResume)
+	}
 	pendingResume := GuardSlashCommandDispatch(SlashCommandGuardContext{
-		Command:            codextui.CommandResume,
-		CommandName:        "resume",
-		ResumePendingStart: true,
+		Command:           codextui.CommandResume,
+		CommandName:       "resume",
+		PendingSubmission: true,
 	})
 	if pendingResume.Allowed || !pendingResume.RequestRedraw {
 		t.Fatalf("pending resume = %#v", pendingResume)

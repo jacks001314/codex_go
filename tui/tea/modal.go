@@ -449,6 +449,48 @@ func (m *Model) openModal(message ModalRequestMsg) {
 	m.notice = ""
 }
 
+// settingsCommandHoldsQueue mirrors the Rust settings_picker predicate in
+// input_flow.rs. The command carries this distinction because /tui and some
+// memory prompts share a generic modal kind.
+func settingsCommandHoldsQueue(command codextui.Command) bool {
+	switch command {
+	case codextui.CommandKeymap,
+		codextui.CommandTheme,
+		codextui.CommandConfig,
+		codextui.CommandTUI,
+		codextui.CommandExperimental,
+		codextui.CommandMemories,
+		codextui.CommandPets:
+		return true
+	default:
+		return false
+	}
+}
+
+// modalIsQueuePicker also covers session and checkout pickers, which do not
+// start from a settings command.
+func modalIsQueuePicker(modal *modalState) bool {
+	if modal == nil {
+		return false
+	}
+	switch modal.kind {
+	case ModalKindPicker,
+		ModalKindConfig,
+		ModalKindTheme,
+		ModalKindMemories,
+		ModalKindPets,
+		ModalKindExperimental:
+		return true
+	}
+	return modal.keymapPanel != nil || modal.configPanel != nil || modal.sessionCheckout != nil || modal.sessionPicker != nil
+}
+
+func (m *Model) holdQueueForPicker() {
+	if m != nil && m.isUserTurnPendingOrRunning() {
+		m.pickerQueueHold = true
+	}
+}
+
 func (m *Model) replaceModal(next *modalState) {
 	if m == nil {
 		return
@@ -458,6 +500,9 @@ func (m *Model) replaceModal(next *modalState) {
 		m.modalParents = append(m.modalParents, m.modal)
 	}
 	m.modal = next
+	if modalIsQueuePicker(next) {
+		m.holdQueueForPicker()
+	}
 }
 
 func modalKindUsesParentBackdrop(kind ModalKind) bool {

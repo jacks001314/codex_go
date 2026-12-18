@@ -129,6 +129,8 @@ type SlashCommandGuardContext struct {
 	TaskRunning            bool
 	ResumePendingStart     bool
 	AgentTurnRunning       bool
+	SessionRequestPending  bool
+	PendingSubmission      bool
 }
 
 type SlashCommandGuardDecision struct {
@@ -178,6 +180,15 @@ func GuardSlashCommandDispatch(context SlashCommandGuardContext) SlashCommandGua
 	// Rust #58767: /fork and /review validate the thread state before the draft
 	// is consumed; only pending or running foreground work rejects them.
 	if CommandRequiresDispatchValidation(context.Command) {
+		if context.Command == codextui.CommandNew || context.Command == codextui.CommandResume {
+			if context.SessionRequestPending || context.PendingSubmission || context.ReviewMode {
+				return SlashCommandGuardDecision{
+					ErrorMessage:  "'/" + commandName + "' is disabled while a task is in progress.",
+					RequestRedraw: true,
+				}
+			}
+			return SlashCommandGuardDecision{Allowed: true}
+		}
 		if context.ResumePendingStart || context.AgentTurnRunning {
 			return SlashCommandGuardDecision{
 				ErrorMessage:  "'/" + commandName + "' is disabled while a task is in progress.",
@@ -197,8 +208,10 @@ func GuardSlashCommandDispatch(context SlashCommandGuardContext) SlashCommandGua
 }
 
 func SlashCommandBlockedByActiveTask(context SlashCommandGuardContext) bool {
-	return (!CommandAvailableDuringTask(context.Command) && context.TaskRunning) ||
-		(context.Command == codextui.CommandResume && (context.ResumePendingStart || context.AgentTurnRunning))
+	if context.Command == codextui.CommandNew || context.Command == codextui.CommandResume {
+		return context.SessionRequestPending || context.PendingSubmission || context.ReviewMode
+	}
+	return !CommandAvailableDuringTask(context.Command) && context.TaskRunning
 }
 
 func DispatchPreparedSlashArgs(context PreparedSlashArgsContext) PreparedSlashArgsDecision {

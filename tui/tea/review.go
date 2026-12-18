@@ -18,20 +18,44 @@ func (m *Model) reviewBlockedDuringForegroundWork() bool {
 }
 
 // slashDispatchValidationBlocked mirrors Rust's dispatch-validation gate for
-// /fork and /review (codex-rs/tui/src/chatwidget/slash_dispatch.rs:139-145):
-// pending or running user work rejects the command before the draft is
-// consumed. /review also yields to queued follow-up messages.
+// commands whose busy state is more specific than available_during_task. /fork
+// rejects pending or running work, while /review also yields to queued input.
+// /new and /resume may leave a started turn, but wait until a submission that
+// has not received turn.started has settled.
 func (m *Model) slashDispatchValidationBlocked(command codextui.Command) bool {
 	if m == nil {
 		return false
 	}
-	if command == codextui.CommandReview {
+	switch command {
+	case codextui.CommandReview:
 		return m.reviewBlockedDuringForegroundWork()
+	case codextui.CommandNew, codextui.CommandResume:
+		// A started ordinary turn can navigate away. Pending start is the
+		// unsent submission interval, and review keeps its own session rules.
+		return m.userTurnPendingStart || m.reviewState.IsReviewMode
+	case codextui.CommandFork:
+		return m.isUserTurnPendingOrRunning()
+	default:
+		return false
 	}
-	return m.isUserTurnPendingOrRunning()
 }
 
 // showSlashCommandBusyError reports a command rejected by the active-task gate.
+// slashCommandBlockedBeforeDraftConsumption combines the state-specific
+// dispatch validation with the active-turn restriction on the bare /resume
+// picker. The full-screen picker stops polling for approvals, while an inline
+// /resume <id-or-name> can still leave a started turn.
+func (m *Model) slashCommandBlockedBeforeDraftConsumption(invocation *codextui.CommandInvocation) bool {
+	if m == nil || invocation == nil {
+		return false
+	}
+	if invocation.Command.RequiresDispatchValidation() && m.slashDispatchValidationBlocked(invocation.Command) {
+		return true
+	}
+	return invocation.Command == codextui.CommandResume &&
+		strings.TrimSpace(invocation.Args) == "" && m.isAgentTurnRunning()
+}
+
 func (m *Model) showSlashCommandBusyError(name string) {
 	if m == nil || m.State == nil {
 		return

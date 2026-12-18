@@ -19,6 +19,10 @@ func (m *Model) applyResumeCommand(args string) bubbletea.Cmd {
 	}
 	query := strings.TrimSpace(args)
 	if query == "" {
+		if m.isAgentTurnRunning() {
+			m.addErrorHistoryMessage("'/resume' is disabled while a task is in progress.")
+			return nil
+		}
 		return m.openSessionPicker(codextui.SessionPickerResume)
 	}
 	if _, ok, ambiguous := m.findSessionByIDOrName(query); ok || ambiguous {
@@ -755,6 +759,12 @@ func (m *Model) applySessionSelection(selection codextui.SessionSelection) (*Pic
 				return nil, resolveNotice, true
 			}
 			if needsPrompt {
+				if m.isAgentTurnRunning() && threadID != currentThreadID {
+					// A later retry runs against the source turn's fresh CWD prompt.
+					m.modal = nil
+					m.queueDeferredResume(threadID)
+					return nil, "", false
+				}
 				m.openResumeCWDPromptForSelection(resolved)
 				return nil, "", false
 			}
@@ -864,6 +874,10 @@ func (m *Model) applyResumeResponse(threadID string, response SessionResumeRespo
 		m.applyResumeResponseWithCWD(threadID, response, sessionCWD)
 	default:
 		if sessionCWD != "" && currentCWD != "" && !sameResumeCWD(currentCWD, sessionCWD) {
+			if m.isAgentTurnRunning() {
+				m.queueDeferredResume(threadID)
+				return
+			}
 			m.openResumeCWDPrompt(threadID, response, currentCWD, sessionCWD)
 			return
 		}

@@ -593,7 +593,7 @@ func (m *Model) dispatchSelectedSlashCommand() (bubbletea.Cmd, bool) {
 	// Rust #58767: the composer keeps the draft for commands that validate the
 	// thread state first, so a busy rejection leaves /fork's text and
 	// attachments intact.
-	if parsed && invocation.Command.RequiresDispatchValidation() && m.slashDispatchValidationBlocked(invocation.Command) {
+	if parsed && m.slashCommandBlockedBeforeDraftConsumption(invocation) {
 		m.slashPopup = slashCommandPopup{}
 		m.showSlashCommandBusyError(invocation.Name)
 		return nil, true

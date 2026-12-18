@@ -104,6 +104,9 @@ func (m *Model) showSessionCheckoutPicker(mode string, name string) bubbletea.Cm
 		return nil
 	}
 	if !m.managedWorktreeAvailable() {
+		if mode == managedWorktreeModeNew && m.isUserTurnPendingOrRunning() && m.rejectPendingPermissionRootSwitch("") {
+			return nil
+		}
 		return m.startSessionCheckout(mode, name)
 	}
 	title := "Where should the new conversation run?"
@@ -125,9 +128,11 @@ func (m *Model) showSessionCheckoutPicker(mode string, name string) bubbletea.Cm
 				Description: "Keep using the current working directory",
 			},
 			{
-				ID:          sessionCheckoutCreateChoice,
-				Label:       "Create new Git worktree",
-				Description: "Create a separate checkout of this repository in another directory",
+				ID:             sessionCheckoutCreateChoice,
+				Label:          "Create new Git worktree",
+				Description:    "Create a separate checkout of this repository in another directory",
+				Disabled:       m.isUserTurnPendingOrRunning(),
+				DisabledReason: sessionCheckoutCreateDisabledReason(m.isUserTurnPendingOrRunning()),
 			},
 		},
 	})
@@ -818,4 +823,11 @@ func worktreeBrowserFooterHint(view worktreeBrowserView) string {
 	default:
 		return "enter to select \u00b7 esc to go back"
 	}
+}
+
+func sessionCheckoutCreateDisabledReason(disabled bool) string {
+	if disabled {
+		return "Reopen this menu after the turn ends"
+	}
+	return ""
 }

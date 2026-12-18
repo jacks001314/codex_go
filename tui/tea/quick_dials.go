@@ -489,7 +489,7 @@ func (m *Model) recallQuickDial(slot byte) bubbletea.Cmd {
 	}
 	input := preset.Input
 	if invocation, ok := codextui.ParseCommand(input); ok && slashInvocationDispatchable(invocation) {
-		if invocation.Command.RequiresDispatchValidation() && m.slashDispatchValidationBlocked(invocation.Command) {
+		if m.slashCommandBlockedBeforeDraftConsumption(invocation) {
 			m.showSlashCommandBusyError(invocation.Name)
 			return nil
 		}

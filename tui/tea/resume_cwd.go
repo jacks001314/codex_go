@@ -193,6 +193,10 @@ func (m *Model) finishResumeCWDPrompt(response ModalResponse) bubbletea.Cmd {
 	}
 	if pending.selection != nil {
 		selection := *pending.selection
+		if m.isAgentTurnRunning() {
+			m.queueDeferredResume(selection.Target.ThreadID)
+			return cmd
+		}
 		selection.ResumeCWD = cwd
 		decision, notice, complete := m.applySessionSelection(selection)
 		if strings.TrimSpace(notice) != "" {

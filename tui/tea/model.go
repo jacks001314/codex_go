@@ -3101,6 +3101,11 @@ type Model struct {
 	// queueAutoSendSuppressed holds queued prompts while a permission selection
 	// is outstanding (Rust input_queue.suppress_queue_autosend).
 	queueAutoSendSuppressed bool
+	// pickerQueueHold mirrors Rust input_queue.wait_for_picker. A settings or
+	// session picker opened while a turn is active must not let queued input
+	// replace it when the turn ends. The hold is released after the picker or
+	// its eventual handoff closes.
+	pickerQueueHold bool
 	// pendingFeatureEnableLabel names the feature whose opt-in write is in
 	// flight, so its notice uses the same label Rust reports (#43113).
 	pendingFeatureEnableLabel     string
@@ -4826,6 +4831,9 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 			cmd = bubbletea.Batch(cmd, daybreakCmd)
 		}
 	}
+	if pickerQueueCmd := next.maybeReleasePickerQueue(); pickerQueueCmd != nil {
+		cmd = bubbletea.Batch(cmd, pickerQueueCmd)
+	}
 	if queueCmd := next.consumeResumedQueue(); queueCmd != nil {
 		cmd = bubbletea.Batch(cmd, queueCmd)
 	}
@@ -5999,7 +6007,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			}
 		}
 		if m.modal != nil {
-			return m, m.updateModal(msg)
+			cmd := m.updateModal(msg)
+			if m.modal == nil {
+				cmd = bubbletea.Batch(cmd, m.maybeReleasePickerQueue())
+			}
+			return m, cmd
 		}
 		if m.sidebarDocumentVisible() && m.sidebarChooserFocused {
 			if handled, cmd := m.updateSidebarDocumentKey(msg); handled {
@@ -8374,6 +8386,13 @@ func (m *Model) submitComposerWithSource(source SubmitSource) bubbletea.Cmd {
 		m.refreshTranscript()
 		return nil
 	}
+	if invocation, ok := codextui.ParseCommand(input); ok && slashInvocationDispatchable(invocation) &&
+		m.slashCommandBlockedBeforeDraftConsumption(invocation) {
+		m.slashPopup = slashCommandPopup{}
+		m.skillPopup = skillPopupState{}
+		m.showSlashCommandBusyError(invocation.Name)
+		return nil
+	}
 	m.resetComposer()
 	m.composerElements = nil
 	m.resetVimEditHistory()
@@ -8445,7 +8464,7 @@ func (m *Model) submitRunningSlashCommand() (bubbletea.Cmd, bool) {
 	// Rust #58767: /fork and /review validate the thread state before the
 	// composer draft is consumed, so a rejection keeps the draft and its
 	// attachments.
-	if invocation.Command.RequiresDispatchValidation() && m.slashDispatchValidationBlocked(invocation.Command) {
+	if m.slashCommandBlockedBeforeDraftConsumption(invocation) {
 		m.slashPopup = slashCommandPopup{}
 		m.skillPopup = skillPopupState{}
 		m.showSlashCommandBusyError(invocation.Name)
@@ -8716,6 +8735,25 @@ func (m *Model) applyUserShellCommandResult(msg UserShellCommandResultMsg) bubbl
 	m.notice = ""
 	m.refreshTranscript()
 	return m.submitNextQueued()
+}
+
+// queueDeferredResume keeps an interactive resume on the source thread until
+// its active turn ends. The explicit id prevents a later target rename from
+// changing the retry. The source draft and approvals are left untouched.
+func (m *Model) queueDeferredResume(threadID string) {
+	threadID = strings.TrimSpace(threadID)
+	if m == nil || threadID == "" || m.readOnlyThread {
+		return
+	}
+	request := SubmitRequest{
+		Prompt:     "/resume " + threadID,
+		ClientID:   uuid.NewString(),
+		Source:     SubmitSourcePrompt,
+		DuringTurn: true,
+	}
+	m.queued = append(m.queued, m.newQueuedSubmission(request, true))
+	m.notice = "Resuming session after the turn ends."
+	m.refreshTranscript()
 }
 
 func (m *Model) queueComposer(parseCommand bool) bubbletea.Cmd {
@@ -9147,6 +9185,17 @@ func queuedSubmissionNeedsReview(submission queuedSubmission) bool {
 	return submission.ProtectDraftOnRecall
 }
 
+// maybeReleasePickerQueue releases a picker queue hold only after the last
+// covering modal is gone and no delayed session handoff owns the next view.
+func (m *Model) maybeReleasePickerQueue() bubbletea.Cmd {
+	if m == nil || !m.pickerQueueHold || m.modal != nil || len(m.modalParents) > 0 ||
+		m.pendingBackendSwitch != nil {
+		return nil
+	}
+	m.pickerQueueHold = false
+	return m.submitNextQueued()
+}
+
 func (m *Model) submitNextQueued() bubbletea.Cmd {
 	if m == nil || !m.isIdle() {
 		return nil
@@ -9169,7 +9218,7 @@ func (m *Model) submitNextQueued() bubbletea.Cmd {
 	}
 	// Rust #55682: a permissions selection holds queued prompts until the
 	// settings settle; the turn-completion path must not bypass that hold.
-	if m.queueAutoSendSuppressed {
+	if m.queueAutoSendSuppressed || m.pickerQueueHold {
 		return nil
 	}
 	if len(m.rejectedSteers) > 0 {
@@ -9412,6 +9461,14 @@ func (m *Model) applyMCPStartupWarnings(name string, status chatwidget.McpStartu
 
 func (m *Model) isTaskRunning() bool {
 	return m != nil && ((m.State != nil && strings.EqualFold(strings.TrimSpace(m.State.Status), "running")) || m.mcpStartupActive)
+}
+
+// isAgentTurnRunning reports a turn whose start receipt has arrived. A queued
+// submission and MCP startup are task activity but cannot own a running turn.
+func (m *Model) isAgentTurnRunning() bool {
+	return m != nil && m.State != nil &&
+		strings.EqualFold(strings.TrimSpace(m.State.Status), "running") &&
+		!m.userTurnPendingStart
 }
 
 // embeddedRunner reports whether turns run in-process, where a failure also
@@ -13527,6 +13584,9 @@ func (m *Model) applyCommand(invocation *codextui.CommandInvocation) bubbletea.C
 	if invocation.Command != codextui.CommandUnknown &&
 		!(invocation.Command == codextui.CommandCd && strings.TrimSpace(invocation.Args) == "") {
 		m.commandUsage.record(string(invocation.Command))
+	}
+	if settingsCommandHoldsQueue(invocation.Command) {
+		m.holdQueueForPicker()
 	}
 	switch invocation.Command {
 	case codextui.CommandExit:

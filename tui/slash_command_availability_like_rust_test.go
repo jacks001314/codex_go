@@ -4,15 +4,14 @@ import "testing"
 
 // The false arm of Rust SlashCommand::available_during_task
 // (codex-rs/tui/src/slash_command.rs:249-313), expressed in Go commands.
-// Upstream also blocks /config (:312), which now has a Go carrier.
+// #68939 permits session switches and settings menus during a turn; their
+// narrower pending-submission and /resume-picker checks live in dispatch.
 var rustCommandsBlockedDuringTask = []Command{
-	CommandNew, CommandDelete, CommandFork, CommandWorktree, CommandInit,
-	CommandCompact, CommandRecap, CommandExport, CommandKeymap, CommandVim,
-	CommandTUI,
-	CommandElevateSandbox, CommandExperimental, CommandMemories, CommandImport,
+	CommandDelete, CommandFork, CommandWorktree, CommandInit,
+	CommandCompact, CommandRecap, CommandExport,
+	CommandElevateSandbox, CommandImport,
 	CommandReview, CommandPlan, CommandCd, CommandClear, CommandLogout,
-	CommandMemoryDrop, CommandMemoryUpdate, CommandTheme, CommandPets,
-	CommandConfig,
+	CommandMemoryDrop, CommandMemoryUpdate,
 }
 
 // Rust SlashCommand::available_in_side_conversation: Copy, Agents, Export, Raw,

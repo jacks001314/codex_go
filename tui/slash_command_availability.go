@@ -13,24 +13,16 @@ package tui
 // during a task. /archive is deliberately absent, so it stays available while a
 // turn runs (Rust #50764).
 //
-// Upstream also blocks /config (:312); the Go settings panel is read-only for
-// some rows but still owns the command surface.
 func (c Command) AvailableDuringTask() bool {
 	switch c {
-	case CommandNew,
-		CommandDelete,
+	case CommandDelete,
 		CommandFork,
 		CommandWorktree,
 		CommandInit,
 		CommandCompact,
 		CommandRecap,
 		CommandExport,
-		CommandKeymap,
-		CommandVim,
-		CommandTUI,
 		CommandElevateSandbox,
-		CommandExperimental,
-		CommandMemories,
 		CommandImport,
 		CommandReview,
 		CommandPlan,
@@ -38,10 +30,7 @@ func (c Command) AvailableDuringTask() bool {
 		CommandClear,
 		CommandLogout,
 		CommandMemoryDrop,
-		CommandMemoryUpdate,
-		CommandTheme,
-		CommandPets,
-		CommandConfig:
+		CommandMemoryUpdate:
 		return false
 	default:
 		return true
@@ -67,12 +56,13 @@ func (c Command) AvailableWhenDisconnected() bool {
 
 // RequiresDispatchValidation reports whether dispatch must prove the thread
 // state allows this command before the composer consumes its draft; mirrors
-// SlashCommand::requires_dispatch_validation (Rust #58767). /fork and /review
-// can be rejected for pending foreground work, and a rejection must keep the
-// draft and its image attachments.
+// SlashCommand::requires_dispatch_validation (Rust #58767, #68939). /fork and
+// /review can be rejected for pending foreground work. /new and /resume are
+// allowed during a started turn, but reject input that still owns an
+// undelivered submission. Rejections keep the draft and its image attachments.
 func (c Command) RequiresDispatchValidation() bool {
 	switch c {
-	case CommandFork, CommandReview:
+	case CommandFork, CommandReview, CommandNew, CommandResume:
 		return true
 	default:
 		return false

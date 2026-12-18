@@ -27,8 +27,8 @@ func TestSlashArchiveAvailableDuringTaskLikeRust(t *testing.T) {
 	if !item.AvailableDuringTask() {
 		t.Fatal("SlashCommandItem.AvailableDuringTask(archive) = false, want true")
 	}
-	// Control: the neighbouring session commands stay disabled during a task.
-	for _, command := range []codextui.Command{codextui.CommandNew, codextui.CommandDelete, codextui.CommandFork} {
+	// Control: archive-only sibling commands stay disabled during a task.
+	for _, command := range []codextui.Command{codextui.CommandDelete, codextui.CommandFork} {
 		if commandAvailableDuringTask(command) {
 			t.Fatalf("commandAvailableDuringTask(%s) = true, want false", command)
 		}

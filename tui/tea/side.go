@@ -1606,32 +1606,7 @@ func sideSlashCommandAllowed(command codextui.Command) bool {
 }
 
 func commandAvailableDuringTask(command codextui.Command) bool {
-	switch command {
-	case codextui.CommandNew,
-		// Rust #50764: /archive stays available during a running turn so the
-		// user can archive the current session without waiting for the turn.
-		codextui.CommandDelete,
-		codextui.CommandFork,
-		codextui.CommandInit,
-		codextui.CommandCompact,
-		codextui.CommandKeymap,
-		codextui.CommandVim,
-		codextui.CommandElevateSandbox,
-		codextui.CommandExperimental,
-		codextui.CommandMemories,
-		codextui.CommandImport,
-		codextui.CommandReview,
-		codextui.CommandPlan,
-		codextui.CommandClear,
-		codextui.CommandLogout,
-		codextui.CommandMemoryDrop,
-		codextui.CommandMemoryUpdate,
-		codextui.CommandTheme,
-		codextui.CommandPets:
-		return false
-	default:
-		return true
-	}
+	return command.AvailableDuringTask()
 }
 
 func sideSlashUnavailableMessage(commandName string) string {
