@@ -1,6 +1,7 @@
 package tea
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -111,5 +112,36 @@ func TestModelExportUnavailableWithoutCallback(t *testing.T) {
 	model.Update(key(keymsg.KeyEnter))
 	if !strings.Contains(model.notice, "Export failed:") {
 		t.Fatalf("notice = %q, want an export failure", model.notice)
+	}
+}
+
+// Rust #68976: an incomplete-history error happens before delivery, so an
+// existing file and the clipboard both remain untouched.
+func TestModelExportIncompleteHistoryLeavesOutputsUntouched(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "existing.md")
+	if err := os.WriteFile(existing, []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copied := ""
+	model := exportTestModel(t, "", func(text string) error {
+		copied = text
+		return nil
+	})
+	model.sessionCWD = dir
+	model.onExportTranscript = func(string) (string, error) {
+		return "", errors.New("some messages may be missing. Try /export again.")
+	}
+	typeText(t, model, "/export existing.md")
+	model.Update(key(keymsg.KeyEnter))
+	data, err := os.ReadFile(existing)
+	if err != nil || string(data) != "keep me" {
+		t.Fatalf("existing export changed: %q err=%v", string(data), err)
+	}
+	if copied != "" {
+		t.Fatalf("clipboard changed on incomplete export: %q", copied)
+	}
+	if !strings.Contains(model.notice, "some messages may be missing") {
+		t.Fatalf("notice = %q", model.notice)
 	}
 }

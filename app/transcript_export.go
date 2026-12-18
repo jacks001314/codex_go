@@ -7,13 +7,22 @@ import (
 
 	"codex_go/appserver"
 	"codex_go/appserverdaemon"
+	"codex_go/session"
 	codextea "codex_go/tui/tea"
 )
 
 const (
 	transcriptExportNoConversation = "No active conversation to export."
 	transcriptExportNoContent      = "No conversation content to export."
+	transcriptExportIncomplete     = "some messages may be missing. Try /export again."
 )
+
+// IncompleteTranscriptExportError means paginated history contained a gap and a
+// legacy full read could not prove every turn complete. Export must not replace
+// or copy a partial transcript in this case (Rust #68976).
+type IncompleteTranscriptExportError struct{}
+
+func (IncompleteTranscriptExportError) Error() string { return transcriptExportIncomplete }
 
 // interactiveRemoteTranscriptExportHandler renders the active conversation as
 // Markdown for /export against the app server (Rust transcript_export.rs).
@@ -28,29 +37,166 @@ func interactiveRemoteTranscriptExportHandler(ctx context.Context, endpoint *app
 			return "", err
 		}
 		defer client.close()
-		thread, err := remoteTUIReadThread(ctx, client, threadID, true)
-		if err != nil {
-			return "", err
+		return loadExportTranscriptRemote(ctx, client, threadID, showRawReasoning)
+	}
+}
+
+// loadExportTranscriptRemote mirrors Rust AppServerSession's Export hydration.
+// Paginated history is read as complete turn pages and must finish without a
+// gap. A legacy full read is only a compatibility fallback for servers that do
+// not support pagination, or a complete snapshot after a partial paginated
+// read. The metadata-only read is never exported as conversation content.
+func loadExportTranscriptRemote(ctx context.Context, client *remoteAppServerTUIClient, threadID string, showRawReasoning bool) (string, error) {
+	metadata, err := remoteTUIReadThread(ctx, client, threadID, false)
+	if err != nil {
+		return "", err
+	}
+	if metadata.HistoryMode == appserver.ThreadHistoryPaginated {
+		markdown, pageErr := exportPaginatedHistoryRemote(ctx, client, metadata.ID, showRawReasoning)
+		if pageErr == nil {
+			return markdown, nil
 		}
-		markdown := transcriptExportMarkdown(thread.Turns, showRawReasoning)
+		if !isHistoryPaginationUnsupported(pageErr) {
+			return "", pageErr
+		}
+		legacy, legacyErr := remoteTUIReadThread(ctx, client, threadID, true)
+		if legacyErr != nil || len(legacy.Turns) == 0 || !turnsHaveFullItems(legacy.Turns) {
+			return "", IncompleteTranscriptExportError{}
+		}
+		markdown = transcriptExportMarkdown(legacy.Turns, showRawReasoning)
 		if markdown == "" {
 			return "", errors.New(transcriptExportNoContent)
 		}
 		return markdown, nil
 	}
+	thread, err := remoteTUIReadThread(ctx, client, threadID, true)
+	if err != nil {
+		return "", err
+	}
+	markdown := transcriptExportMarkdown(thread.Turns, showRawReasoning)
+	if markdown == "" {
+		return "", errors.New(transcriptExportNoContent)
+	}
+	return markdown, nil
 }
 
-// interactiveTranscriptExportHandler renders the embedded session's transcript
-// through the in-process app-server router.
+func exportPaginatedHistoryRemote(ctx context.Context, client *remoteAppServerTUIClient, threadID string, showRawReasoning bool) (string, error) {
+	seenTurns := map[string]bool{}
+	seenCursors := map[string]bool{}
+	var turns []appserver.Turn
+	var cursor *string
+	finished := false
+	for pageCount := 0; pageCount < 10000; pageCount++ {
+		var page appserver.TurnsPage
+		params := appserver.ThreadTurnsListParams{
+			ThreadID: threadID, Cursor: cursor,
+			SortDirection: appserver.SortDesc, ItemsView: appserver.TurnItemsFull,
+		}
+		if err := remoteSessionRequest(ctx, client, appserver.MethodThreadTurnsList, params, &page); err != nil {
+			return "", err
+		}
+		for _, turn := range page.Data {
+			id := strings.TrimSpace(turn.ID)
+			if id == "" || turn.ItemsView != appserver.TurnItemsFull {
+				return "", IncompleteTranscriptExportError{}
+			}
+			if seenTurns[id] {
+				continue
+			}
+			seenTurns[id] = true
+			turns = append(turns, turn)
+		}
+		if page.NextCursor == nil || strings.TrimSpace(*page.NextCursor) == "" {
+			finished = true
+			break
+		}
+		next := strings.TrimSpace(*page.NextCursor)
+		if seenCursors[next] {
+			return "", IncompleteTranscriptExportError{}
+		}
+		seenCursors[next] = true
+		cursor = &next
+	}
+	if !finished {
+		return "", IncompleteTranscriptExportError{}
+	}
+	for left, right := 0, len(turns)-1; left < right; left, right = left+1, right-1 {
+		turns[left], turns[right] = turns[right], turns[left]
+	}
+	markdown := transcriptExportMarkdown(turns, showRawReasoning)
+	if markdown == "" {
+		return "", errors.New(transcriptExportNoContent)
+	}
+	return markdown, nil
+}
+
+func turnsHaveFullItems(turns []appserver.Turn) bool {
+	for _, turn := range turns {
+		if turn.ItemsView != appserver.TurnItemsFull {
+			return false
+		}
+	}
+	return true
+}
+
+func isHistoryPaginationUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	var rpc *remoteRPCError
+	if !errors.As(err, &rpc) {
+		return false
+	}
+	if rpc.Code == appserver.JSONRPCMethodNotFoundErrorCode {
+		return true
+	}
+	if rpc.Code != appserver.JSONRPCInvalidRequestErrorCode && rpc.Code != appserver.JSONRPCInvalidParamsErrorCode {
+		return false
+	}
+	message := strings.ToLower(rpc.Message)
+	for _, field := range []string{
+		"historymode", "history mode", "excludeturns", "exclude turns",
+		"thread/turns/list", "thread/items/list",
+	} {
+		if strings.Contains(message, field) {
+			return true
+		}
+	}
+	if !strings.Contains(message, "paginated") {
+		return false
+	}
+	for _, variant := range []string{"unknown variant", "unsupported variant", "invalid enum"} {
+		if strings.Contains(message, variant) {
+			return true
+		}
+	}
+	return false
+}
+
 func interactiveTranscriptExportHandler(showRawReasoning bool) codextea.TranscriptExportFunc {
 	return func(threadID string) (string, error) {
 		threadID = strings.TrimSpace(threadID)
 		if threadID == "" {
 			return "", errors.New(transcriptExportNoConversation)
 		}
-		thread, err := localThreadReadTurns(newSessionStore(), threadID)
+		store := newSessionStore()
+		record, err := store.Read(session.ThreadID(threadID), true, false)
 		if err != nil {
 			return "", err
+		}
+		if record == nil {
+			return "", errors.New("thread/read returned no thread")
+		}
+		paginated := strings.EqualFold(strings.TrimSpace(record.Metadata.HistoryMode), string(appserver.ThreadHistoryPaginated))
+		thread, err := localThreadReadTurns(store, threadID)
+		if err != nil {
+			if paginated && strings.Contains(strings.ToLower(err.Error()), "repeated cursor") {
+				return "", IncompleteTranscriptExportError{}
+			}
+			return "", err
+		}
+		if paginated && len(thread.Turns) > 0 && !turnsHaveFullItems(thread.Turns) {
+			return "", IncompleteTranscriptExportError{}
 		}
 		markdown := transcriptExportMarkdown(thread.Turns, showRawReasoning)
 		if markdown == "" {

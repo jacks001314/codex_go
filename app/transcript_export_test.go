@@ -108,25 +108,30 @@ func TestInteractiveRemoteTranscriptExportHandlerReadsThread(t *testing.T) {
 					remoteTUITestSendErr(serverErrs, err)
 					return
 				}
-				if params.ThreadID != "thread-source" || !params.IncludeTurns {
+				if params.ThreadID != "thread-source" {
 					remoteTUITestSendErr(serverErrs, errThreadReadParams(params))
 					return
 				}
+				thread := map[string]any{"id": "thread-source", "cwd": "/repo"}
+				if params.IncludeTurns {
+					thread["turns"] = []any{map[string]any{
+						"id": "turn-1", "status": "completed",
+						"itemsView": appserver.TurnItemsFull,
+						"items": []any{
+							map[string]any{"id": "u1", "type": "userMessage", "text": "hello"},
+							map[string]any{"id": "a1", "type": "agentMessage", "text": "hi"},
+						},
+					}}
+				}
 				remoteTUITestWrite(ctx, conn, map[string]any{
-					"jsonrpc": "2.0",
-					"id":      req.ID,
-					"result": map[string]any{"thread": map[string]any{
-						"id":  "thread-source",
-						"cwd": "/repo",
-						"turns": []any{map[string]any{
-							"id": "turn-1", "status": "completed",
-							"items": []any{
-								map[string]any{"id": "u1", "type": "userMessage", "text": "hello"},
-								map[string]any{"id": "a1", "type": "agentMessage", "text": "hi"},
-							},
-						}},
-					}},
+					"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"thread": thread},
 				})
+			case string(appserver.MethodThreadTurnsList):
+				remoteTUITestSendErr(serverErrs, errUnexpectedMethod(req.Method))
+				return
+			case string(appserver.MethodThreadItemsList):
+				remoteTUITestSendErr(serverErrs, errUnexpectedMethod(req.Method))
+				return
 			default:
 				remoteTUITestSendErr(serverErrs, errUnexpectedMethod(req.Method))
 				return
@@ -209,5 +214,66 @@ func TestReasoningRawVisibilityGatesRawContent(t *testing.T) {
 	// raw-on text is exactly the chatwidget's raw variant (#46711).
 	if pagerRaw.Text != message.ReasoningRawText {
 		t.Fatalf("pager raw text = %q, live raw variant = %q", pagerRaw.Text, message.ReasoningRawText)
+	}
+}
+
+// Rust #68976: incomplete paginated history must not recover from a visible
+// excerpt or a summary read. A complete fallback is accepted, while a partial
+// fallback produces the retryable export error.
+func TestRemoteTranscriptExportRejectsIncompleteHistoryLikeRust(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	serverErrs := make(chan error, 1)
+	mode := "incomplete"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			remoteTUITestSendErr(serverErrs, err)
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		for {
+			req, err := remoteTUITestReadRequest(ctx, conn)
+			if err != nil {
+				return
+			}
+			switch req.Method {
+			case string(appserver.MethodInitialize):
+				remoteTUITestWrite(ctx, conn, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+			case string(appserver.MethodThreadRead):
+				var params appserver.ThreadReadParams
+				_ = json.Unmarshal(req.Params, &params)
+				itemsView := appserver.TurnItemsSummary
+				turns := []map[string]any{{"id": "turn-1", "status": "completed", "itemsView": itemsView, "items": []any{map[string]any{"id": "partial", "type": "agentMessage", "text": "partial"}}}}
+				if params.IncludeTurns && mode == "complete-fallback" {
+					turns = []map[string]any{{"id": "turn-1", "status": "completed", "itemsView": appserver.TurnItemsFull, "items": []any{map[string]any{"id": "a1", "type": "agentMessage", "text": "complete"}}}}
+				}
+				remoteTUITestWrite(ctx, conn, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"thread": map[string]any{
+					"id": "thread-source", "historyMode": appserver.ThreadHistoryPaginated, "turns": turns,
+				}}})
+			case string(appserver.MethodThreadTurnsList):
+				if mode == "complete-fallback" {
+					remoteTUITestWrite(ctx, conn, map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": appserver.JSONRPCMethodNotFoundErrorCode, "message": "method not found"}})
+					continue
+				}
+				remoteTUITestWrite(ctx, conn, map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{
+					"data":       []any{map[string]any{"id": "turn-1", "status": "completed", "itemsView": appserver.TurnItemsFull, "items": []any{}}},
+					"nextCursor": "repeated",
+				}})
+			default:
+				remoteTUITestSendErr(serverErrs, errUnexpectedMethod(req.Method))
+			}
+		}
+	}))
+	defer server.Close()
+	endpoint := appserverdaemon.NewWebSocketEndpoint("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	handler := interactiveRemoteTranscriptExportHandler(ctx, endpoint, false)
+	if _, err := handler("thread-source"); err == nil || !strings.Contains(err.Error(), "some messages may be missing") {
+		t.Fatalf("incomplete export error = %v", err)
+	}
+	mode = "complete-fallback"
+	markdown, err := handler("thread-source")
+	if err != nil || !strings.Contains(markdown, "complete") {
+		t.Fatalf("complete fallback = %q, err=%v", markdown, err)
 	}
 }
