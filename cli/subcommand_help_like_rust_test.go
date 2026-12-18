@@ -72,6 +72,17 @@ func TestSubcommandHelpPagesArePopulatedLikeRust(t *testing.T) {
 	}
 }
 
+func TestSessionHelpHidesUnsupportedWorktreeLikeRust(t *testing.T) {
+	for _, path := range []string{"resume", "archive", "unarchive", "delete"} {
+		for _, short := range []bool{false, true} {
+			page := SubcommandHelpText(&SubcommandHelpRequest{Path: path, Short: short})
+			if strings.Contains(page, "--worktree") {
+				t.Errorf("%s help (short=%t) documents unsupported --worktree", path, short)
+			}
+		}
+	}
+}
+
 // TestSubcommandHelpIgnoresNonHelpArgumentsLikeRust checks the tokens clap
 // binds as values instead of treating them as the help action.
 func TestSubcommandHelpIgnoresNonHelpArgumentsLikeRust(t *testing.T) {
