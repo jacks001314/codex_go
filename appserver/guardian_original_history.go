@@ -165,7 +165,16 @@ func GuardianStoreEvidenceReader(store *session.Store) agentboard.GuardianEviden
 		}
 		snapshot := &agentboard.GuardianEvidenceSnapshot{Start: start, End: read.End}
 		for _, item := range read.Items {
-			original, err := guardianOriginalPayload(item.Item)
+			selected, include, err := guardianReviewOriginal(item.Item)
+			if err != nil {
+				return nil, &agentboard.GuardianEvidenceRejection{Reason: err.Error()}
+			}
+			if !include {
+				// The cursor still advances past records evidence selection
+				// excluded (Rust #69017/#69232).
+				continue
+			}
+			original, err := guardianOriginalPayload(selected)
 			if err != nil {
 				return nil, &agentboard.GuardianEvidenceRejection{Reason: err.Error()}
 			}

@@ -112,8 +112,9 @@ func TestGuardianOriginalHistoryRequiresRootLikeRust(t *testing.T) {
 	}
 }
 
-// The intake adapter reports the cursor, the durable end, and the stored
-// original payloads of every record in the read.
+// The intake adapter reports the cursor, the durable end, and the selected
+// original payloads: only records that establish user intent become evidence
+// (Rust #69017, #69232).
 func TestGuardianStoreEvidenceReaderAdaptsTheThreadStoreLikeRust(t *testing.T) {
 	store, root := guardianOriginalHistoryFixture(t)
 	reader := GuardianStoreEvidenceReader(store)
@@ -127,14 +128,14 @@ func TestGuardianStoreEvidenceReaderAdaptsTheThreadStoreLikeRust(t *testing.T) {
 	if snapshot.Start != start || snapshot.End.EndOrdinalExclusive != 3 {
 		t.Fatalf("snapshot = start %#v end %#v", snapshot.Start, snapshot.End)
 	}
-	if len(snapshot.Sources) != 3 {
-		t.Fatalf("sources = %d, want 3", len(snapshot.Sources))
+	if len(snapshot.Sources) != 2 {
+		t.Fatalf("sources = %d, want the two user records", len(snapshot.Sources))
 	}
 	encoded, err := snapshot.EncodedSources()
 	if err != nil {
 		t.Fatalf("EncodedSources() error = %v", err)
 	}
-	if !strings.Contains(encoded[0], "first request") || !strings.Contains(encoded[2], "third request") {
+	if !strings.Contains(encoded[0], "first request") || !strings.Contains(encoded[1], "third request") {
 		t.Fatalf("encoded sources = %#v", encoded)
 	}
 
@@ -161,10 +162,14 @@ func guardianOriginalHistoryFixture(t *testing.T) (*session.Store, session.Threa
 	store := session.NewStore(t.TempDir())
 	now := time.Now().UTC()
 	root := session.ThreadID("guardian-root")
+	first := guardianOriginalItem("root-1", "user", "first request", now)
+	session.MergeItemHarnessMetadata(&first, map[string]any{"user_input_order": 1})
+	third := guardianOriginalItem("root-3", "user", "third request", now)
+	session.MergeItemHarnessMetadata(&third, map[string]any{"user_input_order": 2})
 	items := []session.Item{
-		guardianOriginalItem("root-1", "user", "first request", now),
+		first,
 		guardianOriginalItem("root-2", "assistant", "first answer", now),
-		guardianOriginalItem("root-3", "user", "third request", now),
+		third,
 	}
 	if err := store.Create(&session.Record{
 		ID: root, SessionID: string(root), CreatedAt: now, UpdatedAt: now, RecencyAt: now,

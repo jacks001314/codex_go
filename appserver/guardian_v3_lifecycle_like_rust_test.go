@@ -75,7 +75,9 @@ func TestGuardianV3HostFollowsThreadLifecycleLikeRust(t *testing.T) {
 	}
 
 	// A finished turn wakes the root, and the originals committed for it route.
-	if _, err := store.AppendItems(root, []session.Item{guardianOriginalItem("lifecycle-1", "user", "ship the change", time.Now().UTC())}); err != nil {
+	original := guardianOriginalItem("lifecycle-1", "user", "ship the change", time.Now().UTC())
+	session.MergeItemHarnessMetadata(&original, map[string]any{"user_input_order": 1})
+	if _, err := store.AppendItems(root, []session.Item{original}); err != nil {
 		t.Fatalf("append item: %v", err)
 	}
 	cancel := func() {}
