@@ -13335,6 +13335,13 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 	selectedCapabilitySkillMetadata = skillMetadata[hostCount : hostCount+selectedCount]
 	orchestratorMetadata = skillMetadata[hostCount+selectedCount : hostCount+selectedCount+orchestratorCount]
 	customMetadata = skillMetadata[hostCount+selectedCount+orchestratorCount:]
+	pathlessOriginator := ""
+	if params != nil {
+		pathlessOriginator = params.Originator
+	}
+	if pathlessHostSkillDiscoveryEnabled(cfg, r.modelInfoForRuntimeWithConfigAndOriginator(firstNonEmpty(turnParamModel(params), stringConfigValue(cfg, "model")), cfg, pathlessOriginator)) {
+		hostSkillMetadata = pathlessHostSkillMetadata(hostSkillEntries, append(append([]promptctx.InstructionsSkillMetadata(nil), selectedCapabilitySkillMetadata...), orchestratorMetadata...))
+	}
 	r.maybePromptAndInstallSkillMCPDependencies(ctx, threadID, turnID, cfg, params, skillEntries, skillMetadata)
 	modelID := firstNonEmpty(turnParamModel(params), stringConfigValue(cfg, "model"), defaultModelForAppTurn())
 	postToolInputItems := r.implicitSkillInvocationEventProvider(threadID, turnID, modelID, params, skillMetadata)
@@ -13372,6 +13379,7 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 			CloudSkillsComplete:      orchestratorComplete,
 			OmitDescriptions:         omitSkillDescriptions,
 			CompressSkillPaths:       compressSkillPaths,
+			PathlessHostSkills:       pathlessHostSkillDiscoveryEnabled(cfg, r.modelInfoForRuntimeWithConfigAndOriginator(compressModelID, cfg, compressOriginator)),
 			PrimaryEnvironment:       primaryEnvironment,
 			GrantedEnvironmentIDs:    grantedEnvironmentIDs,
 		},

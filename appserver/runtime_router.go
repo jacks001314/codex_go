@@ -20810,9 +20810,25 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.MCPService = mcpService
 	orchestratorSkillsEnabled := cfg == nil || cfg.OrchestratorSkillsEnabled()
 	options.OrchestratorSkillsEnabled = &orchestratorSkillsEnabled
+	hostSkillsRead, pathlessHostSkills := r.hostSkillReadFlags(cfg, turnModelInfo)
+	if !isolatedSession && hostSkillsRead {
+		hostSkillEntries, _, hostSkillErr := r.hostSkillEntriesForToolPlan(ctx, threadID, cfg, params)
+		if hostSkillErr != nil {
+			return nil, hostSkillErr
+		}
+		if hosted := r.hostSkillProviderForEntries(threadID, hostSkillEntries, cfg, params); hosted != nil {
+			if executorSkillProviders == nil {
+				executorSkillProviders = skillprovider.NewRegistry(skillprovider.Source{Kind: skillprovider.SourceHost, Label: "host", Provider: hosted})
+			} else {
+				executorSkillProviders.Add(skillprovider.Source{Kind: skillprovider.SourceHost, Label: "host", Provider: hosted})
+			}
+		}
+	}
 	options.SkillProviders = executorSkillProviders
 	options.CloudSkillProvider = r.services.CloudSkills
 	options.DiscoveryV2Skills = stepCapabilities != nil && stepCapabilities.executorCapabilityDiscoveryV2Enabled()
+	options.HostSkillsRead = hostSkillsRead
+	options.PathlessHostSkills = pathlessHostSkills
 	// Rust #59295: skills tools report outcome counters through the step's
 	// session telemetry, so a model switch keeps the current model metadata.
 	options.SkillMetrics = r.services.TurnMetrics

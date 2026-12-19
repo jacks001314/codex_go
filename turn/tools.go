@@ -132,6 +132,10 @@ type ToolRegistryOptions struct {
 	// DiscoveryV2Skills exposes skills.installations. It is set only when the
 	// step's executor capability inventory came from discovery V2 (Rust #55330).
 	DiscoveryV2Skills bool
+	// HostSkillsRead enables host authority in skills.list/read.
+	HostSkillsRead bool
+	// PathlessHostSkills hides native host paths from the model catalog.
+	PathlessHostSkills bool
 	// SkillMetrics receives the bounded skill tool outcome counters
 	// (Rust #59295 codex.skills.read.result / codex.skills.installations.result).
 	// Nil disables the counters.

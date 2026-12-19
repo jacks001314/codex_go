@@ -1086,6 +1086,8 @@ type ModelInfo struct {
 	// ShortSkillToolDescriptions selects concise skill tool descriptions
 	// independently of catalog layout and exposure (Rust #68032).
 	ShortSkillToolDescriptions *bool `json:"short_skill_tool_descriptions,omitempty"`
+	// PathlessHostSkills overrides the runtime flag for host skill prompts and reads.
+	PathlessHostSkills *bool `json:"pathless_host_skills,omitempty"`
 	// SupportsReasoningEffortUpdates mirrors Rust
 	// ModelInfo.supports_reasoning_effort_updates (serde default false): whether
 	// the model accepts reasoning-effort `configuration_update` items. Missing
@@ -1324,6 +1326,7 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		CompressSkillPaths                *bool                 `json:"compress_skill_paths"`
 		DeferSkillTools                   *bool                 `json:"defer_skill_tools"`
 		ShortSkillToolDescriptions        *bool                 `json:"short_skill_tool_descriptions"`
+		PathlessHostSkills                *bool                 `json:"pathless_host_skills"`
 		SupportsReasoningEffortUpdates    bool                  `json:"supports_reasoning_effort_updates"`
 		NodeReplAutoReviewRequired        bool                  `json:"node_repl_auto_review_required"`
 		NodeReplDisabled                  bool                  `json:"node_repl_disabled"`
@@ -1385,6 +1388,7 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 		CompressSkillPaths:             raw.CompressSkillPaths,
 		DeferSkillTools:                raw.DeferSkillTools,
 		ShortSkillToolDescriptions:     raw.ShortSkillToolDescriptions,
+		PathlessHostSkills:             raw.PathlessHostSkills,
 		SupportsReasoningEffortUpdates: raw.SupportsReasoningEffortUpdates,
 		NodeReplAutoReviewRequired:     raw.NodeReplAutoReviewRequired,
 		NodeReplDisabled:               raw.NodeReplDisabled,

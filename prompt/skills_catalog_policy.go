@@ -70,6 +70,9 @@ func (g skillGrantContext) grantFor(line skillRenderLine) string {
 // size. The selected layout also determines the comparison metadata.
 func renderBestSkillCatalogForScope(lines []skillRenderLine, budget SkillMetadataBudget, scope string, policy skillCatalogPolicy, grants skillGrantContext) skillCatalogSelection {
 	absolute := renderSkillCatalogLines(lines, budget, nil, policy, grants)
+	if policy.pathlessHostSkills {
+		return absolute
+	}
 
 	plan, ok := buildSkillAliasPlanForScope(lines, budget, scope)
 	if !ok {

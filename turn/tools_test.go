@@ -522,7 +522,7 @@ func TestSkillsToolsRejectUnsupportedAuthorityLikeRust(t *testing.T) {
 		Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"authority":{"kind":"host"}}`},
 	})
 	var callErr *tool.FunctionCallError
-	if !errors.As(err, &callErr) || !callErr.RespondsToModel() || !strings.Contains(callErr.ModelMessage(), "expected `orchestrator` or `executor`") {
+	if !errors.As(err, &callErr) || !callErr.RespondsToModel() || callErr.ModelMessage() != "skill authority is not available" {
 		t.Fatalf("error = %#v", err)
 	}
 }

@@ -96,6 +96,8 @@ type AvailableSkillsRenderOptions struct {
 	// CompressSkillPaths renders a host skill whose aliased locator is exactly
 	// rN/<canonical-name>/SKILL.md as name [rN] (Rust #65791).
 	CompressSkillPaths bool
+	// PathlessHostSkills renders host rows with public read handles instead of native paths.
+	PathlessHostSkills bool
 	// PrimaryEnvironment is the turn's primary environment id. Rust
 	// PreparedSkillCatalog::entries_for_render uses it to decide whether a
 	// repository-scoped host skill depends on the primary filesystem grant.
@@ -180,9 +182,10 @@ type SkillRenderReport struct {
 // skillCatalogPolicy is the description policy shared by rendering and budget
 // accounting (Rust #57500 SkillPrompt).
 type skillCatalogPolicy struct {
-	omitDescriptions  bool
-	compressHostPaths bool
-	compactPaths      bool
+	omitDescriptions   bool
+	compressHostPaths  bool
+	pathlessHostSkills bool
+	compactPaths       bool
 }
 
 func (p skillCatalogPolicy) description(description string) string {
@@ -209,6 +212,7 @@ type skillRenderLine struct {
 	authorityKind string
 	environmentID string
 	compactPath   bool
+	pathlessHost  bool
 }
 
 type skillAliasPlan struct {
@@ -343,7 +347,7 @@ func RenderAvailableSkillsWithOptions(skills []InstructionsSkillMetadata, option
 	if strings.TrimSpace(options.AliasScope) == "" {
 		resetSkillAliasScope("")
 	}
-	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions, compressHostPaths: options.CompressSkillPaths}
+	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions, compressHostPaths: options.CompressSkillPaths, pathlessHostSkills: options.PathlessHostSkills}
 	lines := orderedSkillRenderLinesWithPolicy(skills, policy)
 	if len(lines) == 0 {
 		return nil
@@ -405,7 +409,7 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 	if strings.TrimSpace(options.AliasScope) == "" {
 		resetSkillAliasScope("")
 	}
-	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions, compressHostPaths: options.CompressSkillPaths}
+	policy := skillCatalogPolicy{omitDescriptions: options.OmitDescriptions, compressHostPaths: options.CompressSkillPaths, pathlessHostSkills: options.PathlessHostSkills}
 	hostLines := orderedSkillRenderLinesWithPolicy(hostSkills, policy)
 	// Rust #49127 (ext/skills/src/render_dedup.rs): the executor alias plan is
 	// built from the full visible executor inventory before duplicates are
@@ -425,7 +429,7 @@ func RenderCombinedAvailableSkills(hostSkills []InstructionsSkillMetadata, execu
 	selected := absolute
 	// Rust #41011: evaluate aliased catalogs regardless of budget pressure and
 	// select them when they preserve inclusion/description while reducing size.
-	if plan, ok := buildSkillAliasPlanForScope(hostLines, budget, options.AliasScope); ok {
+	if plan, ok := buildSkillAliasPlanForScope(hostLines, budget, options.AliasScope); ok && !policy.pathlessHostSkills {
 		tableCost := skillAliasPlanCostForPolicy(hostLines, plan, budget, policy)
 		if tableCost < budget.Limit {
 			adjustedBudget := budget
@@ -609,6 +613,7 @@ func extensionSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, pol
 			description:   policy.description(truncateSkillDescription(skill.Description)),
 			path:          skillRenderLocator(skill),
 			locatorKind:   locatorKind,
+			pathlessHost:  policy.pathlessHostSkills && skill.AuthorityKind == "host",
 			id:            skillCatalogEntryID(skill),
 			mainPrompt:    firstNonEmptyString(skill.LocatorPath, skill.Path),
 			authorityKind: skill.AuthorityKind,
@@ -685,6 +690,7 @@ func orderedSkillRenderLinesWithPolicy(skills []InstructionsSkillMetadata, polic
 			mainPrompt:    firstNonEmptyString(skill.LocatorPath, skill.Path),
 			authorityKind: skill.AuthorityKind,
 			environmentID: skill.EnvironmentID,
+			pathlessHost:  policy.pathlessHostSkills && strings.EqualFold(strings.TrimSpace(skill.AuthorityKind), "host"),
 		})
 	}
 	sort.SliceStable(lines, func(i int, j int) bool {
@@ -1249,7 +1255,9 @@ func renderAvailableSkillsBudgetBody(skillRootLines []string, skillLines []strin
 func renderAvailableSkillsBudgetBodyWithPolicy(skillRootLines []string, skillLines []string, policy skillCatalogPolicy) string {
 	var lines []string
 	lines = append(lines, "## Skills")
-	if len(skillRootLines) == 0 {
+	if policy.pathlessHostSkills {
+		lines = append(lines, skillCatalogIntro("A skill is a set of instructions provided through a `SKILL.md` source. Below is the list of skills that can be used. Each host skill is identified by its name or a public read handle.", policy))
+	} else if len(skillRootLines) == 0 {
 		lines = append(lines, skillCatalogIntro(SkillsIntroWithAbsolutePaths, policy))
 	} else {
 		intro := SkillsIntroWithAliases
@@ -1257,8 +1265,10 @@ func renderAvailableSkillsBudgetBodyWithPolicy(skillRootLines []string, skillLin
 			intro = SkillsIntroWithCompactPaths
 		}
 		lines = append(lines, skillCatalogIntro(intro, policy))
-		lines = append(lines, "### Skill roots")
-		lines = append(lines, skillRootLines...)
+		if !policy.pathlessHostSkills {
+			lines = append(lines, "### Skill roots")
+			lines = append(lines, skillRootLines...)
+		}
 	}
 	lines = append(lines, "### Available skills")
 	lines = append(lines, skillLines...)
@@ -1306,7 +1316,14 @@ func renderAvailableSkillsBodyWithPolicy(skillRootLines []string, skillLines []s
 func renderAvailableSkillsSnapshotBodyWithPolicy(skillRootLines []string, skillLines []string, includeUsageInstructions bool, policy skillCatalogPolicy) string {
 	intro := SkillsIntroWithAbsolutePaths
 	howToUse := SkillsHowToUseWithAbsolutePaths
-	if len(skillRootLines) > 0 {
+	if policy.pathlessHostSkills {
+		intro = "A skill is a set of instructions provided through a `SKILL.md` source. Below is the list of skills that can be used. Each host skill is identified by its name or a public read handle."
+		howToUse = strings.ReplaceAll(howToUse, "`file` entries live on the host filesystem", "Host skills are identified by their public read handles")
+		howToUse = strings.ReplaceAll(howToUse, "For a `file` entry, open the listed path.", "For a host skill, pass the listed name or handle to `skills.read` as `package`.")
+		howToUse = strings.ReplaceAll(howToUse, "source locator", "name or public read handle")
+		howToUse = strings.ReplaceAll(howToUse, "do not treat `skill://` identifiers as filesystem paths", "use the package returned by `skills.list`")
+	}
+	if len(skillRootLines) > 0 && !policy.pathlessHostSkills {
 		intro = SkillsIntroWithAliases
 		if policy.compactPaths {
 			intro = SkillsIntroWithCompactPaths
@@ -1323,7 +1340,7 @@ func renderAvailableSkillsSnapshotBodyWithPolicy(skillRootLines []string, skillL
 	builder.WriteString("## Skills\n")
 	builder.WriteString(intro)
 	builder.WriteString("\n")
-	if len(skillRootLines) > 0 {
+	if len(skillRootLines) > 0 && !policy.pathlessHostSkills {
 		builder.WriteString("### Skill roots\n")
 		builder.WriteString(strings.Join(skillRootLines, "\n"))
 		builder.WriteString("\n")
@@ -1508,6 +1525,12 @@ func (l skillRenderLine) renderWithDescriptionChars(chars int) string {
 }
 
 func (l skillRenderLine) renderWithDescription(description string) string {
+	if l.pathlessHost {
+		if description == "" {
+			return fmt.Sprintf("- %s", l.name)
+		}
+		return fmt.Sprintf("- %s: %s", l.name, description)
+	}
 	path := l.path
 	if path == "" {
 		path = filepath.ToSlash(filepath.Join("skills", l.name, SkillDescriptionTruncatedSuffix))

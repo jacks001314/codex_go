@@ -472,6 +472,9 @@ var Registry = []Spec{
 	// Rust #65791: shorten reconstructible host skill locators to their root
 	// alias. Under development and disabled by default.
 	{Key: "compress_skill_paths", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #67977: expose host skills without requiring native paths in the prompt.
+	{Key: "host_skills_read", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	{Key: "pathless_host_skills", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "skill_catalog_deltas", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #65757: native goal tools are discovered through tool_search when
 	// the active model and tool policy support it.

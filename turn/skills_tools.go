@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,16 +55,19 @@ type skillsToolAuthority struct {
 
 type skillsListArgs struct {
 	Authority skillsToolAuthority `json:"authority"`
+	Plugin    *string             `json:"plugin,omitempty"`
 	Cursor    *string             `json:"cursor,omitempty"`
 }
 
 type listedSkill struct {
-	Authority    skillsToolAuthority `json:"authority"`
-	Package      string              `json:"package"`
-	Name         string              `json:"name"`
-	Description  string              `json:"description"`
-	MainResource string              `json:"main_resource"`
-	PluginID     string              `json:"-"`
+	Authority      skillsToolAuthority `json:"authority"`
+	Package        string              `json:"package"`
+	Name           string              `json:"name"`
+	Description    string              `json:"description"`
+	MainResource   string              `json:"main_resource"`
+	PluginID       string              `json:"-"`
+	HostNativePath string              `json:"-"`
+	PromptVisible  bool                `json:"-"`
 }
 
 type skillsListResponse struct {
@@ -124,18 +128,20 @@ const (
 )
 
 type skillsToolExecutor struct {
-	spec          tool.Spec
-	mcpService    *mcp.MCPService
-	cloudProvider skillprovider.Provider
-	threadID      string
-	name          string
-	catalog       *orchestratorSkillCatalogCache
-	providers     *skillprovider.Registry
-	executor      *executorSkillCatalogCache
-	readMu        sync.Mutex
-	read          *executorReadSnapshot
-	metrics       SkillToolMetrics
-	discoveryV2   bool
+	spec           tool.Spec
+	mcpService     *mcp.MCPService
+	cloudProvider  skillprovider.Provider
+	threadID       string
+	name           string
+	catalog        *orchestratorSkillCatalogCache
+	providers      *skillprovider.Registry
+	executor       *executorSkillCatalogCache
+	readMu         sync.Mutex
+	read           *executorReadSnapshot
+	metrics        SkillToolMetrics
+	discoveryV2    bool
+	hostSkillsRead bool
+	pathlessHost   bool
 }
 
 type executorReadSnapshot struct {
@@ -179,7 +185,7 @@ func registerSkillsTools(registry *tool.Registry, options *ToolRegistryOptions) 
 	}
 	orchestratorAvailable := options.CloudSkillProvider != nil ||
 		(options.MCPService != nil && (options.OrchestratorSkillsEnabled == nil || *options.OrchestratorSkillsEnabled))
-	if !orchestratorAvailable && options.SkillProviders == nil {
+	if !orchestratorAvailable && options.SkillProviders == nil && !options.HostSkillsRead {
 		return nil
 	}
 	catalog := &orchestratorSkillCatalogCache{}
@@ -233,15 +239,17 @@ func newSkillsToolExecutor(options *ToolRegistryOptions, name string, descriptio
 			Parallel:             true,
 			NamespaceDescription: fmt.Sprintf("Tools in the %s namespace.", skillsToolNamespace),
 		},
-		mcpService:    options.MCPService,
-		cloudProvider: options.CloudSkillProvider,
-		threadID:      strings.TrimSpace(options.ThreadID),
-		name:          name,
-		catalog:       catalog,
-		providers:     options.SkillProviders,
-		executor:      executor,
-		metrics:       options.SkillMetrics,
-		discoveryV2:   options.DiscoveryV2Skills,
+		mcpService:     options.MCPService,
+		cloudProvider:  options.CloudSkillProvider,
+		threadID:       strings.TrimSpace(options.ThreadID),
+		name:           name,
+		catalog:        catalog,
+		providers:      options.SkillProviders,
+		executor:       executor,
+		metrics:        options.SkillMetrics,
+		discoveryV2:    options.DiscoveryV2Skills,
+		hostSkillsRead: options.HostSkillsRead || options.PathlessHostSkills,
+		pathlessHost:   options.PathlessHostSkills,
 	}
 }
 
@@ -276,12 +284,39 @@ func (e *skillsToolExecutor) executeList(ctx context.Context, invocation *tool.I
 	if err := decodeStrictToolArgs(invocation, &args); err != nil {
 		return nil, tool.RespondToModel(err.Error())
 	}
-	if err := validateSkillsToolAuthoritySelector(args.Authority); err != nil {
-		return nil, err
+	kind := args.Authority.Kind
+	if kind == "cloud" {
+		kind = "orchestrator"
 	}
-	listed, warnings := e.listedSkills(ctx, args.Authority.Kind)
+	if args.Authority.ID != "" {
+		return nil, tool.RespondToModel("unknown field `id`")
+	}
+	if kind == "host" {
+		if !e.hostSkillsRead {
+			return nil, tool.RespondToModel("skill authority is not available")
+		}
+	} else if kind != "orchestrator" && kind != "executor" {
+		return nil, tool.RespondToModel("unknown variant `" + args.Authority.Kind + "`, expected `orchestrator` or `executor`")
+	}
+	listed, warnings := e.listedSkills(ctx, kind)
+	pluginFilter := ""
+	if args.Plugin != nil {
+		pluginFilter = strings.TrimSpace(*args.Plugin)
+		if pluginFilter == "" {
+			return nil, tool.RespondToModel("plugin must be non-empty")
+		}
+		if skillPluginFilterAmbiguous(listed, pluginFilter) {
+			return nil, tool.RespondToModel("skills.list plugin name is ambiguous")
+		}
+		listed = filterListedSkillsByPlugin(listed, pluginFilter)
+	}
+	scope := struct {
+		Kind   string        `json:"kind"`
+		Plugin string        `json:"plugin"`
+		Skills []listedSkill `json:"skills"`
+	}{Kind: kind, Plugin: pluginFilter, Skills: listed}
 	responseByteBudget := invocation.ResponseByteBudget(maxSkillToolResponseBytes)
-	start, previousBudget, err := parseSkillListCursor(args.Cursor, listed, "skills.list")
+	start, previousBudget, err := parseSkillListCursor(args.Cursor, scope, "skills.list")
 	if err != nil {
 		return nil, err
 	}
@@ -293,7 +328,7 @@ func (e *skillsToolExecutor) executeList(ctx context.Context, invocation *tool.I
 	for index := len(listed) - 1; index >= start; index-- {
 		var nextCursor *string
 		if len(retained) > 0 {
-			cursor := skillListCursorWithBudget(listed, index+1, responseByteBudget)
+			cursor := skillListCursorWithBudget(scope, index+1, responseByteBudget)
 			nextCursor = &cursor
 		}
 		if skillEntryResponseBounded(listed[index], responseByteBudget, nextCursor) {
@@ -306,7 +341,7 @@ func (e *skillsToolExecutor) executeList(ctx context.Context, invocation *tool.I
 		retained[left], retained[right] = retained[right], retained[left]
 	}
 	providerWarnings := []string{}
-	if args.Cursor == nil {
+	if args.Cursor == nil && kind != "host" {
 		providerWarnings = boundedSkillToolWarnings(warnings)
 	}
 	omissionWarning := ""
@@ -326,7 +361,7 @@ func (e *skillsToolExecutor) executeList(ctx context.Context, invocation *tool.I
 			response.Warnings = append(response.Warnings, omissionWarning)
 		}
 		if end < len(retained) {
-			cursor := skillListCursorWithBudget(listed, retained[end-1].index+1, responseByteBudget)
+			cursor := skillListCursorWithBudget(scope, retained[end-1].index+1, responseByteBudget)
 			response.NextCursor = &cursor
 		}
 		if skillToolSerializedLen(response) <= responseByteBudget {
@@ -338,14 +373,14 @@ func (e *skillsToolExecutor) executeList(ctx context.Context, invocation *tool.I
 			providerWarnings = providerWarnings[:len(providerWarnings)-1]
 		} else if len(response.Warnings) > 0 {
 			response.Skills = nil
-			cursor := skillListCursorWithBudget(listed, start, responseByteBudget)
+			cursor := skillListCursorWithBudget(scope, start, responseByteBudget)
 			response.NextCursor = &cursor
 			if skillToolSerializedLen(response) <= responseByteBudget {
 				return skillsToolJSONOutput(invocation, response)
 			}
 			if omissionWarning != "" && len(providerWarnings) > 0 {
 				response.Warnings = append([]string(nil), providerWarnings...)
-				legacyCursor := skillListLegacyCursor(listed, start)
+				legacyCursor := skillListLegacyCursor(scope, start)
 				response.NextCursor = &legacyCursor
 				if skillToolSerializedLen(response) <= responseByteBudget {
 					return skillsToolJSONOutput(invocation, response)
@@ -634,6 +669,10 @@ func (e *skillsToolExecutor) readSkillResult(ctx context.Context, invocation *to
 		if resolveErr != nil {
 			return "invalid_arguments", nil, tool.RespondToModel(resolveErr.Error())
 		}
+		resolved, ok, resolveErr = e.resolveHostSkillAuthority(ctx, args.Package, resolved, ok)
+		if resolveErr != nil {
+			return "invalid_arguments", nil, tool.RespondToModel(resolveErr.Error())
+		}
 		if !ok {
 			return "source_unavailable", nil, tool.RespondToModel("skill package is not available")
 		}
@@ -693,6 +732,16 @@ func (e *skillsToolExecutor) readSkillResult(ctx context.Context, invocation *to
 			var contents string
 			contents, err = ReadOrchestratorSkillResource(e.mcpService, e.threadID, entry.Package, resource)
 			result = skillprovider.ReadResult{Resource: resource, Contents: contents}
+		case authority.Kind == "host":
+			if !e.hostSkillsRead || e.providers == nil {
+				err = errors.New("host skill provider is not configured")
+				break
+			}
+			result, err = e.providers.Read(ctx, skillprovider.ReadRequest{
+				Authority: skillprovider.Authority{Kind: skillprovider.SourceHost, ID: "host"},
+				PackageID: entry.HostNativePath,
+				Resource:  resource,
+			})
 		case e.providers != nil:
 			result, err = e.providers.Read(ctx, skillprovider.ReadRequest{
 				Authority: skillprovider.Authority{Kind: skillprovider.SourceExecutor, ID: authority.ID},
@@ -721,6 +770,8 @@ func (e *skillsToolExecutor) readSkillResult(ctx context.Context, invocation *to
 		if root := executorSkillRoot(entry.MainResource); root != "" {
 			skillRoot = stringPtrIfNotEmpty(root)
 		}
+	} else if authority.Kind == "host" && entry.HostNativePath != "" {
+		skillRoot = stringPtrIfNotEmpty(filepath.Dir(entry.HostNativePath))
 	}
 	response, pageErr := skillReadPage(result.Resource, result.Contents, skillRoot, start, responseByteBudget)
 	if pageErr != nil {
@@ -851,7 +902,7 @@ func (e *skillsToolExecutor) skillReadAuthorityForPackage(ctx context.Context, p
 	}
 	for _, skill := range cloud.Skills {
 		// Rust #68274: reads may address an unlisted skill by its exact name.
-		if skillPackageMatchesLookupName(cloudEntries, skill.Package, packageArg, /*allowUnlisted*/ true) {
+		if skillPackageMatchesLookupName(cloudEntries, skill.Package, packageArg /*allowUnlisted*/, true) {
 			addNamed(skillsToolAuthority{Kind: "orchestrator"}, skill.Package, skill.PromptVisible)
 		}
 	}
@@ -859,7 +910,7 @@ func (e *skillsToolExecutor) skillReadAuthorityForPackage(ctx context.Context, p
 		if !entry.Enabled || entry.Authority.Kind != skillprovider.SourceExecutor || entry.Authority.ID == "" {
 			continue
 		}
-		if skillPackageMatchesLookupName(executor.Entries, entry.PackageID, packageArg, /*allowUnlisted*/ true) {
+		if skillPackageMatchesLookupName(executor.Entries, entry.PackageID, packageArg /*allowUnlisted*/, true) {
 			addNamed(skillsToolAuthority{Kind: "executor", ID: entry.Authority.ID}, entry.PackageID, entry.PromptVisible)
 		}
 	}
@@ -1026,20 +1077,38 @@ func (e *skillsToolExecutor) listedSkills(ctx context.Context, kind string) ([]l
 		catalog := e.orchestratorSkillCatalog()
 		listed := make([]listedSkill, 0, len(catalog.Skills))
 		for _, skill := range catalog.Skills {
-			// Rust #68274: an unlisted skill stays readable by exact name but is
-			// never advertised by the prompt or skills.list.
 			if !skill.PromptVisible {
 				continue
 			}
 			listed = append(listed, listedSkill{
-				Authority:    skillsToolAuthority{Kind: "orchestrator"},
-				Package:      skill.Package,
-				Name:         skill.Name,
-				Description:  skill.Description,
-				MainResource: skill.MainResource,
+				Authority: skillsToolAuthority{Kind: "orchestrator"}, Package: skill.Package,
+				Name: skill.Name, Description: skill.Description, MainResource: skill.MainResource,
+				PluginID: skill.PluginID,
 			})
 		}
 		return listed, catalog.Warnings
+	}
+	if kind == "host" {
+		catalog := e.hostSkillCatalog(ctx)
+		qualified := e.hostQualifiedNames(ctx, catalog.Entries)
+		listed := make([]listedSkill, 0, len(catalog.Entries))
+		for _, entry := range catalog.Entries {
+			if !entry.Enabled || !entry.PromptVisible || entry.Authority.Kind != skillprovider.SourceHost {
+				continue
+			}
+			handle := hostSkillReadLocator(entry)
+			if qualified[entry.Name] {
+				handle = hostSkillQualifiedReadLocator(entry)
+			}
+			listed = append(listed, listedSkill{
+				Authority: skillsToolAuthority{Kind: "host"}, Package: handle,
+				Name:         truncateUTF8Bytes(entry.Name, maxHostSkillNameBytes),
+				Description:  truncateCatalogSkillDescription(entry.Description),
+				MainResource: "SKILL.md", PluginID: firstNonEmptySkill(entry.RemotePluginID, entry.PluginID),
+				HostNativePath: entry.PackageID, PromptVisible: entry.PromptVisible,
+			})
+		}
+		return listed, nil
 	}
 	catalog := e.executorSkillCatalog(ctx)
 	listed := make([]listedSkill, 0, len(catalog.Entries))
@@ -1051,11 +1120,10 @@ func (e *skillsToolExecutor) listedSkills(ctx context.Context, kind string) ([]l
 			continue
 		}
 		listed = append(listed, listedSkill{
-			Authority:    skillsToolAuthority{Kind: "executor", ID: entry.Authority.ID},
-			Package:      entry.PackageID,
-			Name:         truncateUTF8Bytes(entry.Name, maxOrchestratorQualifiedNameChars),
-			Description:  truncateCatalogSkillDescription(entry.Description),
-			MainResource: entry.MainResource,
+			Authority: skillsToolAuthority{Kind: "executor", ID: entry.Authority.ID}, Package: entry.PackageID,
+			Name:        truncateUTF8Bytes(entry.Name, maxOrchestratorQualifiedNameChars),
+			Description: truncateCatalogSkillDescription(entry.Description), MainResource: entry.MainResource,
+			PluginID: entry.PluginID,
 		})
 	}
 	return listed, catalog.Warnings
@@ -1073,10 +1141,11 @@ const skillNameAmbiguousMessage = "skill name is ambiguous; use skills.list and 
 // matches several entries is reported as ambiguous.
 func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authority skillsToolAuthority, pkg string) (listedSkill, bool, error) {
 	aliasSource := skillAliasSource(pkg)
-	if aliasSource == "cloud" || aliasSource == "host" {
-		if authority.Kind != "orchestrator" || aliasSource == "host" {
-			return listedSkill{}, false, nil
-		}
+	if aliasSource == "cloud" && authority.Kind != "orchestrator" {
+		return listedSkill{}, false, nil
+	}
+	if authority.Kind == "host" {
+		return e.availableHostSkillPackage(ctx, pkg)
 	}
 	if aliasSource == "executor" && authority.Kind != "executor" {
 		return listedSkill{}, false, nil
@@ -1111,7 +1180,7 @@ func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authorit
 			})
 		}
 	}
-	return resolveListedSkill(candidates, entries, pkg, /*allowUnlisted*/ true)
+	return resolveListedSkill(candidates, entries, pkg /*allowUnlisted*/, true)
 }
 
 // resolveListedSkill applies Rust #59954's three-level resolution to the
@@ -1385,9 +1454,9 @@ func orchestratorCatalogAsSkillProviderEntries(catalog OrchestratorSkillCatalog)
 	entries := make([]skillprovider.CatalogEntry, 0, len(catalog.Skills))
 	for _, skill := range catalog.Skills {
 		entries = append(entries, skillprovider.CatalogEntry{
-			PackageID:     skill.Package,
-			Authority:     skillprovider.Authority{Kind: skillprovider.SourceOrchestrator},
-			Name:          skill.Name,
+			PackageID: skill.Package,
+			Authority: skillprovider.Authority{Kind: skillprovider.SourceOrchestrator},
+			Name:      skill.Name,
 			AliasRoot: skill.AliasRoot,
 			Enabled:   true,
 			// Rust #68274: a cloud snapshot may keep an enabled skill unlisted.
@@ -1507,16 +1576,6 @@ func matchingOrchestratorSkillText(response *mcp.MCPResourceReadResponse, resour
 	return "", false
 }
 
-func validateSkillsToolAuthoritySelector(authority skillsToolAuthority) error {
-	if authority.ID != "" {
-		return tool.RespondToModel("unknown field `id`")
-	}
-	if authority.Kind != "orchestrator" && authority.Kind != "executor" {
-		return tool.RespondToModel("unknown variant `" + authority.Kind + "`, expected `orchestrator` or `executor`")
-	}
-	return nil
-}
-
 func validateSkillsToolReadAuthority(authority skillsToolAuthority) error {
 	switch authority.Kind {
 	case "orchestrator":
@@ -1527,6 +1586,10 @@ func validateSkillsToolReadAuthority(authority skillsToolAuthority) error {
 		if err := validateSkillToolHandle("authority.id", authority.ID, maxSkillToolHandleBytes); err != nil {
 			return err
 		}
+	case "host":
+		if authority.ID != "" {
+			return tool.RespondToModel("unknown field `id`")
+		}
 	default:
 		return tool.RespondToModel("unknown variant `" + authority.Kind + "`, expected `orchestrator` or `executor`")
 	}
@@ -1534,6 +1597,9 @@ func validateSkillsToolReadAuthority(authority skillsToolAuthority) error {
 }
 
 func skillResourceBelongsToPackage(authority skillsToolAuthority, pkg string, resource string) bool {
+	if authority.Kind == "host" {
+		return validHostSkillRelativePath(resource)
+	}
 	if authority.Kind == "orchestrator" {
 		return orchestratorResourceBelongsToPackage(pkg, resource)
 	}
@@ -1846,11 +1912,11 @@ func skillsToolInputSchema(name string) map[string]any {
 		"type":                 "object",
 		"additionalProperties": false,
 		"properties": map[string]any{
-			"kind": map[string]any{"type": "string", "enum": []string{"orchestrator", "executor"}},
+			"kind": map[string]any{"type": "string", "enum": []string{"orchestrator", "executor", "host"}},
 		},
 		"required": []string{"kind"},
 	}
-	properties := map[string]any{"authority": authoritySelector, "cursor": map[string]any{"type": "string"}}
+	properties := map[string]any{"authority": authoritySelector, "plugin": map[string]any{"type": "string"}, "cursor": map[string]any{"type": "string"}}
 	required := []string{"authority"}
 	if name == skillsToolInstallationsName {
 		properties = map[string]any{
@@ -1875,6 +1941,7 @@ func skillsToolInputSchema(name string) map[string]any {
 			"oneOf": []any{
 				map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"kind": map[string]any{"const": "orchestrator"}}, "required": []string{"kind"}},
 				map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"kind": map[string]any{"const": "executor"}, "id": map[string]any{"type": "string"}}, "required": []string{"kind", "id"}},
+				map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{"kind": map[string]any{"const": "host"}}, "required": []string{"kind"}},
 			},
 		}
 		properties["package"] = map[string]any{"type": "string"}

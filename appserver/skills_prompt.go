@@ -9,6 +9,7 @@ import (
 	contextfrag "codex_go/context"
 	"codex_go/features"
 	promptctx "codex_go/prompt"
+	"codex_go/skillprovider"
 	"codex_go/turn"
 )
 
@@ -47,6 +48,9 @@ type HostSkillsPromptContext struct {
 	Instructions string
 	InputItems   []any
 	Warnings     []string
+	// HostSkills carries the same provider-normalized host catalog used by
+	// skills.list/read when callers need to build a pathless prompt.
+	HostSkills []skillprovider.CatalogEntry
 }
 
 // skillMetadataBudgetForConfig returns the available-skills catalog budget:
@@ -97,6 +101,7 @@ func BuildHostSkillsPromptContext(options *HostSkillsPromptOptions) (*HostSkills
 		return nil, err
 	}
 	result := &HostSkillsPromptContext{}
+	result.HostSkills = hostSkillProviderEntries(response.Skills)
 	for _, skillErr := range response.Errors {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("Failed to load skill at %s: %s", skillErr.Path, skillErr.Message))
 	}

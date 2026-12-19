@@ -45,6 +45,8 @@ type CatalogEntry struct {
 	// PluginID attributes an executor skill to the plugin whose capability
 	// root selected it (Rust #39309), carried into skill_invocation analytics.
 	PluginID string
+	// RemotePluginID is the cloud/plugin identity used by skills.list plugin filters.
+	RemotePluginID string
 	// EnvironmentID and SkillRoot identify one executor installation for the
 	// discovery V2 installations tool (Rust #55330).
 	EnvironmentID string
