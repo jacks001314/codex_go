@@ -34,8 +34,13 @@ const (
 		"```\nMessage Type: NEW_TASK | MESSAGE | FINAL_ANSWER\nTask name: <recipient>\nSender: <author>\nPayload:\n<payload text>\n```\n" +
 		"You may also see them addressed as to=/root/..., which indicates your identity is /root/..."
 
-	MultiAgentV2SharedUsageHint = "Note that collaboration tools cannot be called from inside `functions.exec`. Call `spawn_agent`, `send_message`, `followup_task`, `wait_agent`, `interrupt_agent`, and `list_agents` only as direct tool calls using the recipient shown in their tool definitions, such as `to=functions.collaboration.spawn_agent`, since they are intentionally absent from the `functions.exec` `tools.*` namespace. Available tools in `functions.exec` are explicitly described with a `tools` namespace in the developer message.\n\n" +
-		"All agents share the same directory. In detail:\n" +
+	// MultiAgentDirectOnlyUsageHint is Rust's DIRECT_ONLY_USAGE_HINT (#69316):
+	// V2 collaboration tools are absent from the functions.exec tools.*
+	// namespace, so the model must call them directly. The hint is composed
+	// only when the selected model cannot use collaboration tools in code mode.
+	MultiAgentDirectOnlyUsageHint = "Note that collaboration tools cannot be called from inside `functions.exec`. Call `spawn_agent`, `send_message`, `followup_task`, `wait_agent`, `interrupt_agent`, and `list_agents` only as direct tool calls using the recipient shown in their tool definitions, such as `to=functions.collaboration.spawn_agent`, since they are intentionally absent from the `functions.exec` `tools.*` namespace. Available tools in `functions.exec` are explicitly described with a `tools` namespace in the developer message.\n\n"
+
+	MultiAgentV2SharedUsageHint = "All agents share the same directory. In detail:\n" +
 		"- All agents have access to the same container and filesystem as you.\n" +
 		"- All agents use the same current working directory.\n" +
 		"- As a result, edits made by one agent are immediately visible to all other agents."
@@ -96,6 +101,11 @@ type MultiAgentV2UsageHintOptions struct {
 	// (Rust #64750 `ResolvedMultiAgentMessages::for_roles`). An empty value
 	// keeps the V2 text.
 	Version MultiAgentVersion
+	// ToolsInCodeMode mirrors Rust #69316's tools_in_code_mode: the model's
+	// multi_agent_tools_in_code_mode when present, otherwise
+	// !multi_agent_v2.non_code_mode_only. V2 role guidance warns that
+	// collaboration tools require direct calls only when this is false.
+	ToolsInCodeMode bool
 }
 
 // MultiAgentRoleHints returns the bundled role base and the shared guidance that
@@ -151,10 +161,15 @@ func MultiAgentV2UsageHint(options MultiAgentV2UsageHintOptions) string {
 	// bases already end with a newline, so a V2 body separates the identity from
 	// the shared text with a blank line while V3 uses a single newline.
 	separator := "\n\n"
+	sharedText := shared
 	if options.Version == VersionV3 {
 		separator = "\n"
+	} else if !options.ToolsInCodeMode {
+		// Rust #69316: only V2 trees without code-mode collaboration tools get
+		// the direct-call warning ahead of the shared directory guidance.
+		sharedText = MultiAgentDirectOnlyUsageHint + sharedText
 	}
-	parts := []string{identity + separator + shared}
+	parts := []string{identity + separator + sharedText}
 	// Rust 92b83e226d (#37189): present wait_agent polling guidance in the
 	// developer instructions only when the tool is enabled.
 	if options.WaitAgentEnabled {

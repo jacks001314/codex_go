@@ -2,8 +2,10 @@ package exec
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"codex_go/agent"
 	"codex_go/cli"
 	"codex_go/config"
 	"codex_go/model"
@@ -55,6 +57,13 @@ func TestExecMultiAgentExposureFollowsModelMetadataLikeRust(t *testing.T) {
 			}
 			if tools.exposure != tc.want {
 				t.Fatalf("exposure = %q, want %q", tools.exposure, tc.want)
+			}
+			// Rust #69316: the direct-only collaboration warning follows the same
+			// model metadata and runtime fallback as the tool exposure.
+			hint := execMultiAgentV2UsageHint(req, tools)
+			hasWarning := strings.Contains(hint, agent.MultiAgentDirectOnlyUsageHint)
+			if wantWarning := tc.want == tool.ExposureDirectModelOnly; hasWarning != wantWarning {
+				t.Fatalf("usage hint direct-only warning = %v, want %v:\n%s", hasWarning, wantWarning, hint)
 			}
 		})
 	}

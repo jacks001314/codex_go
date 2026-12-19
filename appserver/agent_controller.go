@@ -2686,7 +2686,9 @@ func (r *RuntimeRouter) inheritedMultiAgentRoleBodies(threadID string) []string 
 		{rootBundle, nilIfNilV2(v2, true)},
 		{subagentBundle, nilIfNilV2(v2, false)},
 	} {
-		instructions, ok := resolveMultiAgentRoleInstructions(role.configured, nil, role.bundled, version, v2, omitUpdatePlan)
+		// Rust #69316 resolves the inherited bodies without a model, so the
+		// direct-only warning falls back to the session configuration.
+		instructions, ok := resolveMultiAgentRoleInstructions(role.configured, nil, role.bundled, version, v2, omitUpdatePlan, v2 != nil && !v2.NonCodeModeOnly)
 		if !ok || strings.TrimSpace(instructions.Text) == "" {
 			continue
 		}

@@ -82,7 +82,7 @@ func (role multiAgentRoleInstructions) fingerprint() string {
 // newline while the V3 bases do not, and Rust #64750 selects a shorter shared
 // hint for V3, so the separator between the base and the shared text follows the
 // agent tree's version.
-func composeMultiAgentRoleBody(base string, version agent.MultiAgentVersion, omitUpdatePlan bool, maxConcurrency int, waitEnabled, exposeOverrides bool) string {
+func composeMultiAgentRoleBody(base string, version agent.MultiAgentVersion, omitUpdatePlan bool, maxConcurrency int, waitEnabled, exposeOverrides, toolsInCodeMode bool) string {
 	if omitUpdatePlan {
 		base = prompt.WithoutUpdatePlanInstructions(base)
 	}
@@ -90,6 +90,11 @@ func composeMultiAgentRoleBody(base string, version agent.MultiAgentVersion, omi
 	var body strings.Builder
 	body.WriteString(base)
 	body.WriteString("\n")
+	// Rust #69316: only V2 trees without code-mode collaboration tools get the
+	// direct-call warning ahead of the shared directory guidance.
+	if version != agent.VersionV3 && !toolsInCodeMode {
+		body.WriteString(agent.MultiAgentDirectOnlyUsageHint)
+	}
 	body.WriteString(shared)
 	body.WriteString("\n")
 	body.WriteString("\n")
@@ -127,7 +132,7 @@ func rustBundledMultiAgentRole(base string) string {
 // resolveMultiAgentRoleInstructions ports `resolve_usage_hints` for one role:
 // configured text wins and is verbatim; otherwise catalog text (or the bundled
 // default) is composed, and disabled native tools suppress the bundled hint.
-func resolveMultiAgentRoleInstructions(configured *string, catalog *string, bundled string, version agent.MultiAgentVersion, v2 *config.MultiAgentV2Config, omitUpdatePlan bool) (multiAgentRoleInstructions, bool) {
+func resolveMultiAgentRoleInstructions(configured *string, catalog *string, bundled string, version agent.MultiAgentVersion, v2 *config.MultiAgentV2Config, omitUpdatePlan bool, toolsInCodeMode bool) (multiAgentRoleInstructions, bool) {
 	if configured != nil {
 		if *configured == "" {
 			return multiAgentRoleInstructions{}, false
@@ -159,7 +164,7 @@ func resolveMultiAgentRoleInstructions(configured *string, catalog *string, bund
 		}, true
 	}
 	return multiAgentRoleInstructions{
-		Text: composeMultiAgentRoleBody(base, version, omitUpdatePlan, maxConcurrency, waitEnabled, exposeOverrides),
+		Text: composeMultiAgentRoleBody(base, version, omitUpdatePlan, maxConcurrency, waitEnabled, exposeOverrides, toolsInCodeMode),
 	}, true
 }
 
@@ -290,11 +295,14 @@ func (r *RuntimeRouter) multiAgentUsageHintForStep(record *session.Record, cfg *
 	// never inherits V2 catalog roles and its bundled bases name the V3 tools.
 	rootCatalogHintText, subagentCatalogHintText := r.multiAgentCatalogRoleInstructionsForVersion(cfg, info, version)
 	omitUpdatePlan := !cfg.UpdatePlanEnabled() && rootCatalogHintText == nil && subagentCatalogHintText == nil
+	// Rust #69316: the V2 direct-only warning follows the step's model setting
+	// and falls back to the session's non_code_mode_only configuration.
+	toolsInCodeMode := turn.MultiAgentToolsInCodeMode(info, v2.NonCodeModeOnly)
 	bundled, _ := agent.MultiAgentRoleHints(version, isSubagent)
 	if isSubagent {
-		return resolveMultiAgentRoleInstructions(v2.SubagentUsageHintText, subagentCatalogHintText, bundled, version, v2, omitUpdatePlan)
+		return resolveMultiAgentRoleInstructions(v2.SubagentUsageHintText, subagentCatalogHintText, bundled, version, v2, omitUpdatePlan, toolsInCodeMode)
 	}
-	return resolveMultiAgentRoleInstructions(v2.RootAgentUsageHintText, rootCatalogHintText, bundled, version, v2, omitUpdatePlan)
+	return resolveMultiAgentRoleInstructions(v2.RootAgentUsageHintText, rootCatalogHintText, bundled, version, v2, omitUpdatePlan, toolsInCodeMode)
 }
 
 func truncateMultiAgentModeText(text string) string {

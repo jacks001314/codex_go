@@ -45,7 +45,14 @@ func TestMultiAgentUsageHintSeparatesSharedTextLikeRust(t *testing.T) {
 		t.Fatal("V3 usage hint kept the V2 shared text")
 	}
 	v2 := MultiAgentV2UsageHint(MultiAgentV2UsageHintOptions{})
-	if !strings.HasPrefix(v2, MultiAgentV2RootUsageHint+"\n\n"+MultiAgentV2SharedUsageHint) {
-		t.Fatalf("V2 usage hint = %q, want the V2 base, a blank line and the V2 shared text", v2)
+	if !strings.HasPrefix(v2, MultiAgentV2RootUsageHint+"\n\n"+MultiAgentDirectOnlyUsageHint+MultiAgentV2SharedUsageHint) {
+		t.Fatalf("V2 usage hint = %q, want the V2 base, a blank line, the direct-only warning and the V2 shared text", v2)
+	}
+	codeMode := MultiAgentV2UsageHint(MultiAgentV2UsageHintOptions{ToolsInCodeMode: true})
+	if !strings.HasPrefix(codeMode, MultiAgentV2RootUsageHint+"\n\n"+MultiAgentV2SharedUsageHint) {
+		t.Fatalf("V2 code-mode usage hint = %q, want the V2 base, a blank line and the V2 shared text", codeMode)
+	}
+	if strings.Contains(codeMode, MultiAgentDirectOnlyUsageHint) {
+		t.Fatalf("V2 code-mode usage hint kept the direct-only warning: %q", codeMode)
 	}
 }

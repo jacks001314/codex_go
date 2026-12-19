@@ -43,10 +43,22 @@ func ValidateLoginFlowAllowed(method LoginFlowMethod, forced LoginFlowForcedMeth
 }
 
 func SafeFormatLoginKey(key string) string {
-	if len(key) <= 13 {
+	if len(key) <= 13 || !isASCIIString(key) {
 		return "***"
 	}
 	return key[:8] + "***" + key[len(key)-5:]
+}
+
+// isASCIIString mirrors Rust str::is_ascii (#69190): a fixed byte-offset
+// preview of a non-ASCII key would split a UTF-8 character and display
+// mojibake (or panic in Rust), so such keys are masked in full.
+func isASCIIString(value string) bool {
+	for i := 0; i < len(value); i++ {
+		if value[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
 }
 
 func ReadLoginSecret(reader io.Reader) (string, error) {

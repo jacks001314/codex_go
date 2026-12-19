@@ -56,6 +56,7 @@ type execMultiAgentTools struct {
 	rootHint                  *string
 	subagentHint              *string
 	disableNativeTools        bool
+	toolsInCodeMode           bool
 	multiAgentModeHint        *string
 	usageHintText             *string
 	// toolOverrides carries the model catalog's per-tool Multi-Agent V2
@@ -338,7 +339,8 @@ func (r *Runner) multiAgentToolsForRun(ctx context.Context, req *Request, cfg *c
 			catalogManager = model.NewBundledModelsManager()
 		}
 		modelInfo := catalogManager.GetModelInfo(modelID, nil)
-		if turn.MultiAgentToolsInCodeMode(&modelInfo, v2Config.NonCodeModeOnly) {
+		options.toolsInCodeMode = turn.MultiAgentToolsInCodeMode(&modelInfo, v2Config.NonCodeModeOnly)
+		if options.toolsInCodeMode {
 			options.exposure = tool.ExposureModelVisible
 		} else {
 			options.exposure = tool.ExposureDirectModelOnly
@@ -485,6 +487,7 @@ func execMultiAgentV2UsageHint(req *Request, options *execMultiAgentTools) strin
 		SubagentUsageHintText:          options.subagentHint,
 		OmitBundledRole:                options.disableNativeTools,
 		Version:                        options.version,
+		ToolsInCodeMode:                options.toolsInCodeMode,
 	})
 }
 

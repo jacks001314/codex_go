@@ -9,6 +9,7 @@ import (
 
 	"codex_go/agent"
 	"codex_go/config"
+	"codex_go/model"
 	"codex_go/session"
 	"codex_go/turn"
 )
@@ -18,7 +19,7 @@ import (
 // the markers is preserved.
 func TestMultiAgentRoleSnapshotMatchesRustFragmentHash(t *testing.T) {
 	configured := "Configured root guidance."
-	role, ok := resolveMultiAgentRoleInstructions(&configured, nil, "bundled", agent.VersionV2, nil, false)
+	role, ok := resolveMultiAgentRoleInstructions(&configured, nil, "bundled", agent.VersionV2, nil, false, false)
 	if !ok {
 		t.Fatal("configured role was dropped")
 	}
@@ -31,13 +32,13 @@ func TestMultiAgentRoleSnapshotMatchesRustFragmentHash(t *testing.T) {
 	}
 
 	alreadyTagged := "<multi_agent_role>Tagged root guidance.</multi_agent_role>"
-	tagged, ok := resolveMultiAgentRoleInstructions(&alreadyTagged, nil, "bundled", agent.VersionV2, nil, false)
+	tagged, ok := resolveMultiAgentRoleInstructions(&alreadyTagged, nil, "bundled", agent.VersionV2, nil, false, false)
 	if !ok || tagged.render() != alreadyTagged {
 		t.Fatalf("tagged configured role = %q (ok=%v), want it preserved verbatim", tagged.render(), ok)
 	}
 
 	catalog := "Catalog root guidance."
-	catalogRole, ok := resolveMultiAgentRoleInstructions(nil, &catalog, "bundled", agent.VersionV2, nil, false)
+	catalogRole, ok := resolveMultiAgentRoleInstructions(nil, &catalog, "bundled", agent.VersionV2, nil, false, false)
 	if !ok {
 		t.Fatal("catalog role was dropped")
 	}
@@ -48,7 +49,7 @@ func TestMultiAgentRoleSnapshotMatchesRustFragmentHash(t *testing.T) {
 		t.Fatalf("catalog fingerprint = %q, want %q", got, want)
 	}
 
-	bundled, ok := resolveMultiAgentRoleInstructions(nil, nil, "Bundled root guidance.", agent.VersionV2, nil, false)
+	bundled, ok := resolveMultiAgentRoleInstructions(nil, nil, "Bundled root guidance.", agent.VersionV2, nil, false, false)
 	if !ok || !strings.HasPrefix(bundled.render(), multiAgentRoleOpenMarker) || !strings.HasSuffix(bundled.render(), multiAgentRoleCloseMarker) {
 		t.Fatalf("bundled role = %#v, want marked text", bundled)
 	}
@@ -178,6 +179,52 @@ func TestMultiAgentModeReemitsAfterUsageHintMigrationLikeRust(t *testing.T) {
 	again, err := router.multiAgentModeInputItem(threadID, cfg, params)
 	if err != nil || again != nil {
 		t.Fatalf("unchanged mode re-emitted: %#v, error = %v", again, err)
+	}
+}
+
+// Rust #69316: V2 role guidance warns that collaboration tools require direct
+// calls only when collaboration tools are unavailable in code mode. The
+// selected model's multi_agent_tools_in_code_mode wins and otherwise the
+// session's non_code_mode_only configuration decides.
+func TestMultiAgentUsageHintDirectOnlyWarningFollowsModelLikeRust(t *testing.T) {
+	const threadID = "thread-multi-agent-direct-only-warning"
+	router := newMultiAgentWorldStateTestRouter(t, threadID, "")
+	cfg := router.effectiveConfigForSessionTelemetry()
+
+	directOnly := false
+	item, err := router.multiAgentUsageHintInputItemForModel(threadID, cfg, &model.ModelInfo{MultiAgentToolsInCodeMode: &directOnly})
+	if err != nil {
+		t.Fatalf("multiAgentUsageHintInputItemForModel() error = %v", err)
+	}
+	texts := messageInputTextsForRole([]any{item}, "developer")
+	if len(texts) != 1 || !strings.Contains(texts[0], agent.MultiAgentDirectOnlyUsageHint) {
+		t.Fatalf("direct-only role texts = %#v, want the direct-only warning", texts)
+	}
+
+	codeMode := true
+	item, err = router.multiAgentUsageHintInputItemForModel(threadID, cfg, &model.ModelInfo{MultiAgentToolsInCodeMode: &codeMode})
+	if err != nil {
+		t.Fatalf("multiAgentUsageHintInputItemForModel() error = %v", err)
+	}
+	texts = messageInputTextsForRole([]any{item}, "developer")
+	if len(texts) != 1 || strings.Contains(texts[0], agent.MultiAgentDirectOnlyUsageHint) {
+		t.Fatalf("code-mode role texts = %#v, want no direct-only warning", texts)
+	}
+
+	record := &session.Record{ID: session.ThreadID(threadID)}
+	v2 := &config.MultiAgentV2Config{MaxConcurrentThreadsPerSession: 1, NonCodeModeOnly: true}
+	role, ok := router.multiAgentUsageHintForStep(record, cfg, nil, v2, agent.VersionV2)
+	if !ok || !strings.Contains(role.Text, agent.MultiAgentDirectOnlyUsageHint) {
+		t.Fatalf("non_code_mode_only role = %#v (ok=%v), want the direct-only warning", role, ok)
+	}
+	v2.NonCodeModeOnly = false
+	role, ok = router.multiAgentUsageHintForStep(record, cfg, nil, v2, agent.VersionV2)
+	if !ok || strings.Contains(role.Text, agent.MultiAgentDirectOnlyUsageHint) {
+		t.Fatalf("code-mode session role = %#v (ok=%v), want no direct-only warning", role, ok)
+	}
+	role, ok = router.multiAgentUsageHintForStep(record, cfg, nil, v2, agent.VersionV3)
+	if !ok || strings.Contains(role.Text, agent.MultiAgentDirectOnlyUsageHint) {
+		t.Fatalf("V3 role = %#v (ok=%v), want no direct-only warning", role, ok)
 	}
 }
 

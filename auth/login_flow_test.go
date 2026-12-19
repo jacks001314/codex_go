@@ -24,6 +24,11 @@ func TestSafeFormatLoginKey(t *testing.T) {
 	if SafeFormatLoginKey("sk-proj-12345") != "***" {
 		t.Fatalf("short key should be hidden")
 	}
+	// Rust #69190: the eight-byte preview would split the first non-ASCII
+	// character, so non-ASCII keys are masked in full.
+	if SafeFormatLoginKey("sk-testé123456") != "***" {
+		t.Fatalf("non-ASCII key should be hidden")
+	}
 }
 
 func TestReadLoginSecret(t *testing.T) {
