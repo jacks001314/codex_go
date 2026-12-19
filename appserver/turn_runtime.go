@@ -73,6 +73,11 @@ type activeRuntimeTurn struct {
 	Cancel            context.CancelFunc
 	StartedAtMS       int64
 	Params            *turn.TurnStartParams
+	// DaybreakResolution is the implicit Daybreak choice resolved for this
+	// automatic goal turn. It is turn-scoped so a spawned helper inherits the
+	// goal's choice even when the goal changed the picker or the thread did not
+	// join the propagation experiment.
+	DaybreakResolution *daybreakTurnResolution
 	// PendingInitialInput remains with the registered turn until startup
 	// records the accepted input. Cleanup can reclaim it after detaching the
 	// task, so suspension cannot drop the submission (Rust #64002).

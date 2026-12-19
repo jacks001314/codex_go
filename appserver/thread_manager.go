@@ -1512,6 +1512,10 @@ func cloneActiveRuntimeTurn(active *activeRuntimeTurn) *activeRuntimeTurn {
 	}
 	clone := *active
 	clone.Params = cloneTurnStartParams(active.Params)
+	if active.DaybreakResolution != nil {
+		resolution := *active.DaybreakResolution
+		clone.DaybreakResolution = &resolution
+	}
 	clone.PendingInitialInput = cloneTurnStartParams(active.PendingInitialInput)
 	clone.TurnClientMetadata = cloneStringMap(active.TurnClientMetadata)
 	return &clone

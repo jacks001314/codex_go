@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"sync"
 )
@@ -66,6 +68,21 @@ func SameAuthOwner(previous *AuthDotJSON, current *AuthDotJSON) bool {
 	}
 	return strings.TrimSpace(ChatGPTUserIDFromAuth(current)) == user &&
 		strings.TrimSpace(AccountIDFromAuthForRestrictions(current)) == workspace
+}
+
+// CredentialOwnerKey returns a non-secret, stable identity for an API-key
+// credential. It is used only to bind an implicit Daybreak choice to the
+// credentials that selected it and is never persisted or returned to a client.
+func CredentialOwnerKey(snapshot *AuthDotJSON) string {
+	if snapshot == nil {
+		return ""
+	}
+	key := strings.TrimSpace(snapshot.OpenAIAPIKey)
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key))
+	return "api-key:" + hex.EncodeToString(sum[:16])
 }
 
 // SameAuthLogin mirrors Rust's same_login: the same account owner and the same

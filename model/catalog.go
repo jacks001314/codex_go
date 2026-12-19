@@ -973,6 +973,13 @@ func (m *ModelAccessPrograms) SelectSaved(choice SavedDaybreakChoice) *CyberAcce
 	}
 }
 
+// RequiresDaybreak reports whether a model offers Daybreak but no Standard
+// program. Automatic goal turns select Daybreak for such models without
+// changing the thread's saved preference.
+func (m *ModelAccessPrograms) RequiresDaybreak() bool {
+	return m != nil && m.Standard() == nil && m.Daybreak() != nil
+}
+
 // UnmarshalJSON ignores unknown cyber program names so a newer server catalog
 // does not prevent older clients from loading it (Rust #44893).
 func (m *ModelAccessPrograms) UnmarshalJSON(data []byte) error {

@@ -84,12 +84,16 @@ func TestNestedHelperKeepsInheritedProgramWithoutCatalogMetadataLikeRust(t *test
 				t.Fatalf("explicit program = %q, want none", explicit)
 			}
 
-			// A local choice on the helper stops the fallback: the helper's own
-			// saved intent now decides, and an uncatalogued model selects nothing.
+			// A local choice on the helper stops the fallback. Off must send
+			// Standard explicitly even when the model has no catalog metadata.
 			local := !testCase.saved
 			record.Metadata.DaybreakEnabled = &local
-			if got, err := controller.resolveHelperDaybreakProgram("helper", record); err != nil || got != "" {
-				t.Fatalf("program after a local choice = %q, %v; want none", got, err)
+			wantAfterLocal := ""
+			if !local {
+				wantAfterLocal = string(modelpkg.CyberAccessProgramStandard)
+			}
+			if got, err := controller.resolveHelperDaybreakProgram("helper", record); err != nil || got != wantAfterLocal {
+				t.Fatalf("program after a local choice = %q, %v; want %q", got, err, wantAfterLocal)
 			}
 		})
 	}

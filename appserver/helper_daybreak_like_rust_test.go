@@ -35,13 +35,16 @@ func TestHelperDaybreakSelectProgramLikeRust(t *testing.T) {
 	}
 
 	standardOnly := helperDaybreakModel("gpt-standard", modelpkg.CyberAccessProgramStandard)
-	if got, err := helperDaybreakSelectProgram(standardOnly, modelpkg.SavedDaybreakChoiceOn); err == nil || !strings.Contains(err.Error(), "does not advertise Daybreak support") || got != "" {
-		t.Fatalf("on without daybreak = %q, %v", got, err)
+	if got, err := helperDaybreakSelectProgram(standardOnly, modelpkg.SavedDaybreakChoiceOn); err != nil || got != string(modelpkg.CyberAccessProgramStandard) {
+		t.Fatalf("on without daybreak = %q, %v; want standard", got, err)
 	}
 
 	unknown := &modelpkg.ModelInfo{Slug: "gpt-unknown"}
-	if got, err := helperDaybreakSelectProgram(unknown, modelpkg.SavedDaybreakChoiceOff); err != nil || got != "" {
-		t.Fatalf("missing metadata = %q, %v", got, err)
+	if got, err := helperDaybreakSelectProgram(unknown, modelpkg.SavedDaybreakChoiceOff); err != nil || got != string(modelpkg.CyberAccessProgramStandard) {
+		t.Fatalf("missing metadata with saved off = %q, %v; want standard", got, err)
+	}
+	if got, err := helperDaybreakSelectProgram(unknown, modelpkg.SavedDaybreakChoiceOn); err != nil || got != "" {
+		t.Fatalf("missing metadata with saved on = %q, %v; want none", got, err)
 	}
 }
 
@@ -70,6 +73,26 @@ func TestHelperDaybreakAdaptInheritedLikeRust(t *testing.T) {
 	}
 }
 
+// Rust #68044: only a model that advertises Daybreak without Standard requires
+// Daybreak. Missing metadata and an unset preference do not force a choice.
+func TestModelAccessProgramsRequiresDaybreakLikeRust(t *testing.T) {
+	programs := &modelpkg.ModelAccessPrograms{Cyber: []modelpkg.CyberAccessProgram{modelpkg.CyberAccessProgramDaybreakRed}}
+	if !programs.RequiresDaybreak() {
+		t.Fatal("Daybreak-only model did not require Daybreak")
+	}
+	programs.Cyber = append(programs.Cyber, modelpkg.CyberAccessProgramStandard)
+	if programs.RequiresDaybreak() {
+		t.Fatal("model with Standard required Daybreak")
+	}
+	if (&modelpkg.ModelAccessPrograms{}).RequiresDaybreak() {
+		t.Fatal("model without Daybreak programs required Daybreak")
+	}
+	var missing *modelpkg.ModelAccessPrograms
+	if missing.RequiresDaybreak() {
+		t.Fatal("nil model metadata required Daybreak")
+	}
+}
+
 // TestHelperDaybreakIntentStoreLikeRust keeps the spawn-time choice and owner
 // available for later helper turns.
 func TestHelperDaybreakIntentStoreLikeRust(t *testing.T) {
@@ -94,7 +117,8 @@ func TestHelperDaybreakIntentStoreLikeRust(t *testing.T) {
 // TestHelperDaybreakAccountChangeMessageLikeRust pins the rejection text used
 // when a helper's saved choice belongs to a different account.
 func TestHelperDaybreakAccountChangeMessageLikeRust(t *testing.T) {
-	if !strings.Contains(helperDaybreakAccountChanged, "has changed. Start a new subagent.") {
-		t.Fatalf("account change message = %q", helperDaybreakAccountChanged)
+	const want = "The account for this thread's saved Daybreak choice has changed."
+	if helperDaybreakAccountChanged != want {
+		t.Fatalf("account change message = %q, want %q", helperDaybreakAccountChanged, want)
 	}
 }

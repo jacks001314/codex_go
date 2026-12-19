@@ -24450,6 +24450,10 @@ func (r *RuntimeRouter) turnHookAdapter(params *turn.TurnStartParams, turnID str
 }
 
 func (r *RuntimeRouter) startTurnRuntimeAsync(params *turn.TurnStartParams, response *turn.TurnStartResponse, connectionID string, trace *protocol.W3CTraceContext) {
+	r.startTurnRuntimeAsyncWithDaybreak(params, response, connectionID, trace, nil)
+}
+
+func (r *RuntimeRouter) startTurnRuntimeAsyncWithDaybreak(params *turn.TurnStartParams, response *turn.TurnStartResponse, connectionID string, trace *protocol.W3CTraceContext, daybreak *daybreakTurnResolution) {
 	if r == nil || params == nil || response == nil {
 		return
 	}
@@ -24471,6 +24475,12 @@ func (r *RuntimeRouter) startTurnRuntimeAsync(params *turn.TurnStartParams, resp
 		cancel()
 		r.emitTurnRuntimeError(params.ThreadID, response.Turn.ID, err)
 		return
+	}
+	if daybreak != nil {
+		r.threads.UpdateTurn(params.ThreadID, response.Turn.ID, func(active *activeRuntimeTurn) {
+			copy := *daybreak
+			active.DaybreakResolution = &copy
+		})
 	}
 	if r.parkRuntimeTurnInitialInput(params.ThreadID, response.Turn.ID, paramsCopy) {
 		r.armRuntimeTurnInitialInputPersistence(ctx, params.ThreadID, response.Turn.ID)

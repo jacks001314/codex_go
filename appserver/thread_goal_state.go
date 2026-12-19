@@ -1323,6 +1323,10 @@ func (r *RuntimeRouter) startGoalContinuationTurn(params *turn.TurnStartParams) 
 	if err := r.prepareTurnStartParams(params); err != nil {
 		return err
 	}
+	resolvedDaybreak, err := r.resolveGoalDaybreakTurn(params)
+	if err != nil {
+		return err
+	}
 	if err := r.validateTurnStartEnvironments(params); err != nil {
 		return err
 	}
@@ -1353,7 +1357,7 @@ func (r *RuntimeRouter) startGoalContinuationTurn(params *turn.TurnStartParams) 
 	if response != nil {
 		r.markGoalContinuation(params.ThreadID, response.Turn.ID)
 	}
-	r.startTurnRuntimeAsync(params, response, "", nil)
+	r.startTurnRuntimeAsyncWithDaybreak(params, response, "", nil, resolvedDaybreak)
 	return nil
 }
 
