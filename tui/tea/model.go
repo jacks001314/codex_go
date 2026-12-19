@@ -1952,6 +1952,10 @@ type Options struct {
 	// OnOpenURL opens a rendered terminal hyperlink from an app-owned row,
 	// used by Ctrl-click composer-gap tips (Rust #46931).
 	OnOpenURL func(string) error
+	// OnOpenTranscriptFile hands a typed local transcript file link to the
+	// desktop. A failure falls back to the sidebar reader when the click is
+	// still current (Rust #68987).
+	OnOpenTranscriptFile func(TranscriptFileOpenRequest) error
 	// OnPrimarySelectionWrite publishes copy-on-select text to X11 PRIMARY
 	// (Rust #49112/#53753).
 	OnPrimarySelectionWrite func(string) error
@@ -3844,6 +3848,10 @@ type Model struct {
 	// a paste. Any other key press clears the window so a fresh paste proceeds.
 	suppressImagePasteUntil time.Time
 	now                     func() time.Time
+
+	onOpenTranscriptFile                   func(TranscriptFileOpenRequest) error
+	documentClickRequest                   uint64
+	terminalFileLinksNeedWorkspaceAfterGap bool
 }
 
 // transcriptMessageKey identifies the render inputs for a single transcript
@@ -4361,6 +4369,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onUpgradeMarketplace:               options.OnUpgradeMarketplace,
 		onOpenPluginURL:                    options.OnOpenPluginURL,
 		onOpenURL:                          options.OnOpenURL,
+		onOpenTranscriptFile:               options.OnOpenTranscriptFile,
 		onPrimarySelectionWrite:            options.OnPrimarySelectionWrite,
 		onPrimarySelectionRead:             options.OnPrimarySelectionRead,
 		onPrimarySelectionRelease:          options.OnPrimarySelectionRelease,
@@ -5588,6 +5597,8 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case OpenURLResultMsg:
 		m.applyOpenURLResult(msg)
 		return m, nil
+	case TranscriptFileOpenResultMsg:
+		return m, m.applyTranscriptFileOpenResult(msg)
 	case PrimarySelectionReadResultMsg:
 		m.applyPrimarySelectionRead(msg)
 		return m, nil
@@ -6683,13 +6694,14 @@ func (m *Model) terminalFileLinkHost() (codextui.FileLinkHost, bool) {
 
 // terminalFileLinksAvailable mirrors Rust terminal_file_link_workspace and the
 // app-level suppression states: links are suppressed offline, in a remote or
-// SSH/WSL pane, during a modal/selection, and while the displayed workspace is
-// not the local session workspace.
+// WSL pane, during a modal/selection, and while the displayed workspace is not
+// the local session workspace. SSH sessions can publish links for the session
+// host when Rust's file_link_host selects FileLinkHost::Named.
 func (m *Model) terminalFileLinksAvailable() bool {
-	if m == nil || m.State == nil || m.remoteAppServer || m.appServerDisconnected {
+	if m == nil || m.State == nil || m.remoteAppServer || m.appServerDisconnected || m.terminalFileLinksNeedWorkspaceAfterGap {
 		return false
 	}
-	if m.rightClickPasteEnv.WSL || m.clipboardEnvironmentValue().SSHSession {
+	if m.rightClickPasteEnv.WSL {
 		return false
 	}
 	if m.rawOutput || m.modal != nil || m.overlay != nil || m.transcriptSelection.active {

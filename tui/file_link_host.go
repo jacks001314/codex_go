@@ -117,11 +117,34 @@ func semverAtLeast(raw string, wantMajor, wantMinor, wantPatch int) bool {
 	return true
 }
 
+func paneLocalFiles(info *shell.TerminalInfo, lookup func(string) (string, bool)) bool {
+	if info == nil {
+		return false
+	}
+	if info.Name == shell.TerminalVSCode && fileLinkEnvValue(lookup, "REMOTE_CONTAINERS") == "true" {
+		return false
+	}
+	if envPresent(lookup, "SSH_TTY") || envPresent(lookup, "SSH_CONNECTION") || envPresent(lookup, "SSH_CLIENT") {
+		return false
+	}
+	return !envPresent(lookup, "MOSH_IP")
+}
+
+func paneLocalFilesForHost(info *shell.TerminalInfo, lookup func(string) (string, bool)) bool {
+	if info == nil || envPresent(lookup, "MOSH_IP") {
+		return false
+	}
+	if info.Name == shell.TerminalVSCode && fileLinkEnvValue(lookup, "REMOTE_CONTAINERS") == "true" {
+		return false
+	}
+	return true
+}
+
 func directFileSession(info *shell.TerminalInfo, lookup func(string) (string, bool)) bool {
 	if info == nil || info.Name == shell.TerminalDumb || info.Multiplexer != nil {
 		return false
 	}
-	if envPresent(lookup, "MOSH_IP") {
+	if !paneLocalFiles(info, lookup) {
 		return false
 	}
 	if term := fileLinkEnvValue(lookup, "TERM"); term == "dumb" || strings.HasPrefix(term, "screen") || strings.HasPrefix(term, "tmux") {
@@ -149,12 +172,10 @@ func fileLinkHostFor(info *shell.TerminalInfo, lookup func(string) (string, bool
 		return FileLinkHost{}, false
 	}
 	term := fileLinkEnvValue(lookup, "TERM")
-	if info.Name == shell.TerminalDumb || term == "dumb" {
-		return FileLinkHost{}, false
-	}
-	if value, ok := lookup("REMOTE_CONTAINERS"); ok && value == "true" ||
-		envPresent(lookup, "WSL_INTEROP") || envPresent(lookup, "WSL_DISTRO_NAME") ||
-		envPresent(lookup, "MOSH_IP") {
+	if info.Name == shell.TerminalDumb || term == "dumb" ||
+		!paneLocalFilesForHost(info, lookup) ||
+		fileLinkEnvValue(lookup, "REMOTE_CONTAINERS") == "true" ||
+		envPresent(lookup, "WSL_INTEROP") || envPresent(lookup, "WSL_DISTRO_NAME") {
 		return FileLinkHost{}, false
 	}
 	if info.Name == shell.TerminalRex {
@@ -162,21 +183,27 @@ func fileLinkHostFor(info *shell.TerminalInfo, lookup func(string) (string, bool
 			return FileLinkHost{}, false
 		}
 	}
-	if goos == "windows" && directFileSession(info, lookup) && !envPresent(lookup, "STY") {
+	if (goos == "windows" || info.Name == shell.TerminalRex) && !envPresent(lookup, "STY") && directFileSession(info, lookup) {
 		return FileLinkHost{Pane: true}, true
 	}
-	if info.Name == shell.TerminalRex && !envPresent(lookup, "STY") && directFileSession(info, lookup) {
-		return FileLinkHost{Pane: true}, true
-	}
-	if goos != "unix" && goos != "linux" && goos != "darwin" && goos != "freebsd" && goos != "openbsd" && goos != "netbsd" {
+	if !isUnixFileLinkHostPlatform(goos) {
 		return FileLinkHost{}, false
 	}
 	name, err := hostname()
-	name = strings.ToLower(strings.TrimRight(strings.TrimSpace(name), "."))
+	name = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(name), "."))
 	if err != nil || name == "" || name == "localhost" || name == "127.0.0.1" || name == "::1" {
 		return FileLinkHost{}, false
 	}
 	return FileLinkHost{Named: name}, true
+}
+
+func isUnixFileLinkHostPlatform(goos string) bool {
+	switch goos {
+	case "linux", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "aix":
+		return true
+	default:
+		return false
+	}
 }
 
 func TerminalFileLinkHost() (FileLinkHost, bool) {
@@ -214,7 +241,11 @@ func FileLinkURL(cwd, destination string, host FileLinkHost) (string, bool) {
 	if host.Named != "" {
 		u.Host = host.Named
 	}
-	return u.String(), true
+	rendered := u.String()
+	if len(rendered) > 8192 {
+		return "", false
+	}
+	return rendered, true
 }
 
 func isAbsoluteFileLinkPath(path string) bool {
@@ -350,12 +381,72 @@ func ResolveTerminalFileLinkHyperlinks(text, cwd string, host FileLinkHost, enab
 		if !enabled {
 			return "", false
 		}
+		path, pathOK := LocalFileLinkDestination(original)
+		if !pathOK || IsTerminalRevealFileLink(path) {
+			return "", false
+		}
 		rewritten, ok := RewriteLocalFileLinkURL(cwd, original, host)
 		if !ok {
 			return "", false
 		}
 		return rewritten, true
 	})
+}
+
+// IsTerminalRevealFileLink mirrors Rust sidebar_file::default_action Reveal.
+// OSC 8 can only open a file, so publishing an archive or installer URL could
+// execute it on a terminal that follows labels rather than visible paths.
+// TerminalFileLinkAction classifies a local transcript file for the desktop
+// handoff. It mirrors Rust sidebar_file::default_action without taking a
+// dependency on the TUI model. Source and Markdown files return no action.
+type TerminalFileLinkAction string
+
+const (
+	TerminalFileOpenDefault TerminalFileLinkAction = "open_default"
+	TerminalFileOpenBrowser TerminalFileLinkAction = "open_browser"
+	TerminalFileReveal      TerminalFileLinkAction = "reveal"
+)
+
+func TerminalFileLinkActionFor(path string, imagePreview bool) (TerminalFileLinkAction, bool) {
+	clean := strings.TrimSpace(strings.ReplaceAll(path, "\\", "/"))
+	if clean == "" {
+		return "", false
+	}
+	base := clean
+	if index := strings.LastIndex(base, "/"); index >= 0 {
+		base = base[index+1:]
+	}
+	base = strings.ToLower(base)
+	dot := strings.LastIndex(base, ".")
+	if dot < 0 || dot == len(base)-1 {
+		return "", false
+	}
+	ext := base[dot+1:]
+	switch ext {
+	case "html", "htm":
+		return TerminalFileOpenBrowser, true
+	case "png", "jpg", "jpeg", "webp":
+		if imagePreview {
+			return "", false
+		}
+		return TerminalFileOpenDefault, true
+	case "svg", "gif", "heic", "heif", "tif", "tiff", "bmp", "avif", "pdf", "doc", "docx", "odt", "rtf",
+		"xls", "xlsx", "ods", "ppt", "pptx", "odp", "mp4", "mov", "webm", "mkv", "m4v", "avi", "mp3", "wav",
+		"m4a", "ogg", "flac", "aac":
+		return TerminalFileOpenDefault, true
+	case "zip", "tar", "gz", "tgz", "7z", "rar", "exe", "app", "dmg", "pkg", "msi", "msix", "command":
+		return TerminalFileReveal, true
+	case "xz":
+		if strings.HasSuffix(base, ".tar.xz") {
+			return TerminalFileReveal, true
+		}
+	}
+	return "", false
+}
+
+func IsTerminalRevealFileLink(path string) bool {
+	action, ok := TerminalFileLinkActionFor(path, false)
+	return ok && action == TerminalFileReveal
 }
 
 func rewriteOSC8FileLinks(text string, transform func(string) (string, bool)) string {

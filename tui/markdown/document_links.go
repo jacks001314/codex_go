@@ -66,6 +66,23 @@ func DocumentLinkTarget(destination string) (string, bool) {
 	return pathText, true
 }
 
+// LocalTranscriptFileLink parses any local file link (not only Markdown) for
+// transcript clicks. Source locations remain sidebar targets even for files
+// that otherwise open on the desktop.
+func LocalTranscriptFileLink(destination string) (SidebarFileLink, bool) {
+	if original, ok := codextui.ResolveLocalFileLinkMarker(destination); ok {
+		destination = original
+	}
+	link, ok := SidebarFileLinkForDestination(destination)
+	if !ok {
+		return SidebarFileLink{}, false
+	}
+	if strings.Contains(destination, "?") {
+		return SidebarFileLink{}, false
+	}
+	return link, true
+}
+
 // posixFileURIPathText returns the literal POSIX path a file URI names. Rust
 // infers the convention from the URI and only normalizes separators for native
 // path conventions, so `file:///tmp/Guide%5Cnotes.md` addresses the file named

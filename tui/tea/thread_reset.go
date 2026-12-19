@@ -19,6 +19,13 @@ func (m *Model) resetThreadScopedState() {
 	// pending state; switchThreadID binds the next server thread afterwards.
 	m.bindThreadView("")
 	m.resetAutomaticThreadTitle()
+	// A transcript file handoff from the previous thread must not fall back
+	// into the next thread's sidebar reader (Rust desktop_click is dropped).
+	m.documentClickRequest++
+	// Rust #68986: a missed settings update can change the executor or cwd.
+	// Do not publish terminal file URLs for the new thread until fresh
+	// workspace metadata confirms the displayed workspace.
+	m.terminalFileLinksNeedWorkspaceAfterGap = true
 	// Rust #59319: terminal tracking and any in-flight restore belong to the
 	// thread being left.
 	m.clearBackgroundTerminals()

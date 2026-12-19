@@ -778,6 +778,12 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		LoadOlderHistory:               interactiveRemoteOlderHistoryLoaderWithRegistry(ctx, endpoint, historyRegistry),
 		OnSidebarFiles:                 onSidebarFiles,
 		OnSidebarDocument:              onSidebarDocument,
+		OnOpenTranscriptFile: func(request codextea.TranscriptFileOpenRequest) error {
+			if interactiveRemoteEndpointIsLocal(endpoint) && !paramsMode.UsesRemoteWorkspace() {
+				return openTranscriptFile(request)
+			}
+			return errors.New("Desktop actions are unavailable for a remote workspace")
+		},
 		// Rust #63184: a remote backend has no in-process permissions reader,
 		// so a model-requested preview asks the user before reading.
 		OnSidebarDocumentNeedsConfirmation: func(codextea.SidebarDocumentRequest) bool {

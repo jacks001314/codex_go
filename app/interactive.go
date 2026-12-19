@@ -1927,6 +1927,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		LoadOlderHistory:            interactiveOlderHistoryLoaderWithBackend(localBackend, interactiveOlderHistoryLoader(store, strings.TrimSpace(root.Shared.CWD))),
 		OnSidebarFiles:              sidebarFileHost.snapshot,
 		OnSidebarDocument:           sidebarDocumentPreviewHost.open,
+		OnOpenTranscriptFile:        openTranscriptFile,
 		OnAcknowledgeSessionRead:    interactiveSessionReadAcknowledgeHandler(store),
 		OnRenameThread:              interactiveRenameThreadHandler(),
 		OnGenerateRecap:             localStructuredGenerate,

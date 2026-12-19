@@ -160,6 +160,7 @@ func (m *Model) applyThreadSettingsValuesWithReplay(settings appserver.Settings,
 	// the provider statusline snapshot may advertise approval, permissions, and
 	// service tier.
 	m.threadSettingsConfirmed = true
+	m.terminalFileLinksNeedWorkspaceAfterGap = false
 	if cwdChanged {
 		m.invalidateAppsScope()
 	}
