@@ -54,7 +54,12 @@ type Client struct {
 	// `ExecServerClient::environment_info` OnceCell (#49805).
 	environmentInfoMu    sync.Mutex
 	environmentInfoCache *EnvironmentInfo
-	accepted             bool
+	// environmentInfoRequestMu guards environmentInfoInFlight, the shared probe
+	// concurrent discovery metadata lookups wait on (Rust #69297
+	// OnceCell::get_or_try_init).
+	environmentInfoRequestMu sync.Mutex
+	environmentInfoInFlight  *inFlightEnvironmentInfoRequest
+	accepted                 bool
 	// reconnectDisabled mirrors Rust's stdio transport, which registers no
 	// reconnect strategy: a dropped stdio connection cannot resume its session.
 	reconnectDisabled bool
@@ -78,6 +83,13 @@ type Client struct {
 type inFlightMetadataRequest struct {
 	done      chan struct{}
 	response  *FSGetMetadataResponse
+	err       error
+	abandoned bool
+}
+
+type inFlightEnvironmentInfoRequest struct {
+	done      chan struct{}
+	info      *EnvironmentInfo
 	err       error
 	abandoned bool
 }
@@ -179,6 +191,12 @@ var (
 	// variable so tests can shorten the probe.
 	environmentInfoTimeout = 30 * time.Second
 )
+
+// DiscoveryMetadataTimeout bounds one remote metadata lookup during executor
+// discovery V2 and HTTP MCP discovery: connection setup, waiting for a shared
+// probe, and the environment/info RPC share this deadline (Rust #69297
+// DISCOVERY_TIMEOUT). It is a variable so tests can shorten the lookup.
+var DiscoveryMetadataTimeout = 10 * time.Second
 
 type DialClientOptions struct {
 	ClientName      string
@@ -353,6 +371,20 @@ func (e *RPCTimedOutError) Error() string {
 		return "exec-server RPC timed out"
 	}
 	return fmt.Sprintf("exec-server protocol error: timed out waiting for exec-server `%s` response after %s", e.Method, e.Timeout)
+}
+
+// EnvironmentInfoTimedOutError reports that a bounded discovery metadata lookup
+// expired before the environment/info RPC was sent, so no connection is retired
+// (Rust #69297 ExecServerError::EnvironmentInfoTimedOut).
+type EnvironmentInfoTimedOutError struct {
+	Timeout time.Duration
+}
+
+func (e *EnvironmentInfoTimedOutError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("exec-server metadata lookup timed out after %s before sending environment/info", e.Timeout)
 }
 
 // IsRetryableRecoveryError reports whether an exec-server error should be
@@ -1436,6 +1468,173 @@ func (c *Client) cachedEnvironmentInfo(ctx context.Context) (*EnvironmentInfo, e
 	cached = c.environmentInfoCache
 	c.environmentInfoMu.Unlock()
 	return cached, nil
+}
+
+// EnvironmentInfoForDiscovery bounds one remote metadata lookup used during
+// executor discovery V2 and HTTP MCP discovery (Rust #69297
+// LazyRemoteExecServerClient::environment_info_with_timeout). Connection setup,
+// waiting for a shared in-flight probe, and the environment/info RPC share one
+// deadline. Only the caller that sent a stalled RPC retires the connection; a
+// waiter that expires first reports EnvironmentInfoTimedOutError and leaves the
+// transport alone.
+func (c *Client) EnvironmentInfoForDiscovery(ctx context.Context, timeout time.Duration) (*EnvironmentInfo, error) {
+	if timeout <= 0 {
+		timeout = DiscoveryMetadataTimeout
+	}
+	return c.EnvironmentInfoForDiscoveryUntil(ctx, time.Now().Add(timeout), timeout)
+}
+
+// EnvironmentInfoForDiscoveryUntil is EnvironmentInfoForDiscovery with a
+// deadline that may already cover connection setup performed by the caller
+// (Rust #69297 lookup_timeout covering LazyRemoteExecServerClient::get) while
+// timeout stays the full discovery budget reported by typed errors.
+func (c *Client) EnvironmentInfoForDiscoveryUntil(ctx context.Context, deadline time.Time, timeout time.Duration) (*EnvironmentInfo, error) {
+	if c == nil {
+		return nil, errors.New("exec-server client is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = DiscoveryMetadataTimeout
+	}
+	if deadline.IsZero() {
+		deadline = time.Now().Add(timeout)
+	}
+	for {
+		c.environmentInfoMu.Lock()
+		cached := c.environmentInfoCache
+		c.environmentInfoMu.Unlock()
+		if cached != nil {
+			return cached, nil
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return nil, &EnvironmentInfoTimedOutError{Timeout: timeout}
+		}
+
+		c.environmentInfoRequestMu.Lock()
+		request := c.environmentInfoInFlight
+		owner := request == nil
+		if owner {
+			request = &inFlightEnvironmentInfoRequest{done: make(chan struct{})}
+			c.environmentInfoInFlight = request
+		}
+		c.environmentInfoRequestMu.Unlock()
+
+		if owner {
+			info, err := c.environmentInfoForDiscoveryUncoalesced(ctx, deadline, timeout)
+			c.environmentInfoRequestMu.Lock()
+			if c.environmentInfoInFlight == request {
+				c.environmentInfoInFlight = nil
+			}
+			if err != nil && ctx.Err() != nil {
+				request.abandoned = true
+			} else {
+				request.info = info
+				request.err = err
+			}
+			close(request.done)
+			c.environmentInfoRequestMu.Unlock()
+			return info, err
+		}
+
+		timer := time.NewTimer(remaining)
+		select {
+		case <-request.done:
+			timer.Stop()
+			if request.abandoned {
+				continue
+			}
+			return request.info, request.err
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+			return nil, &EnvironmentInfoTimedOutError{Timeout: timeout}
+		}
+	}
+}
+
+// environmentInfoForDiscoveryUncoalesced runs the bounded probe for the caller
+// that owns the shared request.
+func (c *Client) environmentInfoForDiscoveryUncoalesced(ctx context.Context, deadline time.Time, timeout time.Duration) (*EnvironmentInfo, error) {
+	lookupCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	// Connection setup shares the lookup deadline. A timeout before the probe
+	// is sent must not retire the transport.
+	if err := c.ensureConnected(lookupCtx); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if lookupCtx.Err() != nil {
+			return nil, &EnvironmentInfoTimedOutError{Timeout: timeout}
+		}
+		return nil, err
+	}
+
+	var response EnvironmentInfo
+	if err := c.call(lookupCtx, MethodEnvironmentInfo, map[string]any{}, &response); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if lookupCtx.Err() != nil {
+			timeoutErr := &RPCTimedOutError{Method: MethodEnvironmentInfo, Timeout: timeout}
+			if !c.reconnectDisabled {
+				c.retireProbedConnection(timeoutErr)
+			}
+			return nil, timeoutErr
+		}
+		return nil, err
+	}
+	c.rememberEnvironmentInfo(&response)
+	c.environmentInfoMu.Lock()
+	cached := c.environmentInfoCache
+	c.environmentInfoMu.Unlock()
+	return cached, nil
+}
+
+// EnvironmentCapabilitiesForDiscovery reports the initialized session's
+// capability bits using the bounded discovery metadata lookup (Rust #69297
+// Environment::info_for_discovery).
+func (c *Client) EnvironmentCapabilitiesForDiscovery(ctx context.Context, timeout time.Duration) (*EnvironmentCapabilities, error) {
+	if timeout <= 0 {
+		timeout = DiscoveryMetadataTimeout
+	}
+	return c.EnvironmentCapabilitiesForDiscoveryUntil(ctx, time.Now().Add(timeout), timeout)
+}
+
+// EnvironmentCapabilitiesForDiscoveryUntil is
+// EnvironmentCapabilitiesForDiscovery with a caller-owned shared deadline.
+func (c *Client) EnvironmentCapabilitiesForDiscoveryUntil(ctx context.Context, deadline time.Time, timeout time.Duration) (*EnvironmentCapabilities, error) {
+	info, err := c.EnvironmentInfoForDiscoveryUntil(ctx, deadline, timeout)
+	if err != nil {
+		return nil, err
+	}
+	capabilities := info.Capabilities
+	return &capabilities, nil
+}
+
+// SupportsCapabilityDiscoveryV2ForDiscovery reports whether the executor
+// advertises a compatible V2 discovery contract using the bounded discovery
+// metadata lookup (Rust #69297 Environment::info_for_discovery).
+func (c *Client) SupportsCapabilityDiscoveryV2ForDiscovery(ctx context.Context, timeout time.Duration) (bool, error) {
+	if timeout <= 0 {
+		timeout = DiscoveryMetadataTimeout
+	}
+	return c.SupportsCapabilityDiscoveryV2ForDiscoveryUntil(ctx, time.Now().Add(timeout), timeout)
+}
+
+// SupportsCapabilityDiscoveryV2ForDiscoveryUntil is
+// SupportsCapabilityDiscoveryV2ForDiscovery with a caller-owned shared
+// deadline.
+func (c *Client) SupportsCapabilityDiscoveryV2ForDiscoveryUntil(ctx context.Context, deadline time.Time, timeout time.Duration) (bool, error) {
+	info, err := c.EnvironmentInfoForDiscoveryUntil(ctx, deadline, timeout)
+	if err != nil {
+		return false, err
+	}
+	return SupportsCapabilityDiscoveryV2(info), nil
 }
 
 // errWritableFileStreamsUnsupported is returned before a writable file request

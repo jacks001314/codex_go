@@ -3,8 +3,10 @@ package appserver
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"codex_go/config"
 	execserverclient "codex_go/execserver"
@@ -120,6 +122,75 @@ func (s *runtimeCapabilityDiscoveryV2Cache) client(ctx context.Context, record E
 	return client, nil
 }
 
+const executorDiscoveryV2MetadataTimeoutMetric = "codex.executor_discovery_v2.metadata_timeout"
+
+// executorDiscoveryV2MetadataTimeout reports the phase and budget of a bounded
+// discovery metadata timeout (Rust #69297): a lookup that expired while
+// connecting or waiting on a shared probe reports connection_or_cache, while an
+// environment/info RPC that timed out after it was sent reports rpc.
+func executorDiscoveryV2MetadataTimeout(err error, parent context.Context) (string, time.Duration, bool) {
+	if err == nil || (parent != nil && parent.Err() != nil) {
+		return "", 0, false
+	}
+	var timedOut *execserverclient.EnvironmentInfoTimedOutError
+	if errors.As(err, &timedOut) {
+		return "connection_or_cache", timedOut.Timeout, true
+	}
+	var rpcTimedOut *execserverclient.RPCTimedOutError
+	if errors.As(err, &rpcTimedOut) && rpcTimedOut.Method == execserverclient.MethodEnvironmentInfo {
+		return "rpc", rpcTimedOut.Timeout, true
+	}
+	return "", 0, false
+}
+
+// executorDiscoveryClient resolves the executor client for one remote metadata
+// lookup with one shared deadline covering connection setup, waiting for a
+// shared in-flight probe, and the RPC (Rust #69297). Connection setup that
+// expires before any probe is sent reports EnvironmentInfoTimedOutError so
+// callers classify it as connection_or_cache; the deadline is returned so the
+// metadata probe spends only the remaining budget.
+func (r *RuntimeRouter) executorDiscoveryClient(ctx context.Context, cache *runtimeCapabilityDiscoveryV2Cache, record EnvironmentRecord) (*execserverclient.Client, time.Time, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	deadline := time.Now().Add(execserverclient.DiscoveryMetadataTimeout)
+	connectCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	client, err := cache.client(connectCtx, record)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, deadline, ctx.Err()
+		}
+		if connectCtx.Err() != nil {
+			return nil, deadline, &execserverclient.EnvironmentInfoTimedOutError{Timeout: execserverclient.DiscoveryMetadataTimeout}
+		}
+		return nil, deadline, err
+	}
+	return client, deadline, nil
+}
+
+// executorDiscoveryV2Support resolves the executor's environment/info metadata
+// for discovery with one shared deadline covering connection setup, waiting for
+// a shared in-flight probe, and the RPC (Rust #69297). Only the caller that
+// sent a stalled RPC retires the connection.
+func (r *RuntimeRouter) executorDiscoveryV2Support(ctx context.Context, cache *runtimeCapabilityDiscoveryV2Cache, record EnvironmentRecord) (bool, error) {
+	client, deadline, err := r.executorDiscoveryClient(ctx, cache, record)
+	if err != nil {
+		return false, err
+	}
+	return client.SupportsCapabilityDiscoveryV2ForDiscoveryUntil(ctx, deadline, execserverclient.DiscoveryMetadataTimeout)
+}
+
+// recordExecutorDiscoveryV2MetadataTimeout counts one bounded discovery
+// metadata timeout by phase (Rust #69297
+// codex.executor_discovery_v2.metadata_timeout).
+func (r *RuntimeRouter) recordExecutorDiscoveryV2MetadataTimeout(phase string) {
+	if r == nil || r.services.TurnMetrics == nil {
+		return
+	}
+	r.services.TurnMetrics.Counter(executorDiscoveryV2MetadataTimeoutMetric, 1, map[string]string{"phase": phase})
+}
+
 func environmentDiscoveryV2InstanceKey(record EnvironmentRecord) string {
 	if instanceID := strings.TrimSpace(record.InstanceID); instanceID != "" {
 		return instanceID
@@ -182,13 +253,17 @@ func (r *RuntimeRouter) executorCapabilityDiscoveryV2ForStep(ctx context.Context
 			continue
 		}
 		target := &executorCapabilityDiscoveryV2Target{service: cache, record: *record}
-		client, clientErr := cache.client(ctx, *record)
-		if clientErr != nil {
-			snapshots = append(snapshots, executorCapabilityDiscoveryV2Failure(environmentID))
-			continue
-		}
-		supported, capabilityErr := client.SupportsCapabilityDiscoveryV2(ctx)
-		if capabilityErr != nil {
+		supported, supportErr := r.executorDiscoveryV2Support(ctx, cache, *record)
+		if supportErr != nil {
+			// Rust #69297: report connection or cache-wait timeouts separately
+			// from stalled environment/info RPCs.
+			if phase, timeout, ok := executorDiscoveryV2MetadataTimeout(supportErr, ctx); ok {
+				r.recordExecutorDiscoveryV2MetadataTimeout(phase)
+				slog.Warn("executor discovery V2 metadata lookup timed out",
+					"environment_id", environmentID,
+					"phase", phase,
+					"timeout_ms", timeout.Milliseconds())
+			}
 			snapshots = append(snapshots, executorCapabilityDiscoveryV2Failure(environmentID))
 			continue
 		}

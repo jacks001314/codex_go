@@ -75,13 +75,13 @@ func (r *RuntimeRouter) discoverExecutorHTTPMCPServers(ctx context.Context, thre
 		if info, ok := r.services.Environment.CachedInfo(environmentID); ok && info != nil && !info.Capabilities.EnvironmentConfigRead {
 			continue
 		}
-		client, err := cache.client(ctx, *record)
+		client, deadline, err := r.executorDiscoveryClient(ctx, cache, *record)
 		if err != nil {
 			r.recordExecutorMCPDiscoveryMetric(executorMCPDiscoveryMetric, map[string]string{"outcome": "error"})
 			slog.Warn("failed to connect for executor MCP discovery", "environment_id", environmentID, "error", err)
 			continue
 		}
-		capabilities, err := client.EnvironmentCapabilities(ctx)
+		capabilities, err := client.EnvironmentCapabilitiesForDiscoveryUntil(ctx, deadline, execserverclient.DiscoveryMetadataTimeout)
 		if err != nil {
 			r.recordExecutorMCPDiscoveryMetric(executorMCPDiscoveryMetric, map[string]string{"outcome": "error"})
 			continue

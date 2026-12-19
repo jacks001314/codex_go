@@ -104,12 +104,12 @@ func (r *RuntimeRouter) prewarmExecutorCapabilityDiscoveryV2(ctx context.Context
 		if !strings.HasPrefix(cwd, "file://") {
 			continue
 		}
-		client, clientErr := cache.client(ctx, *record)
+		client, deadline, clientErr := r.executorDiscoveryClient(ctx, cache, *record)
 		if clientErr != nil {
 			slog.Warn("executor discovery V2 prewarm could not connect", "environment_id", environmentID, "error", clientErr)
 			continue
 		}
-		supported, capabilityErr := client.SupportsCapabilityDiscoveryV2(ctx)
+		supported, capabilityErr := client.SupportsCapabilityDiscoveryV2ForDiscoveryUntil(ctx, deadline, execserverclient.DiscoveryMetadataTimeout)
 		if capabilityErr != nil {
 			slog.Warn("could not read executor discovery V2 support during prewarm", "environment_id", environmentID, "error", capabilityErr)
 			continue
