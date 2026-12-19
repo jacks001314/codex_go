@@ -14491,6 +14491,7 @@ func (r *RuntimeRouter) handleSkillsList(request *Request) (*SkillsListResponse,
 	}
 	entries := append(cloneSkills(response.Skills), pluginEntries...)
 	entries = dedupeSkillsByPath(entries)
+	entries = dedupBundledAndHostedSkills(entries)
 	sort.SliceStable(entries, func(i int, j int) bool {
 		if skillScopeRank(entries[i].Scope) != skillScopeRank(entries[j].Scope) {
 			return skillScopeRank(entries[i].Scope) < skillScopeRank(entries[j].Scope)
@@ -23583,6 +23584,7 @@ func (r *RuntimeRouter) skillMetadataForMCPRequirements(threadID string, cfg *co
 			}
 		}
 	}
+	entries = dedupBundledAndHostedSkills(entries)
 	if capabilityEntries, _, capabilityErr := r.selectedCapabilitySkillEntriesForRuntime(threadID); capabilityErr == nil {
 		if capabilityEntries, capabilityErr = r.services.Skills.applyConfigEntries(capabilityEntries, listParams.Config); capabilityErr == nil {
 			entries = append(entries, capabilityEntries...)

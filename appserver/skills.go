@@ -1536,6 +1536,73 @@ func dedupeSkillsByPath(entries []SkillsListEntry) []SkillsListEntry {
 	return out
 }
 
+// hostedBundledSkillReplacements mirrors Rust #69001
+// (`dedup_bundled_skills` in ext/skills/src/loader/host_merge.rs): a curated
+// hosted plugin skill may replace the same-named bundled system skill, keyed
+// by the remote plugin identity that must match.
+var hostedBundledSkillReplacements = []struct {
+	name     string
+	remoteID string
+}{
+	{name: "review-agent", remoteID: "plugins_6b0f3db8fa94819183ad2c18318fcd06"},
+}
+
+// dedupBundledAndHostedSkills collapses a bundled system skill and its curated
+// hosted copy into one entry. The hosted copy wins only when it loaded, carries
+// the expected remote plugin identity, does not broaden implicit invocation
+// beyond the bundled skill, and the bundled skill was not disabled by config.
+// A disabled hosted copy stays disabled without restoring the bundled one, and
+// skills from other marketplaces are untouched.
+func dedupBundledAndHostedSkills(entries []SkillsListEntry) []SkillsListEntry {
+	out := entries
+	for _, replacement := range hostedBundledSkillReplacements {
+		isBundled := func(entry *SkillsListEntry) bool {
+			return strings.EqualFold(strings.TrimSpace(entry.Scope), "system") && entry.Name == replacement.name
+		}
+		bundledIndex := -1
+		for i := range out {
+			if isBundled(&out[i]) {
+				bundledIndex = i
+				break
+			}
+		}
+		disabled := false
+		implicit := false
+		if bundledIndex >= 0 {
+			disabled = !out[bundledIndex].Enabled
+			implicit = out[bundledIndex].AllowsImplicitInvocation()
+		}
+		pluginID := replacement.name + "@openai-curated-remote"
+		hostedName := replacement.name + ":" + replacement.name
+		selected := false
+		kept := make([]SkillsListEntry, 0, len(out))
+		for i := range out {
+			entry := out[i]
+			if entry.PluginID != pluginID || entry.Name != hostedName {
+				kept = append(kept, entry)
+				continue
+			}
+			if selected || disabled || entry.RemotePluginID != replacement.remoteID || (!implicit && entry.AllowsImplicitInvocation()) {
+				continue
+			}
+			selected = true
+			kept = append(kept, entry)
+		}
+		out = kept
+		if selected {
+			filtered := make([]SkillsListEntry, 0, len(out))
+			for i := range out {
+				if isBundled(&out[i]) {
+					continue
+				}
+				filtered = append(filtered, out[i])
+			}
+			out = filtered
+		}
+	}
+	return out
+}
+
 func skillMetadataProductsValid(metadata *skillMetadataPolicy) bool {
 	if metadata == nil {
 		return true

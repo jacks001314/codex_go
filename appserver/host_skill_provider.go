@@ -217,6 +217,7 @@ func (r *RuntimeRouter) hostSkillEntriesForToolPlan(ctx context.Context, threadI
 		}
 		entries = append(entries, plugins...)
 	}
+	entries = dedupBundledAndHostedSkills(entries)
 	warnings := make([]string, 0, len(response.Errors))
 	for _, skillErr := range response.Errors {
 		warnings = append(warnings, fmt.Sprintf("Failed to load skill at %s: %s", skillErr.Path, skillErr.Message))
