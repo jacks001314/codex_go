@@ -2080,6 +2080,9 @@ type Options struct {
 	TUIThemeStyles     *styles.Styles
 }
 
+// terminalFileLinkHostOverride lets tests pin terminal capability decisions.
+var terminalFileLinkHostOverride func() (codextui.FileLinkHost, bool)
+
 type Model struct {
 	// ThreadViews groups the selected conversation's widget presentation:
 	// transcript viewport/scrollback, follow/selection state, backtrack state,
@@ -6668,6 +6671,57 @@ func (m *Model) ViewContent() string {
 	return m.frameOutput()
 }
 
+// terminalFileLinkHost reports whether this process may publish transcript
+// file URLs to the terminal (Rust terminal_capabilities::terminal_file_link_host,
+// #68986). Tests inject the host through terminalFileLinkHostOverride.
+func (m *Model) terminalFileLinkHost() (codextui.FileLinkHost, bool) {
+	if terminalFileLinkHostOverride != nil {
+		return terminalFileLinkHostOverride()
+	}
+	return codextui.TerminalFileLinkHost()
+}
+
+// terminalFileLinksAvailable mirrors Rust terminal_file_link_workspace and the
+// app-level suppression states: links are suppressed offline, in a remote or
+// SSH/WSL pane, during a modal/selection, and while the displayed workspace is
+// not the local session workspace.
+func (m *Model) terminalFileLinksAvailable() bool {
+	if m == nil || m.State == nil || m.remoteAppServer || m.appServerDisconnected {
+		return false
+	}
+	if m.rightClickPasteEnv.WSL || m.clipboardEnvironmentValue().SSHSession {
+		return false
+	}
+	if m.rawOutput || m.modal != nil || m.overlay != nil || m.transcriptSelection.active {
+		return false
+	}
+	cwd := strings.TrimSpace(m.sessionCWD)
+	return cwd != "" && strings.TrimSpace(m.State.CWD) == cwd
+}
+
+// rewriteTranscriptTerminalFileLinks turns rendered local file links into an
+// app-internal marker. The marker supports in-app Ctrl-click previews on every
+// transport. frameOutput resolves it into a terminal file URL only when the
+// terminal host and workspace are usable (Rust #68986).
+func (m *Model) rewriteTranscriptTerminalFileLinks(transcript string) string {
+	if !strings.Contains(transcript, "file://") {
+		return transcript
+	}
+	return codextui.MarkerLocalFileLinkHyperlinks(transcript)
+}
+
+// resolveTerminalFileLinks is the final terminal-output half of #68986. Only
+// app-marked transcript links are changed, leaving sidebar previews and web
+// links untouched.
+func (m *Model) resolveTerminalFileLinks(frame string) string {
+	if !strings.Contains(frame, codextui.LocalFileLinkMarkerPrefix) {
+		return frame
+	}
+	host, ok := m.terminalFileLinkHost()
+	enabled := m.terminalFileLinksAvailable()
+	return codextui.ResolveTerminalFileLinkHyperlinks(frame, strings.TrimSpace(m.sessionCWD), host, enabled && ok)
+}
+
 // frameOutput is the painted frame with app-only hyperlinks stripped.
 // Saved-conversation links stay in the model text so clicks can hit-test
 // them, but the terminal must never receive an OSC 8 target that would
@@ -6676,7 +6730,7 @@ func (m *Model) frameOutput() string {
 	if m == nil {
 		return ""
 	}
-	return m.applyLinkHover(codextui.StripThreadLinkHyperlinks(m.viewString()))
+	return m.applyLinkHover(m.resolveTerminalFileLinks(codextui.StripThreadLinkHyperlinks(m.viewString())))
 }
 
 func (m *Model) viewString() string {
@@ -6789,6 +6843,7 @@ func (m *Model) renderConversationBody() string {
 		return m.overlayKeyChordHUD(panes)
 	}
 	transcript := m.transcript.View()
+	transcript = m.rewriteTranscriptTerminalFileLinks(transcript)
 	transcript = m.applyPinnedPromptHeader(transcript, 0)
 	sections := []string{}
 	if restoreHeader != "" {

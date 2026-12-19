@@ -4,6 +4,8 @@ import (
 	"net/url"
 	"strings"
 	"unicode"
+
+	codextui "codex_go/tui"
 )
 
 // Rust parity: codex-rs/tui/src/markdown_render/local_links.rs::sidebar_file_link
@@ -17,6 +19,9 @@ import (
 // path the reader addresses; a POSIX `file://` target keeps literal backslashes
 // because they are filename characters on that convention.
 func DocumentLinkTarget(destination string) (string, bool) {
+	if original, ok := codextui.ResolveLocalFileLinkMarker(destination); ok {
+		destination = original
+	}
 	if destination == "" || len(destination) > 8192 || strings.ContainsAny(destination, "#?") {
 		return "", false
 	}
