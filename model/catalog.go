@@ -326,6 +326,9 @@ type ModelTokenBudgetConfig struct {
 	GuidanceMessage                 string `json:"guidance_message"`
 	AutoCompactFallbackPrompt       string `json:"auto_compact_fallback_prompt"`
 	AutoCompactFallbackBufferTokens int    `json:"auto_compact_fallback_buffer_tokens"`
+	// HistoryNotesToolsInCodeMode exposes the hosted history and notes tools
+	// only inside Code Mode (Rust #69018).
+	HistoryNotesToolsInCodeMode bool `json:"history_notes_tools_in_code_mode"`
 }
 
 // AutoReviewMessages mirrors Rust AutoReviewMessages (#39741): catalog-provided

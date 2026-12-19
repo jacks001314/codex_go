@@ -260,10 +260,17 @@ func newToolExecutorWithCatalog(action Action, backend *Backend, sessionID strin
 		Description:          action.Description(),
 		InputSchema:          action.Parameters(),
 		Parallel:             action.SupportsParallel(),
+		Exposure:             backend.Exposure(),
 		NamespaceDescription: action.NamespaceDescription(),
 	}
 	spec = applyHistoryNotesCatalog(action, spec, history, notes)
 	return tool.NewExecutorFunc(spec, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		// Rust #69018: a Code Mode cell can outlive the step that advertised
+		// these tools, so the current call source decides whether this call is
+		// still available.
+		if !historyNotesAvailableForInvocation(backend.Exposure(), invocation) {
+			return nil, tool.RespondToModel("This tool is unavailable in the current tool mode.")
+		}
 		arguments := map[string]any{}
 		if invocation != nil {
 			if err := invocation.DecodeArguments(&arguments); err != nil {
@@ -277,8 +284,18 @@ func newToolExecutorWithCatalog(action Action, backend *Backend, sessionID strin
 		if err != nil {
 			return nil, tool.RespondToModel(err.Error())
 		}
-		return historyNotesToolOutput(result)
+		return backend.ToolOutput(result)
 	})
+}
+
+// historyNotesAvailableForInvocation mirrors the per-call exposure check in
+// Rust HistoryNotesTool::handle (#69018): a direct call needs a direct exposure
+// and a nested Code Mode call needs a Code Mode exposure.
+func historyNotesAvailableForInvocation(exposure tool.Exposure, invocation *tool.Invocation) bool {
+	if invocation != nil && invocation.Source == tool.InvocationSourceCodeMode {
+		return tool.IsCodeModeAvailable(exposure)
+	}
+	return tool.IsModelVisible(exposure)
 }
 
 // applyHistoryNotesCatalog applies one action catalog entry plus the namespace
@@ -312,6 +329,15 @@ func stringFromAny(value any) string {
 	return text
 }
 
+// ToolOutput converts one backend result for this backend's exposure (Rust
+// HttpBackend::handle, #69018).
+func (b *Backend) ToolOutput(result json.RawMessage) (*tool.Output, error) {
+	if b != nil && b.CodeModeOnly {
+		return historyNotesCodeModeOutput(result)
+	}
+	return historyNotesToolOutput(result)
+}
+
 // historyNotesToolOutput converts a history/notes backend result into a tool
 // output (Rust HistoryNotesToolOutput, #41292). The backend applies the output
 // budget before encryption, so the result is returned unchanged. Any `images`
@@ -322,9 +348,9 @@ func historyNotesToolOutput(result json.RawMessage) (*tool.Output, error) {
 	if err := json.Unmarshal(result, &value); err != nil {
 		return nil, tool.RespondToModel("History backend returned invalid JSON.")
 	}
-	imagesRaw, hasImages := value["images"]
-	if hasImages {
-		delete(value, "images")
+	images, err := takeHistoryImages(value)
+	if err != nil {
+		return nil, err
 	}
 	sanitized, err := json.Marshal(value)
 	if err != nil {
@@ -332,46 +358,13 @@ func historyNotesToolOutput(result json.RawMessage) (*tool.Output, error) {
 	}
 	sanitizedText := string(sanitized)
 
-	capacity := 1
-	if hasImages {
-		images, ok := imagesRaw.([]any)
-		if !ok {
-			return nil, tool.RespondToModel("History backend returned invalid image content.")
-		}
-		capacity = 1 + len(images)
-	}
-	contentItems := make([]map[string]any, 0, capacity)
+	contentItems := make([]map[string]any, 0, 1+len(images))
 	if encrypted, ok := value["encrypted_output"].(string); ok {
 		contentItems = append(contentItems, map[string]any{"type": "encrypted_content", "encrypted_content": encrypted})
 	} else {
 		contentItems = append(contentItems, map[string]any{"type": "input_text", "text": sanitizedText})
 	}
-	if hasImages {
-		images, ok := imagesRaw.([]any)
-		if !ok {
-			return nil, tool.RespondToModel("History backend returned invalid image content.")
-		}
-		for _, image := range images {
-			item, ok := image.(map[string]any)
-			if !ok {
-				return nil, tool.RespondToModel("History backend returned invalid image content.")
-			}
-			data, _ := item["data"].(string)
-			mimeType, _ := item["mime_type"].(string)
-			if data == "" || mimeType == "" {
-				return nil, tool.RespondToModel("History backend returned invalid image content.")
-			}
-			detail, ok := historyImageDetail(item["detail"])
-			if !ok {
-				return nil, tool.RespondToModel("History backend returned invalid image content.")
-			}
-			content := map[string]any{"type": "input_image", "image_url": "data:" + mimeType + ";base64," + data}
-			if detail != "" {
-				content["detail"] = detail
-			}
-			contentItems = append(contentItems, content)
-		}
-	}
+	contentItems = append(contentItems, images...)
 	return &tool.Output{
 		Success: true,
 		Body:    sanitizedText,
@@ -380,6 +373,83 @@ func historyNotesToolOutput(result json.RawMessage) (*tool.Output, error) {
 			"content_items": contentItems,
 		},
 	}, nil
+}
+
+// historyNotesCodeModeOutput mirrors Rust HistoryNotesToolOutput::for_code_mode
+// (#69018): a Code Mode cell reads the structured backend result and its image
+// attachments directly, while the model-facing output and the logged result
+// keep no history content. Encrypted results are not readable in Code Mode, and
+// a backend-reported operation error reaches the cell as a tool error.
+func historyNotesCodeModeOutput(result json.RawMessage) (*tool.Output, error) {
+	var value map[string]any
+	if err := json.Unmarshal(result, &value); err != nil || value == nil {
+		return nil, tool.RespondToModel("History backend did not return a readable result for Code Mode.")
+	}
+	if encrypted, ok := value["encrypted_output"]; ok && encrypted != nil {
+		return nil, tool.RespondToModel("History backend did not return a readable result for Code Mode.")
+	}
+	// Memento returns operation errors as HTTP 200 with a model-facing message.
+	if message, ok := value["error"].(string); ok {
+		return nil, tool.RespondToModel(message)
+	}
+	attachments, err := takeHistoryImages(value)
+	if err != nil {
+		return nil, err
+	}
+	if len(attachments) > 0 {
+		value["attachments"] = attachments
+	}
+	data := make(map[string]any, len(value))
+	for key, item := range value {
+		data[key] = item
+	}
+	return &tool.Output{
+		Success:    true,
+		Body:       historyNotesCodeModeOutputBody,
+		Data:       data,
+		LogPreview: "null",
+	}, nil
+}
+
+// historyNotesCodeModeOutputBody is the model-facing output a Code Mode call
+// reports instead of the history content (Rust for_code_mode).
+const historyNotesCodeModeOutputBody = "[history result]"
+
+// takeHistoryImages removes the backend's `images` attachments and converts
+// them to `input_image` content items (Rust HistoryNotesToolOutput::take_images,
+// #69018). Invalid image content is a model-facing error.
+func takeHistoryImages(value map[string]any) ([]map[string]any, error) {
+	imagesRaw, ok := value["images"]
+	if !ok {
+		return nil, nil
+	}
+	delete(value, "images")
+	images, ok := imagesRaw.([]any)
+	if !ok {
+		return nil, tool.RespondToModel("History backend returned invalid image content.")
+	}
+	items := make([]map[string]any, 0, len(images))
+	for _, image := range images {
+		item, ok := image.(map[string]any)
+		if !ok {
+			return nil, tool.RespondToModel("History backend returned invalid image content.")
+		}
+		data, _ := item["data"].(string)
+		mimeType, _ := item["mime_type"].(string)
+		if data == "" || mimeType == "" {
+			return nil, tool.RespondToModel("History backend returned invalid image content.")
+		}
+		detail, ok := historyImageDetail(item["detail"])
+		if !ok {
+			return nil, tool.RespondToModel("History backend returned invalid image content.")
+		}
+		content := map[string]any{"type": "input_image", "image_url": "data:" + mimeType + ";base64," + data}
+		if detail != "" {
+			content["detail"] = detail
+		}
+		items = append(items, content)
+	}
+	return items, nil
 }
 
 // historyImageDetail validates a history image attachment's detail annotation

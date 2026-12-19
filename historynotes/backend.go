@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"codex_go/tool"
 )
 
 const backendTimeout = 35 * time.Second
@@ -53,6 +55,19 @@ type Backend struct {
 	ApplyAuth            func(*http.Request, []byte) error
 	HTTPDoer             func(*http.Request) (*http.Response, error)
 	ToolTruncationPolicy *ToolTruncationPolicy
+	// CodeModeOnly exposes the history and notes tools only to nested Code Mode
+	// calls and hands their structured results to JavaScript (Rust
+	// HttpBackend::code_mode_only, #69018).
+	CodeModeOnly bool
+}
+
+// Exposure mirrors Rust HttpBackend::exposure (#69018): the tools stay on the
+// direct model surface unless the step's model opts in to Code Mode.
+func (b *Backend) Exposure() tool.Exposure {
+	if b != nil && b.CodeModeOnly {
+		return tool.ExposureCodeModeOnly
+	}
+	return tool.ExposureDirectModelOnly
 }
 
 func (b *Backend) Call(ctx context.Context, path string, sessionID string, currentAgentName string, arguments map[string]any) (json.RawMessage, error) {
@@ -81,7 +96,8 @@ func (b *Backend) Call(ctx context.Context, path string, sessionID string, curre
 		return nil, fmt.Errorf("%s The backend request could not be built.", operationErrorPrefix)
 	}
 	request.Header.Set("Content-Type", "application/json")
-	if encryptedArgumentsRoute(path) {
+	// Responses encrypts these arguments only on direct calls.
+	if !b.CodeModeOnly && encryptedArgumentsRoute(path) {
 		request.Header.Set(encryptedToolArgumentsHeader, "true")
 	}
 	if b.ToolTruncationPolicy != nil {
