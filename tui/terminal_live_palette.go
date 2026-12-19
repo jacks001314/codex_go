@@ -31,9 +31,9 @@ var (
 	livePaletteStdoutIsTerminal = func() bool { return stdoutIsTerminal() }
 )
 
-// SupportsLivePalette mirrors terminal_capabilities::supports_live_palette: only
-// a direct local Kitty, Ghostty, or Rex session may subscribe to live terminal
-// color reporting. Everything else keeps the startup-cached palette.
+// SupportsLivePalette mirrors terminal_capabilities::supports_live_palette: a
+// direct local Kitty, Ghostty, Rex, iTerm2, or Herdr pane may subscribe to live
+// terminal color reporting. Everything else keeps the startup-cached palette.
 func SupportsLivePalette() (supported bool) {
 	if runtime.GOOS == "windows" {
 		return false
@@ -67,12 +67,11 @@ func supportsLivePaletteFor(
 	if !isDirectTerminalInfo(info, lookupEnv) {
 		return false
 	}
-	switch info.Name {
-	case shell.TerminalKitty, shell.TerminalGhostty, shell.TerminalRex:
+	if info.Name == shell.TerminalKitty || info.Name == shell.TerminalGhostty ||
+		info.Name == shell.TerminalRex || info.Name == shell.TerminalIterm2 {
 		return true
-	default:
-		return false
 	}
+	return info.TermProgram != nil && strings.EqualFold(strings.TrimSpace(*info.TermProgram), "herdr")
 }
 
 // isDirectTerminalInfo mirrors terminal_capabilities::is_direct_terminal: a

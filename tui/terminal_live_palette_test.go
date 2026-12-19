@@ -25,7 +25,7 @@ func TestSupportsLivePaletteRequiresSupportedDirectLocalTerminal(t *testing.T) {
 		{name: "ghostty", terminal: shell.TerminalGhostty, term: term, expected: true},
 		{name: "rex", terminal: shell.TerminalRex, term: term, expected: true},
 		{name: "kitty", terminal: shell.TerminalKitty, term: term, expected: true},
-		{name: "iterm2", terminal: shell.TerminalIterm2, term: term},
+		{name: "iterm2", terminal: shell.TerminalIterm2, term: term, expected: true},
 		{name: "unknown", terminal: shell.TerminalUnknown, term: term},
 		{name: "ssh", terminal: shell.TerminalGhostty, term: term, ssh: true},
 		{name: "tmux", terminal: shell.TerminalGhostty, multiplexer: tmux, term: term},
@@ -104,6 +104,22 @@ func TestSupportsLivePaletteHonorsInjectedSession(t *testing.T) {
 func TestSetDefaultTerminalColorsReportsChanges(t *testing.T) {
 	restore := SetDefaultTerminalColorsForTest(nil)
 	defer restore()
+
+	herdrProgram := "herdr"
+	herdr := &shell.TerminalInfo{Name: shell.TerminalUnknown, TermProgram: &herdrProgram}
+	env := func(key string) (string, bool) {
+		if key == "TERM" {
+			return "xterm-256color", true
+		}
+		return "", false
+	}
+	if !supportsLivePaletteFor(herdr, env, true) {
+		t.Fatal("direct Herdr pane did not enable live palette notifications")
+	}
+	mux := &shell.Multiplexer{Name: shell.MultiplexerTmux}
+	if supportsLivePaletteFor(&shell.TerminalInfo{Name: shell.TerminalUnknown, TermProgram: &herdrProgram, Multiplexer: mux}, env, true) {
+		t.Fatal("multiplexed Herdr pane enabled live palette notifications")
+	}
 
 	dark := DefaultColors{FG: RGBColor{R: 238, G: 238, B: 238}, BG: RGBColor{R: 17, G: 17, B: 17}}
 	if !SetDefaultTerminalColors(&dark) {
