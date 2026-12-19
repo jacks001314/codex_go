@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -50,18 +52,45 @@ type RemoteCatalogOptions struct {
 
 // RemoteCatalogRelease is the release metadata returned by the remote catalog.
 type RemoteCatalogRelease struct {
-	Version           *string `json:"version"`
-	DisplayName       string  `json:"display_name"`
-	Description       string  `json:"description"`
-	BundleDownloadURL *string `json:"bundle_download_url"`
-	// Download diagnostics are supplied by the live Plugin Service response.
-	BundleDownloadError string `json:"-"`
-	ReleaseID           string `json:"-"`
-	// Signing is the release archive signing metadata; missing metadata keeps
-	// the legacy unsigned install path (Rust #63487).
-	Signing     json.RawMessage `json:"signing"`
-	AppManifest json.RawMessage `json:"app_manifest"`
-	Keywords    []string        `json:"keywords"`
+	Version               *string                  `json:"version"`
+	RequiresLocalExecutor *bool                    `json:"requires_local_executor"`
+	DisplayName           string                   `json:"display_name"`
+	Description           string                   `json:"description"`
+	BundleDownloadURL     *string                  `json:"bundle_download_url"`
+	BundleDownloadError   string                   `json:"-"`
+	ReleaseID             string                   `json:"-"`
+	Signing               json.RawMessage          `json:"signing"`
+	AppManifest           json.RawMessage          `json:"app_manifest"`
+	AppIDs                []string                 `json:"app_ids"`
+	AppTemplates          []AppTemplateSummary     `json:"app_templates"`
+	Keywords              []string                 `json:"keywords"`
+	Interface             *PluginInterface         `json:"interface"`
+	Skills                []RemoteCatalogSkill     `json:"skills"`
+	OnboardingSkillName   *string                  `json:"onboarding_skill_name"`
+	MCPServers            []RemoteCatalogMCPServer `json:"mcp_servers"`
+}
+
+// RemoteCatalogSkill is the skill summary embedded in a remote release.
+type RemoteCatalogSkill struct {
+	Name             string                   `json:"name"`
+	Description      string                   `json:"description"`
+	ShortDescription *string                  `json:"short_description"`
+	Interface        *RemoteCatalogSkillIface `json:"interface"`
+}
+
+// RemoteCatalogSkillIface is the display metadata for one catalog skill.
+type RemoteCatalogSkillIface struct {
+	DisplayName      *string `json:"display_name"`
+	ShortDescription *string `json:"short_description"`
+	BrandColor       *string `json:"brand_color"`
+	DefaultPrompt    *string `json:"default_prompt"`
+	IconSmallURL     *string `json:"icon_small_url"`
+	IconLargeURL     *string `json:"icon_large_url"`
+}
+
+// RemoteCatalogMCPServer identifies an MCP server in a remote release.
+type RemoteCatalogMCPServer struct {
+	Key string `json:"key"`
 }
 
 func (r *RemoteCatalogRelease) UnmarshalJSON(data []byte) error {
@@ -84,15 +113,54 @@ func (r *RemoteCatalogRelease) UnmarshalJSON(data []byte) error {
 
 // RemoteCatalogPlugin is one remote plugin directory entry.
 type RemoteCatalogPlugin struct {
-	ID                   string                `json:"id"`
-	Name                 string                `json:"name"`
-	Scope                string                `json:"scope"`
-	InstallationPolicy   PluginInstallPolicy   `json:"installation_policy"`
-	AuthenticationPolicy PluginAuthPolicy      `json:"authentication_policy"`
-	Availability         PluginAvailability    `json:"status"`
-	DisabledReason       *PluginDisabledReason `json:"disabled_reason"`
-	EligiblePlanTypes    *[]string             `json:"eligible_plan_types"`
-	Release              RemoteCatalogRelease  `json:"release"`
+	ID                               string                       `json:"id"`
+	Name                             string                       `json:"name"`
+	CanonicalAppID                   *string                      `json:"canonical_app_id"`
+	Scope                            string                       `json:"scope"`
+	Discoverability                  string                       `json:"discoverability"`
+	CreatorAccountUserID             *string                      `json:"creator_account_user_id"`
+	CreatorName                      *string                      `json:"creator_name"`
+	ShareURL                         *string                      `json:"share_url"`
+	SharePrincipals                  []RemotePluginSharePrincipal `json:"share_principals"`
+	CanPublishToWorkspace            *bool                        `json:"can_publish_to_workspace"`
+	InstallationPolicy               PluginInstallPolicy          `json:"installation_policy"`
+	InstallationPolicySource         *PluginInstallPolicySource   `json:"installation_policy_source"`
+	MustShowInstallationInterstitial *bool                        `json:"must_show_installation_interstitial"`
+	AuthenticationPolicy             PluginAuthPolicy             `json:"authentication_policy"`
+	Availability                     PluginAvailability           `json:"status"`
+	DisabledReason                   *PluginDisabledReason        `json:"disabled_reason"`
+	EligiblePlanTypes                *[]string                    `json:"eligible_plan_types"`
+	Release                          RemoteCatalogRelease         `json:"release"`
+}
+
+// RemotePluginSharePrincipal is one principal in a workspace plugin share.
+type RemotePluginSharePrincipal struct {
+	PrincipalType string `json:"principal_type"`
+	PrincipalID   string `json:"principal_id"`
+	Role          string `json:"role"`
+	Name          string `json:"name"`
+}
+
+// CanonicalRemoteMarketplaceName derives the local marketplace from the
+// Plugin Service response; caller-provided marketplace names are not trusted.
+func CanonicalRemoteMarketplaceName(plugin RemoteCatalogPlugin) (string, error) {
+	switch strings.ToUpper(strings.TrimSpace(plugin.Scope)) {
+	case RemoteCatalogScopeGlobal:
+		return RemoteGlobalMarketplaceName, nil
+	case RemoteCatalogScopeUser:
+		return RemoteCreatedByMeMarketplaceName, nil
+	case RemoteCatalogScopeWorkspace:
+		switch strings.ToUpper(strings.TrimSpace(plugin.Discoverability)) {
+		case "LISTED":
+			return RemoteWorkspaceMarketplaceName, nil
+		case "PRIVATE", "UNLISTED":
+			return RemoteWorkspaceSharedWithMeMarketplace, nil
+		default:
+			return "", fmt.Errorf("workspace plugin %q did not include discoverability", plugin.ID)
+		}
+	default:
+		return "", fmt.Errorf("remote plugin %q has unsupported scope %q", plugin.ID, plugin.Scope)
+	}
 }
 
 type remoteCatalogPage struct {
@@ -174,6 +242,107 @@ func FetchRemoteCatalogPlugins(ctx context.Context, opts *RemoteCatalogOptions) 
 	return plugins, nil
 }
 
+// BuildRemoteInstalledPluginDetail turns a materialized remote bundle into the
+// complete installed inventory entry. The bundle manifest supplies local
+// skills, hooks, apps and MCP declarations; the live catalog response supplies
+// server-owned availability and install metadata.
+func BuildRemoteInstalledPluginDetail(candidate RemoteCatalogPlugin, marketplaceName, root string) (PluginDetail, error) {
+	name := strings.TrimSpace(candidate.Name)
+	marketplaceName = strings.TrimSpace(marketplaceName)
+	if name == "" || marketplaceName == "" {
+		return PluginDetail{}, fmt.Errorf("remote plugin name and marketplace are required")
+	}
+	resolved, err := loadPluginManifest(root)
+	if err != nil {
+		return PluginDetail{}, err
+	}
+	var manifest *pluginManifestFile
+	if resolved != nil {
+		manifest = &resolved.Manifest
+	}
+	detail := marketplacePluginDetailFromManifest(name, marketplaceName, root, "", root,
+		marketplaceManifestPlugin{Name: name, Keywords: append([]string(nil), candidate.Release.Keywords...)}, manifest)
+	description := strings.TrimSpace(firstNonEmpty(candidate.Release.Description, detail.Summary.Description))
+	detail.Summary.ID = pluginID(name, marketplaceName)
+	detail.Summary.DisplayName = strings.TrimSpace(firstNonEmpty(candidate.Release.DisplayName, detail.Summary.DisplayName, name))
+	detail.Summary.Description = description
+	detail.Description = stringPtrIfNotEmpty(description)
+	detail.Summary.RemotePluginID = strings.TrimSpace(candidate.ID)
+	detail.Summary.Version = cloneStringPtr(candidate.Release.Version)
+	detail.Summary.Availability = candidate.Availability
+	detail.Summary.DisabledReason = candidate.DisabledReason
+	detail.Summary.EligiblePlanTypes = cloneStringSlicePtr(candidate.EligiblePlanTypes)
+	detail.Summary.InstallPolicy = candidate.InstallationPolicy
+	detail.Summary.InstallPolicySource = candidate.InstallationPolicySource
+	detail.Summary.MustShowInstallationInterstitial = candidate.MustShowInstallationInterstitial
+	detail.Summary.AuthPolicy = candidate.AuthenticationPolicy
+	detail.Summary.Source = PluginSource{Type: "remote", Path: root}
+	detail.Summary.HasSkills = marketplacePluginHasSkillsForManifest(root, manifest)
+	detail.Summary.Keywords = trimPluginInterfaceStrings(candidate.Release.Keywords)
+	if detail.Summary.Keywords == nil {
+		detail.Summary.Keywords = []string{}
+	}
+	detail.Summary.Installed = true
+	detail.Summary.Enabled = true
+	if candidate.Release.Interface != nil {
+		iface := clonePluginInterface(*candidate.Release.Interface)
+		if detail.Summary.DisplayName != "" {
+			iface.DisplayName = stringPtrIfNotEmpty(detail.Summary.DisplayName)
+		}
+		detail.Summary.Interface = &iface
+	}
+	if len(candidate.Release.AppTemplates) > 0 {
+		detail.AppTemplates = cloneAppTemplateSummaries(candidate.Release.AppTemplates)
+	}
+	if candidate.Release.OnboardingSkillName != nil {
+		if onboarding := strings.TrimSpace(*candidate.Release.OnboardingSkillName); onboarding != "" {
+			for i := range detail.Skills {
+				if strings.TrimSpace(detail.Skills[i].Name) == onboarding {
+					if detail.Skills[i].Path != nil {
+						detail.onboardingSkillPath = *detail.Skills[i].Path
+					}
+					detail.OnboardingSkill = onboardingSkillForDetail(detail)
+					break
+				}
+			}
+		}
+	}
+	if len(candidate.Release.MCPServers) > 0 {
+		servers := make([]string, 0, len(candidate.Release.MCPServers))
+		seen := map[string]bool{}
+		for _, server := range candidate.Release.MCPServers {
+			if key := strings.TrimSpace(server.Key); key != "" && !seen[key] {
+				seen[key] = true
+				servers = append(servers, key)
+			}
+		}
+		sort.Strings(servers)
+		detail.MCPServers = servers
+		detail.Summary.MCPServers = append([]string(nil), servers...)
+	}
+	detail.CanonicalAppID = cloneStringPtr(candidate.CanonicalAppID)
+	detail.MarketplaceRoot = root
+	detail.MarketplacePath = stringPtrIfNotEmpty(root)
+	detail.ShareURL = cloneStringPtr(candidate.ShareURL)
+	if strings.EqualFold(strings.TrimSpace(candidate.Scope), RemoteCatalogScopeWorkspace) {
+		principals := make([]PluginSharePrincipal, 0, len(candidate.SharePrincipals))
+		for _, principal := range candidate.SharePrincipals {
+			principals = append(principals, PluginSharePrincipal{
+				PrincipalType: strings.TrimSpace(principal.PrincipalType), PrincipalID: strings.TrimSpace(principal.PrincipalID),
+				Role: strings.TrimSpace(principal.Role), Name: strings.TrimSpace(principal.Name),
+			})
+		}
+		detail.Summary.ShareContext = &PluginShareContext{
+			RemotePluginID: strings.TrimSpace(candidate.ID), RemoteVersion: cloneStringPtr(candidate.Release.Version),
+			Discoverability: stringPtrIfNotEmpty(strings.ToUpper(strings.TrimSpace(candidate.Discoverability))),
+			ShareURL:        cloneStringPtr(candidate.ShareURL), CreatorAccountUserID: cloneStringPtr(candidate.CreatorAccountUserID),
+			CreatorName: cloneStringPtr(candidate.CreatorName), SharePrincipals: principals,
+			CanPublishToWorkspace: cloneBoolPtr(candidate.CanPublishToWorkspace),
+		}
+	}
+	return detail, nil
+}
+
 // FetchRemotePluginDetail fetches one remote plugin with its bundle download
 // URL and app manifest populated.
 func FetchRemotePluginDetail(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID string) (*RemoteCatalogPlugin, error) {
@@ -229,7 +398,7 @@ func FetchRemotePluginDetail(ctx context.Context, opts *RemoteCatalogOptions, re
 	if decodeErr != nil {
 		return nil, fmt.Errorf("decode remote plugin detail: %w", decodeErr)
 	}
-	if detail.ID != "" && detail.ID != remotePluginID {
+	if detail.ID != remotePluginID {
 		return nil, fmt.Errorf("remote plugin detail returned id %q, want %q", detail.ID, remotePluginID)
 	}
 	return &detail, nil
@@ -354,30 +523,60 @@ func writeRemoteCatalogCache(path string, plugins []RemoteCatalogPlugin) error {
 	return os.Rename(temporary, path)
 }
 
-// RemotePluginMutation performs the install/uninstall mutation for one remote
-// plugin id. Install returns the plugin ids whose apps still need auth.
+// RemotePluginInstallMutationResult distinguishes an explicit empty app list
+// from a response that omitted app_ids_needing_auth.
+type RemotePluginInstallMutationResult struct {
+	AppsNeedingAuth []string
+}
+
+// InstallRemotePluginMutation performs the remote install mutation and returns
+// the app ids that need authentication.
 func InstallRemotePluginMutation(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID string) ([]string, error) {
-	return remotePluginMutation(ctx, opts, remotePluginID, "install", true)
+	result, err := InstallRemotePluginMutationWithResult(ctx, opts, remotePluginID, "")
+	if err != nil {
+		return nil, err
+	}
+	return result.AppsNeedingAuth, nil
+}
+
+// InstallRemotePluginMutationWithAttempt performs the remote install mutation
+// with an optional Plugin Service install attempt id.
+func InstallRemotePluginMutationWithAttempt(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID string, installAttemptID string) ([]string, error) {
+	result, err := InstallRemotePluginMutationWithResult(ctx, opts, remotePluginID, installAttemptID)
+	if err != nil {
+		return nil, err
+	}
+	return result.AppsNeedingAuth, nil
+}
+
+// InstallRemotePluginMutationWithResult preserves the omitted-vs-empty app list
+// distinction required by the app-server install response.
+func InstallRemotePluginMutationWithResult(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID string, installAttemptID string) (*RemotePluginInstallMutationResult, error) {
+	_, apps, err := remotePluginMutation(ctx, opts, remotePluginID, "install", true, strings.TrimSpace(installAttemptID))
+	if err != nil {
+		return nil, err
+	}
+	return &RemotePluginInstallMutationResult{AppsNeedingAuth: apps}, nil
 }
 
 // UninstallRemotePluginMutation disables one remote plugin server-side.
 func UninstallRemotePluginMutation(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID string) error {
-	_, err := remotePluginMutation(ctx, opts, remotePluginID, "uninstall", false)
+	_, _, err := remotePluginMutation(ctx, opts, remotePluginID, "uninstall", false, "")
 	return err
 }
 
-func remotePluginMutation(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID, action string, wantEnabled bool) ([]string, error) {
+func remotePluginMutation(ctx context.Context, opts *RemoteCatalogOptions, remotePluginID, action string, wantEnabled bool, installAttemptID string) (bool, []string, error) {
 	if opts == nil {
-		return nil, fmt.Errorf("remote catalog options are required")
+		return false, nil, fmt.Errorf("remote catalog options are required")
 	}
 	remotePluginID = strings.TrimSpace(remotePluginID)
 	if remotePluginID == "" {
-		return nil, fmt.Errorf("remote plugin id is required")
+		return false, nil, fmt.Errorf("remote plugin id is required")
 	}
 	baseURL := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
 	token := strings.TrimSpace(opts.AccessToken)
 	if baseURL == "" || token == "" {
-		return nil, fmt.Errorf("ChatGPT auth is required for remote plugins")
+		return false, nil, fmt.Errorf("ChatGPT auth is required for remote plugins")
 	}
 	client := opts.HTTPClient
 	if client == nil {
@@ -392,9 +591,22 @@ func remotePluginMutation(ctx context.Context, opts *RemoteCatalogOptions, remot
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, remoteCatalogHTTPTimeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, nil)
+	var requestBody io.Reader
+	if action == "install" && installAttemptID != "" {
+		encoded, err := json.Marshal(struct {
+			InstallAttemptID string `json:"install_attempt_id"`
+		}{InstallAttemptID: installAttemptID})
+		if err != nil {
+			return false, nil, fmt.Errorf("encode remote plugin install request: %w", err)
+		}
+		requestBody = bytes.NewReader(encoded)
+	}
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, requestBody)
 	if err != nil {
-		return nil, err
+		return false, nil, err
+	}
+	if requestBody != nil {
+		request.Header.Set("Content-Type", "application/json")
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+token)
@@ -407,35 +619,40 @@ func remotePluginMutation(ctx context.Context, opts *RemoteCatalogOptions, remot
 	}
 	request.Header.Set("OAI-Product-Sku", sku)
 	if err := ApplyRuntimeAuth(requestCtx, request, opts.RuntimeAuth); err != nil {
-		return nil, fmt.Errorf("authorize remote plugin request: %w", err)
+		return false, nil, fmt.Errorf("authorize remote plugin request: %w", err)
 	}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("remote plugin %s failed: %w", action, err)
+		return false, nil, fmt.Errorf("remote plugin %s failed: %w", action, err)
 	}
 	defer response.Body.Close()
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		return nil, fmt.Errorf("remote plugin %s failed with status %d: %s", action, response.StatusCode, strings.TrimSpace(string(body)))
+		return false, nil, fmt.Errorf("remote plugin %s failed with status %d: %s", action, response.StatusCode, strings.TrimSpace(string(body)))
 	}
 	if readErr != nil {
-		return nil, readErr
+		return false, nil, readErr
 	}
 	var mutation struct {
-		ID                string   `json:"id"`
-		Enabled           bool     `json:"enabled"`
-		AppIDsNeedingAuth []string `json:"app_ids_needing_auth"`
+		ID                string          `json:"id"`
+		Enabled           *bool           `json:"enabled"`
+		AppIDsNeedingAuth json.RawMessage `json:"app_ids_needing_auth"`
 	}
-	if len(body) > 0 {
-		if err := json.Unmarshal(body, &mutation); err != nil {
-			return nil, fmt.Errorf("decode remote plugin %s response: %w", action, err)
-		}
-		if mutation.ID != "" && mutation.ID != remotePluginID {
-			return nil, fmt.Errorf("remote plugin %s returned id %q, want %q", action, mutation.ID, remotePluginID)
-		}
-		if mutation.Enabled != wantEnabled {
-			return nil, fmt.Errorf("remote plugin %s returned enabled=%v", action, mutation.Enabled)
-		}
+	if err := json.Unmarshal(body, &mutation); err != nil {
+		return false, nil, fmt.Errorf("decode remote plugin %s response: %w", action, err)
 	}
-	return mutation.AppIDsNeedingAuth, nil
+	if mutation.ID != remotePluginID {
+		return false, nil, fmt.Errorf("remote plugin %s returned id %q, want %q", action, mutation.ID, remotePluginID)
+	}
+	if mutation.Enabled == nil || *mutation.Enabled != wantEnabled {
+		return false, nil, fmt.Errorf("remote plugin %s returned enabled=%v", action, mutation.Enabled)
+	}
+	if len(mutation.AppIDsNeedingAuth) == 0 || string(mutation.AppIDsNeedingAuth) == "null" {
+		return false, nil, nil
+	}
+	var appIDs []string
+	if err := json.Unmarshal(mutation.AppIDsNeedingAuth, &appIDs); err != nil {
+		return false, nil, fmt.Errorf("decode remote plugin %s app ids: %w", action, err)
+	}
+	return true, appIDs, nil
 }

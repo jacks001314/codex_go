@@ -15193,15 +15193,30 @@ func (r *RuntimeRouter) handlePluginInstall(request *Request) (*plugin.PluginIns
 	if err := request.DecodeParams(&params); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(params.RemoteMarketplaceName) != "" {
+		if strings.TrimSpace(params.MarketplacePath) != "" {
+			return nil, fmt.Errorf("%w: plugin/install requires exactly one of marketplacePath or remoteMarketplaceName", plugin.ErrInvalidPluginRequest)
+		}
+		outcome, err := r.installRemotePluginForRequest(context.Background(), &params)
+		if err != nil {
+			r.emitPluginInstallFailedAnalyticsEvent(context.Background(), request.normalizedConnectionID(), &params, err)
+			return nil, err
+		}
+		if outcome.EffectiveChange {
+			r.effectivePluginsChanged()
+		}
+		if outcome.Detail != nil {
+			r.emitPluginStateAnalyticsEventWithTelemetry(context.Background(), request.normalizedConnectionID(),
+				telemetry.CodexPluginInstalledEventType, outcome.Detail, outcome.Telemetry)
+		}
+		return outcome.Response, nil
+	}
 	service := r.requirePlugins()
 	outcome, err := service.InstallWithOutcome(&params)
 	if err != nil {
 		r.emitPluginInstallFailedAnalyticsEvent(context.Background(), request.normalizedConnectionID(), &params, err)
 		return nil, err
 	}
-	// Rust #42593: a successful install changes the effective plugin set, so
-	// refresh the plugin/skill caches and the MCP runtimes before the caller can
-	// use the plugin's servers from threads loaded before the install.
 	if outcome.EffectivePluginsChanged {
 		r.effectivePluginsChanged()
 	}

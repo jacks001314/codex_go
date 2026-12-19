@@ -2081,6 +2081,23 @@ func marketplaceNameForLoadError(marketplaces []Marketplace, marketplacePath str
 	return ""
 }
 
+// RegisterRemoteInstall stores a materialized remote plugin after its backend
+// mutation succeeds. Remote installation state belongs to Plugin Service, so
+// this updates the in-memory installed inventory without writing a user
+// [plugins] configuration override.
+func (s *PluginService) RegisterRemoteInstall(detail PluginDetail) (*PluginDetail, error) {
+	if s == nil {
+		return nil, fmt.Errorf("%w: plugin service is nil", ErrInvalidPluginRequest)
+	}
+	detail.Summary.Installed = true
+	detail.Summary.Enabled = true
+	s.mu.Lock()
+	stored := s.addPluginLocked(detail)
+	s.mu.Unlock()
+	s.invalidateCurrentRecommendations()
+	return &stored, nil
+}
+
 func (s *PluginService) AddPlugin(detail PluginDetail) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

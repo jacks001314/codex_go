@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 )
@@ -140,5 +141,118 @@ func TestRemotePluginMutationsLikeRust(t *testing.T) {
 	}
 	if !installed || !uninstalled {
 		t.Fatalf("installed=%v uninstalled=%v", installed, uninstalled)
+	}
+}
+
+func TestCanonicalRemoteMarketplaceNameUsesServiceScopeAndDiscoverability(t *testing.T) {
+	cases := []struct {
+		name            string
+		plugin          RemoteCatalogPlugin
+		wantMarketplace string
+		wantError       bool
+	}{
+		{name: "global", plugin: RemoteCatalogPlugin{Scope: "GLOBAL"}, wantMarketplace: RemoteGlobalMarketplaceName},
+		{name: "user", plugin: RemoteCatalogPlugin{Scope: "USER"}, wantMarketplace: RemoteCreatedByMeMarketplaceName},
+		{name: "workspace listed", plugin: RemoteCatalogPlugin{Scope: "WORKSPACE", Discoverability: "LISTED"}, wantMarketplace: RemoteWorkspaceMarketplaceName},
+		{name: "workspace private", plugin: RemoteCatalogPlugin{Scope: "WORKSPACE", Discoverability: "PRIVATE"}, wantMarketplace: RemoteWorkspaceSharedWithMeMarketplace},
+		{name: "workspace unlisted", plugin: RemoteCatalogPlugin{Scope: "WORKSPACE", Discoverability: "UNLISTED"}, wantMarketplace: RemoteWorkspaceSharedWithMeMarketplace},
+		{name: "workspace missing discoverability", plugin: RemoteCatalogPlugin{ID: "remote-1", Scope: "WORKSPACE"}, wantError: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := CanonicalRemoteMarketplaceName(tc.plugin)
+			if tc.wantError {
+				if err == nil {
+					t.Fatal("expected an error")
+				}
+				return
+			}
+			if err != nil || got != tc.wantMarketplace {
+				t.Fatalf("CanonicalRemoteMarketplaceName() = %q, %v; want %q", got, err, tc.wantMarketplace)
+			}
+		})
+	}
+}
+
+func TestRemotePluginInstallMutationPreservesAttemptIDAndAppListShape(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		response  string
+		wantNil   bool
+		wantEmpty bool
+		wantApps  []string
+	}{
+		{name: "omitted", response: `{"id":"remote-1","enabled":true}`, wantNil: true},
+		{name: "empty", response: `{"id":"remote-1","enabled":true,"app_ids_needing_auth":[]}`, wantEmpty: true},
+		{name: "nonempty", response: `{"id":"remote-1","enabled":true,"app_ids_needing_auth":["app-1","app-2"]}`, wantApps: []string{"app-1", "app-2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				if request.Header.Get("Content-Type") != "application/json" {
+					t.Errorf("Content-Type = %q", request.Header.Get("Content-Type"))
+				}
+				var body map[string]string
+				if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+					t.Fatalf("decode request: %v", err)
+				}
+				if body["install_attempt_id"] != "attempt-7" {
+					t.Fatalf("install_attempt_id = %q", body["install_attempt_id"])
+				}
+				_, _ = w.Write([]byte(tc.response))
+			}))
+			defer server.Close()
+			result, err := InstallRemotePluginMutationWithResult(context.Background(), &RemoteCatalogOptions{BaseURL: server.URL, AccessToken: "token"}, "remote-1", "attempt-7")
+			if err != nil {
+				t.Fatalf("install error = %v", err)
+			}
+			if tc.wantNil && result.AppsNeedingAuth != nil {
+				t.Fatalf("apps = %#v, want nil", result.AppsNeedingAuth)
+			}
+			if tc.wantEmpty && (result.AppsNeedingAuth == nil || len(result.AppsNeedingAuth) != 0) {
+				t.Fatalf("apps = %#v, want non-nil empty", result.AppsNeedingAuth)
+			}
+			if tc.wantApps != nil && (len(result.AppsNeedingAuth) != len(tc.wantApps) || result.AppsNeedingAuth[0] != tc.wantApps[0] || result.AppsNeedingAuth[1] != tc.wantApps[1]) {
+				t.Fatalf("apps = %#v, want %#v", result.AppsNeedingAuth, tc.wantApps)
+			}
+		})
+	}
+}
+
+func TestRemotePluginInstallMutationRejectsMissingIdentityOrEnabled(t *testing.T) {
+	for _, response := range []string{`{}`, `{"id":"remote-1"}`, `{"id":"other","enabled":true}`} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) { _, _ = w.Write([]byte(response)) }))
+		_, err := InstallRemotePluginMutation(context.Background(), &RemoteCatalogOptions{BaseURL: server.URL, AccessToken: "token"}, "remote-1")
+		server.Close()
+		if err == nil {
+			t.Fatalf("response %s unexpectedly succeeded", response)
+		}
+	}
+}
+
+func TestBuildRemoteInstalledPluginDetailLoadsManifestComponents(t *testing.T) {
+	home := t.TempDir()
+	root := home + "/plugins/cache/openai-curated-remote/linear/1.2.3"
+	if err := os.MkdirAll(root+"/.codex-plugin", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root+"/skills/triage", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/.codex-plugin/plugin.json", []byte(`{"name":"linear","version":"1.2.3","description":"manifest desc","interface":{"short_description":"linear"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(root+"/skills/triage/SKILL.md", []byte("---\nname: triage\ndescription: Triage\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	version := "1.2.3"
+	detail, err := BuildRemoteInstalledPluginDetail(RemoteCatalogPlugin{ID: "remote-linear", Name: "linear", Scope: "GLOBAL", Availability: PluginAvailable, InstallationPolicy: InstallAllowed, AuthenticationPolicy: AuthOnInstall, Release: RemoteCatalogRelease{Version: &version, DisplayName: "Linear"}}, RemoteGlobalMarketplaceName, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Summary.RemotePluginID != "remote-linear" || detail.Summary.MarketplaceName != RemoteGlobalMarketplaceName || !detail.Summary.Installed || !detail.Summary.Enabled || !detail.Summary.HasSkills {
+		t.Fatalf("detail = %#v", detail.Summary)
+	}
+	if len(detail.Skills) != 1 || detail.Skills[0].Name != "triage" || detail.ManifestPath == "" {
+		t.Fatalf("skills = %#v manifest=%q", detail.Skills, detail.ManifestPath)
 	}
 }

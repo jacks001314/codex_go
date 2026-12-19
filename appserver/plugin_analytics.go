@@ -251,7 +251,9 @@ func pluginAnalyticsInstallFailure(err error) (string, string, plugin.PluginInst
 	}
 	var verificationErr *plugin.PluginArchiveVerificationError
 	if errors.As(err, &verificationErr) {
-		return plugin.PluginInstallTelemetryArchiveFailed(verificationErr.Code(), "")
+		_, code, telemetry := plugin.PluginInstallTelemetryArchiveFailed(verificationErr.Code(), verificationErr.ReleaseID())
+		telemetry.PluginScope = verificationErr.Scope()
+		return plugin.RemoteBundleArchiveVerificationErrorType, code, telemetry
 	}
 	return pluginAnalyticsInstallErrorType(err), "", plugin.PluginInstallTelemetry{}
 }

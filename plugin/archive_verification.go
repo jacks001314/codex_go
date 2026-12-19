@@ -66,8 +66,10 @@ const (
 // PluginArchiveVerificationError carries one bounded failure category that is
 // safe to log or count; it never includes signature or key material.
 type PluginArchiveVerificationError struct {
-	code    string
-	message string
+	code      string
+	message   string
+	releaseID string
+	scope     string
 }
 
 func (e *PluginArchiveVerificationError) Error() string {
@@ -75,6 +77,36 @@ func (e *PluginArchiveVerificationError) Error() string {
 		return ""
 	}
 	return e.message
+}
+
+// ReleaseID returns the release metadata associated with a verification failure.
+func (e *PluginArchiveVerificationError) ReleaseID() string {
+	if e == nil {
+		return ""
+	}
+	return e.releaseID
+}
+
+// Scope returns the catalog scope associated with a verification failure.
+func (e *PluginArchiveVerificationError) Scope() string {
+	if e == nil {
+		return ""
+	}
+	return e.scope
+}
+
+// SetContext attaches bounded release identity to a verification failure.
+func (e *PluginArchiveVerificationError) SetContext(releaseID, scope string) {
+	if e == nil {
+		return
+	}
+	if len(releaseID) <= 512 {
+		e.releaseID = strings.TrimSpace(releaseID)
+	}
+	switch strings.ToUpper(strings.TrimSpace(scope)) {
+	case "GLOBAL", "WORKSPACE", "USER":
+		e.scope = strings.ToLower(strings.TrimSpace(scope))
+	}
 }
 
 // Code reports the failure category used in diagnostics and metrics.
