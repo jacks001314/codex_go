@@ -10585,7 +10585,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		if features.Enabled(cfg.FeatureSettings(), "incremental_exec_tools") && turnRuntime != nil {
 			execDefinitions = turnRuntime.IncrementalExecDefinitions(toolMode, cfg.DisableCodeModeInProcessFallback())
 		}
-		incremental, incrementalErr := r.incrementalToolCatalogForTurnWithExec(
+		incremental, incrementalErr := r.incrementalToolCatalogForTurnWithOptions(
 			threadID,
 			historyItems,
 			responsesLiteToolDeclarations(turnRuntime, toolMode, cfg.DisableCodeModeInProcessFallback(), hostedTools),
@@ -10593,9 +10593,12 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			modelProviderConfig.Model,
 			turnID,
 			time.UnixMilli(startedAtMS).UTC(),
-			incrementalToolMessageOverrides(modelInfo.ModelMessages),
-			preserveParentToolDeclarations,
-			execDefinitions,
+			incrementalToolCatalogOptions{
+				messageOverrides:           incrementalToolMessageOverrides(modelInfo.ModelMessages),
+				preserveParentTools:        preserveParentToolDeclarations,
+				execDefinitions:            execDefinitions,
+				directToolNamespaceUpdates: features.Enabled(cfg.FeatureSettings(), "direct_tool_namespace_updates"),
+			},
 		)
 		if incrementalErr != nil {
 			return nil, incrementalErr

@@ -536,13 +536,15 @@ func (t *ToolMessages) ValidateDescriptionPrefixBudget() error {
 // incremental tool notices (#52736). Missing or values over 512 bytes fall back
 // to bundled wording; empty values suppress the static text.
 type IncrementalToolMessages struct {
-	ToolUpdateHint               *string `json:"tool_update_hint,omitempty"`
-	RemovedToolsHeader           *string `json:"removed_tools_header,omitempty"`
-	RemovedNamespacesHeader      *string `json:"removed_namespaces_header,omitempty"`
-	NamespaceInstructionsPrefix  *string `json:"namespace_instructions_prefix,omitempty"`
-	NamespaceInstructionsCleared *string `json:"namespace_instructions_cleared,omitempty"`
-	ExecToolsUpdateHint          *string `json:"exec_tools_update_hint,omitempty"`
-	ExecToolsRemovedHeader       *string `json:"exec_tools_removed_definitions_header,omitempty"`
+	ToolUpdateHint                    *string `json:"tool_update_hint,omitempty"`
+	RemovedToolsHeader                *string `json:"removed_tools_header,omitempty"`
+	RemovedNamespacesHeader           *string `json:"removed_namespaces_header,omitempty"`
+	AddedDirectToolNamespacesHeader   *string `json:"added_direct_tool_namespaces_header,omitempty"`
+	RemovedDirectToolNamespacesHeader *string `json:"removed_direct_tool_namespaces_header,omitempty"`
+	NamespaceInstructionsPrefix       *string `json:"namespace_instructions_prefix,omitempty"`
+	NamespaceInstructionsCleared      *string `json:"namespace_instructions_cleared,omitempty"`
+	ExecToolsUpdateHint               *string `json:"exec_tools_update_hint,omitempty"`
+	ExecToolsRemovedHeader            *string `json:"exec_tools_removed_definitions_header,omitempty"`
 }
 
 // ToolMessage mirrors Rust protocol::openai_models::ToolMessage (#41461):
@@ -2914,6 +2916,8 @@ func cloneModelInfo(in ModelInfo) ModelInfo {
 				incremental.ToolUpdateHint = cloneStringPointer(incremental.ToolUpdateHint)
 				incremental.RemovedToolsHeader = cloneStringPointer(incremental.RemovedToolsHeader)
 				incremental.RemovedNamespacesHeader = cloneStringPointer(incremental.RemovedNamespacesHeader)
+				incremental.AddedDirectToolNamespacesHeader = cloneStringPointer(incremental.AddedDirectToolNamespacesHeader)
+				incremental.RemovedDirectToolNamespacesHeader = cloneStringPointer(incremental.RemovedDirectToolNamespacesHeader)
 				incremental.NamespaceInstructionsPrefix = cloneStringPointer(incremental.NamespaceInstructionsPrefix)
 				incremental.NamespaceInstructionsCleared = cloneStringPointer(incremental.NamespaceInstructionsCleared)
 				incremental.ExecToolsUpdateHint = cloneStringPointer(incremental.ExecToolsUpdateHint)

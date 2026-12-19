@@ -42,11 +42,22 @@ const (
 	// single removal notice (#51202 distinguishes whole namespace removals).
 	removedToolsHeader      = "The following tools are no longer available. Do not call them:"
 	removedNamespacesHeader = "The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:"
+	// directNamespacesRemovedHeader and directNamespacesRestoredHeader word the
+	// #69224 notices that withdraw a whole direct namespace or restore it by name.
+	directNamespacesRemovedHeader  = "Removed direct tool namespaces (disabled, don't search):"
+	directNamespacesRestoredHeader = "Restored direct tool namespaces (call directly again):"
+	// directFunctionNamespace is Rust's DEFAULT_FUNCTION_NAMESPACE, which keeps
+	// its ordinary removal notice even when direct namespace updates are enabled.
+	directFunctionNamespace = "functions"
+	// withdrawnNamespacesKey is the snapshot key of the withdrawal checkpoints.
+	withdrawnNamespacesKey = "withdrawn"
 
 	// Content kinds recorded on the harness-authored developer messages.
 	ToolCatalogDeveloperInstructionsKind = "generic.developer_instructions"
 	ToolCatalogUpdateHintKind            = "tools.incremental_update"
 	ToolCatalogRemovedDefinitionKind     = "tools.removed_definition"
+	DirectNamespacesRemovedKind          = "tools.direct_namespaces_removed"
+	DirectNamespacesRestoredKind         = "tools.direct_namespaces_restored"
 	BaseInstructionsContentKind          = "model.base_instructions"
 	execToolsUpdateHint                  = "Use these definitions and namespace instructions with `functions.exec`. Each replaces its earlier version in full. Unlisted tools keep their latest definitions and `tools` methods."
 	execToolsRemovedDefinitionsHeader    = "Listed `Tool:` entries are unavailable until redefined or rediscovered. `Namespace instructions:` removes guidance only. Unlisted entries are unchanged."
@@ -55,25 +66,29 @@ const (
 // IncrementalToolMessageOverrides carries model-catalog notice wording before
 // Rust-compatible fallback validation (#52736).
 type IncrementalToolMessageOverrides struct {
-	ToolUpdateHint               *string
-	RemovedToolsHeader           *string
-	RemovedNamespacesHeader      *string
-	NamespaceInstructionsPrefix  *string
-	NamespaceInstructionsCleared *string
-	ExecToolsUpdateHint          *string
-	ExecToolsRemovedHeader       *string
+	ToolUpdateHint                    *string
+	RemovedToolsHeader                *string
+	RemovedNamespacesHeader           *string
+	AddedDirectToolNamespacesHeader   *string
+	RemovedDirectToolNamespacesHeader *string
+	NamespaceInstructionsPrefix       *string
+	NamespaceInstructionsCleared      *string
+	ExecToolsUpdateHint               *string
+	ExecToolsRemovedHeader            *string
 }
 
 // ResolvedIncrementalToolMessages is the bounded wording used by one tool
 // catalog diff. Runtime-owned names and instructions remain the caller's.
 type ResolvedIncrementalToolMessages struct {
-	ToolUpdateHint               string
-	RemovedToolsHeader           string
-	RemovedNamespacesHeader      string
-	NamespaceInstructionsPrefix  string
-	NamespaceInstructionsCleared string
-	ExecToolsUpdateHint          string
-	ExecToolsRemovedHeader       string
+	ToolUpdateHint                    string
+	RemovedToolsHeader                string
+	RemovedNamespacesHeader           string
+	AddedDirectToolNamespacesHeader   string
+	RemovedDirectToolNamespacesHeader string
+	NamespaceInstructionsPrefix       string
+	NamespaceInstructionsCleared      string
+	ExecToolsUpdateHint               string
+	ExecToolsRemovedHeader            string
 }
 
 // ResolveIncrementalToolMessages applies the Rust #52736 fallback table.
@@ -84,14 +99,23 @@ func ResolveIncrementalToolMessages(overrides *IncrementalToolMessageOverrides) 
 		}
 		return *value
 	}
+	// Rust #69224: blank direct namespace headers fall back to bundled wording.
+	resolveDirect := func(value *string, fallback string) string {
+		if value == nil || strings.TrimSpace(*value) == "" {
+			return fallback
+		}
+		return resolve(value, fallback)
+	}
 	return ResolvedIncrementalToolMessages{
-		ToolUpdateHint:               resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ToolUpdateHint }), ToolUpdateHint),
-		RemovedToolsHeader:           resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.RemovedToolsHeader }), removedToolsHeader),
-		RemovedNamespacesHeader:      resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.RemovedNamespacesHeader }), removedNamespacesHeader),
-		NamespaceInstructionsPrefix:  resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.NamespaceInstructionsPrefix }), "Updated instructions for the {name} namespace:\n"),
-		NamespaceInstructionsCleared: resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.NamespaceInstructionsCleared }), "The {name} namespace no longer has additional instructions."),
-		ExecToolsUpdateHint:          resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ExecToolsUpdateHint }), execToolsUpdateHint),
-		ExecToolsRemovedHeader:       resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ExecToolsRemovedHeader }), execToolsRemovedDefinitionsHeader),
+		ToolUpdateHint:                    resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ToolUpdateHint }), ToolUpdateHint),
+		RemovedToolsHeader:                resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.RemovedToolsHeader }), removedToolsHeader),
+		RemovedNamespacesHeader:           resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.RemovedNamespacesHeader }), removedNamespacesHeader),
+		AddedDirectToolNamespacesHeader:   resolveDirect(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.AddedDirectToolNamespacesHeader }), directNamespacesRestoredHeader),
+		RemovedDirectToolNamespacesHeader: resolveDirect(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.RemovedDirectToolNamespacesHeader }), directNamespacesRemovedHeader),
+		NamespaceInstructionsPrefix:       resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.NamespaceInstructionsPrefix }), "Updated instructions for the {name} namespace:\n"),
+		NamespaceInstructionsCleared:      resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.NamespaceInstructionsCleared }), "The {name} namespace no longer has additional instructions."),
+		ExecToolsUpdateHint:               resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ExecToolsUpdateHint }), execToolsUpdateHint),
+		ExecToolsRemovedHeader:            resolve(ptrFromOverrides(overrides, func(v *IncrementalToolMessageOverrides) *string { return v.ExecToolsRemovedHeader }), execToolsRemovedDefinitionsHeader),
 	}
 }
 
@@ -146,20 +170,25 @@ type topLevelToolsLegacySnapshot struct {
 	Hashes map[string]string `json:"hashes,omitempty"`
 }
 
-// topLevelToolsExecSnapshot is Rust's TopLevelToolsSnapshot::WithExec shape
-// (codex-rs/core/src/context/world_state/top_level_tools.rs). Go does not emit
-// granular exec updates yet, so it only reads the shared `tools` half and keeps
-// the exec baseline untouched.
-type topLevelToolsExecSnapshot struct {
-	Tools       map[string]string `json:"tools"`
-	Exec        map[string]string `json:"exec"`
-	ExecHelpers *string           `json:"exec_helpers,omitempty"`
+// topLevelToolsUpdatesSnapshot is Rust's TopLevelToolsSnapshot::WithUpdates
+// shape (codex-rs/core/src/context/world_state/top_level_tools.rs, #69224):
+// the ordinary tool hashes plus optional direct namespace withdrawal
+// checkpoints, granular functions.exec hashes, and their helper signatures.
+// The exec baseline stays a pointer so an advertised empty catalog serializes
+// while an unknown one is omitted.
+type topLevelToolsUpdatesSnapshot struct {
+	Tools       map[string]string  `json:"tools"`
+	Withdrawn   map[string]string  `json:"withdrawn,omitempty"`
+	Exec        *map[string]string `json:"exec,omitempty"`
+	ExecHelpers *string            `json:"exec_helpers,omitempty"`
 }
 
 // TopLevelToolsSnapshot is the decoded comparison state for ordinary tool
-// declarations and, when WithExec is true, granular functions.exec entries.
+// declarations, direct namespace withdrawal checkpoints, and, when WithExec is
+// true, granular functions.exec entries.
 type TopLevelToolsSnapshot struct {
 	Tools       map[string]string
+	Withdrawn   map[string]string
 	Exec        map[string]string
 	ExecHelpers *string
 	WithExec    bool
@@ -187,8 +216,8 @@ func DecodeTopLevelToolsSnapshot(raw json.RawMessage) (hashes map[string]string,
 	return snapshot.Tools, legacyWindow, ok
 }
 
-// DecodeTopLevelToolsSnapshotState preserves Rust's WithExec comparison state
-// instead of projecting only its ordinary tools half.
+// DecodeTopLevelToolsSnapshotState preserves Rust's WithUpdates comparison
+// state instead of projecting only its ordinary tools half.
 func DecodeTopLevelToolsSnapshotState(raw json.RawMessage) (snapshot TopLevelToolsSnapshot, legacyWindow *uint64, ok bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '{' {
@@ -201,15 +230,24 @@ func DecodeTopLevelToolsSnapshotState(raw json.RawMessage) (snapshot TopLevelToo
 		}
 		return TopLevelToolsSnapshot{Tools: legacy.Hashes}, legacy.Window, true
 	}
-	var withExec topLevelToolsExecSnapshot
-	if err := json.Unmarshal(trimmed, &withExec); err == nil && (withExec.Tools != nil || withExec.Exec != nil) {
-		if withExec.Tools == nil {
-			withExec.Tools = map[string]string{}
+	var withUpdates topLevelToolsUpdatesSnapshot
+	if err := json.Unmarshal(trimmed, &withUpdates); err == nil && (withUpdates.Tools != nil || withUpdates.Exec != nil || withUpdates.Withdrawn != nil) {
+		if withUpdates.Tools == nil {
+			withUpdates.Tools = map[string]string{}
 		}
-		if withExec.Exec == nil {
-			withExec.Exec = map[string]string{}
+		snapshot := TopLevelToolsSnapshot{
+			Tools:       withUpdates.Tools,
+			Withdrawn:   withUpdates.Withdrawn,
+			ExecHelpers: withUpdates.ExecHelpers,
 		}
-		return TopLevelToolsSnapshot{Tools: withExec.Tools, Exec: withExec.Exec, ExecHelpers: withExec.ExecHelpers, WithExec: true}, nil, true
+		if withUpdates.Exec != nil {
+			snapshot.Exec = *withUpdates.Exec
+			if snapshot.Exec == nil {
+				snapshot.Exec = map[string]string{}
+			}
+			snapshot.WithExec = true
+		}
+		return snapshot, nil, true
 	}
 	var bare map[string]string
 	if err := json.Unmarshal(trimmed, &bare); err != nil {
@@ -339,17 +377,36 @@ func EncodeTopLevelToolsSnapshot(hashes map[string]string) (json.RawMessage, err
 	return json.Marshal(hashes)
 }
 
-// EncodeTopLevelToolsExecSnapshot serializes Rust's WithExec variant.
+// EncodeTopLevelToolsSnapshotState serializes Rust's TopLevelToolsSnapshot:
+// ToolsOnly when there is neither a granular exec baseline nor a direct
+// namespace withdrawal checkpoint, otherwise the WithUpdates object (#69224).
+func EncodeTopLevelToolsSnapshotState(snapshot TopLevelToolsSnapshot) (json.RawMessage, error) {
+	if !snapshot.WithExec && len(snapshot.Withdrawn) == 0 {
+		return EncodeTopLevelToolsSnapshot(snapshot.Tools)
+	}
+	updates := topLevelToolsUpdatesSnapshot{Tools: snapshot.Tools}
+	if updates.Tools == nil {
+		updates.Tools = map[string]string{}
+	}
+	if len(snapshot.Withdrawn) > 0 {
+		updates.Withdrawn = snapshot.Withdrawn
+	}
+	if snapshot.WithExec {
+		exec := snapshot.Exec
+		if exec == nil {
+			exec = map[string]string{}
+		}
+		updates.Exec = &exec
+	}
+	updates.ExecHelpers = snapshot.ExecHelpers
+	return json.Marshal(updates)
+}
+
+// EncodeTopLevelToolsExecSnapshot serializes a snapshot that carries the
+// granular functions.exec baseline (Rust's WithUpdates variant).
 func EncodeTopLevelToolsExecSnapshot(snapshot TopLevelToolsSnapshot) (json.RawMessage, error) {
-	tools := snapshot.Tools
-	if tools == nil {
-		tools = map[string]string{}
-	}
-	exec := snapshot.Exec
-	if exec == nil {
-		exec = map[string]string{}
-	}
-	return json.Marshal(topLevelToolsExecSnapshot{Tools: tools, Exec: exec, ExecHelpers: snapshot.ExecHelpers})
+	snapshot.WithExec = true
+	return EncodeTopLevelToolsSnapshotState(snapshot)
 }
 
 // EncodeBaseInstructionsSnapshot serializes a base-instruction snapshot.
@@ -420,23 +477,148 @@ func TopLevelToolsUpdates(definitions []any, previous map[string]string, previou
 // TopLevelToolsUpdatesWithMessages is TopLevelToolsUpdates with resolved
 // model-catalog notice wording.
 func TopLevelToolsUpdatesWithMessages(definitions []any, previous map[string]string, previousKnown bool, messages ResolvedIncrementalToolMessages) (map[string]string, []WorldStateUpdate, error) {
+	hashes, updates, _, err := topLevelToolsDiff(definitions, TopLevelToolsSnapshot{Tools: previous}, previousKnown, messages, DirectToolNamespaceUpdates{})
+	return hashes, updates, err
+}
+
+// DirectToolNamespaceUpdates is the captured-step state for Rust's
+// `direct_tool_namespace_updates` feature (#69224): whether withdrawals and
+// name-only restorations apply, and which definitions still have a complete
+// identical direct declaration in the retained history.
+type DirectToolNamespaceUpdates struct {
+	Enabled  bool
+	Retained []bool
+}
+
+// PrepareDirectToolNamespaceUpdates mirrors Rust
+// `TopLevelToolsState::prepare_direct_tool_namespace_updates`: it enables the
+// feature for this captured step and scans the history once, newest item
+// first, to find whether each withdrawn namespace still retains its complete
+// direct declaration. baselineKnown is false for a fresh window or while an
+// async compaction is pending, so the step sends full definitions.
+func PrepareDirectToolNamespaceUpdates(previous TopLevelToolsSnapshot, previousKnown bool, definitions []any, history []any) DirectToolNamespaceUpdates {
+	state := DirectToolNamespaceUpdates{Enabled: true}
+	if !previousKnown || len(previous.Withdrawn) == 0 {
+		return state
+	}
+	pending := map[string]int{}
+	for index, definition := range definitions {
+		name := topLevelDefinitionName(definition)
+		if _, withdrawn := previous.Withdrawn[name]; withdrawn {
+			pending[name] = index
+		}
+	}
+	if len(pending) == 0 {
+		return state
+	}
+	state.Retained = make([]bool, len(definitions))
+	for i := len(history) - 1; i >= 0 && len(pending) > 0; i-- {
+		item, ok := history[i].(map[string]any)
+		if !ok {
+			continue
+		}
+		itemType, _ := item["type"].(string)
+		var declarations []any
+		isAdditional := false
+		switch itemType {
+		case "additional_tools":
+			declarations, _ = item["tools"].([]any)
+			isAdditional = true
+		case "tool_search_output":
+			declarations, _ = item["tools"].([]any)
+		default:
+			continue
+		}
+		for j := len(declarations) - 1; j >= 0; j-- {
+			declaration, ok := declarations[j].(map[string]any)
+			if !ok {
+				continue
+			}
+			name, _ := declaration["name"].(string)
+			index, ok := pending[name]
+			if !ok {
+				continue
+			}
+			delete(pending, name)
+			state.Retained[index] = isAdditional && sameJSONDefinition(definitions[index], declaration)
+		}
+	}
+	return state
+}
+
+// PruneTopLevelToolsWithdrawals mirrors Rust
+// `TopLevelToolsState::prune_withdrawals`: after a history rebuild, keep the
+// withdrawal checkpoints only for namespaces whose declaration survives in the
+// rebuilt history.
+func PruneTopLevelToolsWithdrawals(snapshot TopLevelToolsSnapshot, history []any) TopLevelToolsSnapshot {
+	if len(snapshot.Withdrawn) == 0 {
+		return snapshot
+	}
+	declared := map[string]struct{}{}
+	for _, item := range history {
+		object, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if itemType, _ := object["type"].(string); itemType != "additional_tools" {
+			continue
+		}
+		declarations, _ := object["tools"].([]any)
+		for _, declaration := range declarations {
+			spec, ok := declaration.(map[string]any)
+			if !ok {
+				continue
+			}
+			if specType, _ := spec["type"].(string); specType != "namespace" {
+				continue
+			}
+			if name, _ := spec["name"].(string); name != "" {
+				declared[name] = struct{}{}
+			}
+		}
+	}
+	retained := make(map[string]string, len(declared))
+	for name, digest := range snapshot.Withdrawn {
+		if _, ok := declared[name]; ok {
+			retained[name] = digest
+		}
+	}
+	snapshot.Withdrawn = retained
+	return snapshot
+}
+
+// topLevelToolsDiff renders added or changed declarations, direct namespace
+// notices (#69224), namespace instruction updates, and removal notices for one
+// captured step. It returns the current hashes, the ordered updates, and the
+// withdrawal checkpoints to persist.
+func topLevelToolsDiff(definitions []any, previous TopLevelToolsSnapshot, previousKnown bool, messages ResolvedIncrementalToolMessages, direct DirectToolNamespaceUpdates) (map[string]string, []WorldStateUpdate, map[string]string, error) {
 	hashes, err := TopLevelToolsHashes(definitions)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+	previousHashes := previous.Tools
 	changed := func(name string) bool {
-		prior, hadPrior := previous[name]
+		prior, hadPrior := previousHashes[name]
 		current, hasCurrent := hashes[name]
 		if hadPrior != hasCurrent {
 			return true
 		}
 		return prior != current
 	}
+	withdrawn := map[string]string{}
+	if direct.Enabled && previousKnown {
+		for name, digest := range previous.Withdrawn {
+			withdrawn[name] = digest
+		}
+	}
 
 	namespaceUpdates := []WorldStateUpdate{}
+	addedNamespaces := []string{}
 	tools := []any{}
-	for _, definition := range definitions {
+	for index, definition := range definitions {
 		name := topLevelDefinitionName(definition)
+		digest, hadDigest := withdrawn[name]
+		delete(withdrawn, name)
 		members, isNamespace := topLevelDefinitionMembers(definition)
 		if !isNamespace {
 			if changed(name) {
@@ -444,16 +626,21 @@ func TopLevelToolsUpdatesWithMessages(definitions []any, previous map[string]str
 			}
 			continue
 		}
+		byName := index < len(direct.Retained) && direct.Retained[index] && hadDigest && digest == topLevelNamespaceHash(name, hashes)
 		changedMembers := make([]any, 0, len(members))
 		for _, member := range members {
-			if changed(name + "." + topLevelDefinitionName(member)) {
+			if changed(name+"."+topLevelDefinitionName(member)) && !byName {
 				changedMembers = append(changedMembers, member)
 			}
+		}
+		if byName {
+			addedNamespaces = append(addedNamespaces, name)
+			continue
 		}
 		if len(changedMembers) > 0 {
 			namespace, err := cloneJSONWithoutKey(definition, "tools")
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			namespace["tools"] = changedMembers
 			tools = append(tools, namespace)
@@ -497,9 +684,34 @@ func TopLevelToolsUpdatesWithMessages(definitions []any, previous map[string]str
 			},
 		})
 	}
+	if len(addedNamespaces) > 0 {
+		updates = append(updates, WorldStateUpdate{
+			Placement: WorldStatePrefix,
+			Item:      directToolNamespaceNotice(messages.AddedDirectToolNamespacesHeader, addedNamespaces, DirectNamespacesRestoredKind),
+		})
+	}
 	updates = append(updates, namespaceUpdates...)
 	if previousKnown {
-		namespaces, removedTools := removedTopLevelDeclarations(previous, hashes)
+		namespaces, removedTools := removedTopLevelDeclarations(previousHashes, hashes)
+		if direct.Enabled {
+			removed := make([]string, 0, len(namespaces))
+			kept := make([]string, 0, len(namespaces))
+			for _, name := range namespaces {
+				if name == directFunctionNamespace {
+					kept = append(kept, name)
+					continue
+				}
+				withdrawn[name] = topLevelNamespaceHash(name, previousHashes)
+				removed = append(removed, name)
+			}
+			namespaces = kept
+			if len(removed) > 0 {
+				updates = append(updates, WorldStateUpdate{
+					Placement: WorldStateStandalone,
+					Item:      directToolNamespaceNotice(messages.RemovedDirectToolNamespacesHeader, removed, DirectNamespacesRemovedKind),
+				})
+			}
+		}
 		if len(namespaces) > 0 || len(removedTools) > 0 {
 			updates = append(updates, WorldStateUpdate{
 				Placement: WorldStateStandalone,
@@ -509,26 +721,70 @@ func TopLevelToolsUpdatesWithMessages(definitions []any, previous map[string]str
 			})
 		}
 	}
-	return hashes, updates, nil
+	return hashes, updates, withdrawn, nil
 }
 
-// TopLevelToolsUpdatesWithExec applies Rust's WithExec granular catalog state.
-// The full functions.exec declaration stays frozen while nested definitions
-// change; enabling the feature reuses an identical declaration already present
-// in ToolsOnly history (#65751).
-func TopLevelToolsUpdatesWithExec(definitions []any, previous TopLevelToolsSnapshot, previousKnown bool, messages ResolvedIncrementalToolMessages, execDefinitions *codemode.ExecDefinitions) (TopLevelToolsSnapshot, []WorldStateUpdate, error) {
-	hashes, updates, err := TopLevelToolsUpdatesWithMessages(definitions, previous.Tools, previousKnown, messages)
+// directToolNamespaceNotice renders the developer message Rust builds with
+// `namespace_notice` (#69224): the wrapped names list annotated with its own
+// content item kind.
+func directToolNamespaceNotice(header string, names []string, kind string) map[string]any {
+	text := "<tools>\n" + header + "\n- " + strings.Join(names, "\n- ") + "\n</tools>"
+	return map[string]any{
+		"type": "message",
+		"role": "developer",
+		"content": []any{
+			map[string]any{"type": "input_text", "text": text},
+		},
+		"internal_chat_message_metadata_passthrough": map[string]any{
+			"content_item_kinds": []any{kind},
+		},
+	}
+}
+
+// topLevelNamespaceHash mirrors Rust's `namespace_hash`: the header and every
+// current member of a direct namespace, even if the last update published only
+// a subset.
+func topLevelNamespaceHash(name string, hashes map[string]string) string {
+	prefix := name + "."
+	members := map[string]string{}
+	for key, digest := range hashes {
+		if strings.HasPrefix(key, prefix) {
+			members[key] = digest
+		}
+	}
+	var header any
+	if digest, ok := hashes[name]; ok {
+		header = digest
+	}
+	return worldStateJSONHash([]any{header, members})
+}
+
+func sameJSONDefinition(left any, right any) bool {
+	leftEncoded, leftErr := json.Marshal(left)
+	rightEncoded, rightErr := json.Marshal(right)
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+	return bytes.Equal(leftEncoded, rightEncoded)
+}
+
+// TopLevelToolsUpdatesForTurn renders the incremental catalog diff for one
+// captured step with the direct namespace update state and optional granular
+// exec definitions (Rust TopLevelToolsState::render_diff, #69224).
+func TopLevelToolsUpdatesForTurn(definitions []any, previous TopLevelToolsSnapshot, previousKnown bool, messages ResolvedIncrementalToolMessages, direct DirectToolNamespaceUpdates, execDefinitions *codemode.ExecDefinitions) (TopLevelToolsSnapshot, []WorldStateUpdate, error) {
+	hashes, updates, withdrawn, err := topLevelToolsDiff(definitions, previous, previousKnown, messages, direct)
 	if err != nil {
 		return TopLevelToolsSnapshot{}, nil, err
 	}
 	if execDefinitions == nil {
-		return TopLevelToolsSnapshot{Tools: hashes}, updates, nil
+		return TopLevelToolsSnapshot{Tools: hashes, Withdrawn: withdrawn}, updates, nil
 	}
 	if !execDefinitions.Advertised {
 		return TopLevelToolsSnapshot{
-			Tools:    hashes,
-			Exec:     previous.Exec,
-			WithExec: true,
+			Tools:     hashes,
+			Withdrawn: withdrawn,
+			Exec:      previous.Exec,
+			WithExec:  true,
 		}, updates, nil
 	}
 
@@ -606,10 +862,17 @@ func TopLevelToolsUpdatesWithExec(definitions []any, previous TopLevelToolsSnaps
 
 	return TopLevelToolsSnapshot{
 		Tools:       hashes,
+		Withdrawn:   withdrawn,
 		Exec:        execHashes,
 		ExecHelpers: &helperHash,
 		WithExec:    true,
 	}, updates, nil
+}
+
+// TopLevelToolsUpdatesWithExec applies Rust's granular functions.exec catalog
+// state without the direct namespace feature.
+func TopLevelToolsUpdatesWithExec(definitions []any, previous TopLevelToolsSnapshot, previousKnown bool, messages ResolvedIncrementalToolMessages, execDefinitions *codemode.ExecDefinitions) (TopLevelToolsSnapshot, []WorldStateUpdate, error) {
+	return TopLevelToolsUpdatesForTurn(definitions, previous, previousKnown, messages, DirectToolNamespaceUpdates{}, execDefinitions)
 }
 
 func renderExecDefinitionsUpdate(definitions []codemode.ExecDefinition, hint string) string {

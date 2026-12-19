@@ -144,6 +144,18 @@ func newAsyncCompactionState() *asyncCompactionState {
 	return &asyncCompactionState{}
 }
 
+// isPending mirrors Rust `AsyncCompactionState::is_pending` (#69224): a
+// speculative request is still registered and its declaration may not survive
+// adoption, so direct namespaces must be re-declared in full.
+func (s *asyncCompactionState) isPending() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resultCh != nil
+}
+
 // MaybeStart launches one background attempt for a captured history. Repeated
 // calls with the same history/model/hash/auth owner are ignored.
 func (s *asyncCompactionState) MaybeStart(ctx context.Context, input backgroundCompactionInput, currentAuthOwner func() uint64, run backgroundCompactionRunner) bool {

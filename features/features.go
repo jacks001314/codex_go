@@ -260,6 +260,9 @@ var Registry = []Spec{
 	// Rust (codex-rs/features/src/lib.rs #50464): track top-level tool
 	// definitions in world state and emit incremental context updates.
 	{Key: "incremental_tools", Stage: StageStable, DefaultEnabled: true},
+	// Rust #69224: withdraw and restore unchanged direct tool namespaces by
+	// name instead of repeating their full declarations.
+	{Key: "direct_tool_namespace_updates", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #59832/#61426: publish incremental tool declarations on regular Amazon
 	// Bedrock Responses requests by default, independently of the Responses Lite
 	// flag; `incremental_tools_legacy = false` still opts out.

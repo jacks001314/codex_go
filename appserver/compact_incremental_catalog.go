@@ -108,6 +108,18 @@ func incrementalDeclarationItemKind(item *session.Item) string {
 	return ""
 }
 
+// incrementalHistoryJSONObjects decodes recorded items into the wire object
+// shape the session history scans read (Rust `history.raw_items()`).
+func incrementalHistoryJSONObjects(items []session.Item) []any {
+	objects := make([]any, 0, len(items))
+	for i := range items {
+		if object := incrementalDeclarationItemObject(&items[i]); object != nil {
+			objects = append(objects, object)
+		}
+	}
+	return objects
+}
+
 // incrementalDeclarationPrefixParts extracts the catalog definitions and the
 // base-instruction text the prefix recorded, so the replacement window can diff
 // later turns against the declarations it already sent instead of re-declaring
@@ -222,7 +234,15 @@ func applyIncrementalCatalogBaseline(record *session.Record, prefix []session.It
 	if err != nil {
 		return err
 	}
-	toolsSnapshot, err := session.EncodeTopLevelToolsSnapshot(hashes)
+	// Rust #69224: after history is rebuilt, keep the direct namespace
+	// withdrawal checkpoints only for namespaces whose declaration survives in
+	// the rebuilt history.
+	previousSnapshot, _, _ := session.DecodeTopLevelToolsSnapshotState(state.TopLevelTools)
+	nextSnapshot := session.TopLevelToolsSnapshot{Tools: hashes, Withdrawn: previousSnapshot.Withdrawn}
+	if len(nextSnapshot.Withdrawn) > 0 {
+		nextSnapshot = session.PruneTopLevelToolsWithdrawals(nextSnapshot, incrementalHistoryJSONObjects(record.Items))
+	}
+	toolsSnapshot, err := session.EncodeTopLevelToolsSnapshotState(nextSnapshot)
 	if err != nil {
 		return err
 	}
