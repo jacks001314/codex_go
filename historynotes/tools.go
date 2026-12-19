@@ -306,6 +306,9 @@ func applyHistoryNotesHarnessContract(action Action, spec tool.Spec, backend *Ba
 	if !backend.UsesHarnessContract() {
 		return spec
 	}
+	if backend.Exposure() == tool.ExposureCodeModeOnly {
+		spec.OutputSchema = historyNotesOutputSchema(action)
+	}
 	properties, _ := spec.InputSchema["properties"].(map[string]any)
 	if properties == nil {
 		if spec.InputSchema == nil {
