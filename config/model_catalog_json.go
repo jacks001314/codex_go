@@ -898,6 +898,7 @@ var (
 			{name: "enabled", kind: catalogTypeBool, hasDefault: true},
 			{name: "use_history_notes_extension", kind: catalogTypeBool, hasDefault: true},
 			{name: "history_notes_tools_in_code_mode", kind: catalogTypeBool, hasDefault: true},
+			{name: "history_notes_api_version", kind: catalogTypeString, optional: true},
 			{name: "reminder_threshold_tokens", kind: catalogTypeI64},
 			{name: "reminder_message_template", kind: catalogTypeString},
 			{name: "guidance_message", kind: catalogTypeString},

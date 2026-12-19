@@ -6971,6 +6971,7 @@ func execModelTokenBudgetDefaults(info model.ModelInfo) *config.TokenBudgetDefau
 	}
 	defaults := info.ModelMessages.TokenBudget
 	return &config.TokenBudgetDefaults{
+		HistoryNotesAPIVersion:          defaults.HistoryNotesAPIVersion,
 		ReminderThresholdTokens:         defaults.ReminderThresholdTokens,
 		ReminderMessageTemplate:         defaults.ReminderMessageTemplate,
 		GuidanceMessage:                 defaults.GuidanceMessage,

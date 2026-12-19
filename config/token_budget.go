@@ -9,12 +9,18 @@ const (
 	TokenBudgetReminderMessageTemplateMaxBytes = 2000
 	TokenBudgetGuidanceMessageMaxBytes         = 2000
 	AutoCompactFallbackPromptMaxBytes          = 2000
-	DefaultTokenBudgetReminderMessageTemplate  = "Your context window is nearly exhausted (only {n_remaining} tokens remaining) and will be automatically reset for you soon. Once reset, message items in current context window will be cleared in the new window, but notes and history items will be persistent across windows."
+	// HarnessV1HistoryNotesAPIVersion is the hosted history/notes contract that
+	// keeps hosted note bodies in agent.thread_hint (Rust #69032).
+	HarnessV1HistoryNotesAPIVersion           = "harness_v1"
+	DefaultTokenBudgetReminderMessageTemplate = "Your context window is nearly exhausted (only {n_remaining} tokens remaining) and will be automatically reset for you soon. Once reset, message items in current context window will be cleared in the new window, but notes and history items will be persistent across windows."
 )
 
 type TokenBudgetDefaults struct {
-	Enabled                         bool
-	UseHistoryNotesExtension        bool
+	Enabled                  bool
+	UseHistoryNotesExtension bool
+	// HistoryNotesAPIVersion mirrors the model's hosted history/notes contract
+	// (Rust #69032). "harness_v1" keeps hosted note bodies in agent.thread_hint.
+	HistoryNotesAPIVersion          string
 	ReminderThresholdTokens         int
 	ReminderMessageTemplate         string
 	GuidanceMessage                 string
@@ -217,6 +223,12 @@ func ResolveTokenBudgetConfig(configured *TokenBudgetConfig, useModelDefaults bo
 		resolved = &TokenBudgetConfig{}
 	}
 	resolved.Enabled = resolved.Enabled || featureEnabled
+	// Rust #69032: hosted note bodies belong in agent.thread_hint, even with
+	// custom budget prompts, so the harness contract renders the context window
+	// as tool output.
+	if defaults != nil && resolved.UseHistoryNotesExtension && strings.TrimSpace(defaults.HistoryNotesAPIVersion) == HarnessV1HistoryNotesAPIVersion {
+		resolved.ContextWindowAsToolOutput = true
+	}
 	if !useModelDefaults || defaults == nil {
 		return resolved
 	}

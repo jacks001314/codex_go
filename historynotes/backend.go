@@ -12,12 +12,18 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpguts"
+
+	"codex_go/model"
 	"codex_go/tool"
 )
 
 const backendTimeout = 35 * time.Second
 const encryptedToolArgumentsHeader = "x-openai-encrypted-tool-arguments"
 const toolOutputTruncationPolicyHeader = "x-openai-tool-output-truncation-policy"
+const mementoVersionHeader = "x-codex-memento-version"
+const modelSlugHeader = "x-codex-model-slug"
+const harnessV1APIVersion = "harness_v1"
 
 // operationErrorPrefix mirrors Rust ext/history-notes (#41235): user-facing
 // backend failures use a consistent message that omits underlying error details.
@@ -59,6 +65,10 @@ type Backend struct {
 	// calls and hands their structured results to JavaScript (Rust
 	// HttpBackend::code_mode_only, #69018).
 	CodeModeOnly bool
+	// HarnessModel selects the harness_v1 hosted contract for this step's model
+	// slug (Rust HttpBackend::harness_model, #69032). Empty keeps the original
+	// contract.
+	HarnessModel string
 }
 
 // Exposure mirrors Rust HttpBackend::exposure (#69018): the tools stay on the
@@ -70,7 +80,43 @@ func (b *Backend) Exposure() tool.Exposure {
 	return tool.ExposureDirectModelOnly
 }
 
+// UsesHarnessContract reports whether this backend speaks the harness_v1
+// hosted contract (Rust Backend::uses_harness_contract, #69032).
+func (b *Backend) UsesHarnessContract() bool {
+	return b != nil && strings.TrimSpace(b.HarnessModel) != ""
+}
+
+// ForStep returns the backend configured for one step's model (Rust
+// HttpBackend::for_step, #69032): the model's token budget decides whether the
+// tools live in Code Mode and whether the harness_v1 contract applies. The
+// receiver is left unchanged so siblings keep their own step's settings.
+func (b *Backend) ForStep(modelInfo *model.ModelInfo) *Backend {
+	if b == nil {
+		return nil
+	}
+	step := *b
+	if modelInfo != nil && modelInfo.ModelMessages != nil && modelInfo.ModelMessages.TokenBudget != nil {
+		budget := modelInfo.ModelMessages.TokenBudget
+		step.CodeModeOnly = budget.HistoryNotesToolsInCodeMode
+		if strings.TrimSpace(budget.HistoryNotesAPIVersion) == harnessV1APIVersion {
+			step.HarnessModel = strings.TrimSpace(modelInfo.Slug)
+		}
+	}
+	return &step
+}
+
 func (b *Backend) Call(ctx context.Context, path string, sessionID string, currentAgentName string, arguments map[string]any) (json.RawMessage, error) {
+	return b.callWithTruncationPolicy(ctx, path, sessionID, currentAgentName, arguments, b.truncationPolicy())
+}
+
+func (b *Backend) truncationPolicy() *ToolTruncationPolicy {
+	if b == nil {
+		return nil
+	}
+	return b.ToolTruncationPolicy
+}
+
+func (b *Backend) callWithTruncationPolicy(ctx context.Context, path string, sessionID string, currentAgentName string, arguments map[string]any, policy *ToolTruncationPolicy) (json.RawMessage, error) {
 	if b == nil {
 		return nil, fmt.Errorf("history backend is nil")
 	}
@@ -100,8 +146,8 @@ func (b *Backend) Call(ctx context.Context, path string, sessionID string, curre
 	if !b.CodeModeOnly && encryptedArgumentsRoute(path) {
 		request.Header.Set(encryptedToolArgumentsHeader, "true")
 	}
-	if b.ToolTruncationPolicy != nil {
-		encoded, err := json.Marshal(b.ToolTruncationPolicy)
+	if policy != nil {
+		encoded, err := json.Marshal(policy)
 		if err != nil {
 			return nil, fmt.Errorf("%s Could not encode the output truncation policy.", operationErrorPrefix)
 		}
@@ -111,6 +157,14 @@ func (b *Backend) Call(ctx context.Context, path string, sessionID string, curre
 		if err := b.ApplyAuth(request, body); err != nil {
 			return nil, fmt.Errorf("%s Could not apply backend authentication.", operationErrorPrefix)
 		}
+	}
+	if b.UsesHarnessContract() {
+		slug := strings.TrimSpace(b.HarnessModel)
+		if !httpguts.ValidHeaderFieldValue(slug) {
+			return nil, fmt.Errorf("%s Invalid model slug.", operationErrorPrefix)
+		}
+		request.Header.Set(mementoVersionHeader, harnessV1APIVersion)
+		request.Header.Set(modelSlugHeader, slug)
 	}
 	do := b.HTTPDoer
 	if do == nil {
@@ -137,9 +191,10 @@ func (b *Backend) Call(ctx context.Context, path string, sessionID string, curre
 // ThreadHint fetches the history-notes context-window hint for a thread
 // (Rust #40539 contribute_thread_context -> alpha/notes/v2/thread_hint). It
 // returns the trimmed hint and true when non-empty and at most
-// MaxThreadHintBytes; oversized, empty, or failed requests omit the hint.
+// ThreadHintLimit; oversized, empty, or failed requests omit the hint.
 func (b *Backend) ThreadHint(ctx context.Context, sessionID string, currentAgentName string) (string, bool) {
-	data, err := b.Call(ctx, "alpha/notes/v2/thread_hint", sessionID, currentAgentName, map[string]any{})
+	limit := b.ThreadHintLimit()
+	data, err := b.callWithTruncationPolicy(ctx, "alpha/notes/v2/thread_hint", sessionID, currentAgentName, map[string]any{}, &ToolTruncationPolicy{Mode: "bytes", Limit: limit})
 	if err != nil {
 		return "", false
 	}
@@ -150,7 +205,7 @@ func (b *Backend) ThreadHint(ctx context.Context, sessionID string, currentAgent
 		return "", false
 	}
 	text := strings.TrimSpace(payload.Text)
-	if text == "" || len(text) > MaxThreadHintBytes {
+	if text == "" || len(text) > limit {
 		return "", false
 	}
 	return text, true
@@ -158,3 +213,16 @@ func (b *Backend) ThreadHint(ctx context.Context, sessionID string, currentAgent
 
 // MaxThreadHintBytes bounds the history-notes context hint (Rust #40539).
 const MaxThreadHintBytes = 4_000
+
+// MaxNoteContentBytes is the extra room hosted note bodies may take in
+// agent.thread_hint under the harness_v1 contract (Rust #69032).
+const MaxNoteContentBytes = 16_000
+
+// ThreadHintLimit is the byte budget for one history-notes thread hint
+// (Rust #69032: the harness contract keeps hosted note bodies in the hint).
+func (b *Backend) ThreadHintLimit() int {
+	if b.UsesHarnessContract() {
+		return MaxThreadHintBytes + MaxNoteContentBytes
+	}
+	return MaxThreadHintBytes
+}

@@ -21256,11 +21256,10 @@ func (r *RuntimeRouter) historyNotesToolsForTurn(cfg *config.Config, params *tur
 	if modelInfo != nil {
 		messages = modelInfo.ModelMessages
 	}
-	// Rust #69018: a model whose token budget opts in exposes the tools only to
-	// nested Code Mode calls, where their structured results reach the cell.
-	if messages != nil && messages.TokenBudget != nil && messages.TokenBudget.HistoryNotesToolsInCodeMode {
-		backend.CodeModeOnly = true
-	}
+	// Rust #69018/#69032: the step's model token budget decides whether the
+	// tools live in Code Mode and whether the harness_v1 contract applies
+	// (HttpBackend::for_step).
+	backend = backend.ForStep(modelInfo)
 	return historynotes.ToolsWithCatalog(backend, sessionID, agentName, messages.HistoryTools(), messages.NotesTools())
 }
 

@@ -45,7 +45,7 @@ func (r *RuntimeRouter) contextWindowInputItemForTurn(
 	// Rust #69017: the step's captured token-budget preference gates the
 	// history-notes prompt context the same way it gates the tools.
 	if budget.HistoryNotesEnabled() {
-		if hint, ok := r.historyNotesThreadHintText(cfg, params, threadID); ok {
+		if hint, ok := r.historyNotesThreadHintText(cfg, params, threadID, info); ok {
 			hints = append(hints, hint)
 		}
 	}

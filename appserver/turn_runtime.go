@@ -17460,6 +17460,7 @@ func modelTokenBudgetDefaults(info *model.ModelInfo) *config.TokenBudgetDefaults
 	return &config.TokenBudgetDefaults{
 		Enabled:                         defaults.Enabled,
 		UseHistoryNotesExtension:        defaults.UseHistoryNotesExtension,
+		HistoryNotesAPIVersion:          defaults.HistoryNotesAPIVersion,
 		ReminderThresholdTokens:         defaults.ReminderThresholdTokens,
 		ReminderMessageTemplate:         defaults.ReminderMessageTemplate,
 		GuidanceMessage:                 defaults.GuidanceMessage,
@@ -17555,7 +17556,7 @@ func (r *RuntimeRouter) contextWindowGuidanceWorldStateInputItem(threadID string
 // historyNotesThreadHintText fetches the history-notes context-window hint
 // (Rust #40539 contribute_thread_context). The hint belongs inside the
 // context-window metadata instead of a separate developer message (#61452).
-func (r *RuntimeRouter) historyNotesThreadHintText(cfg *config.Config, params *turn.TurnStartParams, threadID string) (string, bool) {
+func (r *RuntimeRouter) historyNotesThreadHintText(cfg *config.Config, params *turn.TurnStartParams, threadID string, modelInfo *model.ModelInfo) (string, bool) {
 	if r == nil || cfg == nil {
 		return "", false
 	}
@@ -17563,6 +17564,7 @@ func (r *RuntimeRouter) historyNotesThreadHintText(cfg *config.Config, params *t
 	if !ok {
 		return "", false
 	}
+	backend = backend.ForStep(modelInfo)
 	text, ok := backend.ThreadHint(context.Background(), sessionID, agentName)
 	trackHistoryNotesThreadHintStatus(r.services.Analytics, threadID, sessionID, text, ok, time.Now().UTC())
 	if !ok || strings.TrimSpace(text) == "" {

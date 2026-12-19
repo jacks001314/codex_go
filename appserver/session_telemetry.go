@@ -411,9 +411,15 @@ func toolResultEventForExecution(execution *turn.ToolExecutionResult) telemetry.
 	}
 	if execution.Output != nil {
 		event.Success = execution.Output.Success
-		// Rust logs the tool's log_output: the output body, or the failure
-		// message when the call reported an error.
-		event.Output = firstNonEmpty(execution.Output.Body, execution.Output.Error)
+		if execution.Output.LogResult != nil {
+			// Rust #69032: logs may retain only the log result, so a hosted
+			// history or notes call logs its ciphertext or null.
+			event.Output = execution.Output.LogResult.String()
+		} else {
+			// Rust logs the tool's log_output: the output body, or the failure
+			// message when the call reported an error.
+			event.Output = firstNonEmpty(execution.Output.Body, execution.Output.Error)
+		}
 	}
 	event.MCPServer = strings.TrimSpace(execution.TelemetryTags["mcp_server"])
 	event.MCPServerOrigin = strings.TrimSpace(execution.TelemetryTags["mcp_server_origin"])

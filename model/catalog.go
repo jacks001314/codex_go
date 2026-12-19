@@ -329,6 +329,9 @@ type ModelTokenBudgetConfig struct {
 	// HistoryNotesToolsInCodeMode exposes the hosted history and notes tools
 	// only inside Code Mode (Rust #69018).
 	HistoryNotesToolsInCodeMode bool `json:"history_notes_tools_in_code_mode"`
+	// HistoryNotesAPIVersion selects the hosted history and notes contract;
+	// omission keeps the original one (Rust #69032).
+	HistoryNotesAPIVersion string `json:"history_notes_api_version,omitempty"`
 }
 
 // AutoReviewMessages mirrors Rust AutoReviewMessages (#39741): catalog-provided

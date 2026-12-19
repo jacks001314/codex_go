@@ -318,6 +318,30 @@ type Output struct {
 	// `CodeModeToolResult`). It stays off the wire: the value keeps every field,
 	// and only the printed JSON changes.
 	CodeModeResultFormat CodeModeToolResultFormat `json:"-"`
+	// LogResult, when set, is the only value logs and post-tool-use hooks may
+	// retain for this call (Rust `ToolOutput::log_output` /
+	// `post_tool_use_response`, #69032). Hosted history and notes results use it
+	// to keep model-facing plaintext out of logs and hooks. It is never
+	// serialized to the model.
+	LogResult *LogResult `json:"-"`
+}
+
+// LogResult is the log- and hook-visible value of one tool output.
+type LogResult struct {
+	Value any
+}
+
+// String renders the logged form of the result (Rust `ToolOutput::log_output`):
+// compact JSON, so an empty value logs as null.
+func (r *LogResult) String() string {
+	if r == nil {
+		return ""
+	}
+	encoded, err := json.Marshal(r.Value)
+	if err != nil {
+		return "null"
+	}
+	return string(encoded)
 }
 
 type Executor interface {

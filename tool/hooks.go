@@ -487,6 +487,11 @@ func outputHookResponse(output *Output) any {
 	if output == nil {
 		return nil
 	}
+	if output.LogResult != nil {
+		// Rust #69032: PostToolUse hooks receive the log result, never the
+		// model-facing plaintext of a hosted history or notes result.
+		return output.LogResult.Value
+	}
 	if output.Data != nil {
 		return output.Data
 	}

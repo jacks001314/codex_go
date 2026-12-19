@@ -264,6 +264,7 @@ func newToolExecutorWithCatalog(action Action, backend *Backend, sessionID strin
 		NamespaceDescription: action.NamespaceDescription(),
 	}
 	spec = applyHistoryNotesCatalog(action, spec, history, notes)
+	spec = applyHistoryNotesHarnessContract(action, spec, backend)
 	return tool.NewExecutorFunc(spec, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
 		// Rust #69018: a Code Mode cell can outlive the step that advertised
 		// these tools, so the current call source decides whether this call is
@@ -296,6 +297,43 @@ func historyNotesAvailableForInvocation(exposure tool.Exposure, invocation *tool
 		return tool.IsCodeModeAvailable(exposure)
 	}
 	return tool.IsModelVisible(exposure)
+}
+
+// applyHistoryNotesHarnessContract mirrors the harness_v1 schema adjustments in
+// Rust HistoryNotesTool::spec (#69032): catalog overrides may predate the hosted
+// pagination parameters, so they are added for the harness contract.
+func applyHistoryNotesHarnessContract(action Action, spec tool.Spec, backend *Backend) tool.Spec {
+	if !backend.UsesHarnessContract() {
+		return spec
+	}
+	properties, _ := spec.InputSchema["properties"].(map[string]any)
+	if properties == nil {
+		if spec.InputSchema == nil {
+			spec.InputSchema = map[string]any{}
+		}
+		properties = map[string]any{}
+		spec.InputSchema["properties"] = properties
+	}
+	switch action.Name() {
+	case "read_item":
+		if item, ok := properties["item_id"].(map[string]any); ok {
+			item["description"] = "Item ID from History or the value after id= in the message header."
+		}
+	case "read_file":
+		properties["offset_chars"] = map[string]any{
+			"type":        "integer",
+			"description": "Zero-based character offset within the selected lines. Pass next_offset_chars with the same path and line range until absent. Concatenate text exactly. Restart if the file changes.",
+		}
+	case "list_windows", "list_items", "list_files_by_prefix", "search_contents":
+		if _, exists := properties["cursor"]; !exists {
+			properties["cursor"] = map[string]any{
+				"type":        "string",
+				"description": "Repeat this request with next_cursor until absent.",
+			}
+		}
+		spec.Description += " Read the results array and n_returned. Pass next_cursor as cursor to continue."
+	}
+	return spec
 }
 
 // applyHistoryNotesCatalog applies one action catalog entry plus the namespace
@@ -359,12 +397,18 @@ func historyNotesToolOutput(result json.RawMessage) (*tool.Output, error) {
 	sanitizedText := string(sanitized)
 
 	contentItems := make([]map[string]any, 0, 1+len(images))
-	if encrypted, ok := value["encrypted_output"].(string); ok {
+	encrypted, hasEncrypted := value["encrypted_output"].(string)
+	if hasEncrypted {
 		contentItems = append(contentItems, map[string]any{"type": "encrypted_content", "encrypted_content": encrypted})
 	} else {
 		contentItems = append(contentItems, map[string]any{"type": "input_text", "text": sanitizedText})
 	}
 	contentItems = append(contentItems, images...)
+	// Only the model receives plaintext. Logs and hooks may retain ciphertext.
+	logResult := &tool.LogResult{}
+	if hasEncrypted {
+		logResult = &tool.LogResult{Value: map[string]any{"encrypted_output": encrypted}}
+	}
 	return &tool.Output{
 		Success: true,
 		Body:    sanitizedText,
@@ -372,6 +416,7 @@ func historyNotesToolOutput(result json.RawMessage) (*tool.Output, error) {
 			"result":        sanitizedText,
 			"content_items": contentItems,
 		},
+		LogResult: logResult,
 	}, nil
 }
 
@@ -404,10 +449,10 @@ func historyNotesCodeModeOutput(result json.RawMessage) (*tool.Output, error) {
 		data[key] = item
 	}
 	return &tool.Output{
-		Success:    true,
-		Body:       historyNotesCodeModeOutputBody,
-		Data:       data,
-		LogPreview: "null",
+		Success:   true,
+		Body:      historyNotesCodeModeOutputBody,
+		Data:      data,
+		LogResult: &tool.LogResult{},
 	}, nil
 }
 

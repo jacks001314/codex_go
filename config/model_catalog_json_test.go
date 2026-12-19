@@ -157,3 +157,21 @@ func TestValidateModelCatalogJSONAcceptsDaybreakAvailability(t *testing.T) {
 		t.Fatalf("validateModelCatalogJSON(missing status) error = %v", err)
 	}
 }
+
+// Rust #69032: the model token budget accepts the hosted history/notes API
+// version; omission keeps the original contract.
+func TestValidateModelCatalogJSONAcceptsHistoryNotesAPIVersion(t *testing.T) {
+	doc := `{"models": [{"slug":"m","display_name":"M","supported_reasoning_levels":[],` +
+		`"shell_type":"shell_command","visibility":"list","supported_in_api":true,"priority":1,` +
+		`"support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":5},` +
+		`"experimental_supported_tools":[],"model_messages":{"instructions_template":"x","token_budget":{` +
+		`"history_notes_api_version":"harness_v1","reminder_threshold_tokens":1,"reminder_message_template":"a",` +
+		`"guidance_message":"b","auto_compact_fallback_prompt":"c","auto_compact_fallback_buffer_tokens":2}}}]}`
+	models, err := validateModelCatalogJSON([]byte(doc))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if models != 1 {
+		t.Fatalf("expected 1 model, got %d", models)
+	}
+}

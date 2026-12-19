@@ -276,3 +276,63 @@ func TestResolveTokenBudgetConfigUsesEachModelsDefaultsAndPreservesPreferences(t
 func intPointer(value int) *int {
 	return &value
 }
+
+// TestResolveTokenBudgetHarnessV1ContextWindowAsToolOutputLikeRust covers Rust
+// #69032: when the model uses the harness_v1 hosted contract, hosted note
+// bodies belong in agent.thread_hint, so the context window renders as tool
+// output even with custom token budget prompts.
+func TestResolveTokenBudgetHarnessV1ContextWindowAsToolOutputLikeRust(t *testing.T) {
+	configured := &TokenBudgetConfig{
+		Enabled:                  true,
+		UseHistoryNotesExtension: true,
+		ReminderThresholdTokens:  intPointer(500),
+		ReminderMessageTemplate:  "custom reminder",
+		GuidanceMessage:          "custom guidance",
+	}
+	harnessDefaults := &TokenBudgetDefaults{
+		HistoryNotesAPIVersion:          HarnessV1HistoryNotesAPIVersion,
+		ReminderThresholdTokens:         2000,
+		ReminderMessageTemplate:         "model reminder",
+		GuidanceMessage:                 "model guidance",
+		AutoCompactFallbackPrompt:       "save state",
+		AutoCompactFallbackBufferTokens: 4000,
+	}
+
+	// Custom budget prompts disable model defaults, yet the harness contract
+	// still forces the tool-output rendering.
+	explicit := ResolveTokenBudgetConfig(configured, false, harnessDefaults, true)
+	if !explicit.ContextWindowAsToolOutput {
+		t.Fatalf("harness_v1 did not force context_window_as_tool_output: %+v", explicit)
+	}
+	if explicit.ReminderMessageTemplate != "custom reminder" || explicit.GuidanceMessage != "custom guidance" ||
+		explicit.ReminderThresholdTokens == nil || *explicit.ReminderThresholdTokens != 500 {
+		t.Fatalf("harness_v1 replaced custom budget prompts: %+v", explicit)
+	}
+
+	resolved := ResolveTokenBudgetConfig(configured, true, harnessDefaults, true)
+	if !resolved.ContextWindowAsToolOutput || resolved.ReminderMessageTemplate != "model reminder" {
+		t.Fatalf("resolved harness defaults = %+v", resolved)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		configured *TokenBudgetConfig
+		defaults   *TokenBudgetDefaults
+	}{
+		{name: "history notes disabled", configured: &TokenBudgetConfig{Enabled: true}, defaults: harnessDefaults},
+		{name: "omitted api version", configured: configured, defaults: &TokenBudgetDefaults{
+			ReminderThresholdTokens:         2000,
+			ReminderMessageTemplate:         "model reminder",
+			GuidanceMessage:                 "model guidance",
+			AutoCompactFallbackPrompt:       "save state",
+			AutoCompactFallbackBufferTokens: 4000,
+		}},
+		{name: "no model defaults", configured: configured, defaults: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveTokenBudgetConfig(tc.configured, false, tc.defaults, true); got.ContextWindowAsToolOutput {
+				t.Fatalf("context_window_as_tool_output = true, want false: %+v", got)
+			}
+		})
+	}
+}

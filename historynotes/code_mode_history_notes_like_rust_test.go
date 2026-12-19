@@ -29,10 +29,10 @@ func TestHistoryNotesCodeModeOutputLikeRust(t *testing.T) {
 		if output.Body != "[history result]" {
 			t.Fatalf("model-facing body = %q, want %q", output.Body, "[history result]")
 		}
-		if output.LogPreview != "null" {
-			t.Fatalf("logged result = %q, want %q", output.LogPreview, "null")
+		if output.LogResult == nil || output.LogResult.String() != "null" {
+			t.Fatalf("logged result = %v, want %q", output.LogResult, "null")
 		}
-		if strings.Contains(output.Body, "snippet") || strings.Contains(output.LogPreview, "cG5n") {
+		if strings.Contains(output.Body, "snippet") || strings.Contains(output.LogResult.String(), "cG5n") {
 			t.Fatalf("history content leaked into the model output or log: %#v", output)
 		}
 		if output.Data["content"] != "snippet" {
@@ -91,6 +91,9 @@ func TestHistoryNotesCodeModeOutputLikeRust(t *testing.T) {
 		}
 		if _, ok := output.Data["attachments"]; ok {
 			t.Fatalf("direct output = %#v, want no Code Mode attachments", output.Data)
+		}
+		if output.LogResult == nil || output.LogResult.String() != "null" {
+			t.Fatalf("plaintext direct result logged = %v, want null", output.LogResult)
 		}
 	})
 }
