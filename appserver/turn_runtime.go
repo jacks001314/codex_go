@@ -10726,7 +10726,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			ReasoningEffort:            requestReasoningEffort,
 			// Rust with_window_and_fork_metadata: the history-notes extension
 			// asks the backend to ingest the request.
-			HistoryIngestRequested:     tokenBudget != nil && tokenBudget.UseHistoryNotesExtension,
+			HistoryIngestRequested:     tokenBudget.HistoryNotesEnabled(),
 			HistoryInitialization:      historyInitialization,
 			AutoReviewEnabled:          autoReviewEnabledForTurn(cfg, params),
 			NodeReplAutoReviewRequired: &nodeReplAutoReviewRequired,
@@ -11718,6 +11718,12 @@ func (r *RuntimeRouter) activeTurnClientMetadata(threadID string, turnID string,
 		reasoningEffort = appReasoningEffortForTurn(cfg, active.Params)
 	}
 	historyInitialization := r.threadHistoryInitialization(threadID)
+	// Rust #69017: the history-notes gate follows the configuration the step
+	// captured, so a later thread configuration change cannot flip it.
+	historyNotesConfig := cfg
+	if active.RunConfig != nil && active.RunConfig.Config != nil {
+		historyNotesConfig = active.RunConfig.Config
+	}
 	return turn.BuildResponsesClientMetadata(&turn.ResponsesClientMetadataOptions{
 		InstallationID:             installationID,
 		SessionID:                  firstNonEmpty(lineage.SessionID, threadID),
@@ -11735,7 +11741,7 @@ func (r *RuntimeRouter) activeTurnClientMetadata(threadID string, turnID string,
 		ThreadSource:               lineage.ThreadSource,
 		Model:                      modelID,
 		ReasoningEffort:            reasoningEffort,
-		HistoryIngestRequested:     r.historyIngestRequestedForTurn(cfg, active.Params),
+		HistoryIngestRequested:     r.historyIngestRequestedForTurn(historyNotesConfig, active.Params),
 		HistoryInitialization:      historyInitialization,
 		NodeReplAutoReviewRequired: &nodeReplAutoReviewRequired,
 		NodeReplDisabled:           &nodeReplDisabled,
@@ -15826,15 +15832,10 @@ func (r *RuntimeRouter) modelInfoForRuntimeWithPersonality(modelID string, cfg *
 // historyIngestRequestedForTurn mirrors Rust's with_window_and_fork_metadata:
 // the turn's effective token-budget config asks the backend to ingest the
 // request when the history-notes extension is enabled, including the
-// experimental-context activation.
+// experimental-context activation. Rust #69017 shares the same
+// `Config::history_notes_enabled` gate with the tools and prompt context.
 func (r *RuntimeRouter) historyIngestRequestedForTurn(cfg *config.Config, params *turn.TurnStartParams) bool {
-	if cfg == nil {
-		return false
-	}
-	if tokenBudget, err := cfg.TokenBudgetConfig(); err == nil && tokenBudget != nil && tokenBudget.UseHistoryNotesExtension {
-		return true
-	}
-	return r != nil && r.experimentalContextManagementEligible(cfg, params)
+	return r.historyNotesEnabledForTurn(cfg, params)
 }
 
 func (r *RuntimeRouter) modelUsesResponsesLite(modelID string) bool {

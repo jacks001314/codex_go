@@ -42,7 +42,9 @@ func (r *RuntimeRouter) contextWindowInputItemForTurn(
 	ids := r.autoCompactWindowIDsForThread(threadID)
 	description := contextWindowDescription(agentName, ids)
 	hints := make([]string, 0, 1)
-	if budget.UseHistoryNotesExtension {
+	// Rust #69017: the step's captured token-budget preference gates the
+	// history-notes prompt context the same way it gates the tools.
+	if budget.HistoryNotesEnabled() {
 		if hint, ok := r.historyNotesThreadHintText(cfg, params, threadID); ok {
 			hints = append(hints, hint)
 		}

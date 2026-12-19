@@ -21157,11 +21157,10 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.ThreadID = threadID
 	options.TurnID = strings.TrimSpace(turnID)
 	historyNotesTools := []tool.Executor(nil)
-	if cfg != nil {
-		contextManaged := r.experimentalContextManagementEligible(cfg, params)
-		if tokenBudget, tokenErr := cfg.TokenBudgetConfig(); contextManaged || (tokenErr == nil && tokenBudget != nil && tokenBudget.UseHistoryNotesExtension) {
-			historyNotesTools = r.historyNotesToolsForTurn(cfg, params, threadID, turnModelInfo)
-		}
+	// Rust #69017: the step's captured configuration decides whether the
+	// history-notes tools are exposed, not the thread's current configuration.
+	if r.historyNotesEnabledForTurn(cfg, params) {
+		historyNotesTools = r.historyNotesToolsForTurn(cfg, params, threadID, turnModelInfo)
 	}
 	extraTools := append(goalToolExecutors, historyNotesTools...)
 	options.ExtraTools = extraTools

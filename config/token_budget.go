@@ -50,8 +50,26 @@ func (c *TokenBudgetConfig) Clone() *TokenBudgetConfig {
 	return &clone
 }
 
+// HistoryNotesEnabled mirrors Rust Config::history_notes_enabled (#69017): the
+// resolved token-budget preference is the one gate the history-notes tools, the
+// prompt context, and history ingestion all share.
+func (c *TokenBudgetConfig) HistoryNotesEnabled() bool {
+	return c != nil && c.UseHistoryNotesExtension
+}
+
 func (c *Config) TokenBudgetConfig() (*TokenBudgetConfig, error) {
 	return c.TokenBudgetConfigWithDefaults(nil)
+}
+
+// HistoryNotesEnabled reports the configured history-notes gate on a turn
+// configuration before model-owned token-budget defaults are resolved against
+// the step's model (Rust Config::history_notes_enabled, #69017).
+func (c *Config) HistoryNotesEnabled() bool {
+	if c == nil {
+		return false
+	}
+	budget, err := c.TokenBudgetConfig()
+	return err == nil && budget.HistoryNotesEnabled()
 }
 
 func (c *Config) TokenBudgetConfigWithDefaults(defaults *TokenBudgetDefaults) (*TokenBudgetConfig, error) {
