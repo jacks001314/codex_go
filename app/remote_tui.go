@@ -645,6 +645,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 	// are built (the standalone `codex agents` dashboard drives the core
 	// directly instead of the tea model).
 	agentsOverviewPinRequest := interactiveRemoteAgentsOverviewPinRequest(ctx, endpoint)
+	devicePinsReader, devicePinToggle := agentsOverviewDevicePinOptions(endpoint)
 	// Rust #47417: the startup probe runs before the first frame, so `auto`
 	// keeps native scrollback for Apple Terminal over SSH.
 	stdin = codextea.PrepareTerminal(stdin, stdout)
@@ -817,15 +818,18 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnAcknowledgeThreadRead: interactiveRemoteAgentsOverviewAcknowledgeThreadRead(ctx, endpoint),
 		// Rust #51500: the shared pinned section backs the dashboard's pin
 		// group and its `p` shortcut.
-		OnAgentsOverviewPinnedThreads: interactiveRemoteAgentsOverviewPinnedThreads(agentsOverviewPinRequest),
-		OnAgentsOverviewTogglePin:     interactiveRemoteAgentsOverviewTogglePin(agentsOverviewPinRequest),
-		OnAgentsOverviewUsage:         interactiveRemoteAgentsOverviewUsage(ctx, endpoint),
-		OnAgentsOverviewNewSession:    interactiveRemoteAgentsOverviewNewSession(ctx, endpoint, root, state),
-		OnAgentsOverviewNewWorktree:   interactiveRemoteAgentsOverviewNewWorktree(ctx, endpoint, root),
-		OnAgentsOverviewStop:          interactiveRemoteAgentsOverviewStop(ctx, endpoint),
-		OnAgentsOverviewArchive:       interactiveRemoteAgentsOverviewArchive(ctx, endpoint),
-		OnAgentsOverviewDelete:        interactiveRemoteAgentsOverviewDelete(ctx, endpoint),
-		OnAgentsOverviewRename:        renameAgentsOverviewHandler,
+		OnAgentsOverviewPinnedThreads:   interactiveRemoteAgentsOverviewPinnedThreads(agentsOverviewPinRequest),
+		OnAgentsOverviewTogglePin:       interactiveRemoteAgentsOverviewTogglePin(agentsOverviewPinRequest),
+		OnAgentsOverviewDevicePins:      devicePinsReader,
+		OnAgentsOverviewToggleDevicePin: devicePinToggle,
+		OnAgentsOverviewDiscoverDevicePins: interactiveRemoteAgentsOverviewDiscoverDevicePins(ctx, endpoint),
+		OnAgentsOverviewUsage:           interactiveRemoteAgentsOverviewUsage(ctx, endpoint),
+		OnAgentsOverviewNewSession:      interactiveRemoteAgentsOverviewNewSession(ctx, endpoint, root, state),
+		OnAgentsOverviewNewWorktree:     interactiveRemoteAgentsOverviewNewWorktree(ctx, endpoint, root),
+		OnAgentsOverviewStop:            interactiveRemoteAgentsOverviewStop(ctx, endpoint),
+		OnAgentsOverviewArchive:         interactiveRemoteAgentsOverviewArchive(ctx, endpoint),
+		OnAgentsOverviewDelete:          interactiveRemoteAgentsOverviewDelete(ctx, endpoint),
+		OnAgentsOverviewRename:          renameAgentsOverviewHandler,
 		OnWriteSettings: interactiveRemoteSettingsWriteHandler(ctx, endpoint, func() string {
 			return remoteSettingsReadCWD(paramsMode, root, state)
 		}),
@@ -3075,6 +3079,19 @@ func remoteTUILoadedThreadIDs(ctx context.Context, client *remoteAppServerTUICli
 		}
 		cursor = response.NextCursor
 	}
+}
+
+// discoverCloudThread reads saved metadata directly from the Cloud transport
+// without replacing the active conversation (Rust #68029 discover_thread).
+func (c *remoteAppServerTUIClient) discoverCloudThread(ctx context.Context, threadID string) (appserver.Thread, bool, error) {
+	if c == nil || c.transport == nil {
+		return appserver.Thread{}, false, errors.New("cloud app-server transport is unavailable")
+	}
+	discoverer, ok := c.transport.(cloudThreadDiscoverer)
+	if !ok {
+		return appserver.Thread{}, false, errors.New("cloud thread discovery is unavailable")
+	}
+	return discoverer.DiscoverThread(ctx, strings.TrimSpace(threadID))
 }
 
 func remoteTUIReadThread(ctx context.Context, client *remoteAppServerTUIClient, threadID string, includeTurns bool) (*appserver.Thread, error) {

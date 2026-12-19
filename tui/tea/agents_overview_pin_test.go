@@ -159,3 +159,126 @@ func TestAgentsOverviewPinnedThreadsRefreshLikeRust(t *testing.T) {
 		t.Fatal("p must do nothing when the server has no shared sections")
 	}
 }
+
+func TestAgentsOverviewDevicePinDispatchAndFailureKeepSharedPin(t *testing.T) {
+	rows := []agentsoverview.Row{{ThreadID: "cloud-1", Name: "Cloud task", Source: "chatgpt", Originator: "codex_cloud", Cloud: true}}
+	deviceCalls := 0
+	sharedCalls := 0
+	model := NewModel(nil, Options{
+		Width: 120, Height: 24,
+		OnAgentsOverviewRefresh:         func(string) ([]agentsoverview.Row, error) { return rows, nil },
+		OnAgentsOverviewPinnedThreads:   func() ([]string, bool, error) { return nil, false, nil },
+		OnAgentsOverviewDevicePins:      func() ([]string, error) { return []string{}, nil },
+		OnAgentsOverviewTogglePin:       func(string, bool) error { sharedCalls++; return nil },
+		OnAgentsOverviewToggleDevicePin: func(string, bool) error { deviceCalls++; return nil },
+	})
+	openAgentsDashboard(t, model)
+	updated, command := model.Update(agentsKeyEvent('p'))
+	model = updated.(*Model)
+	if command == nil {
+		t.Fatal("device pin command missing")
+	}
+	message := command()
+	if message.(agentsOverviewDevicePinMsg).threadID != "cloud-1" {
+		t.Fatalf("message = %#v", message)
+	}
+	if sharedCalls != 0 || deviceCalls != 1 {
+		t.Fatalf("shared=%d device=%d", sharedCalls, deviceCalls)
+	}
+	updated, _ = model.Update(message)
+	model = updated.(*Model)
+	if !model.agentsOverview.IsDevicePinned("cloud-1") || !model.agentsOverview.IsDevicePinVisible("cloud-1") {
+		t.Fatal("device pin not applied")
+	}
+
+	// Shared unpin succeeds, device cleanup fails: the local pin stays so the
+	// next press can retry the device-only cleanup.
+	model.agentsOverview.SetPinnedThreads([]string{"cloud-1"})
+	model.agentsOverview.SetDevicePinnedThreads([]string{"cloud-1"})
+	model.onAgentsOverviewToggleDevicePin = func(string, bool) error { return errors.New("disk full") }
+	updated, command = model.Update(agentsKeyEvent('p'))
+	model = updated.(*Model)
+	if command == nil {
+		t.Fatal("combined unpin command missing")
+	}
+	message = command()
+	if _, ok := message.(agentsOverviewSharedAndDevicePinMsg); !ok {
+		t.Fatalf("message = %T", message)
+	}
+	updated, _ = model.Update(message)
+	model = updated.(*Model)
+	if model.agentsOverview.IsPinned("cloud-1") {
+		t.Fatal("shared pin remained after successful remote unpin")
+	}
+	if !model.agentsOverview.IsDevicePinned("cloud-1") {
+		t.Fatal("device pin was dropped after failed cleanup")
+	}
+}
+
+
+func TestDevicePinCleanupRetryTargetsOnlyDevice(t *testing.T) {
+	rows := []agentsoverview.Row{{ThreadID: "cloud-1", Originator: "codex_cloud", Cloud: true}}
+	sharedCalls := 0
+	deviceCalls := 0
+	model := NewModel(nil, Options{
+		Width: 120, Height: 24,
+		OnAgentsOverviewRefresh:         func(string) ([]agentsoverview.Row, error) { return rows, nil },
+		OnAgentsOverviewPinnedThreads:   func() ([]string, bool, error) { return []string{"cloud-1"}, true, nil },
+		OnAgentsOverviewDevicePins:      func() ([]string, error) { return []string{"cloud-1"}, nil },
+		OnAgentsOverviewTogglePin:       func(string, bool) error { sharedCalls++; return nil },
+		OnAgentsOverviewToggleDevicePin: func(string, bool) error { deviceCalls++; return errors.New("busy") },
+	})
+	openAgentsDashboard(t, model)
+	updated, command := model.Update(agentsKeyEvent('p'))
+	model = updated.(*Model)
+	if command == nil {
+		t.Fatal("combined command missing")
+	}
+	message := command()
+	if _, ok := message.(agentsOverviewSharedAndDevicePinMsg); !ok {
+		t.Fatalf("message = %T", message)
+	}
+	updated, _ = model.Update(message)
+	model = updated.(*Model)
+	if !model.agentsOverview.IsDevicePinned("cloud-1") || model.agentsOverview.IsPinned("cloud-1") {
+		t.Fatal("expected only shared pin to be removed")
+	}
+	model.onAgentsOverviewToggleDevicePin = func(string, bool) error { deviceCalls++; return nil }
+	updated, command = model.Update(agentsKeyEvent('p'))
+	model = updated.(*Model)
+	if command == nil {
+		t.Fatal("retry device command missing")
+	}
+	if got, ok := command().(agentsOverviewDevicePinMsg); !ok || got.threadID != "cloud-1" || got.pinned {
+		t.Fatalf("retry message = %#v", got)
+	}
+	if sharedCalls != 1 || deviceCalls != 2 {
+		t.Fatalf("shared=%d device=%d", sharedCalls, deviceCalls)
+	}
+}
+
+
+func TestDevicePinRefreshRecoversMissingRowOnlyWhenDiscoverable(t *testing.T) {
+	base := []agentsoverview.Row{{ThreadID: "cloud-visible", Originator: "codex_cloud"}}
+	recovered := []agentsoverview.Row{{ThreadID: "cloud-old", Name: "Old", Originator: "codex_work_cca"}}
+	var discovered []string
+	model := NewModel(nil, Options{
+		Width: 120, Height: 24,
+		OnAgentsOverviewRefresh:         func(string) ([]agentsoverview.Row, error) { return base, nil },
+		OnAgentsOverviewPinnedThreads:   func() ([]string, bool, error) { return nil, false, nil },
+		OnAgentsOverviewDevicePins:      func() ([]string, error) { return []string{"cloud-visible", "cloud-old"}, nil },
+		OnAgentsOverviewDiscoverDevicePins: func(ids []string) ([]agentsoverview.Row, []string, error) {
+			discovered = append([]string(nil), ids...)
+			return recovered, nil, nil
+		},
+		OnAgentsOverviewTogglePin:       func(string, bool) error { return nil },
+		OnAgentsOverviewToggleDevicePin: func(string, bool) error { return nil },
+	})
+	openAgentsDashboard(t, model)
+	if len(discovered) != 1 || discovered[0] != "cloud-old" {
+		t.Fatalf("discovered = %#v, want only missing cloud-old", discovered)
+	}
+	if !model.agentsOverview.IsDevicePinned("cloud-old") || !model.agentsOverview.IsDevicePinVisible("cloud-old") {
+		t.Fatal("discovered device pin row was not merged")
+	}
+}

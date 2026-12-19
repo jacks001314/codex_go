@@ -1592,6 +1592,13 @@ type Options struct {
 	// OnAgentsOverviewTogglePin pins or unpins one task in the shared section
 	// (Rust #51500 thread/section/move).
 	OnAgentsOverviewTogglePin AgentsOverviewTogglePinFunc
+	// OnAgentsOverviewToggleDevicePin persists device-local Cloud task pins.
+	OnAgentsOverviewToggleDevicePin AgentsOverviewDevicePinToggleFunc
+	// OnAgentsOverviewDevicePins loads the ordered device-local Cloud pins.
+	OnAgentsOverviewDevicePins AgentsOverviewDevicePinsFunc
+	// OnAgentsOverviewDiscoverDevicePins resolves saved Cloud ids outside the
+	// current listing window.
+	OnAgentsOverviewDiscoverDevicePins AgentsOverviewDiscoverDevicePinsFunc
 	// OnAgentsOverviewPinRequest is the app-server transport for shared task
 	// pinning (Rust #51500): "thread/list" for the pinned section and
 	// "thread/section/move" to pin or unpin a task. When set, the TUI derives
@@ -3134,22 +3141,25 @@ type Model struct {
 	pickerQueueHold bool
 	// pendingFeatureEnableLabel names the feature whose opt-in write is in
 	// flight, so its notice uses the same label Rust reports (#43113).
-	pendingFeatureEnableLabel     string
-	agentsOverviewEmbedded        bool
-	onAgentsOverviewRefresh       AgentsOverviewRefreshFunc
-	onAgentsOverviewSearch        AgentsOverviewSearchFunc
-	agentsOverviewSearchRequestID uint64
-	onAcknowledgeThreadRead       ThreadReadAcknowledgeFunc
-	onAgentsOverviewUsage         AgentsOverviewUsageReaderFunc
-	onAgentsOverviewNewSession    AgentsOverviewNewSessionFunc
-	onAgentsOverviewNewWorktree   AgentsOverviewNewWorktreeFunc
-	onAgentsOverviewStop          AgentsOverviewStopFunc
-	onAgentsOverviewRename        AgentsOverviewRenameFunc
-	onAgentsOverviewArchive       AgentsOverviewArchiveFunc
-	onAgentsOverviewDelete        AgentsOverviewDeleteFunc
-	onAgentsOverviewPinnedThreads AgentsOverviewPinnedThreadsFunc
-	onAgentsOverviewTogglePin     AgentsOverviewTogglePinFunc
-	agentsOverviewLifecycle       *agentsOverviewLifecycleRequest
+	pendingFeatureEnableLabel       string
+	agentsOverviewEmbedded          bool
+	onAgentsOverviewRefresh         AgentsOverviewRefreshFunc
+	onAgentsOverviewSearch          AgentsOverviewSearchFunc
+	agentsOverviewSearchRequestID   uint64
+	onAcknowledgeThreadRead         ThreadReadAcknowledgeFunc
+	onAgentsOverviewUsage           AgentsOverviewUsageReaderFunc
+	onAgentsOverviewNewSession      AgentsOverviewNewSessionFunc
+	onAgentsOverviewNewWorktree     AgentsOverviewNewWorktreeFunc
+	onAgentsOverviewStop            AgentsOverviewStopFunc
+	onAgentsOverviewRename          AgentsOverviewRenameFunc
+	onAgentsOverviewArchive         AgentsOverviewArchiveFunc
+	onAgentsOverviewDelete          AgentsOverviewDeleteFunc
+	onAgentsOverviewPinnedThreads   AgentsOverviewPinnedThreadsFunc
+	onAgentsOverviewTogglePin       AgentsOverviewTogglePinFunc
+	onAgentsOverviewToggleDevicePin AgentsOverviewDevicePinToggleFunc
+	onAgentsOverviewDevicePins      AgentsOverviewDevicePinsFunc
+	onAgentsOverviewDiscoverDevicePins AgentsOverviewDiscoverDevicePinsFunc
+	agentsOverviewLifecycle         *agentsOverviewLifecycleRequest
 	// agentsOverviewBlankSessions retains the live snapshot of a session started
 	// from the command center until its first turn materializes a rollout
 	// (Rust #45255 agents_overview.blank_sessions).
@@ -4047,6 +4057,9 @@ func NewModel(state *codextui.State, options Options) *Model {
 	// that implement either callback directly keep it.
 	pinnedThreads := options.OnAgentsOverviewPinnedThreads
 	togglePin := options.OnAgentsOverviewTogglePin
+	toggleDevicePin := options.OnAgentsOverviewToggleDevicePin
+	devicePins := options.OnAgentsOverviewDevicePins
+	discoverDevicePins := options.OnAgentsOverviewDiscoverDevicePins
 	if options.OnAgentsOverviewPinRequest != nil {
 		if pinnedThreads == nil {
 			pinnedThreads = PinnedThreadsReader(options.OnAgentsOverviewPinRequest)
@@ -4233,6 +4246,9 @@ func NewModel(state *codextui.State, options Options) *Model {
 		onAgentsOverviewDelete:             options.OnAgentsOverviewDelete,
 		onAgentsOverviewPinnedThreads:      pinnedThreads,
 		onAgentsOverviewTogglePin:          togglePin,
+		onAgentsOverviewToggleDevicePin:    toggleDevicePin,
+		onAgentsOverviewDevicePins:         devicePins,
+		onAgentsOverviewDiscoverDevicePins: discoverDevicePins,
 		analyticsChats:                     options.OnAnalyticsChats,
 		analyticsTaskThreads:               options.OnAnalyticsTaskThreads,
 		agentsOverviewDrafts:               map[string]string{},
@@ -5654,6 +5670,10 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, m.applyAgentsOverviewNewWorktree(msg)
 	case agentsOverviewPinMsg:
 		return m, m.applyAgentsOverviewPin(msg)
+	case agentsOverviewDevicePinMsg:
+		return m, m.applyAgentsOverviewDevicePin(msg)
+	case agentsOverviewSharedAndDevicePinMsg:
+		return m, m.applyAgentsOverviewSharedAndDevicePin(msg)
 	case remoteControlFinishedMsg:
 		return m, m.handleRemoteControlFinished(msg)
 	case agentsOverviewStopMsg:

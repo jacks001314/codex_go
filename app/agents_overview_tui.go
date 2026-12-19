@@ -15,6 +15,7 @@ import (
 	"codex_go/appserverdaemon"
 	"codex_go/auth"
 	"codex_go/cli"
+	"codex_go/cloudclient"
 	"codex_go/session"
 	codextui "codex_go/tui"
 	agentsoverview "codex_go/tui/agents_overview"
@@ -695,4 +696,116 @@ func interactiveRemoteAgentsOverviewTogglePin(request agentsOverviewPinRequestFu
 		}
 		return nil
 	}
+}
+
+// agentsOverviewDevicePinStore derives the device-local Cloud pin store from
+// the current ChatGPT user and workspace. Missing identities disable the store
+// rather than mixing pins between accounts.
+func agentsOverviewDevicePinStore(endpoint *appserverdaemon.RemoteAppServerEndpoint) (agentsoverview.DevicePinStore, bool) {
+	if endpoint == nil || endpoint.Kind != appserverdaemon.RemoteEndpointCloud {
+		return agentsoverview.DevicePinStore{}, false
+	}
+	home := auth.DefaultCodexHome()
+	snapshotValue, err := auth.NewStore(home).Load()
+	if err != nil || snapshotValue == nil {
+		return agentsoverview.DevicePinStore{}, false
+	}
+	workspace := strings.TrimSpace(auth.AccountIDFromAuthForRestrictions(snapshotValue))
+	user := strings.TrimSpace(auth.ChatGPTUserIDFromAuth(snapshotValue))
+	if workspace == "" || user == "" {
+		return agentsoverview.DevicePinStore{}, false
+	}
+	return agentsoverview.NewDevicePinStore(home, user, workspace), true
+}
+
+func interactiveRemoteAgentsOverviewDiscoverDevicePins(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewDiscoverDevicePinsFunc {
+	return func(threadIDs []string) ([]agentsoverview.Row, []string, error) {
+		if endpoint == nil || endpoint.Kind != appserverdaemon.RemoteEndpointCloud || len(threadIDs) == 0 {
+			return nil, nil, nil
+		}
+		discoverCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		client, err := openRemoteSessionClient(discoverCtx, endpoint)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer client.close()
+		type result struct {
+			index int
+			row   agentsoverview.Row
+			gone  bool
+			err   error
+		}
+		results := make([]result, len(threadIDs))
+		jobs := make(chan int, len(threadIDs))
+		for index := range threadIDs {
+			jobs <- index
+		}
+		close(jobs)
+		out := make(chan result, len(threadIDs))
+		workers := min(8, len(threadIDs))
+		for worker := 0; worker < workers; worker++ {
+			go func() {
+				for index := range jobs {
+					threadID := strings.TrimSpace(threadIDs[index])
+					item := result{index: index}
+					if threadID == "" || discoverCtx.Err() != nil {
+						item.err = discoverCtx.Err()
+						out <- item
+						continue
+					}
+					thread, unread, err := client.discoverCloudThread(discoverCtx, threadID)
+					if err != nil {
+						if errors.Is(err, cloudclient.ErrCloudThreadUnavailable) {
+							item.gone = true
+						} else {
+							item.err = err
+						}
+						out <- item
+						continue
+					}
+					if strings.TrimSpace(thread.ID) == "" {
+						item.gone = true
+						out <- item
+						continue
+					}
+					receipts := map[string]agentsOverviewReadReceipt{}
+					if unread {
+						receipts[threadID] = agentsOverviewReadReceipt{Unread: true}
+					}
+					rows := agentsOverviewRowsFromThreadsWithReadReceipts([]*appserver.Thread{&thread}, "", receipts)
+					if len(rows) > 0 {
+						item.row = rows[0]
+					}
+					out <- item
+				}
+			}()
+		}
+		for index := 0; index < len(threadIDs); index++ {
+			item := <-out
+			results[item.index] = item
+		}
+		rows := make([]agentsoverview.Row, 0, len(threadIDs))
+		var unavailable []string
+		var firstErr error
+		for index, item := range results {
+			if item.row.ThreadID != "" {
+				rows = append(rows, item.row)
+			} else if item.gone {
+				unavailable = append(unavailable, strings.TrimSpace(threadIDs[index]))
+			} else if firstErr == nil && item.err != nil {
+				firstErr = item.err
+			}
+		}
+		return rows, unavailable, firstErr
+	}
+}
+
+func agentsOverviewDevicePinOptions(endpoint *appserverdaemon.RemoteAppServerEndpoint) (codextea.AgentsOverviewDevicePinsFunc, codextea.AgentsOverviewDevicePinToggleFunc) {
+	store, ok := agentsOverviewDevicePinStore(endpoint)
+	if !ok {
+		return nil, nil
+	}
+	return func() ([]string, error) { return store.ReadDevicePinIDs() },
+		func(threadID string, pinned bool) error { return store.SetDevicePin(threadID, pinned) }
 }

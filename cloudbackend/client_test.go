@@ -32,6 +32,7 @@ type fakeCloud struct {
 	unarchive          func(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, error)
 	setThreadName      func(ctx context.Context, threadID string, name string) error
 	readThreadName     func(ctx context.Context, threadID string) (string, error)
+	discoverThread     func(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, bool, error)
 	closeHook          func()
 }
 
@@ -61,6 +62,13 @@ func (f *fakeCloud) ReadThreadName(ctx context.Context, threadID string) (string
 		return "", errors.New("no name read configured")
 	}
 	return f.readThreadName(ctx, threadID)
+}
+
+func (f *fakeCloud) DiscoverThread(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, bool, error) {
+	if f.discoverThread == nil {
+		return cloudclient.ThreadSnapshot{}, false, errors.New("no thread discovery configured")
+	}
+	return f.discoverThread(ctx, threadID)
 }
 
 func (f *fakeCloud) ListThreads(ctx context.Context, query cloudclient.ThreadListQuery) (cloudclient.ThreadPage, error) {

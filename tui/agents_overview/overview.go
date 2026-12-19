@@ -328,6 +328,9 @@ type Row struct {
 	// (Rust #51500 supports_shared_pinning). The host maps
 	// appserver.SessionSource to this string; empty means unknown.
 	Source string
+	// Originator is the app-server originator. Cloud task pinning checks it
+	// against the Cloud discovery allowlist (Rust #68029 supports_pinning).
+	Originator string
 	// Unread marks a task with an unacknowledged result (Rust #58263
 	// ThreadReadState.first_unread). The command center paints a filled blue dot.
 	Unread bool
@@ -545,7 +548,10 @@ type View struct {
 	// #51500 pinned_thread_ranks). Nil means shared pinning is unavailable
 	// because the server does not support shared thread sections, which
 	// disables the pin shortcut.
-	pinRanks map[string]int
+	pinRanks              map[string]int
+	devicePinRanks        map[string]int
+	devicePinsLoaded      bool
+	sharedPinsUnsupported bool
 	// pinPending is true while a pin/unpin request is in flight (Rust
 	// pin_action_pending); duplicate pin actions are suppressed meanwhile.
 	pinPending bool
@@ -1043,7 +1049,7 @@ func (v *View) visibleIndicesUnbounded() []int {
 	search := strings.ToLower(strings.TrimSpace(v.State.Search))
 	statusGroup, filterByStatus := v.statusFilterGroup()
 	renameTarget := v.renameTargetIndex()
-	pinned := make([]int, 0, len(v.pinRanks))
+	pinned := make([]int, 0, len(v.pinRanks)+len(v.devicePinRanks))
 	visible := make([]int, 0, len(v.Rows))
 	for i := range v.Rows {
 		if v.isHidden(v.Rows[i].ThreadID) {
@@ -1060,7 +1066,7 @@ func (v *View) visibleIndicesUnbounded() []int {
 		}
 		// Rust #51500: pinned tasks render first in their own group and the
 		// dashboard's filters still apply to them.
-		if v.IsPinned(v.Rows[i].ThreadID) {
+		if v.isPinnedForDisplay(v.Rows[i].ThreadID) {
 			pinned = append(pinned, i)
 			continue
 		}
@@ -1640,8 +1646,10 @@ func (v *View) sameGroup(grouping Grouping, left int, right int) bool {
 		return v.Rows[left].Group == v.Rows[right].Group
 	}
 	// Rust #51500: outside status grouping, pinned tasks form their own group.
-	if v.IsPinned(v.Rows[left].ThreadID) || v.IsPinned(v.Rows[right].ThreadID) {
-		return v.IsPinned(v.Rows[left].ThreadID) && v.IsPinned(v.Rows[right].ThreadID)
+	leftPinned := v.isPinnedForDisplay(v.Rows[left].ThreadID)
+	rightPinned := v.isPinnedForDisplay(v.Rows[right].ThreadID)
+	if leftPinned || rightPinned {
+		return leftPinned && rightPinned
 	}
 	switch grouping {
 	case GroupingModel:
@@ -1665,7 +1673,7 @@ func (v *View) groupHeading(grouping Grouping, index int) string {
 		return v.Rows[index].Group.Label()
 	}
 	// Rust #51500: pinned tasks render under their own "Pinned" header.
-	if v.IsPinned(v.Rows[index].ThreadID) {
+	if v.isPinnedForDisplay(v.Rows[index].ThreadID) {
 		return PinnedGroupHeading
 	}
 	switch grouping {
@@ -2215,6 +2223,9 @@ func (v *View) ApplyRefresh(rows []Row, selectedThreadID string) {
 	// Rust #51500: a refresh keeps the pinned-section order and any in-flight
 	// pin request.
 	view.pinRanks = v.pinRanks
+	view.devicePinRanks = v.devicePinRanks
+	view.devicePinsLoaded = v.devicePinsLoaded
+	view.sharedPinsUnsupported = v.sharedPinsUnsupported
 	view.pinPending = v.pinPending
 	view.recomputeProjectGroups()
 	view.pruneUsageLines()

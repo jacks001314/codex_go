@@ -59,9 +59,21 @@ type AgentsOverviewRenameFunc func(threadID string, name string) error
 // dashboard, which is what Rust does when the server has no shared sections.
 type AgentsOverviewPinnedThreadsFunc func() (threadIDs []string, supported bool, err error)
 
+// AgentsOverviewDevicePinsFunc returns the ordered device-local pin ids.
+type AgentsOverviewDevicePinsFunc func() ([]string, error)
+
+// AgentsOverviewDiscoverDevicePinsFunc resolves saved Cloud thread ids that
+// are outside the current listing window (Rust #68029 discover_thread). The
+// returned unavailable ids are confirmed not to belong to active history.
+type AgentsOverviewDiscoverDevicePinsFunc func(threadIDs []string) (rows []agentsoverview.Row, unavailable []string, err error)
+
 // AgentsOverviewTogglePinFunc pins or unpins one task in the shared section
 // (Rust #51500 thread/section/move with PINNED_THREAD_SECTION_ID).
 type AgentsOverviewTogglePinFunc func(threadID string, pinned bool) error
+
+// AgentsOverviewDevicePinToggleFunc persists one device-local Cloud pin. It is
+// independent of shared sections, so Cloud tasks remain pinnable offline.
+type AgentsOverviewDevicePinToggleFunc func(threadID string, pinned bool) error
 type AgentsOverviewArchiveFunc func(threadID string) error
 type AgentsOverviewDeleteFunc func(threadID string) error
 
@@ -100,10 +112,14 @@ type agentsOverviewListMsg struct {
 	// pinsKnown is true when the pin listing ran successfully, pinsSupported
 	// reports whether the server has shared thread sections, and pinnedThreads
 	// is the shared section order (Rust #51500 list_pinned_threads result).
-	pinsKnown     bool
-	pinsSupported bool
-	pinnedThreads []string
-	pinErr        error
+	pinsKnown        bool
+	pinsSupported    bool
+	pinnedThreads    []string
+	pinErr           error
+	devicePinThreads []string
+	devicePinErr     error
+	devicePinRows    []agentsoverview.Row
+	devicePinGone    []string
 }
 
 type agentsOverviewPinMsg struct {
@@ -414,6 +430,30 @@ func (m *Model) refreshAgentsOverviewCmd() bubbletea.Cmd {
 				message.pinnedThreads = pinned
 			}
 		}
+		if m.onAgentsOverviewDevicePins != nil {
+			devicePins, deviceErr := m.onAgentsOverviewDevicePins()
+			message.devicePinThreads = devicePins
+			message.devicePinErr = deviceErr
+			if deviceErr == nil && m.onAgentsOverviewDiscoverDevicePins != nil && len(devicePins) > 0 {
+				present := make(map[string]bool, len(message.rows))
+				for _, row := range message.rows {
+					present[strings.TrimSpace(row.ThreadID)] = true
+				}
+				missing := make([]string, 0, len(devicePins))
+				for _, id := range devicePins {
+					id = strings.TrimSpace(id)
+					if id != "" && !present[id] {
+						present[id] = true
+						missing = append(missing, id)
+					}
+				}
+				if len(missing) > 0 {
+					rows, unavailable, _ := m.onAgentsOverviewDiscoverDevicePins(missing)
+					message.devicePinRows = rows
+					message.devicePinGone = unavailable
+				}
+			}
+		}
 		return message
 	}
 }
@@ -536,9 +576,32 @@ func (m *Model) applyAgentsOverviewList(message agentsOverviewListMsg) bubbletea
 		}
 		message.rows = rows
 	}
+	if len(message.devicePinRows) > 0 {
+		recovered := m.markAgentsOverviewCloudLabels(message.devicePinRows, owner)
+		message.rows = append(message.rows, recovered...)
+	}
 	newRoots := m.countNewAgentsOverviewRoots(message.rows)
 	message.rows = m.mergeAgentsOverviewRows(message.rows)
+	if len(message.devicePinGone) > 0 {
+		gone := make(map[string]bool, len(message.devicePinGone))
+		for _, id := range message.devicePinGone {
+			if id = strings.TrimSpace(id); id != "" {
+				gone[id] = true
+				delete(m.agentsOverviewKnownRows, id)
+			}
+		}
+		rows := message.rows[:0]
+		for _, row := range message.rows {
+			if !gone[strings.TrimSpace(row.ThreadID)] {
+				rows = append(rows, row)
+			}
+		}
+		message.rows = rows
+	}
 	m.rememberAgentsOverviewReadStates(message.rows)
+	if m.onAgentsOverviewDevicePins != nil && message.devicePinErr == nil {
+		m.agentsOverview.SetDevicePinnedThreads(message.devicePinThreads)
+	}
 	switch {
 	case message.pinErr != nil:
 		// Rust #51500: a failed pin listing keeps the pins the dashboard already
@@ -547,14 +610,14 @@ func (m *Model) applyAgentsOverviewList(message agentsOverviewListMsg) bubbletea
 		if message.pinsSupported {
 			m.agentsOverview.SetPinnedThreads(message.pinnedThreads)
 		} else {
-			// Rust #51500: disable pinning when the server does not support
-			// shared thread sections.
-			m.agentsOverview.ClearPinnedThreads()
+			// Rust #51500: disable shared pinning when the server does not
+			// support shared sections, while keeping saved device pins usable.
+			m.agentsOverview.SetSharedPinsDisabled()
 		}
 	case m.onAgentsOverviewPinnedThreads == nil:
 		// The host does not implement shared pinning, so the dashboard never
-		// advertises the pin shortcut.
-		m.agentsOverview.ClearPinnedThreads()
+		// advertises the shared-pin shortcut.
+		m.agentsOverview.SetSharedPinsDisabled()
 	}
 	m.markAgentsOverviewVoiceOwners(message.rows)
 	m.agentsOverview.ApplyRefresh(message.rows, m.agentsOverview.SelectedThreadID())
@@ -910,7 +973,17 @@ func (m *Model) updateAgentsOverviewKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 		// Rust #51500: `p` pins or unpins the selected task. The view reports
 		// whether the action is available and suppresses duplicates while a pin
 		// request is in flight (Rust pin_action_pending).
-		if threadID, pinned, ok := m.agentsOverview.TogglePinSelected(); ok {
+		if threadID, pinned, target, ok := m.agentsOverview.TogglePinTargetSelected(); ok {
+			if target == agentsoverview.PinScopeDevice {
+				if m.onAgentsOverviewToggleDevicePin == nil {
+					m.agentsOverview.SetPinPending(false)
+					return nil
+				}
+				return m.toggleAgentsOverviewDevicePinCmd(threadID, pinned)
+			}
+			if target == agentsoverview.PinScopeSharedAndDevice && !pinned {
+				return m.toggleAgentsOverviewSharedAndDeviceUnpinCmd(threadID)
+			}
 			return m.toggleAgentsOverviewPinCmd(threadID, pinned)
 		}
 	}
@@ -1177,6 +1250,104 @@ func (m *Model) forkAgentsOverviewSelection() bubbletea.Cmd {
 		responseID:       "fork-agents-overview",
 		responseOptionID: threadID,
 	})
+}
+
+// toggleAgentsOverviewSharedAndDeviceUnpinCmd removes the shared pin first and
+// then the device pin. A device cleanup failure keeps both visible so the next
+// keypress can retry only the local cleanup.
+func (m *Model) toggleAgentsOverviewSharedAndDeviceUnpinCmd(threadID string) bubbletea.Cmd {
+	if m == nil || m.agentsOverview == nil || m.onAgentsOverviewTogglePin == nil {
+		m.agentsOverview.SetPinPending(false)
+		return nil
+	}
+	owner := m.backendID
+	m.agentsOverviewPinBackend = owner
+	return func() bubbletea.Msg {
+		if err := m.onAgentsOverviewTogglePin(threadID, false); err != nil {
+			return agentsOverviewSharedAndDevicePinMsg{threadID: threadID, err: err, backendID: owner}
+		}
+		if m.onAgentsOverviewToggleDevicePin != nil {
+			return agentsOverviewSharedAndDevicePinMsg{threadID: threadID, sharedRemoved: true, deviceErr: m.onAgentsOverviewToggleDevicePin(threadID, false), backendID: owner}
+		}
+		return agentsOverviewSharedAndDevicePinMsg{threadID: threadID, sharedRemoved: true, backendID: owner}
+	}
+}
+
+type agentsOverviewSharedAndDevicePinMsg struct {
+	threadID      string
+	sharedRemoved bool
+	err           error
+	deviceErr     error
+	backendID     codextui.BackendID
+}
+
+func (m *Model) applyAgentsOverviewSharedAndDevicePin(message agentsOverviewSharedAndDevicePinMsg) bubbletea.Cmd {
+	if m == nil || m.agentsOverview == nil || message.backendID != m.agentsOverviewPinBackend {
+		return nil
+	}
+	m.agentsOverviewPinBackend = codextui.BackendID{}
+	m.agentsOverview.SetPinPending(false)
+	if message.err != nil {
+		m.agentsOverviewNotice = "Failed to unpin task: " + message.err.Error()
+		return nil
+	}
+	if !message.sharedRemoved {
+		return nil
+	}
+	m.agentsOverview.ApplyPinChange(message.threadID, false)
+	if message.deviceErr != nil {
+		m.agentsOverviewNotice = "Still pinned on this device. Unpin again to remove the device pin."
+		return nil
+	}
+	m.agentsOverview.ApplyDevicePinChange(message.threadID, false)
+	if message.backendID != m.backendID {
+		return nil
+	}
+	return m.refreshAgentsOverviewCmd()
+}
+
+// toggleAgentsOverviewDevicePinCmd persists a pin in the device-local store.
+func (m *Model) toggleAgentsOverviewDevicePinCmd(threadID string, pinned bool) bubbletea.Cmd {
+	if m == nil || m.agentsOverview == nil || m.onAgentsOverviewToggleDevicePin == nil {
+		return nil
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil
+	}
+	owner := m.backendID
+	m.agentsOverviewPinBackend = owner
+	return func() bubbletea.Msg {
+		return agentsOverviewDevicePinMsg{threadID: threadID, pinned: pinned, err: m.onAgentsOverviewToggleDevicePin(threadID, pinned), backendID: owner}
+	}
+}
+
+type agentsOverviewDevicePinMsg struct {
+	threadID  string
+	pinned    bool
+	err       error
+	backendID codextui.BackendID
+}
+
+func (m *Model) applyAgentsOverviewDevicePin(message agentsOverviewDevicePinMsg) bubbletea.Cmd {
+	if m == nil || m.agentsOverview == nil {
+		return nil
+	}
+	if message.backendID != m.agentsOverviewPinBackend {
+		return nil
+	}
+	m.agentsOverviewPinBackend = codextui.BackendID{}
+	m.agentsOverview.SetPinPending(false)
+	if message.err != nil {
+		m.agentsOverviewNotice = "Failed to update device pin: " + message.err.Error()
+		return nil
+	}
+	m.agentsOverview.ApplyDevicePinChange(message.threadID, message.pinned)
+	m.cancelAgentsOverviewRefresh(message.backendID)
+	if message.backendID != m.backendID {
+		return nil
+	}
+	return m.refreshAgentsOverviewCmd()
 }
 
 // toggleAgentsOverviewPinCmd pins or unpins one task in the shared thread

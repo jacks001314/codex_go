@@ -247,7 +247,7 @@ func (v *View) renderHelp(width int, styled bool) []string {
 		// The shared pin entry sits at the end of the task group.
 		lines = append(lines, renderLine("  ", []span{
 			{text: hint(ShortcutHintTogglePin, "p"), style: spanBold},
-			{text: " Pin/unpin", style: spanDim},
+			{text: " " + v.SelectedPinHintLabel(), style: spanDim},
 		}, width, styled))
 	}
 	group("View",
@@ -886,7 +886,7 @@ func (v *View) renderRowSpans(index int, projectGrouping bool, width int) []span
 	prefix := ""
 	// Rust #58714: under status grouping a pinned task stays in its status
 	// group and advertises the pin in its title.
-	if v.State.Grouping == GroupingStatus && v.IsPinned(row.ThreadID) {
+	if v.State.Grouping == GroupingStatus && v.isPinnedForDisplay(row.ThreadID) {
 		prefix += "📌 "
 	}
 	// On narrow rows the result dot shares the only slot for the working or

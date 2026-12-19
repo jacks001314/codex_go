@@ -49,6 +49,10 @@ func (f *preparedCloudSource) ListThreads(context.Context, cloudclient.ThreadLis
 	return cloudclient.ThreadPage{}, nil
 }
 
+func (f *preparedCloudSource) DiscoverThread(context.Context, string) (cloudclient.ThreadSnapshot, bool, error) {
+	return cloudclient.ThreadSnapshot{}, false, nil
+}
+
 func (f *preparedCloudSource) PrewarmDefaultThread(context.Context, string, string) (*cloudclient.ThreadActivation, error) {
 	return f.Activate(context.Background(), "started")
 }

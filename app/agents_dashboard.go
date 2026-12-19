@@ -123,6 +123,9 @@ func agentsOverviewRowsFromThreadsWithReadReceipts(threads []*appserver.Thread, 
 			ChildThreadIDs: append([]string(nil), childrenByRoot[strings.TrimSpace(thread.ID)]...),
 			IsSubagent:     agentsOverviewThreadIsSubagent(thread),
 		}
+		if thread.Originator != nil {
+			row.Originator = strings.TrimSpace(*thread.Originator)
+		}
 		if thread.Model != nil {
 			row.Model = strings.TrimSpace(*thread.Model)
 		}

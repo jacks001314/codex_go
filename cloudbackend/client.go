@@ -40,6 +40,7 @@ type cloudSource interface {
 	ArchiveThread(ctx context.Context, threadID string) error
 	UnarchiveThread(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, error)
 	ListThreads(ctx context.Context, query cloudclient.ThreadListQuery) (cloudclient.ThreadPage, error)
+	DiscoverThread(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, bool, error)
 	PrewarmDefaultThread(ctx context.Context, model string, modelProvider string) (*cloudclient.ThreadActivation, error)
 	PrewarmThread(ctx context.Context, model string, modelProvider string, environment *cloudclient.EnvironmentSelection) (*cloudclient.ThreadActivation, error)
 	ListSavedEnvironments(ctx context.Context) ([]cloudclient.SavedEnvironment, error)
@@ -260,6 +261,20 @@ func (c *Client) Notifications() <-chan Notification {
 // Request performs one app-server request against the attached conversation.
 func (c *Client) Request(ctx context.Context, method appserver.Method, params json.RawMessage) (json.RawMessage, *RPCError) {
 	return c.request(ctx, method, params, cloudclient.SubmissionStartIfIdle, false)
+}
+
+// DiscoverThread resolves a saved Cloud thread ID for device-pin restoration.
+// It is read-only and does not replace the currently attached conversation.
+func (c *Client) DiscoverThread(ctx context.Context, threadID string) (appserver.Thread, bool, error) {
+	if c == nil || c.source == nil {
+		return appserver.Thread{}, false, cloudclient.ErrClientBuild
+	}
+	snapshot, unread, err := c.source.DiscoverThread(ctx, threadID)
+	if err != nil {
+		return appserver.Thread{}, false, err
+	}
+	thread, err := cloudThreadSnapshot(snapshot)
+	return thread, unread, err
 }
 
 // SubmitUserMessage admits one Cloud user message with a stable submission ID

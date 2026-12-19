@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestThreadListRequestPreservesPaginationAndOrderOnEachRequestLikeRust(t *testing.T) {
@@ -229,5 +231,107 @@ func TestThreadSortDirectionDefaultsToDescendingLikeRust(t *testing.T) {
 	}
 	if got := threadSortKeyValue(ThreadSortKey(99)); got != 1 {
 		t.Fatalf("unknown sort key = %d, want created-at", got)
+	}
+}
+
+
+func boolVarint(value bool) uint64 {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func discoverThreadResponse(threadID string, archived, discoverable, withMetadata, unread bool) []byte {
+	thread := appendActivationString(nil, 14, threadID)
+	thread = appendActivationString(thread, 27, "session-1")
+	thread = appendActivationString(thread, 21, "preview")
+	thread = appendVarintField(thread, 9, 0)
+	thread = appendActivationString(thread, 16, "openai")
+	thread = appendVarintField(thread, 5, 1)
+	thread = appendVarintField(thread, 32, 2)
+	thread = appendActivationString(thread, 6, "/repo")
+	thread = appendActivationString(thread, 4, "0.1.0")
+	thread = appendActivationBytes(thread, 29, appendActivationBytes(nil, 2, nil))
+	thread = appendActivationBytes(thread, 28, appendVarintField(nil, 1, 1))
+	response := appendActivationBytes(nil, 1, thread)
+	if unread {
+		state := appendActivationString(nil, 2, "rev")
+		state = appendActivationBytes(state, 1, appendActivationBytes(nil, 1, nil))
+		response = appendActivationBytes(response, 2, state)
+	}
+	if withMetadata {
+		response = appendVarintField(response, 3, boolVarint(archived))
+		response = appendVarintField(response, 4, boolVarint(discoverable))
+	}
+	return response
+}
+
+func TestDiscoverThreadWireAndMetadataLikeRust(t *testing.T) {
+	var mode int32
+	server := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}))
+	server.RegisterService(&grpc.ServiceDesc{
+		ServiceName: "oaiproto.codex_app_server_backend.ThreadService",
+		HandlerType: (*testThreadService)(nil),
+		Methods: []grpc.MethodDesc{{MethodName: "ReadThread", Handler: func(_ any, _ context.Context, decode func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+			var request rawMessage
+			if err := decode(&request); err != nil {
+				return nil, err
+			}
+			if string(request) != string(encodeThreadIDRequest("t")) {
+				return nil, status.Error(codes.InvalidArgument, "wrong wire payload")
+			}
+			switch mode {
+			case 1:
+				return rawMessage(discoverThreadResponse("t", true, true, true, false)), nil
+			case 2:
+				return rawMessage(discoverThreadResponse("t", false, false, true, false)), nil
+			case 3:
+				return rawMessage(discoverThreadResponse("t", false, true, false, false)), nil
+			case 4:
+				return rawMessage(discoverThreadResponse("other", false, true, true, false)), nil
+			case 5:
+				return rawMessage(discoverThreadResponse("t", false, true, true, true)), nil
+			case 6:
+				return nil, status.Error(codes.NotFound, "gone")
+			case 7:
+				return nil, status.Error(codes.PermissionDenied, "hidden")
+			default:
+				return rawMessage(discoverThreadResponse("t", false, true, true, false)), nil
+			}
+		}}},
+	}, &struct{}{})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() { _ = server.Serve(listener) }()
+	defer server.Stop()
+	client, err := New("http://"+listener.Addr().String(), Credentials{BearerToken: "fixture", AccountID: "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	snapshot, unread, err := client.DiscoverThread(context.Background(), "t")
+	if err != nil || snapshot.ID != "t" || unread {
+		t.Fatalf("active discovery = %#v, unread=%v, err=%v", snapshot, unread, err)
+	}
+	mode = 5
+	if _, unread, err := client.DiscoverThread(context.Background(), "t"); err != nil || !unread {
+		t.Fatalf("unread discovery = unread %v, err %v", unread, err)
+	}
+	for _, caseMode := range []int32{1, 2, 6, 7} {
+		mode = caseMode
+		if got, unread, err := client.DiscoverThread(context.Background(), "t"); !errors.Is(err, ErrCloudThreadUnavailable) || got.ID != "" || unread {
+			t.Fatalf("non-discoverable mode %d = %#v unread=%v err=%v", caseMode, got, unread, err)
+		}
+	}
+	for _, caseMode := range []int32{3, 4} {
+		mode = caseMode
+		if _, _, err := client.DiscoverThread(context.Background(), "t"); !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("invalid mode %d error = %v, want ErrInvalidResponse", caseMode, err)
+		}
 	}
 }

@@ -1,6 +1,18 @@
 package agentsoverview
 
-import "strings"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/gofrs/flock"
+
+	"codex_go/utils"
+)
 
 // Shared task pinning for the agent command center (Rust #51500, "Add shared
 // task pinning to the agent command center"). Pinned tasks render first in
@@ -51,6 +63,7 @@ func (v *View) SetPinnedThreads(threadIDs []string) {
 		ranks[threadID] = rank
 	}
 	v.pinRanks = ranks
+	v.sharedPinsUnsupported = false
 	v.fitSelection()
 }
 
@@ -61,6 +74,7 @@ func (v *View) ClearPinnedThreads() {
 		return
 	}
 	v.pinRanks = nil
+	v.sharedPinsUnsupported = true
 	v.pinPending = false
 	v.fitSelection()
 }
@@ -80,6 +94,145 @@ func (v *View) IsPinned(threadID string) bool {
 	return ok
 }
 
+// SupportsCloudPinning mirrors Rust supports_pinning(row, cloud=true): a
+// visible, non-subagent Cloud root whose originator belongs to the Cloud
+// discovery allowlist.
+func SupportsCloudPinning(row Row) bool {
+	if row.IsSubagent {
+		return false
+	}
+	switch strings.TrimSpace(row.Originator) {
+	case "codex_cloud", "codex_work_cca":
+		return true
+	default:
+		return false
+	}
+}
+
+// SupportsPinning reports whether the row can carry either kind of pin. Cloud
+// rows use their originator, while local rows use the shared-pinning sources.
+func SupportsPinning(row Row) bool {
+	if row.IsSubagent {
+		return false
+	}
+	return SupportsCloudPinning(row) || SupportsSharedPinning(row.Source)
+}
+
+// SetDevicePinnedThreads records ordered device-local pins. Unlike shared pins,
+// this path is available when the server has no shared thread sections.
+func (v *View) SetDevicePinnedThreads(threadIDs []string) {
+	if v == nil {
+		return
+	}
+	ranks := make(map[string]int, len(threadIDs))
+	for rank, id := range threadIDs {
+		id = strings.TrimSpace(id)
+		if id != "" {
+			if _, exists := ranks[id]; !exists {
+				ranks[id] = rank
+			}
+		}
+	}
+	v.devicePinRanks = ranks
+	v.devicePinsLoaded = true
+	v.fitSelection()
+}
+
+func (v *View) devicePinSaved(threadID string) bool {
+	if v == nil || v.devicePinRanks == nil {
+		return false
+	}
+	_, ok := v.devicePinRanks[strings.TrimSpace(threadID)]
+	return ok
+}
+
+// IsDevicePinned reports whether one task is saved in the device-local pin
+// list. Display code uses IsDevicePinVisible so a saved id outside the current
+// backend listing is not shown as a row owned by that backend.
+func (v *View) IsDevicePinned(threadID string) bool {
+	return v.devicePinSaved(threadID)
+}
+
+// IsDevicePinVisible reports whether a saved device pin belongs to a visible,
+// non-archived Cloud root in this dashboard. The display-only Cloud label is
+// deliberately not used: it can be cleared by a disconnect while ownership and
+// the saved device pin remain.
+func (v *View) IsDevicePinVisible(threadID string) bool {
+	if !v.devicePinSaved(threadID) {
+		return false
+	}
+	threadID = strings.TrimSpace(threadID)
+	for i := range v.Rows {
+		row := v.Rows[i]
+		if strings.TrimSpace(row.ThreadID) == threadID {
+			return !row.Archived && SupportsCloudPinning(row)
+		}
+	}
+	return false
+}
+
+// ApplyDevicePinChange updates local device pins after a successful write.
+func (v *View) ApplyDevicePinChange(threadID string, pinned bool) {
+	if v == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	if v.devicePinRanks == nil {
+		v.devicePinRanks = map[string]int{}
+	}
+	if pinned {
+		if _, ok := v.devicePinRanks[threadID]; !ok {
+			v.devicePinRanks[threadID] = len(v.devicePinRanks)
+		}
+	} else {
+		delete(v.devicePinRanks, threadID)
+	}
+	v.devicePinsLoaded = true
+}
+
+// DevicePinScope returns the target for a task using Rust OverviewPins::target.
+// Shared sections win for a new Cloud pin. An existing device-only pin stays a
+// device target even while shared sections are available.
+func (v *View) DevicePinScope(threadID string) PinScope {
+	if v == nil {
+		return ""
+	}
+	threadID = strings.TrimSpace(threadID)
+	saved := v.devicePinSaved(threadID)
+	if v.pinRanks != nil {
+		if !saved {
+			return PinScopeShared
+		}
+		if v.IsPinned(threadID) {
+			return PinScopeSharedAndDevice
+		}
+		return PinScopeDevice
+	}
+	if v.devicePinRanks != nil && (saved || v.sharedPinsUnsupported) {
+		return PinScopeDevice
+	}
+	return ""
+}
+
+// SetSharedPinsDisabled marks the shared section unavailable after a server
+// has answered that it cannot list sections. A failed first lookup leaves the
+// shared state unknown, so it does not authorize creating a new device pin.
+func (v *View) SetSharedPinsDisabled() {
+	if v == nil {
+		return
+	}
+	v.pinRanks = nil
+	v.sharedPinsUnsupported = true
+	v.fitSelection()
+}
+
+func (v *View) isPinnedForDisplay(threadID string) bool {
+	return v.IsPinned(threadID) || v.IsDevicePinVisible(threadID)
+}
+
 // PinnedThreads returns the pinned thread ids in shared-section order.
 func (v *View) PinnedThreads() []string {
 	if v == nil || len(v.pinRanks) == 0 {
@@ -87,7 +240,9 @@ func (v *View) PinnedThreads() []string {
 	}
 	ordered := make([]string, len(v.pinRanks))
 	for threadID, rank := range v.pinRanks {
-		ordered[rank] = threadID
+		if rank >= 0 && rank < len(ordered) {
+			ordered[rank] = threadID
+		}
 	}
 	return ordered
 }
@@ -131,17 +286,23 @@ func (v *View) ApplyPinChange(threadID string, pinned bool) {
 
 // CanToggleSelectedPin reports whether the pin shortcut can act on the selected
 // task right now (Rust AgentsOverviewView::can_toggle_selected_pin): no pin
-// change is pending, shared pinning is available, and the selected task's thread
-// source supports shared sections.
+// change is pending, a target exists, and the task supports that storage scope.
 func (v *View) CanToggleSelectedPin() bool {
-	if v == nil || v.pinPending || v.pinRanks == nil {
+	if v == nil || v.pinPending {
 		return false
 	}
 	row := v.SelectedRow()
-	if row == nil {
+	if row == nil || row.Archived {
 		return false
 	}
-	return SupportsSharedPinning(row.Source)
+	target := v.DevicePinScope(row.ThreadID)
+	if target == "" || !SupportsPinning(*row) {
+		return false
+	}
+	if target != PinScopeShared && !SupportsCloudPinning(*row) {
+		return false
+	}
+	return true
 }
 
 // TogglePinSelected reports the pin change the dashboard should request for the
@@ -150,34 +311,62 @@ func (v *View) CanToggleSelectedPin() bool {
 // not available, including while another pin change is pending, which is how the
 // dashboard suppresses duplicate actions.
 func (v *View) TogglePinSelected() (threadID string, pinned bool, ok bool) {
+	threadID, pinned, _, ok = v.TogglePinTargetSelected()
+	return threadID, pinned, ok
+}
+
+// TogglePinTargetSelected returns the selected task, its next state and the
+// required shared/device target. Shared sections win for a new Cloud pin while
+// an existing device-only pin continues to target the local store.
+func (v *View) TogglePinTargetSelected() (threadID string, pinned bool, target PinScope, ok bool) {
 	if v == nil || !v.CanToggleSelectedPin() {
-		return "", false, false
+		return "", false, "", false
 	}
 	row := v.SelectedRow()
 	threadID = strings.TrimSpace(row.ThreadID)
-	if threadID == "" {
-		return "", false, false
+	target = v.DevicePinScope(threadID)
+	if threadID == "" || target == "" {
+		return "", false, "", false
 	}
-	pinned = !v.IsPinned(threadID)
+	switch target {
+	case PinScopeDevice:
+		pinned = !v.devicePinSaved(threadID)
+	case PinScopeShared:
+		pinned = !v.IsPinned(threadID)
+	case PinScopeSharedAndDevice:
+		pinned = false
+	}
 	v.pinPending = true
-	return threadID, pinned, true
+	return threadID, pinned, target, true
 }
 
-// sortPinnedBySectionPosition orders pinned row indices by their shared-section
-// rank (Rust #51500: pinned rows sort by the rank recorded by
-// list_pinned_threads).
+// SelectedPinHintLabel mirrors Rust's scope-specific shortcut wording.
+func (v *View) SelectedPinHintLabel() string {
+	if v == nil {
+		return "Pin/unpin"
+	}
+	row := v.SelectedRow()
+	if row != nil && v.DevicePinScope(row.ThreadID) == PinScopeDevice {
+		return "Pin/unpin on this device"
+	}
+	return "Pin/unpin"
+}
+
+// sortPinnedBySectionPosition orders pinned row indices by the shared-section
+// rank followed by the visible device-only order (Rust #68029).
 func (v *View) sortPinnedBySectionPosition(indices []int) {
 	if v == nil || len(indices) < 2 {
 		return
 	}
 	rank := func(index int) int {
-		if v.pinRanks == nil {
-			return 0
-		}
-		if position, ok := v.pinRanks[strings.TrimSpace(v.Rows[index].ThreadID)]; ok {
+		id := strings.TrimSpace(v.Rows[index].ThreadID)
+		if position, ok := v.pinRanks[id]; ok {
 			return position
 		}
-		return len(v.pinRanks)
+		if position, ok := v.devicePinRanks[id]; ok {
+			return len(v.pinRanks) + position
+		}
+		return len(v.pinRanks) + len(v.devicePinRanks)
 	}
 	for i := 1; i < len(indices); i++ {
 		value := indices[i]
@@ -188,4 +377,115 @@ func (v *View) sortPinnedBySectionPosition(indices []int) {
 		}
 		indices[j+1] = value
 	}
+}
+
+// PinScope identifies where a pin is stored. Shared pins take precedence over
+// device pins when both exist.
+type PinScope string
+
+const (
+	PinScopeShared          PinScope = "shared"
+	PinScopeDevice          PinScope = "device"
+	PinScopeSharedAndDevice PinScope = "shared_and_device"
+)
+
+// DevicePinStore stores ordered Cloud task ids per user/workspace identity.
+// The file is deliberately local to one machine and is never uploaded.
+type DevicePinStore struct {
+	Path string
+}
+
+// NewDevicePinStore derives the stable device pin file for one Cloud viewer.
+// Rust serializes the (user_id, workspace_id) tuple as a JSON string array
+// before hashing it, so the filename must not use an ad-hoc separator.
+func NewDevicePinStore(codexHome, userID, workspaceID string) DevicePinStore {
+	viewer, _ := json.Marshal([2]string{userID, workspaceID})
+	key := sha256.Sum256(viewer)
+	return DevicePinStore{Path: filepath.Join(codexHome, "cloud-pins-"+hex.EncodeToString(key[:])+".json")}
+}
+
+// ReadDevicePinIDs reads the ordered device-local pin ids. A missing file is
+// an empty list; invalid JSON is an error so callers do not overwrite bad data.
+func (s DevicePinStore) ReadDevicePinIDs() ([]string, error) {
+	data, err := os.ReadFile(s.Path)
+	if errors.Is(err, os.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	if err := json.Unmarshal(data, &ids); err != nil {
+		return nil, errors.New("cannot read the device pin list")
+	}
+	return normalizePinIDs(ids), nil
+}
+
+// SetDevicePin writes one ordered device-local pin id under the non-blocking
+// sidecar lock and replaces the JSON file atomically (Rust #68029).
+func (s DevicePinStore) SetDevicePin(threadID string, pinned bool) error {
+	if strings.TrimSpace(s.Path) == "" {
+		return errors.New("device pin store path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(s.Path), 0o755); err != nil {
+		return err
+	}
+	lock := flock.New(strings.TrimSuffix(s.Path, filepath.Ext(s.Path)) + ".lock")
+	locked, err := lock.TryLock()
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return errors.New("device pin list is busy")
+	}
+	defer func() { _ = lock.Unlock() }()
+	ids, err := s.ReadDevicePinIDs()
+	if err != nil {
+		return err
+	}
+	ids = updatePinIDs(ids, threadID, pinned)
+	resp, err := json.Marshal(ids)
+	if err != nil {
+		return err
+	}
+	return utils.WriteAtomically(s.Path, string(resp))
+}
+
+func normalizePinIDs(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	seen := map[string]bool{}
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func updatePinIDs(ids []string, threadID string, pinned bool) []string {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return normalizePinIDs(ids)
+	}
+	out := make([]string, 0, len(ids)+1)
+	remove := !pinned
+	seen := false
+	for _, id := range normalizePinIDs(ids) {
+		if id == threadID {
+			if remove {
+				continue
+			}
+			if seen {
+				continue
+			}
+			seen = true
+		}
+		out = append(out, id)
+	}
+	if pinned && !seen {
+		out = append(out, threadID)
+	}
+	return out
 }

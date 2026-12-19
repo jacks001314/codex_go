@@ -152,6 +152,24 @@ type cloudThreadTitleRequester interface {
 	SaveThreadName(ctx context.Context, threadID string, name string) (bool, error)
 }
 
+// cloudThreadDiscoverer is the optional native discovery capability exposed
+// outside the conversation command queue (Rust #68029 discover_thread).
+type cloudThreadDiscoverer interface {
+	DiscoverThread(ctx context.Context, threadID string) (appserver.Thread, bool, error)
+}
+
+// DiscoverThread delegates device-pin restoration to the native Cloud client.
+func (t *cloudAppServerTransport) DiscoverThread(ctx context.Context, threadID string) (appserver.Thread, bool, error) {
+	if t == nil || t.client == nil {
+		return appserver.Thread{}, false, errors.New("cloud app-server client is unavailable")
+	}
+	discoverer, ok := t.client.(cloudThreadDiscoverer)
+	if !ok {
+		return appserver.Thread{}, false, errors.New("cloud thread discovery is unavailable")
+	}
+	return discoverer.DiscoverThread(ctx, threadID)
+}
+
 // GenerateThreadTitle delegates to the Cloud backend's title client.
 func (t *cloudAppServerTransport) GenerateThreadTitle(ctx context.Context, model string, effort string, prompt string, schema map[string]any) (string, error) {
 	requester, ok := t.titleRequester()
