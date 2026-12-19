@@ -39,7 +39,22 @@ func createUniqueDirectoryErrorCode(t *testing.T, router *RuntimeRouter, params 
 	if response.Error == nil {
 		t.Fatalf("fs/createUniqueDirectory response = %+v, want an error", response)
 	}
+	requireUniqueDirectoryClaimNotAttempted(t, response)
 	return response.Error.Code
+}
+
+// requireUniqueDirectoryClaimNotAttempted mirrors the Rust #69012 assertion:
+// preparation failures carry `data.directoryClaimAttempted = false` so clients
+// know a retry cannot create a second claimed directory.
+func requireUniqueDirectoryClaimNotAttempted(t *testing.T, response *Response) {
+	t.Helper()
+	if response.Error == nil {
+		t.Fatalf("fs/createUniqueDirectory response = %+v, want an error", response)
+	}
+	attempted, ok := response.Error.Data["directoryClaimAttempted"]
+	if !ok || attempted != false {
+		t.Fatalf("fs/createUniqueDirectory error data = %#v, want directoryClaimAttempted=false", response.Error.Data)
+	}
 }
 
 // TestCreateUniqueDirectoryClaimsAndNumbersCollisionsLikeRust covers the Rust
@@ -269,6 +284,8 @@ func TestCreateUniqueDirectoryResolvesOnlyPermittedRedirectsLikeRust(t *testing.
 	// planted in an ancestor is a filesystem failure, not invalid input.
 	if response := router.Handle(requestWithParams(t, IntID(1), MethodFSCreateUniqueDirectory, params(nil))); response.Error == nil {
 		t.Fatalf("a redirect without a permitted prefix was traversed: %+v", response.Result)
+	} else {
+		requireUniqueDirectoryClaimNotAttempted(t, response)
 	}
 	assertEmptyDirectory(t, target)
 
@@ -278,6 +295,7 @@ func TestCreateUniqueDirectoryResolvesOnlyPermittedRedirectsLikeRust(t *testing.
 	if response.Error == nil {
 		t.Fatalf("a redirect below the permitted prefix was traversed: %+v", response.Result)
 	}
+	requireUniqueDirectoryClaimNotAttempted(t, response)
 	removeDirectoryRedirect(t, group)
 	assertEmptyDirectory(t, outside)
 
@@ -376,4 +394,42 @@ func TestCreateUniqueDirectoryAcceptsVerbatimDrivePathsLikeRust(t *testing.T) {
 // as Prefix::VerbatimDisk.
 func verbatimPathPrefix(path string) string {
 	return `\\?\` + strings.TrimSuffix(path, `\`) + `\`
+}
+
+// TestCreateUniqueDirectoryTreatsDanglingCandidateJunctionAsCollisionLikeRust
+// covers Rust #69012 on Windows: a junction at the candidate name is a
+// collision even when its target is gone, while a junction in the parent path
+// still blocks creation beneath it.
+func TestCreateUniqueDirectoryTreatsDanglingCandidateJunctionAsCollisionLikeRust(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows junctions only")
+	}
+	parent := t.TempDir()
+	missingTarget := filepath.Join(parent, "gone")
+	candidate := filepath.Join(parent, "claim")
+	output, err := exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", candidate, missingTarget).CombinedOutput()
+	if err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, strings.TrimSpace(string(output)))
+	}
+	router := uniqueDirectoryRouter(t)
+	reply := createUniqueDirectoryResponse(t, router, CreateUniqueDirectoryParams{Path: candidate})
+	if want := filepath.Join(parent, "claim-2"); reply.Path != want {
+		t.Fatalf("claimed path = %q, want %q", reply.Path, want)
+	}
+	if _, err := os.Stat(filepath.Join(reply.Path, "gone")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("junction target unexpectedly created: %v", err)
+	}
+
+	junctionParent := filepath.Join(parent, "blocked")
+	output, err = exec.Command("cmd.exe", "/d", "/c", "mklink", "/J", junctionParent, missingTarget).CombinedOutput()
+	if err != nil {
+		t.Skipf("mklink /J unavailable: %v (%s)", err, strings.TrimSpace(string(output)))
+	}
+	response := router.Handle(requestWithParams(t, IntID(1), MethodFSCreateUniqueDirectory, CreateUniqueDirectoryParams{
+		Path: filepath.Join(junctionParent, "child"),
+	}))
+	if response.Error == nil {
+		t.Fatalf("directory beneath a junction was created: %+v", response.Result)
+	}
+	requireUniqueDirectoryClaimNotAttempted(t, response)
 }

@@ -480,6 +480,16 @@ func ImageGenerationArtifactPathForFormat(codexHome string, sessionID string, ca
 	return filepath.Join(codexHome, "generated_images", sanitizePathPart(sessionID), sanitizePathPart(callID)+extension)
 }
 
+// ImageGenerationArtifactFileName returns the artifact file name Rust's
+// image_generation_artifact_path yields for workspace storage (Rust #68998).
+func ImageGenerationArtifactFileName(callID string, gif bool) string {
+	extension := ".png"
+	if gif {
+		extension = ".gif"
+	}
+	return sanitizePathPart(callID) + extension
+}
+
 func SaveImageGenerationResult(codexHome string, sessionID string, callID string, result string) (string, error) {
 	return SaveImageGenerationResultForFormat(codexHome, sessionID, callID, result, false)
 }

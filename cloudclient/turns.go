@@ -162,11 +162,15 @@ type MutationErrorKind int
 const (
 	MutationInvalidRequest MutationErrorKind = iota + 1
 	MutationOutcomeUnknown
+	// MutationThreadArchived reports that Cloud refused the mutation because
+	// the source conversation is archived (Rust MutationError::ThreadArchived).
+	MutationThreadArchived
 )
 
 type MutationError struct {
-	Kind MutationErrorKind
-	Err  error
+	Kind     MutationErrorKind
+	ThreadID string
+	Err      error
 }
 
 func (e *MutationError) Error() string {
@@ -175,6 +179,9 @@ func (e *MutationError) Error() string {
 	}
 	if e.Kind == MutationInvalidRequest {
 		return "invalid or oversized mutation request; nothing was sent"
+	}
+	if e.Kind == MutationThreadArchived {
+		return "Cloud conversation " + e.ThreadID + " is archived."
 	}
 	return "mutation outcome unknown; do not automatically retry"
 }
@@ -205,7 +212,7 @@ func (c *Client) AddUserMessage(ctx context.Context, request AddUserMessageReque
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceAddUserMessageMethod, rawMessage(encoded), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceAddUserMessageMethod, rawMessage(encoded), &response); err != nil {
 		return nil, &MutationError{Kind: MutationOutcomeUnknown, Err: mapCallError(requestCtx, err)}
 	}
 	outcome, err := decodeAdmission(request.ClientUserMessageID, response)
@@ -229,7 +236,7 @@ func (c *Client) InterruptTurn(ctx context.Context, request InterruptTurnRequest
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceInterruptTurnMethod, rawMessage(encodeInterruptTurnRequest(request)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceInterruptTurnMethod, rawMessage(encodeInterruptTurnRequest(request)), &response); err != nil {
 		return &MutationError{Kind: MutationOutcomeUnknown, Err: mapCallError(requestCtx, err)}
 	}
 	// The response is a ResumeResponse envelope. An empty message is a valid

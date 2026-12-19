@@ -20,9 +20,18 @@ import (
 type preparedCloudSource struct {
 	attachErr error
 	itemsErr  error
+	// fork answers a Cloud fork allocation (Rust #69107). When nil the source
+	// reports that no fork is configured.
+	fork func(ctx context.Context, threadID string, lastTurnID *string) (string, error)
+	// activate overrides the activation snapshot, so a test can describe the
+	// lineage of the conversation that was opened.
+	activate func(threadID string) (*cloudclient.ThreadActivation, error)
 }
 
 func (f *preparedCloudSource) Activate(_ context.Context, threadID string) (*cloudclient.ThreadActivation, error) {
+	if f.activate != nil {
+		return f.activate(threadID)
+	}
 	return &cloudclient.ThreadActivation{
 		Thread:         cloudclient.ThreadSnapshot{ID: threadID, Status: map[string]any{"type": "idle"}},
 		Model:          "gpt-5",
@@ -30,6 +39,13 @@ func (f *preparedCloudSource) Activate(_ context.Context, threadID string) (*clo
 		CWD:            "/repo",
 		ApprovalPolicy: "on-request",
 	}, nil
+}
+
+func (f *preparedCloudSource) ForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error) {
+	if f.fork != nil {
+		return f.fork(ctx, threadID, lastTurnID)
+	}
+	return "", errors.New("no fork configured")
 }
 
 func (f *preparedCloudSource) Attach(context.Context, string) (<-chan cloudclient.Event, <-chan error, error) {

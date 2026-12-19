@@ -18,7 +18,7 @@ func (c *Client) ReadThreadName(ctx context.Context, threadID string) (string, e
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceReadThreadMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceReadThreadMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
 		return "", mapCallError(requestCtx, err)
 	}
 	return decodeReadThreadName(response, threadID)

@@ -18,6 +18,7 @@ import (
 type fakeCloud struct {
 	mu          sync.Mutex
 	activate    func(ctx context.Context, threadID string) (*cloudclient.ThreadActivation, error)
+	fork        func(ctx context.Context, threadID string, lastTurnID *string) (string, error)
 	attach      func(ctx context.Context, threadID string) (<-chan cloudclient.Event, <-chan error, error)
 	listThreads func(ctx context.Context, query cloudclient.ThreadListQuery) (cloudclient.ThreadPage, error)
 	prewarm     func(ctx context.Context, model string, modelProvider string) (*cloudclient.ThreadActivation, error)
@@ -41,6 +42,13 @@ func (f *fakeCloud) Activate(ctx context.Context, threadID string) (*cloudclient
 		return nil, errors.New("no activation configured")
 	}
 	return f.activate(ctx, threadID)
+}
+
+func (f *fakeCloud) ForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error) {
+	if f.fork == nil {
+		return "", errors.New("no fork configured")
+	}
+	return f.fork(ctx, threadID, lastTurnID)
 }
 
 func (f *fakeCloud) Attach(ctx context.Context, threadID string) (<-chan cloudclient.Event, <-chan error, error) {

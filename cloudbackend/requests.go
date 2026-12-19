@@ -643,6 +643,16 @@ func internalRPCError(err error) *RPCError {
 	if err == nil {
 		return nil
 	}
+	// Rust #69107: an archived source rejection carries its conversation so the
+	// client can offer unarchive guidance instead of an unknown outcome.
+	var mutationErr *cloudclient.MutationError
+	if errors.As(err, &mutationErr) && mutationErr != nil && mutationErr.Kind == cloudclient.MutationThreadArchived {
+		return &RPCError{
+			Code:    invalidRequestCode,
+			Message: err.Error(),
+			Data:    map[string]any{"errorType": "thread_archived", "threadId": mutationErr.ThreadID},
+		}
+	}
 	return &RPCError{Code: internalErrorCode, Message: err.Error()}
 }
 

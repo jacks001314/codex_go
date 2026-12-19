@@ -76,6 +76,9 @@ func runSessionResume(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.
 	if err := guardSessionTUIStart(opts, root, stdin, stderr); err != nil {
 		return err
 	}
+	if err := validateSessionCloudOptions(opts, root); err != nil {
+		return err
+	}
 	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "Error parsing -c overrides: ", true); err != nil {
 		return err
 	}
@@ -348,6 +351,9 @@ func runSessionFork(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.Re
 	if err := guardSessionTUIStart(opts, root, stdin, stderr); err != nil {
 		return err
 	}
+	if err := validateSessionCloudOptions(opts, root); err != nil {
+		return err
+	}
 	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "Error parsing -c overrides: ", true); err != nil {
 		return err
 	}
@@ -478,6 +484,14 @@ func loadSessionRuntimeConfigWithPrefix(opts *cli.SessionOptions, root *cli.Root
 func resolveSessionRemoteEndpoint(opts *cli.SessionOptions, root *cli.RootOptions) (*appserverdaemon.RemoteAppServerEndpoint, error) {
 	remoteRoot := mergedSessionRemoteOptions(opts, root)
 	explicitRemote := strings.TrimSpace(remoteRoot.Remote) != "" || strings.TrimSpace(remoteRoot.RemoteAuthEnv) != ""
+	// Rust #69107: a resume or fork launched with --cloud opens the hosted Cloud
+	// backend instead of a local daemon or an explicit remote.
+	if cloud, _, _ := mergedSessionCloudOptions(opts, root); cloud {
+		if explicitRemote {
+			return nil, errors.New("--cloud cannot use a remote app-server endpoint or workload identity")
+		}
+		return appserverdaemon.NewCloudEndpoint(), nil
+	}
 	// Rust #46088: --no-daemon cannot be combined with an explicit remote (the
 	// session commands share the interactive CLI validation).
 	if explicitRemote {
@@ -681,6 +695,9 @@ func runRemoteSessionFork(ctx context.Context, endpoint *appserverdaemon.RemoteA
 	if err != nil {
 		return err
 	}
+	if threadParamsModeForEndpoint(endpoint) == ThreadParamsModeCloud {
+		return runCloudRemoteSessionFork(ctx, client, target.threadID, stdout)
+	}
 	var response appserver.ThreadForkResponse
 	params := appserver.ThreadForkParams{
 		ThreadID:    target.threadID,
@@ -690,6 +707,19 @@ func runRemoteSessionFork(ctx context.Context, endpoint *appserverdaemon.RemoteA
 		return err
 	}
 	return writeSessionSummary(stdout, "forked", sessionRecordFromAppServerThread(response.Thread, false))
+}
+
+// runCloudRemoteSessionFork allocates a Cloud child conversation and writes its
+// summary (Rust #69107). Cloud inherits the source configuration and chooses
+// the child's environment, so no local launch settings travel. A child that was
+// created but cannot be opened reports the `codex --cloud resume` command that
+// opens it, so a retry never forks twice.
+func runCloudRemoteSessionFork(ctx context.Context, client *remoteAppServerTUIClient, parentThreadID string, stdout io.Writer) error {
+	thread, err := cloudForkOpenedChild(ctx, client, parentThreadID)
+	if err != nil {
+		return err
+	}
+	return writeSessionSummary(stdout, "forked", sessionRecordFromAppServerThread(thread, false))
 }
 
 func openRemoteSessionClient(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) (*remoteAppServerTUIClient, error) {

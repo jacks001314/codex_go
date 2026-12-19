@@ -29,7 +29,7 @@ func (c *Client) DiscoverThread(ctx context.Context, threadID string) (ThreadSna
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceReadThreadMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceReadThreadMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
 		mapped := mapCallError(requestCtx, err)
 		var rpcErr *RpcError
 		if errors.As(mapped, &rpcErr) && rpcErr != nil {
@@ -85,7 +85,7 @@ func (c *Client) ArchiveThread(ctx context.Context, threadID string) error {
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceArchiveMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceArchiveMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
 		return mapCallError(requestCtx, err)
 	}
 	return nil
@@ -104,7 +104,7 @@ func (c *Client) UnarchiveThread(ctx context.Context, threadID string) (ThreadSn
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceUnarchiveMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceUnarchiveMethod, rawMessage(encodeThreadIDRequest(threadID)), &response); err != nil {
 		return ThreadSnapshot{}, mapCallError(requestCtx, err)
 	}
 	thread, ok := decodeUnarchiveResponse(response)

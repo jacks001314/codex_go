@@ -1533,6 +1533,11 @@ func runInteractive(ctx context.Context, root *cli.RootOptions, stdin io.Reader,
 	if err := guardInteractiveDumbTerminal(stdin, stderr, os.Getenv("TERM")); err != nil {
 		return interactiveFatalExit(stderr, err.Error())
 	}
+	// Rust #65586 with #69107: Cloud owns permissions, the environment and the
+	// model, so local settings it cannot enforce fail before connecting.
+	if err := validateInteractiveCloudOptions(root.Cloud, root.CloudEnvironment, root.CloudEnvironmentSet, root.Shared, root.ConfigOverrides, false, false); err != nil {
+		return err
+	}
 	if err := interactiveRemoteWorkspaceRootError(root); err != nil {
 		return interactiveFatalExit(stderr, err.Error())
 	}
@@ -7320,7 +7325,13 @@ func resolveInteractiveRemoteEndpoint(root *cli.RootOptions) (*appserverdaemon.R
 	// Rust #65586 keeps `--cloud` on the root CLI: the interactive session runs
 	// against the hosted Cloud backend, which this port selects as `--remote
 	// cloud`.
-	if root.Cloud && strings.TrimSpace(root.Remote) == "" {
+	if root.Cloud {
+		// Rust app_server_target_for_launch: the hosted backend serves the
+		// conversation itself, so an explicit remote or workload identity cannot
+		// be combined with it.
+		if strings.TrimSpace(root.Remote) != "" || strings.TrimSpace(root.RemoteAuthEnv) != "" || auth.IsWorkloadIdentitySelected() {
+			return nil, errors.New("--cloud cannot use a remote app-server endpoint or workload identity")
+		}
 		endpoint = appserverdaemon.NewCloudEndpoint()
 	}
 	if strings.TrimSpace(root.Remote) != "" {

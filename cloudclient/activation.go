@@ -43,9 +43,12 @@ type CollaborationSettings struct {
 }
 
 type ThreadSnapshot struct {
-	ID                   string  `json:"id"`
-	SessionID            string  `json:"sessionId"`
-	ForkedFromID         *string `json:"forkedFromId,omitempty"`
+	ID           string  `json:"id"`
+	SessionID    string  `json:"sessionId"`
+	ForkedFromID *string `json:"forkedFromId,omitempty"`
+	// AttachedToThreadID is the source conversation a fork-source listing
+	// entry is attached to (Rust #69107 attached_to_thread_id).
+	AttachedToThreadID   *string `json:"attachedToThreadId,omitempty"`
 	ParentThreadID       *string `json:"parentThreadId,omitempty"`
 	Preview              string  `json:"preview"`
 	Ephemeral            bool    `json:"ephemeral"`
@@ -111,8 +114,8 @@ func (c *Client) Activate(ctx context.Context, threadID string) (*ThreadActivati
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceUpdateConfigMethod, rawMessage(encodeUpdateConfigRequest(threadID)), &response); err != nil {
-		return nil, &MutationError{Kind: MutationOutcomeUnknown, Err: mapCallError(requestCtx, err)}
+	if err := c.conn.Invoke(requestCtx, threadServiceUpdateConfigMethod, rawMessage(encodeUpdateConfigRequest(threadID)), &response); err != nil {
+		return nil, classifyArchiveError(&MutationError{Kind: MutationOutcomeUnknown, Err: mapCallError(requestCtx, err)}, threadID)
 	}
 	activation, err := decodeThreadActivation(response, threadID)
 	if err != nil {
@@ -389,6 +392,18 @@ func decodeThreadSnapshot(data []byte) (*ThreadSnapshot, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A fork-source listing entry is attached to its forked-from conversation
+	// (Rust #69107 attached_to_thread_id).
+	var attachedToThreadID *string
+	if scope, err := fieldInt64(fields, 34); err != nil {
+		return nil, err
+	} else if scope != nil && *scope == forkSourceListingScope {
+		source, err := fieldString(fields, 11)
+		if err != nil || source == nil || *source == "" {
+			return nil, ErrInvalidResponse
+		}
+		attachedToThreadID = source
+	}
 	preview, err := requiredString(fields, 21, false)
 	if err != nil {
 		return nil, err
@@ -447,7 +462,8 @@ func decodeThreadSnapshot(data []byte) (*ThreadSnapshot, error) {
 	}
 	thread := &ThreadSnapshot{
 		ID: id, SessionID: sessionID, Preview: preview, Ephemeral: ephemeral,
-		HistoryMode: historyMode, ModelProvider: provider, CreatedAt: created,
+		AttachedToThreadID: attachedToThreadID,
+		HistoryMode:        historyMode, ModelProvider: provider, CreatedAt: created,
 		UpdatedAt: updated, Status: status, CWD: cwd, CLIVersion: cliVersion,
 		Source: source, Turns: []any{}, RawProtobuf: append([]byte(nil), data...),
 	}

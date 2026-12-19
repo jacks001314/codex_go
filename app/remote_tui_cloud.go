@@ -158,6 +158,40 @@ type cloudThreadDiscoverer interface {
 	DiscoverThread(ctx context.Context, threadID string) (appserver.Thread, bool, error)
 }
 
+// cloudThreadForker is the optional fork capability of a Cloud requester
+// (Rust #69107 AppServerRequestHandle::Cloud fork_thread). A fork allocates a
+// child conversation without selecting it or applying local launch settings.
+type cloudThreadForker interface {
+	ForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error)
+}
+
+// ForkThread allocates a Cloud fork on this connection without touching the
+// foreground attachment (Rust #69107).
+func (t *cloudAppServerTransport) ForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error) {
+	if t == nil || t.client == nil {
+		return "", errors.New("cloud app-server client is unavailable")
+	}
+	forker, ok := t.client.(cloudThreadForker)
+	if !ok {
+		return "", errors.New("Cloud conversation forks are unavailable.")
+	}
+	return forker.ForkThread(ctx, threadID, lastTurnID)
+}
+
+// cloudForkThread allocates a Cloud fork through this client's Cloud transport.
+// Rust #69107 exposes the allocation as a typed Cloud request instead of a
+// generic thread/fork command, because Cloud answers with the child thread ID.
+func (c *remoteAppServerTUIClient) cloudForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error) {
+	if c == nil {
+		return "", errors.New("Cloud connection unavailable")
+	}
+	transport, ok := c.transport.(*cloudAppServerTransport)
+	if !ok || transport == nil {
+		return "", errors.New("Cloud connection unavailable")
+	}
+	return transport.ForkThread(ctx, threadID, lastTurnID)
+}
+
 // DiscoverThread delegates device-pin restoration to the native Cloud client.
 func (t *cloudAppServerTransport) DiscoverThread(ctx context.Context, threadID string) (appserver.Thread, bool, error) {
 	if t == nil || t.client == nil {
@@ -657,10 +691,22 @@ func advanceCloudHistoryCursor(current string, next *string, seen map[string]boo
 // remoteTUIResumeThreadForNavigation resumes a saved task without displacing
 // the displayed conversation until its initial history is ready (Rust #61490).
 func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppServerTUIClient, params appserver.ThreadResumeParams) (*appserver.ThreadResumeResponse, error) {
+	return remoteTUIResumeThreadForNavigationWithForkParent(ctx, client, params, "")
+}
+
+// remoteTUIResumeThreadForNavigationWithForkParent resumes a saved task, and
+// when forkParent names the conversation a Cloud fork was created from, checks
+// that the response really is an independent child of that parent (Rust #69107
+// prepare_thread_for_navigation).
+func remoteTUIResumeThreadForNavigationWithForkParent(ctx context.Context, client *remoteAppServerTUIClient, params appserver.ThreadResumeParams, forkParent string) (*appserver.ThreadResumeResponse, error) {
+	forkParent = strings.TrimSpace(forkParent)
 	if client == nil {
 		return nil, errors.New("remote app-server transport is not connected")
 	}
 	if client.threadParamsMode != ThreadParamsModeCloud {
+		if forkParent != "" {
+			return nil, errors.New("Cloud connection unavailable")
+		}
 		var resumed appserver.ThreadResumeResponse
 		if err := remoteSessionRequest(ctx, client, appserver.MethodThreadResume, params, &resumed); err != nil {
 			return nil, err
@@ -697,6 +743,12 @@ func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppSe
 		prepared.Discard()
 		return nil, err
 	}
+	if forkParent != "" {
+		if err := cloudForkIndependenceError(settings.Thread, forkParent); err != nil {
+			prepared.Discard()
+			return nil, err
+		}
+	}
 	turns, err := remoteTUILoadCloudInitialHistory(ctx, prepared, params.ThreadID)
 	if err != nil {
 		prepared.Discard()
@@ -710,4 +762,23 @@ func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppSe
 		settings.Thread.Turns = turns
 	}
 	return settings, nil
+}
+
+// cloudForkIndependenceError mirrors Rust #69107's fork-parent check in
+// prepare_thread_for_navigation: the opened thread must name no other source,
+// must not be ephemeral, and must not stay attached to its source conversation.
+func cloudForkIndependenceError(thread *appserver.Thread, parent string) error {
+	message := "Cloud did not return an independent fork of " + parent + "."
+	if thread == nil {
+		return errors.New(message)
+	}
+	source := ""
+	if thread.ForkedFromID != nil {
+		source = strings.TrimSpace(*thread.ForkedFromID)
+	}
+	attached := thread.AttachedToThreadID != nil && strings.TrimSpace(*thread.AttachedToThreadID) != ""
+	if (source == "" || source == parent) && !thread.Ephemeral && !attached {
+		return nil
+	}
+	return errors.New(message)
 }

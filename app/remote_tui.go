@@ -2151,12 +2151,11 @@ func interactiveRemoteSessionActionHandler(ctx context.Context, endpoint *appser
 			interactiveRemoteEndpointIsExplicitRemote(root) && hasExplicitRemotePermissionOverride(root) {
 			return nil, errors.New(remoteForkPermissionOverrideMessage)
 		}
-		// Rust #57267: a native hosted conversation refuses forks in the TUI
-		// (app_server_session.rs:1195).
-		if selection.Kind == codextui.SessionSelectionFork {
-			if err := cloudThreadForkError(threadParamsModeForEndpoint(endpoint)); err != nil {
-				return nil, err
-			}
+		// Rust #69107: a native hosted conversation forks through Cloud's own
+		// allocation and opens only the child it returns.
+		if selection.Kind == codextui.SessionSelectionFork &&
+			threadParamsModeForEndpoint(endpoint) == ThreadParamsModeCloud {
+			return interactiveRemoteCloudFork(ctx, endpoint, threadID)
 		}
 		client, err := openRemoteSessionClient(ctx, endpoint)
 		if err != nil {
@@ -2200,6 +2199,66 @@ func interactiveRemoteSessionActionHandler(ctx context.Context, endpoint *appser
 			return nil, nil
 		}
 	}
+}
+
+// interactiveRemoteCloudFork allocates a Cloud child of the current
+// conversation and opens only that child (Rust #69107). Cloud inherits the
+// source configuration and chooses the child's environment, so no local launch
+// settings travel. A child that is created but cannot be opened reports the
+// `codex --cloud resume` command that opens it, so a retry never forks twice.
+func interactiveRemoteCloudFork(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, parentThreadID string) (*codextui.SessionSummary, error) {
+	parentThreadID = strings.TrimSpace(parentThreadID)
+	client, err := openRemoteSessionClient(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer client.close()
+	thread, err := cloudForkOpenedChild(ctx, client, parentThreadID)
+	if err != nil {
+		return nil, err
+	}
+	summary := remoteTUISessionSummaryFromThread(thread, false)
+	if summary == nil {
+		return nil, fmt.Errorf("Fork created. To open it, run codex --cloud resume %s.\nCloud did not return the forked conversation.", thread.ID)
+	}
+	// Keep the parent lineage the fork was created from even when the opened
+	// snapshot omits it, mirroring Rust fork_cloud_thread.
+	summary.ForkedFromID = parentThreadID
+	return summary, nil
+}
+
+// cloudForkOpenedChild allocates a Cloud child of parentThreadID and opens only
+// that child (Rust #69107 fork_cloud_thread). Cloud inherits the source
+// configuration and chooses the child's environment, so no local launch
+// settings travel.
+func cloudForkOpenedChild(ctx context.Context, client *remoteAppServerTUIClient, parentThreadID string) (*appserver.Thread, error) {
+	parentThreadID = strings.TrimSpace(parentThreadID)
+	child, err := client.cloudForkThread(ctx, parentThreadID, nil)
+	if err != nil {
+		return nil, fmt.Errorf("Cloud fork failed: %w", err)
+	}
+	child = strings.TrimSpace(child)
+	// Rust #69107 fork_cloud_thread: a child that is not a thread ID, or that
+	// names the parent, cannot be opened safely and must not be forked again.
+	if !isUUIDLike(child) || child == parentThreadID {
+		return nil, errors.New("Cloud returned an invalid fork ID. Check your chats before retrying.")
+	}
+	// Only a failed allocation can enter archived-source recovery. Repeating the
+	// fork after the child exists would allocate another one, so every later
+	// failure points at the child that was already created.
+	resumeParams := appserver.ThreadResumeParams{ThreadID: child, ExcludeTurns: true}
+	resumed, err := remoteTUIResumeThreadForNavigationWithForkParent(ctx, client, resumeParams, parentThreadID)
+	if err != nil {
+		return nil, fmt.Errorf("Fork created. To open it, run codex --cloud resume %s.\n%w", child, err)
+	}
+	if resumed == nil || resumed.Thread == nil {
+		return nil, fmt.Errorf("Fork created. To open it, run codex --cloud resume %s.\nCloud resume did not return thread settings.", child)
+	}
+	if resumed.Thread.ForkedFromID == nil || strings.TrimSpace(*resumed.Thread.ForkedFromID) == "" {
+		parent := parentThreadID
+		resumed.Thread.ForkedFromID = &parent
+	}
+	return resumed.Thread, nil
 }
 
 func interactiveRemoteRenameThreadHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.ThreadRenameFunc {
@@ -4196,6 +4255,12 @@ func interactiveRemoteSafetyBufferingRetryCommand(ctx context.Context, root *cli
 		messages := make(chan bubbletea.Msg, 256)
 		go func() {
 			defer close(messages)
+			// Rust #69107: a Cloud fork cannot cut history at a turn, so Cloud
+			// refuses this fork position before any local setting travels.
+			if threadParamsModeForEndpoint(endpoint) == ThreadParamsModeCloud {
+				sendRemoteTurnError(messages, errors.New(cloudForkConfigurationUnsupportedMessage))
+				return
+			}
 			client, err := openRemoteSessionClient(ctx, endpoint)
 			if err != nil {
 				sendRemoteTurnError(messages, err)
@@ -7197,11 +7262,11 @@ func remoteSideThreadForkParams(root *cli.RootOptions, state *codextui.State, pa
 	return remoteSideThreadForkParamsForMode(threadParamsModeForLaunch(root), root, state, parentThreadID, runtimeWorkspaceRoots, codextea.SideChatStorageTemporary)
 }
 
-// remoteSideThreadForkParamsForMode mirrors the cloud fork guard at
-// app_server_session.rs:1195-1197: a server-owned conversation cannot be forked
-// from the TUI yet, including the side-conversation path.
+// remoteSideThreadForkParamsForMode mirrors the side-chat guard at the top of
+// Rust's AppServerSession::fork_thread: a Cloud conversation can fork, but only
+// as a regular conversation (Rust #69107).
 func remoteSideThreadForkParamsForMode(mode ThreadParamsMode, root *cli.RootOptions, state *codextui.State, parentThreadID string, runtimeWorkspaceRoots []string, storage codextea.SideChatStorage) (appserver.ThreadForkParams, error) {
-	if err := cloudThreadForkError(mode); err != nil {
+	if err := cloudSideChatForkError(mode); err != nil {
 		return appserver.ThreadForkParams{}, err
 	}
 	parentThreadID = strings.TrimSpace(parentThreadID)

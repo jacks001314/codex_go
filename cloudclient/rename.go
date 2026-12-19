@@ -27,7 +27,7 @@ func (c *Client) SetThreadName(ctx context.Context, threadID, name string) error
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), "/oaiproto.codex_app_server_backend.ThreadService/SetThreadName", rawMessage(request), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, "/oaiproto.codex_app_server_backend.ThreadService/SetThreadName", rawMessage(request), &response); err != nil {
 		return mapCallError(requestCtx, err)
 	}
 	// EmptyResponse permits unknown fields but rejects malformed protobuf.

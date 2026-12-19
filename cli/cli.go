@@ -140,8 +140,9 @@ type RootOptions struct {
 	RemoteAuthEnv   string
 	// Cloud and CloudEnvironment mirror Rust's CloudOptions on the root CLI
 	// (#65586): the interactive Cloud session and, through inherit, `codex exec`.
-	Cloud            bool
-	CloudEnvironment string
+	Cloud               bool
+	CloudEnvironment    string
+	CloudEnvironmentSet bool
 	StrictConfig     bool
 	Shared           SharedOptions
 	Prompt           string
@@ -758,10 +759,16 @@ type SessionOptions struct {
 	Force                 bool
 	Remote                string
 	RemoteAuthEnv         string
-	Shared                SharedOptions
-	StrictConfig          bool
-	ConfigOverrides       []string
-	Prompt                string
+	// Cloud and CloudEnvironment mirror Rust's CloudOptions flattened into the
+	// resume and fork commands (Rust #69107): resume and fork inherit the saved
+	// conversation's environment and model from Cloud.
+	Cloud               bool
+	CloudEnvironment    string
+	CloudEnvironmentSet bool
+	Shared              SharedOptions
+	StrictConfig     bool
+	ConfigOverrides  []string
+	Prompt           string
 }
 
 // QueueOptions mirrors Rust cli/src/queue_cmd.rs QueueCommand (#39092):
@@ -1214,6 +1221,15 @@ func (p *Parsed) Validate() error {
 	if err := p.validateWorktreeSupport(); err != nil {
 		return err
 	}
+	// Rust #65586 with #69107: the hosted Cloud backend serves interactive
+	// sessions, agents, resume, fork, and exec only.
+	if p.Root.Cloud || p.Root.CloudEnvironmentSet {
+		switch p.Command {
+		case CommandInteractive, CommandAgents, CommandResume, CommandFork, CommandExec:
+		default:
+			return errors.New("--cloud supports interactive sessions, agents, resume, fork, and exec")
+		}
+	}
 	if err := validateTUISharedOptions(p.Root.Shared); err != nil {
 		return err
 	}
@@ -1515,9 +1531,11 @@ func parseRoot(args []string, root *RootOptions) ([]string, bool, error) {
 				return nil, false, err
 			}
 			root.CloudEnvironment = value
+			root.CloudEnvironmentSet = true
 			i = next
 		case strings.HasPrefix(arg, "--env="):
 			root.CloudEnvironment = strings.TrimPrefix(arg, "--env=")
+			root.CloudEnvironmentSet = true
 		case arg == "--strict-config":
 			root.StrictConfig = true
 		case strings.HasPrefix(arg, "-"):
@@ -5299,6 +5317,19 @@ func parseSessionSelection(args []string, session *SessionOptions, includeNonInt
 			i = next
 		case strings.HasPrefix(arg, "--remote-auth-token-env="):
 			session.RemoteAuthEnv = strings.TrimPrefix(arg, "--remote-auth-token-env=")
+		case arg == "--cloud":
+			session.Cloud = true
+		case arg == "--env":
+			value, next, err := requireValue(args, i, arg)
+			if err != nil {
+				return err
+			}
+			session.CloudEnvironment = value
+			session.CloudEnvironmentSet = true
+			i = next
+		case strings.HasPrefix(arg, "--env="):
+			session.CloudEnvironment = strings.TrimPrefix(arg, "--env=")
+			session.CloudEnvironmentSet = true
 		case arg == "--strict-config":
 			session.StrictConfig = true
 		case arg == "-c" || arg == "--config":

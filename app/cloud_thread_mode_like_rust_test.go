@@ -283,20 +283,20 @@ func TestCloudThreadStartSkipsClientToolTransportLikeRust(t *testing.T) {
 	}
 }
 
-// Rust #57267 (app_server_session.rs:1195-1197): cloud conversations refuse
-// every TUI fork path with the Rust message.
-func TestCloudThreadForkRejectedLikeRust(t *testing.T) {
-	if err := cloudThreadForkError(ThreadParamsModeCloud); err == nil || err.Error() != cloudThreadForkUnsupportedMessage {
-		t.Fatalf("cloud fork error = %v, want %q", err, cloudThreadForkUnsupportedMessage)
+// Rust #69107: a Cloud conversation can fork, but never as a side chat, and the
+// side-chat guard keeps its exact Rust message.
+func TestCloudSideChatForkRejectedLikeRust(t *testing.T) {
+	if err := cloudSideChatForkError(ThreadParamsModeCloud); err == nil || err.Error() != cloudSideChatForkUnavailableMessage {
+		t.Fatalf("cloud side fork error = %v, want %q", err, cloudSideChatForkUnavailableMessage)
 	}
-	if err := cloudThreadForkError(ThreadParamsModeRemote); err != nil {
-		t.Fatalf("remote fork error = %v, want nil", err)
+	if err := cloudSideChatForkError(ThreadParamsModeRemote); err != nil {
+		t.Fatalf("remote side fork error = %v, want nil", err)
 	}
 
 	state := codextui.NewState(nil)
 	_, err := remoteSideThreadForkParamsForMode(ThreadParamsModeCloud, &cli.RootOptions{}, state, "thread-parent", nil, codextea.SideChatStorageTemporary)
-	if err == nil || err.Error() != cloudThreadForkUnsupportedMessage {
-		t.Fatalf("side fork params error = %v, want %q", err, cloudThreadForkUnsupportedMessage)
+	if err == nil || err.Error() != cloudSideChatForkUnavailableMessage {
+		t.Fatalf("side fork params error = %v, want %q", err, cloudSideChatForkUnavailableMessage)
 	}
 	params, err := remoteSideThreadForkParamsForMode(ThreadParamsModeRemote, &cli.RootOptions{}, state, "thread-parent", nil, codextea.SideChatStorageTemporary)
 	if err != nil {

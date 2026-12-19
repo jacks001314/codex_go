@@ -2756,6 +2756,27 @@ func (c *Config) UpdatePlanEnabled() bool {
 	return ok && enabled
 }
 
+// ImageGenerationStorage returns where generated images are saved (Rust
+// tools.image_generation.storage, default "codex_home").
+func (c *Config) ImageGenerationStorage() string {
+	if c == nil || c.Values == nil {
+		return "codex_home"
+	}
+	tools, ok := c.Values["tools"].(map[string]any)
+	if !ok {
+		return "codex_home"
+	}
+	imageGeneration, ok := tools["image_generation"].(map[string]any)
+	if !ok {
+		return "codex_home"
+	}
+	storage, ok := imageGeneration["storage"].(string)
+	if !ok || storage != "workspace" {
+		return "codex_home"
+	}
+	return storage
+}
+
 // ExperimentalRequestUserInputEnabled reports whether request_user_input and
 // its asynchronous catalog variant may be exposed. Rust defaults an absent
 // tools.experimental_request_user_input table to enabled.

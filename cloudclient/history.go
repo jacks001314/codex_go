@@ -78,7 +78,7 @@ func (c *Client) ListTurns(ctx context.Context, request ListTurnsRequest) (Histo
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceListTurnsMethod, rawMessage(encodeListTurnsRequest(request)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceListTurnsMethod, rawMessage(encodeListTurnsRequest(request)), &response); err != nil {
 		return page, mapCallError(requestCtx, err)
 	}
 	rows, next, backwards, err := decodeHistoryPage(response)
@@ -108,7 +108,7 @@ func (c *Client) ListItems(ctx context.Context, request ListItemsRequest) (Histo
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceListItemsMethod, rawMessage(encodeListItemsRequest(request)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceListItemsMethod, rawMessage(encodeListItemsRequest(request)), &response); err != nil {
 		return page, mapCallError(requestCtx, err)
 	}
 	rows, next, backwards, err := decodeHistoryPage(response)

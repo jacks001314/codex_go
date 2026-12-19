@@ -24,6 +24,10 @@ const (
 	// methodNotFoundCode is the JSON-RPC code for an operation the cloud backend
 	// does not implement.
 	methodNotFoundCode = -32601
+	// invalidRequestCode reports a Cloud rejection that names a specific
+	// conversation state, such as an archived source (Rust cloud_backend
+	// request_result).
+	invalidRequestCode = -32600
 	// internalErrorCode is the JSON-RPC code for a failed cloud operation.
 	internalErrorCode = -32000
 	// invalidParamsCode rejects a typed submission before it can reach the
@@ -36,6 +40,7 @@ const (
 // *cloudclient.Client implements it.
 type cloudSource interface {
 	Activate(ctx context.Context, threadID string) (*cloudclient.ThreadActivation, error)
+	ForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error)
 	Attach(ctx context.Context, threadID string) (<-chan cloudclient.Event, <-chan error, error)
 	ArchiveThread(ctx context.Context, threadID string) error
 	UnarchiveThread(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, error)
@@ -55,6 +60,9 @@ type cloudSource interface {
 type RPCError struct {
 	Code    int
 	Message string
+	// Data carries structured details for rejections the client can act on,
+	// such as {"errorType":"thread_archived","threadId":...} (Rust #69107).
+	Data map[string]any
 }
 
 // Error implements error.
@@ -275,6 +283,25 @@ func (c *Client) DiscoverThread(ctx context.Context, threadID string) (appserver
 	}
 	thread, err := cloudThreadSnapshot(snapshot)
 	return thread, unread, err
+}
+
+// ForkThread allocates a Cloud child conversation without selecting it or
+// applying local launch settings (Rust #69107). Cloud inherits the source
+// configuration and chooses the child's environment.
+func (c *Client) ForkThread(ctx context.Context, threadID string, lastTurnID *string) (string, error) {
+	if c == nil || c.source == nil {
+		return "", &RPCError{Code: internalErrorCode, Message: "cloud client is unavailable"}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	child, err := waitWhileListening(c, ctx, func() (string, error) {
+		return c.source.ForkThread(ctx, threadID, lastTurnID)
+	})
+	if err != nil {
+		return "", internalRPCError(err)
+	}
+	return child, nil
 }
 
 // SubmitUserMessage admits one Cloud user message with a stable submission ID

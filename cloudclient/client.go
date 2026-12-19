@@ -6,7 +6,6 @@ package cloudclient
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -17,14 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/keepalive"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 )
 
 const (
@@ -105,7 +97,7 @@ func (e *RpcError) Error() string {
 // Client is one fixed origin and account. Construct a new client when
 // credentials change.
 type Client struct {
-	conn        *grpc.ClientConn
+	conn        *grpcClient
 	credentials Credentials
 	// origin backs the authenticated REST reads that share this connection's
 	// account (Rust #61956 saved environment catalog).
@@ -125,29 +117,9 @@ func New(endpoint string, credentials Credentials) (*Client, error) {
 		credentials.BearerToken == "" || credentials.AccountID == "" {
 		return nil, ErrInvalidCredentials
 	}
-	transport, err := transportCredentials(parsed)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := grpc.NewClient(parsed.Host,
-		grpc.WithTransportCredentials(transport),
-		grpc.WithKeepaliveParams(keepalive.ClientParameters{
-			Time:                keepAliveInterval,
-			Timeout:             keepAliveTimeout,
-			PermitWithoutStream: false,
-		}),
-		grpc.WithDefaultCallOptions(
-			grpc.ForceCodec(rawCodec{}),
-			grpc.MaxCallRecvMsgSize(maxMessageBytes),
-			grpc.MaxCallSendMsgSize(maxMessageBytes),
-		),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrClientBuild, err)
-	}
 	origin := *parsed
 	return &Client{
-		conn:        conn,
+		conn:        &grpcClient{pool: newHTTPPool(&origin), credentials: credentials},
 		credentials: credentials,
 		origin:      &origin,
 		httpClient:  newCloudRESTClient(),
@@ -206,20 +178,6 @@ func validHeaderValue(value string) bool {
 	return true
 }
 
-func transportCredentials(endpoint *url.URL) (credentials.TransportCredentials, error) {
-	if endpoint.Scheme == "http" {
-		return insecure.NewCredentials(), nil
-	}
-	return credentials.NewTLS(&tls.Config{MinVersion: tls.VersionTLS12}), nil
-}
-
-func (c *Client) outgoingContext(ctx context.Context) context.Context {
-	return metadata.AppendToOutgoingContext(ctx,
-		"authorization", "Bearer "+c.credentials.BearerToken,
-		"chatgpt-account-id", c.credentials.AccountID,
-	)
-}
-
 // Resume admits (or waits for) an existing cloud thread.
 func (c *Client) Resume(ctx context.Context, request ResumeRequest) error {
 	if c == nil || c.conn == nil {
@@ -228,7 +186,7 @@ func (c *Client) Resume(ctx context.Context, request ResumeRequest) error {
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceResumeMethod, rawMessage(encodeResumeRequest(request)), &response)
+	err := c.conn.Invoke(requestCtx, threadServiceResumeMethod, rawMessage(encodeResumeRequest(request)), &response)
 	return mapCallError(requestCtx, err)
 }
 
@@ -239,47 +197,37 @@ func (c *Client) Attach(ctx context.Context, threadID string) (<-chan Event, <-c
 		return nil, nil, ErrClientBuild
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
-	stream, err := c.conn.NewStream(c.outgoingContext(streamCtx), &grpc.StreamDesc{StreamName: "Attach", ServerStreams: true}, threadServiceAttachMethod)
-	if err != nil {
-		cancel()
-		return nil, nil, mapCallError(ctx, err)
-	}
-	if err := stream.SendMsg(rawMessage(encodeAttachRequest(threadID))); err != nil {
-		cancel()
-		return nil, nil, mapCallError(ctx, err)
-	}
-	if err := stream.CloseSend(); err != nil {
-		cancel()
-		return nil, nil, mapCallError(ctx, err)
-	}
-	// Setup (through the first event) is bounded; an established stream has no
-	// idle or total deadline, matching Rust's attach contract.
+	// Setup is bounded; an established stream has no idle or total deadline,
+	// matching Rust's attach contract.
 	var setupTimedOut atomic.Bool
 	setupTimer := time.AfterFunc(requestTimeout, func() {
 		setupTimedOut.Store(true)
 		cancel()
 	})
+	stream, err := c.conn.OpenStream(streamCtx, threadServiceAttachMethod, rawMessage(encodeAttachRequest(threadID)))
+	setupTimer.Stop()
+	if err != nil {
+		cancel()
+		if setupTimedOut.Load() {
+			return nil, nil, ErrTimeout
+		}
+		return nil, nil, mapCallError(ctx, err)
+	}
 	events := make(chan Event)
 	errs := make(chan error, 1)
 	go func() {
 		defer close(events)
 		defer close(errs)
 		defer cancel()
-		defer setupTimer.Stop()
 		for {
-			var message rawMessage
-			if err := stream.RecvMsg(&message); err != nil {
+			message, err := stream.Recv()
+			if err != nil {
 				if errors.Is(err, io.EOF) {
-					return
-				}
-				if setupTimedOut.Load() {
-					errs <- ErrTimeout
 					return
 				}
 				errs <- mapCallError(ctx, err)
 				return
 			}
-			setupTimer.Stop()
 			event, err := decodeAttachResponse(message)
 			if err != nil {
 				errs <- err
@@ -307,17 +255,10 @@ func mapCallError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+	if errors.Is(err, ErrTimeout) || errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
 		return ErrTimeout
 	}
-	statusErr, ok := status.FromError(err)
-	if !ok {
-		return err
-	}
-	// Rust keeps the native grpc-status-details-bin payload. grpc-go exposes
-	// decoded details, so re-encode the status proto to preserve that contract.
-	details, _ := proto.Marshal(statusErr.Proto())
-	return &RpcError{Status: RpcStatus{Code: statusErr.Code(), Message: statusErr.Message(), Details: details}}
+	return err
 }
 
 // rawCodec passes protobuf envelopes through unchanged.

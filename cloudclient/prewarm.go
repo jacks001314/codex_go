@@ -86,7 +86,7 @@ func (c *Client) PrewarmThread(ctx context.Context, model string, modelProvider 
 	defer cancel()
 	var response rawMessage
 	payload := encodePrewarmRequestWithEnvironment(model, modelProvider, environment)
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServicePrewarmMethod, rawMessage(payload), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServicePrewarmMethod, rawMessage(payload), &response); err != nil {
 		return nil, mapCallError(requestCtx, err)
 	}
 	activation, err := decodePrewarmResponse(response)

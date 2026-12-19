@@ -60,34 +60,63 @@ func (s *FSService) CreateUniqueDirectory(params *CreateUniqueDirectoryParams) (
 }
 
 func createUniqueDirectory(params *CreateUniqueDirectoryParams) (*CreateUniqueDirectoryResponse, error) {
+	parent, baseName, err := prepareUniqueDirectory(params)
+	if err != nil {
+		return nil, uniqueDirectoryPrepareError{err: err}
+	}
+	return claimUniqueDirectory(parent, baseName, params.Subdirectories)
+}
+
+// uniqueDirectoryPrepareError reports that fs/createUniqueDirectory failed
+// before any candidate name was claimed. Ancestors may already exist, so the
+// field only guarantees that no claim was attempted (Rust #69012).
+type uniqueDirectoryPrepareError struct {
+	err error
+}
+
+func (e uniqueDirectoryPrepareError) Error() string { return e.err.Error() }
+
+func (e uniqueDirectoryPrepareError) Unwrap() error { return e.err }
+
+func (e uniqueDirectoryPrepareError) JSONRPCErrorData() map[string]any {
+	return map[string]any{"directoryClaimAttempted": false}
+}
+
+// prepareUniqueDirectory performs every step before a candidate name is
+// claimed: input validation, permitted redirect resolution and ancestor
+// creation without following links.
+func prepareUniqueDirectory(params *CreateUniqueDirectoryParams) (string, string, error) {
 	parent, baseName, err := validateUniqueDirectoryInput(params.Path, params.ResolveSymlinksThrough, params.Subdirectories)
 	if err != nil {
-		return nil, err
+		return "", "", err
 	}
 	if params.ResolveSymlinksThrough != nil {
 		// Only the explicitly named prefix may be redirected; everything below it
 		// is created without following links.
 		prefix := *params.ResolveSymlinksThrough
 		if mkErr := os.MkdirAll(prefix, 0o755); mkErr != nil {
-			return nil, mkErr
+			return "", "", mkErr
 		}
 		resolved, resolveErr := resolveRealPath(prefix)
 		if resolveErr != nil {
-			return nil, resolveErr
+			return "", "", resolveErr
 		}
 		if _, pathErr := validateUniqueDirectoryPath(resolved); pathErr != nil {
 			// The resolved path must be representable in the response before a
 			// name is claimed.
-			return nil, pathErr
+			return "", "", pathErr
 		}
 		parent = filepath.Join(resolved, parent)
 	}
 	// Everything below the anchor is created without following links
 	// (Rust CreateDirectoryOptions{follow_symlinks: false}).
 	if mkErr := mkdirAllNoFollow(parent); mkErr != nil {
-		return nil, mkErr
+		return "", "", mkErr
 	}
+	return parent, baseName, nil
+}
 
+func claimUniqueDirectory(parent string, baseName string, subdirectories []string) (*CreateUniqueDirectoryResponse, error) {
 	candidates := make([]string, 0, 1+createUniqueDirectoryNumberedAttempts+createUniqueDirectoryUUIDAttempts)
 	candidates = append(candidates, baseName)
 	for number := 2; number <= createUniqueDirectoryNumberedAttempts; number++ {
@@ -112,7 +141,7 @@ func createUniqueDirectory(params *CreateUniqueDirectoryParams) (*CreateUniqueDi
 		default:
 			return nil, claimErr
 		}
-		subdirectoriesCreated := createUniqueDirectoryChildren(path, params.Subdirectories)
+		subdirectoriesCreated := createUniqueDirectoryChildren(path, subdirectories)
 		if verifyErr := verifyRealDirectory(path); verifyErr != nil {
 			return nil, verifyErr
 		}

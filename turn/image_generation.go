@@ -20,6 +20,7 @@ import (
 
 	"codex_go/attachmentstore"
 	"codex_go/codexapi"
+	"codex_go/execserver"
 	"codex_go/eventmap"
 	"codex_go/model"
 	"codex_go/tool"
@@ -35,6 +36,9 @@ const (
 	imageGenerationDefaultDetail   = "high"
 	imageGenerationOutputPrefix    = "data:image/png;base64,"
 	imageGenerationGIFOutputPrefix = "data:image/gif;base64,"
+	// Rust #68998 executor-storage limits for workspace-saved images.
+	imageGenerationMaxExecutorBytes       = 32 * 1024 * 1024
+	imageGenerationMaxExecutorBase64Bytes = ((imageGenerationMaxExecutorBytes + 2) / 3) * 4
 	imageTurnIDHeader              = "x-codex-image-turn-id"
 	// imagegenRequestIDHeader carries the nested ImageGen service request id
 	// (Rust #47327). It is retained only for in-process analytics; serialized
@@ -67,6 +71,11 @@ type ImageGenerationOptions struct {
 	// Mode can still discover it through ALL_TOOLS (Rust #63594
 	// features.defer_image_generation).
 	DeferExposure bool
+	// WorkspaceStorage saves images under `generated_images` in the default
+	// executor's working directory instead of CODEX_HOME (Rust #68998
+	// tools.image_generation.storage = "workspace"). A failed write never falls
+	// back to CODEX_HOME.
+	WorkspaceStorage bool
 	// PerEnvironmentContext mirrors the `per_environment_context` feature (Rust
 	// #65589): each `referenced_image_paths` entry then carries
 	// `{ environment_id?, path }` so a reference names the filesystem to read,
@@ -292,7 +301,9 @@ func (h *ImageGenerationHandler) Execute(ctx context.Context, invocation *tool.I
 		dataURLPrefix = imageGenerationGIFOutputPrefix
 	}
 	savedPath := ""
-	if codexHome := strings.TrimSpace(h.options.CodexHome); codexHome != "" {
+	if h.options.WorkspaceStorage {
+		savedPath = h.saveGeneratedImageInWorkspace(ctx, invocation.CallID, result, gif)
+	} else if codexHome := strings.TrimSpace(h.options.CodexHome); codexHome != "" {
 		if path, err := eventmap.SaveImageGenerationResultForFormat(codexHome, h.sessionID(), invocation.CallID, result, gif); err == nil {
 			savedPath = path
 		}
@@ -825,6 +836,57 @@ func absoluteImagePathOnEnvironment(fileSystem tool.EnvironmentFileSystem, path 
 		return "", fmt.Errorf("referenced image path must be absolute: %s", path)
 	}
 	return rendered.Value, nil
+}
+
+// saveGeneratedImageInWorkspace saves an image below `generated_images` in
+// the default executor's working directory using its filesystem permissions
+// (Rust #68998). Any failure, including a denied write, returns an empty path
+// and skips the CODEX_HOME fallback.
+func (h *ImageGenerationHandler) saveGeneratedImageInWorkspace(ctx context.Context, callID string, result string, gif bool) string {
+	fileSystem, _, err := tool.ResolveToolEnvironmentFileSystem(h.options.EnvironmentCheck, h.options.EnvironmentFileSystems, "", h.options.LocalCWD)
+	if err != nil || fileSystem == nil {
+		return ""
+	}
+	cwd := strings.TrimSpace(fileSystem.CWD())
+	if cwd == "" {
+		return ""
+	}
+	outputDir, err := utils.ResolveExecutorPath(cwd, "generated_images")
+	if err != nil || strings.TrimSpace(outputDir.Value) == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(result)
+	if len(trimmed) > imageGenerationMaxExecutorBase64Bytes {
+		return ""
+	}
+	decoded, err := base64.StdEncoding.DecodeString(trimmed)
+	if err != nil || len(decoded) > imageGenerationMaxExecutorBytes {
+		return ""
+	}
+	artifactPath, err := utils.ResolveExecutorPath(outputDir.Value, eventmap.ImageGenerationArtifactFileName(callID, gif))
+	if err != nil {
+		return ""
+	}
+	path := strings.TrimSpace(artifactPath.Value)
+	if path == "" {
+		return ""
+	}
+	if err := fileSystem.CreateDirectory(ctx, strings.TrimSpace(outputDir.Value), true, nil); err != nil {
+		return ""
+	}
+	metadata, err := fileSystem.GetMetadata(ctx, strings.TrimSpace(outputDir.Value), nil)
+	if err != nil || metadata == nil || metadata.IsSymlink || !metadata.IsDirectory {
+		return ""
+	}
+	if _, err := fileSystem.GetMetadata(ctx, path, nil); err == nil {
+		return ""
+	} else if !execserver.IsFSNotExistError(err) {
+		return ""
+	}
+	if err := fileSystem.WriteFile(ctx, path, decoded, nil); err != nil {
+		return ""
+	}
+	return path
 }
 
 func imageURLForLocalPath(path string) (string, string, error) {

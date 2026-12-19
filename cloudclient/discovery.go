@@ -86,7 +86,7 @@ func (c *Client) ListThreads(ctx context.Context, query ThreadListQuery) (Thread
 	requestCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	var response rawMessage
-	if err := c.conn.Invoke(c.outgoingContext(requestCtx), threadServiceListThreadsMethod, rawMessage(encodeThreadListRequest(query)), &response); err != nil {
+	if err := c.conn.Invoke(requestCtx, threadServiceListThreadsMethod, rawMessage(encodeThreadListRequest(query)), &response); err != nil {
 		return page, mapCallError(requestCtx, err)
 	}
 	return decodeThreadListPage(response)

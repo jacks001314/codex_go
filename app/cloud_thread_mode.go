@@ -70,18 +70,26 @@ func (m ThreadParamsMode) UsesRemoteWorkspace() bool {
 	return m == ThreadParamsModeRemote || m == ThreadParamsModeCloud
 }
 
-// cloudThreadForkUnsupportedMessage is the exact Rust bail text
-// (app_server_session.rs:1196).
-const cloudThreadForkUnsupportedMessage = "Cloud conversations cannot be forked in the TUI yet."
+// cloudSideChatForkUnavailableMessage is the exact Rust bail text when a Cloud
+// conversation is forked as a side chat (Rust #69107 fork_thread).
+const cloudSideChatForkUnavailableMessage = "Cloud side chats are unavailable."
+
+// cloudForkConfigurationUnsupportedMessage is the exact Rust bail text for a
+// Cloud fork whose position or configuration the hosted backend cannot honour
+// (Rust #69107 fork_thread: a cutoff turn, a deferred goal continuation, or an
+// explicit permission mode).
+const cloudForkConfigurationUnsupportedMessage = "Cloud does not support this fork position or configuration."
 
 // cloudUserShellCommandUnavailableMessage is the exact Rust rejection text for
 // RunUserShellCommand in a Cloud conversation (thread_routing.rs).
 const cloudUserShellCommandUnavailableMessage = "Shell commands starting with ! are unavailable in Cloud conversations."
 
-// cloudThreadForkError mirrors the fork guard at app_server_session.rs:1195.
-func cloudThreadForkError(mode ThreadParamsMode) error {
+// cloudSideChatForkError mirrors the side-chat guard at the top of Rust's
+// AppServerSession::fork_thread: a Cloud conversation can fork, but only as a
+// regular conversation (Rust #69107).
+func cloudSideChatForkError(mode ThreadParamsMode) error {
 	if mode == ThreadParamsModeCloud {
-		return errors.New(cloudThreadForkUnsupportedMessage)
+		return errors.New(cloudSideChatForkUnavailableMessage)
 	}
 	return nil
 }
