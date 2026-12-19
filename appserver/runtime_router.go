@@ -408,6 +408,13 @@ type RuntimeRouter struct {
 	// relies on the persisted row.
 	pendingThreadProjectMu sync.Mutex
 	pendingThreadProjects  map[string]string
+	// dynamicToolsWritePendingMu guards dynamicToolsWritePending, the
+	// per-thread flag that forces the next catalog replacement to write thread
+	// history after a failed flush (Rust #69320
+	// SessionState::dynamic_tools_write_pending). Runtime-only: a reload starts
+	// from the persisted catalog.
+	dynamicToolsWritePendingMu sync.Mutex
+	dynamicToolsWritePending   map[string]bool
 	// audioStateMu guards audioDurations, the runtime-only measured-duration
 	// cache for uploaded audio (Rust #59268 SessionState::file_audio_durations).
 	audioStateMu   sync.Mutex

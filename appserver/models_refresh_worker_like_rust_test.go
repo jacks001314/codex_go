@@ -54,9 +54,9 @@ func (m *countingModelsManager) GetCatalogModel(slug string, config *model.Model
 	return model.ConstructCatalogModelFromCandidates(slug, m.GetRemoteModels(), model.ModelOriginBundled, config)
 }
 
-func (m *countingModelsManager) RefreshIfNewETag(string) {}
-func (m *countingModelsManager) RefreshAfterAuthChange() {}
-func (m *countingModelsManager) CatalogIdentity() string { return "" }
+func (m *countingModelsManager) RefreshIfNewETag(model.ModelsETagHint) {}
+func (m *countingModelsManager) RefreshAfterAuthChange()               {}
+func (m *countingModelsManager) CatalogIdentity() string               { return "" }
 
 // Rust #40498: the app-server refreshes the online catalog immediately and
 // then on the 4m30s interval until shutdown.

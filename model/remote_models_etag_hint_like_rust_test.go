@@ -51,11 +51,11 @@ func TestRemoteModelsETagHintCountsOutcomesLikeRust(t *testing.T) {
 		t.Fatalf("calls after initial fetch = %d", endpoint.calls)
 	}
 
-	manager.RefreshIfNewETag("etag-1")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-1"))
 	if endpoint.calls != 1 {
 		t.Fatalf("matching hint refetched: calls = %d", endpoint.calls)
 	}
-	manager.RefreshIfNewETag("etag-2")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-2"))
 	if endpoint.calls != 2 {
 		t.Fatalf("mismatched hint did not refetch: calls = %d", endpoint.calls)
 	}
@@ -65,7 +65,7 @@ func TestRemoteModelsETagHintCountsOutcomesLikeRust(t *testing.T) {
 	manager.mu.Lock()
 	manager.identity = "identity-2"
 	manager.mu.Unlock()
-	manager.RefreshIfNewETag("etag-2")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-2"))
 	if endpoint.calls != 3 {
 		t.Fatalf("no-baseline hint did not refetch: calls = %d", endpoint.calls)
 	}

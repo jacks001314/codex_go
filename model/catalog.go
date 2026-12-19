@@ -1086,6 +1086,9 @@ type ModelInfo struct {
 	// ShortSkillToolDescriptions selects concise skill tool descriptions
 	// independently of catalog layout and exposure (Rust #68032).
 	ShortSkillToolDescriptions *bool `json:"short_skill_tool_descriptions,omitempty"`
+	// ModelETag is the opaque per-row refresh hint the provider catalog carries
+	// (Rust #69310 ModelInfo.model_etag). Only the catalog ETag renews the cache.
+	ModelETag string `json:"model_etag,omitempty"`
 	// PathlessHostSkills overrides the runtime flag for host skill prompts and reads.
 	PathlessHostSkills *bool `json:"pathless_host_skills,omitempty"`
 	// SupportsReasoningEffortUpdates mirrors Rust
@@ -1509,7 +1512,11 @@ type ModelsManager interface {
 	// (Rust #58361). Origin survives config overrides and runtime snapshots,
 	// unlike the serialized model metadata it accompanies.
 	GetCatalogModel(model string, config *ModelsManagerConfig) CatalogModel
-	RefreshIfNewETag(etag string)
+	// RefreshIfNewETag mirrors Rust ModelsManager::refresh_if_new_etag (#69310):
+	// a full catalog hint renews the cache TTL on a match, while a per-model
+	// hint only refreshes the catalog when that exact provider row is missing
+	// its ETag or advertises a different one.
+	RefreshIfNewETag(hint ModelsETagHint)
 	// RefreshAfterAuthChange is Rust ModelsManager::refresh_after_auth_change
 	// (#46508): a best-effort catalog refresh when the in-memory catalog belongs
 	// to different credentials. Static catalogs need no refresh.
@@ -1602,7 +1609,7 @@ func (m *StaticModelsManager) GetCatalogModel(model string, config *ModelsManage
 	return ConstructCatalogModelFromCandidates(model, m.remoteModels, m.origin, config)
 }
 
-func (m *StaticModelsManager) RefreshIfNewETag(_ string) {}
+func (m *StaticModelsManager) RefreshIfNewETag(_ ModelsETagHint) {}
 
 // RefreshAfterAuthChange is a no-op: a static catalog belongs to no credentials.
 func (m *StaticModelsManager) RefreshAfterAuthChange() {}

@@ -16,15 +16,15 @@ import (
 // every other ModelsManager method to a static catalog.
 type recordingModelsETagManager struct {
 	*StaticModelsManager
-	calls chan string
+	calls chan ModelsETagHint
 }
 
-func (m *recordingModelsETagManager) RefreshIfNewETag(etag string) {
+func (m *recordingModelsETagManager) RefreshIfNewETag(hint ModelsETagHint) {
 	if m == nil || m.calls == nil {
 		return
 	}
 	select {
-	case m.calls <- etag:
+	case m.calls <- hint:
 	default:
 	}
 }
@@ -60,7 +60,7 @@ func TestResponsesWebSocketHandshakeModelsETagLikeRust(t *testing.T) {
 	}))
 	defer server.Close()
 
-	manager := &recordingModelsETagManager{StaticModelsManager: NewBundledModelsManager(), calls: make(chan string, 8)}
+	manager := &recordingModelsETagManager{StaticModelsManager: NewBundledModelsManager(), calls: make(chan ModelsETagHint, 8)}
 	runner := NewResponsesAgentRunner(&ResponsesAgentOptions{
 		Provider:                &APIProvider{BaseURL: server.URL},
 		Stream:                  true,
@@ -80,8 +80,8 @@ func TestResponsesWebSocketHandshakeModelsETagLikeRust(t *testing.T) {
 		t.Fatalf("Prewarm() error = %v", err)
 	}
 	select {
-	case etag := <-manager.calls:
-		t.Fatalf("warmup refreshed the catalog with %q", etag)
+	case hint := <-manager.calls:
+		t.Fatalf("warmup refreshed the catalog with %#v", hint)
 	case <-time.After(100 * time.Millisecond):
 	}
 
@@ -89,9 +89,9 @@ func TestResponsesWebSocketHandshakeModelsETagLikeRust(t *testing.T) {
 		t.Fatalf("Run() error = %v", err)
 	}
 	select {
-	case etag := <-manager.calls:
-		if etag != `"models-1"` {
-			t.Fatalf("refreshed with %q, want the handshake ETag", etag)
+	case hint := <-manager.calls:
+		if hint.Catalog != `"models-1"` || hint.ModelETag != "" {
+			t.Fatalf("refreshed with %#v, want the handshake catalog ETag", hint)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("the first generation did not refresh the catalog")
@@ -102,8 +102,8 @@ func TestResponsesWebSocketHandshakeModelsETagLikeRust(t *testing.T) {
 		t.Fatalf("second Run() error = %v", err)
 	}
 	select {
-	case etag := <-manager.calls:
-		t.Fatalf("a reused socket replayed the ETag %q", etag)
+	case hint := <-manager.calls:
+		t.Fatalf("a reused socket replayed the ETag %#v", hint)
 	case <-time.After(200 * time.Millisecond):
 	}
 	if got := connects.Load(); got != 1 {

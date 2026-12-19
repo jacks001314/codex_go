@@ -121,8 +121,8 @@ func (m *LazyModelsManager) GetCatalogModel(model string, config *ModelsManagerC
 	return m.resolve().GetCatalogModel(model, config)
 }
 
-func (m *LazyModelsManager) RefreshIfNewETag(etag string) {
-	m.resolve().RefreshIfNewETag(etag)
+func (m *LazyModelsManager) RefreshIfNewETag(hint ModelsETagHint) {
+	m.resolve().RefreshIfNewETag(hint)
 }
 
 // RefreshAfterAuthChange forwards Rust #46508's best-effort catalog refresh to

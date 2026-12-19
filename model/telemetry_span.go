@@ -170,6 +170,8 @@ func responsesTypeName(event *ResponsesStreamEvent) string {
 		return "rate_limits"
 	case ResponsesStreamEventModelsETag:
 		return "models_etag"
+	case ResponsesStreamEventModelETag:
+		return "model_etag"
 	default:
 		return ""
 	}

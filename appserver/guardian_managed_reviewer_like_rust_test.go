@@ -77,7 +77,7 @@ func (m *managedReviewerCatalog) GetCatalogModel(slug string, _ *model.ModelsMan
 	return model.CatalogModel{Model: model.ModelInfo{Slug: slug}}
 }
 
-func (m *managedReviewerCatalog) RefreshIfNewETag(string) {}
+func (m *managedReviewerCatalog) RefreshIfNewETag(model.ModelsETagHint) {}
 
 func (m *managedReviewerCatalog) RefreshAfterAuthChange() {}
 

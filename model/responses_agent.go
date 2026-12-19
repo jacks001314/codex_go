@@ -1704,7 +1704,7 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 	if etag := strings.TrimSpace(session.handshakeModelsETag); etag != "" {
 		session.handshakeModelsETag = ""
 		if manager := r.ModelsManager; manager != nil {
-			go manager.RefreshIfNewETag(etag)
+			go manager.RefreshIfNewETag(CatalogETagHint(etag))
 		}
 	}
 	// Rust #65158: pick up Git results published during connection setup without
@@ -1739,7 +1739,7 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		locked = false
 		return r.runHTTP(ctx, request)
 	}
-	handler := combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler)
+	handler := r.streamHandlerWithModelRefresh(combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler), requestModel(request))
 	// The reader runs while the request is uploaded, so a reply the peer sent
 	// during a failed upload is already buffered for recovery (Rust #62749).
 	messages := startResponsesWebsocketReader(session)

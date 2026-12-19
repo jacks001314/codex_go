@@ -679,12 +679,13 @@ func (m *RemoteModelsManager) modelOrigin(model string) ModelOrigin {
 	return ModelOriginSynthetic
 }
 
-func (m *RemoteModelsManager) RefreshIfNewETag(etag string) {
+func (m *RemoteModelsManager) RefreshIfNewETag(hint ModelsETagHint) {
 	if m == nil {
 		return
 	}
-	etag = strings.TrimSpace(etag)
+	etag := hint.catalogETag()
 	if etag == "" {
+		m.refreshForModelETagHint(hint)
 		return
 	}
 	m.mu.RLock()
@@ -707,6 +708,37 @@ func (m *RemoteModelsManager) RefreshIfNewETag(etag string) {
 	metrics.Counter(remoteModelsETagHintMetric, 1, map[string]string{"result": result})
 	if matched {
 		m.renewCacheTTLIfNeeded()
+		return
+	}
+	m.refreshAvailableModels(RefreshOnline)
+}
+
+// refreshForModelETagHint mirrors Rust #69310's per-model branch: a hint for
+// the requested model says nothing about the freshness of other rows and can
+// never renew the cache TTL. Compare it only against an exact provider row and
+// refresh the full catalog when that row's ETag is missing or different.
+func (m *RemoteModelsManager) refreshForModelETagHint(hint ModelsETagHint) {
+	slug, etag := hint.modelHint()
+	if slug == "" || etag == "" {
+		return
+	}
+	m.mu.RLock()
+	baseline := m.fetched && strings.TrimSpace(m.identity) != "" && m.fetchedIdentity == m.identity
+	_, providerRow := m.providerModelIDs[slug]
+	current := ""
+	if providerRow {
+		for i := range m.remoteModels {
+			if strings.TrimSpace(m.remoteModels[i].Slug) == slug {
+				current = strings.TrimSpace(m.remoteModels[i].ModelETag)
+				break
+			}
+		}
+	}
+	m.mu.RUnlock()
+	if !baseline || !providerRow {
+		return
+	}
+	if current == etag {
 		return
 	}
 	m.refreshAvailableModels(RefreshOnline)

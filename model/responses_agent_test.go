@@ -3930,7 +3930,7 @@ func TestResponsesAgentRunnerStreamsResponsesSSE(t *testing.T) {
 	if response.TimingMetrics["engine_iapi_ttft_total_ms"] != float64(310) || response.TimingMetrics["engine_service_ttft_total_ms"] != float64(340) {
 		t.Fatalf("timing metrics = %#v", response.TimingMetrics)
 	}
-	if len(events) != 18 {
+	if len(events) != 19 {
 		t.Fatalf("events = %#v", events)
 	}
 	if events[0].Kind != ResponsesStreamEventHeaders || events[0].RequestID != "req-1" || events[0].Model != "gpt-stream-header" || events[0].TurnState != "turn-state-1" || events[0].ModelsETag != "" {
@@ -3938,6 +3938,9 @@ func TestResponsesAgentRunnerStreamsResponsesSSE(t *testing.T) {
 	}
 	if events[0].Headers["x-request-id"] != "req-1" || events[0].Headers["openai-model"] != "gpt-stream-header" {
 		t.Fatalf("headers map = %#v", events[0].Headers)
+	}
+	if etag := eventsByKind(events, ResponsesStreamEventModelsETag); len(etag) != 1 || etag[0].ModelsETag != `"models-etag-1"` || etag[0].ModelETag != "" {
+		t.Fatalf("models etag events = %#v", etag)
 	}
 	serverModels := eventsByKind(events, ResponsesStreamEventServerModel)
 	if len(serverModels) != 2 || serverModels[0].Model != "gpt-stream-header" || serverModels[1].Model != "gpt-metadata" {

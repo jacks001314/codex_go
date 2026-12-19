@@ -85,7 +85,7 @@ func TestRemoteModelsManagerPreservesExplicitCatalogOnTransientFailureLikeRust(t
 				t.Fatalf("readModelsCache(initial) error = %v", err)
 			}
 
-			manager.RefreshIfNewETag("next-etag")
+			manager.RefreshIfNewETag(CatalogETagHint("next-etag"))
 			if endpoint.calls != 2 || endpoint.etags[1] != "last-successful-etag" {
 				t.Fatalf("calls/etags after failed refresh = %d/%#v", endpoint.calls, endpoint.etags)
 			}
@@ -150,7 +150,7 @@ func TestRemoteModelsManagerInvalidatesExplicitCatalogOnAccessRejectionLikeRust(
 			if got := manager.RawModelCatalog(RefreshOnline); !reflect.DeepEqual(got.Models, models) {
 				t.Fatalf("initial catalog = %#v", got.Models)
 			}
-			manager.RefreshIfNewETag("next-etag")
+			manager.RefreshIfNewETag(CatalogETagHint("next-etag"))
 			if got := manager.GetRemoteModels(); len(got) != 0 {
 				t.Fatalf("catalog after access rejection = %#v, want empty", got)
 			}

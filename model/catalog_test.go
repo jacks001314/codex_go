@@ -1007,11 +1007,11 @@ func TestRemoteModelsManagerRefreshesOnlineAndETag(t *testing.T) {
 	if endpoint.calls != 1 {
 		t.Fatalf("calls after cached online_if_uncached = %d", endpoint.calls)
 	}
-	manager.RefreshIfNewETag("etag-1")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-1"))
 	if endpoint.calls != 1 {
 		t.Fatalf("calls after same etag = %d", endpoint.calls)
 	}
-	manager.RefreshIfNewETag("etag-2")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-2"))
 	if endpoint.calls != 2 || endpoint.etags[1] != "etag-1" {
 		t.Fatalf("calls = %d etags = %#v", endpoint.calls, endpoint.etags)
 	}
@@ -1113,7 +1113,7 @@ func TestRemoteModelsManagerThrottlesMatchingETagCacheRenewal(t *testing.T) {
 	}
 
 	now = now.Add(time.Minute)
-	manager.RefreshIfNewETag("etag-1")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-1"))
 	recent, err := os.ReadFile(cachePath)
 	if err != nil {
 		t.Fatalf("ReadFile(recent) error = %v", err)
@@ -1123,7 +1123,7 @@ func TestRemoteModelsManagerThrottlesMatchingETagCacheRenewal(t *testing.T) {
 	}
 
 	now = now.Add(2 * time.Minute)
-	manager.RefreshIfNewETag("etag-1")
+	manager.RefreshIfNewETag(CatalogETagHint("etag-1"))
 	renewed, err := readModelsCache(cachePath)
 	if err != nil {
 		t.Fatalf("readModelsCache() error = %v", err)

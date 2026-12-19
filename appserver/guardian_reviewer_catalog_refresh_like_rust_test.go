@@ -119,9 +119,9 @@ func (m *guardianCatalogManager) GetCatalogModel(slug string, _ *model.ModelsMan
 	return model.CatalogModel{Model: m.GetModelInfo(slug, nil), Origin: origin}
 }
 
-func (m *guardianCatalogManager) RefreshIfNewETag(string) {}
-func (m *guardianCatalogManager) RefreshAfterAuthChange() {}
-func (m *guardianCatalogManager) CatalogIdentity() string { return "guardian-catalog-test" }
+func (m *guardianCatalogManager) RefreshIfNewETag(model.ModelsETagHint) {}
+func (m *guardianCatalogManager) RefreshAfterAuthChange()               {}
+func (m *guardianCatalogManager) CatalogIdentity() string               { return "guardian-catalog-test" }
 
 const guardianCatalogParentModel = "gpt-parent"
 

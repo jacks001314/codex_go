@@ -43,6 +43,7 @@ const (
 	ResponsesStreamEventServerModel   ResponsesStreamEventKind = "response.server_model"
 	ResponsesStreamEventRateLimits    ResponsesStreamEventKind = "response.rate_limits"
 	ResponsesStreamEventModelsETag    ResponsesStreamEventKind = "response.models_etag"
+	ResponsesStreamEventModelETag     ResponsesStreamEventKind = "response.model_etag"
 	ResponsesStreamEventReasoning     ResponsesStreamEventKind = "response.server_reasoning_included"
 	ResponsesStreamEventTimingMetrics ResponsesStreamEventKind = "responsesapi.websocket_timing"
 	ResponsesStreamEventModelReroute  ResponsesStreamEventKind = "response.model_reroute"
@@ -84,6 +85,8 @@ type ResponsesStreamEvent struct {
 	Model                 string
 	TurnState             string
 	ModelsETag            string
+	// ModelETag is the per-model refresh hint from x-model-etag (Rust #69310).
+	ModelETag string
 	// RoutingAffinity is the handshake pin of the connection that produced
 	// this event. It never leaves the transport: RuntimeRouter keeps it beside
 	// the parent response id for Guardian routing only (Rust #57710).
@@ -793,7 +796,7 @@ func (r *ResponsesAgentRunner) runStreamingOnce(ctx context.Context, request *Ag
 	})
 	// The handler is built before the status check because a usage-limit error
 	// still refreshes the client's rate-limit snapshot from its headers.
-	handler := combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler)
+	handler := r.streamHandlerWithModelRefresh(combinedResponsesStreamHandler(r.StreamHandler, request.StreamHandler), requestModel(request))
 	if httpResponse.StatusCode < 200 || httpResponse.StatusCode >= 300 {
 		responseBody, readErr := io.ReadAll(io.LimitReader(httpResponse.Body, 16<<20))
 		if readErr != nil {
@@ -999,6 +1002,28 @@ func combinedResponsesStreamHandler(handlers ...ResponsesStreamHandler) Response
 	}
 }
 
+// streamHandlerWithModelRefresh triggers the catalog refresh a models ETag
+// hint asks for while still forwarding every event to the caller (Rust #69310).
+// A per-model hint is compared against the model slug this step requested.
+func (r *ResponsesAgentRunner) streamHandlerWithModelRefresh(handler ResponsesStreamHandler, modelSlug string) ResponsesStreamHandler {
+	if r == nil || r.ModelsManager == nil {
+		return handler
+	}
+	return func(event *ResponsesStreamEvent) {
+		if event != nil {
+			switch event.Kind {
+			case ResponsesStreamEventModelsETag:
+				go r.ModelsManager.RefreshIfNewETag(CatalogETagHint(event.ModelsETag))
+			case ResponsesStreamEventModelETag:
+				go r.ModelsManager.RefreshIfNewETag(ModelETagHintFor(modelSlug, event.ModelETag))
+			}
+		}
+		if handler != nil {
+			handler(event)
+		}
+	}
+}
+
 func parseResponsesStream(ctx context.Context, reader io.Reader, request *AgentRequest, providerID string, handler ResponsesStreamHandler) (*AgentResponse, error) {
 	return parseResponsesStreamWithMetrics(ctx, reader, request, providerID, handler, nil, nil)
 }
@@ -1160,6 +1185,7 @@ const (
 	responsesXOpenAIModelHeader   = "x-openai-model"
 	responsesCodexTurnStateHeader = "x-codex-turn-state"
 	responsesModelsETagHeader     = "x-models-etag"
+	responsesModelETagHeader      = "x-model-etag"
 	responsesReasoningHeader      = "x-reasoning-included"
 )
 
@@ -1210,6 +1236,36 @@ func emitResponsesHeaderEvents(handler ResponsesStreamHandler, headers http.Head
 			Reasoning: &included,
 			RawType:   string(ResponsesStreamEventReasoning),
 		})
+	}
+	if hint, ok := responsesModelRefreshHint(headers); ok {
+		emitResponsesStreamEvent(handler, responsesETagHintEvent(hint))
+	}
+}
+
+// responsesModelRefreshHint mirrors Rust #69310's `model_refresh_hint`: the
+// full catalog hint wins when a server sends both scopes.
+func responsesModelRefreshHint(headers http.Header) (ModelsETagHint, bool) {
+	if etag := strings.TrimSpace(responseHeaderValue(headers, responsesModelsETagHeader)); etag != "" {
+		return CatalogETagHint(etag), true
+	}
+	if etag := strings.TrimSpace(responseHeaderValue(headers, responsesModelETagHeader)); etag != "" {
+		return ModelsETagHint{ModelETag: etag}, true
+	}
+	return ModelsETagHint{}, false
+}
+
+func responsesETagHintEvent(hint ModelsETagHint) *ResponsesStreamEvent {
+	if hint.catalogETag() != "" {
+		return &ResponsesStreamEvent{
+			Kind:       ResponsesStreamEventModelsETag,
+			ModelsETag: hint.Catalog,
+			RawType:    string(ResponsesStreamEventModelsETag),
+		}
+	}
+	return &ResponsesStreamEvent{
+		Kind:      ResponsesStreamEventModelETag,
+		ModelETag: hint.ModelETag,
+		RawType:   string(ResponsesStreamEventModelETag),
 	}
 }
 
@@ -1605,12 +1661,8 @@ func (a *responsesStreamAccumulator) apply(sse *responsesSSEEvent, handler Respo
 	}
 	a.emitServerModelMetadata(sse.Data, handler)
 	if rawType == "codex.response.metadata" {
-		if etag := modelsETagFromCodexResponseMetadata(sse.Data); etag != "" {
-			emitResponsesStreamEvent(handler, &ResponsesStreamEvent{
-				Kind:       ResponsesStreamEventModelsETag,
-				ModelsETag: etag,
-				RawType:    string(ResponsesStreamEventModelsETag),
-			})
+		if hint, ok := modelsETagHintFromCodexResponseMetadata(sse.Data); ok {
+			emitResponsesStreamEvent(handler, responsesETagHintEvent(hint))
 		}
 	}
 	if rawType == "response.metadata" {
@@ -3235,16 +3287,23 @@ func serverModelFromStreamEventData(data []byte) string {
 	return stringFromHeaderMap(payload.Headers, responsesOpenAIModelHeader, responsesXOpenAIModelHeader)
 }
 
-// modelsETagFromCodexResponseMetadata reads the model catalog ETag from a
-// codex.response.metadata WebSocket event (Rust #38251).
-func modelsETagFromCodexResponseMetadata(data []byte) string {
+// modelsETagHintFromCodexResponseMetadata reads the model refresh hint from a
+// codex.response.metadata WebSocket event (Rust #38251/#69310). The full
+// catalog hint wins when both scopes are present.
+func modelsETagHintFromCodexResponseMetadata(data []byte) (ModelsETagHint, bool) {
 	var payload struct {
 		Headers map[string]any `json:"headers"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return ""
+		return ModelsETagHint{}, false
 	}
-	return stringFromHeaderMap(payload.Headers, responsesModelsETagHeader)
+	if etag := strings.TrimSpace(stringFromHeaderMap(payload.Headers, responsesModelsETagHeader)); etag != "" {
+		return CatalogETagHint(etag), true
+	}
+	if etag := strings.TrimSpace(stringFromHeaderMap(payload.Headers, responsesModelETagHeader)); etag != "" {
+		return ModelsETagHint{ModelETag: etag}, true
+	}
+	return ModelsETagHint{}, false
 }
 
 func stringFromHeaderMap(headers map[string]any, names ...string) string {

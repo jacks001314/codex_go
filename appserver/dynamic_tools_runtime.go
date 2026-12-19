@@ -44,6 +44,19 @@ func (r *RuntimeRouter) ReplaceThreadDynamicTools(threadID string, tools []turn.
 	if persistent && !r.services.AllowPersistentDynamicToolUpdates {
 		return errPersistentDynamicToolUpdatesDisabled
 	}
+	if persistent {
+		persisted := dynamicToolsFromRecordMetadata(record.Metadata)
+		if !r.claimDynamicToolCatalogWrite(threadID, persisted, tools) {
+			// Reuse the persisted catalog and its ordering, and undo any
+			// temporary resume override (Rust #69320).
+			if active := r.threads.ActiveTurn(threadID); active != nil && active.Runtime != nil {
+				if err := active.Runtime.ReplaceDynamicTools(persisted); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	}
 	raw := rawMessagesFromDynamicToolSpecs(tools)
 	if raw == nil {
 		raw = []json.RawMessage{}
@@ -60,6 +73,7 @@ func (r *RuntimeRouter) ReplaceThreadDynamicTools(threadID string, tools []turn.
 		}); err != nil {
 			return err
 		}
+		r.settleDynamicToolCatalogWrite(threadID)
 	}
 	if runtimeRecordEphemeral(record) {
 		// Ephemeral threads never persist a rollout, so the catalog only lives on
