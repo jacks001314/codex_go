@@ -2556,6 +2556,11 @@ reviewAttempt:
 			discardReviewSession = true
 		}
 	}
+	if response != nil {
+		// Rust #69199: report the response of the verdict selected above,
+		// whatever superseded the sampled verdict before it.
+		store.SetGuardianResponseID(event.ID, response.ResponseID)
+	}
 	completed, err := store.Complete(event.ID, *assessment)
 	if err != nil {
 		attribution.Decision = state.DecisionAborted
@@ -4223,6 +4228,7 @@ func (r *RuntimeRouter) notifyGuardianReviewEvent(threadID string, event *state.
 		guardianClassifierTurnID:         event.ClassifierTurnID,
 		guardianReviewedActionRootTurnID: reviewedActionRootTurnID,
 		guardianReviewedActionTruncated:  event.ReviewedActionTruncated,
+		guardianResponseID:               strings.TrimSpace(event.GuardianResponseID),
 	})
 }
 

@@ -46,6 +46,7 @@ type GuardianReviewEventParams struct {
 	RiskLevel               *string         `json:"risk_level"`
 	UserAuthorization       *string         `json:"user_authorization"`
 	Outcome                 *string         `json:"outcome"`
+	GuardianResponseID      *string         `json:"guardian_response_id"`
 	GuardianThreadID        *string         `json:"guardian_thread_id"`
 	GuardianSessionKind     *string         `json:"guardian_session_kind"`
 	GuardianModel           *string         `json:"guardian_model"`

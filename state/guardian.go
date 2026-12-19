@@ -278,6 +278,9 @@ type Event struct {
 	// this review's MCP arguments with a preview (Rust #65577). It is host
 	// telemetry attribution only.
 	ReviewedActionTruncated bool `json:"-"`
+	// GuardianResponseID is the Responses id of the response selected as this
+	// review's verdict (Rust #69199). It is host telemetry attribution only.
+	GuardianResponseID string `json:"-"`
 }
 
 // GuardianReviewReason mirrors Rust's GuardianReviewReason
@@ -649,6 +652,23 @@ func (s *ReviewStore) SetReviewedActionTruncated(id string, truncated bool) bool
 		return false
 	}
 	event.ReviewedActionTruncated = event.ReviewedActionTruncated || truncated
+	return true
+}
+
+// SetGuardianResponseID records the response id of the verdict selected for
+// this review (Rust #69199). The stored event retains it across the terminal
+// transition so the completed review's analytics can report it.
+func (s *ReviewStore) SetGuardianResponseID(id string, responseID string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	event := s.events[id]
+	if event == nil {
+		return false
+	}
+	event.GuardianResponseID = strings.TrimSpace(responseID)
 	return true
 }
 

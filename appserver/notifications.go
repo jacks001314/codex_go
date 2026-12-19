@@ -842,6 +842,9 @@ type ItemGuardianApprovalReviewCompletedNotification struct {
 	// guardianReviewedActionTruncated records that the planned-action entry cap
 	// replaced the reviewed MCP arguments with a preview (Rust #65577).
 	guardianReviewedActionTruncated bool
+	// guardianResponseID is the Responses id of the response selected as the
+	// review verdict (Rust #69199); host telemetry attribution only.
+	guardianResponseID string
 }
 
 // StrictReviewRequiredNotification mirrors Rust

@@ -65,6 +65,7 @@ func (r *RuntimeRouter) emitGuardianReviewAnalytics(ctx context.Context, notific
 		RiskLevel:               guardianAnalyticsRiskLevel(notification.Review.RiskLevel),
 		UserAuthorization:       guardianAnalyticsUserAuthorization(notification.Review.UserAuthorization),
 		Outcome:                 outcome,
+		GuardianResponseID:      guardianReviewAnalyticsResponseID(notification.guardianResponseID, outcome),
 		GuardianModelProviderID: r.guardianModelProviderIDPtr(),
 		ReviewTimeoutMS:         0,
 		CompletionLatencyMS:     &latency,
@@ -87,6 +88,16 @@ func guardianReviewAnalyticsDecision(status GuardianApprovalReviewStatus) (decis
 	default:
 		return "denied", "failed_closed", nil, nil
 	}
+}
+
+// guardianReviewAnalyticsResponseID mirrors Rust #69199: a cached approval or
+// cancellation can supersede the sampled verdict, so the selected response id
+// is only reported when the review event records an assessment outcome.
+func guardianReviewAnalyticsResponseID(responseID string, outcome *string) *string {
+	if outcome == nil {
+		return nil
+	}
+	return stringPtrIfNotEmpty(strings.TrimSpace(responseID))
 }
 
 func guardianAnalyticsRiskLevel(value *GuardianRiskLevel) *string {
