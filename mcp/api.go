@@ -2499,6 +2499,50 @@ func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfi
 	return false
 }
 
+// listReusedStatusResources refreshes only the resources and resource templates
+// for a connected thread catalog that was reused (Rust #69475
+// collect_mcp_server_status_snapshot_from_manager with McpSnapshotDetail::Full:
+// list_all_resources / list_all_resource_templates over existing connections).
+// The retained tool catalog stays untouched and a listing failure leaves the
+// corresponding list empty, matching the fresh discovery path.
+func (s *MCPService) listReusedStatusResources(name string, config *ServerConfig, threadID string, skipResourceTemplates bool) ([]MCPResource, []MCPResourceTemplate) {
+	if config == nil {
+		return nil, nil
+	}
+	roots := s.rootsForThread(threadID)
+	if strings.TrimSpace(config.URL) != "" {
+		s.mu.Lock()
+		cached := s.httpClients[name]
+		s.mu.Unlock()
+		if cached == nil || cached.client == nil || cached.client.isClosed() {
+			return nil, nil
+		}
+		options := &httpClientCallOptions{ServerName: name, ThreadID: threadID, Roots: roots}
+		resources, _ := listMCPHTTPResources(cached.client, options)
+		var templates []MCPResourceTemplate
+		if !skipResourceTemplates {
+			templates, _ = listMCPHTTPResourceTemplates(cached.client, options)
+		}
+		return resources, templates
+	}
+	if strings.TrimSpace(config.Command) != "" {
+		s.mu.Lock()
+		cached := s.stdioClients[name]
+		s.mu.Unlock()
+		if cached == nil || cached.client == nil || cached.client.isClosed() {
+			return nil, nil
+		}
+		options := &stdioCallOptions{ServerName: name, ThreadID: threadID, Roots: roots}
+		resources, _ := listMCPStdioResources(cached.client, options)
+		var templates []MCPResourceTemplate
+		if !skipResourceTemplates {
+			templates, _ = listMCPStdioResourceTemplates(cached.client, options)
+		}
+		return resources, templates
+	}
+	return nil, nil
+}
+
 // listCatalogIfStable lists one server and reports the catalog together with the
 // revision it was listed at and whether that listing stayed stable across its
 // own pages. A listing that raced a notification is reported as not stable, so
@@ -2635,11 +2679,16 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 			notifyMCPStartupObserver(observer, name, servers[i].State, servers[i].FailureReason, nil)
 			continue
 		}
-		// Rust #61738: a paginated ToolsAndAuthOnly read on a thread answers from
-		// connections whose fixed credentials let the published catalog stay
-		// authoritative; the remaining servers on the page are still discovered
-		// separately. Full detail always re-lists so resources stay current.
-		if threadID != "" && !detail.includesInventory() && s.reusableThreadStatusCatalog(key, &config, servers[i]) {
+		// Rust #61738/#69475: a thread-scoped read answers from connections
+		// whose fixed credentials let the published catalog stay authoritative,
+		// for ToolsAndAuthOnly and Full detail alike; the remaining servers on
+		// the page are still discovered separately. A reused Full read still
+		// lists resources and resource templates on the existing connection so
+		// those stay current without materializing the tool catalog again.
+		if threadID != "" && s.reusableThreadStatusCatalog(key, &config, servers[i]) {
+			if detail.includesInventory() {
+				servers[i].Resources, servers[i].ResourceTemplates = s.listReusedStatusResources(name, &config, threadID, servers[i].hostOwnedApps)
+			}
 			servers[i].catalogSource = BindingCatalogSourceCached
 			notifyMCPStartupObserver(observer, name, servers[i].State, servers[i].FailureReason, nil)
 			continue
@@ -2657,6 +2706,11 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		// because nothing was materialized this call records no catalog source
 		// and reports no size telemetry.
 		if selectedServer != "" && threadID != "" {
+			if detail.includesInventory() {
+				// Rust #69475: the selected-server thread snapshot still lists
+				// resources and templates over the existing connection.
+				servers[i].Resources, servers[i].ResourceTemplates = s.listReusedStatusResources(name, &config, threadID, servers[i].hostOwnedApps)
+			}
 			notifyMCPStartupObserver(observer, name, servers[i].State, servers[i].FailureReason, nil)
 			continue
 		}

@@ -66,10 +66,11 @@ func (c *recordingMCPStatusServer) snapshot() (initialize, tools, resources, tem
 }
 
 // TestPaginatedThreadStatusReusesFixedCredentialInventoryLikeRust mirrors Rust
-// #61738: a paginated ToolsAndAuthOnly status read on a thread answers from a
-// connection whose static Authorization header keeps its credentials fixed, so
-// it does not repeat tools/list. Lightweight reads also skip the resource
-// listings, while Full detail still discovers resources and templates.
+// #61738/#69475: a thread-scoped status read answers from a connection whose
+// static Authorization header keeps its credentials fixed, so it does not
+// repeat initialize or tools/list for ToolsAndAuthOnly or Full detail. Full
+// reads still list resources and templates on the reused connection every
+// time, while lightweight reads skip those listings entirely.
 func TestPaginatedThreadStatusReusesFixedCredentialInventoryLikeRust(t *testing.T) {
 	counts, server := newRecordingMCPStatusServer(t)
 	service := NewMCPService(&RuntimeConfig{Servers: map[string]ServerRegistration{
@@ -103,6 +104,25 @@ func TestPaginatedThreadStatusReusesFixedCredentialInventoryLikeRust(t *testing.
 			initialize, tools, resources, templates)
 	}
 
+	// A selected-server Full read reuses the live connection and retained tool
+	// catalog too, listing resources and templates on that connection.
+	selectedName := "widget"
+	selectedFull, err := service.ListStatusChecked(&MCPListServerStatusParams{
+		ThreadID:   &threadID,
+		ServerName: &selectedName,
+		Detail:     &MCPServerStatusDetail{Mode: MCPServerStatusDetailFull},
+	})
+	if err != nil || selectedFull == nil || len(selectedFull.Data) != 1 {
+		t.Fatalf("selected full ListStatusChecked() response=%#v err=%v", selectedFull, err)
+	}
+	if initialize, tools, resources, templates := counts.snapshot(); initialize != 1 || tools != 1 || resources != 1 || templates != 1 {
+		t.Fatalf("selected full reuse initialize/tools/resources/templates = %d/%d/%d/%d, want 1/1/1/1",
+			initialize, tools, resources, templates)
+	}
+	if len(selectedFull.Data[0].Tools) != 1 || len(selectedFull.Data[0].Resources) != 1 || len(selectedFull.Data[0].ResourceTemplates) != 1 {
+		t.Fatalf("selected full inventory = %#v, want retained tools with resources and templates", selectedFull.Data[0])
+	}
+
 	full, err := service.ListStatusChecked(&MCPListServerStatusParams{
 		ThreadID: &threadID,
 		Detail:   &MCPServerStatusDetail{Mode: MCPServerStatusDetailFull},
@@ -110,20 +130,38 @@ func TestPaginatedThreadStatusReusesFixedCredentialInventoryLikeRust(t *testing.
 	if err != nil || full == nil || len(full.Data) != 1 {
 		t.Fatalf("full ListStatusChecked() response=%#v err=%v", full, err)
 	}
-	if initialize, tools, resources, templates := counts.snapshot(); initialize != 1 || tools != 2 || resources != 1 || templates != 1 {
-		t.Fatalf("full discovery initialize/tools/resources/templates = %d/%d/%d/%d, want 1/2/1/1",
+	if initialize, tools, resources, templates := counts.snapshot(); initialize != 1 || tools != 1 || resources != 2 || templates != 2 {
+		t.Fatalf("full reuse initialize/tools/resources/templates = %d/%d/%d/%d, want 1/1/2/2",
 			initialize, tools, resources, templates)
+	}
+	if len(full.Data[0].Tools) != 1 || full.Data[0].Tools[0].Name != "open_widget" {
+		t.Fatalf("full tools = %#v, want the retained open_widget catalog", full.Data[0].Tools)
 	}
 	if len(full.Data[0].Resources) != 1 || len(full.Data[0].ResourceTemplates) != 1 {
 		t.Fatalf("full inventory = %#v / %#v, want one resource and one template",
 			full.Data[0].Resources, full.Data[0].ResourceTemplates)
 	}
+
+	// The default detail is Full, so it reuses the connection and catalog again
+	// while listing resources and templates afresh.
+	defaultDetail, err := service.ListStatusChecked(&MCPListServerStatusParams{ThreadID: &threadID})
+	if err != nil || defaultDetail == nil || len(defaultDetail.Data) != 1 {
+		t.Fatalf("default ListStatusChecked() response=%#v err=%v", defaultDetail, err)
+	}
+	if len(defaultDetail.Data[0].Tools) != 1 || len(defaultDetail.Data[0].Resources) != 1 || len(defaultDetail.Data[0].ResourceTemplates) != 1 {
+		t.Fatalf("default inventory = %#v, want retained tools with refreshed resources and templates", defaultDetail.Data[0])
+	}
+	if initialize, tools, resources, templates := counts.snapshot(); initialize != 1 || tools != 1 || resources != 3 || templates != 3 {
+		t.Fatalf("default reuse initialize/tools/resources/templates = %d/%d/%d/%d, want 1/1/3/3",
+			initialize, tools, resources, templates)
+	}
 }
 
 // TestPaginatedThreadStatusRediscoversEnvironmentCredentialsLikeRust mirrors the
-// other half of Rust #61738: a connection whose credential comes from the
-// environment may change between reads, so a paginated ToolsAndAuthOnly read
-// lists its tools again instead of reusing the published catalog.
+// other half of Rust #61738/#69475: a connection whose credential comes from the
+// environment may change between reads, so both lightweight and Full paginated
+// reads list its tools again instead of reusing the published catalog. Full
+// reads also list resources and templates each time.
 func TestPaginatedThreadStatusRediscoversEnvironmentCredentialsLikeRust(t *testing.T) {
 	t.Setenv("CODEX_TEST_MCP_STATUS_TOKEN", "env-token")
 	counts, server := newRecordingMCPStatusServer(t)
@@ -149,6 +187,21 @@ func TestPaginatedThreadStatusRediscoversEnvironmentCredentialsLikeRust(t *testi
 		if _, tools, resources, templates := counts.snapshot(); tools != int64(read) || resources != 0 || templates != 0 {
 			t.Fatalf("read %d tools/resources/templates = %d/%d/%d, want %d/0/0",
 				read, tools, resources, templates, read)
+		}
+	}
+
+	fullDetail := &MCPServerStatusDetail{Mode: MCPServerStatusDetailFull}
+	for read := 1; read <= 2; read++ {
+		response, err := service.ListStatusChecked(&MCPListServerStatusParams{ThreadID: &threadID, Detail: fullDetail})
+		if err != nil || response == nil || len(response.Data) != 1 {
+			t.Fatalf("full read %d ListStatusChecked() response=%#v err=%v", read, response, err)
+		}
+		if len(response.Data[0].Tools) != 1 || len(response.Data[0].Resources) != 1 || len(response.Data[0].ResourceTemplates) != 1 {
+			t.Fatalf("full read %d inventory = %#v, want tools with resources and templates", read, response.Data[0])
+		}
+		if _, tools, resources, templates := counts.snapshot(); tools != int64(2+read) || resources != int64(read) || templates != int64(read) {
+			t.Fatalf("full read %d tools/resources/templates = %d/%d/%d, want %d/%d/%d",
+				read, tools, resources, templates, 2+read, read, read)
 		}
 	}
 }
