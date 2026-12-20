@@ -189,3 +189,59 @@ func decodeSegmentLossy(segment string) string {
 	}
 	return decoded
 }
+
+// LegacyAppPathStringFromPathURIExact mirrors Rust
+// LegacyAppPathString::from_path_uri_exact (#69103): render native text only
+// when it still names the same file URI.
+func LegacyAppPathStringFromPathURIExact(uri *PathURI, convention PathConvention) (LegacyAppPathString, bool) {
+	native, err := LegacyAppPathStringFromURI(uri, convention)
+	if err != nil {
+		return LegacyAppPathString{}, false
+	}
+	parsed, err := native.ToPathURI(convention)
+	if err != nil || parsed == nil {
+		return LegacyAppPathString{}, false
+	}
+	relative, ok := parsed.RelativePathFrom(uri)
+	if !ok || relative != "" {
+		return LegacyAppPathString{}, false
+	}
+	return native, true
+}
+
+// LegacyAppPathStringFromInferredPathURIExact renders exact native text using
+// the path convention encoded by the URI (Rust from_inferred_path_uri_exact).
+func LegacyAppPathStringFromInferredPathURIExact(uri *PathURI) (LegacyAppPathString, bool) {
+	if uri == nil {
+		return LegacyAppPathString{}, false
+	}
+	convention, ok := uri.InferConvention()
+	if !ok {
+		return LegacyAppPathString{}, false
+	}
+	return LegacyAppPathStringFromPathURIExact(uri, convention)
+}
+
+// WithFileReference mirrors Rust LegacyAppPathString::with_file_reference
+// (#69103): keep a successful image read visible even if there is no safe
+// link. A remote filename alone could open a different file on this computer.
+func WithFileReference(path *PathURI, owner string) (LegacyAppPathString, *EnvironmentPathURI) {
+	if path == nil {
+		return LegacyAppPathString{}, nil
+	}
+	remote := owner != "" && owner != EnvironmentLocalOwner
+	var link *EnvironmentPathURI
+	if owner != "" {
+		if uri, err := NewEnvironmentPathURI(owner, path); err == nil && uri.Path().CheckFileLinkTarget() == nil {
+			link = uri
+		}
+	}
+	label, ok := LegacyAppPathStringFromInferredPathURIExact(path)
+	if !ok {
+		label = NewLegacyAppPathString(path.String())
+	}
+	if remote && link == nil {
+		return NewLegacyAppPathString("[remote] " + label.Value), nil
+	}
+	return label, link
+}

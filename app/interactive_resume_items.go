@@ -707,7 +707,8 @@ func resumeProtocolFileChanges(value any) []protocol.FileChange {
 			continue
 		}
 		change := protocol.FileChange{
-			Path: remoteTUIAnyString(fields["path"]),
+			Path:    remoteTUIAnyString(fields["path"]),
+			PathURI: appEnvironmentPathURIFromMap(fields, "pathUri", "path_uri"),
 		}
 		switch kind := fields["kind"].(type) {
 		case string:
@@ -722,6 +723,7 @@ func resumeProtocolFileChanges(value any) []protocol.FileChange {
 			if change.MovePath == "" {
 				change.MovePath = remoteTUIAnyString(kind["move_path"])
 			}
+			change.MovePathURI = appEnvironmentPathURIFromMap(kind, "movePathUri", "move_path_uri")
 		}
 		change.Diff = remoteTUIAnyString(fields["diff"])
 		if change.Path == "" {

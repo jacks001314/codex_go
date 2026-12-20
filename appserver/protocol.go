@@ -1268,9 +1268,10 @@ func threadItemStructuralJSONField(key string) bool {
 }
 
 type fileChangeUpdate struct {
-	Path string             `json:"path"`
-	Kind fileChangeKindWire `json:"kind"`
-	Diff string             `json:"diff"`
+	Path    string                    `json:"path"`
+	PathURI *utils.EnvironmentPathURI `json:"pathUri"`
+	Kind    fileChangeKindWire        `json:"kind"`
+	Diff    string                    `json:"diff"`
 }
 
 type HookPromptWire struct {
@@ -1279,17 +1280,19 @@ type HookPromptWire struct {
 }
 
 type fileChangeKindWire struct {
-	Type     string  `json:"type"`
-	MovePath *string `json:"move_path,omitempty"`
+	Type        string                    `json:"type"`
+	MovePath    *string                   `json:"move_path,omitempty"`
+	MovePathURI *utils.EnvironmentPathURI `json:"-"`
 }
 
 func (k fileChangeKindWire) MarshalJSON() ([]byte, error) {
 	switch k.Type {
 	case "update":
 		return json.Marshal(struct {
-			Type     string  `json:"type"`
-			MovePath *string `json:"move_path"`
-		}{Type: "update", MovePath: k.MovePath})
+			Type        string                    `json:"type"`
+			MovePath    *string                   `json:"move_path"`
+			MovePathURI *utils.EnvironmentPathURI `json:"movePathUri"`
+		}{Type: "update", MovePath: k.MovePath, MovePathURI: k.MovePathURI})
 	case "delete":
 		return json.Marshal(struct {
 			Type string `json:"type"`
@@ -6248,10 +6251,23 @@ func threadItemFileChanges(item *ThreadItem) []fileChangeUpdate {
 		return []fileChangeUpdate{}
 	}
 	value := threadItemAnyFromData(item.Data, "changes", "fileChanges", "file_changes")
-	return threadItemFileChangesFromAny(value)
+	return threadItemFileChangesWithEnvironmentCWD(value, threadItemEnvironmentCWD(item))
+}
+
+// threadItemEnvironmentCWD decodes the registered working directory a file
+// change item recorded (Rust #69076/#69499 FileChangeItem.environment_cwd).
+func threadItemEnvironmentCWD(item *ThreadItem) *utils.RegisteredPath {
+	if item == nil || item.Data == nil {
+		return nil
+	}
+	return utils.RegisteredPathFromAny(firstDefinedMapValue(item.Data, "environmentCwd", "environment_cwd"))
 }
 
 func threadItemFileChangesFromAny(value any) []fileChangeUpdate {
+	return threadItemFileChangesWithEnvironmentCWD(value, nil)
+}
+
+func threadItemFileChangesWithEnvironmentCWD(value any, environmentCwd *utils.RegisteredPath) []fileChangeUpdate {
 	switch typed := value.(type) {
 	case nil:
 		return []fileChangeUpdate{}
@@ -6260,35 +6276,35 @@ func threadItemFileChangesFromAny(value any) []fileChangeUpdate {
 	case []FileUpdateChange:
 		changes := make([]fileChangeUpdate, 0, len(typed))
 		for index := range typed {
-			changes = append(changes, threadItemFileChangeFromProtocol(&typed[index]))
+			changes = append(changes, qualifyFileChangeUpdate(threadItemFileChangeFromProtocol(&typed[index]), environmentCwd))
 		}
 		return changes
 	case []*FileUpdateChange:
 		changes := make([]fileChangeUpdate, 0, len(typed))
 		for _, change := range typed {
-			changes = append(changes, threadItemFileChangeFromProtocol(change))
+			changes = append(changes, qualifyFileChangeUpdate(threadItemFileChangeFromProtocol(change), environmentCwd))
 		}
 		return changes
 	case []map[string]any:
 		changes := make([]fileChangeUpdate, 0, len(typed))
 		for _, change := range typed {
-			changes = append(changes, threadItemFileChangeFromMap(change))
+			changes = append(changes, threadItemFileChangeFromMapWithCWD(change, environmentCwd))
 		}
 		return changes
 	case []any:
 		changes := make([]fileChangeUpdate, 0, len(typed))
 		for _, change := range typed {
-			changes = append(changes, threadItemFileChangeFromAny(change))
+			changes = append(changes, threadItemFileChangeFromAnyWithCWD(change, environmentCwd))
 		}
 		return changes
 	case map[string]any:
 		changes := make([]fileChangeUpdate, 0, len(typed))
 		for path, rawChange := range typed {
-			change := threadItemFileChangeFromAny(rawChange)
+			change := threadItemFileChangeFromAnyWithCWD(rawChange, environmentCwd)
 			if strings.TrimSpace(change.Path) == "" {
 				change.Path = path
 			}
-			changes = append(changes, change)
+			changes = append(changes, qualifyFileChangeUpdate(change, environmentCwd))
 		}
 		return changes
 	default:
@@ -6298,24 +6314,28 @@ func threadItemFileChangesFromAny(value any) []fileChangeUpdate {
 		}
 		var decoded []map[string]any
 		if err := json.Unmarshal(data, &decoded); err == nil {
-			return threadItemFileChangesFromAny(decoded)
+			return threadItemFileChangesWithEnvironmentCWD(decoded, environmentCwd)
 		}
 		var decodedMap map[string]any
 		if err := json.Unmarshal(data, &decodedMap); err == nil {
-			return threadItemFileChangesFromAny(decodedMap)
+			return threadItemFileChangesWithEnvironmentCWD(decodedMap, environmentCwd)
 		}
 		return []fileChangeUpdate{}
 	}
 }
 
 func threadItemFileChangeFromAny(value any) fileChangeUpdate {
+	return threadItemFileChangeFromAnyWithCWD(value, nil)
+}
+
+func threadItemFileChangeFromAnyWithCWD(value any, environmentCwd *utils.RegisteredPath) fileChangeUpdate {
 	switch typed := value.(type) {
 	case map[string]any:
-		return threadItemFileChangeFromMap(typed)
+		return threadItemFileChangeFromMapWithCWD(typed, environmentCwd)
 	case FileUpdateChange:
-		return threadItemFileChangeFromProtocol(&typed)
+		return qualifyFileChangeUpdate(threadItemFileChangeFromProtocol(&typed), environmentCwd)
 	case *FileUpdateChange:
-		return threadItemFileChangeFromProtocol(typed)
+		return qualifyFileChangeUpdate(threadItemFileChangeFromProtocol(typed), environmentCwd)
 	default:
 		data, err := json.Marshal(typed)
 		if err != nil {
@@ -6325,8 +6345,24 @@ func threadItemFileChangeFromAny(value any) fileChangeUpdate {
 		if err := json.Unmarshal(data, &decoded); err != nil {
 			return fileChangeUpdate{Kind: fileChangeKindWire{Type: "update"}}
 		}
-		return threadItemFileChangeFromMap(decoded)
+		return threadItemFileChangeFromMapWithCWD(decoded, environmentCwd)
 	}
+}
+
+// qualifyFileChangeUpdate resolves `pathUri`/`movePathUri` against the
+// registered environment working directory when the recorded change predates
+// the URI fields (Rust #69076 convert_patch_changes).
+func qualifyFileChangeUpdate(change fileChangeUpdate, environmentCwd *utils.RegisteredPath) fileChangeUpdate {
+	if environmentCwd == nil || environmentCwd.Path == nil {
+		return change
+	}
+	if change.PathURI == nil && strings.TrimSpace(change.Path) != "" {
+		change.PathURI = environmentCwd.ResolveURI(change.Path)
+	}
+	if change.Kind.Type == "update" && change.Kind.MovePathURI == nil && change.Kind.MovePath != nil && strings.TrimSpace(*change.Kind.MovePath) != "" {
+		change.Kind.MovePathURI = environmentCwd.ResolveURI(*change.Kind.MovePath)
+	}
+	return change
 }
 
 func threadItemFileChangeFromProtocol(change *FileUpdateChange) fileChangeUpdate {
@@ -6334,24 +6370,65 @@ func threadItemFileChangeFromProtocol(change *FileUpdateChange) fileChangeUpdate
 		return fileChangeUpdate{Kind: fileChangeKindWire{Type: "update"}}
 	}
 	return fileChangeUpdate{
-		Path: change.Path,
+		Path:    change.Path,
+		PathURI: change.PathURI,
 		Kind: fileChangeKindWire{
-			Type:     threadItemPatchChangeKindType(change.Kind.Type),
-			MovePath: change.Kind.MovePath,
+			Type:        threadItemPatchChangeKindType(change.Kind.Type),
+			MovePath:    change.Kind.MovePath,
+			MovePathURI: change.Kind.MovePathURI,
 		},
 		Diff: change.Diff,
 	}
 }
 
 func threadItemFileChangeFromMap(change map[string]any) fileChangeUpdate {
+	return threadItemFileChangeFromMapWithCWD(change, nil)
+}
+
+func threadItemFileChangeFromMapWithCWD(change map[string]any, environmentCwd *utils.RegisteredPath) fileChangeUpdate {
 	if change == nil {
 		return fileChangeUpdate{Kind: fileChangeKindWire{Type: "update"}}
 	}
-	return fileChangeUpdate{
-		Path: threadItemStringFromAnyMap(change, "path", "filePath", "file_path", "file"),
-		Kind: threadItemPatchChangeKindFromChange(change),
-		Diff: threadItemStringFromAnyMap(change, "diff", "unifiedDiff", "unified_diff", "content"),
+	return qualifyFileChangeUpdate(fileChangeUpdate{
+		Path:    threadItemStringFromAnyMap(change, "path", "filePath", "file_path", "file"),
+		PathURI: threadItemEnvironmentPathURIFromAny(firstDefinedMapValue(change, "pathUri", "path_uri")),
+		Kind:    threadItemPatchChangeKindFromChange(change),
+		Diff:    threadItemStringFromAnyMap(change, "diff", "unifiedDiff", "unified_diff", "content"),
+	}, environmentCwd)
+}
+
+// threadItemEnvironmentPathURIFromAny decodes an environment-qualified file
+// link (`env://<owner>/<path>`, Rust #69076). Absent or unparsable values leave
+// the change unrooteded, exactly as an older server would.
+func threadItemEnvironmentPathURIFromAny(value any) *utils.EnvironmentPathURI {
+	switch typed := value.(type) {
+	case nil:
+		return nil
+	case *utils.EnvironmentPathURI:
+		if typed == nil || typed.Path() == nil {
+			return nil
+		}
+		return typed
+	case utils.EnvironmentPathURI:
+		if typed.Path() == nil {
+			return nil
+		}
+		copied := typed
+		return &copied
+	case string:
+		return utils.EnvironmentPathURIFromWire(typed)
+	default:
+		return nil
 	}
+}
+
+func firstDefinedMapValue(values map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if value, ok := values[key]; ok && value != nil {
+			return value
+		}
+	}
+	return nil
 }
 
 func threadItemPatchChangeKindFromChange(change map[string]any) fileChangeKindWire {
@@ -6363,8 +6440,9 @@ func threadItemPatchChangeKindFromChange(change map[string]any) fileChangeKindWi
 	}
 	if changeType := threadItemStringFromAnyMap(change, "type"); changeType != "" {
 		return fileChangeKindWire{
-			Type:     threadItemPatchChangeKindType(changeType),
-			MovePath: threadItemStringPtrFromAnyMap(change, "move_path", "movePath"),
+			Type:        threadItemPatchChangeKindType(changeType),
+			MovePath:    threadItemStringPtrFromAnyMap(change, "move_path", "movePath"),
+			MovePathURI: threadItemEnvironmentPathURIFromAny(firstDefinedMapValue(change, "movePathUri", "move_path_uri")),
 		}
 	}
 	if _, ok := change["Add"]; ok {
@@ -6380,8 +6458,9 @@ func threadItemPatchChangeKindFromChange(change map[string]any) fileChangeKindWi
 		return fileChangeKindWire{Type: "delete"}
 	}
 	return fileChangeKindWire{
-		Type:     "update",
-		MovePath: threadItemStringPtrFromAnyMap(change, "move_path", "movePath"),
+		Type:        "update",
+		MovePath:    threadItemStringPtrFromAnyMap(change, "move_path", "movePath"),
+		MovePathURI: threadItemEnvironmentPathURIFromAny(firstDefinedMapValue(change, "movePathUri", "move_path_uri")),
 	}
 }
 
@@ -6389,16 +6468,18 @@ func threadItemPatchChangeKindFromAny(value any) fileChangeKindWire {
 	switch typed := value.(type) {
 	case PatchChangeKind:
 		return fileChangeKindWire{
-			Type:     threadItemPatchChangeKindType(typed.Type),
-			MovePath: typed.MovePath,
+			Type:        threadItemPatchChangeKindType(typed.Type),
+			MovePath:    typed.MovePath,
+			MovePathURI: typed.MovePathURI,
 		}
 	case *PatchChangeKind:
 		if typed == nil {
 			return fileChangeKindWire{Type: "update"}
 		}
 		return fileChangeKindWire{
-			Type:     threadItemPatchChangeKindType(typed.Type),
-			MovePath: typed.MovePath,
+			Type:        threadItemPatchChangeKindType(typed.Type),
+			MovePath:    typed.MovePath,
+			MovePathURI: typed.MovePathURI,
 		}
 	case map[string]any:
 		if _, ok := typed["Add"]; ok {
@@ -6414,8 +6495,9 @@ func threadItemPatchChangeKindFromAny(value any) fileChangeKindWire {
 			return fileChangeKindWire{Type: "delete"}
 		}
 		return fileChangeKindWire{
-			Type:     threadItemPatchChangeKindType(threadItemStringFromAnyMap(typed, "type")),
-			MovePath: threadItemStringPtrFromAnyMap(typed, "move_path", "movePath"),
+			Type:        threadItemPatchChangeKindType(threadItemStringFromAnyMap(typed, "type")),
+			MovePath:    threadItemStringPtrFromAnyMap(typed, "move_path", "movePath"),
+			MovePathURI: threadItemEnvironmentPathURIFromAny(firstDefinedMapValue(typed, "movePathUri", "move_path_uri")),
 		}
 	case string:
 		return fileChangeKindWire{Type: threadItemPatchChangeKindType(typed)}

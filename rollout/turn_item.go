@@ -623,6 +623,8 @@ func populateCoreFileChange(core map[string]any, item *session.Item, values map[
 		}
 	}
 	core["changes"] = coreChanges
+	// The patch's selected environment and cwd (Rust #69076 FileChangeItem).
+	copyOptional(core, "environment_cwd", firstAny(values, "environmentCwd", "environment_cwd"))
 	status := fileChangeStatus(item, values)
 	if status != "in_progress" {
 		core["status"] = status
@@ -633,6 +635,7 @@ func populateCoreFileChange(core map[string]any, item *session.Item, values map[
 }
 
 func populatePublicFileChange(out, core map[string]any) {
+	environmentCwd := utils.RegisteredPathFromAny(firstAny(core, "environment_cwd", "environmentCwd"))
 	changes := mapFromAny(firstAny(core, "changes"))
 	paths := make([]string, 0, len(changes))
 	for path := range changes {
@@ -644,11 +647,25 @@ func populatePublicFileChange(out, core map[string]any) {
 		change := mapFromAny(changes[path])
 		kind := patchKind(firstAny(change, "type"))
 		diff := anyString(change, "content", "unified_diff")
-		entry := map[string]any{"path": path, "kind": map[string]any{"type": kind}, "diff": diff}
+		kindEntry := map[string]any{"type": kind}
+		entry := map[string]any{"path": path, "kind": kindEntry, "diff": diff}
+		// Rust #69076 convert_patch_changes: resolve each path against the
+		// registered working directory so a client knows which computer and
+		// directory the change belongs to.
+		if environmentCwd != nil {
+			if uri := environmentCwd.ResolveURI(path); uri != nil {
+				entry["pathUri"] = uri
+			}
+		}
 		if kind == "update" {
-			copyOptional(entry["kind"].(map[string]any), "move_path", firstAny(change, "move_path"))
+			copyOptional(kindEntry, "move_path", firstAny(change, "move_path"))
 			if move := anyString(change, "move_path"); move != "" {
 				entry["diff"] = diff + "\n\nMoved to: " + move
+				if environmentCwd != nil {
+					if uri := environmentCwd.ResolveURI(move); uri != nil {
+						kindEntry["movePathUri"] = uri
+					}
+				}
 			}
 		}
 		public = append(public, entry)

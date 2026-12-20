@@ -91,6 +91,9 @@ type ApplyPatchApprovalRequest struct {
 	// permission_request_payload).
 	Patch      string
 	Invocation *Invocation
+	// EnvironmentCwd is the registered working directory the patch runs
+	// against (Rust #69076/#69499 ApplyPatchApprovalRequestEvent.environment_cwd).
+	EnvironmentCwd *utils.RegisteredPath
 }
 
 type ApplyPatchApprovalFunc func(context.Context, *ApplyPatchApprovalRequest) (ApplyPatchApprovalDecision, error)
@@ -156,10 +159,14 @@ func (e *ApplyPatchExecutor) Spec() Spec {
 // direct Guardian review share (Rust prepare_patch_request, #58899). Preparing
 // resolves the environment and verifies every hunk without writing.
 type preparedApplyPatch struct {
-	action            *applypatch.Action
-	request           *ApplyPatchApprovalRequest
-	changes           []map[string]any
-	cwd               string
+	action  *applypatch.Action
+	request *ApplyPatchApprovalRequest
+	changes []map[string]any
+	cwd     string
+	// environmentCwd is the registered working directory the patch runs
+	// against (Rust #69076/#69499 FileChangeItem.environment_cwd): the selected
+	// environment id plus its cwd as a path URI.
+	environmentCwd    *utils.RegisteredPath
 	applyOptions      *applypatch.ApplyOptions
 	permissionProfile *sandbox.PermissionProfile
 	sandboxPolicy     *sandbox.SandboxPolicy
@@ -265,14 +272,17 @@ func (e *ApplyPatchExecutor) prepareApplyPatch(ctx context.Context, invocation *
 	if err := action.Verify(applyOptions); err != nil {
 		return nil, nil, RespondToModel("apply_patch verification failed: " + applypatch.FormatError(err))
 	}
-	changes := applyPatchFileChanges(action, cwd)
+	environmentID := firstNonEmptyString(strings.TrimSpace(resolvedEnvironmentID), execserver.LocalEnvironmentID)
+	environmentCwd := RegisteredPathForEnvironmentCWD(environmentID, cwd)
+	changes := QualifyApplyPatchChangeMaps(applyPatchFileChanges(action, cwd), action, environmentCwd)
 	approvalRequest := &ApplyPatchApprovalRequest{
-		Action:        action,
-		Changes:       changes,
-		CWD:           cwd,
-		EnvironmentID: firstNonEmptyString(resolvedEnvironmentID, execserver.LocalEnvironmentID),
-		Patch:         patch,
-		Invocation:    invocation,
+		Action:         action,
+		Changes:        changes,
+		CWD:            cwd,
+		EnvironmentID:  environmentID,
+		Patch:          patch,
+		Invocation:     invocation,
+		EnvironmentCwd: environmentCwd,
 	}
 	deniedPath := applyPatchDeniedPath(action, cwd, permissionProfile, sandboxPolicy)
 	_, localFileSystem := fileSystem.(localEnvironmentFileSystem)
@@ -287,7 +297,7 @@ func (e *ApplyPatchExecutor) prepareApplyPatch(ctx context.Context, invocation *
 				Success:    false,
 				Body:       body,
 				Error:      body,
-				Data:       applyPatchApprovalData("failed", applyPatchFileChanges(action, cwd)),
+				Data:       applyPatchApprovalData("failed", changes, environmentCwd),
 				LogPreview: shellLogPreview(body),
 			}, nil
 		}
@@ -297,6 +307,7 @@ func (e *ApplyPatchExecutor) prepareApplyPatch(ctx context.Context, invocation *
 		request:           approvalRequest,
 		changes:           changes,
 		cwd:               cwd,
+		environmentCwd:    environmentCwd,
 		applyOptions:      applyOptions,
 		permissionProfile: permissionProfile,
 		sandboxPolicy:     sandboxPolicy,
@@ -319,7 +330,7 @@ func (e *ApplyPatchExecutor) Execute(ctx context.Context, invocation *Invocation
 			Success:    false,
 			Body:       body,
 			Error:      body,
-			Data:       applyPatchApprovalData("failed", changes),
+			Data:       applyPatchApprovalData("failed", changes, prepared.environmentCwd),
 			LogPreview: shellLogPreview(body),
 		}
 	}
@@ -375,7 +386,7 @@ func (e *ApplyPatchExecutor) Execute(ctx context.Context, invocation *Invocation
 			Success:    false,
 			Body:       body,
 			Error:      body,
-			Data:       applyPatchApprovalData("failed", changes),
+			Data:       applyPatchApprovalData("failed", changes, prepared.environmentCwd),
 			LogPreview: shellLogPreview(body),
 		}, nil
 	}
@@ -383,7 +394,7 @@ func (e *ApplyPatchExecutor) Execute(ctx context.Context, invocation *Invocation
 	return &Output{
 		Success:    true,
 		Body:       body,
-		Data:       applyPatchResultData(result, action, prepared.cwd),
+		Data:       applyPatchResultData(result, prepared.changes, prepared.environmentCwd),
 		LogPreview: shellLogPreview(body),
 	}, nil
 }
@@ -408,6 +419,10 @@ func (e *ApplyPatchExecutor) requestPatchApproval(ctx context.Context, request *
 	if e == nil || e.approval == nil {
 		return nil, true
 	}
+	var environmentCwd *utils.RegisteredPath
+	if request != nil {
+		environmentCwd = request.EnvironmentCwd
+	}
 	decision, err := e.approval(ctx, request)
 	if err != nil {
 		body := "Patch approval request failed: " + err.Error()
@@ -415,7 +430,7 @@ func (e *ApplyPatchExecutor) requestPatchApproval(ctx context.Context, request *
 			Success:    false,
 			Body:       body,
 			Error:      body,
-			Data:       applyPatchApprovalData("failed", changes),
+			Data:       applyPatchApprovalData("failed", changes, environmentCwd),
 			LogPreview: shellLogPreview(body),
 		}, false
 	}
@@ -430,7 +445,7 @@ func (e *ApplyPatchExecutor) requestPatchApproval(ctx context.Context, request *
 		Success:    false,
 		Body:       body,
 		Error:      body,
-		Data:       applyPatchApprovalData("declined", changes),
+		Data:       applyPatchApprovalData("declined", changes, environmentCwd),
 		LogPreview: shellLogPreview(body),
 	}, false
 }
@@ -804,8 +819,11 @@ func ApplyPatchHookToolName() *HookToolName {
 	return &HookToolName{Name: DefaultApplyPatchToolName, MatcherAliases: []string{"Write", "Edit"}}
 }
 
-func applyPatchResultData(result *applypatch.ApplyResult, action *applypatch.Action, cwd string) map[string]any {
+func applyPatchResultData(result *applypatch.ApplyResult, changes []map[string]any, environmentCwd *utils.RegisteredPath) map[string]any {
 	data := map[string]any{"hook_response": "", "fileChange": true, "status": "completed"}
+	if environmentCwd != nil {
+		data["environmentCwd"] = environmentCwd
+	}
 	if result == nil {
 		return data
 	}
@@ -818,7 +836,7 @@ func applyPatchResultData(result *applypatch.ApplyResult, action *applypatch.Act
 	}
 	summary := result.Summary()
 	data["updated"] = updated
-	data["changes"] = applyPatchFileChanges(action, cwd)
+	data["changes"] = changes
 	data["appliedChanges"] = applyPatchAppliedChanges(result)
 	data["hook_response"] = summary
 	data["stdout"] = summary
@@ -826,14 +844,18 @@ func applyPatchResultData(result *applypatch.ApplyResult, action *applypatch.Act
 	return data
 }
 
-func applyPatchApprovalData(status string, changes []map[string]any) map[string]any {
-	return map[string]any{
+func applyPatchApprovalData(status string, changes []map[string]any, environmentCwd *utils.RegisteredPath) map[string]any {
+	data := map[string]any{
 		"hook_response": "",
 		"fileChange":    true,
 		"status":        status,
 		"changes":       changes,
 		"stdout":        "",
 	}
+	if environmentCwd != nil {
+		data["environmentCwd"] = environmentCwd
+	}
+	return data
 }
 
 func applyPatchAppliedChanges(result *applypatch.ApplyResult) []map[string]any {
@@ -931,6 +953,67 @@ func applyPatchChangeDiff(change *applypatch.Change) string {
 		}
 		return diff
 	}
+}
+
+// RegisteredPathForEnvironmentCWD builds the registered working directory a
+// patch executes against (Rust #69076/#69499 RegisteredPath::new with the
+// selected environment id and action.cwd). It returns nil when the directory
+// has no path URI spelling, leaving file links unset.
+func RegisteredPathForEnvironmentCWD(environmentID string, cwd string) *utils.RegisteredPath {
+	environmentID = strings.TrimSpace(environmentID)
+	if environmentID == "" {
+		environmentID = execserver.LocalEnvironmentID
+	}
+	uri, ok := utils.InferredPathURI(strings.TrimSpace(cwd))
+	if !ok || uri == nil {
+		return nil
+	}
+	registered := utils.NewRegisteredPath(environmentID, uri)
+	return &registered
+}
+
+// QualifyApplyPatchChangeMaps mirrors Rust convert_patch_changes' path URI
+// qualification (Rust #69076): resolve each patch hunk's raw path against the
+// registered environment working directory so a client knows which computer
+// and directory the change belongs to. Paths that cannot be resolved, or that
+// spell a directory (trailing separator, `.` or `..`), keep their filename and
+// diff without a link.
+func QualifyApplyPatchChangeMaps(changes []map[string]any, action *applypatch.Action, environmentCwd *utils.RegisteredPath) []map[string]any {
+	if environmentCwd == nil || environmentCwd.Path == nil || action == nil {
+		return changes
+	}
+	for index, change := range changes {
+		if change == nil || index >= len(action.Hunks) {
+			continue
+		}
+		hunk := &action.Hunks[index]
+		if _, exists := change["pathUri"]; !exists && strings.TrimSpace(hunk.Path) != "" {
+			if uri := environmentCwd.ResolveURI(hunk.Path); uri != nil {
+				change["pathUri"] = uri
+			}
+		}
+		kind, ok := change["kind"].(map[string]any)
+		if !ok || kind == nil || strings.TrimSpace(hunk.MovePath) == "" {
+			continue
+		}
+		if _, exists := kind["movePathUri"]; exists {
+			continue
+		}
+		if uri := environmentCwd.ResolveURI(hunk.MovePath); uri != nil {
+			kind["movePathUri"] = uri
+		}
+	}
+	return changes
+}
+
+// QualifyApplyPatchPartialChangeMaps is QualifyApplyPatchChangeMaps for a
+// streamed, still-incomplete patch whose hunks were parsed without a verified
+// action.
+func QualifyApplyPatchPartialChangeMaps(changes []map[string]any, hunks []applypatch.Change, environmentCwd *utils.RegisteredPath) []map[string]any {
+	if environmentCwd == nil || environmentCwd.Path == nil {
+		return changes
+	}
+	return QualifyApplyPatchChangeMaps(changes, &applypatch.Action{Hunks: hunks}, environmentCwd)
 }
 
 func applyPatchErrorMessage(err error) string {

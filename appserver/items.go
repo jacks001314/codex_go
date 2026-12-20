@@ -1,6 +1,10 @@
 package appserver
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"codex_go/utils"
+)
 
 type CommandExecutionStatus string
 
@@ -32,12 +36,18 @@ const (
 type PatchChangeKind struct {
 	Type     string  `json:"type"`
 	MovePath *string `json:"move_path,omitempty"`
+	// MovePathURI is the environment-qualified rename destination (Rust #69076).
+	// Older servers omit it and it stays nil when the path cannot be resolved.
+	MovePathURI *utils.EnvironmentPathURI `json:"movePathUri,omitempty"`
 }
 
 type FileUpdateChange struct {
-	Path string          `json:"path"`
-	Kind PatchChangeKind `json:"kind"`
-	Diff string          `json:"diff"`
+	Path string `json:"path"`
+	// PathURI is the environment-qualified file link (Rust #69076). Older
+	// servers omit it and it stays nil when the path cannot be resolved.
+	PathURI *utils.EnvironmentPathURI `json:"pathUri,omitempty"`
+	Kind    PatchChangeKind           `json:"kind"`
+	Diff    string                    `json:"diff"`
 }
 
 type CommandAction struct {

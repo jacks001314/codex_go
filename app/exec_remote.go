@@ -18,6 +18,7 @@ import (
 	"codex_go/protocol"
 	"codex_go/sandbox"
 	"codex_go/turn"
+	"codex_go/utils"
 
 	"github.com/google/uuid"
 )
@@ -1054,14 +1055,18 @@ func remoteExecFileChanges(payload map[string]any) []protocol.FileChange {
 			continue
 		}
 		kind := ""
+		movePathURI := (*utils.EnvironmentPathURI)(nil)
 		if kindPayload, ok := change["kind"].(map[string]any); ok {
 			kind = remotePayloadString(kindPayload, "type")
+			movePathURI = appEnvironmentPathURIFromMap(kindPayload, "movePathUri", "move_path_uri")
 		}
 		changes = append(changes, protocol.FileChange{
-			Path:     remotePayloadString(change, "path"),
-			Kind:     kind,
-			Diff:     remotePayloadString(change, "diff"),
-			MovePath: remotePayloadString(change, "move_path"),
+			Path:        remotePayloadString(change, "path"),
+			PathURI:     appEnvironmentPathURIFromMap(change, "pathUri", "path_uri"),
+			Kind:        kind,
+			Diff:        remotePayloadString(change, "diff"),
+			MovePath:    remotePayloadString(change, "move_path"),
+			MovePathURI: movePathURI,
 		})
 	}
 	return changes

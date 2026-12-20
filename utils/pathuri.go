@@ -100,9 +100,19 @@ func Parse(raw string) (*PathURI, error) {
 	if strings.Contains(strings.ToLower(parsed.EscapedPath()), "%00") && opaqueFallbackBytes(parsed) == nil {
 		return nil, &ParseError{Reason: "invalid file URI path", Path: raw}
 	}
+	// Rust #68671: native parents can disappear on readback, so a file URL
+	// carrying a `.` or `..` path segment is not a stable path reference.
+	for _, part := range strings.Split(parsed.EscapedPath(), "/") {
+		if part == "." || part == ".." {
+			return nil, &ParseError{Reason: "invalid file URI path", Path: raw}
+		}
+	}
 	if parsed.Path == "" {
 		parsed.Path = "/"
 	}
+	// Rust's url crate serializes a file URI with an empty authority as
+	// `file:///…`; Go marks such a URL OmitHost and would print `file:/…`.
+	parsed.OmitHost = false
 	return &PathURI{url: parsed}, nil
 }
 

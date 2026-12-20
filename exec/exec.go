@@ -4966,6 +4966,7 @@ func eventsFromToolCallExecution(execution *turn.ToolExecutionResult) []protocol
 			fileChangesFromToolOutput(execution.Output),
 			"in_progress",
 		)
+		item.EnvironmentCwd = execEnvironmentCWD(execution.Output)
 		autoApproved := true
 		item.AutoApproved = &autoApproved
 		return []protocol.ThreadEvent{protocol.ItemStarted(item)}
@@ -5014,13 +5015,15 @@ func eventFromToolOutputExecution(execution *turn.ToolExecutionResult) (protocol
 	if isFileChangeExecution(execution) {
 		changes := fileChangesFromToolOutput(execution.Output)
 		status := fileChangeStatusFromToolOutput(execution.Output)
-		return protocol.ItemCompleted(protocol.FileChangeItemWithOutput(
+		item := protocol.FileChangeItemWithOutput(
 			"file-change-"+safeSessionItemID(execution.Invocation.CallID),
 			changes,
 			status,
 			execStringFromAny(execution.Output.Data["stdout"]),
 			firstNonEmpty(execStringFromAny(execution.Output.Data["stderr"]), execution.Output.Error),
-		)), true
+		)
+		item.EnvironmentCwd = execEnvironmentCWD(execution.Output)
+		return protocol.ItemCompleted(item), true
 	}
 	if isApplyPatchExecution(execution) {
 		return protocol.ThreadEvent{}, false
@@ -5989,13 +5992,54 @@ func fileChangeFromMap(item map[string]any) (protocol.FileChange, bool) {
 		return protocol.FileChange{}, false
 	}
 	movePath := ""
+	var pathURI *utils.EnvironmentPathURI
+	var movePathURI *utils.EnvironmentPathURI
 	if kindData, ok := item["kind"].(map[string]any); ok {
 		movePath = execStringFromAny(kindData["move_path"])
 		if movePath == "" {
 			movePath = execStringFromAny(kindData["movePath"])
 		}
+		movePathURI = execEnvironmentPathURIFromAny(firstDefinedExecValue(kindData, "movePathUri", "move_path_uri"))
 	}
-	return protocol.FileChange{Path: path, Kind: kind, Diff: execStringFromAny(item["diff"]), MovePath: movePath}, true
+	pathURI = execEnvironmentPathURIFromAny(firstDefinedExecValue(item, "pathUri", "path_uri"))
+	return protocol.FileChange{
+		Path:        path,
+		PathURI:     pathURI,
+		Kind:        kind,
+		MovePathURI: movePathURI,
+		Diff:        execStringFromAny(item["diff"]),
+		MovePath:    movePath,
+	}, true
+}
+
+func execEnvironmentCWD(output *tool.Output) *utils.RegisteredPath {
+	if output == nil || output.Data == nil {
+		return nil
+	}
+	return utils.RegisteredPathFromAny(firstDefinedExecValue(output.Data, "environmentCwd", "environment_cwd"))
+}
+
+func firstDefinedExecValue(values map[string]any, keys ...string) any {
+	for _, key := range keys {
+		if value, ok := values[key]; ok && value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+func execEnvironmentPathURIFromAny(value any) *utils.EnvironmentPathURI {
+	switch typed := value.(type) {
+	case string:
+		return utils.EnvironmentPathURIFromWire(typed)
+	case *utils.EnvironmentPathURI:
+		if typed == nil || typed.Path() == nil {
+			return nil
+		}
+		return typed
+	default:
+		return nil
+	}
 }
 
 func fileChangeKindFromAny(value any) string {

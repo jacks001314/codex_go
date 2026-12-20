@@ -49,6 +49,7 @@ import (
 	idecontext "codex_go/tui/ide_context"
 	codextea "codex_go/tui/tea"
 	"codex_go/turn"
+	"codex_go/utils"
 )
 
 var daemonRestartForTUI = func() error {
@@ -4088,6 +4089,23 @@ func remoteTUIThreadItemDataString(item appserver.ThreadItem, keys ...string) st
 		}
 	}
 	return ""
+}
+
+// appEnvironmentPathURIFromMap decodes an environment-qualified file link
+// (`env://<owner>/<path>`, Rust #69076) from a wire map. Absent or unparsable
+// values leave the link unset.
+func appEnvironmentPathURIFromMap(values map[string]any, keys ...string) *utils.EnvironmentPathURI {
+	if values == nil {
+		return nil
+	}
+	for _, key := range keys {
+		if value, ok := values[key].(string); ok && strings.TrimSpace(value) != "" {
+			if parsed := utils.EnvironmentPathURIFromWire(value); parsed != nil {
+				return parsed
+			}
+		}
+	}
+	return nil
 }
 
 func remoteTUIAnyString(value any) string {

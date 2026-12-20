@@ -7,6 +7,7 @@ import (
 	"codex_go/appserver"
 	"codex_go/tui/chatwidget"
 	"codex_go/tui/markdown"
+	"codex_go/utils"
 )
 
 // Rust parity: codex-rs/tui/src/app/sidebar_files.rs `item_entries`,
@@ -115,9 +116,11 @@ func sidebarUserMessageIsDelegation(item appserver.ThreadItem) bool {
 }
 
 type sidebarFileChange struct {
-	Path     string
-	Kind     string
-	MovePath string
+	Path        string
+	Kind        string
+	MovePath    string
+	PathURI     *utils.EnvironmentPathURI
+	MovePathURI *utils.EnvironmentPathURI
 }
 
 // sidebarFileChanges decodes an item's file-change list, which the app-server
@@ -157,7 +160,8 @@ func sidebarFileChangeFromAny(value any) sidebarFileChange {
 		return sidebarFileChange{}
 	}
 	change := sidebarFileChange{
-		Path: strings.TrimSpace(sidebarStringFromAny(entry["path"])),
+		Path:    strings.TrimSpace(sidebarStringFromAny(entry["path"])),
+		PathURI: appEnvironmentPathURIFromMap(entry, "pathUri", "path_uri"),
 	}
 	switch kind := entry["kind"].(type) {
 	case string:
@@ -168,6 +172,7 @@ func sidebarFileChangeFromAny(value any) sidebarFileChange {
 		if change.MovePath == "" {
 			change.MovePath = strings.TrimSpace(sidebarStringFromAny(kind["movePath"]))
 		}
+		change.MovePathURI = appEnvironmentPathURIFromMap(kind, "movePathUri", "move_path_uri")
 	}
 	return change
 }

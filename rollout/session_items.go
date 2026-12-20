@@ -2771,6 +2771,7 @@ func markRolloutDynamicItem(out *session.Item, raw map[string]any) {
 func markRolloutFileChangeItem(out *session.Item, raw map[string]any) {
 	out.Data["fileChange"] = true
 	copyFirstRolloutValue(out.Data, raw, "status", "status")
+	copyFirstRolloutValue(out.Data, raw, "environmentCwd", "environment_cwd", "environmentCwd")
 	if changes := rolloutChangesFromAny(firstPresentAny(raw, out.Data, "changes", "fileChanges", "file_changes")); len(changes) > 0 {
 		out.Data["changes"] = changes
 	}

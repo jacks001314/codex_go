@@ -1575,10 +1575,15 @@ func (r *RuntimeRouter) notifyApplyPatchInputDelta(threadID string, turnID strin
 	input := state.patchInputs[itemID]
 	action, err := applypatch.Parse(state.patchInputs[itemID])
 	changes := []map[string]any{}
+	environmentID := ""
+	if err == nil && action != nil {
+		environmentID = action.EnvironmentID
+	}
+	environmentCwd := r.patchEnvironmentCWD(threadID, environmentID, "")
 	if err == nil && action != nil && !action.IsEmpty() {
-		changes = applyPatchActionFileChangeMaps(action)
+		changes = applyPatchActionFileChangeMapsForCWD(action, "", environmentCwd)
 	} else {
-		changes = partialApplyPatchFileChangeMaps(input)
+		changes = partialApplyPatchFileChangeMapsForCWD(input, environmentCwd)
 	}
 	if len(changes) == 0 || !state.rememberPatchFingerprint(itemID, changes) {
 		return true
@@ -1639,9 +1644,15 @@ func applyPatchActionFileChangeMaps(action *applypatch.Action) []map[string]any 
 	return changes
 }
 
-func applyPatchActionFileChangeMapsForCWD(action *applypatch.Action, cwd string) []map[string]any {
+func applyPatchActionFileChangeMapsForCWD(action *applypatch.Action, cwd string, environmentCwd *utils.RegisteredPath) []map[string]any {
 	changes := applyPatchActionFileChangeMaps(action)
 	if len(changes) == 0 {
+		return changes
+	}
+	if environmentCwd != nil {
+		changes = tool.QualifyApplyPatchChangeMaps(changes, action, environmentCwd)
+	}
+	if strings.TrimSpace(cwd) == "" {
 		return changes
 	}
 	for _, change := range changes {
@@ -1677,11 +1688,20 @@ func appserverWorkspacePath(cwd string, path string) string {
 }
 
 func partialApplyPatchFileChangeMaps(input string) []map[string]any {
+	return partialApplyPatchFileChangeMapsForCWD(input, nil)
+}
+
+func partialApplyPatchFileChangeMapsForCWD(input string, environmentCwd *utils.RegisteredPath) []map[string]any {
 	hunks := partialApplyPatchChanges(input)
 	if len(hunks) == 0 {
 		return []map[string]any{}
 	}
-	return applyPatchActionFileChangeMaps(&applypatch.Action{Hunks: hunks})
+	action := &applypatch.Action{Hunks: hunks}
+	changes := applyPatchActionFileChangeMaps(action)
+	if environmentCwd != nil {
+		changes = tool.QualifyApplyPatchPartialChangeMaps(changes, hunks, environmentCwd)
+	}
+	return changes
 }
 
 func partialApplyPatchChanges(input string) []applypatch.Change {
@@ -3519,7 +3539,7 @@ func (r *RuntimeRouter) runtimeToolStartedNotifierForConnection(threadID string,
 			})
 			return
 		}
-		if item, ok := fileChangeStartedThreadItem(invocation, turnID, cwd, startedAt); ok {
+		if item, ok := r.fileChangeStartedThreadItem(threadID, invocation, turnID, cwd, startedAt); ok {
 			r.notify(NotificationItemStarted, &ItemStartedNotification{
 				Item:        threadItemPayload(item),
 				ThreadID:    threadID,
@@ -4529,13 +4549,22 @@ func optionalDisplayActionString(value string) any {
 	return value
 }
 
-func fileChangeStartedThreadItem(invocation *tool.Invocation, turnID string, cwd string, startedAt time.Time) (ThreadItem, bool) {
+func (r *RuntimeRouter) fileChangeStartedThreadItem(threadID string, invocation *tool.Invocation, turnID string, cwd string, startedAt time.Time) (ThreadItem, bool) {
 	if invocation == nil || invocation.ToolName.Key() != tool.DefaultApplyPatchToolName || invocation.Payload.Kind != tool.PayloadCustom {
 		return ThreadItem{}, false
 	}
 	action, err := applypatch.Parse(invocation.Payload.Input)
 	if err != nil || action == nil || action.IsEmpty() {
 		return ThreadItem{}, false
+	}
+	environmentCwd := r.patchEnvironmentCWD(threadID, action.EnvironmentID, cwd)
+	data := map[string]any{
+		"fileChange": true,
+		"status":     string(PatchApplyInProgress),
+		"changes":    applyPatchActionFileChangeMapsForCWD(action, cwd, environmentCwd),
+	}
+	if environmentCwd != nil {
+		data["environmentCwd"] = environmentCwd
 	}
 	callID := firstNonEmpty(invocation.CallID, "patch-"+safeIdentifier(turnID))
 	return ThreadItem{
@@ -4544,12 +4573,37 @@ func fileChangeStartedThreadItem(invocation *tool.Invocation, turnID string, cwd
 		Name:      tool.DefaultApplyPatchToolName,
 		TurnID:    turnID,
 		CreatedAt: startedAt.UTC().UnixMilli(),
-		Data: map[string]any{
-			"fileChange": true,
-			"status":     string(PatchApplyInProgress),
-			"changes":    applyPatchActionFileChangeMapsForCWD(action, cwd),
-		},
+		Data:      data,
 	}, true
+}
+
+// patchEnvironmentCWD resolves the environment id and working directory a
+// patch targets for streamed previews and started items (Rust #69076/#69499
+// RegisteredPath from the selected turn environment). An unselected id falls
+// back to the turn's only environment, then to the turn cwd.
+func (r *RuntimeRouter) patchEnvironmentCWD(threadID string, requestedID string, fallbackCWD string) *utils.RegisteredPath {
+	requestedID = strings.TrimSpace(requestedID)
+	params := r.activeTurnParams(threadID)
+	environments := r.unifiedExecEnvironmentsForTurn(params)
+	cwd := func(environment tool.UnifiedExecEnvironment) string {
+		return strings.TrimSpace(firstNonEmpty(environment.CWD, turnCWD(params), fallbackCWD, r.services.DefaultCWD))
+	}
+	if requestedID != "" {
+		for _, environment := range environments {
+			if strings.TrimSpace(environment.ID) == requestedID {
+				return tool.RegisteredPathForEnvironmentCWD(requestedID, cwd(environment))
+			}
+		}
+	}
+	if len(environments) == 1 {
+		id := strings.TrimSpace(environments[0].ID)
+		if id == "" {
+			id = localEnvironmentID
+		}
+		return tool.RegisteredPathForEnvironmentCWD(id, cwd(environments[0]))
+	}
+	defaultCWD := strings.TrimSpace(firstNonEmpty(turnCWD(params), fallbackCWD, r.services.DefaultCWD))
+	return tool.RegisteredPathForEnvironmentCWD(localEnvironmentID, defaultCWD)
 }
 
 func turnPlanUpdatedNotification(threadID string, turnID string, execution *turn.ToolExecutionResult) (*TurnPlanUpdatedNotification, bool) {
@@ -17056,6 +17110,9 @@ func markFileChangeToolData(data map[string]any, output *tool.Output, inProgress
 	if output != nil && output.Data != nil {
 		if changes, ok := output.Data["changes"]; ok {
 			data["changes"] = changes
+		}
+		if environmentCwd, ok := output.Data["environmentCwd"]; ok && environmentCwd != nil {
+			data["environmentCwd"] = environmentCwd
 		}
 	}
 	if inProgress {

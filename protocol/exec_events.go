@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"codex_go/utils"
 )
 
 type ThreadEvent struct {
@@ -177,6 +179,10 @@ type ThreadItem struct {
 	// Path carries the local artifact of an imageView item (Rust
 	// ThreadItem::ImageView { id, path }).
 	Path string `json:"path,omitempty"`
+	// EnvironmentCwd is the registered working directory a file change ran
+	// against (Rust #69076/#69499 FileChangeItem.environment_cwd). It stays
+	// in-process: the exec JSON item shape does not carry it.
+	EnvironmentCwd *utils.RegisteredPath `json:"-"`
 	// Results carries the structured results a web search returned, mirroring
 	// Rust's `WebSearchItem { results }`. The pointer keeps Rust's distinction
 	// between an absent field and a present-but-empty array.
@@ -248,10 +254,15 @@ type TodoItem struct {
 
 type FileChange struct {
 	Path string `json:"path"`
-	Kind string `json:"kind"`
+	// PathURI is the environment-qualified file link (Rust #69076). Older
+	// servers omit it and it stays nil when the path cannot be resolved.
+	PathURI *utils.EnvironmentPathURI `json:"path_uri,omitempty"`
+	Kind    string                    `json:"kind"`
+	// MovePathURI is the environment-qualified rename destination (Rust #69076).
+	MovePathURI *utils.EnvironmentPathURI `json:"move_path_uri,omitempty"`
 	// Diff and MovePath are retained for in-process consumers such as the TUI,
 	// but the public exec/SDK event shape intentionally matches Rust and only
-	// serializes path and kind.
+	// serializes path, kind and the optional URIs.
 	Diff     string `json:"-"`
 	MovePath string `json:"-"`
 }
