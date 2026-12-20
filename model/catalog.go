@@ -133,9 +133,15 @@ type ModelMessages struct {
 	// response is blocked by the content filter (Rust #49119
 	// ModelMessages::content_filter_guidance). Missing, null, blank, or values
 	// over 512 UTF-8 bytes use the bundled guidance.
-	ContentFilterGuidance *string               `json:"content_filter_guidance,omitempty"`
-	Permissions           *PermissionMessages   `json:"permissions,omitempty"`
-	ConfirmationPolicies  *ConfirmationPolicies `json:"confirmation_policies,omitempty"`
+	ContentFilterGuidance *string `json:"content_filter_guidance,omitempty"`
+	// IntelligentUIInstructions is the optional guide for models that can
+	// produce interactive Desktop replies (Rust #69508
+	// ModelMessages::intelligent_ui_instructions). Malformed values decode as
+	// absent (Rust serde_with::DefaultOnError); blank or oversized guides are
+	// rejected by the resolver.
+	IntelligentUIInstructions *string               `json:"intelligent_ui_instructions,omitempty"`
+	Permissions               *PermissionMessages   `json:"permissions,omitempty"`
+	ConfirmationPolicies      *ConfirmationPolicies `json:"confirmation_policies,omitempty"`
 	// GuardianV2 carries the catalog's Guardian v2 model defaults (Rust
 	// ModelMessages::guardian_v2). Go consumes max_tool_call_lag; the remaining
 	// classifier fields belong to Rust's async scorer, which Go does not have.
@@ -755,20 +761,21 @@ func (m *ModelMessages) SendMessageToUserAsyncParametersOverride() *string {
 
 func (m *ModelMessages) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		InstructionsTemplate   string                     `json:"instructions_template"`
-		Apps                   *AppsMessages              `json:"apps"`
-		CollaborationModes     *CollaborationModeMessages `json:"collaboration_modes"`
-		MultiAgent             *MultiAgentMessages        `json:"multi_agent"`
-		TokenBudget            *ModelTokenBudgetConfig    `json:"token_budget"`
-		AutoReview             *AutoReviewMessages        `json:"auto_review"`
-		Approvals              *ApprovalMessages          `json:"approvals"`
-		PersistentInstructions *string                    `json:"persistent_instructions"`
-		ContentFilterGuidance  *string                    `json:"content_filter_guidance"`
-		Permissions            *PermissionMessages        `json:"permissions"`
-		ConfirmationPolicies   *ConfirmationPolicies      `json:"confirmation_policies"`
-		GuardianV2             *GuardianV2ModelConfig     `json:"guardian_v2"`
-		Tools                  *ToolMessages              `json:"tools"`
-		Plugins                *PluginMessages            `json:"plugins"`
+		InstructionsTemplate      string                     `json:"instructions_template"`
+		Apps                      *AppsMessages              `json:"apps"`
+		CollaborationModes        *CollaborationModeMessages `json:"collaboration_modes"`
+		MultiAgent                *MultiAgentMessages        `json:"multi_agent"`
+		TokenBudget               *ModelTokenBudgetConfig    `json:"token_budget"`
+		AutoReview                *AutoReviewMessages        `json:"auto_review"`
+		Approvals                 *ApprovalMessages          `json:"approvals"`
+		PersistentInstructions    *string                    `json:"persistent_instructions"`
+		ContentFilterGuidance     *string                    `json:"content_filter_guidance"`
+		IntelligentUIInstructions json.RawMessage            `json:"intelligent_ui_instructions"`
+		Permissions               *PermissionMessages        `json:"permissions"`
+		ConfirmationPolicies      *ConfirmationPolicies      `json:"confirmation_policies"`
+		GuardianV2                *GuardianV2ModelConfig     `json:"guardian_v2"`
+		Tools                     *ToolMessages              `json:"tools"`
+		Plugins                   *PluginMessages            `json:"plugins"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -782,6 +789,13 @@ func (m *ModelMessages) UnmarshalJSON(data []byte) error {
 	m.Approvals = raw.Approvals
 	m.PersistentInstructions = raw.PersistentInstructions
 	m.ContentFilterGuidance = raw.ContentFilterGuidance
+	var intelligentUIInstructions *string
+	if len(raw.IntelligentUIInstructions) > 0 {
+		if err := json.Unmarshal(raw.IntelligentUIInstructions, &intelligentUIInstructions); err != nil {
+			intelligentUIInstructions = nil
+		}
+	}
+	m.IntelligentUIInstructions = intelligentUIInstructions
 	m.Permissions = raw.Permissions
 	m.ConfirmationPolicies = raw.ConfirmationPolicies
 	m.GuardianV2 = raw.GuardianV2

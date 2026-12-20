@@ -951,6 +951,9 @@ var (
 		fields: []catalogFieldSpec{
 			{name: "content_filter_guidance", kind: catalogTypeString, optional: true},
 			{name: "persistent_instructions", kind: catalogTypeString, optional: true},
+			// Rust #69508 decodes this guide with serde_with::DefaultOnError, so
+			// any value (including malformed ones) is accepted here.
+			{name: "intelligent_ui_instructions", kind: catalogTypeAny, optional: true},
 			{name: "tools", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("ToolMessages")},
 			{name: "instructions_template", kind: catalogTypeString, optional: true},
 			{name: "approvals", kind: catalogTypeStruct, optional: true, structTy: catalogSimpleStruct("ApprovalMessages")},

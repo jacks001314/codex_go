@@ -471,6 +471,7 @@ type RuntimeRouter struct {
 	// calls run after the lock is released.
 	turnLifecycleMu           sync.RWMutex
 	turnLifecycleContributors []TurnLifecycleContributor
+	turnStartContributors     []TurnStartContributor
 	// samplingCOTMu guards samplingCOTRemoved, the reasoning-removal report of
 	// the latest completed sampling request per live thread (Rust #62883
 	// SessionState::last_sampling_cot_removed). The value is runtime-only, so a
@@ -10126,6 +10127,7 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 		return nil, err
 	}
 	acceptedTurnID = response.Turn.ID
+	r.emitTurnStartLifecycle(params.ThreadID, response.Turn.ID, params.CollaborationMode, params.OutputSchema != nil)
 	// Rust #62567: a child turn attempt reports its start before any outcome.
 	r.recordSubagentTurnStarted(context.Background(), params.ThreadID, response.Turn.ID)
 	_ = r.persistTurnStartRuntimeWorkspaceRoots(params)

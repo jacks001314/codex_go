@@ -175,3 +175,21 @@ func TestValidateModelCatalogJSONAcceptsHistoryNotesAPIVersion(t *testing.T) {
 		t.Fatalf("expected 1 model, got %d", models)
 	}
 }
+
+// Rust #69508 decodes `intelligent_ui_instructions` with
+// serde_with::DefaultOnError, so a malformed guide does not fail catalog
+// validation.
+func TestValidateModelCatalogJSONAcceptsMalformedIntelligentUIGuide(t *testing.T) {
+	doc := `{"models": [{"slug":"m","display_name":"M","supported_reasoning_levels":[],` +
+		`"shell_type":"shell_command","visibility":"list","supported_in_api":true,"priority":1,` +
+		`"support_verbosity":true,"truncation_policy":{"mode":"tokens","limit":5},` +
+		`"experimental_supported_tools":[],"model_messages":{"instructions_template":"x",` +
+		`"intelligent_ui_instructions":{"unexpected":"object"}}}]}`
+	models, err := validateModelCatalogJSON([]byte(doc))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if models != 1 {
+		t.Fatalf("expected 1 model, got %d", models)
+	}
+}

@@ -6,6 +6,71 @@ import (
 	"codex_go/session"
 )
 
+// TurnStartInput is the host context delivered when a turn starts (Rust #69508
+// TurnStartInput). The stores have session, thread and turn lifetime
+// respectively; HasOutputSchema reports whether a JSON Schema constrains the
+// turn's final assistant message.
+type TurnStartInput struct {
+	TurnID            string
+	CollaborationMode map[string]any
+	SessionStore      *ExtensionStore
+	ThreadStore       *ExtensionStore
+	TurnStore         *ExtensionStore
+	HasOutputSchema   bool
+}
+
+// TurnStartContributor observes turns as they start. Contributors that need
+// the host-supplied turn-start metadata implement this interface; registration
+// order is preserved.
+type TurnStartContributor interface {
+	OnTurnStart(TurnStartInput)
+}
+
+// RegisterTurnStartContributor installs a host turn-start contributor for this
+// router.
+func (r *RuntimeRouter) RegisterTurnStartContributor(contributor TurnStartContributor) {
+	if r == nil || contributor == nil {
+		return
+	}
+	r.turnLifecycleMu.Lock()
+	defer r.turnLifecycleMu.Unlock()
+	r.turnStartContributors = append(r.turnStartContributors, contributor)
+}
+
+func (r *RuntimeRouter) turnStartContributorsSnapshot() []TurnStartContributor {
+	if r == nil {
+		return nil
+	}
+	r.turnLifecycleMu.RLock()
+	defer r.turnLifecycleMu.RUnlock()
+	return append([]TurnStartContributor(nil), r.turnStartContributors...)
+}
+
+func (r *RuntimeRouter) emitTurnStartLifecycle(threadID string, turnID string, collaborationMode map[string]any, hasOutputSchema bool) {
+	if r == nil {
+		return
+	}
+	contributors := r.turnStartContributorsSnapshot()
+	if len(contributors) == 0 {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	input := TurnStartInput{
+		TurnID:            turnID,
+		CollaborationMode: cloneAnyMap(collaborationMode),
+		ThreadStore:       r.internalHost.threadStore(threadID),
+		TurnStore:         r.internalHost.turnStore(turnID),
+		HasOutputSchema:   hasOutputSchema,
+	}
+	if record, err := r.threadRecord(session.ThreadID(threadID), true, false); err == nil && record != nil {
+		input.SessionStore = r.internalHost.sessionStore(firstNonEmpty(strings.TrimSpace(record.SessionID), threadID))
+	}
+	for _, contributor := range contributors {
+		contributor.OnTurnStart(input)
+	}
+}
+
 // TurnItemCompletedInput is the host context delivered when a turn item
 // completes. The stores have session, thread and turn lifetime respectively,
 // matching the extension-data scopes Rust exposes to lifecycle contributors.
