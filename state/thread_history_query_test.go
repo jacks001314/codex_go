@@ -238,12 +238,20 @@ type historyFixtureItem struct {
 }
 
 func writePaginatedHistoryFixture(t *testing.T, home, threadID string, base *rollout.HistoryPosition, turns []historyFixtureTurn) string {
+	return writePaginatedHistoryFixtureWithParams(t, home, threadID, nil, base, turns)
+}
+
+func writePaginatedHistoryFixtureWithParams(t *testing.T, home, threadID string, configure func(*rollout.CreateParams), base *rollout.HistoryPosition, turns []historyFixtureTurn) string {
 	t.Helper()
 	now := time.Date(2026, 7, 31, 1, 2, 3, 0, time.UTC)
-	recorder, err := rollout.NewRecorder(&rollout.CreateParams{
+	params := &rollout.CreateParams{
 		CodexHome: home, SessionID: threadID, ThreadID: threadID, CWD: filepath.Join(home, "repo"),
 		ModelProvider: "openai", HistoryMode: "paginated", HistoryBase: base, Now: now,
-	})
+	}
+	if configure != nil {
+		configure(params)
+	}
+	recorder, err := rollout.NewRecorder(params)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -87,17 +87,42 @@ type ThreadHistoryTurn struct {
 	rolloutPos   int64
 	firstUserID  *string
 	finalAgentID *string
-	// metadataPosition is the verified rollout-end ordinal of a completed turn
-	// whose cached facts still match the projected history (Rust #66420).
-	metadataPosition *int64
+	// metadataSource is the source rollout and verified rollout-end ordinal of
+	// a completed turn whose cached facts still match the projected history
+	// (Rust #66420/#69503).
+	metadataSource *ThreadHistoryMetadataSource
 	// cursor is the inclusive turn cursor thread/metadata/list continues from.
 	cursor *string
+}
+
+// ThreadHistoryMetadataSource names the rollout that supplied a turn's cached
+// metadata and the verified completion ordinal within it (Rust #69503
+// `StoredTurn.metadata_source`). A replacement turn can reuse a discarded
+// turn's ordinal, so the ordinal alone cannot identify the facts.
+type ThreadHistoryMetadataSource struct {
+	RolloutID string
+	Position  int64
+}
+
+// MetadataSource exposes the rollout and verified completion ordinal that key
+// the turn's cached metadata, or nil when the turn cannot be trusted to match
+// the cache.
+func (t ThreadHistoryTurn) MetadataSource() *ThreadHistoryMetadataSource {
+	if t.metadataSource == nil {
+		return nil
+	}
+	clone := *t.metadataSource
+	return &clone
 }
 
 // MetadataPosition exposes the verified position that keys the turn's cached
 // metadata, or nil when the turn cannot be trusted to match the cache.
 func (t ThreadHistoryTurn) MetadataPosition() *int64 {
-	return t.metadataPosition
+	if t.metadataSource == nil {
+		return nil
+	}
+	position := t.metadataSource.Position
+	return &position
 }
 
 // Cursor exposes the inclusive turn cursor reported beside summary metadata.
@@ -193,6 +218,10 @@ type threadHistoryLineageSegment struct {
 	Start    uint64
 	End      *rollout.HistoryPosition
 	Meta     *rollout.SessionMeta
+	// MetadataEligible reports whether this segment's turns may key saved
+	// metadata: it is a readable segment of the requested thread's own rollout
+	// chain (Rust #69503 RolloutLineageSegment::metadata_eligible).
+	MetadataEligible bool
 }
 
 func (r *StateRuntime) ThreadHistoryMode(ctx context.Context, threadID string) (string, bool, error) {
@@ -482,13 +511,14 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
        WHERE thread_id = thread_turns.thread_id
          AND items_revision_byte_offset = next_rollout_byte_offset)`
 		}
+		metadataColumn, metadataArgs := threadHistoryMetadataPositionColumn(includeSources, segment)
 		query := `
 SELECT turn_id, root_turn_id, rollout_ordinal, status, error_json, started_at, completed_at,
-       duration_ms, first_user_item_id, final_agent_item_id,` + threadHistoryMetadataPositionColumn(includeSources) + `,
+       duration_ms, first_user_item_id, final_agent_item_id,` + metadataColumn + `,
        ` + revisionColumn + ` AS items_revision
 FROM thread_turns
 WHERE thread_id = ? AND rollout_ordinal >= ?`
-		args := []any{segment.ThreadID, sqliteInt(segment.Start)}
+		args := append(metadataArgs, segment.ThreadID, sqliteInt(segment.Start))
 		if segment.End != nil {
 			query += ` AND rollout_ordinal < ?`
 			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
@@ -542,7 +572,12 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			turn.DurationMS = nullInt64Ptr(durationMS)
 			turn.firstUserID = nullStringPtr(firstUserID)
 			turn.finalAgentID = nullStringPtr(finalAgentID)
-			turn.metadataPosition = nullInt64Ptr(metadataPosition)
+			if metadataPosition.Valid {
+				turn.metadataSource = &ThreadHistoryMetadataSource{
+					RolloutID: segment.ThreadID,
+					Position:  metadataPosition.Int64,
+				}
+			}
 			turn.physicalID = segment.ThreadID
 			turn.rolloutPos = ordinal
 			turn.ItemsView = params.ItemsView
@@ -970,26 +1005,34 @@ func invalidThreadHistory(message string) error {
 
 // threadHistoryMetadataPositionColumn is the verified saved-metadata position
 // for a turn row, or NULL when the turn's facts cannot describe the projected
-// history (Rust #66420 page_turn_rows). A turn qualifies only when it completed
-// before its rollout end, the thread projects no realtime items, and no item was
-// revised after the turn ended.
-func threadHistoryMetadataPositionColumn(includeSources bool) string {
-	if !includeSources {
-		return ` NULL`
+// history (Rust #66420/#69503 page_turn_rows). A turn qualifies only when its
+// segment is metadata-eligible, it completed before its rollout end, the thread
+// projects no realtime items, no item was revised after the turn ended, and the
+// whole turn falls inside the visible segment.
+func threadHistoryMetadataPositionColumn(includeSources bool, segment threadHistoryLineageSegment) (string, []any) {
+	if !includeSources || !segment.MetadataEligible {
+		return ` NULL`, nil
 	}
-	return `
+	column := `
        CASE WHEN status = 'completed' AND rollout_ordinal < rollout_end_ordinal
          AND NOT EXISTS (SELECT 1 FROM thread_realtime_items WHERE thread_id = thread_turns.thread_id)
          AND NOT EXISTS (SELECT 1 FROM thread_items
                          WHERE thread_id = thread_turns.thread_id AND turn_id = thread_turns.turn_id
-                           AND updated_at_ordinal > thread_turns.rollout_end_ordinal)
-         THEN rollout_end_ordinal END`
+                           AND updated_at_ordinal > thread_turns.rollout_end_ordinal)`
+	var args []any
+	// The range filter checks the start. Cached facts cover the whole turn.
+	if segment.End != nil {
+		column += ` AND rollout_end_ordinal < ?`
+		args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
+	}
+	column += ` THEN rollout_end_ordinal END`
+	return column, args
 }
 
 // listTurnsIncludesSources decides whether a turn page may key saved metadata:
-// the caller asked for sources, the store can cache them, and the leaf rollout
-// is the requested thread's own unforked copy (Rust #66420 LineageWalk
-// is_standalone).
+// the caller asked for sources and the store can cache them (Rust #69503
+// list_turns). Each lineage segment's own eligibility decides whether its rows
+// read facts.
 func (r *StateRuntime) listTurnsIncludesSources(walk *threadHistoryLineageWalk, requested bool) (bool, error) {
 	if !requested || r == nil {
 		return false, nil
@@ -997,7 +1040,7 @@ func (r *StateRuntime) listTurnsIncludesSources(walk *threadHistoryLineageWalk, 
 	if nfs, err := r.SQLite().IsNFS(); err != nil || nfs {
 		return false, nil
 	}
-	return walk.standalone()
+	return true, nil
 }
 
 func cloneRolloutHistoryPosition(value *rollout.HistoryPosition) *rollout.HistoryPosition {

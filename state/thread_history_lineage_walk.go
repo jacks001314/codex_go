@@ -96,7 +96,27 @@ func (w *threadHistoryLineageWalk) nextOlder() (bool, error) {
 			start = adjusted
 		}
 	}
-	segment := threadHistoryLineageSegment{ThreadID: threadID, Path: existing, Start: start, End: cloneRolloutHistoryPosition(end), Meta: meta}
+	// Only a same-thread revert can extend the chain of readable metadata
+	// (Rust #69503 RolloutBounds::metadata_eligible / LineageWalk::advance).
+	metadataEligible := meta != nil &&
+		meta.ID == w.requestedThreadID &&
+		filepath.Ext(existing) == ".jsonl" &&
+		meta.SubagentHistoryStartOrdinal == nil &&
+		!isSubAgentSessionSource(meta.Source)
+	if meta.HistoryBase != nil {
+		metadataEligible = metadataEligible && meta.ForkedFromID == "" && !meta.AttachedThread
+	}
+	metadataEligible = metadataEligible &&
+		(meta.HistoryBase == nil || threadID != w.requestedThreadID) &&
+		(len(w.segments) == 0 || w.segments[len(w.segments)-1].MetadataEligible)
+	segment := threadHistoryLineageSegment{
+		ThreadID:         threadID,
+		Path:             existing,
+		Start:            start,
+		End:              cloneRolloutHistoryPosition(end),
+		Meta:             meta,
+		MetadataEligible: metadataEligible,
+	}
 	if w.project {
 		if err := w.materialize(segment); err != nil {
 			return false, err
@@ -166,22 +186,10 @@ func (w *threadHistoryLineageWalk) resolveAll() ([]threadHistoryLineageSegment, 
 	return out, nil
 }
 
-// standalone reports whether the leaf segment is the requested thread's own
-// unforked rollout: it belongs to the requested thread, starts at the first
-// record and is a plain rollout copy rather than an inherited prefix (Rust
-// #66420 `LineageWalk::is_standalone`).
-func (w *threadHistoryLineageWalk) standalone() (bool, error) {
-	segment, _, ok, err := w.atDepth(0)
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	return segment.ThreadID == w.requestedThreadID &&
-		segment.Start <= 1 &&
-		segment.Meta != nil && segment.Meta.HistoryBase == nil &&
-		strings.EqualFold(filepath.Ext(segment.Path), ".jsonl"), nil
+// isSubAgentSessionSource mirrors Rust's `matches!(source, SessionSource::SubAgent(_))`
+// for the display strings Go stores in SessionMeta.Source.
+func isSubAgentSessionSource(source string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(source)), "subagent")
 }
 
 // leafCoversHistory reports whether the leaf rollout alone supplies the whole

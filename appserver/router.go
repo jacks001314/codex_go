@@ -5399,7 +5399,7 @@ func (r *Router) buildPaginatedThreadTurnsResponse(params *ThreadTurnsListParams
 		}
 		turns = append(turns, turn)
 		if experimental {
-			metadata = append(metadata, turnMetadataRecords(metadataDB, params.ThreadID, stored, nil, turnMetadataEmbeddedRecords))
+			metadata = append(metadata, turnMetadataRecords(metadataDB, stored, nil, turnMetadataEmbeddedRecords))
 		}
 	}
 	if options == nil {

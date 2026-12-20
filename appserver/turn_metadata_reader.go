@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"codex_go/state"
@@ -44,6 +45,9 @@ type turnMetadataCursor struct {
 	TurnID string `json:"turnId,omitempty"`
 	// After is the last fact this page returned.
 	After *turnMetadataFactKey `json:"after,omitempty"`
+	// Rollout is the source rollout the continued turn's facts came from
+	// (Rust #69503). Older cursors omit it and resume against the thread ID.
+	Rollout *string `json:"rollout,omitempty"`
 }
 
 func (c turnMetadataCursor) encode() (*string, error) {
@@ -64,7 +68,7 @@ func (c *TurnMetadataCache) openReader(turns []state.ThreadHistoryTurn) *sql.DB 
 	}
 	eligible := false
 	for _, turn := range turns {
-		if turn.MetadataPosition() != nil {
+		if turn.MetadataSource() != nil {
 			eligible = true
 			break
 		}
@@ -127,6 +131,7 @@ func (r *Router) listThreadMetadata(params ThreadMetadataListParams) (*ThreadMet
 	}
 	var anchor *string
 	var after *turnMetadataFactKey
+	var sourceRollout *string
 	if params.Cursor != nil {
 		var cursor turnMetadataCursor
 		if err := json.Unmarshal([]byte(*params.Cursor), &cursor); err != nil {
@@ -135,6 +140,11 @@ func (r *Router) listThreadMetadata(params ThreadMetadataListParams) (*ThreadMet
 		switch {
 		case cursor.TurnID == "" && params.TurnID == nil && cursor.Anchor != nil:
 			anchor, after = cursor.Anchor, cursor.After
+			rollout := params.ThreadID
+			if cursor.Rollout != nil && strings.TrimSpace(*cursor.Rollout) != "" {
+				rollout = strings.TrimSpace(*cursor.Rollout)
+			}
+			sourceRollout = &rollout
 		case cursor.TurnID != "" && params.TurnID != nil && cursor.TurnID == *params.TurnID:
 			after = cursor.After
 		default:
@@ -157,7 +167,7 @@ func (r *Router) listThreadMetadata(params ThreadMetadataListParams) (*ThreadMet
 	response := &ThreadMetadataListResponse{}
 	for _, turn := range page.Turns {
 		remaining := limit - len(response.Data)
-		records := turnMetadataRecords(db, params.ThreadID, turn, turnMetadataAfterFor(turn, anchor, after), remaining)
+		records := turnMetadataRecords(db, turn, turnMetadataAfterFor(turn, anchor, after, sourceRollout), remaining)
 		if records == nil {
 			response.UnavailableTurnIDs = append(response.UnavailableTurnIDs, turn.TurnID)
 			continue
@@ -180,8 +190,9 @@ func (r *Router) listThreadMetadata(params ThreadMetadataListParams) (*ThreadMet
 }
 
 // turnMetadataAfterFor keeps a cross-turn continuation scoped to the anchored
-// turn: only the turn whose cursor the listing continued from may resume.
-func turnMetadataAfterFor(turn state.ThreadHistoryTurn, anchor *string, after *turnMetadataFactKey) *turnMetadataFactKey {
+// turn: only the turn whose cursor the listing continued from may resume, and
+// only when the facts came from the cursor's source rollout (Rust #69503).
+func turnMetadataAfterFor(turn state.ThreadHistoryTurn, anchor *string, after *turnMetadataFactKey, source *string) *turnMetadataFactKey {
 	if after == nil {
 		return nil
 	}
@@ -190,13 +201,19 @@ func turnMetadataAfterFor(turn state.ThreadHistoryTurn, anchor *string, after *t
 	// being absent is the match that lets the continuation resume.
 	cursor := turn.Cursor()
 	if cursor == nil || anchor == nil {
-		if cursor == nil && anchor == nil {
-			return after
+		if cursor != nil || anchor != nil {
+			return nil
 		}
+	} else if *cursor != *anchor {
 		return nil
 	}
-	if *cursor != *anchor {
-		return nil
+	// A replacement turn can reuse the discarded turn's ordinal, so the anchor
+	// alone does not identify which rollout's facts the cursor saw.
+	if source != nil {
+		metadataSource := turn.MetadataSource()
+		if metadataSource == nil || metadataSource.RolloutID != *source {
+			return nil
+		}
 	}
 	return after
 }
@@ -204,9 +221,9 @@ func turnMetadataAfterFor(turn state.ThreadHistoryTurn, anchor *string, after *t
 // turnMetadataRecords reads one turn's facts after a key. It returns nil when
 // the turn has no verified position or when the cache cannot answer for it,
 // which tells clients to fall back to the turn's original items.
-func turnMetadataRecords(db *sql.DB, threadID string, turn state.ThreadHistoryTurn, after *turnMetadataFactKey, limit int) *ThreadTurnMetadataPage {
-	position := turn.MetadataPosition()
-	if db == nil || position == nil {
+func turnMetadataRecords(db *sql.DB, turn state.ThreadHistoryTurn, after *turnMetadataFactKey, limit int) *ThreadTurnMetadataPage {
+	source := turn.MetadataSource()
+	if db == nil || source == nil {
 		return nil
 	}
 	ordinal, index := int64(-9223372036854775808), int64(-1)
@@ -223,7 +240,7 @@ WHERE t.rollout = ? AND t.turn_id = ? AND t.position = ?
   AND NOT EXISTS (SELECT 1 FROM facts WHERE turn = t.id AND payload IS NULL
                   AND ordinal IS NOT t.final_agent_ordinal)
 ORDER BY f.ordinal, f.fact_index LIMIT ?`,
-		ordinal, ordinal, index, threadID, turn.TurnID, *position, limit+1)
+		ordinal, ordinal, index, source.RolloutID, turn.TurnID, source.Position, limit+1)
 	if err != nil {
 		return nil
 	}
@@ -245,7 +262,8 @@ ORDER BY f.ordinal, f.fact_index LIMIT ?`,
 		if len(page.Data) == limit {
 			next := turnMetadataCursor{TurnID: turn.TurnID, After: after}
 			if cursor := turn.Cursor(); cursor != nil {
-				next = turnMetadataCursor{Anchor: cursor, After: after}
+				rollout := source.RolloutID
+				next = turnMetadataCursor{Anchor: cursor, After: after, Rollout: &rollout}
 			} else if after == nil {
 				return nil
 			}
