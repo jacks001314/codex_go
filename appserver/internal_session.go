@@ -22,6 +22,11 @@ const internalSessionMultiAgentVersionDisabled = "disabled"
 // host-owned extension data.
 const guardianThreadContextKey = "guardian.thread_context"
 
+// AgentMessageRendererExtensionKey is the turn extension-store key an
+// extension uses to select a renderer for the turn's sampling steps (Rust
+// #69525 `AgentMessageRenderer` step extension data).
+const AgentMessageRendererExtensionKey = "agent_message_renderer"
+
 // GuardianThreadContext is the thread-local Guardian state captured after the
 // host registers a thread (Rust #39994). ParentModel is the thread's effective
 // model after provider fallback.
@@ -74,6 +79,15 @@ func (s *ExtensionStore) Delete(key string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.values, strings.TrimSpace(key))
+}
+
+// SetAgentMessageRenderer selects the renderer for the turn's sampling steps
+// (Rust #69525 `AgentMessageRenderer`).
+func (s *ExtensionStore) SetAgentMessageRenderer(renderer *turn.AgentMessageRenderer) {
+	if s == nil || renderer == nil {
+		return
+	}
+	s.Set(AgentMessageRendererExtensionKey, renderer)
 }
 
 // ThreadReadyInput mirrors Rust's ThreadReadyInput: host configuration visible

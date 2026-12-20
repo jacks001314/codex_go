@@ -249,6 +249,14 @@ type AgentItem struct {
 	// It is completion telemetry only: it never enters stored items or model
 	// requests, so it is excluded from JSON.
 	ContentTokenCount *uint64 `json:"-"`
+	// ContentFormat labels assistant text that needs renderer processing
+	// before display (Rust #69525 AgentMessageItem.content_format). It is
+	// in-process only: it never enters stored items or model requests.
+	ContentFormat *protocol.AgentMessageFormat `json:"-"`
+	// Rendering holds renderer-provided display output stored alongside the
+	// original assistant message (Rust #69525 AgentMessageItem.rendering).
+	// It is in-process only and never changes the text sent back to the model.
+	Rendering *protocol.RenderedAgentMessage `json:"-"`
 
 	// Locally observed metadata is intentionally private so JSON input cannot
 	// forge warehouse-only executed-tool records.

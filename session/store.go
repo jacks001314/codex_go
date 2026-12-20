@@ -122,6 +122,14 @@ type Item struct {
 	// this fresh tool output so the append boundary can apply it after audio
 	// validation when file-backed audio is disabled. Never serialized.
 	ToolAudioHistoryPolicy *utils.TruncationPolicy `json:"-"`
+	// ContentFormat labels assistant text that needs renderer processing
+	// before display (Rust #69525 AgentMessageItem.content_format). It is
+	// in-process only and never persisted.
+	ContentFormat *protocol.AgentMessageFormat `json:"-"`
+	// Rendering holds renderer-provided display output stored alongside the
+	// original assistant message (Rust #69525 AgentMessageItem.rendering).
+	// It is in-process only and never persisted.
+	Rendering *protocol.RenderedAgentMessage `json:"-"`
 }
 
 func (s *Store) ListItems(threadID ThreadID, options ListItemsOptions) (*ItemPage, error) {

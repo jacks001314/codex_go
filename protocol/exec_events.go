@@ -41,6 +41,11 @@ type ThreadEvent struct {
 	// (Rust #47065 deprecationNotice notification).
 	Summary string `json:"summary,omitempty"`
 	Details string `json:"details,omitempty"`
+	// ContentFormat labels an assistant message delta with the renderer
+	// format of its message (Rust #69525
+	// AgentMessageContentDeltaEvent.content_format). It is in-process only:
+	// the exec JSON event shape does not carry it.
+	ContentFormat *AgentMessageFormat `json:"-"`
 }
 
 type ThreadTokenUsage struct {
@@ -155,12 +160,20 @@ type ThreadItem struct {
 	// FileEnvironment is captured on agent messages written in a remote
 	// environment. Older history and local messages omit it.
 	FileEnvironment *MessageFileEnvironment `json:"-"`
-	ToolName        string                  `json:"tool_name,omitempty"`
-	CallID          string                  `json:"call_id,omitempty"`
-	Input           string                  `json:"input,omitempty"`
-	Output          string                  `json:"output,omitempty"`
-	Query           string                  `json:"query,omitempty"`
-	Action          map[string]any          `json:"action,omitempty"`
+	// ContentFormat labels assistant text that needs renderer processing
+	// before display (Rust #69525 AgentMessageItem.content_format). It is
+	// in-process only: the exec JSON item shape does not carry it.
+	ContentFormat *AgentMessageFormat `json:"-"`
+	// Rendering holds renderer-provided display output stored alongside the
+	// original assistant message (Rust #69525 AgentMessageItem.rendering).
+	// It is in-process only.
+	Rendering *RenderedAgentMessage `json:"-"`
+	ToolName  string                `json:"tool_name,omitempty"`
+	CallID    string                `json:"call_id,omitempty"`
+	Input     string                `json:"input,omitempty"`
+	Output    string                `json:"output,omitempty"`
+	Query     string                `json:"query,omitempty"`
+	Action    map[string]any        `json:"action,omitempty"`
 	// Path carries the local artifact of an imageView item (Rust
 	// ThreadItem::ImageView { id, path }).
 	Path string `json:"path,omitempty"`

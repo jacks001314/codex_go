@@ -1133,6 +1133,14 @@ type ThreadItem struct {
 	// not observed (or predates sandbox reporting), while "none" is an explicit
 	// unsandboxed execution.
 	sandboxBackend *string
+	// contentFormat labels assistant text that needs renderer processing
+	// before display (Rust #69525 AgentMessageItem.content_format). It is
+	// in-process only: the v2 wire item does not carry it.
+	contentFormat *protocol.AgentMessageFormat
+	// rendering holds renderer-provided display output stored alongside the
+	// original assistant message (Rust #69525 AgentMessageItem.rendering).
+	// It is in-process only: the v2 wire item does not carry it.
+	rendering *protocol.RenderedAgentMessage
 	// imageRefs replaces eligible inline user-message images with list-only
 	// references (Rust #66785). Keys are content-array positions, so the same
 	// item read back through thread/images/read still returns the inline body.
@@ -5328,6 +5336,12 @@ func cloneThreadItemFileEnvironment(environment *protocol.MessageFileEnvironment
 	return &clone
 }
 
+// cloneAgentMessageFormat copies an in-process renderer format label
+// (Rust #69525 AgentMessageItem.content_format).
+func cloneAgentMessageFormat(format *protocol.AgentMessageFormat) *protocol.AgentMessageFormat {
+	return protocol.CloneAgentMessageFormat(format)
+}
+
 func threadItemFileEnvironment(item *ThreadItem) *protocol.MessageFileEnvironment {
 	if item == nil {
 		return nil
@@ -5423,6 +5437,8 @@ func BuildThreadItem(item session.Item) ThreadItem {
 		Raw:             append(json.RawMessage(nil), item.Raw...),
 		ResponseID:      item.ResponseID,
 		FileEnvironment: threadItemMessageFileEnvironment(data),
+		contentFormat:   cloneAgentMessageFormat(item.ContentFormat),
+		rendering:       item.Rendering.Clone(),
 		StartedAtMS:     startedAtMS,
 		CompletedAtMS:   completedAtMS,
 	}

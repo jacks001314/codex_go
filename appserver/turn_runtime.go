@@ -706,6 +706,9 @@ type responsesStreamNotificationState struct {
 	// being sampled (Rust #45535's per-response `analytics_tool_call_ids`), which
 	// are published with the response id when the response completes.
 	analyticsToolCallIDs []string
+	// agentContentFormats records the renderer format of streamed assistant
+	// messages so a late item start still carries it (Rust #69525).
+	agentContentFormats map[string]*protocol.AgentMessageFormat
 }
 
 func newResponsesStreamNotificationState(planMode bool, turnID string) *responsesStreamNotificationState {
@@ -718,8 +721,33 @@ func newResponsesStreamNotificationState(planMode bool, turnID string) *response
 		planParser:             map[string]*proposedPlanStreamParser{},
 		startedAgentItems:      map[string]bool{},
 		agentItemPhases:        map[string]string{},
+		agentContentFormats:    map[string]*protocol.AgentMessageFormat{},
 		reasoningSummaryByItem: map[string]map[int]string{},
 	}
+}
+
+// rememberAgentContentFormat records the renderer format of an assistant
+// message seen on the stream (Rust #69525). The app server recognizes the
+// format even when it misses the message start event.
+func (s *responsesStreamNotificationState) rememberAgentContentFormat(itemID string, format *protocol.AgentMessageFormat) {
+	if s == nil || format == nil {
+		return
+	}
+	itemID = strings.TrimSpace(itemID)
+	if itemID == "" {
+		return
+	}
+	if s.agentContentFormats == nil {
+		s.agentContentFormats = map[string]*protocol.AgentMessageFormat{}
+	}
+	s.agentContentFormats[itemID] = protocol.CloneAgentMessageFormat(format)
+}
+
+func (s *responsesStreamNotificationState) agentContentFormat(itemID string) *protocol.AgentMessageFormat {
+	if s == nil {
+		return nil
+	}
+	return protocol.CloneAgentMessageFormat(s.agentContentFormats[strings.TrimSpace(itemID)])
 }
 
 func (s *responsesStreamNotificationState) rememberOutputItem(event *model.ResponsesStreamEvent) {
@@ -1131,6 +1159,9 @@ func (r *RuntimeRouter) notifyAgentMessageStarted(threadID string, turnID string
 		TurnID:     turnID,
 		CreatedAt:  time.Now().UTC().UnixMilli(),
 		ResponseID: strings.TrimSpace(state.activeResponseID),
+		// Rust #69525: a plan-mode start item keeps the completed message's
+		// renderer format even when the delta was the first event observed.
+		contentFormat: state.agentContentFormat(itemID),
 	}
 	r.notify(NotificationItemStarted, &ItemStartedNotification{
 		Item:        threadItemPayload(item),
@@ -1235,6 +1266,7 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 		if item.Type == "agent_message" {
 			phase := streamAgentMessagePhase(event.Item)
 			state.agentItemPhases[item.ID] = phase
+			state.rememberAgentContentFormat(item.ID, event.Item.ContentFormat)
 			r.reserveAssistantRetainedOrder(threadID, item.ID)
 			r.requireRealtime().BeginCodexOutput(threadID, item.ID, phase)
 			r.observeRealtimeAgentItem(threadID, turnID, item.ID, item.Text, false)
@@ -1266,6 +1298,7 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 		}
 		if event.Item != nil && (event.Item.Type == "message" || event.Item.Type == "agent_message") {
 			itemID := firstNonEmpty(event.ItemID, event.Item.ID, "agent-message-"+safeIdentifier(turnID))
+			state.rememberAgentContentFormat(itemID, event.Item.ContentFormat)
 			phase := state.agentItemPhases[itemID]
 			r.notifyRealtime(r.requireRealtime().CompleteCodexOutput(threadID, itemID, phase, event.Item.Text))
 			r.observeRealtimeAgentItem(threadID, turnID, itemID, event.Item.Text, true)
@@ -1300,6 +1333,7 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 		if event.Delta == "" {
 			return
 		}
+		state.rememberAgentContentFormat(itemID, event.ContentFormat)
 		if state.planMode {
 			r.notifyPlanModeAgentDelta(threadID, turnID, itemID, event.Delta, state)
 			return
@@ -6670,15 +6704,17 @@ func (r *RuntimeRouter) sessionItemsForTurn(turnID string, params *turn.TurnStar
 					if strings.TrimSpace(visibleText) != "" {
 						raw, _ := json.Marshal(&item)
 						items = append(items, session.Item{
-							ID:         firstNonEmpty(item.ID, fallbackAssistantID),
-							Type:       "agent_message",
-							Role:       "assistant",
-							Text:       visibleText,
-							CreatedAt:  createdAt,
-							Data:       cloneAnyMap(item.Data),
-							Metadata:   cloneAnyMap(metadata),
-							Raw:        raw,
-							ResponseID: response.ResponseID,
+							ID:            firstNonEmpty(item.ID, fallbackAssistantID),
+							Type:          "agent_message",
+							Role:          "assistant",
+							Text:          visibleText,
+							CreatedAt:     createdAt,
+							Data:          cloneAnyMap(item.Data),
+							Metadata:      cloneAnyMap(metadata),
+							Raw:           raw,
+							ResponseID:    response.ResponseID,
+							ContentFormat: cloneAgentMessageFormat(item.ContentFormat),
+							Rendering:     item.Rendering.Clone(),
 						})
 					}
 					if hasPlan && !planItemAdded {
@@ -6700,15 +6736,17 @@ func (r *RuntimeRouter) sessionItemsForTurn(turnID string, params *turn.TurnStar
 				}
 				raw, _ := json.Marshal(&item)
 				items = append(items, session.Item{
-					ID:         firstNonEmpty(item.ID, fallbackAssistantID),
-					Type:       itemType,
-					Role:       role,
-					Text:       text,
-					CreatedAt:  createdAt,
-					Data:       cloneAnyMap(item.Data),
-					Metadata:   cloneAnyMap(metadata),
-					Raw:        raw,
-					ResponseID: response.ResponseID,
+					ID:            firstNonEmpty(item.ID, fallbackAssistantID),
+					Type:          itemType,
+					Role:          role,
+					Text:          text,
+					CreatedAt:     createdAt,
+					Data:          cloneAnyMap(item.Data),
+					Metadata:      cloneAnyMap(metadata),
+					Raw:           raw,
+					ResponseID:    response.ResponseID,
+					ContentFormat: cloneAgentMessageFormat(item.ContentFormat),
+					Rendering:     item.Rendering.Clone(),
 				})
 			}
 			if len(response.Items) == 0 && strings.TrimSpace(response.Message) != "" {
@@ -16634,6 +16672,12 @@ func threadItemFromStreamAgentItem(item *model.AgentItem, turnID string, respons
 	}
 	if item.Type == "agent_message" {
 		threadItem.Role = "assistant"
+	}
+	if item.ContentFormat != nil || item.Rendering != nil {
+		// Rust #69525: keep the renderer format and display output on the
+		// in-process item; the v2 wire payload does not carry them.
+		threadItem.contentFormat = cloneAgentMessageFormat(item.ContentFormat)
+		threadItem.rendering = item.Rendering.Clone()
 	}
 	if item.Type == "image_generation_call" {
 		threadItem.Type = "imageGeneration"

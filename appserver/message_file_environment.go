@@ -73,8 +73,27 @@ func (r *RuntimeRouter) runtimeSamplingStepContext(threadID, turnID string) func
 	guardianContext := r.guardianSamplingStepContext(threadID, turnID)
 	return func(ctx context.Context, modelID, effort string) context.Context {
 		ctx = guardianContext(ctx, modelID, effort)
+		// Rust #69525: the renderer selected in the turn's extension store
+		// labels this step's streamed assistant text and completed messages.
+		if renderer := r.agentMessageRendererForTurn(turnID); renderer != nil {
+			ctx = turn.WithAgentMessageRenderer(ctx, renderer)
+		}
 		return context.WithValue(ctx, messageFileEnvironmentKey{}, r.messageFileEnvironmentForTurn(threadID, turnID))
 	}
+}
+
+// agentMessageRendererForTurn reads the renderer an extension selected for the
+// turn's sampling steps (Rust #69525 `AgentMessageRenderer`).
+func (r *RuntimeRouter) agentMessageRendererForTurn(turnID string) *turn.AgentMessageRenderer {
+	if r == nil {
+		return nil
+	}
+	value, ok := r.internalHost.turnStore(turnID).Get(AgentMessageRendererExtensionKey)
+	if !ok {
+		return nil
+	}
+	renderer, _ := value.(*turn.AgentMessageRenderer)
+	return renderer
 }
 
 // messageFilePath mirrors Rust's LegacyAppPathString::from(PathUri) round-trip

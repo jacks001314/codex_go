@@ -1530,7 +1530,7 @@ func (c *execStreamEventCollector) Handle(event *model.ResponsesStreamEvent) {
 		}
 		itemID := firstNonEmpty(event.ItemID, "agent-message")
 		c.streamedAgentText[itemID] += event.Delta
-		c.emit(protocol.AgentMessageDelta(itemID, event.Delta))
+		c.emit(protocol.AgentMessageDeltaWithFormat(itemID, event.Delta, event.ContentFormat))
 	case model.ResponsesStreamEventOutputDone:
 		if event.Item != nil && c.sink != nil {
 			_ = c.sink.observeAgentItem(*event.Item)
@@ -1549,10 +1549,10 @@ func (c *execStreamEventCollector) Handle(event *model.ResponsesStreamEvent) {
 					c.streamedAgentText = map[string]string{}
 				}
 				c.streamedAgentText[itemID] = text
-				c.emit(protocol.AgentMessageDelta(itemID, text))
+				c.emit(protocol.AgentMessageDeltaWithFormat(itemID, text, event.Item.ContentFormat))
 			} else if strings.HasPrefix(text, streamed) && len(text) > len(streamed) {
 				c.streamedAgentText[itemID] = text
-				c.emit(protocol.AgentMessageDelta(itemID, text[len(streamed):]))
+				c.emit(protocol.AgentMessageDeltaWithFormat(itemID, text[len(streamed):], event.Item.ContentFormat))
 			}
 		}
 		if c.completedAgentItems == nil {
@@ -1560,7 +1560,10 @@ func (c *execStreamEventCollector) Handle(event *model.ResponsesStreamEvent) {
 		}
 		if !c.completedAgentItems[itemID] {
 			c.completedAgentItems[itemID] = true
-			c.emit(protocol.ItemCompleted(protocol.AgentMessageItemWithPhase(itemID, event.Item.Text, agentMessagePhase(event.Item))))
+			completed := protocol.AgentMessageItemWithPhase(itemID, event.Item.Text, agentMessagePhase(event.Item))
+			completed.ContentFormat = protocol.CloneAgentMessageFormat(event.Item.ContentFormat)
+			completed.Rendering = event.Item.Rendering.Clone()
+			c.emit(protocol.ItemCompleted(completed))
 		}
 	case model.ResponsesStreamEventReasoningSummaryTextDelta:
 		// Rust #43921: stream the latest reasoning summary line to the status
@@ -4408,7 +4411,10 @@ func eventsFromAgentResponse(threadID string, response *model.AgentResponse, exe
 	}
 	for _, item := range response.Items {
 		if item.Type == "" || item.Type == "agent_message" {
-			events = append(events, protocol.ItemCompleted(protocol.AgentMessageItemWithPhase(item.ID, item.Text, agentMessagePhase(&item))))
+			completed := protocol.AgentMessageItemWithPhase(item.ID, item.Text, agentMessagePhase(&item))
+			completed.ContentFormat = protocol.CloneAgentMessageFormat(item.ContentFormat)
+			completed.Rendering = item.Rendering.Clone()
+			events = append(events, protocol.ItemCompleted(completed))
 		}
 	}
 	if event, ok := todoLists.completionEvent(); ok {
@@ -4468,7 +4474,10 @@ func protocolItemFromStreamAgentItem(item *model.AgentItem) protocol.ThreadItem 
 			firstNonEmpty(item.Arguments, item.Input),
 		)
 	case "", "agent_message":
-		return protocol.AgentMessageItemWithPhase(firstNonEmpty(item.ID, "agent-message"), item.Text, agentMessagePhase(item))
+		completed := protocol.AgentMessageItemWithPhase(firstNonEmpty(item.ID, "agent-message"), item.Text, agentMessagePhase(item))
+		completed.ContentFormat = protocol.CloneAgentMessageFormat(item.ContentFormat)
+		completed.Rendering = item.Rendering.Clone()
+		return completed
 	case "reasoning":
 		summary := reasoningSummaryStrings(item.Data)
 		content := reasoningContentStrings(item.Data)

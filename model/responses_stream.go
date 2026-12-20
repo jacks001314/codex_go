@@ -24,6 +24,7 @@ import (
 	"codex_go/codexapi"
 	contextfrag "codex_go/context"
 	"codex_go/network"
+	"codex_go/protocol"
 )
 
 // Rust 5a0d0929e2: connection failures during sampling are retried with
@@ -105,11 +106,15 @@ type ResponsesStreamEvent struct {
 	Delta              string
 	ItemID             string
 	CallID             string
-	PlanDelta          *ResponsesPlanDelta
-	ReasoningDelta     *ResponsesReasoningDelta
-	ReasoningPart      *ResponsesReasoningPart
-	Usage              *AgentUsage
-	UsageMetadata      *ResponseUsageMetadata
+	// ContentFormat labels an assistant text delta with the renderer format
+	// of its message (Rust #69525 AgentMessageContentDeltaEvent.content_format).
+	// The turn loop sets it from the step's selected renderer.
+	ContentFormat  *protocol.AgentMessageFormat
+	PlanDelta      *ResponsesPlanDelta
+	ReasoningDelta *ResponsesReasoningDelta
+	ReasoningPart  *ResponsesReasoningPart
+	Usage          *AgentUsage
+	UsageMetadata  *ResponseUsageMetadata
 	// ReasoningRemovals reports the replayed reasoning items the API dropped.
 	// Nil means the response did not report input transformations at all.
 	ReasoningRemovals *ReasoningRemovals

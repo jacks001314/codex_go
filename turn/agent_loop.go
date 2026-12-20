@@ -745,6 +745,10 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		if request.SamplingStepContext != nil {
 			stepCtx = request.SamplingStepContext(stepCtx, stepModel, stepReasoningEffort)
 		}
+		// Rust #69525: the renderer selected for this step labels its streamed
+		// assistant text and completed agent messages. The step context is
+		// shared by every retry of this sampling request.
+		rendererFormat := AgentMessageRendererFormat(stepCtx)
 		// Rust #49262: `codex.sampling` brackets the sampling phase and ends
 		// before the step's tools drain, so a blocked tool does not keep
 		// sampling open.
@@ -846,6 +850,15 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				if event != nil && (event.Kind == model.ResponsesStreamEventOutputAdded || event.Kind == model.ResponsesStreamEventOutputDone) {
 					project(stepCtx, event.Item)
 				}
+				if next != nil {
+					next(event)
+				}
+			}
+		}
+		if rendererFormat != nil {
+			next := streamHandler
+			streamHandler = func(event *model.ResponsesStreamEvent) {
+				labelAgentMessageFormat(event, rendererFormat)
 				if next != nil {
 					next(event)
 				}
@@ -964,6 +977,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				project(stepCtx, &response.Items[i])
 			}
 		}
+		formatAgentMessageItems(response, rendererFormat)
 		sampling.CloseAt(l.now())
 		if response != nil && sampledThrough != nil {
 			value := *sampledThrough
