@@ -79,6 +79,9 @@ func CoreTurnItemJSONFromSessionItem(item *session.Item) (json.RawMessage, strin
 		copyOptional(core, "results", firstAny(values, "results", "webSearchResults", "web_search_results"))
 	case "ImageView":
 		core["path"] = pathURIString(anyString(values, "path"))
+		// Rust #69103 ImageViewItem.environment_id names the computer the image
+		// was read from.
+		copyOptional(core, "environment_id", firstAny(values, "environmentId", "environment_id"))
 	case "Extension":
 		populateCoreExtension(core, item, values)
 	case "ImageGeneration":
@@ -223,7 +226,11 @@ func PublicThreadItemJSONFromCore(raw json.RawMessage) (json.RawMessage, string,
 		out["action"] = publicWebSearchAction(firstAny(core, "action"))
 		copyOptional(out, "results", firstAny(core, "results"))
 	case "ImageView":
-		out["path"] = legacyPathString(anyString(core, "path"))
+		// Rust #69103: the API keeps a viewed image visible even when the
+		// producing machine is unknown or the path has no safe link.
+		path, pathURI := utils.ImageViewFileReference(anyString(core, "path"), anyString(core, "environment_id", "environmentId"))
+		out["path"] = path
+		out["pathUri"] = pathURI
 	case "Extension":
 		populatePublicExtension(out, core)
 	case "ImageGeneration":
@@ -552,6 +559,10 @@ func populateCoreImageGeneration(core map[string]any, item *session.Item, values
 	core["result"] = firstNonEmptyString(anyString(values, "result"), item.Text)
 	copyOptional(core, "transparent_background", firstAny(values, "transparentBackground", "transparent_background"))
 	copyOptional(core, "saved_path", firstAny(values, "savedPath", "saved_path"))
+	// Rust #69103 carries the environment-qualified location and the original
+	// spelling kept for display while the file's machine is unknown.
+	copyOptional(core, "saved_path_uri", firstAny(values, "savedPathUri", "saved_path_uri"))
+	copyOptional(core, "saved_path_display", firstAny(values, "savedPathDisplay", "saved_path_display"))
 	// Rust #57552: the backend-provided image generation id is persisted with
 	// the item and restored on resume.
 	copyOptional(core, "generation_id", firstAny(values, "generationId", "generation_id"))
@@ -587,6 +598,8 @@ func populatePublicImageGeneration(out, core map[string]any) {
 	out["transparentBackground"] = nullableAny(core, "transparent_background", "transparentBackground")
 	out["generationId"] = nullableAny(core, "generation_id", "generationId")
 	copyOptional(out, "savedPath", firstAny(core, "saved_path", "savedPath"))
+	out["savedPathUri"] = core["saved_path_uri"]
+	copyOptional(out, "savedPathDisplay", firstAny(core, "saved_path_display", "savedPathDisplay"))
 	// Rust skips empty metadata (`skip_serializing_if = "Map::is_empty"`).
 	if metadata := codexapi.StoredImageMetadata(firstAny(core, "image_metadata", "imageMetadata")); len(metadata) > 0 {
 		out["imageMetadata"] = metadata

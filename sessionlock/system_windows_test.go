@@ -7,11 +7,28 @@ import (
 	"testing"
 )
 
+// wtsInfoExBuffer lays out WTSINFOEXW like the API returns it: Level at 0,
+// 4 bytes of padding, SessionId at 8, SessionState (WTSActive = 0) at 12 and
+// SessionFlags at 16.
 func wtsInfoExBuffer(level uint32, flags int32) []byte {
-	buffer := make([]byte, 48)
+	buffer := make([]byte, 232)
 	binary.LittleEndian.PutUint32(buffer[0:4], level)
-	binary.LittleEndian.PutUint32(buffer[12:16], uint32(flags))
+	binary.LittleEndian.PutUint32(buffer[8:12], 1)
+	binary.LittleEndian.PutUint32(buffer[wtsInfoExSessionFlagsOff:wtsInfoExSessionFlagsOff+4], uint32(flags))
 	return buffer
+}
+
+// An active session has SessionState == WTSActive (0), so a parser that reads
+// SessionState instead of SessionFlags reports every unlocked session as locked.
+func TestParseWTSInfoExIgnoresSessionState(t *testing.T) {
+	buffer := wtsInfoExBuffer(1, wtsSessionStateUnlock)
+	if binary.LittleEndian.Uint32(buffer[12:16]) != 0 {
+		t.Fatal("test buffer must keep SessionState at WTSActive (0)")
+	}
+	locked, err := ParseWTSInfoEx(buffer)
+	if err != nil || locked {
+		t.Fatalf("active unlocked session = %v,%v, want unlocked", locked, err)
+	}
 }
 
 func TestParseWTSInfoExReadsSessionFlags(t *testing.T) {

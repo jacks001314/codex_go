@@ -1576,14 +1576,17 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 			Results: threadItemWebSearchResults(i),
 		})
 	case "imageView":
+		displayPath, pathURI := threadItemImageViewPath(i.Data)
 		return json.Marshal(struct {
-			Type string `json:"type"`
-			ID   string `json:"id"`
-			Path string `json:"path"`
+			Type    string                    `json:"type"`
+			ID      string                    `json:"id"`
+			Path    string                    `json:"path"`
+			PathURI *utils.EnvironmentPathURI `json:"pathUri"`
 		}{
-			Type: "imageView",
-			ID:   i.ID,
-			Path: threadItemStringFromData(i.Data, "path"),
+			Type:    "imageView",
+			ID:      i.ID,
+			Path:    displayPath,
+			PathURI: pathURI,
 		})
 	case "sleep":
 		return json.Marshal(struct {
@@ -1600,7 +1603,7 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 		revisedPrompt := threadItemStringPtrFromData(i.Data, "revisedPrompt", "revised_prompt")
 		transparentBackground := threadItemBoolPtrFromData(i.Data, "transparentBackground", "transparent_background")
 		generationID := threadItemStringPtrFromData(i.Data, "generationId", "generation_id")
-		savedPath := threadItemStringPtrFromData(i.Data, "savedPath", "saved_path")
+		savedPath, savedPathURI, savedPathDisplay := threadItemImageGenerationSavedPath(i.Data)
 		inputImages := threadItemInputImagesFromData(i.Data)
 		imageMetadata := threadItemImageMetadataFromData(i.Data)
 		// Rust #54398 (ext/items/src/image_generation.rs `GeneratedImageRef`): an
@@ -1612,16 +1615,18 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 			// Rust #66785 defers the inline result behind an image reference and
 			// keeps every other generation field on the item.
 			return json.Marshal(struct {
-				Type                  string          `json:"type"`
-				ID                    string          `json:"id"`
-				Status                string          `json:"status"`
-				RevisedPrompt         *string         `json:"revisedPrompt"`
-				ImageRef              *ThreadImageRef `json:"imageRef"`
-				TransparentBackground *bool           `json:"transparentBackground"`
-				GenerationID          *string         `json:"generationId"`
-				SavedPath             *string         `json:"savedPath,omitempty"`
-				InputImages           []any           `json:"inputImages,omitempty"`
-				ImageMetadata         map[string]any  `json:"imageMetadata,omitempty"`
+				Type                  string                    `json:"type"`
+				ID                    string                    `json:"id"`
+				Status                string                    `json:"status"`
+				RevisedPrompt         *string                   `json:"revisedPrompt"`
+				ImageRef              *ThreadImageRef           `json:"imageRef"`
+				TransparentBackground *bool                     `json:"transparentBackground"`
+				GenerationID          *string                   `json:"generationId"`
+				SavedPath             *string                   `json:"savedPath,omitempty"`
+				SavedPathURI          *utils.EnvironmentPathURI `json:"savedPathUri"`
+				SavedPathDisplay      *string                   `json:"savedPathDisplay,omitempty"`
+				InputImages           []any                     `json:"inputImages,omitempty"`
+				ImageMetadata         map[string]any            `json:"imageMetadata,omitempty"`
 			}{
 				Type:                  "imageGeneration",
 				ID:                    i.ID,
@@ -1631,22 +1636,26 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 				TransparentBackground: transparentBackground,
 				GenerationID:          generationID,
 				SavedPath:             savedPath,
+				SavedPathURI:          savedPathURI,
+				SavedPathDisplay:      savedPathDisplay,
 				InputImages:           inputImages,
 				ImageMetadata:         imageMetadata,
 			})
 		}
 		if fileID := threadItemStringFromData(i.Data, "fileId", "file_id"); fileID != "" {
 			return json.Marshal(struct {
-				Type                  string         `json:"type"`
-				ID                    string         `json:"id"`
-				Status                string         `json:"status"`
-				RevisedPrompt         *string        `json:"revisedPrompt"`
-				FileID                string         `json:"fileId"`
-				TransparentBackground *bool          `json:"transparentBackground"`
-				GenerationID          *string        `json:"generationId"`
-				SavedPath             *string        `json:"savedPath,omitempty"`
-				InputImages           []any          `json:"inputImages,omitempty"`
-				ImageMetadata         map[string]any `json:"imageMetadata,omitempty"`
+				Type                  string                    `json:"type"`
+				ID                    string                    `json:"id"`
+				Status                string                    `json:"status"`
+				RevisedPrompt         *string                   `json:"revisedPrompt"`
+				FileID                string                    `json:"fileId"`
+				TransparentBackground *bool                     `json:"transparentBackground"`
+				GenerationID          *string                   `json:"generationId"`
+				SavedPath             *string                   `json:"savedPath,omitempty"`
+				SavedPathURI          *utils.EnvironmentPathURI `json:"savedPathUri"`
+				SavedPathDisplay      *string                   `json:"savedPathDisplay,omitempty"`
+				InputImages           []any                     `json:"inputImages,omitempty"`
+				ImageMetadata         map[string]any            `json:"imageMetadata,omitempty"`
 			}{
 				Type:                  "imageGeneration",
 				ID:                    i.ID,
@@ -1656,21 +1665,25 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 				TransparentBackground: transparentBackground,
 				GenerationID:          generationID,
 				SavedPath:             savedPath,
+				SavedPathURI:          savedPathURI,
+				SavedPathDisplay:      savedPathDisplay,
 				InputImages:           inputImages,
 				ImageMetadata:         imageMetadata,
 			})
 		}
 		return json.Marshal(struct {
-			Type                  string         `json:"type"`
-			ID                    string         `json:"id"`
-			Status                string         `json:"status"`
-			RevisedPrompt         *string        `json:"revisedPrompt"`
-			Result                string         `json:"result"`
-			TransparentBackground *bool          `json:"transparentBackground"`
-			GenerationID          *string        `json:"generationId"`
-			SavedPath             *string        `json:"savedPath,omitempty"`
-			InputImages           []any          `json:"inputImages,omitempty"`
-			ImageMetadata         map[string]any `json:"imageMetadata,omitempty"`
+			Type                  string                    `json:"type"`
+			ID                    string                    `json:"id"`
+			Status                string                    `json:"status"`
+			RevisedPrompt         *string                   `json:"revisedPrompt"`
+			Result                string                    `json:"result"`
+			TransparentBackground *bool                     `json:"transparentBackground"`
+			GenerationID          *string                   `json:"generationId"`
+			SavedPath             *string                   `json:"savedPath,omitempty"`
+			SavedPathURI          *utils.EnvironmentPathURI `json:"savedPathUri"`
+			SavedPathDisplay      *string                   `json:"savedPathDisplay,omitempty"`
+			InputImages           []any                     `json:"inputImages,omitempty"`
+			ImageMetadata         map[string]any            `json:"imageMetadata,omitempty"`
 		}{
 			Type:                  "imageGeneration",
 			ID:                    i.ID,
@@ -1680,6 +1693,8 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 			TransparentBackground: transparentBackground,
 			GenerationID:          generationID,
 			SavedPath:             savedPath,
+			SavedPathURI:          savedPathURI,
+			SavedPathDisplay:      savedPathDisplay,
 			InputImages:           inputImages,
 			ImageMetadata:         imageMetadata,
 		})
@@ -5719,6 +5734,56 @@ func threadItemImageMetadataFromData(data map[string]any) map[string]any {
 	return codexapi.StoredImageMetadata(value)
 }
 
+// threadItemImageViewPath mirrors Rust #69103 ThreadItemPayload::image_view:
+// the API keeps a viewed image visible even when the producing machine is
+// unknown or the path has no safe link, and attaches an environment-qualified
+// pathUri when the image can be linked safely.
+func threadItemImageViewPath(data map[string]any) (string, *utils.EnvironmentPathURI) {
+	path := threadItemStringFromData(data, "path")
+	owner := threadItemStringFromData(data, "environmentId", "environment_id")
+	return utils.ImageViewFileReference(path, owner)
+}
+
+// threadItemImageGenerationSavedPath mirrors Rust #69103 ThreadItem::new and
+// ImageGenerationItem: savedPath stays only when its absolute spelling can name
+// the same file on this computer. A foreign or relative spelling moves to
+// savedPathDisplay (display only) unless savedPathUri already identifies it.
+func threadItemImageGenerationSavedPath(data map[string]any) (*string, *utils.EnvironmentPathURI, *string) {
+	rawPath := threadItemStringFromData(data, "savedPath", "saved_path")
+	uri := threadItemEnvironmentPathURIFromAny(firstDefinedMapValue(data, "savedPathUri", "saved_path_uri"))
+	displayText := threadItemStringFromData(data, "savedPathDisplay", "saved_path_display")
+	var savedPath *string
+	var display *string
+	if rawPath != "" {
+		if threadItemSavedImagePathIsForeign(rawPath) {
+			if uri == nil {
+				text := rawPath
+				display = &text
+			}
+		} else {
+			text := rawPath
+			savedPath = &text
+		}
+	}
+	if display == nil && displayText != "" {
+		text := displayText
+		display = &text
+	}
+	return savedPath, uri, display
+}
+
+// threadItemSavedImagePathIsForeign reports whether a saved image spelling is
+// outside this computer's absolute path convention (Rust #69103
+// ThreadItem::new).
+func threadItemSavedImagePathIsForeign(path string) bool {
+	legacy := utils.NewLegacyAppPathString(path)
+	convention, ok := legacy.InferAbsolutePathConvention()
+	if !ok {
+		return true
+	}
+	return convention != utils.NativePathConvention()
+}
+
 func threadItemInputImagesFromData(data map[string]any) []any {
 	value := threadItemAnyFromData(data, "inputImages", "input_images")
 	if value == nil {
@@ -7925,6 +7990,9 @@ func normalizeHistoryUnionData(payload map[string]any, marker string) map[string
 	copyHistoryAlias(data, "webSearchAction", "web_search_action")
 	copyHistoryAlias(data, "revisedPrompt", "revised_prompt")
 	copyHistoryAlias(data, "savedPath", "saved_path")
+	copyHistoryAlias(data, "pathUri", "path_uri")
+	copyHistoryAlias(data, "savedPathUri", "saved_path_uri")
+	copyHistoryAlias(data, "savedPathDisplay", "saved_path_display")
 	copyHistoryAlias(data, "transparentBackground", "transparent_background")
 	copyHistoryAlias(data, "generationId", "generation_id")
 	copyHistoryAlias(data, "imageMetadata", "image_metadata")

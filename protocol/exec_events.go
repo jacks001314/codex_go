@@ -179,6 +179,9 @@ type ThreadItem struct {
 	// Path carries the local artifact of an imageView item (Rust
 	// ThreadItem::ImageView { id, path }).
 	Path string `json:"path,omitempty"`
+	// PathURI is the environment-qualified imageView location (Rust #69103
+	// ThreadItem::ImageView.path_uri). It stays nil when no safe link exists.
+	PathURI *utils.EnvironmentPathURI `json:"path_uri,omitempty"`
 	// EnvironmentCwd is the registered working directory a file change ran
 	// against (Rust #69076/#69499 FileChangeItem.environment_cwd). It stays
 	// in-process: the exec JSON item shape does not carry it.
@@ -214,18 +217,25 @@ type ThreadItem struct {
 	// the TUI keeps its local-parse fallback; a present-but-empty slice keeps
 	// Rust's "no standard action" result instead of re-deriving one. It stays
 	// in-process: the exec/SDK JSON shape does not carry command actions.
-	CommandActions        *[]CommandAction `json:"-"`
-	PluginID              string           `json:"plugin_id,omitempty"`
-	ScriptPath            string           `json:"script_path,omitempty"`
-	AggregatedOutput      *string          `json:"aggregated_output,omitempty"`
-	ExitCode              *int             `json:"exit_code,omitempty"`
-	Status                string           `json:"status,omitempty"`
-	Stdout                string           `json:"stdout,omitempty"`
-	Stderr                string           `json:"stderr,omitempty"`
-	AutoApproved          *bool            `json:"auto_approved,omitempty"`
-	RevisedPrompt         string           `json:"revised_prompt,omitempty"`
-	SavedPath             string           `json:"saved_path,omitempty"`
-	TransparentBackground *bool            `json:"transparent_background,omitempty"`
+	CommandActions   *[]CommandAction `json:"-"`
+	PluginID         string           `json:"plugin_id,omitempty"`
+	ScriptPath       string           `json:"script_path,omitempty"`
+	AggregatedOutput *string          `json:"aggregated_output,omitempty"`
+	ExitCode         *int             `json:"exit_code,omitempty"`
+	Status           string           `json:"status,omitempty"`
+	Stdout           string           `json:"stdout,omitempty"`
+	Stderr           string           `json:"stderr,omitempty"`
+	AutoApproved     *bool            `json:"auto_approved,omitempty"`
+	RevisedPrompt    string           `json:"revised_prompt,omitempty"`
+	SavedPath        string           `json:"saved_path,omitempty"`
+	// SavedPathURI is the environment-qualified generated image location
+	// (Rust #69103 ImageGenerationItem.saved_path_uri).
+	SavedPathURI *utils.EnvironmentPathURI `json:"saved_path_uri,omitempty"`
+	// SavedPathDisplay keeps the original spelling for display only when the
+	// producing machine is unknown and saved_path cannot represent it (Rust
+	// #69103 ImageGenerationItem.saved_path_display).
+	SavedPathDisplay      *string `json:"saved_path_display,omitempty"`
+	TransparentBackground *bool   `json:"transparent_background,omitempty"`
 	// GenerationID is the backend-provided image generation identifier
 	// (Rust #57552). It is omitted for older records that predate the field.
 	GenerationID *string `json:"generation_id,omitempty"`

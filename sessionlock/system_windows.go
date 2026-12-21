@@ -16,9 +16,12 @@ const (
 	wtsSessionInfoEx      = 25
 	wtsSessionStateLock   = 0
 	wtsSessionStateUnlock = 1
-	// wtsInfoExLevel1Size covers Level plus the level-1 payload up to
-	// SessionFlags: SessionId, SessionState and SessionFlags.
-	wtsInfoExLevel1HeaderSize = 4 + 4 + 4 + 4
+	// WTSINFOEXW has 4 bytes of padding after Level so the Level-1 payload
+	// (which contains 64-bit time fields) is 8-byte aligned: Data starts at
+	// offset 8, and SessionFlags is the third DWORD of WTSINFOEX_LEVEL1_W
+	// (SessionId at 8, SessionState at 12, SessionFlags at 16).
+	wtsInfoExLevel1HeaderSize = 4 + 4 + 4 + 4 + 4
+	wtsInfoExSessionFlagsOff  = 16
 )
 
 var (
@@ -66,7 +69,7 @@ func ParseWTSInfoEx(data []byte) (bool, error) {
 	if level != 1 {
 		return false, fmt.Errorf("unsupported Windows session information level: %d", level)
 	}
-	flags := int32(binary.LittleEndian.Uint32(data[12:16]))
+	flags := int32(binary.LittleEndian.Uint32(data[wtsInfoExSessionFlagsOff : wtsInfoExSessionFlagsOff+4]))
 	switch flags {
 	case wtsSessionStateLock:
 		return true, nil

@@ -80,6 +80,19 @@ func (r *RuntimeRouter) emitWebSearchAnalyticsEvent(ctx context.Context, connect
 	})
 }
 
+// imageGenerationSavedPathPresent mirrors Rust #69103 reducer.rs: a foreign
+// saved path whose native field was moved to savedPathUri still counts as a
+// saved image.
+func imageGenerationSavedPathPresent(item *ThreadItem) bool {
+	if item == nil {
+		return false
+	}
+	if threadItemStringPtrFromData(item.Data, "savedPath", "saved_path") != nil {
+		return true
+	}
+	return threadItemEnvironmentPathURIFromAny(firstDefinedMapValue(item.Data, "savedPathUri", "saved_path_uri")) != nil
+}
+
 func (r *RuntimeRouter) emitImageGenerationAnalyticsEvent(ctx context.Context, connectionID string, threadID string, turnID string, item *ThreadItem, runConfig *appTurnRunConfig) {
 	if r == nil || r.services.Analytics == nil || item == nil || runConfig == nil || r.threadAnalyticsDisabled(threadID) {
 		return
@@ -103,7 +116,7 @@ func (r *RuntimeRouter) emitImageGenerationAnalyticsEvent(ctx context.Context, c
 	params := telemetry.CodexImageGenerationEventParams{
 		CodexToolItemEventBase: base,
 		RevisedPromptPresent:   threadItemStringPtrFromData(item.Data, "revisedPrompt", "revised_prompt") != nil,
-		SavedPathPresent:       threadItemStringPtrFromData(item.Data, "savedPath", "saved_path") != nil,
+		SavedPathPresent:       imageGenerationSavedPathPresent(item),
 		TransparentBackground:  threadItemBoolPtrFromData(item.Data, "transparentBackground", "transparent_background"),
 		ImagegenRequestID:      stringPtrIfNotEmpty(r.takeImageGenerationRequestID(threadID, firstNonEmpty(item.CallID, item.ID))),
 		GenerationID:           threadItemStringPtrFromData(item.Data, "generationId", "generation_id"),

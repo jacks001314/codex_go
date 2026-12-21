@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strings"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 type LegacyAppPathString struct {
@@ -65,16 +66,11 @@ func LegacyAppPathStringFromURI(uri *PathURI, convention PathConvention) (Legacy
 		return LegacyAppPathString{}, &LegacyError{Reason: "path URI is nil"}
 	}
 	if data := opaqueFallbackBytes(uri.url); data != nil {
-		if convention == ConventionWindows && len(data)%2 == 0 {
-			values := make([]uint16, len(data)/2)
-			for i := range values {
-				values[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
-			}
-			return LegacyAppPathString{Value: string(utf16.Decode(values))}, nil
+		rendered, ok := renderOpaqueFallback(data, convention)
+		if !ok {
+			return LegacyAppPathString{}, &LegacyError{Reason: "opaque fallback path URI cannot be recovered as a native path", Path: uri.String(), Convention: convention}
 		}
-		if convention == ConventionPosix {
-			return LegacyAppPathString{Value: string(data)}, nil
-		}
+		return LegacyAppPathString{Value: rendered}, nil
 	}
 	switch convention {
 	case ConventionPosix:
@@ -185,9 +181,68 @@ func (p *LegacyAppPathString) RenderForUI() string {
 func decodeSegmentLossy(segment string) string {
 	decoded, err := url.PathUnescape(segment)
 	if err != nil {
-		return segment
+		decoded = segment
 	}
-	return decoded
+	return lossyUTF8String(decoded)
+}
+
+// renderOpaqueFallback mirrors Rust render_opaque_fallback (#69103): an opaque
+// payload renders only when it encodes an absolute path for the convention.
+// POSIX needs a leading `/`; Windows needs a UTF-16LE drive root or a UNC or
+// namespace prefix. Invalid UTF-8 becomes the replacement character.
+func renderOpaqueFallback(data []byte, convention PathConvention) (string, bool) {
+	switch convention {
+	case ConventionPosix:
+		if len(data) == 0 || data[0] != '/' {
+			return "", false
+		}
+		return lossyUTF8Bytes(data), true
+	case ConventionWindows:
+		if len(data)%2 != 0 {
+			return "", false
+		}
+		units := make([]uint16, len(data)/2)
+		for i := range units {
+			units[i] = uint16(data[i*2]) | uint16(data[i*2+1])<<8
+		}
+		isSeparator := func(value uint16) bool { return value == '\\' || value == '/' }
+		hasDriveRoot := len(units) >= 3 && units[0] < 0x80 && pathURIASCIIAlpha(byte(units[0])) && units[1] == ':' && isSeparator(units[2])
+		hasNamespaceRoot := len(units) >= 2 && isSeparator(units[0]) && isSeparator(units[1])
+		if !hasDriveRoot && !hasNamespaceRoot {
+			return "", false
+		}
+		return string(utf16.Decode(units)), true
+	default:
+		return "", false
+	}
+}
+
+// lossyUTF8String mirrors Rust String::from_utf8_lossy: each invalid byte
+// becomes the replacement character.
+func lossyUTF8String(text string) string {
+	if utf8.ValidString(text) {
+		return text
+	}
+	return lossyUTF8Bytes([]byte(text))
+}
+
+func lossyUTF8Bytes(raw []byte) string {
+	if utf8.Valid(raw) {
+		return string(raw)
+	}
+	var builder strings.Builder
+	builder.Grow(len(raw))
+	for len(raw) > 0 {
+		character, size := utf8.DecodeRune(raw)
+		if character == utf8.RuneError && size <= 1 {
+			builder.WriteRune(utf8.RuneError)
+			raw = raw[1:]
+			continue
+		}
+		builder.Write(raw[:size])
+		raw = raw[size:]
+	}
+	return builder.String()
 }
 
 // LegacyAppPathStringFromPathURIExact mirrors Rust
@@ -220,6 +275,32 @@ func LegacyAppPathStringFromInferredPathURIExact(uri *PathURI) (LegacyAppPathStr
 		return LegacyAppPathString{}, false
 	}
 	return LegacyAppPathStringFromPathURIExact(uri, convention)
+}
+
+// ImageViewFileReference renders an image-view path spelling for the API and
+// returns its environment-qualified link (Rust #69103
+// ThreadItemPayload::image_view / LegacyAppPathString::with_file_reference).
+// The spelling is either a file URI or a native absolute path; anything else
+// stays plain text without a link.
+func ImageViewFileReference(spelling string, owner string) (string, *EnvironmentPathURI) {
+	spelling = strings.TrimSpace(spelling)
+	if spelling == "" {
+		return "", nil
+	}
+	var path *PathURI
+	if parsed, err := Parse(spelling); err == nil && parsed != nil {
+		path = parsed
+	} else {
+		legacy := NewLegacyAppPathString(spelling)
+		if inferred, ok := legacy.ToInferredPathURI(); ok {
+			path = inferred
+		}
+	}
+	if path == nil {
+		return spelling, nil
+	}
+	label, link := WithFileReference(path, strings.TrimSpace(owner))
+	return label.Value, link
 }
 
 // WithFileReference mirrors Rust LegacyAppPathString::with_file_reference
