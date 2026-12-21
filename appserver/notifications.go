@@ -483,6 +483,18 @@ type AgentMessageDeltaNotification struct {
 	deltaEncoded *protocol.AgentMessageDeltaExtension
 }
 
+// DropEncodedDelta discards the in-process encoded patch and reports whether
+// the notification still carries text to forward (Rust #69562: the TUI replay
+// buffer counts only text bytes, so encoded UI patches are dropped before
+// buffering and empty text deltas never reach the TUI).
+func (n *AgentMessageDeltaNotification) DropEncodedDelta() bool {
+	if n == nil {
+		return false
+	}
+	n.deltaEncoded = nil
+	return n.Delta != ""
+}
+
 type PlanDeltaNotification = DeltaNotification
 type FileChangeOutputDeltaNotification = DeltaNotification
 type CommandExecutionOutputDeltaNotification = DeltaNotification

@@ -6765,6 +6765,12 @@ func (c *remoteAppServerTUIClient) handleNotification(message remoteAppServerMes
 		if err := json.Unmarshal(message.Params, &payload); err != nil {
 			return err
 		}
+		// Rust #69562: the TUI replay buffer counts only text bytes, so the
+		// in-process encoded UI patch is dropped before buffering and a delta
+		// with no text is skipped rather than treated as a disconnect.
+		if !payload.DropEncodedDelta() {
+			return nil
+		}
 		if !c.notificationThreadIsActive(payload.ThreadID) {
 			c.send(codextea.ThreadScopedEventMsg{ThreadID: payload.ThreadID, Event: protocol.AgentMessageDelta(payload.ItemID, payload.Delta)})
 			return nil
