@@ -17,17 +17,17 @@ func TestGeneratedImagePreservesPromptPresenceWithoutPromptOrPixelsLikeRust(t *t
 	}{
 		{
 			item:   map[string]any{"type": "imageGeneration", "id": "image", "status": "completed", "result": "private pixels", "generationId": "gen"},
-			record: `{"type":"generatedImage","status":"completed","fileId":null,"savedPath":null,"hasPanoramaPrompt":null,"failure":null,"transparentBackground":null}`,
+			record: `{"type":"generatedImage","generationId":"gen","status":"completed","fileId":null,"savedPath":null,"savedPathUri":null,"hasPanoramaPrompt":null,"failure":null,"transparentBackground":null}`,
 		},
 		{
 			item: map[string]any{"type": "imageGeneration", "id": "image", "status": "completed", "result": "private pixels",
 				"generationId": "gen", "revisedPrompt": "Blue square"},
-			record: `{"type":"generatedImage","status":"completed","fileId":null,"savedPath":null,"hasPanoramaPrompt":false,"failure":null,"transparentBackground":null}`,
+			record: `{"type":"generatedImage","generationId":"gen","status":"completed","fileId":null,"savedPath":null,"savedPathUri":null,"hasPanoramaPrompt":false,"failure":null,"transparentBackground":null}`,
 		},
 		{
 			item: map[string]any{"type": "imageGeneration", "id": "image", "status": "completed", "result": "private pixels",
 				"generationId": "gen", "revisedPrompt": "EQUIRECTANGULAR landscape"},
-			record: `{"type":"generatedImage","status":"completed","fileId":null,"savedPath":null,"hasPanoramaPrompt":true,"failure":null,"transparentBackground":null}`,
+			record: `{"type":"generatedImage","generationId":"gen","status":"completed","fileId":null,"savedPath":null,"savedPathUri":null,"hasPanoramaPrompt":true,"failure":null,"transparentBackground":null}`,
 		},
 	} {
 		records, supported := extractTurnMetadataFacts(marshalTurnMetadataItem(t, testCase.item), false)

@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"codex_go/state"
+	"codex_go/utils"
 )
 
 // Stage committed turn facts privately until the completion transaction
@@ -286,7 +287,7 @@ func (c *TurnMetadataCache) save(ctx context.Context, rollout string, turn *turn
 		return errors.New("turn metadata cache requires an active turn")
 	}
 	firstBatch := turn.count == int64(len(items))
-	contributions := extractTurnMetadataItems(items)
+	contributions := extractTurnMetadataItems(items, turn.id)
 	position := int64(-1)
 	var answer any
 	if completion != nil {
@@ -417,10 +418,16 @@ func (c *TurnMetadataCache) apply(runtime *state.StateRuntime, active map[string
 	active[change.Rollout] = current
 }
 
+// turnMetadataMaxRepeatedIDBytes bounds the IDs an inline image reference
+// repeats in every record (Rust #69723 `MAX_REPEATED_ID_BYTES`).
+const turnMetadataMaxRepeatedIDBytes = 256
+
 // extractTurnMetadataItems derives each item's ordered facts, mirroring Rust
 // `extract_item_metadata`: the cache stores the item ID on every fact, so the
-// repeated ID size is bounded without capping the number of facts.
-func extractTurnMetadataItems(items []turnMetadataItem) []turnMetadataContribution {
+// repeated ID size is bounded without capping the number of facts. Inline
+// image records carry the public coordinates of their image without its
+// pixels (Rust #69723).
+func extractTurnMetadataItems(items []turnMetadataItem, turnID string) []turnMetadataContribution {
 	if len(items) == 0 {
 		return nil
 	}
@@ -437,7 +444,10 @@ func extractTurnMetadataItems(items []turnMetadataItem) []turnMetadataContributi
 		}
 		records := "null"
 		facts, supported := extractTurnMetadataFacts(item.payload, item.inSummary)
-		if supported && (len(facts) <= 1 || len(itemID) <= 256) {
+		if supported && (len(facts) <= 1 || len(itemID) <= turnMetadataMaxRepeatedIDBytes) {
+			if !item.inSummary {
+				attachTurnMetadataImageRefs(turnID, itemID, item.payload, facts)
+			}
 			encoded, err := json.Marshal(facts)
 			if err == nil {
 				records = string(encoded)
@@ -446,6 +456,37 @@ func extractTurnMetadataItems(items []turnMetadataItem) []turnMetadataContributi
 		out = append(out, turnMetadataContribution{ordinal: item.ordinal, itemID: itemID, records: records})
 	}
 	return out
+}
+
+// attachTurnMetadataImageRefs fills each inline image record's imageRef, mirroring
+// Rust #69723 `extract_item_metadata`. An oversized turn, item, or client ID
+// repeats on every record, so such records keep imageRef unset while the image
+// records themselves are preserved.
+func attachTurnMetadataImageRefs(turnID string, itemID string, payload []byte, facts []ThreadTurnMetadataRecord) {
+	if len(turnID) > turnMetadataMaxRepeatedIDBytes || len(itemID) > turnMetadataMaxRepeatedIDBytes {
+		return
+	}
+	var item map[string]any
+	if json.Unmarshal(payload, &item) != nil {
+		return
+	}
+	if clientID := turnMetadataOptionalClientID(item); clientID != nil && len(*clientID) > turnMetadataMaxRepeatedIDBytes {
+		return
+	}
+	for _, reference := range turnMetadataImageRefs(turnID, itemID, item) {
+		if int(reference.Index) >= len(facts) {
+			continue
+		}
+		record := &facts[reference.Index]
+		switch {
+		case record.SteerInlineImage != nil:
+			ref := reference
+			record.SteerInlineImage.ImageRef = &ref
+		case record.GeneratedImage != nil:
+			ref := reference
+			record.GeneratedImage.ImageRef = &ref
+		}
+	}
 }
 
 // turnMetadataItemIsFunctionCallOutput reports whether a projected payload is a
@@ -540,8 +581,12 @@ func collectTurnMetadataSuppliedInputs(content []any, clientID *string, inSummar
 		}
 		if inputType == "image" && turnMetadataInlineDataURL(input) {
 			records = append(records, ThreadTurnMetadataRecord{
-				Type:             ThreadTurnMetadataSteerInlineImageRecordType,
-				SteerInlineImage: &ThreadTurnMetadataSteerInlineImage{ContentIndex: index, ClientID: takeClientID()},
+				Type: ThreadTurnMetadataSteerInlineImageRecordType,
+				SteerInlineImage: &ThreadTurnMetadataSteerInlineImage{
+					ContentIndex: index,
+					ClientID:     takeClientID(),
+					Detail:       turnMetadataStringPtr(input["detail"]),
+				},
 			})
 			continue
 		}
@@ -558,6 +603,47 @@ func collectTurnMetadataSuppliedInputs(content []any, clientID *string, inSummar
 func turnMetadataInlineDataURL(input map[string]any) bool {
 	url := turnMetadataString(input, "url")
 	return len(url) >= len("data:") && strings.EqualFold(url[:len("data:")], "data:")
+}
+
+// turnMetadataImageRefs returns the public coordinates of every inline image
+// an item carries, mirroring Rust #69723 `metadata_refs`: the opening prompt
+// already travels in the summary, and other images need the same coordinates as
+// an item read without retaining their pixels.
+func turnMetadataImageRefs(turnID string, itemID string, item map[string]any) []ThreadImageRef {
+	switch turnMetadataString(item, "type") {
+	case turnMetadataItemUserMessage:
+		clientID := turnMetadataOptionalClientID(item)
+		content, _ := item["content"].([]any)
+		refs := []ThreadImageRef{}
+		attachmentIndex := 0
+		for index, entry := range content {
+			input := turnMetadataObject(entry)
+			inputType := turnMetadataString(input, "type")
+			if inputType != "image" && inputType != "localImage" {
+				continue
+			}
+			// File IDs, local paths and remote URLs keep their attachment slot
+			// but yield no reference.
+			if inputType == "image" && turnMetadataString(input, "fileId") == "" {
+				if payload, ok := threadInlineImageBody(turnMetadataString(input, "url")); ok {
+					refs = append(refs, *threadImageRef(turnID, itemID, index, payload, threadUserInputSourceKey(clientID, attachmentIndex)))
+				}
+			}
+			attachmentIndex++
+		}
+		return refs
+	case turnMetadataItemImageGeneration:
+		if turnMetadataString(item, "fileId") != "" {
+			return nil
+		}
+		payload, ok := threadGeneratedImageBody(turnMetadataString(item, "result"))
+		if !ok {
+			return nil
+		}
+		return []ThreadImageRef{*threadImageRef(turnID, itemID, 0, payload, nil)}
+	default:
+		return nil
+	}
 }
 
 // turnMetadataSteerInput returns the original input entry. Rust deserializes it
@@ -586,6 +672,8 @@ func collectTurnMetadataGeneratedImage(item map[string]any) ThreadTurnMetadataRe
 		Status:                turnMetadataString(item, "status"),
 		FileID:                turnMetadataStringPtr(item["fileId"]),
 		SavedPath:             turnMetadataStringPtr(item["savedPath"]),
+		GenerationID:          turnMetadataStringPtrFromKeys(item, "generationId", "generation_id"),
+		SavedPathURI:          utils.EnvironmentPathURIFromWire(turnMetadataString(item, "savedPathUri")),
 		Failure:               item["failure"],
 		TransparentBackground: turnMetadataBoolPtr(item["transparentBackground"]),
 	}
@@ -609,6 +697,16 @@ func turnMetadataStringPtr(value any) *string {
 		return nil
 	}
 	return &text
+}
+
+// turnMetadataStringPtrFromKeys reads the first non-empty string among keys.
+func turnMetadataStringPtrFromKeys(values map[string]any, keys ...string) *string {
+	for _, key := range keys {
+		if text := turnMetadataString(values, key); text != "" {
+			return &text
+		}
+	}
+	return nil
 }
 
 // turnMetadataBoolPtr keeps a stored boolean, or nil when the field is absent.

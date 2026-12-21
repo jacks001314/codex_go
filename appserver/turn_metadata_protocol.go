@@ -1,6 +1,10 @@
 package appserver
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"codex_go/utils"
+)
 
 // Experimental per-turn metadata records derived from verified local history
 // (Rust #65571 `app-server-protocol/src/protocol/v2/turn_metadata.rs`). Search
@@ -57,9 +61,15 @@ type ThreadTurnMetadataSteer struct {
 }
 
 // ThreadTurnMetadataSteerInlineImage marks a data-URL image input. The record
-// carries no preview bytes: clients read them from the original input at
-// ContentIndex.
+// carries no preview bytes: clients pass ImageRef's coordinates to
+// thread/images/read, and older records without a reference require reading the
+// original input at ContentIndex (Rust #69723).
 type ThreadTurnMetadataSteerInlineImage struct {
+	// ImageRef carries the public coordinates of the inline image, when the
+	// task supplied eligible IDs and the item is not part of a summary.
+	ImageRef *ThreadImageRef
+	// Detail is the image detail the client supplied, when it supplied one.
+	Detail       *string
 	ContentIndex int
 	// ClientID repeats the client's message ID, carried only at index zero.
 	ClientID *string
@@ -76,11 +86,19 @@ type ThreadTurnMetadataAttachment struct {
 // the revised prompt text, keeping only whether that prompt asks for a panorama
 // (Rust #66631).
 type ThreadTurnMetadataGeneratedImage struct {
-	Status string
+	// ImageRef carries the public coordinates of an inline generated image; nil
+	// for file-backed images and for summaries.
+	ImageRef *ThreadImageRef
+	// GenerationID is the image backend's identifier for this generation.
+	GenerationID *string
+	Status       string
 	// FileID is set for a file-backed image and nil for an inline one.
 	FileID *string
 	// SavedPath is the path the image was written to, when one was saved.
 	SavedPath *string
+	// SavedPathURI is the environment-qualified form of SavedPath, always
+	// serialized and null when the item recorded no URI.
+	SavedPathURI *utils.EnvironmentPathURI
 	// HasPanoramaPrompt is nil when the item recorded no revised prompt.
 	HasPanoramaPrompt *bool
 	// Failure is the item's structured generation failure, if any.
@@ -148,9 +166,11 @@ type threadTurnMetadataSteerFields struct {
 
 // threadTurnMetadataSteerImageFields is the wire body of a data-URL image steer.
 type threadTurnMetadataSteerImageFields struct {
-	Type         string  `json:"type"`
-	ContentIndex int     `json:"contentIndex"`
-	ClientID     *string `json:"clientId,omitempty"`
+	Type         string          `json:"type"`
+	ImageRef     *ThreadImageRef `json:"imageRef,omitempty"`
+	Detail       *string         `json:"detail,omitempty"`
+	ContentIndex int             `json:"contentIndex"`
+	ClientID     *string         `json:"clientId,omitempty"`
 }
 
 // threadTurnMetadataAttachmentFields is the wire body of an attachment record.
@@ -162,13 +182,16 @@ type threadTurnMetadataAttachmentFields struct {
 // threadTurnMetadataGeneratedImageFields is the wire body of a generated-image
 // record. Every member serializes, so an absent detail is an explicit null.
 type threadTurnMetadataGeneratedImageFields struct {
-	Type                  string  `json:"type"`
-	Status                string  `json:"status"`
-	FileID                *string `json:"fileId"`
-	SavedPath             *string `json:"savedPath"`
-	HasPanoramaPrompt     *bool   `json:"hasPanoramaPrompt"`
-	Failure               any     `json:"failure"`
-	TransparentBackground *bool   `json:"transparentBackground"`
+	Type                  string                    `json:"type"`
+	ImageRef              *ThreadImageRef           `json:"imageRef,omitempty"`
+	GenerationID          *string                   `json:"generationId"`
+	Status                string                    `json:"status"`
+	FileID                *string                   `json:"fileId"`
+	SavedPath             *string                   `json:"savedPath"`
+	SavedPathURI          *utils.EnvironmentPathURI `json:"savedPathUri"`
+	HasPanoramaPrompt     *bool                     `json:"hasPanoramaPrompt"`
+	Failure               any                       `json:"failure"`
+	TransparentBackground *bool                     `json:"transparentBackground"`
 }
 
 // threadTurnMetadataTypeOnly is the wire body of an unrecognized tag: Rust's
@@ -196,6 +219,8 @@ func (r ThreadTurnMetadataRecord) MarshalJSON() ([]byte, error) {
 		}
 		return json.Marshal(threadTurnMetadataSteerImageFields{
 			Type:         r.Type,
+			ImageRef:     r.SteerInlineImage.ImageRef,
+			Detail:       r.SteerInlineImage.Detail,
 			ContentIndex: r.SteerInlineImage.ContentIndex,
 			ClientID:     r.SteerInlineImage.ClientID,
 		})
@@ -210,9 +235,12 @@ func (r ThreadTurnMetadataRecord) MarshalJSON() ([]byte, error) {
 		}
 		return json.Marshal(threadTurnMetadataGeneratedImageFields{
 			Type:                  r.Type,
+			ImageRef:              r.GeneratedImage.ImageRef,
+			GenerationID:          r.GeneratedImage.GenerationID,
 			Status:                r.GeneratedImage.Status,
 			FileID:                r.GeneratedImage.FileID,
 			SavedPath:             r.GeneratedImage.SavedPath,
+			SavedPathURI:          r.GeneratedImage.SavedPathURI,
 			HasPanoramaPrompt:     r.GeneratedImage.HasPanoramaPrompt,
 			Failure:               r.GeneratedImage.Failure,
 			TransparentBackground: r.GeneratedImage.TransparentBackground,
@@ -250,6 +278,8 @@ func (r *ThreadTurnMetadataRecord) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.SteerInlineImage = &ThreadTurnMetadataSteerInlineImage{
+			ImageRef:     fields.ImageRef,
+			Detail:       fields.Detail,
 			ContentIndex: fields.ContentIndex,
 			ClientID:     fields.ClientID,
 		}
@@ -265,9 +295,12 @@ func (r *ThreadTurnMetadataRecord) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.GeneratedImage = &ThreadTurnMetadataGeneratedImage{
+			ImageRef:              fields.ImageRef,
+			GenerationID:          fields.GenerationID,
 			Status:                fields.Status,
 			FileID:                fields.FileID,
 			SavedPath:             fields.SavedPath,
+			SavedPathURI:          fields.SavedPathURI,
 			HasPanoramaPrompt:     fields.HasPanoramaPrompt,
 			Failure:               fields.Failure,
 			TransparentBackground: fields.TransparentBackground,

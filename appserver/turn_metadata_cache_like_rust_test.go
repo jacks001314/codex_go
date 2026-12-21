@@ -162,7 +162,7 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 		{ordinal: 2, itemID: "sleep", payload: []byte(`{"type":"sleep","id":"sleep","durationMs":1}`)},
 		{ordinal: 3, itemID: "command", payload: []byte(`{"type":"commandExecution","id":"command"}`)},
 		{ordinal: 4, itemID: "missing-id", payload: []byte(`{"type":"webSearch","query":"one"}`)},
-	})
+	}, "turn")
 	if len(contributions) != 4 {
 		t.Fatalf("contributions = %d, want 4", len(contributions))
 	}
@@ -182,7 +182,7 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 	bounded := extractTurnMetadataItems([]turnMetadataItem{{
 		ordinal: 1, itemID: longID,
 		payload: []byte(`{"type":"webSearch","id":"` + longID + `","query":"one","action":{"type":"search","queries":["one","two"]}}`),
-	}})
+	}}, "turn")
 	if len(bounded) != 1 || bounded[0].records != "null" {
 		t.Fatalf("bounded contribution = %+v, want null for a long repeated item ID", bounded)
 	}
