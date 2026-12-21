@@ -4113,6 +4113,9 @@ func experimentalAPIFieldReasonForRequest(request *Request) string {
 		if rawParamTrue(request, "isolatedDynamicTools") {
 			return "thread/start.isolatedDynamicTools"
 		}
+		if rawParamTrue(request, "disableImplicitProjectTrust") {
+			return "thread/start.disableImplicitProjectTrust"
+		}
 	case MethodTurnStart:
 		if rawParamArrayNonEmpty(request, "dynamicTools") {
 			return "turn/start.dynamicTools"
@@ -7837,9 +7840,29 @@ func (r *RuntimeRouter) effectiveConfigForThreadStart(params *ThreadStartParams)
 	// Git checkout or project-local config directory is projectless, so
 	// thread/start must not persist implicit trust there.
 	if threadStartEffectivePermissionsTrustProject(cfg, cwd, params) && !cfg.IsProjectless() {
+		// Rust #69726: a client preparing a thread can refuse the implicit
+		// trust decision so it happens only when the user submits a prompt.
+		if params != nil && params.DisableImplicitProjectTrust &&
+			!threadStartRequestsIsolation(params) &&
+			threadStartActiveProjectHasNoTrustLevel(cfg, cwd) {
+			return nil, jsonRPCInvalidRequest("thread start would implicitly trust the project")
+		}
 		r.trustThreadStartProject(cwd)
 	}
 	return cfg, nil
+}
+
+// threadStartActiveProjectHasNoTrustLevel mirrors Rust #69726's
+// `config.active_project.trust_level.is_none()`: the rejection only fires when
+// the effective configuration records no trust level for the active project of
+// cwd, so an already-trusted project can still start with the flag set.
+func threadStartActiveProjectHasNoTrustLevel(cfg *config.Config, cwd string) bool {
+	if cfg == nil {
+		return true
+	}
+	repoRoot, _ := config.GitRootForTrust(cwd)
+	_, ok := cfg.ProjectTrustLevelForLookup(config.ProjectTrustLookupForTarget(cwd, repoRoot))
+	return !ok
 }
 
 // threadStartUsesExplicitProviderCatalog reports whether the effective

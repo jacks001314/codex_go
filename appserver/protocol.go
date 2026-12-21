@@ -1836,8 +1836,13 @@ type ThreadStartParams struct {
 	// IsolatedDynamicTools starts a fresh ephemeral thread that sees only the
 	// host-supplied instructions and dynamic tools (Rust #67966/#67973
 	// thread/start.isolatedDynamicTools). Requires experimentalApi.
-	IsolatedDynamicTools *bool             `json:"isolatedDynamicTools,omitempty"`
-	DynamicTools         []json.RawMessage `json:"dynamicTools,omitempty"`
+	IsolatedDynamicTools *bool `json:"isolatedDynamicTools,omitempty"`
+	// DisableImplicitProjectTrust rejects the start before creating a thread
+	// when the effective permissions would implicitly grant project trust
+	// (Rust #69726). Requires experimentalApi; omit or set false for the
+	// usual behavior.
+	DisableImplicitProjectTrust bool              `json:"disableImplicitProjectTrust,omitempty"`
+	DynamicTools                []json.RawMessage `json:"dynamicTools,omitempty"`
 	// AllowedTools restricts the thread's tool inventory for its lifetime. An
 	// empty list disables all tools; nil preserves ordinary setup (Rust #45711).
 	AllowedTools *[]string `json:"allowedTools,omitempty"`

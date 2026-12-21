@@ -6,9 +6,13 @@ import (
 	"strings"
 )
 
-// ErrInvalidRequestCountry reports a country code that is not exactly two
-// ASCII letters.
-var ErrInvalidRequestCountry = errors.New("request country must contain exactly two ASCII letters")
+// ErrInvalidRequestCountry reports a country code that is not two ASCII
+// letters or Cloudflare's Tor marker T1.
+var ErrInvalidRequestCountry = errors.New("request country must be two ASCII letters or T1")
+
+// cloudflareTorCode is Cloudflare's Tor marker accepted alongside ISO codes
+// (#69695).
+const cloudflareTorCode = "T1"
 
 type requestCountryKind uint8
 
@@ -31,10 +35,13 @@ type RequestCountry struct {
 // JSON null.
 var UnknownRequestCountry = RequestCountry{kind: requestCountryUnknown}
 
-// ParseRequestCountry normalizes a two-letter ASCII country code. The special
-// code XX means explicitly unknown.
+// ParseRequestCountry normalizes a two-letter ASCII country code or
+// Cloudflare's Tor marker T1. The special code XX means explicitly unknown.
 func ParseRequestCountry(code string) (RequestCountry, error) {
 	code = strings.TrimSpace(code)
+	if strings.EqualFold(code, cloudflareTorCode) {
+		return RequestCountry{kind: requestCountryKnown, code: cloudflareTorCode}, nil
+	}
 	if len(code) != 2 {
 		return RequestCountry{}, ErrInvalidRequestCountry
 	}
