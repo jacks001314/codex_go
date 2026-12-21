@@ -1141,6 +1141,13 @@ type ThreadItem struct {
 	// original assistant message (Rust #69525 AgentMessageItem.rendering).
 	// It is in-process only: the v2 wire item does not carry it.
 	rendering *protocol.RenderedAgentMessage
+	// intelligentUI holds the decoded display program of an assistant message
+	// whose format is intelligent_ui (Rust #69534
+	// ThreadItemPayload::AgentMessage.intelligent_ui). It is in-process only:
+	// the v2 wire item skips the field. Upstream initializes the value to None
+	// and skips it on the wire, so Go leaves it nil until a renderer supplies a
+	// program.
+	intelligentUI *protocol.IntelligentUI
 	// imageRefs replaces eligible inline user-message images with list-only
 	// references (Rust #66785). Keys are content-array positions, so the same
 	// item read back through thread/images/read still returns the inline body.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"codex_go/model"
+	"codex_go/protocol"
 	"codex_go/realtime"
 )
 
@@ -468,7 +469,20 @@ type DeltaNotification struct {
 	Delta    string `json:"delta"`
 }
 
-type AgentMessageDeltaNotification = DeltaNotification
+// AgentMessageDeltaNotification carries a plain text delta plus, in process
+// only, the encoded extension changes a renderer produced for the same
+// message (Rust #69534 delta_encoded). The encoded value is skipped on the
+// wire, so the notification shape matches the plain delta notification.
+type AgentMessageDeltaNotification struct {
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
+	ItemID   string `json:"itemId"`
+	Delta    string `json:"delta"`
+	// deltaEncoded is the renderer's encoded delta payload. It is in-process
+	// only and never serialized.
+	deltaEncoded *protocol.AgentMessageDeltaExtension
+}
+
 type PlanDeltaNotification = DeltaNotification
 type FileChangeOutputDeltaNotification = DeltaNotification
 type CommandExecutionOutputDeltaNotification = DeltaNotification

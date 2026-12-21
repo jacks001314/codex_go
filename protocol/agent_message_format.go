@@ -64,6 +64,18 @@ func (m *RenderedAgentMessage) Clone() *RenderedAgentMessage {
 	return &clone
 }
 
+// IntelligentUI mirrors Rust's v2 `IntelligentUi` marker (Rust #69534): the
+// decoded display program of an assistant message whose format is
+// intelligent_ui. It is an in-process marker only, so the wire item never
+// carries it.
+type IntelligentUI struct{}
+
+// AgentMessageDeltaExtension mirrors Rust's v2 `AgentMessageDeltaExtension`
+// (Rust #69534): encoded changes to an assistant message sent alongside the
+// plain text delta. Public builds carry no encoded fields, so the value stays
+// empty and `delta_encoded` is skipped on the wire.
+type AgentMessageDeltaExtension struct{}
+
 // CloneAgentMessageFormat copies an in-process renderer format label.
 func CloneAgentMessageFormat(format *AgentMessageFormat) *AgentMessageFormat {
 	if format == nil {
