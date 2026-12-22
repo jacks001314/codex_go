@@ -28,12 +28,13 @@ type FileChange struct {
 }
 
 type DiffTracker struct {
-	valid        bool
-	displayRoots map[string]string
-	baseline     map[trackedPath]string
-	current      map[trackedPath]string
-	origin       map[trackedPath]trackedPath
-	unified      *string
+	valid              bool
+	prefixEnvironments bool
+	displayRoots       map[string]string
+	baseline           map[trackedPath]string
+	current            map[trackedPath]string
+	origin             map[trackedPath]trackedPath
+	unified            *string
 }
 
 type trackedPath struct {
@@ -52,10 +53,7 @@ func NewDiffTracker() *DiffTracker {
 
 func NewDiffTrackerWithDisplayRoots(roots map[string]string) *DiffTracker {
 	tracker := NewDiffTracker()
-	tracker.displayRoots = map[string]string{}
-	for key, value := range roots {
-		tracker.displayRoots[key] = filepath.Clean(value)
-	}
+	tracker.UpdateDisplayRoots(roots)
 	return tracker
 }
 
@@ -63,16 +61,15 @@ func NewDiffTrackerWithDisplayRoots(roots map[string]string) *DiffTracker {
 // turn (Rust #61820 `TurnDiffTracker::update_environment_display_roots`). A
 // steer can restart sampling with a different working directory, but an
 // already published relative path has to keep referring to the same root.
-// Adding a previously unseen environment can add an id prefix to every header,
-// so the cached unified diff is rebuilt from scratch.
+// The known roots also feed the environment count, so a multi-environment turn
+// prefixes diff headers from its first diff onward (Rust #69666).
 func (t *DiffTracker) UpdateDisplayRoots(roots map[string]string) {
-	if t == nil || len(roots) == 0 {
+	if t == nil {
 		return
 	}
 	if t.displayRoots == nil {
 		t.displayRoots = map[string]string{}
 	}
-	previous := len(t.displayRoots)
 	for environmentID, root := range roots {
 		if strings.TrimSpace(root) == "" {
 			continue
@@ -82,7 +79,32 @@ func (t *DiffTracker) UpdateDisplayRoots(roots map[string]string) {
 		}
 		t.displayRoots[environmentID] = filepath.Clean(root)
 	}
-	if len(t.displayRoots) != previous && t.unified != nil {
+	t.UpdateEnvironmentCount(len(t.displayRoots))
+}
+
+// NeedsDisplayRoot reports whether this environment's display root still has to
+// be discovered (Rust `TurnDiffTracker::needs_display_root`). Apply patch asks
+// before the first edit in an environment instead of every root being
+// discovered at turn start, so a turn that never edits an environment does not
+// wait for that environment's Git lookup.
+func (t *DiffTracker) NeedsDisplayRoot(environmentID string) bool {
+	if t == nil || !t.valid {
+		return false
+	}
+	_, ok := t.displayRoots[environmentID]
+	return !ok
+}
+
+// UpdateEnvironmentCount records how many environments the turn resolves (Rust
+// `TurnDiffTracker::update_environment_count`). More than one environment can
+// add an id prefix to every diff header, so the cached unified diff is rebuilt
+// the moment that starts.
+func (t *DiffTracker) UpdateEnvironmentCount(count int) {
+	if t == nil || !t.valid || count <= 1 || t.prefixEnvironments {
+		return
+	}
+	t.prefixEnvironments = true
+	if t.unified != nil {
 		t.refresh()
 	}
 }
@@ -241,7 +263,7 @@ func (t *DiffTracker) displayPath(path trackedPath) string {
 		}
 	}
 	display = filepath.ToSlash(display)
-	if len(t.displayRoots) > 1 && path.EnvironmentID != "" {
+	if t.prefixEnvironments && path.EnvironmentID != "" {
 		return path.EnvironmentID + "/" + display
 	}
 	return display

@@ -3631,6 +3631,11 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 			defer span.End()
 		}
 		r.emitToolCallMetrics(r.services.TurnMetrics, execution)
+		// Rust #69666 resolves the diff display root from the apply_patch handler
+		// while the step context is alive; the Go runtime publishes the turn diff
+		// from committed items after the active turn is consumed, so the root is
+		// cached here instead.
+		r.resolveTurnDiffDisplayRootForToolExecution(threadID, turnID, execution)
 		// Rust's registry classifies the call's shell script for memory reads
 		// once the result is known (core's memory_usage::emit_metric_for_tool_read).
 		r.emitMemoryUsageMetrics(execution)
@@ -6470,9 +6475,12 @@ func (r *RuntimeRouter) notifyTurnDiffFromSessionItem(threadID string, turnID st
 	if tracker == nil {
 		return
 	}
-	tracker.UpdateDisplayRoots(r.turnDiffDisplayRoots(threadID))
+	registered := runtimeFileChangeEnvironmentCWD(item)
+	environmentID := runtimeFileChangeEnvironmentID(item)
+	r.resolveTurnDiffDisplayRootForEnvironment(threadID, tracker, environmentID, turnDiffRegisteredCWD(registered))
+	changes = r.absoluteTurnDiffFileChanges(registered, threadID, environmentID, changes)
 	hadDiff := tracker.UnifiedDiff() != nil
-	tracker.Track(runtimeFileChangeEnvironmentID(item), changes, true)
+	tracker.Track(environmentID, changes, true)
 	diff := tracker.UnifiedDiff()
 	if !hadDiff && diff == nil {
 		return
@@ -6488,12 +6496,85 @@ func (r *RuntimeRouter) notifyTurnDiffFromSessionItem(threadID string, turnID st
 	})
 }
 
-// turnDiffDisplayRoots mirrors Rust #61820: the turn's environments contribute
-// their display roots so published diff paths stay relative to the environment
-// they were measured in. The tracker keeps the first root it saw per
+// absoluteTurnDiffFileChanges resolves each applied change against the
+// environment working directory. Rust's `AppliedPatchChange.path` is an
+// absolute `PathUri`, which is what lets the tracker render a repo-relative
+// display path from the environment's display root (Rust #69666). The item's
+// registered working directory is authoritative; the turn's environment table
+// is only a fallback for items recorded without one.
+func (r *RuntimeRouter) absoluteTurnDiffFileChanges(registered *utils.RegisteredPath, threadID string, environmentID string, changes []runtimeutil.FileChange) []runtimeutil.FileChange {
+	if len(changes) == 0 {
+		return changes
+	}
+	cwd := turnDiffRegisteredCWD(registered)
+	if cwd == "" {
+		cwd = r.turnDiffEnvironmentCWD(threadID, environmentID)
+	}
+	if strings.TrimSpace(cwd) == "" {
+		return changes
+	}
+	resolved := make([]runtimeutil.FileChange, len(changes))
+	copy(resolved, changes)
+	for index := range resolved {
+		resolved[index].Path = absoluteTurnDiffPath(cwd, resolved[index].Path)
+		if resolved[index].MovePath != nil {
+			movePath := absoluteTurnDiffPath(cwd, *resolved[index].MovePath)
+			resolved[index].MovePath = &movePath
+		}
+	}
+	return resolved
+}
+
+// turnDiffRegisteredCWD returns the native path spelling of a registered
+// working directory (Rust `RegisteredPath::path`).
+func turnDiffRegisteredCWD(registered *utils.RegisteredPath) string {
+	if registered == nil || registered.Path == nil {
+		return ""
+	}
+	return strings.TrimSpace(registered.Path.NativePathString())
+}
+
+func absoluteTurnDiffPath(cwd string, path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" || filepath.IsAbs(path) {
+		return path
+	}
+	joined := filepath.Join(cwd, path)
+	if abs, err := filepath.Abs(joined); err == nil {
+		return abs
+	}
+	return filepath.Clean(joined)
+}
+
+// turnDiffEnvironmentCWD returns the working directory of one turn environment,
+// falling back to the turn cwd for the implicit local environment.
+func (r *RuntimeRouter) turnDiffEnvironmentCWD(threadID string, environmentID string) string {
+	environmentID = strings.TrimSpace(environmentID)
+	if environmentID == "" {
+		environmentID = localEnvironmentID
+	}
+	if roots := r.turnDiffEnvironmentCWDs(threadID); len(roots) > 0 {
+		if cwd := strings.TrimSpace(roots[environmentID]); cwd != "" {
+			return cwd
+		}
+		if environmentID == localEnvironmentID {
+			if cwd := strings.TrimSpace(roots[""]); cwd != "" {
+				return cwd
+			}
+		}
+	}
+	if params := r.activeTurnParams(threadID); params != nil {
+		return strings.TrimSpace(firstNonEmpty(turnCWD(params), r.services.DefaultCWD))
+	}
+	return strings.TrimSpace(r.services.DefaultCWD)
+}
+
+// turnDiffEnvironmentCWDs mirrors the environment working directories a turn
+// resolves, each as a display root candidate (Rust #61820/#69666
+// `turn_diff_display_roots`). The tracker keeps the first root it saw per
 // environment, so a steer that changes the working directory cannot rewrite an
 // already published header.
-func (r *RuntimeRouter) turnDiffDisplayRoots(threadID string) map[string]string {
+func (r *RuntimeRouter) turnDiffEnvironmentCWDs(threadID string) map[string]string {
 	if r == nil {
 		return nil
 	}
@@ -6524,6 +6605,169 @@ func (r *RuntimeRouter) turnDiffDisplayRoots(threadID string) map[string]string 
 	return roots
 }
 
+// turnDiffDisplayRootsForEnvironment mirrors Rust #69666
+// `turn_diff_display_roots(step_context, target_id)`: only the environment a
+// patch targets has its display root resolved, and the repository root is
+// discovered then instead of at turn start. A Guardian review session, or a
+// turn with the cwd-relative diff feature enabled, uses the environment's
+// working directory directly so no Git discovery can block it.
+func (r *RuntimeRouter) turnDiffDisplayRootsForEnvironment(threadID string, targetID string, cwdOverride string) map[string]string {
+	if r == nil {
+		return nil
+	}
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		targetID = localEnvironmentID
+	}
+	params := r.activeTurnParams(threadID)
+	cwdOverride = strings.TrimSpace(cwdOverride)
+	if params == nil {
+		// The turn's environment table is already gone (the runtime publishes
+		// its diff after the active turn is consumed), so the registered
+		// working directory the patch recorded is all that is left.
+		if cwdOverride == "" {
+			return nil
+		}
+		return map[string]string{targetID: turnDiffDisplayRoot(context.Background(), nil, cwdOverride)}
+	}
+	environments := r.unifiedExecEnvironmentsForTurn(params)
+	if r.guardianReviewTurn(threadID, params) || r.turnUsesCWDRelativeDiffs(threadID) {
+		roots := r.turnDiffEnvironmentCWDs(threadID)
+		if len(roots) == 0 && cwdOverride != "" {
+			return map[string]string{targetID: cwdOverride}
+		}
+		return roots
+	}
+	cwd := func(environment tool.UnifiedExecEnvironment) string {
+		return strings.TrimSpace(firstNonEmpty(environment.CWD, turnCWD(params), r.services.DefaultCWD))
+	}
+	resolveID := ""
+	resolveCWD := ""
+	if cwdOverride != "" {
+		// Rust's apply_patch resolves the display root from the registered
+		// working directory the patch was prepared against (#69076/#69666).
+		resolveID = targetID
+		resolveCWD = cwdOverride
+	}
+	if resolveID == "" && len(environments) == 0 && (targetID == localEnvironmentID) {
+		resolveID = localEnvironmentID
+		resolveCWD = strings.TrimSpace(firstNonEmpty(turnCWD(params), r.services.DefaultCWD))
+	}
+	if resolveID == "" {
+		for _, environment := range environments {
+			id := strings.TrimSpace(environment.ID)
+			if id == "" {
+				id = localEnvironmentID
+			}
+			if id != targetID {
+				continue
+			}
+			resolveID = id
+			resolveCWD = cwd(environment)
+			break
+		}
+	}
+	if resolveID == "" || resolveCWD == "" {
+		return nil
+	}
+	fileSystems := tool.NewUnifiedExecEnvironmentFileSystems(environments, strings.TrimSpace(firstNonEmpty(turnCWD(params), r.services.DefaultCWD)))
+	fileSystem, _ := fileSystems.FileSystemFor(resolveID)
+	return map[string]string{resolveID: turnDiffDisplayRoot(context.Background(), fileSystem, resolveCWD)}
+}
+
+// turnDiffDisplayRoot finds the nearest ancestor of cwd carrying a `.git`
+// marker on the given environment filesystem, falling back to the working
+// directory itself (Rust #69666
+// `find_nearest_ancestor_with_markers(.., [".git"], FindUpErrorPolicy::Ignore)`
+// through the selected environment's `ExecutorFileSystem`). A turn cwd that is
+// a file simply fails its own probe and the walk continues from its parent.
+func turnDiffDisplayRoot(ctx context.Context, fileSystem tool.EnvironmentFileSystem, cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	if fileSystem == nil {
+		if root, found := config.DiscoverProjectRoot(cwd, []string{".git"}); found && strings.TrimSpace(root) != "" {
+			return root
+		}
+		return cwd
+	}
+	uri, ok := utils.InferredPathURI(cwd)
+	if !ok || uri == nil {
+		return cwd
+	}
+	for _, ancestor := range uri.Ancestors() {
+		probe, err := ancestor.Join(".git")
+		if err != nil || probe == nil {
+			continue
+		}
+		// Metadata errors are ignored so an unreadable ancestor cannot block
+		// displaying a diff path.
+		if _, err := fileSystem.GetMetadata(ctx, probe.NativePathString(), nil); err == nil {
+			return ancestor.NativePathString()
+		}
+	}
+	return cwd
+}
+
+// turnUsesCWDRelativeDiffs reports whether the turn's configuration enables the
+// cwd-relative turn diff feature, which skips Git root discovery for display
+// paths (Rust `Feature::CwdRelativeTurnDiffs`).
+func (r *RuntimeRouter) turnUsesCWDRelativeDiffs(threadID string) bool {
+	if r == nil {
+		return false
+	}
+	cfg := r.effectiveMCPConfigForThread(threadID)
+	return cfg != nil && features.Enabled(cfg.FeatureSettings(), "cwd_relative_turn_diffs")
+}
+
+// resolveTurnDiffDisplayRootForEnvironment resolves one environment's display
+// root the first time a patch targets it (Rust #69666). A turn that never edits
+// an environment never pays for that environment's Git lookup. The registered
+// working directory the patch recorded is preferred, because the turn's
+// environment table is gone by the time the runtime publishes its diff.
+func (r *RuntimeRouter) resolveTurnDiffDisplayRootForEnvironment(threadID string, tracker *runtimeutil.DiffTracker, environmentID string, cwdOverride string) {
+	if r == nil || tracker == nil {
+		return
+	}
+	// Rust #69666: the environment count is recorded before the root check, so
+	// the first patch of a multi-environment turn already carries the id prefix.
+	tracker.UpdateEnvironmentCount(r.turnDiffEnvironmentCount(threadID))
+	targetID := strings.TrimSpace(environmentID)
+	if targetID == "" {
+		targetID = localEnvironmentID
+	}
+	if !tracker.NeedsDisplayRoot(targetID) {
+		return
+	}
+	tracker.UpdateDisplayRoots(r.turnDiffDisplayRootsForEnvironment(threadID, targetID, cwdOverride))
+}
+
+// resolveTurnDiffDisplayRootForToolExecution mirrors Rust #69666's apply_patch
+// hook: the target environment's display root is discovered (and cached on the
+// tracker) when the first patch of a turn touches it, while the turn's
+// environment table still exists. The Go runtime publishes turn diffs from the
+// committed session items after the active turn is consumed, so the root has to
+// be resolved here or the published paths stay absolute.
+func (r *RuntimeRouter) resolveTurnDiffDisplayRootForToolExecution(threadID string, turnID string, execution *turn.ToolExecutionResult) {
+	if r == nil || execution == nil || execution.Invocation == nil || execution.Output == nil || execution.Output.Data == nil {
+		return
+	}
+	if execution.Invocation.ToolName.Key() != tool.DefaultApplyPatchToolName {
+		return
+	}
+	if !execution.Output.Success {
+		return
+	}
+	registered := utils.RegisteredPathFromAny(firstDefinedMapValue(execution.Output.Data, "environmentCwd", "environment_cwd"))
+	environmentID := localEnvironmentID
+	if registered != nil && strings.TrimSpace(registered.EnvironmentID) != "" {
+		environmentID = strings.TrimSpace(registered.EnvironmentID)
+	}
+	tracker := r.activeDiffTracker(threadID, turnID)
+	r.resolveTurnDiffDisplayRootForEnvironment(threadID, tracker, environmentID, turnDiffRegisteredCWD(registered))
+}
+
 func (r *RuntimeRouter) refreshTurnDiffDisplayRoots(threadID string, turnID string) {
 	if r == nil {
 		return
@@ -6532,7 +6776,28 @@ func (r *RuntimeRouter) refreshTurnDiffDisplayRoots(threadID string, turnID stri
 	if tracker == nil {
 		return
 	}
-	tracker.UpdateDisplayRoots(r.turnDiffDisplayRoots(threadID))
+	// Rust #69666 records the turn's environment count instead of resolving
+	// every root, so a multi-environment turn prefixes diff headers from its
+	// first diff onward.
+	tracker.UpdateEnvironmentCount(r.turnDiffEnvironmentCount(threadID))
+}
+
+// turnDiffEnvironmentCount counts the environments a turn resolves (Rust
+// `turn_environments().count()`). The implicit local environment always
+// counts, so a turn that selected none is still a single-environment turn.
+func (r *RuntimeRouter) turnDiffEnvironmentCount(threadID string) int {
+	if r == nil {
+		return 1
+	}
+	params := r.activeTurnParams(threadID)
+	if params == nil {
+		return 1
+	}
+	count := len(r.unifiedExecEnvironmentsForTurn(params))
+	if count < 1 {
+		return 1
+	}
+	return count
 }
 
 func sessionItemHasSuccessfulFileChange(item *session.Item) bool {
@@ -6563,7 +6828,22 @@ func runtimeFileChangeEnvironmentID(item *session.Item) string {
 			return strings.TrimSpace(value)
 		}
 	}
+	if registered := runtimeFileChangeEnvironmentCWD(item); registered != nil {
+		return strings.TrimSpace(registered.EnvironmentID)
+	}
 	return ""
+}
+
+// runtimeFileChangeEnvironmentCWD decodes the registered working directory an
+// apply_patch session item recorded (Rust #69076/#69499
+// `FileChangeItem.environment_cwd`). It carries both the environment id and the
+// directory the patch ran in, which is what the tracker's display path needs
+// once the turn's environment table is gone (Rust #69666).
+func runtimeFileChangeEnvironmentCWD(item *session.Item) *utils.RegisteredPath {
+	if item == nil || item.Data == nil {
+		return nil
+	}
+	return utils.RegisteredPathFromAny(firstDefinedMapValue(item.Data, "environmentCwd", "environment_cwd"))
 }
 
 func firstNonNil(values ...any) any {
