@@ -3,6 +3,7 @@ package appserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 
@@ -373,16 +374,11 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 	if err != nil {
 		return nil, err
 	}
-	summary := strings.TrimSpace(response.Message)
+	summary := compactSummaryFromAgentResponse(response)
 	if summary == "" {
-		for i := range response.Items {
-			if text := strings.TrimSpace(response.Items[i].Text); text != "" {
-				summary = text
-				break
-			}
+		if request.Phase == compact.PhasePostTurn {
+			return nil, errors.New("Post-turn compaction completed without an assistant summary")
 		}
-	}
-	if summary == "" {
 		return nil, nil
 	}
 	return &compact.Result{
@@ -398,6 +394,39 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		CompactionModelHash: r.modelHash,
 		Usage:               compactUsageFromAgentUsage(&response.Usage),
 	}, nil
+}
+
+// compactSummaryFromAgentResponse extracts the assistant message text a
+// remote compaction request returns. Empty assistant messages are ignored, and
+// reasoning items never become summaries: their Text can contain raw reasoning
+// content even when the public summary is absent. The last non-empty assistant
+// message wins, matching Rust's get_last_assistant_message_from_turn.
+func compactSummaryFromAgentResponse(response *model.AgentResponse) string {
+	if response == nil {
+		return ""
+	}
+	for i := len(response.Items) - 1; i >= 0; i-- {
+		item := &response.Items[i]
+		if !compactSummaryAgentItem(item) {
+			continue
+		}
+		if text := strings.TrimSpace(item.Text); text != "" {
+			return text
+		}
+	}
+	return strings.TrimSpace(response.Message)
+}
+
+func compactSummaryAgentItem(item *model.AgentItem) bool {
+	if item == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Type)) {
+	case "", "message", "agent_message":
+		return true
+	default:
+		return false
+	}
 }
 
 func compactUsageFromAgentUsage(usage *model.AgentUsage) *compact.Usage {

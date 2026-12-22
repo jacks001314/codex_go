@@ -2362,6 +2362,15 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			err = nextErr
 			break
 		}
+		if next != nil {
+			// Pending input was accepted at the finish boundary and seeded the
+			// next sampling attempt as initial input. Keep it on the merged
+			// result so goal accounting can observe a real user steer.
+			nextSteerInputItems := make([]any, 0, len(pending.InputItems)+len(next.SteerInputItems))
+			nextSteerInputItems = append(nextSteerInputItems, pending.InputItems...)
+			nextSteerInputItems = append(nextSteerInputItems, next.SteerInputItems...)
+			next.SteerInputItems = nextSteerInputItems
+		}
 		result = mergeAgentLoopAttempts(result, next)
 	}
 	submittedInputItems := append(append([]any(nil), agentRequest.InputItems...), agentRequest.PostPromptInputItems...)

@@ -45,6 +45,12 @@ type stateGoalTurnSnapshot struct {
 	// text. Three consecutive empty automatic continuations block the goal.
 	EmptyFinal  bool
 	HasActivity bool
+	// SawModelOutput records that the model produced a usable message,
+	// reasoning summary, tool call, or other local activity during the turn.
+	// Responses streams can complete with only empty or encrypted reasoning
+	// after dropping an empty assistant message, so absence of this flag with
+	// no activity must still consume the empty-continuation breaker.
+	SawModelOutput bool
 	// Interrupted marks an automatically admitted continuation that ended via
 	// cancellation. Without activity it counts toward the no-activity breaker
 	// (Rust #52640).
