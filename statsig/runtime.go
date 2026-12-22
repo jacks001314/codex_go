@@ -37,6 +37,10 @@ const (
 	shutdownTimeout   = 2 * time.Second
 	maxBodyBytes      = 16 << 20
 	maxPendingEvents  = 100 * 20
+	// defaultEnvironmentTier mirrors Rust #69918: the Statsig SDK sends the
+	// environment tier from its options on every direct request, and Codex
+	// falls back to "production" when the bootstrap response names none.
+	defaultEnvironmentTier = "production"
 )
 
 // BundledClientKey is set by release builds through -ldflags. Empty local
@@ -127,6 +131,10 @@ type runtimeState struct {
 	eventsMu         sync.Mutex
 	events           []map[string]any
 	eventKeys        map[string]struct{}
+	// environmentTier is the Statsig environment tier taken from the ChatGPT
+	// bootstrap response and applied to every later direct request and exposure
+	// (Rust #69918). Empty means the "production" default.
+	environmentTier string
 }
 
 type evaluations struct {
@@ -377,6 +385,10 @@ func (s *runtimeState) update(ctx context.Context) (resultErr error) {
 }
 
 func (s *runtimeState) bootstrap(ctx context.Context) (*evaluations, string, error) {
+	// Rust #69918: the tier comes from the bootstrap response user's
+	// statsigEnvironment. Non-bootstrap identities (installation, signed-out
+	// local, API key) keep the production default.
+	s.environmentTier = ""
 	contextBody := s.bootstrapContext()
 	if s.opts.Identity == IdentityInstallation {
 		user := anonymousUser(contextBody, "anonymous")
@@ -409,6 +421,9 @@ func (s *runtimeState) bootstrap(ctx context.Context) (*evaluations, string, err
 	switch resolved.Auth.BackendMode() {
 	case "chatgpt":
 		values, err := s.accountBootstrap(ctx, &resolved.Auth, contextBody)
+		if err == nil && values != nil {
+			s.environmentTier = environmentTierFromUser(values.user)
+		}
 		return values, owner, err
 	case "api-key":
 		user := anonymousUser(contextBody, "apikey")
@@ -458,7 +473,7 @@ func (s *runtimeState) initialize(ctx context.Context, user map[string]any) (*ev
 		return nil, err
 	}
 	body := map[string]any{
-		"user":          user,
+		"user":          s.userWithEnvironmentTier(user),
 		"hash":          "none",
 		"full_checksum": nil,
 		"statsigMetadata": map[string]any{
@@ -585,6 +600,11 @@ func parseEvaluations(data []byte) (*evaluations, error) {
 }
 
 func (s *runtimeState) publish(values *evaluations, owner string) {
+	if values != nil {
+		// Rust #69918: the SDK's options carry the environment tier on every
+		// request and exposure, so the stored user reflects that tier.
+		values.user = s.userWithEnvironmentTier(values.user)
+	}
 	if values != nil && s.opts.Identity == IdentityLocalAccount && owner == "" {
 		values.exposureLoggingEligible = false
 	}
@@ -727,6 +747,36 @@ func anonymousUser(context map[string]any, authMethod string) map[string]any {
 		user["locale"] = locale
 	}
 	return user
+}
+
+// environmentTierFromUser reads the Statsig environment tier the bootstrap
+// response assigned to the user (Rust #69918: `user.statsigEnvironment.tier`).
+// It falls back to "production" when the tier or the bootstrap response is
+// absent.
+func environmentTierFromUser(user map[string]any) string {
+	environment, ok := user["statsigEnvironment"].(map[string]any)
+	if !ok {
+		return defaultEnvironmentTier
+	}
+	tier, ok := environment["tier"].(string)
+	if !ok {
+		return defaultEnvironmentTier
+	}
+	return tier
+}
+
+// userWithEnvironmentTier returns a copy of the user carrying the Statsig
+// environment the SDK sends from its options. The bootstrap response's own
+// environment is replaced so refresh requests and exposures keep the tier that
+// matched the bootstrap (Rust #69918).
+func (s *runtimeState) userWithEnvironmentTier(user map[string]any) map[string]any {
+	clone := cloneObject(user)
+	tier := defaultEnvironmentTier
+	if s != nil && strings.TrimSpace(s.environmentTier) != "" {
+		tier = s.environmentTier
+	}
+	clone["statsigEnvironment"] = map[string]any{"tier": tier}
+	return clone
 }
 
 func currentEvaluations() (*runtimeState, *evaluations) {
