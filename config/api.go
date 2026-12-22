@@ -888,6 +888,7 @@ func simpleModelNamespace(namespace string) bool {
 type BrowserUseRequirements struct {
 	Extension                     *BrowserUseExtensionRequirements  `json:"extension,omitempty"`
 	AllowWebmcp                   *bool                             `json:"allowWebmcp"`
+	BypassNetworkSandboxPolicy    *bool                             `json:"bypassNetworkSandboxPolicy"`
 	AllowHistoryAccess            *bool                             `json:"allowHistoryAccess,omitempty"`
 	DisableAutoReview             *bool                             `json:"disableAutoReview,omitempty"`
 	AllowGlobalPersistentApproval *bool                             `json:"allowGlobalPersistentApproval,omitempty"`
@@ -912,6 +913,7 @@ func (r *BrowserUseRequirements) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Extension                     *BrowserUseExtensionRequirements  `json:"extension"`
 		AllowWebmcp                   *bool                             `json:"allowWebmcp"`
+		BypassNetworkSandboxPolicy    *bool                             `json:"bypassNetworkSandboxPolicy"`
 		AllowHistoryAccess            *bool                             `json:"allowHistoryAccess"`
 		DisableAutoReview             *bool                             `json:"disableAutoReview"`
 		AllowGlobalPersistentApproval *bool                             `json:"allowGlobalPersistentApproval"`
@@ -920,6 +922,7 @@ func (r *BrowserUseRequirements) MarshalJSON() ([]byte, error) {
 	}{
 		Extension:                     cloneBrowserUseExtensionRequirements(r.Extension),
 		AllowWebmcp:                   cloneBoolPtr(r.AllowWebmcp),
+		BypassNetworkSandboxPolicy:    cloneBoolPtr(r.BypassNetworkSandboxPolicy),
 		AllowHistoryAccess:            cloneBoolPtr(r.AllowHistoryAccess),
 		DisableAutoReview:             cloneBoolPtr(r.DisableAutoReview),
 		AllowGlobalPersistentApproval: cloneBoolPtr(r.AllowGlobalPersistentApproval),
@@ -4953,6 +4956,7 @@ func cloneBrowserUse(value *BrowserUseRequirements) *BrowserUseRequirements {
 	return &BrowserUseRequirements{
 		Extension:                     cloneBrowserUseExtensionRequirements(value.Extension),
 		AllowWebmcp:                   cloneBoolPtr(value.AllowWebmcp),
+		BypassNetworkSandboxPolicy:    cloneBoolPtr(value.BypassNetworkSandboxPolicy),
 		AllowHistoryAccess:            cloneBoolPtr(value.AllowHistoryAccess),
 		DisableAutoReview:             cloneBoolPtr(value.DisableAutoReview),
 		AllowGlobalPersistentApproval: cloneBoolPtr(value.AllowGlobalPersistentApproval),

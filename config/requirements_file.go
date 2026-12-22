@@ -518,6 +518,9 @@ func browserUseRequirementsFromMap(values map[string]any) (*BrowserUseRequiremen
 	if value, ok := boolAnyKey(values, "allow_webmcp", "allowWebmcp"); ok {
 		out.AllowWebmcp = &value
 	}
+	if value, ok := boolAnyKey(values, "bypass_network_sandbox_policy", "bypassNetworkSandboxPolicy"); ok {
+		out.BypassNetworkSandboxPolicy = &value
+	}
 	if value, ok := boolAnyKey(values, "allow_history_access", "allowHistoryAccess"); ok {
 		out.AllowHistoryAccess = &value
 	}
@@ -595,6 +598,7 @@ func browserUseRequirementsIsEmpty(r *BrowserUseRequirements) bool {
 	extensionEmpty := r.Extension == nil || r.Extension.RequestHeaders == nil
 	return extensionEmpty &&
 		r.AllowWebmcp == nil &&
+		r.BypassNetworkSandboxPolicy == nil &&
 		r.AllowHistoryAccess == nil &&
 		r.DisableAutoReview == nil &&
 		r.AllowGlobalPersistentApproval == nil &&

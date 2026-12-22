@@ -12738,8 +12738,12 @@ func (r *RuntimeRouter) configRequirementsRead() (*config.ConfigRequirementsRead
 	if read == nil {
 		read = &config.ConfigRequirementsReadResponse{}
 	}
+	// Rust's app-server answers `supportsIndependentSpeedModes: Some(true)`
+	// unconditionally (#51253), so the read keeps it even when the requirements
+	// body is null.
 	return &config.ConfigRequirementsReadResponse{
-		Requirements: config.ProjectRequirementsWithAllowedLoginMethods(read.Requirements, allowed),
+		SupportsIndependentSpeedModes: read.SupportsIndependentSpeedModes,
+		Requirements:                  config.ProjectRequirementsWithAllowedLoginMethods(read.Requirements, allowed),
 	}, nil
 }
 

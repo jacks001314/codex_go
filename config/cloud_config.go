@@ -868,7 +868,10 @@ func mergeConfigRequirements(base, overlay *ConfigRequirements) *ConfigRequireme
 		out.ComputerUse = cloneComputerUse(overlay.ComputerUse)
 	}
 	if overlay.BrowserUse != nil {
-		out.BrowserUse = cloneBrowserUse(overlay.BrowserUse)
+		// Rust #69839 composes browser_use through the regular TOML field merge,
+		// so a higher layer overrides only the settings it specifies and keeps the
+		// lower layer's other browser policy fields.
+		out.BrowserUse = mergeBrowserUseRequirements(out.BrowserUse, overlay.BrowserUse)
 	}
 	if overlay.InAppBrowser != nil {
 		out.InAppBrowser = cloneInAppBrowser(overlay.InAppBrowser)
@@ -945,6 +948,94 @@ func mergeConfigRequirements(base, overlay *ConfigRequirements) *ConfigRequireme
 		// Rust merge_app_requirements_descending: either layer can disable an
 		// app, and an exact per-tool approval keeps the higher-precedence value.
 		out.Apps = apps.MergeAppRequirementsDescending(out.Apps, overlay.Apps)
+	}
+	return out
+}
+
+// mergeBrowserUseRequirements folds a higher-precedence browser_use table onto a
+// lower one with Rust's TOML table merge semantics: every field the overlay
+// specifies (even an explicit false) replaces the base value, and fields it
+// omits keep the base policy (Rust #69839).
+func mergeBrowserUseRequirements(base, overlay *BrowserUseRequirements) *BrowserUseRequirements {
+	if base == nil {
+		return cloneBrowserUse(overlay)
+	}
+	if overlay == nil {
+		return cloneBrowserUse(base)
+	}
+	out := cloneBrowserUse(base)
+	if overlay.Extension != nil {
+		if overlay.Extension.RequestHeaders != nil {
+			out.Extension = cloneBrowserUseExtensionRequirements(overlay.Extension)
+		} else if out.Extension == nil {
+			out.Extension = &BrowserUseExtensionRequirements{}
+		}
+	}
+	if overlay.AllowWebmcp != nil {
+		out.AllowWebmcp = cloneBoolPtr(overlay.AllowWebmcp)
+	}
+	if overlay.BypassNetworkSandboxPolicy != nil {
+		out.BypassNetworkSandboxPolicy = cloneBoolPtr(overlay.BypassNetworkSandboxPolicy)
+	}
+	if overlay.AllowHistoryAccess != nil {
+		out.AllowHistoryAccess = cloneBoolPtr(overlay.AllowHistoryAccess)
+	}
+	if overlay.DisableAutoReview != nil {
+		out.DisableAutoReview = cloneBoolPtr(overlay.DisableAutoReview)
+	}
+	if overlay.AllowGlobalPersistentApproval != nil {
+		out.AllowGlobalPersistentApproval = cloneBoolPtr(overlay.AllowGlobalPersistentApproval)
+	}
+	if overlay.DefaultOriginPolicy != nil {
+		if out.DefaultOriginPolicy == nil {
+			out.DefaultOriginPolicy = cloneBrowserUseOriginPolicy(overlay.DefaultOriginPolicy)
+		} else {
+			out.DefaultOriginPolicy = mergeBrowserUseOriginPolicy(out.DefaultOriginPolicy, overlay.DefaultOriginPolicy)
+		}
+	}
+	if len(overlay.Origins) > 0 {
+		if out.Origins == nil {
+			out.Origins = map[string]BrowserUseOriginPolicy{}
+		}
+		for name, policy := range overlay.Origins {
+			if existing, ok := out.Origins[name]; ok {
+				out.Origins[name] = *mergeBrowserUseOriginPolicy(&existing, &policy)
+				continue
+			}
+			out.Origins[name] = *cloneBrowserUseOriginPolicy(&policy)
+		}
+	}
+	return out
+}
+
+func mergeBrowserUseOriginPolicy(base, overlay *BrowserUseOriginPolicy) *BrowserUseOriginPolicy {
+	if base == nil {
+		return cloneBrowserUseOriginPolicy(overlay)
+	}
+	if overlay == nil {
+		return cloneBrowserUseOriginPolicy(base)
+	}
+	out := cloneBrowserUseOriginPolicy(base)
+	if overlay.Access != nil {
+		out.Access = cloneAllowDenyRequirementPtr(overlay.Access)
+	}
+	if overlay.Downloads != nil {
+		out.Downloads = cloneAllowDenyRequirementPtr(overlay.Downloads)
+	}
+	if overlay.Uploads != nil {
+		out.Uploads = cloneAllowDenyRequirementPtr(overlay.Uploads)
+	}
+	if overlay.FullCDPAccess != nil {
+		out.FullCDPAccess = cloneAllowDenyRequirementPtr(overlay.FullCDPAccess)
+	}
+	if overlay.AutoReview != nil {
+		out.AutoReview = cloneAllowDenyRequirementPtr(overlay.AutoReview)
+	}
+	if overlay.PersistentApproval != nil {
+		out.PersistentApproval = cloneBoolPtr(overlay.PersistentApproval)
+	}
+	if overlay.AccessApprovalLifetime != nil {
+		out.AccessApprovalLifetime = cloneBrowserUseAccessApprovalLifetimePtr(overlay.AccessApprovalLifetime)
 	}
 	return out
 }
