@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"codex_go/agent"
 	"codex_go/auth"
@@ -23,7 +24,6 @@ import (
 
 const BedrockAPIKeyUnsupportedMessage = "Bedrock API key auth is only supported by the Amazon Bedrock model provider"
 const defaultProviderAuthCommandTimeoutMS uint64 = DefaultProviderAuthTimeoutMS
-const maxProviderAuthCommandErrorOutput = 512
 
 type AuthHeaders struct {
 	Headers                http.Header
@@ -206,19 +206,30 @@ func ResolveProviderCommandAuth(ctx context.Context, info *ProviderAuthInfo) (Au
 	// console window when the CLI itself has no console.
 	envutil.SuppressConsoleWindow(cmd)
 	var stdout bytes.Buffer
-	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Rust #69830: the helper may write credentials to stderr, so it is
+	// discarded and never reaches the refresh error.
+	cmd.Stderr = nil
 	err := cmd.Run()
 	if execCtx.Err() != nil {
-		return AuthHeaders{}, execCtx.Err()
+		return AuthHeaders{}, providerAuthCommandContextError(ctx, execCtx, command, timeout)
 	}
 	if err != nil {
-		return AuthHeaders{}, providerAuthCommandError(err, stderr.String())
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return AuthHeaders{}, fmt.Errorf("provider auth command `%s` exited with status %w", command, exitErr)
+		}
+		// Preserve the underlying error so callers can classify spawn failures
+		// (for example exec.ErrNotFound for a missing gcloud).
+		return AuthHeaders{}, fmt.Errorf("provider auth command `%s` failed to start: %w", command, err)
 	}
-	token := tokenFromProviderAuthOutput(stdout.Bytes())
+	output := stdout.Bytes()
+	if !utf8.Valid(output) {
+		return AuthHeaders{}, fmt.Errorf("provider auth command `%s` wrote non-UTF-8 data to stdout", command)
+	}
+	token := tokenFromProviderAuthOutput(output)
 	if token == "" {
-		return AuthHeaders{}, errors.New("provider auth command did not return a bearer token")
+		return AuthHeaders{}, fmt.Errorf("provider auth command `%s` produced an empty token", command)
 	}
 	if strings.HasPrefix(strings.ToLower(token), "bearer ") {
 		token = strings.TrimSpace(token[len("bearer "):])
@@ -226,20 +237,30 @@ func ResolveProviderCommandAuth(ctx context.Context, info *ProviderAuthInfo) (Au
 	return BearerAuthHeaders(token, "", false), nil
 }
 
-func providerAuthCommandError(err error, stderr string) error {
-	if err == nil {
-		return nil
+// providerAuthCommandContextError mirrors Rust's provider auth command
+// timeout: a provider timeout reports the command and its configured limit,
+// while caller cancellation and caller deadlines keep their context error.
+func providerAuthCommandContextError(ctx context.Context, execCtx context.Context, command string, timeout time.Duration) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
-	// Preserve the underlying error so callers can classify spawn failures
-	// (for example exec.ErrNotFound for a missing gcloud).
-	stderr = strings.TrimSpace(stderr)
-	if stderr == "" {
-		return fmt.Errorf("provider auth command failed: %w", err)
+	if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+		return &providerAuthCommandTimeoutError{command: command, timeoutMS: timeout.Milliseconds()}
 	}
-	if len(stderr) > maxProviderAuthCommandErrorOutput {
-		stderr = stderr[:maxProviderAuthCommandErrorOutput] + "..."
-	}
-	return fmt.Errorf("provider auth command failed: %w: %s", err, stderr)
+	return execCtx.Err()
+}
+
+type providerAuthCommandTimeoutError struct {
+	command   string
+	timeoutMS int64
+}
+
+func (e *providerAuthCommandTimeoutError) Error() string {
+	return fmt.Sprintf("provider auth command `%s` timed out after %d ms", e.command, e.timeoutMS)
+}
+
+func (e *providerAuthCommandTimeoutError) Unwrap() error {
+	return context.DeadlineExceeded
 }
 
 func providerAuthCommandTimeout(info *ProviderAuthInfo) time.Duration {

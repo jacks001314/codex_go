@@ -2,6 +2,7 @@ package model
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"runtime"
 	"strings"
@@ -71,21 +72,67 @@ func TestResolveProviderAuthUsesCommandAuthJSON(t *testing.T) {
 	}
 }
 
-func TestResolveProviderAuthCommandErrorIncludesStderr(t *testing.T) {
+// TestResolveProviderAuthCommandErrorOmitsStderrLikeRust mirrors Rust #69830:
+// provider auth commands can print credentials to stderr, so the refresh error
+// keeps only the command name and exit status.
+func TestResolveProviderAuthCommandErrorOmitsStderrLikeRust(t *testing.T) {
 	info := &ProviderAuthInfo{TimeoutMS: 5000}
 	if runtime.GOOS == "windows" {
 		info.Command = "cmd"
-		info.Args = []string{"/D", "/Q", "/C", "echo auth failed 1>&2 & exit /b 3"}
+		info.Args = []string{"/D", "/Q", "/C", "echo secret-from-stderr 1>&2 & exit /b 3"}
 	} else {
 		info.Command = "sh"
-		info.Args = []string{"-c", "printf '%s\n' 'auth failed' >&2; exit 3"}
+		info.Args = []string{"-c", "printf '%s\n' 'secret-from-stderr' >&2; exit 3"}
 	}
 	_, err := ResolveProviderCommandAuth(context.Background(), info)
 	if err == nil {
-		t.Fatal("ResolveProviderCommandAuth returned nil error, want stderr failure")
+		t.Fatal("ResolveProviderCommandAuth returned nil error, want a failed command")
 	}
-	if !strings.Contains(err.Error(), "provider auth command failed") || !strings.Contains(err.Error(), "auth failed") {
-		t.Fatalf("error = %v", err)
+	message := err.Error()
+	prefix := "provider auth command `" + info.Command + "` exited with status "
+	if !strings.HasPrefix(message, prefix) {
+		t.Fatalf("error = %v, want prefix %q", err, prefix)
+	}
+	if strings.Contains(message, "secret-from-stderr") {
+		t.Fatalf("error = %v, want stderr omitted", err)
+	}
+}
+
+func TestResolveProviderAuthCommandTimeoutNamesCommandLikeRust(t *testing.T) {
+	info := &ProviderAuthInfo{TimeoutMS: 100}
+	if runtime.GOOS == "windows" {
+		info.Command = "cmd"
+		info.Args = []string{"/D", "/Q", "/C", "ping -n 5 127.0.0.1 >nul"}
+	} else {
+		info.Command = "sh"
+		info.Args = []string{"-c", "sleep 5"}
+	}
+	_, err := ResolveProviderCommandAuth(context.Background(), info)
+	if err == nil {
+		t.Fatal("ResolveProviderCommandAuth returned nil error, want a timeout")
+	}
+	want := "provider auth command `" + info.Command + "` timed out after 100 ms"
+	if err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error = %v, want context deadline preserved", err)
+	}
+}
+
+func TestResolveProviderAuthCommandEmptyTokenNamesCommandLikeRust(t *testing.T) {
+	info := &ProviderAuthInfo{TimeoutMS: 5000}
+	if runtime.GOOS == "windows" {
+		info.Command = "cmd"
+		info.Args = []string{"/D", "/Q", "/C", "echo."}
+	} else {
+		info.Command = "sh"
+		info.Args = []string{"-c", "printf '\n'"}
+	}
+	_, err := ResolveProviderCommandAuth(context.Background(), info)
+	want := "provider auth command `" + info.Command + "` produced an empty token"
+	if err == nil || err.Error() != want {
+		t.Fatalf("error = %v, want %q", err, want)
 	}
 }
 
