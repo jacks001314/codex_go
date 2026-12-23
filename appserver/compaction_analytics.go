@@ -67,7 +67,7 @@ func (r *RuntimeRouter) emitCompactionAnalyticsEvent(ctx context.Context, connec
 		ParentThreadID:                  stringPtrIfNotEmpty(lineage.ParentThreadID),
 		Trigger:                         compactionAnalyticsTrigger(request.Trigger),
 		Reason:                          compactionAnalyticsReason(request.Reason),
-		Implementation:                  compactionAnalyticsImplementation(result),
+		Implementation:                  compactionAnalyticsImplementation(request),
 		Phase:                           compactionAnalyticsPhase(request.Phase),
 		Strategy:                        telemetry.CompactionStrategyMemento,
 		Status:                          compactionAnalyticsStatus(result, compactErr),
@@ -121,7 +121,10 @@ func compactionAnalyticsReason(reason compact.Reason) string {
 	}
 }
 
-func compactionAnalyticsImplementation(_ *compact.Result) string {
+func compactionAnalyticsImplementation(request *compact.Request) string {
+	if request != nil && request.RemoteProtocol == compact.RemoteCompactionV2 {
+		return telemetry.CompactionImplementationResponsesCompactionV2
+	}
 	return telemetry.CompactionImplementationResponses
 }
 

@@ -2221,6 +2221,18 @@ func mergeStreamAgentItem(existing AgentItem, incoming AgentItem) AgentItem {
 	if existing.ID != "" {
 		merged.ID = existing.ID
 	}
+	if firstNonEmptyResponseValue(stringValueFromAgentItemMap(incoming.Data, "encrypted_content", "encryptedContent"), "") == "" {
+		if existingEncrypted := agentItemEncryptedContent(existing.Data); existingEncrypted != nil {
+			if merged.Data == nil {
+				merged.Data = map[string]any{}
+			}
+			merged.Data["encrypted_content"] = *existingEncrypted
+			merged.Data["encryptedContent"] = *existingEncrypted
+		}
+	}
+	if merged.Type != "" && existing.Type != "" && strings.EqualFold(strings.TrimSpace(incoming.Type), "message") && strings.EqualFold(strings.TrimSpace(existing.Type), "compaction") {
+		merged.Type = existing.Type
+	}
 	if merged.CallID == "" {
 		merged.CallID = existing.CallID
 	}
@@ -2813,6 +2825,9 @@ func agentItemFromResponseOutput(output *responsesAgentOutputItem, rawItem json.
 		return nil, nil
 	}
 	if item, ok := reasoningAgentItemFromRaw(rawItem, index); ok {
+		return item, nil
+	}
+	if item, ok := compactionAgentItem(output, index); ok {
 		return item, nil
 	}
 	if item, ok := toolCallAgentItem(output, index); ok {

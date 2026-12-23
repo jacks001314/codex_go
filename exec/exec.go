@@ -7149,22 +7149,35 @@ func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID strin
 			}
 			history = append(history, item)
 		}
+		compactionProtocol := compact.RemoteCompactionUnsupported
+		if execProviderSupportsRemoteCompaction(cfg, providerID) {
+			compactionProtocol = compact.RemoteCompactionV2
+		}
+		promptText := compact.SummarizationPrompt
+		if cfg != nil {
+			if configured, promptErr := compactPromptForExecConfig(cfg); promptErr == nil && strings.TrimSpace(configured) != "" {
+				promptText = configured
+			}
+		}
 		request := &compact.Request{
-			ThreadID:  threadID,
-			TurnID:    turnID,
-			Trigger:   compact.TriggerAuto,
-			Reason:    status.Reason,
-			Phase:     compact.PhaseMidTurn,
-			Prompt:    "Summarize the conversation so far, preserving user intent, decisions, file changes, commands, and unresolved work.",
-			History:   history,
-			StartedAt: r.now().UTC(),
+			ThreadID:       threadID,
+			TurnID:         turnID,
+			Trigger:        compact.TriggerAuto,
+			Reason:         status.Reason,
+			Phase:          compact.PhaseMidTurn,
+			Prompt:         promptText,
+			History:        history,
+			StartedAt:      r.now().UTC(),
+			RemoteProtocol: compactionProtocol,
 		}
 		if request.Reason == "" {
 			request.Reason = compact.ReasonTokenLimit
 		}
-		var remoteRunner compact.RemoteRunner
-		if execProviderSupportsRemoteCompaction(cfg, providerID) {
-			remoteRunner = &execAgentCompactRunner{agent: agent, model: modelID, providerID: providerID, cyberAccessProgram: cyberAccessProgram}
+		remoteRunner := execCompactRunnerForProvider(agent, cfg, modelID, providerID, cyberAccessProgram, execCompactBaseInstructions(cfg, modelID))
+		if concrete, ok := remoteRunner.(*execAgentCompactRunner); ok {
+			if cfg != nil {
+				concrete.featureSettings = cfg.FeatureSettings()
+			}
 		}
 		eventSink.EmitInternal(protocol.Compacting())
 		defer func() { eventSink.EmitInternal(protocol.Compacted()) }()
@@ -7175,16 +7188,24 @@ func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID strin
 			}
 			defer interrupt.Unregister()
 		}
-		compacted, err := compact.CompactRemotely(context.Background(), request, &compact.RemoteOptions{
+		// Only legacy hosts without any agent runner keep the old local helper
+		// fallback. A real unsupported-provider model runner takes the Rust
+		// local model-summarization path and must surface its own failures.
+		remoteOptions := &compact.RemoteOptions{
 			Runner:          remoteRunner,
 			MaxSummaryChars: 4000,
-			FallbackToLocal: true,
-		})
+			FallbackToLocal: remoteRunner == nil && compactionProtocol != compact.RemoteCompactionV2,
+		}
+		if compactionProtocol != compact.RemoteCompactionV2 {
+			remoteOptions.Runner = nil
+			remoteOptions.LocalModelRunner = remoteRunner
+		}
+		compacted, err := compact.CompactRemotely(context.Background(), request, remoteOptions)
 		if err != nil {
 			return nil, err
 		}
-		if compacted == nil || !compacted.Succeeded() {
-			return nil, errors.New("context compaction did not complete")
+		if compacted == nil || !compacted.Succeeded() || len(compacted.NewHistory) == 0 {
+			return nil, errors.New("context compaction did not produce a replacement history")
 		}
 		now := r.now().UTC()
 		compactedItems := execSessionItemsFromCompact(compacted.NewHistory, now)
@@ -7423,22 +7444,35 @@ func (r *Runner) compactResumeBeforeTurn(ctx context.Context, resumeContext *exe
 	// public event stream matches Rust.
 	sink.EmitInternal(protocol.Compacting())
 	defer func() { sink.EmitInternal(protocol.Compacted()) }()
+	compactionProtocol := compact.RemoteCompactionUnsupported
+	if execProviderSupportsRemoteCompaction(cfg, providerID) {
+		compactionProtocol = compact.RemoteCompactionV2
+	}
+	promptText := compact.SummarizationPrompt
+	if cfg != nil {
+		if configured, promptErr := compactPromptForExecConfig(cfg); promptErr == nil && strings.TrimSpace(configured) != "" {
+			promptText = configured
+		}
+	}
 	request := &compact.Request{
-		ThreadID:  threadID,
-		TurnID:    turnID,
-		Trigger:   compact.TriggerAuto,
-		Reason:    status.Reason,
-		Phase:     compact.PhasePreTurn,
-		Prompt:    "Summarize the conversation so far, preserving user intent, decisions, file changes, commands, and unresolved work.",
-		History:   execCompactItemsFromSession(record.Items),
-		StartedAt: r.now().UTC(),
+		ThreadID:       threadID,
+		TurnID:         turnID,
+		Trigger:        compact.TriggerAuto,
+		Reason:         status.Reason,
+		Phase:          compact.PhasePreTurn,
+		Prompt:         promptText,
+		History:        execCompactItemsFromSession(record.Items),
+		StartedAt:      r.now().UTC(),
+		RemoteProtocol: compactionProtocol,
 	}
 	if request.Reason == "" {
 		request.Reason = compact.ReasonTokenLimit
 	}
-	var remoteRunner compact.RemoteRunner
-	if execProviderSupportsRemoteCompaction(cfg, providerID) {
-		remoteRunner = &execAgentCompactRunner{agent: agent, model: modelID, providerID: providerID, cyberAccessProgram: cyberAccessProgram}
+	remoteRunner := execCompactRunnerForProvider(agent, cfg, modelID, providerID, cyberAccessProgram, firstNonEmpty(strings.TrimSpace(record.Metadata.BaseInstructions), execCompactBaseInstructions(cfg, modelID)))
+	if concrete, ok := remoteRunner.(*execAgentCompactRunner); ok {
+		if cfg != nil {
+			concrete.featureSettings = cfg.FeatureSettings()
+		}
 	}
 	if len(interrupts) > 0 && interrupts[0] != nil {
 		if _, err := interrupts[0].Register(ctx, turnID, nil); err != nil {
@@ -7446,16 +7480,21 @@ func (r *Runner) compactResumeBeforeTurn(ctx context.Context, resumeContext *exe
 		}
 		defer interrupts[0].Unregister()
 	}
-	compacted, err := compact.CompactRemotely(ctx, request, &compact.RemoteOptions{
+	remoteOptions := &compact.RemoteOptions{
 		Runner:          remoteRunner,
 		MaxSummaryChars: 4000,
-		FallbackToLocal: true,
-	})
+		FallbackToLocal: remoteRunner == nil && compactionProtocol != compact.RemoteCompactionV2,
+	}
+	if compactionProtocol != compact.RemoteCompactionV2 {
+		remoteOptions.Runner = nil
+		remoteOptions.LocalModelRunner = remoteRunner
+	}
+	compacted, err := compact.CompactRemotely(ctx, request, remoteOptions)
 	if err != nil {
 		return false, err
 	}
-	if compacted == nil || !compacted.Succeeded() {
-		return false, errors.New("context compaction did not complete")
+	if compacted == nil || !compacted.Succeeded() || len(compacted.NewHistory) == 0 {
+		return false, errors.New("context compaction did not produce a replacement history")
 	}
 	now := r.now().UTC()
 	compactedItems := execSessionItemsFromCompact(compacted.NewHistory, now)
@@ -7522,6 +7561,74 @@ func (r *Runner) compactResumeBeforeTurn(ctx context.Context, resumeContext *exe
 func execProviderSupportsRemoteCompaction(cfg *config.Config, providerID string) bool {
 	provider, err := model.ProviderForConfigID(configValues(cfg), providerID, stringConfigValue(cfg, "openai_base_url"))
 	return err == nil && provider != nil && provider.SupportsRemoteCompaction()
+}
+
+func execCompactRunnerForProvider(agent model.AgentRunner, cfg *config.Config, modelID string, providerID string, cyberAccessProgram string, baseInstructions string) compact.RemoteRunner {
+	if agent == nil {
+		return nil
+	}
+	remote := execProviderSupportsRemoteCompaction(cfg, providerID)
+	// A provider that advertises V2 must run on a runner that can return the
+	// encrypted checkpoint. Plain host/test fakes remain valid for the local
+	// model-summary path, but are never silently promoted to V2.
+	if remote {
+		capable, ok := agent.(model.RemoteCompactionV2Capable)
+		if !ok || !capable.SupportsRemoteCompactionV2() {
+			return nil
+		}
+	}
+	// Unsupported providers still run the Rust local compaction path, which is
+	// a model-generated summary. Returning nil here would make CompactRemotely
+	// fall back to the string helper that caused the endless compaction loop.
+	protocol := ""
+	if remote {
+		protocol = "v2"
+	}
+	betaHeader := ""
+	var featureSettings map[string]bool
+	if cfg != nil {
+		featureSettings = cfg.FeatureSettings()
+		betaHeader = features.ModelClientBetaFeaturesHeader(featureSettings)
+	}
+	return &execAgentCompactRunner{
+		agent: agent, model: modelID, providerID: providerID,
+		cyberAccessProgram: cyberAccessProgram, remoteProtocol: protocol, localModel: !remote,
+		betaFeaturesHeader: betaHeader,
+		instructions:       strings.TrimSpace(baseInstructions),
+		featureSettings:    featureSettings,
+	}
+}
+
+func execCompactBaseInstructions(cfg *config.Config, modelID string) string {
+	if cfg != nil {
+		if configured, err := baseInstructionsForConfig(cfg, ""); err == nil && strings.TrimSpace(configured) != "" {
+			return configured
+		}
+	}
+	info := execModelInfo(modelID, cfg)
+	return strings.TrimSpace(info.ModelInstructions(""))
+}
+
+func compactPromptForExecConfig(cfg *config.Config) (string, error) {
+	if cfg == nil {
+		return compact.SummarizationPrompt, nil
+	}
+	if prompt := strings.TrimSpace(stringConfigValue(cfg, "compact_prompt")); prompt != "" {
+		return prompt, nil
+	}
+	path := strings.TrimSpace(stringConfigValue(cfg, "experimental_compact_prompt_file"))
+	if path == "" {
+		return compact.SummarizationPrompt, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("failed to read experimental compact prompt file %s: %w", path, err)
+	}
+	text := strings.TrimSpace(string(data))
+	if text == "" {
+		return "", fmt.Errorf("experimental compact prompt file is empty: %s", path)
+	}
+	return text, nil
 }
 
 // execServerReasoningIncluded reports whether the last sampling request's usage
@@ -7644,60 +7751,272 @@ type execAgentCompactRunner struct {
 	model              string
 	providerID         string
 	cyberAccessProgram string
+	remoteProtocol     string
+	localModel         bool
+	betaFeaturesHeader string
+	instructions       string
+	featureSettings    map[string]bool
 }
 
 func (r *execAgentCompactRunner) Compact(ctx context.Context, request *compact.Request) (*compact.Result, error) {
 	if r == nil || r.agent == nil || request == nil {
-		return nil, nil
+		return nil, errors.New("compaction runner is unavailable")
+	}
+	history := execCompactItemsForRequest(request)
+	inputItems := session.InputItemsFromItems(execSessionItemsFromCompact(history, time.Now().UTC()), &session.HistoryBuildOptions{IncludeToolOutputs: true})
+	v2 := strings.EqualFold(strings.TrimSpace(r.remoteProtocol), "v2")
+	prompt := strings.TrimSpace(request.Prompt)
+	instructions := strings.TrimSpace(r.instructions)
+	instructionsSpecified := true
+	if v2 {
+		inputItems = filterExecCompactionTriggerItems(inputItems)
+		inputItems = append(inputItems, map[string]any{"type": "compaction_trigger"})
+		prompt = ""
+		if model.WindowHasToolDeclarations(inputItems) {
+			instructions = ""
+		}
+	} else {
+		// Rust compact.rs: a history that already records the base-instructions
+		// fragment must not receive a second request-level copy, and an
+		// incremental window with recorded tool declarations omits it too.
+		if _, found := compactBaseInstructionsFromHistory(history); found || model.WindowHasToolDeclarations(inputItems) {
+			instructions = ""
+		}
 	}
 	response, err := r.agent.Run(ctx, &model.AgentRequest{
-		Prompt:             strings.TrimSpace(request.Prompt),
-		Instructions:       execRemoteCompactInstructions(),
-		InputItems:         session.InputItemsFromItems(execSessionItemsFromCompact(request.History, time.Now().UTC()), &session.HistoryBuildOptions{IncludeToolOutputs: true}),
-		Model:              r.model,
-		ProviderID:         r.providerID,
-		CyberAccessProgram: r.cyberAccessProgram,
-		TaskKind:           model.AgentTaskRegular,
-		ThreadID:           request.ThreadID,
-		TurnID:             request.TurnID,
-		Store:              false,
+		Prompt:                prompt,
+		Instructions:          instructions,
+		InstructionsSpecified: instructionsSpecified,
+		InputItems:            inputItems,
+		Model:                 r.model,
+		ProviderID:            r.providerID,
+		CyberAccessProgram:    r.cyberAccessProgram,
+		BetaFeaturesHeader:    r.betaFeaturesHeader,
+		TaskKind:              model.AgentTaskRegular,
+		ThreadID:              request.ThreadID,
+		TurnID:                request.TurnID,
+		Store:                 false,
 	})
 	if err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errors.New("compaction agent returned no response")
+	}
+	usage := &compact.Usage{
+		InputTokens: response.Usage.InputTokens, CachedInputTokens: response.Usage.CachedInputTokens,
+		CacheWriteInputTokens: response.Usage.CacheWriteInputTokens, OutputTokens: response.Usage.OutputTokens,
+		ReasoningOutputTokens: response.Usage.ReasoningOutputTokens,
+	}
+	if v2 {
+		var checkpoint *compact.Item
+		count := 0
+		for i := range response.Items {
+			item := &response.Items[i]
+			// Rust collect_compaction_output matches ResponseItem::Compaction only.
+			if !strings.EqualFold(strings.TrimSpace(item.Type), "compaction") {
+				continue
+			}
+			count++
+			encrypted := firstNonEmpty(execStringFromAny(item.Data["encrypted_content"]), execStringFromAny(item.Data["encryptedContent"]))
+			if strings.TrimSpace(encrypted) == "" {
+				return nil, errors.New("remote compaction v2 returned a compaction item without encrypted_content")
+			}
+			if count == 1 {
+				built := compact.NewRemoteV2CompactionCheckpoint(item.ID, encrypted)
+				checkpoint = &built
+			}
+		}
+		if count != 1 || checkpoint == nil {
+			return nil, fmt.Errorf("remote compaction v2 expected exactly one compaction output item, got %d from %d output items", count, len(response.Items))
+		}
+		newHistory := compact.BuildRemoteV2CompactedHistoryWithOptions(history, *checkpoint, compact.RemoteV2HistoryOptions{
+			FeatureSettings: r.featureSettings,
+		})
+		if len(newHistory) == 0 {
+			return nil, errors.New("remote compaction v2 returned an empty replacement history")
+		}
+		return &compact.Result{
+			Status:      compact.StatusCompleted,
+			NewHistory:  newHistory,
+			CompletedAt: time.Now().UTC(),
+			Source:      compact.SourceRemote,
+			ResponseID:  response.ResponseID,
+			Model:       response.Model,
+			ProviderID:  response.ProviderID,
+			Usage:       usage,
+		}, nil
+	}
 	summary := strings.TrimSpace(response.Message)
 	if summary == "" {
-		for i := range response.Items {
-			if text := strings.TrimSpace(response.Items[i].Text); text != "" {
+		for i := len(response.Items) - 1; i >= 0; i-- {
+			item := &response.Items[i]
+			if item.Type != "" && !strings.EqualFold(item.Type, "message") && !strings.EqualFold(item.Type, "agent_message") {
+				continue
+			}
+			if text := strings.TrimSpace(item.Text); text != "" {
 				summary = text
 				break
 			}
 		}
 	}
 	if summary == "" {
-		return nil, nil
+		return nil, errors.New("compaction completed without an assistant summary")
+	}
+	source := compact.SourceRemote
+	if r.localModel {
+		source = compact.SourceLocalModel
+	}
+	newHistory := compact.BuildCompactedHistory(nil, execLastUserCompactItems(history, 1), summary)
+	if r.localModel {
+		newHistory = compact.BuildLocalCompactedHistoryWithOptions(history, summary, compact.RemoteV2HistoryOptions{
+			FeatureSettings: r.featureSettings,
+		})
 	}
 	return &compact.Result{
 		Status:      compact.StatusCompleted,
 		Summary:     summary,
-		NewHistory:  compact.BuildCompactedHistory(nil, execLastUserCompactItems(request.History, 1), summary),
+		NewHistory:  newHistory,
 		CompletedAt: time.Now().UTC(),
-		Source:      compact.SourceRemote,
+		Source:      source,
 		ResponseID:  response.ResponseID,
 		Model:       response.Model,
 		ProviderID:  response.ProviderID,
-		Usage: &compact.Usage{
-			InputTokens: response.Usage.InputTokens, CachedInputTokens: response.Usage.CachedInputTokens,
-			CacheWriteInputTokens: response.Usage.CacheWriteInputTokens, OutputTokens: response.Usage.OutputTokens,
-			ReasoningOutputTokens: response.Usage.ReasoningOutputTokens,
-		},
+		Usage:       usage,
 	}, nil
 }
 
-func execRemoteCompactInstructions() string {
-	return strings.TrimSpace(`You are compacting a Codex conversation for future continuation.
-Write a concise but high-fidelity summary that preserves the user's objective, constraints, decisions, file changes, commands, unresolved work, and risks.
-Return only the summary.`)
+func execCompactItemsForRequest(request *compact.Request) []compact.Item {
+	if request == nil {
+		return nil
+	}
+	history := append([]compact.Item(nil), request.History...)
+	if request.MaxHistoryTokens > 0 {
+		history = compact.TrimHistoryToTokenBudget(history, request.MaxHistoryTokens)
+	}
+	return history
+}
+
+// compactBaseInstructionsFromHistory mirrors Rust
+// BaseInstructionsFragment::text_from_item. found distinguishes an absent
+// fragment from one whose text is explicitly empty.
+func compactBaseInstructionsFromHistory(items []compact.Item) (string, bool) {
+	for i := range items {
+		text, ok := execBaseInstructionsTextFromCompactItem(&items[i])
+		if ok {
+			return text, true
+		}
+	}
+	return "", false
+}
+
+func execBaseInstructionsTextFromCompactItem(item *compact.Item) (string, bool) {
+	if item == nil || !strings.EqualFold(strings.TrimSpace(item.Type), "message") ||
+		!strings.EqualFold(strings.TrimSpace(item.Role), "developer") {
+		return "", false
+	}
+	parts := execCompactItemContentParts(item)
+	if len(parts) != 1 || !strings.EqualFold(strings.TrimSpace(parts[0].Type), "input_text") {
+		return "", false
+	}
+	kinds := execCompactContentItemKinds(item)
+	if len(kinds) != 1 || kinds[0] != session.BaseInstructionsContentKind {
+		return "", false
+	}
+	return parts[0].Text, true
+}
+
+func execCompactItemContentParts(item *compact.Item) []compact.ContentPart {
+	if item == nil {
+		return nil
+	}
+	if len(item.Content) > 0 {
+		return append([]compact.ContentPart(nil), item.Content...)
+	}
+	if len(item.Raw) > 0 {
+		var payload struct {
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(item.Raw, &payload) == nil && len(payload.Content) > 0 {
+			out := make([]compact.ContentPart, 0, len(payload.Content))
+			for _, block := range payload.Content {
+				out = append(out, compact.ContentPart{Type: block.Type, Text: block.Text})
+			}
+			return out
+		}
+	}
+	if strings.TrimSpace(item.Text) == "" {
+		return nil
+	}
+	return []compact.ContentPart{{Type: "input_text", Text: item.Text}}
+}
+
+func execCompactContentItemKinds(item *compact.Item) []string {
+	if item == nil {
+		return nil
+	}
+	check := func(object map[string]any) []string {
+		for _, nested := range []string{"internal_chat_message_metadata_passthrough", "metadata"} {
+			if metadata, ok := object[nested].(map[string]any); ok {
+				for _, value := range []any{metadata["content_item_kinds"], metadata["contentItemKinds"]} {
+					switch typed := value.(type) {
+					case []string:
+						return typed
+					case []any:
+						out := make([]string, 0, len(typed))
+						for _, entry := range typed {
+							if text, ok := entry.(string); ok {
+								out = append(out, strings.TrimSpace(text))
+							}
+						}
+						return out
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if kinds := check(item.Data); kinds != nil {
+		return kinds
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil {
+			return check(object)
+		}
+	}
+	return nil
+}
+
+func filterExecCompactionTriggerItems(items []any) []any {
+	if len(items) == 0 {
+		return items
+	}
+	filtered := make([]any, 0, len(items))
+	for _, item := range items {
+		isTrigger := false
+		switch typed := item.(type) {
+		case map[string]any:
+			isTrigger = strings.EqualFold(strings.TrimSpace(execStringFromAny(typed["type"])), "compaction_trigger")
+		case *model.AgentItem:
+			isTrigger = typed != nil && strings.EqualFold(strings.TrimSpace(typed.Type), "compaction_trigger")
+		case model.AgentItem:
+			isTrigger = strings.EqualFold(strings.TrimSpace(typed.Type), "compaction_trigger")
+		case json.RawMessage:
+			var object map[string]any
+			if json.Unmarshal(typed, &object) == nil {
+				isTrigger = strings.EqualFold(strings.TrimSpace(execStringFromAny(object["type"])), "compaction_trigger")
+			}
+		}
+		if isTrigger {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
 }
 
 // execCompactItemsFromSession converts the record into the history the model
@@ -7717,7 +8036,7 @@ func execCompactItemsFromSession(items []session.Item) []compact.Item {
 				kind = strings.TrimSpace(value)
 			}
 		}
-		compactItem := compact.Item{ID: item.ID, Type: item.Type, Role: item.Role, Name: item.Name, Namespace: item.Namespace, CallID: item.CallID, Text: item.Text, Kind: kind, Data: cloneExecAnyMap(item.Data), Raw: append(json.RawMessage(nil), item.Raw...), Created: item.CreatedAt}
+		compactItem := compact.Item{ID: item.ID, Type: item.Type, Role: item.Role, Name: item.Name, Namespace: item.Namespace, CallID: item.CallID, Text: item.Text, Kind: kind, Data: cloneExecAnyMap(item.Data), Raw: append(json.RawMessage(nil), item.Raw...), Created: item.CreatedAt, HistorySequence: session.ItemHistorySequence(&item), SampledThroughSequence: session.ItemSampledThroughSequence(&item)}
 		for j := range item.Content {
 			compactItem.Content = append(compactItem.Content, compact.ContentPart{Type: item.Content[j].Type, Text: item.Content[j].Text, ImageURL: item.Content[j].ImageURL, FileID: item.Content[j].FileID, AudioURL: item.Content[j].AudioURL, Detail: item.Content[j].Detail})
 		}

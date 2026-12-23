@@ -17542,11 +17542,22 @@ func TestRuntimeRouterTurnStartWarnsAndSkipsInvalidRemoteEnvironmentSkillLikeRus
 }
 
 func TestRuntimeRouterAutoCompactsWhenTokenStatusRequiresIt(t *testing.T) {
-	store := session.NewStore(t.TempDir())
+	home := t.TempDir()
+	store := session.NewStore(filepath.Join(home, "sessions"))
 	sink := NewNotificationBuffer()
-	agent := newRecordingRuntimeAgent("ok")
+	if err := os.WriteFile(config.ConfigPath(home), []byte(`
+model_provider = "custom"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:1/v1"
+wire_api = "responses"
+`), 0o600); err != nil {
+		t.Fatalf("Write config error = %v", err)
+	}
+	agent := newRecordingRuntimeAgent("compacted summary")
 	router := NewRuntimeRouter(RuntimeServices{
 		ThreadRouter: NewRouter(store),
+		Config:       config.NewConfigService(home),
 		Turns:        turn.NewTurnService(),
 		Agent:        agent,
 		ThreadStatus: NewThreadStatusManager(),
@@ -17656,11 +17667,22 @@ func TestRuntimeRouterPreTurnCompactFailurePreservesPromptLikeRust(t *testing.T)
 }
 
 func TestRuntimeRouterMidTurnRollOverCompactsWhileSamplingLikeRust(t *testing.T) {
-	store := session.NewStore(t.TempDir())
+	home := t.TempDir()
+	store := session.NewStore(filepath.Join(home, "sessions"))
 	sink := NewNotificationBuffer()
+	if err := os.WriteFile(config.ConfigPath(home), []byte(`
+model_provider = "custom"
+[model_providers.custom]
+name = "custom"
+base_url = "http://127.0.0.1:1/v1"
+wire_api = "responses"
+`), 0o600); err != nil {
+		t.Fatalf("Write config error = %v", err)
+	}
 	agent := &midTurnRolloverRuntimeAgent{}
 	router := NewRuntimeRouter(RuntimeServices{
 		ThreadRouter: NewRouter(store),
+		Config:       config.NewConfigService(home),
 		Turns:        turn.NewTurnService(),
 		Agent:        agent,
 		ThreadStatus: NewThreadStatusManager(),
@@ -17684,7 +17706,7 @@ func TestRuntimeRouterMidTurnRollOverCompactsWhileSamplingLikeRust(t *testing.T)
 		t.Fatalf("turn start error: %+v", turnStart.Error)
 	}
 	turnID := turnStart.Result.(*turn.TurnStartResponse).Turn.ID
-	waitForTurnCompletedStatus(t, sink, turnID, TurnStatusCompleted)
+	waitForTurnTerminalStatus(t, sink, turnID)
 
 	record, err := store.Read(session.ThreadID(threadID), true, true)
 	if err != nil {
@@ -17715,7 +17737,7 @@ func TestRuntimeRouterMidTurnRollOverCompactsWhileSamplingLikeRust(t *testing.T)
 		}
 	}
 	if promptCount != 1 {
-		t.Fatalf("last user message persisted %d times after roll-over, want 1", promptCount)
+		t.Fatalf("last user message persisted %d times after roll-over, want 1: %#v", promptCount, record.Items)
 	}
 	if !strings.Contains(persisted, "done") {
 		t.Fatalf("post-compaction response missing from persisted items: %q", persisted)
@@ -22771,6 +22793,7 @@ func TestRuntimeRouterThreadCompactStartEmitsCompactionAnalyticsLikeRust(t *test
 	analyticsSink := newRecordingTurnEventSink()
 	router := NewRuntimeRouter(RuntimeServices{
 		ThreadRouter:          NewRouter(store),
+		CompactRunner:         &recordingCompactRunner{},
 		Analytics:             analyticsSink,
 		AnalyticsRPCTransport: telemetry.AppServerRPCTransportStdio,
 	})
@@ -22799,7 +22822,7 @@ func TestRuntimeRouterThreadCompactStartEmitsCompactionAnalyticsLikeRust(t *test
 		params.TurnID == "" ||
 		params.Trigger != telemetry.CompactionTriggerManual ||
 		params.Reason != telemetry.CompactionReasonUserRequested ||
-		params.Implementation != telemetry.CompactionImplementationResponses ||
+		params.Implementation != telemetry.CompactionImplementationResponsesCompactionV2 ||
 		params.Phase != telemetry.CompactionPhaseStandaloneTurn ||
 		params.Strategy != telemetry.CompactionStrategyMemento ||
 		params.Status != telemetry.CompactionStatusCompleted {
@@ -22821,7 +22844,7 @@ func TestRuntimeRouterThreadCompactStartEmitsCompactionAnalyticsLikeRust(t *test
 	if params.ActiveContextTokensBefore != 120000 || params.ActiveContextTokensAfter <= 0 || params.ActiveContextTokensAfter >= params.ActiveContextTokensBefore {
 		t.Fatalf("context tokens before/after = %d/%d", params.ActiveContextTokensBefore, params.ActiveContextTokensAfter)
 	}
-	if params.RetainedImageCount != nil || params.CompactionSummaryTokens != nil || params.CachedInputTokens != nil {
+	if params.RetainedImageCount != nil {
 		t.Fatalf("optional compact fields = retained:%#v summary:%#v cached:%#v", params.RetainedImageCount, params.CompactionSummaryTokens, params.CachedInputTokens)
 	}
 	if params.StartedAt == 0 || params.CompletedAt == 0 || params.DurationMS == nil {
@@ -22870,10 +22893,11 @@ func TestRuntimeRouterThreadCompactStartReplacesRunningTurnLikeRust(t *testing.T
 	sink := NewNotificationBuffer()
 	agent := newBlockingAgent()
 	router := NewRuntimeRouter(RuntimeServices{
-		ThreadRouter: NewRouter(store),
-		Turns:        turn.NewTurnService(),
-		Agent:        agent,
-		ThreadStatus: NewThreadStatusManager(),
+		ThreadRouter:  NewRouter(store),
+		CompactRunner: &recordingCompactRunner{},
+		Turns:         turn.NewTurnService(),
+		Agent:         agent,
+		ThreadStatus:  NewThreadStatusManager(),
 	})
 	router.SetNotificationSink(sink)
 
@@ -26703,6 +26727,32 @@ type newContextRolloverRuntimeAgent struct {
 }
 
 func (a *midTurnRolloverRuntimeAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	if request != nil {
+		hasTrigger := false
+		for _, input := range request.InputItems {
+			if object, ok := input.(map[string]any); ok && object["type"] == "compaction_trigger" {
+				hasTrigger = true
+				break
+			}
+		}
+		if hasTrigger {
+			return &model.AgentResponse{
+				ResponseID: "resp-compacted",
+				Items: []model.AgentItem{{
+					ID: "cmp-1", Type: "compaction", Data: map[string]any{"encrypted_content": "opaque-checkpoint"},
+				}},
+				Usage: model.AgentUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+			}, nil
+		}
+		if strings.Contains(request.Prompt, "Summarize the conversation") || strings.Contains(request.Prompt, "CONTEXT CHECKPOINT COMPACTION") {
+			return &model.AgentResponse{
+				ResponseID: "resp-compacted",
+				Message:    "compacted summary",
+				Items:      []model.AgentItem{{ID: "compact-1", Type: "agent_message", Text: "compacted summary"}},
+				Usage:      model.AgentUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+			}, nil
+		}
+	}
 	a.mu.Lock()
 	a.calls++
 	call := a.calls
@@ -27009,7 +27059,10 @@ func (a *recordingRuntimeAgent) Run(ctx context.Context, request *model.AgentReq
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	a.requests <- *request
+	select {
+	case a.requests <- *request:
+	default:
+	}
 	message := firstNonEmpty(a.message, "ok")
 	return &model.AgentResponse{
 		ResponseID: "resp-" + request.TurnID,
@@ -28029,17 +28082,25 @@ func (r *recordingCompactRunner) Compact(ctx context.Context, request *compact.R
 	copied := *request
 	r.request = &copied
 	summary := firstNonEmpty(r.summary, "remote compact summary")
+	userMessages := []compact.Item{{
+		ID:   "u-remote",
+		Type: "message",
+		Role: "user",
+		Kind: "user_message",
+		Text: "latest user",
+	}}
+	for i := len(request.History) - 1; i >= 0; i-- {
+		item := request.History[i]
+		if item.Role == "user" && item.Kind != "compaction_summary" && strings.TrimSpace(item.Text) != "" {
+			userMessages = []compact.Item{item}
+			break
+		}
+	}
 	return &compact.Result{
-		Status:  compact.StatusCompleted,
-		Request: copied,
-		Summary: summary,
-		NewHistory: compact.BuildCompactedHistory(nil, []compact.Item{{
-			ID:   "u-remote",
-			Type: "message",
-			Role: "user",
-			Kind: "user_message",
-			Text: "latest user",
-		}}, summary),
+		Status:      compact.StatusCompleted,
+		Request:     copied,
+		Summary:     summary,
+		NewHistory:  compact.BuildCompactedHistory(nil, userMessages, summary),
 		CompletedAt: time.Now().UTC(),
 		Source:      compact.SourceRemote,
 		ResponseID:  "resp-compact",

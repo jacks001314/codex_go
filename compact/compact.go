@@ -66,6 +66,8 @@ Be concise, structured, and focused on helping the next LLM seamlessly continue 
 
 	SourceLocal  Source = "local"
 	SourceRemote Source = "remote"
+	// SourceLocalModel marks a local model-generated compaction summary.
+	SourceLocalModel Source = "local_model"
 
 	RemoteRetainedMessageTokenBudget = 64_000
 	MaxRetainedAgentMessageTokens    = 10_000
@@ -99,6 +101,32 @@ type Status string
 type Source string
 
 type Scope string
+
+// RemoteCompactionProtocol is the provider-selected compaction protocol.
+type RemoteCompactionProtocol string
+
+const (
+	RemoteCompactionUnsupported RemoteCompactionProtocol = "unsupported"
+	RemoteCompactionV2          RemoteCompactionProtocol = "v2"
+)
+
+// RemoteV2HistoryOptions mirrors Rust build_v2_compacted_history inputs. The
+// zero value keeps the legacy helper behavior; callers should pass the turn's
+// feature settings and measured audio durations so retention policy matches
+// Rust.
+type RemoteV2HistoryOptions struct {
+	InitialContext                []Item
+	InjectBeforeLastUser          bool
+	FeatureSettings               map[string]bool
+	RetainClientDeveloperMessages bool
+	RetainClientToolOutputs       bool
+	FileAudioDurations            FileAudioDurations
+	// ActiveContextIDs lists the live additional-context response-item IDs.
+	// Rust ActiveInputContext retains those items whole and outside the shared
+	// message budget, so a budgeted compaction cannot drop active client
+	// context. Empty keeps the legacy helper behavior.
+	ActiveContextIDs []string
+}
 
 const (
 	ScopeTotal           Scope = "total"
@@ -230,6 +258,9 @@ type Request struct {
 	WindowNumber     uint64
 	WindowIDs        WindowIDs
 	MaxHistoryTokens int
+	// RemoteProtocol carries the selected provider protocol when known. It is
+	// used for request metadata and runner selection, never persisted in history.
+	RemoteProtocol RemoteCompactionProtocol
 }
 
 func (r *Request) Validate() error {
@@ -314,6 +345,33 @@ func BuildCompactedHistory(prefix []Item, userMessages []Item, summary string) [
 	history = append(history, cloneItems(userMessages)...)
 	history = append(history, compactionSummaryItem(summary))
 	return history
+}
+
+// RefreshRetainedHistorySequences makes retained items that still carry a
+// stale pre-compaction identity distinguishable from future deliveries. Rust
+// records the replacement as new items from the live sampling checkpoint; a
+// retained item that keeps its old history_sequence below the checkpoint is
+// mistaken for unsampled mail and re-added on the next compaction.
+func RefreshRetainedHistorySequences(items []Item) []Item {
+	out := cloneItems(items)
+	maxSequence := uint64(0)
+	for i := range out {
+		maxSequence = max(maxSequence, out[i].HistorySequence, out[i].SampledThroughSequence)
+	}
+	// Current live checkpoints are at or above this retained set; items at the
+	// same or later identity must never be treated as pending again.
+	if maxSequence == 0 {
+		return out
+	}
+	for i := range out {
+		if out[i].Type == "agent_message" && out[i].HistorySequence > 0 {
+			// Only unsampled pending mail needs its sequence preserved.
+			continue
+		}
+		out[i].HistorySequence = 0
+		out[i].SampledThroughSequence = maxSequence
+	}
+	return out
 }
 
 func compactionSummaryItem(summary string) Item {
@@ -493,7 +551,12 @@ type RemoteRunner interface {
 }
 
 type RemoteOptions struct {
-	Runner                        RemoteRunner
+	Runner RemoteRunner
+	// LocalModelRunner is the model-backed local compaction path (Rust
+	// run_compact_task_inner). It is deliberately separate from Runner so the
+	// response-protocol remote V2 request cannot be confused with a local
+	// summarization request.
+	LocalModelRunner              RemoteRunner
 	MaxSummaryChars               int
 	InitialContext                []Item
 	InjectBeforeLastUser          bool
@@ -527,41 +590,319 @@ func CompactRemotely(ctx context.Context, request *Request, options *RemoteOptio
 	if options.Runner != nil {
 		result, err := options.Runner.Compact(ctx, request)
 		if err == nil && result != nil && result.Succeeded() {
-			result.Request = *request
-			if result.Source == "" {
-				result.Source = SourceRemote
+			return finalizeCompactionResult(request, result, options, SourceRemote), nil
+		}
+		// Responses compaction V2 has no local fallback in Rust: a failed or
+		// malformed V2 attempt must surface instead of being replaced by the
+		// string-concatenation helper, which leaves the context over budget.
+		if request.RemoteProtocol == RemoteCompactionV2 {
+			if err != nil {
+				return nil, err
 			}
-			if len(result.NewHistory) == 0 && strings.TrimSpace(result.Summary) != "" {
-				result.NewHistory = BuildCompactedHistory(nil, lastUserMessages(requestHistoryForCompaction(request), 1), result.Summary)
+			status := StatusFailed
+			if result != nil && result.Status != "" {
+				status = result.Status
 			}
-			result.NewHistory = processRemoteHistoryWithRetainedWithAudio(
-				result.NewHistory,
-				requestHistoryForCompaction(request),
-				options.InitialContext,
-				options.InjectBeforeLastUser,
-				resolveRetentionPolicy(
-					options.FeatureSettings,
-					options.RetainClientDeveloperMessages,
-					options.RetainClientToolOutputs,
-				),
-				options.FileAudioDurations,
-			)
-			if result.CompletedAt.IsZero() {
-				result.CompletedAt = time.Now().UTC()
-			}
-			return result, nil
+			return nil, fmt.Errorf("%w: remote compaction did not complete (status %s)", ErrInvalidCompaction, status)
 		}
 		if err != nil && !options.FallbackToLocal {
 			return nil, err
 		}
 		if result != nil && !result.Succeeded() && !options.FallbackToLocal {
-			return result, nil
+			return nil, fmt.Errorf("%w: remote compaction did not complete (status %s)", ErrInvalidCompaction, result.Status)
 		}
 	}
-	if !options.FallbackToLocal {
-		return nil, fmt.Errorf("%w: remote runner is required", ErrInvalidCompaction)
+	// An unsupported provider uses Rust's local compaction path: send the
+	// configured summarization prompt to the model, then build local history.
+	if options.LocalModelRunner != nil {
+		result, err := options.LocalModelRunner.Compact(ctx, request)
+		if err != nil {
+			return nil, err
+		}
+		if result == nil || !result.Succeeded() {
+			return nil, fmt.Errorf("%w: local model compaction did not complete", ErrInvalidCompaction)
+		}
+		return finalizeCompactionResult(request, result, options, SourceLocalModel), nil
 	}
+	if !options.FallbackToLocal {
+		return nil, fmt.Errorf("%w: compaction runner is required", ErrInvalidCompaction)
+	}
+	// Pure local helper is retained for callers that explicitly opt into it.
+	// Production app-server/exec paths wire LocalModelRunner instead.
 	return CompactLocally(request, options.MaxSummaryChars, options.InitialContext, options.InjectBeforeLastUser)
+}
+
+func finalizeCompactionResult(request *Request, result *Result, options *RemoteOptions, defaultSource Source) *Result {
+	result.Request = *request
+	if result.Source == "" {
+		result.Source = defaultSource
+	}
+	attemptHistory := requestHistoryForCompaction(request)
+	switch request.RemoteProtocol {
+	case RemoteCompactionV2:
+		// Remote V2 has already installed the retained V2 items and the single
+		// encrypted checkpoint. Re-running the legacy retained-message merge
+		// over it can reorder the checkpoint and double-apply retention. Only
+		// inject replacement initial context, matching Rust
+		// insert_initial_context_before_last_real_user_or_summary.
+		if options.InjectBeforeLastUser && len(options.InitialContext) > 0 {
+			result.NewHistory = InsertInitialContextBeforeLastUserOrSummary(result.NewHistory, options.InitialContext)
+		}
+	case RemoteCompactionUnsupported:
+		// Local model compaction follows Rust build_compacted_history_with_limit:
+		// retain client/user messages under the local 20k user-message budget,
+		// append the generated summary, then inject initial context. Runners
+		// already produce that shape; only synthesize it for legacy test
+		// runners that return a summary without history.
+		if len(result.NewHistory) == 0 && strings.TrimSpace(result.Summary) != "" {
+			// Legacy summary-only runners (and historical tests) expect only
+			// the final user message plus the summary; the configured local
+			// model runner builds its own budgeted history and sends summary.
+			result.NewHistory = BuildCompactedHistory(nil, lastUserMessages(attemptHistory, 1), result.Summary)
+		}
+		if options.InjectBeforeLastUser && len(options.InitialContext) > 0 {
+			result.NewHistory = InsertInitialContextBeforeLastUserOrSummary(result.NewHistory, options.InitialContext)
+		}
+	default:
+		// Legacy remote-summary callers/tests explicitly omit RemoteProtocol.
+		// Preserve the existing remote retained-message merge and context
+		// injection semantics for that compatibility path.
+		if len(result.NewHistory) == 0 && strings.TrimSpace(result.Summary) != "" {
+			result.NewHistory = BuildCompactedHistory(nil, lastUserMessages(attemptHistory, 1), result.Summary)
+		}
+		result.NewHistory = processRemoteHistoryWithRetainedWithAudio(
+			result.NewHistory,
+			attemptHistory,
+			options.InitialContext,
+			options.InjectBeforeLastUser,
+			resolveRetentionPolicy(
+				options.FeatureSettings,
+				options.RetainClientDeveloperMessages,
+				options.RetainClientToolOutputs,
+			),
+			options.FileAudioDurations,
+		)
+	}
+	if result.CompletedAt.IsZero() {
+		result.CompletedAt = time.Now().UTC()
+	}
+	return result
+}
+
+// HasCompactionCheckpoint reports whether the replacement contains an opaque
+// Responses compaction checkpoint.
+func HasCompactionCheckpoint(items []Item) bool {
+	for i := range items {
+		switch strings.ToLower(strings.TrimSpace(items[i].Type)) {
+		case "compaction":
+			return true
+		}
+	}
+	return false
+}
+
+// activeContextSet normalizes an active-context ID list into a lookup set.
+// Rust ActiveInputContext matches by response-item ID, so only non-empty IDs
+// participate.
+func activeContextSet(ids []string) map[string]bool {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			out[trimmed] = true
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// retainActiveContext restores active additional-context items into the
+// selected position set exactly like Rust ActiveInputContext::retain: a
+// selected occurrence keeps its original whole payload, and a dropped one is
+// reinstated at its source position outside the soft message budget.
+func retainActiveContext(items []Item, selected map[int]Item, active map[string]bool) {
+	if len(active) == 0 || len(items) == 0 {
+		return
+	}
+	if selected == nil {
+		return
+	}
+	for index := range items {
+		id := strings.TrimSpace(items[index].ID)
+		if id == "" || !active[id] {
+			continue
+		}
+		selected[index] = items[index]
+	}
+}
+
+// BuildLocalCompactedHistory mirrors Rust
+// build_compacted_history_with_limit followed by the pending-mail handling in
+// run_compact_task_inner_impl:
+//
+//  1. retain explicitly pinned client items under the shared remote budget;
+//  2. retain the newest user messages under the 20k user-message budget;
+//  3. append the generated summary;
+//  4. re-add pending mail from the final compactor input once, sort by history
+//     sequence, truncate the whole replacement under the 20k budget, and insert
+//     the summary before the first pending item.
+//
+// Keeping the pending step after building the summary matches Rust: pending
+// mail participates in the local replacement through the same 20k budget as
+// ordinary retained user messages.
+func BuildLocalCompactedHistory(history []Item, summary string, durations FileAudioDurations) []Item {
+	return BuildLocalCompactedHistoryWithOptions(history, summary, RemoteV2HistoryOptions{FileAudioDurations: durations})
+}
+
+// BuildLocalCompactedHistoryWithOptions is BuildLocalCompactedHistory with the
+// turn's active additional-context IDs. It mirrors Rust
+// build_compacted_history_with_limit plus the pending-mail handling in
+// run_compact_task_inner_impl, including the final 20k truncation and the
+// summary-before-pending-mail placement.
+func BuildLocalCompactedHistoryWithOptions(history []Item, summary string, options RemoteV2HistoryOptions) []Item {
+	durations := options.FileAudioDurations
+	pendingFirst, hasPending := pendingMailSequence(history)
+	selected := selectRetainedItems(history, func(item Item) bool {
+		if IsAlwaysRetained(item) {
+			return true
+		}
+		return shouldRetainClientItem(item, retentionPolicy{})
+	}, IsAlwaysRetained, RemoteRetainedMessageTokenBudget, false, durations)
+	selected = selectLocalUserMessages(history, CompactionUserMessageBudget, selected)
+	retainActiveContext(history, selected, activeContextSet(options.ActiveContextIDs))
+	retained := itemsFromPositions(history, selected)
+	pending := []Item(nil)
+	if hasPending {
+		pending = pendingAgentMessagesForCompaction(history, pendingFirst, CompactionUserMessageBudget)
+	}
+	out := append(retained, compactionSummaryItem(summary))
+	if !hasPending {
+		return out
+	}
+	summaryItem := out[len(out)-1]
+	base := out[:len(out)-1]
+	filtered := base[:0]
+	for _, item := range base {
+		if !isRetainedPendingMail(item, pendingFirst) {
+			filtered = append(filtered, item)
+		}
+	}
+	base = append(filtered, cloneItems(pending)...)
+	sortByHistorySequence(base)
+	base = truncateLocalReplacement(base, CompactionUserMessageBudget, options.ActiveContextIDs, durations)
+	return insertBeforePending(base, []Item{summaryItem}, pendingFirst, true)
+}
+
+// truncateLocalReplacement mirrors Rust
+// compact_remote_v2::truncate_retained_messages_for_remote_compaction called
+// from the local pending-mail branch: the whole pending replacement (except
+// active additional-context items and explicit pins) is re-truncated under the
+// same 20k user-message budget.
+func truncateLocalReplacement(items []Item, maxTokens int, activeIDs []string, durations FileAudioDurations) []Item {
+	active := activeContextSet(activeIDs)
+	selected := selectRetainedItems(
+		items,
+		func(item Item) bool {
+			id := strings.TrimSpace(item.ID)
+			return id == "" || !active[id]
+		},
+		IsAlwaysRetained,
+		maxTokens,
+		false,
+		durations,
+	)
+	retainActiveContext(items, selected, active)
+	return itemsFromPositions(items, selected)
+}
+
+// NewRemoteV2CompactionCheckpoint builds the single encrypted checkpoint item
+// expected from an OpenAI Responses remote compaction V2 response.
+func NewRemoteV2CompactionCheckpoint(id string, encrypted string) Item {
+	encrypted = strings.TrimSpace(encrypted)
+	id = strings.TrimSpace(id)
+	raw, _ := json.Marshal(map[string]any{
+		"type":              "compaction",
+		"id":                id,
+		"encrypted_content": encrypted,
+	})
+	return Item{
+		ID:   id,
+		Type: "compaction",
+		Data: map[string]any{"encrypted_content": encrypted, "encryptedContent": encrypted},
+		Raw:  raw,
+	}
+}
+
+// BuildRemoteV2CompactedHistory mirrors Rust build_v2_compacted_history for a
+// remote compaction checkpoint. It keeps the retained V2 items, preserves the
+// last user message when present, and replaces the checkpoint as the final
+// opaque state item. The checkpoint itself is never converted to assistant text.
+func BuildRemoteV2CompactedHistory(history []Item, checkpoint Item, initialContext []Item, injectBeforeLastUser bool, retention ...bool) []Item {
+	return BuildRemoteV2CompactedHistoryWithOptions(history, checkpoint, RemoteV2HistoryOptions{
+		InitialContext:                initialContext,
+		InjectBeforeLastUser:          injectBeforeLastUser,
+		RetainClientDeveloperMessages: boolAt(retention, 0),
+		RetainClientToolOutputs:       boolAt(retention, 1),
+	})
+}
+
+func boolAt(values []bool, index int) bool {
+	return index >= 0 && index < len(values) && values[index]
+}
+
+// BuildRemoteV2CompactedHistoryWithOptions is the Rust-shaped V2 builder: it
+// resolves the turn's feature settings (retain_client_developer_messages,
+// retain_client_tool_outputs, compaction_image_budget), charges measured file
+// audio, keeps pending mail once, and inserts the checkpoint before the first
+// pending item. Source order is preserved otherwise.
+func BuildRemoteV2CompactedHistoryWithOptions(history []Item, checkpoint Item, options RemoteV2HistoryOptions) []Item {
+	policy := resolveRetentionPolicy(
+		options.FeatureSettings,
+		options.RetainClientDeveloperMessages,
+		options.RetainClientToolOutputs,
+	)
+	pendingFirst, hasPending := pendingMailSequence(history)
+	active := activeContextSet(options.ActiveContextIDs)
+	selected := selectRetainedItems(
+		history,
+		func(item Item) bool {
+			pending := hasPending && isRetainedPendingMail(item, pendingFirst)
+			if shouldRetainClientItem(item, policy) {
+				return true
+			}
+			if isStructuredAgentMessage(&item) {
+				cost := EstimateItemTokens(&item)
+				return pending || (!isAgentCompletionMessage(&item) && cost <= MaxRetainedAgentMessageTokens)
+			}
+			keep := (item.Type == "message" || item.Type == "user_message") &&
+				item.Role == "user" && ShouldKeepCompactedHistoryItem(item)
+			return keep || pending
+		},
+		IsAlwaysRetained,
+		RemoteRetainedMessageTokenBudget,
+		policy.imageBudget,
+		options.FileAudioDurations,
+	)
+	// Rust build_v2_compacted_history calls active.retain after the shared
+	// budget selection: active additional-context items survive whole at their
+	// original positions even when the budget dropped them.
+	retainActiveContext(history, selected, active)
+	retained := itemsFromPositions(history, selected)
+	// Rust retains pending mail as one selected item set and inserts the
+	// checkpoint before the first sequence at or after pending_sequence. Do not
+	// reorder retained items here: insertBeforePending preserves their original
+	// order and finds that boundary.
+	out := make([]Item, 0, len(retained)+1)
+	out = append(out, cloneItems(retained)...)
+	out = insertBeforePending(out, []Item{checkpoint}, pendingFirst, hasPending)
+	if options.InjectBeforeLastUser {
+		out = InsertInitialContextBeforeLastUserOrSummary(out, options.InitialContext)
+	}
+	return out
 }
 
 func ShouldKeepCompactedHistoryItem(item Item) bool {
@@ -620,7 +961,8 @@ func InsertInitialContextBeforeLastUserOrSummary(history []Item, initialContext 
 	}
 	if insertAt == len(history) {
 		for i := len(history) - 1; i >= 0; i-- {
-			if history[i].Kind == "compaction_summary" {
+			t := strings.ToLower(strings.TrimSpace(history[i].Type))
+			if history[i].Kind == "compaction_summary" || t == "compaction" || t == "context_compaction" {
 				insertAt = i
 				break
 			}
@@ -2563,7 +2905,7 @@ func selectLocalUserMessages(items []Item, maxTokens int, selected map[int]Item)
 		}
 		candidate := candidates[index]
 		item := candidate.item
-		tokens := max(1, EstimateTextTokens(ItemText(&item)))
+		tokens := max(1, EstimateItemTokens(&item))
 		if _, already := selected[candidate.position]; already {
 			// Rust #62677: an explicitly pinned message was already selected and
 			// does not spend the optional user-message budget.

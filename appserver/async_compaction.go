@@ -337,14 +337,15 @@ func (r *RuntimeRouter) maybeStartBackgroundCompaction(ctx context.Context, thre
 	state := r.threads.asyncCompactionState(threadID)
 	return state.MaybeStart(ctx, input, func() uint64 { return r.authOwnerRevisionSnapshot() }, func(runCtx context.Context, captured backgroundCompactionInput) (*backgroundCompactionCandidate, error) {
 		request := &compact.Request{
-			ThreadID:     threadID,
-			TurnID:       turnID,
-			Trigger:      compact.TriggerAuto,
-			Reason:       compactReasonFromStatus(status),
-			Phase:        phase,
-			History:      append([]compact.Item(nil), captured.History...),
-			StartedAt:    time.Now().UTC(),
-			WindowNumber: captured.Window.WindowNumber,
+			ThreadID:       threadID,
+			TurnID:         turnID,
+			Trigger:        compact.TriggerAuto,
+			Reason:         compactReasonFromStatus(status),
+			Phase:          phase,
+			History:        append([]compact.Item(nil), captured.History...),
+			StartedAt:      time.Now().UTC(),
+			WindowNumber:   captured.Window.WindowNumber,
+			RemoteProtocol: compact.RemoteCompactionV2,
 		}
 		request.MaxHistoryTokens = compactionHistoryTokenBudget(info)
 		if strings.TrimSpace(request.Prompt) == "" {
@@ -372,6 +373,7 @@ func (r *RuntimeRouter) maybeStartBackgroundCompaction(ctx context.Context, thre
 			Runner:             runner,
 			MaxSummaryChars:    4000,
 			FallbackToLocal:    false,
+			FeatureSettings:    runConfig.Config.FeatureSettings(),
 			FileAudioDurations: r.compactFileAudioDurations(threadID),
 		})
 		if err != nil || result == nil || !result.Succeeded() {

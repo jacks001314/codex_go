@@ -832,3 +832,92 @@ func TestNewWindowUsesUUIDv7AndSuppliedAdvanceIDsLikeRust(t *testing.T) {
 		t.Fatalf("advanced ids = %#v, want first=%q previous=%q current=%q", advanced, ids.FirstWindowID, ids.WindowID, next)
 	}
 }
+
+func TestCompactRemotelyV2RejectsEmptyResultWithoutLocalFallback(t *testing.T) {
+	request := &Request{
+		ThreadID:       "thread-v2-empty",
+		Trigger:        TriggerAuto,
+		Reason:         ReasonTokenLimit,
+		Phase:          PhaseMidTurn,
+		RemoteProtocol: RemoteCompactionV2,
+		History:        []Item{{ID: "u1", Type: "message", Role: "user", Kind: "user_message", Text: "hello"}},
+	}
+	empty := remoteRunnerFunc(func(context.Context, *Request) (*Result, error) { return nil, nil })
+	if _, err := CompactRemotely(context.Background(), request, &RemoteOptions{
+		Runner:          empty,
+		FallbackToLocal: true,
+		LocalModelRunner: remoteRunnerFunc(func(context.Context, *Request) (*Result, error) {
+			return &Result{Status: StatusCompleted, Summary: "local fallback"}, nil
+		}),
+	}); err == nil {
+		t.Fatal("remote V2 compaction with an empty result must fail instead of falling back locally")
+	}
+}
+
+func TestCompactRemotelyV2RequiresRunner(t *testing.T) {
+	request := &Request{
+		ThreadID:       "thread-v2-no-runner",
+		Trigger:        TriggerAuto,
+		Reason:         ReasonTokenLimit,
+		Phase:          PhaseMidTurn,
+		RemoteProtocol: RemoteCompactionV2,
+		History:        []Item{{ID: "u1", Type: "message", Role: "user", Kind: "user_message", Text: "hello"}},
+	}
+	if _, err := CompactRemotely(context.Background(), request, &RemoteOptions{}); err == nil {
+		t.Fatal("remote V2 compaction without a runner must fail")
+	}
+}
+
+func TestBuildRemoteV2CompactedHistoryRetainsCheckpointPendingMailAndActiveContext(t *testing.T) {
+	pending := pendingAgentMailItem(t, "pending-mail", 4, "worker result")
+	active := Item{ID: "active-context", Type: "function_call_output", CallID: "ctx-1", Name: "context", Text: strings.Repeat("x", 200_000)}
+	history := []Item{
+		{ID: "old-user", Type: "message", Role: "user", Kind: "user_message", Text: "start", HistorySequence: 1, SampledThroughSequence: 2},
+		active,
+		pending,
+	}
+	checkpoint := NewRemoteV2CompactionCheckpoint("cmp-1", "opaque-checkpoint")
+	out := BuildRemoteV2CompactedHistoryWithOptions(history, checkpoint, RemoteV2HistoryOptions{
+		ActiveContextIDs: []string{"active-context"},
+	})
+	if !HasCompactionCheckpoint(out) {
+		t.Fatalf("replacement history lost the compaction checkpoint: %+v", out)
+	}
+	checkpointIndex, pendingIndex, activeIndex := -1, -1, -1
+	for i := range out {
+		switch out[i].ID {
+		case "cmp-1":
+			checkpointIndex = i
+		case "pending-mail":
+			pendingIndex = i
+		case "active-context":
+			activeIndex = i
+		}
+	}
+	if activeIndex < 0 {
+		t.Fatalf("active context item was dropped: %+v", out)
+	}
+	if checkpointIndex < 0 || pendingIndex < 0 || checkpointIndex > pendingIndex {
+		t.Fatalf("checkpoint/pending order = %d/%d: %+v", checkpointIndex, pendingIndex, out)
+	}
+	for i := range out {
+		if out[i].Type == "compaction" {
+			if out[i].Data["encrypted_content"] != "opaque-checkpoint" {
+				t.Fatalf("checkpoint = %+v", out[i])
+			}
+		}
+	}
+}
+
+func TestBuildLocalCompactedHistoryKeepsPendingMailAfterSummary(t *testing.T) {
+	pending := pendingAgentMailItem(t, "pending-mail", 3, "worker result")
+	out := BuildLocalCompactedHistoryWithOptions([]Item{
+		{ID: "old-user", Type: "message", Role: "user", Kind: "user_message", Text: "start", HistorySequence: 1, SampledThroughSequence: 2},
+		{ID: "old-assistant", Type: "assistant_message", Role: "assistant", Text: "working", HistorySequence: 2, SampledThroughSequence: 2},
+		pending,
+		{ID: "later-user", Type: "message", Role: "user", Kind: "user_message", Text: "continue", HistorySequence: 4},
+	}, "model summary", RemoteV2HistoryOptions{})
+	if got, want := pendingMailHistoryIDs(out), "old-user,compaction-summary,pending-mail,later-user"; got != want {
+		t.Fatalf("history ids = %s, want %s: %+v", got, want, out)
+	}
+}

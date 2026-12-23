@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -34,11 +35,22 @@ func (r *RuntimeRouter) compactionWindowForThread(threadID string) compactionRes
 	}
 }
 
-// compactionImplementationResponses is Rust's
-// CompactionImplementation::Responses wire value: Go's remote compaction sends
-// the compaction prompt through the Responses path (the v2 implementation,
-// ResponsesCompactionV2, is not modelled).
-const compactionImplementationResponses = "responses"
+// compactionImplementationResponses and
+// compactionImplementationResponsesV2 are Rust's
+// CompactionImplementation wire values. Go supports both the legacy
+// Responses prompt/summary mode and the Responses compaction V2
+// compaction_trigger/checkpoint mode.
+const (
+	compactionImplementationResponses   = "responses"
+	compactionImplementationResponsesV2 = "responses_compaction_v2"
+	remoteCompactionProtocolV2          = "v2"
+)
+
+// Compact implements both Responses compaction modes. The legacy mode sends
+// the configured summarization prompt and consumes the assistant summary. The
+// Rust-compatible V2 mode appends a request-only compaction_trigger and
+// installs the single returned compaction checkpoint. Both reject empty
+// completions instead of silently treating them as success.
 
 // compactResponsesClientMetadata builds the client metadata a remote compaction
 // request carries. Rust builds it from the compaction turn's captured
@@ -139,6 +151,9 @@ func (r *RuntimeRouter) compactResponsesClientMetadataForWindow(record *session.
 			Implementation: compactionImplementationResponses,
 			Phase:          string(request.Phase),
 		}
+	}
+	if request != nil && request.RemoteProtocol == compact.RemoteCompactionV2 {
+		compaction.Implementation = compactionImplementationResponsesV2
 	}
 	clientMetadata := turn.BuildResponsesClientMetadata(&turn.ResponsesClientMetadataOptions{
 		InstallationID:             installationID,
@@ -282,6 +297,23 @@ type agentCompactRunner struct {
 	// on the final channel drop the schema (Rust #63381).
 	outputSchema       any
 	outputSchemaStrict *bool
+	// remoteProtocol selects the Responses compaction protocol. Empty/default is
+	// the legacy assistant-summary Responses path (local model compaction);
+	// "v2" sends a compaction_trigger and expects one encrypted compaction item.
+	remoteProtocol string
+	// betaFeaturesHeader mirrors Rust build_model_client_beta_features_header.
+	betaFeaturesHeader string
+	// instructions is the session/model base instructions carried on the
+	// compaction prompt (Rust Prompt.base_instructions).
+	instructions string
+	// featureSettings is the turn's resolved Features map for V2 retention.
+	featureSettings map[string]bool
+	// fileAudioDurations respects measured uploaded-audio durations while
+	// retaining V2 history.
+	fileAudioDurations compact.FileAudioDurations
+	// activeContextIDs lists live additional-context response-item IDs. Rust
+	// ActiveInputContext keeps these items whole outside the shared budget.
+	activeContextIDs []string
 }
 
 // legacyCompactionModel reports whether a model family emits its compaction
@@ -315,9 +347,164 @@ func compactionOutputSchemaForModel(modelSlug string, schema any) any {
 	return schema
 }
 
+// baseInstructionsFromCompactHistory mirrors Rust
+// BaseInstructionsFragment::text_from_item: the recorded incremental-window
+// base instructions fragment, when present, is the authoritative prompt text.
+// found distinguishes an absent fragment from one whose text is explicitly
+// empty.
+func baseInstructionsFromCompactHistory(items []compact.Item) (string, bool) {
+	for i := range items {
+		text, ok := baseInstructionsTextFromCompactItem(&items[i])
+		if ok {
+			return text, true
+		}
+	}
+	return "", false
+}
+
+// baseInstructionsTextFromCompactItem enforces the Rust wire shape: a message
+// whose developer content is exactly one InputText and whose passthrough
+// metadata content_item_kinds is exactly ["model.base_instructions"]. An
+// explicitly empty text still counts as present.
+func baseInstructionsTextFromCompactItem(item *compact.Item) (string, bool) {
+	if item == nil || !strings.EqualFold(strings.TrimSpace(item.Type), "message") ||
+		!strings.EqualFold(strings.TrimSpace(item.Role), "developer") {
+		return "", false
+	}
+	parts := compactItemContentParts(item)
+	if len(parts) != 1 || !strings.EqualFold(strings.TrimSpace(parts[0].Type), "input_text") {
+		return "", false
+	}
+	kinds := compactContentItemKindsFromData(item.Data, item.Raw)
+	if len(kinds) != 1 || kinds[0] != session.BaseInstructionsContentKind {
+		return "", false
+	}
+	return parts[0].Text, true
+}
+
+// compactItemContentParts preserves the single content part when an item has
+// an explicit content slice, falling back to its raw JSON content array.
+func compactItemContentParts(item *compact.Item) []compact.ContentPart {
+	if item == nil {
+		return nil
+	}
+	if len(item.Content) > 0 {
+		return append([]compact.ContentPart(nil), item.Content...)
+	}
+	if len(item.Raw) == 0 {
+		if strings.TrimSpace(item.Text) == "" {
+			return nil
+		}
+		return []compact.ContentPart{{Type: "input_text", Text: item.Text}}
+	}
+	var payload struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(item.Raw, &payload) == nil && len(payload.Content) > 0 {
+		out := make([]compact.ContentPart, 0, len(payload.Content))
+		for _, block := range payload.Content {
+			out = append(out, compact.ContentPart{Type: block.Type, Text: block.Text})
+		}
+		return out
+	}
+	return nil
+}
+
+func compactContentItemKindsFromData(data map[string]any, raw json.RawMessage) []string {
+	if len(data) > 0 {
+		if kinds := compactContentItemKindsFromMap(data); kinds != nil {
+			return kinds
+		}
+	}
+	if len(raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(raw, &object) == nil {
+			return compactContentItemKindsFromMap(object)
+		}
+	}
+	return nil
+}
+
+func compactContentItemKindsFromMap(object map[string]any) []string {
+	for _, nested := range []string{"internal_chat_message_metadata_passthrough", "metadata"} {
+		if mapValue, ok := object[nested].(map[string]any); ok {
+			if values, present := compactStringSliceFromMap(mapValue); present {
+				return values
+			}
+		}
+	}
+	if object == nil {
+		return nil
+	}
+	if values, present := compactStringSliceFromMap(object); present {
+		return values
+	}
+	return nil
+}
+
+func compactStringSliceFromMap(object map[string]any) ([]string, bool) {
+	for _, key := range []string{"content_item_kinds", "contentItemKinds"} {
+		value, ok := object[key]
+		if !ok {
+			continue
+		}
+		switch typed := value.(type) {
+		case []string:
+			return append([]string(nil), typed...), true
+		case []any:
+			out := make([]string, 0, len(typed))
+			for _, entry := range typed {
+				text, _ := entry.(string)
+				out = append(out, strings.TrimSpace(text))
+			}
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+// filterCompactionTriggerItems removes request-only compaction_trigger items
+// from a replayed history before the current attempt appends its own trigger.
+// Rust compact_remote_v2_attempt.rs pops the trigger after each attempt so it
+// never reaches checkpoint history; a stored or retried input must follow the
+// same rule.
+func filterCompactionTriggerItems(items []any) []any {
+	if len(items) == 0 {
+		return items
+	}
+	filtered := make([]any, 0, len(items))
+	for _, item := range items {
+		if compactionTriggerInputItem(item) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered
+}
+
+func compactionTriggerInputItem(item any) bool {
+	switch typed := item.(type) {
+	case map[string]any:
+		return strings.EqualFold(strings.TrimSpace(stringFromAny(typed["type"])), "compaction_trigger")
+	case *model.AgentItem:
+		return typed != nil && strings.EqualFold(strings.TrimSpace(typed.Type), "compaction_trigger")
+	case model.AgentItem:
+		return strings.EqualFold(strings.TrimSpace(typed.Type), "compaction_trigger")
+	case json.RawMessage:
+		var object map[string]any
+		if json.Unmarshal(typed, &object) == nil {
+			return strings.EqualFold(strings.TrimSpace(stringFromAny(object["type"])), "compaction_trigger")
+		}
+	}
+	return false
+}
+
 func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Request) (*compact.Result, error) {
 	if r == nil || r.agent == nil {
-		return nil, nil
+		return nil, errors.New("compaction agent runner is unavailable")
 	}
 	if err := request.Validate(); err != nil {
 		return nil, err
@@ -340,13 +527,46 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		inputItems = r.executedToolCalls.AttachToCompactionPrompt(inputItems, r.executedToolCallMetadataEnabled)
 	}
 	requestModel := firstNonEmpty(r.model, defaultRemoteCompactModel)
+	v2 := strings.EqualFold(strings.TrimSpace(r.remoteProtocol), remoteCompactionProtocolV2)
+	prompt := strings.TrimSpace(request.Prompt)
+	instructions := r.instructions
+	// Compaction base instructions are authoritative: an explicitly empty
+	// history fragment or an incremental window with tool declarations must not
+	// fall back to model.BaseInstructions() inside ResponsesAgentRunner.
+	instructionsSpecified := true
+	if v2 {
+		// Rust compact_remote_v2_attempt.rs removes request-only triggers before
+		// building the checkpoint input and appends exactly one per request.
+		inputItems = filterCompactionTriggerItems(inputItems)
+		inputItems = append(inputItems, map[string]any{"type": "compaction_trigger"})
+		// Responses compaction V2 compacts the conversation input and carries
+		// its own controls. The summarization prompt is the Rust local
+		// compaction path; do not append it as an ordinary user turn to V2.
+		prompt = ""
+		// Rust compact_remote_v2_attempt.rs sets base_instructions to empty
+		// when an incremental window has tool declarations, and client.rs
+		// only prepends a BaseInstructionsFragment when the text is non-empty.
+		if r.incrementalTools && model.WindowHasToolDeclarations(inputItems) {
+			instructions = ""
+		}
+	} else {
+		// Rust compact.rs: when the history already carries a recorded
+		// BaseInstructionsFragment, the request must not prepend a second
+		// copy above it. An incremental window that has recorded tool
+		// declarations likewise omits the request-level base instructions.
+		if _, fragmentFound := baseInstructionsFromCompactHistory(history); fragmentFound || model.WindowHasToolDeclarations(inputItems) {
+			instructions = ""
+		}
+	}
 	response, err := r.agent.Run(ctx, &model.AgentRequest{
-		Prompt:       strings.TrimSpace(request.Prompt),
-		Instructions: remoteCompactInstructions(),
-		InputItems:   inputItems,
-		Tools:        append([]any(nil), r.hostedTools...),
-		Model:        requestModel,
-		ProviderID:   strings.TrimSpace(r.providerID),
+		Prompt:                prompt,
+		Instructions:          instructions,
+		InstructionsSpecified: instructionsSpecified,
+		InputItems:            inputItems,
+		Tools:                 append([]any(nil), r.hostedTools...),
+		Model:                 requestModel,
+		ProviderID:            strings.TrimSpace(r.providerID),
+		BetaFeaturesHeader:    strings.TrimSpace(r.betaFeaturesHeader),
 		// Rust #59832: compaction only takes the history layout when the
 		// replacement prompt actually carries recorded declarations.
 		IncrementalTools: r.incrementalTools && model.WindowHasToolDeclarations(inputItems),
@@ -374,12 +594,39 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 	if err != nil {
 		return nil, err
 	}
+	if response == nil {
+		return nil, errors.New("compaction agent returned no response")
+	}
+	usage := compactUsageFromAgentUsage(&response.Usage)
+	if v2 {
+		checkpoint, err := singleRemoteV2CompactionCheckpoint(response)
+		if err != nil {
+			return nil, err
+		}
+		newHistory := compact.BuildRemoteV2CompactedHistoryWithOptions(history, checkpoint, compact.RemoteV2HistoryOptions{
+			FeatureSettings:    r.featureSettings,
+			FileAudioDurations: r.fileAudioDurations,
+			ActiveContextIDs:   r.activeContextIDs,
+		})
+		if len(newHistory) == 0 {
+			return nil, errors.New("remote compaction v2 returned an empty replacement history")
+		}
+		return &compact.Result{
+			Status:              compact.StatusCompleted,
+			Request:             *request,
+			NewHistory:          newHistory,
+			CompletedAt:         time.Now().UTC(),
+			Source:              compact.SourceRemote,
+			ResponseID:          response.ResponseID,
+			Model:               response.Model,
+			ProviderID:          response.ProviderID,
+			CompactionModelHash: r.modelHash,
+			Usage:               usage,
+		}, nil
+	}
 	summary := compactSummaryFromAgentResponse(response)
 	if summary == "" {
-		if request.Phase == compact.PhasePostTurn {
-			return nil, errors.New("Post-turn compaction completed without an assistant summary")
-		}
-		return nil, nil
+		return nil, errors.New("compaction completed without an assistant summary")
 	}
 	return &compact.Result{
 		Status:              compact.StatusCompleted,
@@ -392,8 +639,80 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		Model:               response.Model,
 		ProviderID:          response.ProviderID,
 		CompactionModelHash: r.modelHash,
-		Usage:               compactUsageFromAgentUsage(&response.Usage),
+		Usage:               usage,
 	}, nil
+}
+
+// localModelCompactRunner ensures an unsupported-provider compaction still
+// sends the configured local summarization prompt through the model, matching
+// Rust run_compact_task_inner_impl. It deliberately advertises SourceLocalModel
+// so callers can distinguish generated summaries from the string helper.
+type localModelCompactRunner struct {
+	runner *agentCompactRunner
+}
+
+func (r *localModelCompactRunner) Compact(ctx context.Context, request *compact.Request) (*compact.Result, error) {
+	if r == nil || r.runner == nil {
+		return nil, errors.New("local model compaction runner is unavailable")
+	}
+	clone := *r.runner
+	clone.remoteProtocol = ""
+	requestCopy := *request
+	// Local model compaction needs the full pre-compaction history to build
+	// Rust's retained replacement. Keep the model request trim inside the runner
+	// and rebuild NewHistory from the original history.
+	result, err := clone.Compact(ctx, &requestCopy)
+	if err != nil || result == nil {
+		return result, err
+	}
+	sourceHistory := append([]compact.Item(nil), request.History...)
+	result.NewHistory = compact.BuildLocalCompactedHistoryWithOptions(sourceHistory, result.Summary, compact.RemoteV2HistoryOptions{
+		FileAudioDurations: clone.fileAudioDurations,
+		ActiveContextIDs:   clone.activeContextIDs,
+	})
+	result.Source = compact.SourceLocalModel
+	return result, nil
+}
+
+// singleRemoteV2CompactionCheckpoint mirrors Rust collect_compaction_output:
+// remote compaction V2 must return exactly one ResponseItem::Compaction. Other
+// output items are ignored, and a missing or duplicated checkpoint is a fatal
+// error instead of a silent no-op.
+func singleRemoteV2CompactionCheckpoint(response *model.AgentResponse) (compact.Item, error) {
+	if response == nil {
+		return compact.Item{}, errors.New("remote compaction v2 returned no response")
+	}
+	outputItems := 0
+	compactionCount := 0
+	var checkpoint compact.Item
+	for i := range response.Items {
+		item := &response.Items[i]
+		outputItems++
+		// Rust collect_compaction_output matches ResponseItem::Compaction only.
+		if strings.ToLower(strings.TrimSpace(item.Type)) != "compaction" {
+			continue
+		}
+		compactionCount++
+		encrypted := firstNonEmpty(
+			agentItemString(item.Data, "encrypted_content"),
+			agentItemString(item.Data, "encryptedContent"),
+		)
+		if strings.TrimSpace(encrypted) == "" {
+			return compact.Item{}, errors.New("remote compaction v2 returned a compaction item without encrypted_content")
+		}
+		if compactionCount == 1 {
+			checkpoint = compact.NewRemoteV2CompactionCheckpoint(item.ID, encrypted)
+		}
+	}
+	if compactionCount != 1 {
+		return compact.Item{}, fmt.Errorf("remote compaction v2 expected exactly one compaction output item, got %d from %d output items", compactionCount, outputItems)
+	}
+	return checkpoint, nil
+}
+
+func agentItemString(data map[string]any, key string) string {
+	value, _ := data[key].(string)
+	return value
 }
 
 // compactSummaryFromAgentResponse extracts the assistant message text a
@@ -440,18 +759,6 @@ func compactUsageFromAgentUsage(usage *model.AgentUsage) *compact.Usage {
 		OutputTokens:          usage.OutputTokens,
 		ReasoningOutputTokens: usage.ReasoningOutputTokens,
 	}
-}
-
-func remoteCompactInstructions() string {
-	return strings.TrimSpace(`You are compacting a Codex conversation for future continuation.
-Write a concise but high-fidelity summary that preserves:
-- the user's objective and constraints
-- important decisions and current plan
-- files changed or intended changes
-- commands run and notable outputs
-- unresolved work and risks
-
-Return only the summary.`)
 }
 
 func compactItemsForRemoteRequest(request *compact.Request) []compact.Item {

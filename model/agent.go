@@ -22,9 +22,17 @@ const (
 )
 
 type AgentRequest struct {
-	Prompt       string
+	Prompt string
+	// Instructions carries the response's base instructions. When
+	// InstructionsSpecified is true an empty value is authoritative and
+	// suppresses both the default BaseInstructions and the synthesized
+	// BaseInstructionsFragment (Rust Prompt.base_instructions can be
+	// explicitly empty when history already carries the fragment).
 	Instructions string
-	InputItems   []any
+	// InstructionsSpecified distinguishes an explicitly empty Instructions
+	// value from the zero-value request default.
+	InstructionsSpecified bool
+	InputItems            []any
 	// PostPromptInputItems are appended to the model input after the prompt's
 	// user message (and after InputItems when there is no prompt). Rust #43110
 	// records trusted reasoning-effort configuration updates after accepted
@@ -274,7 +282,7 @@ func (i *AgentItem) MarshalJSON() ([]byte, error) {
 	if i == nil {
 		return []byte("null"), nil
 	}
-	switch i.Type {
+	switch strings.ToLower(strings.TrimSpace(i.Type)) {
 	case "function_call":
 		return marshalAgentItemWithExecutedToolCalls(i, struct {
 			ID                    string    `json:"id,omitempty"`
@@ -379,6 +387,16 @@ func (i *AgentItem) MarshalJSON() ([]byte, error) {
 			RevisedPrompt:    stringValueFromAgentItemMap(i.Data, "revised_prompt", "revisedPrompt"),
 			Result:           firstAgentItemValue(stringValueFromAgentItemMap(i.Data, "result"), i.Text),
 		})
+	case "compaction":
+		return marshalAgentItemWithExecutedToolCalls(i, struct {
+			ID               string  `json:"id,omitempty"`
+			Type             string  `json:"type"`
+			EncryptedContent string  `json:"encrypted_content"`
+		}{
+			ID:               i.ID,
+			Type:             "compaction",
+			EncryptedContent: agentItemEncryptedContentString(i.Data),
+		})
 	case "", "agent_message":
 		phase := stringValueFromAgentItemMap(i.Data, "phase", "messagePhase", "message_phase")
 		return marshalAgentItemWithExecutedToolCalls(i, struct {
@@ -422,6 +440,13 @@ func agentItemEncryptedContent(data map[string]any) *string {
 		}
 	}
 	return nil
+}
+
+func agentItemEncryptedContentString(data map[string]any) string {
+	if value := agentItemEncryptedContent(data); value != nil {
+		return *value
+	}
+	return ""
 }
 
 func agentMessageContentBlocks(item *AgentItem) []responsesAgentContentBlock {
@@ -612,6 +637,15 @@ func AgentResponseMetadata(response *AgentResponse) map[string]any {
 
 type AgentRunner interface {
 	Run(ctx context.Context, request *AgentRequest) (*AgentResponse, error)
+}
+
+// RemoteCompactionV2Capable is implemented by runners that can execute a
+// Responses remote compaction V2 request and return an encrypted compaction
+// checkpoint. Production ResponsesAgentRunner reports support when its
+// provider and model are configured for V2; test or host fakes opt in only
+// when they implement the protocol.
+type RemoteCompactionV2Capable interface {
+	SupportsRemoteCompactionV2() bool
 }
 
 type UnavailableAgentRunner struct{ Err error }

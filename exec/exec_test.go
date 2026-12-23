@@ -194,7 +194,14 @@ func TestRunResumeCompactsBeforeTurnAndEmitsActivity(t *testing.T) {
 	if warningIndex >= 0 {
 		t.Fatalf("compaction must not emit the long-thread warning: %#v", types)
 	}
-	if len(agent.requests) != 2 || !agentRequestInputItemsContainText(&agent.requests[1], compact.SummaryPrefix) {
+	hasCompactedContext := agentRequestInputItemsContainText(&agent.requests[1], compact.SummaryPrefix) || agentRequestInputItemsContainText(&agent.requests[1], "opaque-checkpoint")
+	for _, input := range agent.requests[1].InputItems {
+		if object, ok := input.(map[string]any); ok && object["type"] == "compaction" {
+			hasCompactedContext = true
+			break
+		}
+	}
+	if len(agent.requests) != 2 || !hasCompactedContext {
 		t.Fatalf("agent requests after compaction = %#v", agent.requests)
 	}
 	if result.TokenUsage == nil || result.TokenUsage.Total.TotalTokens <= result.TokenUsage.Last.TotalTokens {
@@ -8698,14 +8705,35 @@ type execMidTurnRolloverAgent struct {
 	calls int
 }
 
+func (a *execMidTurnRolloverAgent) SupportsRemoteCompactionV2() bool { return true }
+
 func (a *execMidTurnRolloverAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
-	if request != nil && strings.Contains(request.Prompt, "Summarize the conversation") {
-		return &model.AgentResponse{
-			ResponseID: "resp-compact",
-			Message:    "compacted summary",
-			Items:      []model.AgentItem{{ID: "compact-1", Type: "agent_message", Text: "compacted summary"}},
-			Usage:      model.AgentUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
-		}, nil
+	if request != nil {
+		hasTrigger := false
+		for _, input := range request.InputItems {
+			if object, ok := input.(map[string]any); ok && object["type"] == "compaction_trigger" {
+				hasTrigger = true
+				break
+			}
+		}
+		if hasTrigger {
+			return &model.AgentResponse{
+				ResponseID: "resp-compact",
+				Items: []model.AgentItem{{
+					ID: "cmp-1", Type: "compaction",
+					Data: map[string]any{"encrypted_content": "opaque-checkpoint"},
+				}},
+				Usage: model.AgentUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+			}, nil
+		}
+		if strings.Contains(request.Prompt, "Summarize the conversation") {
+			return &model.AgentResponse{
+				ResponseID: "resp-compact-local",
+				Message:    "compacted summary",
+				Items:      []model.AgentItem{{ID: "compact-1", Type: "agent_message", Text: "compacted summary"}},
+				Usage:      model.AgentUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15},
+			}, nil
+		}
 	}
 	a.mu.Lock()
 	a.calls++
@@ -8750,18 +8778,22 @@ func TestExecMidTurnRollOverCompactsWhileSamplingLikeRust(t *testing.T) {
 	record := loadSessionRecord(t, home, result.ThreadID)
 	if record.Metadata.Extra["compaction_trigger"] != string(compact.TriggerAuto) ||
 		record.Metadata.Extra["compaction_phase"] != string(compact.PhaseMidTurn) ||
-		record.Metadata.Extra["compaction_summary"] != "compacted summary" {
+		record.Metadata.Extra["compaction_source"] != string(compact.SourceRemote) {
 		t.Fatalf("mid-turn compaction metadata = %#v", record.Metadata.Extra)
 	}
 	persisted := ""
+	checkpointFound := false
 	for _, item := range record.Items {
 		persisted += item.Text
+		if item.Type == "compaction" {
+			checkpointFound = true
+		}
 	}
 	if strings.Contains(persisted, "call-1") {
 		t.Fatalf("pre-compaction tool call persisted after roll-over: %q", persisted)
 	}
-	if !strings.Contains(persisted, "compacted summary") || !strings.Contains(persisted, "done") {
-		t.Fatalf("compacted history missing summary or final response: %q", persisted)
+	if !checkpointFound || !strings.Contains(persisted, "done") {
+		t.Fatalf("compacted history missing checkpoint or final response: %q", persisted)
 	}
 }
 
@@ -8903,6 +8935,8 @@ func responseToolsContainNamespaceFunctionForExecTest(tools []any, namespace str
 	return false
 }
 
+func (a *recordingAgent) SupportsRemoteCompactionV2() bool { return true }
+
 func (a *recordingAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -8912,13 +8946,26 @@ func (a *recordingAgent) Run(ctx context.Context, request *model.AgentRequest) (
 	if usage == (model.AgentUsage{}) {
 		usage = model.AgentUsage{InputTokens: 2, OutputTokens: 3}
 	}
+	items := []model.AgentItem{{
+		ID:   "custom-item",
+		Type: "agent_message",
+		Text: a.message,
+	}}
+	if request != nil {
+		for _, input := range request.InputItems {
+			if object, ok := input.(map[string]any); ok && object["type"] == "compaction_trigger" {
+				items = []model.AgentItem{{
+					ID:   "compaction-checkpoint",
+					Type: "compaction",
+					Data: map[string]any{"encrypted_content": "opaque-checkpoint"},
+				}}
+				break
+			}
+		}
+	}
 	return &model.AgentResponse{
-		Message: a.message,
-		Items: []model.AgentItem{{
-			ID:   "custom-item",
-			Type: "agent_message",
-			Text: a.message,
-		}},
+		Message:    a.message,
+		Items:      items,
 		Usage:      usage,
 		Model:      request.Model,
 		ProviderID: request.ProviderID,
@@ -9049,12 +9096,22 @@ type preTurnCompactAgent struct {
 	requests []model.AgentRequest
 }
 
+func (a *preTurnCompactAgent) SupportsRemoteCompactionV2() bool { return true }
+
 func (a *preTurnCompactAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	a.requests = append(a.requests, *request)
 	if len(a.requests) == 1 {
+		for _, input := range request.InputItems {
+			if object, ok := input.(map[string]any); ok && object["type"] == "compaction_trigger" {
+				return &model.AgentResponse{
+					Items: []model.AgentItem{{ID: "compaction-checkpoint", Type: "compaction", Data: map[string]any{"encrypted_content": "opaque-checkpoint"}}},
+					Usage: model.AgentUsage{InputTokens: 100, OutputTokens: 10, TotalTokens: 110}, Model: request.Model, ProviderID: request.ProviderID,
+				}, nil
+			}
+		}
 		return &model.AgentResponse{Message: "压缩摘要", Usage: model.AgentUsage{InputTokens: 100, OutputTokens: 10, TotalTokens: 110}, Model: request.Model, ProviderID: request.ProviderID}, nil
 	}
 	return &model.AgentResponse{Message: "继续完成", Items: []model.AgentItem{{ID: "msg", Type: "agent_message", Text: "继续完成"}}, Usage: model.AgentUsage{InputTokens: 40, OutputTokens: 5, TotalTokens: 45}, Model: request.Model, ProviderID: request.ProviderID}, nil

@@ -5473,3 +5473,77 @@ func TestResponsesAgentRunnerHTTPSendsRoutingFieldsBeforeOmittedServiceTierLikeR
 	}
 	assertResponsesRoutingFieldsPrecedeInput(t, body, "model", "stream")
 }
+
+func TestResponsesInstructionsHonorsExplicitEmptyAndPreservesWhitespace(t *testing.T) {
+	if got := responsesInstructions(&AgentRequest{InstructionsSpecified: true}); got != "" {
+		t.Fatalf("explicit empty instructions = %q, want empty", got)
+	}
+	if got := responsesInstructions(&AgentRequest{InstructionsSpecified: true, Instructions: "  padded  "}); got != "  padded  " {
+		t.Fatalf("explicit instructions = %q, want original whitespace preserved", got)
+	}
+	if got := responsesInstructions(&AgentRequest{}); got != BaseInstructions {
+		t.Fatalf("unspecified instructions = %q, want default", got)
+	}
+}
+
+func TestBaseInstructionsTextFromInputItemsRequiresExactFragmentShape(t *testing.T) {
+	fragment := map[string]any{
+		"type": "message",
+		"role": "developer",
+		"content": []any{map[string]any{"type": "input_text", "text": "base"}},
+		"internal_chat_message_metadata_passthrough": map[string]any{"content_item_kinds": []any{"model.base_instructions"}},
+	}
+	if text, ok := BaseInstructionsTextFromInputItems([]any{fragment}); !ok || text != "base" {
+		t.Fatalf("fragment = %q/%v, want base/true", text, ok)
+	}
+	// An explicitly empty fragment still counts as present.
+	emptyFragment := map[string]any{
+		"type": "message",
+		"role": "developer",
+		"content": []any{map[string]any{"type": "input_text", "text": ""}},
+		"internal_chat_message_metadata_passthrough": map[string]any{"content_item_kinds": []any{"model.base_instructions"}},
+	}
+	if text, ok := BaseInstructionsTextFromInputItems([]any{emptyFragment}); !ok || text != "" {
+		t.Fatalf("empty fragment = %q/%v, want empty/true", text, ok)
+	}
+	for _, bad := range []map[string]any{
+		{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "x"}}, "internal_chat_message_metadata_passthrough": map[string]any{"content_item_kinds": []any{"model.base_instructions"}}},
+		{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": "x"}}, "internal_chat_message_metadata_passthrough": map[string]any{"content_item_kinds": []any{"model.base_instructions", "other"}}},
+		{"type": "message", "role": "developer", "content": []any{map[string]any{"type": "input_text", "text": "x"}}},
+	} {
+		if _, ok := BaseInstructionsTextFromInputItems([]any{bad}); ok {
+			t.Fatalf("non-fragment item matched: %#v", bad)
+		}
+	}
+}
+
+func TestParseResponsesStreamCompactionPreservesEncryptedContent(t *testing.T) {
+	response, err := parseResponsesStream(context.Background(), strings.NewReader(responsesSSE(
+		`{"type":"response.created","response":{"id":"resp-cmp"}}`,
+		`{"type":"response.output_item.done","item":{"id":"cmp_1","type":"compaction","encrypted_content":"opaque"}}`,
+		`{"type":"response.completed","response":{"id":"resp-cmp","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`,
+	)), &AgentRequest{Model: "gpt-test"}, OpenAIProviderName, nil)
+	if err != nil {
+		t.Fatalf("parseResponsesStream error = %v", err)
+	}
+	if len(response.Items) != 1 {
+		t.Fatalf("items = %#v", response.Items)
+	}
+	item := response.Items[0]
+	if item.ID != "cmp_1" || !strings.EqualFold(item.Type, "compaction") || stringValueFromAgentItemMap(item.Data, "encrypted_content") != "opaque" {
+		t.Fatalf("compaction item = %#v", item)
+	}
+}
+
+func TestParseResponsesStreamCompletedCompactionOutputPreservesEncryptedContent(t *testing.T) {
+	response, err := parseResponsesStream(context.Background(), strings.NewReader(responsesSSE(
+		`{"type":"response.created","response":{"id":"resp-cmp"}}`,
+		`{"type":"response.completed","response":{"id":"resp-cmp","output":[{"id":"cmp_1","type":"compaction","encrypted_content":"opaque"}],"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}`,
+	)), &AgentRequest{Model: "gpt-test"}, OpenAIProviderName, nil)
+	if err != nil {
+		t.Fatalf("parseResponsesStream error = %v", err)
+	}
+	if len(response.Items) != 1 || response.Items[0].Type != "compaction" || stringValueFromAgentItemMap(response.Items[0].Data, "encrypted_content") != "opaque" {
+		t.Fatalf("items = %#v", response.Items)
+	}
+}

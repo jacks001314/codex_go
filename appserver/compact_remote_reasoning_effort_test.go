@@ -11,10 +11,14 @@ import (
 
 type compactReasoningEffortAgent struct {
 	requests []model.AgentRequest
+	response *model.AgentResponse
 }
 
 func (a *compactReasoningEffortAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
 	a.requests = append(a.requests, *request)
+	if a.response != nil {
+		return a.response, nil
+	}
 	return &model.AgentResponse{ResponseID: "resp-compact", Message: "summary"}, nil
 }
 

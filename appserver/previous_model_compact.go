@@ -12,6 +12,7 @@ import (
 	"codex_go/metrics"
 	"codex_go/model"
 	"codex_go/session"
+	"codex_go/telemetry"
 	"codex_go/turn"
 )
 
@@ -193,7 +194,7 @@ func (r *RuntimeRouter) runPreviousModelInlineCompact(
 		RemoteOnly:                    remoteOnly,
 		ActiveContextTokensBefore:     int64(fallbackStatus.ActiveContextTokens),
 	})
-	r.recordCompactionModelFallback(decision.PreviousModel, runConfig.Model, decision.Reason, fallbackErr)
+	r.recordCompactionModelFallback(decision.PreviousModel, runConfig.Model, decision.Reason, record.Metadata.ModelProvider, fallbackErr)
 	if fallbackErr != nil {
 		// Rust reports the failed previous-model attempt when the fallback also
 		// fails.
@@ -279,14 +280,18 @@ func compactionRetryAuthUsable(snapshot *auth.AuthDotJSON) bool {
 // recordCompactionModelFallback mirrors Rust's `record_model_fallback`: the
 // counter is labelled with the compaction reason, the implementation, and
 // whether the retry succeeded, and the attempt is logged.
-func (r *RuntimeRouter) recordCompactionModelFallback(previousModel string, currentModel string, reason compact.Reason, fallbackErr error) {
+func (r *RuntimeRouter) recordCompactionModelFallback(previousModel string, currentModel string, reason compact.Reason, providerID string, fallbackErr error) {
 	outcome := "succeeded"
 	if fallbackErr != nil {
 		outcome = "failed"
 	}
+	implementation := telemetry.CompactionImplementationResponses
+	if r.compactProtocolForProvider(providerID) == compact.RemoteCompactionV2 {
+		implementation = telemetry.CompactionImplementationResponsesCompactionV2
+	}
 	metrics.Counter("codex.compaction.model_fallback", 1, map[string]string{
 		"reason":         modelFallbackReasonTag(reason),
-		"implementation": compactionAnalyticsImplementation(nil),
+		"implementation": implementation,
 		"outcome":        outcome,
 	})
 	slog.Warn("previous-model compaction failed; retried with current model",

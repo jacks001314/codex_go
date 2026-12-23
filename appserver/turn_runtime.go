@@ -2921,7 +2921,7 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 		// not reappear in a later fork.
 		_ = liveItems.Rebase(nil)
 		if len(compactedItems) == 0 {
-			return nil, nil
+			return nil, errors.New("context compaction returned an empty replacement history")
 		}
 		// Preserve the turn's non-conversation prefix items (world state,
 		// skills, ...) so the compacted context continues with the same
@@ -8924,14 +8924,15 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		history = compactItemsFromSessionItems(record.Items)
 	}
 	request := &compact.Request{
-		ThreadID:  strings.TrimSpace(params.ThreadID),
-		TurnID:    strings.TrimSpace(params.TurnID),
-		Trigger:   params.Trigger,
-		Reason:    params.Reason,
-		Phase:     params.Phase,
-		Prompt:    strings.TrimSpace(params.Prompt),
-		History:   history,
-		StartedAt: startedAt,
+		ThreadID:       strings.TrimSpace(params.ThreadID),
+		TurnID:         strings.TrimSpace(params.TurnID),
+		Trigger:        params.Trigger,
+		Reason:         params.Reason,
+		Phase:          params.Phase,
+		Prompt:         strings.TrimSpace(params.Prompt),
+		History:        history,
+		StartedAt:      startedAt,
+		RemoteProtocol: r.compactProtocolForRecord(record),
 	}
 	if request.Trigger == "" {
 		request.Trigger = compact.TriggerManual
@@ -9023,13 +9024,43 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	request.History = r.projectUnavailableAudioForCompaction(request.History)
 	compacted := backgroundCompacted
 	if compacted == nil {
+		baseRunner := r.compactRunnerForRecord(record, request, params.Model, r.compactProgramForAttempt(params, record), r.capturedRequestCountryForTurn(params.ThreadID, request.TurnID), "", model.SamplingKindForegroundCompaction)
+		cfg, _ := r.effectiveConfigForTurn(&turn.TurnStartParams{ThreadID: params.ThreadID, CWD: strings.TrimSpace(record.Metadata.CWD), Model: firstNonEmpty(params.Model, record.Metadata.Model)})
 		remoteOptions := &compact.RemoteOptions{
-			Runner:               r.compactRunnerForRecord(record, request, params.Model, r.compactProgramForAttempt(params, record), r.capturedRequestCountryForTurn(params.ThreadID, request.TurnID), "", model.SamplingKindForegroundCompaction),
+			Runner:               baseRunner,
 			MaxSummaryChars:      4000,
 			InitialContext:       initialContext,
 			InjectBeforeLastUser: true,
-			FallbackToLocal:      !params.RemoteOnly,
-			FileAudioDurations:   r.compactFileAudioDurations(params.ThreadID),
+			// A real runner that fails or an explicitly remote-only attempt must
+			// surface the error. Only legacy hosts without any agent runner keep
+			// the old local string helper compatibility path.
+			FallbackToLocal:    !params.RemoteOnly && baseRunner == nil,
+			FeatureSettings:    nil,
+			FileAudioDurations: r.compactFileAudioDurations(params.ThreadID),
+		}
+		if cfg != nil {
+			remoteOptions.FeatureSettings = cfg.FeatureSettings()
+		}
+		switch {
+		case baseRunner == nil:
+			remoteOptions.Runner = nil
+			if request.RemoteProtocol == compact.RemoteCompactionV2 && !params.RemoteOnly {
+				// No model runner is configured for this legacy host, so the
+				// attempt uses the local helper rather than remote V2.
+				request.RemoteProtocol = compact.RemoteCompactionUnsupported
+			}
+		case request.RemoteProtocol != compact.RemoteCompactionV2:
+			// Unsupported custom providers take Rust's local model-summarization
+			// path, not the string-concatenation fallback.
+			if runner, ok := baseRunner.(*agentCompactRunner); ok {
+				runner.activeContextIDs = r.activeAdditionalContextIDs(params.ThreadID)
+				remoteOptions.Runner = nil
+				remoteOptions.LocalModelRunner = &localModelCompactRunner{runner: runner}
+			}
+		default:
+			if runner, ok := baseRunner.(*agentCompactRunner); ok {
+				runner.activeContextIDs = r.activeAdditionalContextIDs(params.ThreadID)
+			}
 		}
 		var interrupt *turn.SamplingInterrupt
 		if active := r.activeRuntimeTurnStateSnapshot(params.ThreadID, params.TurnID); active != nil {
@@ -9059,8 +9090,11 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		r.emitCompactionAnalyticsEvent(ctx, params.ConnectionID, record, request, nil, err, startedAt, time.Now().UTC(), activeContextTokensBefore)
 		return nil, nil, err
 	}
-	if compacted == nil {
-		return nil, nil, nil
+	if compacted == nil || !compacted.Succeeded() {
+		return nil, nil, fmt.Errorf("context compaction did not produce a replacement history")
+	}
+	if len(compacted.NewHistory) == 0 {
+		return nil, nil, fmt.Errorf("context compaction returned an empty replacement history")
 	}
 	// Rust #61390: compaction can drop active client context while
 	// deduplication keeps later turns from re-sending unchanged values.
@@ -9505,10 +9539,29 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 		return r.services.CompactRunner
 	}
 	agent := r.agentSnapshot()
-	if agent == nil || record == nil {
-		return nil
+	if agent == nil && record != nil && r.services.Config != nil {
+		// A cold-resumed thread may reach manual or background compaction before
+		// any turn has populated the shared runner. Build the real runner from
+		// the recorded model/provider so compaction still talks to the model
+		// instead of falling back to the local string helper.
+		turnParams := &turn.TurnStartParams{
+			ThreadID: string(record.ID),
+			CWD:      strings.TrimSpace(record.Metadata.CWD),
+			Model:    firstNonEmpty(strings.TrimSpace(modelOverride), strings.TrimSpace(record.Metadata.Model)),
+		}
+		if providerID := strings.TrimSpace(record.Metadata.ModelProvider); providerID != "" {
+			turnParams.Config = map[string]any{"model_provider": providerID}
+		}
+		if built, buildErr := r.responsesAgentForTurn(turnParams); buildErr == nil && built != nil {
+			r.servicesMu.Lock()
+			if r.services.Agent == nil {
+				r.services.Agent = built
+			}
+			agent = r.services.Agent
+			r.servicesMu.Unlock()
+		}
 	}
-	if _, ok := agent.(*model.ResponsesAgentRunner); !ok {
+	if agent == nil || record == nil {
 		return nil
 	}
 	providerID := strings.TrimSpace(record.Metadata.ModelProvider)
@@ -9519,10 +9572,17 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 			stringFromMap(record.Metadata.Extra, "provider"),
 		)
 	}
-	if !r.providerSupportsRemoteCompact(providerID) {
-		return nil
-	}
 	compactModel := firstNonEmpty(strings.TrimSpace(modelOverride), record.Metadata.Model, defaultRemoteCompactModel)
+	remoteProtocol := r.compactProtocolForProvider(providerID)
+	// A provider that advertises V2 must run on a runner that can return the
+	// encrypted checkpoint. Plain host/test fakes remain valid for the local
+	// model-summary path, but are never silently promoted to the V2 protocol.
+	if remoteProtocol == compact.RemoteCompactionV2 {
+		capable, ok := agent.(model.RemoteCompactionV2Capable)
+		if !ok || !capable.SupportsRemoteCompactionV2() {
+			return nil
+		}
+	}
 	compactInfo := r.modelInfoForRuntime(compactModel)
 	modelHash := ""
 	if compactInfo != nil {
@@ -9535,12 +9595,28 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 	compactionMetadataEnabled := false
 	compactionIncrementalTools := false
 	compactionHostedTools := []any{}
+	compactionBetaFeaturesHeader := ""
+	compactionInstructions := ""
+	var compactionFeatureSettings map[string]bool
 	compactionParams := &turn.TurnStartParams{
 		ThreadID: string(record.ID),
 		CWD:      strings.TrimSpace(record.Metadata.CWD),
 		Model:    compactModel,
 	}
 	if cfg, cfgErr := r.effectiveConfigForTurn(compactionParams); cfgErr == nil && cfg != nil {
+		compactionFeatureSettings = cfg.FeatureSettings()
+		compactionBetaFeaturesHeader = features.ModelClientBetaFeaturesHeader(cfg.FeatureSettings())
+		if configured, err := appBaseInstructionsForConfig(cfg); err == nil {
+			compactionInstructions = strings.TrimSpace(configured)
+		}
+		if compactionInstructions == "" {
+			if info := r.modelInfoForRuntimeWithConfig(compactModel, cfg); info != nil {
+				compactionInstructions = strings.TrimSpace(info.ModelInstructions(appPersonalityForTurn(cfg, compactionParams)))
+			}
+		}
+		if compactionInstructions == "" {
+			compactionInstructions = strings.TrimSpace(record.Metadata.BaseInstructions)
+		}
 		compactionMetadataEnabled = features.Enabled(cfg.FeatureSettings(), "executed_tool_call_metadata")
 		compactionIncrementalTools = incrementalToolsEnabledForTurn(cfg, compactInfo, providerID)
 		if compactionIncrementalTools {
@@ -9573,6 +9649,8 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 	compactionOutputSchemaStrict := !r.guardianThreadIsBasicSessionSource(record)
 	return &agentCompactRunner{
 		agent:              agent,
+		activeContextIDs:   r.activeAdditionalContextIDs(string(record.ID)),
+		remoteProtocol:     string(remoteProtocol),
 		model:              compactModel,
 		providerID:         firstNonEmpty(providerID, model.OpenAIProviderID),
 		serviceTier:        r.remoteCompactServiceTierForRecord(record),
@@ -9591,6 +9669,10 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 		executedToolCallMetadataEnabled: compactionMetadataEnabled,
 		incrementalTools:                compactionIncrementalTools,
 		hostedTools:                     compactionHostedTools,
+		betaFeaturesHeader:              compactionBetaFeaturesHeader,
+		instructions:                    firstNonEmpty(compactionInstructions, strings.TrimSpace(record.Metadata.BaseInstructions)),
+		featureSettings:                 compactionFeatureSettings,
+		fileAudioDurations:              r.compactFileAudioDurations(string(record.ID)),
 		// Rust #63320: the compaction attempt inherits the turn's final-answer
 		// schema, sent non-strict for basic session sources.
 		outputSchema:       compactionOutputSchema,
@@ -9599,10 +9681,11 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 }
 
 func (r *RuntimeRouter) providerSupportsRemoteCompact(providerID string) bool {
+	return r.compactProtocolForProvider(providerID) == compact.RemoteCompactionV2
+}
+
+func (r *RuntimeRouter) compactProtocolForProvider(providerID string) compact.RemoteCompactionProtocol {
 	providerID = strings.TrimSpace(providerID)
-	if providerID == "" {
-		providerID = model.OpenAIProviderID
-	}
 	values := map[string]any{}
 	openAIBaseURL := ""
 	if r != nil && r.services.Config != nil {
@@ -9611,11 +9694,63 @@ func (r *RuntimeRouter) providerSupportsRemoteCompact(providerID string) bool {
 			openAIBaseURL = strings.TrimSpace(stringFromMap(read.Config, "openai_base_url"))
 		}
 	}
+	if providerID == "" {
+		providerID = firstNonEmpty(stringFromMap(values, "model_provider"), model.OpenAIProviderID)
+	}
 	info, err := model.ProviderForConfigID(values, providerID, openAIBaseURL)
 	if err != nil || info == nil {
-		return false
+		return compact.RemoteCompactionUnsupported
 	}
-	return info.SupportsRemoteCompaction()
+	if info.SupportsRemoteCompaction() {
+		return compact.RemoteCompactionV2
+	}
+	return compact.RemoteCompactionUnsupported
+}
+
+func (r *RuntimeRouter) compactProtocolForRecord(record *session.Record) compact.RemoteCompactionProtocol {
+	if record == nil {
+		return compact.RemoteCompactionUnsupported
+	}
+	providerID := strings.TrimSpace(record.Metadata.ModelProvider)
+	if providerID == "" && record.Metadata.Extra != nil {
+		providerID = firstNonEmpty(
+			stringFromMap(record.Metadata.Extra, "model_provider"),
+			stringFromMap(record.Metadata.Extra, "modelProvider"),
+			stringFromMap(record.Metadata.Extra, "provider"),
+		)
+	}
+	return r.compactProtocolForProvider(providerID)
+}
+
+// activeAdditionalContextIDs returns the live additional-context response-item
+// IDs for a thread. Rust ActiveInputContext retains these items whole outside
+// the shared compaction message budget.
+func (r *RuntimeRouter) activeAdditionalContextIDs(threadID string) []string {
+	if r == nil {
+		return nil
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil
+	}
+	r.additionalContextMu.Lock()
+	defer r.additionalContextMu.Unlock()
+	stored := r.additionalContext[threadID]
+	if len(stored) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(stored))
+	for key := range stored {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	ids := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if id := strings.TrimSpace(stored[key].itemID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 // postTurnCompactionRemoteOnly reports whether the post-turn compaction must

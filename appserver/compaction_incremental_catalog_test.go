@@ -41,7 +41,7 @@ func TestCompactionPlacesToolCatalogBeforeSummaryLikeRust(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("Save() error = %v", err)
 	}
-	router := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store)})
+	router := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store), CompactRunner: &recordingCompactRunner{}})
 	router.SetNotificationSink(NewNotificationBuffer())
 	router.requireThreadStatus().UpsertThread(threadID, false)
 
@@ -85,16 +85,16 @@ func TestCompactionPlacesToolCatalogBeforeSummaryLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RecordFromPath() error = %v", err)
 	}
-	catalogIndex, summaryIndex, firstUserIndex := -1, -1, -1
+	catalogIndex, compactionIndex, firstUserIndex := -1, -1, -1
 	for i := range cold.Items {
 		if cold.Items[i].Type == "additional_tools" && catalogIndex < 0 {
 			catalogIndex = i
 		}
 		if cold.Items[i].Type == "message" && cold.Items[i].Role == "user" {
 			switch {
-			case strings.Contains(cold.Items[i].Text, "compaction summary") || strings.Contains(cold.Items[i].Text, "Another language model started"):
-				if summaryIndex < 0 {
-					summaryIndex = i
+			case strings.Contains(cold.Items[i].Text, "compaction summary") || strings.Contains(cold.Items[i].Text, "Another language model started") || cold.Items[i].Type == "compaction":
+				if compactionIndex < 0 {
+					compactionIndex = i
 				}
 			case cold.Items[i].Text == "first request":
 				if firstUserIndex < 0 {
@@ -102,18 +102,21 @@ func TestCompactionPlacesToolCatalogBeforeSummaryLikeRust(t *testing.T) {
 				}
 			}
 		}
+		if cold.Items[i].Type == "compaction" && compactionIndex < 0 {
+			compactionIndex = i
+		}
 	}
 	if catalogIndex < 0 {
 		t.Fatalf("cold replay lost the tool catalog: %#v", cold.Items)
 	}
-	if summaryIndex < 0 {
-		t.Fatalf("cold replay lost the compaction summary: %#v", cold.Items)
+	if compactionIndex < 0 {
+		t.Fatalf("cold replay lost the compaction checkpoint: %#v", cold.Items)
 	}
 	if firstUserIndex < 0 {
 		t.Fatalf("cold replay lost the first user message: %#v", cold.Items)
 	}
-	if catalogIndex > summaryIndex {
-		t.Fatalf("catalog index %d is after the summary index %d in the rebuilt history", catalogIndex, summaryIndex)
+	if catalogIndex > compactionIndex {
+		t.Fatalf("catalog index %d is after the compaction index %d in the rebuilt history", catalogIndex, compactionIndex)
 	}
 	if catalogIndex > firstUserIndex {
 		t.Fatalf("catalog index %d is after the window's first user message index %d", catalogIndex, firstUserIndex)

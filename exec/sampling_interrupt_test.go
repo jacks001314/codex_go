@@ -12,6 +12,7 @@ import (
 
 	"codex_go/agent"
 	"codex_go/cli"
+	"codex_go/compact"
 	"codex_go/config"
 	"codex_go/model"
 	"codex_go/session"
@@ -153,15 +154,25 @@ type execInterruptCompactingAgent struct {
 	release chan struct{}
 }
 
+func (a *execInterruptCompactingAgent) SupportsRemoteCompactionV2() bool { return true }
+
 func (a *execInterruptCompactingAgent) Run(ctx context.Context, req *model.AgentRequest) (*model.AgentResponse, error) {
-	if strings.Contains(req.Prompt, "Summarize the conversation") {
+	hasTrigger := false
+	for _, input := range req.InputItems {
+		if object, ok := input.(map[string]any); ok && object["type"] == "compaction_trigger" {
+			hasTrigger = true
+			break
+		}
+	}
+	isCompaction := hasTrigger || strings.Contains(req.Prompt, "Summarize the conversation") || strings.Contains(req.Prompt, "CONTEXT CHECKPOINT COMPACTION")
+	if isCompaction {
 		a.entered <- req.TurnID
 		<-a.release
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
 	}
-	if a.preTurn && !strings.Contains(req.Prompt, "Summarize the conversation") {
+	if a.preTurn && !isCompaction {
 		a.base.mu.Lock()
 		a.base.calls++
 		a.base.mu.Unlock()
@@ -237,8 +248,15 @@ func testSamplingInterruptExecRemoteCompaction(t *testing.T, preTurn bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if record.Metadata.Extra["compaction_summary"] != "compacted summary" {
-		t.Fatalf("checkpoint missing: %+v", record.Metadata.Extra)
+	checkpointFound := false
+	for _, item := range record.Items {
+		if item.Type == "compaction" {
+			checkpointFound = true
+			break
+		}
+	}
+	if record.Metadata.Extra["compaction_source"] != string(compact.SourceRemote) || !checkpointFound {
+		t.Fatalf("checkpoint missing: %+v items=%+v", record.Metadata.Extra, record.Items)
 	}
 	a.base.mu.Lock()
 	calls := a.base.calls

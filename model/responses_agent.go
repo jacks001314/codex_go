@@ -270,6 +270,14 @@ type ResponsesAgentRunner struct {
 
 // imageStore returns the configured attachment store, defaulting to the inline
 // store like Rust's `ThreadManager::passthrough_image_store()`.
+// SupportsRemoteCompactionV2 reports whether this runner can execute the
+// Responses remote compaction V2 protocol. The production provider resolves
+// the provider capability before the runner is constructed; the type check is
+// intentionally conservative for host-injected fakes.
+func (r *ResponsesAgentRunner) SupportsRemoteCompactionV2() bool {
+	return r != nil
+}
+
 func (r *ResponsesAgentRunner) imageStore() attachmentstore.Store {
 	if r == nil {
 		return attachmentstore.StoreOrDefault(nil)
@@ -4545,7 +4553,7 @@ func clearAgentItemEncryptedContent(item *AgentItem) {
 func agentItemTypeKeepsEncryptedContent(itemType string) bool {
 	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.TrimSpace(itemType)))
 	switch normalized {
-	case "reasoning", "compaction", "contextcompaction":
+	case "reasoning", "compaction", "compactionsummary", "contextcompaction":
 		return true
 	default:
 		return false
@@ -4693,6 +4701,152 @@ func WindowHasToolDeclarations(items []any) bool {
 		}
 	}
 	return false
+}
+
+// WindowHasBaseInstructions reports whether a context window's history already
+// carries a harness-recorded BaseInstructionsFragment (Rust
+// core/src/context/base_instructions.rs::text_from_item via
+// history.has_base_instructions). The match is deliberately exact: a message
+// with role developer, exactly one input_text content item, and exactly one
+// content_item_kinds entry equal to "model.base_instructions". An explicitly
+// empty base instruction fragment still counts as present.
+func WindowHasBaseInstructions(items []any) bool {
+	_, found := BaseInstructionsTextFromInputItems(items)
+	return found
+}
+
+// BaseInstructionsTextFromInputItems mirrors Rust
+// BaseInstructionsFragment::text_from_item across the representations the
+// runner accepts. found distinguishes an absent fragment from one whose text is
+// explicitly empty.
+func BaseInstructionsTextFromInputItems(items []any) (string, bool) {
+	for _, item := range items {
+		if text, ok := baseInstructionsTextFromInputItem(item); ok {
+			return text, true
+		}
+	}
+	return "", false
+}
+
+func baseInstructionsTextFromInputItem(item any) (string, bool) {
+	switch typed := item.(type) {
+	case *AgentItem:
+		if typed == nil {
+			return "", false
+		}
+		return baseInstructionsTextFromAgentItem(typed)
+	case AgentItem:
+		return baseInstructionsTextFromAgentItem(&typed)
+	case map[string]any:
+		return baseInstructionsTextFromResponseObject(typed)
+	case json.RawMessage:
+		var object map[string]any
+		if json.Unmarshal(typed, &object) == nil {
+			return baseInstructionsTextFromResponseObject(object)
+		}
+	}
+	return "", false
+}
+
+func baseInstructionsTextFromAgentItem(item *AgentItem) (string, bool) {
+	if item == nil || item.Data == nil {
+		return "", false
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Type))
+	if itemType != "" && itemType != "message" && itemType != "agent_message" {
+		return "", false
+	}
+	role := strings.ToLower(strings.TrimSpace(stringValueFromAgentItemMap(item.Data, "role")))
+	if role != "" && role != "developer" {
+		return "", false
+	}
+	if !agentItemDataHasExactBaseInstructionsKind(item.Data) {
+		return "", false
+	}
+	blocks := agentMessageContentBlocks(item)
+	if len(blocks) != 1 || !strings.EqualFold(strings.TrimSpace(blocks[0].Type), "input_text") {
+		return "", false
+	}
+	return blocks[0].Text, true
+}
+
+func baseInstructionsTextFromResponseObject(object map[string]any) (string, bool) {
+	if strings.TrimSpace(responseToolString(object["type"])) != "message" {
+		return "", false
+	}
+	if !strings.EqualFold(strings.TrimSpace(responseToolString(object["role"])), "developer") {
+		return "", false
+	}
+	content, ok := responseInputContentSlice(object["content"])
+	if !ok || len(content) != 1 {
+		return "", false
+	}
+	part, ok := content[0].(map[string]any)
+	if !ok || strings.TrimSpace(responseToolString(part["type"])) != "input_text" {
+		return "", false
+	}
+	if !responseObjectHasExactBaseInstructionsKind(object) {
+		return "", false
+	}
+	text, _ := part["text"].(string)
+	return text, true
+}
+
+func responseInputContentSlice(value any) ([]any, bool) {
+	switch typed := value.(type) {
+	case []any:
+		return typed, true
+	case []map[string]any:
+		out := make([]any, len(typed))
+		for i := range typed {
+			out[i] = typed[i]
+		}
+		return out, true
+	}
+	return nil, false
+}
+
+func agentItemDataHasExactBaseInstructionsKind(data map[string]any) bool {
+	if data == nil {
+		return false
+	}
+	for _, key := range []string{"internal_chat_message_metadata_passthrough", "metadata"} {
+		if metadata, ok := data[key].(map[string]any); ok {
+			return metadataHasExactBaseInstructionsKind(metadata)
+		}
+	}
+	return false
+}
+
+func responseObjectHasExactBaseInstructionsKind(object map[string]any) bool {
+	for _, key := range []string{"internal_chat_message_metadata_passthrough", "metadata"} {
+		if metadata, ok := object[key].(map[string]any); ok {
+			return metadataHasExactBaseInstructionsKind(metadata)
+		}
+	}
+	return false
+}
+
+func metadataHasExactBaseInstructionsKind(metadata map[string]any) bool {
+	if metadata == nil {
+		return false
+	}
+	values := responseStringSlice(metadata["content_item_kinds"])
+	return len(values) == 1 && values[0] == "model.base_instructions"
+}
+
+func responseStringSlice(value any) []string {
+	switch typed := value.(type) {
+	case []string:
+		return append([]string(nil), typed...)
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, entry := range typed {
+			out = append(out, responseToolString(entry))
+		}
+		return out
+	}
+	return nil
 }
 
 // responseInputItemType reads the wire `type` of a request input item across the
@@ -4845,6 +4999,10 @@ func agentResponseFromResponses(apiResponse *responsesAgentAPIResponse, request 
 	var messages []string
 	accumulator := newResponsesStreamAccumulator(request)
 	for index, output := range apiResponse.Output {
+		if item, ok := compactionAgentItem(&output, index); ok {
+			items = append(items, *item)
+			continue
+		}
 		if item, ok := toolCallAgentItem(&output, index); ok {
 			accumulator.applyToolInputDeltas(item)
 			items = append(items, *item)
@@ -4921,6 +5079,22 @@ func applyResponsesHeaderMetadata(response *AgentResponse, headers http.Header) 
 		response.ReasoningIncluded = &included
 	}
 	return response
+}
+
+func compactionAgentItem(output *responsesAgentOutputItem, index int) (*AgentItem, bool) {
+	if output == nil {
+		return nil, false
+	}
+	itemType := strings.ToLower(strings.TrimSpace(output.Type))
+	if itemType != "compaction" && itemType != "compaction_summary" && itemType != "context_compaction" {
+		return nil, false
+	}
+	id := output.ID
+	if id == "" {
+		id = fmt.Sprintf("compaction-%d", index+1)
+	}
+	data := responseItemEncryptedContentData(output.EncryptedContent)
+	return &AgentItem{ID: id, Type: output.Type, Data: data}, true
 }
 
 func toolCallAgentItem(output *responsesAgentOutputItem, index int) (*AgentItem, bool) {
@@ -5093,7 +5267,16 @@ func uniqueNonEmptyResponseValues(values ...string) []string {
 }
 
 func responsesInstructions(request *AgentRequest) string {
-	if request != nil && strings.TrimSpace(request.Instructions) != "" {
+	if request == nil {
+		return BaseInstructions
+	}
+	if request.InstructionsSpecified {
+		if strings.TrimSpace(request.Instructions) == "" {
+			return ""
+		}
+		return request.Instructions
+	}
+	if strings.TrimSpace(request.Instructions) != "" {
 		return request.Instructions
 	}
 	return BaseInstructions

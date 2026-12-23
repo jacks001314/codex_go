@@ -28,6 +28,27 @@ func (r *usageLimitedCompactRunner) Compact(ctx context.Context, request *compac
 	}
 }
 
+// preTurnPassthroughCompactRunner lets the test seed the tiny context window
+// through pre-turn compaction without short-circuiting the post-turn attempt,
+// which is the phase this test exercises.
+type preTurnPassthroughCompactRunner struct {
+	limited *usageLimitedCompactRunner
+}
+
+func (r *preTurnPassthroughCompactRunner) Compact(ctx context.Context, request *compact.Request) (*compact.Result, error) {
+	if request != nil && request.Phase == compact.PhasePreTurn {
+		return &compact.Result{
+			Status:     compact.StatusCompleted,
+			Summary:    "pre-turn summary",
+			NewHistory: []compact.Item{{ID: "pre-turn-summary", Type: "message", Role: "user", Kind: "compaction_summary", Text: compact.SummaryPrefix + "\npre-turn summary"}},
+		}, nil
+	}
+	if r != nil && r.limited != nil {
+		return r.limited.Compact(ctx, request)
+	}
+	return nil, nil
+}
+
 // Mirrors Rust #49097 (codex-rs/core/src/session/turn.rs): a usage-limit
 // failure during post-turn compaction notifies the turn lifecycle so the
 // active goal stops as usage-limited, while the completed turn - and its final
@@ -54,7 +75,7 @@ func TestRuntimeRouterPostTurnCompactUsageLimitStopsGoalLikeRust(t *testing.T) {
 		Turns:         turn.NewTurnService(),
 		Agent:         &postTurnCompactRuntimeAgent{usage: model.AgentUsage{InputTokens: 5000, OutputTokens: 100}},
 		ThreadStatus:  NewThreadStatusManager(),
-		CompactRunner: runner,
+		CompactRunner: &preTurnPassthroughCompactRunner{limited: runner},
 	})
 	sink := NewNotificationBuffer()
 	router.SetNotificationSink(sink)
