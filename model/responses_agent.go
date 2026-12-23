@@ -2631,6 +2631,7 @@ func NewResponsesAgentRunnerFromRuntimeProviderWithAuth(providerID string, runti
 	if err != nil {
 		return nil, err
 	}
+	applyOpenAIRequestVersionHeader(&apiProvider)
 	modelsManager := runtimeProvider.ModelsManager(nil)
 	providerInfo := runtimeProvider.Info()
 	if remote, ok := modelsManager.(*RemoteModelsManager); ok && strings.TrimSpace(codexHome) != "" {

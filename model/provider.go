@@ -263,6 +263,7 @@ func (p *ConfiguredProvider) APIProviderAndAuth() (APIProvider, AuthHeaders, err
 	if err != nil {
 		return APIProvider{}, AuthHeaders{}, err
 	}
+	applyOpenAIRequestVersionHeader(&apiProvider)
 	return apiProvider, authHeaders, nil
 }
 

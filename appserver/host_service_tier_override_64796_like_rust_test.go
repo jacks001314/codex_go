@@ -47,7 +47,7 @@ func TestHostedChildRejectsMidTurnServiceTierOverrideLikeRust(t *testing.T) {
 
 	tier := "default"
 	_, startErr := router.handleTurnStart(requestWithParams(t, IntID(1), MethodTurnStart, turn.TurnStartParams{
-		ThreadID: "child",
+		ThreadID:    "child",
 		ServiceTier: &tier,
 	}))
 	if startErr == nil || !strings.Contains(startErr.Error(), hostSharedServiceTierOverrideRejection) {

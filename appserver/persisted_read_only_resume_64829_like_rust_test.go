@@ -154,4 +154,3 @@ func TestRepeatedColdResumeKeepsSavedReadOnlyUnderScopedDefaultLikeRust(t *testi
 		saved = reparsed
 	}
 }
-

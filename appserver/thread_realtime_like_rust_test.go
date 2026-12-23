@@ -160,4 +160,3 @@ func TestThreadRealtimeListReadsOnlyChildFramesLikeRust(t *testing.T) {
 		t.Fatalf("parent page = %+v", parentPage.Data)
 	}
 }
-

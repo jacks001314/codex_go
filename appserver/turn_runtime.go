@@ -5195,7 +5195,8 @@ func (r *RuntimeRouter) persistRuntimeTurnPromptWithError(threadID string, turnI
 	if err := r.captureUserAudioTranscriptsForPrompt(threadID, &item); err != nil {
 		return false, err
 	}
-	return r.appendRuntimeUserPromptItem(threadID, turnID, item, params, createdAt), nil
+	persisted := r.appendRuntimeUserPromptItem(threadID, turnID, item, params, createdAt)
+	return persisted, nil
 }
 
 func (r *RuntimeRouter) runtimeUserPromptSessionItemForPersistence(turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {

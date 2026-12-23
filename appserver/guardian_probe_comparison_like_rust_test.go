@@ -103,7 +103,7 @@ func TestGuardianSyncProbeComparisonLoggedLikeRust(t *testing.T) {
 		agent: guardianAgentFunc(func(_ context.Context, _ *model.AgentRequest) (*model.AgentResponse, error) {
 			return &model.AgentResponse{Message: `{"riskLevel":"low","userAuthorization":"high","outcome":"allow","rationale":"ok"}`}, nil
 		}),
-		store:          state.NewReviewStore(),
+		store: state.NewReviewStore(),
 		probeAssessment: func(string, string, string) *state.ServingAssessment {
 			return &state.ServingAssessment{RequiresReview: false}
 		},

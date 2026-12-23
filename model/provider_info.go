@@ -1069,7 +1069,7 @@ func CreateOpenAIProvider(baseURL string) ProviderInfo {
 		Name:                        OpenAIProviderName,
 		BaseURL:                     baseURL,
 		WireAPI:                     WireAPIResponses,
-		HTTPHeaders:                 map[string]string{"version": "go-port"},
+		HTTPHeaders:                 map[string]string{VersionHeaderName: CodexBuildVersion()},
 		EnvHTTPHeaders:              map[string]string{"OpenAI-Organization": "OPENAI_ORGANIZATION", "OpenAI-Project": "OPENAI_PROJECT"},
 		RequiresOpenAIAuth:          true,
 		SupportsWebsockets:          true,

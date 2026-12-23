@@ -25,8 +25,8 @@ const (
 	// Rust #65601's limits: cmd.exe rejects long command lines, and a batch file
 	// runs through cmd.exe with the script path counted twice, so it gets the
 	// cmd.exe ceiling minus the room the interpreter needs.
-	legacyNotifyBatchCommandLineLimit   = 8191 - 30
-	legacyNotifyCommandLineLimit        = 32766
+	legacyNotifyBatchCommandLineLimit    = 8191 - 30
+	legacyNotifyCommandLineLimit         = 32766
 	legacyNotifyBatchScriptPathAllowance = 260
 )
 
