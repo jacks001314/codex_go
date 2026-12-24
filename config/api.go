@@ -596,6 +596,7 @@ var supportedExperimentalFeatureEnablement = []string{
 	"remote_control",
 	"remote_plugin",
 	"tool_suggest",
+	"truncate_mcp_arguments",
 }
 
 type ConfigRequirements struct {
@@ -2482,6 +2483,19 @@ func (s *ConfigService) SetPackagedDefaultsLayer(path string) error {
 	return nil
 }
 
+// ApplyFeatureEnablementDefaults overlays runtime feature enablement defaults
+// onto a configuration loaded outside ConfigService.Read (for example the
+// per-turn loader). Explicit user or request values keep precedence.
+func (s *ConfigService) ApplyFeatureEnablementDefaults(cfg *Config) {
+	if s == nil || cfg == nil {
+		return
+	}
+	if cfg.Values == nil {
+		cfg.Values = map[string]any{}
+	}
+	s.applyFeatureEnablementDefaults(cfg.Values, nil)
+}
+
 func (s *ConfigService) SetFeatureEnablementDefaults(enablement map[string]bool) {
 	if s == nil || len(enablement) == 0 {
 		return
@@ -4345,12 +4359,13 @@ func applySupportedFeatureEnablement(values map[string]any) {
 
 func defaultSupportedFeatureEnablement() map[string]bool {
 	return map[string]bool{
-		"auth_elicitation": false,
-		"memories":         false,
-		"mentions_v2":      true,
-		"remote_control":   false,
-		"remote_plugin":    true,
-		"tool_suggest":     true,
+		"auth_elicitation":       false,
+		"memories":               false,
+		"mentions_v2":            true,
+		"remote_control":         false,
+		"remote_plugin":          true,
+		"tool_suggest":           true,
+		"truncate_mcp_arguments": true,
 	}
 }
 

@@ -51,6 +51,12 @@ type Router struct {
 	// lower-level Router is feature-agnostic, so the runtime installs this
 	// predicate.
 	retainClientDeveloperMessages func() bool
+	// persistFullMCPArguments reports whether the thread's
+	// `features.truncate_mcp_arguments` opt-out keeps oversized MCP tool
+	// arguments in paginated history instead of replacing them with JSON null
+	// (Rust #70158). The lower-level Router is feature-agnostic, so the runtime
+	// installs this predicate.
+	persistFullMCPArguments func(threadID session.ThreadID) bool
 	// resumeModelProviderCheck, when installed by the runtime, validates the
 	// provider a resume would use before any override rewrites the thread's
 	// settings (Rust #57840's ConfigManager::load_for_resume).
@@ -825,6 +831,10 @@ func (r *Router) configureThreadHistoryRecorder(recorder *rollout.Recorder, thre
 	if r == nil || recorder == nil {
 		return
 	}
+	if r.persistFullMCPArguments != nil {
+		persist := r.persistFullMCPArguments
+		recorder.SetPersistFullMCPArgumentsLookup(func() bool { return persist(threadID) })
+	}
 	paginated := recorder.IsPaginated()
 	// Rust #63456: a rollback-journal pool (network filesystem) defers the
 	// SQLite projection on the live write path, so a long journal lock cannot
@@ -1309,6 +1319,7 @@ func compactItemsFromSessionItems(items []session.Item) []compact.Item {
 			CallID:                 item.CallID,
 			Text:                   item.Text,
 			Kind:                   compactKindFromSessionItem(&item),
+			TurnID:                 sessionItemTurnIDForCompaction(&item),
 			Created:                item.CreatedAt,
 			Data:                   cloneAnyMapForRouter(item.Data),
 			Raw:                    append(json.RawMessage(nil), item.Raw...),
@@ -1330,6 +1341,32 @@ func compactItemsFromSessionItems(items []session.Item) []compact.Item {
 	return out
 }
 
+// sessionItemTurnIDForCompaction reads the exact turn id attached to a stored
+// item. Rust keeps it in internal_chat_message_metadata_passthrough.turn_id and
+// restores it through set_turn_id_if_missing during compaction replacement.
+func sessionItemTurnIDForCompaction(item *session.Item) string {
+	if item == nil {
+		return ""
+	}
+	if turnID := firstNonEmpty(
+		stringFromMap(item.Metadata, "turnId"),
+		stringFromMap(item.Metadata, "turn_id"),
+		stringFromMap(item.Data, "turnId"),
+		stringFromMap(item.Data, "turn_id"),
+	); turnID != "" {
+		return strings.TrimSpace(turnID)
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil {
+			if passthrough, ok := object["internal_chat_message_metadata_passthrough"].(map[string]any); ok {
+				return strings.TrimSpace(firstNonEmpty(stringFromMap(passthrough, "turn_id"), stringFromMap(passthrough, "turnId")))
+			}
+		}
+	}
+	return ""
+}
+
 func compactKindFromSessionItem(item *session.Item) string {
 	if item == nil {
 		return ""
@@ -1343,10 +1380,48 @@ func compactKindFromSessionItem(item *session.Item) string {
 	return item.Type
 }
 
+func compactItemTurnIDFromData(item *compact.Item) string {
+	if item == nil {
+		return ""
+	}
+	if turnID := firstNonEmpty(
+		stringFromMap(item.Data, "turnId"),
+		stringFromMap(item.Data, "turn_id"),
+	); turnID != "" {
+		return strings.TrimSpace(turnID)
+	}
+	if passthrough, ok := item.Data["internal_chat_message_metadata_passthrough"].(map[string]any); ok {
+		return strings.TrimSpace(firstNonEmpty(stringFromMap(passthrough, "turn_id"), stringFromMap(passthrough, "turnId")))
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil {
+			if passthrough, ok := object["internal_chat_message_metadata_passthrough"].(map[string]any); ok {
+				return strings.TrimSpace(firstNonEmpty(stringFromMap(passthrough, "turn_id"), stringFromMap(passthrough, "turnId")))
+			}
+			if turnID := firstNonEmpty(stringFromMap(object, "turnId"), stringFromMap(object, "turn_id")); turnID != "" {
+				return strings.TrimSpace(turnID)
+			}
+		}
+	}
+	return ""
+}
+
 func sessionItemsFromCompactItems(items []compact.Item, now time.Time) []session.Item {
 	out := make([]session.Item, 0, len(items))
 	for i := range items {
 		item := items[i]
+		metadata := map[string]any{
+			"compact": true,
+			"kind":    item.Kind,
+		}
+		turnID := strings.TrimSpace(item.TurnID)
+		if turnID == "" {
+			turnID = compactItemTurnIDFromData(&item)
+		}
+		if turnID != "" {
+			metadata["turnId"] = turnID
+		}
 		sessionItem := session.Item{
 			ID:        firstNonEmpty(item.ID, "compact-"+safeIdentifier(fmt.Sprintf("%d", i))),
 			Type:      item.Type,
@@ -1357,12 +1432,9 @@ func sessionItemsFromCompactItems(items []compact.Item, now time.Time) []session
 			CallID:    item.CallID,
 			Status:    stringValueFromMap(item.Data, "status"),
 			CreatedAt: item.Created,
-			Metadata: map[string]any{
-				"compact": true,
-				"kind":    item.Kind,
-			},
-			Data: cloneAnyMapForRouter(item.Data),
-			Raw:  append(json.RawMessage(nil), item.Raw...),
+			Metadata:  metadata,
+			Data:      cloneAnyMapForRouter(item.Data),
+			Raw:       append(json.RawMessage(nil), item.Raw...),
 		}
 		if sessionItem.CreatedAt.IsZero() {
 			sessionItem.CreatedAt = now
@@ -4126,6 +4198,10 @@ func (r *Router) handleThreadCompactStart(request *Request) (*ThreadCompactStart
 	// history (the runtime compaction path does the same).
 	declarationPrefix := incrementalDeclarationPrefixItems(record.Items)
 	compactedItems := sessionItemsFromCompactItems(compacted.NewHistory, now)
+	// A standalone manual compaction writes its own durable replacement; give
+	// items that predate turn_id pass-through a synthetic compaction identity so a
+	// paginated rollout append can encode them (Rust set_turn_id_if_missing).
+	stampCompactionItemsTurnIDIfMissing(compactedItems, "compact-"+safeIdentifier(params.ThreadID))
 	// Rust `Session::checkpoint_sampling`: the replacement acknowledges the
 	// sampling prefix of the history it replaces before it is installed.
 	session.CheckpointSampling(compactedItems, record.Items)

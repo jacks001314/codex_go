@@ -1,0 +1,391 @@
+=== 260a94b360 Cancel speculative tool capture when the first turn claims the socket (#69986)
+    codex-rs/core/src/guardian/input_budget_tests.rs |  2 +-
+    codex-rs/core/src/session/startup_prewarm.rs     | 69 +++++++++++++++---------
+    codex-rs/core/src/session/tests.rs               |  6 +--
+    codex-rs/core/tests/suite/rmcp_client.rs         | 30 +++++++++--
+    4 files changed, 74 insertions(+), 33 deletions(-)
+=== 3f7c6c3ee2 Verify Windows sandbox runtime registration for each managed user (#70003)
+    codex-rs/windows-sandbox-rs/src/app_package.rs     | 21 +++----
+    .../windows-sandbox-rs/src/runtime_ownership.rs    |  4 ++
+    .../src/runtime_ownership_tests.rs                 |  5 ++
+    .../src/registered_runtime.rs                      | 73 +++++++++++++---------
+    .../src/registered_runtime/registration_result.rs  | 17 ++++-
+    .../registration_result_tests.rs                   | 39 +++++++++---
+=== 3bcc4ebffa Add opt-in prompt guidance for deferred ImageGen calls (#70006)
+    .../tests/suite/v2/imagegen_extension.rs           | 62 ++++++++++++++++++-
+    codex-rs/config/src/types.rs                       |  9 +++
+    codex-rs/core/config.schema.json                   | 12 ++++
+    codex-rs/core/src/config/mod.rs                    | 16 ++++-
+    codex-rs/ext/image-generation/src/tests.rs         | 69 +++++++++++++++++++++-
+    codex-rs/ext/image-generation/src/tool.rs          | 61 ++++++++++++++++---
+=== 02f6abb60e Keep other tasks responsive during Cloud archive login checks (#70011)
+    codex-rs/app-server-client/src/cloud.rs            |   3 +
+    .../src/cloud_backend/connection_tests.rs          |  79 ++++
+    .../app-server-client/src/cloud_backend/mod.rs     | 121 +++++-
+    codex-rs/tui/src/app/agents_overview.rs            |  11 +-
+    codex-rs/tui/src/app/agents_overview_actions.rs    | 125 +++++-
+    .../tui/src/app/agents_overview_actions_tests.rs   | 418 ++++++++++++++++++++-
+=== cce7d4e9df Add independent settings for History, Notes, and recent note preloading (#70013)
+    codex-rs/config/src/config_toml.rs                 | 25 +++++++++++
+    codex-rs/config/src/config_toml_tests.rs           | 12 ++----
+    codex-rs/core/config.schema.json                   | 50 ++++++++++++++++++++++
+    codex-rs/core/src/config/mod.rs                    |  8 ++++
+    codex-rs/core/src/config/runtime_settings_tests.rs | 24 ++++++++++-
+    codex-rs/core/src/config/token_budget_startup.rs   | 44 ++++++++++++++++++-
+=== 432bb833aa Preserve Windows console input settings across TUI handoffs (#70019)
+    codex-rs/tui/src/tui/windows_console.rs            | 335 ++++++++++++++-------
+    codex-rs/tui/src/tui/windows_console_tests.rs      |  45 ++-
+    .../tui/src/tui/windows_input_session_tests.rs     | 308 +++++++++++++++++++
+    3 files changed, 570 insertions(+), 118 deletions(-)
+=== d178ce1773 Honor history and notes settings independently of token budgeting (#70026)
+    .../app-server/tests/suite/v2/dynamic_tools.rs     |   4 +
+    .../tests/suite/v2/history_notes_extension.rs      |  26 ++----
+    codex-rs/core/src/config/token_budget_startup.rs   |   6 --
+    codex-rs/core/src/context/token_budget_context.rs  |  10 +-
+    codex-rs/core/src/session/mod.rs                   |   5 +-
+    codex-rs/core/src/session/session.rs               |   2 +-
+=== 6b6f6ecfa0 Highlight transcript links under the mouse or select-mode cursor (#70032)
+    codex-rs/tui/src/app/link_hover.rs                 | 17 +++++---
+    codex-rs/tui/src/app/owned_transcript.rs           | 15 -------
+    codex-rs/tui/src/app/owned_transcript_tests.rs     |  9 +++-
+    ...transcript_foreground_follows_mouse_motion.snap | 13 +++---
+    .../tui/src/app/tests/conversation_width_tests.rs  |  2 +-
+    codex-rs/tui/src/transcript_view.rs                | 20 +++++----
+=== 7dac4f034f Serialize TUI hook and plugin toggles per backend and setting (#70033)
+    codex-rs/tui/src/app.rs                            |  11 +-
+    codex-rs/tui/src/app/backend_events.rs             |   2 +
+    codex-rs/tui/src/app/background_requests.rs        | 135 -----------
+    codex-rs/tui/src/app/config_toggles.rs             | 157 ++++++++++++
+    codex-rs/tui/src/app/event_dispatch.rs             |  69 +-----
+    codex-rs/tui/src/app/reconnect.rs                  |   4 +-
+=== bdb67be072 Restore Win32 key reporting based on the original input reader (#70034)
+    codex-rs/tui/src/tui/windows_console.rs            | 11 +++++-
+    codex-rs/tui/src/tui/windows_console_tests.rs      | 16 +++++---
+    .../tui/src/tui/windows_input_session_tests.rs     | 43 ++++++++++++++++++++++
+    3 files changed, 62 insertions(+), 8 deletions(-)
+=== d8fb53f847 Keep context window hints current for history and notes tools (#70036)
+    codex-rs/core/src/compact.rs                       |  34 ++---
+    codex-rs/core/src/compact_audio.rs                 |   2 +-
+    .../core/src/compact_remote_v2_installation.rs     |  27 ++--
+    .../src/compact_remote_v2_installation_tests.rs    |  49 ++++++-
+    codex-rs/core/src/compact_tests.rs                 |   2 +-
+    codex-rs/core/src/context/token_budget_context.rs  |  60 ++++++---
+=== 5724afb4a6 Let Windows choose the microphone buffer size for voice capture (#70042)
+    codex-rs/voice-host/README.md      |  7 ++++---
+    codex-rs/voice-host/src/devices.rs | 20 ++++++++++++++++++++
+    2 files changed, 24 insertions(+), 3 deletions(-)
+=== 157d33b498 Keep MCP startup requirements in the turn worker (#70068)
+    codex-rs/core/src/session/notification_tests.rs |   4 +-
+    codex-rs/core/src/session/tests.rs              |   3 +-
+    codex-rs/core/src/session/turn_input_tests.rs   |   4 +-
+    codex-rs/core/src/tasks/mod.rs                  |  36 ++++----
+    codex-rs/core/src/tasks/mod_tests.rs            |  28 ++++--
+    codex-rs/core/src/tasks/worker.rs               | 108 ++++++++++++++++--------
+=== ced80a6111 Separate agent turns from standalone session commands (#70081)
+    codex-rs/core/src/guardian/input_budget_tests.rs   |   6 +-
+    .../core/src/session/mail_publication_tests.rs     |  11 +-
+    codex-rs/core/src/session/tests.rs                 |  18 +--
+    codex-rs/core/src/session/turn_input.rs            |   7 +-
+    codex-rs/core/src/session/turn_input_tests.rs      |   2 +-
+    codex-rs/core/src/tasks/mod.rs                     |  81 ++++++----
+=== 8815ff08e4 Await SQLite cleanup after standalone rollout image writes (#70082)
+    codex-rs/rollout/src/images.rs              | 13 ++++++++++---
+    codex-rs/rollout/src/images_tests.rs        |  7 +++++++
+    codex-rs/state/src/sqlite/rollout_images.rs |  5 +++++
+    3 files changed, 22 insertions(+), 3 deletions(-)
+=== 0eeaeabf4c Skip masks for missing `deny_read` paths the sandbox cannot create (#70085)
+    codex-rs/linux-sandbox/README.md                   | 15 ++++--
+    codex-rs/linux-sandbox/src/bwrap.rs                | 42 +++++++++++++++-
+    codex-rs/linux-sandbox/src/bwrap_tests.rs          | 37 ++++++++++++++
+    codex-rs/linux-sandbox/src/credential_file.rs      |  2 +-
+    codex-rs/linux-sandbox/src/daemon_mounts.rs        | 12 ++---
+    .../tests/suite/root_metadata_tests.rs             | 57 +++++++++++++++++++---
+=== c216f45952 Run shell, compaction, and review commands through `Session::start_command` (#70086)
+    codex-rs/core/src/session/handlers.rs | 33 +++++++++++----
+    codex-rs/core/src/session/mod.rs      |  1 -
+    codex-rs/core/src/session/review.rs   | 16 ++-----
+    codex-rs/core/src/session/tests.rs    |  8 ++--
+    codex-rs/core/src/tasks/compact.rs    | 61 +++++++++------------------
+    codex-rs/core/src/tasks/mod.rs        | 56 ++++++++++++++++++-------
+=== 56412cf540 Test that steering during final flush waits for MCP reconnection (#70088)
+    .../core/tests/suite/pending_input_persistence.rs  | 51 ++++++++++++++++++----
+    1 file changed, 42 insertions(+), 9 deletions(-)
+=== e966c45a16 Replace test-only `SessionTask` implementations with turn helpers (#70089)
+    codex-rs/core/src/session/cyber_fallback_tests.rs  |  10 +-
+    .../src/session/extension_interruption_tests.rs    |  19 +-
+    codex-rs/core/src/session/host_admission_tests.rs  |   9 +-
+    .../core/src/session/mail_publication_tests.rs     |   4 +-
+    codex-rs/core/src/session/notification_tests.rs    |   9 +-
+    codex-rs/core/src/session/patch_approval_tests.rs  |  11 +-
+=== 8e4a263c18 Use turn terminology for active turn state in Codex core (#70100)
+    codex-rs/core/src/agent/control_tests.rs           |   2 +-
+    codex-rs/core/src/codex_thread.rs                  |  26 +--
+    codex-rs/core/src/guardian/input_budget_tests.rs   |   2 +-
+    codex-rs/core/src/guardian/review_request.rs       |   2 +-
+    .../src/realtime_conversation/transcript_tail.rs   |   4 +-
+    codex-rs/core/src/session/cyber_fallback.rs        |   2 +-
+=== faa74c652e Use the issuing turn’s extension data for turn item contributors (#70111)
+    codex-rs/core/src/session/tests.rs             |  1 -
+    codex-rs/core/src/session/turn.rs              | 18 +--------
+    codex-rs/core/src/session/turn_tests.rs        |  2 -
+    codex-rs/core/src/stream_events_utils.rs       | 26 +++++-------
+    codex-rs/core/src/stream_events_utils_tests.rs | 55 ++++++++------------------
+    5 files changed, 28 insertions(+), 74 deletions(-)
+=== df2b809482 Make portable plugin MCP tools beyond the catalog budget searchable (#70114)
+    codex-rs/core/src/mcp_tool_exposure.rs             |  39 +++----
+    codex-rs/core/src/mcp_tool_exposure/budget.rs      |  72 ++++++++++++
+    .../core/src/mcp_tool_exposure/budget_tests.rs     | 128 +++++++++++++++++++++
+    codex-rs/core/src/mcp_tool_exposure_test.rs        |  34 +++++-
+    codex-rs/core/src/tools/handlers/mcp.rs            |  30 ++---
+    codex-rs/core/src/tools/handlers/tool_search.rs    |  71 +++++++++---
+=== 566863770c Require hosts to opt in to local skill trust in Guardian v2 (#70122)
+    codex-rs/app-server/src/extensions.rs              |  1 +
+    .../ext/guardian-v2/src/async_scorer/extension.rs  | 30 +++++++++++---
+    codex-rs/ext/guardian-v2/src/async_scorer/mod.rs   |  1 +
+    .../src/async_scorer/trusted_skills_tests.rs       | 46 ++++++++++++++++++++++
+    codex-rs/ext/guardian-v2/src/lib.rs                |  1 +
+    5 files changed, 74 insertions(+), 5 deletions(-)
+=== d66344e076 Check for late steering input before sending a continuation request (#70124)
+    codex-rs/core/src/session/mod.rs           |  20 ++-
+    codex-rs/core/src/session/turn.rs          |  82 +++++++++---
+    codex-rs/core/tests/suite/pending_input.rs | 196 +++++++++++++++++++++++++++++
+    3 files changed, 282 insertions(+), 16 deletions(-)
+=== 3f187e92b4 Assert turn success in Guardian's local skill trust test (#70125)
+    .../src/async_scorer/trusted_skills_tests.rs           | 18 ++++++++++++------
+    1 file changed, 12 insertions(+), 6 deletions(-)
+=== dbce6dd126 Respect managed approval policies when generating TUI thread titles (#70139)
+    codex-rs/tui/src/app_server_session.rs             | 20 ++++++-------------
+    codex-rs/tui/src/config_update.rs                  | 23 ++++++++++++++++++++++
+    codex-rs/tui/src/temporary_structured_request.rs   | 14 +++++++++----
+    .../tui/src/temporary_structured_request_tests.rs  |  4 +---
+    4 files changed, 40 insertions(+), 21 deletions(-)
+=== d6c6f22530 Give working tips their own row in the TUI (#70140)
+    codex-rs/tui/src/app/owned_transcript.rs           | 57 ++++++++-------
+    ...app__turn_tips__tests__turn_tip_placements.snap | 15 +++-
+    ...__turn_tips__tests__working_tip_completion.snap | 83 ++++++++++++++++++++++
+    ...__turn_tips__tests__working_tip_mouse_down.snap |  4 +-
+    ...pp__turn_tips__tests__working_tip_selected.snap |  2 +-
+    codex-rs/tui/src/app/turn_tips.rs                  | 34 ++++++++-
+=== c613a54487 Include hook context as untrusted tool output in Guardian transcripts (#70142)
+    .../precomputed/app-server-exports-stable.json.zst | Bin 186594 -> 186613 bytes
+    codex-rs/context-fragments/src/lib.rs              |   3 +
+    codex-rs/core/src/agent/history.rs                 |   3 +-
+    .../core/src/context/hook_additional_context.rs    |   2 +-
+    .../core/tests/suite/guardian_context_budget.rs    |  22 +++--
+    .../core/tests/suite/guardian_retained_context.rs  |  25 ++++-
+=== 77ddaaf118 Skip display-only MCP data in reverse model context scans (#70149)
+    codex-rs/rollout/src/model_context.rs              | 10 +++++
+    codex-rs/rollout/src/model_context_tests.rs        | 30 +++++++++++++
+    codex-rs/rollout/src/reverse_jsonl_scanner.rs      | 45 +++++++++++---------
+    codex-rs/thread-store/src/local/model_context.rs   |  8 ++--
+    .../thread-store/src/local/model_context_tests.rs  | 49 ++++++++++++++++++++++
+    5 files changed, 119 insertions(+), 23 deletions(-)
+=== 0574b98f9b Require mutable access to the running turn to publish next-step settings (#70153)
+    codex-rs/core/src/session/cyber_fallback.rs        | 17 ++++++------
+    codex-rs/core/src/session/daemon_recovery.rs       |  2 +-
+    codex-rs/core/src/session/environment_attach.rs    |  2 +-
+    codex-rs/core/src/session/mcp.rs                   |  4 +--
+    codex-rs/core/src/session/mod.rs                   |  4 +--
+    codex-rs/core/src/session/notification_tests.rs    |  2 +-
+=== f504e58e68 Make plugin discovery providers injectable (#70154)
+    codex-rs/app-server/src/mcp_refresh.rs             |   2 +
+    codex-rs/app-server/src/message_processor.rs       |   2 +
+    .../app-server/src/models_refresh_worker_tests.rs  |   2 +
+    .../app-server/src/request_processors/plugins.rs   |  47 +++---
+    .../src/request_processors/plugins/search.rs       |   8 +-
+    codex-rs/core-api/src/lib.rs                       |   2 +
+=== 0a46448bd0 Preserve typed `account/read` errors during TUI startup (#70156)
+    codex-rs/tui/src/app_server_session.rs |  2 +-
+    codex-rs/tui/src/lib_tests.rs          | 37 ++++++++++++++++++++++++++++++++++
+    2 files changed, 38 insertions(+), 1 deletion(-)
+=== 289431a548 Stage remote plugins within each marketplace (#70157)
+    codex-rs/core-plugin-common/src/installed.rs       |  1 +
+    .../src/discoverV2/capability_locations.rs         |  3 +-
+    .../src/discoverV2/capability_manager.rs           |  2 +-
+    .../capability_manager/capability_watchers.rs      | 20 +++++++-
+    .../discoverV2/tests/capability_locations_tests.rs |  7 +++
+    codex-rs/file-watcher/src/file_watcher_tests.rs    | 56 +++++++++++++++++++++
+=== ee9ffff2bc Allow opting out of MCP argument truncation in paginated history (#70158)
+    .../protocol/thread_history_projection_tests.rs    |  1 +
+    .../src/request_processors/config_processor.rs     |  1 +
+    codex-rs/app-server/tests/suite/v2/mcp_tool.rs     | 77 ++++++++++++++++++++++
+    codex-rs/core/config.schema.json                   |  6 ++
+    codex-rs/core/src/session/mod.rs                   | 21 +++++-
+    codex-rs/core/src/session/session.rs               | 11 ++++
+=== 88ccf79375 Refresh start instructions when consecutive realtime calls differ (#70160)
+    codex-rs/core/src/context/world_state/realtime.rs  | 21 ++++++++++++-----
+    .../core/src/context/world_state/realtime_tests.rs | 26 +++++++++++++++++++++-
+    codex-rs/core/src/session/world_state.rs           | 10 ++++-----
+    codex-rs/core/tests/suite/realtime_conversation.rs | 22 ++++++++++++++++++
+    4 files changed, 68 insertions(+), 11 deletions(-)
+=== 52c19b2739 Resolve TUI analytics consent at launch and ignore project settings (#70163)
+    codex-rs/tui/src/app/event_dispatch/legacy.rs      |  2 +-
+    codex-rs/tui/src/app/startup.rs                    | 10 ++--
+    codex-rs/tui/src/app/status_line_settings.rs       |  7 +--
+    codex-rs/tui/src/app/status_line_settings_tests.rs |  2 +-
+    codex-rs/tui/src/app/statusline_picker.rs          |  2 +-
+    codex-rs/tui/src/app/statusline_picker_tests.rs    |  4 +-
+=== fe892170cc Use local settings for TUI startup update checks (#70164)
+    codex-rs/tui/src/app/startup.rs         |  7 +++-
+    codex-rs/tui/src/lib.rs                 | 17 +++++++--
+    codex-rs/tui/src/local_settings.rs      | 66 +++++++++++++++++++++++++++++++--
+    codex-rs/tui/src/update_prompt.rs       | 11 ++++--
+    codex-rs/tui/src/updates.rs             | 24 ++++++------
+    codex-rs/tui/src/updates_cache.rs       |  9 ++---
+=== a33a296b86 Use local TUI settings for MCP search and HTTP clients (#70165)
+    codex-rs/tui/src/app/config_panel.rs               |   4 +-
+    codex-rs/tui/src/app/reconnect.rs                  |   4 +-
+    .../tui/src/app/tests/backend_ownership_tests.rs   |  21 +---
+    codex-rs/tui/src/daemon_startup_tests.rs           |   1 +
+    codex-rs/tui/src/lib.rs                            | 114 ++++++++++++---------
+    codex-rs/tui/src/local_settings.rs                 |   3 +-
+=== a22bcb0036 Defer local execution setup for queue and archive commands (#70166)
+    codex-rs/cli/tests/queue.rs                  |  31 ++++-
+    codex-rs/core/src/config/mod.rs              |  76 ++++++-----
+    codex-rs/tui/src/lib.rs                      |  21 ---
+    codex-rs/tui/src/session_archive_commands.rs | 183 +++++++++++++++------------
+    4 files changed, 173 insertions(+), 138 deletions(-)
+=== 730e91b647 Defer TUI app-server config preparation until needed (#70168)
+    codex-rs/tui/src/daemon_recovery.rs       | 10 ++++----
+    codex-rs/tui/src/daemon_startup.rs        | 16 ++++++-------
+    codex-rs/tui/src/daemon_startup_tests.rs  | 13 +++++++----
+    codex-rs/tui/src/lib.rs                   | 38 ++++++++++++++++---------------
+    codex-rs/tui/src/startup_orchestration.rs | 11 ++++++++-
+    codex-rs/tui/src/worktree_startup.rs      | 12 ++++++----
+=== 9caacffe88 Refresh the local model catalog when app-server clients reconnect (#70171)
+    codex-rs/app-server/src/message_processor.rs       |  2 ++
+    .../src/request_processors/catalog_processor.rs    |  7 ++++
+    .../suite/v2/model_list_requirements_tests.rs      | 39 ++++++++++++++++++++++
+    3 files changed, 48 insertions(+)
+=== 06f0c6eff1 Read MCP resource links using the app account that returned them (#70172)
+    codex-rs/codex-mcp/src/resource_origin.rs          | 181 +++++++++++++++++----
+    codex-rs/codex-mcp/src/runtime.rs                  |  39 ++++-
+    codex-rs/core/config.schema.json                   |   6 +
+    codex-rs/core/src/mcp_tool_call.rs                 |  16 +-
+    codex-rs/core/src/tools/context.rs                 |  15 ++
+    codex-rs/core/src/tools/context_tests.rs           |  34 ++++
+=== 506b622602 Use the process window station for Windows sandbox desktops (#70174)
+    codex-rs/windows-sandbox-rs/src/desktop.rs         | 64 ++++++++++++++++++----
+    codex-rs/windows-sandbox-rs/src/desktop_tests.rs   | 54 ++++++++++++++++++
+    .../windows-sandbox-rs/src/unified_exec/tests.rs   |  6 +-
+    3 files changed, 112 insertions(+), 12 deletions(-)
+=== aa2d599e1e Time out stalled directory walks and file reads during skill discovery (#70175)
+    codex-rs/ext/skills/src/host_service_tests.rs     |  32 ++++--
+    codex-rs/ext/skills/src/loader/discovery.rs       |  50 +++++----
+    codex-rs/ext/skills/src/loader/discovery_tests.rs |  33 ++++++
+    codex-rs/ext/skills/src/loader/environment.rs     |  85 ++++------------
+    codex-rs/ext/skills/src/loader/host.rs            |   9 +-
+    codex-rs/ext/skills/src/loader/host_merge.rs      |  32 ++++--
+=== acf9ff2814 Allow tool call IDs up to 16 KiB in code mode over gRPC (#70179)
+    codex-rs/code-mode-host/src/grpc/conversions.rs    |  6 ++-
+    .../code-mode-host/src/grpc/robustness_tests.rs    |  5 +++
+    codex-rs/code-mode-host/src/grpc/validation.rs     | 10 ++++-
+    .../code-mode-host/tests/grpc_notifications.rs     | 14 +++----
+    codex-rs/code-mode-protocol/src/grpc/mod.rs        |  3 ++
+    codex-rs/code-mode/src/grpc_session/mod.rs         |  9 +++--
+=== 701284193c Fix elevated Windows sandbox runner startup over SSH (#70189)
+    codex-rs/windows-sandbox-rs/src/desktop.rs         |  95 +++++++------
+    codex-rs/windows-sandbox-rs/src/desktop/ssh.rs     | 151 +++++++++++++++++++++
+    .../windows-sandbox-rs/src/desktop/ssh_tests.rs    |  48 +++++++
+    3 files changed, 251 insertions(+), 43 deletions(-)
+=== eb8a1ed9c8 Assign user message IDs in core at turn input admission (#70194)
+    .../request_processors/thread_queue_processor.rs   |  1 +
+    .../src/request_processors/turn_processor.rs       |  4 +-
+    codex-rs/core/src/codex_thread.rs                  | 16 +++--
+    codex-rs/core/src/compact.rs                       |  8 ++-
+    codex-rs/core/src/compact_audio.rs                 |  4 +-
+    codex-rs/core/src/compact_remote_v2.rs             |  3 +-
+=== 2f7707bbd4 Make proactive audio history trimming configurable (#70200)
+    codex-rs/core/config.schema.json               |  6 ++++++
+    codex-rs/core/src/compact.rs                   |  2 +-
+    codex-rs/core/src/compact_audio.rs             |  7 +++++++
+    codex-rs/core/src/compact_remote_v2_attempt.rs | 14 ++++++++------
+    codex-rs/core/src/session/startup_prewarm.rs   | 10 ++++++----
+    codex-rs/core/src/session/turn.rs              |  3 +++
+=== faed13f33c Support more TUI slash commands during active turns (#70205)
+    codex-rs/tui/src/app/event_dispatch.rs             |  14 +-
+    codex-rs/tui/src/app/event_dispatch/legacy.rs      |  18 +-
+    codex-rs/tui/src/app/recap.rs                      |  52 +++---
+    codex-rs/tui/src/app/recap_history.rs              |  11 ++
+    codex-rs/tui/src/app/recap_tests.rs                |  46 ++++++
+    codex-rs/tui/src/app/session_lifecycle.rs          |   5 +-
+=== a9fa1f9e92 Fill the TUI Cloud transcript after completed turns collapse (#70209)
+    codex-rs/tui/src/app.rs                            |   7 +-
+    codex-rs/tui/src/app/cloud_open.rs                 |   9 ++
+    codex-rs/tui/src/app/history_pagination.rs         |  66 ++++++--
+    codex-rs/tui/src/app/owned_transcript.rs           |   1 +
+    codex-rs/tui/src/app/tests/cloud_rows_tests.rs     | 172 ++++++++++++++++++++-
+    codex-rs/tui/src/app_server_session/history.rs     | 110 ++++++++++++-
+=== f7b7e4ad96 Preview files from Cloud replies in the TUI sidebar (#70212)
+    codex-rs/app-server-client/src/cloud.rs            |  20 ++
+    .../app-server-client/src/cloud_backend/mod.rs     |   1 +
+    .../app-server-client/src/cloud_backend/preview.rs |  30 +-
+    .../src/cloud_backend/preview_tests.rs             |  47 +++-
+    codex-rs/cloud-client/src/client_tests.rs          |  42 +++
+    codex-rs/cloud-client/src/environments.rs          |  46 +++-
+=== 5cd45ef41f Bind provider requests to every required gateway OAuth session (#70217)
+    codex-rs/Cargo.lock                                |   1 +
+    .../src/request_processors/catalog_processor.rs    |   2 +-
+    codex-rs/login/Cargo.toml                          |   1 +
+    codex-rs/login/src/auth/change_state.rs            |  35 ++---
+    codex-rs/login/src/oauth_session_request_tests.rs  |  27 ++++
+    codex-rs/login/src/oauth_session_tests.rs          |  15 ++-
+=== cbb138b70e Support multiple OAuth credentials per gateway provider (#70221)
+    .../app-server/src/gateway_oauth_notifications.rs  |  39 ++-
+    .../src/message_processor_gateway_oauth_tests.rs   |  19 ++
+    .../account_processor/gateway_oauth.rs             | 320 ++++++++++++++-------
+    codex-rs/login/src/oauth_session_login.rs          |  20 +-
+    codex-rs/model-provider/src/gateway_auth.rs        |   4 -
+    5 files changed, 291 insertions(+), 111 deletions(-)
+=== 254fb6369c Gate local thread deletion on optional backend acknowledgment (#70230)
+    .../src/request_processors/thread_delete.rs        | 167 +++++++++++++-
+    .../app-server/tests/suite/v2/thread_delete.rs     | 249 +++++++++++++++++++++
+    codex-rs/backend-client/src/client.rs              |  53 +++++
+    .../backend-client/src/client_request_tests.rs     |  46 ++++
+    codex-rs/backend-client/src/lib.rs                 |   1 +
+    codex-rs/core/config.schema.json                   |   6 +
+=== ad64a55028 Support Pydantic structured output in the Python SDK (#70259)
+    sdk/python/README.md                              |  25 +++
+    sdk/python/docs/api-reference.md                  |  53 ++++-
+    sdk/python/examples/17_structured_output/async.py |  36 ++++
+    sdk/python/examples/17_structured_output/sync.py  |  30 +++
+    sdk/python/examples/README.md                     |   2 +
+    sdk/python/scripts/update_sdk_artifacts.py        |  31 ++-
+=== bd37f2316d Add Vim’s `~` command to toggle case in the TUI composer (#70261)
+    codex-rs/config/src/tui_keymap.rs                  |  2 +
+    codex-rs/core/config.schema.json                   | 10 +++
+    codex-rs/tui/src/bottom_pane/chat_composer.rs      |  1 +
+    .../src/bottom_pane/chat_composer/edit_history.rs  |  3 +-
+    .../chat_composer/edit_history_tests.rs            |  4 ++
+    codex-rs/tui/src/bottom_pane/textarea.rs           |  3 +
+=== ed0e50581f Add TypeScript SDK adapters for app-server events and goal continuations (#70268)
+    sdk/typescript/src/appServerEvents.ts        | 440 +++++++++++++++++++++++++++
+    sdk/typescript/src/appServerGoals.ts         |  81 +++++
+    sdk/typescript/src/events.ts                 |   2 +-
+    sdk/typescript/tests/appServerEvents.test.ts | 276 +++++++++++++++++
+    sdk/typescript/tests/appServerGoals.test.ts  | 110 +++++++
+    sdk/typescript/tsconfig.json                 |   1 +
+=== 2200e59b48 Add app-server launch and request helpers to the TypeScript SDK (#70270)
+    sdk/typescript/src/appServerAuth.ts           |  32 +++
+    sdk/typescript/src/appServerOptions.ts        | 166 +++++++++++++
+    sdk/typescript/src/cli.ts                     | 334 ++++++++++++++++++++++++++
+    sdk/typescript/src/env.ts                     |  14 ++
+    sdk/typescript/src/exec.ts                    | 282 +---------------------
+    sdk/typescript/tests/appServerAuth.test.ts    |  38 +++
+=== be9cc5f43a Switch the TypeScript SDK from `codex exec` to `codex app-server` (#70271)
+    sdk/typescript/README.md                           |  43 +-
+    sdk/typescript/src/appServer.ts                    | 382 +++++++++++++++++
+    sdk/typescript/src/appServerOptions.ts             |  82 ++--
+    sdk/typescript/src/appServerResume.ts              | 103 +++++
+    sdk/typescript/src/cli.ts                          |  72 +++-
+    sdk/typescript/src/codex.ts                        |  13 +-
+=== 52baeae2e1 Add experimental function tools to the TypeScript SDK (#70272)
+    sdk/typescript/README.md                    |  55 +++++
+    sdk/typescript/src/appServer.ts             |  60 ++++-
+    sdk/typescript/src/functionTools.ts         |  63 ++++++
+    sdk/typescript/src/index.ts                 |   1 +
+    sdk/typescript/src/thread.ts                |  21 +-
+    sdk/typescript/src/turnOptions.ts           |   7 +
+=== 11be221f5a Prevent spurious reconnects in deferred Noise connection tests (#70312)
+    codex-rs/exec-server/src/client_transport_tests.rs | 26 +++++++++++++++++-----
+    1 file changed, 20 insertions(+), 6 deletions(-)

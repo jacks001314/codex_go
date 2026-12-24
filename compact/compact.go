@@ -215,6 +215,7 @@ type Item struct {
 	CallID    string
 	Text      string
 	Kind      string
+	TurnID    string
 	Content   []ContentPart
 	Data      map[string]any
 	Raw       json.RawMessage
@@ -979,6 +980,13 @@ func InsertInitialContextBeforeLastUserOrSummary(history []Item, initialContext 
 // non-final agent message (Rust `compact::is_real_user_or_agent_message`).
 func IsRealUserOrAgentMessage(item Item) bool {
 	if item.Type == "agent_message" {
+		// Go records ordinary assistant replies as Type=agent_message with wire
+		// JSON {"type":"message","role":"assistant",...}. Rust's
+		// ResponseItem::AgentMessage is the separate inter-agent wire shape; only
+		// that shape is a real agent-message boundary (compact.rs:689-702).
+		if rawType := agentMessageWireType(&item); rawType != "" && rawType != "agent_message" {
+			return false
+		}
 		return !isAgentCompletionMessage(&item)
 	}
 	if item.Role != "user" && item.Type != "user_message" {
@@ -2297,6 +2305,17 @@ func isStructuredAgentMessage(item *Item) bool {
 	return hasAuthor || hasRecipient
 }
 
+func agentMessageWireType(item *Item) string {
+	if item == nil || len(item.Raw) == 0 {
+		return ""
+	}
+	var raw map[string]any
+	if json.Unmarshal(item.Raw, &raw) != nil {
+		return ""
+	}
+	return strings.TrimSpace(fmt.Sprint(raw["type"]))
+}
+
 func isAgentCompletionMessage(item *Item) bool {
 	text, ok := firstAgentMessageInputText(item)
 	return ok && strings.HasPrefix(text, "Message Type: FINAL_ANSWER\n")
@@ -3166,6 +3185,12 @@ func cloneItemData(values map[string]any) map[string]any {
 		cloned[key] = value
 	}
 	return cloned
+}
+
+// CloneItems returns a deep copy of the compaction item slice. Callers in
+// other packages use it to keep request/retry snapshots independent.
+func CloneItems(items []Item) []Item {
+	return cloneItems(items)
 }
 
 func cloneItems(items []Item) []Item {

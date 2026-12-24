@@ -61,6 +61,16 @@ func TestRealUserOrAgentMessageExcludesFinalAnswersAndSummariesLikeRust(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
+	ordinaryAssistant, err := json.Marshal(map[string]any{
+		"type": "message",
+		"role": "assistant",
+		"content": []any{map[string]any{
+			"type": "output_text", "text": "done",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
 		name string
 		item Item
@@ -68,6 +78,7 @@ func TestRealUserOrAgentMessageExcludesFinalAnswersAndSummariesLikeRust(t *testi
 	}{
 		{name: "final answer", item: Item{Type: "agent_message", Raw: finalAnswer}, want: false},
 		{name: "progress", item: Item{Type: "agent_message", Raw: progress}, want: true},
+		{name: "ordinary assistant", item: Item{Type: "agent_message", Role: "assistant", Raw: ordinaryAssistant}, want: false},
 		{name: "user", item: Item{Type: "message", Role: "user", Text: "request"}, want: true},
 		{name: "summary", item: Item{Type: "message", Role: "user", Kind: "compaction_summary", Text: SummaryPrefix + "\nsummary"}, want: false},
 		{name: "developer", item: Item{Type: "message", Role: "developer", Text: "guidance"}, want: false},
@@ -78,6 +89,40 @@ func TestRealUserOrAgentMessageExcludesFinalAnswersAndSummariesLikeRust(t *testi
 				t.Fatalf("IsRealUserOrAgentMessage() = %t, want %t", got, testCase.want)
 			}
 		})
+	}
+}
+
+func TestInsertInitialContextBeforeLastUserOrSummarySkipsOrdinaryAssistantLikeRust(t *testing.T) {
+	ordinaryAssistant, err := json.Marshal(map[string]any{
+		"type": "message",
+		"role": "assistant",
+		"content": []any{map[string]any{
+			"type": "output_text", "text": "final answer",
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := []Item{
+		{ID: "user-1", Type: "message", Role: "user", Text: "task"},
+		{ID: "summary-1", Type: "message", Role: "user", Kind: "compaction_summary", Text: SummaryPrefix + "\nsummary"},
+		{ID: "assistant-1", Type: "agent_message", Role: "assistant", Raw: ordinaryAssistant, Text: "final answer"},
+		{ID: "catalog-1", Type: "additional_tools"},
+	}
+	initialContext := []Item{{ID: "world-state", Type: "message", Role: "developer", Text: "current state"}}
+	installed := InsertInitialContextBeforeLastUserOrSummary(history, initialContext)
+	got := make([]string, len(installed))
+	for i := range installed {
+		got[i] = installed[i].ID
+	}
+	want := []string{"world-state", "user-1", "summary-1", "assistant-1", "catalog-1"}
+	if len(got) != len(want) {
+		t.Fatalf("installed IDs = %#v, want %#v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("installed IDs = %#v, want %#v", got, want)
+		}
 	}
 }
 

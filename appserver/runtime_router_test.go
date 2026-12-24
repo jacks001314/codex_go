@@ -17565,14 +17565,21 @@ wire_api = "responses"
 	router.SetNotificationSink(sink)
 
 	threadStart := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
-		CWD:    t.TempDir(),
-		Prompt: "compact soon",
+		CWD: t.TempDir(),
 	}))
 	if threadStart.Error != nil {
 		t.Fatalf("thread start error: %+v", threadStart.Error)
 	}
 	threadID := threadStart.Result.(*ThreadStartResponse).Thread.ID
-	turnStart := router.Handle(requestWithParams(t, IntID(2), MethodTurnStart, turn.TurnStartParams{
+	seedTurn := router.Handle(requestWithParams(t, IntID(2), MethodTurnStart, turn.TurnStartParams{
+		ThreadID: threadID,
+		Prompt:   "seed compactable context",
+	}))
+	if seedTurn.Error != nil {
+		t.Fatalf("seed turn start error: %+v", seedTurn.Error)
+	}
+	waitForTurnCompletedStatus(t, sink, seedTurn.Result.(*turn.TurnStartResponse).Turn.ID, TurnStatusCompleted)
+	turnStart := router.Handle(requestWithParams(t, IntID(3), MethodTurnStart, turn.TurnStartParams{
 		ThreadID: threadID,
 		Prompt:   "trigger auto compact",
 		Config:   map[string]any{"model_auto_compact_token_limit": 1, "features": map[string]any{"incremental_tools": false}},
@@ -17589,7 +17596,10 @@ wire_api = "responses"
 	if record.Metadata.Extra["compaction_trigger"] != string(compact.TriggerAuto) || record.Metadata.Extra["compaction_summary"] == "" {
 		t.Fatalf("compaction metadata = %#v", record.Metadata.Extra)
 	}
-	if len(record.Items) == 0 || record.Items[len(record.Items)-1].Metadata["compact"] != true {
+	if record.Metadata.Extra["compaction_phase"] != string(compact.PhasePreTurn) {
+		t.Fatalf("compaction_phase = %#v, want preTurn (Rust only compacts after the final response when the post-turn threshold is enabled)", record.Metadata.Extra["compaction_phase"])
+	}
+	if len(record.Items) == 0 {
 		t.Fatalf("compacted items = %#v", record.Items)
 	}
 }
@@ -17717,8 +17727,21 @@ wire_api = "responses"
 		record.Metadata.Extra["compaction_summary"] == "" {
 		t.Fatalf("mid-turn compaction metadata = %#v", record.Metadata.Extra)
 	}
-	if len(record.Items) == 0 || record.Items[len(record.Items)-1].Metadata["compact"] != true {
-		t.Fatalf("compacted items = %#v", record.Items)
+	// Rust keeps the post-compaction assistant output after the replacement
+	// summary. The old turn-end fallback used to compact a second time and
+	// swallow it, which is the production loss this regression guards.
+	finalIndex, summaryIndex := -1, -1
+	for i := range record.Items {
+		item := &record.Items[i]
+		if item.Text == "done" {
+			finalIndex = i
+		}
+		if item.Metadata["compact"] == true && item.Metadata["kind"] == "compaction_summary" {
+			summaryIndex = i
+		}
+	}
+	if summaryIndex < 0 || finalIndex < 0 || finalIndex <= summaryIndex {
+		t.Fatalf("post-compaction order = summary:%d final:%d, want summary before final: %#v", summaryIndex, finalIndex, record.Items)
 	}
 	// The pre-compaction tool-call response is absorbed by the compaction
 	// summary; the last user message is retained above the summary and only

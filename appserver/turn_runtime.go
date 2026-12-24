@@ -2451,7 +2451,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			})
 			return
 		}
-		_ = r.appendRuntimeRollout(threadID, items, startedAt)
+		if rolloutErr := r.appendRuntimeRollout(threadID, items, startedAt); rolloutErr != nil {
+			slog.Warn("failed to persist turn items to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(items), "error", rolloutErr)
+		}
 	}
 	hasMemoryCitation := r.recordMemoryCitationUsage(threadID, items)
 	memoryCfg := r.effectiveMCPConfigForThread(threadID)
@@ -2561,7 +2563,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 				if postTurnRecord, postTurnRecordErr := r.threadRecord(session.ThreadID(threadID), true, false); postTurnRecordErr == nil && postTurnRecord != nil {
 					r.maybeStartBackgroundCompaction(ctx, threadID, turnID, params, runConfig, compactItemsFromSessionItems(postTurnRecord.Items), compact.PhasePostTurn, status)
 				}
-				postTurnRan, compactErr := r.postTurnCompact(ctx, threadID, turnID, connectionID, params, runConfig, status)
+				_, compactErr := r.postTurnCompact(ctx, threadID, turnID, connectionID, params, runConfig, status)
 				if compactErr != nil {
 					r.persistCompactionFailure(threadID, compactErr)
 					if errors.Is(compactErr, context.Canceled) || errors.Is(compactErr, context.DeadlineExceeded) {
@@ -2580,18 +2582,6 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 						ThreadID: stringPtrIfNotEmpty(threadID),
 						Message:  "Post-turn context compaction failed: " + compactErr.Error(),
 					})
-				}
-				if !postTurnRan && status.ShouldCompact {
-					if _, compactErr := r.autoCompactThreadAfterTurn(threadID, turnID, connectionID, status); compactErr != nil {
-						// Surface compaction failures instead of silently leaving
-						// the thread over the limit (Rust reports the error and
-						// the next turn re-attempts compaction).
-						r.persistCompactionFailure(threadID, compactErr)
-						r.notify(NotificationWarning, &WarningNotification{
-							ThreadID: stringPtrIfNotEmpty(threadID),
-							Message:  "Automatic context compaction failed: " + compactErr.Error(),
-						})
-					}
 				}
 			}
 		}
@@ -2851,22 +2841,8 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 			}
 			historyBuilt = true
 			historyItems, _ = r.historyInputItemsForTurn(threadID)
-			history = compactItemsFromSessionItems(record.Items)
-			seen := make(map[string]struct{}, len(history))
-			for i := range history {
-				if history[i].ID != "" {
-					seen[history[i].ID] = struct{}{}
-				}
-			}
-			for _, item := range compactItemsFromSessionItems(r.sessionItemsForTurn(turnID, params, ctx.Result, startedAt)) {
-				if item.ID != "" {
-					if _, ok := seen[item.ID]; ok {
-						continue
-					}
-					seen[item.ID] = struct{}{}
-				}
-				history = append(history, item)
-			}
+			currentItems := r.sessionItemsForTurn(turnID, params, ctx.Result, startedAt)
+			history = r.midTurnCompactionHistory(turnID, record.Items, runConfig, currentItems, ctx.Response, startedAt)
 		}
 		activeContextTokens := int(model.AgentUsageTotalTokens(ctx.Response.Usage))
 		if activeContextTokens <= 0 {
@@ -2949,6 +2925,122 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 			PreviousResponseID: "",
 		}, nil
 	}
+}
+
+// midTurnCompactionHistory assembles the in-flight conversation a mid-turn
+// compaction summarizes. The durable record lacks the turn's unpersisted
+// initial context, completed responses/executions, and the response's pending
+// tool calls; merge them in chronological order using session.MissingItems'
+// identity rules (call_id for tool calls/outputs) so none is duplicated.
+func (r *RuntimeRouter) midTurnCompactionHistory(turnID string, recordItems []session.Item, runConfig *appTurnRunConfig, currentItems []session.Item, response *model.AgentResponse, createdAt time.Time) []compact.Item {
+	// Turn-start session items (world state, skills, environment, ...) belong
+	// ahead of the current user prompt, matching Rust's order:
+	// record_step_context -> record_input_entries(user) -> injection items.
+	// Persisted record.Items usually already contains the user prompt, so
+	// appending SessionItems to its tail would place context after the prompt.
+	merged := append([]session.Item(nil), recordItems...)
+	appendMissing := func(batch []session.Item) {
+		if len(batch) == 0 {
+			return
+		}
+		merged = append(merged, session.MissingItems(merged, batch)...)
+	}
+	if runConfig != nil {
+		missing := session.MissingItems(merged, runConfig.SessionItems)
+		if len(missing) > 0 {
+			insertAt := len(merged)
+			for i := range recordItems {
+				if runtimeUserPromptItemForTurn(&recordItems[i], turnID) {
+					insertAt = i
+					break
+				}
+			}
+			if insertAt == len(merged) {
+				merged = append(merged, missing...)
+			} else {
+				placed := make([]session.Item, 0, len(merged)+len(missing))
+				placed = append(placed, merged[:insertAt]...)
+				placed = append(placed, missing...)
+				placed = append(placed, merged[insertAt:]...)
+				merged = placed
+			}
+		}
+		if runConfig.ExtraSessionItems != nil {
+			appendMissing(runConfig.ExtraSessionItems())
+		}
+	}
+	appendMissing(currentItems)
+	appendMissing(pendingResponseToolCallSessionItems(turnID, response, createdAt))
+	return compactItemsFromSessionItems(merged)
+}
+
+// runtimeUserPromptItemForTurn reports whether a session item is the turn's
+// accepted user prompt (the insertion boundary for turn-start session context).
+func runtimeUserPromptItemForTurn(item *session.Item, turnID string) bool {
+	if item == nil {
+		return false
+	}
+	if item.ID == runtimeUserPromptSessionItemID(turnID) {
+		return true
+	}
+	if item.Type == "message" && item.Role == "user" {
+		for _, key := range []string{"turnId", "turn_id"} {
+			if value, ok := item.Metadata[key].(string); ok && strings.TrimSpace(value) == turnID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pendingResponseToolCallSessionItems converts tool calls from the response that
+// triggered mid-turn compaction into temporary model-visible session items.
+// They have not been dispatched yet, so they do not exist in result.ToolExecutions
+// or the session record; Rust records them before dispatch so the compactor sees
+// the pending work.
+func pendingResponseToolCallSessionItems(turnID string, response *model.AgentResponse, createdAt time.Time) []session.Item {
+	if response == nil || len(response.Items) == 0 {
+		return nil
+	}
+	out := make([]session.Item, 0, len(response.Items))
+	seen := make(map[string]struct{}, len(response.Items))
+	for i := range response.Items {
+		item := response.Items[i]
+		if !isAppToolItem(&item) {
+			continue
+		}
+		callID := strings.TrimSpace(firstNonEmpty(item.CallID, item.ID))
+		if callID == "" {
+			continue
+		}
+		if _, ok := seen[callID]; ok {
+			continue
+		}
+		seen[callID] = struct{}{}
+		text := firstNonEmpty(item.Arguments, item.Input, item.Text)
+		if strings.TrimSpace(text) == "" && len(item.Search) > 0 {
+			if encoded, err := json.Marshal(item.Search); err == nil {
+				text = string(encoded)
+			}
+		}
+		raw, _ := json.Marshal(&item)
+		out = append(out, session.Item{
+			ID:        firstNonEmpty(item.ID, "tool-call-"+safeIdentifier(turnID)+"-"+safeIdentifier(callID)),
+			Type:      firstNonEmpty(item.Type, "function_call"),
+			Name:      item.Name,
+			Namespace: item.Namespace,
+			CallID:    callID,
+			Text:      text,
+			Data:      cloneAnyMap(item.Data),
+			CreatedAt: createdAt,
+			Metadata: appTurnMetadata(turnID, map[string]any{
+				"kind":     firstNonEmpty(item.Type, "function_call"),
+				"toolName": item.Name,
+			}),
+			Raw: raw,
+		})
+	}
+	return out
 }
 
 // midTurnCompactionStep resolves the model captured for the turn's current
@@ -3132,7 +3224,9 @@ func (r *RuntimeRouter) runReviewRuntime(ctx context.Context, params *turn.TurnS
 			})
 			return
 		}
-		_ = r.appendRuntimeRollout(threadID, items, startedAt)
+		if rolloutErr := r.appendRuntimeRollout(threadID, items, startedAt); rolloutErr != nil {
+			slog.Warn("failed to persist review turn items to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(items), "error", rolloutErr)
+		}
 	}
 	r.unifiedExecPersistMu.Unlock()
 	if usage := tokenUsageFromAgentLoopResult(result); usage != nil {
@@ -4370,7 +4464,9 @@ func (r *RuntimeRouter) persistPendingUnifiedExecItemsAfterTurn(threadID string,
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	_ = r.appendRuntimeRollout(threadID, items, createdAt)
+	if rolloutErr := r.appendRuntimeRollout(threadID, items, createdAt); rolloutErr != nil {
+		slog.Warn("failed to persist pending unified exec items to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(items), "error", rolloutErr)
+	}
 }
 
 func (r *RuntimeRouter) persistPendingUnifiedExecItemsDuringTurn(threadID string, turnID string) {
@@ -4393,7 +4489,9 @@ func (r *RuntimeRouter) persistPendingUnifiedExecItemsDuringTurn(threadID string
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	_ = r.appendRuntimeRollout(threadID, items, createdAt)
+	if rolloutErr := r.appendRuntimeRollout(threadID, items, createdAt); rolloutErr != nil {
+		slog.Warn("failed to persist pending unified exec items during turn to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(items), "error", rolloutErr)
+	}
 }
 
 func (r *RuntimeRouter) clearPendingUnifiedExecItems(threadID string, turnID string) {
@@ -8805,30 +8903,6 @@ func (r *RuntimeRouter) recordAutoCompactFallbackPrompt(threadID string, turnID 
 	return true, nil
 }
 
-func (r *RuntimeRouter) autoCompactThreadAfterTurn(threadID string, turnID string, connectionID string, status *compact.TokenStatus) (*ContextCompactedNotification, error) {
-	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil || strings.TrimSpace(threadID) == "" {
-		return nil, nil
-	}
-	// Rust #65473: the turn-end summarization path honors the thread policy too.
-	if !r.allowsAutoCompactionForThread(threadID) {
-		return nil, nil
-	}
-	reason := compactReasonFromStatus(status)
-	var activeContextTokensBefore int64
-	if status != nil {
-		activeContextTokensBefore = int64(status.ActiveContextTokens)
-	}
-	return r.compactThread(context.Background(), &runtimeCompactRequest{
-		ThreadID:                  strings.TrimSpace(threadID),
-		TurnID:                    strings.TrimSpace(turnID),
-		ConnectionID:              connectionID,
-		Trigger:                   compact.TriggerAuto,
-		Reason:                    reason,
-		Phase:                     compact.PhaseMidTurn,
-		ActiveContextTokensBefore: activeContextTokensBefore,
-	})
-}
-
 // persistCompactionFailure records a failed automatic compaction on the thread
 // metadata so the failure is observable and the next turn still re-attempts
 // compaction. Errors are best-effort: the thread store may be unavailable.
@@ -8920,9 +8994,13 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		// installs the compacted estimate on the record.
 		activeContextTokensBefore = compactionAnalyticsActiveContextTokensFromRecord(record)
 	}
-	history := historyOverride
+	historyProvided := len(historyOverride) > 0 || len(params.History) > 0
+	history := compact.CloneItems(historyOverride)
 	if len(history) == 0 {
-		history = compactItemsFromSessionItems(record.Items)
+		history = compact.CloneItems(params.History)
+	}
+	if len(history) == 0 {
+		history = compact.CloneItems(compactItemsFromSessionItems(record.Items))
 	}
 	request := &compact.Request{
 		ThreadID:       strings.TrimSpace(params.ThreadID),
@@ -8974,9 +9052,9 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		// window's history after that wait so a concurrent history replacement
 		// invalidates a prepared compaction candidate instead of letting it
 		// install a stale prefix over the newer history.
-		if len(historyOverride) == 0 {
-			history = compactItemsFromSessionItems(record.Items)
-			request.History = history
+		if !historyProvided {
+			history = compact.CloneItems(compactItemsFromSessionItems(record.Items))
+			request.History = compact.CloneItems(history)
 		}
 	}
 	hookCtx := r.compactHookContext(record, request)
@@ -9151,6 +9229,11 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	if backgroundHistory != nil {
 		compactedItems = sessionItemsFromCompactItems(backgroundHistory, now)
 	}
+	// Rust `Session::replace_compacted_history` / `stamp_response_item_for_history`:
+	// legacy replacement items may predate turn_id pass-through. Fill only
+	// missing identities with the current compaction turn so paginated rollout
+	// encoding can persist the whole replacement without dropping older turn IDs.
+	stampCompactionItemsTurnIDIfMissing(compactedItems, request.TurnID)
 	// Rust #49598 (`Session::replace_compacted_history`): goal edits are
 	// published outside the running compaction task, so an edit accepted after
 	// the compaction input snapshot is neither summarized nor part of the
@@ -9161,6 +9244,7 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 			compactedItems = retainGoalInstructionsAcrossCompaction(compactedItems, latest.Items, userGoalInstructionIDs(history))
 		}
 	}
+	stampCompactionItemsTurnIDIfMissing(compactedItems, request.TurnID)
 	r.captureGuardianReviewHistory(request.ThreadID, record.Items)
 	// Rust `Session::checkpoint_sampling`: the replacement is annotated against
 	// the history it replaces, so its first item acknowledges the live sampling
@@ -9272,9 +9356,13 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	if err := r.runtimeSaveThreadRecord(record); err != nil {
 		return nil, nil, err
 	}
-	_ = r.appendRuntimeCompactedWithResponse(request.ThreadID, request.TurnID, compacted.Summary, record.Items, compacted.ResponseID, now)
+	if rolloutErr := r.appendRuntimeCompactedWithResponse(request.ThreadID, request.TurnID, compacted.Summary, record.Items, compacted.ResponseID, now); rolloutErr != nil {
+		slog.Warn("failed to persist compaction checkpoint to rollout", "thread_id", request.ThreadID, "turn_id", request.TurnID, "phase", request.Phase, "item_count", len(record.Items), "error", rolloutErr)
+	}
 	if replacementContext != nil {
-		_ = r.appendRuntimeCompactionBaseline(request.ThreadID, record.Metadata.WorldState, replacementContext.TurnContext, replacementContext.TurnContextPayload, now)
+		if rolloutErr := r.appendRuntimeCompactionBaseline(request.ThreadID, record.Metadata.WorldState, replacementContext.TurnContext, replacementContext.TurnContextPayload, now); rolloutErr != nil {
+			slog.Warn("failed to persist compaction baseline to rollout", "thread_id", request.ThreadID, "turn_id", request.TurnID, "phase", request.Phase, "error", rolloutErr)
+		}
 	}
 	r.notifyContextCompactionItemCompleted(request.ThreadID, request.TurnID, compactionItem)
 	r.emitCompactionAnalyticsEvent(ctx, params.ConnectionID, record, request, compacted, nil, startedAt, now, activeContextTokensBefore)
@@ -9293,6 +9381,9 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 			followup := *params
 			followup.skipBackground = true
 			followup.ActiveContextTokensBefore = int64(status.ActiveContextTokens)
+			// The retry must compact the freshly installed replacement window,
+			// not the stale pre-compaction mid-turn history snapshot.
+			followup.History = nil
 			return r.compactThreadWithHistory(ctx, &followup, nil)
 		}
 	}
@@ -9312,6 +9403,25 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		CompletedAt: compacted.CompletedAt.Format(time.RFC3339Nano),
 		TokenUsage:  compactUsageNotificationValue(compacted.Usage),
 	}, compactedItems, nil
+}
+
+// stampCompactionItemsTurnIDIfMissing mirrors Rust `set_turn_id_if_missing` for
+// compaction replacement history: each retained item keeps its existing turn ID;
+// only legacy items without one receive the compaction turn ID.
+func stampCompactionItemsTurnIDIfMissing(items []session.Item, turnID string) {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" || len(items) == 0 {
+		return
+	}
+	for i := range items {
+		if sessionItemTurnIDForCompaction(&items[i]) != "" {
+			continue
+		}
+		if items[i].Metadata == nil {
+			items[i].Metadata = map[string]any{}
+		}
+		items[i].Metadata["turnId"] = turnID
+	}
 }
 
 // resetContextWindow mirrors Rust's token-budget new_context roll-over: the
@@ -9387,7 +9497,9 @@ func (r *RuntimeRouter) resetContextWindow(threadID string, turnID string) error
 	if err := r.runtimeSaveThreadRecord(record); err != nil {
 		return err
 	}
-	_ = r.appendRuntimeCompacted(threadID, turnID, "A new context window will start without summarizing conversation history.", record.Items, now)
+	if rolloutErr := r.appendRuntimeCompacted(threadID, turnID, "A new context window will start without summarizing conversation history.", record.Items, now); rolloutErr != nil {
+		slog.Warn("failed to persist context window reset checkpoint to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(record.Items), "error", rolloutErr)
+	}
 	r.notifyContextCompactionItemCompleted(threadID, turnID, compactionItem)
 	return nil
 }
@@ -13245,6 +13357,7 @@ func (r *RuntimeRouter) loadEffectiveConfigForTurn(params *turn.TurnStartParams)
 	if loaded != nil {
 		cfg = loaded
 	}
+	r.services.Config.ApplyFeatureEnablementDefaults(cfg)
 	if cfg.Requirements == nil {
 		if requirements := r.services.Config.Requirements(); requirements != nil {
 			cfg.Requirements = requirements.Requirements

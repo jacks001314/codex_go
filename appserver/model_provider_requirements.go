@@ -322,6 +322,7 @@ func (r *RuntimeRouter) captureStartupModelProviderRoute() {
 	}
 	r.startupModelProviderRoute = threadModelProviderRoute{providerID: providerID, provider: *provider, chatgptBaseURL: cfg.ChatGPTBaseURL()}
 	r.startupModelProviderRouteSet = true
+	r.startupModelCatalogJSON = stringConfigValue(cfg, "model_catalog_json") != ""
 	r.rememberStartupModelsCatalogKey(cfg)
 }
 

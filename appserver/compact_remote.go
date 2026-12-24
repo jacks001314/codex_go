@@ -603,6 +603,7 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		if err != nil {
 			return nil, err
 		}
+		checkpoint.TurnID = firstNonEmpty(checkpoint.TurnID, request.TurnID)
 		newHistory := compact.BuildRemoteV2CompactedHistoryWithOptions(history, checkpoint, compact.RemoteV2HistoryOptions{
 			FeatureSettings:    r.featureSettings,
 			FileAudioDurations: r.fileAudioDurations,
@@ -628,11 +629,13 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 	if summary == "" {
 		return nil, errors.New("compaction completed without an assistant summary")
 	}
+	newHistory := compact.BuildCompactedHistory(nil, lastUserCompactItems(history, 1), summary)
+	stampCompactSummaryTurnID(newHistory, request.TurnID)
 	return &compact.Result{
 		Status:              compact.StatusCompleted,
 		Request:             *request,
 		Summary:             summary,
-		NewHistory:          compact.BuildCompactedHistory(nil, lastUserCompactItems(history, 1), summary),
+		NewHistory:          newHistory,
 		CompletedAt:         time.Now().UTC(),
 		Source:              compact.SourceRemote,
 		ResponseID:          response.ResponseID,
@@ -670,8 +673,27 @@ func (r *localModelCompactRunner) Compact(ctx context.Context, request *compact.
 		FileAudioDurations: clone.fileAudioDurations,
 		ActiveContextIDs:   clone.activeContextIDs,
 	})
+	stampCompactSummaryTurnID(result.NewHistory, request.TurnID)
 	result.Source = compact.SourceLocalModel
 	return result, nil
+}
+
+// stampCompactSummaryTurnID mirrors Rust compact.rs: only the appended summary
+// belongs to the compaction turn; retained items keep their own turn IDs.
+func stampCompactSummaryTurnID(items []compact.Item, turnID string) {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Kind != "compaction_summary" && !strings.HasPrefix(strings.TrimSpace(items[i].Text), compact.SummaryPrefix) {
+			continue
+		}
+		if strings.TrimSpace(items[i].TurnID) == "" {
+			items[i].TurnID = turnID
+		}
+		return
+	}
 }
 
 // singleRemoteV2CompactionCheckpoint mirrors Rust collect_compaction_output:

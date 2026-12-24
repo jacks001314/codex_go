@@ -665,6 +665,10 @@ type RuntimeRouter struct {
 	startupModelProviderRoute          threadModelProviderRoute
 	startupModelProviderRouteSet       bool
 	startupModelProviderRouteAttempted bool
+	// startupModelCatalogJSON is true when the startup configuration supplied
+	// model_catalog_json (Rust #70171: CatalogRequestProcessor holds the
+	// startup Config and reloads the local catalog on connection initialize).
+	startupModelCatalogJSON bool
 	// allowedSymlinkedCodexHome is the startup-only macOS Seatbelt opt-out
 	// resolved from the execution host's top-level user config (Rust #42716).
 	allowedSymlinkedCodexHome string
@@ -1464,6 +1468,7 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 			}
 			return features.Enabled(config.NewConfigFromRead(read).FeatureSettings(), "retain_client_developer_messages")
 		}
+		router.services.ThreadRouter.persistFullMCPArguments = router.persistFullMCPArgumentsForThread
 	}
 	router.configureFSChangedCallback()
 	if router.services.Skills != nil {
@@ -9831,6 +9836,12 @@ func (r *RuntimeRouter) handleInitialize(request *Request) (*InitializeResponse,
 		// Rust #65730: a duplicate handshake is refused, so the filter set the
 		// first initialize published keeps applying to this connection.
 		return nil, jsonRPCInvalidRequest("Already initialized")
+	}
+	// Rust #70171: a long-running daemon can outlive edits to the model_catalog_json
+	// file it loaded at startup, so a connection initialize invalidates the cached
+	// catalog when a local catalog is configured and the next model/list reloads it.
+	if r.startupModelCatalogJSON {
+		r.invalidateModelCatalog()
 	}
 	// Rust #65730: publish the notification opt-outs and the experimental API
 	// setting before anything can emit a targeted registration notification, so
@@ -19116,6 +19127,14 @@ func mcpConfigContainsThreadRuntime(cfg *config.Config) bool {
 		}
 	}
 	return cfg.Requirements != nil && (cfg.Requirements.MCPServers != nil || cfg.Requirements.Plugins != nil)
+}
+
+// persistFullMCPArgumentsForThread mirrors Rust #70158: paginated history
+// truncates oversized MCP tool arguments unless the thread disables the
+// truncate_mcp_arguments feature.
+func (r *RuntimeRouter) persistFullMCPArgumentsForThread(threadID session.ThreadID) bool {
+	cfg := r.effectiveMCPConfigForThread(string(threadID))
+	return cfg != nil && !features.Enabled(cfg.FeatureSettings(), "truncate_mcp_arguments")
 }
 
 func (r *RuntimeRouter) effectiveMCPConfigForThread(threadID string) *config.Config {

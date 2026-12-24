@@ -1,0 +1,13 @@
+*** Begin Patch
+*** Update File: appserver/runtime_router.go
+@@
+ 		router.services.ThreadRouter.retainClientDeveloperMessages = func() bool {
+ 			read, err := router.services.Config.Read(&config.ConfigReadParams{})
+ 			if err != nil || read == nil || read.Config == nil {
+ 				return false
+ 			}
+ 			return features.Enabled(config.NewConfigFromRead(read).FeatureSettings(), "retain_client_developer_messages")
+ 		}
++		router.services.ThreadRouter.persistFullMCPArguments = router.persistFullMCPArgumentsForThread
+ 	}
+*** End Patch

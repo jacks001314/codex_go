@@ -30,6 +30,17 @@ const (
 // preview (#50458/#50470). Numeric literals are preserved verbatim via
 // json.Number so re-encoding does not perturb unrelated fields.
 func applyPersistedItemTruncation(raw json.RawMessage) json.RawMessage {
+	return applyPersistedItemTruncationWithPolicy(raw, nil)
+}
+
+// applyPersistedItemTruncationWithPolicy is applyPersistedItemTruncation with
+// the Rust #70158 `features.truncate_mcp_arguments=false` opt-out: oversized MCP
+// tool arguments persist verbatim instead of being replaced with JSON null.
+// Result and error bounds are unaffected, exactly like Rust's
+// `truncate_mcp_tool_call`. resolvePersistFullMCPArguments is consulted lazily,
+// and only for MCP tool call items, so callers pay for the lookup only when the
+// policy can apply.
+func applyPersistedItemTruncationWithPolicy(raw json.RawMessage, resolvePersistFullMCPArguments func() bool) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
@@ -51,7 +62,8 @@ func applyPersistedItemTruncation(raw json.RawMessage) json.RawMessage {
 			changed = true
 		}
 	case "McpToolCall":
-		if truncatePersistedMCPArguments(item) {
+		persistFullMCPArguments := resolvePersistFullMCPArguments != nil && resolvePersistFullMCPArguments()
+		if !persistFullMCPArguments && truncatePersistedMCPArguments(item) {
 			changed = true
 		}
 		if result, ok := item["result"]; ok && result != nil {

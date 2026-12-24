@@ -371,6 +371,13 @@ type Recorder struct {
 	realtimeSyncPending bool
 	directoriesToSync   []string
 	directoriesResolved bool
+	// persistFullMCPArguments is the Rust #70158 `features.truncate_mcp_arguments`
+	// opt-out: when set, oversized MCP tool arguments are persisted verbatim
+	// instead of being replaced with JSON null. persistFullMCPArgumentsLookup
+	// resolves the same setting from the thread's configuration on demand, so
+	// callers without an already-resolved config can install a lookup.
+	persistFullMCPArguments       bool
+	persistFullMCPArgumentsLookup func() bool
 }
 
 type CreateParams struct {
@@ -409,6 +416,9 @@ type CreateParams struct {
 	// when its own timestamp differs (Rust pins the filename through
 	// `RolloutRecorderParams::Create::rollout_id_override`).
 	Path string
+	// PersistFullMCPArguments keeps oversized MCP tool arguments in paginated
+	// history instead of replacing them with JSON null (Rust #70158).
+	PersistFullMCPArguments bool
 }
 
 func NewRecorder(params *CreateParams) (*Recorder, error) {
@@ -443,12 +453,13 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 		return nil, err
 	}
 	recorder := &Recorder{
-		path:                path,
-		file:                file,
-		paginated:           strings.EqualFold(strings.TrimSpace(params.HistoryMode), "paginated"),
-		threadID:            params.ThreadID,
-		directoriesToSync:   directoriesToSync,
-		directoriesResolved: true,
+		path:                    path,
+		file:                    file,
+		paginated:               strings.EqualFold(strings.TrimSpace(params.HistoryMode), "paginated"),
+		threadID:                params.ThreadID,
+		directoriesToSync:       directoriesToSync,
+		directoriesResolved:     true,
+		persistFullMCPArguments: params.PersistFullMCPArguments,
 	}
 	if recorder.paginated && params.HistoryBase != nil {
 		recorder.nextOrdinal = params.HistoryBase.EndOrdinalExclusive
@@ -681,6 +692,52 @@ func (r *Recorder) SetAfterFlush(callback func(string)) {
 	r.mu.Unlock()
 }
 
+// SetPersistFullMCPArguments applies the thread owner's
+// `features.truncate_mcp_arguments` setting to this recorder (Rust #70158).
+// Callers set it when opening a recorder for a thread whose configuration is
+// already resolved.
+func (r *Recorder) SetPersistFullMCPArguments(persist bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.persistFullMCPArguments = persist
+	r.persistFullMCPArgumentsLookup = nil
+	r.mu.Unlock()
+}
+
+// SetPersistFullMCPArgumentsLookup installs a lazy resolver for
+// `features.truncate_mcp_arguments` (Rust #70158). It is consulted only when a
+// paginated MCP tool call item is persisted.
+func (r *Recorder) SetPersistFullMCPArgumentsLookup(lookup func() bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.persistFullMCPArgumentsLookup = lookup
+	r.mu.Unlock()
+}
+
+// resolvePersistFullMCPArguments returns the recorder's
+// `features.truncate_mcp_arguments` opt-out resolver, nil when the setting is
+// not configured for this recorder.
+func (r *Recorder) resolvePersistFullMCPArguments() func() bool {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	lookup := r.persistFullMCPArgumentsLookup
+	persist := r.persistFullMCPArguments
+	r.mu.Unlock()
+	if lookup != nil {
+		return lookup
+	}
+	if persist {
+		return func() bool { return true }
+	}
+	return nil
+}
+
 func (r *Recorder) AppendItem(item Item) error {
 	if r.IsPaginated() {
 		return r.appendPaginatedItem(item, time.Now().UTC())
@@ -727,7 +784,7 @@ func (r *Recorder) AppendItemCompleted(item json.RawMessage, turnID string, star
 	// Mirror Rust's persisted ItemCompleted representation (rollout/src/policy.rs)
 	// so oversized fields are capped before they reach the durable rollout.
 	originalItem := item
-	item = applyPersistedItemTruncation(item)
+	item = applyPersistedItemTruncationWithPolicy(item, r.resolvePersistFullMCPArguments())
 	// Rust #50454: measure the persisted size reduction of this item across the
 	// persistence projection.
 	recordRolloutPersistenceItemSizes(r.threadID, originalItem, item)

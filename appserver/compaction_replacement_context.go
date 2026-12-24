@@ -125,7 +125,7 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 	if err != nil {
 		return nil, err
 	}
-	items, err := compactItemsFromInputItems(initialContextItems, startedAt)
+	items, err := compactItemsFromInputItems(initialContextItems, request.TurnID, startedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +162,7 @@ func cwdForReplacementRecord(latest *session.Record, fallback *session.Record) s
 	return ""
 }
 
-func compactItemsFromInputItems(items []any, now time.Time) ([]compact.Item, error) {
+func compactItemsFromInputItems(items []any, turnID string, now time.Time) ([]compact.Item, error) {
 	out := make([]compact.Item, 0, len(items))
 	for index, input := range items {
 		raw, err := json.Marshal(input)
@@ -176,12 +176,17 @@ func compactItemsFromInputItems(items []any, now time.Time) ([]compact.Item, err
 		itemType := firstNonEmpty(stringFromMap(payload, "type"), "raw_response_item")
 		itemID := firstNonEmpty(stringFromMap(payload, "id"), fmt.Sprintf("compaction-context-%d", index+1))
 		text := firstNonEmpty(stringFromMap(payload, "text"), contentText(payload["content"]))
+		itemTurnID := strings.TrimSpace(turnID)
+		if passthrough, ok := payload["internal_chat_message_metadata_passthrough"].(map[string]any); ok {
+			itemTurnID = firstNonEmpty(firstNonEmpty(stringFromMap(passthrough, "turn_id"), stringFromMap(passthrough, "turnId")), itemTurnID)
+		}
 		out = append(out, compact.Item{
 			ID:      itemID,
 			Type:    itemType,
 			Role:    stringFromMap(payload, "role"),
 			Text:    text,
 			Kind:    stringFromMap(payload, "kind"),
+			TurnID:  itemTurnID,
 			Created: now,
 			Data:    payload,
 			Raw:     append(json.RawMessage(nil), raw...),

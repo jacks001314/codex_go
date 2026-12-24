@@ -7830,6 +7830,9 @@ func (r *execAgentCompactRunner) Compact(ctx context.Context, request *compact.R
 		if count != 1 || checkpoint == nil {
 			return nil, fmt.Errorf("remote compaction v2 expected exactly one compaction output item, got %d from %d output items", count, len(response.Items))
 		}
+		if strings.TrimSpace(checkpoint.TurnID) == "" {
+			checkpoint.TurnID = strings.TrimSpace(request.TurnID)
+		}
 		newHistory := compact.BuildRemoteV2CompactedHistoryWithOptions(history, *checkpoint, compact.RemoteV2HistoryOptions{
 			FeatureSettings: r.featureSettings,
 		})
@@ -7873,6 +7876,7 @@ func (r *execAgentCompactRunner) Compact(ctx context.Context, request *compact.R
 			FeatureSettings: r.featureSettings,
 		})
 	}
+	stampExecCompactSummaryTurnID(newHistory, request.TurnID)
 	return &compact.Result{
 		Status:      compact.StatusCompleted,
 		Summary:     summary,
@@ -7884,6 +7888,24 @@ func (r *execAgentCompactRunner) Compact(ctx context.Context, request *compact.R
 		ProviderID:  response.ProviderID,
 		Usage:       usage,
 	}, nil
+}
+
+// stampExecCompactSummaryTurnID mirrors Rust compact.rs: only the appended
+// summary belongs to the compaction turn; retained items keep their turn IDs.
+func stampExecCompactSummaryTurnID(items []compact.Item, turnID string) {
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
+	for i := len(items) - 1; i >= 0; i-- {
+		if items[i].Kind != "compaction_summary" && !strings.HasPrefix(strings.TrimSpace(items[i].Text), compact.SummaryPrefix) {
+			continue
+		}
+		if strings.TrimSpace(items[i].TurnID) == "" {
+			items[i].TurnID = turnID
+		}
+		return
+	}
 }
 
 func execCompactItemsForRequest(request *compact.Request) []compact.Item {
