@@ -1,0 +1,623 @@
+commit 49f90c0444d93352a54c69bc9c0537495ca58a3c
+Author: JIF <jif@openai.com>
+Date:   Wed Dec 23 14:40:38 2026 +0000
+
+    Bound path resolution and metadata lookups during skill discovery (#70337)
+    
+    ## Why
+    
+    A stalled filesystem lookup can block skill discovery. Falling back to an unresolved symlink can bypass a path-based opt-out, and treating a metadata timeout as a missing file can expose a skill without its policy or plugin namespace.
+    
+    ## What changed
+    
+    Apply the existing 60-second timeout to each canonicalization and metadata lookup. Report a load error and skip the affected root or skill when a lookup times out so healthy siblings can still load.
+    
+    Honor path-based opt-outs for bundled skills even when the system root times out. Reuse the canonical path from a fresh or cached command root scan when deduplicating migrated commands against native plugin skills.
+    
+    ## Testing
+    
+    Add paused-clock tests for stalled path resolution, skill metadata probes, and plugin manifest lookups. Verify that a cached command root avoids a second lookup even when canonicalization would stall.
+    
+    GitOrigin-RevId: eb711c01cc9875e6915426d61d1b0a9313a9b5f3
+
+diff --git a/codex-rs/ext/skills/src/loader/discovery.rs b/codex-rs/ext/skills/src/loader/discovery.rs
+index 3cc1fc4939..3bf4d92b1f 100644
+--- a/codex-rs/ext/skills/src/loader/discovery.rs
++++ b/codex-rs/ext/skills/src/loader/discovery.rs
+@@ -4,6 +4,8 @@ use std::time::Duration;
+ 
+ use codex_exec_server::EnvironmentAccess;
+ use codex_exec_server::EnvironmentAccessExt;
++use codex_exec_server::FileMetadata;
++use codex_exec_server::GetMetadataOptions;
+ use codex_exec_server::ReadFileOptions;
+ use codex_exec_server::WalkEntryKind;
+ use codex_exec_server::WalkOptions;
+@@ -46,8 +48,8 @@ pub(super) enum SkillMetadataDiscovery {
+     Probe(PathUri),
+ }
+ 
+-// Give each walk and read its own deadline. A timeout follows the usual I/O error path.
+-async fn with_discovery_timeout<T>(
++// Each filesystem operation gets its own deadline during discovery.
++pub(super) async fn with_discovery_timeout<T>(
+     operation: impl Future<Output = io::Result<T>>,
+ ) -> io::Result<T> {
+     tokio::time::timeout(Duration::from_secs(/*secs*/ 60), operation).await?
+@@ -60,6 +62,13 @@ pub(super) async fn read_discovery_file(
+     with_discovery_timeout(file_system.read_file_text(path, ReadFileOptions::default())).await
+ }
+ 
++pub(super) async fn get_discovery_metadata(
++    file_system: &dyn EnvironmentAccess,
++    path: &PathUri,
++) -> io::Result<FileMetadata> {
++    with_discovery_timeout(file_system.get_metadata(path, GetMetadataOptions::default())).await
++}
++
+ pub(super) async fn discover_skills(
+     file_system: &dyn EnvironmentAccess,
+     root: &PathUri,
+diff --git a/codex-rs/ext/skills/src/loader/host.rs b/codex-rs/ext/skills/src/loader/host.rs
+index 58d163a34d..fb9b9e900b 100644
+--- a/codex-rs/ext/skills/src/loader/host.rs
++++ b/codex-rs/ext/skills/src/loader/host.rs
+@@ -1,9 +1,9 @@
+ use std::collections::HashMap;
++use std::io;
+ use std::sync::Arc;
+ 
+ use codex_exec_server::EnvironmentAccess;
+ use codex_exec_server::EnvironmentAccessKey;
+-use codex_exec_server::GetMetadataOptions;
+ use codex_protocol::protocol::SkillScope;
+ use codex_skills::ParsedSkillFrontmatter;
+ use codex_skills::SkillError;
+@@ -26,7 +26,9 @@ use super::discovery::SkillDiscovery;
+ use super::discovery::SkillDiscoveryLayout;
+ use super::discovery::SkillMetadataDiscovery;
+ use super::discovery::discover_skills;
++use super::discovery::get_discovery_metadata;
+ use super::discovery::read_discovery_file;
++use super::discovery::with_discovery_timeout;
+ use super::metadata::LoadedSkillMetadata;
+ use super::metadata::load_host_skill_metadata;
+ use super::metadata::sanitize_single_line;
+@@ -108,10 +110,11 @@ impl<'a> HostSkillRoot<'a> {
+     }
+ }
+ 
+-/// Skills and errors loaded from one canonical host root.
++/// Skills and errors loaded from one host root.
+ #[derive(Clone)]
+ pub(crate) struct HostSkillRootSnapshot {
+     pub(crate) root: AbsolutePathBuf,
++    pub(super) root_timed_out: bool,
+     pub(crate) skills: Vec<SkillMetadata>,
+     pub(crate) skill_discovery_path_by_path: Arc<HashMap<PathUri, PathUri>>,
+     pub(crate) errors: Vec<SkillError>,
+@@ -127,11 +130,14 @@ struct ResolvedDiscoveredSkill {
+ 
+ pub(crate) async fn load_host_skill_root(root: HostSkillRoot<'_>) -> HostSkillRootSnapshot {
+     let is_agent_plugin = root.discovery_mode() == SkillDiscoveryMode::DirectChildren;
+-    let canonical_root = canonicalize_for_skill_identity(root.file_system, &root.path).await;
+-    let (skills, skill_discovery_path_by_path, errors) =
+-        load_skills_under_root(&root, &canonical_root).await;
++    let canonical_root = canonicalize_skill_root(root.file_system, &root.path).await;
++    let (skills, skill_discovery_path_by_path, errors) = match &canonical_root {
++        Ok(path) => load_skills_under_root(&root, path).await,
++        Err(error) => (Vec::new(), Arc::default(), vec![error.clone()]),
++    };
+     HostSkillRootSnapshot {
+-        root: canonical_root,
++        root_timed_out: canonical_root.is_err(),
++        root: canonical_root.unwrap_or(root.path),
+         skills,
+         skill_discovery_path_by_path,
+         errors,
+@@ -151,7 +157,10 @@ async fn load_skills_under_root(
+     let file_system = skill_root.file_system;
+     let plugin_identity = skill_root.plugin_identity();
+     let plugin_root = match skill_root.plugin_root() {
+-        Some(plugin_root) => Some(canonicalize_for_skill_identity(file_system, plugin_root).await),
++        Some(plugin_root) => match canonicalize_skill_root(file_system, plugin_root).await {
++            Ok(path) => Some(path),
++            Err(error) => return (Vec::new(), Arc::default(), vec![error]),
++        },
+         None => None,
+     };
+     let discovery_mode = skill_root.discovery_mode();
+@@ -180,21 +189,22 @@ async fn load_skills_under_root(
+             }],
+         );
+     }
+-    if skills.is_empty() {
+-        return (Vec::new(), Arc::default(), Vec::new());
+-    }
+-
+-    let root_uri = PathUri::from_abs_path(root);
+     let resolved_plugin_root = plugin_root.as_ref();
+-    let resolved_skills = futures::stream::iter(skills)
++    let mut resolutions = futures::stream::iter(skills)
+         .map(|skill| async move {
+-            let path_uri = match file_system.canonicalize(&skill.path).await {
++            let path_uri = match with_discovery_timeout(file_system.canonicalize(&skill.path)).await
++            {
+                 Ok(path) => path,
++                // Falling back to a symlink path on timeout can bypass a path-based opt-out.
++                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
++                    error!("failed to resolve skill path {}: {error}", skill.path);
++                    return Some(Err(SkillError {
++                        path: skill.path.to_abs_path().unwrap_or_else(|_| root.clone()),
++                        message: "timed out resolving skill path".to_string(),
++                    }));
++                }
+                 Err(error) if discovery_mode == SkillDiscoveryMode::DirectChildren => {
+-                    error!(
+-                        "failed to resolve Agent Plugin skill path {}: {error}",
+-                        skill.path
+-                    );
++                    error!("failed to resolve skill path {}: {error}", skill.path);
+                     return None;
+                 }
+                 Err(_) => skill.path.clone(),
+@@ -219,10 +229,7 @@ async fn load_skills_under_root(
+                     );
+                     return None;
+                 }
+-                match file_system
+-                    .get_metadata(&path_uri, GetMetadataOptions::default())
+-                    .await
+-                {
++                match get_discovery_metadata(file_system, &path_uri).await {
+                     Ok(metadata) if metadata.is_file => {}
+                     Ok(_) => {
+                         error!(
+@@ -236,20 +243,37 @@ async fn load_skills_under_root(
+                             "failed to inspect Agent Plugin skill path {}: {error}",
+                             path.display()
+                         );
++                        if error.kind() == io::ErrorKind::TimedOut {
++                            return Some(Err(SkillError {
++                                path,
++                                message: "timed out inspecting Agent Plugin skill".to_string(),
++                            }));
++                        }
+                         return None;
+                     }
+                 }
+             }
+-            Some(ResolvedDiscoveredSkill {
++            Some(Ok(ResolvedDiscoveredSkill {
+                 skill,
+                 path,
+                 path_uri,
+-            })
++            }))
+         })
+         .buffered(MAX_CONCURRENT_SKILL_LOADS)
+-        .filter_map(futures::future::ready)
+-        .collect::<Vec<_>>()
+-        .await;
++        .filter_map(futures::future::ready);
++    let mut resolved_skills = Vec::new();
++    let mut errors = Vec::new();
++    while let Some(result) = resolutions.next().await {
++        match result {
++            Ok(skill) => resolved_skills.push(skill),
++            Err(error) => errors.push(error),
++        }
++    }
++    if resolved_skills.is_empty() {
++        return (Vec::new(), Arc::default(), errors);
++    }
++
++    let root_uri = PathUri::from_abs_path(root);
+     namespace_roots.extend(resolved_skills.iter().filter_map(|skill| {
+         (skill.path_uri != skill.skill.path)
+             .then(|| skill.path_uri.parent())
+@@ -302,7 +326,6 @@ async fn load_skills_under_root(
+ 
+     let mut loaded_skills = Vec::new();
+     let mut skill_discovery_path_by_path = HashMap::new();
+-    let mut errors = Vec::new();
+     for (path, path_uri, discovery_path, result) in skill_results {
+         let result = result.and_then(|mut skill| {
+             skill.name = namespace_resolver
+@@ -395,16 +418,34 @@ fn default_skill_name(path: &AbsolutePathBuf) -> String {
+         .unwrap_or_else(|| "skill".to_string())
+ }
+ 
+-pub(crate) async fn canonicalize_for_skill_identity(
++async fn canonicalize_skill_root(
+     file_system: &dyn EnvironmentAccess,
+     path: &AbsolutePathBuf,
+-) -> AbsolutePathBuf {
++) -> Result<AbsolutePathBuf, SkillError> {
+     let path_uri = PathUri::from_abs_path(path);
+-    file_system
+-        .canonicalize(&path_uri)
++    match with_discovery_timeout(file_system.canonicalize(&path_uri))
+         .await
+         .and_then(|path| path.to_abs_path())
+-        .unwrap_or_else(|_| path.clone())
++    {
++        Ok(canonical) => Ok(canonical),
++        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
++            error!("timed out resolving skill path {path_uri}");
++            Err(SkillError {
++                path: path.clone(),
++                message: "timed out resolving skill root".to_string(),
++            })
++        }
++        Err(_) => Ok(path.clone()),
++    }
++}
++
++pub(crate) async fn canonicalize_for_skill_identity(
++    file_system: &dyn EnvironmentAccess,
++    path: &AbsolutePathBuf,
++) -> AbsolutePathBuf {
++    canonicalize_skill_root(file_system, path)
++        .await
++        .unwrap_or_else(|error| error.path)
+ }
+ 
+ #[cfg(test)]
+diff --git a/codex-rs/ext/skills/src/loader/host_merge.rs b/codex-rs/ext/skills/src/loader/host_merge.rs
+index eb5a96df2e..54f1656cc3 100644
+--- a/codex-rs/ext/skills/src/loader/host_merge.rs
++++ b/codex-rs/ext/skills/src/loader/host_merge.rs
+@@ -1,7 +1,9 @@
+ use std::collections::HashMap;
+ use std::collections::HashSet;
++use std::path::Path;
+ use std::sync::Arc;
+ 
++use codex_config::SkillConfigRuleSelector;
+ use codex_exec_server::EnvironmentAccessKey;
+ use codex_protocol::protocol::Product;
+ use codex_protocol::protocol::SkillScope;
+@@ -27,6 +29,23 @@ use crate::SkillLoadOutcome;
+ use crate::host_service::RequestSkillRootSnapshots;
+ use crate::host_service::config_skill_root_cache_key;
+ 
++struct MigratedCommandRoot {
++    path: AbsolutePathBuf,
++    scanned: bool,
++    resolved: OnceCell<PathUri>,
++}
++
++struct CommandPrefix<'a> {
++    shared: &'a OnceCell<PathUri>,
++    fallback: PathUri,
++}
++
++impl CommandPrefix<'_> {
++    fn get(&self) -> &PathUri {
++        self.shared.get().unwrap_or(&self.fallback)
++    }
++}
++
+ pub(crate) async fn load_and_merge_host_skill_roots(
+     roots: Vec<HostSkillRoot<'_>>,
+     root_scan_slots: &Semaphore,
+@@ -55,20 +74,29 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+     let system_index = roots
+         .iter()
+         .position(|root| root.scope == SkillScope::System);
+-    let migrated_command_roots_by_plugin = roots
+-        .iter()
+-        .filter_map(HostSkillRoot::plugin_root)
+-        .map(|plugin_root| (plugin_root.clone(), Arc::new(OnceCell::new())))
+-        .collect::<HashMap<_, _>>();
+-    let migrated_command_roots = &migrated_command_roots_by_plugin;
++    let mut migrated_command_roots = HashMap::new();
++    for root in &roots {
++        if let Some(plugin_root) = root.plugin_root() {
++            let commands = migrated_command_roots
++                .entry(plugin_root.clone())
++                .or_insert_with(|| MigratedCommandRoot {
++                    path: migrated_command_skills_root(plugin_root),
++                    scanned: false,
++                    resolved: OnceCell::new(),
++                });
++            commands.scanned |= root.path == commands.path;
++        }
++    }
+     let mut loads = Vec::with_capacity(roots.len());
+     for (root_index, root) in roots.into_iter().enumerate() {
++        let commands = root
++            .plugin_root()
++            .and_then(|path| migrated_command_roots.get(path));
+         loads.push(async move {
+-            let plugin_root = root.plugin_root().cloned();
+-            let migrated_command_root = plugin_root
+-                .as_ref()
+-                .and_then(|plugin_root| migrated_command_roots.get(plugin_root))
+-                .cloned();
++            let is_command_root = commands.is_some_and(|commands| root.path == commands.path);
++            let nested_command_root = commands.is_some_and(|commands| {
++                !is_command_root && root.path.as_path().starts_with(&commands.path)
++            });
+             let plugin_skill_root = root.plugin_skill_root();
+             let file_system = root.file_system;
+             let request_snapshot = if plugin_skill_root.is_none() {
+@@ -95,6 +123,7 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+                 match cached_snapshot {
+                     Some(snapshot) => HostSkillRootSnapshot {
+                         root: snapshot.root,
++                        root_timed_out: false,
+                         skills: snapshot.skills,
+                         skill_discovery_path_by_path: snapshot.skill_discovery_path_by_path,
+                         errors: snapshot.errors,
+@@ -129,22 +158,40 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+             } else {
+                 load.await
+             };
+-            let migrated_command_root = match (plugin_root.as_ref(), migrated_command_root) {
+-                (Some(plugin_root), Some(migrated_command_root)) => Some(
+-                    migrated_command_root
++            // Use the scan's path for every root of this plugin, including cached scans.
++            // Only an alias or nested root without a direct scan needs a separate lookup.
++            if let Some(commands) = commands {
++                // A failed root scan can carry the unresolved alias, including on cache hits.
++                if is_command_root
++                    && !snapshot
++                        .errors
++                        .iter()
++                        .any(|error| error.path == commands.path)
++                {
++                    let _ = commands
++                        .resolved
++                        .set(PathUri::from_abs_path(&snapshot.root));
++                } else if !commands.scanned && !snapshot.skills.is_empty() {
++                    commands
++                        .resolved
+                         .get_or_init(|| async {
+-                            canonicalize_for_skill_identity(
+-                                file_system,
+-                                &migrated_command_skills_root(plugin_root),
+-                            )
+-                            .await
++                            let root =
++                                canonicalize_for_skill_identity(file_system, &commands.path).await;
++                            PathUri::from_abs_path(&root)
+                         })
+-                        .await
+-                        .clone(),
+-                ),
+-                _ => None,
+-            };
+-            (root_index, migrated_command_root, snapshot)
++                        .await;
++                }
++            }
++            // A separately scanned descendant still knows its canonical prefix if the parent failed.
++            let prefix = commands.map(|commands| CommandPrefix {
++                shared: &commands.resolved,
++                fallback: PathUri::from_abs_path(if nested_command_root {
++                    &snapshot.root
++                } else {
++                    &commands.path
++                }),
++            });
++            (root_index, prefix, snapshot)
+         });
+     }
+     let mut indexed_snapshots = futures::stream::iter(loads)
+@@ -152,9 +199,6 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+         .collect::<Vec<_>>()
+         .await;
+     indexed_snapshots.sort_unstable_by_key(|(root_index, _, _)| *root_index);
+-    let system_root = system_index
+-        .and_then(|index| indexed_snapshots.get(index))
+-        .map(|(_, _, snapshot)| snapshot.root.clone());
+ 
+     let mut product_filtered_roots = HashSet::new();
+     for (_, _, snapshot) in &mut indexed_snapshots {
+@@ -162,7 +206,8 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+         snapshot
+             .skills
+             .retain(|skill| skill.matches_product_restriction_for_product(restriction_product));
+-        if snapshot.skills.len() != count {
++        // A load error can hide a product-restricted sibling from the filter above.
++        if snapshot.skills.len() != count || !snapshot.errors.is_empty() {
+             product_filtered_roots.insert(snapshot.root.clone());
+         }
+     }
+@@ -170,13 +215,10 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+     let mut native_plugin_skill_names = HashMap::<String, HashSet<String>>::new();
+     for skill in indexed_snapshots
+         .iter()
+-        .flat_map(|(_, migrated_command_root, snapshot)| {
+-            snapshot.skills.iter().filter(|skill| {
+-                !migrated_command_root.as_ref().is_some_and(|migrated_root| {
+-                    skill
+-                        .path_to_skills_md
+-                        .starts_with(&PathUri::from_abs_path(migrated_root))
+-                })
++        .flat_map(|(_, commands, snapshot)| {
++            let migrated = commands.as_ref().map(CommandPrefix::get);
++            snapshot.skills.iter().filter(move |skill| {
++                !migrated.is_some_and(|root| skill.path_to_skills_md.starts_with(root))
+             })
+         })
+     {
+@@ -187,14 +229,12 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+                 .insert(skill.name.clone());
+         }
+     }
+-    for (_, migrated_command_root, snapshot) in &mut indexed_snapshots {
+-        let Some(migrated_command_root) = migrated_command_root else {
++    for (_, commands, snapshot) in &mut indexed_snapshots {
++        let Some(migrated) = commands.as_ref().map(CommandPrefix::get) else {
+             continue;
+         };
+         snapshot.skills.retain(|skill| {
+-            !skill
+-                .path_to_skills_md
+-                .starts_with(&PathUri::from_abs_path(migrated_command_root))
++            !skill.path_to_skills_md.starts_with(migrated)
+                 || skill.plugin_id.as_ref().is_none_or(|plugin_id| {
+                     native_plugin_skill_names
+                         .get(plugin_id)
+@@ -208,7 +248,7 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+             .into_iter()
+             .map(|(_, _, snapshot)| snapshot)
+             .collect(),
+-        system_root.as_ref(),
++        system_index,
+         rules,
+     );
+     outcome.product_filtered_roots = product_filtered_roots;
+@@ -220,6 +260,7 @@ pub(crate) async fn load_and_merge_host_skill_roots_with_request_snapshots(
+ fn dedup_bundled_skills(
+     skills: &mut Vec<SkillMetadata>,
+     system_root: Option<&AbsolutePathBuf>,
++    system_root_timed_out: bool,
+     rules: &codex_config::SkillConfigRules,
+ ) {
+     const REPLACEMENTS: &[(&str, &str)] =
+@@ -228,14 +269,20 @@ fn dedup_bundled_skills(
+         let bundled = |s: &SkillMetadata| s.scope == SkillScope::System && s.name == name;
+         let fallback = skills.iter().find(|s| bundled(s));
+         // A timed-out bundled skill still owns its name and path opt-outs.
++        let relative_path = Path::new(name).join(SKILLS_FILENAME);
+         let bundled_path = match fallback {
+             Some(skill) => Some(skill.path_to_skills_md.clone()),
+-            None => system_root
+-                .map(|root| PathUri::from_abs_path(&root.join(name).join(SKILLS_FILENAME))),
++            None => system_root.map(|root| PathUri::from_abs_path(&root.join(&relative_path))),
+         };
+-        let disabled = bundled_path
+-            .as_ref()
+-            .is_some_and(|path| rules.resolve_disabled_paths([(name, path)]).contains(path));
++        let is_disabled =
++            |path: &PathUri| rules.resolve_disabled_paths([(name, path)]).contains(path);
++        // If the system root timed out, check possible canonical paths with the same rule order.
++        let disabled = bundled_path.as_ref().is_some_and(is_disabled)
++            || (system_root_timed_out
++                && rules.entries.iter().any(|rule| {
++                    matches!(&rule.selector, SkillConfigRuleSelector::Path(path)
++                        if path.to_path_buf().ends_with(&relative_path) && is_disabled(path))
++                }));
+         let implicit = fallback.is_some_and(SkillMetadata::allows_implicit_invocation);
+         let plugin = format!("{name}@openai-curated-remote");
+         let hosted = format!("{name}:{name}");
+@@ -262,7 +309,7 @@ fn dedup_bundled_skills(
+ 
+ fn merge_host_skill_root_snapshots(
+     snapshots: Vec<HostSkillRootSnapshot>,
+-    system_root: Option<&AbsolutePathBuf>,
++    system_index: Option<usize>,
+     rules: &codex_config::SkillConfigRules,
+ ) -> SkillLoadOutcome {
+     let mut skills = Vec::new();
+@@ -273,6 +320,9 @@ fn merge_host_skill_root_snapshots(
+     let mut agent_plugin_skill_paths = HashSet::new();
+     let mut file_systems_by_skill_path = HashMap::<PathUri, EnvironmentAccessKey>::new();
+ 
++    let system_root = system_index.and_then(|index| snapshots.get(index));
++    let system_root_timed_out = system_root.is_some_and(|snapshot| snapshot.root_timed_out);
++    let system_root = system_root.map(|snapshot| snapshot.root.clone());
+     for snapshot in snapshots {
+         if !snapshot.skills.is_empty() && !skill_roots.contains(&snapshot.root) {
+             skill_roots.push(snapshot.root.clone());
+@@ -296,7 +346,12 @@ fn merge_host_skill_root_snapshots(
+ 
+     let mut seen_paths = HashSet::new();
+     skills.retain(|skill| seen_paths.insert(skill.path_to_skills_md.clone()));
+-    dedup_bundled_skills(&mut skills, system_root, rules);
++    dedup_bundled_skills(
++        &mut skills,
++        system_root.as_ref(),
++        system_root_timed_out,
++        rules,
++    );
+     let retained_paths = skills
+         .iter()
+         .map(|skill| skill.path_to_skills_md.clone())
+diff --git a/codex-rs/ext/skills/src/loader/metadata.rs b/codex-rs/ext/skills/src/loader/metadata.rs
+index de533a1a5d..c426818f6a 100644
+--- a/codex-rs/ext/skills/src/loader/metadata.rs
++++ b/codex-rs/ext/skills/src/loader/metadata.rs
+@@ -1,7 +1,6 @@
+ use std::io;
+ 
+ use codex_exec_server::EnvironmentAccess;
+-use codex_exec_server::GetMetadataOptions;
+ use codex_skills::ParsedSkillMetadata;
+ use codex_skills::SkillDependencies;
+ use codex_skills::SkillInterface;
+@@ -14,6 +13,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
+ 
+ use super::SKILLS_METADATA_FILENAME;
+ use super::discovery::SkillMetadataDiscovery;
++use super::discovery::get_discovery_metadata;
+ use super::discovery::read_discovery_file;
+ 
+ #[derive(Default)]
+@@ -48,7 +48,7 @@ pub(super) async fn load_host_skill_metadata(
+     })
+ }
+ 
+-/// Keep optional metadata best-effort, but never drop a skill's policy on a read timeout.
++/// Keep optional metadata best-effort, but never drop a skill's policy on timeout.
+ pub(super) async fn load_skill_metadata(
+     file_system: &dyn EnvironmentAccess,
+     metadata: &SkillMetadataDiscovery,
+@@ -57,12 +57,12 @@ pub(super) async fn load_skill_metadata(
+         SkillMetadataDiscovery::Present(path) => path,
+         SkillMetadataDiscovery::Absent => return Ok(ParsedSkillMetadata::default()),
+         SkillMetadataDiscovery::Probe(path) => {
+-            match file_system
+-                .get_metadata(path, GetMetadataOptions::default())
+-                .await
+-            {
++            match get_discovery_metadata(file_system, path).await {
+                 Ok(metadata) if metadata.is_file => {}
+                 Ok(_) => return Ok(ParsedSkillMetadata::default()),
++                Err(error) if error.kind() == io::ErrorKind::TimedOut => {
++                    return Err(format!("timed out reading {SKILLS_METADATA_FILENAME}"));
++                }
+                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                     return Ok(ParsedSkillMetadata::default());
+                 }
+diff --git a/codex-rs/ext/skills/src/loader/namespace.rs b/codex-rs/ext/skills/src/loader/namespace.rs
+index 90d5bbc61f..3f9bd93c63 100644
+--- a/codex-rs/ext/skills/src/loader/namespace.rs
++++ b/codex-rs/ext/skills/src/loader/namespace.rs
+@@ -3,12 +3,12 @@ use std::collections::HashSet;
+ use std::io;
+ 
+ use codex_exec_server::EnvironmentAccess;
+-use codex_exec_server::GetMetadataOptions;
+ use codex_utils_path_uri::PathUri;
+ use codex_utils_plugins::DISCOVERABLE_PLUGIN_MANIFEST_PATHS;
+ use futures::StreamExt;
+ 
+ use super::discovery::MAX_CONCURRENT_SKILL_LOADS;
++use super::discovery::get_discovery_metadata;
+ use super::discovery::read_discovery_file;
+ 
+ /// Resolves the namespace prefix applied to skill names during one skills scan.
+@@ -200,14 +200,14 @@ async fn plugin_namespace_for_root_uri(
+     let mut manifest_path = None;
+     for relative_path in DISCOVERABLE_PLUGIN_MANIFEST_PATHS {
+         let candidate = plugin_root.join(relative_path).ok()?;
+-        match fs
+-            .get_metadata(&candidate, GetMetadataOptions::default())
+-            .await
+-        {
++        match get_discovery_metadata(fs, &candidate).await {
+             Ok(metadata) if metadata.is_file => {
+                 manifest_path = Some(candidate);
+                 break;
+             }
++            Err(error) if error.kind() == io::ErrorKind::TimedOut => {
++                return Some(ResolvedSkillNamespace::TimedOut);
++            }
+             Ok(_) | Err(_) => {}
+         }
+     }

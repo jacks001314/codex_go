@@ -206,6 +206,9 @@ func (r *RuntimeRouter) hostSkillEntriesForToolPlan(ctx context.Context, threadI
 		return nil, nil, err
 	}
 	entries := cloneSkills(response.Skills)
+	systemRoot := response.SystemRoot
+	systemRootTimedOut := response.SystemRootTimedOut
+	configEntries := cloneConfigEntries(response.effectiveConfig)
 	if !skipHostSkillDiscovery && (r.services.WorkspaceCodexPluginsEnabled == nil || *r.services.WorkspaceCodexPluginsEnabled) && (cfg == nil || features.Enabled(cfg.FeatureSettings(), "plugins")) {
 		plugins, pluginErr := r.pluginSkillEntriesForRuntime(threadID)
 		if pluginErr != nil {
@@ -217,7 +220,7 @@ func (r *RuntimeRouter) hostSkillEntriesForToolPlan(ctx context.Context, threadI
 		}
 		entries = append(entries, plugins...)
 	}
-	entries = dedupBundledAndHostedSkills(entries)
+	entries = dedupBundledAndHostedSkills(entries, configEntries, systemRoot, systemRootTimedOut)
 	warnings := make([]string, 0, len(response.Errors))
 	for _, skillErr := range response.Errors {
 		warnings = append(warnings, fmt.Sprintf("Failed to load skill at %s: %s", skillErr.Path, skillErr.Message))

@@ -1,0 +1,278 @@
+commit aa2d599e1ebd22ade648dd5a04847d6e965a0df0
+Author: JIF <jif@openai.com>
+Date:   Tue Dec 22 20:20:31 2026 +0000
+
+    Time out stalled directory walks and file reads during skill discovery (#70175)
+    
+    A stalled filesystem operation could block skill discovery indefinitely,
+    keeping healthy skills from loading.
+    
+    Apply a 60-second timeout to each directory walk and each read of
+    `SKILL.md`, skill metadata, or a plugin manifest. Warn and skip the root
+    when a walk times out. For read timeouts, report the affected skills and
+    continue loading the others.
+    
+    When the bundled `review-agent` skill fails to load, use its expected path
+    under the system root to honor name and path opt-outs for the hosted
+    replacement.
+    
+    Add tests for stalled walks and reads, healthy skills loading alongside
+    stalled ones, and opt-outs when the bundled skill is missing.
+    
+    GitOrigin-RevId: c1bf016e8fbd6421f7122702ec1af680399df7cb
+
+diff --git a/codex-rs/ext/skills/src/host_service_tests.rs b/codex-rs/ext/skills/src/host_service_tests.rs
+index 3018531f49..c8f8e8ba9f 100644
+--- a/codex-rs/ext/skills/src/host_service_tests.rs
++++ b/codex-rs/ext/skills/src/host_service_tests.rs
+@@ -1160,17 +1160,14 @@ async fn review_agent_prefers_only_a_loadable_hosted_skill_and_preserves_local_o
+         .find(|s| s.name == "review-agent")
+         .unwrap();
+     let legacy = original.path_to_skills_md.to_abs_path().unwrap();
+-    for config in [
+-        path_toggle_config(legacy.as_path(), /*enabled*/ false),
++    let opt_outs = [
+         name_toggle_config("review-agent", /*enabled*/ false),
+-    ] {
+-        let disabled = skills_for_config_with_stack(
+-            &service,
+-            &cwd,
+-            &config_stack(&home, &config),
+-            std::slice::from_ref(&root),
+-        )
+-        .await;
++        path_toggle_config(legacy.as_path(), /*enabled*/ false),
++    ]
++    .map(|config| config_stack(&home, &config));
++    for config in &opt_outs {
++        let disabled =
++            skills_for_config_with_stack(&service, &cwd, config, std::slice::from_ref(&root)).await;
+         assert_eq!(
+             reviews(&disabled),
+             vec![("review-agent".to_string(), false)]
+@@ -1191,6 +1188,21 @@ async fn review_agent_prefers_only_a_loadable_hosted_skill_and_preserves_local_o
+     other.plugin_identity.plugin_id = "review-agent@another-marketplace".to_string();
+     let outcome = skills_for_config_with_stack(&service, &cwd, &stack, &[other]).await;
+     assert_eq!(reviews(&outcome).len(), 2);
++
++    // A timeout can leave the bundled skill out of the scan while the hosted copy loads.
++    let backup = home.path().join("bundled.md");
++    fs::rename(&legacy, &backup).unwrap();
++    service.clear_cache();
++    let hosted_only =
++        skills_for_config_with_stack(&service, &cwd, &stack, std::slice::from_ref(&root)).await;
++    assert_eq!(reviews(&hosted_only), reviews(&hosted));
++    for config in &opt_outs {
++        let disabled =
++            skills_for_config_with_stack(&service, &cwd, config, std::slice::from_ref(&root)).await;
++        assert_eq!(reviews(&disabled), Vec::new());
++    }
++    fs::rename(backup, legacy).unwrap();
++
+     fs::remove_file(agents.join("openai.yaml")).unwrap();
+     service.clear_cache();
+     let implicit =
+diff --git a/codex-rs/ext/skills/src/loader/discovery_tests.rs b/codex-rs/ext/skills/src/loader/discovery_tests.rs
+index 1943d25a5a..2b6576fd02 100644
+--- a/codex-rs/ext/skills/src/loader/discovery_tests.rs
++++ b/codex-rs/ext/skills/src/loader/discovery_tests.rs
+@@ -1,12 +1,18 @@
+ use std::fs;
+ use std::path::Path;
++use std::sync::Arc;
++use std::time::Duration;
+ 
++use codex_exec_server::ExecutorFileSystem;
+ use codex_exec_server::FileSystemEnvironmentAccessor;
+ use codex_exec_server::LOCAL_FS;
+ use codex_utils_path_uri::PathUri;
+ use pretty_assertions::assert_eq;
+ use tempfile::TempDir;
+ 
++use crate::loader::io_test_support::ManifestMetadataBehavior;
++use crate::loader::io_test_support::RecordingFileSystem;
++
+ use super::SkillDiscovery;
+ use super::SkillDiscoveryLayout;
+ use super::discover_skills;
+@@ -32,6 +38,33 @@ async fn discover(root: &Path) -> SkillDiscovery {
+     .await
+ }
+ 
++#[tokio::test(start_paused = true)]
++async fn stalled_walk_reports_a_warning_for_the_root() {
++    let temp = TempDir::new().expect("root temp dir");
++    let root = canonical_uri(temp.path());
++    let mut recording =
++        RecordingFileSystem::new(LOCAL_FS.as_ref(), ManifestMetadataBehavior::Immediate);
++    recording.blocked_walk_root = Some(root.clone());
++    let fs: Arc<dyn ExecutorFileSystem> = Arc::new(recording);
++    let access = FileSystemEnvironmentAccessor::unrestricted(&fs);
++
++    let start = tokio::time::Instant::now();
++    let discovery = tokio::time::timeout(
++        Duration::from_secs(/*secs*/ 61),
++        discover_skills(&access, &root, SkillDiscoveryLayout::Host),
++    )
++    .await
++    .expect("stalled walk should time out");
++
++    assert_eq!(start.elapsed(), Duration::from_secs(/*secs*/ 60));
++    assert!(discovery.skills.is_empty());
++    let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
++    assert_eq!(
++        discovery.warnings,
++        vec![format!("failed to walk skills root {root}: {timeout}")]
++    );
++}
++
+ #[cfg(unix)]
+ #[tokio::test]
+ async fn discovers_hidden_directory_through_visible_symlink() {
+diff --git a/codex-rs/ext/skills/src/loader/host_tests.rs b/codex-rs/ext/skills/src/loader/host_tests.rs
+index b7a9be20b1..ec78281ebc 100644
+--- a/codex-rs/ext/skills/src/loader/host_tests.rs
++++ b/codex-rs/ext/skills/src/loader/host_tests.rs
+@@ -1,11 +1,15 @@
+ use std::fs;
++use std::sync::Arc;
++use std::time::Duration;
+ 
+ use codex_exec_server::EnvironmentAccess;
++use codex_exec_server::ExecutorFileSystem;
+ use codex_exec_server::FileSystemEnvironmentAccessor;
+ use codex_exec_server::LOCAL_FS;
+ use codex_protocol::protocol::Product;
+ use codex_protocol::protocol::SkillScope;
+ use codex_skills::SkillDependencies;
++use codex_skills::SkillError;
+ use codex_skills::SkillInterface;
+ use codex_skills::SkillMetadata;
+ use codex_skills::SkillPolicy;
+@@ -19,6 +23,9 @@ use pretty_assertions::assert_eq;
+ use tempfile::TempDir;
+ 
+ use crate::loader::MAX_NAME_LEN;
++use crate::loader::io_test_support::ManifestMetadataBehavior;
++use crate::loader::io_test_support::RecordingFileSystem;
++use crate::loader::load_environment_skills_from_root;
+ 
+ use super::HostSkillRoot;
+ use super::load_host_skill_root;
+@@ -138,6 +145,116 @@ async fn loads_system_skills_without_searching_assets() {
+     );
+ }
+ 
++#[tokio::test(start_paused = true)]
++async fn stalled_skill_read_preserves_other_skills() {
++    let root = TempDir::new().expect("root temp dir");
++    let stalled = write_skill(&root, "stalled", "name: stalled\ndescription: Stalled");
++    let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
++    assert_stalled_read_skips_skill(
++        &root,
++        stalled,
++        "stalled/SKILL.md",
++        format!("failed to read file: {timeout}"),
++    )
++    .await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn stalled_metadata_read_does_not_expose_a_restricted_skill() {
++    let root = TempDir::new().expect("root temp dir");
++    let skill = write_skill(&root, "private", "name: private\ndescription: Private");
++    write_metadata(
++        &root,
++        "private",
++        "policy:\n  allow_implicit_invocation: false\n  products: [chatgpt]\n",
++    );
++    assert_stalled_read_skips_skill(
++        &root,
++        skill,
++        "private/agents/openai.yaml",
++        "timed out reading openai.yaml".to_string(),
++    )
++    .await;
++}
++
++#[tokio::test(start_paused = true)]
++async fn stalled_manifest_read_does_not_expose_an_unqualified_skill() {
++    let root = TempDir::new().expect("root temp dir");
++    let skill = write_skill(
++        &root,
++        "pack/skills/first",
++        "name: first\ndescription: First",
++    );
++    let manifest = "pack/.codex-plugin/plugin.json";
++    fs::create_dir_all(root.path().join("pack/.codex-plugin")).expect("manifest dir");
++    fs::write(root.path().join(manifest), r#"{"name":"linked"}"#).expect("manifest");
++    assert_stalled_read_skips_skill(
++        &root,
++        skill,
++        manifest,
++        "timed out reading plugin manifest".to_string(),
++    )
++    .await;
++}
++
++async fn assert_stalled_read_skips_skill(
++    root: &TempDir,
++    stalled: AbsolutePathBuf,
++    blocked_file: &str,
++    message: String,
++) {
++    let healthy = write_skill(root, "healthy", "name: healthy\ndescription: Healthy");
++    let root_uri = PathUri::from_host_native_path(fs::canonicalize(root.path()).unwrap()).unwrap();
++    let mut recording =
++        RecordingFileSystem::new(LOCAL_FS.as_ref(), ManifestMetadataBehavior::Immediate);
++    recording.blocked_read_file = Some(root_uri.join(blocked_file).unwrap());
++    let fs: Arc<dyn ExecutorFileSystem> = Arc::new(recording);
++    let access = FileSystemEnvironmentAccessor::unrestricted(&fs);
++
++    let start = tokio::time::Instant::now();
++    let (snapshot, environment) = tokio::time::timeout(Duration::from_secs(/*secs*/ 61), async {
++        tokio::join!(
++            load_host_skill_root(root_for(root, SkillScope::User, &access)),
++            load_environment_skills_from_root(&access, &root_uri, Some(Product::Codex)),
++        )
++    })
++    .await
++    .expect("stalled read should time out");
++
++    assert_eq!(start.elapsed(), Duration::from_secs(/*secs*/ 60));
++    let healthy = PathUri::from_abs_path(&healthy);
++    assert_eq!(
++        snapshot
++            .skills
++            .iter()
++            .map(|s| &s.path_to_skills_md)
++            .collect::<Vec<_>>(),
++        vec![&healthy]
++    );
++    assert_eq!(
++        environment
++            .skills
++            .iter()
++            .map(|s| &s.path_to_skills_md)
++            .collect::<Vec<_>>(),
++        vec![&healthy]
++    );
++    let path = PathUri::from_abs_path(&stalled);
++    assert_eq!(
++        environment.warnings,
++        vec![format!(
++            "Failed to load environment skill at {path}: {message}"
++        )]
++    );
++    assert_eq!(
++        snapshot.errors,
++        vec![SkillError {
++            path: stalled,
++            message
++        }]
++    );
++}
++
+ #[tokio::test]
+ async fn loads_host_frontmatter_dependencies_and_policy() {
+     let access = FileSystemEnvironmentAccessor::unrestricted(&LOCAL_FS);

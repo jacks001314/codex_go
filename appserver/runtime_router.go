@@ -14531,7 +14531,8 @@ func (r *RuntimeRouter) handleSkillsList(request *Request) (*SkillsListResponse,
 	}
 	entries := append(cloneSkills(response.Skills), pluginEntries...)
 	entries = dedupeSkillsByPath(entries)
-	entries = dedupBundledAndHostedSkills(entries)
+	configEntries := cloneConfigEntries(response.effectiveConfig)
+	entries = dedupBundledAndHostedSkills(entries, configEntries, response.SystemRoot, response.SystemRootTimedOut)
 	sort.SliceStable(entries, func(i int, j int) bool {
 		if skillScopeRank(entries[i].Scope) != skillScopeRank(entries[j].Scope) {
 			return skillScopeRank(entries[i].Scope) < skillScopeRank(entries[j].Scope)
@@ -23621,12 +23622,18 @@ func (r *RuntimeRouter) skillMetadataForMCPRequirements(threadID string, cfg *co
 		features.Enabled(cfg.FeatureSettings(), "skip_host_skill_discovery") &&
 		!requiresHostSkillDiscovery(r.services.SkillInvocationContributors)
 	var entries []SkillsListEntry
+	systemRoot := ""
+	systemRootTimedOut := false
+	var configEntries []ConfigEntry
 	if !skipHostSkillDiscovery {
 		response, err := r.services.Skills.List(listParams)
 		if err != nil || response == nil {
 			return nil
 		}
 		entries = cloneSkills(response.Skills)
+		systemRoot = response.SystemRoot
+		systemRootTimedOut = response.SystemRootTimedOut
+		configEntries = cloneConfigEntries(response.effectiveConfig)
 	}
 	if !skipHostSkillDiscovery && (r.services.WorkspaceCodexPluginsEnabled == nil || *r.services.WorkspaceCodexPluginsEnabled) {
 		if pluginEntries, pluginErr := r.pluginSkillEntriesForRuntime(threadID); pluginErr == nil {
@@ -23635,7 +23642,7 @@ func (r *RuntimeRouter) skillMetadataForMCPRequirements(threadID string, cfg *co
 			}
 		}
 	}
-	entries = dedupBundledAndHostedSkills(entries)
+	entries = dedupBundledAndHostedSkills(entries, configEntries, systemRoot, systemRootTimedOut)
 	if capabilityEntries, _, capabilityErr := r.selectedCapabilitySkillEntriesForRuntime(threadID); capabilityErr == nil {
 		if capabilityEntries, capabilityErr = r.services.Skills.applyConfigEntries(capabilityEntries, listParams.Config); capabilityErr == nil {
 			entries = append(entries, capabilityEntries...)

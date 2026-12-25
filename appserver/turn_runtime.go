@@ -13910,6 +13910,9 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 		features.Enabled(cfg.FeatureSettings(), "skip_host_skill_discovery") &&
 		!requiresHostSkillDiscovery(r.services.SkillInvocationContributors)
 	var skillEntries []SkillsListEntry
+	systemRoot := ""
+	systemRootTimedOut := false
+	var configEntries []ConfigEntry
 	if !skipHostSkillDiscovery {
 		response, err := r.services.Skills.List(listParams)
 		if err != nil {
@@ -13921,6 +13924,9 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 		}
 		r.notifySkillWarnings(threadID, hostWarnings)
 		skillEntries = cloneSkills(response.Skills)
+		systemRoot = response.SystemRoot
+		systemRootTimedOut = response.SystemRootTimedOut
+		configEntries = cloneConfigEntries(response.effectiveConfig)
 	}
 	pluginSkillEntries := []SkillsListEntry(nil)
 	if !skipHostSkillDiscovery && (r.services.WorkspaceCodexPluginsEnabled == nil || *r.services.WorkspaceCodexPluginsEnabled) && (cfg == nil || features.Enabled(cfg.FeatureSettings(), "plugins")) {
@@ -13935,7 +13941,7 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 		}
 		skillEntries = append(skillEntries, pluginSkillEntries...)
 	}
-	skillEntries = dedupBundledAndHostedSkills(skillEntries)
+	skillEntries = dedupBundledAndHostedSkills(skillEntries, configEntries, systemRoot, systemRootTimedOut)
 	hostSkillEntries := cloneSkills(skillEntries)
 	executorSandboxContexts, err := r.executorSkillSandboxContextsForTurn(cfg, turnCWD(params), threadID, turnID, params)
 	if err != nil {

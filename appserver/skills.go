@@ -10,6 +10,7 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -38,6 +39,95 @@ const (
 )
 
 var ErrInvalidSkillsRequest = errors.New("invalid skills request")
+
+// skillDiscoveryTimeout bounds each filesystem lookup during skill discovery
+// (Rust #70175/#70337 with_discovery_timeout). It is a variable so tests can
+// shorten the deadline.
+var skillDiscoveryTimeout = 60 * time.Second
+
+// errSkillDiscoveryTimeout is what a discovery lookup reports once it exceeds
+// skillDiscoveryTimeout (Rust io::ErrorKind::TimedOut).
+var errSkillDiscoveryTimeout = errors.New("timed out")
+
+// withSkillDiscoveryTimeout runs one discovery filesystem operation under
+// skillDiscoveryTimeout. A timed-out operation is abandoned, so the caller can
+// skip the affected root or skill while healthy siblings still load.
+func withSkillDiscoveryTimeout[T any](operation func() (T, error)) (T, error) {
+	var zero T
+	type outcome struct {
+		value T
+		err   error
+	}
+	results := make(chan outcome, 1)
+	go func() {
+		value, err := operation()
+		results <- outcome{value: value, err: err}
+	}()
+	timer := time.NewTimer(skillDiscoveryTimeout)
+	defer timer.Stop()
+	select {
+	case result := <-results:
+		return result.value, result.err
+	case <-timer.C:
+		return zero, errSkillDiscoveryTimeout
+	}
+}
+
+// skillDiscoveryStat, skillDiscoveryReadFile and skillDiscoveryEvalSymlinks
+// are the bounded filesystem lookups every skill discovery path goes through.
+func skillDiscoveryStat(access SkillFileSystem, path string) (os.FileInfo, error) {
+	return withSkillDiscoveryTimeout(func() (os.FileInfo, error) {
+		return skillFileSystemOrHost(access).Stat(path)
+	})
+}
+
+func skillDiscoveryReadFile(access SkillFileSystem, path string) ([]byte, error) {
+	return withSkillDiscoveryTimeout(func() ([]byte, error) {
+		return skillFileSystemOrHost(access).ReadFile(path)
+	})
+}
+
+func skillDiscoveryEvalSymlinks(access SkillFileSystem, path string) (string, error) {
+	return withSkillDiscoveryTimeout(func() (string, error) {
+		return skillFileSystemOrHost(access).EvalSymlinks(path)
+	})
+}
+
+// canonicalizeSkillRoot mirrors Rust canonicalize_skill_root (#70337): resolve a
+// skill root under the discovery timeout. A timeout is an error so the caller
+// skips the root instead of falling back to an unresolved symlink, which could
+// bypass a path-based opt-out; any other failure keeps the unresolved path.
+func canonicalizeSkillRoot(access SkillFileSystem, path string) (string, error) {
+	resolved, err := skillDiscoveryEvalSymlinks(access, path)
+	if err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	if errors.Is(err, errSkillDiscoveryTimeout) {
+		return "", errors.New("timed out resolving skill root")
+	}
+	return filepath.Clean(path), nil
+}
+
+// canonicalizeSkillPath mirrors Rust's per-skill canonicalize (#70337): a
+// timed-out lookup must not fall back to the unresolved path, so it is an
+// error; any other failure keeps the discovered path.
+func canonicalizeSkillPath(access SkillFileSystem, path string) (string, error) {
+	resolved, err := skillDiscoveryEvalSymlinks(access, path)
+	if err == nil {
+		return filepath.Clean(resolved), nil
+	}
+	if errors.Is(err, errSkillDiscoveryTimeout) {
+		return "", errors.New("timed out resolving skill path")
+	}
+	return filepath.Clean(path), nil
+}
+
+// skillRootTimeoutError reports a root whose canonicalization timed out. Rust
+// keeps root-level load errors even for the system scope, which per-skill
+// errors drop.
+func skillRootTimeoutError(path string, cwds []string, err error) SkillErrorInfo {
+	return SkillErrorInfo{Path: filepath.Clean(path), Message: err.Error(), ApplicableCWDs: append([]string(nil), cwds...)}
+}
 
 type SkillsListParams struct {
 	CWDs        []string      `json:"cwds,omitempty"`
@@ -128,6 +218,15 @@ type SkillsListResponse struct {
 	Data   []SkillsListEntry `json:"data,omitempty"`
 	Skills []SkillsListEntry `json:"skills"`
 	Errors []SkillErrorInfo  `json:"-"`
+	// SystemRoot is the canonical path of the first system skill root and
+	// SystemRootTimedOut records that resolving it timed out (Rust #70175/#70337
+	// HostSkillRootSnapshot.root and root_timed_out). Deduplicating bundled
+	// skills uses both to keep honoring path-based opt-outs.
+	SystemRoot         string `json:"-"`
+	SystemRootTimedOut bool   `json:"-"`
+	// effectiveConfig is the merged skill config the listing applied, used to
+	// resolve opt-outs for a bundled skill whose own root failed to load.
+	effectiveConfig []ConfigEntry
 }
 
 func (r *SkillsListResponse) MarshalJSON() ([]byte, error) {
@@ -370,8 +469,11 @@ type SkillsService struct {
 const skillsConfigCacheCapacity = 32
 
 type skillsCacheEntry struct {
-	skills []SkillsListEntry
-	errors []SkillErrorInfo
+	skills             []SkillsListEntry
+	errors             []SkillErrorInfo
+	systemRoot         string
+	systemRootTimedOut bool
+	configEntries      []ConfigEntry
 }
 
 func NewSkillsService(roots []string) *SkillsService {
@@ -465,15 +567,27 @@ func (s *SkillsService) List(params *SkillsListParams) (*SkillsListResponse, err
 	if !params.ForceReload {
 		if cached, ok := s.cache[key]; ok {
 			s.touchCacheKeyLocked(key)
-			return skillsListResponse(cloneSkills(cached.skills), cloneSkillErrors(cached.errors), params.CWDs, bundledEnabled), nil
+			response := skillsListResponse(cloneSkills(cached.skills), cloneSkillErrors(cached.errors), params.CWDs, bundledEnabled)
+			response.SystemRoot = cached.systemRoot
+			response.SystemRootTimedOut = cached.systemRootTimedOut
+			response.effectiveConfig = cloneConfigEntries(cached.configEntries)
+			return response, nil
 		}
 	}
 	entries := make([]SkillsListEntry, 0)
 	skillErrors := make([]SkillErrorInfo, 0)
+	systemRoot := ""
+	systemRootTimedOut := false
+	systemRootSeen := false
 	for rootOrder, root := range roots {
-		found, foundErrors, err := discover(root, s.fileSystemForRoot(root, params.FileSystem))
+		found, foundErrors, outcome, err := discoverSkillRoot(root, s.fileSystemForRoot(root, params.FileSystem))
 		if err != nil {
 			return nil, err
+		}
+		if !systemRootSeen && strings.EqualFold(strings.TrimSpace(root.Scope), "system") {
+			systemRootSeen = true
+			systemRoot = outcome.canonicalRoot
+			systemRootTimedOut = outcome.timedOut
 		}
 		for i := range found {
 			prefixPluginSkillNames(&found[i], root.PluginNamespace)
@@ -487,7 +601,8 @@ func (s *SkillsService) List(params *SkillsListParams) (*SkillsListResponse, err
 	for _, scope := range []string{"system", "admin", "user", "local", "plugin", "repo"} {
 		for i := range entries {
 			if strings.EqualFold(entries[i].Scope, scope) {
-				key := canonicalSkillRootForIdentity(entries[i].Root)
+				// The root is already canonical from discovery (Rust snapshot.root).
+				key := filepath.Clean(entries[i].Root)
 				order, ok := rootOrderByScope[key]
 				if !ok {
 					order = nextRootOrder
@@ -509,8 +624,18 @@ func (s *SkillsService) List(params *SkillsListParams) (*SkillsListResponse, err
 		}
 		return entries[i].Name < entries[j].Name
 	})
-	s.cacheSkillsLocked(key, skillsCacheEntry{skills: cloneSkills(entries), errors: cloneSkillErrors(skillErrors)})
-	return skillsListResponse(entries, skillErrors, params.CWDs, bundledEnabled), nil
+	s.cacheSkillsLocked(key, skillsCacheEntry{
+		skills:             cloneSkills(entries),
+		errors:             cloneSkillErrors(skillErrors),
+		systemRoot:         systemRoot,
+		systemRootTimedOut: systemRootTimedOut,
+		configEntries:      cloneConfigEntries(configEntries),
+	})
+	response := skillsListResponse(entries, skillErrors, params.CWDs, bundledEnabled)
+	response.SystemRoot = systemRoot
+	response.SystemRootTimedOut = systemRootTimedOut
+	response.effectiveConfig = cloneConfigEntries(configEntries)
+	return response, nil
 }
 
 func setSkillRootOrder(entries []SkillsListEntry, order int) {
@@ -842,7 +967,22 @@ func (s *SkillsService) fileSystemForRoot(root SkillsRoot, override SkillFileSys
 	}
 }
 
+// skillRootDiscoveryOutcome carries what the host merge needs to know about a
+// scanned root beyond its skills: the canonical root path and whether resolving
+// it timed out (Rust #70175/#70337 HostSkillRootSnapshot.root/root_timed_out).
+type skillRootDiscoveryOutcome struct {
+	canonicalRoot string
+	timedOut      bool
+}
+
+// discover scans one skill root. Tests and non-merging callers use it; it
+// drops the root-level timeout outcome.
 func discover(root SkillsRoot, override ...SkillFileSystem) ([]SkillsListEntry, []SkillErrorInfo, error) {
+	entries, skillErrors, _, err := discoverSkillRoot(root, override...)
+	return entries, skillErrors, err
+}
+
+func discoverSkillRoot(root SkillsRoot, override ...SkillFileSystem) ([]SkillsListEntry, []SkillErrorInfo, skillRootDiscoveryOutcome, error) {
 	access := root.FileSystem
 	if len(override) > 0 && override[0] != nil {
 		access = override[0]
@@ -853,50 +993,65 @@ func discover(root SkillsRoot, override ...SkillFileSystem) ([]SkillsListEntry, 
 		root.Scope = "local"
 	}
 	if root.Path == "" {
-		return nil, nil, nil
+		return nil, nil, skillRootDiscoveryOutcome{}, nil
 	}
 	rootPath := root.Path
-	info, err := access.Stat(rootPath)
+	// Rust #70337 canonicalize_skill_root: a timed-out lookup is reported as a
+	// load error and the root is skipped, so an unresolved symlink can never
+	// bypass a path-based opt-out. Other failures keep the configured path.
+	canonicalRoot, canonicalErr := canonicalizeSkillRoot(access, rootPath)
+	outcome := skillRootDiscoveryOutcome{canonicalRoot: canonicalRoot}
+	if canonicalErr != nil {
+		outcome.canonicalRoot = rootPath
+		outcome.timedOut = true
+		return nil, []SkillErrorInfo{skillRootTimeoutError(rootPath, root.CWDs, canonicalErr)}, outcome, nil
+	}
+	info, err := skillDiscoveryStat(access, rootPath)
 	if os.IsNotExist(err) {
-		return nil, nil, nil
+		return nil, nil, outcome, nil
 	}
 	if err != nil {
 		// Rust #59280: a root the captured permissions hide is reported as a
 		// warning and skipped, never read through another authority.
 		if errors.Is(err, fs.ErrPermission) {
-			return nil, []SkillErrorInfo{*skillParseErrorInfo(rootPath, root.Scope, "failed to read file: "+err.Error())}, nil
+			return nil, []SkillErrorInfo{*skillParseErrorInfo(rootPath, root.Scope, "failed to read file: "+err.Error())}, outcome, nil
 		}
-		return nil, nil, err
+		if errors.Is(err, errSkillDiscoveryTimeout) {
+			outcome.timedOut = true
+			return nil, []SkillErrorInfo{skillRootTimeoutError(rootPath, root.CWDs, errors.New("timed out reading skill root"))}, outcome, nil
+		}
+		return nil, nil, outcome, err
 	}
 	if !info.IsDir() && filepath.Base(rootPath) == SkillFilename {
 		if root.AgentPlugin {
-			return nil, nil, nil
+			return nil, nil, outcome, nil
 		}
 		entry, skillErr, ok := entryFromPath(access, rootPath, root.Scope, root.PluginID, root.RemotePluginID, root.PluginRoot, root.AgentPlugin)
 		if skillErr != nil {
 			skillErr.ApplicableCWDs = append([]string(nil), root.CWDs...)
-			return nil, []SkillErrorInfo{*skillErr}, nil
+			return nil, []SkillErrorInfo{*skillErr}, outcome, nil
 		}
 		if !ok {
-			return nil, nil, nil
+			return nil, nil, outcome, nil
 		}
 		if !skillMatchesCodexProductRestriction(&entry) {
-			return nil, nil, nil
+			return nil, nil, outcome, nil
 		}
-		entry.Root = canonicalSkillRootForIdentity(filepath.Dir(rootPath))
+		entry.Root = canonicalRoot
 		entry.ApplicableCWDs = append([]string(nil), root.CWDs...)
-		return []SkillsListEntry{entry}, nil, nil
+		return []SkillsListEntry{entry}, nil, outcome, nil
 	}
 	if !info.IsDir() {
-		return nil, nil, nil
+		return nil, nil, outcome, nil
 	}
-	entries, skillErrors, err := walkSkillRoot(access, rootPath, root.Scope, root.PluginID, root.RemotePluginID, root.PluginRoot, root.AgentPlugin, root.CWDs)
-	return entries, skillErrors, err
+	entries, skillErrors, err := walkSkillRoot(access, rootPath, canonicalRoot, root.Scope, root.PluginID, root.RemotePluginID, root.PluginRoot, root.AgentPlugin, root.CWDs)
+	return entries, skillErrors, outcome, err
 }
 
 type skillRootWalker struct {
 	fs             SkillFileSystem
 	root           string
+	canonicalRoot  string
 	scope          string
 	pluginID       string
 	remotePluginID string
@@ -914,10 +1069,14 @@ type skillRootWalker struct {
 	errors              []SkillErrorInfo
 }
 
-func walkSkillRoot(access SkillFileSystem, rootPath string, scope string, pluginID string, remotePluginID string, pluginRoot string, agentPlugin bool, applicableCWDs []string) ([]SkillsListEntry, []SkillErrorInfo, error) {
+func walkSkillRoot(access SkillFileSystem, rootPath string, canonicalRoot string, scope string, pluginID string, remotePluginID string, pluginRoot string, agentPlugin bool, applicableCWDs []string) ([]SkillsListEntry, []SkillErrorInfo, error) {
+	if canonicalRoot == "" {
+		canonicalRoot = rootPath
+	}
 	walker := &skillRootWalker{
 		fs:             skillFileSystemOrHost(access),
 		root:           rootPath,
+		canonicalRoot:  canonicalRoot,
 		scope:          scope,
 		pluginID:       pluginID,
 		remotePluginID: remotePluginID,
@@ -931,21 +1090,32 @@ func walkSkillRoot(access SkillFileSystem, rootPath string, scope string, plugin
 	walker.maxChildDirDepth = skillMaxScanDepth
 	if agentPlugin {
 		walker.maxChildDirDepth = 1
-		if resolved, err := walker.fs.EvalSymlinks(strings.TrimSpace(walker.pluginRoot)); err == nil {
-			walker.canonicalPluginRoot = filepath.Clean(resolved)
-		} else if strings.TrimSpace(walker.pluginRoot) != "" {
-			walker.canonicalPluginRoot = filepath.Clean(walker.pluginRoot)
+		pluginRoot := strings.TrimSpace(walker.pluginRoot)
+		if pluginRoot != "" {
+			// Rust #70337: a timed-out plugin root lookup skips the root instead
+			// of silently disabling the containment check.
+			resolved, err := canonicalizeSkillRoot(walker.fs, pluginRoot)
+			if err != nil {
+				return nil, []SkillErrorInfo{skillRootTimeoutError(pluginRoot, applicableCWDs, err)}, nil
+			}
+			walker.canonicalPluginRoot = resolved
 		}
 	}
 	walker.markSeen(rootPath)
 	if err := walker.walkDir(rootPath, 0); err != nil {
+		if errors.Is(err, errSkillDiscoveryTimeout) {
+			// Rust #70175: a stalled root walk warns and skips the root.
+			return nil, []SkillErrorInfo{skillRootTimeoutError(rootPath, applicableCWDs, errors.New("failed to walk skills root "+rootPath+": "+err.Error()))}, nil
+		}
 		return nil, nil, err
 	}
 	return walker.entries, walker.errors, nil
 }
 
 func (w *skillRootWalker) walkDir(dir string, depth int) error {
-	children, err := w.fs.ReadDir(dir)
+	children, err := withSkillDiscoveryTimeout(func() ([]os.DirEntry, error) {
+		return w.fs.ReadDir(dir)
+	})
 	if err != nil {
 		if errors.Is(err, fs.ErrPermission) {
 			// A hidden subtree is skipped with a warning, exactly like a read
@@ -956,6 +1126,8 @@ func (w *skillRootWalker) walkDir(dir string, depth int) error {
 			}
 			return nil
 		}
+		// Rust #70175: each directory walk has its own deadline; a timeout
+		// follows the usual I/O error path and skips the subtree.
 		return err
 	}
 	sort.SliceStable(children, func(i int, j int) bool {
@@ -990,7 +1162,7 @@ func (w *skillRootWalker) walkSymlink(path string, name string, parentDepth int)
 	if !w.followSymlinks || strings.HasPrefix(name, ".") {
 		return nil
 	}
-	info, err := w.fs.Stat(path)
+	info, err := skillDiscoveryStat(w.fs, path)
 	if err != nil || !info.IsDir() {
 		return nil
 	}
@@ -1014,8 +1186,16 @@ func (w *skillRootWalker) walkChildDir(path string, depth int) error {
 }
 
 func (w *skillRootWalker) addSkill(path string) {
-	if w.agentPlugin && !w.agentPluginSkillPathAllowed(path) {
-		return
+	if w.agentPlugin {
+		allowed, containmentErr := w.agentPluginSkillPathAllowed(path)
+		if containmentErr != nil {
+			containmentErr.ApplicableCWDs = append([]string(nil), w.applicableCWDs...)
+			w.errors = append(w.errors, *containmentErr)
+			return
+		}
+		if !allowed {
+			return
+		}
 	}
 	entry, skillErr, ok := entryFromPath(w.fs, path, w.scope, w.pluginID, w.remotePluginID, w.pluginRoot, w.agentPlugin)
 	if skillErr != nil {
@@ -1024,7 +1204,7 @@ func (w *skillRootWalker) addSkill(path string) {
 		return
 	}
 	if ok && skillMatchesCodexProductRestriction(&entry) {
-		entry.Root = canonicalSkillRootForIdentity(w.root)
+		entry.Root = w.canonicalRoot
 		entry.ApplicableCWDs = append([]string(nil), w.applicableCWDs...)
 		w.entries = append(w.entries, entry)
 	}
@@ -1034,19 +1214,26 @@ func (w *skillRootWalker) addSkill(path string) {
 // (ext/skills/src/loader/host.rs): a skill must be a regular SKILL.md that sits
 // directly under a child directory of the skills root and resolves inside the
 // plugin root. Rejected skills are skipped silently, like Rust.
-func (w *skillRootWalker) agentPluginSkillPathAllowed(path string) bool {
+func (w *skillRootWalker) agentPluginSkillPathAllowed(path string) (bool, *SkillErrorInfo) {
 	if filepath.Clean(filepath.Dir(filepath.Dir(path))) != filepath.Clean(w.root) {
-		return false
+		return false, nil
 	}
-	resolved, err := w.fs.EvalSymlinks(path)
+	resolved, err := canonicalizeSkillPath(w.fs, path)
 	if err != nil {
-		return false
+		// Rust #70337: a timed-out resolution is a reported load error.
+		return false, skillParseErrorInfo(path, w.scope, err.Error())
 	}
-	if w.canonicalPluginRoot == "" || !pathWithinSkillRoot(w.canonicalPluginRoot, filepath.Clean(resolved)) {
-		return false
+	if w.canonicalPluginRoot == "" || !pathWithinSkillRoot(w.canonicalPluginRoot, resolved) {
+		return false, nil
 	}
-	info, err := w.fs.Stat(path)
-	return err == nil && info.Mode().IsRegular()
+	info, err := skillDiscoveryStat(w.fs, path)
+	if err != nil {
+		if errors.Is(err, errSkillDiscoveryTimeout) {
+			return false, skillParseErrorInfo(path, w.scope, "timed out inspecting Agent Plugin skill")
+		}
+		return false, nil
+	}
+	return info.Mode().IsRegular(), nil
 }
 
 func pathWithinSkillRoot(root string, path string) bool {
@@ -1063,8 +1250,8 @@ func (w *skillRootWalker) markSeen(path string) {
 
 func (w *skillRootWalker) dirIdentity(path string) string {
 	if w.followSymlinks {
-		if resolved, err := w.fs.EvalSymlinks(path); err == nil {
-			return filepath.Clean(resolved)
+		if resolved, err := canonicalizeSkillPath(w.fs, path); err == nil {
+			return resolved
 		}
 	}
 	return filepath.Clean(path)
@@ -1073,7 +1260,17 @@ func (w *skillRootWalker) dirIdentity(path string) string {
 func entryFromPath(access SkillFileSystem, path string, scope string, pluginID string, remotePluginID string, pluginRoot string, agentPlugin bool) (SkillsListEntry, *SkillErrorInfo, bool) {
 	skillDir := filepath.Dir(path)
 	name := filepath.Base(skillDir)
-	data, err := skillFileSystemOrHost(access).ReadFile(path)
+	// Rust #70175/#70337: the SKILL.md read and the path canonicalization both
+	// run under the discovery timeout, and a timeout skips the skill with an
+	// error instead of falling back to an unresolved symlink.
+	skillPath, canonicalErr := canonicalizeSkillPath(skillFileSystemOrHost(access), path)
+	if canonicalErr != nil {
+		if skillErr := skillParseErrorInfo(path, scope, canonicalErr.Error()); skillErr != nil {
+			return SkillsListEntry{}, skillErr, false
+		}
+		return SkillsListEntry{}, nil, false
+	}
+	data, err := skillDiscoveryReadFile(access, path)
 	if err != nil {
 		if skillErr := skillParseErrorInfo(path, scope, "failed to read file: "+err.Error()); skillErr != nil {
 			return SkillsListEntry{}, skillErr, false
@@ -1090,25 +1287,29 @@ func entryFromPath(access SkillFileSystem, path string, scope string, pluginID s
 	name = parsed.Name
 	description := parsed.Description
 	shortDescription := parsed.ShortDescription
-	entry := SkillsListEntry{Name: name, Path: canonicalSkillPathForIdentity(path), Scope: firstNonEmpty(scope, "local"), Description: description, ShortDescription: shortDescription, Enabled: true, PluginID: pluginID, RemotePluginID: remotePluginID, AgentPlugin: agentPlugin}
+	entry := SkillsListEntry{Name: name, Path: skillPath, Scope: firstNonEmpty(scope, "local"), Description: description, ShortDescription: shortDescription, Enabled: true, PluginID: pluginID, RemotePluginID: remotePluginID, AgentPlugin: agentPlugin}
 	// Rust 72d937ed4d (#37144): keep the discovery path (which may differ
 	// from the canonical identity for symlinked skills) so catalog entries
 	// can advertise the path under the configured skill root while still
 	// selecting the canonical skill by identity.
 	entry.DiscoveryPath = filepath.ToSlash(filepath.Clean(path))
-	loadSkillMetadata(skillFileSystemOrHost(access), &entry, skillDir, pluginRoot)
+	if metadataErr := loadSkillMetadata(skillFileSystemOrHost(access), &entry, skillDir, pluginRoot); metadataErr != nil {
+		if skillErr := skillParseErrorInfo(path, scope, metadataErr.Error()); skillErr != nil {
+			return SkillsListEntry{}, skillErr, false
+		}
+		return SkillsListEntry{}, nil, false
+	}
 	return entry, nil, true
 }
 
+// canonicalSkillPathForIdentity resolves a host skill path for identity
+// comparison under the discovery timeout (Rust canonicalize_for_skill_identity).
+// A timed-out lookup keeps the unresolved path.
 func canonicalSkillPathForIdentity(path string) string {
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return filepath.Clean(resolved)
+	if resolved, err := canonicalizeSkillPath(HostSkillFileSystem{}, path); err == nil {
+		return resolved
 	}
 	return filepath.Clean(path)
-}
-
-func canonicalSkillRootForIdentity(path string) string {
-	return canonicalSkillPathForIdentity(path)
 }
 
 func skillParseErrorInfo(path string, scope string, message string) *SkillErrorInfo {
@@ -1159,6 +1360,45 @@ func applyConfig(entries []SkillsListEntry, config []ConfigEntry) []SkillsListEn
 	}
 	applyEnabled(out)
 	return out
+}
+
+// skillConfigDisablesPath mirrors Rust SkillConfigRules::resolve_disabled_paths
+// for a single (name, path) pair: rules apply in order and later rules win.
+func skillConfigDisablesPath(config []ConfigEntry, name string, targetPath string) bool {
+	if strings.TrimSpace(targetPath) == "" {
+		return false
+	}
+	targetKey := skillPathIdentityKey(targetPath)
+	disabled := false
+	for _, cfg := range config {
+		if path := strings.TrimSpace(cfg.Path); path != "" {
+			if targetKey != "" && skillPathIdentityKey(path) == targetKey {
+				disabled = !cfg.Enabled
+			}
+			continue
+		}
+		if strings.TrimSpace(cfg.Name) == name {
+			disabled = !cfg.Enabled
+		}
+	}
+	return disabled
+}
+
+// skillPathHasSuffix reports whether a configured path names a file under a
+// skills root with the given slash-separated suffix (Rust Path::ends_with).
+func skillPathHasSuffix(candidate string, suffix string) bool {
+	normalized := filepath.ToSlash(filepath.Clean(strings.TrimSpace(candidate)))
+	suffix = strings.Trim(pathpkg.Clean(suffix), "/")
+	if normalized == "" || suffix == "" {
+		return false
+	}
+	if strings.EqualFold(normalized, suffix) {
+		return true
+	}
+	if strings.HasSuffix(normalized, "/"+suffix) {
+		return true
+	}
+	return runtime.GOOS == "windows" && strings.HasSuffix(strings.ToLower(normalized), "/"+strings.ToLower(suffix))
 }
 
 func parseSkillFrontmatter(contents string, defaultName string) (*parsedSkillFrontmatter, bool) {
@@ -1346,26 +1586,39 @@ func firstLineFromText(text string) string {
 	return resolveSkillString(text, skillMaxDescriptionLen)
 }
 
-func loadSkillMetadata(access SkillFileSystem, entry *SkillsListEntry, skillDir string, pluginRoot string) {
+// loadSkillMetadata keeps optional metadata best-effort, but a timed-out probe
+// or read is an error so the skill cannot be exposed without its policy
+// (Rust #70175/#70337 load_skill_metadata). Any other failure is ignored.
+func loadSkillMetadata(access SkillFileSystem, entry *SkillsListEntry, skillDir string, pluginRoot string) error {
 	metadataPath := filepath.Join(skillDir, SkillMetadataDir, SkillMetadataFilename)
-	info, err := skillFileSystemOrHost(access).Stat(metadataPath)
-	if err != nil || info.IsDir() {
-		return
-	}
-	data, err := skillFileSystemOrHost(access).ReadFile(metadataPath)
+	info, err := skillDiscoveryStat(access, metadataPath)
 	if err != nil {
-		return
+		if errors.Is(err, errSkillDiscoveryTimeout) {
+			return errors.New("timed out reading " + SkillMetadataFilename)
+		}
+		return nil
+	}
+	if info.IsDir() {
+		return nil
+	}
+	data, err := skillDiscoveryReadFile(access, metadataPath)
+	if err != nil {
+		if errors.Is(err, errSkillDiscoveryTimeout) {
+			return errors.New("timed out reading " + SkillMetadataFilename)
+		}
+		return nil
 	}
 	var parsed skillMetadataFile
 	if err := yaml.Unmarshal(data, &parsed); err != nil {
-		return
+		return nil
 	}
 	if !skillMetadataProductsValid(parsed.Policy) {
-		return
+		return nil
 	}
 	entry.Interface = resolveSkillInterface(parsed.Interface, skillDir, pluginRoot)
 	entry.Dependencies = resolveSkillDependencies(parsed.Dependencies)
 	entry.Policy = resolveSkillPolicy(parsed.Policy)
+	return nil
 }
 
 func resolveSkillInterface(metadata *skillMetadataInterface, skillDir string, pluginRoot string) *SkillInterface {
@@ -1553,7 +1806,12 @@ var hostedBundledSkillReplacements = []struct {
 // beyond the bundled skill, and the bundled skill was not disabled by config.
 // A disabled hosted copy stays disabled without restoring the bundled one, and
 // skills from other marketplaces are untouched.
-func dedupBundledAndHostedSkills(entries []SkillsListEntry) []SkillsListEntry {
+//
+// Rust #70175/#70337: when the bundled skill did not load (for instance because
+// the system root timed out), its expected path under the system root still
+// owns the name and path opt-outs. systemRootTimedOut additionally accepts a
+// path opt-out that names the canonical spelling of that expected path.
+func dedupBundledAndHostedSkills(entries []SkillsListEntry, configEntries []ConfigEntry, systemRoot string, systemRootTimedOut bool) []SkillsListEntry {
 	out := entries
 	for _, replacement := range hostedBundledSkillReplacements {
 		isBundled := func(entry *SkillsListEntry) bool {
@@ -1571,6 +1829,33 @@ func dedupBundledAndHostedSkills(entries []SkillsListEntry) []SkillsListEntry {
 		if bundledIndex >= 0 {
 			disabled = !out[bundledIndex].Enabled
 			implicit = out[bundledIndex].AllowsImplicitInvocation()
+		}
+		// Rust #70175/#70337: the bundled skill still owns its name and path
+		// opt-outs even when a timeout kept it out of the scan, so fall back to
+		// its expected path under the system root.
+		relativePath := pathpkg.Join(replacement.name, SkillFilename)
+		bundledPath := ""
+		if bundledIndex >= 0 {
+			bundledPath = string(out[bundledIndex].Path)
+		} else if strings.TrimSpace(systemRoot) != "" {
+			bundledPath = filepath.Join(strings.TrimSpace(systemRoot), filepath.FromSlash(relativePath))
+		}
+		disabled = disabled || skillConfigDisablesPath(configEntries, replacement.name, bundledPath)
+		if !disabled && systemRootTimedOut {
+			// The system root could not be canonicalized, so also honor a path
+			// opt-out naming another spelling of the expected bundled path.
+			for _, entry := range configEntries {
+				if strings.TrimSpace(entry.Path) == "" {
+					continue
+				}
+				if !skillPathHasSuffix(entry.Path, relativePath) {
+					continue
+				}
+				if skillConfigDisablesPath(configEntries, replacement.name, entry.Path) {
+					disabled = true
+					break
+				}
+			}
 		}
 		pluginID := replacement.name + "@openai-curated-remote"
 		hostedName := replacement.name + ":" + replacement.name

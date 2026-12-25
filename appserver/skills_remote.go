@@ -10,6 +10,7 @@ import (
 	pathpkg "path"
 	"sort"
 	"strings"
+	"sync"
 
 	execserverclient "codex_go/execserver"
 	"codex_go/plugin"
@@ -61,12 +62,82 @@ type remoteEnvironmentFSCaller interface {
 	Call(context.Context, int, string, any) (json.RawMessage, error)
 }
 
+// websocketRemoteEnvironmentFSCaller speaks the exec-server filesystem methods
+// over one websocket. Rust #70175/#70337: a stalled call retires the socket so
+// later lookups reconnect instead of reading a dead connection, which keeps the
+// healthy skills of the same root loading.
 type websocketRemoteEnvironmentFSCaller struct {
+	mu   sync.Mutex
 	conn *websocket.Conn
+	dial func(ctx context.Context) (*websocket.Conn, error)
 }
 
-func (c websocketRemoteEnvironmentFSCaller) Call(ctx context.Context, id int, method string, params any) (json.RawMessage, error) {
-	return callRemoteEnvironmentFS(ctx, c.conn, id, method, params)
+func (c *websocketRemoteEnvironmentFSCaller) Call(ctx context.Context, id int, method string, params any) (json.RawMessage, error) {
+	conn, err := c.connection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := callRemoteEnvironmentFS(ctx, conn, id, method, params)
+	if err != nil {
+		var rpcErr *execServerRPCError
+		if !errors.As(err, &rpcErr) {
+			// Transport failures, including a per-call deadline that closed the
+			// socket, leave the connection unusable for the next lookup.
+			c.drop(conn)
+		}
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (c *websocketRemoteEnvironmentFSCaller) connection(ctx context.Context) (*websocket.Conn, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		return c.conn, nil
+	}
+	if c.dial == nil {
+		return nil, errors.New("websocket exec-server connection is unavailable")
+	}
+	conn, err := c.dial(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.conn = conn
+	return conn, nil
+}
+
+// drop retires conn after a transport failure. A call that was abandoned on a
+// timeout must not clobber a connection a later lookup already redialed.
+func (c *websocketRemoteEnvironmentFSCaller) drop(conn *websocket.Conn) {
+	c.mu.Lock()
+	if c.conn == conn {
+		c.conn = nil
+	}
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
+}
+
+func (c *websocketRemoteEnvironmentFSCaller) Retire() {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.CloseNow()
+	}
+}
+
+func (c *websocketRemoteEnvironmentFSCaller) Close() {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.Close(websocket.StatusNormalClosure, "")
+	}
 }
 
 type clientRemoteEnvironmentFSCaller struct {
@@ -199,33 +270,103 @@ func discoverRemoteEnvironmentSkillsWithSandbox(ctx context.Context, record *Env
 		defer client.Close()
 		caller = clientRemoteEnvironmentFSCaller{client: client}
 	} else {
-		conn, _, err := websocket.Dial(ctx, record.ExecServerURL, execServerDialOptions(record))
+		dial := func(dialCtx context.Context) (*websocket.Conn, error) {
+			return dialRemoteSkillWebsocket(dialCtx, record)
+		}
+		conn, err := dial(ctx)
 		if err != nil {
 			return nil, nil, err
 		}
-		defer conn.Close(websocket.StatusNormalClosure, "")
-		if err := writeExecServerJSON(ctx, conn, &execServerJSONRPCRequest{
-			JSONRPC: "2.0",
-			ID:      1,
-			Method:  "initialize",
-			Params: map[string]any{
-				"clientName": "codex-go",
-			},
-		}); err != nil {
-			return nil, nil, err
-		}
-		if _, err := readExecServerResponse(ctx, conn, 1); err != nil {
-			return nil, nil, err
-		}
-		if err := writeExecServerJSON(ctx, conn, &execServerJSONRPCRequest{
-			JSONRPC: "2.0",
-			Method:  "initialized",
-		}); err != nil {
-			return nil, nil, err
-		}
-		caller = websocketRemoteEnvironmentFSCaller{conn: conn}
+		wsCaller := &websocketRemoteEnvironmentFSCaller{conn: conn, dial: dial}
+		defer wsCaller.Close()
+		caller = wsCaller
 	}
 	return discoverEnvironmentSkillsWithCaller(ctx, record.EnvironmentID, rootPath, caller, sandboxContext)
+}
+
+// dialRemoteSkillWebsocket opens the exec-server socket and completes the
+// initialize handshake used by the executor skill filesystem calls.
+func dialRemoteSkillWebsocket(ctx context.Context, record *EnvironmentRecord) (*websocket.Conn, error) {
+	conn, _, err := websocket.Dial(ctx, record.ExecServerURL, execServerDialOptions(record))
+	if err != nil {
+		return nil, err
+	}
+	if err := writeExecServerJSON(ctx, conn, &execServerJSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      1,
+		Method:  "initialize",
+		Params: map[string]any{
+			"clientName": "codex-go",
+		},
+	}); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	if _, err := readExecServerResponse(ctx, conn, 1); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	if err := writeExecServerJSON(ctx, conn, &execServerJSONRPCRequest{
+		JSONRPC: "2.0",
+		Method:  "initialized",
+	}); err != nil {
+		_ = conn.CloseNow()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// skillDiscoveryTimeoutCaller bounds every executor skill filesystem call with
+// the discovery deadline (Rust #70175/#70337 with_discovery_timeout), so a
+// stalled lookup skips only the affected root or skill.
+type skillDiscoveryTimeoutCaller struct {
+	inner remoteEnvironmentFSCaller
+}
+
+func (c skillDiscoveryTimeoutCaller) Call(ctx context.Context, id int, method string, params any) (json.RawMessage, error) {
+	if skillDiscoveryTimeout <= 0 {
+		return c.inner.Call(ctx, id, method, params)
+	}
+	callCtx, cancel := context.WithTimeout(ctx, skillDiscoveryTimeout)
+	defer cancel()
+	type callOutcome struct {
+		raw json.RawMessage
+		err error
+	}
+	results := make(chan callOutcome, 1)
+	go func() {
+		raw, err := c.inner.Call(callCtx, id, method, params)
+		results <- callOutcome{raw: raw, err: err}
+	}()
+	select {
+	case result := <-results:
+		if result.err != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded) {
+			retireEnvironmentFSCaller(c.inner)
+			return nil, errSkillDiscoveryTimeout
+		}
+		return result.raw, result.err
+	case <-callCtx.Done():
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		retireEnvironmentFSCaller(c.inner)
+		return nil, errSkillDiscoveryTimeout
+	}
+}
+
+// environmentFSCallerRetirer is implemented by transports that must drop a
+// connection a stalled lookup left unusable.
+type environmentFSCallerRetirer interface {
+	Retire()
+}
+
+func retireEnvironmentFSCaller(caller remoteEnvironmentFSCaller) {
+	switch typed := caller.(type) {
+	case environmentFSCallerRetirer:
+		typed.Retire()
+	case sandboxedEnvironmentFSCaller:
+		retireEnvironmentFSCaller(typed.inner)
+	}
 }
 
 func discoverLocalEnvironmentSkillsWithSandbox(ctx context.Context, rootPath string, sandboxContext *execserverclient.FileSystemSandboxContext) ([]SkillsListEntry, []string, error) {
@@ -233,7 +374,7 @@ func discoverLocalEnvironmentSkillsWithSandbox(ctx context.Context, rootPath str
 }
 
 func discoverEnvironmentSkillsWithCaller(ctx context.Context, environmentID string, rootPath string, caller remoteEnvironmentFSCaller, sandboxContext *execserverclient.FileSystemSandboxContext) ([]SkillsListEntry, []string, error) {
-	caller = sandboxedEnvironmentFSCaller{inner: caller, sandbox: sandboxContext}
+	caller = skillDiscoveryTimeoutCaller{inner: sandboxedEnvironmentFSCaller{inner: caller, sandbox: sandboxContext}}
 	walkRaw, err := caller.Call(ctx, 2, "fs/walk", map[string]any{
 		"path": rootPath,
 		"options": map[string]any{
@@ -244,6 +385,10 @@ func discoverEnvironmentSkillsWithCaller(ctx context.Context, environmentID stri
 		},
 	})
 	if err != nil {
+		if errors.Is(err, errSkillDiscoveryTimeout) {
+			// Rust #70175: a stalled root walk warns and skips the root.
+			return nil, []string{fmt.Sprintf("failed to walk skills root %s: %s", rootPath, err.Error())}, nil
+		}
 		return nil, nil, err
 	}
 	var walk remoteFSWalkResponse
@@ -275,17 +420,35 @@ func discoverEnvironmentSkillsWithCaller(ctx context.Context, environmentID stri
 			continue
 		}
 		pluginDescriptor, _ := remotePluginDescriptorForSkill(entry.Path, pluginNamespaces)
+		if pluginDescriptor.TimedOut {
+			// Rust #70337: a timed-out manifest lookup skips the skill instead
+			// of exposing it without its plugin namespace.
+			warnings = append(warnings, fmt.Sprintf("Failed to load environment skill at %s: %s", entry.Path, "timed out reading plugin manifest"))
+			continue
+		}
 		if pluginDescriptor.Agent && !remoteAgentPluginDirectChildSkill(pluginDescriptor.Root, entry.Path) {
 			continue
 		}
 		contents, err := readRemoteEnvironmentText(ctx, caller, &nextID, entry.Path)
 		if err != nil {
-			return nil, warnings, err
+			// Rust #70175: a stalled or unreadable SKILL.md reports the skill
+			// and lets its healthy siblings keep loading.
+			warnings = append(warnings, fmt.Sprintf("Failed to load environment skill at %s: %s", entry.Path, "failed to read file: "+err.Error()))
+			continue
 		}
 		metadataPath := remoteSkillMetadataPath(entry.Path)
 		metadataContents := ""
 		if remoteFiles[remoteNormalizePathKey(metadataPath)] {
-			metadataContents, _ = readRemoteEnvironmentText(ctx, caller, &nextID, metadataPath)
+			metadataContents, err = readRemoteEnvironmentText(ctx, caller, &nextID, metadataPath)
+			if err != nil {
+				if errors.Is(err, errSkillDiscoveryTimeout) {
+					// Rust #70175/#70337: never expose a skill whose policy never
+					// loaded.
+					warnings = append(warnings, fmt.Sprintf("Failed to load environment skill at %s: %s", entry.Path, "timed out reading "+SkillMetadataFilename))
+					continue
+				}
+				metadataContents = ""
+			}
 		}
 		pluginNamespace := pluginDescriptor.Name
 		if skillEntry, warning, ok := remoteSkillEntryFromContents(environmentID, entry.Path, contents, metadataContents, pluginNamespace); ok {
@@ -335,21 +498,16 @@ func readRemoteEnvironmentSkillTextWithSandbox(ctx context.Context, record *Envi
 		defer client.Close()
 		caller = clientRemoteEnvironmentFSCaller{client: client}
 	} else {
-		conn, _, err := websocket.Dial(ctx, record.ExecServerURL, execServerDialOptions(record))
+		dial := func(dialCtx context.Context) (*websocket.Conn, error) {
+			return dialRemoteSkillWebsocket(dialCtx, record)
+		}
+		conn, err := dial(ctx)
 		if err != nil {
 			return "", err
 		}
-		defer conn.Close(websocket.StatusNormalClosure, "")
-		if err := writeExecServerJSON(ctx, conn, &execServerJSONRPCRequest{JSONRPC: "2.0", ID: 1, Method: "initialize", Params: map[string]any{"clientName": "codex-go"}}); err != nil {
-			return "", err
-		}
-		if _, err := readExecServerResponse(ctx, conn, 1); err != nil {
-			return "", err
-		}
-		if err := writeExecServerJSON(ctx, conn, &execServerJSONRPCRequest{JSONRPC: "2.0", Method: "initialized"}); err != nil {
-			return "", err
-		}
-		caller = websocketRemoteEnvironmentFSCaller{conn: conn}
+		wsCaller := &websocketRemoteEnvironmentFSCaller{conn: conn, dial: dial}
+		defer wsCaller.Close()
+		caller = wsCaller
 	}
 	caller = sandboxedEnvironmentFSCaller{inner: caller, sandbox: sandboxContext}
 	nextID := 2
@@ -391,6 +549,9 @@ type remotePluginDescriptor struct {
 	Root  string
 	Name  string
 	Agent bool
+	// TimedOut records a stalled plugin manifest lookup. Falling back to an
+	// unqualified name could bypass a name-based opt-out (Rust #70337).
+	TimedOut bool
 }
 
 func remotePluginNamespacesFromInventory(ctx context.Context, caller remoteEnvironmentFSCaller, nextID *int, remoteFiles map[string]bool) map[string]remotePluginDescriptor {
@@ -455,7 +616,14 @@ func remotePluginNamespaceForRoot(ctx context.Context, caller remoteEnvironmentF
 	for priority, relativePath := range append([]string{remoteAgentPluginManifestPath}, remoteDiscoverablePluginManifestPaths...) {
 		manifestPath := remoteJoin(pluginRoot, relativePath)
 		exists, err := probe(manifestPath)
-		if err != nil || !exists {
+		if err != nil {
+			if errors.Is(err, errSkillDiscoveryTimeout) {
+				// Rust #70337: a timed-out probe stops the ancestor search.
+				return remotePluginDescriptor{Root: remoteNormalizePathKey(pluginRoot), TimedOut: true}, true
+			}
+			continue
+		}
+		if !exists {
 			continue
 		}
 		candidates = append(candidates, remotePluginManifestCandidate{path: manifestPath, priority: priority, agent: relativePath == remoteAgentPluginManifestPath})
@@ -509,6 +677,9 @@ func remotePluginDescriptorFromCandidates(ctx context.Context, caller remoteEnvi
 	for _, candidate := range candidates {
 		contents, err := readRemoteEnvironmentText(ctx, caller, nextID, candidate.path)
 		if err != nil {
+			if errors.Is(err, errSkillDiscoveryTimeout) {
+				return remotePluginDescriptor{Root: remoteNormalizePathKey(pluginRoot), TimedOut: true}, true
+			}
 			continue
 		}
 		if candidate.agent {
@@ -541,8 +712,10 @@ func remotePluginDescriptorForSkill(skillPath string, pluginNamespaces map[strin
 	}
 	current := remoteNormalizePathKey(remoteSkillDir(skillPath))
 	for {
-		if descriptor, ok := pluginNamespaces[current]; ok && descriptor.Name != "" {
-			return descriptor, true
+		if descriptor, ok := pluginNamespaces[current]; ok {
+			if descriptor.TimedOut || descriptor.Name != "" {
+				return descriptor, true
+			}
 		}
 		parent := remoteNormalizePathKey(remoteSkillDir(current))
 		if parent == "" || parent == current {
@@ -606,8 +779,11 @@ func readRemoteEnvironmentText(ctx context.Context, caller remoteEnvironmentFSCa
 	if metadata.Size > maxExecutorSkillResourceBytes {
 		return "", fmt.Errorf("environment skill resource %s exceeds %d bytes", path, maxExecutorSkillResourceBytes)
 	}
-	if streamCaller, ok := caller.(clientRemoteEnvironmentFSCaller); ok && streamCaller.client != nil {
-		return readClientEnvironmentTextStream(ctx, streamCaller.client, path, metadata.Size)
+	if client, bounded := remoteEnvironmentStreamingClient(caller); client != nil {
+		if bounded {
+			return readBoundedClientEnvironmentTextStream(ctx, client, path, metadata.Size)
+		}
+		return readClientEnvironmentTextStream(ctx, client, path, metadata.Size)
 	}
 	id := *nextID
 	*nextID = *nextID + 1
@@ -627,6 +803,41 @@ func readRemoteEnvironmentText(ctx context.Context, caller remoteEnvironmentFSCa
 		return "", fmt.Errorf("environment skill resource %s exceeds %d bytes", path, maxExecutorSkillResourceBytes)
 	}
 	return string(data), nil
+}
+
+// remoteEnvironmentStreamingClient finds the multiplexed exec-server client
+// behind the skill discovery wrappers, so executor reads keep streaming through
+// fs/open and fs/readBlock (Rust #39620). bounded reports that the caller chain
+// carries the discovery timeout wrapper, which also bounds the streamed read;
+// resource reads outside discovery keep Rust's unbounded read_file_stream.
+func remoteEnvironmentStreamingClient(caller remoteEnvironmentFSCaller) (*execserverclient.Client, bool) {
+	switch typed := caller.(type) {
+	case clientRemoteEnvironmentFSCaller:
+		if typed.client != nil {
+			return typed.client, false
+		}
+	case sandboxedEnvironmentFSCaller:
+		return remoteEnvironmentStreamingClient(typed.inner)
+	case skillDiscoveryTimeoutCaller:
+		client, _ := remoteEnvironmentStreamingClient(typed.inner)
+		return client, client != nil
+	}
+	return nil, false
+}
+
+// readBoundedClientEnvironmentTextStream applies the discovery deadline to the
+// streaming read (Rust #70175/#70337 read_discovery_file).
+func readBoundedClientEnvironmentTextStream(ctx context.Context, client *execserverclient.Client, path string, size int64) (string, error) {
+	if skillDiscoveryTimeout <= 0 {
+		return readClientEnvironmentTextStream(ctx, client, path, size)
+	}
+	readCtx, cancel := context.WithTimeout(ctx, skillDiscoveryTimeout)
+	defer cancel()
+	contents, err := readClientEnvironmentTextStream(readCtx, client, path, size)
+	if err != nil && ctx.Err() == nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) {
+		return "", errSkillDiscoveryTimeout
+	}
+	return contents, err
 }
 
 // readClientEnvironmentTextStream reads a remote environment file through the
