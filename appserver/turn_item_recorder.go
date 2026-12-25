@@ -614,6 +614,27 @@ func (rec *appTurnItemRecorder) responseItems(item model.AgentItem, response *mo
 				planKey = fmt.Sprintf("response-%d", ctx.ResponseIndex)
 			}
 			planID := planIDs.complete(planKey)
+			// Plans completed by a failed attempt survive the retry in the final
+			// turn projection. Persist them before the retry's plan so live
+			// rollout order matches the final order instead of appending the
+			// earlier plan after the later one.
+			for _, prior := range planIDs.completedPlans() {
+				if prior.ID == planID {
+					continue
+				}
+				priorMetadata := appTurnMetadata(rec.turnID, map[string]any{
+					"responseId":  prior.ResponseID,
+					"response_id": prior.ResponseID,
+				})
+				out = append(out, session.Item{
+					ID:         prior.ID,
+					Type:       "plan",
+					Text:       prior.Text,
+					CreatedAt:  createdAt,
+					Metadata:   priorMetadata,
+					ResponseID: prior.ResponseID,
+				})
+			}
 			planItem := session.Item{
 				ID:         planID,
 				Type:       "plan",
