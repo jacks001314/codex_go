@@ -10946,19 +10946,32 @@ func TestRuntimeRouterTurnStartRunsRuntimeAndPersistsItems(t *testing.T) {
 		t.Fatalf("turn start error: %+v", turnStart.Error)
 	}
 	turnID := turnStart.Result.(*turn.TurnStartResponse).Turn.ID
-
-	record := waitForSessionItem(t, store, threadID, "agent_message")
+	waitForTurnCompletedStatus(t, sink, turnID, TurnStatusCompleted)
+	record, err := store.Read(session.ThreadID(threadID), true, true)
+	if err != nil {
+		t.Fatalf("store.Read() error = %v", err)
+	}
 	if len(record.Items) < 2 {
 		t.Fatalf("record items = %#v", record.Items)
 	}
 	if record.Metadata.SessionPrefix == "" {
 		t.Fatalf("session prefix missing: %#v", record.Metadata)
 	}
-	if got := record.Items[len(record.Items)-1].Metadata["turnId"]; got != turnID {
+	var assistant *session.Item
+	for i := range record.Items {
+		if record.Items[i].Type == "agent_message" {
+			assistant = &record.Items[i]
+			break
+		}
+	}
+	if assistant == nil {
+		t.Fatalf("assistant message missing from record items = %#v", record.Items)
+	}
+	if got := assistant.Metadata["turnId"]; got != turnID {
 		t.Fatalf("assistant turn id = %#v, want %s", got, turnID)
 	}
-	if record.Items[len(record.Items)-1].Metadata["timingProfile"] == nil || record.Items[len(record.Items)-1].Metadata["timing_profile"] == nil {
-		t.Fatalf("assistant timing profile metadata = %#v", record.Items[len(record.Items)-1].Metadata)
+	if assistant.Metadata["timingProfile"] == nil || assistant.Metadata["timing_profile"] == nil {
+		t.Fatalf("assistant timing profile metadata = %#v", assistant.Metadata)
 	}
 	if record.Metadata.LastResponseID != "resp-"+turnID {
 		t.Fatalf("last response id = %q", record.Metadata.LastResponseID)

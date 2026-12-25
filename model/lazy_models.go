@@ -134,6 +134,62 @@ func (m *LazyModelsManager) RefreshAfterAuthChange() {
 	m.resolve().RefreshAfterAuthChange()
 }
 
+// ModelListUpdates forwards the resolved catalog's list-change wake channel
+// (Rust #70606). An unresolved lazy manager has no channel yet; the first
+// resolution happens on the same model/list call that starts the watcher.
+func (m *LazyModelsManager) ModelListUpdates() <-chan bool {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	cached := m.cached
+	m.mu.Unlock()
+	if cached == nil {
+		// A caller may subscribe before the first catalog read resolves the
+		// manager; resolve now so the channel belongs to the live catalog.
+		cached = m.resolve()
+	}
+	if cached == nil {
+		return nil
+	}
+	return cached.ModelListUpdates()
+}
+
+// ModelListUpdated forwards the resolved catalog's list-update value
+// (Rust #70606 `watch::Receiver::borrow`).
+func (m *LazyModelsManager) ModelListUpdated() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	cached := m.cached
+	m.mu.Unlock()
+	if cached == nil {
+		return false
+	}
+	if reporter, ok := cached.(interface{ ModelListUpdated() bool }); ok {
+		return reporter.ModelListUpdated()
+	}
+	return false
+}
+
+// ModelListUpdatesVersion forwards the resolved catalog's list-update counter.
+func (m *LazyModelsManager) ModelListUpdatesVersion() uint64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	cached := m.cached
+	m.mu.Unlock()
+	if cached == nil {
+		return 0
+	}
+	if reporter, ok := cached.(interface{ ModelListUpdatesVersion() uint64 }); ok {
+		return reporter.ModelListUpdatesVersion()
+	}
+	return 0
+}
+
 // CatalogIdentity forwards the running catalog's identity (Rust #46508).
 func (m *LazyModelsManager) CatalogIdentity() string {
 	if m == nil {

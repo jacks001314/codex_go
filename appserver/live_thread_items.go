@@ -13,8 +13,8 @@ import (
 
 // openLiveThreadItems starts the fork-visible overlay for a running app-server
 // turn. Rust records completed conversation items into the live thread store as
-// they arrive; the Go runtime persists the turn in one batch at its boundary,
-// so this overlay supplies the in-flight suffix to fork readers.
+// they arrive; this overlay also exposes the in-flight suffix to fork readers
+// while the durable recorder persists each item.
 func (r *RuntimeRouter) openLiveThreadItems(threadID string, turnID string) *session.LiveThreadItems {
 	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
 		return nil
@@ -23,6 +23,20 @@ func (r *RuntimeRouter) openLiveThreadItems(threadID string, turnID string) *ses
 		return nil
 	}
 	return session.OpenLiveThreadItems(r.services.ThreadRouter.store, session.ThreadID(threadID), turnID)
+}
+
+// liveResponseItemRecorder keeps the fork overlay and optional response logger
+// in step with the live item recorder. The optional next callback preserves
+// the Rust #47649 agent-response telemetry contract.
+func (rec *appTurnItemRecorder) liveResponseItemRecorder(live *session.LiveThreadItems, next func(model.AgentItem)) func(model.AgentItem) {
+	return func(item model.AgentItem) {
+		if live != nil && rec != nil && rec.router != nil {
+			rec.router.recordLiveResponseItem(live, rec.turnID, item)
+		}
+		if next != nil {
+			next(item)
+		}
+	}
 }
 
 func (r *RuntimeRouter) liveResponseItemRecorder(live *session.LiveThreadItems, turnID string, next func(model.AgentItem)) func(model.AgentItem) {
@@ -37,10 +51,10 @@ func (r *RuntimeRouter) liveResponseItemRecorder(live *session.LiveThreadItems, 
 	}
 }
 
-// recordLiveResponseItem records the completed response items that the final
-// turn persistence stores directly. Tool calls are recorded by
-// liveToolCompletedRecorder with the same representation the final turn uses,
-// so a fork never sees a half-formed call.
+// recordLiveResponseItem records every completed response item observed by the
+// durable turn recorder. Tool calls are also persisted at the dispatch boundary,
+// so the overlay keeps the call shape visible for fork readers without
+// duplicating the durable append.
 func (r *RuntimeRouter) recordLiveResponseItem(live *session.LiveThreadItems, turnID string, item model.AgentItem) {
 	if live == nil {
 		return
@@ -50,9 +64,12 @@ func (r *RuntimeRouter) recordLiveResponseItem(live *session.LiveThreadItems, tu
 		itemType = "agent_message"
 	}
 	switch itemType {
-	case "function_call", "custom_tool_call", "tool_search_call", "local_shell_call",
-		"image_generation_call", "compaction", "context_compaction":
+	case "local_shell_call", "image_generation_call", "compaction", "context_compaction":
 		return
+	case "function_call", "custom_tool_call", "tool_search_call":
+		if strings.TrimSpace(item.CallID) == "" && strings.TrimSpace(item.ID) == "" {
+			return
+		}
 	case "web_search_call":
 		action, query := appWebSearchActionFromAgentItem(&item)
 		raw, _ := json.Marshal(&item)

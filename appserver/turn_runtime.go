@@ -2113,6 +2113,27 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if len(runConfig.OverrideInputItems) > 0 {
 		params.AdditionalInputItems = append(params.AdditionalInputItems, runConfig.OverrideInputItems...)
 	}
+	liveRecorder := r.newAppTurnItemRecorder(threadID, turnID, startedAt)
+	if liveRecorder != nil {
+		liveRecorder.setPlanMode(turnStartPlanMode(params), r.planIdentitiesForTurn(threadID, turnID))
+		// Rust records turn-start context before the accepted user prompt so
+		// history readers and mid-turn compaction see the same ordering.
+		liveRecorder.record(runConfig.SessionItems)
+		liveRecorder.finalizeItem = func(item *session.Item) {
+			if !item.FileBackedToolAudioPending {
+				return
+			}
+			// Only prepare items that still carry inline audio. Items restored
+			// from a persisted record have already been converted to file IDs and
+			// must not be uploaded a second time.
+			if !session.ItemHasInlineToolAudio(item) {
+				item.FileBackedToolAudioPending = false
+				return
+			}
+			prepared := r.prepareFileBackedToolAudioForTurn(params, []session.Item{cloneRuntimeSessionItem(*item)})
+			*item = prepared[0]
+		}
+	}
 	// Rust #46258: prepare structured images before emitting the user message
 	// event so the live event and persisted display history carry the prepared
 	// uploaded file IDs.
@@ -2136,6 +2157,11 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// takes it, so the rollout carries the delivery boundary before the first
 	// sampling request.
 	r.persistRuntimeAgentCommunications(threadID, turnID, params, startedAt)
+	if liveRecorder != nil {
+		// Trusted configuration updates follow the accepted input, matching
+		// Rust's record_reasoning_effort_override at the first sampling step.
+		liveRecorder.record(trustedConfigurationUpdateSessionItems(params.AdditionalInputItems, turnID, startedAt))
+	}
 	agentPrompt := promptFromTurnStart(params)
 	inputItems := append([]any(nil), runConfig.InputItems...)
 	// Configuration updates are carried as post-prompt items so they follow the
@@ -2184,7 +2210,15 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if liveItems != nil {
 		defer liveItems.Close()
 	}
-	samplingCompaction := r.midTurnSamplingCompaction(threadID, turnID, connectionID, params, runConfig, startedAt, liveItems)
+	if runConfig.RecordExtraSessionItems != nil {
+		runConfig.RecordExtraSessionItems(func(items []session.Item) {
+			if liveItems != nil {
+				liveItems.Append(items...)
+			}
+			liveRecorder.record(items)
+		})
+	}
+	samplingCompaction := r.midTurnSamplingCompaction(threadID, turnID, connectionID, params, runConfig, startedAt, liveItems, liveRecorder)
 	// Rust #44675/#50050: refresh AGENTS.md, plugin, and skill context from the
 	// capability snapshot captured for every model request.
 	instructionsProvider := r.turnStepInstructionsProvider(threadID, turnID, params, runConfig)
@@ -2215,10 +2249,33 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if params != nil {
 		timingState.BindMilestoneWatches(params.MilestoneWatches)
 	}
-	onToolCompleted := r.runtimeToolCompletedNotifier(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled)
-	onToolCompleted = r.liveToolCompletedRecorder(liveItems, turnID, onToolCompleted)
-	onCompletedResponseItem := r.agentResponseRecorder(ctx, threadID, turnID, runConfig)
-	onCompletedResponseItem = r.liveResponseItemRecorder(liveItems, turnID, onCompletedResponseItem)
+	onToolCallRecorded := func(_ context.Context, invocation *tool.Invocation, recordedAt time.Time) {
+		if liveItems != nil {
+			execution := &turn.ToolExecutionResult{Invocation: invocation, StartedAt: invocation.StartedAt}
+			if item, ok := sessionItemForAppToolCall(turnID, execution, recordedAt, nil); ok {
+				liveItems.Append(item)
+			}
+		}
+		liveRecorder.recordToolCallRecorded(invocation, recordedAt)
+	}
+	notifyToolCompleted := r.runtimeToolCompletedNotifier(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled)
+	onToolCompleted := func(cbCtx context.Context, execution *turn.ToolExecutionResult) {
+		if liveItems != nil {
+			r.recordLiveToolExecution(liveItems, turnID, execution)
+		}
+		liveRecorder.recordToolCompleted(execution)
+		if notifyToolCompleted != nil {
+			notifyToolCompleted(cbCtx, execution)
+		}
+	}
+	agentResponseLog := r.agentResponseRecorder(ctx, threadID, turnID, runConfig)
+	onCompletedResponseItem := liveRecorder.liveResponseItemRecorder(liveItems, agentResponseLog)
+	onCompletedResponseItemWithContext := func(item model.AgentItem, itemCtx turn.CompletedResponseItemContext) {
+		liveRecorder.recordCompletedResponseItem(item, itemCtx)
+		if onCompletedResponseItem != nil {
+			onCompletedResponseItem(item)
+		}
+	}
 	responseProcessMode := config.ResponseProcessModeStreaming
 	if cfg, cfgErr := r.effectiveConfigForTurn(params); cfgErr == nil && cfg != nil {
 		responseProcessMode = cfg.ResponseProcessMode()
@@ -2282,6 +2339,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		AttestationProvider:          runConfig.AttestationProvider,
 		OutputSchema:                 params.OutputSchema,
 		PostToolInputItems:           runConfig.PostToolInputItems,
+		OnToolCallRecorded:           onToolCallRecorded,
 		OnToolStarted:                r.runtimeToolStartedNotifierForConnection(threadID, turnID, firstNonEmpty(params.CWD, r.services.DefaultCWD), runConfig.UnifiedExecEnabled, connectionID),
 		OnToolCompleted:              onToolCompleted,
 		EmitCodeModeNestedLifecycle:  true,
@@ -2315,7 +2373,14 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		OnTokenUsage: func(usage model.AgentUsage) {
 			r.recordGoalTokenUsageWithDescendants(threadID, turnID, usage)
 		},
-		OnCompletedResponseItem: onCompletedResponseItem,
+		OnCompletedResponseItem:            onCompletedResponseItem,
+		OnCompletedResponseItemWithContext: onCompletedResponseItemWithContext,
+		OnCompletedResponse: func(response *model.AgentResponse, responseCtx turn.CompletedResponseItemContext) {
+			liveRecorder.recordCompletedResponse(response, responseCtx, runConfig.Model, params)
+		},
+		OnContinuedSampling: func(_ *model.AgentResponse, _ *turn.ContinuedSamplingContext) {
+			liveRecorder.flushTokenCount(runConfig.Model, params)
+		},
 		// Rust #53670: the usage a terminal incomplete response reported is
 		// charged to the cumulative total and to the shared rollout budget
 		// instead of being dropped with the error, while the context baseline
@@ -2433,13 +2498,34 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	}
 	items = append(items, r.sessionItemsForTurn(turnID, params, result, startedAt, planIdentities)...)
 	items = interleavePendingUnifiedExecItems(items, r.drainPendingUnifiedExecItems(threadID, turnID))
-	items = r.prepareFileBackedToolAudioForTurn(params, items)
 	if promptPersisted {
 		items = withoutRuntimeUserPromptItem(items, turnID)
 	}
+	// The durable record already contains live turn-start/generated items,
+	// including live tool audio that was prepared before its append. Only
+	// prepare fresh tool audio for candidate items not yet in the record, so a
+	// live-recorded clip is never uploaded twice.
+	if record, recErr := r.threadRecord(session.ThreadID(threadID), true, true); recErr == nil && record != nil {
+		missingForPrepare := liveRecorder.takeMissing(record.Items, items)
+		prepared := r.prepareFileBackedToolAudioForTurn(params, missingForPrepare)
+		items = mergeFinalTurnSessionItems(record, prepared)
+	} else {
+		items = r.prepareFileBackedToolAudioForTurn(params, items)
+	}
 	r.attributeSessionCommandItems(threadID, turnID, items)
-	if len(items) > 0 {
-		if _, err := r.runtimeAppendItemsWithRawEvents(session.ThreadID(threadID), items, false); err != nil {
+	liveRecorder.applyFinalMetadata(items, result.TimingProfile, result.SampledThroughSequence)
+	// Completed response items, tool calls, and tool outputs were persisted as
+	// they happened. Append only the remaining final projection (turn-start
+	// context, injected extras, and any fallback item the live callbacks did not
+	// see), preserving the durable history and rollout order.
+	var missingItems []session.Item
+	if record, recErr := r.threadRecord(session.ThreadID(threadID), true, true); recErr == nil && record != nil {
+		missingItems = liveRecorder.takeMissing(record.Items, items)
+	} else {
+		missingItems = items
+	}
+	if len(missingItems) > 0 {
+		if _, err := r.runtimeAppendItemsWithRawEvents(session.ThreadID(threadID), missingItems, false); err != nil {
 			r.unifiedExecPersistMu.Unlock()
 			r.finishTurnWithErrorAnalytics(threadID, turnID, startedAtMS, err, &turnCompletionAnalyticsContext{
 				ConnectionID: connectionID,
@@ -2451,9 +2537,13 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			})
 			return
 		}
-		if rolloutErr := r.appendRuntimeRollout(threadID, items, startedAt); rolloutErr != nil {
-			slog.Warn("failed to persist turn items to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(items), "error", rolloutErr)
+		if rolloutErr := r.appendRuntimeRollout(threadID, missingItems, startedAt); rolloutErr != nil {
+			slog.Warn("failed to persist turn items to rollout", "thread_id", threadID, "turn_id", turnID, "item_count", len(missingItems), "error", rolloutErr)
 		}
+	}
+	liveRecorder.flushRolloutUnderRouterLock()
+	if liveRecorder != nil {
+		liveRecorder.flushTokenCountUnderRouterLock(runConfig.Model, params)
 	}
 	hasMemoryCitation := r.recordMemoryCitationUsage(threadID, items)
 	memoryCfg := r.effectiveMCPConfigForThread(threadID)
@@ -2494,6 +2584,11 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 				})
 			}
 		}
+		if threadItemWireType(&threadItem) == "userMessage" {
+			// The accepted user prompt already emitted its started/completed pair
+			// in appendRuntimeUserPromptItem; do not send a second completion.
+			continue
+		}
 		if shouldNotifyRuntimeItemCompleted(threadItem) {
 			r.notify(NotificationItemCompleted, &ItemCompletedNotification{
 				Item:              payload,
@@ -2532,11 +2627,16 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		if tokenInfo != nil {
 			usage.Total = tokenInfo.Total
 			usage.Last = tokenInfo.Last
-			total := TokenUsageBreakdown{}
-			if tokenInfo.Total != nil {
-				total = *tokenInfo.Total
+			// Per-response usage records and token_count events are written live
+			// at their Rust boundaries. Only turns without a live recorder need
+			// the compatibility fan-out here.
+			if liveRecorder == nil {
+				total := TokenUsageBreakdown{}
+				if tokenInfo.Total != nil {
+					total = *tokenInfo.Total
+				}
+				r.appendTurnTokenUsageRecords(threadID, turnID, rootTurnID, runConfig.Model, result, total)
 			}
-			r.appendTurnTokenUsageRecords(threadID, turnID, rootTurnID, runConfig.Model, result, total)
 		}
 		r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
 			ThreadID:   threadID,
@@ -2805,7 +2905,7 @@ func (r *RuntimeRouter) autoCompactFallbackFollowUp(threadID string, runConfig *
 // The active context is measured from the last sampled response (Rust's
 // context_window_token_status uses the last response plus items recorded after
 // it), not the accumulated turn usage.
-func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string, connectionID string, params *turn.TurnStartParams, runConfig *appTurnRunConfig, startedAt time.Time, liveItems *session.LiveThreadItems) turn.SamplingCompaction {
+func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string, connectionID string, params *turn.TurnStartParams, runConfig *appTurnRunConfig, startedAt time.Time, liveItems *session.LiveThreadItems, liveRecorder *appTurnItemRecorder) turn.SamplingCompaction {
 	if r == nil || runConfig == nil || params == nil || strings.TrimSpace(threadID) == "" {
 		return nil
 	}
@@ -2894,8 +2994,9 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 		}
 		// Compaction replaced the durable history with a baseline that already
 		// includes every item recorded so far, so the pre-compaction suffix must
-		// not reappear in a later fork.
+		// not reappear in a later fork or be re-appended by the final batch.
 		_ = liveItems.Rebase(nil)
+		liveRecorder.reset()
 		if len(compactedItems) == 0 {
 			return nil, errors.New("context compaction returned an empty replacement history")
 		}
@@ -5624,7 +5725,11 @@ func (r *RuntimeRouter) withRuntimeRollout(threadID string, apply func(*rollout.
 }
 
 func (r *RuntimeRouter) openRuntimeRollout(threadID string) (*rollout.Recorder, error) {
-	codexHome := r.codexHomeForRollout()
+	// The ThreadRouter owns rollout creation under its session store root.
+	// Prefer that home so a test or embedded router whose Config home differs
+	// from the store home does not look for the rollout in the wrong tree,
+	// create a second file, or fail with Windows' "The file exists".
+	codexHome := r.rolloutHome()
 	if codexHome == "" {
 		return nil, nil
 	}
@@ -5656,9 +5761,18 @@ func (r *RuntimeRouter) openRuntimeRollout(threadID string) (*rollout.Recorder, 
 		r.clearRuntimeSeedRolloutMarker(record)
 	}
 	if err := r.services.ThreadRouter.createThreadRollout(recordForRollout, recordForRollout.CreatedAt); err != nil {
-		return nil, err
+		// Another writer may have materialized the same thread rollout between
+		// FindThreadPath and createThreadRollout (the filename is stable per
+		// thread). Treat that as success and resume the existing file.
+		if existing, findErr := rollout.FindThreadPath(codexHome, threadID, false); findErr == nil {
+			path = existing
+		} else {
+			return nil, err
+		}
 	}
-	path, err = rollout.FindThreadPath(codexHome, threadID, false)
+	if strings.TrimSpace(path) == "" {
+		path, err = rollout.FindThreadPath(codexHome, threadID, false)
+	}
 	if err != nil {
 		return nil, nil
 	}
@@ -5829,6 +5943,21 @@ func checkpointTurnAttribution(rolloutPath string) *rollout.TurnAttribution {
 		return nil
 	}
 	return rollout.ReconstructTurnAttribution(lines)
+}
+
+// rolloutHome resolves the directory that owns thread rollouts. When the
+// RuntimeRouter is backed by a ThreadRouter, route every rollout lookup and
+// append through the same session store root the ThreadRouter writes with.
+func (r *RuntimeRouter) rolloutHome() string {
+	if r == nil {
+		return ""
+	}
+	if r.services.ThreadRouter != nil && r.services.ThreadRouter.store != nil {
+		if home := strings.TrimSpace(codexHomeFromSessionStore(r.services.ThreadRouter.store)); home != "" {
+			return home
+		}
+	}
+	return r.codexHomeForRollout()
 }
 
 func (r *RuntimeRouter) codexHomeForRollout() string {
@@ -10730,6 +10859,7 @@ type appTurnRunConfig struct {
 	HostedTools                   []any
 	SessionItems                  []session.Item
 	ExtraSessionItems             func() []session.Item
+	RecordExtraSessionItems       func(func([]session.Item))
 	PostToolInputItems            turn.ToolPostExecutionInputItems
 	PreviousResponseID            string
 	// PreviousResponseFromPrewarm marks PreviousResponseID as the response a
@@ -11088,13 +11218,17 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	}
 	var extraSessionItemsMu sync.Mutex
 	extraSessionItems := []session.Item{}
+	var recordExtraSessionItems func([]session.Item)
 	appendExtraSessionItems := func(items []session.Item) {
 		if len(items) == 0 {
 			return
 		}
 		extraSessionItemsMu.Lock()
-		defer extraSessionItemsMu.Unlock()
 		extraSessionItems = append(extraSessionItems, items...)
+		extraSessionItemsMu.Unlock()
+		if recordExtraSessionItems != nil {
+			recordExtraSessionItems(items)
+		}
 	}
 	extraSessionItemsSnapshot := func() []session.Item {
 		extraSessionItemsMu.Lock()
@@ -11286,18 +11420,21 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		PermissionProfileJSON:   sandboxPermissionProfileJSON(permissionProfile),
 		// The inventory is captured when the turn is admitted so a later plugin
 		// reconciliation cannot change what the turn started with (Rust #46323).
-		ActivePluginIDsAtTurnStart:     r.turnAnalyticsPluginInventory(threadID, turnID),
-		CollaborationMode:              analyticsCollaborationMode(params),
-		Personality:                    analyticsOptionalModeString(personality),
-		InputItems:                     inputItems,
-		InitialContextItems:            initialContextItems,
-		CommandSessionsItem:            commandSessions.Item,
-		WriteStdinAvailable:            writeStdinAvailable,
-		ResponsesLiteDeclarationItems:  declarationItems,
-		HostedTools:                    hostedTools,
-		SessionItems:                   sessionItems,
-		ExtraSessionItems:              extraSessionItemsSnapshot,
-		PostToolInputItems:             postToolInputItems,
+		ActivePluginIDsAtTurnStart:    r.turnAnalyticsPluginInventory(threadID, turnID),
+		CollaborationMode:             analyticsCollaborationMode(params),
+		Personality:                   analyticsOptionalModeString(personality),
+		InputItems:                    inputItems,
+		InitialContextItems:           initialContextItems,
+		CommandSessionsItem:           commandSessions.Item,
+		WriteStdinAvailable:           writeStdinAvailable,
+		ResponsesLiteDeclarationItems: declarationItems,
+		HostedTools:                   hostedTools,
+		SessionItems:                  sessionItems,
+		ExtraSessionItems:             extraSessionItemsSnapshot,
+		PostToolInputItems:            postToolInputItems,
+		RecordExtraSessionItems: func(record func([]session.Item)) {
+			recordExtraSessionItems = record
+		},
 		PreviousResponseID:             previousResponseID,
 		PreviousResponseFromPrewarm:    previousResponseFromPrewarm,
 		ParallelToolCalls:              r.modelSupportsParallelToolCalls(modelProviderConfig.Model, params.Originator),

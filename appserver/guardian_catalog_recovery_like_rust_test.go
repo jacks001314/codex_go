@@ -20,6 +20,7 @@ type guardianCatalogTestManager struct {
 	finished  chan struct{}
 }
 
+func (m *guardianCatalogTestManager) ModelListUpdates() <-chan bool { return nil }
 func (m *guardianCatalogTestManager) NeedsInitialization() bool {
 	return atomic.LoadInt32(&m.needsInit) == 1
 }

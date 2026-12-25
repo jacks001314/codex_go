@@ -23,6 +23,7 @@ type ToolDispatcherOptions struct {
 	Now                         func() time.Time
 	PostToolInputItems          ToolPostExecutionInputItems
 	OnToolStarted               ToolStartedCallback
+	OnToolCallRecorded          ToolCallRecordedCallback
 	OnToolCompleted             ToolCompletedCallback
 	EmitCodeModeNestedLifecycle bool
 	OnCodeModeNotify            CodeModeNotifyCallback
@@ -222,6 +223,7 @@ type ToolDispatcher struct {
 	now                         func() time.Time
 	postToolInputItems          ToolPostExecutionInputItems
 	onToolStarted               ToolStartedCallback
+	onToolCallRecorded          ToolCallRecordedCallback
 	onToolCompleted             ToolCompletedCallback
 	emitCodeModeNestedLifecycle bool
 	onCodeModeNotify            CodeModeNotifyCallback
@@ -292,6 +294,13 @@ type ToolPostExecutionInputItems func(ctx context.Context, invocation *tool.Invo
 
 type ToolStartedCallback func(ctx context.Context, invocation *tool.Invocation, startedAt time.Time)
 type ToolCompletedCallback func(ctx context.Context, result *ToolExecutionResult)
+
+// ToolCallRecordedCallback receives every tool call that resolved to a
+// dispatchable invocation, before readiness waits, pre-tool hooks, or handler
+// execution. Rust records the model's function_call response item before
+// dispatching it (stream_events_utils::handle_output_item_done); hosts use
+// this callback to persist the call at that boundary.
+type ToolCallRecordedCallback func(ctx context.Context, invocation *tool.Invocation, recordedAt time.Time)
 type CodeModeNotifyCallback func(ctx context.Context, callID string, text string)
 
 type ToolResponseItem struct {
@@ -511,6 +520,7 @@ func NewToolDispatcher(options *ToolDispatcherOptions) *ToolDispatcher {
 		originTracker:               originTracker,
 		postToolInputItems:          options.PostToolInputItems,
 		onToolStarted:               options.OnToolStarted,
+		onToolCallRecorded:          options.OnToolCallRecorded,
 		onToolCompleted:             options.OnToolCompleted,
 		emitCodeModeNestedLifecycle: options.EmitCodeModeNestedLifecycle,
 		onCodeModeNotify:            options.OnCodeModeNotify,
@@ -771,6 +781,9 @@ func (d *ToolDispatcher) ExecuteToolItemsWithBatch(ctx context.Context, items []
 			continue
 		}
 		d.addInvocationContext(invocation)
+		if d.onToolCallRecorded != nil {
+			d.onToolCallRecorded(ctx, invocation, invocation.StartedAt)
+		}
 		if d.executedToolCalls != nil {
 			d.executedToolCalls.RecordToolCallWithHooks(invocation, d.toolMode, d.hooks, d.router.HookTargetEnvironments(invocation))
 			if call, permit := d.executedToolCalls.PrepareDirectCall(invocation, d.toolMode); call != nil {

@@ -3418,9 +3418,15 @@ func TestRunExecResumePersistsUserBeforeAgentCompletes(t *testing.T) {
 		cancel()
 		t.Fatalf("Read active session error = %v", err)
 	}
-	if len(record.Items) != 1 || record.Items[0].Role != "user" || record.Items[0].Text != "show this while running" {
+	if len(record.Items) < 1 || record.Items[0].Role != "user" || record.Items[0].Text != "show this while running" {
 		cancel()
 		t.Fatalf("active session items = %#v", record.Items)
+	}
+	for i := 1; i < len(record.Items); i++ {
+		if record.Items[i].Type != "configuration_update" {
+			cancel()
+			t.Fatalf("active session item %d = %#v, want configuration_update", i, record.Items[i])
+		}
 	}
 	if len(record.Metadata.RolloutTurns) != 1 || record.Metadata.RolloutTurns[0].Status != "running" {
 		cancel()
@@ -3482,6 +3488,94 @@ func TestSessionItemForToolOutputPreservesToolSearchPayloadKind(t *testing.T) {
 	}
 	if item.Metadata["payloadKind"] != string(tool.PayloadToolSearch) {
 		t.Fatalf("metadata = %#v", item.Metadata)
+	}
+}
+
+func TestExecStreamCollectorPersistsCompletedToolOutputWithoutLiveOverlayLikeRust(t *testing.T) {
+	home := t.TempDir()
+	runner := NewRunner(home)
+	now := fixedExecTime()
+	store := runner.sessionStore()
+	record := &session.Record{
+		ID:        "thread-no-live-overlay",
+		SessionID: "thread-no-live-overlay",
+		CreatedAt: now,
+		UpdatedAt: now,
+		RecencyAt: now,
+		Metadata: session.Metadata{
+			CWD:           t.TempDir(),
+			Model:         "gpt-5.6-sol",
+			ModelProvider: "hlp",
+			HistoryMode:   "paginated",
+		},
+	}
+	if err := store.Save(record); err != nil {
+		t.Fatalf("store.Save() error = %v", err)
+	}
+	if err := runner.createExecRollout(record, now); err != nil {
+		t.Fatalf("createExecRollout() error = %v", err)
+	}
+	recorder := newExecTurnItemRecorder(runner, string(record.ID), "turn-9", now)
+	collector := &execStreamEventCollector{liveRecorder: recorder, liveNow: func() time.Time { return now }}
+	callItem := model.AgentItem{ID: "call-1", Type: "function_call", Name: "echo", CallID: "call-1", Arguments: `{}`}
+	collector.CompletedResponseItemWithContext(callItem, turn.CompletedResponseItemContext{
+		Response:      &model.AgentResponse{ResponseID: "resp-1", Model: "gpt-5.6-sol", Items: []model.AgentItem{callItem}},
+		ResponseIndex: 0,
+		ItemIndex:     0,
+	})
+	collector.ToolCallRecorded(context.Background(), &tool.Invocation{
+		CallID:   "call-1",
+		ToolName: tool.PlainName("echo"),
+		Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{}`},
+	}, now)
+	collector.ToolCompleted(context.Background(), &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "call-1",
+			ToolName: tool.PlainName("echo"),
+			Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{}`},
+		},
+		Output:     &tool.Output{CallID: "call-1", ToolName: tool.PlainName("echo"), Success: true, Body: "persisted without overlay"},
+		StartedAt:  now,
+		FinishedAt: now.Add(time.Second),
+	})
+	saved, err := store.Read(record.ID, true, true)
+	if err != nil {
+		t.Fatalf("store.Read() error = %v", err)
+	}
+	var output *session.Item
+	for i := range saved.Items {
+		if saved.Items[i].Type == "tool_output" && saved.Items[i].CallID == "call-1" {
+			output = &saved.Items[i]
+			break
+		}
+	}
+	if output == nil || output.Text != "persisted without overlay" {
+		t.Fatalf("store tool output = %#v, items = %#v", output, saved.Items)
+	}
+	if output.ResponseID != "resp-1" {
+		t.Fatalf("store tool output response id = %q, want resp-1", output.ResponseID)
+	}
+	path, err := rollout.FindThreadPath(home, string(record.ID), false)
+	if err != nil {
+		t.Fatalf("FindThreadPath() error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("rollout.Load() error = %v, parseErrors = %d", err, parseErrors)
+	}
+	foundOutput := false
+	for line := range lines {
+		if lines[line].Type == "response_item" && strings.Contains(string(lines[line].Item), "persisted without overlay") {
+			foundOutput = true
+			break
+		}
+		if lines[line].Type == "event_msg" && strings.Contains(string(lines[line].Payload), "persisted without overlay") {
+			foundOutput = true
+			break
+		}
+	}
+	if !foundOutput {
+		t.Fatalf("tool output missing from rollout: %#v", lines)
 	}
 }
 
@@ -8314,8 +8408,9 @@ func TestRunPersistsNewThreadBeforeInterruptedTurnCompletes(t *testing.T) {
 	if readErr != nil {
 		t.Fatalf("interrupted thread was not persisted: %v", readErr)
 	}
-	if record.Metadata.CWD == "" || len(record.Items) != 2 || record.Items[0].Role != "user" || record.Items[0].Text != "interrupt me" ||
-		record.Items[1].Role != "developer" || !strings.Contains(record.Items[1].Text, "<turn_aborted>") {
+	if record.Metadata.CWD == "" || len(record.Items) != 3 || record.Items[0].Role != "user" || record.Items[0].Text != "interrupt me" ||
+		record.Items[1].Type != "configuration_update" ||
+		record.Items[2].Role != "developer" || !strings.Contains(record.Items[2].Text, "<turn_aborted>") {
 		t.Fatalf("interrupted record = %#v", record)
 	}
 	if len(record.Metadata.RolloutTurns) != 1 || record.Metadata.RolloutTurns[0].Status != "interrupted" || record.Metadata.RolloutTurns[0].CompletedAt == nil {
@@ -9673,5 +9768,169 @@ func TestExecInternalCommandItemKeepsTUICommandAndMetadataLikeRust(t *testing.T)
 	}
 	if source, _ := item.Metadata["source"].(string); source != "unifiedExecStartup" {
 		t.Fatalf("internal metadata = %#v, want unifiedExecStartup source", item.Metadata)
+	}
+}
+
+type execTwoStepUsageAgent struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (a *execTwoStepUsageAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	a.mu.Lock()
+	a.calls++
+	call := a.calls
+	a.mu.Unlock()
+	if call == 1 {
+		return &model.AgentResponse{
+			ResponseID: "resp-tool",
+			Model:      request.Model,
+			Items: []model.AgentItem{{
+				ID: "call-1", Type: "function_call", Name: "echo", CallID: "call-1", Arguments: `{}`,
+			}},
+			Usage: model.AgentUsage{InputTokens: 10, OutputTokens: 2, TotalTokens: 12},
+		}, nil
+	}
+	return &model.AgentResponse{
+		ResponseID: "resp-final",
+		Model:      request.Model,
+		Message:    "done",
+		Items:      []model.AgentItem{{ID: "msg-1", Type: "agent_message", Text: "done"}},
+		Usage:      model.AgentUsage{InputTokens: 20, OutputTokens: 4, TotalTokens: 24},
+	}, nil
+}
+
+// TestExecTwoStepRolloutInterleavesUsageAndTokenCountLikeRust verifies that
+// each response's TokenUsageRecord is written when the response completes,
+// its token_count is deferred until the tool batch finishes, and the next
+// response follows with its own usage/token_count pair before task_complete.
+func TestExecTwoStepRolloutInterleavesUsageAndTokenCountLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	runner := NewRunner(home)
+	runner.Agent = &execTwoStepUsageAgent{}
+	var stdout, stderr bytes.Buffer
+	result, err := runner.Run(Request{Exec: cli.ExecOptions{Prompt: "run tool loop", JSON: true}}, strings.NewReader(""), &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+	}
+	path, err := rollout.FindThreadPath(home, result.ThreadID, false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load error = %v, parse errors = %d", err, parseErrors)
+	}
+	var order []string
+	var usageRecords []rollout.TokenUsageRecord
+	var tokenCounts []map[string]any
+	for i := range lines {
+		switch lines[i].Type {
+		case "token_usage_record":
+			order = append(order, "token_usage_record")
+			usageRecords = append(usageRecords, rollout.TokenUsageRecords([]rollout.Line{lines[i]})...)
+		case "item":
+			var item struct {
+				Type string `json:"type"`
+				Role string `json:"role"`
+			}
+			if json.Unmarshal(lines[i].Item, &item) != nil {
+				continue
+			}
+			switch item.Type {
+			case "function_call", "custom_tool_call", "tool_search_call":
+				order = append(order, "tool_call")
+			case "function_call_output", "custom_tool_call_output", "tool_search_output":
+				order = append(order, "tool_output")
+			case "message":
+				if item.Role == "assistant" {
+					order = append(order, "agent_message")
+				}
+			}
+		case "event_msg":
+			var payload struct {
+				Type string         `json:"type"`
+				Info map[string]any `json:"info"`
+			}
+			if json.Unmarshal(lines[i].Payload, &payload) != nil {
+				continue
+			}
+			switch payload.Type {
+			case "token_count":
+				order = append(order, "token_count")
+				tokenCounts = append(tokenCounts, payload.Info)
+			case "task_complete":
+				order = append(order, "task_complete")
+			}
+		}
+	}
+	want := []string{
+		"tool_call", "token_usage_record", "tool_output", "token_count",
+		"agent_message", "token_usage_record", "token_count", "task_complete",
+	}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("rollout order = %#v, want %#v", order, want)
+	}
+	if len(usageRecords) != 2 || usageRecords[0].ResponseID != "resp-tool" || usageRecords[1].ResponseID != "resp-final" {
+		t.Fatalf("usage records = %#v", usageRecords)
+	}
+	if got := execProtocolUsageFromAny(usageRecords[0].ThreadTokenUsage); got.TotalTokens != 12 {
+		t.Fatalf("first thread usage = %#v, want 12", got)
+	}
+	if got := execProtocolUsageFromAny(usageRecords[1].TurnTokenUsage); got.TotalTokens != 36 {
+		t.Fatalf("second turn usage = %#v, want 36", got)
+	}
+	if len(tokenCounts) != 2 {
+		t.Fatalf("token_count events = %d, want 2", len(tokenCounts))
+	}
+	if total := execProtocolUsageFromAny(tokenCounts[0]["total_token_usage"]).TotalTokens; total != 12 {
+		t.Fatalf("first token_count total = %d, want 12", total)
+	}
+	if total := execProtocolUsageFromAny(tokenCounts[1]["total_token_usage"]).TotalTokens; total != 36 {
+		t.Fatalf("second token_count total = %d, want 36", total)
+	}
+	if last := execProtocolUsageFromAny(tokenCounts[1]["last_token_usage"]).TotalTokens; last != 24 {
+		t.Fatalf("second token_count last = %d, want 24", last)
+	}
+}
+
+// TestExecLivePlanModeSplitsProposedPlanLikeRust verifies that a plan-mode
+// assistant message recorded live is stored as visible agent_message plus plan
+// without leaking the <proposed_plan> tags into the visible text.
+func TestExecLivePlanModeSplitsProposedPlanLikeRust(t *testing.T) {
+	home := t.TempDir()
+	now := fixedExecTime()
+	runner := NewRunner(home)
+	record := &session.Record{
+		ID: "thread-live-plan", SessionID: "thread-live-plan", CreatedAt: now, UpdatedAt: now, RecencyAt: now,
+		Metadata: session.Metadata{CWD: t.TempDir(), Model: "gpt-5.6-sol", ModelProvider: "hlp", HistoryMode: "paginated"},
+	}
+	if err := runner.sessionStore().Save(record); err != nil {
+		t.Fatalf("store.Save error = %v", err)
+	}
+	if err := runner.createExecRollout(record, now); err != nil {
+		t.Fatalf("createExecRollout error = %v", err)
+	}
+	recorder := newExecTurnItemRecorder(runner, string(record.ID), "turn-plan", now)
+	recorder.setPlanMode(true)
+	item := model.AgentItem{ID: "msg-plan", Type: "agent_message", Text: "Here is the plan\n<proposed_plan>\n1. do it\n</proposed_plan>"}
+	response := &model.AgentResponse{ResponseID: "resp-plan", Items: []model.AgentItem{item}}
+	recorder.recordCompletedResponseItem(item, turn.CompletedResponseItemContext{Response: response, ResponseIndex: 0, ItemIndex: 0})
+	saved, err := runner.sessionStore().Read(record.ID, true, true)
+	if err != nil {
+		t.Fatalf("store.Read error = %v", err)
+	}
+	var kinds []string
+	for i := range saved.Items {
+		kinds = append(kinds, saved.Items[i].Type)
+		if saved.Items[i].Type == "agent_message" && strings.Contains(saved.Items[i].Text, "<proposed_plan>") {
+			t.Fatalf("visible message leaked plan tags: %#v", saved.Items[i])
+		}
+	}
+	if !reflect.DeepEqual(kinds, []string{"agent_message", "plan"}) {
+		t.Fatalf("stored types = %#v, want [agent_message plan]", kinds)
 	}
 }

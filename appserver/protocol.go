@@ -278,6 +278,7 @@ const (
 	NotificationAppListUpdated                    NotificationMethod = "app/list/updated"
 	NotificationAuthRecoveryStarted               NotificationMethod = "modelProvider/authRecoveryStarted"
 	NotificationAuthRecoveryCompleted             NotificationMethod = "modelProvider/authRecoveryCompleted"
+	NotificationModelListChanged                  NotificationMethod = "model/list/changed"
 	NotificationModelRerouted                     NotificationMethod = "model/rerouted"
 	NotificationModelVerification                 NotificationMethod = "model/verification"
 	NotificationWarning                           NotificationMethod = "warning"

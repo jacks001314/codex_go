@@ -1543,6 +1543,11 @@ type ModelsManager interface {
 	// (#46508): a best-effort catalog refresh when the in-memory catalog belongs
 	// to different credentials. Static catalogs need no refresh.
 	RefreshAfterAuthChange()
+	// ModelListUpdates exposes the wake channel for model/list/changed
+	// watchers (Rust #70606 ModelsManager::model_list_updates). A nil channel
+	// means the catalog never signals list changes; watchers still react to
+	// provider or configuration changes.
+	ModelListUpdates() <-chan bool
 	// CatalogIdentity is the opaque provider/auth identity the running catalog
 	// belongs to (Rust's endpoint client identity, #46508); an empty identity
 	// cannot be compared to credentials.
@@ -1638,6 +1643,10 @@ func (m *StaticModelsManager) RefreshAfterAuthChange() {}
 
 // CatalogIdentity is empty: a static catalog belongs to no credentials.
 func (m *StaticModelsManager) CatalogIdentity() string { return "" }
+
+// ModelListUpdates is nil: a static catalog has no refresh stream, so list
+// watchers keep watching only for provider changes (Rust #70606).
+func (m *StaticModelsManager) ModelListUpdates() <-chan bool { return nil }
 
 func BundledModelsResponse() ModelsResponse {
 	if catalog, err := loadBundledModelsResponse(); err == nil && len(catalog.Models) > 0 {

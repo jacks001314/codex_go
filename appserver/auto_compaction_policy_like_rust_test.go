@@ -180,7 +180,7 @@ func TestMidTurnRollOverHonorsThreadPolicyLikeRust(t *testing.T) {
 	router.requestNewContextWindow("thread-mid-turn-policy")
 	compaction := router.midTurnSamplingCompaction(
 		"thread-mid-turn-policy", "turn-mid-turn-policy", "", &turn.TurnStartParams{ThreadID: "thread-mid-turn-policy", Model: "gpt-5.4"}, runConfig, now,
-		&session.LiveThreadItems{},
+		&session.LiveThreadItems{}, nil,
 	)
 	if compaction == nil {
 		t.Fatal("midTurnSamplingCompaction() returned no callback")

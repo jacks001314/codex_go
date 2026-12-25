@@ -560,11 +560,16 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 			}
 		}
 		for i := range response.Items {
+			notifyCompletedResponseItem(request, response.Items[i], response, 0, i, false)
 			if !isToolAgentItem(&response.Items[i]) {
 				item := response.Items[i]
 				resultInputItems = append(resultInputItems, &item)
 			}
 		}
+		if request.OnTokenUsage != nil {
+			request.OnTokenUsage(response.Usage)
+		}
+		notifyCompletedResponse(request, response, 0, 0, false, false)
 		if len(toolAgentItems(response)) > 0 {
 			return nil, errors.New("agent requested tool calls but tool dispatcher is nil")
 		}
@@ -635,6 +640,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		Now:                         r.now,
 		PostToolInputItems:          request.PostToolInputItems,
 		OnToolStarted:               request.OnToolStarted,
+		OnToolCallRecorded:          request.OnToolCallRecorded,
 		OnToolCompleted:             request.OnToolCompleted,
 		EmitCodeModeNestedLifecycle: request.EmitCodeModeNestedLifecycle,
 		OnCodeModeNotify:            request.OnCodeModeNotify,

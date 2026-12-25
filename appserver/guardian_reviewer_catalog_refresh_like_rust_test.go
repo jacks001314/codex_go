@@ -21,7 +21,8 @@ type guardianCatalogManager struct {
 	startOnce sync.Once
 }
 
-func (m *guardianCatalogManager) NeedsInitialization() bool { return false }
+func (m *guardianCatalogManager) NeedsInitialization() bool     { return false }
+func (m *guardianCatalogManager) ModelListUpdates() <-chan bool { return nil }
 
 func newGuardianCatalogManager(models ...model.ModelInfo) *guardianCatalogManager {
 	return &guardianCatalogManager{models: append([]model.ModelInfo(nil), models...)}

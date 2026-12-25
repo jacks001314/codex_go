@@ -26,8 +26,8 @@ func TestRuntimeLiveThreadItemsRecordCompletedTurnItemsLikeRust(t *testing.T) {
 	now := time.Now().UTC()
 	router.recordLiveResponseItem(live, "turn-2", model.AgentItem{ID: "msg-live", Type: "message", Text: "Inspecting the repo."})
 	router.recordLiveResponseItem(live, "turn-2", model.AgentItem{ID: "rs-live", Type: "reasoning", Text: "checking"})
-	// Tool calls are recorded from ToolCompleted, not from the raw response
-	// item, so the fork sees the same representation the final turn persists.
+	// Tool calls are recorded at the dispatch boundary and exposed to fork
+	// readers immediately, alongside their completed output.
 	router.recordLiveResponseItem(live, "turn-2", model.AgentItem{ID: "fc-live", Type: "function_call", Name: "shell", CallID: "call-live", Arguments: `{"command":"git status"}`})
 	router.recordLiveToolExecution(live, "turn-2", &turn.ToolExecutionResult{
 		Invocation: &tool.Invocation{

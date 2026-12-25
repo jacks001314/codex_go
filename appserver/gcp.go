@@ -344,4 +344,7 @@ func (r *RuntimeRouter) invalidateModelCatalog() {
 	r.authRevisionMu.Lock()
 	r.modelCatalogInvalidated = true
 	r.authRevisionMu.Unlock()
+	// Rust #70618: a provider config/default change reloads the catalog in
+	// ModelCatalog::current, which replaces the watcher's source.
+	r.signalModelListWatchSourceChange()
 }

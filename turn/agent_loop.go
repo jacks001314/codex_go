@@ -166,6 +166,19 @@ type AgentStepSettings struct {
 	HookPermissionMode string
 }
 
+// ContinuedSamplingCallback runs after a sampling response and its completed
+// items have been observed, when the turn will issue another model request.
+// Hosts use it to publish per-response token_count events at the same boundary
+// as Rust's send_token_count_event after in-flight tools drain.
+type ContinuedSamplingCallback func(response *model.AgentResponse, ctx *ContinuedSamplingContext)
+
+// ContinuedSamplingContext describes the response whose sampling step is
+// ending and why another model request follows.
+type ContinuedSamplingContext struct {
+	Iteration    int
+	HasToolCalls bool
+}
+
 type AgentLoopRequest struct {
 	// SamplingInterrupt is installed only for an opted-in V2 child.
 	SamplingInterrupt       *SamplingInterrupt
@@ -298,6 +311,7 @@ type AgentLoopRequest struct {
 	DisableHostedImageGeneration bool
 	PostToolInputItems           ToolPostExecutionInputItems
 	OnToolStarted                ToolStartedCallback
+	OnToolCallRecorded           ToolCallRecordedCallback
 	OnToolCompleted              ToolCompletedCallback
 	EmitCodeModeNestedLifecycle  bool
 	OnCodeModeNotify             CodeModeNotifyCallback
@@ -323,7 +337,22 @@ type AgentLoopRequest struct {
 	// OnCompletedResponseItem receives every completed model response item.
 	// Hosts use it for opt-in telemetry that must observe a final answer before
 	// it is folded into the turn result (Rust #47649).
-	OnCompletedResponseItem         func(model.AgentItem)
+	OnCompletedResponseItem func(model.AgentItem)
+	// OnCompletedResponseItemWithContext, when set, receives every completed
+	// response item together with the response that produced it. Hosts use it
+	// to record each completed response item at the same boundary as Rust
+	// (Rust stream/events output_item_done -> record_completed_response_item),
+	// before tool calls dispatch and before the turn boundary.
+	OnCompletedResponseItemWithContext func(model.AgentItem, CompletedResponseItemContext)
+	// OnCompletedResponse, when set, receives each non-canceled completed model
+	// response after all of its item callbacks have run. Hosts use it to persist
+	// the per-response TokenUsageRecord at Rust's record_observed_response_completed
+	// boundary, before tools run or the next sampling request starts.
+	OnCompletedResponse func(response *model.AgentResponse, ctx CompletedResponseItemContext)
+	// OnContinuedSampling runs when a completed response will be followed by
+	// another model request, after the response's tools have finished. Hosts use
+	// it to emit the deferred token_count event at Rust's end-of-step boundary.
+	OnContinuedSampling             ContinuedSamplingCallback
 	OnTokenUsage                    TokenUsageCallback
 	StreamHandler                   model.ResponsesStreamHandler
 	ExecutedToolCallMetadataEnabled bool
@@ -373,6 +402,18 @@ type AgentLoopRequest struct {
 	// The registration metric labels it, and prompt construction already used
 	// the same decision.
 	IncrementalTools bool
+}
+
+// CompletedResponseItemContext describes the completed model response that
+// produced a response item. It lets hosts persist the same response identity,
+// usage, sampling checkpoint, and drained state that the final turn projection
+// uses without waiting for the whole turn to finish.
+type CompletedResponseItemContext struct {
+	Response               *model.AgentResponse
+	ResponseIndex          int
+	ItemIndex              int
+	SampledThroughSequence *uint64
+	Drained                bool
 }
 
 // AgentPreSamplingValidation is the pre-sampling gate of a turn, invoked with
@@ -602,6 +643,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 	for iteration := 0; ; iteration++ {
 		if request.SamplingInterrupt.Requested() {
 			result.SamplingInterrupted = true
+			notifyContinuedSampling(request, nil, 0, false)
 			return result, nil
 		}
 		// Rust session/turn.rs accepts mailbox delivery for the current turn
@@ -1045,6 +1087,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				// next iteration), and the replacement request sends full
 				// history.
 				previousResponseID = ""
+				notifyContinuedSampling(request, response, iteration, false)
 				continue
 			}
 			// Rust #55969: an interrupted Responses Lite WebSocket stream is
@@ -1085,16 +1128,16 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				}
 				postPromptAppended = true
 			}
+			responseIndex := len(result.Responses) - 1
 			for i := range response.Items {
 				item := response.Items[i]
-				if request.OnCompletedResponseItem != nil {
-					request.OnCompletedResponseItem(item)
-				}
+				notifyCompletedResponseItem(request, item, response, responseIndex, i, true)
 				result.InputItems = append(result.InputItems, &item)
 				if isToolAgentItem(&item) {
 					result.InputItems = append(result.InputItems, abortedToolCallOutputItem(&item))
 				}
 			}
+			notifyCompletedResponse(request, response, responseIndex, iteration, true, true)
 			// Rust #62639: a final answer retained during the drain can defer
 			// queue-only mail. Recheck the boundary instead of reopening the turn
 			// solely because the stream was interrupted; user steering still
@@ -1105,6 +1148,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			mailboxPreempted := l.steerMailbox.AcceptsMailboxDeliveryForCurrentTurn(request.ThreadID, request.TurnID) &&
 				(l.steerMailbox.HasPendingMailboxItems(request.ThreadID, request.TurnID) || l.steerMailbox.HasPendingUserInput(request.ThreadID, request.TurnID))
 			if mailboxPreempted {
+				notifyContinuedSampling(request, response, iteration, false)
 				continue
 			}
 			// Only queue-only mail waits, so the drained response answered the
@@ -1115,6 +1159,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				if len(followUp) > 0 {
 					result.InputItems = append(result.InputItems, followUp...)
 					result.SamplingFollowUps++
+					notifyContinuedSampling(request, response, iteration, false)
 					endSamplingRequestSpan()
 					continue
 				}
@@ -1123,6 +1168,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				endSamplingRequestSpan()
 				return nil, completionErr
 			} else if continueSampling {
+				notifyContinuedSampling(request, response, iteration, false)
 				endSamplingRequestSpan()
 				continue
 			}
@@ -1142,15 +1188,15 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			included := *response.ReasoningIncluded
 			result.ReasoningIncluded = &included
 		}
-		if request.OnCompletedResponseItem != nil {
-			for i := range response.Items {
-				request.OnCompletedResponseItem(response.Items[i])
-			}
+		responseIndex := len(result.Responses) - 1
+		for i := range response.Items {
+			notifyCompletedResponseItem(request, response.Items[i], response, responseIndex, i, false)
 		}
 		result.Usage = addAgentUsage(result.Usage, response.Usage)
 		if request.OnTokenUsage != nil {
 			request.OnTokenUsage(result.Usage)
 		}
+		notifyCompletedResponse(request, response, responseIndex, iteration, len(toolAgentItems(response)) > 0, false)
 		result.Iterations = iteration + 1
 		if responseID := strings.TrimSpace(response.ResponseID); responseID != "" {
 			previousResponseID = responseID
@@ -1194,6 +1240,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				// Refused calls still publish aborted outputs so the persisted
 				// tool-call history stays complete for the next turn.
 				l.abortPendingToolItems(result, toolItems, "aborted before handler start: usage accounting failed")
+				notifyContinuedSampling(request, response, iteration, len(toolItems) > 0)
 				endSamplingRequestSpan()
 				return result, nil
 			}
@@ -1201,6 +1248,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		if request.SamplingInterrupt.Requested() {
 			l.abortInterruptedToolItems(result, toolItems)
 			result.SamplingInterrupted = true
+			notifyContinuedSampling(request, response, iteration, len(toolItems) > 0)
 			profile := timing.CompleteProfile(l.now())
 			result.TimingProfile = &profile
 			endSamplingRequestSpan()
@@ -1230,6 +1278,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				// accepted items are persisted, so a crossing final response ends
 				// in SessionBudgetExceeded instead of completing.
 				result.SamplingError = err
+				notifyContinuedSampling(request, response, iteration, len(toolItems) > 0)
 				endSamplingRequestSpan()
 				return result, nil
 			}
@@ -1255,6 +1304,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		// emits the trace-safe event, and the next iteration drains the mail.
 		if !l.deferMailboxPreemption && responsePreemptsForMailboxMail(response) && l.steerMailbox.HasPendingMailboxItems(request.ThreadID, request.TurnID) {
 			emitMailboxPreemptionEvent(stepCtx, request, request.ThreadID, request.TurnID)
+			notifyContinuedSampling(request, response, iteration, len(toolItems) > 0)
 			endSamplingRequestSpan()
 			continue
 		}
@@ -1296,15 +1346,18 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				result.Compactions++
 				if request.SamplingInterrupt.Requested() {
 					result.SamplingInterrupted = true
+					notifyContinuedSampling(request, response, iteration, len(toolItems) > 0)
 					endSamplingRequestSpan()
 					return result, nil
 				}
+				notifyContinuedSampling(request, response, iteration, len(toolItems) > 0)
 				endSamplingRequestSpan()
 				continue
 			}
 		}
 		if len(toolItems) == 0 && request.SamplingInterrupt.Unregister() {
 			result.SamplingInterrupted = true
+			notifyContinuedSampling(request, response, iteration, false)
 			endSamplingRequestSpan()
 			return result, nil
 		}
@@ -1313,6 +1366,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			if len(followUp) > 0 {
 				result.InputItems = append(result.InputItems, followUp...)
 				result.SamplingFollowUps++
+				notifyContinuedSampling(request, response, iteration, false)
 				endSamplingRequestSpan()
 				continue
 			}
@@ -1344,6 +1398,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 					if count := userMessageInputItemCount(steer.InputItems); count > 0 && request.OnSteerCommitted != nil {
 						request.OnSteerCommitted(count)
 					}
+					notifyContinuedSampling(request, response, iteration, false)
 					endSamplingRequestSpan()
 					continue
 				}
@@ -1354,6 +1409,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				endSamplingRequestSpan()
 				return nil, completionErr
 			} else if continueSampling {
+				notifyContinuedSampling(request, response, iteration, false)
 				endSamplingRequestSpan()
 				continue
 			}
@@ -1392,6 +1448,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			if errors.Is(err, context.Canceled) || errors.Is(err, tool.ErrToolCancelled) {
 				l.abortPendingToolItems(result, toolItems, "aborted by user")
 			}
+			notifyContinuedSampling(request, response, iteration, true)
 			return result, err
 		}
 		result.ToolExecutions = append(result.ToolExecutions, executions...)
@@ -1406,6 +1463,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 		if request.SamplingInterrupt.Unregister() {
 			result.SamplingInterrupted = true
+			notifyContinuedSampling(request, response, iteration, true)
 			return result, nil
 		}
 		if request.SamplingFollowUp != nil && !toolFollowUpSettled {
@@ -1418,15 +1476,71 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		// Rust #65025: the worker goes idle after this batch unless a send in it
 		// failed. Queued input still opens another model request.
 		if workerSelfStop != nil && workerSelfStop.StopsFollowUp() && !l.hasPendingTurnInput(request) {
+			notifyContinuedSampling(request, response, iteration, true)
 			profile := timing.CompleteProfile(l.now())
 			result.TimingProfile = &profile
 			return result, nil
 		}
+		notifyContinuedSampling(request, response, iteration, true)
 	}
 }
 
 // hasPendingTurnInput mirrors Rust InputQueue::has_pending_input for a V3
 // worker's self-stop: queued user input or accepted mail keeps the turn open.
+func notifyCompletedResponseItem(request *AgentLoopRequest, item model.AgentItem, response *model.AgentResponse, responseIndex int, itemIndex int, drained bool) {
+	if request == nil {
+		return
+	}
+	sampled := (*uint64)(nil)
+	if response != nil && response.SampledThroughSequence != nil {
+		value := *response.SampledThroughSequence
+		sampled = &value
+	}
+	if request.OnCompletedResponseItemWithContext != nil {
+		request.OnCompletedResponseItemWithContext(item, CompletedResponseItemContext{
+			Response:               response,
+			ResponseIndex:          responseIndex,
+			ItemIndex:              itemIndex,
+			SampledThroughSequence: sampled,
+			Drained:                drained,
+		})
+	}
+	if request.OnCompletedResponseItem != nil {
+		request.OnCompletedResponseItem(item)
+	}
+}
+
+// notifyCompletedResponse reports a completed response after all of its item
+// callbacks have run. Rust records the response-level usage observation at the
+// same boundary (ResponseEvent::Completed -> record_observed_response_completed).
+func notifyCompletedResponse(request *AgentLoopRequest, response *model.AgentResponse, responseIndex int, iteration int, hasToolCalls bool, drained bool) {
+	if request == nil || response == nil || request.OnCompletedResponse == nil {
+		return
+	}
+	sampled := (*uint64)(nil)
+	if response.SampledThroughSequence != nil {
+		value := *response.SampledThroughSequence
+		sampled = &value
+	}
+	request.OnCompletedResponse(response, CompletedResponseItemContext{
+		Response:               response,
+		ResponseIndex:          responseIndex,
+		ItemIndex:              -1,
+		SampledThroughSequence: sampled,
+		Drained:                drained,
+	})
+}
+
+// notifyContinuedSampling reports that another model request will follow the
+// completed response. Rust defers token_count until pending tools resolve, so
+// the host flushes usage-derived progress at this step boundary.
+func notifyContinuedSampling(request *AgentLoopRequest, response *model.AgentResponse, iteration int, hasToolCalls bool) {
+	if request == nil || request.OnContinuedSampling == nil {
+		return
+	}
+	request.OnContinuedSampling(response, &ContinuedSamplingContext{Iteration: iteration, HasToolCalls: hasToolCalls})
+}
+
 func (l *AgentLoop) hasPendingTurnInput(request *AgentLoopRequest) bool {
 	if l == nil || l.steerMailbox == nil || request == nil {
 		return false

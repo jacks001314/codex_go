@@ -79,7 +79,8 @@ func TestTurnStartReportsInferredWorkspaceKindLikeRust(t *testing.T) {
 		ThreadStatus: NewThreadStatusManager(),
 	})
 	t.Cleanup(func() { _ = router.Close() })
-	router.SetNotificationSink(NewNotificationBuffer())
+	sink := NewNotificationBuffer()
+	router.SetNotificationSink(sink)
 	if !router.rememberConnectionClientInfo("", ClientInfo{Name: "codex-tui", Version: "1.0"}) {
 		t.Fatal("client info was not recorded")
 	}
@@ -108,6 +109,8 @@ func TestTurnStartReportsInferredWorkspaceKindLikeRust(t *testing.T) {
 	if metadata["workspace_kind"] != "projectless" {
 		t.Fatalf("workspace_kind = %#v, want projectless", metadata["workspace_kind"])
 	}
+	firstTurnID := composer.Result.(*turn.TurnStartResponse).Turn.ID
+	waitForTurnCompletedStatus(t, sink, firstTurnID, TurnStatusCompleted)
 
 	helper := router.Handle(requestWithParams(t, IntID(3), MethodTurnStart, turn.TurnStartParams{
 		ThreadID: threadID,

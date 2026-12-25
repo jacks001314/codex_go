@@ -679,6 +679,11 @@ type RuntimeRouter struct {
 	// modelsRefreshWorker refreshes the online catalog in the background
 	// (Rust #40498's ModelsRefreshWorker).
 	modelsRefreshWorker *modelsRefreshWorker
+	// modelListWatch tracks a started model/list/changed watcher (Rust #70618
+	// ModelCatalog::list_watcher). Runtime-only: a server restart starts a new
+	// watch after the first client model/list.
+	modelListWatchMu sync.Mutex
+	modelListWatch   *modelListWatchHandle
 	// turnContexts holds each thread's most recent turn-context payload. Rust
 	// keeps the same value in session state (`PreviousTurnSettings`) and seeds it
 	// from rollout reconstruction on resume, so a previous-model compaction can
@@ -3437,6 +3442,7 @@ func (r *RuntimeRouter) close() error {
 	r.stopEmptyRemoteSkillWatches()
 	r.stopThreadIdleLifecycle()
 	r.modelsRefreshWorker.shutdown()
+	r.stopModelListWatch()
 	// A managed daemon's recovery snapshot must be taken while its turns are
 	// still live: BeginShutdown below cancels them, and the interrupted turns
 	// only exist before that (Rust app-server/src/lib.rs takes the snapshot on
@@ -5896,6 +5902,10 @@ func (r *RuntimeRouter) refreshModelCatalogAfterAuthChange() {
 	if r == nil {
 		return
 	}
+	// Rust #70618: a reloaded catalog can switch the default provider or back
+	// its watcher with a replacement manager, so the model list watcher must
+	// re-read its source once this reconciliation settles.
+	defer r.signalModelListWatchSourceChange()
 	if err := r.checkStartupModelProvider(); err != nil {
 		// Rust #46917: log only the blocked reason, never parser/auth text that
 		// could contain credentials.
@@ -15319,6 +15329,11 @@ func (r *RuntimeRouter) handleModelList(request *Request) (*model.ModelListRespo
 	if err != nil {
 		return nil, err
 	}
+	// Rust #70618: an explicit provider that differs from the active default
+	// serves a temporary catalog and never starts or feeds the default list
+	// watcher. A named read of the active provider shares the default catalog.
+	requestedProvider := strings.TrimSpace(params.ModelProvider)
+	usesDefaultCatalog := requestedProvider == "" || requestedProvider == r.defaultModelProviderID()
 	if service == nil {
 		service = r.requireModels()
 	}
@@ -15326,7 +15341,17 @@ func (r *RuntimeRouter) handleModelList(request *Request) (*model.ModelListRespo
 	// order, while bundled, configured and third-party catalogs keep the
 	// manager's priority order and the same default selection.
 	params.DisplayOrder = r.modelListCatalogDisplayOrder(service, params.ModelProvider, &params)
-	return service.List(&params)
+	response, err := service.List(&params)
+	if err != nil {
+		return nil, err
+	}
+	if usesDefaultCatalog {
+		// Rust #70618: after the first successful model/list for the default
+		// provider, watch the complete list across all pages, including hidden
+		// models, even when the reply carried only one page.
+		r.ensureModelListWatch(service)
+	}
+	return response, nil
 }
 
 // modelListCatalogDisplayOrder returns the catalog slugs in display order when

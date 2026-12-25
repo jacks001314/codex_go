@@ -18,7 +18,8 @@ type managedReviewerCatalog struct {
 	refreshes int
 }
 
-func (m *managedReviewerCatalog) NeedsInitialization() bool { return false }
+func (m *managedReviewerCatalog) NeedsInitialization() bool     { return false }
+func (m *managedReviewerCatalog) ModelListUpdates() <-chan bool { return nil }
 
 func (m *managedReviewerCatalog) ListModels(strategy model.RefreshStrategy) []model.ModelPreset {
 	if strategy == model.RefreshOnline {

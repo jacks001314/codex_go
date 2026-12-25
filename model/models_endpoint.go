@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_go/auth"
@@ -103,7 +104,29 @@ func (m *RemoteModelsManager) SetAPIKeyModelDiscoveryEnabled(enabled bool) {
 	if m == nil {
 		return
 	}
+	wasDisabled := m.apiKeyModelDiscoveryDisabledState()
 	m.apiKeyModelDiscoveryPolicy().set(enabled)
+	// Rust #70606: turning discovery off can hide previously listed models
+	// without a fetch, so wake list watchers only when it was actually used.
+	if enabled == false && !wasDisabled {
+		m.signalModelListUpdate()
+	}
+}
+
+// apiKeyModelDiscoveryDisabledState reports Rust's `api_key_discovery_disabled`:
+// the current API-key discovery policy hides the remote catalog for this
+// provider/auth combination.
+func (m *RemoteModelsManager) apiKeyModelDiscoveryDisabledState() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	apiKeyAuth := m.apiKeyAuth
+	commandAuth := m.commandAuth
+	discoveryDisabled := m.apiKeyDiscoveryDisabled
+	supportsAPIKeyModels := m.supportsAPIKeyModels
+	m.mu.RUnlock()
+	return apiKeyAuth && !commandAuth && (discoveryDisabled || !supportsAPIKeyModels || !m.apiKeyModelDiscoveryEnabledValue())
 }
 
 func (m *RemoteModelsManager) apiKeyModelDiscoveryEnabledValue() bool {
@@ -301,6 +324,18 @@ type RemoteModelsManager struct {
 	// CatalogState::provider_model_ids).
 	providerModelIDs map[string]struct{}
 
+	// listUpdates mirrors Rust #70606 `list_updates: watch::Sender<bool>`:
+	// it wakes model/list/changed watchers on a provider response, a cache
+	// load, an access denial or a discovery opt-out. The channel is buffered
+	// with one element so signals coalesce like a watch channel and never block
+	// the catalog caller. listUpdated is the watch value: it starts false and
+	// stays true after the first update (Rust `watch::Receiver::borrow`).
+	listUpdates chan bool
+	listUpdated atomic.Bool
+	// listUpdatesVersion increments on every signal so a watcher can tell
+	// whether anything arrived while its previous check was running.
+	listUpdatesVersion atomic.Uint64
+
 	// initialModels is the catalog seed used when partitioning an originator.
 	initialModels []ModelInfo
 	// originatorManagers caches one isolated manager per supported originator
@@ -388,9 +423,59 @@ func NewRemoteModelsManagerWithOptions(options *RemoteModelsManagerOptions) *Rem
 		explicitProviderCatalog:         options.ExplicitProviderCatalog,
 		toolSearchFallback:              options.ToolSearchFallback,
 		now:                             time.Now,
+		listUpdates:                     make(chan bool, 1),
 		initialModels:                   cloneModelInfos(models),
 		originatorManagers:              map[ModelCatalogOriginator]*RemoteModelsManager{},
 	}
+}
+
+// ModelListUpdates exposes the wake channel a model/list watcher selects on
+// (Rust #70606 ModelsManager::model_list_updates). A nil channel means the
+// manager never signals list changes and the watcher only reacts to provider
+// or configuration changes.
+func (m *RemoteModelsManager) ModelListUpdates() <-chan bool {
+	if m == nil {
+		return nil
+	}
+	return m.listUpdates
+}
+
+// signalModelListUpdate mirrors Rust's `list_updates.send_replace(true)`. The
+// buffered channel coalesces repeated signals and never blocks the caller.
+func (m *RemoteModelsManager) signalModelListUpdate() {
+	if m == nil {
+		return
+	}
+	channel := m.listUpdates
+	if channel == nil {
+		return
+	}
+	m.listUpdated.Store(true)
+	m.listUpdatesVersion.Add(1)
+	select {
+	case channel <- true:
+	default:
+	}
+}
+
+// ModelListUpdatesVersion returns a monotonic counter incremented by every
+// model list update signal. Rust's watch channel wakes a watcher that missed
+// a send while it was not selecting; the counter makes that guarantee explicit.
+func (m *RemoteModelsManager) ModelListUpdatesVersion() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.listUpdatesVersion.Load()
+}
+
+// ModelListUpdated reports whether this manager has signalled at least one
+// model list change since it was built, mirroring the stored `bool` value of
+// Rust's `watch::Sender<bool>`.
+func (m *RemoteModelsManager) ModelListUpdated() bool {
+	if m == nil {
+		return false
+	}
+	return m.listUpdated.Load()
 }
 
 func (m *RemoteModelsManager) apiKeyModelDiscoveryPolicy() *apiKeyModelDiscoveryPolicy {
@@ -823,6 +908,9 @@ func (m *RemoteModelsManager) refreshAvailableModels(strategy RefreshStrategy) {
 	// even when an earlier run cached one. Command-auth providers retain their
 	// existing discovery behavior.
 	if m.apiKeyAuth && !m.commandAuth && (m.apiKeyDiscoveryDisabled || !m.supportsAPIKeyModels || !m.apiKeyModelDiscoveryEnabledValue()) {
+		// Rust #70606: turning discovery off can hide previously listed models
+		// without a fetch, so signal the model list separately.
+		m.signalModelListUpdate()
 		return
 	}
 	switch strategy {
@@ -883,6 +971,9 @@ func (m *RemoteModelsManager) fetchAndUpdateModels() {
 					Identity:      identity,
 				})
 			}
+			// Rust #70606: an access denial drops the provider catalog and can
+			// fall back to bundled models, which changes the picker list.
+			m.signalModelListUpdate()
 		}
 		return
 	}
@@ -912,6 +1003,9 @@ func (m *RemoteModelsManager) fetchAndUpdateModels() {
 	if cachePath != "" {
 		_ = writeModelsCache(cachePath, &cache)
 	}
+	// Rust #70606: a successful provider response updates the picker choices
+	// (reasoning limits, speeds, new models) without waiting for the next read.
+	m.signalModelListUpdate()
 }
 
 func (m *RemoteModelsManager) tryLoadFreshCache() bool {
@@ -938,8 +1032,8 @@ func (m *RemoteModelsManager) tryLoadFreshCache() bool {
 		return false
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.fetched {
+		m.mu.Unlock()
 		return true
 	}
 	m.fetched = true
@@ -953,6 +1047,10 @@ func (m *RemoteModelsManager) tryLoadFreshCache() bool {
 			m.remoteModels = mergeModelInfos(m.remoteModels, cache.Models)
 		}
 	}
+	m.mu.Unlock()
+	// Rust #70606: another process can save new choices to disk; once this
+	// manager loads them the picker list changed even when the ETag did not.
+	m.signalModelListUpdate()
 	return true
 }
 

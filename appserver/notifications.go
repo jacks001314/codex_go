@@ -272,6 +272,13 @@ func (n *DeprecationNoticeNotification) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// ModelListChangedNotification mirrors Rust v2::ModelListChangedNotification (#70606):
+// the default provider or its model list changed. Repeat model/list with the
+// same filters and no cursor to start from the first page.
+type ModelListChangedNotification struct {
+	ModelProvider string `json:"modelProvider"`
+}
+
 type ModelReroutedNotification struct {
 	ThreadID  string `json:"threadId"`
 	TurnID    string `json:"turnId"`

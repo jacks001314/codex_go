@@ -13,6 +13,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -192,6 +193,11 @@ type Runner struct {
 	// (Rust #43110/#43795); the map is created lazily.
 	reasoningEffortMu   sync.Mutex
 	reasoningEffortPins map[string]reasoningoverride.Pin
+
+	// execPersistMu serializes the immediate turn-item appends and final
+	// session projection so a completed response, dispatchable tool call, and
+	// finished tool output all reach the store and rollout in turn order.
+	execPersistMu sync.Mutex
 }
 
 func NewRunner(codexHome string) *Runner {
@@ -649,6 +655,10 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		streamCollector.liveNow = r.now
 		defer liveItems.Close()
 	}
+	if !req.Exec.Ephemeral {
+		streamCollector.liveRecorder = newExecTurnItemRecorder(r, threadID, turnID, r.now())
+		streamCollector.liveRecorder.setPlanMode(execRequestPlanMode(req))
+	}
 	runPrompt := prompt
 	execPolicy := execPolicyForRun(r.CodexHome, cfg)
 	approvedCommandPrefixes := execPolicy.AllowedPrefixes()
@@ -856,6 +866,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		ApprovalPolicy:                    approvalPolicy,
 		ExecPolicy:                        execPolicy,
 		StreamEvents:                      streamCollector,
+		ModelID:                           modelID,
 		PermissionProfileID:               sandboxPermissionProfileID(permissionProfile),
 		PermissionProfile:                 sandboxPermissionProfile(permissionProfile),
 		MCPService:                        mcpService,
@@ -890,7 +901,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		SteerMailbox:                      firstSteerMailbox(req.SteerMailbox, execAgentSteerMailboxFromTools(req, multiAgentTools)),
 		OnSteerCommitted:                  req.OnSteerCommitted,
 		SamplingFollowUp:                  r.execAutoCompactFallbackFollowUp(cfg, modelID),
-		SamplingCompaction:                r.execMidTurnSamplingCompaction(cfg, modelID, providerID, cyberAccessProgram, agent, req, threadID, turnID, prompt, requestInputs, resumeContext, eventSink, execStartupItems, req.AdditionalInputItems, liveItems),
+		SamplingCompaction:                r.execMidTurnSamplingCompaction(cfg, modelID, providerID, cyberAccessProgram, agent, req, threadID, turnID, prompt, requestInputs, resumeContext, eventSink, execStartupItems, req.AdditionalInputItems, liveItems, streamCollector.liveRecorder),
 	}
 	var persistTurnOnce sync.Once
 	var persistTurnErr error
@@ -918,6 +929,18 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 				ToolDefinitions:        definitions,
 				DeferredToolNamespaces: deferred,
 			}, input)
+			if persistTurnErr == nil && streamCollector.liveRecorder != nil {
+				// The turn-start context, trusted configuration_update and user
+				// items are durable before the first model request, so a long
+				// turn or mid-turn compaction always sees the full prefix.
+				itemMetadata := map[string]any(nil)
+				if resumeContext != nil && resumeContext.Record != nil {
+					itemMetadata = map[string]any{"resumed": true}
+				}
+				now := r.now().UTC()
+				prefixItems := execLiveTurnPrefixSessionItems(turnID, prompt, requestInputs, resumeContext, req, input, now, itemMetadata)
+				streamCollector.liveRecorder.record(prefixItems)
+			}
 		})
 		return persistTurnErr
 	}
@@ -1386,32 +1409,35 @@ type agentRunConfig struct {
 	ApprovalPolicy                    sandbox.AskForApproval
 	ExecPolicy                        *execpolicy.Policy
 	StreamEvents                      *execStreamEventCollector
-	PermissionProfileID               string
-	PermissionProfile                 *sandbox.PermissionProfile
-	MCPService                        *mcp.MCPService
-	MCPTools                          []mcp.RuntimeToolInfo
-	MCPConnectors                     []mcp.RuntimeConnector
-	AppsConfigValues                  map[string]any
-	PluginsConfigValues               map[string]any
-	WebSearch                         *turn.WebSearchOptions
-	ImageGeneration                   *turn.ImageGenerationOptions
-	ViewImage                         *tool.ViewImageOptions
-	HostedTools                       []any
-	DisableHostedImageGeneration      bool
-	ToolOutputTokenLimit              *int
-	UnifiedExecEnabled                bool
-	ExecPermissionApprovals           bool
-	AgentController                   multiagent.ToolController
-	AgentExposure                     tool.Exposure
-	AgentVersion                      multiagent.MultiAgentVersion
-	AgentNamespace                    string
-	AgentUsageHintText                *string
-	AgentWaitDefault                  time.Duration
-	AgentWaitMin                      time.Duration
-	AgentWaitMax                      time.Duration
-	AgentWaitConfigured               bool
-	AgentHideSpawnMetadata            bool
-	AgentExposeSpawnModelOverrides    bool
+	// ModelID lets the live response recorder emit token_count with the turn's
+	// model and effective context window (Config is already on this struct).
+	ModelID                        string
+	PermissionProfileID            string
+	PermissionProfile              *sandbox.PermissionProfile
+	MCPService                     *mcp.MCPService
+	MCPTools                       []mcp.RuntimeToolInfo
+	MCPConnectors                  []mcp.RuntimeConnector
+	AppsConfigValues               map[string]any
+	PluginsConfigValues            map[string]any
+	WebSearch                      *turn.WebSearchOptions
+	ImageGeneration                *turn.ImageGenerationOptions
+	ViewImage                      *tool.ViewImageOptions
+	HostedTools                    []any
+	DisableHostedImageGeneration   bool
+	ToolOutputTokenLimit           *int
+	UnifiedExecEnabled             bool
+	ExecPermissionApprovals        bool
+	AgentController                multiagent.ToolController
+	AgentExposure                  tool.Exposure
+	AgentVersion                   multiagent.MultiAgentVersion
+	AgentNamespace                 string
+	AgentUsageHintText             *string
+	AgentWaitDefault               time.Duration
+	AgentWaitMin                   time.Duration
+	AgentWaitMax                   time.Duration
+	AgentWaitConfigured            bool
+	AgentHideSpawnMetadata         bool
+	AgentExposeSpawnModelOverrides bool
 	// AgentExposeSpawnServiceTier exposes the optional `service_tier` spawn
 	// argument (Rust #63376).
 	AgentExposeSpawnServiceTier bool
@@ -1436,6 +1462,620 @@ func firstSteerMailbox(values ...*turn.SteerMailbox) *turn.SteerMailbox {
 	return nil
 }
 
+// execTurnItemRecorder persists completed exec turn items at the same boundary
+// as Rust's Session::record_conversation_items. A model response item, a
+// dispatchable tool call, and its completed output reach the durable session
+// store and rollout before the turn ends. The final projection then appends
+// only missing start/fallback items and the per-response usage records.
+type execTurnItemRecorder struct {
+	runner  *Runner
+	thread  string
+	turnID  string
+	started time.Time
+
+	// planMode mirrors Rust ModeKind::Plan for completed assistant messages.
+	planMode bool
+
+	mu        sync.Mutex
+	persisted map[string]int
+	// pending holds items accepted by the immediate recorder whose rollout
+	// append has not succeeded yet. The store may already contain them.
+	pending []session.Item
+	// responseByCallID maps a dispatched tool call back to the response that
+	// emitted it, so live tool call/output/nested items carry the same response
+	// metadata and rollout grouping as the final turn projection.
+	responseByCallID map[string]map[string]any
+
+	usageMu sync.Mutex
+	// usageInitialized records whether the thread usage baseline was captured
+	// from the store. turnUsage accumulates each observed response, and
+	// pendingTokenCount is flushed at the next continued-sampling boundary.
+	usageInitialized  bool
+	threadBaseUsage   protocol.Usage
+	turnUsage         protocol.Usage
+	modelID           string
+	contextWindow     *int64
+	reasoningIncluded *bool
+	pendingTokenCount bool
+	lastRateLimits    map[string]any
+	lastResponseUsage protocol.Usage
+}
+
+func newExecTurnItemRecorder(runner *Runner, threadID string, turnID string, startedAt time.Time) *execTurnItemRecorder {
+	if runner == nil || strings.TrimSpace(threadID) == "" || strings.TrimSpace(turnID) == "" {
+		return nil
+	}
+	if startedAt.IsZero() {
+		startedAt = time.Now().UTC()
+	}
+	return &execTurnItemRecorder{
+		runner:           runner,
+		thread:           strings.TrimSpace(threadID),
+		turnID:           strings.TrimSpace(turnID),
+		started:          startedAt.UTC(),
+		persisted:        map[string]int{},
+		responseByCallID: map[string]map[string]any{},
+	}
+}
+
+func (rec *execTurnItemRecorder) setPlanMode(planMode bool) {
+	if rec == nil {
+		return
+	}
+	rec.mu.Lock()
+	rec.planMode = planMode
+	rec.mu.Unlock()
+}
+
+func (rec *execTurnItemRecorder) record(items []session.Item) {
+	if rec == nil || rec.runner == nil || len(items) == 0 {
+		return
+	}
+	clean := cloneExecSessionItems(items)
+	for i := range clean {
+		if clean[i].CreatedAt.IsZero() {
+			clean[i].CreatedAt = rec.started
+		}
+		if clean[i].Metadata == nil {
+			clean[i].Metadata = map[string]any{}
+		}
+		if _, ok := clean[i].Metadata["turnId"]; !ok {
+			clean[i].Metadata["turnId"] = rec.turnID
+		}
+	}
+
+	// Keep one lock order with finalization: always acquire the runner's
+	// persistence lock before the recorder lock. Finalization holds
+	// execPersistMu while calling recorder helpers, so the reverse order would
+	// deadlock a concurrent completion callback.
+	rec.runner.execPersistMu.Lock()
+	defer rec.runner.execPersistMu.Unlock()
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+
+	missing := rec.missingLocked(clean)
+	if len(missing) == 0 {
+		return
+	}
+	// If a previous rollout write failed, do not commit later items ahead of
+	// the pending ones. Retry pending first; if it still fails, keep the new
+	// items queued behind it.
+	if len(rec.pending) > 0 {
+		if err := rec.flushLocked(); err != nil {
+			slog.Warn("failed to persist live exec turn items", "thread_id", rec.thread, "turn_id", rec.turnID, "error", err)
+			return
+		}
+		if len(rec.pending) > 0 {
+			rec.pending = append(rec.pending, cloneExecSessionItems(missing)...)
+			return
+		}
+	}
+	rec.pending = append(rec.pending, cloneExecSessionItems(missing)...)
+	if err := rec.flushLocked(); err != nil {
+		slog.Warn("failed to persist live exec turn items", "thread_id", rec.thread, "turn_id", rec.turnID, "item_count", len(missing), "error", err)
+	}
+}
+
+// missingLocked checks both the durable record (which already includes
+// turn-start input and any external append) and the recorder's own identities.
+// The latter preserves the turn-local boundary across a mid-turn compaction
+// replacement.
+func (rec *execTurnItemRecorder) missingLocked(candidates []session.Item) []session.Item {
+	seen := make(map[string]int, len(rec.persisted))
+	if record, err := rec.runner.sessionStore().Read(session.ThreadID(rec.thread), true, true); err == nil && record != nil {
+		for i := range record.Items {
+			seen[execSessionItemIdentity(&record.Items[i])]++
+		}
+	}
+	for identity, count := range rec.persisted {
+		seen[identity] += count
+	}
+	missing := make([]session.Item, 0, len(candidates))
+	for i := range candidates {
+		key := execSessionItemIdentity(&candidates[i])
+		if seen[key] > 0 {
+			seen[key]--
+			continue
+		}
+		missing = append(missing, candidates[i])
+	}
+	return missing
+}
+
+// flushLocked commits pending items to the store and immediate rollout. It
+// runs under execPersistMu and is also used by persistSessionResult so the
+// final start/fallback items and per-response usage keep their order.
+func (rec *execTurnItemRecorder) flushLocked() error {
+	if rec == nil || rec.runner == nil || len(rec.pending) == 0 {
+		return nil
+	}
+	items := cloneExecSessionItems(rec.pending)
+	store := rec.runner.sessionStore()
+	record, err := store.Read(session.ThreadID(rec.thread), true, true)
+	if err != nil {
+		return err
+	}
+	delta := execMissingSessionItems(record.Items, items)
+	if len(delta) > 0 {
+		record.Items = append(record.Items, delta...)
+		now := delta[len(delta)-1].CreatedAt
+		if now.IsZero() {
+			now = rec.started
+		}
+		record.UpdatedAt = now
+		record.RecencyAt = now
+		if err := store.Save(record); err != nil {
+			return err
+		}
+		rec.recordPersistedLocked(delta)
+	}
+	now := items[len(items)-1].CreatedAt
+	if now.IsZero() {
+		now = rec.started
+	}
+	if err := rec.runner.withExecRolloutRecorder(record, now, func(recorder *rollout.Recorder) error {
+		return rollout.AppendSessionItems(recorder, items, now)
+	}); err != nil {
+		slog.Warn("failed to persist live exec turn items to rollout", "thread_id", rec.thread, "turn_id", rec.turnID, "item_count", len(items), "error", err)
+		return nil
+	}
+	rec.pending = nil
+	return nil
+}
+
+func (rec *execTurnItemRecorder) recordPersistedLocked(items []session.Item) {
+	if rec.persisted == nil {
+		rec.persisted = map[string]int{}
+	}
+	for i := range items {
+		rec.persisted[execSessionItemIdentity(&items[i])]++
+	}
+}
+
+// flush drains any deferred items under both the recorder and runner locks.
+func (rec *execTurnItemRecorder) flush() {
+	if rec == nil || rec.runner == nil {
+		return
+	}
+	rec.runner.execPersistMu.Lock()
+	defer rec.runner.execPersistMu.Unlock()
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if err := rec.flushLocked(); err != nil {
+		slog.Warn("failed to persist live exec turn items", "thread_id", rec.thread, "turn_id", rec.turnID, "error", err)
+	}
+}
+
+// flushUnderRunnerLock drains pending items when the caller already owns
+// execPersistMu.
+func (rec *execTurnItemRecorder) flushUnderRunnerLock() {
+	if rec == nil || rec.runner == nil {
+		return
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if err := rec.flushLocked(); err != nil {
+		slog.Warn("failed to persist live exec turn items", "thread_id", rec.thread, "turn_id", rec.turnID, "error", err)
+	}
+}
+
+// reset forgets turn-local identities after a compaction replacement so the
+// next live item is appended even when its content resembles a pre-compaction
+// item. The replacement already incorporates every pre-compaction item, so
+// deferred rollout writes from that boundary must not be appended afterward.
+func (rec *execTurnItemRecorder) reset() {
+	if rec == nil {
+		return
+	}
+	rec.mu.Lock()
+	rec.persisted = map[string]int{}
+	rec.pending = nil
+	rec.responseByCallID = map[string]map[string]any{}
+	rec.mu.Unlock()
+	rec.usageMu.Lock()
+	rec.pendingTokenCount = false
+	rec.usageMu.Unlock()
+}
+
+// responseMetadataForCallID returns the response metadata captured when the
+// completed model response emitted callID. The returned map is cloned so a
+// caller cannot mutate the recorder's mapping.
+// initUsageLocked captures the record metadata needed for a per-response
+// TokenUsageRecord. The thread baseline starts from the usage stored before the
+// turn (or, like Rust's state recomputation, from the following response once
+// its usage is added).
+func (rec *execTurnItemRecorder) initUsageLocked(record *session.Record) {
+	if rec.usageInitialized {
+		return
+	}
+	rec.usageInitialized = true
+	if record != nil {
+		rec.threadBaseUsage = execStoredTokenUsage(record.Metadata.Extra).Total
+	}
+}
+
+// recordCompletedResponse persists Rust's per-response TokenUsageRecord
+// immediately after all completed items of a response have been recorded,
+// matching record_observed_response_completed -> record_response_token_usage.
+func (rec *execTurnItemRecorder) recordCompletedResponse(response *model.AgentResponse, ctx turn.CompletedResponseItemContext, modelID string, cfg *config.Config) {
+	if rec == nil || rec.runner == nil || response == nil {
+		return
+	}
+	usage := protocolUsageFromAgentUsage(response.Usage)
+	rec.runner.execPersistMu.Lock()
+	defer rec.runner.execPersistMu.Unlock()
+	store := rec.runner.sessionStore()
+	record, err := store.Read(session.ThreadID(rec.thread), true, true)
+	if err != nil || record == nil {
+		slog.Warn("failed to read session before recording response usage", "thread_id", rec.thread, "turn_id", rec.turnID, "error", err)
+		return
+	}
+	rec.usageMu.Lock()
+	rec.initUsageLocked(record)
+	addProtocolUsage(&rec.turnUsage, usage)
+	threadAtResponse := rec.threadBaseUsage
+	if threadAtResponse.TotalTokens == 0 {
+		// A missing baseline starts the thread total at this turn's cumulative
+		// responses, so the first response's thread usage equals its own usage.
+		threadAtResponse = rec.turnUsage
+	} else {
+		addProtocolUsage(&threadAtResponse, rec.turnUsage)
+	}
+	if strings.TrimSpace(modelID) != "" {
+		rec.modelID = strings.TrimSpace(modelID)
+	}
+	if model := strings.TrimSpace(response.Model); model != "" {
+		rec.modelID = model
+	}
+	rec.contextWindow = effectiveExecModelContextWindow(rec.modelID, cfg)
+	if response.ReasoningIncluded != nil {
+		value := *response.ReasoningIncluded
+		rec.reasoningIncluded = &value
+	}
+	if len(response.RateLimits) > 0 {
+		rec.lastRateLimits = execResponseRateLimitSnapshot(response)
+	}
+	rec.pendingTokenCount = true
+	rec.lastResponseUsage = usage
+	turnUsage := rec.turnUsage
+	rec.usageMu.Unlock()
+
+	now := rec.runner.now().UTC()
+	usageRecord := execTokenUsageRecord(record, rec.turnID, strings.TrimSpace(response.ResponseID), response.Model, usage, turnUsage, threadAtResponse)
+	if strings.TrimSpace(response.Model) == "" {
+		usageRecord.Model = rollout.TokenUsageModel(rec.modelID, record.Metadata.Model)
+	}
+	if err := rec.runner.withExecRolloutRecorder(record, now, func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenUsageRecord(usageRecord, now)
+	}); err != nil {
+		slog.Warn("failed to persist live exec token usage record", "thread_id", rec.thread, "turn_id", rec.turnID, "response_id", response.ResponseID, "error", err)
+	}
+}
+
+// flushTokenCount emits Rust's deferred token_count event after a completed
+// response's pending tools resolve and before the next sampling request.
+func (rec *execTurnItemRecorder) flushTokenCount() {
+	if rec == nil || rec.runner == nil {
+		return
+	}
+	rec.runner.execPersistMu.Lock()
+	defer rec.runner.execPersistMu.Unlock()
+	rec.flushTokenCountUnderRunnerLock()
+}
+
+// flushTokenCountUnderRunnerLock is the variant for a caller that already owns
+// execPersistMu (for example persistSessionResult before turn_complete).
+func (rec *execTurnItemRecorder) flushTokenCountUnderRunnerLock() {
+	if rec == nil || rec.runner == nil {
+		return
+	}
+	rec.usageMu.Lock()
+	if !rec.pendingTokenCount {
+		rec.usageMu.Unlock()
+		return
+	}
+	rec.pendingTokenCount = false
+	modelID := rec.modelID
+	window := rec.contextWindow
+	reasoningIncluded := rec.reasoningIncluded
+	lastUsage := rec.lastResponseUsage
+	threadAtResponse := rec.threadBaseUsage
+	if threadAtResponse.TotalTokens == 0 {
+		threadAtResponse = rec.turnUsage
+	} else {
+		addProtocolUsage(&threadAtResponse, rec.turnUsage)
+	}
+	rateLimits := cloneExecAnyMap(rec.lastRateLimits)
+	rec.usageMu.Unlock()
+
+	record, err := rec.runner.sessionStore().Read(session.ThreadID(rec.thread), true, true)
+	if err != nil || record == nil {
+		return
+	}
+	now := rec.runner.now().UTC()
+	info := execTokenCountInfoForModel(record.Metadata.Model, modelID, reasoningIncluded, lastUsage, threadAtResponse, window)
+	if err := rec.runner.withExecRolloutRecorder(record, now, func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenCount(info, rateLimits, now)
+	}); err != nil {
+		slog.Warn("failed to persist live exec token count", "thread_id", rec.thread, "turn_id", rec.turnID, "error", err)
+	}
+}
+
+func (rec *execTurnItemRecorder) responseMetadataForCallID(callID string) map[string]any {
+	if rec == nil || strings.TrimSpace(callID) == "" {
+		return nil
+	}
+	rec.mu.Lock()
+	metadata := rec.responseByCallID[strings.TrimSpace(callID)]
+	rec.mu.Unlock()
+	return cloneExecAnyMap(metadata)
+}
+
+func (rec *execTurnItemRecorder) rememberResponseCallIDs(response *model.AgentResponse, metadata map[string]any) {
+	if rec == nil || response == nil || len(metadata) == 0 {
+		return
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if rec.responseByCallID == nil {
+		rec.responseByCallID = map[string]map[string]any{}
+	}
+	for i := range response.Items {
+		callID := strings.TrimSpace(response.Items[i].CallID)
+		if callID == "" {
+			continue
+		}
+		rec.responseByCallID[callID] = cloneExecAnyMap(metadata)
+	}
+}
+
+func (rec *execTurnItemRecorder) takeMissing(recordItems []session.Item, candidates []session.Item) []session.Item {
+	if rec == nil {
+		return execMissingSessionItems(recordItems, candidates)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	seen := make(map[string]int, len(recordItems)+len(rec.persisted))
+	for i := range recordItems {
+		seen[execSessionItemIdentity(&recordItems[i])]++
+	}
+	for identity, count := range rec.persisted {
+		seen[identity] += count
+	}
+	missing := make([]session.Item, 0, len(candidates))
+	for i := range candidates {
+		key := execSessionItemIdentity(&candidates[i])
+		if seen[key] > 0 {
+			seen[key]--
+			continue
+		}
+		missing = append(missing, candidates[i])
+	}
+	return missing
+}
+
+// recordToolCall persists a dispatchable tool call at the same boundary as
+// Rust's session recorder: before pre-tool hooks and handler execution.
+func (rec *execTurnItemRecorder) recordToolCall(execution *turn.ToolExecutionResult, createdAt time.Time) {
+	if rec == nil || rec.runner == nil || execution == nil || execution.Invocation == nil {
+		return
+	}
+	metadata := rec.responseMetadataForCallID(execution.Invocation.CallID)
+	suffix := strings.TrimPrefix(rec.turnID, "turn-")
+	item, ok := sessionItemForToolCall(rec.turnID, suffix, execution, createdAt, metadata)
+	if !ok {
+		return
+	}
+	if item.CreatedAt.IsZero() {
+		item.CreatedAt = createdAt
+	}
+	applyExecResponseIdentity(&item, metadata)
+	rec.record([]session.Item{item})
+}
+
+// recordToolCompleted persists the tool output after the handler returns. The
+// call may already have been recorded by recordToolCall, so identity-based
+// dedupe keeps both paths from duplicating it.
+func (rec *execTurnItemRecorder) recordToolCompleted(execution *turn.ToolExecutionResult) {
+	if rec == nil || rec.runner == nil || execution == nil || execution.Invocation == nil {
+		return
+	}
+	createdAt := execution.FinishedAt
+	if createdAt.IsZero() {
+		createdAt = rec.started
+	}
+	metadata := rec.responseMetadataForCallID(execution.Invocation.CallID)
+	// Code Mode nested tools carry the outer cell's call ID in their context.
+	// Their response metadata must follow the outer exchange so the nested
+	// commandExecution and outer output stay in the same rollout group.
+	if len(metadata) == 0 && execution.Invocation.Context != nil {
+		outerCallID := execStringFromAny(execution.Invocation.Context[tool.CodeModeOutputCallIDContextKey])
+		metadata = rec.responseMetadataForCallID(outerCallID)
+	}
+	suffix := strings.TrimPrefix(rec.turnID, "turn-")
+	items := sessionItemsForToolExecution(rec.turnID, suffix, execution, createdAt, metadata)
+	for i := range items {
+		applyExecResponseIdentity(&items[i], metadata)
+	}
+	rec.record(items)
+}
+
+// recordCompletedResponseItem persists every completed model response item at
+// the same boundary as Rust's record_completed_response_item. Tool calls are
+// recorded at dispatch with the resolved invocation; raw call items here would
+// duplicate them, so they are skipped.
+func (rec *execTurnItemRecorder) recordCompletedResponseItem(item model.AgentItem, ctx turn.CompletedResponseItemContext) {
+	if rec == nil || rec.runner == nil {
+		return
+	}
+	itemType := firstNonEmpty(strings.TrimSpace(item.Type), "agent_message")
+	if itemType == "message" {
+		itemType = "agent_message"
+	}
+	switch itemType {
+	case "compaction", "context_compaction", "image_generation_call":
+		return
+	}
+	response := ctx.Response
+	responseID := ""
+	var extraMetadata map[string]any
+	if response != nil {
+		responseID = response.ResponseID
+		extraMetadata = model.AgentResponseMetadata(response)
+		rec.rememberResponseCallIDs(response, extraMetadata)
+	}
+	// The dispatcher may record a callable tool before the completed model
+	// response metadata reaches this callback. Backfill the response identity
+	// onto any such durable items so rollout grouping remains per-response.
+	rec.backfillResponseMetadata(response, extraMetadata)
+	if itemType == "agent_message" || itemType == "reasoning" {
+		if strings.TrimSpace(item.Text) == "" && response != nil {
+			item.Text = response.Message
+		}
+	}
+	suffix := strings.TrimPrefix(rec.turnID, "turn-")
+	fallbackID := fallbackExecAssistantSessionItemID(suffix, ctx.ResponseIndex)
+	sess := sessionItemFromAgentItem(rec.turnID, fallbackID, responseID, &item, nil, rec.started, extraMetadata, nil)
+	if sess.ID == "" || (strings.TrimSpace(sess.Text) == "" && itemType != "reasoning" && !isToolSessionItemType(itemType)) {
+		return
+	}
+	applyExecResponseIdentity(&sess, extraMetadata)
+	rec.mu.Lock()
+	planMode := rec.planMode
+	rec.mu.Unlock()
+	items := execSessionItemsForCollaborationMode(rec.turnID, sess, planMode)
+	for i := range items {
+		applyExecResponseIdentity(&items[i], extraMetadata)
+	}
+	rec.record(items)
+}
+
+func (rec *execTurnItemRecorder) backfillResponseMetadata(response *model.AgentResponse, metadata map[string]any) {
+	if rec == nil || rec.runner == nil || response == nil || len(metadata) == 0 || len(response.Items) == 0 {
+		return
+	}
+	callIDs := map[string]struct{}{}
+	for i := range response.Items {
+		if callID := strings.TrimSpace(response.Items[i].CallID); callID != "" {
+			callIDs[callID] = struct{}{}
+		}
+	}
+	if len(callIDs) == 0 {
+		return
+	}
+	responseID := firstNonEmpty(execStringFromAny(metadata["responseId"]), execStringFromAny(metadata["response_id"]))
+	if responseID == "" {
+		return
+	}
+	rec.runner.execPersistMu.Lock()
+	defer rec.runner.execPersistMu.Unlock()
+	store := rec.runner.sessionStore()
+	record, err := store.Read(session.ThreadID(rec.thread), true, true)
+	if err != nil || record == nil {
+		return
+	}
+	changed := false
+	for i := range record.Items {
+		item := &record.Items[i]
+		callID := strings.TrimSpace(execStringFromAny(item.CallID))
+		if callID == "" {
+			callID = firstNonEmpty(execStringFromAny(item.Metadata["callId"]), execStringFromAny(item.Metadata["call_id"]))
+		}
+		if _, ok := callIDs[callID]; !ok {
+			continue
+		}
+		if item.ResponseID == responseID && execStringFromAny(item.Metadata["response_id"]) == responseID {
+			continue
+		}
+		applyExecResponseIdentity(item, metadata)
+		changed = true
+	}
+	if changed {
+		if err := store.Save(record); err != nil {
+			slog.Warn("failed to backfill live response metadata", "thread_id", rec.thread, "turn_id", rec.turnID, "response_id", responseID, "error", err)
+		}
+	}
+}
+
+func applyExecResponseIdentity(item *session.Item, metadata map[string]any) {
+	if item == nil || len(metadata) == 0 {
+		return
+	}
+	if strings.TrimSpace(item.ResponseID) == "" {
+		item.ResponseID = firstNonEmpty(
+			execStringFromAny(metadata["responseId"]),
+			execStringFromAny(metadata["response_id"]),
+		)
+	}
+	if item.Metadata == nil {
+		item.Metadata = map[string]any{}
+	}
+	for _, key := range []string{"responseId", "response_id", "model", "providerId", "provider_id", "requestId", "request_id", "serverModel", "server_model"} {
+		if value, ok := metadata[key]; ok {
+			if _, exists := item.Metadata[key]; !exists {
+				item.Metadata[key] = value
+			}
+		}
+	}
+}
+func cloneExecSessionItems(items []session.Item) []session.Item {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]session.Item, len(items))
+	for i := range items {
+		out[i] = cloneExecSessionItem(items[i])
+	}
+	return out
+}
+
+func cloneExecSessionItem(item session.Item) session.Item {
+	clone := item
+	if len(item.Content) > 0 {
+		clone.Content = make([]session.ContentPart, len(item.Content))
+		for i := range item.Content {
+			clone.Content[i] = item.Content[i]
+			if item.Content[i].Detail != nil {
+				detail := *item.Content[i].Detail
+				clone.Content[i].Detail = &detail
+			}
+		}
+	}
+	clone.Data = cloneExecAnyMap(item.Data)
+	clone.Metadata = cloneExecAnyMap(item.Metadata)
+	if len(item.Raw) > 0 {
+		clone.Raw = append(json.RawMessage(nil), item.Raw...)
+	}
+	if item.Rendering != nil {
+		clone.Rendering = item.Rendering.Clone()
+	}
+	if item.ContentFormat != nil {
+		format := *item.ContentFormat
+		clone.ContentFormat = &format
+	}
+	return clone
+}
+
 type execStreamEventCollector struct {
 	sink                  *execEventSink
 	workingDirectory      string
@@ -1451,15 +2091,20 @@ type execStreamEventCollector struct {
 	// live records the items this turn has completed for fork readers, matching
 	// Rust's live thread store, which exposes a running turn's transcript before
 	// the turn commits.
-	live       *session.LiveThreadItems
-	liveTurnID string
-	liveNow    func() time.Time
+	live         *session.LiveThreadItems
+	liveRecorder *execTurnItemRecorder
+	liveTurnID   string
+	liveNow      func() time.Time
 	// nestedCommandItems captures code-mode's inner unified-exec lifecycle for
 	// the durable rollout. The live overlay deduplicates model-history items by
 	// call id, so these display-only items are kept separately until commit.
 	nestedCommandItems        []session.Item
 	nestedCommandOuterCallIDs map[string]struct{}
-	nestedCommandArgv         map[string][]string
+	// codeModeOuterCallIDs tracks code-mode exec cells whose nested command
+	// lifecycle already produces the visible item; the outer call/output stay
+	// model-visible but responseOnly in the paginated thread projection.
+	codeModeOuterCallIDs map[string]struct{}
+	nestedCommandArgv    map[string][]string
 }
 
 func (c *execStreamEventCollector) Handle(event *model.ResponsesStreamEvent) {
@@ -1659,6 +2304,10 @@ func (c *execStreamEventCollector) ToolCompleted(_ context.Context, execution *t
 	if c == nil || execution == nil {
 		return
 	}
+	// A Code Mode nested command's completed lifecycle is recorded before the
+	// outer cell's tool output so the durable order is call, nested command,
+	// output, matching the paginated rollout projection.
+	c.recordNestedCommandExecution(execution)
 	c.recordLiveToolExecution(execution)
 	if item, ok := subAgentActivityProtocolItem(execution); ok {
 		c.emitInternal(protocol.ItemStarted(item))
@@ -1668,7 +2317,6 @@ func (c *execStreamEventCollector) ToolCompleted(_ context.Context, execution *t
 		}
 	}
 	c.recordExecCommandDisplay(execution.Invocation)
-	c.recordNestedCommandExecution(execution)
 	for _, event := range eventsFromToolExecution(execution) {
 		c.emit(event)
 	}
@@ -1728,7 +2376,7 @@ func (c *execStreamEventCollector) recordNestedCommandExecution(execution *turn.
 	if item.ExitCode != nil {
 		data["exitCode"] = *item.ExitCode
 	}
-	c.nestedCommandItems = append(c.nestedCommandItems, session.Item{
+	nested := session.Item{
 		ID:        firstNonEmpty(item.ID, "command-execution"),
 		Type:      "commandExecution",
 		Text:      commandExecutionAggregatedOutput(execution.Output),
@@ -1738,7 +2386,13 @@ func (c *execStreamEventCollector) recordNestedCommandExecution(execution *turn.
 			"turnId":      c.liveTurnID,
 			"outerCallId": outerCallID,
 		}, execution.StartedAt, execution.FinishedAt),
-	})
+	}
+	if c.liveRecorder != nil {
+		metadata := c.liveRecorder.responseMetadataForCallID(outerCallID)
+		applyExecResponseIdentity(&nested, metadata)
+		c.liveRecorder.record([]session.Item{nested})
+	}
+	c.nestedCommandItems = append(c.nestedCommandItems, nested)
 }
 
 func (c *execStreamEventCollector) recordNestedCommandArgv(callID string, command []string) {
@@ -1767,6 +2421,10 @@ func (c *execStreamEventCollector) recordNestedCommandOuterCallID(callID string)
 		c.nestedCommandOuterCallIDs = map[string]struct{}{}
 	}
 	c.nestedCommandOuterCallIDs[strings.TrimSpace(callID)] = struct{}{}
+	if c.codeModeOuterCallIDs == nil {
+		c.codeModeOuterCallIDs = map[string]struct{}{}
+	}
+	c.codeModeOuterCallIDs[strings.TrimSpace(callID)] = struct{}{}
 }
 
 // CompletedResponseItem keeps the live overlay in step with Rust's
@@ -1796,15 +2454,60 @@ func (c *execStreamEventCollector) CompletedResponseItem(item model.AgentItem) {
 }
 
 func (c *execStreamEventCollector) recordLiveToolExecution(execution *turn.ToolExecutionResult) {
-	if c == nil || c.live == nil || strings.TrimSpace(c.liveTurnID) == "" || execution == nil {
+	if c == nil || execution == nil {
 		return
+	}
+	var metadata map[string]any
+	if c.liveRecorder != nil && execution.Invocation != nil {
+		metadata = c.liveRecorder.responseMetadataForCallID(execution.Invocation.CallID)
 	}
 	createdAt := execution.FinishedAt
 	if createdAt.IsZero() {
 		createdAt = c.liveTime()
 	}
-	suffix := strings.TrimPrefix(c.liveTurnID, "turn-")
-	c.live.Append(sessionItemsForToolExecution(c.liveTurnID, suffix, execution, createdAt, nil)...)
+	if c.live != nil && strings.TrimSpace(c.liveTurnID) != "" {
+		suffix := strings.TrimPrefix(c.liveTurnID, "turn-")
+		items := sessionItemsForToolExecution(c.liveTurnID, suffix, execution, createdAt, metadata)
+		for i := range items {
+			applyExecResponseIdentity(&items[i], metadata)
+		}
+		c.live.Append(items...)
+	}
+	// Durable persistence is independent of the optional fork overlay. A nil
+	// live overlay (for example when fork support is disabled) must not drop
+	// the completed tool output.
+	if c.liveRecorder != nil {
+		c.liveRecorder.recordToolCompleted(execution)
+	}
+}
+
+func (c *execStreamEventCollector) ToolCallRecorded(_ context.Context, invocation *tool.Invocation, recordedAt time.Time) {
+	if c == nil || invocation == nil {
+		return
+	}
+	createdAt := recordedAt
+	if createdAt.IsZero() {
+		createdAt = invocation.StartedAt
+	}
+	if createdAt.IsZero() {
+		createdAt = c.liveTime()
+	}
+	execution := &turn.ToolExecutionResult{Invocation: invocation, StartedAt: invocation.StartedAt}
+	if c.liveRecorder != nil {
+		c.liveRecorder.recordToolCall(execution, createdAt)
+	}
+}
+
+func (c *execStreamEventCollector) CompletedResponseItemWithContext(item model.AgentItem, ctx turn.CompletedResponseItemContext) {
+	if c != nil && c.liveRecorder != nil {
+		c.liveRecorder.recordCompletedResponseItem(item, ctx)
+	}
+}
+
+func (c *execStreamEventCollector) recordToolOutputForLiveRecorder(execution *turn.ToolExecutionResult) {
+	if c != nil && c.liveRecorder != nil {
+		c.liveRecorder.recordToolCompleted(execution)
+	}
 }
 
 func (c *execStreamEventCollector) liveTime() time.Time {
@@ -2342,39 +3045,51 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		// Rust #51517: an ephemeral exec run intentionally skips durable
 		// persistence, so attachment uploads made while preparing its requests
 		// carry that intent (Rust's `turn_context.config.ephemeral`).
-		Ephemeral:                    req.Exec.Ephemeral,
-		Originator:                   run.Originator,
-		UserAgent:                    run.UserAgent,
-		PreviousResponseID:           run.PreviousResponseID,
-		ParallelToolCalls:            run.ParallelToolCalls,
-		ReasoningEffort:              run.ReasoningEffort,
-		ReasoningSummary:             run.ReasoningSummary,
-		DropReasoningEffortUpdates:   run.DropReasoningEffortUpdates,
-		ConcurrentReasoningSummaries: run.ConcurrentReasoningSummaries,
-		ModelVerbosity:               run.ModelVerbosity,
-		IncludeTimingMetrics:         run.IncludeTimingMetrics,
-		BetaFeaturesHeader:           run.BetaFeaturesHeader,
-		ItemIDsEnabled:               run.ItemIDsEnabled,
-		PromptCacheKey:               run.PromptCacheKey,
-		ServiceTier:                  run.ServiceTier,
-		ClientMetadata:               cloneStringMap(run.ClientMetadata),
-		CWD:                          requestCWD(req),
-		Tracer:                       r.sessionTelemetryForRun(),
-		OutputSchema:                 run.OutputSchema,
-		DisableHostedImageGeneration: run.DisableHostedImageGeneration,
-		OnToolStarted:                run.StreamEvents.ToolStarted,
-		OnToolCompleted:              run.StreamEvents.ToolCompleted,
-		EmitCodeModeNestedLifecycle:  true,
-		OnCodeModeNotify:             run.StreamEvents.CodeModeNotify,
-		OnWarning:                    run.StreamEvents.Warning,
-		OnAssistantMessage:           run.StreamEvents.AssistantMessage,
-		OnCompletedResponseItem:      run.StreamEvents.CompletedResponseItem,
-		OnInputPrepared:              run.OnInputPrepared,
-		OnSteerCommitted:             run.OnSteerCommitted,
-		SamplingFollowUp:             execComposeSamplingFollowUps(execRolloutBudgetFollowUp(req.rolloutBudget, run.ThreadID), run.SamplingFollowUp),
-		SamplingSettlement:           execRolloutBudgetSettlement(req.rolloutBudget),
-		CheckWorkBudget:              execRolloutBudgetCheck(req.rolloutBudget),
-		SamplingCompaction:           run.SamplingCompaction,
+		Ephemeral:                          req.Exec.Ephemeral,
+		Originator:                         run.Originator,
+		UserAgent:                          run.UserAgent,
+		PreviousResponseID:                 run.PreviousResponseID,
+		ParallelToolCalls:                  run.ParallelToolCalls,
+		ReasoningEffort:                    run.ReasoningEffort,
+		ReasoningSummary:                   run.ReasoningSummary,
+		DropReasoningEffortUpdates:         run.DropReasoningEffortUpdates,
+		ConcurrentReasoningSummaries:       run.ConcurrentReasoningSummaries,
+		ModelVerbosity:                     run.ModelVerbosity,
+		IncludeTimingMetrics:               run.IncludeTimingMetrics,
+		BetaFeaturesHeader:                 run.BetaFeaturesHeader,
+		ItemIDsEnabled:                     run.ItemIDsEnabled,
+		PromptCacheKey:                     run.PromptCacheKey,
+		ServiceTier:                        run.ServiceTier,
+		ClientMetadata:                     cloneStringMap(run.ClientMetadata),
+		CWD:                                requestCWD(req),
+		Tracer:                             r.sessionTelemetryForRun(),
+		OutputSchema:                       run.OutputSchema,
+		DisableHostedImageGeneration:       run.DisableHostedImageGeneration,
+		OnToolCallRecorded:                 run.StreamEvents.ToolCallRecorded,
+		OnToolStarted:                      run.StreamEvents.ToolStarted,
+		OnToolCompleted:                    run.StreamEvents.ToolCompleted,
+		EmitCodeModeNestedLifecycle:        true,
+		OnCodeModeNotify:                   run.StreamEvents.CodeModeNotify,
+		OnWarning:                          run.StreamEvents.Warning,
+		OnAssistantMessage:                 run.StreamEvents.AssistantMessage,
+		OnCompletedResponseItem:            run.StreamEvents.CompletedResponseItem,
+		OnCompletedResponseItemWithContext: run.StreamEvents.CompletedResponseItemWithContext,
+		OnCompletedResponse: func(response *model.AgentResponse, ctx turn.CompletedResponseItemContext) {
+			if run.StreamEvents != nil && run.StreamEvents.liveRecorder != nil {
+				run.StreamEvents.liveRecorder.recordCompletedResponse(response, ctx, firstNonEmpty(run.ModelID, run.Model), run.Config)
+			}
+		},
+		OnContinuedSampling: func(_ *model.AgentResponse, _ *turn.ContinuedSamplingContext) {
+			if run.StreamEvents != nil && run.StreamEvents.liveRecorder != nil {
+				run.StreamEvents.liveRecorder.flushTokenCount()
+			}
+		},
+		OnInputPrepared:    run.OnInputPrepared,
+		OnSteerCommitted:   run.OnSteerCommitted,
+		SamplingFollowUp:   execComposeSamplingFollowUps(execRolloutBudgetFollowUp(req.rolloutBudget, run.ThreadID), run.SamplingFollowUp),
+		SamplingSettlement: execRolloutBudgetSettlement(req.rolloutBudget),
+		CheckWorkBudget:    execRolloutBudgetCheck(req.rolloutBudget),
+		SamplingCompaction: run.SamplingCompaction,
 	})
 	if err == nil && result != nil && result.SamplingError != nil {
 		// Rust #61958: a completed response whose settlement failed keeps its
@@ -6144,6 +6859,18 @@ func (r *Runner) persistSessionResult(req *Request, threadID string, turnID stri
 	if result == nil || result.Response == nil {
 		return "", errors.New("agent response is nil")
 	}
+	// Serialize the final projection with immediate item callbacks. Flush any
+	// deferred live items first so the final delta is computed against the
+	// complete durable record and rollout.
+	r.execPersistMu.Lock()
+	defer r.execPersistMu.Unlock()
+	var liveRecorder *execTurnItemRecorder
+	if streamCollector != nil {
+		liveRecorder = streamCollector.liveRecorder
+	}
+	if liveRecorder != nil {
+		liveRecorder.flushUnderRunnerLock()
+	}
 	response := result.Response
 	now := r.now().UTC()
 	store := r.sessionStore()
@@ -6165,8 +6892,16 @@ func (r *Runner) persistSessionResult(req *Request, threadID string, turnID stri
 	}, execRequestPlanMode(req))...)
 	items = mergeCodeModeNestedCommandSessionItems(items, streamCollector)
 	items = suppressCodeModeOuterLifecycleWhenNested(items, streamCollector)
+	items = execOrderFinalTurnItems(items)
+	// Live callbacks persist response and tool items as they complete, before
+	// the turn timing profile exists. Backfill completion-only metadata onto
+	// those already-durable items before computing the final delta.
+	execApplyFinalTimingMetadata(record.Items, items, result.TimingProfile, result.SampledThroughSequence)
 	delta := execMissingSessionItems(record.Items, items)
-	record.Items = append(record.Items, delta...)
+	if liveRecorder != nil {
+		delta = liveRecorder.takeMissing(record.Items, items)
+	}
+	record.Items = execMergeMissingTurnItemsInOrder(record.Items, items)
 	if strings.TrimSpace(record.SessionID) == "" {
 		record.SessionID = execSessionID(req, threadID)
 	}
@@ -6202,8 +6937,22 @@ func (r *Runner) persistSessionResult(req *Request, threadID string, turnID stri
 	if err := store.Save(record); err != nil {
 		return "", err
 	}
-	if err := r.appendExecRolloutWithTokenUsage(record, turnID, delta, result, tokenUsage, now); err != nil {
+	rolloutResult, rolloutUsage := result, tokenUsage
+	if liveRecorder != nil {
+		// Items only: liveLease already wrote each response usage record and
+		// its deferred token_count at the Rust boundary.
+		rolloutResult, rolloutUsage = nil, nil
+	}
+	if err := r.appendExecRolloutWithTokenUsage(record, turnID, delta, rolloutResult, rolloutUsage, now); err != nil {
 		return "", fmt.Errorf("append exec rollout: %w", err)
+	}
+	// Per-response usage records and deferred token_count events are written
+	// live at their Rust boundaries. Only turns without a live recorder (tests
+	// or legacy callers) need the compatibility fan-out here.
+	if liveRecorder != nil {
+		// Flush the response's deferred token_count before task_complete (or
+		// before the caller appends turn_aborted for an incomplete turn).
+		liveRecorder.flushTokenCountUnderRunnerLock()
 	}
 	if complete {
 		lastMessage, hasLastMessage := finalMessageForExecTurn(req, result)
@@ -6319,11 +7068,138 @@ func execMissingSessionItems(existing []session.Item, candidates []session.Item)
 	return missing
 }
 
+// execApplyFinalTimingMetadata copies completion-only fields that are known
+// after the sampling loop onto already-durable items with the same stable
+// identity. Live callbacks record response items before the timing profile
+// exists, so the final projection must update those records in place instead
+// of appending a duplicate.
+func execApplyFinalTimingMetadata(recordItems []session.Item, finalItems []session.Item, profile *turn.Profile, sampledThrough *uint64) {
+	if len(recordItems) == 0 || len(finalItems) == 0 || (profile == nil && sampledThrough == nil) {
+		return
+	}
+	byID := make(map[string][]int, len(recordItems))
+	for i := range recordItems {
+		key := execSessionItemIdentity(&recordItems[i])
+		byID[key] = append(byID[key], i)
+	}
+	for i := range finalItems {
+		candidate := &finalItems[i]
+		indices := byID[execSessionItemIdentity(candidate)]
+		if len(indices) == 0 {
+			continue
+		}
+		target := &recordItems[indices[0]]
+		if target.Metadata == nil {
+			target.Metadata = map[string]any{}
+		}
+		for _, key := range []string{"timingProfile", "timing_profile"} {
+			if value, ok := candidate.Metadata[key]; ok {
+				target.Metadata[key] = value
+			}
+		}
+		if sampledThrough != nil {
+			target.Metadata["sampled_through_sequence"] = *sampledThrough
+		}
+	}
+}
+
+// execMergeMissingTurnItemsInOrder returns existing with any missing items from
+// the final turn projection inserted at their final positions. Live callbacks
+// persist response items before the final projection runs, while some final
+// items (configuration_update, fallback messages, usage) are only known at the
+// turn boundary. Re-appending those would move them after already-durable
+// assistant output, so place each missing candidate immediately before the
+// first existing item that follows it in the final projection.
+// execOrderFinalTurnItems mirrors the accepted Rust conversation order for the
+// final projection: the user turn item precedes trusted configuration updates,
+// and tool/model output follows them. The projection build collects additional
+// input items first for the request prefix, so reorder the durable copy here.
+func execOrderFinalTurnItems(items []session.Item) []session.Item {
+	if len(items) < 2 {
+		return items
+	}
+	userIndex := -1
+	for i := range items {
+		if items[i].Type == "message" && strings.EqualFold(strings.TrimSpace(items[i].Role), "user") {
+			userIndex = i
+			break
+		}
+	}
+	if userIndex <= 0 {
+		return items
+	}
+	ordered := make([]session.Item, 0, len(items))
+	ordered = append(ordered, items[userIndex])
+	for i := 0; i < userIndex; i++ {
+		if items[i].Type != "configuration_update" {
+			ordered = append(ordered, items[i])
+		}
+	}
+	for i := 0; i < userIndex; i++ {
+		if items[i].Type == "configuration_update" {
+			ordered = append(ordered, items[i])
+		}
+	}
+	ordered = append(ordered, items[userIndex+1:]...)
+	return ordered
+}
+
+func execMergeMissingTurnItemsInOrder(existing []session.Item, finalItems []session.Item) []session.Item {
+	out := cloneExecSessionItems(existing)
+	if len(finalItems) == 0 {
+		return out
+	}
+	for i := range finalItems {
+		candidate := finalItems[i]
+		if len(execMissingSessionItems(out, []session.Item{candidate})) == 0 {
+			continue
+		}
+		// Find the first item that follows this candidate in the final
+		// projection and is already present in the durable record. Insert the
+		// candidate immediately before it so the durable order matches the
+		// final projection even when later response items were written live.
+		position := len(out)
+		for j := i + 1; j < len(finalItems); j++ {
+			nextKey := execSessionItemIdentity(&finalItems[j])
+			matched := false
+			for k := range out {
+				if execSessionItemIdentity(&out[k]) != nextKey {
+					continue
+				}
+				position = k
+				matched = true
+				break
+			}
+			if matched {
+				break
+			}
+		}
+		out = append(out, session.Item{})
+		copy(out[position+1:], out[position:])
+		out[position] = candidate
+	}
+	return out
+}
+
 func execSessionItemIdentity(item *session.Item) string {
 	if item == nil {
 		return ""
 	}
 	turnID := firstNonEmpty(execStringFromAny(item.Metadata["turnId"]), execStringFromAny(item.Metadata["turn_id"]), execStringFromAny(item.Data["turnId"]), execStringFromAny(item.Data["turn_id"]))
+	callID := strings.TrimSpace(item.CallID)
+	if callID == "" {
+		callID = firstNonEmpty(execStringFromAny(item.Data["call_id"]), execStringFromAny(item.Data["callId"]))
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Type)) {
+	case "tool_output", "function_call_output", "custom_tool_call_output", "tool_search_output":
+		if callID != "" {
+			return strings.Join([]string{"tool_output", callID}, "\x00")
+		}
+	case "function_call", "custom_tool_call", "tool_search_call", "local_shell_call":
+		if callID != "" {
+			return strings.Join([]string{strings.TrimSpace(item.Type), "call", callID}, "\x00")
+		}
+	}
 	return strings.Join([]string{strings.TrimSpace(item.ID), strings.TrimSpace(item.Type), strings.TrimSpace(item.Role), turnID, strings.TrimSpace(item.Text)}, "\x00")
 }
 
@@ -7109,7 +7985,7 @@ func (r *Runner) execAutoCompactFallbackFollowUp(cfg *config.Config, modelID str
 // pending tool calls. The active context is measured from the last sampled
 // response (Rust's context_window_token_status), not the accumulated turn
 // usage.
-func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID string, providerID string, cyberAccessProgram string, agent model.AgentRunner, req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, eventSink *execEventSink, startupItems []any, additionalInputItems []any, liveItems *session.LiveThreadItems) turn.SamplingCompaction {
+func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID string, providerID string, cyberAccessProgram string, agent model.AgentRunner, req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, eventSink *execEventSink, startupItems []any, additionalInputItems []any, liveItems *session.LiveThreadItems, liveRecorder *execTurnItemRecorder) turn.SamplingCompaction {
 	if r == nil || req == nil || req.Exec.Ephemeral || cfg == nil || strings.TrimSpace(threadID) == "" {
 		return nil
 	}
@@ -7126,9 +8002,15 @@ func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID strin
 		if !status.ShouldCompact {
 			return nil, nil
 		}
-		// The conversation to compact is the persisted thread history plus
-		// the items the current turn accumulated before they are persisted.
-		history := execCompactItemsFromSession(record.Items)
+		// The conversation to compact is the persisted thread history plus any
+		// completed live items waiting in the fork overlay. Live callbacks
+		// normally commit each item before this point, so this also protects
+		// against a narrow append race.
+		historyItems := append([]session.Item(nil), record.Items...)
+		if liveItems != nil {
+			historyItems = append(historyItems, session.MissingItems(historyItems, liveItems.Snapshot())...)
+		}
+		history := execCompactItemsFromSession(historyItems)
 		itemMetadata := map[string]any{}
 		if resumeContext != nil && resumeContext.Record != nil {
 			itemMetadata = map[string]any{"resumed": true}
@@ -7259,6 +8141,9 @@ func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID strin
 		record.Metadata.Extra = execTokenUsageMetadata(extra, &usage)
 		if err := liveItems.Rebase(func() error { return store.Save(record) }); err != nil {
 			return nil, err
+		}
+		if liveRecorder != nil {
+			liveRecorder.reset()
 		}
 		if err := r.appendExecCompacted(threadID, record, compacted.Summary, now); err != nil {
 			return nil, err
@@ -8363,6 +9248,38 @@ func execRolloutItems(record *session.Record) []session.Item {
 	return items
 }
 
+// withExecRolloutRecorder opens the thread rollout for an immediate append.
+func (r *Runner) withExecRolloutRecorder(record *session.Record, now time.Time, apply func(*rollout.Recorder) error) error {
+	if r == nil || record == nil {
+		return nil
+	}
+	path, err := rollout.FindThreadPath(r.CodexHome, string(record.ID), false)
+	if err != nil {
+		path, err = rollout.FindThreadPath(r.CodexHome, string(record.ID), true)
+	}
+	var recorder *rollout.Recorder
+	if err == nil {
+		recorder, err = rollout.Resume(path)
+	} else {
+		recorder, err = r.newExecRolloutRecorder(record, now)
+	}
+	if err != nil {
+		return err
+	}
+	defer recorder.Close()
+	return apply(recorder)
+}
+
+func execTokenCountInfoForModel(recordModel string, modelID string, reasoningIncluded *bool, lastUsage protocol.Usage, threadAtResponse protocol.Usage, window *int64) map[string]any {
+	effectiveModel := firstNonEmpty(modelID, recordModel)
+	return map[string]any{
+		"total_token_usage":             execProtocolUsageMetadata(threadAtResponse),
+		"last_token_usage":              execProtocolUsageMetadata(lastUsage),
+		"last_usage_includes_reasoning": execServerReasoningIncluded(effectiveModel, reasoningIncluded),
+		"model_context_window":          execContextWindowMetadataValue(window),
+	}
+}
+
 func (r *Runner) appendExecRollout(threadID session.ThreadID, items []session.Item, record *session.Record, now time.Time) error {
 	if r == nil {
 		return nil
@@ -8389,6 +9306,12 @@ func (r *Runner) appendExecRollout(threadID session.ThreadID, items []session.It
 // past the final assistant message.
 func (r *Runner) appendExecRolloutWithTokenUsage(record *session.Record, turnID string, items []session.Item, result *turn.AgentLoopResult, threadUsage *protocol.ThreadTokenUsage, now time.Time) error {
 	if r == nil || record == nil {
+		return nil
+	}
+	// A live turn recorder writes each response's usage record and token_count
+	// at the Rust boundary. The final/delta rollout append must not duplicate
+	// them; the compatibility fan-out remains for callers without a recorder.
+	if result != nil && threadUsage != nil && len(items) == 0 {
 		return nil
 	}
 	path, err := rollout.FindThreadPath(r.CodexHome, string(record.ID), false)
@@ -8812,6 +9735,36 @@ func execAdditionalInputSessionItems(turnID string, inputItems []any, createdAt 
 		})
 	}
 	return items
+}
+
+// execLiveTurnPrefixSessionItems builds the model-visible turn prefix that must
+// be durable before inference starts: startup context on a fresh thread, the
+// accepted prompt/additional input, and any trusted configuration_update items.
+// Its ordering matches persistSessionTurnInput and Rust's record order.
+func execLiveTurnPrefixSessionItems(turnID string, prompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, req *Request, preparedInput []any, now time.Time, itemMetadata map[string]any) []session.Item {
+	items := []session.Item{}
+	if !execResumeHasDurableHistory(resumeContext) {
+		items = append(items, execPreparedStartupSessionItems(turnID, preparedInput, now, itemMetadata)...)
+	}
+	items = append(items, sessionItemsForTurn(turnID, prompt, userInputs, nil, now, itemMetadata, nil)...)
+	items = append(items, execTurnInputConfigurationSessionItems(turnID, preparedInput, now, itemMetadata)...)
+	if req != nil && len(req.AdditionalInputItems) > 0 {
+		items = append(items, execAdditionalInputSessionItems(turnID, req.AdditionalInputItems, now, itemMetadata)...)
+	}
+	return items
+}
+
+func execTurnInputConfigurationSessionItems(turnID string, preparedInput []any, createdAt time.Time, extraMetadata map[string]any) []session.Item {
+	if len(preparedInput) == 0 {
+		return nil
+	}
+	out := make([]session.Item, 0, 1)
+	for index, raw := range preparedInput {
+		if item, ok := execConfigurationUpdateSessionItem(turnID, index, raw, createdAt, extraMetadata); ok {
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 func execPreparedStartupSessionItems(turnID string, inputItems []any, createdAt time.Time, extraMetadata map[string]any) []session.Item {
