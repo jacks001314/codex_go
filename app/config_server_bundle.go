@@ -47,9 +47,20 @@ func configServerCloudConfigBundleLoaderForRunWithDeps(ctx context.Context, code
 	policy := publishApplicationNetworkPolicy(bootstrap)
 	resolved, err := resolveConfigServerOAuthForConfig(ctx, server, configServerHTTPClient(bootstrap, client), &policy, bootstrap)
 	if err != nil {
-		return nil, err
+		return nil, configServerDiscoveryLoadError(err)
 	}
 	return configServerBundleLoaderForResolved(ctx, codexHome, bootstrap, resolved, store, client)
+}
+
+// configServerDiscoveryLoadError mirrors Rust #70373 create_config_server_service:
+// a discovery timeout becomes CloudConfigBundleLoadErrorCode::Timeout and every
+// other discovery failure stays Internal.
+func configServerDiscoveryLoadError(err error) error {
+	code := config.CloudConfigLoadInternal
+	if errors.Is(err, errConfigServerOAuthDiscoveryTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		code = config.CloudConfigLoadTimeout
+	}
+	return config.NewCloudConfigLoadError(code, nil, err.Error())
 }
 
 // anonymousConfigServerBundleLoader mirrors Rust #62824

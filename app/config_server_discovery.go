@@ -20,7 +20,14 @@ import (
 	codexnetwork "codex_go/network"
 )
 
-const configServerOAuthDiscoveryTimeout = 5 * time.Second
+// configServerOAuthDiscoveryTimeout mirrors Rust DISCOVERY_TIMEOUT. It is a
+// variable so tests can shorten the window instead of waiting it out.
+var configServerOAuthDiscoveryTimeout = 5 * time.Second
+
+// errConfigServerOAuthDiscoveryTimeout mirrors Rust io::ErrorKind::TimedOut for
+// discovery so the bundle loader can report CloudConfigBundleLoadErrorCode::Timeout
+// (Rust #70373) instead of classifying every discovery failure as Internal.
+var errConfigServerOAuthDiscoveryTimeout = errors.New("OAuth discovery timed out")
 
 // configServerOAuthResolutionKey identifies one reusable discovery result. Rust
 // #63473 reuses a ConfigServerResolution only when the configured server, the
@@ -158,7 +165,7 @@ func resolveConfigServerOAuth(ctx context.Context, server *config.ConfigServer, 
 	metadata, scopes, err := mcp.DiscoverConfigServerAuthorizationMetadata(discoveryCtx, base, client)
 	if err != nil {
 		if errors.Is(discoveryCtx.Err(), context.DeadlineExceeded) {
-			return nil, errors.New("OAuth discovery timed out")
+			return nil, errConfigServerOAuthDiscoveryTimeout
 		}
 		return nil, errors.New("OAuth discovery failed")
 	}

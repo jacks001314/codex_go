@@ -6,7 +6,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 
 	"codex_go/sandbox/windowssandbox"
 )
@@ -19,7 +22,10 @@ func TestOnlyWriteVolumeRootsExpandLikeRust(t *testing.T) {
 	if err := os.Mkdir(child, 0o755); err != nil {
 		t.Fatalf("mkdir child: %v", err)
 	}
-	write := expandVolumeRootPaths([]string{volume}, []string{volume})
+	write, err := expandVolumeRootPaths([]string{volume}, []string{volume})
+	if err != nil {
+		t.Fatalf("expandVolumeRootPaths() error = %v", err)
+	}
 	if _, ok := write[canonicalKeyForTest(child)]; !ok {
 		t.Fatalf("write expansion must include the child: %#v", write)
 	}
@@ -114,5 +120,85 @@ func TestDenyParentRejectsReservedSentinelNameLikeRust(t *testing.T) {
 		if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
 			t.Fatalf("reserved name %q created a parent: %v", name, statErr)
 		}
+	}
+}
+
+// Mirrors Rust #70390: a locked BitLocker volume (FVE_E_LOCKED_VOLUME) is
+// classified as an inaccessible volume, alongside the other unavailable-volume
+// codes Windows reports for drive letters without readable media.
+func TestInaccessibleVolumeClassifiesLockedBitLockerLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "locked bitlocker", err: syscall.Errno(0x80310000), want: true},
+		{name: "bad netpath", err: windows.ERROR_BAD_NETPATH, want: true},
+		{name: "connection unavail", err: windows.ERROR_CONNECTION_UNAVAIL, want: true},
+		{name: "device not connected", err: windows.ERROR_DEVICE_NOT_CONNECTED, want: true},
+		{name: "not ready", err: windows.ERROR_NOT_READY, want: true},
+		{name: "no media in drive", err: windows.ERROR_NO_MEDIA_IN_DRIVE, want: true},
+		{name: "unrecognized volume", err: windows.ERROR_UNRECOGNIZED_VOLUME, want: true},
+		{name: "network unreachable", err: windows.ERROR_NETWORK_UNREACHABLE, want: true},
+		{name: "host unreachable", err: windows.ERROR_HOST_UNREACHABLE, want: true},
+		{name: "wrapped locked volume", err: &os.PathError{Op: "readdir", Path: `E:\`, Err: syscall.Errno(0x80310000)}, want: true},
+		{name: "permission denied", err: os.ErrPermission, want: true},
+		{name: "missing", err: os.ErrNotExist, want: true},
+		{name: "io device error", err: windows.ERROR_DEVICE_HARDWARE_ERROR, want: false},
+		{name: "nil", err: nil, want: false},
+	} {
+		if got := inaccessibleVolume(tc.err); got != tc.want {
+			t.Fatalf("inaccessibleVolume(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Mirrors Rust #70390: an unavailable volume root (for example a locked
+// BitLocker drive) is pruned and never fails policy preparation, while an
+// available volume keeps its generated child grants.
+func TestPruneUnavailableVolumeRootsLikeRust(t *testing.T) {
+	available := t.TempDir()
+	child := filepath.Join(available, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatalf("mkdir child: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "locked-drive")
+	write := pathSet{}
+	write.add(available)
+	write.add(missing)
+	write.add(child)
+	pruneUnavailableVolumeRoots(&write, []string{available, missing})
+	if !write.has(available) {
+		t.Fatalf("available volume was pruned: %#v", write.paths)
+	}
+	if !write.has(child) {
+		t.Fatalf("ordinary child was pruned: %#v", write.paths)
+	}
+	if write.has(missing) {
+		t.Fatalf("unavailable volume root was kept: %#v", write.paths)
+	}
+}
+
+// Mirrors Rust #44289/#70390: expansion drops inaccessible volume roots
+// instead of failing the whole policy, and still expands available volumes.
+func TestExpandVolumeRootPathsSkipsUnavailableVolumeLikeRust(t *testing.T) {
+	available := t.TempDir()
+	child := filepath.Join(available, "child")
+	if err := os.Mkdir(child, 0o755); err != nil {
+		t.Fatalf("mkdir child: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "locked-drive")
+	expanded, err := expandVolumeRootPaths(
+		[]string{available, missing, child},
+		[]string{available, missing},
+	)
+	if err != nil {
+		t.Fatalf("expandVolumeRootPaths() error = %v", err)
+	}
+	if _, ok := expanded[canonicalKeyForTest(child)]; !ok {
+		t.Fatalf("available volume children were not expanded: %#v", expanded)
+	}
+	if _, ok := expanded[canonicalKeyForTest(missing)]; ok {
+		t.Fatalf("unavailable volume root kept a grant: %#v", expanded)
 	}
 }

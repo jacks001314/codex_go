@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	// inboundNoiseMaxConnections mirrors Rust's listener semaphore of 64.
-	inboundNoiseMaxConnections = 64
+	// inboundNoiseMaxConnections mirrors Rust's listener semaphore (256 after #70350).
+	inboundNoiseMaxConnections = 256
 	// inboundNoiseFirstAuthorizationTimeout mirrors Rust
 	// FIRST_NOISE_AUTHORIZATION_TIMEOUT: a socket that never authorizes is
 	// closed so unauthenticated peers cannot hold connection permits.

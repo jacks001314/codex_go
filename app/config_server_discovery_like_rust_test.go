@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"codex_go/config"
 )
@@ -121,5 +122,57 @@ func TestConfigServerLogoutDiscoveryHonorsNetworkPolicyLikeRust(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("requests = %d, want the deny policy to block discovery", requests.Load())
+	}
+}
+
+// Rust #70373: the bundle loader preserves discovery timeouts as
+// CloudConfigBundleLoadErrorCode::Timeout, while other discovery failures stay
+// Internal.
+func TestConfigServerBundleLoadReportsDiscoveryTimeoutLikeRust(t *testing.T) {
+	previous := configServerOAuthDiscoveryTimeout
+	configServerOAuthDiscoveryTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { configServerOAuthDiscoveryTimeout = previous })
+
+	release := make(chan struct{})
+	delayed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer delayed.Close()
+	defer close(release)
+	defer forgetConfigServerOAuthResolution(delayed.URL)
+
+	_, err := configServerCloudConfigBundleLoaderForRunWithDeps(
+		context.Background(), t.TempDir(), configServerTestBootstrap(),
+		&config.ConfigServer{BaseURL: delayed.URL}, nil, delayed.Client(),
+	)
+	var loadErr *config.CloudConfigLoadError
+	if !errors.As(err, &loadErr) {
+		t.Fatalf("error = %#v, want *config.CloudConfigLoadError", err)
+	}
+	if loadErr.Code != config.CloudConfigLoadTimeout {
+		t.Fatalf("error code = %q, want %q", loadErr.Code, config.CloudConfigLoadTimeout)
+	}
+	if loadErr.Message != "OAuth discovery timed out" {
+		t.Fatalf("error message = %q", loadErr.Message)
+	}
+
+	failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "down", http.StatusInternalServerError)
+	}))
+	defer failing.Close()
+	defer forgetConfigServerOAuthResolution(failing.URL)
+	_, err = configServerCloudConfigBundleLoaderForRunWithDeps(
+		context.Background(), t.TempDir(), configServerTestBootstrap(),
+		&config.ConfigServer{BaseURL: failing.URL}, nil, failing.Client(),
+	)
+	loadErr = nil
+	if !errors.As(err, &loadErr) {
+		t.Fatalf("error = %#v, want *config.CloudConfigLoadError", err)
+	}
+	if loadErr.Code != config.CloudConfigLoadInternal {
+		t.Fatalf("error code = %q, want %q", loadErr.Code, config.CloudConfigLoadInternal)
 	}
 }

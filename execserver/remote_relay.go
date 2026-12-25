@@ -27,8 +27,12 @@ import (
 )
 
 const (
-	remoteRelayChannelCapacity             = 128
-	maxActiveNoiseRelayStreams             = 128
+	remoteRelayChannelCapacity = 128
+
+	// Rust #70350: each relay connection may hold 256 active Noise streams and
+	// the shared physical outgoing queue matches that limit so 255 busy streams
+	// can each queue a frame while still leaving room for the last handshake.
+	maxActiveNoiseRelayStreams             = 256
 	maxFailedNoiseHandshakes               = 8
 	maxHarnessKeyAuthorizationBytes        = 4096
 	maxPendingHandshakeValidations         = 32
@@ -302,7 +306,7 @@ func (s *Server) serveNoiseRelayConnectionWithAdmission(
 	defer cancel()
 	defer conn.CloseNow()
 
-	outgoing := make(chan []byte, remoteRelayChannelCapacity)
+	outgoing := newNoiseRelayOutgoingQueue()
 	incoming := make(chan remoteRelayIncoming, remoteRelayChannelCapacity)
 	writerDone := make(chan error, 1)
 	validationDone := make(chan remoteRelayValidationResult, maxPendingHandshakeValidations)
@@ -694,6 +698,14 @@ func noiseChannelPrologue(environmentID string, registrationID string, streamID 
 		prologue = append(prologue, part...)
 	}
 	return prologue
+}
+
+// newNoiseRelayOutgoingQueue builds the shared physical outgoing queue for
+// one relay connection. Rust #70350 sizes it to the active stream limit so
+// 255 busy streams can each queue a frame while still leaving room for the
+// last handshake.
+func newNoiseRelayOutgoingQueue() chan []byte {
+	return make(chan []byte, maxActiveNoiseRelayStreams)
 }
 
 func queueRelayReset(outgoing chan<- []byte, streamID string) {

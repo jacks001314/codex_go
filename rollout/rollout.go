@@ -445,7 +445,9 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 		return nil, err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// Rust #70646: new rollout directories and logs are owner-only without
+	// touching the modes of directories or files that already exist.
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)

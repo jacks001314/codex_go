@@ -32,7 +32,10 @@ func TestExpandVolumeRootPathsSkipsBrokenLinksLikeRust(t *testing.T) {
 		t.Skipf("self-referential links are unavailable: %v", err)
 	}
 
-	expanded := expandVolumeRootPaths([]string{root}, []string{root})
+	expanded, err := expandVolumeRootPaths([]string{root}, []string{root})
+	if err != nil {
+		t.Fatalf("expandVolumeRootPaths() error = %v", err)
+	}
 	for _, path := range []string{root, readable, alias} {
 		if _, ok := expanded[windowssandbox.CanonicalPathKey(path)]; !ok {
 			t.Fatalf("expandVolumeRootPaths() dropped %q: %#v", path, expanded)
