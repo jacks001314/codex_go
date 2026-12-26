@@ -127,31 +127,41 @@ func endTelemetrySpan(span *telemetry.Span) {
 	}
 }
 
-// lockCloudCatalogRefresh waits for the per-thread refresh mutex and records the
-// wait in the acquire_lock span, nesting under the caller's span when one is
-// carried by ctx, and marks `acquired` once the lock is held.
-func (r *RuntimeRouter) lockCloudCatalogRefresh(ctx context.Context, state *cloudCatalogRefreshState) {
+// acquireCloudCatalogRefreshPermit waits for the per-thread single-permit gate
+// and records the wait in the acquire_lock span, nesting under the caller's
+// span when one is carried by ctx, and marks `acquired` once the permit is
+// held. The wait stops when ctx is cancelled or the thread shuts down.
+func (r *RuntimeRouter) acquireCloudCatalogRefreshPermit(ctx context.Context, state *cloudCatalogRefreshState) (func(), bool) {
 	var span *telemetry.Span
-	if parent := telemetry.SpanFromContext(ctx); parent != nil {
-		span = parent.StartChildSpan(cloudCatalogRefreshAcquireLockSpanName, nil)
-	} else if r != nil {
+	if ctx != nil {
+		if parent := telemetry.SpanFromContext(ctx); parent != nil {
+			span = parent.StartChildSpan(cloudCatalogRefreshAcquireLockSpanName, nil)
+		}
+	}
+	if span == nil && r != nil {
 		if tracer := r.requestTracer(); tracer != nil {
 			span = tracer.StartSpan(cloudCatalogRefreshAcquireLockSpanName, nil)
 		}
 	}
-	state.refreshMu.Lock()
-	if span != nil {
+	release, acquired := state.acquire(ctx)
+	if acquired && span != nil {
 		span.SetAttribute("acquired", "true")
-		span.End()
 	}
+	endTelemetrySpan(span)
+	if !acquired {
+		return nil, false
+	}
+	return release, true
 }
 
 // cloudCatalogRefreshState tracks one thread's catalog cooldowns and the
 // successful discovery a turn can reuse across model steps.
 type cloudCatalogRefreshState struct {
 	mu sync.Mutex
-	// refreshMu serializes discovery requests for this thread.
-	refreshMu     sync.Mutex
+	// gate is a single-permit semaphore that serializes catalog refreshes and
+	// snapshot capture for this thread (Rust #70545). It is created lazily
+	// under mu so a zero-value state keeps the same coordination semantics.
+	gate          chan struct{}
 	pluginBackoff *cloudCatalogRefreshBackoff
 	skillBackoff  *cloudCatalogRefreshBackoff
 	// pluginCompleteScope records the auth/provider generation of the last
@@ -163,9 +173,9 @@ type cloudCatalogRefreshState struct {
 	// skillWarningTurn deduplicates the cloud skill discovery warning to once
 	// per turn (Rust #55957).
 	skillWarningTurn string
-	// startupRetryPending leaves a failed MCP startup check for the next holder
-	// of refreshMu if this discovery is cancelled before it completes. It is
-	// protected by mu and mirrors Rust's CatalogRefreshState (#62876).
+	// startupRetryPending leaves a failed MCP startup check for the next gate
+	// holder if this discovery is cancelled before it completes. It survives
+	// cancellation while waiting, as in Rust's CloudCatalogPreparation (#70545).
 	startupRetryPending bool
 	now                 func() time.Time
 	// idlePrewarm is the running idle catalog prewarm, if any (Rust #68000).
@@ -180,6 +190,52 @@ type cloudCatalogRefreshState struct {
 type cloudCatalogIdlePrewarm struct {
 	cancel   context.CancelFunc
 	extended bool
+}
+
+func (s *cloudCatalogRefreshState) gateChannel() chan struct{} {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.gate == nil {
+		s.gate = make(chan struct{}, 1)
+	}
+	return s.gate
+}
+
+// acquire takes the single-permit cloud catalog gate without blocking past
+// context cancellation or thread shutdown. A nil state admits immediately.
+func (s *cloudCatalogRefreshState) acquire(ctx context.Context) (func(), bool) {
+	if s == nil {
+		return func() {}, true
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	gate := s.gateChannel()
+	if gate == nil {
+		return func() {}, true
+	}
+	shutdown := s.shutdownChannel()
+	if cloudCatalogChannelClosed(shutdown) || ctx.Err() != nil {
+		return nil, false
+	}
+	select {
+	case gate <- struct{}{}:
+		if ctx.Err() != nil || cloudCatalogChannelClosed(s.shutdownChannel()) {
+			<-gate
+			return nil, false
+		}
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-gate })
+		}, true
+	case <-shutdown:
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
 }
 
 func (s *cloudCatalogRefreshState) shutdownChannel() chan struct{} {
@@ -548,11 +604,16 @@ func (r *RuntimeRouter) refreshCloudPluginCatalog(ctx context.Context, cfg *conf
 	// the startup check for the next discovery.
 	state.queueMCPStartupRetry()
 	// Rust #64917: the step-level lock span covers the wait plus the preparation
-	// that runs while the lock is held; the preparation has its own child span.
+	// that runs while the gate is held; the preparation has its own child span.
 	stepSpan := r.cloudCatalogSpan(ctx, cloudCatalogStepAcquireLockSpanName)
-	r.lockCloudCatalogRefresh(ctx, state)
-	defer state.refreshMu.Unlock()
+	release, acquired := r.acquireCloudCatalogRefreshPermit(ctx, state)
+	if !acquired {
+		endTelemetrySpan(stepSpan)
+		return
+	}
+	defer release()
 	if state.refreshesCanceled() {
+		endTelemetrySpan(stepSpan)
 		return
 	}
 	// A prewarm lookup gets a full budget once the catalog lock is won (Rust #68000).
