@@ -133,8 +133,18 @@ func ProtectSensitiveHeaders(next func(*http.Request, []*http.Request) error) fu
 				sameOrigin := strings.EqualFold(previous.URL.Scheme, request.URL.Scheme) &&
 					strings.EqualFold(previous.URL.Host, request.URL.Host)
 				if !sameOrigin {
-					request.Header.Del("Authorization")
-					request.Header.Del(AssertionHeader)
+					for _, name := range []string{
+						"Authorization",
+						"Cookie",
+						"Proxy-Authorization",
+						"WWW-Authenticate",
+						"Cookie2",
+						AssertionHeader,
+						"ChatGPT-Account-ID",
+						"x-openai-fedramp",
+					} {
+						request.Header.Del(name)
+					}
 				}
 			}
 		}

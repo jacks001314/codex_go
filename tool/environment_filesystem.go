@@ -424,6 +424,7 @@ func dialEnvironmentFileSystemClient(ctx context.Context, environment UnifiedExe
 		ClientName:        "codex-go-environment-fs",
 		InitializeTimeout: environment.ExecServerInitializeTimeout,
 		HTTPHeaders:       environment.ExecServerHTTPHeaders.Clone(),
+		HTTPClient:        environment.ExecServerHTTPClient,
 		StdioCommand:      environment.ExecServerStdioCommand,
 		Provisioned:       environment.Provisioned,
 	}

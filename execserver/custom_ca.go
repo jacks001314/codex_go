@@ -18,7 +18,11 @@ func newExecServerHTTPClient(configured ...*http.Client) (*http.Client, error) {
 	if len(configured) > 0 && configured[0] != nil {
 		*client = *configured[0]
 	}
-	client.Jar = network.SharedChatGPTCookieJar()
+	// Preserve a factory-scoped cookie jar (#70165); only clients without one
+	// get the shared Cloudflare infrastructure jar.
+	if client.Jar == nil {
+		client.Jar = network.SharedChatGPTCookieJar()
+	}
 	sourceEnv, path := configuredCustomCA()
 	if path == "" {
 		return client, nil

@@ -21,6 +21,8 @@ type embeddedAgentsDashboardSource struct {
 	// approveForMe keeps Rust's `--approve-for-me` preset on every overview
 	// session (#65563).
 	approveForMe bool
+	// preferSearchMcp mirrors the TUI launch's pinned Search MCP preference.
+	preferSearchMcp bool
 	// closeSideConversations shuts down side conversations whose parent belongs
 	// to the affected thread's subtree and reports whether they all closed.
 	// Conversations owned by other threads stay open (Rust #58237).
@@ -41,6 +43,9 @@ func (s *embeddedAgentsDashboardSource) startParams(cwd string) appserver.Thread
 	params := appserver.ThreadStartParams{CWD: strings.TrimSpace(cwd)}
 	if s != nil && s.approveForMe {
 		applyApproveForMePreset(&params)
+	}
+	if s != nil && s.preferSearchMcp {
+		params = applySearchMCPPreference(params).(appserver.ThreadStartParams)
 	}
 	return params
 }
@@ -276,7 +281,12 @@ func embeddedAgentsOverviewSearch(store *session.Store) codextea.AgentsOverviewS
 }
 
 func embeddedAgentsOverviewNewSession(store *session.Store) codextea.AgentsOverviewNewSessionFunc {
+	return embeddedAgentsOverviewNewSessionWithSearchMCPPreference(store, false)
+}
+
+func embeddedAgentsOverviewNewSessionWithSearchMCPPreference(store *session.Store, preferSearchMcp bool) codextea.AgentsOverviewNewSessionFunc {
 	source := newEmbeddedAgentsDashboardSource(store, nil)
+	source.preferSearchMcp = preferSearchMcp
 	return func(cwd string) (codextea.AgentThreadSwitchResponse, error) {
 		started, err := source.StartSession(cwd)
 		if err != nil {

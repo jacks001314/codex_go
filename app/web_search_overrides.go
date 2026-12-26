@@ -39,6 +39,10 @@ const (
 // favor of the canonical `web_search` setting.
 var webSearchLegacyFeatureKeys = []string{"web_search", "web_search_cached", "web_search_request"}
 
+// searchMCPPreferenceFeatureKey is the client-side thread preference (#66907).
+// Like the legacy search keys it must never be forwarded as a server feature.
+var searchMCPPreferenceFeatureKey = "prefer_search_mcp"
+
 // webSearchLaunchView is the resolved configuration one launch decision reads:
 // the effective values, the layer stack that supplies their origins, the launch
 // override paths (`-c` keys and `--enable`/`--disable` features), the launch's
@@ -265,6 +269,7 @@ func stripLegacyWebSearchFeatures(values map[string]any) {
 	for _, key := range webSearchLegacyFeatureKeys {
 		delete(features, key)
 	}
+	delete(features, searchMCPPreferenceFeatureKey)
 	if len(features) == 0 {
 		delete(values, "features")
 	}

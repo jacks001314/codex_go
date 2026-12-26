@@ -51,9 +51,9 @@ var (
 )
 
 var (
-	ErrUnifiedExecUnknownProcess   = errors.New("unknown process id")
-	ErrUnifiedExecProcessLimit     = errors.New("unified exec process limit reached")
-	ErrUnifiedExecStdinClosed      = errors.New("stdin is closed for this session; rerun exec_command with tty=true to keep stdin open")
+	ErrUnifiedExecUnknownProcess = errors.New("unknown process id")
+	ErrUnifiedExecProcessLimit   = errors.New("unified exec process limit reached")
+	ErrUnifiedExecStdinClosed    = errors.New("stdin is closed for this session; rerun exec_command with tty=true to keep stdin open")
 	// ErrUnifiedExecCancelled reports a terminal interaction whose turn was
 	// cancelled while its approval was pending (Rust #65036). The executor
 	// publishes it as an aborted call instead of a failed write.
@@ -332,6 +332,7 @@ type unifiedExecProcess struct {
 	remoteProvider          execserver.NoiseRendezvousConnectProvider
 	remoteInitializeTimeout time.Duration
 	remoteHeaders           http.Header
+	remoteHTTPClient        *http.Client
 	remoteStdioCommand      *execserver.StdioExecServerCommand
 	remoteSessionID         string
 	remoteID                string
@@ -792,6 +793,7 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 			ClientName:        "codex-go-unified-exec",
 			InitializeTimeout: req.UnifiedExecInitializeTimeout,
 			Provisioned:       req.UnifiedExecProvisioned,
+			HTTPClient:        req.UnifiedExecRemoteHTTPClient,
 		})
 	} else {
 		client, err = execserver.DialClientWithOptions(connectCtx, req.UnifiedExecRemoteURL, execserver.DialClientOptions{
@@ -799,6 +801,7 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 			InitializeTimeout: req.UnifiedExecInitializeTimeout,
 			Provisioned:       req.UnifiedExecProvisioned,
 			HTTPHeaders:       req.UnifiedExecRemoteHTTPHeaders.Clone(),
+			HTTPClient:        req.UnifiedExecRemoteHTTPClient,
 			StdioCommand:      req.UnifiedExecRemoteStdioCommand,
 		})
 	}
@@ -969,6 +972,7 @@ func (m *UnifiedExecManager) execRemote(ctx context.Context, req *ShellRequest, 
 		remoteProvider:          req.UnifiedExecNoiseProvider,
 		remoteInitializeTimeout: req.UnifiedExecInitializeTimeout,
 		remoteHeaders:           req.UnifiedExecRemoteHTTPHeaders.Clone(),
+		remoteHTTPClient:        req.UnifiedExecRemoteHTTPClient,
 		remoteStdioCommand:      req.UnifiedExecRemoteStdioCommand,
 		remoteSessionID:         client.SessionID(),
 		remoteID:                remoteID,
@@ -2119,6 +2123,7 @@ func (p *unifiedExecProcess) recoverRemote(lastSeq *uint64, exitCode **int, disc
 	remoteProvider := p.remoteProvider
 	remoteInitializeTimeout := p.remoteInitializeTimeout
 	remoteHeaders := p.remoteHeaders.Clone()
+	remoteHTTPClient := p.remoteHTTPClient
 	remoteStdioCommand := p.remoteStdioCommand
 	sessionID := p.remoteSessionID
 	processID := p.remoteID
@@ -2147,6 +2152,7 @@ func (p *unifiedExecProcess) recoverRemote(lastSeq *uint64, exitCode **int, disc
 			ResumeSessionID:   sessionID,
 			InitializeTimeout: remoteInitializeTimeout,
 			HTTPHeaders:       remoteHeaders.Clone(),
+			HTTPClient:        remoteHTTPClient,
 			StdioCommand:      remoteStdioCommand,
 		}
 		var client *execserver.Client

@@ -3276,6 +3276,15 @@ func (c *Config) SystemProxyFallbackEnabled() bool {
 	return featureflags.Enabled(c.FeatureSettings(), "system_proxy_fallback")
 }
 
+// PSPEnabled reports whether process-scoped ChatGPT routing cookies are enabled
+// (Rust Feature::Psp, #38056). It is a client-side transport preference.
+func (c *Config) PSPEnabled() bool {
+	if c == nil {
+		return false
+	}
+	return featureflags.Enabled(c.FeatureSettings(), "psp")
+}
+
 func (c *Config) CurrentTimeReminder() *CurrentTimeReminderConfig {
 	if c == nil {
 		return nil

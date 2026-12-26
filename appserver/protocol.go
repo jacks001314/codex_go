@@ -706,6 +706,67 @@ const (
 	ThreadSourceAgentCreated ThreadSource = "agent_created_thread"
 )
 
+// ThreadSourceKindLabel preserves the distinction between Rust's built-in
+// ThreadSource variants and its externally-tagged Feature(...) variant. The
+// wire protocol flattens both forms into a string, so clients need this
+// classification when applying rules such as #66907's temporary-feature skip.
+type ThreadSourceKindLabel uint8
+
+const (
+	ThreadSourceKindUnspecified ThreadSourceKindLabel = iota
+	ThreadSourceKindBuiltin
+	ThreadSourceKindFeature
+)
+
+// IsRustBuiltin reports whether the value names a Rust built-in ThreadSource.
+func (s ThreadSource) IsRustBuiltin() bool {
+	switch s {
+	case ThreadSourceUser, ThreadSourceSubagent, ThreadSourceGuardianReview, ThreadSourceMemoryConsolidation:
+		return true
+	default:
+		return false
+	}
+}
+
+// RustThreadSourceKind classifies the wire value against Rust's built-in
+// variants. Go has no separate representation for ThreadSource::Feature(_),
+// so built-ins are recognized explicitly and every other present value,
+// including the empty string, is a feature source (matching Rust's
+// externally-tagged deserializer).
+func RustThreadSourceKind(s ThreadSource) ThreadSourceKindLabel {
+	if s.IsRustBuiltin() {
+		return ThreadSourceKindBuiltin
+	}
+	return ThreadSourceKindFeature
+}
+
+// RustThreadSourceKindForStart applies the typed wire contract to a start
+// request. It is exported so clients can share one classification with the
+// app server and tests.
+func RustThreadSourceKindForStart(s *ThreadSource) ThreadSourceKindLabel {
+	if s == nil {
+		return ThreadSourceKindUnspecified
+	}
+	return RustThreadSourceKind(*s)
+}
+
+// IsBuiltin reports whether a classified source is one of Rust's built-ins.
+func (k ThreadSourceKindLabel) IsBuiltin() bool { return k == ThreadSourceKindBuiltin }
+
+// IsFeature reports whether a classified source is Rust's non-built-in
+// ThreadSource::Feature variant.
+func (k ThreadSourceKindLabel) IsFeature() bool { return k == ThreadSourceKindFeature }
+
+// ThreadStartSkipsSearchMCPPreference reports whether #66907 must leave
+// useSearchMcp unset for a start request. Rust skips ThreadSource::Feature(_)
+// requests that explicitly carry an empty environments list.
+func (p *ThreadStartParams) ThreadStartSkipsSearchMCPPreference() bool {
+	if p == nil || p.ThreadSource == nil {
+		return false
+	}
+	return RustThreadSourceKind(*p.ThreadSource) == ThreadSourceKindFeature && p.Environments != nil && len(p.Environments) == 0
+}
+
 type ThreadHistoryMode string
 
 const (

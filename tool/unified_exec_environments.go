@@ -45,6 +45,7 @@ func UnifiedExecEnvironmentsForProviderIDs(snapshot execserver.EnvironmentProvid
 		environment := UnifiedExecEnvironment{
 			ID:                          id,
 			ExecServerInitializeTimeout: transport.InitializeTimeout,
+			ExecServerHTTPClient:        snapshot.HTTPClient,
 		}
 		switch transport.Kind {
 		case execserver.EnvironmentTransportStdio:

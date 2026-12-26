@@ -194,6 +194,11 @@ func (b *interactiveLocalSessionBackend) mergeHistoryItems(state *interactiveHis
 
 func (b *interactiveLocalSessionBackend) resumeSession(ctx context.Context, selection codextui.SessionSelection) (codextea.SessionResumeResponse, error) {
 	threadID := strings.TrimSpace(selection.Target.ThreadID)
+	if b != nil && b.preferSearchMcp {
+		if _, err := b.requestWithSearchMCP(appserver.MethodThreadResume, appserver.ThreadResumeParams{ThreadID: threadID}); err != nil {
+			return codextea.SessionResumeResponse{}, err
+		}
+	}
 	record, err := b.stateRecord(ctx, threadID)
 	if err != nil {
 		return codextea.SessionResumeResponse{}, err

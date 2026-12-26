@@ -36,6 +36,9 @@ func agentsOverviewApproveForMe(root *cli.RootOptions, opts *cli.AgentsOptions) 
 }
 
 func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *cli.RootOptions, stdin io.Reader, stdout, stderr io.Writer) error {
+	// Rust #70165: the overview uses the same launch-owned client preference
+	// as the TUI, including the local daemon and embedded paths.
+	pinInteractiveSearchMCPPreference(root)
 	// Rust #58239: `codex agents` follows the normal daemon startup rules, so
 	// --no-daemon (including the agents-only spelling) opens the command center
 	// against an embedded app server. Only --remote conflicts: the target cannot
@@ -61,12 +64,13 @@ func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *
 		cwdOverride = strings.TrimSpace(opts.Cwd)
 	}
 	if strings.TrimSpace(remoteRoot.Remote) != "" || strings.TrimSpace(remoteRoot.RemoteAuthEnv) != "" {
+		pinInteractiveSearchMCPPreference(remoteRoot)
 		endpoint, err := resolveInteractiveRemoteEndpoint(remoteRoot)
 		if err != nil {
 			return err
 		}
 		if shouldRunInteractiveTUI(stdin, stdout) {
-			client, err := openRemoteSessionClient(ctx, endpoint)
+			client, err := openRemoteSessionClientWithRoot(ctx, endpoint, remoteRoot)
 			if err != nil {
 				return err
 			}
@@ -81,7 +85,7 @@ func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *
 			}
 			return writeAgentsOpenedSession(ctx, result, endpoint, stdout)
 		}
-		return runRemoteAgentsOverview(ctx, endpoint, stdout)
+		return runRemoteAgentsOverview(ctx, endpoint, remoteRoot, stdout)
 	}
 	if shouldRunInteractiveTUI(stdin, stdout) {
 		var source agentsDashboardSource
@@ -91,10 +95,11 @@ func runAgentsCommandWithIO(ctx context.Context, opts *cli.AgentsOptions, root *
 			// starting the shared daemon.
 			embedded := newEmbeddedAgentsDashboardSource(newAgentsDashboardStore(), nil)
 			embedded.approveForMe = agentsOverviewApproveForMe(root, opts)
+			embedded.preferSearchMcp = effectiveSearchMCPPreference(root)
 			source = embedded
 		} else {
 			var err error
-			source, err = newAgentsDashboardSourceForLocal(ctx)
+			source, err = newAgentsDashboardSourceForLocal(ctx, root)
 			if err != nil {
 				return err
 			}
@@ -135,8 +140,8 @@ func runLocalAgentsOverviewWithStore(store *session.Store, stdout io.Writer) err
 	return nil
 }
 
-func runRemoteAgentsOverview(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, stdout io.Writer) error {
-	client, err := openRemoteSessionClient(ctx, endpoint)
+func runRemoteAgentsOverview(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, stdout io.Writer) error {
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}

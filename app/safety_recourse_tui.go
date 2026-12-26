@@ -125,7 +125,7 @@ func interactiveRemoteContinueSafetyRecourse(
 					Err:            errors.New("the blocked turn is unavailable"),
 				}
 			}
-			client, err := openRemoteSessionClient(ctx, endpoint)
+			client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 			if err != nil {
 				return codextea.SafetyRecourseRewriteFailedMsg{SourceThreadID: threadID, Prompt: prompt, Err: err}
 			}

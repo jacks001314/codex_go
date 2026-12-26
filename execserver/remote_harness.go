@@ -124,11 +124,18 @@ func NewRegistryNoiseRendezvousConnectProvider(config RemoteEnvironmentConfig) (
 }
 
 func RegistryNoiseRendezvousConnectProviderFromEnv() (NoiseRendezvousConnectProvider, bool, error) {
-	return registryNoiseRendezvousConnectProviderFromValues(
+	return RegistryNoiseRendezvousConnectProviderFromEnvWithHTTPClient(nil)
+}
+
+// RegistryNoiseRendezvousConnectProviderFromEnvWithHTTPClient builds the env
+// provider with the local factory-built HTTP client (Rust #70165).
+func RegistryNoiseRendezvousConnectProviderFromEnvWithHTTPClient(httpClient *http.Client) (NoiseRendezvousConnectProvider, bool, error) {
+	return registryNoiseRendezvousConnectProviderFromValuesWithHTTPClient(
 		optionalNoiseEnvironmentValue(CodexExecServerNoiseRegistryURLEnvVar),
 		optionalNoiseEnvironmentValue(CodexExecServerNoiseEnvironmentIDEnvVar),
 		optionalNoiseEnvironmentValue(CodexExecServerNoiseAuthTokenEnvVar),
 		optionalNoiseEnvironmentValue(CodexExecServerNoiseChatGPTAccountIDEnvVar),
+		httpClient,
 	)
 }
 
@@ -137,6 +144,16 @@ func registryNoiseRendezvousConnectProviderFromValues(
 	environmentID *string,
 	authToken *string,
 	chatGPTAccountID *string,
+) (NoiseRendezvousConnectProvider, bool, error) {
+	return registryNoiseRendezvousConnectProviderFromValuesWithHTTPClient(registryURL, environmentID, authToken, chatGPTAccountID, nil)
+}
+
+func registryNoiseRendezvousConnectProviderFromValuesWithHTTPClient(
+	registryURL *string,
+	environmentID *string,
+	authToken *string,
+	chatGPTAccountID *string,
+	httpClient *http.Client,
 ) (NoiseRendezvousConnectProvider, bool, error) {
 	if registryURL == nil && environmentID == nil && authToken == nil {
 		return nil, false, nil
@@ -163,6 +180,7 @@ func registryNoiseRendezvousConnectProviderFromValues(
 		BaseURL:       *registryURL,
 		EnvironmentID: *environmentID,
 		AuthHeaders:   headers,
+		HTTPClient:    httpClient,
 	})
 	if err != nil {
 		return nil, false, err

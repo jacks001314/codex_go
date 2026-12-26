@@ -87,9 +87,18 @@ type remoteAppServerTUIClient struct {
 	platformOS     string
 	// serverVersion is the connected app server's version from initialize
 	// (Rust #63553 startup_catalog_provider gates provider/list on 0.169).
-	serverVersion   string
-	turnCompleted   bool
-	turnInterrupted bool
+	serverVersion string
+	// preferSearchMcp mirrors Rust RemoteAppServerClient::prefer_search_mcp
+	// (#66907): the client was constructed for a compatible local daemon and may
+	// default eligible thread requests to useSearchMcp=true. The preference is a
+	// per-thread request default, never a server feature override.
+	preferSearchMcp bool
+	// preferSearchMcpCandidate records that this connection targets a local
+	// daemon with the local preference enabled; initialize confirms the server
+	// version before preferSearchMcp becomes active.
+	preferSearchMcpCandidate bool
+	turnCompleted            bool
+	turnInterrupted          bool
 	// turnFailed records the completed turn's failed status so the final
 	// TurnCompletedMsg does not report it as a success.
 	turnFailed bool
@@ -530,6 +539,10 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 	statsigRuntime := startStatsigLaunch(ctx, loadInteractiveStatsigConfig(root), auth.DefaultCodexHome(), launchMode)
 	defer finishStatsigHost(context.Background(), statsigRuntime)
 	state := interactiveUIState(root)
+	// Pin the launch-owned MCP search preference for this TUI lifetime. The
+	// remote server's settings/write replies may update the picker, but they
+	// must not change the preference used by this process's connections.
+	pinInteractiveSearchMCPPreference(root)
 	settings := interactiveTUISettings(root)
 	// Rust #53859: a remote TUI records the same launch observation, tagged with
 	// the actual connection mode.
@@ -559,6 +572,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 	statuslineFeatureEnabled := false
 	if remoteSettings, err := interactiveRemoteLoadSettings(ctx, endpoint); err == nil {
 		settings = remoteSettings
+		restoreSearchMCPFeatureSettings(&settings, root)
 		statuslineFeatureEnabled = codextea.StatuslineFeatureEnabledFromConfig(remoteSettings.FeatureSettings)
 	}
 	settings = interactiveScreenReaderAnimationSettings(settings)
@@ -585,7 +599,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 	// through the Cloud account, and only there does a manual rename report an
 	// in-flight automatic write instead of waiting for it.
 	renameThreadHandler := interactiveRemoteRenameThreadHandler(ctx, endpoint)
-	renameAgentsOverviewHandler := interactiveRemoteAgentsOverviewRename(ctx, endpoint)
+	renameAgentsOverviewHandler := interactiveRemoteAgentsOverviewRename(ctx, endpoint, root)
 	var cloudTitleGenerator codextea.CloudTitleGenerateFunc
 	var cloudThreadNameSaver codextea.CloudThreadNameSaveFunc
 	if paramsMode == ThreadParamsModeCloud {
@@ -645,7 +659,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 	// of the command center; this is the only place the agents-overview options
 	// are built (the standalone `codex agents` dashboard drives the core
 	// directly instead of the tea model).
-	agentsOverviewPinRequest := interactiveRemoteAgentsOverviewPinRequest(ctx, endpoint)
+	agentsOverviewPinRequest := interactiveRemoteAgentsOverviewPinRequest(ctx, endpoint, root)
 	devicePinsReader, devicePinToggle := agentsOverviewDevicePinOptions(endpoint)
 	// Rust #47417: the startup probe runs before the first frame, so `auto`
 	// keeps native scrollback for Apple Terminal over SSH.
@@ -766,13 +780,13 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnSessionAction:                interactiveRemoteSessionActionHandler(ctx, endpoint, root, backendID),
 		OnListBackgroundTerminals:      interactiveRemoteListBackgroundTerminals(ctx, endpoint),
 		OnResumeSession:                interactiveRemoteResumeSessionHandlerWithHistory(ctx, endpoint, root, backendID, historyRegistry),
-		OnUnarchiveThread:              interactiveRemoteUnarchiveThreadHandler(ctx, endpoint),
+		OnUnarchiveThread:              interactiveRemoteUnarchiveThreadHandler(ctx, endpoint, root),
 		OnSwitchBackendSession:         interactiveBackendSwitchHandler(interactiveRemoteResumeSessionHandlerWithHistory(ctx, endpoint, root, backendID, historyRegistry), backendID),
 		OnContinueSafetyRecourse:       interactiveRemoteContinueSafetyRecourse(ctx, endpoint, root, state, backendID),
 		OnPromptEdit:                   interactiveRemotePromptEditHandler(ctx, endpoint, root, state, taskToolsHost),
 		OnExportTranscript:             interactiveRemoteTranscriptExportHandler(ctx, endpoint, showRawReasoning),
-		OnGenerateRecap:                recapGenerateFuncForMode(paramsMode, interactiveRemoteRecapGenerateHandler(ctx, endpoint)),
-		OnSuggestThreadName:            recapGenerateFuncForMode(paramsMode, interactiveRemoteRecapGenerateHandler(ctx, endpoint)),
+		OnGenerateRecap:                recapGenerateFuncForMode(paramsMode, interactiveRemoteRecapGenerateHandler(ctx, endpoint, root)),
+		OnSuggestThreadName:            recapGenerateFuncForMode(paramsMode, interactiveRemoteRecapGenerateHandler(ctx, endpoint, root)),
 		OnGenerateCloudThreadTitle:     cloudTitleGenerator,
 		OnSaveCloudThreadName:          cloudThreadNameSaver,
 		OnLoadTranscriptPreview:        interactiveRemoteTranscriptPreviewHandler(ctx, endpoint),
@@ -814,28 +828,28 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 			return interactiveRemoteReconnectThreadApprovalsCommand(ctx, root, endpoint, brokers, threadIDs)
 		},
 		AgentsOverviewEmbedded:  false,
-		OnAgentsOverviewRefresh: interactiveRemoteAgentsOverviewRefresh(ctx, endpoint),
-		OnAgentsOverviewSearch:  interactiveRemoteAgentsOverviewSearch(ctx, endpoint),
-		OnAcknowledgeThreadRead: interactiveRemoteAgentsOverviewAcknowledgeThreadRead(ctx, endpoint),
+		OnAgentsOverviewRefresh: interactiveRemoteAgentsOverviewRefresh(ctx, endpoint, root),
+		OnAgentsOverviewSearch:  interactiveRemoteAgentsOverviewSearch(ctx, endpoint, root),
+		OnAcknowledgeThreadRead: interactiveRemoteAgentsOverviewAcknowledgeThreadRead(ctx, endpoint, root),
 		// Rust #51500: the shared pinned section backs the dashboard's pin
 		// group and its `p` shortcut.
-		OnAgentsOverviewPinnedThreads:   interactiveRemoteAgentsOverviewPinnedThreads(agentsOverviewPinRequest),
-		OnAgentsOverviewTogglePin:       interactiveRemoteAgentsOverviewTogglePin(agentsOverviewPinRequest),
-		OnAgentsOverviewDevicePins:      devicePinsReader,
-		OnAgentsOverviewToggleDevicePin: devicePinToggle,
-		OnAgentsOverviewDiscoverDevicePins: interactiveRemoteAgentsOverviewDiscoverDevicePins(ctx, endpoint),
-		OnAgentsOverviewUsage:           interactiveRemoteAgentsOverviewUsage(ctx, endpoint),
-		OnAgentsOverviewNewSession:      interactiveRemoteAgentsOverviewNewSession(ctx, endpoint, root, state),
-		OnAgentsOverviewNewWorktree:     interactiveRemoteAgentsOverviewNewWorktree(ctx, endpoint, root),
-		OnAgentsOverviewStop:            interactiveRemoteAgentsOverviewStop(ctx, endpoint),
-		OnAgentsOverviewArchive:         interactiveRemoteAgentsOverviewArchive(ctx, endpoint),
-		OnAgentsOverviewDelete:          interactiveRemoteAgentsOverviewDelete(ctx, endpoint),
-		OnAgentsOverviewRename:          renameAgentsOverviewHandler,
-		OnWriteSettings: interactiveRemoteSettingsWriteHandler(ctx, endpoint, func() string {
+		OnAgentsOverviewPinnedThreads:      interactiveRemoteAgentsOverviewPinnedThreads(agentsOverviewPinRequest),
+		OnAgentsOverviewTogglePin:          interactiveRemoteAgentsOverviewTogglePin(agentsOverviewPinRequest),
+		OnAgentsOverviewDevicePins:         devicePinsReader,
+		OnAgentsOverviewToggleDevicePin:    devicePinToggle,
+		OnAgentsOverviewDiscoverDevicePins: interactiveRemoteAgentsOverviewDiscoverDevicePins(ctx, endpoint, root),
+		OnAgentsOverviewUsage:              interactiveRemoteAgentsOverviewUsage(ctx, endpoint, root),
+		OnAgentsOverviewNewSession:         interactiveRemoteAgentsOverviewNewSession(ctx, endpoint, root, state),
+		OnAgentsOverviewNewWorktree:        interactiveRemoteAgentsOverviewNewWorktree(ctx, endpoint, root),
+		OnAgentsOverviewStop:               interactiveRemoteAgentsOverviewStop(ctx, endpoint, root),
+		OnAgentsOverviewArchive:            interactiveRemoteAgentsOverviewArchive(ctx, endpoint, root),
+		OnAgentsOverviewDelete:             interactiveRemoteAgentsOverviewDelete(ctx, endpoint, root),
+		OnAgentsOverviewRename:             renameAgentsOverviewHandler,
+		OnWriteSettings: interactiveRemoteSettingsWriteHandler(ctx, endpoint, root, func() string {
 			return remoteSettingsReadCWD(paramsMode, root, state)
 		}),
-		OnUpdateCollaborationMode:        interactiveRemoteCollaborationModeUpdateHandler(ctx, endpoint),
-		OnWriteMemorySettings:            interactiveRemoteMemorySettingsWriteHandler(ctx, endpoint),
+		OnUpdateCollaborationMode:        interactiveRemoteCollaborationModeUpdateHandler(ctx, endpoint, root),
+		OnWriteMemorySettings:            interactiveRemoteMemorySettingsWriteHandler(ctx, endpoint, root),
 		OnResetMemories:                  interactiveRemoteMemoryResetHandler(ctx, endpoint),
 		OnSubmitFeedback:                 interactiveRemoteFeedbackSubmitHandler(ctx, endpoint),
 		OnReadIDEContext:                 interactiveIDEContextReader,
@@ -1313,7 +1327,7 @@ func interactiveRemoteClearGoal(ctx context.Context, endpoint *appserverdaemon.R
 	return response.Cleared, nil
 }
 
-func interactiveRemoteSettingsWriteHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, readCWD ...func() string) codextea.SettingsWriteFunc {
+func interactiveRemoteSettingsWriteHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, readCWD ...func() string) codextea.SettingsWriteFunc {
 	return func(edits []codextea.SettingsEdit) (codextea.SettingsWriteResult, error) {
 		reqCtx, cancel := remoteTUIAccountRequestContext(ctx)
 		defer cancel()
@@ -1341,7 +1355,9 @@ func interactiveRemoteSettingsWriteHandler(ctx context.Context, endpoint *appser
 			}
 		}
 		if len(configEdits) == 0 {
-			return interactiveRemoteReadSettings(reqCtx, client, cwd)
+			result, err := interactiveRemoteReadSettings(reqCtx, client, cwd)
+			restoreSearchMCPFeatureSettings(&result, root)
+			return result, err
 		}
 		var response config.ConfigWriteResponse
 		// Rust config_update::write_config_batch always asks the server to reload
@@ -1356,13 +1372,18 @@ func interactiveRemoteSettingsWriteHandler(ctx context.Context, endpoint *appser
 		if err != nil {
 			return codextea.SettingsWriteResult{}, err
 		}
+		restoreSearchMCPFeatureSettings(&result, root)
 		result.FilePath = response.FilePath
 		result.WriteStatus = response.Status
 		return result, nil
 	}
 }
 
-func interactiveRemoteCollaborationModeUpdateHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.CollaborationModeUpdateFunc {
+func interactiveRemoteCollaborationModeUpdateHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.CollaborationModeUpdateFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string, mode chatwidget.CollaborationMode) error {
 		threadID = strings.TrimSpace(threadID)
 		if threadID == "" {
@@ -1370,7 +1391,7 @@ func interactiveRemoteCollaborationModeUpdateHandler(ctx context.Context, endpoi
 		}
 		reqCtx, cancel := remoteTUIAccountRequestContext(ctx)
 		defer cancel()
-		client, err := openRemoteSessionClient(reqCtx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(reqCtx, endpoint, launchRoot)
 		if err != nil {
 			return err
 		}
@@ -1382,9 +1403,13 @@ func interactiveRemoteCollaborationModeUpdateHandler(ctx context.Context, endpoi
 	}
 }
 
-func interactiveRemoteMemorySettingsWriteHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.MemorySettingsWriteFunc {
+func interactiveRemoteMemorySettingsWriteHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.MemorySettingsWriteFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string, useMemories bool, generateMemories bool, generateChanged bool) (codextea.SettingsWriteResult, error) {
-		result, err := interactiveRemoteSettingsWriteHandler(ctx, endpoint)([]codextea.SettingsEdit{
+		result, err := interactiveRemoteSettingsWriteHandler(ctx, endpoint, launchRoot)([]codextea.SettingsEdit{
 			{KeyPath: "memories.use_memories", Value: useMemories},
 			{KeyPath: "memories.generate_memories", Value: generateMemories},
 		})
@@ -1622,7 +1647,7 @@ func interactiveRemoteStartSide(ctx context.Context, root *cli.RootOptions, endp
 	}
 	reqCtx, cancel := remoteTUIAccountRequestContext(ctx)
 	defer cancel()
-	client, err := openRemoteSessionClient(reqCtx, endpoint)
+	client, err := openRemoteSessionClientWithRoot(reqCtx, endpoint, root)
 	if err != nil {
 		return codextea.SideStartResponse{}, err
 	}
@@ -2158,7 +2183,7 @@ func interactiveRemoteSessionActionHandler(ctx context.Context, endpoint *appser
 			threadParamsModeForEndpoint(endpoint) == ThreadParamsModeCloud {
 			return interactiveRemoteCloudFork(ctx, endpoint, threadID)
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 		if err != nil {
 			return nil, err
 		}
@@ -2362,7 +2387,7 @@ func interactiveRemoteResumeSessionHandlerWithHistory(ctx context.Context, endpo
 		if threadID == "" {
 			return codextea.SessionResumeResponse{}, errors.New("remote resume requires a thread id")
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 		if err != nil {
 			return codextea.SessionResumeResponse{}, err
 		}
@@ -3018,7 +3043,7 @@ func interactiveRemoteSwitchAgentThread(ctx context.Context, endpoint *appserver
 	if threadID == "" {
 		return codextea.AgentThreadSwitchResponse{}, errors.New("agent switch requires a thread id")
 	}
-	client, err := openRemoteSessionClient(ctx, endpoint)
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return codextea.AgentThreadSwitchResponse{}, err
 	}
@@ -4181,6 +4206,9 @@ func interactiveRemoteEnsureThreadCommand(ctx context.Context, root *cli.RootOpt
 		messages := make(chan bubbletea.Msg, 64)
 		go func() {
 			defer close(messages)
+			if root != nil && root.PreferSearchMCP == nil {
+				pinInteractiveSearchMCPPreference(root)
+			}
 			client := newRemoteTUIPerTurnClient(root, endpoint, state, messages, brokers)
 			if taskTools != nil {
 				client.taskTools = taskTools
@@ -4279,7 +4307,7 @@ func interactiveRemoteSafetyBufferingRetryCommand(ctx context.Context, root *cli
 				sendRemoteTurnError(messages, errors.New(cloudForkConfigurationUnsupportedMessage))
 				return
 			}
-			client, err := openRemoteSessionClient(ctx, endpoint)
+			client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 			if err != nil {
 				sendRemoteTurnError(messages, err)
 				return
@@ -4378,13 +4406,14 @@ func waitRemoteTurnStopped(ctx context.Context, client *remoteAppServerTUIClient
 // it was reached through an explicit --remote address.
 func newRemoteTUIPerTurnClient(root *cli.RootOptions, endpoint *appserverdaemon.RemoteAppServerEndpoint, state *codextui.State, messages chan<- bubbletea.Msg, brokers remoteTUIBrokers) *remoteAppServerTUIClient {
 	return &remoteAppServerTUIClient{
-		endpoint:         endpoint,
-		root:             root,
-		state:            state,
-		threadParamsMode: threadParamsModeForEndpoint(endpoint),
-		messages:         messages,
-		brokers:          brokers,
-		dial:             websocket.Dial,
+		endpoint:                 endpoint,
+		root:                     root,
+		state:                    state,
+		threadParamsMode:         threadParamsModeForEndpoint(endpoint),
+		preferSearchMcpCandidate: isLocalDaemonSearchMCPTarget(root, endpoint),
+		messages:                 messages,
+		brokers:                  brokers,
+		dial:                     websocket.Dial,
 	}
 }
 
@@ -4649,8 +4678,12 @@ func (c *remoteAppServerTUIClient) initialize(ctx context.Context) error {
 	c.platformFamily = strings.TrimSpace(response.PlatformFamily)
 	c.platformOS = strings.TrimSpace(response.PlatformOS)
 	c.serverVersion = ""
+	c.preferSearchMcp = false
 	if version, err := appserver.ParseAppServerVersionFromUserAgent(response.UserAgent); err == nil {
 		c.serverVersion = strings.TrimSpace(version)
+	}
+	if c.preferSearchMcpCandidate && daemonSupportsSearchMCP(doctor.Version(), c.serverVersion) {
+		c.preferSearchMcp = true
 	}
 	return nil
 }
@@ -4819,7 +4852,7 @@ func (c *remoteAppServerTUIClient) sendRequest(ctx context.Context, method appse
 	}
 	c.nextRequestID++
 	id := c.nextRequestID
-	rawParams, err := json.Marshal(params)
+	rawParams, err := encodeSearchMCPParams(c, params)
 	if err != nil {
 		return 0, err
 	}

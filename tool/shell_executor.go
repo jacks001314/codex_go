@@ -1036,6 +1036,7 @@ func (e *ShellExecutor) Execute(ctx context.Context, invocation *Invocation) (*O
 		req.UnifiedExecInitializeTimeout = environment.ExecServerInitializeTimeout
 		req.UnifiedExecProvisioned = environment.Provisioned
 		req.UnifiedExecRemoteHTTPHeaders = environment.ExecServerHTTPHeaders
+		req.UnifiedExecRemoteHTTPClient = environment.ExecServerHTTPClient
 		req.UnifiedExecRemoteStdioCommand = environment.ExecServerStdioCommand
 		req.UnifiedExecUserHomeDir = strings.TrimSpace(environment.UserHomeDir)
 	}

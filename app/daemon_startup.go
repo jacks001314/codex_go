@@ -50,6 +50,7 @@ var daemonAllowedFeatureKeys = map[string]bool{
 	// Client gates and per-thread settings already forwarded in thread requests.
 	"daemon_auto_start":                true,
 	"transcript_v2":                    true,
+	"prefer_search_mcp":                true,
 	"standalone_web_search":            true,
 	"app_server_websocket_compression": true,
 	"worktrees":                        true,

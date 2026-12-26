@@ -68,9 +68,9 @@ func dialRealtimeTransport(ctx context.Context, threadID string, backend *Transp
 			headers.Set("openai-alpha", "quicksilver=v2")
 		}
 	}
-	// Rust #46506: a secure handshake reuses the shared ChatGPT infrastructure
-	// cookies, while an explicit Cookie header still wins.
-	headers = network.WebsocketHandshakeCookies(endpoint, headers)
+	// Rust #46506/#70165: a secure handshake reuses the factory's ChatGPT
+	// infrastructure cookies, while an explicit Cookie header still wins.
+	headers = network.WebsocketHandshakeCookiesForClient(backend.HTTPClient, endpoint, headers)
 	conn, response, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{HTTPClient: backend.HTTPClient, HTTPHeader: headers})
 	// Rust websocket-client connect_with_route (#46506): a secure handshake
 	// reuses the shared ChatGPT cookies, and both successful and rejected
