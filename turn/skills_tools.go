@@ -66,8 +66,17 @@ type listedSkill struct {
 	Description    string              `json:"description"`
 	MainResource   string              `json:"main_resource"`
 	PluginID       string              `json:"-"`
+	RemotePluginID string              `json:"-"`
 	HostNativePath string              `json:"-"`
+	HostScope      string              `json:"-"`
 	PromptVisible  bool                `json:"-"`
+}
+
+// filterPluginID returns the catalog identity Rust's skills.list plugin filter
+// matches. RemotePluginID wins when present; PluginID stays the analytics
+// attribution for invocation events.
+func (s listedSkill) filterPluginID() string {
+	return firstNonEmptySkill(s.RemotePluginID, s.PluginID)
 }
 
 type skillsListResponse struct {
@@ -139,6 +148,7 @@ type skillsToolExecutor struct {
 	readMu         sync.Mutex
 	read           *executorReadSnapshot
 	metrics        SkillToolMetrics
+	invocations    SkillInvocationSink
 	discoveryV2    bool
 	hostSkillsRead bool
 	pathlessHost   bool
@@ -151,11 +161,12 @@ type executorReadSnapshot struct {
 }
 
 type OrchestratorSkillMetadata struct {
-	Package      string
-	Name         string
-	Description  string
-	MainResource string
-	PluginID     string
+	Package        string
+	Name           string
+	Description    string
+	MainResource   string
+	PluginID       string
+	RemotePluginID string
 	// AliasRoot is the provider-declared root for rendered aliases; empty
 	// derives it from the package URI.
 	AliasRoot string
@@ -247,6 +258,7 @@ func newSkillsToolExecutor(options *ToolRegistryOptions, name string, descriptio
 		providers:      options.SkillProviders,
 		executor:       executor,
 		metrics:        options.SkillMetrics,
+		invocations:    options.SkillInvocationSink,
 		discoveryV2:    options.DiscoveryV2Skills,
 		hostSkillsRead: options.HostSkillsRead || options.PathlessHostSkills,
 		pathlessHost:   options.PathlessHostSkills,
@@ -790,7 +802,45 @@ func (e *skillsToolExecutor) readSkillResult(ctx context.Context, invocation *to
 	if outputErr != nil {
 		return outcome, nil, outputErr
 	}
+	// Rust #38066/#70558: a successful first-page read of a skill's main
+	// resource is an implicit invocation. The step's tools report it through
+	// the turn-bound sink so the originating turn keeps the attribution even
+	// when Code Mode retains the tool past a later turn start.
+	if args.Cursor == nil && resource == entry.MainResource {
+		e.reportSkillInvocation(invocation, authority, entry)
+	}
 	return "success", output, nil
+}
+
+// reportSkillInvocation hands one detected implicit invocation to the
+// turn-bound sink (Rust SkillAnalytics::track_skill_invocation).
+func (e *skillsToolExecutor) reportSkillInvocation(invocation *tool.Invocation, authority skillsToolAuthority, entry listedSkill) {
+	if e == nil || e.invocations == nil {
+		return
+	}
+	report := SkillInvocation{
+		AuthorityKind:  authority.Kind,
+		AuthorityID:    authority.ID,
+		PackageID:      entry.Package,
+		MainResource:   entry.MainResource,
+		Name:           entry.Name,
+		PluginID:       entry.PluginID,
+		RemotePluginID: entry.RemotePluginID,
+		HostNativePath: entry.HostNativePath,
+		HostScope:      entry.HostScope,
+		InvokeType:     "implicit",
+	}
+	if invocation != nil {
+		report.ModelID = stepAttributionModel(invocation)
+	}
+	e.invocations.RecordSkillInvocation(context.Background(), report)
+}
+
+func stepAttributionModel(invocation *tool.Invocation) string {
+	if invocation == nil || invocation.StepAttribution == nil {
+		return ""
+	}
+	return strings.TrimSpace(invocation.StepAttribution.Model)
 }
 
 func (e *skillsToolExecutor) skillDiscoveryVersion() string {
@@ -978,13 +1028,14 @@ func OrchestratorSkillCatalogFromProviderCatalog(catalog skillprovider.Catalog) 
 			continue
 		}
 		out.Skills = append(out.Skills, OrchestratorSkillMetadata{
-			Package:       entry.PackageID,
-			Name:          entry.Name,
-			Description:   entry.Description,
-			MainResource:  entry.MainResource,
-			PluginID:      entry.PluginID,
-			AliasRoot:     entry.AliasRoot,
-			PromptVisible: entry.PromptVisible,
+			Package:        entry.PackageID,
+			Name:           entry.Name,
+			Description:    entry.Description,
+			MainResource:   entry.MainResource,
+			PluginID:       entry.PluginID,
+			RemotePluginID: entry.RemotePluginID,
+			AliasRoot:      entry.AliasRoot,
+			PromptVisible:  entry.PromptVisible,
 		})
 	}
 	return out
@@ -1083,7 +1134,7 @@ func (e *skillsToolExecutor) listedSkills(ctx context.Context, kind string) ([]l
 			listed = append(listed, listedSkill{
 				Authority: skillsToolAuthority{Kind: "orchestrator"}, Package: skill.Package,
 				Name: skill.Name, Description: skill.Description, MainResource: skill.MainResource,
-				PluginID: skill.PluginID,
+				PluginID: skill.PluginID, RemotePluginID: skill.RemotePluginID,
 			})
 		}
 		return listed, catalog.Warnings
@@ -1104,8 +1155,8 @@ func (e *skillsToolExecutor) listedSkills(ctx context.Context, kind string) ([]l
 				Authority: skillsToolAuthority{Kind: "host"}, Package: handle,
 				Name:         truncateUTF8Bytes(entry.Name, maxHostSkillNameBytes),
 				Description:  truncateCatalogSkillDescription(entry.Description),
-				MainResource: "SKILL.md", PluginID: firstNonEmptySkill(entry.RemotePluginID, entry.PluginID),
-				HostNativePath: entry.PackageID, PromptVisible: entry.PromptVisible,
+				MainResource: "SKILL.md", PluginID: entry.PluginID, RemotePluginID: entry.RemotePluginID,
+				HostNativePath: entry.PackageID, HostScope: entry.HostScope, PromptVisible: entry.PromptVisible,
 			})
 		}
 		return listed, nil
@@ -1123,7 +1174,7 @@ func (e *skillsToolExecutor) listedSkills(ctx context.Context, kind string) ([]l
 			Authority: skillsToolAuthority{Kind: "executor", ID: entry.Authority.ID}, Package: entry.PackageID,
 			Name:        truncateUTF8Bytes(entry.Name, maxOrchestratorQualifiedNameChars),
 			Description: truncateCatalogSkillDescription(entry.Description), MainResource: entry.MainResource,
-			PluginID: entry.PluginID,
+			PluginID: entry.PluginID, RemotePluginID: entry.RemotePluginID,
 		})
 	}
 	return listed, catalog.Warnings
@@ -1160,11 +1211,13 @@ func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authorit
 				continue
 			}
 			candidates = append(candidates, listedSkill{
-				Authority:    authority,
-				Package:      entry.PackageID,
-				Name:         truncateUTF8Bytes(entry.Name, maxOrchestratorQualifiedNameChars),
-				Description:  entry.Description,
-				MainResource: entry.MainResource,
+				Authority:      authority,
+				Package:        entry.PackageID,
+				Name:           truncateUTF8Bytes(entry.Name, maxOrchestratorQualifiedNameChars),
+				Description:    entry.Description,
+				MainResource:   entry.MainResource,
+				PluginID:       entry.PluginID,
+				RemotePluginID: entry.RemotePluginID,
 			})
 		}
 	} else {
@@ -1172,11 +1225,13 @@ func (e *skillsToolExecutor) availableSkillPackage(ctx context.Context, authorit
 		entries = orchestratorCatalogAsSkillProviderEntries(catalog)
 		for _, skill := range catalog.Skills {
 			candidates = append(candidates, listedSkill{
-				Authority:    skillsToolAuthority{Kind: "orchestrator"},
-				Package:      skill.Package,
-				Name:         truncateUTF8Bytes(skill.Name, maxOrchestratorQualifiedNameChars),
-				Description:  truncateCatalogSkillDescription(skill.Description),
-				MainResource: skill.MainResource,
+				Authority:      skillsToolAuthority{Kind: "orchestrator"},
+				Package:        skill.Package,
+				Name:           truncateUTF8Bytes(skill.Name, maxOrchestratorQualifiedNameChars),
+				Description:    truncateCatalogSkillDescription(skill.Description),
+				MainResource:   skill.MainResource,
+				PluginID:       skill.PluginID,
+				RemotePluginID: skill.RemotePluginID,
 			})
 		}
 	}
@@ -1454,11 +1509,13 @@ func orchestratorCatalogAsSkillProviderEntries(catalog OrchestratorSkillCatalog)
 	entries := make([]skillprovider.CatalogEntry, 0, len(catalog.Skills))
 	for _, skill := range catalog.Skills {
 		entries = append(entries, skillprovider.CatalogEntry{
-			PackageID: skill.Package,
-			Authority: skillprovider.Authority{Kind: skillprovider.SourceOrchestrator},
-			Name:      skill.Name,
-			AliasRoot: skill.AliasRoot,
-			Enabled:   true,
+			PackageID:      skill.Package,
+			Authority:      skillprovider.Authority{Kind: skillprovider.SourceOrchestrator},
+			Name:           skill.Name,
+			AliasRoot:      skill.AliasRoot,
+			PluginID:       skill.PluginID,
+			RemotePluginID: skill.RemotePluginID,
+			Enabled:        true,
 			// Rust #68274: a cloud snapshot may keep an enabled skill unlisted.
 			PromptVisible: skill.PromptVisible,
 			MainResource:  skill.MainResource,
@@ -1509,12 +1566,13 @@ func orchestratorSkillMetadataFromResource(resource mcp.MCPResource) (Orchestrat
 		return OrchestratorSkillMetadata{}, false
 	}
 	return OrchestratorSkillMetadata{
-		Package:       entry.Package,
-		Name:          entry.Name,
-		Description:   entry.Description,
-		MainResource:  entry.MainResource,
-		PluginID:      entry.PluginID,
-		PromptVisible: true,
+		Package:        entry.Package,
+		Name:           entry.Name,
+		Description:    entry.Description,
+		MainResource:   entry.MainResource,
+		PluginID:       entry.PluginID,
+		RemotePluginID: entry.RemotePluginID,
+		PromptVisible:  true,
 	}, true
 }
 

@@ -47,6 +47,9 @@ type CatalogEntry struct {
 	PluginID string
 	// RemotePluginID is the cloud/plugin identity used by skills.list plugin filters.
 	RemotePluginID string
+	// HostScope preserves the discovered host scope for invocation analytics
+	// (Rust SkillCatalogEntry::analytics_scope).
+	HostScope string
 	// EnvironmentID and SkillRoot identify one executor installation for the
 	// discovery V2 installations tool (Rust #55330).
 	EnvironmentID string

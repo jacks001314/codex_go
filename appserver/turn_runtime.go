@@ -1834,12 +1834,17 @@ func (r *RuntimeRouter) startReviewRuntimeAsync(params *review.StartParams, resp
 	if turnID == "" {
 		turnID = "review-" + strings.TrimSpace(params.ThreadID)
 	}
+	// Rust #70558: a review turn is a real turn and owns its SkillTurnMetrics
+	// before the runtime and step tools are assembled.
+	r.ensureSkillTurnMetricsForConfig(turnParams.ThreadID, turnID, "", nil, turnParams)
 	runtime, err := r.buildTurnRuntime(turnParams, turnID)
 	if err != nil {
+		r.finishSkillTurnMetrics(turnParams.ThreadID, turnID, TurnStatusFailed)
 		r.emitTurnRuntimeError(turnParams.ThreadID, turnID, err)
 		return
 	}
 	if runtime == nil {
+		r.finishSkillTurnMetrics(turnParams.ThreadID, turnID, TurnStatusFailed)
 		return
 	}
 	startedAt := response.Turn.StartedAt
@@ -1859,6 +1864,7 @@ func (r *RuntimeRouter) startReviewRuntimeAsync(params *review.StartParams, resp
 	startedAtMS := time.Unix(startedAt, 0).UTC().UnixMilli()
 	if err := r.registerTrackedActiveRuntimeTurn(turnParams.ThreadID, turnID, cancel, startedAtMS, paramsCopy); err != nil {
 		cancel()
+		r.finishSkillTurnMetrics(turnParams.ThreadID, turnID, TurnStatusFailed)
 		r.emitTurnRuntimeError(turnParams.ThreadID, turnID, err)
 		return
 	}
@@ -1931,6 +1937,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			}
 		}()
 	}
+	// Rust #70558: keep the turn's skill metrics live for the whole worker,
+	// including early exits that never publish a terminal notification.
+	defer r.finishSkillTurnMetrics(threadID, turnID, TurnStatusInterrupted)
 
 	// Rust #62437 admits the deferred worktree scan here: the turn reached the
 	// runtime, so its Git status is worth observing.
@@ -1971,7 +1980,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		r.finishTurnWithError(threadID, turnID, startedAtMS, err)
 		return
 	}
-	r.startSkillTurnMetrics(threadID, turnID, runConfig.Model, runConfig.ReasoningEffort, startedAt)
+	r.ensureSkillTurnMetrics(threadID, turnID, runConfig.Model, runConfig.ReasoningEffort, startedAt)
 	r.maybeEmitModelMetadataWarning(threadID, runConfig)
 	preparedToolMode, warning := runtime.PrepareToolMode(runConfig.ToolMode, runConfig.DisableCodeModeFallback)
 	runConfig.ToolMode = preparedToolMode
@@ -3203,6 +3212,9 @@ func (r *RuntimeRouter) runReviewRuntime(ctx context.Context, params *turn.TurnS
 	}
 	threadID := params.ThreadID
 	turnID := record.ID
+	// Rust #70558: review turns also keep their skill metrics attached to the
+	// originating turn and release them on every worker exit.
+	defer r.finishSkillTurnMetrics(threadID, turnID, TurnStatusInterrupted)
 	startedAt := time.Unix(record.StartedAt, 0).UTC()
 	if record.StartedAt == 0 {
 		startedAt = time.Now().UTC()
@@ -10951,6 +10963,11 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	if err != nil {
 		return nil, err
 	}
+	// Rust #70558: a real turn's SkillTurnMetrics is created at turn admission
+	// so prompt injection and implicit skill reporting share the same state
+	// before the first step is built. Config-only callers (synthetic tool plans,
+	// compaction context) refresh an existing identity and never create an entry.
+	r.refreshSkillTurnMetricsForConfig(threadID, turnID, "", cfg, params)
 	// Rust 9e301c8c9a: responses_api_metadata is validated while loading config
 	// (bounded entries, ASCII identifier keys, no reserved Codex keys).
 	if err := codexapi.ValidateResponsesAPIMetadata(cfg.ResponsesAPIMetadata()); err != nil {
@@ -11363,6 +11380,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		requestEffortUsage = requestEffortSampling
 	}
 	requestReasoningEffort := r.reasoningEffortForRequestWithModel(threadID, modelInfo, catalogModelOrigin(modelCatalog), reasoningEffortModel, appReasoningEffortForTurn(cfg, params), reasoningEffortOverride, overrideEffort, overrideAvailable, requestEffortUsage)
+	r.refreshSkillTurnMetricsIdentity(threadID, turnID, reasoningEffortModel, requestReasoningEffort)
 	// Rust #51480: a responses-lite context window records its tool declarations
 	// once and replays them unchanged. The recorded prefix is placed ahead of the
 	// conversation so a resumed window never moves the declarations it already
@@ -15194,7 +15212,7 @@ func (r *RuntimeRouter) orchestratorSkillMetadataForRuntime(threadID string, tur
 			PackageID:      skill.Package,
 			ResourceID:     skill.MainResource,
 			PluginID:       skill.PluginID,
-			RemotePluginID: skill.PluginID,
+			RemotePluginID: firstNonEmpty(skill.RemotePluginID, skill.PluginID),
 		})
 	}
 	// Partial-catalog warnings repeat with the cached discovery, so they are
@@ -15756,12 +15774,14 @@ func (r *RuntimeRouter) implicitSkillInvocationEventProvider(threadID string, tu
 		fallbackReasoningEffort = strings.TrimSpace(*params.Effort)
 	}
 	seen := map[string]bool{}
+	state := r.skillTurnMetricsFor(threadID, turnID)
 	for _, skill := range promptctx.CollectExplicitSkillMentions(&promptctx.ExplicitSkillMentionOptions{
 		Inputs: skillMentionInputsFromTurn(params),
 		Skills: skills,
 	}) {
 		if key := implicitSkillInvocationSeenKey(skill); key != "" {
 			seen[key] = true
+			state.markSeen(key)
 		}
 	}
 	var mu sync.Mutex
@@ -15780,14 +15800,23 @@ func (r *RuntimeRouter) implicitSkillInvocationEventProvider(threadID string, tu
 			return nil
 		}
 		mu.Lock()
-		if seen[key] {
-			mu.Unlock()
+		duplicate := seen[key]
+		if !duplicate {
+			seen[key] = true
+		}
+		mu.Unlock()
+		if duplicate {
 			return nil
 		}
-		seen[key] = true
-		mu.Unlock()
+		if state != nil && !state.claimInvocation(key) {
+			return nil
+		}
 		r.trackSkillInvocationEvent(ctx, threadID, turnID, modelID, productClientID, *skill, telemetry.SkillInvocationTypeImplicit)
-		r.recordSkillTurnPluginUsage(threadID, turnID, skill.PluginID)
+		if state != nil {
+			state.recordPlugin(skill.PluginID)
+		} else {
+			r.recordSkillTurnPluginUsage(threadID, turnID, skill.PluginID)
+		}
 		r.emitSkillInjectionMetric(
 			threadID,
 			turnID,

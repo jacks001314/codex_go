@@ -846,7 +846,7 @@ type RuntimeRouter struct {
 	emptyRemoteSkillWatchCtx    context.Context
 	emptyRemoteSkillWatchCancel context.CancelFunc
 	skillTurnMetricsMu          sync.Mutex
-	skillTurnMetrics            map[string]*skillTurnMetricState
+	skillTurnMetrics            map[string]*skillTurnMetrics
 	unifiedExecPersistMu        sync.Mutex
 	unifiedExecPendingMu        sync.Mutex
 	unifiedExecPending          map[string][]session.Item
@@ -20554,10 +20554,11 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	}
 	turnModelInfo := (*model.ModelInfo)(nil)
 	originator := ""
+	turnModelID := ""
 	if params != nil {
 		originator = params.Originator
-		modelID := firstNonEmpty(strings.TrimSpace(params.Model), stringConfigValue(cfg, "model"))
-		turnModelInfo = r.modelInfoForRuntimeWithConfigAndOriginator(modelID, cfg, originator)
+		turnModelID = firstNonEmpty(strings.TrimSpace(params.Model), stringConfigValue(cfg, "model"))
+		turnModelInfo = r.modelInfoForRuntimeWithConfigAndOriginator(turnModelID, cfg, originator)
 	}
 	r.refreshCloudPluginCatalogForTurn(ctx, cfg, threadID, turnID)
 	// Rust #65343: start the executor-owned MCP read alongside the host MCP
@@ -21036,6 +21037,15 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	// Rust #59295: skills tools report outcome counters through the step's
 	// session telemetry, so a model switch keeps the current model metadata.
 	options.SkillMetrics = r.services.TurnMetrics
+	// Rust #70558: bind the step's skill tools to the originating turn's
+	// shared SkillTurnMetrics before the step can be retained by Code Mode.
+	options.SkillInvocationSink = r.skillInvocationSinkForTurn(
+		threadID,
+		strings.TrimSpace(turnID),
+		turnModelID,
+		originator,
+		appReasoningEffortForTurn(cfg, params),
+	)
 	options.MCPTools = mcpTools
 	options.MCPConnectors = mcpConnectors
 	// Rust #46035: the tool exposure policy combines a Codex Apps connector's
@@ -24713,6 +24723,10 @@ func (r *RuntimeRouter) startTurnRuntimeAsyncWithDaybreak(params *turn.TurnStart
 		r.emitTurnRuntimeError(params.ThreadID, response.Turn.ID, err)
 		return
 	}
+	// Rust #70558: SkillTelemetry creates the turn's SkillTurnMetrics in
+	// on_turn_start. Create it at real turn admission so temporary/synthetic
+	// tool plans never leave entries in the router's turn map.
+	r.ensureSkillTurnMetricsForConfig(params.ThreadID, response.Turn.ID, "", nil, paramsCopy)
 	if daybreak != nil {
 		r.threads.UpdateTurn(params.ThreadID, response.Turn.ID, func(active *activeRuntimeTurn) {
 			copy := *daybreak
@@ -24748,6 +24762,7 @@ func (r *RuntimeRouter) startTurnRuntimeAsyncWithDaybreak(params *turn.TurnStart
 		if err != nil {
 			if paramsCopy.AutomaticWake {
 				if _, rejected := r.rejectAutomaticWakeReservation(paramsCopy.ThreadID, response.Turn.ID, false); rejected {
+					r.finishSkillTurnMetrics(paramsCopy.ThreadID, response.Turn.ID, TurnStatusFailed)
 					return
 				}
 			}
@@ -24755,6 +24770,7 @@ func (r *RuntimeRouter) startTurnRuntimeAsyncWithDaybreak(params *turn.TurnStart
 				r.clearActiveRuntimeTurn(paramsCopy.ThreadID, response.Turn.ID)
 				r.emitTurnRuntimeError(paramsCopy.ThreadID, response.Turn.ID, err)
 			}
+			r.finishSkillTurnMetrics(paramsCopy.ThreadID, response.Turn.ID, TurnStatusFailed)
 			return
 		}
 		if runtime == nil {
@@ -24762,6 +24778,7 @@ func (r *RuntimeRouter) startTurnRuntimeAsyncWithDaybreak(params *turn.TurnStart
 				r.rejectAutomaticWakeReservation(paramsCopy.ThreadID, response.Turn.ID, false)
 			}
 			r.clearActiveRuntimeTurn(paramsCopy.ThreadID, response.Turn.ID)
+			r.finishSkillTurnMetrics(paramsCopy.ThreadID, response.Turn.ID, TurnStatusFailed)
 			return
 		}
 		r.runTurnRuntime(ctx, paramsCopy, &turnCopy, runtime, connectionID)
