@@ -349,10 +349,13 @@ type remoteAgentsDashboardSource struct {
 	// approveForMe carries Rust's `--approve-for-me` preset, which applies to
 	// every session the agents overview starts (#65563).
 	approveForMe bool
+	// preferSearchMcp carries the launch-owned Search MCP preference (#66907,
+	// #70165) to every thread started by this overview source.
+	preferSearchMcp bool
 }
 
 func newRemoteAgentsDashboardSource(client *remoteAppServerTUIClient, cwdOverride string) *remoteAgentsDashboardSource {
-	return &remoteAgentsDashboardSource{client: client, cwdOverride: strings.TrimSpace(cwdOverride)}
+	return &remoteAgentsDashboardSource{client: client, cwdOverride: strings.TrimSpace(cwdOverride), preferSearchMcp: client != nil && client.preferSearchMcp}
 }
 
 func (s *remoteAgentsDashboardSource) List(ctx context.Context) ([]agentsoverview.Row, error) {
@@ -756,6 +759,9 @@ func (s *remoteAgentsDashboardSource) StartSession(ctx context.Context, cwd stri
 	if s.approveForMe {
 		applyApproveForMePreset(&params)
 	}
+	if s.preferSearchMcp {
+		params = applySearchMCPPreference(params).(appserver.ThreadStartParams)
+	}
 	var started appserver.ThreadStartResponse
 	if err := remoteSessionRequest(ctx, s.client, appserver.MethodThreadStart, params, &started); err != nil {
 		return nil, err
@@ -927,11 +933,15 @@ func (s *localAgentsDashboardSource) Close() {}
 // the shared background app server is started when possible (Rust #39114) and
 // used through its control socket; when the daemon is unavailable the session
 // store fallback is used.
-func newAgentsDashboardSourceForLocal(ctx context.Context) (agentsDashboardSource, error) {
+func newAgentsDashboardSourceForLocal(ctx context.Context, root ...*cli.RootOptions) (agentsDashboardSource, error) {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	runner := appserverdaemon.NewLifecycleRunnerForCodexHome(auth.DefaultCodexHome(), "")
 	if _, err := runner.Run(appserverdaemon.LifecycleStart); err == nil {
 		endpoint := appserverdaemon.NewUnixSocketEndpoint(appserver.AppServerControlSocketPath(auth.DefaultCodexHome()))
-		if client, err := openRemoteSessionClient(ctx, endpoint); err == nil {
+		if client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot); err == nil {
 			return newRemoteAgentsDashboardSource(client, ""), nil
 		}
 	}

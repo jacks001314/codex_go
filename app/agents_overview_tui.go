@@ -26,9 +26,13 @@ import (
 // interactiveRemoteAgentsOverviewRefresh lists loaded root sessions from the
 // shared app server (Rust refresh_agents_overview_threads). Each call opens a
 // short-lived client like the other interactiveRemote handlers.
-func interactiveRemoteAgentsOverviewRefresh(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewRefreshFunc {
+func interactiveRemoteAgentsOverviewRefresh(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewRefreshFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(currentThreadID string) ([]agentsoverview.Row, error) {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -40,13 +44,17 @@ func interactiveRemoteAgentsOverviewRefresh(ctx context.Context, endpoint *appse
 // interactiveRemoteAgentsOverviewSearch asks the app server for task history
 // matching the command center query (Rust #60286). It pages thread/list by
 // searchTerm so tasks outside the recent window remain discoverable.
-func interactiveRemoteAgentsOverviewSearch(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewSearchFunc {
+func interactiveRemoteAgentsOverviewSearch(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewSearchFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(query string, order agentsoverview.SearchSort) ([]agentsoverview.Row, error) {
 		query = strings.TrimSpace(query)
 		if query == "" {
 			return nil, nil
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -139,7 +147,7 @@ func sortAgentsOverviewSearchRows(rows []agentsoverview.Row, order agentsovervie
 // session has no rollout, so the TUI reuses this snapshot until its first turn.
 func interactiveRemoteAgentsOverviewNewSession(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, state *codextui.State) codextea.AgentsOverviewNewSessionFunc {
 	return func(cwd string) (codextea.AgentThreadSwitchResponse, error) {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 		if err != nil {
 			return codextea.AgentThreadSwitchResponse{}, err
 		}
@@ -194,7 +202,7 @@ func interactiveRemoteAgentsOverviewNewWorktree(ctx context.Context, endpoint *a
 		if !ok {
 			return codextea.AgentThreadSwitchResponse{}, errors.New("managed worktrees require local worktree support")
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 		if err != nil {
 			return codextea.AgentThreadSwitchResponse{}, err
 		}
@@ -254,9 +262,13 @@ func retainedWorktreeSessionError(manager *worktree.WorktreeManager, checkout wo
 	return fmt.Errorf("%s A checkout was retained at %s; remove it with `git worktree remove <checkout-path>` from the source repository if it is no longer needed.", reason, checkout.Root)
 }
 
-func interactiveRemoteAgentsOverviewStop(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewStopFunc {
+func interactiveRemoteAgentsOverviewStop(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewStopFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string) error {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return err
 		}
@@ -265,9 +277,13 @@ func interactiveRemoteAgentsOverviewStop(ctx context.Context, endpoint *appserve
 	}
 }
 
-func interactiveRemoteAgentsOverviewRename(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewRenameFunc {
+func interactiveRemoteAgentsOverviewRename(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewRenameFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string, name string) error {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return err
 		}
@@ -276,9 +292,13 @@ func interactiveRemoteAgentsOverviewRename(ctx context.Context, endpoint *appser
 	}
 }
 
-func interactiveRemoteAgentsOverviewArchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewArchiveFunc {
+func interactiveRemoteAgentsOverviewArchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewArchiveFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string) error {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return err
 		}
@@ -291,13 +311,17 @@ func interactiveRemoteAgentsOverviewArchive(ctx context.Context, endpoint *appse
 // from the TUI's archived read-only view (Rust #61486). It uses a short-lived
 // client like the other interactiveRemote handlers so the notification stream
 // keeps owning the live attachment.
-func interactiveRemoteUnarchiveThreadHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) func(threadID string) error {
+func interactiveRemoteUnarchiveThreadHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) func(threadID string) error {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string) error {
 		threadID = strings.TrimSpace(threadID)
 		if threadID == "" {
 			return errors.New("unarchive requires a thread id")
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return err
 		}
@@ -307,9 +331,13 @@ func interactiveRemoteUnarchiveThreadHandler(ctx context.Context, endpoint *apps
 	}
 }
 
-func interactiveRemoteAgentsOverviewDelete(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewDeleteFunc {
+func interactiveRemoteAgentsOverviewDelete(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewDeleteFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string) error {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return err
 		}
@@ -322,7 +350,11 @@ func interactiveRemoteAgentsOverviewDelete(ctx context.Context, endpoint *appser
 // receipt revision observed while a conversation is focused (Rust #58263
 // acknowledge_read). It uses a short-lived connection so viewing a task never
 // competes with the interactive notification stream.
-func interactiveRemoteAgentsOverviewAcknowledgeThreadRead(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.ThreadReadAcknowledgeFunc {
+func interactiveRemoteAgentsOverviewAcknowledgeThreadRead(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.ThreadReadAcknowledgeFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID, expectedRevision string) {
 		threadID = strings.TrimSpace(threadID)
 		expectedRevision = strings.TrimSpace(expectedRevision)
@@ -330,7 +362,7 @@ func interactiveRemoteAgentsOverviewAcknowledgeThreadRead(ctx context.Context, e
 			return
 		}
 		go func() {
-			client, err := openRemoteSessionClient(ctx, endpoint)
+			client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 			if err != nil {
 				slog.Warn("could not connect to acknowledge viewed conversation", "thread_id", threadID, "error", err)
 				return
@@ -409,7 +441,11 @@ func remoteReadStateConflict(err error) (appserver.ThreadReadState, bool) {
 // interactiveRemoteAgentsOverviewUsage reads the selected task's usage
 // estimate through the app server's thread-scoped account/usage/read (Rust
 // #44970 fetch_thread_usage -> ThreadUsageOutcome).
-func interactiveRemoteAgentsOverviewUsage(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewUsageReaderFunc {
+func interactiveRemoteAgentsOverviewUsage(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewUsageReaderFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string) (codextea.AgentsOverviewUsageResult, error) {
 		threadID = strings.TrimSpace(threadID)
 		if threadID == "" {
@@ -417,7 +453,7 @@ func interactiveRemoteAgentsOverviewUsage(ctx context.Context, endpoint *appserv
 		}
 		reqCtx, cancel := remoteTUIAccountRequestContext(ctx)
 		defer cancel()
-		client, err := openRemoteSessionClient(reqCtx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(reqCtx, endpoint, launchRoot)
 		if err != nil {
 			return codextea.AgentsOverviewUsageResult{}, err
 		}
@@ -536,9 +572,13 @@ func agentsOverviewPinRequestOnClient(ctx context.Context, client *remoteAppServ
 // interactiveRemoteAgentsOverviewPinRequest binds a pin request to the remote
 // app server. Each call opens a short-lived client like the other
 // interactiveRemote handlers.
-func interactiveRemoteAgentsOverviewPinRequest(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) agentsOverviewPinRequestFunc {
+func interactiveRemoteAgentsOverviewPinRequest(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) agentsOverviewPinRequestFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(method string, params any, result any) (int, error) {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return 0, err
 		}
@@ -718,14 +758,18 @@ func agentsOverviewDevicePinStore(endpoint *appserverdaemon.RemoteAppServerEndpo
 	return agentsoverview.NewDevicePinStore(home, user, workspace), true
 }
 
-func interactiveRemoteAgentsOverviewDiscoverDevicePins(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.AgentsOverviewDiscoverDevicePinsFunc {
+func interactiveRemoteAgentsOverviewDiscoverDevicePins(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.AgentsOverviewDiscoverDevicePinsFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadIDs []string) ([]agentsoverview.Row, []string, error) {
 		if endpoint == nil || endpoint.Kind != appserverdaemon.RemoteEndpointCloud || len(threadIDs) == 0 {
 			return nil, nil, nil
 		}
 		discoverCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
-		client, err := openRemoteSessionClient(discoverCtx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(discoverCtx, endpoint, launchRoot)
 		if err != nil {
 			return nil, nil, err
 		}

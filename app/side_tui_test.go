@@ -202,3 +202,31 @@ func TestInteractiveLocalSideCoordinatorRequiresStartedConversation(t *testing.T
 		t.Fatalf("Start() error = %v", err)
 	}
 }
+
+func TestInteractiveLocalSideCoordinatorStartCarriesPinnedSearchMCPPreferenceLikeRust(t *testing.T) {
+	home := t.TempDir()
+	store := session.NewStore(filepath.Join(home, "sessions"))
+	now := time.Now().UTC()
+	if err := store.Create(&session.Record{
+		ID: "thread-parent-search-mcp", SessionID: "thread-parent-search-mcp",
+		CreatedAt: now, UpdatedAt: now, RecencyAt: now,
+		Metadata: session.Metadata{CWD: home},
+		Items:    []session.Item{{ID: "item-user", Type: "message", Role: "user", Text: "parent", CreatedAt: now}},
+	}); err != nil {
+		t.Fatalf("Create(parent) error = %v", err)
+	}
+	coordinator := newInteractiveLocalSideCoordinator(store)
+	coordinator.preferSearchMcp = true
+	response, err := coordinator.Start(codextea.SideStartParams{ParentThreadID: "thread-parent-search-mcp"})
+	if err != nil {
+		t.Fatalf("Start() error = %v", err)
+	}
+	side, err := store.Read(session.ThreadID(response.SideThreadID), true, true)
+	if err != nil {
+		t.Fatalf("Read(side) error = %v", err)
+	}
+	overrides, _ := side.Metadata.Extra["config"].(map[string]any)
+	if selected, ok := overrides["use_search_mcp"].(bool); !ok || !selected {
+		t.Fatalf("side thread config = %#v, want use_search_mcp=true", overrides)
+	}
+}

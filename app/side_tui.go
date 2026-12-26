@@ -17,12 +17,13 @@ import (
 const interactiveSideConnectionID = "local-tui-side"
 
 type interactiveLocalSideCoordinator struct {
-	mu            sync.Mutex
-	store         *session.Store
-	backend       *interactiveLocalSessionBackend
-	sideByParent  map[string]string
-	parentBySide  map[string]string
-	storageBySide map[string]codextea.SideChatStorage
+	mu              sync.Mutex
+	store           *session.Store
+	backend         *interactiveLocalSessionBackend
+	sideByParent    map[string]string
+	parentBySide    map[string]string
+	storageBySide   map[string]codextea.SideChatStorage
+	preferSearchMcp bool
 }
 
 func newInteractiveLocalSideCoordinator(store *session.Store) *interactiveLocalSideCoordinator {
@@ -33,12 +34,17 @@ func newInteractiveLocalSideCoordinatorWithBackend(store *session.Store, backend
 	if store == nil {
 		store = newSessionStore()
 	}
+	prefer := false
+	if backend != nil {
+		prefer = backend.preferSearchMcp
+	}
 	return &interactiveLocalSideCoordinator{
-		store:         store,
-		backend:       backend,
-		sideByParent:  map[string]string{},
-		parentBySide:  map[string]string{},
-		storageBySide: map[string]codextea.SideChatStorage{},
+		store:           store,
+		backend:         backend,
+		preferSearchMcp: prefer,
+		sideByParent:    map[string]string{},
+		parentBySide:    map[string]string{},
+		storageBySide:   map[string]codextea.SideChatStorage{},
 	}
 }
 
@@ -148,6 +154,9 @@ func (c *interactiveLocalSideCoordinator) Start(params codextea.SideStartParams)
 			source = appserver.ThreadSource(codextea.AttachedSideChatThreadSource)
 		}
 		forkParams.ThreadSource = &source
+		if c.preferSearchMcp {
+			forkParams = applySearchMCPPreference(forkParams).(appserver.ThreadForkParams)
+		}
 
 		result, err := localSideRequest(router, appserver.IntID(1), appserver.MethodThreadFork, forkParams)
 		if err != nil {

@@ -80,7 +80,8 @@ func daemonCompatibilityRequestedFeatures(root *cli.RootOptions) map[string]bool
 			continue
 		}
 		if canonical, ok := features.CanonicalKey(name); ok {
-			if features.StageFor(canonical) == features.StageRemoved {
+			// The CLI sends this preference per thread, independently of daemon startup.
+			if canonical == "prefer_search_mcp" || features.StageFor(canonical) == features.StageRemoved {
 				continue
 			}
 			requested[canonical] = enabled

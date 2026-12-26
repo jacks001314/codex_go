@@ -36,9 +36,13 @@ const (
 // over the app-server websocket (Rust app/recap.rs +
 // temporary_structured_request.rs): start an isolated ephemeral thread, submit a
 // schema-constrained turn, collect the assistant response, and detach.
-func interactiveRemoteRecapGenerateHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) codextea.RecapGenerateFunc {
+func interactiveRemoteRecapGenerateHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) codextea.RecapGenerateFunc {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	return func(threadID string, options codextea.RecapThreadOptions, prompt string, schema map[string]any) (string, error) {
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, launchRoot)
 		if err != nil {
 			return "", err
 		}
@@ -124,10 +128,11 @@ func interactiveLocalStructuredGenerator(root *cli.RootOptions, runner *codexexe
 				OutputSchema:     schemaPath,
 				Color:            "never",
 			},
-			HistoryInitialization: string(session.HistoryInitializationNew),
-			OmitTurnTrigger:       true,
-			Originator:            tuiClientName,
-			UserAgent:             interactiveTUIUserAgent(),
+			HistoryInitialization:   string(session.HistoryInitializationNew),
+			OmitTurnTrigger:         true,
+			OmitSearchMCPPreference: true,
+			Originator:              tuiClientName,
+			UserAgent:               interactiveTUIUserAgent(),
 		}, strings.NewReader(""), io.Discard, io.Discard)
 		if err != nil {
 			return "", err
@@ -233,11 +238,16 @@ func startRemoteTemporaryStructuredThread(ctx context.Context, client *remoteApp
 		CWD:           cwd,
 		Ephemeral:     true,
 		Config:        overrides,
+		// Rust #66907: temporary structured requests intentionally have no
+		// environments, so a local daemon preference must leave the choice unset.
+		Environments: []map[string]any{},
 	}
-	if source := strings.TrimSpace(options.ThreadSource); source != "" {
-		threadSource := appserver.ThreadSource(source)
-		params.ThreadSource = &threadSource
+	source := strings.TrimSpace(options.ThreadSource)
+	if source == "" {
+		source = "temporary"
 	}
+	threadSource := appserver.ThreadSource(source)
+	params.ThreadSource = &threadSource
 	if customProfile != "" {
 		params.Permissions = &customProfile
 	} else {

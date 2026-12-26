@@ -167,6 +167,9 @@ type ShellRequest struct {
 	// UnifiedExecRemoteHTTPHeaders are sent on the remote executor's WebSocket
 	// upgrade and reconnects (Rust #47648 executor bearer tokens).
 	UnifiedExecRemoteHTTPHeaders http.Header
+	// UnifiedExecRemoteHTTPClient is the factory-built HTTP client for the
+	// remote executor connection and reconnects (#70165).
+	UnifiedExecRemoteHTTPClient *http.Client
 	// UnifiedExecRemoteStdioCommand selects a stdio executor instead of a URL.
 	UnifiedExecRemoteStdioCommand *execserver.StdioExecServerCommand
 	// LoginShellPackagePath mirrors Rust's `Feature::LoginShellPackagePath`
@@ -279,6 +282,8 @@ type UnifiedExecEnvironment struct {
 	// ExecServerHTTPHeaders are sent on this environment's executor WebSocket
 	// upgrade and reconnects (Rust #47648 executor bearer tokens).
 	ExecServerHTTPHeaders http.Header
+	// ExecServerHTTPClient is the local factory-built HTTP client (#70165).
+	ExecServerHTTPClient *http.Client
 	// ExecServerStdioCommand selects the stdio transport for an environment
 	// configured with a program instead of a URL (environments.toml entries).
 	ExecServerStdioCommand *execserver.StdioExecServerCommand

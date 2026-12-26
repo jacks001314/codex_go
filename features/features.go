@@ -116,6 +116,10 @@ var Registry = []Spec{
 	{Key: "web_search_request", Stage: StageDeprecated},
 	{Key: "web_search_cached", Stage: StageDeprecated},
 	{Key: "standalone_web_search", Stage: StageUnderDevelopment},
+	// Rust #66907: prefer Search MCP for eligible local CLI thread launches.
+	// Under development and disabled by default; the client sends the choice per
+	// thread instead of forwarding it as a daemon feature.
+	{Key: "prefer_search_mcp", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #62894: an opt-in default switches the native search mode to
 	// indexed. Stable and off by default.
 	{Key: "web_search_indexed_default", Stage: StageStable, DefaultEnabled: false},

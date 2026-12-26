@@ -82,6 +82,7 @@ func runSessionResume(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.
 	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "Error parsing -c overrides: ", true); err != nil {
 		return err
 	}
+	preferenceRoot := sessionSearchMCPPreferenceRoot(root, opts)
 	endpoint, err := resolveSessionRemoteEndpoint(opts, root)
 	if err != nil {
 		return err
@@ -100,7 +101,7 @@ func runSessionResume(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.
 		if approveForMe {
 			return errors.New(remoteResumePermissionOverrideMessage)
 		}
-		return runRemoteSessionResume(context.Background(), endpoint, opts, stdout)
+		return runRemoteSessionResume(context.Background(), endpoint, preferenceRoot, opts, stdout)
 	}
 	store := newSessionStore()
 	if needsSessionPicker(opts) {
@@ -111,6 +112,17 @@ func runSessionResume(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.
 		return err
 	}
 	if localSessionHasRollout(store, target, nil) {
+		if effectiveSearchMCPPreference(preferenceRoot) {
+			resumeParams := applySearchMCPPreference(appserver.ThreadResumeParams{ThreadID: string(target)}).(appserver.ThreadResumeParams)
+			if _, closeResume, err := localSessionRouterRequest(store, appserver.MethodThreadResume, resumeParams); err != nil {
+				if closeResume != nil {
+					closeResume()
+				}
+				return err
+			} else if closeResume != nil {
+				closeResume()
+			}
+		}
 		result, closeRuntime, err := localSessionRouterRequest(store, appserver.MethodThreadRead, appserver.ThreadReadParams{ThreadID: string(target), IncludeTurns: false})
 		if closeRuntime != nil {
 			defer closeRuntime()
@@ -162,7 +174,7 @@ func runSessionArchive(opts *cli.SessionOptions, root *cli.RootOptions, stdout i
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionArchive(context.Background(), endpoint, opts, stdout)
+		return runRemoteSessionArchive(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdout)
 	}
 	store := newSessionStore()
 	target, err := resolveSessionMutationTarget(store, opts, sessionArchivedFilter(false))
@@ -197,7 +209,7 @@ func runSessionUnarchive(opts *cli.SessionOptions, root *cli.RootOptions, stdout
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionUnarchive(context.Background(), endpoint, opts, stdout)
+		return runRemoteSessionUnarchive(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdout)
 	}
 	store := newSessionStore()
 	target, err := resolveSessionMutationTarget(store, opts, sessionArchivedFilter(true))
@@ -239,7 +251,7 @@ func runSessionDelete(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionDelete(context.Background(), endpoint, opts, stdin, stdout, stderr)
+		return runRemoteSessionDelete(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdin, stdout, stderr)
 	}
 	store := newSessionStore()
 	target, err := resolveSessionMutationTarget(store, opts, nil)
@@ -371,7 +383,7 @@ func runSessionFork(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.Re
 		return interactiveForkWorktreeStarter(context.Background(), interactiveSessionRoot(root, opts), opts, newSessionStore(), stdin, stdout, stderr)
 	}
 	if endpoint != nil {
-		return runRemoteSessionFork(context.Background(), endpoint, root, opts, stdout)
+		return runRemoteSessionFork(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdout)
 	}
 	store := newSessionStore()
 	if needsSessionPicker(opts) {
@@ -382,7 +394,11 @@ func runSessionFork(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.Re
 		return err
 	}
 	if localSessionHasRollout(store, target, sessionArchivedFilter(false)) {
-		result, closeRuntime, err := localSessionRouterRequest(store, appserver.MethodThreadFork, appserver.ThreadForkParams{ThreadID: string(target), HistoryMode: session.ForkAll})
+		forkParams := appserver.ThreadForkParams{ThreadID: string(target), HistoryMode: session.ForkAll}
+		if effectiveSearchMCPPreference(sessionSearchMCPPreferenceRoot(root, opts)) {
+			forkParams = applySearchMCPPreference(forkParams).(appserver.ThreadForkParams)
+		}
+		result, closeRuntime, err := localSessionRouterRequest(store, appserver.MethodThreadFork, forkParams)
 		if closeRuntime != nil {
 			defer closeRuntime()
 		}
@@ -573,8 +589,8 @@ type remoteResolvedSessionTarget struct {
 	name     string
 }
 
-func runRemoteSessionResume(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, opts *cli.SessionOptions, stdout io.Writer) error {
-	client, err := openRemoteSessionClient(ctx, endpoint)
+func runRemoteSessionResume(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdout io.Writer) error {
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
@@ -602,8 +618,8 @@ func runRemoteSessionResume(ctx context.Context, endpoint *appserverdaemon.Remot
 	return writeSessionSummary(stdout, "resumed", sessionRecordFromAppServerThread(thread, false))
 }
 
-func runRemoteSessionArchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, opts *cli.SessionOptions, stdout io.Writer) error {
-	client, err := openRemoteSessionClient(ctx, endpoint)
+func runRemoteSessionArchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdout io.Writer) error {
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
@@ -620,8 +636,8 @@ func runRemoteSessionArchive(ctx context.Context, endpoint *appserverdaemon.Remo
 	return nil
 }
 
-func runRemoteSessionUnarchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, opts *cli.SessionOptions, stdout io.Writer) error {
-	client, err := openRemoteSessionClient(ctx, endpoint)
+func runRemoteSessionUnarchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdout io.Writer) error {
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
@@ -642,8 +658,8 @@ func runRemoteSessionUnarchive(ctx context.Context, endpoint *appserverdaemon.Re
 	return nil
 }
 
-func runRemoteSessionDelete(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, opts *cli.SessionOptions, stdin io.Reader, stdout, stderr io.Writer) error {
-	client, err := openRemoteSessionClient(ctx, endpoint)
+func runRemoteSessionDelete(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdin io.Reader, stdout, stderr io.Writer) error {
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
@@ -683,7 +699,7 @@ func runRemoteSessionFork(ctx context.Context, endpoint *appserverdaemon.RemoteA
 	if interactiveRemoteEndpointIsExplicitRemote(root) && hasExplicitRemotePermissionOverride(root) {
 		return errors.New(remoteForkPermissionOverrideMessage)
 	}
-	client, err := openRemoteSessionClient(ctx, endpoint)
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
@@ -723,9 +739,15 @@ func runCloudRemoteSessionFork(ctx context.Context, client *remoteAppServerTUICl
 }
 
 func openRemoteSessionClient(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) (*remoteAppServerTUIClient, error) {
+	return openRemoteSessionClientWithRoot(ctx, endpoint, nil)
+}
+
+func openRemoteSessionClientWithRoot(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions) (*remoteAppServerTUIClient, error) {
 	client := &remoteAppServerTUIClient{
-		endpoint:         endpoint,
-		threadParamsMode: threadParamsModeForEndpoint(endpoint),
+		endpoint:                 endpoint,
+		root:                     root,
+		threadParamsMode:         threadParamsModeForEndpoint(endpoint),
+		preferSearchMcpCandidate: isLocalDaemonSearchMCPTarget(root, endpoint),
 	}
 	if err := client.connect(ctx); err != nil {
 		return nil, err
@@ -740,9 +762,14 @@ func openRemoteSessionClient(ctx context.Context, endpoint *appserverdaemon.Remo
 // openRemoteExecClient connects the one-shot `codex exec --remote` client
 // (Rust #61707): it identifies as codex_exec and never asks for human
 // approval, so the server auto-declines anything the turn requests.
-func openRemoteExecClient(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint) (*remoteAppServerTUIClient, error) {
+func openRemoteExecClient(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root ...*cli.RootOptions) (*remoteAppServerTUIClient, error) {
+	var launchRoot *cli.RootOptions
+	if len(root) > 0 {
+		launchRoot = root[0]
+	}
 	client := &remoteAppServerTUIClient{
 		endpoint:         endpoint,
+		root:             launchRoot,
 		threadParamsMode: threadParamsModeForEndpoint(endpoint),
 		execClient:       true,
 	}
@@ -1948,7 +1975,7 @@ func runSessionQueue(opts *cli.QueueOptions, root *cli.RootOptions, stdout, stde
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionQueue(context.Background(), endpoint, sessionOpts, message, opts.Resume, stdout, stderr)
+		return runRemoteSessionQueue(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, sessionOpts), sessionOpts, message, opts.Resume, stdout, stderr)
 	}
 	return runLocalSessionQueue(sessionOpts, message, opts.Resume, stdout, stderr)
 }
@@ -1984,8 +2011,8 @@ func runLocalSessionQueue(opts *cli.SessionOptions, message string, resume bool,
 	return nil
 }
 
-func runRemoteSessionQueue(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, opts *cli.SessionOptions, message string, resume bool, stdout, stderr io.Writer) error {
-	client, err := openRemoteSessionClient(ctx, endpoint)
+func runRemoteSessionQueue(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, message string, resume bool, stdout, stderr io.Writer) error {
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}

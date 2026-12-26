@@ -125,6 +125,10 @@ type EnvironmentProviderSnapshot struct {
 	Environments []NamedEnvironment
 	Default      EnvironmentDefault
 	IncludeLocal bool
+	// HTTPClient is the environment manager's factory-built client (Rust
+	// EnvironmentManager::build(..., http_client_factory) #70165). It is used
+	// for remote executor connections and registry/Noise requests.
+	HTTPClient *http.Client
 }
 
 // EnvironmentID returns the default environment id when one is selected.
@@ -570,28 +574,53 @@ func NoiseEnvironmentProviderSnapshot(provider NoiseRendezvousConnectProvider) E
 // `CODEX_HOME/environments.toml` (or the CODEX_EXEC_SERVER_URL fallback)
 // defines the environments. No connection is opened.
 func PrepareEnvironmentProviderFromCodexHome(codexHome string) (EnvironmentProviderSnapshot, error) {
-	if snapshot, configured, err := noiseEnvironmentProviderSnapshotFromEnv(); err != nil || configured {
+	return PrepareEnvironmentProviderFromCodexHomeWithHTTPClient(codexHome, nil)
+}
+
+// PrepareEnvironmentProviderFromCodexHomeWithHTTPClient mirrors Rust #70165:
+// the prepared environment manager carries the factory-built HTTP client into
+// registry/Noise and remote executor connections.
+func PrepareEnvironmentProviderFromCodexHomeWithHTTPClient(codexHome string, httpClient *http.Client) (EnvironmentProviderSnapshot, error) {
+	if snapshot, configured, err := noiseEnvironmentProviderSnapshotFromEnvWithHTTPClient(httpClient); err != nil || configured {
 		return snapshot, err
 	}
-	return EnvironmentProviderFromCodexHome(codexHome)
+	snapshot, err := EnvironmentProviderFromCodexHome(codexHome)
+	if err == nil {
+		snapshot.HTTPClient = httpClient
+	}
+	return snapshot, err
 }
 
 // PrepareEnvironmentProviderFromEnv mirrors Rust's
 // EnvironmentManager::prepare_from_env: the noise registry configuration wins,
 // otherwise only CODEX_EXEC_SERVER_URL is considered.
 func PrepareEnvironmentProviderFromEnv() (EnvironmentProviderSnapshot, error) {
-	if snapshot, configured, err := noiseEnvironmentProviderSnapshotFromEnv(); err != nil || configured {
+	return PrepareEnvironmentProviderFromEnvWithHTTPClient(nil)
+}
+
+// PrepareEnvironmentProviderFromEnvWithHTTPClient mirrors Rust #70165 for the
+// ignore_user_config branch.
+func PrepareEnvironmentProviderFromEnvWithHTTPClient(httpClient *http.Client) (EnvironmentProviderSnapshot, error) {
+	if snapshot, configured, err := noiseEnvironmentProviderSnapshotFromEnvWithHTTPClient(httpClient); err != nil || configured {
 		return snapshot, err
 	}
-	return DefaultEnvironmentProviderSnapshot(os.Getenv(CodexExecServerURLEnvVarName)), nil
+	snapshot := DefaultEnvironmentProviderSnapshot(os.Getenv(CodexExecServerURLEnvVarName))
+	snapshot.HTTPClient = httpClient
+	return snapshot, nil
 }
 
 func noiseEnvironmentProviderSnapshotFromEnv() (EnvironmentProviderSnapshot, bool, error) {
-	provider, configured, err := RegistryNoiseRendezvousConnectProviderFromEnv()
+	return noiseEnvironmentProviderSnapshotFromEnvWithHTTPClient(nil)
+}
+
+func noiseEnvironmentProviderSnapshotFromEnvWithHTTPClient(httpClient *http.Client) (EnvironmentProviderSnapshot, bool, error) {
+	provider, configured, err := RegistryNoiseRendezvousConnectProviderFromEnvWithHTTPClient(httpClient)
 	if err != nil || !configured {
 		return EnvironmentProviderSnapshot{}, false, err
 	}
-	return NoiseEnvironmentProviderSnapshot(provider), true, nil
+	snapshot := NoiseEnvironmentProviderSnapshot(provider)
+	snapshot.HTTPClient = httpClient
+	return snapshot, true, nil
 }
 
 // normalizeExecServerURL mirrors Rust's normalize_exec_server_url: a blank or

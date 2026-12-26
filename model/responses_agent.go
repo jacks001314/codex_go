@@ -1199,14 +1199,20 @@ func (r *ResponsesAgentRunner) Prewarm(ctx context.Context, request *AgentReques
 	for {
 		dialStartedAt := time.Now()
 		reauth := session.websocketReauth(r.AuthSnapshot)
-		// Rust #46506: a secure WebSocket handshake reuses the HTTP factory's
-		// ChatGPT cookie store, while an explicit Cookie header still wins.
-		headers := network.WebsocketHandshakeCookies(endpoint, httpRequest.Header).Clone()
+		// Rust #46506/#70165: a secure WebSocket handshake reuses the HTTP
+		// factory's ChatGPT cookie store, while an explicit Cookie header still
+		// wins. The same factory client carries proxy, policy and TLS settings.
+		websocketClient := r.websocketHTTPClient()
+		headers := network.WebsocketHandshakeCookiesForClient(websocketClient, endpoint, httpRequest.Header).Clone()
 		// Rust #62103: the handshake carries the current span's W3C trace
 		// context, so prewarm traffic joins the trace that started it.
 		InjectTraceHeadersFromContext(ctx, headers)
+		dialOptions := &websocket.DialOptions{HTTPHeader: headers}
+		if websocketClient != nil {
+			dialOptions.HTTPClient = websocketClient
+		}
 		var response *http.Response
-		conn, response, err = websocket.Dial(connectCtx, endpoint, &websocket.DialOptions{HTTPHeader: headers})
+		conn, response, err = websocket.Dial(connectCtx, endpoint, dialOptions)
 		if response != nil {
 			// A rejected upgrade can refresh infrastructure cookies exactly like
 			// an HTTP response.
@@ -1631,13 +1637,15 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		// Rust websocket-client connect_with_route (#46506): the handshake
 		// reuses the shared ChatGPT cookies unless the request set its own, and
 		// both successful and rejected upgrades may refresh them.
+		websocketClient := r.websocketHTTPClient()
 		dialHeader := httpRequest.Header
 		if desiredAffinity != nil {
 			// Rust #57710 replaces the routing cookies with the scoped pin while
-			// keeping unrelated cookies, falling back to the shared jar's header.
+			// keeping unrelated cookies, falling back to the factory/shared jar's
+			// header.
 			existing := dialHeader.Get("Cookie")
 			if existing == "" {
-				existing = network.ChatGPTCookieHeader(endpoint)
+				existing = network.ChatGPTCookieHeaderForClient(websocketClient, endpoint)
 			}
 			if merged, ok := desiredAffinity.MergeCookieHeader(endpoint, existing); ok {
 				dialHeader = dialHeader.Clone()
@@ -1645,13 +1653,13 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 			}
 		}
 		reauth := session.websocketReauth(r.AuthSnapshot)
-		handshakeHeaders := network.WebsocketHandshakeCookies(endpoint, dialHeader).Clone()
+		handshakeHeaders := network.WebsocketHandshakeCookiesForClient(websocketClient, endpoint, dialHeader).Clone()
 		// Rust #62103: every WebSocket handshake carries the current span's W3C
 		// trace context.
 		InjectTraceHeadersFromContext(ctx, handshakeHeaders)
 		dialOptions := &websocket.DialOptions{HTTPHeader: handshakeHeaders}
-		if client := r.websocketHTTPClient(); client != nil {
-			dialOptions.HTTPClient = client
+		if websocketClient != nil {
+			dialOptions.HTTPClient = websocketClient
 		}
 		conn, response, err = websocket.Dial(connectCtx, endpoint, dialOptions)
 		if response != nil {

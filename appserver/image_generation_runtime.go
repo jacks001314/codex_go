@@ -103,7 +103,11 @@ func (r *RuntimeRouter) hostedToolsForTurn(params *turn.TurnStartParams, turnRun
 	if err != nil {
 		return nil, err
 	}
-	if cfg == nil {
+	return r.hostedToolsForTurnWithConfig(cfg, params, turnRuntimes...)
+}
+
+func (r *RuntimeRouter) hostedToolsForTurnWithConfig(cfg *config.Config, params *turn.TurnStartParams, turnRuntimes ...*turn.Runtime) ([]any, error) {
+	if turnStartReviewRuntime(params) || cfg == nil {
 		return nil, nil
 	}
 	standaloneWebSearch, err := r.webSearchOptionsForTurn(cfg, params)
@@ -248,7 +252,7 @@ func appAuthSnapshotUsesCodexBackend(snapshot *auth.AuthDotJSON) bool {
 		return false
 	}
 	switch snapshot.Mode() {
-	case "chatgpt", "chatgptAuthTokens", "personal-access-token", "agent-identity":
+	case "chatgpt", "chatgptAuthTokens", "headers", "personal-access-token", "agent-identity":
 		return true
 	default:
 		return false

@@ -21,10 +21,18 @@ type SearchMCPOptions struct {
 	AllowedDomains []string
 	Ephemeral      bool
 	PolicyError    string
+	AppsDisabled   bool
 }
 
 func (e *ToolExecutor) applySearchMCPAdmission(meta any) (any, error) {
-	if e == nil || !searchMCPRouteCanRunWebSearch(e.resolvedServerName(), e.resolvedRemoteToolName(), e.toolInfo.Meta) {
+	if e == nil {
+		return meta, nil
+	}
+	route := searchMCPRouteCanRunWebSearch(e.resolvedServerName(), e.resolvedRemoteToolName(), e.toolInfo.Meta)
+	if !route && e.hostOwnedApps && e.connectorID == SearchMCPConnectorID && searchMCPLastToolSegment(e.toolInfo.Name) == "web_run" {
+		route = true
+	}
+	if !route {
 		return meta, nil
 	}
 	options := e.searchMCP
@@ -37,8 +45,11 @@ func (e *ToolExecutor) applySearchMCPAdmission(meta any) (any, error) {
 	if !*options.UseSearchMCP {
 		return nil, errors.New("Client selected native web search")
 	}
+	if options.AppsDisabled {
+		return nil, errors.New("Apps MCP is disabled")
+	}
 	if !e.trustedSearchMCPRegistration() {
-		return nil, errors.New("Search MCP requires a trusted server and Search registration")
+		return nil, errors.New("Search MCP requires a host-owned Apps connector and Search registration")
 	}
 	if uri := strings.TrimSpace(mcpToolCallResourceURI(e.toolInfo.Meta)); uri != "" {
 		if action, ok := searchMCPResourceAction(uri); !ok || action != "web_run" {
@@ -52,15 +63,15 @@ func (e *ToolExecutor) trustedSearchMCPRegistration() bool {
 	if e == nil || !e.hostOwnedApps || !IsCodexAppsMCPServerName(e.resolvedServerName()) {
 		return false
 	}
-	if e.connectorID != SearchMCPConnectorID || !strings.HasSuffix(e.toolInfo.Name, ".web_run") {
-		return false
+	return e.connectorID == SearchMCPConnectorID && searchMCPLastToolSegment(e.toolInfo.Name) == "web_run"
+}
+
+func searchMCPLastToolSegment(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if index := strings.LastIndex(trimmed, "."); index >= 0 {
+		return trimmed[index+1:]
 	}
-	switch strings.ToLower(strings.TrimSpace(e.serverOrigin)) {
-	case "https://chatgpt.com", "https://chatgpt-staging.com":
-		return true
-	default:
-		return false
-	}
+	return trimmed
 }
 
 func searchMCPRouteCanRunWebSearch(server, toolName string, meta any) bool {
@@ -162,7 +173,6 @@ func searchMCPPolicy(options *SearchMCPOptions, incoming map[string]any) (map[st
 		"mode":                     mode,
 		"is_web_access_restricted": mode == "cached",
 		"session_persistent":       !options.Ephemeral && persistent,
-		"require_durable_session":  true,
 	}
 	for _, key := range []string{"session_ttl_seconds", "session_expires_at", "blocked_domains"} {
 		if value, present := incoming[key]; present {

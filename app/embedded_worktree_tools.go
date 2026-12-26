@@ -42,9 +42,10 @@ func startEmbeddedWorktreeMCPHost(root *cli.RootOptions, state *codextui.State, 
 	connection := &taskToolsMCPConnection{
 		template: template,
 		execute: func(ctx context.Context, params appserver.DynamicToolCallParams) appserver.DynamicToolCallResponse {
+			preferSearchMcp := effectiveSearchMCPPreference(root)
 			return ExecuteDynamicTool(ctx, nil, params, DynamicToolOptions{
 				ThreadStartParams: template,
-				Request:           embeddedDynamicToolRequest(router),
+				Request:           embeddedDynamicToolRequestWithSearchMCP(router, preferSearchMcp),
 			})
 		},
 	}
@@ -58,9 +59,16 @@ func startEmbeddedWorktreeMCPHost(root *cli.RootOptions, state *codextui.State, 
 }
 
 func embeddedDynamicToolRequest(router *appserver.RuntimeRouter) func(context.Context, appserver.Method, any, any) error {
+	return embeddedDynamicToolRequestWithSearchMCP(router, false)
+}
+
+func embeddedDynamicToolRequestWithSearchMCP(router *appserver.RuntimeRouter, preferSearchMcp bool) func(context.Context, appserver.Method, any, any) error {
 	return func(ctx context.Context, method appserver.Method, params any, target any) error {
 		if router == nil {
 			return errors.New("embedded task-tools app server is unavailable")
+		}
+		if preferSearchMcp {
+			params = applySearchMCPPreference(params)
 		}
 		encoded, err := json.Marshal(params)
 		if err != nil {

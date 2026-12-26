@@ -1653,7 +1653,7 @@ func cloneBoolMap(values map[string]bool) map[string]bool {
 
 func RuntimeAuthUsesCodexBackend(mode string) bool {
 	switch strings.TrimSpace(mode) {
-	case "chatgpt", "chatgptAuthTokens", "agent-identity", "personal-access-token":
+	case "chatgpt", "chatgptAuthTokens", "headers", "agent-identity", "personal-access-token":
 		return true
 	default:
 		return false

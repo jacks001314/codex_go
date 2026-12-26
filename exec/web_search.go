@@ -24,6 +24,13 @@ func (r *Runner) webSearchOptionsForRun(
 	if r == nil || cfg == nil || !r.UseResponsesAPI {
 		return nil, nil
 	}
+	var authSnapshot *auth.AuthDotJSON
+	if resolvedAuth != nil {
+		authSnapshot = &resolvedAuth.Auth
+	}
+	if execNativeSearchSuppressed(cfg, authSnapshot) {
+		return nil, nil
+	}
 	mode := execWebSearchMode(cfg, forceLive)
 	if mode == codexapi.WebSearchModeDisabled {
 		return nil, nil

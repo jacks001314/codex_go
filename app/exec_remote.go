@@ -90,17 +90,20 @@ func runRemoteExec(ctx context.Context, parsed *cli.Parsed, stdin io.Reader, std
 	if err != nil {
 		return err
 	}
-	endpoint, err := resolveInteractiveRemoteEndpoint(&cli.RootOptions{
+	launchRoot := cli.RootOptions{
 		Remote:        parsed.Exec.Remote,
 		RemoteAuthEnv: parsed.Exec.RemoteAuthEnv,
-	})
+	}
+	// Rust exec --remote connects without the TUI's local-daemon Search MCP
+	// preference; the destination server keeps its own routing.
+	endpoint, err := resolveInteractiveRemoteEndpoint(&launchRoot)
 	if err != nil {
 		return err
 	}
 	// Rust #66219: a blocked remote write must keep its line intact and stay
 	// interruptible, so the renderer writes through the backpressure writer.
 	renderer := codexexec.NewRemoteTurnRenderer(codexexec.WrapOutputBackpressure(ctx, stdout), codexexec.WrapOutputBackpressure(ctx, stderr), parsed.Exec.JSON, parsed.Exec.Color, parsed.Exec.LastMessageFile)
-	client, err := openRemoteExecClient(ctx, endpoint)
+	client, err := openRemoteExecClient(ctx, endpoint, &launchRoot)
 	if err != nil {
 		return err
 	}

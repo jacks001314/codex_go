@@ -1524,6 +1524,7 @@ func runInteractive(ctx context.Context, root *cli.RootOptions, stdin io.Reader,
 	}
 	cleanRoot := *root
 	cleanRoot.Prompt = normalizeInteractivePrompt(cleanRoot.Prompt)
+	pinInteractiveSearchMCPPreference(&cleanRoot)
 	root = &cleanRoot
 	// Rust #46088: --no-daemon excludes the shared background server, so the
 	// combination with an explicit remote is rejected up front.
@@ -1644,6 +1645,10 @@ func isRealTerminal(value any) bool {
 }
 
 func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Reader, stdout io.Writer, stderr io.Writer, worktreeStartup *interactiveWorktreeStartup, forkedSession *session.Record) error {
+	// Pin the launch-owned preference before any auth/config/startup work so
+	// direct local TUI launches and nested worktree launches share one lifetime
+	// value, matching Rust #70165.
+	pinInteractiveSearchMCPPreference(root)
 	// Rust #60662: a gateway that needs device sign-in is completed before the
 	// terminal is initialized, including for resumed and worktree launches.
 	if err := maybeRunGatewayDeviceLogin(ctx, root, nil, stdout); err != nil {
@@ -1678,6 +1683,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	// configuration reload keeps the live record instead of the zero record a
 	// failed resolve would otherwise hand to the Model.
 	liveSettings := interactiveNewThreadLocalSettings(root)
+	localHTTPClientFactory := localSettingsHTTPClientFactory(hostNetworkPolicy, root)
 	settings := liveSettings.Tui
 	settings = interactiveScreenReaderAnimationSettings(settings)
 	// Rust #53859: the embedded TUI records one codex.tui.start observation and
@@ -1694,7 +1700,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	state.RequiresOpenAIAuth = requiresOpenAIAuth
 	daemonCLIExecutable, daemonCLIVersion, daemonCLIPackage := interactiveDaemonCLIIdentity()
 	store := newSessionStore()
-	localBackend, err := openInteractiveLocalSessionBackend(ctx, store)
+	localBackend, err := openInteractiveLocalSessionBackendWithSearchMCPPreference(ctx, store, effectiveSearchMCPPreference(root))
 	if err != nil {
 		return err
 	}
@@ -1722,18 +1728,18 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	if err := worktreeStartup.bind(threadID); err != nil {
 		return err
 	}
-	runner, err := newLocalRunnerWithEnvironments(auth.DefaultCodexHome(), false)
+	runner, err := newLocalRunnerWithEnvironmentsAndHTTPClient(auth.DefaultCodexHome(), false, localHTTPClientFactory.NewClient(0))
 	if err != nil {
 		return err
 	}
-	sideRunner, err := newLocalRunnerWithEnvironments(auth.DefaultCodexHome(), false)
+	sideRunner, err := newLocalRunnerWithEnvironmentsAndHTTPClient(auth.DefaultCodexHome(), false, localHTTPClientFactory.NewClient(0))
 	if err != nil {
 		return err
 	}
 	// Recap and automatic thread titles need an isolated structured turn. A
 	// dedicated runner keeps that request off the session runner while it is
 	// streaming a user turn (Rust runs the same work on a temporary thread).
-	structuredRunner, err := newLocalRunnerWithEnvironments(auth.DefaultCodexHome(), false)
+	structuredRunner, err := newLocalRunnerWithEnvironmentsAndHTTPClient(auth.DefaultCodexHome(), false, localHTTPClientFactory.NewClient(0))
 	if err != nil {
 		return err
 	}
@@ -1748,6 +1754,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	}
 	localStructuredGenerate := interactiveLocalStructuredGenerator(root, structuredRunner)
 	sideCoordinator := newInteractiveLocalSideCoordinatorWithBackend(store, localBackend)
+	sideCoordinator.preferSearchMcp = effectiveSearchMCPPreference(root)
 	defer sideCoordinator.CloseAll()
 	pluginService := interactivePluginService()
 	// Current Rust hosts codex_tui before it builds the embedded MCP runtime, so
@@ -1755,7 +1762,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 	worktreeSettings, worktreeEnabled := interactiveWorktreeSettings(root)
 	embeddedWorktreeHost := startEmbeddedWorktreeMCPHost(root, state, store)
 	defer installEmbeddedWorktreeMCPHost(embeddedWorktreeHost)()
-	mcpService, mcpStatuses, mcpExpectedServers := interactiveMCPRuntime(root, hostNetworkPolicy)
+	mcpService, mcpStatuses, mcpExpectedServers := interactiveMCPRuntimeWithHTTPClientFactory(root, hostNetworkPolicy, localHTTPClientFactory)
 	if runner != nil && mcpService != nil {
 		runner.MCPService = mcpService
 	}
@@ -1999,7 +2006,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		// Rust #51253: the server requirements the model catalog is constrained
 		// with, read by interactiveLoadSettings alongside the other preferences.
 		ServiceTierRequirements: settings.ServiceTierRequirements,
-		OnListModels:            interactiveOnListModels(root, hasChatGPTAccount, hostNetworkPolicy),
+		OnListModels:            interactiveOnListModelsWithHTTPClientFactory(root, hasChatGPTAccount, hostNetworkPolicy, localHTTPClientFactory),
 		Personality:             settings.Personality,
 		Notifications:           settings.Notifications,
 		NotificationMethod:      settings.NotificationMethod,
@@ -2078,7 +2085,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		OnAgentsOverviewRefresh:    embeddedAgentsOverviewRefresh(store, sideCoordinator.CloseRelated),
 		OnAgentsOverviewSearch:     embeddedAgentsOverviewSearch(store),
 		OnAcknowledgeThreadRead:    embeddedAgentsOverviewAcknowledgeThreadRead(store),
-		OnAgentsOverviewNewSession: embeddedAgentsOverviewNewSession(store),
+		OnAgentsOverviewNewSession: embeddedAgentsOverviewNewSessionWithSearchMCPPreference(store, effectiveSearchMCPPreference(root)),
 		OnAgentsOverviewStop:       embeddedAgentsOverviewStop(store),
 		OnAgentsOverviewRename:     embeddedAgentsOverviewRename(store),
 		OnAgentsOverviewArchive:    embeddedAgentsOverviewArchive(store, sideCoordinator.CloseRelated),
@@ -2107,7 +2114,7 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		OnWriteSkillEnabled:        interactiveSkillEnabledWriter(root),
 		OnFuzzyFileSearch:          interactiveFuzzyFileSearchReader(root),
 		OnStartReviewCommand:       interactiveLocalReviewStartCommand(ctx, state, interrupts, nil),
-		OnStartCompactCommand:      interactiveLocalCompactStartCommand(ctx, state, nil),
+		OnStartCompactCommand:      interactiveLocalCompactStartCommand(ctx, state, nil, effectiveSearchMCPPreference(root)),
 		OnStartSide:                sideCoordinator.Start,
 		OnCloseSide:                interactiveLocalSideClose(interrupts, sideCoordinator),
 		OnSafetyBufferingRetry: func(threadID, turnID, model, prompt string) bubbletea.Cmd {
@@ -2237,6 +2244,9 @@ func interactiveLocalThreadStartParams(root *cli.RootOptions, state *codextui.St
 	// only, so it is applied after the launch selection instead of entering the
 	// launch configuration that later sessions reuse.
 	applyInitialApproveForMePreset(root, state, &threadStart)
+	if effectiveSearchMCPPreference(root) {
+		threadStart = applySearchMCPPreference(threadStart).(appserver.ThreadStartParams)
+	}
 	return threadStart
 }
 
@@ -2421,6 +2431,10 @@ func writeApprovedPlanAttachment(codexHome string, plan string) (string, error) 
 }
 
 func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkPolicy) (*mcp.MCPService, []historycell.McpServerStatus, []string) {
+	return interactiveMCPRuntimeWithHTTPClientFactory(root, owner, nil)
+}
+
+func interactiveMCPRuntimeWithHTTPClientFactory(root *cli.RootOptions, owner *config.EmbeddedNetworkPolicy, factory *codexnetwork.HTTPClientFactory) (*mcp.MCPService, []historycell.McpServerStatus, []string) {
 	codexHome := auth.DefaultCodexHome()
 	loaded, err := config.LoadEffectiveWithOptions(codexHome, interactiveKeymapLoadOptions(root))
 	if err != nil || loaded == nil {
@@ -2456,7 +2470,9 @@ func interactiveMCPRuntime(root *cli.RootOptions, owner *config.EmbeddedNetworkP
 	if len(runtimeConfig.Servers) == 0 {
 		return nil, nil, nil
 	}
-	if owner != nil {
+	if factory != nil {
+		runtimeConfig.HTTPClient = factory.NewClient(0)
+	} else if owner != nil {
 		runtimeConfig.HTTPClient = codexnetwork.PolicyHTTPClient(owner.Effective(), codexnetwork.NewHTTPClient(loaded.RespectSystemProxyEnabled(), 0))
 	}
 	service := mcp.NewMCPService(runtimeConfig)
@@ -2684,6 +2700,10 @@ func pickerMetricsAuthMode(resolved *auth.ResolvedAuth) string {
 }
 
 func interactiveOnListModels(root *cli.RootOptions, hasChatGPTAccount bool, owner *config.EmbeddedNetworkPolicy) func(cwd string, provider string, includeHidden bool) ([]codextui.ModelPickerOption, error) {
+	return interactiveOnListModelsWithHTTPClientFactory(root, hasChatGPTAccount, owner, nil)
+}
+
+func interactiveOnListModelsWithHTTPClientFactory(root *cli.RootOptions, hasChatGPTAccount bool, owner *config.EmbeddedNetworkPolicy, factory *codexnetwork.HTTPClientFactory) func(cwd string, provider string, includeHidden bool) ([]codextui.ModelPickerOption, error) {
 	var (
 		mu            sync.Mutex
 		cacheCWD      string
@@ -2695,7 +2715,7 @@ func interactiveOnListModels(root *cli.RootOptions, hasChatGPTAccount bool, owne
 		provider = strings.TrimSpace(provider)
 		mu.Lock()
 		if cached == nil || cacheCWD != cwd || cacheProvider != provider {
-			source, err := newInteractiveModelListSource(root, hasChatGPTAccount, cwd, provider, owner)
+			source, err := newInteractiveModelListSourceWithHTTPClientFactory(root, hasChatGPTAccount, cwd, provider, owner, factory)
 			if err != nil {
 				mu.Unlock()
 				return nil, err
@@ -2725,6 +2745,10 @@ type interactiveModelListSource struct {
 }
 
 func newInteractiveModelListSource(root *cli.RootOptions, hasChatGPTAccount bool, cwd string, provider string, owner *config.EmbeddedNetworkPolicy) (*interactiveModelListSource, error) {
+	return newInteractiveModelListSourceWithHTTPClientFactory(root, hasChatGPTAccount, cwd, provider, owner, nil)
+}
+
+func newInteractiveModelListSourceWithHTTPClientFactory(root *cli.RootOptions, hasChatGPTAccount bool, cwd string, provider string, owner *config.EmbeddedNetworkPolicy, factory *codexnetwork.HTTPClientFactory) (*interactiveModelListSource, error) {
 	codexHome := auth.DefaultCodexHome()
 	loaded, err := config.LoadEffectiveWithOptions(codexHome, interactiveModelListLoadOptions(root, cwd))
 	if err != nil {
@@ -2770,7 +2794,11 @@ func newInteractiveModelListSource(root *cli.RootOptions, hasChatGPTAccount bool
 	if catalog := modelpkg.ModelsCatalogFromConfigValues(loaded.Values); catalog != nil {
 		base = catalog
 	}
-	endpoint := modelpkg.NewHTTPModelsEndpoint(&apiProvider, &authHeaders, hostPolicyHTTPClient(owner, codexnetwork.NewHTTPClient(loaded.RespectSystemProxyEnabled(), 0)))
+	modelHTTPClient := hostPolicyHTTPClient(owner, codexnetwork.NewHTTPClient(loaded.RespectSystemProxyEnabled(), 0))
+	if factory != nil {
+		modelHTTPClient = factory.NewClient(0)
+	}
+	endpoint := modelpkg.NewHTTPModelsEndpoint(&apiProvider, &authHeaders, modelHTTPClient)
 	endpoint.CatalogURL = strings.TrimSpace(providerInfo.ModelCatalogURL)
 	manager := modelpkg.NewRemoteModelsManagerWithOptions(&modelpkg.RemoteModelsManagerOptions{
 		ModelCatalog:                    base,
@@ -3232,7 +3260,9 @@ func interactiveSettingsWriteHandler(root *cli.RootOptions) codextea.SettingsWri
 	// account status response, not the local model-provider configuration.
 	return func(edits []codextea.SettingsEdit) (codextea.SettingsWriteResult, error) {
 		if len(edits) == 0 {
-			return interactiveLoadSettings(root)
+			result, err := interactiveLoadSettings(root)
+			restoreSearchMCPFeatureSettings(&result, root)
+			return result, err
 		}
 		configEdits := make([]config.ConfigEdit, 0, len(edits))
 		for _, edit := range edits {
@@ -3258,6 +3288,7 @@ func interactiveSettingsWriteHandler(root *cli.RootOptions) codextea.SettingsWri
 		if err != nil {
 			return codextea.SettingsWriteResult{}, err
 		}
+		restoreSearchMCPFeatureSettings(&result, root)
 		if response != nil {
 			result.FilePath = response.FilePath
 			result.WriteStatus = response.Status
@@ -3375,6 +3406,7 @@ func interactiveLoadSettings(root *cli.RootOptions) (codextea.SettingsWriteResul
 		return codextea.SettingsWriteResult{}, err
 	}
 	result := interactiveSettingsFromConfig(loaded)
+	restoreSearchMCPFeatureSettings(&result, root)
 	result.PresetSetReadOnly, result.PresetClearReadOnly = interactivePresetLayerAccess(root)
 	// Rust #51253: the TUI bootstrap reads the server's configRequirements/read
 	// next to model/list and constrains the model catalog's service tiers with it
@@ -6222,6 +6254,9 @@ func interactiveLocalSafetyBufferingRetryCommand(ctx context.Context, root *cli.
 		fasterModel := strings.TrimSpace(model)
 		if fasterModel != "" {
 			forkParams.Model = &fasterModel
+		}
+		if effectiveSearchMCPPreference(root) {
+			forkParams = applySearchMCPPreference(forkParams).(appserver.ThreadForkParams)
 		}
 		result, closeRuntime, err := localSessionRouterRequest(store, appserver.MethodThreadFork, forkParams)
 		if closeRuntime != nil {

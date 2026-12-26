@@ -138,14 +138,18 @@ type RootOptions struct {
 	DisableFeatures []string
 	Remote          string
 	RemoteAuthEnv   string
+	// PreferSearchMCP is the launch-owned, pinned value of
+	// features.prefer_search_mcp for local CLI/TUI threads. It is an internal
+	// runtime field and never parsed from argv.
+	PreferSearchMCP *bool `json:"-"`
 	// Cloud and CloudEnvironment mirror Rust's CloudOptions on the root CLI
 	// (#65586): the interactive Cloud session and, through inherit, `codex exec`.
 	Cloud               bool
 	CloudEnvironment    string
 	CloudEnvironmentSet bool
-	StrictConfig     bool
-	Shared           SharedOptions
-	Prompt           string
+	StrictConfig        bool
+	Shared              SharedOptions
+	Prompt              string
 }
 
 type ExecOptions struct {
@@ -766,9 +770,9 @@ type SessionOptions struct {
 	CloudEnvironment    string
 	CloudEnvironmentSet bool
 	Shared              SharedOptions
-	StrictConfig     bool
-	ConfigOverrides  []string
-	Prompt           string
+	StrictConfig        bool
+	ConfigOverrides     []string
+	Prompt              string
 }
 
 // QueueOptions mirrors Rust cli/src/queue_cmd.rs QueueCommand (#39092):

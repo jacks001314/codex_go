@@ -99,6 +99,9 @@ type Request struct {
 	// Temporary system threads such as automatic title generation do not carry
 	// a turn trigger in Rust.
 	OmitTurnTrigger bool
+	// OmitSearchMCPPreference keeps temporary structured turns from receiving
+	// features.prefer_search_mcp's local CLI default (Rust #66907).
+	OmitSearchMCPPreference bool
 	// HistoryInitialization overrides the reconstruction provenance inferred
 	// from the exec subcommand. Embedded hosts use this when their transport
 	// reuses `resume` for a newly created in-memory thread.
@@ -397,6 +400,16 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 			resolvedAuth = &auth.ResolvedAuth{Auth: *refreshed, Source: resolvedAuth.Source}
 		}
 	}
+	launchCfg := &config.Config{Values: cloneExecAnyMap(cfg.Values), Requirements: cfg.Requirements}
+	var authSnapshot *auth.AuthDotJSON
+	if resolvedAuth != nil {
+		authSnapshot = &resolvedAuth.Auth
+	}
+	resolveExecSearchMCPPreference(req, cfg, authSnapshot)
+	if resumeRecord != nil {
+		applyExecResumeSearchMCPPreference(req, cfg, launchCfg, resumeRecord)
+	}
+	cfg = execSearchMCPConfig(cfg)
 	instructions, err := baseInstructionsForRequest(req, cfg)
 	if err != nil {
 		return nil, err
@@ -632,7 +645,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		PermissionProfile:  permissionProfile,
 		CyberAccessProgram: cyberAccessProgram,
 	}
-	if err := r.persistSessionTaskStarted(req, threadID, turnID, prompt, requestInputs, resumeContext, modelID, providerID, serviceTier, reasoningEffort, effectiveReasoningSummary(cfg), stringConfigValue(cfg, "personality"), approvalPolicy, approvalsReviewer, turnContextOptions); err != nil {
+	if err := r.persistSessionTaskStarted(req, threadID, turnID, prompt, requestInputs, resumeContext, cfg, modelID, providerID, serviceTier, reasoningEffort, effectiveReasoningSummary(cfg), stringConfigValue(cfg, "personality"), approvalPolicy, approvalsReviewer, turnContextOptions); err != nil {
 		return nil, err
 	}
 	if resumeContext != nil && resumeContext.Record != nil {
@@ -775,6 +788,10 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 			return nil, err
 		}
 	}
+	var mcpSearchOptions *mcp.SearchMCPOptions
+	if req.Exec.Subcommand != "review" {
+		mcpSearchOptions = r.searchMCPOptionsForRun(cfg, resolvedAuth, providerID, modelID, threadID, permissionProfile, req.Root.Shared.Search, req.Exec.Ephemeral)
+	}
 	subagentHeader, subagentKind := execReviewSubagentMetadata(req)
 	if usageHint != "" {
 		inputItems = insertExecDeveloperItemsBeforeUser(inputItems, developerMessageInputItem(usageHint))
@@ -875,6 +892,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 		AppsConfigValues:                  cfg.Values,
 		PluginsConfigValues:               cfg.Values,
 		WebSearch:                         webSearchOptions,
+		MCPSearch:                         mcpSearchOptions,
 		ImageGeneration:                   imageGenerationOptions,
 		ViewImage:                         execViewImageOptions(requestCWD(req), &modelInfo, cfg.FeatureSettings()),
 		HostedTools:                       hostedTools,
@@ -1420,6 +1438,7 @@ type agentRunConfig struct {
 	AppsConfigValues               map[string]any
 	PluginsConfigValues            map[string]any
 	WebSearch                      *turn.WebSearchOptions
+	MCPSearch                      *mcp.SearchMCPOptions
 	ImageGeneration                *turn.ImageGenerationOptions
 	ViewImage                      *tool.ViewImageOptions
 	HostedTools                    []any
@@ -3212,6 +3231,7 @@ func (r *Runner) toolRouterForRequest(req *Request, run *agentRunConfig) (*tool.
 		options.CodeModeOnlyStrictThirdPartyTools = run.CodeModeOnlyStrictThirdPartyTools
 		options.DisableCodeModeFallback = run.DisableCodeModeFallback
 		options.ToolMode = run.ToolMode
+		options.MCPSearch = run.MCPSearch
 	}
 	if options.Shell != nil {
 		options.Shell.Approval = r.ShellApproval
@@ -3443,7 +3463,7 @@ func (r *Runner) hostedToolsForRun(cfg *config.Config, resolvedAuth *auth.Resolv
 	modelInfo := model.NewBundledModelsManager().GetModelInfo(modelID, nil)
 	capabilities := runtimeProvider.Capabilities()
 	tools := []any{}
-	if standaloneWebSearch == nil && !modelInfo.UseResponsesLite && capabilities.WebSearch {
+	if standaloneWebSearch == nil && !modelInfo.UseResponsesLite && capabilities.WebSearch && !execNativeSearchSuppressed(cfg, snapshot) {
 		// The run's permission profile and the provider capabilities decide the
 		// effective hosted search mode (Rust #62894).
 		mode := execWebSearchModeForTurn(cfg, forceLiveWebSearch, permissions, capabilities.ExternalWebAccess)
@@ -7228,7 +7248,7 @@ type execWorldStateOptions struct {
 	DeferredToolNamespaces map[string]string
 }
 
-func (r *Runner) persistSessionTaskStarted(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, modelID string, providerID string, serviceTier string, reasoningEffort string, reasoningSummary string, personality string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string, contextOptions execTurnContextOptions) error {
+func (r *Runner) persistSessionTaskStarted(req *Request, threadID string, turnID string, userPrompt string, userInputs []turn.TurnUserInput, resumeContext *execResumeContext, cfg *config.Config, modelID string, providerID string, serviceTier string, reasoningEffort string, reasoningSummary string, personality string, approvalPolicy sandbox.AskForApproval, approvalsReviewer string, contextOptions execTurnContextOptions) error {
 	if r == nil || req == nil || req.Exec.Ephemeral {
 		return nil
 	}
@@ -7293,6 +7313,16 @@ func (r *Runner) persistSessionTaskStarted(req *Request, threadID string, turnID
 	}
 	if record.Metadata.MultiAgentVersion == "" {
 		record.Metadata.MultiAgentVersion = execMultiAgentVersionForRequest(req)
+	}
+	if selected, present := cfg.UseSearchMcp(); present {
+		record.Metadata.Extra = ensureExecRecordExtra(record.Metadata.Extra)
+		configOverrides, _ := record.Metadata.Extra["config"].(map[string]any)
+		configOverrides = cloneExecAnyMap(configOverrides)
+		if configOverrides == nil {
+			configOverrides = map[string]any{}
+		}
+		configOverrides[config.UseSearchMcpConfigKey] = selected
+		record.Metadata.Extra["config"] = configOverrides
 	}
 	execStartTurnSnapshot(&record.Metadata, turnID, now)
 	if err := store.Save(record); err != nil {

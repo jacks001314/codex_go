@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
 
@@ -31,18 +32,22 @@ import (
 // CODEX_EXEC_SERVER_NOISE_* registry configuration, exactly like Rust's
 // `PreparedEnvironmentManager` bootstrap.
 func configureLocalRunnerEnvironments(runner *codexexec.Runner, codexHome string, ignoreUserConfig bool) error {
+	return configureLocalRunnerEnvironmentsWithHTTPClient(runner, codexHome, ignoreUserConfig, nil)
+}
+
+func configureLocalRunnerEnvironmentsWithHTTPClient(runner *codexexec.Runner, codexHome string, ignoreUserConfig bool, httpClient *http.Client) error {
 	if runner == nil {
 		return nil
 	}
 	var snapshot execserver.EnvironmentProviderSnapshot
 	if ignoreUserConfig {
-		loaded, err := execserver.PrepareEnvironmentProviderFromEnv()
+		loaded, err := execserver.PrepareEnvironmentProviderFromEnvWithHTTPClient(httpClient)
 		if err != nil {
 			return err
 		}
 		snapshot = loaded
 	} else {
-		loaded, err := execserver.PrepareEnvironmentProviderFromCodexHome(codexHome)
+		loaded, err := execserver.PrepareEnvironmentProviderFromCodexHomeWithHTTPClient(codexHome, httpClient)
 		if err != nil {
 			return err
 		}
@@ -55,8 +60,12 @@ func configureLocalRunnerEnvironments(runner *codexexec.Runner, codexHome string
 // newLocalRunnerWithEnvironments builds the in-process runner the non-app-server
 // hosts use with the configured executor environments installed.
 func newLocalRunnerWithEnvironments(codexHome string, ignoreUserConfig bool) (*codexexec.Runner, error) {
+	return newLocalRunnerWithEnvironmentsAndHTTPClient(codexHome, ignoreUserConfig, nil)
+}
+
+func newLocalRunnerWithEnvironmentsAndHTTPClient(codexHome string, ignoreUserConfig bool, httpClient *http.Client) (*codexexec.Runner, error) {
 	runner := newCodexExecRunner(codexHome)
-	if err := configureLocalRunnerEnvironments(runner, codexHome, ignoreUserConfig); err != nil {
+	if err := configureLocalRunnerEnvironmentsWithHTTPClient(runner, codexHome, ignoreUserConfig, httpClient); err != nil {
 		return nil, err
 	}
 	return runner, nil

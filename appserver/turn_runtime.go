@@ -14273,7 +14273,7 @@ func (r *RuntimeRouter) effectiveConfigForTurn(params *turn.TurnStartParams) (*c
 	if params != nil && r != nil && r.threadIsIsolatedByID(params.ThreadID) {
 		cfg.DisableHistoryNotes()
 	}
-	return cfg, nil
+	return normalizeSearchMCPConfig(cfg), nil
 }
 
 func (r *RuntimeRouter) loadEffectiveConfigForTurn(params *turn.TurnStartParams) (*config.Config, error) {
@@ -14284,7 +14284,7 @@ func (r *RuntimeRouter) loadEffectiveConfigForTurn(params *turn.TurnStartParams)
 			return nil, err
 		}
 		r.updateAnalyticsThreadProductSKU(params.ThreadID, cfg)
-		return cfg, nil
+		return normalizeSearchMCPConfig(cfg), nil
 	}
 	codexHome := strings.TrimSpace(r.services.Config.CodexHome())
 	if codexHome == "" {
@@ -14292,7 +14292,7 @@ func (r *RuntimeRouter) loadEffectiveConfigForTurn(params *turn.TurnStartParams)
 		if err := config.ValidateMCPServerValues(cfg.Values); err != nil {
 			return nil, err
 		}
-		return cfg, nil
+		return normalizeSearchMCPConfig(cfg), nil
 	}
 	loaded, err := config.LoadWithOptions(codexHome, &config.LoadOptions{CWD: turnCWD(params)})
 	if err != nil {
@@ -14326,7 +14326,7 @@ func (r *RuntimeRouter) loadEffectiveConfigForTurn(params *turn.TurnStartParams)
 		}
 	}
 	r.updateAnalyticsThreadProductSKU(params.ThreadID, cfg)
-	return cfg, nil
+	return normalizeSearchMCPConfig(cfg), nil
 }
 
 func turnConfigOverrides(params *turn.TurnStartParams) map[string]any {

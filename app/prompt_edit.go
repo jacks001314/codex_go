@@ -18,7 +18,7 @@ import (
 // prompt" flow against the app server (Rust #45845): read the thread's persisted
 // turns, resolve the selected transcript ordinal, and revert the current thread
 // before that turn so the prompt can be edited without creating a fork.
-func interactiveRemotePromptEditHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, _ *cli.RootOptions, _ *codextui.State, _ ...*taskToolsMCPHost) codextea.PromptEditFunc {
+func interactiveRemotePromptEditHandler(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, _ *codextui.State, _ ...*taskToolsMCPHost) codextea.PromptEditFunc {
 	return func(selection tuiapp.PromptEditSelection) (codextea.SessionResumeResponse, error) {
 		threadID := strings.TrimSpace(selection.ThreadID)
 		if threadID == "" {
@@ -31,7 +31,7 @@ func interactiveRemotePromptEditHandler(ctx context.Context, endpoint *appserver
 				Message: "This remote prompt contains local image paths or command syntax that cannot be restored safely. Write a new message and reattach any images.",
 			}
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 		if err != nil {
 			return codextea.SessionResumeResponse{}, err
 		}
