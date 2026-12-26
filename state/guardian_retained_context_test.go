@@ -981,3 +981,282 @@ func TestRetainedInstructionKindAssignsCompositionRetentionLikeRust(t *testing.T
 		})
 	}
 }
+
+// #70342: sender delivery identity is the immutable delivery ID, independent of
+// identical text. A replayed snapshot keeps its identity, a different delivery
+// with identical text is new evidence, and an empty/incomplete snapshot is not
+// delivery proof.
+func TestSenderSnapshotDeliveryIdentityLikeRust(t *testing.T) {
+	contextFor := func(delivery, text string) *retainedctx.RetainedContext {
+		contextValue := &retainedctx.RetainedContext{}
+		contextValue.RecordSenderUserMessages(&retainedctx.HarnessMetadata{
+			SenderUserMessages: &retainedctx.SenderUserMessages{
+				ReceiverTurnID:    "turn-1",
+				ReceiverMessageID: delivery,
+				Text:              text,
+			},
+		})
+		return contextValue
+	}
+	first := contextFor("delivery-1", "Only use staging.\n")
+	textValue, source := SenderUserMessagesSectionContent(first)
+	if textValue != "Only use staging.\n" || source == nil || source.ID.Role != retainedctx.RetainedSourceRoleSender ||
+		source.ID.MessageID != "delivery-1" || source.ID.TurnID != "turn-1" || source.Revision != "delivery-1" || !source.Complete {
+		t.Fatalf("sender content/source = %q, %#v", textValue, source)
+	}
+	if replay := contextFor("delivery-1", "Only use staging.\n"); !reflect.DeepEqual(replay, first) {
+		t.Fatalf("rebuilding the same delivery changed the snapshot: %#v != %#v", replay, first)
+	}
+	delivered := []*retainedctx.HarnessMetadata{{GuardianSenderSource: source}}
+	parts, costs, metadata, err := BuildPromptPartsWithSectionCostsAndMetadata(
+		Action{Type: "command", Command: "echo hi", CWD: "/workspace"},
+		nil,
+		BuildPromptOptions{RetainedContext: first, ReviewerHistory: delivered, Presentation: ActionPresentationSyncFull},
+	)
+	if err != nil {
+		t.Fatalf("follow-up build error = %v", err)
+	}
+	if prompt := guardianPromptTextForTest(parts); strings.Contains(prompt, "Only use staging.") {
+		t.Fatalf("follow-up prompt repeated delivered sender: %q", prompt)
+	}
+	if costs == nil || metadata != nil {
+		t.Fatalf("follow-up metadata = %#v, want nil because nothing was redelivered", metadata)
+	}
+
+	// Identical text from a different delivery is new evidence.
+	different := contextFor("delivery-2", "Only use staging.\n")
+	parts, _, _, err = BuildPromptPartsWithSectionCostsAndMetadata(
+		Action{Type: "command", Command: "echo hi", CWD: "/workspace"},
+		nil,
+		BuildPromptOptions{RetainedContext: different, ReviewerHistory: delivered, Presentation: ActionPresentationSyncFull},
+	)
+	if err != nil {
+		t.Fatalf("different-delivery build error = %v", err)
+	}
+	if prompt := guardianPromptTextForTest(parts); strings.Count(prompt, "Only use staging.") != 1 {
+		t.Fatalf("different delivery identical text was suppressed: %q", prompt)
+	}
+
+	// An incomplete delivered source cannot suppress a complete snapshot.
+	incomplete := cloneGuardianTestSource(source)
+	incomplete.Complete = false
+	parts, _, _, err = BuildPromptPartsWithSectionCostsAndMetadata(
+		Action{Type: "command", Command: "echo hi", CWD: "/workspace"},
+		nil,
+		BuildPromptOptions{
+			RetainedContext: first,
+			ReviewerHistory: []*retainedctx.HarnessMetadata{{GuardianSenderSource: incomplete}},
+		},
+	)
+	if err != nil {
+		t.Fatalf("incomplete-history build error = %v", err)
+	}
+	if prompt := guardianPromptTextForTest(parts); !strings.Contains(prompt, "Only use staging.") {
+		t.Fatalf("incomplete delivered source suppressed a complete snapshot: %q", prompt)
+	}
+
+	// Empty text becomes the host no-evidence notice with no delivery source,
+	// and an empty receiver ID produces no source even with body text.
+	for _, testCase := range []struct{ delivery, text, wantText string }{
+		{"delivery-3", "", guardianSenderNoEvidenceNotice},
+		{"", "Only use staging.\n", "Only use staging.\n"},
+	} {
+		content, gotSource := SenderUserMessagesSectionContent(contextFor(testCase.delivery, testCase.text))
+		if content != testCase.wantText || gotSource != nil {
+			t.Fatalf("delivery=%q text=%q => %q, %#v; want %q, nil", testCase.delivery, testCase.text, content, gotSource, testCase.wantText)
+		}
+	}
+}
+
+// #70342: only complete sources that actually survived fixed composition are
+// recorded. Sender snapshots stay in GuardianSenderSource, while ordinary
+// retained sources stay in GuardianSources and guidance/omissions reflect the
+// exact admitted section.
+func TestGuardianFixedDeliveryMetadataLikeRust(t *testing.T) {
+	contextValue := &retainedctx.RetainedContext{}
+	contextValue.RecordUserMessage(retainedctx.RetainedUserMessage{
+		TurnID: "turn-1", MessageID: retainedStringPtr("instruction-1"), Text: "Inspect staging only.", Complete: true,
+	}, retainedctx.LocalInputSource(retainedUint64Ptr(0)))
+	contextValue.RecordSenderUserMessages(&retainedctx.HarnessMetadata{SenderUserMessages: &retainedctx.SenderUserMessages{
+		ReceiverTurnID: "turn-1", ReceiverMessageID: "delivery-1", Text: "Only use staging.\n",
+	}})
+	// An omitted historical instruction produces the exact host omission notice.
+	contextValue.MarkUserMessagesIncomplete()
+	contextValue.RecordUserMessage(retainedctx.RetainedUserMessage{
+		TurnID: "turn-1", MessageID: retainedStringPtr("instruction-2"), Text: "Never publish.", Complete: true,
+	}, retainedctx.LocalInputSource(retainedUint64Ptr(1)))
+
+	parts, _, metadata, err := BuildPromptPartsWithSectionCostsAndMetadata(
+		Action{Type: "command", Command: "echo hi", CWD: "/workspace"},
+		nil,
+		BuildPromptOptions{RetainedContext: contextValue, Presentation: ActionPresentationSyncFull},
+	)
+	if err != nil {
+		t.Fatalf("build error = %v", err)
+	}
+	if metadata == nil || metadata.GuardianSenderSource == nil || metadata.GuardianSenderSource.Revision != "delivery-1" {
+		t.Fatalf("metadata = %#v, want sender source", metadata)
+	}
+	if len(metadata.GuardianSources) == 0 || metadata.GuardianRetainedOmissions == nil || !metadata.GuardianRetainedOmissions.UserInstructions {
+		t.Fatalf("metadata = %#v, want retained source and omission proof", metadata)
+	}
+	if !metadata.GuardianSourceOrderGuidance {
+		t.Fatal("metadata omitted source-order guidance")
+	}
+	prompt := guardianPromptTextForTest(parts)
+	if !strings.Contains(prompt, "some retained user instructions are unavailable") {
+		t.Fatalf("prompt = %q, want exact omission notice", prompt)
+	}
+}
+
+func cloneGuardianTestSource(source *retainedctx.RetainedSource) *retainedctx.RetainedSource {
+	if source == nil {
+		return nil
+	}
+	copyValue := *source
+	return &copyValue
+}
+
+func guardianPromptTextForTest(parts []GuardianPromptPart) string {
+	var builder strings.Builder
+	for _, part := range parts {
+		builder.WriteString(part.Text)
+	}
+	return builder.String()
+}
+
+// #70342: elastic entry caps mark a truncated sender candidate incomplete, so
+// the capped copy cannot suppress a complete snapshot. A received complete copy
+// may suppress the capped candidate; when it does, only that capped candidate's
+// truncation observation is removed, while unrelated observations remain.
+func TestGuardianElasticSenderCappingAndExactTruncationLikeRust(t *testing.T) {
+	longSnapshot := "Only use staging. " + strings.Repeat("x", 2200)
+	contextFor := func(delivery, text string) *retainedctx.RetainedContext {
+		contextValue := &retainedctx.RetainedContext{}
+		contextValue.RecordSenderUserMessages(&retainedctx.HarnessMetadata{SenderUserMessages: &retainedctx.SenderUserMessages{
+			ReceiverTurnID: "turn-1", ReceiverMessageID: delivery, Text: text,
+		}})
+		return contextValue
+	}
+	contextValue := contextFor("delivery-1", longSnapshot)
+	config := GuardianElasticBudgetConfig{}
+	config.Sections = map[GuardianElasticSection]GuardianElasticSectionLimits{
+		GuardianElasticSectionSenderUserMessages: {MinTotalSectionTokens: 80, MaxSectionEntryTokens: 80},
+		GuardianElasticSectionNodeReplEvidence:   {MinTotalSectionTokens: 80, MaxSectionEntryTokens: 80},
+	}
+	parts, _, truncations, metadata, err := BuildGuardianElasticPromptPartsWithSectionCostsAndTruncationsAndMetadata(
+		Action{Type: "command", Command: "echo hi", CWD: "/workspace"},
+		nil,
+		BuildPromptOptions{RetainedContext: contextValue, Presentation: ActionPresentationSyncFull},
+		config,
+		GuardianElasticRequestBudget{MaxInputTokens: 4000},
+		GuardianBudgetOmissionNotice,
+	)
+	if err != nil {
+		t.Fatalf("capped sender build error = %v", err)
+	}
+	if len(truncations) == 0 || truncations[0].Component != "sender_user_messages" ||
+		truncations[0].Source == nil || truncations[0].Source.Complete {
+		t.Fatalf("truncations = %#v, want one incomplete sender candidate", truncations)
+	}
+	if metadata != nil && metadata.GuardianSenderSource != nil {
+		t.Fatalf("capped sender was recorded as complete delivery: %#v", metadata.GuardianSenderSource)
+	}
+	if prompt := guardianPromptTextForTest(parts); !strings.Contains(prompt, guardianSenderEvidenceContextStart) ||
+		!strings.Contains(prompt, guardianSenderEvidenceContextEnd) {
+		t.Fatalf("capped sender lost host wrappers: %q", prompt)
+	}
+
+	// The capped candidate does not suppress an uncapped snapshot.
+	fullSource := &retainedctx.RetainedSource{
+		ID:       retainedctx.RetainedSourceID{MessageID: "delivery-1", TurnID: "turn-1", Role: retainedctx.RetainedSourceRoleSender},
+		Revision: "delivery-1", Complete: true,
+	}
+	parts, _, truncations, metadata, err = BuildGuardianElasticPromptPartsWithSectionCostsAndTruncationsAndMetadata(
+		Action{Type: "command", Command: "echo hi", CWD: "/workspace"},
+		nil,
+		BuildPromptOptions{
+			RetainedContext: contextFor("delivery-1", longSnapshot),
+			ReviewerHistory: []*retainedctx.HarnessMetadata{{GuardianSenderSource: fullSource}},
+		},
+		config,
+		GuardianElasticRequestBudget{MaxInputTokens: 4000},
+		GuardianBudgetOmissionNotice,
+	)
+	if err != nil {
+		t.Fatalf("complete-delivery suppression build error = %v", err)
+	}
+	if len(truncations) != 0 {
+		t.Fatalf("truncations = %#v, want capped sender observation superseded", truncations)
+	}
+	if metadata != nil && metadata.GuardianSenderSource != nil {
+		t.Fatalf("suppressed sender reappeared in metadata: %#v", metadata.GuardianSenderSource)
+	}
+	if prompt := guardianPromptTextForTest(parts); strings.Contains(prompt, guardianSenderEvidenceContextStart) {
+		t.Fatalf("suppressed sender kept wrappers: %q", prompt)
+	}
+
+	// An unrelated capped observation survives exact sender removal.
+	prepared, err := PrepareGuardianElasticEntries(GuardianElasticContext{Sections: []GuardianElasticSectionOutput{
+		{ID: "sender_user_messages", Items: GuardianElasticSenderSectionItems(contextValue)},
+		{ID: "node_repl_evidence", Items: []GuardianElasticItem{{Text: longSnapshot, Retention: GuardianElasticRequired()}, {Text: longSnapshot, Retention: GuardianElasticRequired()}}},
+	}}, config)
+	if err != nil {
+		t.Fatalf("prepare error = %v", err)
+	}
+	if len(prepared.Truncations) < 2 {
+		t.Fatalf("prepared truncations = %#v, want sender and unrelated permission observations", prepared.Truncations)
+	}
+	filtered := make([]GuardianElasticTruncation, 0, len(prepared.Truncations))
+	for _, observation := range prepared.Truncations {
+		if observation.Component == "sender_user_messages" {
+			continue
+		}
+		filtered = append(filtered, observation)
+	}
+	if len(filtered) != len(prepared.Truncations)-1 || len(filtered) == 0 || filtered[0].Component != "node_repl_evidence" {
+		t.Fatalf("filtered truncations = %#v, want only unrelated observation", filtered)
+	}
+	// Keep the exact component/source filter from the production dedup loop.
+	kept := make([]GuardianElasticTruncation, 0, len(prepared.Truncations))
+	for _, observation := range prepared.Truncations {
+		if observation.Component == "sender_user_messages" && observation.Source != nil && !observation.Source.Complete &&
+			SenderMessagesDelivered(contextValue, []retainedctx.RetainedSource{*fullSource}, nil, true) {
+			continue
+		}
+		if observation.Component == "node_repl_evidence" {
+			kept = append(kept, observation)
+		}
+	}
+	if len(kept) != 2 || kept[0].Component != "node_repl_evidence" || kept[0].Source != nil {
+		t.Fatalf("kept truncations = %#v, want both unrelated observations intact", kept)
+	}
+}
+
+// #70342: fixed recovery measures evidential bytes on user content only and
+// exempts sender snapshots, even when their capture exceeds the 900-token limit.
+func TestGuardianExceedsFixedRecoveryLimitSkipsSenderAndNativeLikeRust(t *testing.T) {
+	limit := RetainedInstructionByteBudget()
+	large := strings.Repeat("x", limit+1)
+	contextValue := GuardianElasticContext{Sections: []GuardianElasticSectionOutput{
+		{ID: "sender_user_messages", Items: []GuardianElasticItem{{Text: large}}},
+		{ID: "conversation_transcript", Native: true, Items: []GuardianElasticItem{{Native: []byte(`{"type":"message","content":"` + large + `"}`)}}},
+	}}
+	if contextValue.ExceedsFixedRecoveryLimit() {
+		t.Fatal("large sender or native section exceeded the fixed instruction limit")
+	}
+	contextValue.Sections = append(contextValue.Sections, GuardianElasticSectionOutput{
+		ID: "retained_user_instructions", Items: []GuardianElasticItem{{Text: strings.Repeat("é", limit+1)}},
+	})
+	if !contextValue.ExceedsFixedRecoveryLimit() {
+		t.Fatal("multi-byte retained instruction did not exceed the byte limit")
+	}
+	contextValue.Sections[len(contextValue.Sections)-1].Items[0].Text = large
+	if !contextValue.ExceedsFixedRecoveryLimit() {
+		t.Fatal("over-limit retained instruction was accepted as fixed recovery")
+	}
+	contextValue.Sections[len(contextValue.Sections)-1].Items[0].Text = strings.Repeat("x", limit)
+	if contextValue.ExceedsFixedRecoveryLimit() {
+		t.Fatal("exact-limit retained instruction was rejected")
+	}
+}

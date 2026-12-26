@@ -17,7 +17,13 @@ func TestHarnessMetadataTypedMembersDecodeLikeRust(t *testing.T) {
 			"revision": "retained_abc",
 			"complete": true
 		}],
+		"guardian_sender_source": {
+			"id": {"message_id": "delivery-1", "turn_id": "turn-1", "role": "sender"},
+			"revision": "delivery-1",
+			"complete": true
+		},
 		"guardian_source_order_guidance": true,
+		"guardian_retained_omissions": {"user_instructions": true, "assistant_context": false},
 		"retained_source": {
 			"id": {"message_id": "msg-2", "turn_id": "turn-1", "role": "assistant"},
 			"revision": "retained_def",
@@ -48,8 +54,19 @@ func TestHarnessMetadataTypedMembersDecodeLikeRust(t *testing.T) {
 	if source.Revision != "retained_abc" || !source.Complete {
 		t.Fatalf("guardian source = %#v", source)
 	}
+	if metadata.GuardianSenderSource == nil || metadata.GuardianSenderSource.ID.Role != RetainedSourceRoleSender ||
+		metadata.GuardianSenderSource.ID.MessageID != "delivery-1" || metadata.GuardianSenderSource.ID.TurnID != "turn-1" ||
+		metadata.GuardianSenderSource.Revision != "delivery-1" || !metadata.GuardianSenderSource.Complete {
+		t.Fatalf("guardian_sender_source = %#v", metadata.GuardianSenderSource)
+	}
+	if delivered := metadata.GuardianDeliverySources(); len(delivered) != 2 || delivered[1].ID.Role != RetainedSourceRoleSender {
+		t.Fatalf("guardian_delivery_sources = %#v, want retained and sender sources", delivered)
+	}
 	if !metadata.GuardianSourceOrderGuidance {
 		t.Fatal("guardian_source_order_guidance = false, want true")
+	}
+	if metadata.GuardianRetainedOmissions == nil || !metadata.GuardianRetainedOmissions.UserInstructions || metadata.GuardianRetainedOmissions.AssistantContext {
+		t.Fatalf("guardian_retained_omissions = %#v", metadata.GuardianRetainedOmissions)
 	}
 	if metadata.RetainedSource == nil || metadata.RetainedSource.ID.MessageID != "msg-2" || metadata.RetainedSource.ID.Role != RetainedSourceRoleAssistant {
 		t.Fatalf("retained_source = %#v", metadata.RetainedSource)
@@ -143,10 +160,18 @@ func TestMarkRetainedSourcesIncomplete(t *testing.T) {
 		GuardianSourceOrderGuidance: true,
 		RetainedSource:              &RetainedSource{Complete: true},
 		GuardianSources:             []RetainedSource{{Complete: true}, {Complete: true}},
+		GuardianSenderSource:        &RetainedSource{Complete: true},
+		GuardianRetainedOmissions:   &GuardianRetainedOmissions{UserInstructions: true},
 	}
 	metadata.MarkRetainedSourcesIncomplete()
 	if metadata.GuardianSourceOrderGuidance {
 		t.Fatal("guardian_source_order_guidance still true")
+	}
+	if metadata.GuardianSenderSource != nil {
+		t.Fatalf("guardian_sender_source = %#v, want it cleared", metadata.GuardianSenderSource)
+	}
+	if metadata.GuardianRetainedOmissions != nil {
+		t.Fatalf("guardian_retained_omissions = %#v, want it cleared", metadata.GuardianRetainedOmissions)
 	}
 	if metadata.RetainedSource == nil || metadata.RetainedSource.Complete {
 		t.Fatalf("retained_source = %#v, want complete=false", metadata.RetainedSource)

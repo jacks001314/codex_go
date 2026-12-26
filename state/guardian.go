@@ -869,6 +869,11 @@ type BuildPromptOptions struct {
 	// every notice is delivered; unchanged notice-only sections are suppressed
 	// and a cleared omission emits an availability-change notice.
 	PreviousRetainedOmissions *GuardianRetainedOmissions
+	// ReviewerHistory carries host metadata of messages the reviewer
+	// conversation already admitted (#70342). Complete sources it delivered
+	// (including the saved sender snapshot) suppress duplicate retained
+	// evidence in later reviews.
+	ReviewerHistory []*retainedctx.HarnessMetadata
 	// PermissionContext carries the reviewed environment's active-policy
 	// evidence: denied read paths and globs the reviewer must not approve an
 	// escalation to read (Rust's PermissionContextSection). A nil or empty
@@ -999,8 +1004,20 @@ func BuildPromptPartsWithSectionCosts(
 	transcript []GuardianTranscriptEntry,
 	options BuildPromptOptions,
 ) ([]GuardianPromptPart, []GuardianPromptSectionCost, error) {
+	parts, costs, _, err := BuildPromptPartsWithSectionCostsAndMetadata(action, transcript, options)
+	return parts, costs, err
+}
+
+// BuildPromptPartsWithSectionCostsAndMetadata renders the ordered prompt and
+// also returns complete delivery metadata for the sections that actually
+// survived composition (Rust #70342).
+func BuildPromptPartsWithSectionCostsAndMetadata(
+	action Action,
+	transcript []GuardianTranscriptEntry,
+	options BuildPromptOptions,
+) ([]GuardianPromptPart, []GuardianPromptSectionCost, *retainedctx.HarnessMetadata, error) {
 	if err := action.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var textSections []guardianPromptSection
 	var parts []GuardianPromptPart
@@ -1061,8 +1078,16 @@ func BuildPromptPartsWithSectionCosts(
 			addSection("root_conversation", strings.Join(items, ""))
 		}
 	}
-	if items := SenderUserMessagesSectionItems(options.RetainedContext); len(items) > 0 {
-		addSection("sender_user_messages", strings.Join(items, ""))
+	// Rust #70342: a sender snapshot is omitted only when admitted reviewer
+	// history or the request transcript proves it already delivered that
+	// delivery ID. The check uses the snapshot's immutable delivery source.
+	transcriptSources := GuardianTranscriptRetainedSources(transcript)
+	var deliveredSenderSource *retainedctx.RetainedSource
+	if !SenderMessagesDelivered(options.RetainedContext, transcriptSources, options.ReviewerHistory, false) {
+		if items := SenderUserMessagesSectionItems(options.RetainedContext); len(items) > 0 {
+			addSection("sender_user_messages", strings.Join(items, ""))
+			_, deliveredSenderSource = SenderUserMessagesSectionContent(options.RetainedContext)
+		}
 	}
 	// The retained snapshot layout follows the reviewed consumer's framing
 	// (#51627): the retained user-instruction prefix always precedes the
@@ -1073,15 +1098,30 @@ func BuildPromptPartsWithSectionCosts(
 	// previous sample can suppress an original.
 	isAsync := options.Presentation == ActionPresentationAsync
 	var retainedSections RetainedInstructionSections
-	if isAsync {
-		retainedSections = DeduplicateRetainedInstructions(
-			options.RetainedContext,
-			GuardianTranscriptRetainedSources(transcript),
-		)
-	} else {
-		retainedSections = RenderRetainedInstructionSectionsForPresentation(options.RetainedContext, options.Presentation)
+	var survivingRetained RetainedInstructionItemSections
+	if options.RetainedContext != nil {
+		fragments := RenderRetainedInstructions(options.RetainedContext)
+		if len(fragments) > 0 {
+			remaining := removeDeliveredRetainedInstructions(fragments, transcriptSources, options.ReviewerHistory, false)
+			legacy := HasLegacyRetainedOrder(options.RetainedContext)
+			if isAsync {
+				survivingRetained = retainedInstructionItemPair(remaining)
+				retainedSections = retainedInstructionSectionPair(remaining, legacy)
+			} else {
+				// Stateful synchronous reviewers keep both families in the one
+				// retained prefix section (#51627).
+				survivingRetained.Instructions = remaining
+				retainedSections = RetainedInstructionSections{
+					Instructions: retainedInstructionsSectionItems(remaining, legacy),
+				}
+			}
+		}
 	}
-	retainedSections = ApplyRetainedOmissionDeduplication(retainedSections, options.PreviousRetainedOmissions, HasLegacyRetainedOrder(options.RetainedContext))
+	previousOmissions := options.PreviousRetainedOmissions
+	if previousOmissions == nil {
+		previousOmissions = RetainedOmissionDelivery(options.ReviewerHistory)
+	}
+	retainedSections = ApplyRetainedOmissionDeduplication(retainedSections, previousOmissions, HasLegacyRetainedOrder(options.RetainedContext))
 	if len(retainedSections.Instructions) > 0 {
 		addSection("retained_user_instructions", strings.Join(retainedSections.Instructions, ""))
 	}
@@ -1149,7 +1189,7 @@ func BuildPromptPartsWithSectionCosts(
 	}
 	actionPrompt, argumentsTruncated, err := joinPlannedAction(action, options.Presentation, options.PlannedActionEntryTokens)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	options.recordPlannedActionTruncated(argumentsTruncated)
 	addSection("planned_action", insertGuardianEnclosingCall(actionPrompt, guardianEnclosingCallText(action, options)))
@@ -1161,10 +1201,12 @@ func BuildPromptPartsWithSectionCosts(
 		if err := appendGuardianNativeToolCallParts(&parts, func(section string, textBytes int) {
 			recordCost(section, textBytes, 0, 0)
 		}, action.NativeCall); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
-	return parts, costs, nil
+	metadata := GuardianFixedDeliveryMetadata(survivingRetained, deliveredSenderSource)
+	metadata = AttachFixedRetainedOmissions(metadata, retainedSections)
+	return parts, costs, metadata, nil
 }
 
 // SplitGuardianTextParts splits one delivered text into parts of at most

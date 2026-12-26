@@ -766,11 +766,16 @@ type guardianSessionRunner struct {
 	// can issue more than one model request, so an attempt's cost is the delta
 	// of this total rather than the last response's own usage (#65312).
 	totalUsage model.AgentUsage
+	// reviewerHistory is the committed per-thread list of Guardian harness
+	// metadata that the reusable reviewer conversation already admitted
+	// (Rust #70342). Pending attempts never enter it until committed.
+	reviewerHistory map[string][]*retainedctx.HarnessMetadata
 }
 
 type guardianReviewHistoryCheckpoint struct {
-	previous string
-	seeded   string
+	previous        string
+	seeded          string
+	reviewerHistory map[string][]*retainedctx.HarnessMetadata
 }
 
 func (r *guardianSessionRunner) reviewHistoryCheckpoint() guardianReviewHistoryCheckpoint {
@@ -779,7 +784,7 @@ func (r *guardianSessionRunner) reviewHistoryCheckpoint() guardianReviewHistoryC
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return guardianReviewHistoryCheckpoint{previous: r.previous, seeded: r.seeded}
+	return guardianReviewHistoryCheckpoint{previous: r.previous, seeded: r.seeded, reviewerHistory: cloneGuardianReviewerHistoryMap(r.reviewerHistory)}
 }
 
 // rollbackReviewHistory restores the last committed reviewer checkpoint after a
@@ -792,6 +797,90 @@ func (r *guardianSessionRunner) rollbackReviewHistory(checkpoint guardianReviewH
 	r.mu.Lock()
 	r.previous = checkpoint.previous
 	r.seeded = checkpoint.seeded
+	r.reviewerHistory = cloneGuardianReviewerHistoryMap(checkpoint.reviewerHistory)
+	r.mu.Unlock()
+}
+
+func cloneGuardianReviewerHistoryMap(source map[string][]*retainedctx.HarnessMetadata) map[string][]*retainedctx.HarnessMetadata {
+	if source == nil {
+		return nil
+	}
+	clone := make(map[string][]*retainedctx.HarnessMetadata, len(source))
+	for key, history := range source {
+		copyHistory := make([]*retainedctx.HarnessMetadata, 0, len(history))
+		for _, metadata := range history {
+			copyHistory = append(copyHistory, cloneGuardianHarnessMetadata(metadata))
+		}
+		clone[key] = copyHistory
+	}
+	return clone
+}
+
+func cloneGuardianHarnessMetadata(metadata *retainedctx.HarnessMetadata) *retainedctx.HarnessMetadata {
+	if metadata == nil {
+		return nil
+	}
+	copyValue := *metadata
+	copyValue.GuardianSources = append([]retainedctx.RetainedSource(nil), metadata.GuardianSources...)
+	if metadata.GuardianSenderSource != nil {
+		source := *metadata.GuardianSenderSource
+		copyValue.GuardianSenderSource = &source
+	}
+	if metadata.GuardianRetainedOmissions != nil {
+		omissions := *metadata.GuardianRetainedOmissions
+		copyValue.GuardianRetainedOmissions = &omissions
+	}
+	return &copyValue
+}
+
+// reviewerHistoryFor returns a snapshot of the admitted reviewer metadata for
+// one thread so prompt composition never aliases the committed ledger.
+func (r *guardianSessionRunner) reviewerHistoryFor(threadID string) []*retainedctx.HarnessMetadata {
+	if r == nil {
+		return nil
+	}
+	key := strings.TrimSpace(threadID)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	history := r.reviewerHistory[key]
+	clone := make([]*retainedctx.HarnessMetadata, 0, len(history))
+	for _, metadata := range history {
+		clone = append(clone, cloneGuardianHarnessMetadata(metadata))
+	}
+	return clone
+}
+
+// commitReviewerHistory appends metadata for a review that the session
+// actually admitted. A nil metadata result is not delivery proof and records
+// nothing. metadata may describe a message carrying no retained sources only if
+// later code needs it; source-bearing metadata is appended once per attempt.
+func (r *guardianSessionRunner) commitReviewerHistory(threadID string, metadata *retainedctx.HarnessMetadata) {
+	if r == nil || metadata == nil {
+		return
+	}
+	key := strings.TrimSpace(threadID)
+	r.mu.Lock()
+	if r.reviewerHistory == nil {
+		r.reviewerHistory = map[string][]*retainedctx.HarnessMetadata{}
+	}
+	r.reviewerHistory[key] = append(r.reviewerHistory[key], cloneGuardianHarnessMetadata(metadata))
+	r.mu.Unlock()
+}
+
+func (r *guardianSessionRunner) clearReviewerHistory(threadID string) {
+	if r == nil {
+		return
+	}
+	key := strings.TrimSpace(threadID)
+	r.mu.Lock()
+	if key == "" {
+		r.reviewerHistory = nil
+	} else if r.reviewerHistory != nil {
+		delete(r.reviewerHistory, key)
+		if len(r.reviewerHistory) == 0 {
+			r.reviewerHistory = nil
+		}
+	}
 	r.mu.Unlock()
 }
 
@@ -809,6 +898,7 @@ func (r *guardianSessionRunner) discardReviewHistory() {
 	r.priorReview = false
 	r.completedReviews = 0
 	r.lastUsage = 0
+	r.reviewerHistory = nil
 	r.mu.Unlock()
 }
 
@@ -825,6 +915,7 @@ func (r *guardianSessionRunner) EnsureReviewPolicy(policy string) {
 	if r.policyInitialized && r.policy != policy {
 		r.previous = ""
 		r.seeded = ""
+		r.reviewerHistory = nil
 	}
 	r.policyInitialized = true
 	r.policy = policy
@@ -1101,6 +1192,7 @@ func (r *guardianSessionRunner) ResetAfterParentCompaction(responseID string) {
 	if strings.TrimSpace(responseID) != "" {
 		r.previous = ""
 		r.seeded = strings.TrimSpace(responseID)
+		r.reviewerHistory = nil
 		return
 	}
 	// No reusable compaction: preserve the current reviewer context.
@@ -1116,6 +1208,7 @@ func (r *guardianSessionRunner) DropStaleParentCompaction() {
 	r.mu.Lock()
 	r.previous = ""
 	r.seeded = ""
+	r.reviewerHistory = nil
 	r.mu.Unlock()
 }
 
@@ -1130,6 +1223,7 @@ func (r *guardianSessionRunner) RolloverForContext() {
 	r.mu.Lock()
 	r.previous = ""
 	r.seeded = ""
+	r.reviewerHistory = nil
 	r.mu.Unlock()
 }
 
@@ -1150,6 +1244,7 @@ func (r *guardianSessionRunner) ResetForParentHistoryReset() {
 	r.priorReview = false
 	r.completedReviews = 0
 	r.lastUsage = 0
+	r.reviewerHistory = nil
 }
 
 func (r *guardianSessionRunner) SeedForReview(request *model.AgentRequest) {
@@ -1202,6 +1297,9 @@ func (r *modelGuardianReviewer) useGuardianAgent(agent model.AgentRunner) {
 	r.guardianAgent = agent
 	r.sessions = map[string]*guardianSessionRunner{}
 	r.sessionsMu.Unlock()
+	r.retainedOmissionsMu.Lock()
+	r.retainedOmissions = nil
+	r.retainedOmissionsMu.Unlock()
 }
 
 func newModelGuardianReviewer(agent model.AgentRunner) GuardianReviewer {
@@ -1301,12 +1399,17 @@ func (r *modelGuardianReviewer) DropThreadSession(threadID string) {
 	if key == "" {
 		return
 	}
-	if _, shared := r.agent.(*guardianSessionRunner); shared {
+	if shared, ok := r.agent.(*guardianSessionRunner); ok {
+		shared.clearReviewerHistory(key)
 		return
 	}
 	r.sessionsMu.Lock()
+	session := r.sessions[key]
 	delete(r.sessions, key)
 	r.sessionsMu.Unlock()
+	if session != nil {
+		session.clearReviewerHistory(key)
+	}
 	// Rust #62136: a replacement reviewer replays the inbox, so the retired
 	// conversation's delivery cursor goes with it.
 	r.evidenceMu.Lock()
@@ -1933,6 +2036,15 @@ reviewAttempt:
 		retainedContext = retainedContext.FixedMessageView()
 	}
 	previousOmissions := r.retainedOmissionDelivery(threadID)
+	if session != nil {
+		if delivered := state.RetainedOmissionDelivery(session.reviewerHistoryFor(threadID)); delivered != nil {
+			previousOmissions = delivered
+		} else {
+			// Rollback/discard/reset cleared the committed metadata ledger;
+			// inherited map state from before the reset must not leak.
+			previousOmissions = nil
+		}
+	}
 	pendingOmissions := state.CurrentRetainedOmissions(retainedContext, state.ActionPresentationSyncFull)
 	// The approval reviewer is the synchronous, stateful consumer, so it renders
 	// the retained snapshot in Rust's synchronous layout (#51627): one retained
@@ -1951,9 +2063,13 @@ reviewAttempt:
 		RetainedContext:           retainedContext,
 		PreviousRetainedOmissions: previousOmissions,
 	}
+	if session != nil {
+		buildOptions.ReviewerHistory = session.reviewerHistoryFor(threadID)
+	}
 	var prompt string
 	var promptParts []state.GuardianPromptPart
 	var promptCosts []state.GuardianPromptSectionCost
+	var promptDeliveryMetadata *retainedctx.HarnessMetadata
 	// promptTruncations carries the reductions of the composition currently in
 	// prompt, so the accepted request reports the evidence it lost.
 	promptTruncations := &guardianReviewTruncations{}
@@ -1969,6 +2085,9 @@ reviewAttempt:
 	buildPrompt := func() error {
 		entries := transcriptEntries
 		options := buildOptions
+		if session != nil {
+			options.ReviewerHistory = session.reviewerHistoryFor(threadID)
+		}
 		if contextBudgeting == codexctx.GuardianContextBudgetingElastic {
 			// Rust #60498: elastic preparation keeps the captured originals so
 			// the configured allocation decides which whole entries survive.
@@ -1997,7 +2116,7 @@ reviewAttempt:
 			}
 			var buildErr error
 			var elasticTruncations []state.GuardianElasticTruncation
-			promptParts, promptCosts, elasticTruncations, buildErr = state.BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
+			promptParts, promptCosts, elasticTruncations, promptDeliveryMetadata, buildErr = state.BuildGuardianElasticPromptPartsWithSectionCostsAndTruncationsAndMetadata(
 				action,
 				entries,
 				options,
@@ -2013,13 +2132,14 @@ reviewAttempt:
 			}
 			return buildErr
 		}
-		if entries != nil || nativeToolCall {
-			var buildErr error
-			promptParts, promptCosts, buildErr = state.BuildPromptPartsWithSectionCosts(action, entries, buildOptions)
-			return buildErr
+		if entries == nil {
+			entries = make([]state.GuardianTranscriptEntry, 0, len(transcript))
+			for _, line := range transcript {
+				entries = append(entries, state.GuardianTranscriptEntry{Text: line})
+			}
 		}
 		var buildErr error
-		prompt, promptCosts, buildErr = state.BuildPromptWithSectionCosts(action, transcript, buildOptions)
+		promptParts, promptCosts, promptDeliveryMetadata, buildErr = state.BuildPromptPartsWithSectionCostsAndMetadata(action, entries, buildOptions)
 		return buildErr
 	}
 	var rootAuthorization []state.RootMessage
@@ -2261,6 +2381,7 @@ reviewAttempt:
 			buildOptions.EnclosingCall = enclosing
 			previousLedger, previousImages := admittedLedger, admittedImages
 			previousPrompt, previousParts, previousCosts := prompt, promptParts, promptCosts
+			previousDeliveryMetadata := promptDeliveryMetadata
 			previousItems := append([]any(nil), inputItems...)
 			previousTruncations := promptTruncations.snapshot()
 			candidatePrompt, candidateItems, candidateErr := composeRequest()
@@ -2269,6 +2390,7 @@ reviewAttempt:
 			} else {
 				buildOptions.EnclosingCall = nil
 				prompt, promptParts, promptCosts = previousPrompt, previousParts, previousCosts
+				promptDeliveryMetadata = previousDeliveryMetadata
 				inputItems = previousItems
 				admittedLedger, admittedImages = previousLedger, previousImages
 				promptTruncations.restore(previousTruncations)
@@ -2358,8 +2480,13 @@ reviewAttempt:
 		}
 	}
 	if err == nil {
-		// The review request reached the session, so the retained-section
-		// omission state is delivered; a later composition may suppress it.
+		// The review request reached the session, so its complete delivery
+		// metadata (including sender source and omission state) enters the
+		// committed per-thread reviewer history. A failed or rolled-back
+		// attempt never commits it.
+		if session != nil {
+			session.commitReviewerHistory(threadID, promptDeliveryMetadata)
+		}
 		r.markRetainedOmissionsDelivered(threadID, pendingOmissions)
 	}
 	if session != nil {
@@ -2387,6 +2514,7 @@ reviewAttempt:
 					r.emitGuardianReviewRetryMetrics("stale_authorization", time.Now(), nil)
 					if session != nil {
 						session.rollbackReviewHistory(historyCheckpoint)
+						r.syncRetainedOmissionsFromHistory(threadID, session)
 					}
 					goto reviewAttempt
 				}
@@ -2396,6 +2524,7 @@ reviewAttempt:
 	if err == nil && staleAuthorization && attempts >= guardianMaxReviewAttempts {
 		if session != nil {
 			session.rollbackReviewHistory(historyCheckpoint)
+			r.syncRetainedOmissionsFromHistory(threadID, session)
 		}
 		// Rust #47819: exhausting the retry budget on changed authorization is a
 		// failed-closed denial, never a stale approval.
@@ -2417,6 +2546,11 @@ reviewAttempt:
 		// the next attempt replays the complete transcript and evidence.
 		if session != nil {
 			session.RolloverForContext()
+			if historyCheckpointReady {
+				historyCheckpoint.previous = ""
+				historyCheckpoint.seeded = ""
+				historyCheckpoint.reviewerHistory = nil
+			}
 			contextChanged = true
 			runtime.Gosched()
 			waitStarted := time.Now()
@@ -2492,6 +2626,7 @@ reviewAttempt:
 			// still leaves reusable context, so the next review continues the same
 			// reviewer thread instead of replaying everything it had gathered.
 			session.discardReviewHistory()
+			r.syncRetainedOmissionsFromHistory(threadID, session)
 		}
 		rationale := guardianReviewFailureRationale(err.Error())
 		message := guardianReviewFailureMessage(err.Error())
@@ -2507,7 +2642,12 @@ reviewAttempt:
 	}
 	assessment, err = state.ParseAssessment([]byte(guardianAssessmentText(response)))
 	if err != nil && attempts < guardianMaxReviewAttempts {
-		// Rust retries Parse failures inside the same attempt budget.
+		// Rust retries Parse failures inside the same attempt budget. Inference
+		// itself completed and admitted the input into the reusable session, so
+		// the committed history survives a later parse-retry timeout.
+		if session != nil && historyCheckpointReady {
+			historyCheckpoint = session.reviewHistoryCheckpoint()
+		}
 		waitStarted := time.Now()
 		waitErr := waitGuardianReviewRetry(reviewCtx, guardianReviewRetryDelay(attempts))
 		r.emitGuardianReviewRetryMetrics("parse_error", waitStarted, waitErr)
@@ -2578,6 +2718,7 @@ reviewAttempt:
 			// A failed reconsideration discards the session even though the
 			// provisional denial is published (Rust #59118).
 			session.discardReviewHistory()
+			r.syncRetainedOmissionsFromHistory(threadID, session)
 		} else {
 			// Rust complete_review: a completed assessment advances the transcript
 			// cursor and the completed-review count, unlike a failed-but-admitted
@@ -2614,6 +2755,32 @@ reviewAttempt:
 		rationale = guardianRejectionMessage(plan.AutoReview, rationale)
 	}
 	return decision, assessment, rationale, nil
+}
+
+func deleteGuardianRetainedOmissions(reviewer *modelGuardianReviewer, threadID string) {
+	if reviewer == nil {
+		return
+	}
+	reviewer.retainedOmissionsMu.Lock()
+	if reviewer.retainedOmissions != nil {
+		delete(reviewer.retainedOmissions, strings.TrimSpace(threadID))
+	}
+	reviewer.retainedOmissionsMu.Unlock()
+}
+
+func (r *modelGuardianReviewer) syncRetainedOmissionsFromHistory(threadID string, session *guardianSessionRunner) {
+	if r == nil || session == nil {
+		return
+	}
+	if value := state.RetainedOmissionDelivery(session.reviewerHistoryFor(threadID)); value != nil {
+		r.markRetainedOmissionsDelivered(threadID, *value)
+		return
+	}
+	r.retainedOmissionsMu.Lock()
+	if r.retainedOmissions != nil {
+		delete(r.retainedOmissions, strings.TrimSpace(threadID))
+	}
+	r.retainedOmissionsMu.Unlock()
 }
 
 // retainedOmissionDelivery returns the omission state the thread's reviewer
@@ -4635,6 +4802,7 @@ func (r *RuntimeRouter) resetGuardianAfterParentCompaction(threadID string, comp
 	}
 	if threadContext && responseID == "" {
 		sessionRunner.DropStaleParentCompaction()
+		deleteGuardianRetainedOmissions(runner, threadID)
 		return
 	}
 	if threadContext && !reuseParentCompaction {
@@ -4645,6 +4813,7 @@ func (r *RuntimeRouter) resetGuardianAfterParentCompaction(threadID string, comp
 		return
 	}
 	sessionRunner.ResetAfterParentCompaction(responseID)
+	deleteGuardianRetainedOmissions(runner, threadID)
 }
 
 // resetGuardianAfterParentHistoryReset clears the reusable Guardian reviewer
@@ -4674,6 +4843,7 @@ func (r *RuntimeRouter) resetGuardianAfterParentHistoryReset(threadID string) {
 		return
 	}
 	sessionRunner.ResetForParentHistoryReset()
+	deleteGuardianRetainedOmissions(runner, threadID)
 }
 
 // guardianParentCompactionResponseID returns the reusable compaction response

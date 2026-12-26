@@ -3,6 +3,8 @@ package state
 import (
 	"strings"
 
+	"codex_go/retainedctx"
+
 	codexctx "codex_go/context"
 	"codex_go/utils"
 )
@@ -13,6 +15,10 @@ type GuardianElasticTruncation struct {
 	Component     string
 	OriginalBytes int
 	RetainedBytes int
+	// Source is the incomplete candidate source after entry capping. Selection
+	// omissions leave it nil, so only the matching capped candidate is
+	// superseded when a complete delivered copy removes it (Rust #70342).
+	Source *retainedctx.RetainedSource
 }
 
 // PrepareGuardianElasticEntries mirrors Rust's
@@ -68,19 +74,24 @@ func PrepareGuardianElasticEntries(context GuardianElasticContext, config Guardi
 				// Shortening saved nothing, so the original representation stays.
 				continue
 			}
-			context.Truncations = append(context.Truncations, GuardianElasticTruncation{
-				Component:     section.ID,
-				OriginalBytes: len(item.Text),
-				RetainedBytes: len(truncated),
-			})
+			originalBytes := len(item.Text)
 			item.Text = truncated
 			item.TokenCost = 0
 			item.Incomplete = true
+			var truncatedSource *retainedctx.RetainedSource
 			if item.Source != nil {
 				source := *item.Source
 				source.Complete = false
 				item.Source = &source
+				truncatedCopy := source
+				truncatedSource = &truncatedCopy
 			}
+			context.Truncations = append(context.Truncations, GuardianElasticTruncation{
+				Component:     section.ID,
+				OriginalBytes: originalBytes,
+				RetainedBytes: len(truncated),
+				Source:        truncatedSource,
+			})
 		}
 	}
 	return context, nil
