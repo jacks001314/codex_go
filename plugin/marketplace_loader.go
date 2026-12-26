@@ -213,7 +213,9 @@ var marketplacePluginManifestLoadHook func(pluginRoot string)
 // loadConfiguredMarketplacePlugins lists configured marketplaces with Rust's
 // #61686 ordering: validate entries, claim IDs before product visibility,
 // claim marketplace paths, then load manifests only for the selected rows.
-func loadConfiguredMarketplacePlugins(marketplaces []Marketplace, cache *manifestCache, selection *MarketplaceSelection, restrictionProduct string) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
+// Configured IDs are resolved against the plugin store once per entry, as in
+// Rust #70386/#70388/#70617.
+func loadConfiguredMarketplacePlugins(marketplaces []Marketplace, cache *manifestCache, selection *MarketplaceSelection, restrictionProduct string, states configuredPluginStates, codexHome string) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
 	var entries []PluginMarketplaceEntry
 	var loadErrors []MarketplaceLoadErrorInfo
 	seenPluginKeys := map[string]bool{}
@@ -257,8 +259,14 @@ func loadConfiguredMarketplacePlugins(marketplaces []Marketplace, cache *manifes
 		if len(filtered) == 0 {
 			continue
 		}
+		var store *PluginStore
+		if strings.TrimSpace(codexHome) != "" {
+			store, _ = NewPluginStore(codexHome)
+		}
 		loaded := loadPluginsConcurrently(len(filtered), func(index int) PluginDetail {
-			return loadMarketplaceEntryDetail(marketplaceName, root, manifestPath, filtered[index], cache)
+			detail := loadMarketplaceEntryDetail(marketplaceName, root, manifestPath, filtered[index], cache)
+			applyConfiguredMarketplaceInstallation(&detail, filtered[index].category, states, store, cache)
+			return detail
 		})
 		plugins := make([]PluginSummary, 0, len(loaded))
 		for _, detail := range loaded {
@@ -340,7 +348,84 @@ func loadMarketplaceEntryDetail(marketplaceName string, marketplaceRoot string, 
 	} else if fallback.hasMetadata {
 		manifest = fallback.listingManifest()
 	}
-	return marketplacePluginDetailFromManifest(entry.name, marketplaceName, marketplaceRoot, manifestPath, entry.pluginRoot, plugin, manifest)
+	detail := marketplacePluginDetailFromManifest(entry.name, marketplaceName, marketplaceRoot, manifestPath, entry.pluginRoot, plugin, manifest)
+	// Marketplace taxonomy wins over a manifest category (#70386).
+	detail.Summary.Interface = pluginInterfaceWithMarketplaceCategory(detail.Summary.Interface, entry.category)
+	if fallback.hasMetadata {
+		detail.manifestFallback = append([]byte(nil), fallback.contents...)
+	}
+	return detail
+}
+
+// applyConfiguredMarketplaceInstallation mirrors Rust's configured marketplace
+// listing resolution (#70386/#70388/#70617). Installation is decided by the
+// configured plugin store, not by the bookkeeping fields in config.toml. A
+// materialized Git/NPM installation also contributes its cached manifest's
+// interface and version; marketplace category wins when both sides set one.
+func applyConfiguredMarketplaceInstallation(detail *PluginDetail, marketplaceCategory string, states configuredPluginStates, store *PluginStore, cache *manifestCache) {
+	if detail == nil {
+		return
+	}
+	summary := &detail.Summary
+	id := summary.ID
+	configured := states.configured[id]
+	if configured {
+		summary.Installed = false
+		summary.InstalledPath = nil
+		summary.LocalVersion = cloneStringPtr(summary.Version)
+		summary.Enabled = states.enabled[id]
+		if store != nil && id != "" {
+			pluginID, err := ParsePluginId(id)
+			if err == nil && pluginID != nil {
+				if version, ok := store.ActivePluginVersion(pluginID); ok && version != "" {
+					summary.Installed = true
+					summary.LocalVersion = stringPtrIfNotEmpty(version)
+					summary.InstalledPath = store.CachedPluginPath(id, &version)
+					if pluginSourceIsInstallMaterialized(&summary.Source) {
+						if manifest := readPluginManifestForRoot(store.PluginRoot(pluginID, version), cache); manifest != nil {
+							if summary.Interface != nil {
+								marketplaceCategory = firstNonEmpty(marketplaceCategory, summary.Interface.Category)
+							}
+							summary.Interface = pluginInterfaceWithMarketplaceCategory(manifest.Interface, marketplaceCategory)
+						}
+					}
+				}
+			}
+		}
+		return
+	}
+	summary.Installed = false
+	summary.InstalledPath = nil
+	summary.Enabled = false
+	summary.LocalVersion = cloneStringPtr(summary.Version)
+	if marketplaceCategory != "" {
+		summary.Interface = pluginInterfaceWithMarketplaceCategory(summary.Interface, marketplaceCategory)
+	}
+}
+
+func pluginSourceIsInstallMaterialized(source *PluginSource) bool {
+	if source == nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(source.Type)) {
+	case "git", "git-subdir", "npm":
+		return true
+	default:
+		return false
+	}
+}
+
+func pluginInterfaceWithMarketplaceCategory(iface *PluginInterface, category string) *PluginInterface {
+	category = strings.TrimSpace(category)
+	if category == "" {
+		return iface
+	}
+	var out PluginInterface
+	if iface != nil {
+		out = clonePluginInterface(*iface)
+	}
+	out.Category = category
+	return &out
 }
 
 func marketplacePluginProductAllowed(products *[]string, restrictionProduct string) bool {
@@ -458,11 +543,19 @@ func loadMarketplacePluginDetail(marketplaceRoot string, marketplaceName string,
 		if fallback.hasMetadata {
 			manifest = fallback.listingManifest()
 		}
-		return marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, "", plugin, manifest), true
+		detail := marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, "", plugin, manifest)
+		if fallback.hasMetadata {
+			detail.manifestFallback = append([]byte(nil), fallback.contents...)
+		}
+		return detail, true
 	}
 	pluginRoot := resolveMarketplacePluginPath(marketplaceRoot, plugin.Source.Path)
 	manifest := loadLocalMarketplaceManifest(pluginRoot, cache, fallback)
-	return marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, pluginRoot, plugin, manifest), true
+	detail := marketplacePluginDetailFromManifest(pluginName, marketplaceName, marketplaceRoot, marketplacePath, pluginRoot, plugin, manifest)
+	if fallback.hasMetadata {
+		detail.manifestFallback = append([]byte(nil), fallback.contents...)
+	}
+	return detail, true
 }
 
 func marketplacePluginDetailFromManifest(pluginName string, marketplaceName string, marketplaceRoot string, marketplacePath string, pluginRoot string, plugin marketplaceManifestPlugin, manifest *pluginManifestFile) PluginDetail {
@@ -624,9 +717,8 @@ func pluginSourceFromMarketplaceManifest(source *marketplacePluginSource, plugin
 		out.URL = strings.TrimSpace(source.URL)
 		out.Path = strings.TrimSpace(source.Path)
 	}
-	if strings.TrimSpace(pluginRoot) != "" {
-		out.Path = pluginRoot
-	}
+	// Git/NPM sources keep the marketplace-declared subdirectory on the wire.
+	// Only a local source resolves to an actual filesystem root.
 	return out
 }
 

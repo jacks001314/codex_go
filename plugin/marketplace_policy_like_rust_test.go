@@ -531,12 +531,19 @@ func TestPluginInstallKeepsRemoteMarketplaceSourcesOutsidePolicyLikeRust(t *test
 	service := NewPluginService()
 	service.SetCodexHome(t.TempDir())
 	service.SetMarketplacePolicy(&MarketplaceRequirements{RestrictToAllowedSources: boolPointer(true)}, nil)
+	sourceRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sourceRoot, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sourceRoot, ".codex-plugin", "plugin.json"), []byte(`{"name":"sample"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	service.AddPlugin(PluginDetail{
 		Summary: PluginSummary{
 			ID:              "sample@created-by-me-remote",
 			Name:            "sample",
 			MarketplaceName: RemoteCreatedByMeMarketplaceName,
-			Source:          PluginSource{Type: "local", Path: t.TempDir()},
+			Source:          PluginSource{Type: "local", Path: sourceRoot},
 		},
 		MarketplaceRoot: t.TempDir(),
 	})

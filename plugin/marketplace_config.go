@@ -44,6 +44,141 @@ func (s *PluginService) SetMarketplaceConfigPath(path string) {
 	_ = s.ReloadConfig()
 }
 
+// ConfiguredPluginStates mirrors Rust's ConfiguredPluginStates (#70386):
+// every non-`_default` entry in the effective [plugins] table is configured,
+// regardless of bookkeeping keys such as installed/path. Enablement combines
+// the entry's own enabled setting with the activation policy.
+type ConfiguredPluginStates struct {
+	configured map[string]bool
+	enabled    map[string]bool
+}
+
+// configuredPluginStates is the package-internal spelling of the exported type.
+type configuredPluginStates = ConfiguredPluginStates
+
+func newConfiguredPluginStates() ConfiguredPluginStates {
+	return ConfiguredPluginStates{
+		configured: map[string]bool{},
+		enabled:    map[string]bool{},
+	}
+}
+
+// ConfiguredPluginStatesFromValues projects one config value map into the
+// configured/enabled state pair used by marketplace listings (#70386).
+func ConfiguredPluginStatesFromValues(values map[string]any) ConfiguredPluginStates {
+	return configuredPluginStatesFromValues(values)
+}
+
+func configuredPluginStatesFromValues(values map[string]any) ConfiguredPluginStates {
+	states := newConfiguredPluginStates()
+	table, ok := values["plugins"].(map[string]any)
+	if !ok {
+		return states
+	}
+	policy := PluginsConfigTomlFromValues(values)
+	for id, raw := range table {
+		if isPluginDefaultConfigKey(id) {
+			continue
+		}
+		entry, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		states.configured[id] = true
+		if boolConfigValue(entry["enabled"], true) && policy.AllowsPlugin(id) {
+			states.enabled[id] = true
+		}
+	}
+	return states
+}
+
+func (s *PluginService) configuredPluginStatesLocked() configuredPluginStates {
+	if s == nil {
+		return newConfiguredPluginStates()
+	}
+	if s.configuredPluginStates.configured == nil && s.configuredPluginStates.enabled == nil {
+		return newConfiguredPluginStates()
+	}
+	return s.configuredPluginStates
+}
+
+// MergeConfiguredPluginStates unions the request-wide states collected from
+// every enabled repository scope (Rust PluginMarketplaceContext::list_marketplaces,
+// #70386). Configuration is additive across scopes: a plugin configured in any
+// scope is configured for the whole request.
+func MergeConfiguredPluginStates(parts ...ConfiguredPluginStates) ConfiguredPluginStates {
+	out := newConfiguredPluginStates()
+	for _, part := range parts {
+		for id, configured := range part.configured {
+			if configured {
+				out.configured[id] = true
+			}
+		}
+		for id, enabled := range part.enabled {
+			if enabled {
+				out.enabled[id] = true
+			}
+		}
+	}
+	return out
+}
+
+func mergeConfiguredPluginStates(states configuredPluginStates) configuredPluginStates {
+	return MergeConfiguredPluginStates(states)
+}
+
+// syncConfiguredPluginStatesFromConfig reloads the in-memory configured plugin
+// states from the service config file after an install, uninstall or
+// marketplace removal changed it. Rust re-reads config on every listing; Go
+// keeps a cached projection, so mutations refresh it here.
+func (s *PluginService) syncConfiguredPluginStatesFromConfig() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	configPath := s.marketplaceConfigPath
+	home := s.codexHome
+	policy := s.marketplacePolicy
+	s.mu.Unlock()
+	configPath = strings.TrimSpace(configPath)
+	if configPath == "" {
+		return
+	}
+	values, err := readMarketplaceConfig(configPath)
+	if err != nil {
+		return
+	}
+	if policy != nil {
+		if filtered, ok := policy.FilterPluginConfig(home, values); ok {
+			values = filtered
+		}
+	}
+	states := configuredPluginStatesFromValues(values)
+	s.mu.Lock()
+	s.configuredPluginStates = states
+	s.mu.Unlock()
+}
+
+// SetConfiguredPluginStates publishes the request-wide configured/enabled state
+// union collected from every repository config scope. It mirrors Rust
+// PluginMarketplaceContext::list_marketplaces (#70386) and keeps ResolveConfigMarketplacesWithSelection
+// consistent with the listing the router already assembled.
+func (s *PluginService) SetConfiguredPluginStates(states configuredPluginStates) {
+	if s == nil {
+		return
+	}
+	merged := mergeConfiguredPluginStates(states)
+	s.mu.Lock()
+	s.configuredPluginStates = merged
+	s.mu.Unlock()
+}
+
+// configuredPluginStateScope converts one repository config scope into the
+// configured/enabled state pair used by marketplace listings.
+func configuredPluginStateScope(values map[string]any) configuredPluginStates {
+	return configuredPluginStatesFromValues(values)
+}
+
 func (s *PluginService) ReloadConfig() error {
 	if s == nil {
 		return nil
@@ -66,6 +201,7 @@ func (s *PluginService) ReloadConfig() error {
 		}
 	}
 	marketplaces := configuredMarketplacesFromConfig(values, installRoot, now)
+	states := configuredPluginStatesFromValues(values)
 	plugins := configuredPluginsFromConfig(values, manifests)
 	// Config entries commonly carry only enabled/installed state. Enrich them
 	// from their configured marketplace before publishing runtime capabilities,
@@ -80,6 +216,7 @@ func (s *PluginService) ReloadConfig() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activationPolicy = policy
+	s.configuredPluginStates = states
 	for _, marketplace := range marketplaces {
 		if _, ok := s.marketplaces[marketplace.Name]; !ok {
 			s.marketplaces[marketplace.Name] = marketplace
@@ -110,6 +247,14 @@ func (s *PluginService) ResolveConfigMarketplaces(values map[string]any) ([]Plug
 // path and plugin ID precedence before reading plugin manifests, mirroring
 // Rust #61686.
 func (s *PluginService) ResolveConfigMarketplacesWithSelection(values map[string]any, selection *MarketplaceSelection) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
+	return s.ResolveConfigMarketplacesWithStates(values, selection, nil)
+}
+
+// ResolveConfigMarketplacesWithStates is ResolveConfigMarketplacesWithSelection
+// with the request-wide configured plugin state union supplied by the caller
+// (Rust PluginMarketplaceContext::list_marketplaces, #70386). A nil states
+// value falls back to the configured table in values.
+func (s *PluginService) ResolveConfigMarketplacesWithStates(values map[string]any, selection *MarketplaceSelection, states *ConfiguredPluginStates) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
 	if s == nil || len(values) == 0 {
 		return nil, nil
 	}
@@ -136,7 +281,11 @@ func (s *PluginService) ResolveConfigMarketplacesWithSelection(values map[string
 		}
 		return marketplaces[i].RootPath < marketplaces[j].RootPath
 	})
-	return loadConfiguredMarketplacePlugins(marketplaces, manifests, selection, restrictionProduct)
+	resolvedStates := configuredPluginStatesFromValues(values)
+	if states != nil {
+		resolvedStates = *states
+	}
+	return loadConfiguredMarketplacePlugins(marketplaces, manifests, selection, restrictionProduct, resolvedStates, codexHome)
 }
 
 func recordMarketplaceConfig(configPath string, marketplace *Marketplace) error {
@@ -435,7 +584,7 @@ func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []
 			continue
 		}
 		entry, ok := raw.(map[string]any)
-		if !ok || !boolConfigValue(entry["installed"], true) {
+		if !ok {
 			continue
 		}
 		name := firstNonEmpty(stringConfigValue(entry["name"]), pluginNameFromID(id))
@@ -443,10 +592,15 @@ func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []
 		pluginRoot := stringConfigValue(entry["path"])
 		marketplacePath := stringConfigValue(entry["marketplace_path"])
 		sourceType := firstNonEmpty(stringConfigValue(entry["source_type"]), "local")
+		sourcePath := ""
+		if sourceType != "local" && !strings.EqualFold(sourceType, "local") {
+			sourcePath = configuredRemoteSourceSubdir(pluginRoot, marketplaceName, name)
+		}
 		plugin := marketplaceManifestPlugin{
 			Name: name,
 			Source: marketplacePluginSource{
 				Source: sourceType,
+				Path:   sourcePath,
 				URL:    stringConfigValue(entry["source"]),
 				Ref:    stringPtrIfNotEmpty(stringConfigValue(entry["ref"])),
 				SHA:    stringPtrIfNotEmpty(stringConfigValue(entry["sha"])),
@@ -455,7 +609,7 @@ func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []
 		manifest := readPluginManifestForRoot(pluginRoot, cache)
 		detail := marketplacePluginDetailFromManifest(name, marketplaceName, "", marketplacePath, pluginRoot, plugin, manifest)
 		detail.Summary.ID = id
-		detail.Summary.Installed = true
+		detail.Summary.Installed = boolConfigValue(entry["installed"], true)
 		// Rust core-plugins/src/loader.rs:184-187 combines source enablement
 		// with the policy as `enabled.unwrap_or(true) && allows_plugin(id)`,
 		// so configuration can narrow an installation but never activate one
@@ -467,6 +621,34 @@ func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []
 		out = append(out, detail)
 	}
 	return out
+}
+
+// configuredRemoteSourceSubdir recovers the marketplace-declared subdirectory
+// for a configured Git/NPM plugin. Recorded config normally stores the relative
+// subdirectory itself. Older configs that stored the materialized plugin root
+// (<marketplace>/<plugin>/<subdir>) are reduced back to that tail so refresh
+// clones the repository and reads the same subdirectory as the marketplace.
+func configuredRemoteSourceSubdir(configPath string, marketplaceName string, pluginName string) string {
+	configPath = strings.TrimSpace(configPath)
+	marketplaceName = strings.TrimSpace(marketplaceName)
+	pluginName = strings.TrimSpace(pluginName)
+	if configPath == "" || marketplaceName == "" || pluginName == "" {
+		return strings.TrimSpace(configPath)
+	}
+	if !filepath.IsAbs(configPath) {
+		return filepath.ToSlash(filepath.Clean(configPath))
+	}
+	cleaned := filepath.Clean(configPath)
+	anchor := string(filepath.Separator) + filepath.Join(marketplaceName, pluginName)
+	index := strings.LastIndex(cleaned, anchor)
+	if index < 0 {
+		return ""
+	}
+	rest := strings.TrimPrefix(cleaned[index+len(anchor):], string(filepath.Separator))
+	if rest == "" {
+		return ""
+	}
+	return filepath.ToSlash(rest)
 }
 
 func (s *PluginService) preferActiveConfiguredPluginRoots(details []PluginDetail) []PluginDetail {

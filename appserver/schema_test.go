@@ -241,8 +241,8 @@ func TestPrecomputedExportArtifactsMatchTargetRustCommit(t *testing.T) {
 		// thread turn-metadata shapes (#66420, #66519), and the stable export
 		// changed with the same turn-metadata work. Both pins are recomputed from
 		// the re-copied bytes.
-		{"stable", stablePrecomputedExports, "14d8c91dec001fdae70c239fd10f69a9d2eaa65a9eb20ef1b73e88f1fe262b5c"},
-		{"experimental", experimentalPrecomputedExports, "890e46be6cc4c566cefaea9aef5d75ab4b2108a26f1f10df7d312f9da6fbdd42"},
+		{"stable", stablePrecomputedExports, "623227b16bb90227e7702388cb95bb36a232f2cc81769379db67e74f3c3570d8"},
+		{"experimental", experimentalPrecomputedExports, "a0107b1b8879564ae6860eedd8e94e61eea9c0fc99c0fba58ccdf4cb54331d39"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

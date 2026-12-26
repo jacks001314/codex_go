@@ -23,7 +23,11 @@ func TestCacheRefreshBatchUpdatesOnlyNewVersions(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(destination, ".codex-plugin"), 0755); err != nil {
 			return err
 		}
-		if err := os.WriteFile(filepath.Join(destination, ".codex-plugin", "plugin.json"), []byte("{\"name\":\"plugin\",\"version\":\""+version+"\"}"), 0600); err != nil {
+		name := "docs"
+		if source.URL == "https://example.test/release.git" {
+			name = "release"
+		}
+		if err := os.WriteFile(filepath.Join(destination, ".codex-plugin", "plugin.json"), []byte("{\"name\":\""+name+"\",\"version\":\""+version+"\"}"), 0600); err != nil {
 			return err
 		}
 		return os.WriteFile(filepath.Join(destination, "marker"), []byte(marker), 0600)

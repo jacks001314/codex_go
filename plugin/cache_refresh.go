@@ -91,16 +91,90 @@ func (s *PluginService) refreshMarketplacePluginVersionChecked(detail *PluginDet
 	}
 	if requireCurrent {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		active, ok := s.plugins[detail.Summary.ID]
-		if !ok || !active.Summary.Installed || !reflect.DeepEqual(active.Summary.Source, detail.Summary.Source) {
+		valid := ok && active.Summary.Installed && reflect.DeepEqual(active.Summary.Source, detail.Summary.Source)
+		s.mu.Unlock()
+		if !valid {
 			return false, fmt.Errorf("plugin source changed while refresh was pending")
 		}
+	}
+	if err := s.installRefreshedCandidateIntoStoreWithHome(detail, codexHome, candidate, subdir, force); err != nil {
+		return false, err
 	}
 	if err := replaceMarketplaceDestination(candidate, destination); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+func (s *PluginService) installRefreshedCandidateIntoStoreWithHome(detail *PluginDetail, codexHome string, candidate string, subdir string, force bool) error {
+	if s == nil || detail == nil || strings.TrimSpace(codexHome) == "" {
+		return nil
+	}
+	store, err := NewPluginStore(codexHome)
+	if err != nil {
+		return err
+	}
+	pid, err := ParsePluginId(detail.Summary.ID)
+	if err != nil || pid == nil {
+		return fmt.Errorf("invalid refreshed plugin id %q", detail.Summary.ID)
+	}
+	sourceRoot := materializedMarketplacePluginRoot(candidate, subdir)
+	version, err := PluginVersionForSourceWithFallbackManifest(sourceRoot, detail.manifestFallback)
+	if err != nil {
+		return err
+	}
+	if !force {
+		if active, ok := store.ActivePluginVersion(pid); ok && active == version {
+			return nil
+		}
+	}
+	_, err = store.InstallWithVersionAndFallbackManifest(sourceRoot, pid, version, detail.manifestFallback)
+	return err
+}
+
+// reloadRefreshedPluginDetail rebuilds a refreshed plugin from the store's
+// active version when one exists. Non-curated cache refreshes install there,
+// so the host does not need a second clone under .tmp/marketplaces.
+func (s *PluginService) reloadRefreshedPluginDetail(detail *PluginDetail) (*PluginDetail, error) {
+	if detail == nil {
+		return nil, fmt.Errorf("%w: plugin detail is required", ErrInvalidPluginRequest)
+	}
+	codexHome := strings.TrimSpace(s.CodexHome())
+	if codexHome != "" {
+		if store, err := NewPluginStore(codexHome); err == nil && store != nil {
+			if pid, parseErr := ParsePluginId(detail.Summary.ID); parseErr == nil && pid != nil {
+				if version, ok := store.ActivePluginVersion(pid); ok && version != "" {
+					if manifest := readPluginManifestForRoot(store.PluginRoot(pid, version), s.manifests); manifest != nil {
+						marketplaceCategory := ""
+						if detail.Summary.Interface != nil {
+							marketplaceCategory = strings.TrimSpace(detail.Summary.Interface.Category)
+						}
+						read := marketplacePluginDetailFromManifest(
+							detail.Summary.Name,
+							detail.Summary.MarketplaceName,
+							detail.MarketplaceRoot,
+							firstNonEmptyStringPointer(detail.MarketplacePath),
+							store.PluginRoot(pid, version),
+							marketplaceManifestPlugin{Name: detail.Summary.Name},
+							manifest,
+						)
+						read.Summary.ID = detail.Summary.ID
+						read.Summary.Source = clonePluginSource(detail.Summary.Source)
+						read.Summary.LocalVersion = stringPtrIfNotEmpty(version)
+						read.Summary.InstalledPath = store.CachedPluginPath(detail.Summary.ID, &version)
+						read.Summary.Interface = pluginInterfaceWithMarketplaceCategory(read.Summary.Interface, marketplaceCategory)
+						read.MarketplacePath = detail.MarketplacePath
+						read.MarketplaceRoot = detail.MarketplaceRoot
+						read.materializedRoot = store.PluginRoot(pid, version)
+						read.manifestFallback = append([]byte(nil), detail.manifestFallback...)
+						return &read, nil
+					}
+				}
+			}
+		}
+	}
+	return s.reloadMarketplacePluginDetailAfterRefresh(detail)
 }
 
 // StartNonCuratedCacheRefresh checks each installed configured source once per
@@ -162,7 +236,13 @@ func (s *PluginService) startNonCuratedCacheRefresh(force bool, configured []Plu
 		}
 	}
 	for _, detail := range candidates {
-		if !detail.Summary.Installed || IsReservedMarketplaceName(detail.Summary.MarketplaceName) || !pluginDetailHasRefreshableGitSource(&detail) {
+		// A direct cache refresh (without an explicit configured list) targets
+		// installed plugins. Configured refresh callers pass a non-nil list even
+		// for plugins that the store has not installed yet (#70386).
+		if configured == nil && !detail.Summary.Installed {
+			continue
+		}
+		if IsReservedMarketplaceName(detail.Summary.MarketplaceName) || !pluginDetailHasRefreshableGitSource(&detail) {
 			continue
 		}
 		raw, _ := json.Marshal(detail.Summary.Source)
@@ -191,9 +271,9 @@ func (s *PluginService) startNonCuratedCacheRefresh(force bool, configured []Plu
 			for {
 				updated, err := s.refreshMarketplacePluginVersionChecked(&detail, reload == nil, refreshForce, reload)
 				if err == nil && updated {
-					refreshed, loadErr := s.reloadMarketplacePluginDetailAfterRefresh(&detail)
+					refreshed, loadErr := s.reloadRefreshedPluginDetail(&detail)
 					if loadErr != nil {
-						err = loadErr
+						slog.Warn("failed to reload plugin detail after refresh", "plugin", detail.Summary.ID, "error", loadErr)
 					} else {
 						s.mu.Lock()
 						active, ok := s.plugins[detail.Summary.ID]

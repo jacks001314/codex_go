@@ -301,10 +301,15 @@ func appendRemotePluginMarketplace(entries []plugin.PluginMarketplaceEntry, mark
 		// Rust #61865: localVersion reports the installed package that carries
 		// this catalog identity, which can differ from the advertised version.
 		// An uninstalled or unproven package leaves the field unset.
-		var localVersion *string
+		var localVersion, installedPath *string
 		if isInstalled && store != nil {
-			if version, ok := store.LocalRemotePluginVersion(pluginID, strings.TrimSpace(item.ID)); ok {
-				localVersion = &version
+			if installation, ok := store.MatchingRemoteInstallation(pluginID, strings.TrimSpace(item.ID)); ok {
+				if version := strings.TrimSpace(installation.Version); version != "" {
+					localVersion = &version
+				}
+				if root := strings.TrimSpace(installation.Root); root != "" {
+					installedPath = &root
+				}
 			}
 		}
 		summaries = append(summaries, plugin.PluginSummary{
@@ -316,6 +321,7 @@ func appendRemotePluginMarketplace(entries []plugin.PluginMarketplaceEntry, mark
 			RemotePluginID:    strings.TrimSpace(item.ID),
 			Version:           item.Release.Version,
 			LocalVersion:      localVersion,
+			InstalledPath:     installedPath,
 			Availability:      item.Availability,
 			DisabledReason:    item.DisabledReason,
 			EligiblePlanTypes: item.EligiblePlanTypes,
@@ -443,7 +449,11 @@ func runPluginAdd(ctx *pluginCLIContext, opts *cli.PluginOptions, stdout io.Writ
 	if summary.MarketplaceName == "" {
 		summary.MarketplaceName = selection.MarketplaceName
 	}
-	installedPath := firstNonEmptyLocal(summary.Source.Path, summary.Source.URL, summary.Source.Package)
+	installedPath := ""
+	if summary.InstalledPath != nil {
+		installedPath = strings.TrimSpace(*summary.InstalledPath)
+	}
+	installedPath = firstNonEmptyLocal(installedPath, summary.Source.Path, summary.Source.URL, summary.Source.Package)
 	version := "local"
 	if summary.LocalVersion != nil && strings.TrimSpace(*summary.LocalVersion) != "" {
 		version = strings.TrimSpace(*summary.LocalVersion)

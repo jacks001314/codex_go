@@ -14,10 +14,10 @@ import (
 	"codex_go/plugin"
 )
 
-// A marketplace entry whose plugin source is a Git subdirectory must
-// materialize through the real Git materializer when the TUI reads it, not only
-// through a test double (upstream #61129's configured marketplace path).
-func TestPluginReadMaterializesConfiguredGitSubdirLikeRust(t *testing.T) {
+// Rust #70386/#70388: reading an unconfigured Git subdirectory marketplace
+// entry returns the install prompt without cloning it. Once the plugin is
+// configured (and installed), the read resolves the store cache instead.
+func TestPluginReadUnconfiguredGitSubdirReturnsInstallPromptLikeRust(t *testing.T) {
 	git, ok := envutil.TrustedExecutable("git")
 	if !ok {
 		t.Skip("trusted Git unavailable")
@@ -83,7 +83,7 @@ func TestPluginReadMaterializesConfiguredGitSubdirLikeRust(t *testing.T) {
 	}
 	destination := filepath.Join(installRoot, plugin.InstalledMarketplacePluginsDir, "debug", "remote-sample")
 	if _, err := os.Stat(destination); !os.IsNotExist(err) {
-		t.Fatalf("plugin should be materialized lazily on read, stat error = %v", err)
+		t.Fatalf("plugin should not be materialized before install, stat error = %v", err)
 	}
 	router := NewRuntimeRouter(RuntimeServices{Plugins: service})
 	defer closeNotificationTestRouter(t, router)
@@ -95,11 +95,19 @@ func TestPluginReadMaterializesConfiguredGitSubdirLikeRust(t *testing.T) {
 		t.Fatal(response.Error)
 	}
 	read := response.Result.(*plugin.PluginReadResponse)
-	if read.Plugin.ManifestPath != filepath.Join(destination, "plugin", ".codex-plugin", "plugin.json") {
-		t.Fatalf("manifest path = %q", read.Plugin.ManifestPath)
+	if _, err := os.Stat(destination); err == nil {
+		t.Fatal("unconfigured read cloned the plugin source")
+	} else if !os.IsNotExist(err) {
+		t.Fatalf("stat destination error = %v", err)
 	}
-	if !read.Plugin.Summary.HasSkills {
-		t.Fatalf("materialized plugin lost skills: %#v", read.Plugin.Summary)
+	if read.Plugin.ManifestPath != "" || read.Plugin.Summary.Installed || read.Plugin.Summary.LocalVersion != nil || read.Plugin.Summary.InstalledPath != nil {
+		t.Fatalf("unconfigured read = %#v", read.Plugin)
+	}
+	if read.Plugin.Description == nil || !strings.Contains(*read.Plugin.Description, "This is a cross-repo plugin.") {
+		t.Fatalf("unconfigured read description = %v", read.Plugin.Description)
+	}
+	if len(read.Plugin.Skills) != 0 || len(read.Plugin.MCPServers) != 0 {
+		t.Fatalf("unconfigured read exposed details: skills=%#v mcp=%#v", read.Plugin.Skills, read.Plugin.MCPServers)
 	}
 }
 

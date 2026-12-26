@@ -14824,7 +14824,16 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 	if len(cwds) == 0 {
 		cwds = []string{""}
 	}
-	selection := plugin.NewMarketplaceSelection()
+	// Rust #70386: configured plugin state is merged across every enabled
+	// repository scope before any marketplace entry is resolved, so a plugin
+	// configured in one scope resolves its installed version in all of them.
+	// Marketplace paths and plugin IDs still follow first-source precedence.
+	type pluginCatalogScope struct {
+		cwd    string
+		values map[string]any
+	}
+	scopes := make([]pluginCatalogScope, 0, len(cwds))
+	var mergedStates plugin.ConfiguredPluginStates
 	for _, cwd := range cwds {
 		if r.services.Config == nil {
 			continue
@@ -14837,8 +14846,18 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 		if err != nil || read == nil || pluginCatalogDisabledFromValues(read.Config) {
 			continue
 		}
+		scopes = append(scopes, pluginCatalogScope{cwd: cwd, values: read.Config})
+		mergedStates = plugin.MergeConfiguredPluginStates(mergedStates, plugin.ConfiguredPluginStatesFromValues(read.Config))
+	}
+	selection := plugin.NewMarketplaceSelection()
+	for _, scope := range scopes {
 		if refreshLocal {
+			cwd := scope.cwd
 			reload := func() (map[string]any, error) {
+				readParams := &config.ConfigReadParams{}
+				if cwd != "" {
+					readParams.CWD = &cwd
+				}
 				current, err := r.services.Config.Read(readParams)
 				if err != nil {
 					return nil, err
@@ -14851,9 +14870,9 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 				}
 				return current.Config, nil
 			}
-			r.requirePlugins().StartConfiguredPluginCacheRefresh(read.Config, params.ForceRefetch, reload, r.effectivePluginsChanged)
+			r.requirePlugins().StartConfiguredPluginCacheRefresh(scope.values, params.ForceRefetch, reload, r.effectivePluginsChanged)
 		}
-		if entries, loadErrors := r.services.Plugins.ResolveConfigMarketplacesWithSelection(read.Config, selection); len(entries) > 0 || len(loadErrors) > 0 {
+		if entries, loadErrors := r.services.Plugins.ResolveConfigMarketplacesWithStates(scope.values, selection, &mergedStates); len(entries) > 0 || len(loadErrors) > 0 {
 			response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
 			response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
 		}
@@ -14969,9 +14988,14 @@ func (r *RuntimeRouter) handlePluginInstalled(request *Request) (*plugin.PluginI
 		return nil, err
 	}
 	response := r.requirePlugins().Installed(&params)
-	// Rust #41208: honor per-repository plugin configuration by surfacing
-	// marketplaces declared in the effective config stack for every requested cwd.
-	selection := plugin.NewMarketplaceSelection()
+	// Rust #41208/#70386: honor per-repository plugin configuration by
+	// surfacing marketplaces declared in the effective config stack for every
+	// requested cwd, with configured plugin state merged across all scopes.
+	type pluginCatalogScope struct {
+		values map[string]any
+	}
+	scopes := make([]pluginCatalogScope, 0, len(cleanStringSlice(params.CWDs)))
+	var mergedStates plugin.ConfiguredPluginStates
 	for _, cwd := range cleanStringSlice(params.CWDs) {
 		if r.services.Config == nil {
 			break
@@ -14984,7 +15008,12 @@ func (r *RuntimeRouter) handlePluginInstalled(request *Request) (*plugin.PluginI
 		if err != nil || read == nil || pluginCatalogDisabledFromValues(read.Config) {
 			continue
 		}
-		if entries, loadErrors := r.services.Plugins.ResolveConfigMarketplacesWithSelection(read.Config, selection); len(entries) > 0 || len(loadErrors) > 0 {
+		scopes = append(scopes, pluginCatalogScope{values: read.Config})
+		mergedStates = plugin.MergeConfiguredPluginStates(mergedStates, plugin.ConfiguredPluginStatesFromValues(read.Config))
+	}
+	selection := plugin.NewMarketplaceSelection()
+	for _, scope := range scopes {
+		if entries, loadErrors := r.services.Plugins.ResolveConfigMarketplacesWithStates(scope.values, selection, &mergedStates); len(entries) > 0 || len(loadErrors) > 0 {
 			response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
 			response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
 		}

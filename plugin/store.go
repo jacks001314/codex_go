@@ -39,6 +39,14 @@ type PluginInstallResult struct {
 	InstalledPath string
 }
 
+// ActivePluginInstallation identifies the currently active package version and
+// root directory for an installed plugin.
+type ActivePluginInstallation struct {
+	PluginID *PluginId
+	Version  string
+	Root     string
+}
+
 // PluginStoreError represents an error from the PluginStore.
 type PluginStoreError struct {
 	message string
@@ -204,6 +212,76 @@ func (s *PluginStore) ActivePluginVersion(pluginID *PluginId) (string, bool) {
 	return versions[0], true
 }
 
+// CachedPluginPath returns the cache path for an already selected installed
+// version without scanning the store again. It mirrors Rust
+// `PluginsManager::cached_plugin_path` (#70388, #70617): the key and version are
+// validated, but the directory is not required to exist.
+func (s *PluginStore) CachedPluginPath(pluginKey string, version *string) *string {
+	if s == nil || version == nil {
+		return nil
+	}
+	pluginVersion := *version
+	if ValidatePluginVersionSegment(pluginVersion) != nil {
+		return nil
+	}
+	pluginID, err := ParsePluginId(pluginKey)
+	if err != nil || pluginID == nil {
+		return nil
+	}
+	root := s.PluginRoot(pluginID, pluginVersion)
+	if root == "" {
+		return nil
+	}
+	return &root
+}
+
+// ActivePluginInstallation returns the active installed version and its cache
+// root, mirroring Rust `PluginStore::active_plugin_installation` (#70617).
+func (s *PluginStore) ActivePluginInstallation(pluginID *PluginId) (ActivePluginInstallation, bool) {
+	if s == nil || pluginID == nil {
+		return ActivePluginInstallation{}, false
+	}
+	version, ok := s.ActivePluginVersion(pluginID)
+	if !ok || version == "" {
+		return ActivePluginInstallation{}, false
+	}
+	root := s.PluginRoot(pluginID, version)
+	if root == "" {
+		return ActivePluginInstallation{}, false
+	}
+	return ActivePluginInstallation{PluginID: pluginID.Clone(), Version: version, Root: root}, true
+}
+
+// MatchingRemoteInstallation returns the active installed package only when its
+// persisted remote identity matches the requested remote catalog plugin and the
+// package still carries a manifest, mirroring Rust
+// `PluginsManager::matching_remote_installation` (#70617).
+func (s *PluginStore) MatchingRemoteInstallation(pluginKey string, remotePluginID string) (ActivePluginInstallation, bool) {
+	if s == nil {
+		return ActivePluginInstallation{}, false
+	}
+	pluginID, err := ParsePluginId(pluginKey)
+	if err != nil || pluginID == nil {
+		return ActivePluginInstallation{}, false
+	}
+	if remotePluginID == "" {
+		return ActivePluginInstallation{}, false
+	}
+	installation, ok := s.ActivePluginInstallation(pluginID)
+	if !ok || installation.Root == "" {
+		return ActivePluginInstallation{}, false
+	}
+	// A missing or mismatched install receipt leaves ownership unproven.
+	persisted, err := s.RemotePluginID(pluginID)
+	if err != nil || persisted != remotePluginID {
+		return ActivePluginInstallation{}, false
+	}
+	if manifestPath, err := findPluginManifestPath(installation.Root); err != nil || manifestPath == "" {
+		return ActivePluginInstallation{}, false
+	}
+	return installation, true
+}
+
 // ActivePluginRoot returns the root directory for the currently active plugin version.
 func (s *PluginStore) ActivePluginRoot(pluginID *PluginId) (string, bool) {
 	version, ok := s.ActivePluginVersion(pluginID)
@@ -228,32 +306,11 @@ func (s *PluginStore) IsInstalled(pluginID *PluginId) bool {
 // installed directory name, which can differ from the catalog's advertised
 // version.
 func (s *PluginStore) LocalRemotePluginVersion(pluginKey string, remotePluginID string) (string, bool) {
-	pluginID, err := ParsePluginId(pluginKey)
-	if err != nil || pluginID == nil {
+	installation, ok := s.MatchingRemoteInstallation(pluginKey, remotePluginID)
+	if !ok {
 		return "", false
 	}
-	remotePluginID = strings.TrimSpace(remotePluginID)
-	if remotePluginID == "" {
-		return "", false
-	}
-	root, ok := s.ActivePluginRoot(pluginID)
-	if !ok || root == "" {
-		return "", false
-	}
-	// A missing receipt is the migration case: ownership is unproven, so the
-	// catalog version stands in until the package is reinstalled.
-	persisted, err := s.RemotePluginID(pluginID)
-	if err != nil || persisted != remotePluginID {
-		return "", false
-	}
-	if manifestPath, err := findPluginManifestPath(root); err != nil || manifestPath == "" {
-		return "", false
-	}
-	version := filepath.Base(root)
-	if version == "" || version == "." || version == string(filepath.Separator) {
-		return "", false
-	}
-	return version, true
+	return installation.Version, true
 }
 
 // RemotePluginID reads the remote plugin identifier from the installed plugin's metadata.
@@ -327,9 +384,39 @@ func (s *PluginStore) Install(sourcePath string, pluginID *PluginId) (*PluginIns
 	return s.installWithManifest(sourcePath, pluginID, nil)
 }
 
+// InstallWithFallbackManifest copies a plugin into the store and writes the
+// marketplace entry metadata as a manifest when the source carries none,
+// mirroring Rust PluginStore::install_with_fallback_manifest (#70386).
+func (s *PluginStore) InstallWithFallbackManifest(sourcePath string, pluginID *PluginId, fallbackManifest []byte) (*PluginInstallResult, error) {
+	if len(fallbackManifest) == 0 {
+		fallbackManifest = nil
+	}
+	return s.installWithManifest(sourcePath, pluginID, fallbackManifest)
+}
+
 // InstallWithVersion copies a plugin source directory into the store with an explicit version.
 func (s *PluginStore) InstallWithVersion(sourcePath string, pluginID *PluginId, pluginVersion string) (*PluginInstallResult, error) {
 	return s.installWithVersionAndManifest(sourcePath, pluginID, pluginVersion, nil)
+}
+
+// InstallWithVersionAndFallbackManifest is InstallWithVersion with marketplace
+// entry metadata as the fallback manifest, mirroring Rust
+// PluginStore::install_with_version_and_fallback_manifest.
+func (s *PluginStore) InstallWithVersionAndFallbackManifest(sourcePath string, pluginID *PluginId, pluginVersion string, fallbackManifest []byte) (*PluginInstallResult, error) {
+	if len(fallbackManifest) == 0 {
+		fallbackManifest = nil
+	}
+	return s.installWithVersionAndManifest(sourcePath, pluginID, pluginVersion, fallbackManifest)
+}
+
+// PluginVersionForSourceWithFallbackManifest resolves the store version the
+// same way installation will, using entry metadata only when the source has
+// no readable on-disk manifest.
+func PluginVersionForSourceWithFallbackManifest(sourcePath string, fallbackManifest []byte) (string, error) {
+	if len(fallbackManifest) == 0 {
+		fallbackManifest = nil
+	}
+	return pluginVersionForInstallManifest(sourcePath, fallbackManifest)
 }
 
 func (s *PluginStore) installWithManifest(sourcePath string, pluginID *PluginId, fallbackManifest []byte) (*PluginInstallResult, error) {
@@ -460,11 +547,15 @@ func comparePluginVersions(a, b string) int {
 // semverToCanonical converts a string to a canonical semver prefix if possible.
 // Returns empty string if not parseable as semver.
 func semverToCanonical(v string) string {
+	// Rust's semver::Version::parse accepts bare `MAJOR.MINOR.PATCH` strings
+	// and rejects a `v` prefix. golang.org/x/mod/semver uses the opposite
+	// convention, so add the prefix for validation and comparison.
 	if strings.HasPrefix(v, "v") {
-		c := semver.Canonical(v)
-		if semver.IsValid(c) {
-			return c
-		}
+		return ""
+	}
+	candidate := "v" + v
+	if semver.IsValid(candidate) {
+		return candidate
 	}
 	return ""
 }
@@ -656,9 +747,23 @@ func replacePluginRootAtomically(source string, targetRoot string, pluginVersion
 		targetExists = true
 	}
 	_, targetVersionExists := os.Stat(targetVersionRoot)
+	localOwned := true
+	receiptPath := filepath.Join(targetRoot, RemotePluginInstallMetadataFile)
+	if info, receiptErr := os.Lstat(receiptPath); receiptErr == nil {
+		localOwned = false // a symlink, directory, invalid or remote receipt replaces the whole entry
+		if info.Mode().IsRegular() {
+			if _, found, err := ReadRemotePluginIDFile(receiptPath); err == nil && !found {
+				localOwned = true
+			}
+		}
+	} else if !os.IsNotExist(receiptErr) {
+		localOwned = false
+	}
 
-	// If target root exists but target version does not, we can place the new version alongside
-	if targetExists && os.IsNotExist(targetVersionExists) {
+	// Local upgrades can move just the new version into place when the entry is
+	// locally owned and the version is new. A remote-owned entry is replaced
+	// atomically as a whole so its install receipt is preserved.
+	if targetExists && os.IsNotExist(targetVersionExists) && localOwned {
 		if err := os.Rename(stagedVersionRoot, targetVersionRoot); err != nil {
 			return pluginStoreIOError("failed to activate updated plugin cache version", err)
 		}

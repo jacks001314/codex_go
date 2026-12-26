@@ -55,6 +55,10 @@ func TestAppendRemotePluginMarketplaceReportsInstalledLocalVersionLikeRust(t *te
 	if summary.LocalVersion == nil || *summary.LocalVersion != "1.2.3" {
 		t.Fatalf("local version = %v, want the installed package version", summary.LocalVersion)
 	}
+	wantPath := store.PluginRoot(pluginID, "1.2.3")
+	if summary.InstalledPath == nil || *summary.InstalledPath != wantPath {
+		t.Fatalf("installed path = %v, want %q", summary.InstalledPath, wantPath)
+	}
 	if !summary.Installed || !summary.Enabled {
 		t.Fatalf("summary = %+v, want the installed state", summary)
 	}
@@ -85,7 +89,13 @@ func TestAppendRemotePluginMarketplaceLeavesUnprovenLocalVersionUnsetLikeRust(t 
 	if local := entries[0].Plugins[0].LocalVersion; local != nil {
 		t.Fatalf("local version = %q for a mismatched receipt", *local)
 	}
+	if path := entries[0].Plugins[0].InstalledPath; path != nil {
+		t.Fatalf("installed path = %q for a mismatched receipt", *path)
+	}
 	if local := entries[0].Plugins[1].LocalVersion; local != nil {
 		t.Fatalf("local version = %q for an uninstalled plugin", *local)
+	}
+	if path := entries[0].Plugins[1].InstalledPath; path != nil {
+		t.Fatalf("installed path = %q for an uninstalled plugin", *path)
 	}
 }

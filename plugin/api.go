@@ -449,6 +449,7 @@ type PluginSummary struct {
 	RemotePluginID                   string                     `json:"remotePluginId,omitempty"`
 	Version                          *string                    `json:"version"`
 	LocalVersion                     *string                    `json:"localVersion"`
+	InstalledPath                    *string                    `json:"installedPath"`
 	ShareContext                     *PluginShareContext        `json:"shareContext"`
 	Availability                     PluginAvailability         `json:"availability"`
 	DisabledReason                   *PluginDisabledReason      `json:"disabledReason"`
@@ -481,6 +482,7 @@ func (s PluginSummary) MarshalJSON() ([]byte, error) {
 		RemotePluginID                   *string                    `json:"remotePluginId"`
 		Version                          *string                    `json:"version"`
 		LocalVersion                     *string                    `json:"localVersion"`
+		InstalledPath                    *string                    `json:"installedPath"`
 		ShareContext                     *PluginShareContext        `json:"shareContext"`
 		Availability                     PluginAvailability         `json:"availability"`
 		DisabledReason                   *PluginDisabledReason      `json:"disabledReason"`
@@ -501,6 +503,7 @@ func (s PluginSummary) MarshalJSON() ([]byte, error) {
 		RemotePluginID:                   stringPtrIfNotEmpty(s.RemotePluginID),
 		Version:                          cloneStringPtr(s.Version),
 		LocalVersion:                     cloneStringPtr(s.LocalVersion),
+		InstalledPath:                    cloneStringPtr(s.InstalledPath),
 		ShareContext:                     cloneSharePtr(s.ShareContext),
 		Availability:                     s.Availability,
 		DisabledReason:                   clonePluginDisabledReasonPtr(s.DisabledReason),
@@ -550,6 +553,14 @@ type PluginDetail struct {
 	// host-internal: runtime invalidation compares it while catalog consumers
 	// keep receiving the published metadata.
 	ActiveBundle *PluginActiveBundle
+	// manifestFallback preserves marketplace entry metadata for installation
+	// when the source tree has no plugin manifest. It is internal and never
+	// serialized (Rust #70386).
+	manifestFallback []byte
+	// materializedRoot is the host-internal root of a delayed or cached
+	// install-materialized plugin source. It must not leak into the protocol
+	// source.path, which retains the marketplace-declared subdirectory.
+	materializedRoot string
 }
 
 // PluginActiveBundle identifies the materialized plugin bundle, mirroring
@@ -1410,6 +1421,7 @@ type PluginService struct {
 	marketplaces                  map[string]Marketplace
 	plugins                       map[string]PluginDetail
 	activationPolicy              PluginsConfigToml
+	configuredPluginStates        configuredPluginStates
 	shares                        map[string]PluginShareContext
 	now                           func() time.Time
 	marketplaceInstallRoot        string
@@ -1448,6 +1460,7 @@ type PluginService struct {
 	// plugin store, so the service owns the cache; it is the same
 	// manifestCache the store owns, with the same revision rules.
 	manifests *manifestCache
+
 	// remoteHTTPPool is the lazily created remote plugin connection pool shared
 	// by every remote plugin service configuration this service builds (Rust
 	// #49100 PluginsConfigInput::remote_http_clients). A shallow copy of the
@@ -1510,6 +1523,7 @@ func NewPluginService() *PluginService {
 	return &PluginService{
 		marketplaces:                  map[string]Marketplace{},
 		plugins:                       map[string]PluginDetail{},
+		configuredPluginStates:        newConfiguredPluginStates(),
 		shares:                        map[string]PluginShareContext{},
 		now:                           time.Now,
 		marketplaceInstallRoot:        defaultMarketplaceInstallRoot(),
@@ -1795,6 +1809,15 @@ func (s *PluginService) RemoveMarketplace(params *MarketplaceRemoveParams) (*Mar
 	if err := removeMaterializedMarketplacePlugins(installRoot, name); err != nil {
 		return nil, err
 	}
+	if codexHome := s.CodexHome(); strings.TrimSpace(codexHome) != "" {
+		store, storeErr := NewPluginStore(codexHome)
+		if storeErr != nil {
+			return nil, storeErr
+		}
+		if err := removeStoreMarketplacePlugins(store, name); err != nil {
+			return nil, err
+		}
+	}
 	// Rust deletes `marketplace_install_root/<name>` for cloned marketplaces
 	// and reports it as the removed root; a local marketplace root points at
 	// the user's own directory and is never touched.
@@ -1817,6 +1840,7 @@ func (s *PluginService) RemoveMarketplace(params *MarketplaceRemoveParams) (*Mar
 	if !existed && !removedConfig && !removedClone {
 		return nil, fmt.Errorf("%w: marketplace `%s` is not configured or installed", ErrInvalidPluginRequest, name)
 	}
+	s.syncConfiguredPluginStatesFromConfig()
 	var installedRoot *string
 	if existed {
 		installedRoot = &marketplace.RootPath
@@ -2046,6 +2070,13 @@ func (s *PluginService) refreshInstalledPluginsAfterMarketplaceUpgrade(marketpla
 		if refreshed.Summary.ID == "" {
 			refreshed.Summary.ID = installedDetail.Summary.ID
 		}
+		if err := s.installDetailIntoStore(&refreshed); err != nil {
+			upgradeErrors = append(upgradeErrors, MarketplaceUpgradeErrorInfo{
+				MarketplaceName: refreshed.Summary.MarketplaceName,
+				Message:         err.Error(),
+			})
+			continue
+		}
 		if err := recordInstalledPluginConfig(configPath, &refreshed); err != nil {
 			upgradeErrors = append(upgradeErrors, MarketplaceUpgradeErrorInfo{
 				MarketplaceName: refreshed.Summary.MarketplaceName,
@@ -2066,6 +2097,9 @@ func (s *PluginService) refreshInstalledPluginsAfterMarketplaceUpgrade(marketpla
 		delete(s.plugins, installedDetail.Summary.ID)
 		s.plugins[refreshed.Summary.ID] = cloneDetail(refreshed)
 		s.mu.Unlock()
+	}
+	if len(upgradeErrors) == 0 {
+		s.syncConfiguredPluginStatesFromConfig()
 	}
 	return upgradeErrors
 }
@@ -2091,6 +2125,14 @@ func (s *PluginService) RegisterRemoteInstall(detail PluginDetail) (*PluginDetai
 	}
 	detail.Summary.Installed = true
 	detail.Summary.Enabled = true
+	if home := strings.TrimSpace(s.CodexHome()); home != "" {
+		if store, err := NewPluginStore(home); err == nil && store != nil {
+			if installation, ok := store.MatchingRemoteInstallation(detail.Summary.ID, detail.Summary.RemotePluginID); ok {
+				detail.Summary.LocalVersion = stringPtrIfNotEmpty(installation.Version)
+				detail.Summary.InstalledPath = stringPtrIfNotEmpty(installation.Root)
+			}
+		}
+	}
 	s.mu.Lock()
 	stored := s.addPluginLocked(detail)
 	s.mu.Unlock()
@@ -2252,6 +2294,53 @@ func sortInstalledPluginDetailsForCompare(details []PluginDetail) {
 	})
 }
 
+// resolvePluginSummaryInstallation refreshes the protocol-facing installed
+// metadata from the active package in the plugin store. Local detail loading
+// still uses the materialized runtime root; this keeps the wire contract in
+// step with Rust's PluginsManager::cached_plugin_path and
+// matching_remote_installation (#70386, #70388, #70617).
+func resolvePluginSummaryInstallation(codexHome string, summary *PluginSummary) {
+	if summary == nil {
+		return
+	}
+	summary.InstalledPath = nil
+	store, err := NewPluginStore(codexHome)
+	if err != nil {
+		return
+	}
+	if strings.TrimSpace(summary.RemotePluginID) != "" {
+		if !summary.Installed {
+			summary.LocalVersion = nil
+			return
+		}
+		installation, ok := store.MatchingRemoteInstallation(summary.ID, summary.RemotePluginID)
+		if !ok {
+			summary.LocalVersion = nil
+			return
+		}
+		summary.LocalVersion = stringPtrIfNotEmpty(installation.Version)
+		summary.InstalledPath = stringPtrIfNotEmpty(installation.Root)
+		return
+	}
+	pluginIDValue, parseErr := ParsePluginId(summary.ID)
+	if parseErr != nil || pluginIDValue == nil {
+		return
+	}
+	version, ok := store.ActivePluginVersion(pluginIDValue)
+	if !ok {
+		return
+	}
+	summary.LocalVersion = stringPtrIfNotEmpty(version)
+	summary.InstalledPath = store.CachedPluginPath(summary.ID, &version)
+}
+
+func resolvePluginDetailInstallation(codexHome string, detail *PluginDetail) {
+	if detail == nil {
+		return
+	}
+	resolvePluginSummaryInstallation(codexHome, &detail.Summary)
+}
+
 func (s *PluginService) List(params *PluginListParams) *PluginListResponse {
 	if params == nil {
 		params = &PluginListParams{}
@@ -2265,15 +2354,33 @@ func (s *PluginService) List(params *PluginListParams) *PluginListResponse {
 	target := s.targetCuratedMarketplace
 	policy := s.activationPolicy
 	marketplacePolicy := s.marketplacePolicy
+	codexHome := s.codexHome
+	states := s.configuredPluginStatesLocked()
 	s.mu.Unlock()
 	loadedDetails, loadErrors := loadMarketplacePlugins(marketplaces, s.manifests)
+	// Rust #70386: a marketplace entry that is not configured reports neither
+	// installed nor an installed path, even if a cached package exists on disk.
+	for i := range loadedDetails {
+		summary := &loadedDetails[i].Summary
+		if strings.TrimSpace(summary.RemotePluginID) != "" || strings.TrimSpace(summary.ID) == "" {
+			continue
+		}
+		if !states.configured[summary.ID] {
+			summary.Installed = false
+			summary.Enabled = false
+			summary.LocalVersion = cloneStringPtr(summary.Version)
+			summary.InstalledPath = nil
+		}
+	}
 	details := routePluginDetails(filterPluginDetailsByMarketplacePolicy(mergePluginDetails(storedDetails, loadedDetails, policy), marketplaces, marketplacePolicy), target)
 	plugins := make([]PluginSummary, 0, len(details))
 	for _, detail := range details {
-		if !params.IncludeInstalled && detail.Summary.Installed {
+		summary := cloneSummary(detail.Summary)
+		resolvePluginSummaryInstallation(codexHome, &summary)
+		if !params.IncludeInstalled && summary.Installed {
 			continue
 		}
-		plugins = append(plugins, cloneSummary(detail.Summary))
+		plugins = append(plugins, summary)
 	}
 	sort.SliceStable(plugins, func(i int, j int) bool {
 		return plugins[i].ID < plugins[j].ID
@@ -2293,6 +2400,7 @@ func (s *PluginService) Installed(params *PluginInstalledParams) *PluginInstalle
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	marketplaces := s.marketplaceListLocked()
+	codexHome := s.codexHome
 	details := make([]PluginDetail, 0, len(s.plugins))
 	for _, detail := range s.plugins {
 		details = append(details, cloneDetail(detail))
@@ -2301,7 +2409,9 @@ func (s *PluginService) Installed(params *PluginInstalledParams) *PluginInstalle
 	plugins := make([]PluginSummary, 0, len(details))
 	for _, detail := range details {
 		if detail.Summary.Installed && pluginEligibleForCuratedTarget(detail.Summary.ID, detail.Summary.MarketplaceName, s.targetCuratedMarketplace) {
-			plugins = append(plugins, cloneSummary(detail.Summary))
+			summary := cloneSummary(detail.Summary)
+			resolvePluginSummaryInstallation(codexHome, &summary)
+			plugins = append(plugins, summary)
 		}
 	}
 	for _, name := range params.InstallSuggestionPluginNames {
@@ -2778,23 +2888,174 @@ func (s *PluginService) Read(params *PluginReadParams) (*PluginReadResponse, err
 	target := s.targetCuratedMarketplace
 	policy := s.activationPolicy
 	marketplacePolicy := s.marketplacePolicy
+	codexHome := s.codexHome
+	states := s.configuredPluginStatesLocked()
 	s.mu.Unlock()
 	loadedDetails, _ := loadMarketplacePlugins(marketplaces, s.manifests)
 	details := filterPluginDetailsByMarketplacePolicy(mergePluginDetails(storedDetails, loadedDetails, policy), marketplaces, marketplacePolicy)
 	for _, detail := range routePluginDetails(details, target) {
-		if response := readPluginDetailResponse(detail, params); response != nil {
-			if err := requireLocalMarketplaceManifest(&response.Plugin); err != nil {
-				return nil, err
-			}
-			materialized, err := s.materializeMarketplacePluginDetail(&response.Plugin)
-			if err != nil {
-				return nil, err
-			}
-			response.Plugin = *materialized
-			return response, nil
+		response := readPluginDetailResponse(detail, params)
+		if response == nil {
+			continue
 		}
+		read, err := s.readMarketplacePluginDetailForConfig(&response.Plugin, states, codexHome)
+		if err != nil {
+			return nil, err
+		}
+		response.Plugin = *read
+		return response, nil
 	}
 	return nil, fmt.Errorf("plugin not found")
+}
+
+// readMarketplacePluginDetailForConfig implements the configured-plugin read
+// path from Rust #70386/#70388/#70617. Remote-source plugins are read from the
+// active store cache when installed and otherwise return the install prompt
+// without materializing a tree. Local marketplace plugins retain the existing
+// manifest validation and materialization behavior.
+func (s *PluginService) readMarketplacePluginDetailForConfig(detail *PluginDetail, states configuredPluginStates, codexHome string) (*PluginDetail, error) {
+	if detail == nil {
+		return nil, fmt.Errorf("%w: plugin detail is required", ErrInvalidPluginRequest)
+	}
+	if !pluginSourceIsInstallMaterialized(&detail.Summary.Source) {
+		cloned := cloneDetail(*detail)
+		if err := requireLocalMarketplaceManifest(&cloned); err != nil {
+			return nil, err
+		}
+		materialized, err := s.materializeMarketplacePluginDetail(&cloned)
+		if err != nil {
+			return nil, err
+		}
+		resolvePluginDetailInstallation(codexHome, materialized)
+		return materialized, nil
+	}
+
+	configured := states.configured[detail.Summary.ID]
+	enabled := configured && states.enabled[detail.Summary.ID]
+	var (
+		store   *PluginStore
+		version string
+		ok      bool
+	)
+	// Rust #70386/#70388: only a configured plugin resolves its installed
+	// version, and the store lookup is re-run so an upgrade that landed between
+	// listing and reading resolves the same active version and cached package.
+	if configured && strings.TrimSpace(codexHome) != "" {
+		if parsed, err := NewPluginStore(codexHome); err == nil && parsed != nil {
+			store = parsed
+			if pid, parseErr := ParsePluginId(detail.Summary.ID); parseErr == nil && pid != nil {
+				version, ok = store.ActivePluginVersion(pid)
+			}
+		}
+	}
+	if !configured || !ok || version == "" {
+		cloned := cloneDetail(*detail)
+		cloned.Summary.Installed = false
+		cloned.Summary.Enabled = enabled
+		cloned.Summary.LocalVersion = nil
+		cloned.Summary.InstalledPath = nil
+		cloned.Description = stringPtrIfNotEmpty(remotePluginInstallRequiredDescription(&cloned.Summary.Source))
+		cloned.Skills = nil
+		cloned.OnboardingSkill = nil
+		cloned.onboardingSkillPath = ""
+		cloned.Hooks = nil
+		cloned.Apps = nil
+		cloned.AppTemplates = nil
+		cloned.MCPServers = nil
+		cloned.ManifestPath = ""
+		cloned.Summary.HasSkills = false
+		cloned.Summary.MCPServers = nil
+		cloned.Summary.AppConnectors = nil
+		return &cloned, nil
+	}
+
+	pid, err := ParsePluginId(detail.Summary.ID)
+	if err != nil || pid == nil {
+		return nil, fmt.Errorf("%w: invalid plugin id %q", ErrInvalidPluginRequest, detail.Summary.ID)
+	}
+	root := store.PluginRoot(pid, version)
+	manifest := readPluginManifestForRoot(root, s.manifests)
+	if manifest == nil {
+		return nil, fmt.Errorf("missing or invalid plugin.json")
+	}
+	marketplaceCategory := ""
+	if detail.Summary.Interface != nil {
+		marketplaceCategory = strings.TrimSpace(detail.Summary.Interface.Category)
+	}
+	pluginSource := detail.Summary.Source
+	// Keep marketplace-declared source.path on the wire; it is a repository
+	// subdirectory, not the host cache directory used to read the manifest.
+	if strings.TrimSpace(pluginSource.Path) == "" && strings.TrimSpace(detail.materializedRoot) != "" {
+		pluginSource.Path = detail.materializedRoot
+	}
+	plugin := marketplaceManifestPlugin{
+		Name:         detail.Summary.Name,
+		Source:       marketplacePluginSourceFromSummary(&pluginSource, pluginSource.Path),
+		Interface:    clonePluginInterfacePtr(detail.Summary.Interface),
+		Keywords:     append([]string(nil), detail.Summary.Keywords...),
+		Apps:         cloneAppSummaries(detail.Apps),
+		AppTemplates: cloneAppTemplateSummaries(detail.AppTemplates),
+	}
+	marketplacePath := ""
+	if detail.MarketplacePath != nil {
+		marketplacePath = *detail.MarketplacePath
+	}
+	read := marketplacePluginDetailFromManifest(
+		detail.Summary.Name,
+		detail.Summary.MarketplaceName,
+		detail.MarketplaceRoot,
+		marketplacePath,
+		root,
+		plugin,
+		manifest,
+	)
+	read.Summary.ID = detail.Summary.ID
+	read.Summary.Installed = true
+	read.Summary.Enabled = enabled
+	read.Summary.LocalVersion = stringPtrIfNotEmpty(version)
+	read.Summary.InstalledPath = store.CachedPluginPath(detail.Summary.ID, &version)
+	read.Summary.Interface = pluginInterfaceWithMarketplaceCategory(read.Summary.Interface, marketplaceCategory)
+	read.Summary.Source = clonePluginSource(detail.Summary.Source)
+	read.MarketplacePath = detail.MarketplacePath
+	read.MarketplaceRoot = detail.MarketplaceRoot
+	read.materializedRoot = root
+	read.OnboardingSkill = onboardingSkillForDetail(read)
+	read.manifestFallback = append([]byte(nil), detail.manifestFallback...)
+	return &read, nil
+}
+
+func remotePluginInstallRequiredDescription(source *PluginSource) string {
+	if source == nil {
+		return "This is a cross-repo plugin. Install it to view more detailed information. The source of the plugin is ."
+	}
+	kind := strings.ToLower(strings.TrimSpace(source.Type))
+	if kind == "npm" {
+		parts := []string{}
+		if packageName := strings.TrimSpace(source.Package); packageName != "" {
+			parts = append(parts, packageName)
+		}
+		if source.Version != nil && strings.TrimSpace(*source.Version) != "" {
+			parts = append(parts, fmt.Sprintf("version `%s`", strings.TrimSpace(*source.Version)))
+		}
+		if source.Registry != nil && strings.TrimSpace(*source.Registry) != "" {
+			parts = append(parts, fmt.Sprintf("registry `%s`", strings.TrimSpace(*source.Registry)))
+		}
+		return "This is an npm plugin. Install it to view more detailed information. The source of the plugin is " + strings.Join(parts, ", ") + "."
+	}
+	parts := []string{}
+	if url := strings.TrimSpace(source.URL); url != "" {
+		parts = append(parts, url)
+	}
+	if path := strings.TrimSpace(source.Path); path != "" {
+		parts = append(parts, fmt.Sprintf("path `%s`", path))
+	}
+	if source.RefName != nil && strings.TrimSpace(*source.RefName) != "" {
+		parts = append(parts, fmt.Sprintf("ref `%s`", strings.TrimSpace(*source.RefName)))
+	}
+	if source.SHA != nil && strings.TrimSpace(*source.SHA) != "" {
+		parts = append(parts, fmt.Sprintf("sha `%s`", strings.TrimSpace(*source.SHA)))
+	}
+	return "This is a cross-repo plugin. Install it to view more detailed information. The source of the plugin is " + strings.Join(parts, ", ") + "."
 }
 
 func (s *PluginService) ReadSkill(params *PluginSkillReadParams) (*PluginSkillReadResponse, error) {
@@ -3186,6 +3447,134 @@ func (s *PluginService) InstallWithOutcome(params *PluginInstallParams) (*Plugin
 	return outcome, nil
 }
 
+// installDetailIntoStore materializes a marketplace/local plugin into the
+// persistent plugin store, mirroring Rust's install_resolved_plugin (#70386).
+// Remote-source installs are first materialized into the runtime marketplace
+// root so the store receives a complete, versioned tree.
+func (s *PluginService) installDetailIntoStore(detail *PluginDetail) error {
+	if s == nil || detail == nil {
+		return nil
+	}
+	codexHome := s.CodexHome()
+	if strings.TrimSpace(codexHome) == "" {
+		return nil
+	}
+	store, err := NewPluginStore(codexHome)
+	if err != nil {
+		return err
+	}
+	pluginIDValue, err := ParsePluginId(detail.Summary.ID)
+	if err != nil || pluginIDValue == nil {
+		return fmt.Errorf("%w: invalid plugin id %q", ErrInvalidPluginRequest, detail.Summary.ID)
+	}
+	sourceRoot := strings.TrimSpace(detail.materializedRoot)
+	if sourceRoot == "" {
+		sourceRoot = pluginRootFromManifestPath(detail.ManifestPath)
+	}
+	if sourceRoot == "" {
+		sourceRoot = strings.TrimSpace(detail.Summary.Source.Path)
+	}
+	if sourceRoot == "" {
+		// In-memory catalog entries (tests and synthetic remote placeholders) can
+		// carry no filesystem source. Keep them usable without changing the
+		// persisted store path for real marketplace installs.
+		return nil
+	}
+	// Rust #70386: marketplace entry metadata is used as the fallback manifest
+	// whenever it carries metadata, for local and remote sources alike.
+	fallback := detail.manifestFallback
+	version := ""
+	if isOpenAICuratedMarketplaceName(detail.Summary.MarketplaceName) {
+		sha, shaErr := readCuratedPluginsSha(codexHome)
+		if shaErr != nil {
+			return shaErr
+		}
+		version = curatedPluginCacheVersion(sha)
+	}
+	var result *PluginInstallResult
+	if version != "" {
+		result, err = store.InstallWithVersionAndFallbackManifest(sourceRoot, pluginIDValue, version, fallback)
+	} else {
+		result, err = store.InstallWithFallbackManifest(sourceRoot, pluginIDValue, fallback)
+	}
+	if err != nil {
+		return err
+	}
+	if result != nil {
+		detail.Summary.LocalVersion = stringPtrIfNotEmpty(result.PluginVersion)
+		detail.Summary.InstalledPath = store.CachedPluginPath(detail.Summary.ID, stringPtrIfNotEmpty(result.PluginVersion))
+	}
+	return nil
+}
+
+// readCuratedPluginsSha mirrors Rust startup_sync::read_curated_plugins_sha: the
+// curated marketplace cache version comes from <codexHome>/.tmp/plugins.sha.
+func readCuratedPluginsSha(codexHome string) (string, error) {
+	codexHome = strings.TrimSpace(codexHome)
+	if codexHome == "" {
+		return "", fmt.Errorf("local curated marketplace sha is not available")
+	}
+	data, err := os.ReadFile(filepath.Join(codexHome, ".tmp", "plugins.sha"))
+	if err != nil {
+		return "", fmt.Errorf("local curated marketplace sha is not available")
+	}
+	sha := strings.TrimSpace(string(data))
+	if sha == "" {
+		return "", fmt.Errorf("local curated marketplace sha is not available")
+	}
+	return sha, nil
+}
+
+// curatedPluginCacheVersion mirrors Rust loader::curated_plugin_cache_version:
+// a full 40-character hexadecimal Git SHA is shortened to its 8-character
+// prefix, and any other version is kept verbatim.
+func curatedPluginCacheVersion(version string) string {
+	version = strings.TrimSpace(version)
+	if len(version) != 40 {
+		return version
+	}
+	for _, ch := range version {
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') && (ch < 'A' || ch > 'F') {
+			return version
+		}
+	}
+	return version[:8]
+}
+
+func removeStoreMarketplacePlugins(store *PluginStore, marketplaceName string) error {
+	if store == nil || strings.TrimSpace(marketplaceName) == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(store.Root())
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || entry.Name() != marketplaceName {
+			continue
+		}
+		marketRoot := filepath.Join(store.Root(), entry.Name())
+		plugins, readErr := os.ReadDir(marketRoot)
+		if readErr != nil {
+			return readErr
+		}
+		for _, plugin := range plugins {
+			if plugin.IsDir() {
+				if err := os.RemoveAll(filepath.Join(marketRoot, plugin.Name())); err != nil {
+					return err
+				}
+			}
+		}
+		if err := os.Remove(marketRoot); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *PluginService) Install(params *PluginInstallParams) (*PluginInstallResponse, error) {
 	if params == nil {
 		params = &PluginInstallParams{}
@@ -3234,10 +3623,11 @@ func (s *PluginService) Install(params *PluginInstallParams) (*PluginInstallResp
 				return nil, fmt.Errorf("%w: plugin %q is not available for install", ErrInvalidPluginRequest, detail.Summary.ID)
 			}
 		}
+		detail.Summary.ID = firstNonEmpty(detail.Summary.ID, id)
 		detail.Summary.Installed = true
 		detail.Summary.Enabled = true
-		if detail.Summary.ID == "" {
-			detail.Summary.ID = id
+		if err := s.installDetailIntoStore(&detail); err != nil {
+			return nil, err
 		}
 		if err := recordInstalledPluginConfig(configPath, &detail); err != nil {
 			return nil, err
@@ -3248,6 +3638,7 @@ func (s *PluginService) Install(params *PluginInstallParams) (*PluginInstallResp
 		}
 		s.plugins[detail.Summary.ID] = detail
 		s.mu.Unlock()
+		s.syncConfiguredPluginStatesFromConfig()
 		return &PluginInstallResponse{PluginID: detail.Summary.ID, AuthPolicy: detail.Summary.AuthPolicy, AppsNeedingAuth: appsNeedingAuthForInstall(&detail)}, nil
 	}
 	marketplaces := s.marketplaceListLocked()
@@ -3271,6 +3662,9 @@ func (s *PluginService) Install(params *PluginInstallParams) (*PluginInstallResp
 		if detail.Summary.ID == "" {
 			detail.Summary.ID = pluginID(detail.Summary.Name, detail.Summary.MarketplaceName)
 		}
+		if err := s.installDetailIntoStore(&detail); err != nil {
+			return nil, err
+		}
 		s.mu.Lock()
 		configPath := s.marketplaceConfigPath
 		s.mu.Unlock()
@@ -3280,6 +3674,7 @@ func (s *PluginService) Install(params *PluginInstallParams) (*PluginInstallResp
 		s.mu.Lock()
 		s.plugins[detail.Summary.ID] = cloneDetail(detail)
 		s.mu.Unlock()
+		s.syncConfiguredPluginStatesFromConfig()
 		return &PluginInstallResponse{PluginID: detail.Summary.ID, AuthPolicy: detail.Summary.AuthPolicy, AppsNeedingAuth: appsNeedingAuthForInstall(&detail)}, nil
 	}
 	return nil, fmt.Errorf("%w: plugin %q not found", ErrInvalidPluginRequest, id)
@@ -3389,6 +3784,44 @@ func (s *PluginService) materializeMarketplacePluginDetailWithOptions(detail *Pl
 		cloned := cloneDetail(*detail)
 		return &cloned, nil
 	}
+	// Installed Git/NPM sources live in the plugin store; the runtime cache
+	// under .tmp/marketplaces is only a staging/materialization convenience.
+	if !force && strings.TrimSpace(s.CodexHome()) != "" {
+		if store, err := NewPluginStore(s.CodexHome()); err == nil && store != nil {
+			if pid, parseErr := ParsePluginId(detail.Summary.ID); parseErr == nil && pid != nil {
+				if version, ok := store.ActivePluginVersion(pid); ok && version != "" {
+					root := store.PluginRoot(pid, version)
+					if manifest := s.readPluginManifestForRootCached(root); manifest != nil {
+						marketplaceCategory := ""
+						if detail.Summary.Interface != nil {
+							marketplaceCategory = strings.TrimSpace(detail.Summary.Interface.Category)
+						}
+						materialized := marketplacePluginDetailFromManifest(
+							detail.Summary.Name,
+							detail.Summary.MarketplaceName,
+							detail.MarketplaceRoot,
+							firstNonEmptyStringPointer(detail.MarketplacePath),
+							root,
+							marketplaceManifestPlugin{Name: detail.Summary.Name},
+							manifest,
+						)
+						materialized.Summary.ID = detail.Summary.ID
+						materialized.Summary.Source = clonePluginSource(detail.Summary.Source)
+						materialized.Summary.Installed = detail.Summary.Installed
+						materialized.Summary.Enabled = detail.Summary.Enabled
+						materialized.Summary.LocalVersion = stringPtrIfNotEmpty(version)
+						materialized.Summary.InstalledPath = store.CachedPluginPath(detail.Summary.ID, &version)
+						materialized.Summary.Interface = pluginInterfaceWithMarketplaceCategory(materialized.Summary.Interface, marketplaceCategory)
+						materialized.MarketplaceRoot = detail.MarketplaceRoot
+						materialized.MarketplacePath = detail.MarketplacePath
+						materialized.materializedRoot = root
+						materialized.manifestFallback = append([]byte(nil), detail.manifestFallback...)
+						return &materialized, nil
+					}
+				}
+			}
+		}
+	}
 	source, pluginSubdir, err := parsedMarketplacePluginSource(&detail.Summary.Source)
 	if err != nil {
 		return nil, err
@@ -3425,11 +3858,9 @@ func (s *PluginService) materializeMarketplacePluginDetailWithOptions(detail *Pl
 			plugin,
 			manifest,
 		)
-		materialized.Summary.Source.Path = pluginRoot
-		materialized.Summary.Source.Type = detail.Summary.Source.Type
-		materialized.Summary.Source.URL = detail.Summary.Source.URL
-		materialized.Summary.Source.RefName = cloneStringPtr(detail.Summary.Source.RefName)
-		materialized.Summary.Source.SHA = cloneStringPtr(detail.Summary.Source.SHA)
+		materialized.materializedRoot = pluginRoot
+		materialized.Summary.Source = clonePluginSource(detail.Summary.Source)
+		materialized.manifestFallback = append([]byte(nil), detail.manifestFallback...)
 		return materialized
 	}
 	if !force {
@@ -3576,16 +4007,26 @@ func (s *PluginService) Uninstall(params *PluginUninstallParams) (*PluginUninsta
 	if err := removeInstalledPluginConfig(configPath, pluginID); err != nil {
 		return nil, err
 	}
+	if parsed, parseErr := ParsePluginId(pluginID); parseErr == nil && parsed != nil {
+		if store, storeErr := NewPluginStore(s.CodexHome()); storeErr == nil && store != nil {
+			if err := store.Uninstall(parsed); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if materializedRoot != "" {
 		if err := os.RemoveAll(materializedRoot); err != nil {
 			return nil, err
 		}
 	}
+	s.syncConfiguredPluginStatesFromConfig()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if detail, ok := s.plugins[pluginID]; ok {
 		detail.Summary.Installed = false
 		detail.Summary.Enabled = false
+		detail.Summary.LocalVersion = nil
+		detail.Summary.InstalledPath = nil
 		s.plugins[pluginID] = detail
 	}
 	return &PluginUninstallResponse{}, nil
@@ -4098,6 +4539,8 @@ func pluginRootFromManifestPath(path string) string {
 
 func cloneDetail(detail PluginDetail) PluginDetail {
 	detail.Summary = cloneSummary(detail.Summary)
+	detail.manifestFallback = append([]byte(nil), detail.manifestFallback...)
+	detail.materializedRoot = strings.TrimSpace(detail.materializedRoot)
 	detail.Skills = pluginSkillsForJSON(detail.Skills)
 	detail.OnboardingSkill = clonePluginSkillPtr(detail.OnboardingSkill)
 	detail.Hooks = append([]PluginHookSummary(nil), detail.Hooks...)
@@ -4143,6 +4586,10 @@ func cloneSummary(summary PluginSummary) PluginSummary {
 	if summary.LocalVersion != nil {
 		value := *summary.LocalVersion
 		summary.LocalVersion = &value
+	}
+	if summary.InstalledPath != nil {
+		value := *summary.InstalledPath
+		summary.InstalledPath = &value
 	}
 	if summary.Version != nil {
 		value := *summary.Version
