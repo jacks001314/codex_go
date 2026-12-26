@@ -514,6 +514,11 @@ type ProviderCapabilitiesOverride struct {
 	// #68087 ModelProviderCapabilities::tool_search_fallback). Like Rust's
 	// `#[serde(skip)]`, configuration cannot set it: only host code may.
 	ToolSearchFallback bool `json:"-"`
+	// TrustedGuardianCatalog reports that the host vouches for this provider's
+	// route to the first-party Guardian catalog (Rust #70352
+	// ModelProviderCapabilities::trusted_guardian_catalog). Like Rust's
+	// `#[serde(skip)]`, configuration cannot set it: only host code may.
+	TrustedGuardianCatalog bool `json:"-"`
 }
 
 // SupportsCyberAccessPrograms mirrors Rust
@@ -544,6 +549,13 @@ func (p ProviderInfo) UsesFirstPartyAuthPath() bool {
 		strings.TrimSpace(p.EnvKey) == "" &&
 		strings.TrimSpace(p.ExperimentalBearerToken) == "" &&
 		p.Auth == nil && p.AWS == nil
+}
+
+// HostTrustsGuardianCatalog mirrors Rust #70352 `host_trusts_guardian_catalog`:
+// a host can vouch for a custom provider's route to the first-party Guardian
+// catalog by setting `capabilities.trusted_guardian_catalog`.
+func (p ProviderInfo) HostTrustsGuardianCatalog() bool {
+	return p.Capabilities != nil && p.Capabilities.TrustedGuardianCatalog
 }
 
 // SupportsToolSearchFallback mirrors Rust #68087

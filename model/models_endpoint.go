@@ -44,6 +44,62 @@ type ModelsEndpointResponse struct {
 	NotModified bool
 }
 
+// refreshedModelCatalog mirrors Rust's RefreshedModelCatalog (#70352): the
+// provider response that is still current for the endpoint credentials.
+type refreshedModelCatalog struct {
+	identity string
+	models   []ModelInfo
+}
+
+// RefreshedModelCatalogReader is implemented by model managers that track the
+// last successful provider catalog response (Rust #70352
+// ModelsManager::refreshed_model_catalog). Static catalogs and cache-only
+// snapshots never qualify.
+type RefreshedModelCatalogReader interface {
+	RefreshedModelCatalog() ([]ModelInfo, bool)
+}
+
+// RefreshedModelCatalog mirrors Rust #70352 ModelsManager::refreshed_model_catalog:
+// the last successful provider response while its credentials are still
+// current. It reports false when the manager has no live catalog, so a cached
+// or statically seeded catalog cannot authorize a managed Guardian template.
+func RefreshedModelCatalog(manager ModelsManager) ([]ModelInfo, bool) {
+	if manager == nil {
+		return nil, false
+	}
+	reader, ok := manager.(RefreshedModelCatalogReader)
+	if !ok {
+		return nil, false
+	}
+	return reader.RefreshedModelCatalog()
+}
+
+// RefreshedModelCatalog reports the last successful provider catalog response
+// while its credentials are still current (Rust #70352). A cache-only load
+// leaves it absent.
+func (m *RemoteModelsManager) RefreshedModelCatalog() ([]ModelInfo, bool) {
+	if m == nil {
+		return nil, false
+	}
+	// Rust current_provider_catalog() returns None when API-key discovery is
+	// disabled (including a runtime opt-out), even if a catalog was fetched
+	// before the flag changed.
+	if m.apiKeyModelDiscoveryDisabledState() {
+		return nil, false
+	}
+	m.mu.RLock()
+	catalog := m.refreshedCatalog
+	identity := strings.TrimSpace(m.identity)
+	m.mu.RUnlock()
+	if catalog == nil {
+		return nil, false
+	}
+	if strings.TrimSpace(catalog.identity) == "" || catalog.identity != identity {
+		return nil, false
+	}
+	return cloneModelInfos(catalog.models), true
+}
+
 // modelsEndpointHTTPError keeps a failed catalog response's HTTP status
 // available to refresh policy without changing the diagnostic text.
 type modelsEndpointHTTPError struct {
@@ -317,7 +373,12 @@ type RemoteModelsManager struct {
 	// toolSearchFallback marks a Codex inference route where a synthetic
 	// catalog entry keeps tool search (Rust #68087).
 	toolSearchFallback bool
-	now                func() time.Time
+	// refreshedCatalog is the last successful provider response for the
+	// current credentials (Rust #70352 ModelsManager::refreshed_model_catalog).
+	// Cache-only loads and initialization never set it, so a prewarmed disk
+	// cache cannot authorize a managed Guardian template.
+	refreshedCatalog *refreshedModelCatalog
+	now              func() time.Time
 	// providerModelIDs holds the slugs the provider response, or the catalog
 	// loaded from its cache, advertised before merging, so catalog origins
 	// survive merges, cache reloads, and empty responses (Rust #57770
@@ -961,6 +1022,7 @@ func (m *RemoteModelsManager) fetchAndUpdateModels() {
 			m.providerModelIDs = nil
 			m.etag = ""
 			m.fetched = false
+			m.refreshedCatalog = nil
 			cachePath := m.cachePath
 			clientVersion := m.cacheClientVersion
 			identity := m.identity
@@ -981,6 +1043,10 @@ func (m *RemoteModelsManager) fetchAndUpdateModels() {
 	m.fetched = true
 	m.fetchedIdentity = m.identity
 	m.providerModelIDs = modelSlugSet(response.Models)
+	m.refreshedCatalog = &refreshedModelCatalog{
+		identity: m.identity,
+		models:   cloneModelInfos(response.Models),
+	}
 	if len(response.Models) > 0 || m.explicitProviderCatalog {
 		if m.explicitProviderCatalog || (m.remoteCatalogAuthoritative() && hasRemoteSourceOfTruthModel(response.Models)) {
 			m.remoteModels = cloneModelInfos(response.Models)

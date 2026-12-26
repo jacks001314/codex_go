@@ -105,6 +105,11 @@ func (m *LazyModelsManager) ModelCatalogWithOrigins(strategy RefreshStrategy) []
 	return m.resolve().ModelCatalogWithOrigins(strategy)
 }
 
+// RefreshedModelCatalog delegates to the resolved manager (Rust #70352).
+func (m *LazyModelsManager) RefreshedModelCatalog() ([]ModelInfo, bool) {
+	return RefreshedModelCatalog(m.resolve())
+}
+
 func (m *LazyModelsManager) GetRemoteModels() []ModelInfo {
 	return m.resolve().GetRemoteModels()
 }

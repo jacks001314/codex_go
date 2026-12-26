@@ -16,6 +16,7 @@ type guardianCatalogManager struct {
 	mu        sync.Mutex
 	models    []model.ModelInfo
 	refreshes int
+	refreshed []model.ModelInfo
 	started   chan struct{}
 	release   chan struct{}
 	startOnce sync.Once
@@ -40,13 +41,15 @@ func (m *guardianCatalogManager) ListModels(strategy model.RefreshStrategy) []mo
 			<-m.release
 		}
 		m.mu.Lock()
-		m.models = append(m.models, model.ModelInfo{
+		recovered := model.ModelInfo{
 			Slug:                     model.DefaultApprovalReviewPreferredModel,
 			Visibility:               "list",
 			SupportedInAPI:           true,
 			DefaultReasoningLevel:    "medium",
 			SupportedReasoningLevels: []string{"low", "medium"},
-		})
+		}
+		m.models = append(m.models, recovered)
+		m.refreshed = []model.ModelInfo{recovered}
 		m.mu.Unlock()
 	}
 	return m.presets()
@@ -63,6 +66,15 @@ func (m *guardianCatalogManager) refreshCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.refreshes
+}
+
+func (m *guardianCatalogManager) RefreshedModelCatalog() ([]model.ModelInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refreshed == nil {
+		return nil, false
+	}
+	return append([]model.ModelInfo(nil), m.refreshed...), true
 }
 
 func (m *guardianCatalogManager) RawModelCatalog(model.RefreshStrategy) model.ModelsResponse {
@@ -303,6 +315,7 @@ func (m *failingGuardianCatalogManager) ListModels(strategy model.RefreshStrateg
 	if strategy == model.RefreshOnline {
 		m.mu.Lock()
 		m.refreshes++
+		m.refreshed = nil
 		m.mu.Unlock()
 		return m.presets()
 	}

@@ -13,27 +13,64 @@ import (
 // managedReviewerCatalog is a provider catalog whose online refresh returns the
 // authenticated response Rust #67735 reads for a managed reviewer.
 type managedReviewerCatalog struct {
-	mu        sync.Mutex
-	entries   []model.CatalogModel
-	refreshes int
+	mu          sync.Mutex
+	entries     []model.CatalogModel
+	refreshes   int
+	failRefresh bool
+	// refreshed holds the last successful online response. Cache-only reads do
+	// not populate it, matching Rust #70352's RefreshedModelCatalog.
+	refreshed []model.ModelInfo
 }
 
 func (m *managedReviewerCatalog) NeedsInitialization() bool     { return false }
 func (m *managedReviewerCatalog) ModelListUpdates() <-chan bool { return nil }
 
 func (m *managedReviewerCatalog) ListModels(strategy model.RefreshStrategy) []model.ModelPreset {
-	if strategy == model.RefreshOnline {
-		m.mu.Lock()
-		m.refreshes++
-		m.mu.Unlock()
-	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	infos := make([]model.ModelInfo, 0, len(m.entries))
-	for _, entry := range m.entries {
-		infos = append(infos, entry.Model)
+	if strategy == model.RefreshOnline {
+		m.refreshes++
+		for _, entry := range m.entries {
+			if entry.Origin == model.ModelOriginProvider {
+				infos = append(infos, entry.Model)
+			}
+		}
+		if m.failRefresh {
+			m.refreshed = nil
+		} else {
+			m.refreshed = append([]model.ModelInfo(nil), infos...)
+		}
+	} else {
+		for _, entry := range m.entries {
+			infos = append(infos, entry.Model)
+		}
 	}
 	return model.BuildAvailableModels(infos)
+}
+
+// RefreshedModelCatalog implements model.RefreshedModelCatalogReader. Only an
+// online provider response populates the live snapshot.
+func (m *managedReviewerCatalog) RefreshedModelCatalog() ([]model.ModelInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.refreshed == nil {
+		return nil, false
+	}
+	return append([]model.ModelInfo(nil), m.refreshed...), true
+}
+
+// setRefreshed preloads an online provider response for gate tests that call
+// guardianManagedReviewer directly without the shared refresh path.
+func (m *managedReviewerCatalog) setRefreshed(entries []model.CatalogModel) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.refreshed = nil
+	for _, entry := range entries {
+		if entry.Origin == model.ModelOriginProvider {
+			m.refreshed = append(m.refreshed, entry.Model)
+		}
+	}
 }
 
 func (m *managedReviewerCatalog) RawModelCatalog(model.RefreshStrategy) model.ModelsResponse {
@@ -145,8 +182,10 @@ func managedReviewerRouter(t *testing.T, cfg *config.Config, catalog model.Model
 func managedReviewerEntries(parentOverride, reviewerTemplate string) []model.CatalogModel {
 	template := reviewerTemplate
 	reviewer := model.ModelInfo{
-		Slug:     model.DefaultApprovalReviewPreferredModel,
-		Priority: 2,
+		Slug:           model.DefaultApprovalReviewPreferredModel,
+		Priority:       2,
+		Visibility:     model.VisibilityList,
+		SupportedInAPI: true,
 		ModelMessages: &model.ModelMessages{
 			AutoReview: &model.AutoReviewMessages{
 				Policy:         stringPtrIfNotEmpty("Catalog policy."),
@@ -168,6 +207,7 @@ func TestGuardianManagedReviewerUsesLiveCatalogLikeRust(t *testing.T) {
 	cfg := managedReviewerConfig(t, "Managed policy.")
 	catalog := &managedReviewerCatalog{entries: managedReviewerEntries("", "Live template\n{{ tenant_policy_config }}")}
 	router := managedReviewerRouter(t, cfg, catalog)
+	catalog.setRefreshed(catalog.entries)
 	parent := &model.ModelInfo{Slug: managedReviewerParent}
 	selected := &model.ModelInfo{Slug: model.DefaultApprovalReviewPreferredModel}
 
@@ -178,8 +218,14 @@ func TestGuardianManagedReviewerUsesLiveCatalogLikeRust(t *testing.T) {
 	if got := stringPtrValue(reviewer.ModelMessages.AutoReview.PolicyTemplate); got != "Live template\n{{ tenant_policy_config }}" {
 		t.Fatalf("reviewer template = %q", got)
 	}
-	if catalog.refreshCount() == 0 {
-		t.Fatal("managed reviewer resolution did not refresh the provider catalog")
+	if catalog.refreshCount() != 0 {
+		t.Fatal("managed reviewer resolution must read the live catalog without fetching")
+	}
+	// A cache-only load cannot authorize a managed template; the session's
+	// shared refresh must have populated the live catalog first (#70352).
+	routerWithoutLive := managedReviewerRouter(t, cfg, &managedReviewerCatalog{entries: catalog.entries})
+	if got := routerWithoutLive.guardianManagedReviewer(cfg, parent, model.ModelOriginProvider, selected, model.ModelOriginProvider, false); got != nil {
+		t.Fatalf("managed reviewer without live catalog = %#v, want nil", got)
 	}
 
 	// The verified template keeps its tenant-policy slot for managed rules,
@@ -223,6 +269,7 @@ func TestGuardianManagedReviewerGateLikeRust(t *testing.T) {
 				cfg = cleared
 			}
 			catalog := &managedReviewerCatalog{entries: managedReviewerEntries(testCase.liveOverride, liveTemplate)}
+			catalog.setRefreshed(catalog.entries)
 			router := managedReviewerRouter(t, managedReviewerConfig(t, "Managed policy."), catalog)
 			parent := &model.ModelInfo{Slug: managedReviewerParent, AutoReviewModelOverride: testCase.parentOverride}
 			selected := &model.ModelInfo{Slug: model.DefaultApprovalReviewPreferredModel}

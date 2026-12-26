@@ -43,6 +43,17 @@ func GuardianTemplateHasTenantPolicy(template string) bool {
 	return strings.Contains(template, guardianPolicyPlaceholder)
 }
 
+// GuardianTemplateHasPolicySlots reports whether a managed reviewer template
+// can carry every configured managed policy: the tenant slot is always
+// required, and the extra-policy slot is required when extra policy is set
+// (Rust #70352).
+func GuardianTemplateHasPolicySlots(template string, hasExtraPolicy bool) bool {
+	if !strings.Contains(template, guardianPolicyPlaceholder) {
+		return false
+	}
+	return !hasExtraPolicy || strings.Contains(template, guardianExtraPolicyPlaceholder)
+}
+
 // GuardianNodeReplPolicy returns the bundled node-REPL review rules
 // (Rust prompts::ResolvedAutoReviewMessages::node_repl_policy).
 func GuardianNodeReplPolicy() string {

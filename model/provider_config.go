@@ -107,6 +107,12 @@ func providerCapabilitiesOverrideFromConfig(values map[string]any) (*ProviderCap
 	}
 	out := &ProviderCapabilitiesOverride{}
 	for key := range values {
+		// Rust's ModelProviderCapabilities marks tool_search_fallback and
+		// trusted_guardian_catalog #[serde(skip)]: they are host-only fields, so
+		// configuration may contain them without enabling them.
+		if key == "tool_search_fallback" || key == "trusted_guardian_catalog" {
+			continue
+		}
 		if key != "external_web_access" && key != "remote_compaction" && key != "cyber_access_programs" && key != "custom_tool_grammar" {
 			return nil, fmt.Errorf("model_providers capabilities has unknown field `%s`", key)
 		}

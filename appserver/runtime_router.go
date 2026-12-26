@@ -100,8 +100,13 @@ type RuntimeServices struct {
 	// Guardian (Rust #62588 Config::guardian_model_provider). Nil keeps the
 	// actor's provider for reviews and scoring.
 	GuardianModelProvider *GuardianInferenceProvider
-	Account               *auth.AccountManager
-	AccountOAuthOptions   *auth.OAuthOptions
+	// TrustedGuardianCatalogProviders names actor providers whose route to the
+	// first-party Guardian catalog the host vouches for (Rust #70352
+	// ModelProviderCapabilities::trusted_guardian_catalog). This is host-only:
+	// provider configuration can neither set nor clear it.
+	TrustedGuardianCatalogProviders map[string]bool
+	Account                         *auth.AccountManager
+	AccountOAuthOptions             *auth.OAuthOptions
 	// UsageAccounting is the embedding host's accounting for completed model
 	// responses (Rust AgentRuntimeServices::Host usage_accounting, #61958).
 	// Nil keeps the native rollout budget.
@@ -362,6 +367,9 @@ type RuntimeRouterOptions struct {
 	// MCPLaunchCwds carries process-local launch directories for shared stdio
 	// MCP servers supplied on the app-server command line (Rust #61444).
 	MCPLaunchCwds *config.MCPLaunchCwds
+	// TrustedGuardianCatalogProviders is the host's opt-in list for actor
+	// providers that route to the first-party Guardian catalog (Rust #70352).
+	TrustedGuardianCatalogProviders map[string]bool
 }
 
 type RuntimeRouter struct {
@@ -2473,6 +2481,7 @@ func NewDefaultRuntimeRouterWithOptions(store *session.Store, codexHome string, 
 	if options != nil {
 		services.DisableCodeModeFallback = options.DisableCodeModeInProcessFallback
 		services.CloudSkills = options.CloudSkillProvider
+		services.TrustedGuardianCatalogProviders = cloneBoolMap(options.TrustedGuardianCatalogProviders)
 	}
 	switch {
 	case options != nil && strings.TrimSpace(options.CodeModeHostURL) != "":

@@ -819,6 +819,19 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 	// reviewer survives a failed disk-cache write.
 	_, guardianProviderSelected := r.guardianInferenceProvider()
 	refreshCompleted := r.guardianCatalogRefreshCompleted(threadID)
+	actorProviderID := firstNonEmpty(strings.TrimSpace(active.RunConfig.ProviderID), strings.TrimSpace(stringConfigValue(cfg, "model_provider")), model.OpenAIProviderID)
+	actorProvider := r.actorProviderForConfigWithHostTrust(cfg, actorProviderID)
+	hostTrustsGuardianCatalog := r.actorProviderHostTrustsGuardianCatalog(cfg, actorProviderID)
+	_, managedPolicyPresent := managedGuardianPolicyRequirement(cfg)
+	actorModels := r.guardianSessionModelsManager(cfg)
+	hasLiveCatalog := false
+	if actorModels != nil {
+		_, hasLiveCatalog = model.RefreshedModelCatalog(actorModels)
+	}
+	// Rust #70352: a host can prewarm a different manager sharing only the disk
+	// cache. A cached reviewer alone cannot authorize a managed template for
+	// this session: one live refresh is required on a host-trusted managed route.
+	needsLiveCatalog := hostTrustsGuardianCatalog && managedPolicyPresent && !hasLiveCatalog
 	// Rust #62588: scoring and blocking review share the host-selected Guardian
 	// provider's catalog. Rust #62627 retries its initialization in the
 	// background so the observed tool call is never delayed by /models.
@@ -846,19 +859,21 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 		reviewCatalog(),
 	)
 	if !refreshCompleted && ctx != nil {
-		// Rust retries once, and only for a session whose reviewer comes from the
-		// built-in catalog rather than an override, a custom catalog, or a
-		// provider-supplied one.
-		var provider *model.ProviderInfo
-		if info, providerErr := model.ProviderForConfigID(configValues(cfg), active.RunConfig.ProviderID, stringConfigValue(cfg, "openai_base_url")); providerErr == nil {
-			provider = info
-		}
+		// Rust retries once, for a missing built-in reviewer or a cache-only
+		// host-trusted managed catalog, unless an override, a custom catalog, a
+		// provider-supplied catalog, or a basic Guardian session applies.
 		var record *session.Record
 		if loaded, recordErr := r.threadRecord(session.ThreadID(strings.TrimSpace(threadID)), true, false); recordErr == nil {
 			record = loaded
 		}
-		if guardianReviewModelNeedsCatalogRefresh(selection, stringConfigValue(cfg, "model_catalog_json") != "", provider, r.guardianThreadIsBasicSessionSource(record)) {
-			r.ensureGuardianCatalogRefresh(ctx, threadID)
+		if guardianReviewCatalogRefreshNeeded(
+			selection,
+			stringConfigValue(cfg, "model_catalog_json") != "",
+			actorProvider,
+			r.guardianThreadIsBasicSessionSource(record),
+			needsLiveCatalog,
+		) {
+			r.ensureGuardianCatalogRefreshWithManager(ctx, threadID, actorModels)
 			selection = model.SelectApprovalReviewModel(
 				parentInfo,
 				parentEffort,
@@ -900,13 +915,14 @@ func (r *RuntimeRouter) guardianReviewPlanForTurnContext(ctx context.Context, th
 	}
 	selectedOrigin := r.guardianCatalogModelOrigin(cfg, selection.Model)
 	verifiedManagedTemplate := false
-	if managedReviewer := r.guardianManagedReviewer(cfg, parentInfo, parentOrigin, catalogInfo, selectedOrigin, guardianProviderSelected); managedReviewer != nil {
+	if managedReviewer := r.guardianManagedReviewerForProvider(cfg, actorProviderID, parentInfo, parentOrigin, catalogInfo, selectedOrigin, guardianProviderSelected); managedReviewer != nil {
 		autoReview = nil
 		if managedReviewer.ModelMessages != nil && managedReviewer.ModelMessages.AutoReview != nil {
 			cloned := *managedReviewer.ModelMessages.AutoReview
 			autoReview = &cloned
+			_, hasExtraPolicy := cfg.GuardianExtraPolicy()
 			verifiedManagedTemplate = cloned.PolicyTemplate != nil &&
-				state.GuardianTemplateHasTenantPolicy(*cloned.PolicyTemplate)
+				state.GuardianTemplateHasPolicySlots(*cloned.PolicyTemplate, hasExtraPolicy)
 		}
 	}
 	reasoningSummary := strings.TrimSpace(active.RunConfig.ReasoningSummary)

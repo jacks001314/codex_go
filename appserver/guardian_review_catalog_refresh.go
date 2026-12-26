@@ -46,12 +46,22 @@ func (r *RuntimeRouter) guardianCatalogRefreshCompleted(threadID string) bool {
 // one already running. It returns once the attempt finished or ctx ended; the
 // attempt itself keeps running after a cancelled waiter.
 func (r *RuntimeRouter) ensureGuardianCatalogRefresh(ctx context.Context, threadID string) {
+	r.ensureGuardianCatalogRefreshWithManager(ctx, threadID, nil)
+}
+
+// ensureGuardianCatalogRefreshWithManager is ensureGuardianCatalogRefresh with
+// the session's resolved catalog manager (Rust #70352 refreshes
+// session.services.models_manager). A nil manager keeps the startup service.
+func (r *RuntimeRouter) ensureGuardianCatalogRefreshWithManager(ctx context.Context, threadID string, manager model.ModelsManager) {
 	if r == nil {
 		return
 	}
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
 		return
+	}
+	if manager == nil {
+		manager = r.requireModels().Manager()
 	}
 	r.guardianCatalogRefreshMu.Lock()
 	if r.guardianCatalogRefreshes == nil {
@@ -61,12 +71,11 @@ func (r *RuntimeRouter) ensureGuardianCatalogRefresh(ctx context.Context, thread
 	if attempt == nil {
 		attempt = &guardianCatalogRefreshAttempt{done: make(chan struct{})}
 		r.guardianCatalogRefreshes[threadID] = attempt
-		models := r.requireModels()
 		go func() {
 			defer close(attempt.done)
 			// Rust spawns the fetch through AbortOnDropHandle and awaits it in the
 			// shared future; the request keeps no caller context.
-			models.Presets(model.RefreshOnline)
+			manager.ListModels(model.RefreshOnline)
 		}()
 	}
 	r.guardianCatalogRefreshMu.Unlock()
@@ -131,6 +140,44 @@ func guardianReviewModelNeedsCatalogRefresh(selection model.ApprovalReviewModel,
 		return false
 	}
 	return true
+}
+
+// guardianReviewMissingDefaultReviewer reports Rust #57789/#70352's
+// missing_default terms alone. Rust #70352 removed the default-review-model-id
+// check so a cached reviewer can still require one refresh on a host-trusted
+// managed route.
+func guardianReviewMissingDefaultReviewer(selection model.ApprovalReviewModel) bool {
+	return !selection.ModelOverridden && !selection.CatalogContainsAutoReview
+}
+
+// guardianReviewCatalogRefreshNeeded combines the inherited missing-reviewer
+// retry with Rust #70352's host-trusted managed-catalog requirement. Both honor
+// the explicit model catalog, provider catalog URL, and basic Guardian session
+// guards; the host-trusted requirement applies even when a cached reviewer is
+// present, because a cache load alone cannot authorize a managed template.
+func guardianReviewCatalogRefreshNeeded(
+	selection model.ApprovalReviewModel,
+	cfgHasModelCatalogJSON bool,
+	provider *model.ProviderInfo,
+	guardianSession bool,
+	needsLiveCatalog bool,
+) bool {
+	if guardianSession {
+		return false
+	}
+	if cfgHasModelCatalogJSON {
+		return false
+	}
+	if provider != nil && strings.TrimSpace(provider.ModelCatalogURL) != "" {
+		return false
+	}
+	if needsLiveCatalog {
+		return true
+	}
+	if selection.DefaultReviewModelID != model.DefaultApprovalReviewPreferredModel {
+		return false
+	}
+	return guardianReviewMissingDefaultReviewer(selection)
 }
 
 // guardianThreadIsBasicSessionSource reports whether the thread is a Guardian
