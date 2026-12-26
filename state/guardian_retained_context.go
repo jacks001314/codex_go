@@ -276,10 +276,7 @@ type RetainedInstructionSections struct {
 // GuardianRetainedOmissions records which retained-section omission notices a
 // reviewer conversation has already received (#49796). It is host metadata
 // scoped to the retained section, never derived from arbitrary transcript text.
-type GuardianRetainedOmissions struct {
-	UserInstructions bool
-	AssistantContext bool
-}
+type GuardianRetainedOmissions = retainedctx.GuardianRetainedOmissions
 
 // RetainedOmissionState derives the current omission availability from the
 // rendered section items. Only the exact host notices count.
@@ -427,6 +424,34 @@ func SplitRetainedInstructionFragments(fragments []RetainedInstructionItem) (ins
 		instructions = append(instructions, fragment)
 	}
 	return instructions, assistantContext
+}
+
+// RetainedInstructionItemSections keeps the sourced fragments that survived
+// delivery deduplication on each side of the retained split. The fixed prompt
+// records delivery proof from these fragments instead of reparsing markup.
+type RetainedInstructionItemSections struct {
+	Instructions     []RetainedInstructionItem
+	AssistantContext []RetainedInstructionItem
+}
+
+func retainedInstructionItemPair(fragments []RetainedInstructionItem) RetainedInstructionItemSections {
+	instructions, assistantContext := SplitRetainedInstructionFragments(fragments)
+	return RetainedInstructionItemSections{Instructions: instructions, AssistantContext: assistantContext}
+}
+
+// RetainedOmissionDelivery returns the omission state carried by the latest
+// admitted reviewer-history message, mirroring Rust's reverse `find_map` over
+// `guardian_retained_omissions`. A nil result means unknown.
+func RetainedOmissionDelivery(reviewerHistory []*retainedctx.HarnessMetadata) *GuardianRetainedOmissions {
+	for index := len(reviewerHistory) - 1; index >= 0; index-- {
+		metadata := reviewerHistory[index]
+		if metadata == nil || metadata.GuardianRetainedOmissions == nil {
+			continue
+		}
+		value := *metadata.GuardianRetainedOmissions
+		return &value
+	}
+	return nil
 }
 
 // retainedAssistantContextSectionItems assembles the marked assistant-context
@@ -579,9 +604,13 @@ func retainedInstructionSectionLines(items []RetainedInstructionItem) []string {
 // notices) are always kept. Host metadata whose revision changed, is
 // incomplete, or is missing cannot prove delivery.
 func RemoveDeliveredRetainedInstructions(fragments []RetainedInstructionItem, transcriptSources []retainedctx.RetainedSource, reviewerHistory []*retainedctx.HarnessMetadata) []RetainedInstructionItem {
+	return removeDeliveredRetainedInstructions(fragments, transcriptSources, reviewerHistory, false)
+}
+
+func removeDeliveredRetainedInstructions(fragments []RetainedInstructionItem, transcriptSources []retainedctx.RetainedSource, reviewerHistory []*retainedctx.HarnessMetadata, elastic bool) []RetainedInstructionItem {
 	kept := make([]RetainedInstructionItem, 0, len(fragments))
 	for _, fragment := range fragments {
-		if fragment.Source != nil && retainedSourceDelivered(*fragment.Source, transcriptSources, reviewerHistory) {
+		if fragment.Source != nil && retainedSourceDelivered(*fragment.Source, transcriptSources, reviewerHistory, elastic) {
 			continue
 		}
 		kept = append(kept, fragment)
@@ -643,6 +672,18 @@ func RetainNewRetainedInstructions(context *retainedctx.RetainedContext, transcr
 // fragments the transcript already carries and then splits what remains into
 // the instruction prefix and the assistant context, so the prefix survives with
 // its banners even when every fragment was delivered.
+func DeduplicateRetainedInstructionsWithHistory(context *retainedctx.RetainedContext, transcriptSources []retainedctx.RetainedSource, reviewerHistory []*retainedctx.HarnessMetadata) RetainedInstructionSections {
+	if context == nil {
+		return RetainedInstructionSections{}
+	}
+	fragments := RenderRetainedInstructions(context)
+	if len(fragments) == 0 {
+		return RetainedInstructionSections{}
+	}
+	remaining := RemoveDeliveredRetainedInstructions(fragments, transcriptSources, reviewerHistory)
+	return retainedInstructionSectionPair(remaining, HasLegacyRetainedOrder(context))
+}
+
 func DeduplicateRetainedInstructions(context *retainedctx.RetainedContext, transcriptSources []retainedctx.RetainedSource) RetainedInstructionSections {
 	if context == nil {
 		return RetainedInstructionSections{}
@@ -655,22 +696,33 @@ func DeduplicateRetainedInstructions(context *retainedctx.RetainedContext, trans
 	return retainedInstructionSectionPair(remaining, HasLegacyRetainedOrder(context))
 }
 
-// retainedSourceDelivered reports whether an admitted source already delivered
-// this exact complete revision. Rust requires both a complete delivered source
-// and equality across id, revision and completeness, so a changed revision, an
-// incomplete copy or identical prompt text alone are never proof.
-func retainedSourceDelivered(source retainedctx.RetainedSource, transcriptSources []retainedctx.RetainedSource, reviewerHistory []*retainedctx.HarnessMetadata) bool {
+// retainedSourceMatches mirrors Rust's `ComposedContext::remove_delivered_instructions`
+// source comparison. Fixed budgeting requires an exact complete copy (id,
+// revision and completeness). Elastic budgeting may have capped the candidate,
+// so only the surviving delivered copy must be complete and the source identity
+// and revision must still match.
+func retainedSourceMatches(source retainedctx.RetainedSource, delivered retainedctx.RetainedSource, elastic bool) bool {
+	if !delivered.Complete {
+		return false
+	}
+	if elastic {
+		return delivered.ID == source.ID && delivered.Revision == source.Revision
+	}
+	return delivered == source
+}
+
+// retainedSourceDelivered reports whether admitted reviewer history or the
+// request transcript already delivered this source. Missing host metadata, a
+// changed revision and an incomplete delivered copy are never proof.
+func retainedSourceDelivered(source retainedctx.RetainedSource, transcriptSources []retainedctx.RetainedSource, reviewerHistory []*retainedctx.HarnessMetadata, elastic bool) bool {
 	for _, delivered := range transcriptSources {
-		if delivered.Complete && delivered == source {
+		if retainedSourceMatches(source, delivered, elastic) {
 			return true
 		}
 	}
 	for _, metadata := range reviewerHistory {
-		if metadata == nil {
-			continue
-		}
-		for _, delivered := range metadata.GuardianSources {
-			if delivered.Complete && delivered == source {
+		for _, delivered := range metadata.GuardianDeliverySources() {
+			if retainedSourceMatches(source, delivered, elastic) {
 				return true
 			}
 		}
@@ -685,18 +737,85 @@ const (
 	guardianSenderEvidenceContextEnd   = ">>> SENDER EVIDENCE CONTEXT END\n"
 )
 
-// SenderUserMessagesSectionItems mirrors Rust's `SenderUserMessagesSection`:
-// both reviewers consume the same host-rendered, delivery-bound sender evidence,
-// and the section contributes nothing when the retained snapshot holds no delivery.
-func SenderUserMessagesSectionItems(context *retainedctx.RetainedContext) []string {
+// guardianSenderNoEvidenceNotice is Rust's `SenderUserMessagesSection` text
+// when the saved snapshot has no usable evidence.
+const guardianSenderNoEvidenceNotice = "Host: No sender evidence fits the configured budget. Do not infer permission from missing sender evidence.\n"
+
+// SenderUserMessagesSectionContent mirrors Rust's `SenderUserMessagesSection`
+// after #70342: it returns the raw snapshot text (or the fixed no-evidence
+// notice) together with the immutable delivery source. The source exists only
+// when both the snapshot text and the receiver delivery ID are non-empty, and
+// its revision is the delivery ID, so replay reproduces the same identity.
+func SenderUserMessagesSectionContent(context *retainedctx.RetainedContext) (string, *retainedctx.RetainedSource) {
 	if context == nil {
-		return nil
+		return "", nil
 	}
 	snapshot := context.SenderUserMessages()
 	if snapshot == nil {
+		return "", nil
+	}
+	text := snapshot.Text
+	if text == "" {
+		text = guardianSenderNoEvidenceNotice
+	}
+	if snapshot.Text == "" || snapshot.ReceiverMessageID == "" {
+		return text, nil
+	}
+	return text, &retainedctx.RetainedSource{
+		ID: retainedctx.RetainedSourceID{
+			MessageID: snapshot.ReceiverMessageID,
+			TurnID:    snapshot.ReceiverTurnID,
+			Role:      retainedctx.RetainedSourceRoleSender,
+		},
+		Revision: retainedctx.ResponseItemID(snapshot.ReceiverMessageID),
+		Complete: true,
+	}
+}
+
+// SenderUserMessagesSectionItems mirrors Rust's synchronous sender framing: both
+// reviewers consume the same host-rendered, delivery-bound sender evidence, and
+// the section contributes nothing when the retained snapshot holds no delivery.
+// The raw text/source form is SenderUserMessagesSectionContent.
+func SenderUserMessagesSectionItems(context *retainedctx.RetainedContext) []string {
+	text, _ := SenderUserMessagesSectionContent(context)
+	if text == "" {
 		return nil
 	}
-	return []string{guardianSenderEvidenceContextStart, snapshot.Text, guardianSenderEvidenceContextEnd}
+	return []string{guardianSenderEvidenceContextStart, text, guardianSenderEvidenceContextEnd}
+}
+
+// GuardianElasticSenderSectionItems builds the elastic sender section items:
+// the stored snapshot is required evidence with its delivery source, while the
+// independent host framing stays protected.
+func GuardianElasticSenderSectionItems(context *retainedctx.RetainedContext) []GuardianElasticItem {
+	text, source := SenderUserMessagesSectionContent(context)
+	if text == "" {
+		return nil
+	}
+	if context == nil || context.SenderUserMessages() == nil {
+		return nil
+	}
+	return []GuardianElasticItem{
+		{Text: guardianSenderEvidenceContextStart, Retention: GuardianElasticRequired(), Protected: true},
+		{Text: text, Retention: GuardianElasticRequired(), Source: source},
+		{Text: guardianSenderEvidenceContextEnd, Retention: GuardianElasticRequired(), Protected: true},
+	}
+}
+
+// SenderMessagesDelivered mirrors Rust's sender arm of
+// `ComposedContext::remove_delivered_instructions`: the section survives only
+// while its snapshot was not delivered by admitted reviewer history or required
+// transcript evidence. Elastic candidate sources may already be capped; only
+// the delivered copy has to be complete. Fixed mode compares the full source.
+func SenderMessagesDelivered(context *retainedctx.RetainedContext, transcriptSources []retainedctx.RetainedSource, reviewerHistory []*retainedctx.HarnessMetadata, elastic bool) bool {
+	if context == nil || context.SenderUserMessages() == nil {
+		return false
+	}
+	_, source := SenderUserMessagesSectionContent(context)
+	if source == nil {
+		return false
+	}
+	return retainedSourceDelivered(*source, transcriptSources, reviewerHistory, elastic)
 }
 
 // RenderOriginalVerifiedAnswer mirrors Rust's `render_original_verified_answer`:
@@ -779,4 +898,137 @@ func OriginalRetainedInstructionSections(context *retainedctx.RetainedContext, p
 		return retainedInstructionSectionPair(fragments, HasLegacyRetainedOrder(context))
 	}
 	return RetainedInstructionSections{Instructions: retainedInstructionsSectionItems(fragments, HasLegacyRetainedOrder(context))}
+}
+
+// ExceedsFixedRecoveryLimit mirrors Rust's
+// `ComposedContext::exceeds_fixed_recovery_limit` (#70342): fixed recovery
+// rejects any user-content item whose evidence bytes exceed the 900-token
+// instruction limit. Native sections are never measured, and sender snapshots
+// keep their own capture limit across budgeting changes.
+func (c GuardianElasticContext) ExceedsFixedRecoveryLimit() bool {
+	limit := RetainedInstructionByteBudget()
+	for _, section := range c.Sections {
+		if section.Native || section.ID == "sender_user_messages" {
+			continue
+		}
+		for _, item := range section.Items {
+			bytes := len(item.Text)
+			if len(item.ImageURL) > bytes {
+				bytes = len(item.ImageURL)
+			}
+			if bytes > limit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// GuardianElasticDeliveryMetadata mirrors Rust's `SectionOutput::extend_delivery_metadata`
+// over the final admitted elastic sections. Only complete sources that survived
+// selection prove delivery. A sender source stays in GuardianSenderSource so it
+// never enters the ordinary retained-source list. The returned value is nil when
+// the composition delivered no complete source and no source-order guidance.
+func GuardianElasticDeliveryMetadata(context GuardianElasticContext) *retainedctx.HarnessMetadata {
+	var metadata retainedctx.HarnessMetadata
+	for _, section := range context.Sections {
+		if section.Native {
+			continue
+		}
+		if section.ID == "retained_user_instructions" {
+			for _, item := range section.Items {
+				if strings.TrimRight(item.Text, "\n") == strings.TrimRight(retainedUserInstructionsStart, "\n") ||
+					strings.TrimRight(item.Text, "\n") == strings.TrimRight(retainedUserInstructionsLegacyStart, "\n") {
+					metadata.GuardianSourceOrderGuidance = true
+					metadata.GuardianRetainedOmissions = GuardianElasticRetainedOmissions(context)
+					break
+				}
+			}
+		}
+		for _, item := range section.Items {
+			if item.Source == nil || !item.Source.Complete {
+				continue
+			}
+			source := *item.Source
+			if source.ID.Role == retainedctx.RetainedSourceRoleSender {
+				copy := source
+				metadata.GuardianSenderSource = &copy
+				continue
+			}
+			metadata.GuardianSources = append(metadata.GuardianSources, source)
+		}
+	}
+	if len(metadata.GuardianSources) == 0 && metadata.GuardianSenderSource == nil && !metadata.GuardianSourceOrderGuidance {
+		return nil
+	}
+	return &metadata
+}
+
+// GuardianElasticRetainedOmissions reads exact host notices from the final
+// retained instruction section, matching Rust's `omission_state`.
+func GuardianElasticRetainedOmissions(context GuardianElasticContext) *GuardianRetainedOmissions {
+	var sections RetainedInstructionSections
+	for _, section := range context.Sections {
+		if section.Native || section.ID != "retained_user_instructions" {
+			continue
+		}
+		for _, item := range section.Items {
+			sections.Instructions = append(sections.Instructions, item.Text)
+		}
+	}
+	state := RetainedOmissionState(sections)
+	return &state
+}
+
+// GuardianFixedDeliveryMetadata mirrors the fixed path's delivery proof from
+// the retained fragments and sender snapshot that actually survived.
+func GuardianFixedDeliveryMetadata(retained RetainedInstructionItemSections, senderSource *retainedctx.RetainedSource) *retainedctx.HarnessMetadata {
+	var metadata retainedctx.HarnessMetadata
+	for _, fragment := range append(append([]RetainedInstructionItem(nil), retained.Instructions...), retained.AssistantContext...) {
+		if fragment.Source == nil || !fragment.Source.Complete {
+			continue
+		}
+		source := *fragment.Source
+		if source.ID.Role == retainedctx.RetainedSourceRoleSender {
+			copy := source
+			metadata.GuardianSenderSource = &copy
+			continue
+		}
+		metadata.GuardianSources = append(metadata.GuardianSources, source)
+	}
+	if senderSource != nil && senderSource.Complete {
+		copy := *senderSource
+		metadata.GuardianSenderSource = &copy
+	}
+	if len(metadata.GuardianSources) == 0 && metadata.GuardianSenderSource == nil && !metadata.GuardianSourceOrderGuidance {
+		return nil
+	}
+	return &metadata
+}
+
+// AttachFixedRetainedOmissions records the omission state delivered by the
+// surviving fixed retained section. The retained fragments alone contain no
+// markers, so the caller passes the rendered section after omission
+// deduplication; callers should invoke this only when the final composition
+// actually admitted retained_user_instructions.
+func AttachFixedRetainedOmissions(metadata *retainedctx.HarnessMetadata, sections RetainedInstructionSections) *retainedctx.HarnessMetadata {
+	if metadata == nil {
+		metadata = &retainedctx.HarnessMetadata{}
+	}
+	for _, item := range sections.Instructions {
+		if strings.TrimRight(item, "\n") == strings.TrimRight(retainedUserInstructionsStart, "\n") ||
+			strings.TrimRight(item, "\n") == strings.TrimRight(retainedUserInstructionsLegacyStart, "\n") {
+			omissions := RetainedOmissionState(sections)
+			metadata.GuardianSourceOrderGuidance = true
+			metadata.GuardianRetainedOmissions = &omissions
+			break
+		}
+	}
+	if metadata.GuardianRetainedOmissions != nil {
+		return metadata
+	}
+	if len(metadata.GuardianSources) == 0 && metadata.GuardianSenderSource == nil && !metadata.GuardianSourceOrderGuidance {
+		return nil
+	}
+	return metadata
 }

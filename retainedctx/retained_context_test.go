@@ -385,6 +385,15 @@ func TestAcceptedOrderSurvivesDelayedRecordingAndCheckpointReplay(t *testing.T) 
 	if !sameContext(t, resumed, context) {
 		t.Fatal("restoring the captured revision must reproduce the original")
 	}
+	// A sender snapshot is restored with its delivery, never from transcript text.
+	senderSource := &RetainedSource{
+		ID:       RetainedSourceID{MessageID: "delivery-1", TurnID: "turn-1", Role: RetainedSourceRoleSender},
+		Revision: ResponseItemID("delivery-1"),
+		Complete: true,
+	}
+	if resumed.RestoreSourceRevision(senderSource) {
+		t.Fatal("RestoreSourceRevision() restored a sender snapshot from transcript text")
+	}
 	entryOrders := make([]RetainedContextOrder, 0, 3)
 	for _, entry := range resumed.OrderedEntries() {
 		entryOrders = append(entryOrders, entry.Order)

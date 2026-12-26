@@ -113,14 +113,14 @@ func (e *skillsToolExecutor) hostSkillCatalog(ctx context.Context) skillprovider
 func selectedPluginIDForFilter(skills []listedSkill, plugin string) (string, bool) {
 	id := ""
 	for _, skill := range skills {
-		if skill.PluginID == "" || !strings.HasPrefix(skill.Name, plugin+":") {
+		if skill.filterPluginID() == "" || !strings.HasPrefix(skill.Name, plugin+":") {
 			continue
 		}
 		if id == "" {
-			id = skill.PluginID
+			id = skill.filterPluginID()
 			continue
 		}
-		if id != skill.PluginID {
+		if id != skill.filterPluginID() {
 			return "", true
 		}
 	}
@@ -134,7 +134,7 @@ func filterListedSkillsByPlugin(skills []listedSkill, plugin string) []listedSki
 	}
 	out := make([]listedSkill, 0, len(skills))
 	for _, skill := range skills {
-		if skill.PluginID == id {
+		if skill.filterPluginID() == id {
 			out = append(out, skill)
 		}
 	}
@@ -166,7 +166,8 @@ func (e *skillsToolExecutor) availableHostSkillPackage(ctx context.Context, pkg 
 			Authority: skillsToolAuthority{Kind: "host"}, Package: handle,
 			Name:        truncateUTF8Bytes(entry.Name, maxHostSkillNameBytes),
 			Description: entry.Description, MainResource: "SKILL.md",
-			HostNativePath: entry.PackageID, PromptVisible: entry.PromptVisible,
+			PluginID: entry.PluginID, RemotePluginID: entry.RemotePluginID,
+			HostNativePath: entry.PackageID, HostScope: entry.HostScope, PromptVisible: entry.PromptVisible,
 		}
 		all = append(all, candidate)
 		byName[entry.Name] = append(byName[entry.Name], candidate)

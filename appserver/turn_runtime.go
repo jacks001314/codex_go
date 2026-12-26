@@ -43,7 +43,6 @@ import (
 	"codex_go/gitutil"
 	"codex_go/install"
 	"codex_go/mcp"
-	"codex_go/memories"
 	"codex_go/model"
 	"codex_go/network"
 	"codex_go/plugin"
@@ -1841,12 +1840,17 @@ func (r *RuntimeRouter) startReviewRuntimeAsync(params *review.StartParams, resp
 	if turnID == "" {
 		turnID = "review-" + strings.TrimSpace(params.ThreadID)
 	}
+	// Rust #70558: a review turn is a real turn and owns its SkillTurnMetrics
+	// before the runtime and step tools are assembled.
+	r.ensureSkillTurnMetricsForConfig(turnParams.ThreadID, turnID, "", nil, turnParams)
 	runtime, err := r.buildTurnRuntime(turnParams, turnID)
 	if err != nil {
+		r.finishSkillTurnMetrics(turnParams.ThreadID, turnID, TurnStatusFailed)
 		r.emitTurnRuntimeError(turnParams.ThreadID, turnID, err)
 		return
 	}
 	if runtime == nil {
+		r.finishSkillTurnMetrics(turnParams.ThreadID, turnID, TurnStatusFailed)
 		return
 	}
 	startedAt := response.Turn.StartedAt
@@ -1867,6 +1871,7 @@ func (r *RuntimeRouter) startReviewRuntimeAsync(params *review.StartParams, resp
 	startedAtMS := time.Unix(startedAt, 0).UTC().UnixMilli()
 	if err := r.registerTrackedActiveRuntimeTurn(turnParams.ThreadID, turnID, cancel, startedAtMS, paramsCopy); err != nil {
 		cancel()
+		r.finishSkillTurnMetrics(turnParams.ThreadID, turnID, TurnStatusFailed)
 		r.emitTurnRuntimeError(turnParams.ThreadID, turnID, err)
 		return
 	}
@@ -1939,6 +1944,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			}
 		}()
 	}
+	// Rust #70558: keep the turn's skill metrics live for the whole worker,
+	// including early exits that never publish a terminal notification.
+	defer r.finishSkillTurnMetrics(threadID, turnID, TurnStatusInterrupted)
 
 	// Rust #62437 admits the deferred worktree scan here: the turn reached the
 	// runtime, so its Git status is worth observing.
@@ -1979,7 +1987,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		r.finishTurnWithError(threadID, turnID, startedAtMS, err)
 		return
 	}
-	r.startSkillTurnMetrics(threadID, turnID, runConfig.Model, runConfig.ReasoningEffort, startedAt)
+	r.ensureSkillTurnMetrics(threadID, turnID, runConfig.Model, runConfig.ReasoningEffort, startedAt)
 	r.maybeEmitModelMetadataWarning(threadID, runConfig)
 	preparedToolMode, warning := runtime.PrepareToolMode(runConfig.ToolMode, runConfig.DisableCodeModeFallback)
 	runConfig.ToolMode = preparedToolMode
@@ -3094,6 +3102,10 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 		} else {
 			prefix = nil
 		}
+		// The compacted replacement already carries the fresh memory fragments
+		// installed from the replacement context, so drop the turn's own copy to
+		// avoid duplicating them in the continued sampling request.
+		prefix = withoutMemoryInstructionItems(prefix)
 		compactedInputItems := session.InputItemsFromItems(compactedItems, &session.HistoryBuildOptions{
 			IncludeToolOutputs: true,
 			CWD:                strings.TrimSpace(record.Metadata.CWD),
@@ -3279,6 +3291,9 @@ func (r *RuntimeRouter) runReviewRuntime(ctx context.Context, params *turn.TurnS
 	}
 	threadID := params.ThreadID
 	turnID := record.ID
+	// Rust #70558: review turns also keep their skill metrics attached to the
+	// originating turn and release them on every worker exit.
+	defer r.finishSkillTurnMetrics(threadID, turnID, TurnStatusInterrupted)
 	startedAt := time.Unix(record.StartedAt, 0).UTC()
 	if record.StartedAt == 0 {
 		startedAt = time.Now().UTC()
@@ -11622,6 +11637,11 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	if err != nil {
 		return nil, err
 	}
+	// Rust #70558: a real turn's SkillTurnMetrics is created at turn admission
+	// so prompt injection and implicit skill reporting share the same state
+	// before the first step is built. Config-only callers (synthetic tool plans,
+	// compaction context) refresh an existing identity and never create an entry.
+	r.refreshSkillTurnMetricsForConfig(threadID, turnID, "", cfg, params)
 	// Rust 9e301c8c9a: responses_api_metadata is validated while loading config
 	// (bounded entries, ASCII identifier keys, no reserved Codex keys).
 	if err := codexapi.ValidateResponsesAPIMetadata(cfg.ResponsesAPIMetadata()); err != nil {
@@ -11884,6 +11904,23 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		return nil, err
 	}
 	inputItems = append(inputItems, currentTimeInputItems...)
+	// Rust #70557: memory read-path instructions are contributed as typed
+	// developer-policy fragments (kind "memories.instructions"), not appended to
+	// the base instructions string. V1 is a single fragment; V2 is split at
+	// UTF-8 boundaries into <=8,900-byte fragments. The first turn of a context
+	// window emits them; later turns replay the recorded item from history.
+	// A context window emits the memory fragment once. Later turns replay it
+	// from history instead of contributing it again, which also keeps a
+	// compaction's replacement context as the window's only fresh copy.
+	memoryActive := memoryToolContextActive(cfg)
+	memoryItem := r.memoryToolDeveloperInputItem(cfg)
+	memorySessionItems := []session.Item{}
+	if memoryActive && memoryItem != nil && !inputItemsContainMemoryInstructions(historyItems) {
+		inputItems = append(inputItems, memoryItem)
+		if item, ok := memoryToolDeveloperSessionItem(turnID, memoryItem, time.UnixMilli(startedAtMS).UTC()); ok {
+			memorySessionItems = append(memorySessionItems, item)
+		}
+	}
 	// Rust #47349 appends recommended plugins to the shared developer context
 	// after every other section, so they are emitted last here as well.
 	inputItems = append(inputItems, recommendedPluginItems...)
@@ -11906,7 +11943,6 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		_ = skillBaseInstructions
 		skillInputItems = truncateSkillDeveloperItems(skillInputItems)
 	}
-	instructions = r.instructionsWithMemoryToolContext(cfg, instructions)
 	if len(permissionsItems) > 0 {
 		skillInputItems = mergePermissionsIntoSkillInstructionItems(skillInputItems, permissionsItems)
 	}
@@ -11938,6 +11974,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	if len(permissionsItems) > 0 && len(skillInputItems) == 0 {
 		sessionItems = append(sessionItems, permissionsWorldStateSessionItemsForTurn(turnID, permissionsItems, time.UnixMilli(startedAtMS).UTC())...)
 	}
+	sessionItems = append(sessionItems, memorySessionItems...)
 	if commandSessions.SessionItem.ID != "" {
 		sessionItems = append(sessionItems, commandSessions.SessionItem)
 	}
@@ -11964,6 +12001,12 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	postToolInputItems = r.networkApprovalPostToolInputItems(threadID, turnID, postToolInputItems, appendExtraSessionItems)
 	inputItems = append(inputItems, skillInputItems...)
 	initialContextItems := append([]any(nil), inputItems[historyInputItemCount:]...)
+	// A compaction replacement window installs fresh initial context from
+	// InitialContextItems, so the freshly rendered memory fragments belong there
+	// even when this turn replayed them from history instead of re-emitting.
+	if memoryActive && memoryItem != nil && !inputItemsContainMemoryInstructions(initialContextItems) {
+		initialContextItems = append(initialContextItems, memoryItem)
+	}
 	// Rust records the window-opening developer/user context as response-only
 	// rollout items on the first turn (before the accepted user prompt), while
 	// keeping it out of the thread-visible item list.
@@ -12067,6 +12110,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		requestEffortUsage = requestEffortSampling
 	}
 	requestReasoningEffort := r.reasoningEffortForRequestWithModel(threadID, modelInfo, catalogModelOrigin(modelCatalog), reasoningEffortModel, appReasoningEffortForTurn(cfg, params), reasoningEffortOverride, overrideEffort, overrideAvailable, requestEffortUsage)
+	r.refreshSkillTurnMetricsIdentity(threadID, turnID, reasoningEffortModel, requestReasoningEffort)
 	// Rust #51480: a responses-lite context window records its tool declarations
 	// once and replays them unchanged. The recorded prefix is placed ahead of the
 	// conversation so a resumed window never moves the declarations it already
@@ -12122,6 +12166,12 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			inputItems = append(append([]any(nil), declarationItems...), inputItems...)
 			initialContextItems = append(append([]any(nil), declarationItems...), initialContextItems...)
 		}
+	}
+	// A compaction replacement window installs fresh initial context from
+	// InitialContextItems, so the freshly rendered memory fragments belong there
+	// even when this turn replayed them from history instead of re-emitting.
+	if memoryActive && memoryItem != nil && !inputItemsContainMemoryInstructions(initialContextItems) {
+		initialContextItems = append(initialContextItems, memoryItem)
 	}
 	initialContextItems = ensureInitialContextInstructions(initialContextItems, instructions)
 	return &appTurnRunConfig{
@@ -14954,37 +15004,6 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 	return strings.Join(nonEmpty(rendered), "\n\n"), skillInputItems, postToolInputItems, nil
 }
 
-// instructionsWithMemoryToolContext appends the memory-tool developer policy
-// fragment to the turn's developer instructions, mirroring Rust's
-// MemoriesExtension::contribute_thread_context (ext/memories/src/extension.rs):
-// when the memories feature is enabled and memories.use_memories is true, the
-// persisted memory_summary.md excerpt is contributed as a developer-policy
-// section (ext/memories/src/prompts.rs build_memory_tool_developer_instructions
-// -> read_path.md template, summary truncated at 2,500 tokens). A missing or
-// empty summary, or a disabled gate, leaves the instructions unchanged (Rust
-// returns None). The fragment text itself is byte-pinned by the parity
-// shared-fixture verifier TestRustMemoryToolDeveloperInstructionsMatchesGo.
-func (r *RuntimeRouter) instructionsWithMemoryToolContext(cfg *config.Config, instructions string) string {
-	if r == nil || cfg == nil || r.services.Config == nil {
-		return instructions
-	}
-	if !features.Enabled(cfg.FeatureSettings(), "memories") || !cfg.Memories().UseMemories {
-		return instructions
-	}
-	codexHome := strings.TrimSpace(r.services.Config.CodexHome())
-	if codexHome == "" {
-		return instructions
-	}
-	fragment := memories.BuildMemoryToolDeveloperInstructionsForVersion(codexHome, cfg.Memories().MemoryVersion())
-	if fragment == "" {
-		return instructions
-	}
-	if strings.TrimSpace(instructions) == "" {
-		return fragment
-	}
-	return instructions + "\n\n" + fragment
-}
-
 const maxManagedDeveloperInstructionsTokens = 10000
 
 // managedDeveloperInstructionsInputItem mirrors Rust
@@ -15938,7 +15957,7 @@ func (r *RuntimeRouter) orchestratorSkillMetadataForRuntime(threadID string, tur
 			PackageID:      skill.Package,
 			ResourceID:     skill.MainResource,
 			PluginID:       skill.PluginID,
-			RemotePluginID: skill.PluginID,
+			RemotePluginID: firstNonEmpty(skill.RemotePluginID, skill.PluginID),
 		})
 	}
 	// Partial-catalog warnings repeat with the cached discovery, so they are
@@ -16500,12 +16519,14 @@ func (r *RuntimeRouter) implicitSkillInvocationEventProvider(threadID string, tu
 		fallbackReasoningEffort = strings.TrimSpace(*params.Effort)
 	}
 	seen := map[string]bool{}
+	state := r.skillTurnMetricsFor(threadID, turnID)
 	for _, skill := range promptctx.CollectExplicitSkillMentions(&promptctx.ExplicitSkillMentionOptions{
 		Inputs: skillMentionInputsFromTurn(params),
 		Skills: skills,
 	}) {
 		if key := implicitSkillInvocationSeenKey(skill); key != "" {
 			seen[key] = true
+			state.markSeen(key)
 		}
 	}
 	var mu sync.Mutex
@@ -16524,14 +16545,23 @@ func (r *RuntimeRouter) implicitSkillInvocationEventProvider(threadID string, tu
 			return nil
 		}
 		mu.Lock()
-		if seen[key] {
-			mu.Unlock()
+		duplicate := seen[key]
+		if !duplicate {
+			seen[key] = true
+		}
+		mu.Unlock()
+		if duplicate {
 			return nil
 		}
-		seen[key] = true
-		mu.Unlock()
+		if state != nil && !state.claimInvocation(key) {
+			return nil
+		}
 		r.trackSkillInvocationEvent(ctx, threadID, turnID, modelID, productClientID, *skill, telemetry.SkillInvocationTypeImplicit)
-		r.recordSkillTurnPluginUsage(threadID, turnID, skill.PluginID)
+		if state != nil {
+			state.recordPlugin(skill.PluginID)
+		} else {
+			r.recordSkillTurnPluginUsage(threadID, turnID, skill.PluginID)
+		}
 		r.emitSkillInjectionMetric(
 			threadID,
 			turnID,

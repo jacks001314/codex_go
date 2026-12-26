@@ -272,24 +272,37 @@ func fetchInstalledRemotePluginDetails(ctx context.Context, client interface {
 			seconds := candidate.InstalledAt.Unix()
 			installedAt = &seconds
 		}
+		pluginKey := name + "@" + marketplaceName
+		summary := plugin.PluginSummary{
+			ID:                pluginKey,
+			Name:              name,
+			DisplayName:       firstNonEmpty(strings.TrimSpace(candidate.Release.DisplayName), name),
+			Description:       strings.TrimSpace(candidate.Release.Description),
+			MarketplaceName:   marketplaceName,
+			RemotePluginID:    strings.TrimSpace(candidate.ID),
+			Version:           cloneStringPtrAppserver(candidate.Release.Version),
+			Availability:      candidate.Availability,
+			DisabledReason:    candidate.DisabledReason,
+			EligiblePlanTypes: candidate.EligiblePlanTypes,
+			HasSkills:         remotePluginCacheHasSkills(root),
+			Installed:         true,
+			InstalledAt:       installedAt,
+			Enabled:           true,
+		}
+		// Rust #70617: remote installed summaries report the version and package
+		// root from one local installation only when its persisted remote identity
+		// matches the catalog row.
+		if store, storeErr := plugin.NewPluginStore(codexHome); storeErr == nil && store != nil {
+			if installation, ok := store.MatchingRemoteInstallation(pluginKey, strings.TrimSpace(candidate.ID)); ok {
+				summary.LocalVersion = stringPtrIfNotEmptyAppserver(installation.Version)
+				summary.InstalledPath = stringPtrIfNotEmptyAppserver(installation.Root)
+			}
+		}
 		detailsByMarketplace[marketplaceName] = append(detailsByMarketplace[marketplaceName], plugin.PluginDetail{
 			MarketplaceName: marketplaceName,
 			MarketplaceRoot: root,
-			Summary: plugin.PluginSummary{
-				Name:              name,
-				DisplayName:       firstNonEmpty(strings.TrimSpace(candidate.Release.DisplayName), name),
-				Description:       strings.TrimSpace(candidate.Release.Description),
-				MarketplaceName:   marketplaceName,
-				RemotePluginID:    strings.TrimSpace(candidate.ID),
-				Availability:      candidate.Availability,
-				DisabledReason:    candidate.DisabledReason,
-				EligiblePlanTypes: candidate.EligiblePlanTypes,
-				HasSkills:         remotePluginCacheHasSkills(root),
-				Installed:         true,
-				InstalledAt:       installedAt,
-				Enabled:           true,
-			},
-			CanonicalAppID: cloneStringPtrAppserver(candidate.CanonicalAppID),
+			Summary:         summary,
+			CanonicalAppID:  cloneStringPtrAppserver(candidate.CanonicalAppID),
 		})
 	}
 	if err := removeStaleRemoteInstalledPluginCaches(codexHome, installedNamesByMarketplace); err != nil {

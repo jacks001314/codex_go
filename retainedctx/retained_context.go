@@ -130,6 +130,13 @@ func (s RetainedInputSource) AcceptanceOrder() (uint64, bool) {
 	return *s.Order, true
 }
 
+// GuardianRetainedOmissions records which retained-section omission notices a
+// complete Guardian message delivered (Rust `GuardianRetainedOmissions`).
+type GuardianRetainedOmissions struct {
+	UserInstructions bool `json:"user_instructions"`
+	AssistantContext bool `json:"assistant_context"`
+}
+
 // HarnessMetadata is the retained model's view of Rust's `CodexHarnessMetadata`.
 // Go persists harness metadata as an untyped map, so this type carries only the
 // members the retained-context model consumes.
@@ -139,10 +146,17 @@ type HarnessMetadata struct {
 	// consumer deduplicates a retained source it has already received from these
 	// host-observed revisions.
 	GuardianSources []RetainedSource `json:"guardian_sources,omitempty"`
+	// GuardianSenderSource is the complete sender snapshot a Guardian message
+	// actually delivered (Rust `CodexHarnessMetadata::guardian_sender_source`).
+	// It stays out of GuardianSources so older readers can skip the sender role.
+	GuardianSenderSource *RetainedSource `json:"guardian_sender_source,omitempty"`
 	// GuardianSourceOrderGuidance records that this complete message delivered
 	// the meaning of the retained source-order labels, so a later review reuses
 	// them instead of resending the guidance.
 	GuardianSourceOrderGuidance bool `json:"guardian_source_order_guidance,omitempty"`
+	// GuardianRetainedOmissions records the omission availability delivered by the
+	// complete retained-instructions section (Rust `guardian_retained_omissions`).
+	GuardianRetainedOmissions *GuardianRetainedOmissions `json:"guardian_retained_omissions,omitempty"`
 	// RetainedSource is the host-observed version captured when the item was
 	// recorded (Rust `CodexHarnessMetadata::retained_source`): it carries the
 	// delivery proof a replay restores instead of minting a new revision.
@@ -186,6 +200,21 @@ type HarnessMetadata struct {
 	SenderUserMessages   *SenderUserMessages `json:"sender_user_messages,omitempty"`
 }
 
+// GuardianDeliverySources returns every retained source this Guardian message
+// actually delivered, including the saved sender snapshot
+// (Rust `CodexHarnessMetadata::guardian_delivery_sources`).
+func (m *HarnessMetadata) GuardianDeliverySources() []RetainedSource {
+	if m == nil {
+		return nil
+	}
+	sources := make([]RetainedSource, 0, len(m.GuardianSources)+1)
+	sources = append(sources, m.GuardianSources...)
+	if m.GuardianSenderSource != nil {
+		sources = append(sources, *m.GuardianSenderSource)
+	}
+	return sources
+}
+
 // ConfirmedDelivery mirrors `CodexHarnessMetadata::confirmed_delivery`: an
 // omitted delivery reports incomplete with no text; otherwise the captured text
 // is complete exactly when it is non-empty. ok is false when this item recorded
@@ -213,6 +242,8 @@ func (m *HarnessMetadata) MarkRetainedSourcesIncomplete() {
 		return
 	}
 	m.GuardianSourceOrderGuidance = false
+	m.GuardianRetainedOmissions = nil
+	m.GuardianSenderSource = nil
 	if m.RetainedSource != nil {
 		m.RetainedSource.Complete = false
 	}

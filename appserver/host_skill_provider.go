@@ -39,7 +39,7 @@ func hostSkillProviderEntries(entries []SkillsListEntry) []skillprovider.Catalog
 				PackageID: entry.Path, Authority: skillprovider.Authority{Kind: skillprovider.SourceHost, ID: "host"},
 				Name: entry.Name, Description: entry.Description, ShortDescription: entry.ShortDescription,
 				MainResource: "SKILL.md", DisplayPath: entry.DisplayPath, Enabled: true, PromptVisible: promptVisible,
-				PluginID: entry.PluginID, RemotePluginID: entry.RemotePluginID,
+				PluginID: entry.PluginID, RemotePluginID: entry.RemotePluginID, HostScope: entry.Scope,
 			})
 		}
 	}

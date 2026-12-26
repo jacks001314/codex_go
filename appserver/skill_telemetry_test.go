@@ -119,3 +119,251 @@ func TestImplicitSkillInjectionMetricIncludesPluginAndTurnDimensionsLikeRust(t *
 		t.Fatalf("attribution tags = %#v", record.Tags)
 	}
 }
+
+// TestSkillTurnMetricsRetainOriginatingTurnAfterAnotherTurnStartsLikeRust
+// covers Rust #70558: a step's skill tools keep the SkillTurnMetrics captured
+// when that step's tools were built, even after the same thread starts a later
+// turn. The late read must attribute analytics and counters to the original
+// turn, and the later turn must remain untouched.
+func TestSkillTurnMetricsRetainOriginatingTurnAfterAnotherTurnStartsLikeRust(t *testing.T) {
+	analytics := newRecordingTurnEventSink()
+	metrics := state.NewTaskMetrics()
+	router := &RuntimeRouter{services: RuntimeServices{
+		Analytics:             analytics,
+		SkillInjectionMetrics: metrics,
+	}}
+	originalState := router.startSkillTurnMetrics("thread-origin", "turn-a", "gpt-5.4", "high", time.Now().Add(-2*time.Second))
+	router.startSkillTurnMetrics("thread-origin", "turn-b", "gpt-5.4-mini", "low", time.Now())
+	router.refreshSkillTurnMetricsIdentity("thread-origin", "turn-a", "gpt-5.4", "high")
+
+	sink := router.skillInvocationSinkForTurn("thread-origin", "turn-a", "gpt-5.4", "codex-test", "high").(*turnSkillInvocationSink)
+	if sink.state != originalState {
+		t.Fatal("sink did not capture the originating turn's shared SkillTurnMetrics")
+	}
+	sink.RecordSkillInvocation(context.Background(), turn.SkillInvocation{
+		AuthorityKind:  "executor",
+		AuthorityID:    "env-a",
+		PackageID:      "skill://env-a/skills/review",
+		MainResource:   "skill://env-a/skills/review/SKILL.md",
+		Name:           "review",
+		PluginID:       "docs@market",
+		RemotePluginID: "plugin-docs",
+	})
+
+	select {
+	case event := <-analytics.skillInvocation:
+		if event.SkillName != "review" {
+			t.Fatalf("skill invocation event = %#v", event)
+		}
+		if got, want := stringPtrValue(event.EventParams.TurnID), "turn-a"; got != want {
+			t.Fatalf("turn id = %q, want originating turn %q", got, want)
+		}
+		if got, want := stringPtrValue(event.EventParams.ModelSlug), "gpt-5.4"; got != want {
+			t.Fatalf("model slug = %q, want %q", got, want)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for originating-turn skill invocation analytics")
+	}
+
+	records := metrics.Records()
+	if len(records) != 1 {
+		t.Fatalf("metrics = %#v, want one injected counter", records)
+	}
+	if record := records[0]; record.Name != skillInjectionMetricName || record.Tags["model_slug"] != "gpt-5.4" || record.Tags["reasoning_effort"] != "high" || record.Tags["plugin_id"] != "docs_market" {
+		t.Fatalf("injected counter = %#v", record)
+	}
+
+	router.finishSkillTurnMetrics("thread-origin", "turn-a", TurnStatusCompleted)
+	router.finishSkillTurnMetrics("thread-origin", "turn-b", TurnStatusCompleted)
+	durations := metrics.Records()
+	if len(durations) != 2 {
+		t.Fatalf("metrics after finishing both turns = %d, want injected + turn-a duration only", len(durations))
+	}
+	var duration *state.TaskMetric
+	for _, record := range durations {
+		if record.Name == skillTurnDurationMetricName {
+			duration = record
+		}
+	}
+	if duration == nil || duration.Tags["model_slug"] != "gpt-5.4" || duration.Tags["reasoning_effort"] != "high" || duration.Tags["plugin_id"] != "docs_market" {
+		t.Fatalf("duration metric = %#v, want originating turn identity", duration)
+	}
+}
+
+// TestSkillTurnMetricsLateRetainedToolKeepsOriginatingTurnUsageLikeRust covers
+// Rust #70558's take-once TurnUsage: a Code Mode step still holding the old
+// tools keeps reporting analytics and injected counters for its originating
+// turn after that turn finished, but it cannot add plugins or emit a second
+// duration histogram for the finished turn.
+func TestSkillTurnMetricsLateRetainedToolKeepsOriginatingTurnUsageLikeRust(t *testing.T) {
+	analytics := newRecordingTurnEventSink()
+	metrics := state.NewTaskMetrics()
+	router := &RuntimeRouter{services: RuntimeServices{
+		Analytics:             analytics,
+		SkillInjectionMetrics: metrics,
+	}}
+	router.startSkillTurnMetrics("thread-late", "turn-a", "gpt-5.4", "high", time.Now())
+	sink := router.skillInvocationSinkForTurn("thread-late", "turn-a", "gpt-5.4", "codex-test", "high")
+	sink.RecordSkillInvocation(context.Background(), turn.SkillInvocation{
+		AuthorityKind: "executor",
+		AuthorityID:   "env-a",
+		PackageID:     "skill://env-a/skills/review",
+		MainResource:  "skill://env-a/skills/review/SKILL.md",
+		Name:          "review",
+		PluginID:      "docs@market",
+	})
+	router.finishSkillTurnMetrics("thread-late", "turn-a", TurnStatusCompleted)
+	before := metrics.Records()
+	if len(before) != 2 {
+		t.Fatalf("metrics before late read = %#v, want injected + duration", before)
+	}
+	// Drain the first analytics event.
+	select {
+	case event := <-analytics.skillInvocation:
+		if got := stringPtrValue(event.EventParams.TurnID); got != "turn-a" {
+			t.Fatalf("first event turn id = %q, want turn-a", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("missing first skill invocation analytics event")
+	}
+
+	sink.RecordSkillInvocation(context.Background(), turn.SkillInvocation{
+		AuthorityKind: "executor",
+		AuthorityID:   "env-a",
+		PackageID:     "skill://env-a/skills/second",
+		MainResource:  "skill://env-a/skills/second/SKILL.md",
+		Name:          "second",
+		PluginID:      "late@market",
+	})
+
+	// The retained step still reports its invocation against the originating
+	// turn, with that turn's model and reasoning effort.
+	select {
+	case event := <-analytics.skillInvocation:
+		if got := stringPtrValue(event.EventParams.TurnID); got != "turn-a" {
+			t.Fatalf("late event turn id = %q, want turn-a", got)
+		}
+		if event.SkillName != "second" {
+			t.Fatalf("late event = %#v", event)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for late retained skill invocation analytics")
+	}
+	after := metrics.Records()
+	if len(after) != 3 {
+		t.Fatalf("metrics after late read = %#v, want injected + duration + late injected", after)
+	}
+	late := after[2]
+	if late.Name != skillInjectionMetricName || late.Tags["skill"] != "second" || late.Tags["plugin_id"] != "late_market" ||
+		late.Tags["model_slug"] != "gpt-5.4" || late.Tags["reasoning_effort"] != "high" {
+		t.Fatalf("late injected counter = %#v", late)
+	}
+	for _, record := range after {
+		if record.Name == skillTurnDurationMetricName && record.Tags["plugin_id"] == "late_market" {
+			t.Fatalf("late read emitted a duration for the finished turn: %#v", after)
+		}
+	}
+	// A later read after finish must still be deduplicated by the retained
+	// step's originating-turn set.
+	sink.RecordSkillInvocation(context.Background(), turn.SkillInvocation{
+		AuthorityKind: "executor",
+		AuthorityID:   "env-a",
+		PackageID:     "skill://env-a/skills/second",
+		MainResource:  "skill://env-a/skills/second/SKILL.md",
+		Name:          "second",
+		PluginID:      "late@market",
+	})
+	if got := len(metrics.Records()); got != 3 {
+		t.Fatalf("duplicate late read emitted metrics: %#v", metrics.Records())
+	}
+}
+
+// TestSkillTurnMetricsHostReadUsesNativePathScopeLikeRust verifies host skill
+// reads are keyed as Host{path, scope}: two different host skills that both
+// return resource SKILL.md must not collide, and telemetry carries the
+// discovered host scope rather than user.
+func TestSkillTurnMetricsHostReadUsesNativePathScopeLikeRust(t *testing.T) {
+	analytics := newRecordingTurnEventSink()
+	metrics := state.NewTaskMetrics()
+	router := &RuntimeRouter{services: RuntimeServices{
+		Analytics:             analytics,
+		SkillInjectionMetrics: metrics,
+	}}
+	router.startSkillTurnMetrics("thread-host", "turn-host", "gpt-5.4", "high", time.Now())
+	sink := router.skillInvocationSinkForTurn("thread-host", "turn-host", "gpt-5.4", "codex-test", "high")
+	for _, read := range []turn.SkillInvocation{
+		{
+			AuthorityKind:  "host",
+			MainResource:   "SKILL.md",
+			Name:           "first",
+			PluginID:       "docs@market",
+			HostNativePath: "C:/skills/first/SKILL.md",
+			HostScope:      "repo",
+		},
+		{
+			AuthorityKind:  "host",
+			MainResource:   "SKILL.md",
+			Name:           "second",
+			PluginID:       "docs@market",
+			HostNativePath: "C:/skills/second/SKILL.md",
+			HostScope:      "repo",
+		},
+	} {
+		sink.RecordSkillInvocation(context.Background(), read)
+	}
+	if records := metrics.Records(); len(records) != 2 {
+		t.Fatalf("metrics = %#v, want two distinct host invocations", records)
+	}
+	first := <-analytics.skillInvocation
+	if got := stringPtrValue(first.EventParams.SkillScope); got != "repo" {
+		t.Fatalf("skill scope = %q, want repo", got)
+	}
+	if first.SkillID == "" {
+		t.Fatal("missing host skill ID")
+	}
+	second := <-analytics.skillInvocation
+	if first.SkillID == second.SkillID {
+		t.Fatalf("host skill IDs collided: %q", first.SkillID)
+	}
+}
+
+// TestSkillTurnMetricsDedupeDirectAndNestedMainResourceReadLikeRust verifies
+// the shared per-turn implicit-invocation set: one direct read and one Code
+// Mode-style nested read of the same main resource emit a single event.
+func TestSkillTurnMetricsDedupeDirectAndNestedMainResourceReadLikeRust(t *testing.T) {
+	analytics := newRecordingTurnEventSink()
+	metrics := state.NewTaskMetrics()
+	router := &RuntimeRouter{services: RuntimeServices{
+		Analytics:             analytics,
+		SkillInjectionMetrics: metrics,
+	}}
+	router.startSkillTurnMetrics("thread-dedupe", "turn-a", "gpt-5.4", "high", time.Now())
+	sink := router.skillInvocationSinkForTurn("thread-dedupe", "turn-a", "gpt-5.4", "codex-test", "high")
+	invocation := turn.SkillInvocation{
+		AuthorityKind: "executor",
+		AuthorityID:   "env-a",
+		PackageID:     "skill://env-a/skills/review",
+		MainResource:  "skill://env-a/skills/review/SKILL.md",
+		Name:          "review",
+		PluginID:      "docs@market",
+	}
+	sink.RecordSkillInvocation(context.Background(), invocation)
+	sink.RecordSkillInvocation(context.Background(), invocation)
+	records := metrics.Records()
+	if len(records) != 1 || records[0].Name != skillInjectionMetricName {
+		t.Fatalf("metrics = %#v, want one injected counter", records)
+	}
+	select {
+	case event := <-analytics.skillInvocation:
+		if event.SkillName != "review" {
+			t.Fatalf("event = %#v", event)
+		}
+	default:
+		t.Fatal("missing skill invocation analytics event")
+	}
+	select {
+	case extra := <-analytics.skillInvocation:
+		t.Fatalf("duplicate skill invocation analytics event = %#v", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+}

@@ -139,9 +139,13 @@ type ToolRegistryOptions struct {
 	// SkillMetrics receives the bounded skill tool outcome counters
 	// (Rust #59295 codex.skills.read.result / codex.skills.installations.result).
 	// Nil disables the counters.
-	SkillMetrics       SkillToolMetrics
-	OpenAIFileRewriter *mcp.OpenAIFileRewriter
-	Model              string
+	SkillMetrics SkillToolMetrics
+	// SkillInvocationSink receives the skill invocations the skills tool
+	// detects, attributed to the turn that built this step's tools (Rust
+	// #70558). Nil leaves invocation reporting to the host's post-tool hook.
+	SkillInvocationSink SkillInvocationSink
+	OpenAIFileRewriter  *mcp.OpenAIFileRewriter
+	Model               string
 	// ModelConfirmationPolicies carries the issuing model's Browser Use /
 	// Computer Use confirmation-policy Markdown (#41072), forwarded to actor MCP
 	// calls. Nil results in an empty openai/confirmation_policies object for

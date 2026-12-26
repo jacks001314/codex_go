@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"codex_go/config"
+	contextfrag "codex_go/context"
 	"codex_go/model"
 	"codex_go/utils"
 )
@@ -214,6 +215,70 @@ func BuildMemoryToolDeveloperInstructionsForVersion(codexHome string, version co
 		"base_path":      basePath,
 		"memory_summary": memorySummary,
 	})
+}
+
+// MemoryContextFragmentChunkBytes mirrors Rust's 8,900-byte V2 memory prompt
+// fragment limit (ext/memories/src/extension.rs #70557).
+const MemoryContextFragmentChunkBytes = 8_900
+
+// BuildMemoryToolDeveloperInstructionsFragmentsForVersion renders the memory
+// read-path developer instructions as typed context fragments, mirroring Rust
+// MemoriesExtension::contribute_thread_context (ext/memories/src/extension.rs
+// #70557):
+//
+//   - V1 contributes the complete rendered instructions as one developer
+//     fragment, with no chunking and no byte truncation.
+//   - V2 splits the complete rendered instructions (template plus summary) at
+//     UTF-8 character boundaries into fragments of at most 8,900 bytes so the
+//     whole summary survives across fragment boundaries.
+//
+// Every returned fragment carries the "memories.instructions" content kind
+// (context.MemoryReadInstructionsKind), and joining their text restores the
+// complete instructions byte-for-byte. A missing or blank summary yields nil
+// (Rust returns an empty Vec).
+func BuildMemoryToolDeveloperInstructionsFragmentsForVersion(codexHome string, version config.MemoryVersion) []contextfrag.Fragment {
+	instructions := BuildMemoryToolDeveloperInstructionsForVersion(codexHome, version)
+	if instructions == "" {
+		return nil
+	}
+	if version != config.MemoryVersionV2 {
+		return []contextfrag.Fragment{&contextfrag.MemoryContextFragment{Text: instructions}}
+	}
+	chunks := memoryInstructionsUTF8Chunks(instructions, MemoryContextFragmentChunkBytes)
+	fragments := make([]contextfrag.Fragment, 0, len(chunks))
+	for _, chunk := range chunks {
+		fragments = append(fragments, &contextfrag.MemoryContextFragment{Text: chunk})
+	}
+	return fragments
+}
+
+// memoryInstructionsUTF8Chunks splits text into UTF-8-safe chunks of at most
+// maxBytes bytes, mirroring Rust's
+// `remaining.floor_char_boundary(remaining.len().min(8_900))` loop. Joining
+// the chunks restores the input byte-for-byte.
+func memoryInstructionsUTF8Chunks(text string, maxBytes int) []string {
+	if maxBytes <= 0 || len(text) <= maxBytes {
+		return []string{text}
+	}
+	chunks := make([]string, 0, (len(text)+maxBytes-1)/maxBytes)
+	for len(text) > 0 {
+		end := len(text)
+		if end > maxBytes {
+			end = maxBytes
+			for end > 0 && !utf8.RuneStart(text[end]) {
+				end--
+			}
+			if end == 0 {
+				// A single rune wider than the cap: keep it whole so the
+				// loop always advances.
+				_, size := utf8.DecodeRuneInString(text)
+				end = size
+			}
+		}
+		chunks = append(chunks, text[:end])
+		text = text[end:]
+	}
+	return chunks
 }
 
 // memoryToolDeveloperInstructionsTemplate mirrors Rust

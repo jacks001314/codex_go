@@ -636,17 +636,17 @@ func TestReadRemoteMarketplaceManifestPluginMaterializesSource(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read(remote-sample) error = %v", err)
 	}
-	if materializedSource == nil || materializedSource.URL != "https://github.com/acme/remote-sample.git" || materializedSource.RefName == nil || *materializedSource.RefName != "main" {
-		t.Fatalf("materialized source = %#v", materializedSource)
+	if materializedSource != nil || materializedDestination != "" {
+		t.Fatalf("uninstalled remote read cloned source: source=%#v destination=%q", materializedSource, materializedDestination)
 	}
-	if materializedDestination != filepath.Join(installRoot, InstalledMarketplacePluginsDir, "debug", "remote-sample") {
-		t.Fatalf("materialized destination = %q", materializedDestination)
+	if read.Plugin.Summary.Installed || stringPtrValue(read.Plugin.Summary.LocalVersion) != "" || stringPtrValue(read.Plugin.Summary.InstalledPath) != "" {
+		t.Fatalf("uninstalled remote read summary = %#v", read.Plugin.Summary)
 	}
-	if read.Plugin.ManifestPath != filepath.Join(materializedDestination, "plugin", ".codex-plugin", "plugin.json") || !read.Plugin.Summary.HasSkills {
-		t.Fatalf("Read(remote-sample) = %#v", read.Plugin)
+	if !strings.Contains(stringPtrValue(read.Plugin.Description), "This is a cross-repo plugin. Install it to view more detailed information.") {
+		t.Fatalf("uninstalled remote read description = %q", stringPtrValue(read.Plugin.Description))
 	}
-	if len(read.Plugin.MCPServers) != 1 || read.Plugin.MCPServers[0] != "remote-sample-docs" {
-		t.Fatalf("read MCP servers = %#v", read.Plugin.MCPServers)
+	if len(read.Plugin.Skills) != 0 || len(read.Plugin.MCPServers) != 0 {
+		t.Fatalf("uninstalled remote read exposed details: skills=%#v mcp=%#v", read.Plugin.Skills, read.Plugin.MCPServers)
 	}
 }
 
@@ -683,16 +683,23 @@ func TestReadSkillRemoteMarketplaceManifestPluginMaterializesSource(t *testing.T
 	if materializeCalls != 1 {
 		t.Fatalf("cached materialize calls = %d, want 1", materializeCalls)
 	}
-	if read.Plugin.ManifestPath != filepath.Join(installRoot, InstalledMarketplacePluginsDir, "debug", "remote-sample", "plugin", ".codex-plugin", "plugin.json") {
-		t.Fatalf("cached read plugin = %#v", read.Plugin)
+	// The materialized skill is served from the runtime cache, while a service
+	// with no plugin store still reads an install prompt without exposing the
+	// materialized manifest path (Rust #70388/#70617).
+	if read.Plugin.Summary.Installed || read.Plugin.ManifestPath != "" {
+		t.Fatalf("uninstalled read should be an install prompt: %#v", read.Plugin)
+	}
+	if !strings.Contains(stringPtrValue(read.Plugin.Description), "This is a cross-repo plugin.") {
+		t.Fatalf("uninstalled read description = %q", stringPtrValue(read.Plugin.Description))
 	}
 }
 
 func TestInstallRemoteMarketplaceManifestPluginMaterializesSource(t *testing.T) {
 	root := t.TempDir()
 	writeTestRemoteMarketplacePlugin(t, root, "remote-sample", "plugin")
-	installRoot := t.TempDir()
+	home, installRoot := t.TempDir(), t.TempDir()
 	service := NewPluginService()
+	service.SetCodexHome(home)
 	service.SetMarketplaceInstallRoot(installRoot)
 	service.SetMarketplacePluginMaterializer(MarketplacePluginMaterializerFunc(func(source *ParsedMarketplaceSource, destination string) error {
 		writeMaterializedTestPlugin(t, filepath.Join(destination, "plugin"), "remote-sample")
@@ -721,8 +728,8 @@ func TestInstallRemoteMarketplaceManifestPluginMaterializesSource(t *testing.T) 
 	if err != nil {
 		t.Fatalf("Read(installed remote-sample) error = %v", err)
 	}
-	if read.Plugin.Summary.Source.Path != filepath.Join(installRoot, InstalledMarketplacePluginsDir, "debug", "remote-sample", "plugin") {
-		t.Fatalf("read source = %#v", read.Plugin.Summary.Source)
+	if read.Plugin.Summary.Source.Path != "plugin" {
+		t.Fatalf("read source = %#v, want marketplace-declared subdirectory", read.Plugin.Summary.Source)
 	}
 	materializedRoot := filepath.Join(installRoot, InstalledMarketplacePluginsDir, "debug", "remote-sample")
 	if _, err := os.Stat(materializedRoot); err != nil {
@@ -791,6 +798,10 @@ func TestReadInstalledRemotePluginRematerializesMissingRoot(t *testing.T) {
 		t.Fatalf("Install(remote-sample) error = %v", err)
 	}
 
+	// Rust #70386/#70388/#70617: an installed configured Git/NPM plugin is read
+	// from the plugin store cache, so removing the runtime materialization root
+	// does not trigger another clone. The active cached package keeps providing
+	// capabilities, skill roots and details.
 	materializedRoot := filepath.Join(home, InstalledMarketplacesDir, InstalledMarketplacePluginsDir, "debug", "remote-sample")
 	if err := os.RemoveAll(materializedRoot); err != nil {
 		t.Fatalf("RemoveAll(materialized root) error = %v", err)
@@ -808,28 +819,32 @@ func TestReadInstalledRemotePluginRematerializesMissingRoot(t *testing.T) {
 	}))
 
 	capabilities := reloaded.EnabledCapabilities()
-	if materializeCalls != 1 {
-		t.Fatalf("capabilities materialize calls = %d, want 1", materializeCalls)
+	if materializeCalls != 0 {
+		t.Fatalf("capabilities materialize calls = %d, want 0 (store cache)", materializeCalls)
 	}
 	if len(capabilities) != 1 || len(capabilities[0].MCPServers) != 1 || capabilities[0].MCPServers[0] != "remote-sample-docs" {
-		t.Fatalf("rematerialized capabilities = %#v", capabilities)
+		t.Fatalf("cached capabilities = %#v", capabilities)
 	}
+	cachedRoot := filepath.Join(home, "plugins", "cache", "debug", "remote-sample", "local")
 	roots := reloaded.EnabledSkillRoots()
-	if len(roots) != 1 || roots[0].Root != filepath.Join(materializedRoot, "plugin", "skills") {
-		t.Fatalf("rematerialized skill roots = %#v", roots)
+	if len(roots) != 1 || roots[0].Root != filepath.Join(cachedRoot, "skills") {
+		t.Fatalf("cached skill roots = %#v", roots)
 	}
 	read, err := reloaded.Read(&PluginReadParams{MarketplaceName: "debug", PluginName: "remote-sample"})
 	if err != nil {
 		t.Fatalf("Read(remote-sample) error = %v", err)
 	}
-	if materializeCalls != 1 {
-		t.Fatalf("materialize calls = %d, want 1", materializeCalls)
+	if materializeCalls != 0 {
+		t.Fatalf("materialize calls = %d, want 0", materializeCalls)
 	}
-	if read.Plugin.ManifestPath != filepath.Join(materializedRoot, "plugin", ".codex-plugin", "plugin.json") || !read.Plugin.Summary.HasSkills {
-		t.Fatalf("rematerialized plugin = %#v", read.Plugin)
+	if read.Plugin.ManifestPath != filepath.Join(cachedRoot, ".codex-plugin", "plugin.json") || !read.Plugin.Summary.HasSkills {
+		t.Fatalf("cached plugin = %#v", read.Plugin)
 	}
 	if len(read.Plugin.MCPServers) != 1 || read.Plugin.MCPServers[0] != "remote-sample-docs" {
-		t.Fatalf("rematerialized MCP servers = %#v", read.Plugin.MCPServers)
+		t.Fatalf("cached MCP servers = %#v", read.Plugin.MCPServers)
+	}
+	if !read.Plugin.Summary.Installed || stringPtrValue(read.Plugin.Summary.LocalVersion) != "local" {
+		t.Fatalf("cached read summary = %#v", read.Plugin.Summary)
 	}
 }
 
@@ -1815,8 +1830,8 @@ func TestDiscoverableInstallCandidatesRematerializesInstalledRemotePluginConnect
 	}))
 
 	candidates := reloaded.DiscoverableInstallCandidates()
-	if materializeCalls != 1 {
-		t.Fatalf("materialize calls = %d, want 1", materializeCalls)
+	if materializeCalls != 0 {
+		t.Fatalf("materialize calls = %d, want 0 (store cache)", materializeCalls)
 	}
 	byID := map[string]DiscoverableInfo{}
 	for _, candidate := range candidates {

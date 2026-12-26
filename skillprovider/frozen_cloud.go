@@ -32,13 +32,17 @@ type frozenCloudSnapshot struct {
 }
 
 type frozenCloudSkill struct {
-	Package       *string            `json:"package"`
-	Name          *string            `json:"name"`
-	Description   *string            `json:"description"`
-	AliasRoot     *string            `json:"alias_root"`
-	MainResource  *string            `json:"main_resource"`
-	PromptVisible *bool              `json:"prompt_visible"`
-	Resources     *map[string]string `json:"resources"`
+	PluginID               *string            `json:"plugin_id,omitempty"`
+	RemotePluginID         *string            `json:"remote_plugin_id,omitempty"`
+	PluginDescription      *string            `json:"plugin_description,omitempty"`
+	PluginInstalledDefault *bool              `json:"plugin_installed_by_default,omitempty"`
+	Package                *string            `json:"package"`
+	Name                   *string            `json:"name"`
+	Description            *string            `json:"description"`
+	AliasRoot              *string            `json:"alias_root"`
+	MainResource           *string            `json:"main_resource"`
+	PromptVisible          *bool              `json:"prompt_visible"`
+	Resources              *map[string]string `json:"resources"`
 }
 
 // FrozenCloudProvider supplies an immutable cloud skill catalog and resource
@@ -134,6 +138,12 @@ func frozenCloudSkillEntry(skill frozenCloudSkill) (CatalogEntry, map[string]str
 		AliasRoot:     *skill.AliasRoot,
 		Enabled:       true,
 		PromptVisible: skill.PromptVisible == nil || *skill.PromptVisible,
+	}
+	if skill.PluginID != nil {
+		entry.PluginID = strings.TrimSpace(*skill.PluginID)
+	}
+	if skill.RemotePluginID != nil {
+		entry.RemotePluginID = strings.TrimSpace(*skill.RemotePluginID)
 	}
 	return entry, resources, nil
 }

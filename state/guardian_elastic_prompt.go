@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"codex_go/context"
+	"codex_go/retainedctx"
 )
 
 // BuildGuardianElasticPromptPartsWithSectionCosts composes the synchronous
@@ -38,17 +39,34 @@ func BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
 	budget GuardianElasticRequestBudget,
 	omissionNotice string,
 ) ([]GuardianPromptPart, []GuardianPromptSectionCost, []GuardianElasticTruncation, error) {
+	parts, costs, truncations, _, err := BuildGuardianElasticPromptPartsWithSectionCostsAndTruncationsAndMetadata(
+		action, transcript, options, config, budget, omissionNotice,
+	)
+	return parts, costs, truncations, err
+}
+
+// BuildGuardianElasticPromptPartsWithSectionCostsAndTruncationsAndMetadata
+// performs the same admission and also returns the complete delivery metadata
+// recorded by the sections that actually survived selection (Rust #70342).
+func BuildGuardianElasticPromptPartsWithSectionCostsAndTruncationsAndMetadata(
+	action Action,
+	transcript []GuardianTranscriptEntry,
+	options BuildPromptOptions,
+	config GuardianElasticBudgetConfig,
+	budget GuardianElasticRequestBudget,
+	omissionNotice string,
+) ([]GuardianPromptPart, []GuardianPromptSectionCost, []GuardianElasticTruncation, *retainedctx.HarnessMetadata, error) {
 	if err := action.Validate(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	sections, err := composeGuardianElasticPromptSections(action, transcript, options, config)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	contextValue := GuardianElasticContext{Sections: sections}
 	prepared, err := PrepareGuardianElasticEntries(contextValue, config)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	admitted, err := EnforceGuardianElasticBudgetWithDedup(
 		prepared,
@@ -60,14 +78,14 @@ func BuildGuardianElasticPromptPartsWithSectionCostsAndTruncations(
 		},
 	)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	admitGuardianElasticEnclosingCall(&admitted, action, options, config, budget)
 	parts, costs, err := renderGuardianElasticPromptParts(admitted)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	return parts, costs, admitted.Truncations, nil
+	return parts, costs, admitted.Truncations, GuardianElasticDeliveryMetadata(admitted), nil
 }
 
 func composeGuardianElasticPromptSections(
@@ -88,14 +106,24 @@ func composeGuardianElasticPromptSections(
 		// while allowing the user and assistant evidence inside to be capped.
 		add("root_conversation", items, false)
 	}
-	if items := SenderUserMessagesSectionItems(options.RetainedContext); len(items) > 0 {
-		add("sender_user_messages", guardianElasticTextItems(items, GuardianElasticRequired(), true), false)
+	// Rust #70342: sender snapshots carry an immutable delivery source. They
+	// stay uncapped until prepared and are removed again if admitted reviewer
+	// history or the selected transcript already delivered that delivery ID.
+	if !SenderMessagesDelivered(options.RetainedContext, GuardianTranscriptRetainedSources(transcript), options.ReviewerHistory, true) {
+		if items := GuardianElasticSenderSectionItems(options.RetainedContext); len(items) > 0 {
+			add("sender_user_messages", items, false)
+		}
 	}
+	retainedFragments := renderRetainedInstructions(options.RetainedContext, true)
 	retained := OriginalRetainedInstructionSections(options.RetainedContext, options.Presentation)
 	retained = ApplyRetainedOmissionDeduplication(retained, options.PreviousRetainedOmissions, HasLegacyRetainedOrder(options.RetainedContext))
-	add("retained_user_instructions", guardianElasticRetainedItems(retained.Instructions), false)
+	add("retained_user_instructions", guardianElasticRetainedItemsWithSources(retained.Instructions, retainedFragments), false)
 	if options.Presentation != ActionPresentationAsync {
-		add("retained_assistant_context", guardianElasticTextItems(retained.AssistantContext, GuardianElasticOptional(GuardianElasticPriorityCommentary), true), false)
+		assistantItems := guardianElasticRetainedItemsWithSources(retained.AssistantContext, retainedFragments)
+		for index := range assistantItems {
+			assistantItems[index].Retention = GuardianElasticOptional(GuardianElasticPriorityCommentary)
+		}
+		add("retained_assistant_context", assistantItems, false)
 	}
 	if items := TrustedUserAnswersSectionItems(CollectOriginalVerifiedAnswers(options.RetainedContext).Fragments); len(items) > 0 {
 		add("trusted_user_answers", guardianElasticVerifiedAnswerItems(items), false)
@@ -161,7 +189,11 @@ func composeGuardianElasticPromptSections(
 	}
 	if options.Presentation == ActionPresentationAsync {
 		if len(retained.AssistantContext) > 0 {
-			add("retained_assistant_context", guardianElasticTextItems(retained.AssistantContext, GuardianElasticOptional(GuardianElasticPriorityCommentary), true), false)
+			assistantItems := guardianElasticRetainedItemsWithSources(retained.AssistantContext, retainedFragments)
+			for index := range assistantItems {
+				assistantItems[index].Retention = GuardianElasticOptional(GuardianElasticPriorityCommentary)
+			}
+			add("retained_assistant_context", assistantItems, false)
 		}
 	}
 	actionPrompt, argumentsTruncated, err := joinPlannedAction(action, options.Presentation, options.PlannedActionEntryTokens)
@@ -231,6 +263,119 @@ func guardianElasticVerifiedAnswerItems(items []string) []GuardianElasticItem {
 	return out
 }
 
+// guardianElasticRetainedFragmentItems wraps rendered retained fragments as
+// elastic items while preserving each original's complete source. Section
+// markers and omission notices carry no source and stay protected.
+func guardianElasticRetainedFragmentItems(fragments []RetainedInstructionItem, legacy bool, instructions bool) []GuardianElasticItem {
+	if !instructions && len(fragments) == 0 {
+		return nil
+	}
+	items := make([]RetainedInstructionItem, 0, len(fragments)+2)
+	if instructions {
+		start := retainedUserInstructionsStart
+		if legacy {
+			start = retainedUserInstructionsLegacyStart
+		}
+		items = append(items, RetainedInstructionItem{Content: start, Kind: RetainedInstructionFraming})
+	}
+	items = append(items, fragments...)
+	if instructions {
+		items = append(items, RetainedInstructionItem{Content: retainedUserInstructionsEnd, Kind: RetainedInstructionFraming})
+	} else {
+		items = append([]RetainedInstructionItem{{Content: retainedAssistantContextStart, Kind: RetainedInstructionFraming}}, items...)
+		items = append(items, RetainedInstructionItem{Content: retainedAssistantContextEnd, Kind: RetainedInstructionFraming})
+	}
+	out := make([]GuardianElasticItem, 0, len(items))
+	for _, item := range items {
+		policy := RetainedInstructionPolicy(item.Kind)
+		retention := GuardianElasticRequired()
+		if !policy.Required {
+			retention = GuardianElasticOptional(policy.Priority)
+		}
+		out = append(out, GuardianElasticItem{
+			Text:      item.Content + "\n",
+			Retention: retention,
+			Protected: guardianElasticPromptFraming(item.Content),
+			Source:    item.Source,
+		})
+	}
+	return out
+}
+
+// guardianElasticApplyOmissionDeduplication applies the same suppression and
+// availability-change rules as ApplyRetainedOmissionDeduplication while
+// retaining each surviving instruction item's source metadata.
+func guardianElasticApplyOmissionDeduplication(instructions, assistant []GuardianElasticItem, previous *GuardianRetainedOmissions, legacy bool) []GuardianElasticItem {
+	if previous == nil || hasSplitAssistantOmissionSectionTexts(assistant) {
+		return instructions
+	}
+	plainInstructions := make([]string, 0, len(instructions))
+	for _, item := range instructions {
+		plainInstructions = append(plainInstructions, item.Text)
+	}
+	plainAssistant := make([]string, 0, len(assistant))
+	for _, item := range assistant {
+		plainAssistant = append(plainAssistant, item.Text)
+	}
+	deduped := ApplyRetainedOmissionDeduplication(RetainedInstructionSections{Instructions: plainInstructions, AssistantContext: plainAssistant}, previous, legacy)
+	// Fast path: unchanged text keeps source identity exactly.
+	if len(deduped.Instructions) == len(instructions) && len(deduped.AssistantContext) == len(assistant) {
+		same := true
+		for i := range instructions {
+			if deduped.Instructions[i] != instructions[i].Text {
+				same = false
+				break
+			}
+		}
+		for i := range assistant {
+			if deduped.AssistantContext[i] != assistant[i].Text {
+				same = false
+				break
+			}
+		}
+		if same {
+			return instructions
+		}
+	}
+	// Rebuild from matching original items so surviving originals keep Sources.
+	out := make([]GuardianElasticItem, 0, len(deduped.Instructions))
+	for _, text := range deduped.Instructions {
+		if found, ok := guardianElasticItemByText(instructions, text); ok {
+			out = append(out, found)
+			continue
+		}
+		out = append(out, guardianElasticFramingItem(text))
+	}
+	return out
+}
+
+func hasSplitAssistantOmissionSectionTexts(items []GuardianElasticItem) bool {
+	notice := RetainedAssistantOmissionNotice()
+	for _, item := range items {
+		if strings.TrimRight(item.Text, "\n") == strings.TrimRight(notice, "\n") {
+			return true
+		}
+	}
+	return false
+}
+
+func guardianElasticItemByText(items []GuardianElasticItem, text string) (GuardianElasticItem, bool) {
+	for _, item := range items {
+		if item.Text == text {
+			return item, true
+		}
+	}
+	return GuardianElasticItem{}, false
+}
+
+func guardianElasticFramingItem(text string) GuardianElasticItem {
+	return GuardianElasticItem{
+		Text:      text,
+		Retention: GuardianElasticRequired(),
+		Protected: true,
+	}
+}
+
 func guardianElasticRetainedItems(items []string) []GuardianElasticItem {
 	out := make([]GuardianElasticItem, 0, len(items))
 	for _, item := range items {
@@ -241,6 +386,22 @@ func guardianElasticRetainedItems(items []string) []GuardianElasticItem {
 		out = append(out, GuardianElasticItem{
 			Text: item, Retention: retention, Protected: guardianElasticPromptFraming(item),
 		})
+	}
+	return out
+}
+
+// guardianElasticRetainedItemsWithSources preserves complete sources on the
+// rendered fixed/elastic retained items so delivery metadata can be recorded.
+func guardianElasticRetainedItemsWithSources(items []string, fragments []RetainedInstructionItem) []GuardianElasticItem {
+	byText := make(map[string]*retainedctx.RetainedSource, len(fragments))
+	for _, fragment := range fragments {
+		byText[fragment.Content+"\n"] = fragment.Source
+	}
+	out := guardianElasticRetainedItems(items)
+	for index := range out {
+		if source, ok := byText[out[index].Text]; ok {
+			out[index].Source = source
+		}
 	}
 	return out
 }
@@ -271,7 +432,7 @@ func rededuplicateGuardianElasticRetained(
 	}
 	sources := contextValue.RequiredTranscriptSources(selected)
 	fragments := renderRetainedInstructions(options.RetainedContext, true)
-	remaining := RemoveDeliveredRetainedInstructions(fragments, sources, nil)
+	remaining := removeDeliveredRetainedInstructions(fragments, sources, options.ReviewerHistory, true)
 	var updated RetainedInstructionSections
 	if options.Presentation == ActionPresentationAsync {
 		updated = retainedInstructionSectionPair(remaining, HasLegacyRetainedOrder(options.RetainedContext))
@@ -280,24 +441,55 @@ func rededuplicateGuardianElasticRetained(
 	}
 	updated = ApplyRetainedOmissionDeduplication(updated, options.PreviousRetainedOmissions, HasLegacyRetainedOrder(options.RetainedContext))
 	oldInstructions := guardianElasticPromptItemsByID(*contextValue, "retained_user_instructions")
-	newInstructions := guardianElasticRetainedItems(updated.Instructions)
 	oldAssistant := guardianElasticPromptItemsByID(*contextValue, "retained_assistant_context")
-	newAssistant := guardianElasticTextItems(updated.AssistantContext, GuardianElasticOptional(GuardianElasticPriorityCommentary), true)
+	newInstructions := guardianElasticRetainedItemsWithSources(updated.Instructions, remaining)
+	newAssistant := guardianElasticRetainedItemsWithSources(updated.AssistantContext, remaining)
+	for index := range newAssistant {
+		newAssistant[index].Retention = GuardianElasticOptional(GuardianElasticPriorityCommentary)
+	}
 	changed := !guardianElasticPromptItemTextEqual(oldInstructions, newInstructions) ||
-		!guardianElasticPromptItemTextEqual(oldAssistant, newAssistant)
+		!guardianElasticPromptItemTextEqual(oldAssistant, newAssistant) ||
+		!guardianElasticPromptItemIdentityEqual(oldInstructions, newInstructions) ||
+		!guardianElasticPromptItemIdentityEqual(oldAssistant, newAssistant)
+	oldSender := guardianElasticPromptItemsByID(*contextValue, "sender_user_messages")
+	senderDropped := len(oldSender) > 0 && SenderMessagesDelivered(options.RetainedContext, sources, options.ReviewerHistory, true)
+	changed = changed || senderDropped
 	if !changed {
 		return false, nil
 	}
 	guardianElasticReplacePromptItems(contextValue, "retained_user_instructions", newInstructions)
 	guardianElasticReplacePromptItems(contextValue, "retained_assistant_context", newAssistant)
+	if senderDropped {
+		guardianElasticReplacePromptItems(contextValue, "sender_user_messages", nil)
+	}
 	truncations := contextValue.Truncations[:0]
 	for _, observation := range contextValue.Truncations {
-		if observation.Component != "retained_user_instructions" && observation.Component != "retained_assistant_context" {
-			truncations = append(truncations, observation)
+		if observation.Source != nil && !observation.Source.Complete {
+			if observation.Component == "sender_user_messages" && senderDropped {
+				continue
+			}
+			if observation.Component == "retained_user_instructions" || observation.Component == "retained_assistant_context" {
+				if !guardianRetainedFragmentsContainSource(remaining, observation.Source) {
+					continue
+				}
+			}
 		}
+		truncations = append(truncations, observation)
 	}
 	contextValue.Truncations = truncations
 	return true, nil
+}
+
+func guardianRetainedFragmentsContainSource(fragments []RetainedInstructionItem, source *retainedctx.RetainedSource) bool {
+	if source == nil {
+		return false
+	}
+	for _, fragment := range fragments {
+		if fragment.Source != nil && *fragment.Source == *source {
+			return true
+		}
+	}
+	return false
 }
 
 func guardianElasticPromptItemsByID(contextValue GuardianElasticContext, id string) []GuardianElasticItem {
@@ -333,6 +525,25 @@ func guardianElasticReplacePromptItems(contextValue *GuardianElasticContext, id 
 		sections = append(sections, GuardianElasticSectionOutput{ID: id, Items: append([]GuardianElasticItem(nil), items...)})
 	}
 	contextValue.Sections = sections
+}
+
+func guardianElasticPromptItemIdentityEqual(left, right []GuardianElasticItem) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for index := range left {
+		ls, rs := left[index].Source, right[index].Source
+		if ls == nil || rs == nil {
+			if ls != rs {
+				return false
+			}
+			continue
+		}
+		if *ls != *rs {
+			return false
+		}
+	}
+	return true
 }
 
 func guardianElasticPromptItemTextEqual(left, right []GuardianElasticItem) bool {
