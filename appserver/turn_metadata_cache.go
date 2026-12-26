@@ -34,11 +34,14 @@ const turnMetadataCacheFormat = 4096
 
 // Projected thread item tags the extraction supports.
 const (
-	turnMetadataItemUserMessage     = "userMessage"
-	turnMetadataItemWebSearch       = "webSearch"
-	turnMetadataItemImageGeneration = "imageGeneration"
-	turnMetadataItemReasoning       = "reasoning"
-	turnMetadataItemSleep           = "sleep"
+	turnMetadataItemUserMessage       = "userMessage"
+	turnMetadataItemWebSearch         = "webSearch"
+	turnMetadataItemImageGeneration   = "imageGeneration"
+	turnMetadataItemReasoning         = "reasoning"
+	turnMetadataItemAgentMessage      = "agentMessage"
+	turnMetadataItemCommandExecution  = "commandExecution"
+	turnMetadataItemContextCompaction = "contextCompaction"
+	turnMetadataItemSleep             = "sleep"
 )
 
 // turnMetadataChannelCapacity bounds the committed-change queue. A full queue
@@ -531,14 +534,102 @@ func extractTurnMetadataFacts(payload []byte, inSummary bool) ([]ThreadTurnMetad
 	case turnMetadataItemImageGeneration:
 		return []ThreadTurnMetadataRecord{collectTurnMetadataGeneratedImage(item)}, true
 	case turnMetadataItemReasoning:
-		// Only a reasoning item without any summary text is supported.
-		summary, _ := item["summary"].([]any)
-		for _, entry := range summary {
-			if text, _ := entry.(string); strings.TrimSpace(text) != "" {
+		// Rust checks every summary section and ignores raw content. An
+		// all-empty summary contributes no facts; a non-empty summary becomes a
+		// single `reasoning` record.
+		entries := turnMetadataAnySlice(item["summary"])
+		for _, entry := range entries {
+			text, ok := entry.(string)
+			if !ok {
 				return nil, false
+			}
+			if text != "" {
+				return []ThreadTurnMetadataRecord{{Type: "reasoning"}}, true
 			}
 		}
 		return []ThreadTurnMetadataRecord{}, true
+	case turnMetadataItemAgentMessage:
+		phase, _ := item["phase"].(string)
+		if phase != "commentary" {
+			return nil, false
+		}
+		for _, key := range []string{"moderation", "delivery", "questions", "memoryCitation"} {
+			if value, present := item[key]; present && value != nil {
+				return nil, false
+			}
+		}
+		text, _ := item["text"].(string)
+		for _, line := range strings.Split(text, "\n") {
+			trimmedLeft := strings.TrimLeft(line, " \t\r\f\v")
+			if strings.HasPrefix(trimmedLeft, "::") ||
+				(strings.Contains(line, "::") && strings.ContainsAny(line, "{[")) ||
+				strings.Contains(text, "\ue200") || strings.Contains(text, "†L") ||
+				strings.Contains(text, ":codex-file-citation") {
+				return nil, false
+			}
+		}
+		if strings.TrimSpace(text) == "" {
+			return []ThreadTurnMetadataRecord{}, true
+		}
+		return []ThreadTurnMetadataRecord{{Type: "commentary"}}, true
+	case turnMetadataItemCommandExecution:
+		// The real extractor receives `ThreadItemPayload::CommandExecution`, so
+		// required serde fields must deserialize before the activity rules run.
+		// Projected history can contain older or foreign payloads; those must
+		// leave the turn unavailable rather than be summarized as a command.
+		if _, ok := item["command"].(string); !ok {
+			return nil, false
+		}
+		if _, ok := item["cwd"].(string); !ok {
+			return nil, false
+		}
+		status, _ := item["status"].(string)
+		if status != "inProgress" && status != "completed" && status != "failed" && status != "declined" {
+			return nil, false
+		}
+		rawActions, ok := item["commandActions"].([]any)
+		if !ok {
+			return nil, false
+		}
+		actions := turnMetadataAnySlice(rawActions)
+		for _, rawAction := range actions {
+			action, _ := rawAction.(map[string]any)
+			if action == nil {
+				return nil, false
+			}
+			kind, _ := action["type"].(string)
+			path, pathOK := action["path"].(string)
+			name, _ := action["name"].(string)
+			switch kind {
+			case "read":
+				if _, ok := action["command"].(string); !ok {
+					return nil, false
+				}
+				if _, ok := action["name"].(string); !ok {
+					return nil, false
+				}
+				if _, ok := action["path"].(string); !ok {
+					return nil, false
+				}
+				if turnMetadataSkillPath(path) || turnMetadataSkillPath(name) {
+					return nil, false
+				}
+			case "search", "listFiles":
+				if _, ok := action["command"].(string); !ok {
+					return nil, false
+				}
+				if pathOK && turnMetadataSkillPath(path) {
+					return nil, false
+				}
+			case "unknown":
+				if _, ok := action["command"].(string); !ok {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+		}
+		return []ThreadTurnMetadataRecord{{Type: "command"}}, true
 	case turnMetadataItemSleep:
 		return []ThreadTurnMetadataRecord{}, true
 	default:
@@ -813,4 +904,29 @@ func turnMetadataStringSlice(value any) []string {
 		out = append(out, text)
 	}
 	return out
+}
+
+func turnMetadataAnySlice(value any) []any {
+	if value == nil {
+		return nil
+	}
+	if slice, ok := value.([]any); ok {
+		return slice
+	}
+	return nil
+}
+
+func turnMetadataSkillPath(path string) bool {
+	parts := strings.FieldsFunc(strings.TrimSpace(path), func(r rune) bool { return r == '/' || r == '\\' })
+	hasRoot, hasSkill := false, false
+	for _, part := range parts {
+		lower := strings.ToLower(part)
+		if lower == ".codex" || lower == ".agents" || lower == "plugins" {
+			hasRoot = true
+		}
+		if lower == "skills" || lower == "skill.md" {
+			hasSkill = true
+		}
+	}
+	return hasRoot && hasSkill
 }

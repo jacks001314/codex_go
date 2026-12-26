@@ -25,6 +25,10 @@ const (
 // append-only developer section instead of rewriting tool definitions when the
 // catalog refreshes (Rust #49560).
 func (r *RuntimeRouter) modelCatalogWorldStateInputItem(threadID string, cfg *config.Config) (any, error) {
+	return r.modelCatalogWorldStateInputItemWithFreshWindow(threadID, cfg, false)
+}
+
+func (r *RuntimeRouter) modelCatalogWorldStateInputItemWithFreshWindow(threadID string, cfg *config.Config, freshWindow bool) (any, error) {
 	if r == nil || !modelCatalogWorldStateEnabled(cfg) {
 		return nil, nil
 	}
@@ -76,7 +80,7 @@ func (r *RuntimeRouter) modelCatalogWorldStateInputItem(threadID string, cfg *co
 		return nil, err
 	}
 	encoded := json.RawMessage(data)
-	if string(state.ModelCatalog) == string(encoded) {
+	if !freshWindow && string(state.ModelCatalog) == string(encoded) {
 		return nil, nil
 	}
 	state.ModelCatalog = encoded

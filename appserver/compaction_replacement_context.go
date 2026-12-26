@@ -70,7 +70,7 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 		}
 	}
 	startedAt := time.Now().UTC()
-	runConfig, err := r.appTurnConfigWithOptions(ctx, request.ThreadID, request.TurnID, "", params, startedAt.UnixMilli(), nil, false)
+	runConfig, err := r.appTurnConfigWithOptions(ctx, request.ThreadID, request.TurnID, "", params, startedAt.UnixMilli(), nil, false, true)
 	if err != nil {
 		return nil, err
 	}
@@ -91,11 +91,13 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 		contextRecord = record
 	}
 	initialContextItems := orderCompactionInitialContextItems(runConfig.InitialContextItems, runConfig.Instructions, contextRecord)
+	initialContextItems = normalizeCompactionReplacementContextItems(initialContextItems, runConfig.Instructions)
+	_ = latest
 	// Rust #59633 refreshes the command-session snapshot after compaction: the
 	// replacement window starts without the earlier fragment, so re-render it
 	// even when the retained sessions did not change.
 	if runConfig.CommandSessionsItem == nil {
-		commandSessions, commandSessionsErr := r.commandSessionsWorldStateSection(request.ThreadID, request.TurnID, runConfig.Config, runConfig.WriteStdinAvailable, startedAt, true)
+		commandSessions, commandSessionsErr := r.commandSessionsWorldStateSection(request.ThreadID, request.TurnID, runConfig.Config, runConfig.WriteStdinAvailable, startedAt, false)
 		if commandSessionsErr != nil {
 			return nil, commandSessionsErr
 		}
@@ -125,6 +127,9 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 	if err != nil {
 		return nil, err
 	}
+	// Re-render the final context once more after the apps provider ran so the
+	// replacement window shows exact Rust grouping and no duplicate fragments.
+	initialContextItems = normalizeCompactionReplacementContextItems(initialContextItems, runConfig.Instructions)
 	items, err := compactItemsFromInputItems(initialContextItems, request.TurnID, startedAt)
 	if err != nil {
 		return nil, err
@@ -150,6 +155,79 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 		WorldState:         worldState,
 		Record:             latest,
 	}, nil
+}
+
+// normalizeCompactionReplacementContextItems mirrors Rust's fresh-window
+// render grouping: one standalone base-instruction developer item, one merged
+// skills+permissions developer item, one environment user item, and no
+// transient state fragments that have no current content.
+func normalizeCompactionReplacementContextItems(items []any, instructions string) []any {
+	instructions = strings.TrimSpace(instructions)
+	out := make([]any, 0, len(items))
+	seenEnvironment := false
+	skillsIndex := -1
+	for _, value := range items {
+		raw, ok := value.(map[string]any)
+		if !ok {
+			out = append(out, value)
+			continue
+		}
+		role := strings.TrimSpace(stringFromAny(raw["role"]))
+		text := strings.TrimSpace(textFromInputItemContent(raw["content"]))
+		if role == "developer" && strings.Contains(text, "<skills_instructions>") && !strings.Contains(text, "</skills_instructions>") {
+			continue
+		}
+		if inputItemType(value) == "additional_tools" {
+			out = append(out, value)
+			continue
+		}
+		if role == "developer" && instructions != "" && text == instructions {
+			out = append(out, value)
+			continue
+		}
+		if role == "developer" && strings.Contains(text, "<skills_instructions>") {
+			reset := cloneAnyMap(raw)
+			trimmed := text
+			if end := strings.Index(trimmed, "</skills_instructions>"); end >= 0 {
+				trimmed = strings.TrimSpace(trimmed[:end+len("</skills_instructions>")])
+			}
+			reset["content"] = []any{map[string]any{"type": "input_text", "text": trimmed}}
+			out = append(out, reset)
+			skillsIndex = len(out) - 1
+			continue
+		}
+		if role == "developer" && strings.Contains(text, "<permissions instructions>") {
+			if skillsIndex >= 0 {
+				if merged, ok := out[skillsIndex].(map[string]any); ok {
+					merged["content"] = append(anySliceMap(merged["content"]), map[string]any{"type": "input_text", "text": text})
+				}
+			}
+			continue
+		}
+		if role == "user" && strings.Contains(text, "<environment_context>") {
+			if seenEnvironment {
+				continue
+			}
+			seenEnvironment = true
+			out = append(out, value)
+			continue
+		}
+		if role == "developer" && strings.Contains(text, "<command_sessions>") && strings.Contains(text, "none") {
+			continue
+		}
+		if role == "developer" && strings.Contains(text, "<tools>") && strings.Contains(text, "Removed deferred tool namespaces") {
+			continue
+		}
+		out = append(out, value)
+	}
+	return out
+}
+
+func anySliceMap(value any) []any {
+	if slice, ok := value.([]any); ok {
+		return append([]any(nil), slice...)
+	}
+	return []any{}
 }
 
 func cwdForReplacementRecord(latest *session.Record, fallback *session.Record) string {
@@ -180,10 +258,24 @@ func compactItemsFromInputItems(items []any, turnID string, now time.Time) ([]co
 		if passthrough, ok := payload["internal_chat_message_metadata_passthrough"].(map[string]any); ok {
 			itemTurnID = firstNonEmpty(firstNonEmpty(stringFromMap(passthrough, "turn_id"), stringFromMap(passthrough, "turnId")), itemTurnID)
 		}
+		if strings.Contains(itemType, "additional_tools") {
+			out = append(out, compact.Item{ID: itemID, Type: itemType, Role: stringFromMap(payload, "role"), Text: text, Kind: stringFromMap(payload, "kind"), TurnID: itemTurnID, Created: now, Data: payload, Raw: append(json.RawMessage(nil), raw...)})
+			continue
+		}
+		if len(payload) == 0 {
+			continue
+		}
+		role := strings.TrimSpace(stringFromMap(payload, "role"))
+		if itemType == "message" {
+			// only context messages should be kept in replacement prefix
+			if role != "developer" && role != "user" && role != "system" {
+				continue
+			}
+		}
 		out = append(out, compact.Item{
 			ID:      itemID,
 			Type:    itemType,
-			Role:    stringFromMap(payload, "role"),
+			Role:    role,
 			Text:    text,
 			Kind:    stringFromMap(payload, "kind"),
 			TurnID:  itemTurnID,

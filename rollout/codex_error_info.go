@@ -20,6 +20,8 @@ var codexErrorInfoUnitTags = map[string]bool{
 	"projectSpendLimitExceeded":         true,
 	"organization_spend_limit_exceeded": true,
 	"organizationSpendLimitExceeded":    true,
+	"gateway_spend_limit_exceeded":      true,
+	"gatewaySpendLimitExceeded":         true,
 	"rate_limit_exceeded":               true,
 	"rateLimitExceeded":                 true,
 	"server_overloaded":                 true,

@@ -264,10 +264,11 @@ func (r *RuntimeRouter) commandSessionsWorldStateSection(threadID string, turnID
 	current.Omitted = omitted
 	current.PollingUnavailable = !writeStdinAvailable
 	emit := force
-	if !known {
+	if !known || force {
 		// A turn with no retained sessions and no previous section omits the
-		// section entirely (Rust #64993).
-		emit = emit || len(current.Sessions) > 0 || current.Omitted > 0
+		// section entirely (Rust #64993). A fresh window also omits an empty
+		// snapshot rather than rendering a stale removal notice.
+		emit = (len(current.Sessions) > 0 || current.Omitted > 0) || (force && known && !commandSessionsSnapshotsEqual(previous, current))
 	} else if !commandSessionsSnapshotsEqual(previous, current) {
 		emit = true
 	}

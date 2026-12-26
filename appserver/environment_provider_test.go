@@ -86,9 +86,15 @@ func TestEnvironmentManagerAppliesProviderSnapshotLikeRust(t *testing.T) {
 	if registry.ExecServerURL != "" || registry.StdioCommand != nil {
 		t.Fatalf("registry record = %#v, want only the Noise transport", registry)
 	}
-	// The local environment stays implicit and is never a record.
-	if _, ok := manager.Record(execserverclient.LocalEnvironmentID); ok {
-		t.Fatal("the local environment must not be registered as a record")
+	// The local environment stays out of List (executor discovery), while
+	// Record exposes the provider-registered local selection like Rust.
+	if _, ok := manager.Record(execserverclient.LocalEnvironmentID); !ok {
+		t.Fatal("the included local environment must be selectable")
+	}
+	for _, record := range manager.List() {
+		if record.EnvironmentID == execserverclient.LocalEnvironmentID {
+			t.Fatal("the local environment must stay implicit in executor discovery")
+		}
 	}
 }
 

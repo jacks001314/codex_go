@@ -921,3 +921,64 @@ func TestBuildLocalCompactedHistoryKeepsPendingMailAfterSummary(t *testing.T) {
 		t.Fatalf("history ids = %s, want %s: %+v", got, want, out)
 	}
 }
+
+// Rust `compact_remote_v2::build_v2_compacted_history` only retains user and
+// hook prompt messages (plus structured agent messages handled separately).
+// A regular assistant answer is not part of the V2 retention predicate.
+func TestBuildRemoteV2CompactedHistoryDropsPlainAssistantMessageLikeRust(t *testing.T) {
+	history := []Item{
+		{ID: "u1", Type: "message", Role: "user", Kind: "user_message", Text: "ALPHA"},
+		{ID: "a1", Type: "message", Role: "assistant", Text: "ALPHA"},
+		{ID: "u2", Type: "message", Role: "user", Kind: "user_message", Text: "BETA"},
+		{ID: "a2", Type: "message", Role: "assistant", Text: "BETA"},
+		{ID: "dev", Type: "message", Role: "developer", Text: "<skills_instructions>...</skills_instructions>"},
+		{ID: "env", Type: "message", Role: "user", Text: "<environment_context>...</environment_context>"},
+	}
+	out := BuildRemoteV2CompactedHistoryWithOptions(history, Item{ID: "cmp", Type: "message", Role: "user", Text: "summary"}, RemoteV2HistoryOptions{})
+	ids := make([]string, 0, len(out))
+	for i := range out {
+		ids = append(ids, out[i].ID)
+	}
+	for _, item := range out {
+		if item.ID == "a1" || item.ID == "a2" {
+			t.Fatalf("plain assistant message retained in V2 replacement: %v", ids)
+		}
+		if item.ID == "dev" {
+			t.Fatalf("plain developer message retained in V2 replacement: %v", ids)
+		}
+	}
+}
+
+// Go normalizes a regular assistant response into Type=agent_message while
+// retaining its raw response item type "message". Such an item newer than the
+// sampling checkpoint is sampled output, not unsampled inter-agent mail.
+func TestBuildRemoteV2CompactedHistoryDropsNormalizedAssistantAboveSamplingCheckpoint(t *testing.T) {
+	betaAssistant := Item{
+		ID:                     "beta-assistant",
+		Type:                   "agent_message",
+		Role:                   "assistant",
+		Kind:                   "agent_message",
+		Text:                   "BETA",
+		Raw:                    []byte(`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"BETA"}]}`),
+		HistorySequence:        5,
+		SampledThroughSequence: 4,
+	}
+	history := []Item{
+		{ID: "alpha-user", Type: "message", Role: "user", Kind: "user_message", Text: "ALPHA", HistorySequence: 1, SampledThroughSequence: 1},
+		betaAssistant,
+		{ID: "gamma-user", Type: "message", Role: "user", Kind: "user_message", Text: "GAMMA", HistorySequence: 6, SampledThroughSequence: 4},
+	}
+	out := BuildRemoteV2CompactedHistoryWithOptions(history, Item{ID: "cmp", Type: "message", Role: "user", Text: "summary"}, RemoteV2HistoryOptions{})
+	for _, item := range out {
+		if item.ID == "beta-assistant" {
+			t.Fatalf("normalized assistant above sampling checkpoint was retained as pending mail: %+v", out)
+		}
+	}
+	if _, hasPending := pendingMailSequence(history); hasPending {
+		t.Fatal("normalized assistant was classified as pending mail")
+	}
+	refreshed := RefreshRetainedHistorySequences([]Item{betaAssistant})
+	if refreshed[0].HistorySequence != 0 {
+		t.Fatalf("normalized assistant sequence must not be preserved as pending mail: %+v", refreshed[0])
+	}
+}

@@ -25,7 +25,7 @@ func additionalToolsRolloutItem(item *session.Item) (json.RawMessage, json.RawMe
 	if err != nil {
 		return nil, nil, false
 	}
-	return encoded, harnessMetadataFromSessionItem(item), true
+	return encoded, responseItemHarnessMetadata(item), true
 }
 
 // additionalToolsPayload prefers an already-serialized response item and falls

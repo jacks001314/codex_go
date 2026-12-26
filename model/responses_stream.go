@@ -382,13 +382,25 @@ type ResponsesReasoningPart struct {
 type ResponsesStreamHandler func(event *ResponsesStreamEvent)
 
 type ResponsesRateLimitSnapshot struct {
-	LimitID              string                    `json:"limitId,omitempty"`
-	LimitName            string                    `json:"limitName,omitempty"`
-	Primary              *ResponsesRateLimitWindow `json:"primary,omitempty"`
-	Secondary            *ResponsesRateLimitWindow `json:"secondary,omitempty"`
-	Credits              *ResponsesCreditsSnapshot `json:"credits,omitempty"`
-	PlanType             string                    `json:"planType,omitempty"`
-	RateLimitReachedType string                    `json:"rateLimitReachedType,omitempty"`
+	LimitID              string                         `json:"limitId,omitempty"`
+	HasLimitID           bool                           `json:"-"`
+	LimitName            string                         `json:"limitName,omitempty"`
+	NormalModelSlug      string                         `json:"normalModelSlug,omitempty"`
+	Primary              *ResponsesRateLimitWindow      `json:"primary,omitempty"`
+	Secondary            *ResponsesRateLimitWindow      `json:"secondary,omitempty"`
+	Credits              *ResponsesCreditsSnapshot      `json:"credits,omitempty"`
+	IndividualLimit      *ResponsesSpendControlSnapshot `json:"individualLimit,omitempty"`
+	SpendControlReached  *bool                          `json:"spendControlReached,omitempty"`
+	PlanType             string                         `json:"planType,omitempty"`
+	RateLimitReachedType string                         `json:"rateLimitReachedType,omitempty"`
+}
+
+type ResponsesSpendControlSnapshot struct {
+	Unit             string `json:"unit,omitempty"`
+	Limit            string `json:"limit"`
+	Used             string `json:"used"`
+	RemainingPercent int32  `json:"remainingPercent"`
+	ResetsAt         int64  `json:"resetsAt"`
 }
 
 type ResponsesRateLimitWindow struct {
@@ -430,6 +442,7 @@ func responsesSSECompletedEvent(sse *responsesSSEEvent) bool {
 var errResponsesStreamFailed = errors.New("response.failed event received")
 
 type responsesStreamAccumulator struct {
+	rateLimits            []ResponsesRateLimitSnapshot
 	responseID            string
 	serverModel           string
 	items                 []AgentItem
@@ -1201,17 +1214,28 @@ const (
 // carrier, so it emits the same header-derived events its success path emits.
 func emitUsageLimitErrorHeaderEvents(handler ResponsesStreamHandler, headers http.Header, err error) {
 	var apiErr *codexapi.APIError
-	if !errors.As(err, &apiErr) || apiErr.Kind != codexapi.ErrorRateLimit {
+	if !errors.As(err, &apiErr) {
 		return
 	}
-	for _, snapshot := range parseResponsesRateLimits(headers) {
-		rateLimit := snapshot
-		emitResponsesStreamEvent(handler, &ResponsesStreamEvent{
-			Kind:      ResponsesStreamEventRateLimits,
-			RateLimit: &rateLimit,
-			RawType:   string(ResponsesStreamEventRateLimits),
-		})
+	switch apiErr.Kind {
+	case codexapi.ErrorRateLimit, codexapi.ErrorGatewaySpendLimitExceeded:
+	case codexapi.ErrorAPIKeySpendLimitExceeded, codexapi.ErrorProjectSpendLimitExceeded, codexapi.ErrorOrganizationSpendLimitExceeded:
+	default:
+		return
 	}
+	snapshot := usageLimitActiveSnapshot(headers)
+	if snapshot == nil {
+		return
+	}
+	snapshot.RateLimitReachedType = usageLimitRateLimitReachedType(headers)
+	if apiErr.Kind != codexapi.ErrorRateLimit && !snapshot.hasData() && snapshot.RateLimitReachedType == "" {
+		return
+	}
+	emitResponsesStreamEvent(handler, &ResponsesStreamEvent{
+		Kind:      ResponsesStreamEventRateLimits,
+		RateLimit: snapshot,
+		RawType:   string(ResponsesStreamEventRateLimits),
+	})
 }
 
 func emitResponsesHeaderEvents(handler ResponsesStreamHandler, headers http.Header) {
@@ -1357,10 +1381,123 @@ func responseHeaderValues(values []string) string {
 	return strings.Join(parts, ", ")
 }
 
-func parseResponsesRateLimits(headers http.Header) []ResponsesRateLimitSnapshot {
-	if headers == nil {
+type responsesRateLimitEventWindowWire struct {
+	UsedPercent *float64 `json:"used_percent"`
+	WindowMins  *int64   `json:"window_minutes"`
+	ResetAt     *int64   `json:"reset_at"`
+}
+
+type responsesRateLimitEventDetailsWire struct {
+	Primary   *responsesRateLimitEventWindowWire `json:"primary"`
+	Secondary *responsesRateLimitEventWindowWire `json:"secondary"`
+}
+
+type responsesRateLimitEventCreditsWire struct {
+	HasCredits *bool   `json:"has_credits"`
+	Unlimited  *bool   `json:"unlimited"`
+	Balance    *string `json:"balance"`
+}
+
+type responsesRateLimitEventWire struct {
+	Type             *string                             `json:"type"`
+	PlanType         *string                             `json:"plan_type"`
+	RateLimits       *responsesRateLimitEventDetailsWire `json:"rate_limits"`
+	Credits          *responsesRateLimitEventCreditsWire `json:"credits"`
+	MeteredLimitName *string                             `json:"metered_limit_name"`
+	LimitName        *string                             `json:"limit_name"`
+}
+
+// parseResponsesRateLimitEvent mirrors Rust `parse_rate_limit_event`: it
+// strictly decodes `codex.rate_limits` payloads and returns nil when a
+// required field is missing or has the wrong JSON type.
+func parseResponsesRateLimitEvent(data []byte) *ResponsesRateLimitSnapshot {
+	var event responsesRateLimitEventWire
+	if err := json.Unmarshal(data, &event); err != nil || event.Type == nil || *event.Type != "codex.rate_limits" {
 		return nil
 	}
+	var primary, secondary *ResponsesRateLimitWindow
+	if event.RateLimits != nil {
+		if event.RateLimits.Primary != nil {
+			window, ok := parseResponsesRateLimitEventWindow(event.RateLimits.Primary)
+			if !ok {
+				return nil
+			}
+			primary = window
+		}
+		if event.RateLimits.Secondary != nil {
+			window, ok := parseResponsesRateLimitEventWindow(event.RateLimits.Secondary)
+			if !ok {
+				return nil
+			}
+			secondary = window
+		}
+	}
+	var credits *ResponsesCreditsSnapshot
+	if event.Credits != nil {
+		if event.Credits.HasCredits == nil || event.Credits.Unlimited == nil {
+			return nil
+		}
+		credits = &ResponsesCreditsSnapshot{HasCredits: *event.Credits.HasCredits, Unlimited: *event.Credits.Unlimited}
+		if event.Credits.Balance != nil {
+			balance := *event.Credits.Balance
+			credits.Balance = &balance
+		}
+	}
+	limitID := "codex"
+	if event.MeteredLimitName != nil {
+		limitID = normalizeResponsesLimitID(*event.MeteredLimitName)
+	} else if event.LimitName != nil {
+		limitID = normalizeResponsesLimitID(*event.LimitName)
+	}
+	planType := ""
+	if event.PlanType != nil {
+		planType = normalizeResponsesPlanType(*event.PlanType)
+	}
+	return &ResponsesRateLimitSnapshot{
+		LimitID:    limitID,
+		HasLimitID: true,
+		Primary:    primary,
+		Secondary:  secondary,
+		Credits:    credits,
+		PlanType:   planType,
+	}
+}
+
+func parseResponsesRateLimitEventWindow(wire *responsesRateLimitEventWindowWire) (*ResponsesRateLimitWindow, bool) {
+	if wire == nil || wire.UsedPercent == nil {
+		return nil, false
+	}
+	used := *wire.UsedPercent
+	if math.IsInf(used, 0) || math.IsNaN(used) {
+		return nil, false
+	}
+	var windowMinutes *int64
+	if wire.WindowMins != nil {
+		value := *wire.WindowMins
+		windowMinutes = &value
+	}
+	var resetAt *int64
+	if wire.ResetAt != nil {
+		value := *wire.ResetAt
+		resetAt = &value
+	}
+	return &ResponsesRateLimitWindow{UsedPercent: used, WindowDurationMins: windowMinutes, ResetsAt: resetAt}, true
+}
+
+func normalizeResponsesPlanType(value string) string {
+	switch value {
+	case "free", "go", "plus", "pro", "prolite", "promax", "team",
+		"self_serve_business_prolite", "self_serve_business_usage_based",
+		"business", "ent26", "hc_consumption", "law", "finserv",
+		"enterprise_cbp_automation", "enterprise_cbp_usage_based",
+		"enterprise", "edu", "edu_plus", "edu_pro", "sci", "sci_plus":
+		return value
+	default:
+		return "unknown"
+	}
+}
+
+func parseResponsesRateLimits(headers http.Header) []ResponsesRateLimitSnapshot {
 	snapshots := []ResponsesRateLimitSnapshot{}
 	if snapshot := parseResponsesRateLimit(headers, "codex"); snapshot != nil {
 		snapshots = append(snapshots, *snapshot)
@@ -1384,18 +1521,20 @@ func parseResponsesRateLimit(headers http.Header, limitID string) *ResponsesRate
 		normalized = "codex"
 	}
 	prefix := "x-" + strings.ReplaceAll(normalized, "_", "-")
+	limitName := strings.TrimSpace(responseHeaderValue(headers, prefix+"-limit-name"))
 	snapshot := &ResponsesRateLimitSnapshot{
-		LimitID:   normalized,
-		LimitName: responseHeaderValue(headers, prefix+"-limit-name"),
-		Primary:   parseResponsesRateLimitWindow(headers, prefix+"-primary"),
-		Secondary: parseResponsesRateLimitWindow(headers, prefix+"-secondary"),
-		Credits:   parseResponsesCredits(headers),
+		LimitID:    normalized,
+		HasLimitID: true,
+		LimitName:  limitName,
+		Primary:    parseResponsesRateLimitWindow(headers, prefix+"-primary"),
+		Secondary:  parseResponsesRateLimitWindow(headers, prefix+"-secondary"),
+		Credits:    parseResponsesCredits(headers),
 	}
 	return snapshot
 }
 
 func (s *ResponsesRateLimitSnapshot) hasData() bool {
-	return s != nil && (s.Primary != nil || s.Secondary != nil || s.Credits != nil || s.LimitName != "" || s.PlanType != "" || s.RateLimitReachedType != "")
+	return s != nil && (s.Primary != nil || s.Secondary != nil || s.Credits != nil)
 }
 
 func parseResponsesRateLimitWindow(headers http.Header, prefix string) *ResponsesRateLimitWindow {
@@ -1405,7 +1544,7 @@ func parseResponsesRateLimitWindow(headers http.Header, prefix string) *Response
 	}
 	windowDuration := responseHeaderInt64Pointer(headers, prefix+"-window-minutes")
 	resetsAt := responseHeaderInt64Pointer(headers, prefix+"-reset-at")
-	hasData := used != 0 || windowDuration != nil || resetsAt != nil
+	hasData := used != 0 || (windowDuration != nil && *windowDuration != 0) || resetsAt != nil
 	if !hasData {
 		return nil
 	}
@@ -1665,6 +1804,17 @@ func (a *responsesStreamAccumulator) apply(sse *responsesSSEEvent, handler Respo
 		return false, nil
 	}
 	a.emitServerModelMetadata(sse.Data, handler)
+	if rawType == "codex.rate_limits" {
+		if snapshot := parseResponsesRateLimitEvent(sse.Data); snapshot != nil {
+			a.rateLimits = append(a.rateLimits, *snapshot)
+			emitResponsesStreamEvent(handler, &ResponsesStreamEvent{
+				Kind:      ResponsesStreamEventRateLimits,
+				RateLimit: snapshot,
+				RawType:   rawType,
+			})
+		}
+		return false, nil
+	}
 	if rawType == "codex.response.metadata" {
 		if hint, ok := modelsETagHintFromCodexResponseMetadata(sse.Data); ok {
 			emitResponsesStreamEvent(handler, responsesETagHintEvent(hint))
@@ -2741,6 +2891,7 @@ func (a *responsesStreamAccumulator) agentResponse(request *AgentRequest, provid
 		ResponseID:      a.responseID,
 		Message:         message,
 		Items:           append([]AgentItem(nil), a.items...),
+		RateLimits:      append([]ResponsesRateLimitSnapshot(nil), a.rateLimits...),
 		Usage:           usage,
 		Model:           requestModel(request),
 		ProviderID:      firstNonEmptyResponseValue(providerID, requestProviderID(request)),

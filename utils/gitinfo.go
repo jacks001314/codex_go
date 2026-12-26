@@ -74,19 +74,30 @@ func GitOriginURLFromDir(repoRoot string) (string, bool) {
 // through its `commondir` file. ok is false when repoRoot has no `.git` entry or
 // a gitfile does not resolve to a directory.
 func gitInfoGitDirs(repoRoot string) (gitDir string, commonDir string, ok bool) {
-	entry := filepath.Join(repoRoot, ".git")
-	stat, err := os.Stat(entry)
-	if err != nil {
+	// Rust git-utils get_git_repo_root walks up from the cwd until it finds a
+	// `.git` file or directory; a nested workspace directory still reports its
+	// repository metadata.
+	dir, err := filepath.Abs(strings.TrimSpace(repoRoot))
+	if err != nil || strings.TrimSpace(repoRoot) == "" {
 		return "", "", false
 	}
-	if stat.IsDir() {
-		return entry, entry, true
+	for {
+		entry := filepath.Join(dir, ".git")
+		if stat, statErr := os.Stat(entry); statErr == nil {
+			if stat.IsDir() {
+				return entry, entry, true
+			}
+			if gitDir, resolved := resolveGitInfoGitfile(entry, dir); resolved {
+				return gitDir, gitInfoCommonDir(gitDir), true
+			}
+			return "", "", false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", "", false
+		}
+		dir = parent
 	}
-	gitDir, ok = resolveGitInfoGitfile(entry, repoRoot)
-	if !ok {
-		return "", "", false
-	}
-	return gitDir, gitInfoCommonDir(gitDir), true
 }
 
 // resolveGitInfoGitfile reads a `.git` file's `gitdir: <path>` pointer. The path

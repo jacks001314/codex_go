@@ -261,33 +261,39 @@ func modelVisibleResponseItemRolloutPayload(item *session.Item) (json.RawMessage
 // Rust's `producer_bounded_tool_audio` is a transient field that is never
 // serialized; it is dropped here for the same reason.
 func responseItemHarnessMetadata(item *session.Item) json.RawMessage {
-	if item == nil || item.Data == nil {
+	if item == nil {
 		return nil
-	}
-	value, ok := item.Data["harness_metadata"]
-	if !ok || value == nil {
-		return nil
-	}
-	var raw json.RawMessage
-	switch typed := value.(type) {
-	case json.RawMessage:
-		raw = append(json.RawMessage(nil), typed...)
-	case []byte:
-		raw = append(json.RawMessage(nil), typed...)
-	default:
-		encoded, err := json.Marshal(typed)
-		if err != nil {
-			return nil
-		}
-		raw = encoded
 	}
 	var object map[string]any
-	if err := json.Unmarshal(raw, &object); err != nil || len(object) == 0 {
-		return nil
+	if item.Data != nil {
+		if value, ok := item.Data["harness_metadata"]; ok && value != nil {
+			var raw json.RawMessage
+			switch typed := value.(type) {
+			case json.RawMessage:
+				raw = append(json.RawMessage(nil), typed...)
+			case []byte:
+				raw = append(json.RawMessage(nil), typed...)
+			default:
+				encoded, err := json.Marshal(typed)
+				if err != nil {
+					return nil
+				}
+				raw = encoded
+			}
+			if err := json.Unmarshal(raw, &object); err != nil {
+				return nil
+			}
+		}
+	}
+	if object == nil {
+		object = map[string]any{}
 	}
 	delete(object, "producer_bounded_tool_audio")
-	if len(object) == 0 {
-		return nil
+	// Rust serializes client_authored on every persisted response item's
+	// harness sidecar. Keep the session store free of the legacy marker and
+	// stamp it only at the rollout writer boundary.
+	if _, exists := object["client_authored"]; !exists {
+		object["client_authored"] = false
 	}
 	encoded, err := json.Marshal(object)
 	if err != nil {
@@ -678,6 +684,7 @@ func RecordFromPath(path string, archived bool) (*session.Record, error) {
 			MultiAgentVersion:          meta.MultiAgentVersion,
 			ContextWindow:              append(json.RawMessage(nil), meta.ContextWindow...),
 			Git:                        cloneStringMap(meta.Git),
+			ShortEnvironmentIDs:        meta.ShortEnvironmentIDs,
 			PreviousResponseID: firstNonEmptyString(
 				stringFromMap(meta.Extra, "previous_response_id"),
 				stringFromMap(meta.Extra, "previousResponseId"),
@@ -1326,6 +1333,7 @@ func applyRolloutTokenUsageMetadata(record *session.Record, lines []Line) {
 	activeTurnID := ""
 	tokenUsageTurnID := ""
 	var tokenUsageInfo map[string]any
+	var latestTokenCountTotal map[string]any
 	// Rust #65035: a compaction checkpoint can lead the replayed window, which
 	// leaves the active turn without a TurnStarted event. In that case the
 	// latest saved context of the turn that owns the count names the owner.
@@ -1381,6 +1389,9 @@ func applyRolloutTokenUsageMetadata(record *session.Record, lines []Line) {
 					continue
 				}
 				tokenUsageInfo = cloneAnyMap(payload.Info)
+				if total, ok := payload.Info["total_token_usage"].(map[string]any); ok && len(total) > 0 {
+					latestTokenCountTotal = cloneAnyMap(total)
+				}
 				tokenUsageTurnID = activeTurnID
 				if tokenUsageTurnID == "" && segmentStartsAtCheckpoint {
 					tokenUsageTurnID = segmentContextTurnID
@@ -1395,6 +1406,18 @@ func applyRolloutTokenUsageMetadata(record *session.Record, lines []Line) {
 		record.Metadata.Extra = map[string]any{}
 	}
 	record.Metadata.Extra["token_usage_info"] = tokenUsageInfo
+	// Rust's restored TokenUsageInfo carries the thread's cumulative total from
+	// the newest token_count event. Persist it on the record extra too so a
+	// resumed turn's recorder and compacted token recompute stay on the newest
+	// total instead of reverting to the pre-compaction baseline.
+	if len(latestTokenCountTotal) > 0 {
+		totalCopy := cloneAnyMap(latestTokenCountTotal)
+		record.Metadata.Extra["total_token_usage"] = totalCopy
+		if info, ok := record.Metadata.Extra["token_usage_info"].(map[string]any); ok && info != nil {
+			info["total_token_usage"] = cloneAnyMap(totalCopy)
+			record.Metadata.Extra["token_usage_info"] = info
+		}
+	}
 	if tokenUsageTurnID != "" {
 		record.Metadata.Extra["token_usage_turn_id"] = tokenUsageTurnID
 	}
@@ -1548,12 +1571,19 @@ func CompactedGuardianHistory(lines []Line, fallback time.Time) []session.Item {
 }
 
 type rolloutReplayBuilder struct {
-	items          []session.Item
-	turns          []session.TurnSnapshot
-	current        *rolloutReplayTurn
-	fallback       time.Time
-	nextItemIndex  int
-	rolloutOrdinal uint64
+	items                           []session.Item
+	turns                           []session.TurnSnapshot
+	current                         *rolloutReplayTurn
+	fallback                        time.Time
+	nextItemIndex                   int
+	rolloutOrdinal                  uint64
+	sawCompactionInReplay           bool
+	rollbackRemovedBeforeCompaction int
+	// rolledBackTurnIDs tracks explicitly identified turns removed by a
+	// thread_rolled_back marker. Compaction resets the replay window, so a
+	// rollback after a compaction replacement must still be able to remove a
+	// pre-compaction turn from the ordered turn index.
+	rolledBackTurnIDs map[string]bool
 }
 
 type rolloutReplayTurn struct {
@@ -1585,6 +1615,7 @@ type rolloutEventPayload struct {
 	CompletedAtMS      *int64          `json:"completed_at_ms"`
 	CompletedAtMSCamel *int64          `json:"completedAtMs"`
 	Message            string          `json:"message"`
+	LastAgentMessage   *string         `json:"last_agent_message"`
 	Error              json.RawMessage `json:"error"`
 	Item               json.RawMessage `json:"item"`
 	Info               map[string]any  `json:"info"`
@@ -1620,23 +1651,43 @@ func (b *rolloutReplayBuilder) finish() ([]session.Item, []session.TurnSnapshot)
 }
 
 func (b *rolloutReplayBuilder) resetForCompactedReplacement() {
+	// Preserve the ordered turn index across compaction: a later revert is
+	// allowed to target a turn that happened before the compaction checkpoint.
+	// Only the model-visible item window is reset.
+	b.finishCurrentTurn()
 	b.items = []session.Item{}
-	b.turns = nil
 	b.current = nil
 	b.nextItemIndex = 1
+	b.sawCompactionInReplay = true
 }
 
 func (b *rolloutReplayBuilder) rollback(numTurns int) {
 	if numTurns <= 0 {
 		return
 	}
+	removedForCompactedHistory := numTurns
 	b.finishCurrentTurn()
 	b.items = rollbackSessionItems(b.items, numTurns)
 	if numTurns >= len(b.turns) {
 		b.turns = nil
-		return
+	} else if numTurns > 0 {
+		for _, turn := range b.turns[len(b.turns)-numTurns:] {
+			if turn.ID != "" && !isSyntheticRolloutTurn(turn.ID) {
+				if b.rolledBackTurnIDs == nil {
+					b.rolledBackTurnIDs = map[string]bool{}
+				}
+				b.rolledBackTurnIDs[turn.ID] = true
+			}
+		}
+		b.turns = b.turns[:len(b.turns)-numTurns]
 	}
-	b.turns = b.turns[:len(b.turns)-numTurns]
+	if b.sawCompactionInReplay && removedForCompactedHistory > 0 {
+		// A compaction replacement cleared the visible window; the rollback
+		// marker still names turns that happened before the checkpoint. Keep
+		// those identities in the ordered index so latest-turn lookups do not
+		// resurrect a removed turn.
+		b.rollbackRemovedBeforeCompaction += removedForCompactedHistory
+	}
 }
 
 func (b *rolloutReplayBuilder) markCompacted(lineIndex int) {
@@ -1705,6 +1756,9 @@ func (b *rolloutReplayBuilder) handleTurnStarted(payload rolloutEventPayload, li
 
 func (b *rolloutReplayBuilder) handleTurnComplete(payload rolloutEventPayload) {
 	turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
+	if turnID == "" && b.current != nil {
+		turnID = b.current.snapshot.ID
+	}
 	rootTurnID := rolloutEventRootTurnID(payload)
 	errorMessage, codexErrorInfo, hasTerminalError, readable := rolloutEventError(payload.Error)
 	if !readable {
@@ -1917,7 +1971,11 @@ func (b *rolloutReplayBuilder) handleItemCompleted(payload rolloutEventPayload, 
 	if item.Metadata == nil {
 		item.Metadata = map[string]any{}
 	}
-	if turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel); turnID != "" {
+	turnID := firstNonEmptyString(payload.TurnID, payload.TurnIDCamel)
+	if turnID == "" && b.current != nil {
+		turnID = b.current.snapshot.ID
+	}
+	if turnID != "" {
 		item.Metadata["turnId"] = turnID
 	}
 	b.appendExistingItem(item)

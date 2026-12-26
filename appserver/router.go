@@ -18,6 +18,7 @@ import (
 
 	"codex_go/agent"
 	"codex_go/compact"
+	"codex_go/eventmap"
 	"codex_go/gitutil"
 	"codex_go/mcp"
 	"codex_go/memories"
@@ -105,7 +106,12 @@ type Router struct {
 	// Router keeps the compatibility default; the runtime installs Paginated
 	// for the local store (Rust #47900).
 	defaultHistoryMode ThreadHistoryMode
-	historyInitMu      sync.RWMutex
+	// deferThreadStartRollout lets the RuntimeRouter create the rollout after
+	// thread/start finalizes config, instructions and originator metadata, so
+	// the rollout's session_meta reflects the final thread rather than the
+	// provisional request-only values.
+	deferThreadStartRollout bool
+	historyInitMu           sync.RWMutex
 	// historyInitializations classifies the runtime that currently owns each
 	// loaded thread. Persisted records seed the value, while cold resumes and
 	// forks override it for this runtime without rewriting history metadata.
@@ -612,6 +618,21 @@ func (r *Router) SetStateRuntime(runtime *state.StateRuntime) {
 }
 
 func (r *Router) createThreadRollout(record *session.Record, now time.Time) error {
+	if record == nil {
+		return nil
+	}
+	// Materialization is idempotent: a deferred/started rollout may already
+	// exist, and callers (tests, resume, archive) may still ask to ensure it.
+	// Only an existing canonical file owned by this logical thread can satisfy
+	// the request; an inherited `rollout_path` may still name the parent.
+	if path := strings.TrimSpace(r.threadRolloutPath(record)); path != "" {
+		if parsed, parsedOK := rollout.ParseRolloutFileName(filepath.Base(path)); parsedOK &&
+			parsed.ThreadID == string(record.ID) {
+			if _, ok := rollout.ExistingRolloutPath(path); ok {
+				return nil
+			}
+		}
+	}
 	recorder, err := r.newThreadRolloutRecorder(record, now)
 	if err != nil || recorder == nil {
 		return err
@@ -778,7 +799,8 @@ func (r *Router) newThreadRolloutRecorder(record *session.Record, now time.Time)
 		// A forked or copied record can inherit the source's path; only pin the
 		// path that embeds this thread's own id (Rust's rollout filename always
 		// carries the conversation id).
-		if id, ok := rollout.ThreadIDFromFilename(filepath.Base(candidate)); ok && id == string(record.ID) {
+		if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(candidate)); ok &&
+			parsed.ThreadID == string(record.ID) {
 			recordedPath = candidate
 		}
 	}
@@ -812,6 +834,7 @@ func (r *Router) newThreadRolloutRecorder(record *session.Record, now time.Time)
 		ContextWindow:               record.Metadata.ContextWindow,
 		CLIVersion:                  record.Metadata.CLIVersion,
 		Git:                         record.Metadata.Git,
+		ShortEnvironmentIDs:         record.Metadata.ShortEnvironmentIDs,
 		Extra:                       record.Metadata.Extra,
 		Now:                         now,
 	})
@@ -960,26 +983,54 @@ func rolloutSessionMetaFromRecord(record *session.Record) *rollout.SessionMeta {
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	extra := cloneAnyMapForRouter(record.Metadata.Extra)
 	var runtimeWorkspaceRoots *[]string
 	if roots := stringSliceFromAny(record.Metadata.Extra["runtime_workspace_roots"]); len(roots) > 0 {
 		copied := append([]string{}, roots...)
 		runtimeWorkspaceRoots = &copied
-		delete(extra, "runtime_workspace_roots")
+	}
+	// The rollout SessionMeta wire carries Rust's public identity/settings
+	// fields. Go's internal Extra bookkeeping (init flags, selected catalog,
+	// rollout path, ...) stays out of the rollout head.
+	git := map[string]string{}
+	if record.Metadata.Git != nil {
+		if value := strings.TrimSpace(record.Metadata.Git["commit_hash"]); value != "" {
+			git["commit_hash"] = value
+		} else if value := strings.TrimSpace(record.Metadata.Git["sha"]); value != "" {
+			git["commit_hash"] = value
+		}
+		if value := strings.TrimSpace(record.Metadata.Git["branch"]); value != "" {
+			git["branch"] = value
+		}
+		if value := strings.TrimSpace(record.Metadata.Git["repository_url"]); value != "" {
+			git["repository_url"] = value
+		} else if value := strings.TrimSpace(record.Metadata.Git["origin_url"]); value != "" {
+			git["repository_url"] = value
+		}
+	}
+	if len(git) == 0 {
+		git = nil
+	}
+	cliVersion := strings.TrimSpace(record.Metadata.CLIVersion)
+	if cliVersion == "" {
+		cliVersion = appServerVersion()
+	}
+	accountScoped := true
+	modelProvider := strings.TrimSpace(record.Metadata.ModelProvider)
+	if modelProvider == "" {
+		modelProvider = model.OpenAIProviderID
 	}
 	return &rollout.SessionMeta{
+		AccountScoped:              accountScoped,
 		ID:                         string(record.ID),
 		SessionID:                  record.SessionID,
-		SessionPrefix:              record.Metadata.SessionPrefix,
 		ForkedFromID:               string(record.ForkedFromID),
 		AttachedThread:             record.AttachedThreadParentID != "",
-		Timestamp:                  createdAt.Format(time.RFC3339),
+		Timestamp:                  createdAt.Format("2006-01-02T15:04:05.000Z"),
 		CWD:                        record.Metadata.CWD,
-		Model:                      record.Metadata.Model,
 		Source:                     record.Metadata.Source,
 		ThreadSource:               record.Metadata.ThreadSource,
 		Originator:                 record.Metadata.Originator,
-		ModelProvider:              record.Metadata.ModelProvider,
+		ModelProvider:              modelProvider,
 		HistoryMode:                record.Metadata.HistoryMode,
 		HistoryBase:                rolloutHistoryPositionFromRecord(record.HistoryBase),
 		MemoryMode:                 record.Metadata.MemoryMode,
@@ -993,10 +1044,10 @@ func rolloutSessionMetaFromRecord(record *session.Record) *rollout.SessionMeta {
 		SelectedCapabilityRoots:    cloneRawMessages(record.Metadata.SelectedCapabilityRoots),
 		MultiAgentVersion:          record.Metadata.MultiAgentVersion,
 		ContextWindow:              append(json.RawMessage(nil), record.Metadata.ContextWindow...),
-		CLIVersion:                 record.Metadata.CLIVersion,
-		Git:                        cloneStringMap(record.Metadata.Git),
+		CLIVersion:                 cliVersion,
+		Git:                        git,
 		RuntimeWorkspaceRoots:      runtimeWorkspaceRoots,
-		Extra:                      extra,
+		ShortEnvironmentIDs:        record.Metadata.ShortEnvironmentIDs,
 	}
 }
 
@@ -1246,13 +1297,17 @@ func (r *Router) threadRolloutPath(record *session.Record) string {
 		return path
 	}
 	if value, ok := record.Metadata.Extra["rollout_path"].(string); ok && strings.TrimSpace(value) != "" {
-		return strings.TrimSpace(value)
+		candidate := strings.TrimSpace(value)
+		if parsed, parsedOK := rollout.ParseRolloutFileName(filepath.Base(candidate)); parsedOK &&
+			parsed.ThreadID == string(record.ID) {
+			return candidate
+		}
 	}
 	return ""
 }
 
 func (r *Router) attachRolloutTurnSnapshots(record *session.Record) {
-	if r == nil || record == nil || len(record.Metadata.RolloutTurns) > 0 {
+	if r == nil || record == nil {
 		return
 	}
 	path := r.threadRolloutPath(record)
@@ -1269,7 +1324,9 @@ func (r *Router) attachRolloutTurnSnapshots(record *session.Record) {
 	if err != nil || rolloutRecord == nil || len(rolloutRecord.Metadata.RolloutTurns) == 0 {
 		return
 	}
-	record.Metadata.RolloutTurns = rolloutRecord.Metadata.RolloutTurns
+	if len(rolloutRecord.Metadata.RolloutTurns) >= len(record.Metadata.RolloutTurns) {
+		record.Metadata.RolloutTurns = rolloutRecord.Metadata.RolloutTurns
+	}
 }
 
 func codexHomeFromSessionStore(store *session.Store) string {
@@ -1381,9 +1438,89 @@ func compactKindFromSessionItem(item *session.Item) string {
 		return kind
 	}
 	if item.Type == "message" && item.Role == "user" {
-		return "user_message"
+		if kind := compactedUserMessageKindFromSessionItem(item); kind != "" {
+			return kind
+		}
+		// Hidden harness context (environment, goal, hooks, etc.) must not be
+		// relabeled as a real user turn. Compaction retention drops it unless a
+		// later rule explicitly keeps it.
+		return "contextual_user_message"
 	}
 	return item.Type
+}
+
+func compactedUserMessageKindFromSessionItem(item *session.Item) string {
+	if item == nil || item.Role != "user" {
+		return ""
+	}
+	content := sessionItemEventmapContent(item)
+	if len(content) > 0 {
+		parsed, ok := eventmap.ParseTurnItem(&eventmap.ResponseItem{
+			Kind:    eventmap.ResponseMessage,
+			ID:      item.ID,
+			Role:    item.Role,
+			Content: content,
+		})
+		if !ok || parsed == nil {
+			return ""
+		}
+		switch parsed.Kind {
+		case eventmap.TurnUserMessage, eventmap.TurnHookPrompt:
+			return string(parsed.Kind)
+		}
+		return ""
+	}
+	if storedKind := firstNonEmpty(stringFromMap(item.Metadata, "kind"), stringFromMap(item.Data, "kind")); storedKind == "user_message" || storedKind == "hook_prompt" {
+		return string(eventmap.TurnUserMessage)
+	}
+	return ""
+}
+
+func sessionItemEventmapContent(item *session.Item) []eventmap.ContentItem {
+	if item == nil {
+		return nil
+	}
+	if len(item.Content) > 0 {
+		out := make([]eventmap.ContentItem, len(item.Content))
+		for i, part := range item.Content {
+			out[i] = eventmap.ContentItem{
+				Kind:     eventmap.ContentKind(strings.ToLower(strings.TrimSpace(part.Type))),
+				Text:     part.Text,
+				ImageURL: part.ImageURL,
+				FileID:   part.FileID,
+				AudioURL: part.AudioURL,
+			}
+			if part.Detail != nil {
+				out[i].Detail = *part.Detail
+			}
+		}
+		return out
+	}
+	if len(item.Raw) > 0 {
+		var payload struct {
+			Content []map[string]any `json:"content"`
+		}
+		if json.Unmarshal(item.Raw, &payload) == nil && len(payload.Content) > 0 {
+			out := make([]eventmap.ContentItem, 0, len(payload.Content))
+			for _, block := range payload.Content {
+				kind := eventmap.ContentKind(strings.ToLower(strings.TrimSpace(stringFromAny(block["type"]))))
+				out = append(out, eventmap.ContentItem{
+					Kind:     kind,
+					Text:     stringFromAny(block["text"]),
+					ImageURL: stringFromAny(block["image_url"]),
+					FileID:   stringFromAny(block["file_id"]),
+					AudioURL: stringFromAny(block["audio_url"]),
+					Detail:   stringFromAny(block["detail"]),
+				})
+			}
+			return out
+		}
+	}
+	text := strings.TrimSpace(item.Text)
+	if text == "" {
+		return nil
+	}
+	return []eventmap.ContentItem{{Kind: eventmap.ContentInputText, Text: text}}
 }
 
 func compactItemTurnIDFromData(item *compact.Item) string {
@@ -1899,6 +2036,21 @@ func (r *Router) handleThreadStart(request *Request) (*ThreadStartResponse, erro
 		},
 	}
 	record.Metadata.CreatorUserID, record.Metadata.CreatorAccountID = r.creatorIdentityForThread()
+	if r.recordAccountScoped() {
+		record.Metadata.AccountScoped = true
+	}
+	if window := newContextWindowID(); window != "" {
+		record.Metadata.ContextWindow = json.RawMessage(`{"window_id":` + strconv.Quote(window) + `}`)
+	}
+	if gitInfo, ok := utils.CollectGitInfoFromDir(cwd); ok && gitInfo != nil {
+		record.Metadata.Git = map[string]string{
+			"sha":            strings.TrimSpace(gitInfo.CommitHash),
+			"branch":         strings.TrimSpace(gitInfo.Branch),
+			"origin_url":     strings.TrimSpace(gitInfo.RepositoryURL),
+			"commit_hash":    strings.TrimSpace(gitInfo.CommitHash),
+			"repository_url": strings.TrimSpace(gitInfo.RepositoryURL),
+		}
+	}
 	if r.daybreakProgramPropagationEnrollment != nil {
 		enrolled := r.daybreakProgramPropagationEnrollment(&params)
 		record.DaybreakProgramPropagationEnrolled = &enrolled
@@ -1912,7 +2064,7 @@ func (r *Router) handleThreadStart(request *Request) (*ThreadStartResponse, erro
 		return nil, err
 	}
 	r.setDaybreakProgramPropagationEnrollment(record.ID, record.DaybreakProgramPropagationEnrolled)
-	if len(record.Items) > 0 {
+	if !params.Ephemeral && !r.deferThreadStartRollout && len(record.Items) > 0 {
 		if err := r.createThreadRollout(record, now); err != nil {
 			r.releaseLiveThreads([]session.ThreadID{record.ID})
 			_ = r.store.Delete(record.ID)
@@ -1975,6 +2127,19 @@ func processCWD() string {
 		return ""
 	}
 	return strings.TrimSpace(cwd)
+}
+
+// mergeResumeMetadata copies the metadata mutations made by a cold resume
+// onto the complete persisted record loaded for a metadata-only resume.
+func mergeResumeMetadata(updated, persisted *session.Record) *session.Record {
+	if persisted == nil {
+		return updated
+	}
+	if updated == nil {
+		return persisted
+	}
+	persisted.Metadata = updated.Metadata
+	return persisted
 }
 
 // refreshedResumeRecord reads the stored snapshot again while the resume holds
@@ -2147,7 +2312,18 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 		}
 	}
 	if restoredSettings.changed {
-		if err := r.saveThreadRecord(record); err != nil {
+		// A metadata-only resume (excludeTurns) avoids loading history into the
+		// response snapshot. Persist restored metadata against the complete
+		// record so Save cannot overwrite the stored item list with nil.
+		persisted := record
+		if !includeTurns {
+			persisted, err = r.readThreadRecord(record.ID, true, true)
+			if err != nil {
+				return nil, err
+			}
+			persisted = mergeResumeMetadata(record, persisted)
+		}
+		if err := r.saveThreadRecord(persisted); err != nil {
 			return nil, err
 		}
 	}
@@ -2691,6 +2867,28 @@ func (e *restoredRuntimeWorkspaceRootsError) Is(target error) bool {
 	return target == ErrInvalidParams
 }
 
+func recordModelPtr(record *session.Record) *string {
+	if record == nil {
+		return nil
+	}
+	value := strings.TrimSpace(record.Metadata.Model)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func recordModelProviderPtr(record *session.Record) *string {
+	if record == nil {
+		return nil
+	}
+	value := strings.TrimSpace(record.Metadata.ModelProvider)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
 // checkpointThreadResumeSettings writes the settings a cold resume made
 // effective, including any explicit runtimeWorkspaceRoots override, so the
 // next resume restores the same selection when no turn has run (Rust #43848).
@@ -2709,6 +2907,8 @@ func (r *Router) checkpointThreadResumeSettings(threadID session.ThreadID, recor
 		}
 	}
 	settings := rollout.ThreadSettingsApplied{
+		Model:             strings.TrimSpace(response.Model),
+		ModelProviderID:   strings.TrimSpace(response.ModelProvider),
 		ApprovalPolicy:    approvalPolicy,
 		CWD:               response.CWD,
 		ServiceTier:       threadRecordSelectedServiceTier(record),
@@ -2718,6 +2918,12 @@ func (r *Router) checkpointThreadResumeSettings(threadID session.ThreadID, recor
 	}
 	if response.ApprovalsReviewer != nil {
 		settings.ApprovalsReviewer = strings.TrimSpace(*response.ApprovalsReviewer)
+	}
+	if settings.Model == "" {
+		settings.Model = strings.TrimSpace(record.Metadata.Model)
+	}
+	if settings.ModelProviderID == "" {
+		settings.ModelProviderID = strings.TrimSpace(record.Metadata.ModelProvider)
 	}
 	// Rust #59272: a resumed thread keeps the requested selection it restored,
 	// not the effective value a requirement imposed.
@@ -3121,6 +3327,8 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 	record.Metadata.Source = string(SessionSourceVsCode)
 	record.Metadata.CreatorUserID, record.Metadata.CreatorAccountID = r.creatorIdentityForThread()
 	if !params.Ephemeral {
+		record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
+		record.Metadata.Extra["rollout_path"] = rollout.PathForThread(codexHomeFromSessionStore(r.store), string(record.ID), record.CreatedAt)
 		if err := r.retainLiveThread(record); err != nil {
 			_ = r.store.Delete(record.ID)
 			return nil, err
@@ -3133,10 +3341,13 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 		record.Metadata.ThreadSource = value
 	}
 	applyThreadForkOverrides(record, &params)
+	if record.Metadata.Extra == nil {
+		record.Metadata.Extra = map[string]any{}
+	}
 	restoredForkSettings := restoredThreadSettings{}
-	if sourceRecord != nil && !sourceWasLive {
-		// Rust #57227: a cold fork restores the permissions its source thread
-		// acknowledged rather than the stale TurnContext it may have recorded.
+	if sourceRecord != nil {
+		// Rust #57227: a fork restores the permissions its source thread
+		// acknowledged, whether the source is live or cold.
 		restoredForkSettings = r.restorePersistedForkSettings(sourceRecord, record, &params)
 	}
 	// Rust #45579: a non-ephemeral fork owns a copy of the source thread's
@@ -3151,23 +3362,6 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 		if err := r.saveThreadRecord(record); err != nil {
 			r.rollbackThreadForkInitialization(record)
 			return nil, err
-		}
-	}
-	if !params.Ephemeral {
-		if err := r.createThreadRollout(record, record.CreatedAt); err != nil {
-			r.rollbackThreadForkInitialization(record)
-			return nil, err
-		}
-	}
-	if params.AttachToSource {
-		// Rust indexes an attached fork as soon as its canonical rollout is
-		// durable so database-only discovery works before the first turn.
-		path := r.threadRolloutPath(record)
-		if strings.TrimSpace(path) != "" {
-			if err := r.state.ReconcileRollout(context.Background(), path, false); err != nil {
-				r.rollbackThreadForkInitialization(record)
-				return nil, fmt.Errorf("failed to index attached thread: %w", err)
-			}
 		}
 	}
 	// Rust #60559: persist the inherited preview so a reference-backed fork is
@@ -3190,6 +3384,23 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 			return nil, fmt.Errorf("failed to inherit source thread goal: %w", err)
 		}
 	}
+	if !params.Ephemeral {
+		if err := r.createThreadRollout(record, record.CreatedAt); err != nil {
+			r.rollbackThreadForkInitialization(record)
+			return nil, err
+		}
+	}
+	if params.AttachToSource && r.state != nil && !params.Ephemeral {
+		// Rust persists the attached fork's canonical rollout before it becomes
+		// visible to database-only discovery, so indexing must follow creation.
+		path := r.threadRolloutPath(record)
+		if strings.TrimSpace(path) != "" {
+			if err := r.state.ReconcileRollout(context.Background(), path, false); err != nil {
+				r.rollbackThreadForkInitialization(record)
+				return nil, fmt.Errorf("failed to index attached thread: %w", err)
+			}
+		}
+	}
 	if params.ExcludeTurns {
 		record.Items = nil
 	}
@@ -3200,6 +3411,11 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 	thread := BuildThread(record, path, !params.ExcludeTurns)
 	if thread != nil {
 		thread.Status = IdleStatus()
+	}
+	if thread != nil && !params.Ephemeral && !params.ExcludeTurns && thread.HistoryMode == ThreadHistoryPaginated && r.state != nil {
+		if turns, turnsErr := r.loadPaginatedThreadFullTurns(string(record.ID)); turnsErr == nil {
+			thread.Turns = turns
+		}
 	}
 	return &ThreadForkResponse{
 		Thread:                  thread,
@@ -3771,12 +3987,15 @@ func (r *Router) handleThreadDelete(request *Request) (*ThreadDeleteResponse, er
 				return nil, err
 			}
 		}
-		if err := r.deleteThreadRolloutsStrict(threadID); err != nil {
+		rolloutIDs, err := r.deleteThreadRolloutsStrict(threadID)
+		if err != nil {
 			return nil, err
 		}
 		if r.state != nil {
-			if err := r.state.DeleteThreadHistory(context.Background(), string(threadID)); err != nil {
-				return nil, err
+			for _, rolloutID := range rolloutIDs {
+				if err := r.state.DeleteThreadHistory(context.Background(), rolloutID); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if err := rollout.RemoveThreadNameEntries(codexHomeFromSessionStore(r.store), string(threadID)); err != nil {
@@ -3826,27 +4045,42 @@ func threadDeleteError(threadID string, err error) error {
 }
 
 func (r *Router) deleteThreadRollouts(threadID session.ThreadID) {
-	_ = r.deleteThreadRolloutsStrict(threadID)
+	_, _ = r.deleteThreadRolloutsStrict(threadID)
 }
 
-func (r *Router) deleteThreadRolloutsStrict(threadID session.ThreadID) error {
+// deleteThreadRolloutsStrict mirrors Rust's reference-index deletion: every
+// immutable rollout owned by the logical thread is discovered before deletion
+// and each physical rollout id is returned so the caller clears every matching
+// projection checkpoint.
+func (r *Router) deleteThreadRolloutsStrict(threadID session.ThreadID) ([]string, error) {
 	if r == nil || r.store == nil || threadID == "" {
-		return nil
+		return nil, nil
 	}
 	codexHome := codexHomeFromSessionStore(r.store)
 	if codexHome == "" {
-		return nil
+		return nil, nil
 	}
-	for _, archived := range []bool{false, true} {
-		path, err := r.findThreadRolloutPath(threadID, archived)
-		if err != nil {
-			continue
+	copies, err := rollout.FindThreadRolloutCopies(codexHome, string(threadID))
+	if err != nil {
+		return nil, err
+	}
+	rolloutIDs := make([]string, 0, len(copies))
+	seenIDs := make(map[string]struct{}, len(copies))
+	for _, path := range copies {
+		if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(path)); ok && parsed.RolloutID != "" {
+			if _, seen := seenIDs[parsed.RolloutID]; !seen {
+				seenIDs[parsed.RolloutID] = struct{}{}
+				rolloutIDs = append(rolloutIDs, parsed.RolloutID)
+			}
 		}
 		if err := rollout.Delete(path); err != nil && !strings.Contains(err.Error(), "rollout not found:") {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	if _, seen := seenIDs[string(threadID)]; !seen {
+		rolloutIDs = append(rolloutIDs, string(threadID))
+	}
+	return rolloutIDs, nil
 }
 
 func (r *Router) threadRolloutExists(threadID session.ThreadID, archived bool) bool {
@@ -5561,8 +5795,9 @@ func deserializeStateThreadItem(stored state.ThreadHistoryItem) (ThreadItem, err
 func stateThreadTurnToAPI(stored state.ThreadHistoryTurn, itemsView TurnItemsView) (Turn, error) {
 	turn := Turn{
 		ID: stored.TurnID, Items: []ThreadItem{}, ItemsView: itemsView, Status: TurnStatus(stored.Status),
-		RootTurnID: trimmedStringPtr(stored.RootTurnID),
-		StartedAt:  stored.StartedAt, CompletedAt: stored.CompletedAt, DurationMS: stored.DurationMS,
+		ClientTurnID: trimmedStringPtr(stored.ClientTurnID),
+		RootTurnID:   trimmedStringPtr(stored.RootTurnID),
+		StartedAt:    stored.StartedAt, CompletedAt: stored.CompletedAt, DurationMS: stored.DurationMS,
 	}
 	if len(stored.ErrorJSON) > 0 {
 		var decoded struct {
@@ -5891,6 +6126,9 @@ func (r *Router) handleThreadRevert(request *Request) (*ThreadRevertResponse, er
 			return nil, jsonRPCInvalidRequest(err.Error())
 		}
 		return nil, err
+	}
+	if record.Metadata.Extra == nil {
+		record.Metadata.Extra = map[string]any{}
 	}
 	path := r.threadRolloutPath(record)
 	turnsCursor, itemsCursor := threadResumeHeadCursors(record)

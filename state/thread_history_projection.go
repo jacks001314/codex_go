@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -22,13 +23,14 @@ type ThreadHistoryProjectionState struct {
 const maxSQLiteInteger = uint64(1<<63 - 1)
 
 type threadHistoryTurnChange struct {
-	TurnID      string
-	RootTurnID  *string
-	Status      string
-	Error       json.RawMessage
-	StartedAt   *int64
-	CompletedAt *int64
-	DurationMS  *int64
+	TurnID       string
+	ClientTurnID *string
+	RootTurnID   *string
+	Status       string
+	Error        json.RawMessage
+	StartedAt    *int64
+	CompletedAt  *int64
+	DurationMS   *int64
 }
 
 type threadHistoryItemChange struct {
@@ -59,6 +61,8 @@ type threadHistoryEvent struct {
 	Type               string          `json:"type"`
 	TurnID             string          `json:"turn_id"`
 	TurnIDCamel        string          `json:"turnId"`
+	ClientTurnID       *string         `json:"client_turn_id"`
+	ClientTurnIDCamel  *string         `json:"clientTurnId"`
 	RootTurnID         *string         `json:"root_turn_id"`
 	RootTurnIDCamel    *string         `json:"rootTurnId"`
 	StartedAt          *int64          `json:"started_at"`
@@ -96,6 +100,24 @@ WHERE thread_id = ?`, threadID).Scan(&byteOffset, &ordinal)
 	return &ThreadHistoryProjectionState{NextRolloutByteOffset: uint64(byteOffset), NextRolloutOrdinal: uint64(ordinal)}, nil
 }
 
+// ThreadHistoryProjectionStateByRollout returns the physical projection
+// checkpoint keyed by immutable rollout identifier. After thread/revert the
+// logical thread ID and the active rollout ID differ, so callers that need
+// the leaf checkpoint must use the ID encoded in the selected rollout path.
+func ThreadHistoryProjectionStateByRollout(ctx context.Context, db *sql.DB, rolloutID string) (*ThreadHistoryProjectionState, error) {
+	return LoadThreadHistoryProjectionState(ctx, db, strings.TrimSpace(rolloutID))
+}
+
+// ThreadHistoryProjectionStateForPath resolves the projection key for a
+// concrete rollout path using the canonical filename's immutable rollout ID.
+func ThreadHistoryProjectionStateForPath(ctx context.Context, db *sql.DB, rolloutPath string, fallbackID string) (*ThreadHistoryProjectionState, error) {
+	key := strings.TrimSpace(fallbackID)
+	if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(rolloutPath)); ok && strings.TrimSpace(parsed.RolloutID) != "" {
+		key = parsed.RolloutID
+	}
+	return ThreadHistoryProjectionStateByRollout(ctx, db, key)
+}
+
 // MaterializeThreadHistory projects a newline-terminated rollout suffix and
 // advances its byte/ordinal checkpoint atomically with the projected rows.
 //
@@ -103,7 +125,8 @@ WHERE thread_id = ?`, threadID).Scan(&byteOffset, &ordinal)
 // runtime must use StateRuntime.MaterializeThreadHistory so their write is
 // admitted like every other thread-history writer (Rust #60006(b)).
 func MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
-	return materializeThreadHistory(ctx, db, nil, nil, threadID, rolloutPath, func() (uint64, *uint64, error) {
+	rolloutID := rolloutIDForProjection(threadID, rolloutPath)
+	return materializeThreadHistory(ctx, db, nil, nil, rolloutID, rolloutPath, func() (uint64, *uint64, error) {
 		return initialOrdinal, subagentHistoryStartOrdinal, nil
 	}, nil)
 }
@@ -111,9 +134,10 @@ func MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, 
 // MaterializeThreadHistory projects one rollout suffix under the runtime's
 // single-writer admission.
 func (r *StateRuntime) MaterializeThreadHistory(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64) error {
+	rolloutID := rolloutIDForProjection(threadID, rolloutPath)
 	ctx, cancel := r.historyAcquireContext(ctx)
 	defer cancel()
-	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(threadID, rolloutPath), threadID, rolloutPath, func() (uint64, *uint64, error) {
+	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(rolloutID, rolloutPath), rolloutID, rolloutPath, func() (uint64, *uint64, error) {
 		return initialOrdinal, subagentHistoryStartOrdinal, nil
 	}, nil)
 }
@@ -123,15 +147,16 @@ func (r *StateRuntime) MaterializeThreadHistory(ctx context.Context, db *sql.DB,
 // the call returns after one checkpoint read, so a flush with no new durable
 // bytes neither opens the rollout nor reads its metadata (Rust #62085).
 func MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, flushedLen *uint64) error {
-	return materializeThreadHistory(ctx, db, nil, nil, threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
+	return materializeThreadHistory(ctx, db, nil, nil, rolloutIDForProjection(threadID, rolloutPath), rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
 }
 
 // MaterializeThreadHistoryDurableSuffix projects one flushed rollout suffix
 // under the runtime's single-writer admission.
 func (r *StateRuntime) MaterializeThreadHistoryDurableSuffix(ctx context.Context, db *sql.DB, threadID string, rolloutPath string, flushedLen *uint64) error {
+	rolloutID := rolloutIDForProjection(threadID, rolloutPath)
 	ctx, cancel := r.historyAcquireContext(ctx)
 	defer cancel()
-	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(threadID, rolloutPath), threadID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
+	return materializeThreadHistory(ctx, db, r.acquireHistoryWriter, r.turnChangeSinkFor(rolloutID, rolloutPath), rolloutID, rolloutPath, threadHistoryOrdinalsFromRollout(rolloutPath), flushedLen)
 }
 
 // threadHistoryOrdinalsFromRollout mirrors Rust's in-materializer metadata read:
@@ -156,18 +181,18 @@ func projectionCoversFlushedLength(checkpoint *ThreadHistoryProjectionState, flu
 	return checkpoint != nil && checkpoint.NextRolloutByteOffset > 0 && flushedLen != nil && *flushedLen == checkpoint.NextRolloutByteOffset
 }
 
-func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, threadID string, rolloutPath string, loadOrdinals func() (uint64, *uint64, error), flushedLen *uint64) error {
+func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, rolloutID string, rolloutPath string, loadOrdinals func() (uint64, *uint64, error), flushedLen *uint64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	threadID = strings.TrimSpace(threadID)
+	rolloutID = strings.TrimSpace(rolloutID)
 	if db == nil {
 		return errors.New("thread history database is nil")
 	}
-	if threadID == "" {
+	if rolloutID == "" {
 		return errors.New("thread id is required")
 	}
-	checkpoint, err := LoadThreadHistoryProjectionState(ctx, db, threadID)
+	checkpoint, err := LoadThreadHistoryProjectionState(ctx, db, rolloutID)
 	if err != nil {
 		return err
 	}
@@ -193,8 +218,6 @@ func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(contex
 	}
 	steps, nextOffset, err := readThreadHistoryProjectionSteps(ctx, rolloutPath, startOffset, expectedOrdinal, validate)
 	if err != nil {
-		// Rust #53947: a cancelled caller stops the rollout read and reports it
-		// as an error, so a partial read is never committed as a checkpoint.
 		if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, rollout.ErrRolloutReadCancelled) {
 			return fmt.Errorf("read thread history projection: %w", ctxErr)
 		}
@@ -203,7 +226,7 @@ func materializeThreadHistory(ctx context.Context, db *sql.DB, admit func(contex
 	if len(steps) == 0 && startOffset == nextOffset {
 		return nil
 	}
-	return applyThreadHistoryProjection(ctx, db, admit, sink, threadID, rolloutPath, startOffset, nextOffset, initialOrdinal, subagentHistoryStartOrdinal, steps)
+	return applyThreadHistoryProjection(ctx, db, admit, sink, rolloutID, rolloutPath, startOffset, nextOffset, initialOrdinal, subagentHistoryStartOrdinal, steps)
 }
 
 // ErrThreadHistoryNotFound reports a projection batch whose thread no longer
@@ -241,7 +264,14 @@ func readThreadHistoryProjectionSteps(ctx context.Context, rolloutPath string, s
 	})
 }
 
-func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, threadID string, rolloutPath string, startOffset uint64, nextOffset uint64, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64, steps []rollout.ProjectionStep) (err error) {
+func rolloutIDForProjection(fallback string, rolloutPath string) string {
+	if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(rolloutPath)); ok && strings.TrimSpace(parsed.RolloutID) != "" {
+		return strings.TrimSpace(parsed.RolloutID)
+	}
+	return strings.TrimSpace(fallback)
+}
+
+func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(context.Context) (func(), error), sink *turnChangeSink, rolloutID string, rolloutPath string, startOffset uint64, nextOffset uint64, initialOrdinal uint64, subagentHistoryStartOrdinal *uint64, steps []rollout.ProjectionStep) (err error) {
 	if startOffset > maxSQLiteInteger || nextOffset > maxSQLiteInteger || initialOrdinal > maxSQLiteInteger {
 		return errors.New("thread history projection checkpoint exceeds SQLite integer range")
 	}
@@ -250,17 +280,11 @@ func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(co
 			return errors.New("thread history projection step exceeds SQLite integer range")
 		}
 	}
-	// Rust #60006(b): the writer permit is taken before the snapshot, so a
-	// projection never starts its write transaction while another one holds it.
-	// Without that, several IMMEDIATE writers queue on SQLite's write lock and
-	// every reader behind them pays for the queue.
 	release, err := admitHistoryWrite(ctx, admit)
 	if err != nil {
 		return fmt.Errorf("admit thread history projection: %w", err)
 	}
 	defer release()
-	// Writer admission retries a busy slot before any read snapshot is taken
-	// (Rust #54369 `7ae8319917`).
 	conn, err := BeginImmediate(ctx, db)
 	if err != nil {
 		return fmt.Errorf("begin thread history projection: %w", err)
@@ -277,31 +301,25 @@ func applyThreadHistoryProjection(ctx context.Context, db *sql.DB, admit func(co
 	queryErr := conn.QueryRowContext(ctx, `
 SELECT next_rollout_byte_offset, next_rollout_ordinal
 FROM thread_history_projection_state
-WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
+WHERE thread_id = ?`, rolloutID).Scan(&storedOffset, &storedOrdinal)
 	switch {
 	case queryErr == nil:
 		if storedOffset < 0 || storedOrdinal < 0 {
-			return fmt.Errorf("thread history projection for %s has a negative checkpoint", threadID)
+			return fmt.Errorf("thread history projection for %s has a negative checkpoint", rolloutID)
 		}
 		expectedOffset, committedOrdinal = uint64(storedOffset), uint64(storedOrdinal)
 	case queryErr != sql.ErrNoRows:
 		return fmt.Errorf("read transactional thread history projection: %w", queryErr)
 	default:
-		// Rust #63456: deletion unlinks the rollout before clearing the
-		// checkpoint, so a missing checkpoint next to a missing rollout means a
-		// batch read from the deleted file must not recreate its history.
 		if strings.TrimSpace(rolloutPath) != "" {
 			if _, exists := rollout.ExistingRolloutPath(rolloutPath); !exists {
-				return fmt.Errorf("%w: %s", ErrThreadHistoryNotFound, threadID)
+				return fmt.Errorf("%w: %s", ErrThreadHistoryNotFound, rolloutID)
 			}
 		}
 	}
 	if expectedOffset < startOffset {
-		return fmt.Errorf("thread history projection for %s is behind durable rollout", threadID)
+		return fmt.Errorf("thread history projection for %s is behind durable rollout", rolloutID)
 	}
-	// Another reader may have committed part of this batch. Rust #63456 replays
-	// the covered prefix instead of failing, and a batch that is fully covered
-	// commits nothing.
 	replaying := expectedOffset > startOffset
 	if replaying && expectedOffset >= nextOffset {
 		if _, err := conn.ExecContext(context.Background(), `ROLLBACK`); err != nil {
@@ -310,15 +328,9 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 		return nil
 	}
 	nextOrdinal := committedOrdinal
-	// Rust #66364: only a continuous, gap-free stream of decoded lines can be
-	// published to the turn-metadata subscriber, so track the bytes this batch
-	// verified in order and remember the ordinals that actually changed.
 	verified := sink != nil
 	verifiedEnd := expectedOffset
 	var changed []TurnChangeOrdinal
-	// Rust #66798 rotates the persisted-items revision only when this batch
-	// actually changed items, so a turn-only update keeps the revision clients
-	// already fetched item pages under.
 	itemsChanged := false
 	for _, step := range steps {
 		switch step.Kind {
@@ -327,17 +339,16 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 				continue
 			}
 			if step.Ordinal != nextOrdinal || step.EndOrdinalExclusive <= step.Ordinal {
-				return fmt.Errorf("thread history projection for %s has an invalid skipped ordinal range", threadID)
+				return fmt.Errorf("thread history projection for %s has an invalid skipped ordinal range", rolloutID)
 			}
 			nextOrdinal = step.EndOrdinalExclusive
-			// A skipped line may belong to a later turn.
 			verified = false
 		case rollout.ProjectionLine:
 			if replaying && step.EndByteOffset <= expectedOffset {
 				continue
 			}
 			if step.Ordinal != nextOrdinal || step.Line == nil {
-				return fmt.Errorf("thread history projection for %s expected ordinal %d, got %d", threadID, nextOrdinal, step.Ordinal)
+				return fmt.Errorf("thread history projection for %s expected ordinal %d, got %d", rolloutID, nextOrdinal, step.Ordinal)
 			}
 			changes := threadHistoryChanges{}
 			verifiable := subagentHistoryStartOrdinal == nil || step.Ordinal >= *subagentHistoryStartOrdinal
@@ -347,12 +358,10 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 					return err
 				}
 			}
-			if err := applyThreadHistoryChanges(ctx, conn, threadID, step, changes); err != nil {
+			if err := applyThreadHistoryChanges(ctx, conn, rolloutID, step, changes); err != nil {
 				return err
 			}
 			itemsChanged = itemsChanged || len(changes.Items) > 0
-			// Inherited subagent history and a rollback marker describe history this
-			// batch cannot vouch for (Rust `verifiable`).
 			if verifiable && step.Line.ThreadRolledBack != nil {
 				verifiable = false
 			}
@@ -371,11 +380,6 @@ WHERE thread_id = ?`, threadID).Scan(&storedOffset, &storedOrdinal)
 			return fmt.Errorf("unknown thread history projection step %q", step.Kind)
 		}
 	}
-	// Rust #66798 keeps `items_revision` opaque and rotates it when this batch
-	// changed items, or when the stored checkpoint did not describe the byte
-	// offset this batch started from (an older writer advanced it alone). The
-	// revision's byte offset always follows the new checkpoint so a reader can
-	// tell a stale revision from a current one.
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO thread_history_projection_state (
     thread_id,
@@ -392,7 +396,7 @@ ON CONFLICT(thread_id) DO UPDATE SET
     END,
     items_revision_byte_offset = excluded.next_rollout_byte_offset,
     next_rollout_byte_offset = excluded.next_rollout_byte_offset,
-    next_rollout_ordinal = excluded.next_rollout_ordinal`, threadID, sqliteInt(nextOffset), sqliteInt(nextOrdinal), boolToInt64(itemsChanged)); err != nil {
+    next_rollout_ordinal = excluded.next_rollout_ordinal`, rolloutID, sqliteInt(nextOffset), sqliteInt(nextOrdinal), boolToInt64(itemsChanged)); err != nil {
 		return fmt.Errorf("advance thread history projection: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
@@ -403,7 +407,7 @@ ON CONFLICT(thread_id) DO UPDATE SET
 			sink.stop()
 		} else {
 			sink.publish(TurnChange{
-				Rollout:         threadID,
+				Rollout:         rolloutID,
 				StartByteOffset: expectedOffset,
 				EndByteOffset:   nextOffset,
 				Changes:         changed,
@@ -431,13 +435,14 @@ func projectThreadHistoryLine(line *rollout.Line) (threadHistoryChanges, error) 
 		return changes, err
 	}
 	turnID := firstHistoryString(event.TurnID, event.TurnIDCamel)
+	clientTurnID := firstHistoryStringPtr(event.ClientTurnID, event.ClientTurnIDCamel)
 	rootTurnID := firstHistoryStringPtr(event.RootTurnID, event.RootTurnIDCamel)
 	switch normalizeThreadHistoryEventType(event.Type) {
 	case "turn_started":
 		if turnID == "" {
 			return changes, errors.New("turn_started event is missing turn_id")
 		}
-		changes.Turns = append(changes.Turns, threadHistoryTurnChange{TurnID: turnID, RootTurnID: rootTurnID, Status: "inProgress", StartedAt: firstHistoryInt64(event.StartedAt, event.StartedAtCamel)})
+		changes.Turns = append(changes.Turns, threadHistoryTurnChange{TurnID: turnID, ClientTurnID: clientTurnID, RootTurnID: rootTurnID, Status: "inProgress", StartedAt: firstHistoryInt64(event.StartedAt, event.StartedAtCamel)})
 	case "turn_complete":
 		if turnID == "" {
 			return changes, errors.New("turn_complete event is missing turn_id")
@@ -447,7 +452,7 @@ func projectThreadHistoryLine(line *rollout.Line) (threadHistoryChanges, error) 
 			status = "failed"
 		}
 		changes.Turns = append(changes.Turns, threadHistoryTurnChange{
-			TurnID: turnID, RootTurnID: rootTurnID, Status: status, Error: cloneRawJSON(event.Error),
+			TurnID: turnID, ClientTurnID: clientTurnID, RootTurnID: rootTurnID, Status: status, Error: cloneRawJSON(event.Error),
 			StartedAt: firstHistoryInt64(event.StartedAt, event.StartedAtCamel), CompletedAt: firstHistoryInt64(event.CompletedAt, event.CompletedAtCamel), DurationMS: firstHistoryInt64(event.DurationMS, event.DurationMSCamel),
 		})
 	case "turn_aborted":
@@ -455,7 +460,7 @@ func projectThreadHistoryLine(line *rollout.Line) (threadHistoryChanges, error) 
 			return changes, nil
 		}
 		changes.Turns = append(changes.Turns, threadHistoryTurnChange{
-			TurnID: turnID, RootTurnID: rootTurnID, Status: "interrupted", Error: cloneRawJSON(event.Error), StartedAt: firstHistoryInt64(event.StartedAt, event.StartedAtCamel), CompletedAt: firstHistoryInt64(event.CompletedAt, event.CompletedAtCamel), DurationMS: firstHistoryInt64(event.DurationMS, event.DurationMSCamel),
+			TurnID: turnID, ClientTurnID: clientTurnID, RootTurnID: rootTurnID, Status: "interrupted", Error: cloneRawJSON(event.Error), StartedAt: firstHistoryInt64(event.StartedAt, event.StartedAtCamel), CompletedAt: firstHistoryInt64(event.CompletedAt, event.CompletedAtCamel), DurationMS: firstHistoryInt64(event.DurationMS, event.DurationMSCamel),
 		})
 	case "item_completed":
 		if turnID == "" || !rawJSONPresent(event.Item) {
@@ -561,7 +566,7 @@ func projectThreadHistoryResponseItemLine(line *rollout.Line) (threadHistoryChan
 	return changes, nil
 }
 
-func applyThreadHistoryChanges(ctx context.Context, conn *sql.Conn, threadID string, step rollout.ProjectionStep, changes threadHistoryChanges) error {
+func applyThreadHistoryChanges(ctx context.Context, conn *sql.Conn, rolloutID string, step rollout.ProjectionStep, changes threadHistoryChanges) error {
 	ordinal, startOffset, endOffset := sqliteInt(step.Ordinal), sqliteInt(step.StartByteOffset), sqliteInt(step.EndByteOffset)
 	for _, turn := range changes.Turns {
 		var terminalOrdinal, terminalOffset any
@@ -574,10 +579,11 @@ func applyThreadHistoryChanges(ctx context.Context, conn *sql.Conn, threadID str
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO thread_turns (
-    thread_id, turn_id, root_turn_id, rollout_ordinal, rollout_byte_offset, rollout_end_ordinal,
+    thread_id, turn_id, client_turn_id, root_turn_id, rollout_ordinal, rollout_byte_offset, rollout_end_ordinal,
     rollout_end_byte_offset, status, error_json, started_at, completed_at, duration_ms
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(thread_id, turn_id) DO UPDATE SET
+    client_turn_id = COALESCE(excluded.client_turn_id, thread_turns.client_turn_id),
     root_turn_id = COALESCE(thread_turns.root_turn_id, excluded.root_turn_id),
     rollout_end_ordinal = excluded.rollout_end_ordinal,
     rollout_end_byte_offset = excluded.rollout_end_byte_offset,
@@ -587,16 +593,16 @@ ON CONFLICT(thread_id, turn_id) DO UPDATE SET
     completed_at = excluded.completed_at,
     duration_ms = excluded.duration_ms
 WHERE thread_turns.rollout_end_ordinal IS NULL
-  AND thread_turns.status = 'inProgress'`, threadID, turn.TurnID, nullableStringPtr(turn.RootTurnID), ordinal, startOffset, terminalOrdinal, terminalOffset, turn.Status, errorJSON, nullableInt64(turn.StartedAt), nullableInt64(turn.CompletedAt), nullableInt64(turn.DurationMS)); err != nil {
+  AND thread_turns.status = 'inProgress'`, rolloutID, turn.TurnID, nullableStringPtr(turn.ClientTurnID), nullableStringPtr(turn.RootTurnID), ordinal, startOffset, terminalOrdinal, terminalOffset, turn.Status, errorJSON, nullableInt64(turn.StartedAt), nullableInt64(turn.CompletedAt), nullableInt64(turn.DurationMS)); err != nil {
 			return fmt.Errorf("project thread turn: %w", err)
 		}
-		if err := refreshThreadSummaryIDs(ctx, conn, threadID, turn.TurnID, ordinal); err != nil {
+		if err := refreshThreadSummaryIDs(ctx, conn, rolloutID, turn.TurnID, ordinal); err != nil {
 			return err
 		}
 	}
 	for _, item := range changes.Items {
 		if item.StartedAtMS == nil {
-			return fmt.Errorf("thread history projection for %s is missing an item creation timestamp", threadID)
+			return fmt.Errorf("thread history projection for %s is missing an item creation timestamp", rolloutID)
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO thread_items (
@@ -608,16 +614,14 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
     started_at_ms = COALESCE(thread_items.started_at_ms, excluded.started_at_ms),
     completed_at_ms = COALESCE(thread_items.completed_at_ms, excluded.completed_at_ms),
     item_type = excluded.item_type,
-    item_json = excluded.item_json`, threadID, item.TurnID, item.ItemID, ordinal, ordinal, *item.StartedAtMS, nullableInt64(item.StartedAtMS), nullableInt64(item.CompletedAtMS), item.ItemType, string(item.ItemJSON)); err != nil {
+    item_json = excluded.item_json`, rolloutID, item.TurnID, item.ItemID, ordinal, ordinal, *item.StartedAtMS, nullableInt64(item.StartedAtMS), nullableInt64(item.CompletedAtMS), item.ItemType, string(item.ItemJSON)); err != nil {
 			return fmt.Errorf("project thread item: %w", err)
 		}
-		// Rust #67995: a delegated or scheduled turn opens with the tool output
-		// that delivered its prompt, and only a leading compaction may precede it.
 		if isPrompt, isUserMessage := threadHistoryPromptItem(item.ItemType, item.ItemJSON); isPrompt {
 			query := `
 UPDATE thread_turns SET first_user_item_id = COALESCE(first_user_item_id, ?)
 WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`
-			args := []any{item.ItemID, threadID, item.TurnID}
+			args := []any{item.ItemID, rolloutID, item.TurnID}
 			if !isUserMessage {
 				query += `
   AND NOT EXISTS (
@@ -626,7 +630,7 @@ WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status =
       AND NOT (item_type IN ('contextCompaction', 'context_compaction')
                OR (item_type = '' AND json_extract(item_json, '$.type') IN ('contextCompaction', 'context_compaction')))
   )`
-				args = append(args, threadID, item.TurnID, ordinal)
+				args = append(args, rolloutID, item.TurnID, ordinal)
 			}
 			if _, err := conn.ExecContext(ctx, query, args...); err != nil {
 				return fmt.Errorf("update first user item: %w", err)
@@ -639,7 +643,7 @@ WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status =
 			if phase, _ := value["phase"].(string); phase == "final_answer" {
 				if _, err := conn.ExecContext(ctx, `
 UPDATE thread_turns SET final_agent_item_id = ?
-WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`, item.ItemID, threadID, item.TurnID); err != nil {
+WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status = 'inProgress'`, item.ItemID, rolloutID, item.TurnID); err != nil {
 					return fmt.Errorf("update final agent item: %w", err)
 				}
 			}
@@ -647,20 +651,20 @@ WHERE thread_id = ? AND turn_id = ? AND rollout_end_ordinal IS NULL AND status =
 	}
 	for _, item := range changes.Realtime {
 		if strings.TrimSpace(item.ItemID) == "" || strings.TrimSpace(item.ItemType) == "" {
-			return fmt.Errorf("thread history projection for %s has an incomplete realtime item", threadID)
+			return fmt.Errorf("thread history projection for %s has an incomplete realtime item", rolloutID)
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO thread_realtime_items (
     thread_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json
 ) VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(thread_id, item_id) DO NOTHING`, threadID, item.ItemID, ordinal, item.CreatedAtMS, item.ItemType, string(item.ItemJSON)); err != nil {
+ON CONFLICT(thread_id, item_id) DO NOTHING`, rolloutID, item.ItemID, ordinal, item.CreatedAtMS, item.ItemType, string(item.ItemJSON)); err != nil {
 			return fmt.Errorf("project thread realtime item: %w", err)
 		}
 	}
 	return nil
 }
 
-func refreshThreadSummaryIDs(ctx context.Context, conn *sql.Conn, threadID string, turnID string, ordinal int64) error {
+func refreshThreadSummaryIDs(ctx context.Context, conn *sql.Conn, rolloutID string, turnID string, ordinal int64) error {
 	_, err := conn.ExecContext(ctx, `
 UPDATE thread_turns
 SET
@@ -683,7 +687,7 @@ SET
           AND json_extract(item_json, '$.phase') IS NULL
         ORDER BY rollout_ordinal DESC LIMIT 1
     ) END, final_agent_item_id)
-WHERE thread_id = ? AND turn_id = ? AND (rollout_end_ordinal = ? OR status = 'inProgress')`, threadID, turnID, threadID, turnID, threadID, turnID, threadID, turnID, ordinal)
+WHERE thread_id = ? AND turn_id = ? AND (rollout_end_ordinal = ? OR status = 'inProgress')`, rolloutID, turnID, rolloutID, turnID, rolloutID, turnID, rolloutID, turnID, ordinal)
 	if err != nil {
 		return fmt.Errorf("refresh thread summary items: %w", err)
 	}

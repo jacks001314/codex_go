@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"codex_go/auth"
+	"codex_go/compact"
 	"codex_go/model"
 	"codex_go/rollout"
 	"codex_go/session"
@@ -24,6 +26,11 @@ type appTurnItemRecorder struct {
 	thread  session.ThreadID
 	turnID  string
 	started time.Time
+	// finalizing tells deferred live notifications to leave the final
+	// persistence section in charge of persistence and ordering. Rust records
+	// usage in session state before publishing TokenCount, so the final batch
+	// updates token_status before any token_count or tokenUsage notification.
+	finalizing bool
 	// Plan mode lets completed assistant messages split <proposed_plan> into
 	// the visible agent message and the plan item at the completion boundary.
 	planMode       bool
@@ -43,14 +50,16 @@ type appTurnItemRecorder struct {
 	// prepare_conversation_items_for_history at the record boundary.
 	finalizeItem func(*session.Item)
 
-	usageMu           sync.Mutex
-	usageInitialized  bool
-	threadBaseUsage   TokenUsageBreakdown
-	turnUsage         model.AgentUsage
-	lastReasoning     *bool
-	pendingTokenCount bool
-	lastResponseUsage model.AgentUsage
-	lastRateLimits    map[string]any
+	usageMu             sync.Mutex
+	usageInitialized    bool
+	latestUsageRecord   *rollout.TokenUsageRecord
+	latestTokenInfo     map[string]any
+	pendingUsage        bool
+	pendingRateLimits   bool
+	lastReasoning       *bool
+	lastResponseUsage   model.AgentUsage
+	lastRateLimits      auth.RateLimitSnapshot
+	hasLatestRateLimits bool
 }
 
 func (r *RuntimeRouter) newAppTurnItemRecorder(threadID string, turnID string, startedAt time.Time) *appTurnItemRecorder {
@@ -283,6 +292,12 @@ func (rec *appTurnItemRecorder) reset() {
 	// the compacted checkpoint.
 	rec.rolloutPend = nil
 	rec.mu.Unlock()
+	rec.usageMu.Lock()
+	rec.usageInitialized = false
+	rec.latestUsageRecord = nil
+	rec.latestTokenInfo = nil
+	rec.pendingUsage = false
+	rec.usageMu.Unlock()
 }
 
 // takeMissing returns the final-turn items that were not persisted live. It is
@@ -354,41 +369,53 @@ func runtimeStringFromMap(values map[string]any, key string) string {
 
 // recordCompletedResponse persists Rust's per-response TokenUsageRecord at the
 // record_observed_response_completed -> record_response_token_usage boundary,
-// before the response's tools or the next sampling request run.
+// before the response's tools or the next sampling request run. It also keeps
+// the latest TokenUsageInfo and latest RateLimitSnapshot, matching
+// SessionState in Rust.
 func (rec *appTurnItemRecorder) recordCompletedResponse(response *model.AgentResponse, ctx turn.CompletedResponseItemContext, turnModel string, params *turn.TurnStartParams) {
 	if rec == nil || rec.router == nil || response == nil {
 		return
 	}
+	var latestRate *auth.RateLimitSnapshot
+	for i := range response.RateLimits {
+		snapshot := response.RateLimits[i]
+		merged := rec.router.applyRuntimeRateLimitsWithoutRecorder(string(rec.thread), &snapshot)
+		latestRate = &merged
+	}
 	usage := response.Usage
-	totalUsage := model.AgentUsageTotalTokens(usage)
-	if totalUsage <= 0 && usage.InputTokens == 0 && usage.OutputTokens == 0 && usage.CachedInputTokens == 0 {
+	hasUsage := responseHasUsage(usage)
+	if !hasUsage {
+		if latestRate != nil {
+			rec.recordRateLimits(*latestRate)
+		}
 		return
 	}
+	now := time.Now().UTC()
 	rec.usageMu.Lock()
-	if !rec.usageInitialized {
-		rec.usageInitialized = true
-		if record, err := rec.router.threadRecord(rec.thread, true, true); err == nil && record != nil {
-			if stored := tokenUsageBreakdownFromMetadata(record.Metadata.Extra["total_token_usage"]); stored != nil {
-				rec.threadBaseUsage = *stored
-			}
-		}
+	rec.beginUsageState()
+	turnTotal, threadTotal := recordTokenUsageLikeRust(rec.latestUsageRecord, strings.TrimSpace(rec.turnID), usage)
+	if rec.latestTokenInfo == nil {
+		rec.latestTokenInfo = emptyTokenInfo(rec.router.effectiveModelContextWindowForModel(turnModel, params))
 	}
-	rec.turnUsage = addTokenUsageRecordUsage(rec.turnUsage, usage)
-	threadAtResponse := rec.threadBaseUsage
-	addAgentUsageToBreakdown(&threadAtResponse, rec.turnUsage)
+	totalInfo := tokenUsageBreakdownFromMetadata(rec.latestTokenInfo["total_token_usage"])
+	if totalInfo == nil {
+		totalInfo = &TokenUsageBreakdown{}
+	}
+	addAgentUsageToBreakdown(totalInfo, usage)
+	window := rec.router.effectiveModelContextWindowForModel(turnModel, params)
+	if window <= 0 {
+		window = int64FromAnyValue(rec.latestTokenInfo["model_context_window"])
+	}
+	reasoningIncluded := rec.router.modelUsesResponsesLite(turnModel)
 	if response.ReasoningIncluded != nil {
-		value := *response.ReasoningIncluded
+		reasoningIncluded = *response.ReasoningIncluded
+	}
+	lastReasoning := response.ReasoningIncluded
+	if lastReasoning != nil {
+		value := *lastReasoning
 		rec.lastReasoning = &value
 	}
-	rec.lastResponseUsage = usage
-	rec.pendingTokenCount = true
-	if len(response.RateLimits) > 0 {
-		rec.lastRateLimits = appRateLimitSnapshot(response.RateLimits)
-	}
-	turnTotal := rec.turnUsage
-	rec.usageMu.Unlock()
-
-	now := time.Now().UTC()
+	usageMap := tokenUsageRecordMap(usage)
 	record := rollout.TokenUsageRecord{
 		ThreadID:         strings.TrimSpace(string(rec.thread)),
 		TurnID:           strings.TrimSpace(rec.turnID),
@@ -396,10 +423,28 @@ func (rec *appTurnItemRecorder) recordCompletedResponse(response *model.AgentRes
 		RootTurnID:       strings.TrimSpace(rec.turnID),
 		ResponseID:       strings.TrimSpace(response.ResponseID),
 		Model:            rollout.TokenUsageModel(response.Model, turnModel),
-		Usage:            tokenUsageRecordMap(usage),
+		Usage:            usageMap,
 		TurnTokenUsage:   tokenUsageRecordMap(turnTotal),
-		ThreadTokenUsage: tokenUsageBreakdownRecordMap(&threadAtResponse),
+		ThreadTokenUsage: tokenUsageRecordMap(threadTotal),
 	}
+	rec.latestTokenInfo = map[string]any{
+		"total_token_usage":             tokenUsageBreakdownRecordMap(totalInfo),
+		"last_token_usage":              usageMap,
+		"last_usage_includes_reasoning": reasoningIncluded,
+		"model_context_window":          window,
+	}
+	if latestRate != nil {
+		rec.lastRateLimits = cloneAppRateLimitSnapshot(*latestRate)
+		rec.hasLatestRateLimits = true
+	}
+	rec.lastResponseUsage = usage
+	rec.pendingUsage = true
+	if latestRate != nil {
+		rec.pendingRateLimits = true
+	}
+	rec.latestUsageRecord = cloneRolloutTokenUsageRecord(&record)
+	rec.usageMu.Unlock()
+
 	rec.router.unifiedExecPersistMu.Lock()
 	defer rec.router.unifiedExecPersistMu.Unlock()
 	rec.mu.Lock()
@@ -410,40 +455,149 @@ func (rec *appTurnItemRecorder) recordCompletedResponse(response *model.AgentRes
 	})
 }
 
-func appRateLimitSnapshot(limits []model.ResponsesRateLimitSnapshot) map[string]any {
-	if len(limits) == 0 {
-		return nil
+func emptyTokenInfo(window int64) map[string]any {
+	return map[string]any{
+		"total_token_usage":             map[string]any{},
+		"last_token_usage":              map[string]any{},
+		"last_usage_includes_reasoning": false,
+		"model_context_window":          window,
 	}
-	snapshot := limits[0]
-	for i := range limits {
-		if limits[i].LimitID == "codex" {
-			snapshot = limits[i]
-			break
+}
+
+// beginUsageState seeds the recorder from the durable rollout once, before the
+// first response mutates the token state. The caller holds usageMu.
+func (rec *appTurnItemRecorder) beginUsageState() {
+	if rec == nil || rec.usageInitialized {
+		return
+	}
+	rec.usageInitialized = true
+	rec.threadStateFromRolloutLocked()
+}
+
+// threadStateFromRolloutLocked restores the latest TokenUsageRecord and
+// TokenUsageInfo from the persisted rollout. Rust seeds both on session load
+// and stops the scan at a Compacted checkpoint, so a resumed turn continues
+// from exactly the baseline a live turn would have used.
+func (rec *appTurnItemRecorder) threadStateFromRolloutLocked() {
+	path, err := rec.router.runtimeRolloutPath(string(rec.thread))
+	if err != nil || strings.TrimSpace(path) == "" {
+		return
+	}
+	lines, _, err := rollout.Load(path)
+	if err != nil {
+		return
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := &lines[i]
+		switch line.Type {
+		case "compact", "compacted":
+			// Rust Session::last_token_usage_record_from_rollout stops at the
+			// newest Compacted checkpoint even when it carries no record. Token
+			// usage info is restored separately by scanning backwards.
+			if rec.latestUsageRecord == nil {
+				var payload struct {
+					LatestTokenUsageRecord *rollout.TokenUsageRecord `json:"latest_token_usage_record"`
+				}
+				if json.Unmarshal(line.Payload, &payload) == nil {
+					rec.latestUsageRecord = payload.LatestTokenUsageRecord
+				}
+			}
+			if len(rec.latestTokenInfo) == 0 {
+				rec.latestTokenInfo = rec.latestTokenInfoBefore(lines, i)
+			}
+			return
+		case "token_usage_record":
+			if rec.latestUsageRecord == nil {
+				if records := rollout.TokenUsageRecords([]rollout.Line{*line}); len(records) > 0 {
+					rec.latestUsageRecord = cloneRolloutTokenUsageRecord(&records[0])
+				}
+			}
+		case "event_msg":
+			if len(rec.latestTokenInfo) == 0 {
+				var event struct {
+					Type string         `json:"type"`
+					Info map[string]any `json:"info"`
+				}
+				if json.Unmarshal(line.Payload, &event) == nil && event.Type == "token_count" && len(event.Info) > 0 {
+					rec.latestTokenInfo = cloneAnyMapForRouter(event.Info)
+				}
+			}
 		}
 	}
-	return map[string]any{
-		"limit_id":                snapshot.LimitID,
-		"limit_name":              snapshot.LimitName,
-		"primary":                 appRateLimitWindow(snapshot.Primary),
-		"secondary":               appRateLimitWindow(snapshot.Secondary),
-		"credits":                 appRateLimitCredits(snapshot.Credits),
-		"plan_type":               snapshot.PlanType,
-		"rate_limit_reached_type": snapshot.RateLimitReachedType,
+}
+
+func (rec *appTurnItemRecorder) latestTokenInfoBefore(lines []rollout.Line, before int) map[string]any {
+	for i := before - 1; i >= 0; i-- {
+		line := &lines[i]
+		if line.Type != "event_msg" {
+			continue
+		}
+		var event struct {
+			Type string         `json:"type"`
+			Info map[string]any `json:"info"`
+		}
+		if json.Unmarshal(line.Payload, &event) == nil && event.Type == "token_count" && len(event.Info) > 0 {
+			return cloneAnyMapForRouter(event.Info)
+		}
+	}
+	return nil
+}
+
+func responseHasUsage(usage model.AgentUsage) bool {
+	return model.AgentUsageTotalTokens(usage) > 0 || usage.InputTokens != 0 || usage.CachedInputTokens != 0 ||
+		usage.CacheWriteInputTokens != 0 || usage.OutputTokens != 0 || usage.ReasoningOutputTokens != 0
+}
+
+func cloneRolloutTokenUsageRecord(record *rollout.TokenUsageRecord) *rollout.TokenUsageRecord {
+	if record == nil {
+		return nil
+	}
+	cloned := *record
+	cloned.Usage = cloneAnyMapForRouter(record.Usage)
+	cloned.TurnTokenUsage = cloneAnyMapForRouter(record.TurnTokenUsage)
+	cloned.ThreadTokenUsage = cloneAnyMapForRouter(record.ThreadTokenUsage)
+	return &cloned
+}
+
+// recordTokenUsageLikeRust mirrors SessionState::record_token_usage: a turn
+// accumulates only while the latest record belongs to the same turn; the
+// thread total always accumulates from the previous record.
+func recordTokenUsageLikeRust(previous *rollout.TokenUsageRecord, turnID string, usage model.AgentUsage) (model.AgentUsage, model.AgentUsage) {
+	var turnTotal model.AgentUsage
+	var threadTotal model.AgentUsage
+	if previous != nil {
+		threadTotal = agentUsageFromRecordMap(previous.ThreadTokenUsage)
+		if strings.TrimSpace(previous.TurnID) == strings.TrimSpace(turnID) {
+			turnTotal = agentUsageFromRecordMap(previous.TurnTokenUsage)
+		}
+	}
+	turnTotal = addTokenUsageRecordUsage(turnTotal, usage)
+	threadTotal = addTokenUsageRecordUsage(threadTotal, usage)
+	return turnTotal, threadTotal
+}
+
+func agentUsageFromRecordMap(values map[string]any) model.AgentUsage {
+	return model.AgentUsage{
+		InputTokens:           int64FromAnyValue(firstMapValue(values, "input_tokens", "inputTokens")),
+		CachedInputTokens:     int64FromAnyValue(firstMapValue(values, "cached_input_tokens", "cachedInputTokens")),
+		CacheWriteInputTokens: int64FromAnyValue(firstMapValue(values, "cache_write_input_tokens", "cacheWriteInputTokens")),
+		OutputTokens:          int64FromAnyValue(firstMapValue(values, "output_tokens", "outputTokens")),
+		ReasoningOutputTokens: int64FromAnyValue(firstMapValue(values, "reasoning_output_tokens", "reasoningOutputTokens")),
+		TotalTokens:           int64FromAnyValue(firstMapValue(values, "total_tokens", "totalTokens")),
 	}
 }
 
-func appRateLimitWindow(window *model.ResponsesRateLimitWindow) any {
-	if window == nil {
-		return nil
+// recordRateLimits captures a durable snapshot for a subsequent deferred
+// token_count. It does not fabricate TokenUsageInfo.
+func (rec *appTurnItemRecorder) recordRateLimits(snapshot auth.RateLimitSnapshot) {
+	if rec == nil {
+		return
 	}
-	return map[string]any{"used_percent": window.UsedPercent, "window_minutes": window.WindowDurationMins, "resets_at": window.ResetsAt}
-}
-
-func appRateLimitCredits(credits *model.ResponsesCreditsSnapshot) any {
-	if credits == nil {
-		return nil
-	}
-	return map[string]any{"has_credits": credits.HasCredits, "unlimited": credits.Unlimited, "balance": credits.Balance}
+	rec.usageMu.Lock()
+	rec.lastRateLimits = cloneAppRateLimitSnapshot(snapshot)
+	rec.hasLatestRateLimits = true
+	rec.pendingRateLimits = true
+	rec.usageMu.Unlock()
 }
 
 // flushTokenCount emits the deferred token_count event at the continued
@@ -464,35 +618,167 @@ func (rec *appTurnItemRecorder) flushTokenCountUnderRouterLock(turnModel string,
 		return
 	}
 	rec.usageMu.Lock()
-	if !rec.pendingTokenCount {
-		rec.usageMu.Unlock()
+	finalizing := rec.finalizing
+	rec.usageMu.Unlock()
+	if finalizing {
 		return
 	}
-	rec.pendingTokenCount = false
-	lastUsage := rec.lastResponseUsage
-	threadAtResponse := rec.threadBaseUsage
-	addAgentUsageToBreakdown(&threadAtResponse, rec.turnUsage)
-	reasoningIncluded := rec.lastReasoning
-	rateLimits := cloneAnyMap(rec.lastRateLimits)
-	rec.usageMu.Unlock()
-
-	window := rec.router.effectiveModelContextWindowForModel(turnModel, params)
-	info := map[string]any{
-		"total_token_usage":             tokenUsageBreakdownRecordMap(&threadAtResponse),
-		"last_token_usage":              tokenUsageRecordMap(lastUsage),
-		"last_usage_includes_reasoning": rec.router.modelUsesResponsesLite(turnModel),
-		"model_context_window":          window,
+	info, snapshot, hasRate, ok := rec.takePendingTokenCount()
+	if !ok {
+		return
 	}
-	if reasoningIncluded != nil {
-		info["last_usage_includes_reasoning"] = *reasoningIncluded
+	if _, _, err := rec.commitTokenCount(info, snapshot, hasRate, turnModel, params); err != nil {
+		return
+	}
+	rec.publishTokenCount(info, snapshot, hasRate)
+}
+
+// takePendingTokenCount reads and clears the deferred token_count state. The
+// caller holds the router persistence lock so the state and rollout boundary
+// are committed in one order.
+func (rec *appTurnItemRecorder) takePendingTokenCount() (map[string]any, auth.RateLimitSnapshot, bool, bool) {
+	if rec == nil {
+		return nil, auth.RateLimitSnapshot{}, false, false
+	}
+	rec.usageMu.Lock()
+	defer rec.usageMu.Unlock()
+	if !rec.pendingUsage && !rec.pendingRateLimits {
+		return nil, auth.RateLimitSnapshot{}, false, false
+	}
+	rec.pendingUsage = false
+	rec.pendingRateLimits = false
+	return cloneAnyMapForRouter(rec.latestTokenInfo), cloneAppRateLimitSnapshot(rec.lastRateLimits), rec.hasLatestRateLimits, true
+}
+
+// commitTokenCount writes token_status (when usage is available) and the
+// token_count rollout record at Rust's commit boundary. A notification must
+// only be published after this finishes.
+func (rec *appTurnItemRecorder) commitTokenCount(info map[string]any, snapshot auth.RateLimitSnapshot, hasRate bool, turnModel string, params *turn.TurnStartParams) (*compact.TokenStatus, *TokenUsage, error) {
+	if rec == nil || rec.router == nil {
+		return nil, nil, nil
+	}
+	var rateMap map[string]any
+	if hasRate {
+		if latest, ok := rec.router.latestRuntimeRateLimits(string(rec.thread)); ok {
+			snapshot = latest
+		}
+		rateMap = authRateLimitToRolloutMap(snapshot)
+	}
+	var status *compact.TokenStatus
+	var tokenInfo *TokenUsage
+	if len(info) > 0 && strings.TrimSpace(turnModel) != "" {
+		var err error
+		status, tokenInfo, err = rec.router.persistCompactTokenStatusFromTokenInfo(string(rec.thread), turnModel, params, info)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	now := time.Now().UTC()
 	rec.mu.Lock()
 	rec.flushRolloutLocked()
 	rec.mu.Unlock()
-	_ = rec.router.withRuntimeRollout(string(rec.thread), func(recorder *rollout.Recorder) error {
-		return recorder.AppendTokenCount(info, rateLimits, now)
+	err := rec.router.withRuntimeRollout(string(rec.thread), func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenCount(info, rateMap, now)
 	})
+	return status, tokenInfo, err
+}
+
+// commitFinalTokenCount runs after token_status has been persisted by the
+// finalization section. It writes the deferred token_count rollout record at
+// its Rust boundary without publishing a duplicate thread notification.
+func (rec *appTurnItemRecorder) commitFinalTokenCount(info map[string]any, snapshot auth.RateLimitSnapshot, hasRate bool, turnModel string, params *turn.TurnStartParams) {
+	if rec == nil || rec.router == nil || len(info) == 0 {
+		return
+	}
+	var rateMap map[string]any
+	if hasRate {
+		if latest, ok := rec.router.latestRuntimeRateLimits(string(rec.thread)); ok {
+			snapshot = latest
+		}
+		rateMap = authRateLimitToRolloutMap(snapshot)
+	}
+	_ = turnModel
+	_ = params
+	now := time.Now().UTC()
+	rec.mu.Lock()
+	rec.flushRolloutLocked()
+	rec.mu.Unlock()
+	_ = rec.router.withRuntimeRollout(string(rec.thread), func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenCount(info, rateMap, now)
+	})
+}
+
+// publishTokenCount emits live notifications after the durable state is saved.
+func (rec *appTurnItemRecorder) publishTokenCount(info map[string]any, snapshot auth.RateLimitSnapshot, hasRate bool) {
+	if rec == nil || rec.router == nil {
+		return
+	}
+	if info != nil {
+		usage := tokenUsageFromTokenInfoMap(info)
+		rec.router.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
+			ThreadID:   string(rec.thread),
+			TurnID:     rec.turnID,
+			TokenUsage: usage,
+		})
+	}
+	if hasRate {
+		rec.router.notifyRateLimitsUpdated(snapshot)
+	}
+}
+
+func tokenUsageFromTokenInfoMap(info map[string]any) TokenUsage {
+	if len(info) == 0 {
+		return TokenUsage{}
+	}
+	total := tokenUsageBreakdownFromMetadata(info["total_token_usage"])
+	if total == nil {
+		total = &TokenUsageBreakdown{}
+	}
+	last := tokenUsageBreakdownFromMetadata(info["last_token_usage"])
+	if last == nil {
+		last = &TokenUsageBreakdown{}
+	}
+	usage := TokenUsage{
+		InputTokens:           last.InputTokens,
+		CachedInputTokens:     last.CachedInputTokens,
+		CacheWriteInputTokens: last.CacheWriteInputTokens,
+		OutputTokens:          last.OutputTokens,
+		ReasoningOutputTokens: last.ReasoningOutputTokens,
+		TotalTokens:           last.TotalTokens,
+		Total:                 total,
+		Last:                  last,
+	}
+	if window := int64FromAnyValue(info["model_context_window"]); window > 0 {
+		usage.ModelContextWindow = &window
+	}
+	return usage
+}
+
+// beginFinalizing freezes deferred live token notifications while the
+// turn's final persistence section reconciles token_status.
+func (rec *appTurnItemRecorder) beginFinalizing() {
+	if rec == nil {
+		return
+	}
+	rec.usageMu.Lock()
+	rec.finalizing = true
+	rec.usageMu.Unlock()
+}
+
+// setTokenState installs the compacted TokenUsageInfo and latest usage record
+// into the active turn recorder so later live responses continue from the
+// checkpoint instead of the pre-compaction baseline.
+func (rec *appTurnItemRecorder) setTokenState(info map[string]any, latest *rollout.TokenUsageRecord) {
+	if rec == nil {
+		return
+	}
+	rec.usageMu.Lock()
+	rec.usageInitialized = true
+	rec.latestTokenInfo = cloneAnyMapForRouter(info)
+	rec.latestUsageRecord = cloneRolloutTokenUsageRecord(latest)
+	rec.pendingUsage = false
+	rec.pendingRateLimits = false
+	rec.usageMu.Unlock()
 }
 
 // recordCompletedResponseItem mirrors Rust's record_completed_response_item:

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
@@ -170,6 +171,63 @@ func TestRollbackMarkerSuppressesTurnChangesLikeRust(t *testing.T) {
 	materializeHistoryForTest(t, ctx, runtime, "thread-rollback", path, flushed)
 	if change, ok := drainTurnChange(changes); ok {
 		t.Fatalf("rollback batch delivered %+v", change)
+	}
+}
+
+func TestRustTokenUsageRecordsDoNotSuppressTurnChangesLikeRust(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	runtime := initTurnChangeRuntime(t, home)
+
+	// Real Rust and Go rollouts interleave token_usage_record lines between
+	// token_count events. Rust's projector recognizes the wire variant and
+	// consumes its ordinal, so the completed turn still reaches subscribers.
+	now := time.Date(2026, 7, 31, 1, 2, 3, 0, time.UTC)
+	recorder, err := rollout.NewRecorder(&rollout.CreateParams{
+		CodexHome: home, SessionID: "thread-usage", ThreadID: "thread-usage",
+		CWD: filepath.Join(home, "repo"), ModelProvider: "openai",
+		HistoryMode: "paginated", Now: now,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.AppendTurnStartedWithRoot("", "turn-1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.AppendTokenUsageRecord(rollout.TokenUsageRecord{
+		ThreadID: "thread-usage", TurnID: "turn-1", SessionID: "thread-usage",
+		RootTurnID: "turn-1", ResponseID: "resp-1",
+		Usage: map[string]any{"total_tokens": 10},
+	}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.AppendTurnCompleteWithRoot("", "turn-1", now.Add(2*time.Second), 2000); err != nil {
+		t.Fatal(err)
+	}
+	path := recorder.Path()
+	if err := recorder.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	changes := make(chan TurnChange, 4)
+	if !runtime.SubscribeTurnChanges(func(change TurnChange) { changes <- change }) {
+		t.Fatal("SubscribeTurnChanges() rejected the first subscriber")
+	}
+	materializeHistoryForTest(t, ctx, runtime, "thread-usage", path, rolloutFileLength(t, path))
+	change := receiveTurnChange(t, changes)
+	if change.Deleted || change.Rollout != "thread-usage" {
+		t.Fatalf("change = %+v, want an update for thread-usage", change)
+	}
+	var completed bool
+	for _, at := range change.Changes {
+		for _, turn := range at.Turns {
+			if turn.TurnID == "turn-1" && turn.Status == "completed" {
+				completed = true
+			}
+		}
+	}
+	if !completed {
+		t.Fatalf("published change did not include completed turn: %+v", change.Changes)
 	}
 }
 

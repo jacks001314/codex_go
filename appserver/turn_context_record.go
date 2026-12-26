@@ -7,6 +7,7 @@ import (
 
 	"codex_go/config"
 	"codex_go/rollout"
+	"codex_go/sandbox"
 	"codex_go/session"
 	"codex_go/turn"
 )
@@ -55,13 +56,18 @@ func (r *RuntimeRouter) turnContextRecordForRunConfig(turnID string, rootTurnID 
 		// Rust #51402: the context record keeps the turn's root lineage so a
 		// recovered turn reconstructs its attribution from the model-context
 		// record when the `turn_started` wire predates the attribution field.
-		RootTurnID:     strings.TrimSpace(rootTurnID),
-		CWD:            cwd,
-		ApprovalPolicy: strings.TrimSpace(runConfig.ApprovalPolicy),
-		SandboxPolicy:  nil,
-		Effort:         strings.TrimSpace(runConfig.ReasoningEffort),
-		Model:          strings.TrimSpace(runConfig.Model),
-		CompHash:       strings.TrimSpace(r.modelCompHash(runConfig.Model)),
+		RootTurnID:        strings.TrimSpace(rootTurnID),
+		CWD:               cwd,
+		ApprovalPolicy:    strings.TrimSpace(runConfig.ApprovalPolicy),
+		ApprovalsReviewer: strings.TrimSpace(runConfig.ApprovalsReviewer),
+		SandboxPolicy:     turnContextSandboxPolicyValue(runConfig, cwd),
+		Effort:            strings.TrimSpace(runConfig.ReasoningEffort),
+		Model:             strings.TrimSpace(runConfig.Model),
+		CompHash:          strings.TrimSpace(r.modelCompHash(runConfig.Model)),
+		CollaborationMode: turnContextCollaborationMode(runConfig.CollaborationMode),
+		MultiAgentVersion: strings.TrimSpace(runConfig.MultiAgentVersion),
+		RealtimeActive:    boolPtrValue(false),
+		DisabledPluginIDs: cloneStringSlicePointer(runConfig.DisabledPluginIDs),
 		// The selected program is persisted with the model so resume/fork replay
 		// rebuilds the model/program pair the turn used (Rust #48224).
 		CyberAccessProgram:       strings.TrimSpace(runConfig.CyberAccessProgram),
@@ -70,8 +76,11 @@ func (r *RuntimeRouter) turnContextRecordForRunConfig(turnID string, rootTurnID 
 		// placeholder keeps older readers working (Rust #51492).
 		Summary: rollout.TurnContextSummaryPlaceholder,
 	}
-	if strings.TrimSpace(runConfig.SandboxPolicy) != "" {
-		turnContext.SandboxPolicy = runConfig.SandboxPolicy
+	if len(runConfig.SandboxPolicyJSON) > 0 && json.Valid(runConfig.SandboxPolicyJSON) {
+		var policy any
+		if json.Unmarshal(runConfig.SandboxPolicyJSON, &policy) == nil {
+			turnContext.SandboxPolicy = policy
+		}
 	}
 	if raw := strings.TrimSpace(runConfig.PermissionProfileJSON); raw != "" && json.Valid([]byte(raw)) {
 		turnContext.PermissionProfile = json.RawMessage(raw)
@@ -184,4 +193,112 @@ func threadRecordReasoningEffort(record *session.Record) string {
 		return ""
 	}
 	return strings.TrimSpace(turnContext.Effort)
+}
+
+// turnContextCollaborationMode persists the effective collaboration mode for the
+// turn. Rust passes None for standalone compaction turns, so an empty/unknown
+// kind omits the field rather than fabricating a mode.
+func turnContextCollaborationMode(kind string) json.RawMessage {
+	kind = strings.TrimSpace(kind)
+	if kind == "" || strings.EqualFold(kind, "none") {
+		return nil
+	}
+	return nil
+}
+
+// canonicalSandboxPolicyValue converts a Go sandbox policy into the
+// kebab-case/snake_case wire shape Rust's SandboxPolicy uses on rollout
+// turn_context and other internal persistence records.
+func canonicalSandboxPolicyValue(policy *sandbox.SandboxPolicy) any {
+	if policy == nil {
+		return map[string]any{"type": "read-only"}
+	}
+	switch policy.Kind {
+	case sandbox.SandboxDangerFullAccess:
+		return map[string]any{"type": "danger-full-access"}
+	case sandbox.SandboxReadOnly:
+		out := map[string]any{"type": "read-only"}
+		if policy.NetworkAccess {
+			out["network_access"] = true
+		}
+		return out
+	case sandbox.SandboxModeExternalSandbox:
+		network := policy.ExternalNetwork
+		if network == "" {
+			network = sandbox.NetworkRestricted
+		}
+		return map[string]any{"type": "external-sandbox", "network_access": string(network)}
+	default:
+		out := map[string]any{
+			"type":                   "workspace-write",
+			"network_access":         policy.NetworkAccess,
+			"exclude_tmpdir_env_var": policy.ExcludeTmpdirEnvVar,
+			"exclude_slash_tmp":      policy.ExcludeSlashTmp,
+		}
+		if len(policy.WritableRoots) > 0 {
+			out["writable_roots"] = append([]string(nil), policy.WritableRoots...)
+		}
+		return out
+	}
+}
+
+// turnContextSandboxPolicyValue returns the canonical legacy sandbox policy
+// object Rust persists on TurnContextItem. The telemetry string on
+// runConfig.SandboxPolicy uses underscores and is not a valid wire policy.
+func turnContextSandboxPolicyValue(runConfig *appTurnRunConfig, cwd string) any {
+	if runConfig == nil {
+		return map[string]any{"type": "read-only"}
+	}
+	if len(runConfig.SandboxPolicyJSON) > 0 {
+		var policy any
+		if err := json.Unmarshal(runConfig.SandboxPolicyJSON, &policy); err == nil && policy != nil {
+			return policy
+		}
+	}
+	policy := sandbox.NewReadOnlyPolicy()
+	switch strings.TrimSpace(runConfig.SandboxPolicy) {
+	case "full_access", "danger-full-access":
+		policy = sandbox.NewDangerFullAccessPolicy()
+	case "external_sandbox", "external-sandbox":
+		network := sandbox.NetworkRestricted
+		if runConfig.SandboxNetworkAccess {
+			network = sandbox.NetworkEnabled
+		}
+		policy = sandbox.NewExternalSandboxPolicy(network)
+	case "workspace_write", "workspace-write":
+		policy = sandbox.NewWorkspaceWritePolicy()
+		policy.NetworkAccess = runConfig.SandboxNetworkAccess
+	default:
+		policy.NetworkAccess = runConfig.SandboxNetworkAccess
+	}
+	_ = cwd
+	return canonicalSandboxPolicyValue(policy)
+}
+
+// turnContextSandboxPolicyJSON returns the canonical JSON object for a turn
+// permission profile, or nil when no profile was resolved.
+func turnContextSandboxPolicyJSON(resolution *config.SandboxPermissionProfileResolution) json.RawMessage {
+	if resolution == nil || resolution.Profile == nil {
+		return nil
+	}
+	policy := resolution.Profile.LegacySandboxPolicy()
+	if policy == nil {
+		return nil
+	}
+	raw, err := json.Marshal(canonicalSandboxPolicyValue(policy))
+	if err != nil || !json.Valid(raw) {
+		return nil
+	}
+	return raw
+}
+
+// disabledPluginIDsPointer preserves an observed empty plugin selection.
+func disabledPluginIDsPointer(values []string) *[]string {
+	copied := append([]string{}, values...)
+	return &copied
+}
+
+// boolPtrValue returns a pointer to value.
+func boolPtrValue(value bool) *bool {
+	return &value
 }

@@ -72,6 +72,37 @@ func (r *StateRuntime) SelectedRolloutPath(ctx context.Context, threadID string)
 	return filepath.Clean(path), true, nil
 }
 
+// ReplaceRolloutPathIfCurrent atomically switches a thread's selected rollout
+// path only while SQLite still names expectedPath, mirroring Rust
+// StateRuntime::replace_rollout_path_if_current. Logical thread metadata stays
+// attached to the stable thread id.
+func (r *StateRuntime) ReplaceRolloutPathIfCurrent(ctx context.Context, threadID, expectedPath, replacementPath string) (bool, error) {
+	if r == nil || r.stateDB == nil {
+		return false, errors.New("state runtime is nil")
+	}
+	threadID = strings.TrimSpace(threadID)
+	expectedPath = filepath.Clean(strings.TrimSpace(expectedPath))
+	replacementPath = filepath.Clean(strings.TrimSpace(replacementPath))
+	if threadID == "" || expectedPath == "." || replacementPath == "." {
+		return false, errors.New("thread id and rollout paths are required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	result, err := ExecWrite(ctx, r.stateDB, `
+UPDATE threads
+SET rollout_path = ?
+WHERE id = ? AND rollout_path = ?`, replacementPath, threadID, expectedPath)
+	if err != nil {
+		return false, fmt.Errorf("replace rollout path for %s: %w", threadID, err)
+	}
+	rows, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
 // RepairArchivedRollout finishes an archive interrupted after the rollout file
 // moved: the row still selects the missing active path, so point it at the
 // archived copy without overwriting a newer selection or chat metadata
@@ -242,7 +273,11 @@ func deleteThreadHistoryRows(ctx context.Context, db *sql.DB, threadID string) (
 			_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
 		}
 	}()
-	for _, table := range []string{"thread_items", "thread_turns", "thread_history_projection_state"} {
+	// thread_realtime_items has no foreign-key cascade and must be cleared
+	// explicitly; deletion otherwise leaves rebuildable rows for the physical
+	// rollout id behind (Rust thread_history::delete_thread deletes all four
+	// tables).
+	for _, table := range []string{"thread_items", "thread_realtime_items", "thread_turns", "thread_history_projection_state"} {
 		if _, err = conn.ExecContext(ctx, `DELETE FROM `+table+` WHERE thread_id = ?`, threadID); err != nil {
 			return fmt.Errorf("delete %s for thread %s: %w", table, threadID, err)
 		}

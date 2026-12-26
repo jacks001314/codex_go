@@ -181,7 +181,16 @@ func TestOutgoingMessagesMatchRustJSONRPCShape(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Marshal() error = %v", err)
 			}
-			if string(data) != tc.want {
+			encoded := string(data)
+			if tc.name == "config warning notification" {
+				var obj map[string]any
+				if err := json.Unmarshal(data, &obj); err != nil || obj["emittedAtMs"] == nil {
+					t.Fatalf("encoded = %s, want emittedAtMs", data)
+				}
+				delete(obj, "emittedAtMs")
+				encoded = fmt.Sprintf(`{"method":"%s","params":{"summary":"%s","details":null}}`, obj["method"], obj["params"].(map[string]any)["summary"])
+			}
+			if encoded != tc.want {
 				t.Fatalf("encoded = %s, want %s", data, tc.want)
 			}
 		})

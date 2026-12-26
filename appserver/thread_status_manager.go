@@ -146,12 +146,22 @@ func (m *ThreadStatusManager) NoteThreadShutdown(threadID string) *ThreadStatusN
 }
 
 func (m *ThreadStatusManager) NoteSystemError(threadID string) *ThreadStatusNotification {
-	return m.mutate(threadID, true, func(runtime *runtimeFacts) {
+	return m.NoteSystemErrorForTurn(threadID, "")
+}
+
+// NoteSystemErrorForTurn records a turn-scoped system error without clearing
+// the running state of a newer turn that already started on the same thread.
+// The last started id stays until the caller publishes turn/completed, so a
+// newer turn can still be detected between status selection and notification.
+func (m *ThreadStatusManager) NoteSystemErrorForTurn(threadID string, turnID string) *ThreadStatusNotification {
+	turnID = strings.TrimSpace(turnID)
+	return m.mutateGuarded(threadID, true, func(runtime *runtimeFacts) bool {
+		return runtime.lastStartedTurnID == "" || turnID == "" || turnID == runtime.lastStartedTurnID
+	}, func(runtime *runtimeFacts) {
 		runtime.running = false
 		runtime.pendingPermissionRequests = 0
 		runtime.pendingUserInputRequests = 0
 		runtime.hasSystemError = true
-		runtime.lastStartedTurnID = ""
 	})
 }
 

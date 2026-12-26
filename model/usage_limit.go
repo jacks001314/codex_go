@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"codex_go/codexapi"
 )
 
 // This file ports Rust's `UsageLimitReachedError` (#48174): the evidence a 429
@@ -46,6 +48,7 @@ var usageLimitRetryNow = time.Now
 type usageLimitErrorBody struct {
 	Code     *string `json:"code"`
 	Type     *string `json:"type"`
+	Message  *string `json:"message"`
 	PlanType *string `json:"plan_type"`
 	ResetsAt *int64  `json:"resets_at"`
 	// LimitWindowMinutes stays raw: Rust types it as `Option<Value>` and keeps
@@ -260,4 +263,36 @@ func retryDaySuffix(day int) string {
 	default:
 		return "th"
 	}
+}
+
+const gatewaySpendLimitFallbackMessage = "You've reached your spend limit. Contact your administrator for more access."
+
+func gatewaySpendLimitAPIError(status int, body usageLimitErrorBody, headers http.Header) *codexapi.APIError {
+	message := gatewaySpendLimitFallbackMessage
+	if body.Message != nil && strings.TrimSpace(*body.Message) != "" {
+		message = *body.Message
+	}
+	evidence := gatewaySpendLimitEvidenceFromResponse(headers)
+	return &codexapi.APIError{
+		Kind:                           codexapi.ErrorGatewaySpendLimitExceeded,
+		Status:                         status,
+		Message:                        message,
+		UsageLimitLimitName:            stringPointerIfNotEmpty(evidence.LimitName),
+		UsageLimitRateLimitReachedType: stringPointerIfNotEmpty(evidence.RateLimitReachedType),
+	}
+}
+
+func gatewaySpendLimitEvidenceFromResponse(headers http.Header) usageLimitEvidence {
+	evidence := usageLimitEvidence{
+		RateLimitReachedType: usageLimitRateLimitReachedType(headers),
+	}
+	if snapshot := usageLimitActiveSnapshot(headers); snapshot != nil {
+		evidence.LimitName = strings.TrimSpace(snapshot.LimitName)
+	}
+	return evidence
+}
+
+func usageLimitErrorUsesGatewaySpendLimit(body usageLimitErrorBody) bool {
+	return body.Type != nil && strings.TrimSpace(*body.Type) == "usage_limit_reached" &&
+		body.Code != nil && strings.TrimSpace(*body.Code) == "spend_limit_reached"
 }

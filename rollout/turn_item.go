@@ -57,8 +57,8 @@ func CoreTurnItemJSONFromSessionItem(item *session.Item) (json.RawMessage, strin
 	case "Plan":
 		core["text"] = item.Text
 	case "Reasoning":
-		core["summary_text"] = anyStringSliceDefault(firstAny(values, "summary", "summary_text"), splitNonEmptyLines(item.Text))
-		core["raw_content"] = anyStringSliceDefault(firstAny(values, "reasoningContent", "raw_content", "content"), []string{})
+		core["summary_text"] = anyStringSliceDefault(firstAny(values, "summary", "summary_text"), []string{})
+		core["raw_content"] = anyStringSliceDefault(firstAny(values, "reasoningContent", "raw_content", "content"), splitNonEmptyLines(item.Text))
 	case "CommandExecution":
 		populateCoreCommand(core, item, values)
 	case "DynamicToolCall":
@@ -193,17 +193,69 @@ func PublicThreadItemJSONFromCore(raw json.RawMessage) (json.RawMessage, string,
 	if id == "" || publicType == "" {
 		return nil, "", "", errors.New("completed thread item is missing id or type")
 	}
+	if kind == "UserMessage" {
+		encoded, err := json.Marshal(struct {
+			Type     string `json:"type"`
+			ID       string `json:"id"`
+			ClientID any    `json:"clientId"`
+			Content  []any  `json:"content"`
+		}{
+			Type:     publicType,
+			ID:       id,
+			ClientID: nullableAny(core, "client_id", "clientId"),
+			Content:  publicUserContent(firstAny(core, "content")),
+		})
+		return encoded, id, publicType, err
+	}
+	if kind == "Reasoning" {
+		encoded, err := json.Marshal(struct {
+			Type    string   `json:"type"`
+			ID      string   `json:"id"`
+			Summary []string `json:"summary"`
+			Content []string `json:"content"`
+		}{
+			Type:    publicType,
+			ID:      id,
+			Summary: anyStringSliceDefault(firstAny(core, "summary_text", "summary"), []string{}),
+			Content: anyStringSliceDefault(firstAny(core, "raw_content", "content"), []string{}),
+		})
+		return encoded, id, publicType, err
+	}
+	if kind == "ContextCompaction" {
+		encoded, err := json.Marshal(struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+		}{Type: publicType, ID: id})
+		return encoded, id, publicType, err
+	}
+	if kind == "AgentMessage" {
+		encoded, err := json.Marshal(struct {
+			Type            string `json:"type"`
+			Moderation      any    `json:"moderation"`
+			ID              string `json:"id"`
+			Text            string `json:"text"`
+			Phase           any    `json:"phase"`
+			MemoryCitation  any    `json:"memoryCitation"`
+			Delivery        any    `json:"delivery"`
+			Questions       any    `json:"questions"`
+			FileEnvironment any    `json:"fileEnvironment"`
+		}{
+			Type:            publicType,
+			Moderation:      nullableAny(core, "moderation"),
+			ID:              id,
+			Text:            agentMessageText(firstAny(core, "content")),
+			Phase:           nullableAny(core, "phase"),
+			MemoryCitation:  publicMemoryCitation(firstAny(core, "memory_citation", "memoryCitation")),
+			Delivery:        nullableAny(core, "delivery"),
+			Questions:       nullableAny(core, "questions"),
+			FileEnvironment: nullableAny(core, "file_environment", "fileEnvironment"),
+		})
+		return encoded, id, publicType, err
+	}
 	out := map[string]any{"type": publicType, "id": id}
 	switch kind {
-	case "UserMessage":
-		out["clientId"] = nullableAny(core, "client_id", "clientId")
-		out["content"] = publicUserContent(firstAny(core, "content"))
 	case "HookPrompt":
 		out["fragments"] = camelObjectSlice(firstAny(core, "fragments"))
-	case "AgentMessage":
-		out["text"] = agentMessageText(firstAny(core, "content"))
-		out["phase"] = nullableAny(core, "phase")
-		out["memoryCitation"] = publicMemoryCitation(firstAny(core, "memory_citation", "memoryCitation"))
 	case "Plan":
 		out["text"] = anyString(core, "text")
 	case "Reasoning":
@@ -800,6 +852,28 @@ func publicUserContent(value any) []any {
 	out := []any{}
 	for _, entry := range anyObjectSlice(value) {
 		kind := anyString(entry, "type")
+		if kind == "text" {
+			elementsValue := firstAny(entry, "text_elements", "textElements")
+			elements := []any{}
+			if rawElements, ok := elementsValue.([]any); ok {
+				for _, rawElement := range rawElements {
+					if element := mapFromAny(rawElement); element != nil {
+						renameMapKey(element, "byte_range", "byteRange")
+						elements = append(elements, element)
+					}
+				}
+			}
+			out = append(out, struct {
+				Type         string `json:"type"`
+				Text         string `json:"text"`
+				TextElements []any  `json:"text_elements"`
+			}{
+				Type:         "text",
+				Text:         anyString(entry, "text"),
+				TextElements: elements,
+			})
+			continue
+		}
 		pub := cloneAnyMap(entry)
 		switch kind {
 		case "local_image":
@@ -812,16 +886,6 @@ func publicUserContent(value any) []any {
 		}
 		if kind == "audio" {
 			renameMapKey(pub, "audio_url", "url")
-		}
-		if kind == "text" {
-			renameMapKey(pub, "text_elements", "textElements")
-			if elements, ok := pub["textElements"].([]any); ok {
-				for _, rawElement := range elements {
-					if element := mapFromAny(rawElement); element != nil {
-						renameMapKey(element, "byte_range", "byteRange")
-					}
-				}
-			}
 		}
 		out = append(out, pub)
 	}
@@ -984,7 +1048,10 @@ func anyStringSliceDefault(value any, fallback []string) []string {
 	if out := anyStringSlice(value); out != nil {
 		return out
 	}
-	return append([]string(nil), fallback...)
+	if fallback == nil {
+		return []string{}
+	}
+	return append([]string{}, fallback...)
 }
 func splitNonEmptyLines(value string) []string {
 	if strings.TrimSpace(value) == "" {

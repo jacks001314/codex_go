@@ -24,7 +24,12 @@ func RecordFromPathResolved(codexHome string, path string, archived bool) (*sess
 	if err != nil || record.HistoryBase == nil {
 		return record, err
 	}
-	visiting := map[string]struct{}{string(record.ID): {}}
+	visiting := map[string]struct{}{}
+	if parsed, ok := ParseRolloutFileName(filepath.Base(path)); ok && strings.TrimSpace(parsed.RolloutID) != "" {
+		visiting[strings.TrimSpace(parsed.RolloutID)] = struct{}{}
+	} else {
+		visiting[string(record.ID)] = struct{}{}
+	}
 	items, turns, err := resolveHistoryPrefix(codexHome, historyPositionFromSession(record.HistoryBase), visiting)
 	if err != nil {
 		return nil, fmt.Errorf("resolve history base for thread %s: %w", record.ID, err)
@@ -46,33 +51,50 @@ func RecordFromPathResolved(codexHome string, path string, archived bool) (*sess
 }
 
 func resolveHistoryPrefix(codexHome string, position HistoryPosition, visiting map[string]struct{}) ([]session.Item, []session.TurnSnapshot, error) {
-	threadID := strings.TrimSpace(position.ThreadID)
-	if threadID == "" {
+	rolloutID := strings.TrimSpace(position.ThreadID)
+	if rolloutID == "" {
 		return nil, nil, errors.New("history position thread id is required")
 	}
-	if _, exists := visiting[threadID]; exists {
-		return nil, nil, fmt.Errorf("cyclic history reference at thread %s", threadID)
+	if _, exists := visiting[rolloutID]; exists {
+		return nil, nil, fmt.Errorf("cyclic history reference at rollout %s", rolloutID)
 	}
-	visiting[threadID] = struct{}{}
-	defer delete(visiting, threadID)
+	visiting[rolloutID] = struct{}{}
+	defer delete(visiting, rolloutID)
 
-	// Rust #58959/#58960: a fork's inherited history stays readable when the
-	// preferred ancestor copy is truncated or incomplete and another copy of
-	// the same rollout exists. Try every managed copy in order and keep the
-	// preferred copy's error when none of them can be read.
-	paths, err := FindThreadRolloutCopies(codexHome, threadID)
-	if err != nil {
-		return nil, nil, err
+	paths := make([]string, 0, 2)
+	seen := map[string]struct{}{}
+	add := func(path string) {
+		if strings.TrimSpace(path) == "" || !managedRolloutLocation(codexHome, path) {
+			return
+		}
+		if existing, ok := ExistingRolloutPath(path); ok {
+			path = existing
+		}
+		key := filepath.Clean(path)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		paths = append(paths, path)
+	}
+	if path, ok, err := FindRolloutPathByRolloutID(codexHome, rolloutID); err == nil && ok {
+		add(path)
+	}
+	if copies, err := FindThreadRolloutCopies(codexHome, rolloutID); err == nil {
+		for _, path := range copies {
+			if parsed, parsedOK := ParseRolloutFileName(filepath.Base(path)); parsedOK && parsed.RolloutID == rolloutID {
+				add(path)
+			}
+		}
 	}
 	if len(paths) == 0 {
-		return nil, nil, fmt.Errorf("rollout thread not found: %s", threadID)
+		return nil, nil, fmt.Errorf("rollout thread not found: %s", rolloutID)
 	}
+	// Rust #58959/#58960: retry every managed copy of the rollout in recovery
+	// order, keeping the preferred copy's error when none can be read.
 	var firstErr error
 	for _, path := range paths {
-		if !managedRolloutLocation(codexHome, path) {
-			continue
-		}
-		items, turns, err := readHistoryPrefixFromRollout(codexHome, path, threadID, position, visiting)
+		items, turns, err := readHistoryPrefixFromRollout(codexHome, path, rolloutID, position, visiting)
 		if err == nil {
 			return items, turns, nil
 		}
@@ -81,20 +103,30 @@ func resolveHistoryPrefix(codexHome string, position HistoryPosition, visiting m
 		}
 	}
 	if firstErr == nil {
-		firstErr = fmt.Errorf("rollout thread not found: %s", threadID)
+		firstErr = fmt.Errorf("rollout thread not found: %s", rolloutID)
 	}
 	return nil, nil, firstErr
 }
 
 // readHistoryPrefixFromRollout reads one ancestor copy after validating that
-// it belongs to the requested thread and lives in managed storage.
-func readHistoryPrefixFromRollout(codexHome string, path string, threadID string, position HistoryPosition, visiting map[string]struct{}) ([]session.Item, []session.TurnSnapshot, error) {
+// it belongs to the requested logical thread and lives in managed storage.
+func readHistoryPrefixFromRollout(codexHome string, path string, rolloutID string, position HistoryPosition, visiting map[string]struct{}) ([]session.Item, []session.TurnSnapshot, error) {
 	meta, err := FirstSessionMeta(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	if strings.TrimSpace(meta.ID) != threadID {
-		return nil, nil, fmt.Errorf("rollout %s belongs to thread %s, not %s", path, meta.ID, threadID)
+	parsed, parsedOK := ParseRolloutFileName(filepath.Base(path))
+	if parsedOK {
+		// The filename owns both identifiers: ThreadID stays stable across a
+		// same-thread revert, while RolloutID names the immutable physical file.
+		if parsed.RolloutID != rolloutID {
+			return nil, nil, fmt.Errorf("rollout %s is not immutable rollout %s", path, rolloutID)
+		}
+		if strings.TrimSpace(meta.ID) != strings.TrimSpace(parsed.ThreadID) {
+			return nil, nil, fmt.Errorf("rollout %s belongs to thread %s, not %s", path, meta.ID, parsed.ThreadID)
+		}
+	} else if strings.TrimSpace(meta.ID) != rolloutID {
+		return nil, nil, fmt.Errorf("rollout %s belongs to thread %s, not %s", path, meta.ID, rolloutID)
 	}
 	var items []session.Item
 	var turns []session.TurnSnapshot
@@ -106,7 +138,7 @@ func readHistoryPrefixFromRollout(codexHome string, path string, threadID string
 	}
 	lines, err := readProjectionPrefixLines(path, position.EndByteOffset, position.EndOrdinalExclusive)
 	if err != nil {
-		return nil, nil, fmt.Errorf("read history prefix for thread %s: %w", threadID, err)
+		return nil, nil, fmt.Errorf("read history prefix for thread %s: %w", rolloutID, err)
 	}
 	fallback := parseMetaTimestamp(meta.Timestamp)
 	if fallback.IsZero() {

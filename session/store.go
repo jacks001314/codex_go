@@ -274,6 +274,7 @@ type ContentPart struct {
 }
 
 type Metadata struct {
+	AccountScoped              bool                        `json:"account_scoped,omitempty"`
 	CWD                        string                      `json:"cwd,omitempty"`
 	Model                      string                      `json:"model,omitempty"`
 	ModelProvider              string                      `json:"model_provider,omitempty"`
@@ -311,8 +312,11 @@ type Metadata struct {
 	SelectedModelProvider      string                      `json:"selected_model_provider,omitempty"`
 	ElicitationCount           int                         `json:"elicitation_count,omitempty"`
 	Extra                      map[string]any              `json:"extra,omitempty"`
-	RolloutTurns               []TurnSnapshot              `json:"rollout_turns,omitempty"`
-	QueuedSubmissions          []QueuedSubmission          `json:"queued_submissions,omitempty"`
+	// ShortEnvironmentIDs is a top-level Rust SessionMeta flag preserved
+	// across thread/revert replacements.
+	ShortEnvironmentIDs bool               `json:"short_environment_ids,omitempty"`
+	RolloutTurns        []TurnSnapshot     `json:"rollout_turns,omitempty"`
+	QueuedSubmissions   []QueuedSubmission `json:"queued_submissions,omitempty"`
 	// TurnAttribution is the provenance of the newest surviving regular turn,
 	// reconstructed from the rollout (Rust #51402 `551bd409eb`). It rests on the
 	// same rollback / checkpoint / late-terminal replay Rust uses to restore a
@@ -1193,7 +1197,14 @@ func (s *Store) readMaterializedLocked(threadID ThreadID, includeArchived bool, 
 		return record, nil
 	}
 	base := *record.HistoryBase
-	if base.ThreadID == "" || base.ThreadID == record.ID || base.ItemEnd < 0 || base.TurnEnd < 0 {
+	if base.ThreadID == "" || base.ItemEnd < 0 || base.TurnEnd < 0 {
+		return nil, fmt.Errorf("%w: invalid history reference for thread %s", ErrInvalidThreadID, threadID)
+	}
+	// A same-thread revert stores its immutable physical rollout id in
+	// history_base. On the first revert that id commonly equals the logical
+	// thread id, so only legacy item/turn-count references require a distinct
+	// source thread.
+	if (base.EndOrdinalExclusive == 0 && base.EndByteOffset == 0) && base.ThreadID == record.ID {
 		return nil, fmt.Errorf("%w: invalid history reference for thread %s", ErrInvalidThreadID, threadID)
 	}
 	if base.EndOrdinalExclusive != 0 || base.EndByteOffset != 0 {
@@ -1246,7 +1257,7 @@ func (s *Store) AppendItem(threadID ThreadID, item Item) (*Record, error) {
 	record.UpdatedAt = item.CreatedAt
 	record.RecencyAt = item.CreatedAt
 	if record.Preview == "" {
-		record.Preview = itemPreviewText(&item)
+		record.Preview = threadItemPreviewText(&item)
 	}
 	if err := s.saveLocked(record); err != nil {
 		return nil, err
@@ -1276,7 +1287,7 @@ func (s *Store) AppendItems(threadID ThreadID, items []Item) (*Record, error) {
 		record.UpdatedAt = items[i].CreatedAt
 		record.RecencyAt = items[i].CreatedAt
 		if record.Preview == "" {
-			record.Preview = itemPreviewText(&items[i])
+			record.Preview = threadItemPreviewText(&items[i])
 		}
 	}
 	if err := s.saveLocked(record); err != nil {
@@ -3258,6 +3269,10 @@ func forkMetadata(source *Record, options ForkOptions, now time.Time, itemCount 
 	if metadata.Extra == nil {
 		metadata.Extra = map[string]any{}
 	}
+	// A fork has its own rollout. Never inherit the source's cached selected
+	// path: it names the parent's immutable rollout and would make idempotent
+	// rollout creation and state reconciliation operate on the parent.
+	delete(metadata.Extra, "rollout_path")
 	mode := string(options.Mode)
 	if mode == "" {
 		mode = string(ForkAll)
@@ -3411,6 +3426,28 @@ func cloneQueuedSubmissions(submissions []QueuedSubmission) []QueuedSubmission {
 		cloned[i] = cloneQueuedSubmission(submissions[i])
 	}
 	return cloned
+}
+
+// threadItemPreviewText selects the text used for a thread-list preview.
+// Only real user input may seed the preview; developer, system and injected
+// context items must not become the thread preview (Rust #63603).
+func threadItemPreviewText(item *Item) string {
+	if item == nil {
+		return ""
+	}
+	candidate := item
+	if strings.EqualFold(strings.TrimSpace(item.Role), "") && strings.EqualFold(strings.TrimSpace(item.Type), "user_message") {
+		copy := *item
+		copy.Role = "user"
+		candidate = &copy
+	}
+	if preview, ok := UserMessagePreview(candidate); ok {
+		return preview
+	}
+	if preview, ok := DelegatedItemPreview(item); ok {
+		return preview
+	}
+	return ""
 }
 
 func itemPreviewText(item *Item) string {

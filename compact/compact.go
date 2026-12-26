@@ -1,7 +1,6 @@
 package compact
 
 import (
-	"codex_go/protocol"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	contextfrag "codex_go/context"
 	"codex_go/eventmap"
 	"codex_go/features"
+	"codex_go/protocol"
 	"codex_go/retainedctx"
 	"codex_go/utils"
 )
@@ -283,6 +283,49 @@ func (r *Request) Validate() error {
 	return nil
 }
 
+type RateLimitWindow struct {
+	UsedPercent        float64
+	WindowDurationMins *int64
+	ResetsAt           *int64
+}
+
+type RateLimitSnapshot struct {
+	LimitID              string
+	LimitName            string
+	NormalModelSlug      string
+	Primary              *RateLimitWindow
+	Secondary            *RateLimitWindow
+	HasCredits           bool
+	CreditsUnlimited     bool
+	CreditsBalance       *string
+	HasCreditsSnapshot   bool
+	IndividualLimit      *SpendControlSnapshot
+	SpendControlReached  *bool
+	PlanType             string
+	RateLimitReachedType string
+}
+
+type SpendControlSnapshot struct {
+	Unit             string
+	Limit            string
+	Used             string
+	RemainingPercent int32
+	ResetsAt         int64
+}
+
+type ResponseItem struct {
+	ID        string
+	Type      string
+	Text      string
+	Role      string
+	CallID    string
+	Name      string
+	Arguments string
+	Input     string
+	Data      map[string]any
+	Raw       json.RawMessage
+}
+
 type Result struct {
 	Status      Status
 	Request     Request
@@ -298,6 +341,8 @@ type Result struct {
 	// Guardian checkpoint compatibility (Rust #42852).
 	CompactionModelHash string
 	Usage               *Usage
+	RateLimits          []RateLimitSnapshot
+	ResponseItems       []ResponseItem
 }
 
 type Usage struct {
@@ -306,6 +351,7 @@ type Usage struct {
 	CacheWriteInputTokens int64
 	OutputTokens          int64
 	ReasoningOutputTokens int64
+	TotalTokens           int64
 }
 
 func (r *Result) Succeeded() bool {
@@ -365,8 +411,9 @@ func RefreshRetainedHistorySequences(items []Item) []Item {
 		return out
 	}
 	for i := range out {
-		if out[i].Type == "agent_message" && out[i].HistorySequence > 0 {
-			// Only unsampled pending mail needs its sequence preserved.
+		if isStructuredAgentMessage(&out[i]) && out[i].HistorySequence > 0 {
+			// Only structured agent mail needs its sequence preserved. Regular
+			// assistant responses are normalized to agent_message by Go.
 			continue
 		}
 		out[i].HistorySequence = 0
@@ -399,7 +446,7 @@ func pendingMailSequence(items []Item) (uint64, bool) {
 		sampledThrough = max(sampledThrough, items[i].SampledThroughSequence)
 	}
 	for i := range items {
-		if items[i].Type == "agent_message" && items[i].HistorySequence > sampledThrough {
+		if isStructuredAgentMessage(&items[i]) && items[i].HistorySequence > sampledThrough {
 			return items[i].HistorySequence, true
 		}
 	}
@@ -407,7 +454,7 @@ func pendingMailSequence(items []Item) (uint64, bool) {
 }
 
 func isRetainedPendingMail(item Item, first uint64) bool {
-	return item.Type == "agent_message" && item.HistorySequence >= first &&
+	return isStructuredAgentMessage(&item) && item.HistorySequence >= first &&
 		EstimateItemTokens(&item) <= MaxRetainedAgentMessageTokens
 }
 
@@ -924,10 +971,104 @@ func ShouldKeepCompactedHistoryItem(item Item) bool {
 	case "assistant":
 		return true
 	case "user":
-		return item.Kind == "user_message" || item.Kind == "hook_prompt" || item.Kind == "compaction_summary"
+		return compactedUserMessageKind(&item) != ""
 	default:
 		return false
 	}
+}
+
+// compactedUserMessageKind classifies a user-role message the way Rust's
+// event_mapping::parse_turn_item does: visible hook prompts and ordinary user
+// messages are retained, while hidden contextual fragments such as
+// `<environment_context>` are not user turns at all. The stored Kind is only a
+// fallback for legacy items that carry no text; content markers remain
+// authoritative so an item mislabeled as `user_message` can never survive as a
+// real turn.
+func compactedUserMessageKind(item *Item) eventmap.TurnItemKind {
+	if item == nil || item.Role != "user" && item.Type != "user_message" {
+		return ""
+	}
+	if item.Kind == "compaction_summary" {
+		return eventmap.TurnUserMessage
+	}
+	if item.Kind == "context_update" {
+		return ""
+	}
+	response := compactedResponseItem(item)
+	if response != nil {
+		if parsed, ok := eventmap.ParseTurnItem(response); ok {
+			switch parsed.Kind {
+			case eventmap.TurnUserMessage, eventmap.TurnHookPrompt:
+				return parsed.Kind
+			default:
+				return ""
+			}
+		}
+		return ""
+	}
+	switch item.Kind {
+	case "user_message", "hook_prompt":
+		return eventmap.TurnUserMessage
+	}
+	return ""
+}
+
+func compactedResponseItem(item *Item) *eventmap.ResponseItem {
+	if item == nil || item.Role != "user" {
+		return nil
+	}
+	content := compactedEventmapContent(item)
+	return &eventmap.ResponseItem{
+		Kind:    eventmap.ResponseMessage,
+		ID:      item.ID,
+		Role:    item.Role,
+		Content: content,
+	}
+}
+
+func compactedEventmapContent(item *Item) []eventmap.ContentItem {
+	if item == nil {
+		return nil
+	}
+	if len(item.Content) > 0 {
+		return eventmapContentItems(item.Content)
+	}
+	text := strings.TrimSpace(item.Text)
+	if text == "" && len(item.Raw) > 0 {
+		var object struct {
+			Content []map[string]any `json:"content"`
+		}
+		if json.Unmarshal(item.Raw, &object) == nil && len(object.Content) > 0 {
+			parts := make([]ContentPart, 0, len(object.Content))
+			for _, block := range object.Content {
+				part := ContentPart{
+					Type:     compactedContentString(block["type"]),
+					Text:     compactedContentString(block["text"]),
+					ImageURL: compactedContentString(block["image_url"]),
+					FileID:   compactedContentString(block["file_id"]),
+					AudioURL: compactedContentString(block["audio_url"]),
+				}
+				if detail, ok := block["detail"].(string); ok {
+					value := detail
+					part.Detail = &value
+				}
+				parts = append(parts, part)
+			}
+			return eventmapContentItems(parts)
+		}
+	}
+	if text == "" {
+		text = ItemText(item)
+	}
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	return []eventmap.ContentItem{{Kind: eventmap.ContentInputText, Text: text}}
+}
+
+func compactedContentString(value any) string {
+	text, _ := value.(string)
+	return text
 }
 
 func FilterCompactedHistory(items []Item, retention ...bool) []Item {
@@ -992,8 +1133,10 @@ func IsRealUserOrAgentMessage(item Item) bool {
 	if item.Role != "user" && item.Type != "user_message" {
 		return false
 	}
-	return item.Kind != "compaction_summary" &&
-		!strings.HasPrefix(strings.TrimSpace(item.Text), SummaryPrefix+"\n")
+	if item.Kind == "compaction_summary" || strings.HasPrefix(strings.TrimSpace(ItemText(&item)), SummaryPrefix+"\n") {
+		return false
+	}
+	return compactedUserMessageKind(&item) == eventmap.TurnUserMessage
 }
 
 // InstallCompactedHistoryPrefix replaces only the captured history prefix and
@@ -2567,8 +2710,11 @@ func compactItemIsUserTurnBoundary(item *Item) bool {
 	if strings.EqualFold(strings.TrimSpace(item.Type), "agent_message") {
 		return true
 	}
-	if strings.EqualFold(strings.TrimSpace(item.Type), "message") && strings.TrimSpace(item.Role) == "user" {
-		return strings.TrimSpace(item.Text) != ""
+	if (strings.EqualFold(strings.TrimSpace(item.Type), "message") || item.Type == "user_message") && strings.TrimSpace(item.Role) == "user" {
+		if item.Kind == "compaction_summary" || strings.HasPrefix(strings.TrimSpace(ItemText(item)), SummaryPrefix+"\n") {
+			return false
+		}
+		return compactedUserMessageKind(item) == eventmap.TurnUserMessage
 	}
 	return false
 }
@@ -2866,7 +3012,7 @@ func lastUserMessages(history []Item, count int) []Item {
 	}
 	var selected []Item
 	for i := len(history) - 1; i >= 0 && len(selected) < count; i-- {
-		if history[i].Role == "user" && history[i].Kind != "compaction_summary" {
+		if history[i].Role == "user" && compactedUserMessageKind(&history[i]) == eventmap.TurnUserMessage {
 			selected = append(selected, history[i])
 		}
 	}
@@ -2909,6 +3055,9 @@ func selectLocalUserMessages(items []Item, maxTokens int, selected map[int]Item)
 	candidates := make([]candidate, 0, len(items))
 	for position, item := range items {
 		if item.Role != "user" || item.Kind == "compaction_summary" {
+			continue
+		}
+		if compactedUserMessageKind(&item) != eventmap.TurnUserMessage {
 			continue
 		}
 		if !ShouldKeepCompactedHistoryItem(item) {

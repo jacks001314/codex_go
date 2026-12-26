@@ -14,6 +14,10 @@ import (
 func (r *RuntimeRouter) appsGuidanceWorldStateInputItem(threadID string, cfg *config.Config, info *model.ModelInfo) (any, error) {
 	return r.appsGuidanceWorldStateItem(threadID, cfg, info, false)
 }
+
+func (r *RuntimeRouter) appsGuidanceWorldStateInputItemWithFreshWindow(threadID string, cfg *config.Config, info *model.ModelInfo, freshWindow bool) (any, error) {
+	return r.appsGuidanceWorldStateItem(threadID, cfg, info, freshWindow)
+}
 func (r *RuntimeRouter) appsGuidanceWorldStateItem(threadID string, cfg *config.Config, info *model.ModelInfo, freshWindow bool) (any, error) {
 	available := info != nil && info.IncludeAppsUsageInstructions && cfg != nil && features.Enabled(cfg.FeatureSettings(), "apps")
 	if cfg != nil {

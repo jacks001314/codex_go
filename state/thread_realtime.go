@@ -118,7 +118,7 @@ func (r *StateRuntime) ListThreadRealtime(ctx context.Context, params ThreadReal
 	if !found || !strings.EqualFold(strings.TrimSpace(mode), "paginated") {
 		return emptyThreadRealtimePage(ThreadRealtimeCoverageUnsupported, 0, 0), nil
 	}
-	path, meta, err := r.resolveLineageRolloutCopy(ctx, threadID, threadID)
+	path, meta, rolloutID, err := r.resolveCurrentLeafRolloutCopy(ctx, threadID)
 	if err != nil {
 		// Rust resolves a paginated thread whose rollout has already been pruned
 		// to "no rollout" and answers from the (empty) projection instead of
@@ -151,10 +151,10 @@ func (r *StateRuntime) ListThreadRealtime(ctx context.Context, params ThreadReal
 	if meta.HistoryBase != nil {
 		initialOrdinal = meta.HistoryBase.EndOrdinalExclusive
 	}
-	if err := r.MaterializeThreadHistory(ctx, db, threadID, path, initialOrdinal, meta.SubagentHistoryStartOrdinal); err != nil {
+	if err := r.MaterializeThreadHistory(ctx, db, rolloutID, path, initialOrdinal, meta.SubagentHistoryStartOrdinal); err != nil {
 		return nil, err
 	}
-	projection, err := LoadThreadHistoryProjectionState(ctx, db, threadID)
+	projection, err := LoadThreadHistoryProjectionState(ctx, db, rolloutID)
 	if err != nil {
 		return nil, err
 	}

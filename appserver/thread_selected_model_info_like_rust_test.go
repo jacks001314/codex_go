@@ -69,8 +69,11 @@ func TestThreadSelectedModelInfoUsesThreadCatalogLikeRust(t *testing.T) {
 	if err := json.Unmarshal(encoded, &wire); err != nil {
 		t.Fatalf("json.Unmarshal() error = %v", err)
 	}
-	if wire["selectedModelInfo"] == nil {
-		t.Fatalf("thread wire = %s, want selectedModelInfo", encoded)
+	if _, present := wire["selectedModelInfo"]; present {
+		t.Fatalf("thread wire = %s, want selectedModelInfo omitted like Rust", encoded)
+	}
+	if extra, present := wire["extra"]; !present || extra != nil {
+		t.Fatalf("thread wire = %s, want explicit extra null like Rust", encoded)
 	}
 	empty := BuildThread(&session.Record{ID: "thread-2"}, "", false)
 	if empty.SelectedModelInfo != nil {

@@ -107,6 +107,38 @@ func pluginInstructionsItem(body string) any {
 // later reports replacement or removal instead of repeating stale wording
 // (Rust #58894 plugins_instructions world-state section).
 func (r *RuntimeRouter) pluginGuidanceWorldStateInputItem(threadID string, modelInfo *model.ModelInfo) (any, error) {
+	return r.pluginGuidanceWorldStateInputItemWithFreshWindow(threadID, modelInfo, false)
+}
+
+func (r *RuntimeRouter) pluginGuidanceWorldStateInputItemWithFreshWindow(threadID string, modelInfo *model.ModelInfo, freshWindow bool) (any, error) {
+	if freshWindow {
+		// A replacement window must carry the current guidance even when the
+		// previous window already recorded its hash.
+		guidance, catalog := r.pluginGenericGuidanceForThread(threadID, modelInfo)
+		if strings.TrimSpace(guidance) == "" {
+			return nil, nil
+		}
+		record, err := r.threadRecord(session.ThreadID(threadID), true, true)
+		if err != nil {
+			return nil, err
+		}
+		state, err := session.DecodeWorldState(record.Metadata.WorldState)
+		if err != nil {
+			return nil, err
+		}
+		state.PluginsInstructions, err = json.Marshal(pluginInstructionsSnapshot{Instructions: pluginGuidanceHash(guidance), Catalog: catalog})
+		if err != nil {
+			return nil, err
+		}
+		record.Metadata.WorldState, err = session.EncodeWorldState(state)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.runtimeSaveThreadRecord(record); err != nil {
+			return nil, err
+		}
+		return pluginInstructionsItem(guidance), nil
+	}
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil {
 		return nil, err

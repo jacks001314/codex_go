@@ -174,9 +174,9 @@ func TestSamplingInterruptRemoteCompactionPreservesSummaryAndAnswer(t *testing.T
 		t.Run(fmt.Sprintf("post=%v", post), func(t *testing.T) {
 			a := &samplingInterruptAgent{entered: make(chan string, 8), toolFirst: !post}
 			compactor := &samplingInterruptCompactor{entered: make(chan compact.Phase, 8), release: make(chan struct{}, 8)}
-			extra := "model_auto_compact_token_limit = 100000\n"
+			extra := "model_auto_compact_token_limit = 100000\nmodel_post_turn_compact_threshold_percent = 50\n"
 			if post {
-				extra = "model_post_turn_compact_threshold_percent = 1\n"
+				extra = "model_auto_compact_token_limit = 100000\nmodel_post_turn_compact_threshold_percent = 1\n"
 			}
 			router, c, store, sink, child := newSamplingInterruptChild(t, a, compactor, extra)
 			response, startErr := router.handleTurnStart(requestWithInternalParams(MethodTurnStart, turn.TurnStartParams{ThreadID: child, Prompt: "work"}))

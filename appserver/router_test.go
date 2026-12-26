@@ -4608,3 +4608,54 @@ func TestRouterPaginatedWriterOwnershipBlocksCompetingResumeArchiveAndDelete(t *
 		t.Fatalf("resume after ownership transfer error = %+v", resume.Error)
 	}
 }
+
+func TestRouterMetadataOnlyResumePreservesCompactedHistoryAndSequence(t *testing.T) {
+	now := fixedTime()
+	store := session.NewStore(t.TempDir())
+	router := NewRouter(store)
+	threadID := session.ThreadID("thread-resume-preserve-history")
+	record := &session.Record{
+		ID: threadID, SessionID: string(threadID), CreatedAt: now, UpdatedAt: now, RecencyAt: now,
+		Metadata: session.Metadata{CWD: t.TempDir(), SessionPrefix: session.PrefixForSessionID(string(threadID))},
+		Items: []session.Item{
+			{ID: "compaction-summary", Type: "message", Role: "user", Text: "summary"},
+			{ID: "gamma-user", Type: "message", Role: "user", Text: "GAMMA"},
+		},
+	}
+	if err := store.Create(record); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if err := router.createThreadRollout(record, now); err != nil {
+		t.Fatalf("createThreadRollout() error = %v", err)
+	}
+	path := router.threadRolloutPath(record)
+	recorder, err := rollout.Resume(path)
+	if err != nil {
+		t.Fatalf("Resume() error = %v", err)
+	}
+	if err := recorder.AppendThreadSettingsAppliedSnapshot(string(threadID), rollout.ThreadSettingsApplied{
+		ApprovalPolicy: "never", CWD: record.Metadata.CWD, ApprovalsReviewer: "guardian_subagent",
+	}, now.Add(time.Second)); err != nil {
+		recorder.Close()
+		t.Fatalf("AppendThreadSettingsAppliedSnapshot() error = %v", err)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	resumed := router.Handle(requestWithParams(t, IntID(1), MethodThreadResume, ThreadResumeParams{ThreadID: string(threadID), ExcludeTurns: true}))
+	if resumed.Error != nil {
+		t.Fatalf("resume error = %v", resumed.Error)
+	}
+	after, err := store.Read(threadID, true, true)
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if len(after.Items) != len(record.Items) {
+		t.Fatalf("metadata-only resume dropped compacted history: got %d items, want %d", len(after.Items), len(record.Items))
+	}
+	for i := range record.Items {
+		if after.Items[i].ID != record.Items[i].ID {
+			t.Fatalf("metadata-only resume changed compacted history: got %+v, want %+v", after.Items, record.Items)
+		}
+	}
+}

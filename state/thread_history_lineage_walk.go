@@ -23,7 +23,8 @@ type threadHistoryLineageWalk struct {
 	db                *sql.DB
 	segments          []threadHistoryLineageSegment
 	seen              map[string]bool
-	nextThreadID      string
+	nextRolloutID     string
+	nextLogicalID     string
 	nextEnd           *rollout.HistoryPosition
 	done              bool
 }
@@ -40,7 +41,8 @@ func (r *StateRuntime) newThreadHistoryLineageWalk(ctx context.Context, threadID
 		historyPage:       historyPage,
 		project:           project,
 		seen:              map[string]bool{},
-		nextThreadID:      threadID,
+		nextRolloutID:     threadID,
+		nextLogicalID:     threadID,
 		segments:          make([]threadHistoryLineageSegment, 0, 1),
 	}
 }
@@ -52,14 +54,45 @@ func (w *threadHistoryLineageWalk) nextOlder() (bool, error) {
 	if w == nil || w.done {
 		return false, nil
 	}
-	threadID := w.nextThreadID
-	if w.seen[threadID] {
-		return false, invalidPaginatedLineage(w.requestedThreadID, "cycle detected")
+	rolloutID := w.nextRolloutID
+	logicalID := w.nextLogicalID
+	var (
+		existing string
+		meta     *rollout.SessionMeta
+		err      error
+	)
+	if len(w.segments) == 0 && logicalID == w.requestedThreadID {
+		existing, meta, rolloutID, err = w.runtime.resolveCurrentLeafRolloutCopy(w.ctx, w.requestedThreadID)
+	} else {
+		existing, meta, rolloutID, err = w.runtime.resolveLineageRolloutCopy(w.ctx, rolloutID, w.requestedThreadID)
 	}
-	w.seen[threadID] = true
-	existing, meta, err := w.runtime.resolveLineageRolloutCopy(w.ctx, threadID, w.requestedThreadID)
 	if err != nil {
 		return false, err
+	}
+	if err != nil {
+		return false, err
+	}
+	// Cycle detection must use the resolved physical rollout id. The initial
+	// candidate identifier is the requested logical thread id, which legitimately
+	// equals the original physical rollout id (and therefore also the history
+	// base of a first same-thread revert).
+	cycleKey := strings.TrimSpace(rolloutID)
+	if cycleKey == "" {
+		cycleKey = strings.TrimSpace(logicalID)
+	}
+	if w.seen[cycleKey] {
+		return false, invalidPaginatedLineage(w.requestedThreadID, "cycle detected")
+	}
+	w.seen[cycleKey] = true
+	if strings.TrimSpace(rolloutID) == "" {
+		if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(existing)); ok && strings.TrimSpace(parsed.RolloutID) != "" {
+			rolloutID = parsed.RolloutID
+		} else {
+			rolloutID = logicalID
+		}
+	}
+	if meta != nil && strings.TrimSpace(meta.ID) != "" {
+		logicalID = strings.TrimSpace(meta.ID)
 	}
 	end := w.nextEnd
 	// History pages read projected rows and only need the ancestor's metadata
@@ -91,7 +124,7 @@ func (w *threadHistoryLineageWalk) nextOlder() (bool, error) {
 			atParent = true
 			adjusted, adjustErr := rollout.AttachedHistoryStart(existing, start)
 			if adjustErr != nil {
-				return false, fmt.Errorf("resolve attached history start for %s: %w", threadID, adjustErr)
+				return false, fmt.Errorf("resolve attached history start for %s: %w", logicalID, adjustErr)
 			}
 			start = adjusted
 		}
@@ -107,10 +140,10 @@ func (w *threadHistoryLineageWalk) nextOlder() (bool, error) {
 		metadataEligible = metadataEligible && meta.ForkedFromID == "" && !meta.AttachedThread
 	}
 	metadataEligible = metadataEligible &&
-		(meta.HistoryBase == nil || threadID != w.requestedThreadID) &&
+		(meta.HistoryBase == nil || rolloutID != w.requestedThreadID) &&
 		(len(w.segments) == 0 || w.segments[len(w.segments)-1].MetadataEligible)
 	segment := threadHistoryLineageSegment{
-		ThreadID:         threadID,
+		RolloutID:        rolloutID,
 		Path:             existing,
 		Start:            start,
 		End:              cloneRolloutHistoryPosition(end),
@@ -127,7 +160,8 @@ func (w *threadHistoryLineageWalk) nextOlder() (bool, error) {
 		w.done = true
 		return true, nil
 	}
-	w.nextThreadID = meta.HistoryBase.ThreadID
+	w.nextRolloutID = strings.TrimSpace(meta.HistoryBase.ThreadID)
+	w.nextLogicalID = logicalID
 	w.nextEnd = cloneRolloutHistoryPosition(meta.HistoryBase)
 	return true, nil
 }
@@ -144,7 +178,7 @@ func (w *threadHistoryLineageWalk) materialize(segment threadHistoryLineageSegme
 	if segment.Meta.HistoryBase != nil {
 		initialOrdinal = segment.Meta.HistoryBase.EndOrdinalExclusive
 	}
-	return w.runtime.MaterializeThreadHistory(w.ctx, w.db, segment.ThreadID, segment.Path, initialOrdinal, segment.Meta.SubagentHistoryStartOrdinal)
+	return w.runtime.MaterializeThreadHistory(w.ctx, w.db, segment.RolloutID, segment.Path, initialOrdinal, segment.Meta.SubagentHistoryStartOrdinal)
 }
 
 // atDepth returns the segment at the given depth from the leaf (0 is newest)

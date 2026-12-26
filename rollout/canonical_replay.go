@@ -524,6 +524,11 @@ func marshalCanonicalSessionMeta(meta *SessionMeta) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if meta.ShortEnvironmentIDs {
+		if err := out.field("short_environment_ids", true); err != nil {
+			return nil, err
+		}
+	}
 	if len(bytes.TrimSpace(meta.ContextWindow)) > 0 {
 		if err := out.rawField("context_window", meta.ContextWindow); err != nil {
 			return nil, err

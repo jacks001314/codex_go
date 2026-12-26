@@ -179,6 +179,7 @@ type SpendControlStatusDetails struct {
 
 type SpendControlLimitDetails struct {
 	Source            *string `json:"source,omitempty"`
+	Unit              *string `json:"unit,omitempty"`
 	Limit             string  `json:"limit"`
 	Used              string  `json:"used"`
 	Remaining         string  `json:"remaining"`
@@ -228,6 +229,7 @@ type CreditsSnapshot struct {
 }
 
 type SpendControlLimitSnapshot struct {
+	Unit             string
 	Limit            string
 	Used             string
 	RemainingPercent int32
@@ -317,7 +319,12 @@ func mapSpendControl(details *SpendControlStatusDetails) *SpendControlLimitSnaps
 	if details == nil || details.IndividualLimit == nil {
 		return nil
 	}
+	unit := "credit"
+	if details.IndividualLimit.Unit != nil && strings.TrimSpace(*details.IndividualLimit.Unit) == "usd" {
+		unit = "usd"
+	}
 	return &SpendControlLimitSnapshot{
+		Unit:             unit,
 		Limit:            details.IndividualLimit.Limit,
 		Used:             details.IndividualLimit.Used,
 		RemainingPercent: details.IndividualLimit.RemainingPercent,

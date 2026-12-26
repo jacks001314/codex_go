@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -13,6 +14,8 @@ import (
 
 	"codex_go/protocol"
 	"codex_go/sandbox"
+
+	"github.com/google/uuid"
 )
 
 var (
@@ -850,6 +853,9 @@ type TurnRecord struct {
 	ID       string `json:"id"`
 	ThreadID string `json:"threadId"`
 	Status   string `json:"status"`
+	// ClientTurnID is the caller-supplied opaque turn id recorded on the turn.
+	// Empty means absent and serializes as null.
+	ClientTurnID string `json:"clientTurnId,omitempty"`
 	// RootTurnID is the first turn in the chain of work that led to this turn
 	// (Rust #51415). Empty means unknown (older history), serialized as null.
 	RootTurnID  string          `json:"rootTurnId,omitempty"`
@@ -862,24 +868,26 @@ type TurnRecord struct {
 func (r *TurnRecord) MarshalJSON() ([]byte, error) {
 	status := normalizeTurnStatus(r.Status)
 	return json.Marshal(struct {
-		ID          string           `json:"id"`
-		RootTurnID  *string          `json:"rootTurnId"`
-		Items       []map[string]any `json:"items"`
-		ItemsView   string           `json:"itemsView"`
-		Status      string           `json:"status"`
-		Error       any              `json:"error"`
-		StartedAt   *int64           `json:"startedAt"`
-		CompletedAt *int64           `json:"completedAt"`
-		DurationMS  *int64           `json:"durationMs"`
+		ID           string           `json:"id"`
+		ClientTurnID *string          `json:"clientTurnId"`
+		RootTurnID   *string          `json:"rootTurnId"`
+		Items        []map[string]any `json:"items"`
+		ItemsView    string           `json:"itemsView"`
+		Status       string           `json:"status"`
+		Error        any              `json:"error"`
+		StartedAt    *int64           `json:"startedAt"`
+		CompletedAt  *int64           `json:"completedAt"`
+		DurationMS   *int64           `json:"durationMs"`
 	}{
-		ID:          r.ID,
-		RootTurnID:  stringPtrIfNotEmpty(r.RootTurnID),
-		Items:       []map[string]any{},
-		ItemsView:   "notLoaded",
-		Status:      status,
-		Error:       nil,
-		StartedAt:   nil,
-		CompletedAt: r.CompletedAt,
+		ID:           r.ID,
+		ClientTurnID: stringPtrIfNotEmpty(strings.TrimSpace(r.ClientTurnID)),
+		RootTurnID:   stringPtrIfNotEmpty(r.RootTurnID),
+		Items:        []map[string]any{},
+		ItemsView:    "notLoaded",
+		Status:       status,
+		Error:        nil,
+		StartedAt:    nil,
+		CompletedAt:  r.CompletedAt,
 	})
 }
 
@@ -993,14 +1001,51 @@ func ValidateAdditionalContext(values map[string]AdditionalContextEntry) error {
 }
 
 type TurnService struct {
-	mu     sync.Mutex
-	nextID int
-	active map[string]TurnRecord
-	now    func() time.Time
+	mu       sync.Mutex
+	nextID   int
+	reserved map[string]struct{}
+	active   map[string]TurnRecord
+	now      func() time.Time
 }
 
 func NewTurnService() *TurnService {
-	return &TurnService{active: map[string]TurnRecord{}, now: time.Now}
+	return &TurnService{reserved: map[string]struct{}{}, active: map[string]TurnRecord{}, now: time.Now}
+}
+
+// ReserveExistingTurnIDs records turn IDs already persisted on a thread so a
+// recovered process does not allocate one of them again. Sequential legacy IDs
+// advance the generator past the highest reserved number.
+func (s *TurnService) ReserveExistingTurnIDs(turnIDs []string) {
+	if s == nil || len(turnIDs) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.reserved == nil {
+		s.reserved = map[string]struct{}{}
+	}
+	for _, raw := range turnIDs {
+		turnID := strings.TrimSpace(raw)
+		if turnID == "" {
+			continue
+		}
+		s.reserved[turnID] = struct{}{}
+		if n, ok := sequentialTurnNumber(turnID); ok && n > s.nextID {
+			s.nextID = n
+		}
+	}
+}
+
+func sequentialTurnNumber(turnID string) (int, bool) {
+	const prefix = "turn-"
+	if !strings.HasPrefix(turnID, prefix) {
+		return 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(turnID, prefix))
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 func (s *TurnService) SetClock(clock func() time.Time) {
@@ -1019,16 +1064,26 @@ func (s *TurnService) Start(params *TurnStartParams) (*TurnStartResponse, error)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.nextID++
-	turnID := fmt.Sprintf("turn-%d", s.nextID)
+	var turnID string
+	for {
+		candidate, err := uuid.NewV7()
+		if err != nil {
+			return nil, fmt.Errorf("generate turn id: %w", err)
+		}
+		turnID = candidate.String()
+		if _, reserved := s.reserved[turnID]; !reserved {
+			break
+		}
+	}
 	turn := TurnRecord{
-		ID:         turnID,
-		ThreadID:   params.ThreadID,
-		Status:     TurnStatusInProgress,
-		RootTurnID: firstNonEmpty(strings.TrimSpace(params.RootTurnID), turnID),
-		Prompt:     firstNonEmpty(params.Prompt, textFromInputs(params.Input)),
-		StartedAt:  s.now().UTC().Unix(),
-		Inputs:     append([]TurnUserInput(nil), params.Input...),
+		ID:           turnID,
+		ThreadID:     params.ThreadID,
+		Status:       TurnStatusInProgress,
+		ClientTurnID: strings.TrimSpace(params.ClientTurnID),
+		RootTurnID:   firstNonEmpty(strings.TrimSpace(params.RootTurnID), turnID),
+		Prompt:       firstNonEmpty(params.Prompt, textFromInputs(params.Input)),
+		StartedAt:    s.now().UTC().Unix(),
+		Inputs:       append([]TurnUserInput(nil), params.Input...),
 	}
 	s.active[params.ThreadID] = turn
 	return &TurnStartResponse{Turn: turn}, nil

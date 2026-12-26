@@ -314,6 +314,10 @@ type agentCompactRunner struct {
 	// activeContextIDs lists live additional-context response-item IDs. Rust
 	// ActiveInputContext keeps these items whole outside the shared budget.
 	activeContextIDs []string
+	// onRateLimits mirrors Rust compaction drain_to_completed: each
+	// codex.rate_limits/header snapshot updates the session and emits
+	// token_count immediately.
+	onRateLimits func(*model.ResponsesRateLimitSnapshot)
 }
 
 // legacyCompactionModel reports whether a model family emits its compaction
@@ -558,7 +562,13 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 			instructions = ""
 		}
 	}
+	streamHandler := func(event *model.ResponsesStreamEvent) {
+		if event != nil && event.Kind == model.ResponsesStreamEventRateLimits && event.RateLimit != nil && r.onRateLimits != nil {
+			r.onRateLimits(event.RateLimit)
+		}
+	}
 	response, err := r.agent.Run(ctx, &model.AgentRequest{
+		StreamHandler:         streamHandler,
 		Prompt:                prompt,
 		Instructions:          instructions,
 		InstructionsSpecified: instructionsSpecified,
@@ -604,6 +614,14 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 			return nil, err
 		}
 		checkpoint.TurnID = firstNonEmpty(checkpoint.TurnID, request.TurnID)
+		// Responses compaction V2 returns one opaque encrypted checkpoint; the
+		// summary text and the visible reasoning/assistant outputs are separate.
+		// Keep the assistant message as the compacted summary field so the
+		// rollout carries the same prefixed text as Rust's CompactedItem.
+		responseSummary := compactSummaryFromAgentResponse(response)
+		if strings.TrimSpace(responseSummary) == "" {
+			responseSummary = compactSummaryFromResponseItems(compactResponseItemsFromModel(response.Items))
+		}
 		newHistory := compact.BuildRemoteV2CompactedHistoryWithOptions(history, checkpoint, compact.RemoteV2HistoryOptions{
 			FeatureSettings:    r.featureSettings,
 			FileAudioDurations: r.fileAudioDurations,
@@ -612,9 +630,11 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		if len(newHistory) == 0 {
 			return nil, errors.New("remote compaction v2 returned an empty replacement history")
 		}
+		responseItems := compactResponseItemsFromModel(response.Items)
 		return &compact.Result{
 			Status:              compact.StatusCompleted,
 			Request:             *request,
+			Summary:             responseSummary,
 			NewHistory:          newHistory,
 			CompletedAt:         time.Now().UTC(),
 			Source:              compact.SourceRemote,
@@ -623,6 +643,8 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 			ProviderID:          response.ProviderID,
 			CompactionModelHash: r.modelHash,
 			Usage:               usage,
+			RateLimits:          compactRateLimitsFromModel(response.RateLimits),
+			ResponseItems:       responseItems,
 		}, nil
 	}
 	summary := compactSummaryFromAgentResponse(response)
@@ -643,6 +665,8 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		ProviderID:          response.ProviderID,
 		CompactionModelHash: r.modelHash,
 		Usage:               usage,
+		RateLimits:          compactRateLimitsFromModel(response.RateLimits),
+		ResponseItems:       compactResponseItemsFromModel(response.Items),
 	}, nil
 }
 
@@ -742,6 +766,22 @@ func agentItemString(data map[string]any, key string) string {
 // reasoning items never become summaries: their Text can contain raw reasoning
 // content even when the public summary is absent. The last non-empty assistant
 // message wins, matching Rust's get_last_assistant_message_from_turn.
+func compactSummaryFromResponseItems(items []compact.ResponseItem) string {
+	for i := len(items) - 1; i >= 0; i-- {
+		item := &items[i]
+		if !strings.EqualFold(strings.TrimSpace(item.Type), "message") && !strings.EqualFold(strings.TrimSpace(item.Type), "agent_message") {
+			continue
+		}
+		if strings.TrimSpace(item.Role) != "" && !strings.EqualFold(strings.TrimSpace(item.Role), "assistant") {
+			continue
+		}
+		if text := strings.TrimSpace(item.Text); text != "" {
+			return text
+		}
+	}
+	return ""
+}
+
 func compactSummaryFromAgentResponse(response *model.AgentResponse) string {
 	if response == nil {
 		return ""
@@ -780,6 +820,7 @@ func compactUsageFromAgentUsage(usage *model.AgentUsage) *compact.Usage {
 		CacheWriteInputTokens: usage.CacheWriteInputTokens,
 		OutputTokens:          usage.OutputTokens,
 		ReasoningOutputTokens: usage.ReasoningOutputTokens,
+		TotalTokens:           model.AgentUsageTotalTokens(*usage),
 	}
 }
 
@@ -913,5 +954,47 @@ func retainGoalInstructionsAcrossCompaction(replacement []session.Item, live []s
 	out := make([]session.Item, 0, len(replacement)+len(carried))
 	out = append(out, replacement...)
 	out = append(out, carried...)
+	return out
+}
+
+func compactRateLimitsFromModel(values []model.ResponsesRateLimitSnapshot) []compact.RateLimitSnapshot {
+	out := make([]compact.RateLimitSnapshot, 0, len(values))
+	for i := range values {
+		v := values[i]
+		snapshot := compact.RateLimitSnapshot{
+			LimitID: v.LimitID, LimitName: v.LimitName, NormalModelSlug: v.NormalModelSlug,
+			PlanType: v.PlanType, RateLimitReachedType: v.RateLimitReachedType,
+		}
+		if v.Primary != nil {
+			snapshot.Primary = &compact.RateLimitWindow{UsedPercent: v.Primary.UsedPercent, WindowDurationMins: v.Primary.WindowDurationMins, ResetsAt: v.Primary.ResetsAt}
+		}
+		if v.Secondary != nil {
+			snapshot.Secondary = &compact.RateLimitWindow{UsedPercent: v.Secondary.UsedPercent, WindowDurationMins: v.Secondary.WindowDurationMins, ResetsAt: v.Secondary.ResetsAt}
+		}
+		if v.Credits != nil {
+			snapshot.HasCreditsSnapshot = true
+			snapshot.HasCredits = v.Credits.HasCredits
+			snapshot.CreditsUnlimited = v.Credits.Unlimited
+			snapshot.CreditsBalance = v.Credits.Balance
+		}
+		if v.IndividualLimit != nil {
+			snapshot.IndividualLimit = &compact.SpendControlSnapshot{Unit: v.IndividualLimit.Unit, Limit: v.IndividualLimit.Limit, Used: v.IndividualLimit.Used, RemainingPercent: v.IndividualLimit.RemainingPercent, ResetsAt: v.IndividualLimit.ResetsAt}
+		}
+		snapshot.SpendControlReached = v.SpendControlReached
+		out = append(out, snapshot)
+	}
+	return out
+}
+
+func compactResponseItemsFromModel(values []model.AgentItem) []compact.ResponseItem {
+	out := make([]compact.ResponseItem, 0, len(values))
+	for i := range values {
+		v := values[i]
+		raw := json.RawMessage(nil)
+		if encoded, err := json.Marshal(&v); err == nil {
+			raw = encoded
+		}
+		out = append(out, compact.ResponseItem{ID: v.ID, Type: v.Type, Text: v.Text, Role: v.Role, CallID: v.CallID, Name: v.Name, Arguments: v.Arguments, Input: v.Input, Data: cloneAnyMap(v.Data), Raw: raw})
+	}
 	return out
 }

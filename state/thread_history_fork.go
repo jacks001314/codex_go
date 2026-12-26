@@ -60,15 +60,29 @@ func (r *StateRuntime) PreparePaginatedFork(ctx context.Context, codexHome, thre
 		if turnID != "" {
 			return nil, invalidThreadHistory("latest fork boundary must not include a turn id")
 		}
-		projection, err := LoadThreadHistoryProjectionState(ctx, db, strings.TrimSpace(threadID))
+		leafID := ""
+		if len(lineage) > 0 {
+			leafID = lineage[len(lineage)-1].RolloutID
+		}
+		projection, err := LoadThreadHistoryProjectionState(ctx, db, leafID)
 		if err != nil {
 			return nil, err
+		}
+		if projection == nil {
+			// Legacy rows keyed by logical thread id when no physical column exists.
+			projection, err = LoadThreadHistoryProjectionState(ctx, db, strings.TrimSpace(threadID))
+			if err != nil {
+				return nil, err
+			}
 		}
 		if projection == nil {
 			return nil, fmt.Errorf("missing projection state for paginated thread %s", threadID)
 		}
 		position = &rollout.HistoryPosition{
-			ThreadID: strings.TrimSpace(threadID), EndOrdinalExclusive: projection.NextRolloutOrdinal, EndByteOffset: projection.NextRolloutByteOffset,
+			ThreadID: leafID, EndOrdinalExclusive: projection.NextRolloutOrdinal, EndByteOffset: projection.NextRolloutByteOffset,
+		}
+		if position.ThreadID == "" {
+			position.ThreadID = strings.TrimSpace(threadID)
 		}
 	case ThreadHistoryForkThroughTurn:
 		if turnID == "" {
@@ -216,7 +230,7 @@ FROM thread_turns
 WHERE thread_id = ? AND turn_id = ? AND rollout_ordinal >= ?
   AND (? IS NULL OR rollout_ordinal < ?)`
 		var row threadHistoryForkTurnRow
-		err := db.QueryRowContext(ctx, query, segment.ThreadID, turnID, sqliteInt(segment.Start), nullableHistoryEnd(segment.End), nullableHistoryEnd(segment.End)).Scan(
+		err := db.QueryRowContext(ctx, query, segment.RolloutID, turnID, sqliteInt(segment.Start), nullableHistoryEnd(segment.End), nullableHistoryEnd(segment.End)).Scan(
 			&row.RolloutOrdinal, &row.RolloutByteOffset, &row.RolloutEndOrdinal, &row.RolloutEndByteOffset, &row.Status,
 		)
 		if err == sql.ErrNoRows {
@@ -225,7 +239,7 @@ WHERE thread_id = ? AND turn_id = ? AND rollout_ordinal >= ?
 		if err != nil {
 			return nil, fmt.Errorf("resolve logical turn: %w", err)
 		}
-		row.PhysicalThreadID = segment.ThreadID
+		row.PhysicalThreadID = segment.RolloutID
 		return &row, nil
 	}
 	return nil, invalidThreadHistory("turn not found: " + turnID)
@@ -237,7 +251,7 @@ func normalizeThreadHistoryForkPosition(lineage []threadHistoryLineageSegment, p
 	}
 	segmentIndex := -1
 	for i := range lineage {
-		if lineage[i].ThreadID == position.ThreadID {
+		if lineage[i].RolloutID == position.ThreadID {
 			segmentIndex = i
 			break
 		}

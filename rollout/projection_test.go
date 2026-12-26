@@ -299,6 +299,57 @@ func TestReadProjectionStepsSkipsUnknownRecordsAndKeepsOrdinalLikeRust(t *testin
 	}
 }
 
+func TestReadProjectionStepsRecognizesEveryRustRolloutItemWireTypeLikeRust(t *testing.T) {
+	// Mirrors Rust RolloutItemWire in codex-rs/history/src/rollout_payload.rs.
+	// Every persisted variant must consume its ordinal so a real Rust/Go rollout
+	// never manufactures a skipped ordinal range and suppresses turn changes.
+	kinds := []string{
+		"session_meta",
+		"dynamic_tools_updated",
+		"response_item",
+		"inter_agent_communication",
+		"inter_agent_communication_metadata",
+		"compacted",
+		"turn_context",
+		"token_usage_record",
+		"world_state",
+		"retained_context",
+		"security_risk_score",
+		"event_msg",
+		"realtime_item",
+	}
+	var contents strings.Builder
+	for ordinal, kind := range kinds {
+		contents.WriteString(`{"timestamp":"2025-01-01T00:00:00Z","ordinal":` + uintString(uint64(ordinal)) + `,"type":"` + kind + `","payload":{}}` + "\n")
+	}
+	path := writeProjectionFixture(t, contents.String())
+	steps, nextOffset, err := ReadProjectionSteps(path, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(steps) != len(kinds) {
+		t.Fatalf("steps = %d, want %d: %#v", len(steps), len(kinds), steps)
+	}
+	for ordinal, step := range steps {
+		if step.Kind != ProjectionLine || step.Ordinal != uint64(ordinal) {
+			t.Fatalf("step[%d] = %#v, want ProjectionLine ordinal %d", ordinal, step, ordinal)
+		}
+		wantType := kinds[ordinal]
+		if wantType == "response_item" {
+			// The reader canonicalizes a persisted response_item to its in-memory
+			// item alias (Rust's ResponseItem wire variant).
+			wantType = "item"
+		}
+		if step.Line == nil || step.Line.Type != wantType {
+			t.Fatalf("step[%d] line = %#v, want type %q", ordinal, step.Line, wantType)
+		}
+	}
+	info, _ := os.Stat(path)
+	if nextOffset != uint64(info.Size()) {
+		t.Fatalf("next offset = %d, want %d", nextOffset, info.Size())
+	}
+}
+
 func TestReadProjectionStepsSkipsUnexplainedOrdinalGapLikeRust(t *testing.T) {
 	path := writeProjectionFixture(t, "{not json}\n"+projectionLineJSON(3, "turn-3"))
 	steps, nextOffset, err := ReadProjectionSteps(path, 0, 0)

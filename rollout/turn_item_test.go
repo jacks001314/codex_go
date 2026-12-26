@@ -327,7 +327,7 @@ func TestPublicThreadItemJSONFromCoreConvertsUserInputAndMemoryCitation(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "text_elements") || strings.Contains(string(raw), "image_url") || !strings.Contains(string(raw), "textElements") || !strings.Contains(string(raw), `"url":"https://example/image.png"`) {
+	if !strings.Contains(string(raw), `"text_elements":[]`) || strings.Contains(string(raw), "textElements") || strings.Contains(string(raw), "image_url") || !strings.Contains(string(raw), `"url":"https://example/image.png"`) {
 		t.Fatalf("user public wire = %s", raw)
 	}
 }

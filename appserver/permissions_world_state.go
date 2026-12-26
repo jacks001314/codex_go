@@ -60,7 +60,7 @@ func (r *RuntimeRouter) permissionsInstructionsForTurn(
 	cwd := turnCWD(params)
 	profile := permissionProfileForTurn(cfg, params, cwd)
 	description := permissionDescriptionForProfile(profile, cwd, options)
-	return sandbox.RenderPermissionInstructions(description.instructions), description.fingerprint
+	return description.instructions, description.fingerprint
 }
 
 // permissionDescriptionForProfile ports Rust PermissionDescription::new: the
@@ -382,6 +382,16 @@ func (r *RuntimeRouter) permissionsWorldStateInputItems(
 	modelInfo *model.ModelInfo,
 	cfg *config.Config,
 ) ([]any, error) {
+	return r.permissionsWorldStateInputItemsWithFreshWindow(threadID, params, modelInfo, cfg, false)
+}
+
+func (r *RuntimeRouter) permissionsWorldStateInputItemsWithFreshWindow(
+	threadID string,
+	params *turn.TurnStartParams,
+	modelInfo *model.ModelInfo,
+	cfg *config.Config,
+	freshWindow bool,
+) ([]any, error) {
 	if cfg == nil {
 		return nil, nil
 	}
@@ -415,6 +425,15 @@ func (r *RuntimeRouter) permissionsWorldStateInputItems(
 		ApprovedCommandPrefixes: options.ApprovedCommandPrefixes,
 	}
 
+	if freshWindow {
+		if err := r.persistPermissionsWorldState(record, state, current); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(rendered) == "" {
+			return nil, nil
+		}
+		return []any{modelInputTextMessage(contextfrag.RoleDeveloper, rendered)}, nil
+	}
 	decoded := decodePermissionsWorldState(state.PermissionInstructions)
 	if decoded.Kind == "scoped" {
 		// Switching back to the unscoped format withdraws every scoped
@@ -466,6 +485,44 @@ func (r *RuntimeRouter) permissionsWorldStateInputItems(
 		return nil, nil
 	}
 	return []any{modelInputTextMessage(contextfrag.RoleDeveloper, rendered)}, nil
+}
+
+// persistPermissionsWorldStateForTurn records the current permissions
+// world-state checkpoint without emitting a standalone developer item. The
+// fresh-window renderer merges the rendered permissions content into the
+// skills developer message instead.
+func (r *RuntimeRouter) persistPermissionsWorldStateForTurn(threadID string, params *turn.TurnStartParams, modelInfo *model.ModelInfo, cfg *config.Config) error {
+	if cfg == nil {
+		return nil
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
+	if err != nil {
+		return err
+	}
+	state, err := session.DecodeWorldState(record.Metadata.WorldState)
+	if err != nil {
+		return err
+	}
+	if !cfg.IncludePermissionsInstructions() {
+		_, err := r.compactPermissionsWorldStateUpdate(record, state, threadID, savedPrefixHeadingForModel(modelInfo))
+		return err
+	}
+	options := r.permissionPromptOptionsForTurn(threadID, params, modelInfo, cfg)
+	descriptions, perEnvironment := r.permissionDescriptionsForTurn(threadID, params, modelInfo, cfg, options)
+	if perEnvironment {
+		current := permissionsScopedWorldStateSnapshot{Environments: map[string]string{}, ApprovedCommandPrefixes: canonicalCommandPrefixesOrEmpty(options.ApprovedCommandPrefixes)}
+		for environmentID, description := range descriptions {
+			if environmentID == "" {
+				current.ThreadDefaults = description.fingerprint
+				continue
+			}
+			current.Environments[environmentID] = description.fingerprint
+		}
+		return r.persistPermissionsWorldState(record, state, current)
+	}
+	description := descriptions[""]
+	current := permissionsWorldStateSnapshot{Instructions: description.fingerprint, ApprovedCommandPrefixes: options.ApprovedCommandPrefixes}
+	return r.persistPermissionsWorldState(record, state, current)
 }
 
 // persistPermissionsWorldState stores the section snapshot when it changed.

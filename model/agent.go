@@ -242,6 +242,7 @@ type AgentItem struct {
 	ID                    string
 	Type                  string
 	Text                  string
+	Role                  string
 	Name                  string
 	Namespace             string
 	CallID                string
@@ -389,9 +390,9 @@ func (i *AgentItem) MarshalJSON() ([]byte, error) {
 		})
 	case "compaction":
 		return marshalAgentItemWithExecutedToolCalls(i, struct {
-			ID               string  `json:"id,omitempty"`
-			Type             string  `json:"type"`
-			EncryptedContent string  `json:"encrypted_content"`
+			ID               string `json:"id,omitempty"`
+			Type             string `json:"type"`
+			EncryptedContent string `json:"encrypted_content"`
 		}{
 			ID:               i.ID,
 			Type:             "compaction",

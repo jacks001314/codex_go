@@ -611,6 +611,7 @@ type responsesAgentOutputItem struct {
 	Role                  string                       `json:"role"`
 	Phase                 string                       `json:"phase"`
 	Content               []responsesAgentContentBlock `json:"content"`
+	Summary               []responsesAgentContentBlock `json:"summary"`
 	Name                  string                       `json:"name"`
 	Namespace             string                       `json:"namespace"`
 	CallID                string                       `json:"call_id"`
@@ -1896,6 +1897,16 @@ func (r *ResponsesAgentRunner) runWebSocket(ctx context.Context, request *AgentR
 		// Rust's log_websocket_event records one sample per received message;
 		// success is false for a response.failed message.
 		recordWebsocketEvent(r.Metrics, rawType, rawType != "response.failed", time.Since(messageStartedAt))
+		if rawType == "codex.rate_limits" {
+			if snapshot := parseResponsesRateLimitEvent(data); snapshot != nil {
+				emitResponsesStreamEvent(activeHandler, &ResponsesStreamEvent{
+					Kind:      ResponsesStreamEventRateLimits,
+					RateLimit: snapshot,
+					RawType:   rawType,
+				})
+			}
+			continue
+		}
 		if rawType == responsesWebsocketTimingKind {
 			recordResponsesTimingMetrics(r.Metrics, data)
 		}
@@ -2461,6 +2472,9 @@ func websocketUsageLimitError(event map[string]any) (*codexapi.APIError, bool) {
 	errorBody, ok := decodeUsageLimitErrorBody(payload)
 	if !ok {
 		return nil, false
+	}
+	if usageLimitErrorUsesGatewaySpendLimit(errorBody) {
+		return gatewaySpendLimitAPIError(int(status), errorBody, websocketEventHTTPHeaders(event)), true
 	}
 	return usageLimitReachedAPIError(int(status), usageLimitEvidenceFromResponse(errorBody, websocketEventHTTPHeaders(event))), true
 }
@@ -5000,6 +5014,10 @@ func agentResponseFromResponses(apiResponse *responsesAgentAPIResponse, request 
 	var messages []string
 	accumulator := newResponsesStreamAccumulator(request)
 	for index, output := range apiResponse.Output {
+		if item := reasoningAgentItemFromOutput(&output, index); item != nil {
+			items = append(items, *item)
+			continue
+		}
 		if item, ok := compactionAgentItem(&output, index); ok {
 			items = append(items, *item)
 			continue
@@ -5080,6 +5098,49 @@ func applyResponsesHeaderMetadata(response *AgentResponse, headers http.Header) 
 		response.ReasoningIncluded = &included
 	}
 	return response
+}
+
+// reasoningAgentItemFromOutput preserves reasoning items from non-streaming
+// Responses payloads. The streaming path already decodes these through the raw
+// item; the JSON/completed path needs the same typed preservation so compaction
+// responses keep their reasoning output alongside the summary message.
+func reasoningAgentItemFromOutput(output *responsesAgentOutputItem, index int) *AgentItem {
+	if output == nil || !strings.EqualFold(strings.TrimSpace(output.Type), "reasoning") {
+		return nil
+	}
+	id := output.ID
+	if id == "" {
+		id = fmt.Sprintf("reasoning-%d", index+1)
+	}
+	data := map[string]any{}
+	summary := outputContentTexts(output.Summary)
+	if summary != nil {
+		data["summary"] = summary
+	}
+	content := outputContentTexts(output.Content)
+	if content != nil {
+		data["reasoningContent"] = content
+		data["content"] = content
+	}
+	if output.EncryptedContent != nil {
+		data["encrypted_content"] = *output.EncryptedContent
+		data["encryptedContent"] = *output.EncryptedContent
+	}
+	text := strings.TrimSpace(strings.Join(append(append([]string{}, summary...), content...), "\n"))
+	return &AgentItem{ID: id, Type: "reasoning", Text: text, Data: data}
+}
+
+func outputContentTexts(blocks []responsesAgentContentBlock) []string {
+	if blocks == nil {
+		return nil
+	}
+	out := make([]string, 0, len(blocks))
+	for _, block := range blocks {
+		if block.Text != "" {
+			out = append(out, block.Text)
+		}
+	}
+	return out
 }
 
 func compactionAgentItem(output *responsesAgentOutputItem, index int) (*AgentItem, bool) {
@@ -5671,6 +5732,8 @@ func responsesHTTPError(providerName string, statusCode int, headers http.Header
 				}
 			}
 			switch {
+			case usageLimitErrorUsesGatewaySpendLimit(errorBody):
+				return gatewaySpendLimitAPIError(statusCode, errorBody, headers)
 			case errorBody.Type != nil && strings.TrimSpace(*errorBody.Type) == "usage_limit_reached":
 				return usageLimitReachedAPIError(statusCode, usageLimitEvidenceFromResponse(errorBody, headers))
 			case errorBody.Type != nil && strings.TrimSpace(*errorBody.Type) == "usage_not_included":

@@ -189,7 +189,7 @@ WHERE thread_id = ? AND rollout_ordinal >= ? AND rollout_ordinal < ?
   AND rollout_ordinal <= ?
   AND (rollout_ordinal, 0, turn_id) < (?, ?, ?)
 ORDER BY rollout_ordinal DESC, turn_id DESC
-LIMIT ?`, segment.ThreadID, start, upperInt, cursorOrdinal, cursorOrdinal, 0, cursorID, limit)
+LIMIT ?`, segment.RolloutID, start, upperInt, cursorOrdinal, cursorOrdinal, 0, cursorID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read thread timeline turn starts: %w", err)
 	}
@@ -217,7 +217,7 @@ WHERE thread_id = ? AND rollout_ordinal >= ? AND rollout_ordinal < ?
   AND rollout_ordinal <= ?
   AND (rollout_ordinal, 1, item_id) < (?, ?, ?)
 ORDER BY rollout_ordinal DESC, item_id DESC
-LIMIT ?`, segment.ThreadID, start, upperInt, cursorOrdinal, cursorOrdinal, 1, cursorID, limit)
+LIMIT ?`, segment.RolloutID, start, upperInt, cursorOrdinal, cursorOrdinal, 1, cursorID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read thread timeline items: %w", err)
 	}
@@ -248,7 +248,7 @@ WHERE thread_id = ? AND rollout_ordinal >= ? AND rollout_ordinal < ?
   AND item_type NOT IN ('turn_input_accepted', 'session_input_saved', 'session_end_input_saved')
   AND (rollout_ordinal, 2, item_id) < (?, ?, ?)
 ORDER BY rollout_ordinal DESC, item_id DESC
-LIMIT ?`, segment.ThreadID, start, upperInt, cursorOrdinal, cursorOrdinal, 2, cursorID, limit)
+LIMIT ?`, segment.RolloutID, start, upperInt, cursorOrdinal, cursorOrdinal, 2, cursorID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read thread timeline realtime items: %w", err)
 	}
@@ -279,7 +279,7 @@ WHERE thread_id = ? AND rollout_end_ordinal IS NOT NULL
   AND rollout_end_ordinal <= ?
   AND (rollout_end_ordinal, 3, turn_id) < (?, ?, ?)
 ORDER BY rollout_end_ordinal DESC, turn_id DESC
-LIMIT ?`, segment.ThreadID, start, upperInt, cursorOrdinal, cursorOrdinal, 3, cursorID, limit)
+LIMIT ?`, segment.RolloutID, start, upperInt, cursorOrdinal, cursorOrdinal, 3, cursorID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("read thread timeline turn ends: %w", err)
 	}
@@ -345,7 +345,7 @@ WHERE thread_id = ?
   AND (rollout_ordinal, 2, item_id) < (?, ?, ?)
   AND item_type IN ('realtime_session_started', 'realtime_session_closed')
 ORDER BY rollout_ordinal DESC
-LIMIT 1`, segment.ThreadID, sqliteInt(segment.Start), sqliteInt(upper), sqliteInt(position), kind, id).Scan(&itemType, &sessionID)
+LIMIT 1`, segment.RolloutID, sqliteInt(segment.Start), sqliteInt(upper), sqliteInt(position), kind, id).Scan(&itemType, &sessionID)
 		if err == sql.ErrNoRows {
 			continue
 		}

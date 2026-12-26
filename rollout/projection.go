@@ -344,8 +344,14 @@ func projectionLine(data []byte, raw map[string]json.RawMessage) (*Line, bool) {
 
 func knownProjectionLineType(kind string) bool {
 	switch kind {
-	case "session_meta", "response_item", "item", "event_msg", "inter_agent_communication",
-		"inter_agent_communication_metadata", "compacted", "turn_context", "world_state",
+	// Mirrors Rust's RolloutItemWire enum (codex-rs/history/src/rollout_payload.rs)
+	// plus the in-memory item alias used for canonical response_item lines.
+	// Missing any persisted wire variant makes projection treat its ordinal as
+	// unconsumed, producing a skipped range on the next decoded line and
+	// permanently suppressing turn-change publication for the thread.
+	case "session_meta", "dynamic_tools_updated", "response_item", "item", "event_msg",
+		"inter_agent_communication", "inter_agent_communication_metadata", "compacted",
+		"turn_context", "token_usage_record", "world_state", "retained_context",
 		"security_risk_score", "realtime_item":
 		return true
 	default:

@@ -35,6 +35,7 @@ import (
 	codexctx "codex_go/context"
 	"codex_go/execpolicy"
 	"codex_go/execserver"
+	execserverclient "codex_go/execserver"
 	"codex_go/features"
 	"codex_go/historynotes"
 	"codex_go/install"
@@ -328,7 +329,7 @@ type RuntimeRouterOptions struct {
 	// EnvironmentProviderSnapshot pre-registers the executors configured in
 	// environments.toml (or the CODEX_EXEC_SERVER_URL fallback), mirroring Rust
 	// EnvironmentManager::from_codex_home.
-	EnvironmentProviderSnapshot *execserver.EnvironmentProviderSnapshot
+	EnvironmentProviderSnapshot *execserverclient.EnvironmentProviderSnapshot
 	StateRuntime                *state.StateRuntime
 	// ConfiguredLogDir is the explicitly configured `log_dir` that receives
 	// logs_2.sqlite. Empty keeps logs beside the other runtime databases
@@ -378,6 +379,8 @@ type RuntimeRouter struct {
 	// feedbackMu guards the host-provided feedback snapshot that every request
 	// clones, mirroring Rust's per-request FeedbackSnapshot.
 	feedbackMu            sync.Mutex
+	rateLimitMu           sync.Mutex
+	latestRateLimits      map[string]auth.RateLimitSnapshot
 	metrics               *state.TaskMetrics
 	config                *config.ConfigService
 	stateDBRecoveryNotice *config.ConfigWarningNotification
@@ -1345,6 +1348,9 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 	}
 	threads := NewThreadManager(services.ThreadStatus)
 	if services.ThreadRouter != nil {
+		// Runtime-owned threads finalize config, instructions and originator
+		// before their rollout is created, so session_meta matches Rust's.
+		services.ThreadRouter.deferThreadStartRollout = true
 		threads = services.ThreadRouter.threadManager()
 		threads.SetStatusManager(services.ThreadStatus)
 	}
@@ -1364,6 +1370,7 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 		turnsMu:                    &threads.turnsMu,
 		emaState:                   mcp.NewEMAState(),
 		feedbackUploads:            make(chan struct{}, 3),
+		latestRateLimits:           map[string]auth.RateLimitSnapshot{},
 		active:                     threads.active,
 		diffs:                      threads.diffs,
 		ephemeralMu:                &threads.ephemeralMu,
@@ -1696,6 +1703,17 @@ func (r *RuntimeRouter) emitFinalTurnDiff(threadID string, turnID string) {
 		TurnID:   strings.TrimSpace(turnID),
 		Diff:     diff,
 	})
+}
+
+// notifyThreadStatusForTurn emits a status transition only while the turn that
+// caused it is still the latest started turn. Completion/error paths apply the
+// status manager transition first; a concurrent newer turn must not receive a
+// stale idle or systemError notification.
+func (r *RuntimeRouter) notifyThreadStatusForTurn(notification *ThreadStatusNotification, threadID string, turnID string) {
+	if notification == nil || !r.requireThreadStatus().IsLatestStartedTurn(threadID, turnID) {
+		return
+	}
+	r.notifyThreadStatus(notification)
 }
 
 func (r *RuntimeRouter) notifyToConnection(connectionID string, method NotificationMethod, params any) {
@@ -4650,6 +4668,7 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 				// A cold resume may not be marked loaded until later in dispatch;
 				// its request-scoped settings update still owns the reported values.
 				applyThreadModelSettings(response.Thread, r.threadSettingsForTurn(response.Thread.ID))
+				r.applyLoadedThreadView(response.Thread, r.loadedThreadStatus(response.Thread.ID, response.Thread.Status))
 			}
 			r.applyThreadResumePersistedPermissions(result, request)
 			r.applyThreadResumeCollaborationMode(result, resumeConfig)
@@ -5074,6 +5093,7 @@ func (r *RuntimeRouter) handleThreadCompactStartRuntime(request *Request) (*Thre
 	// picks up the next turn's environments, so a running turn is replaced
 	// rather than left running beside the compaction.
 	r.abortRuntimeTurnForManualCompaction(params.ThreadID)
+	r.reserveExistingRuntimeTurnIDs(params.ThreadID)
 	started, err := r.requireTurns().Start(&turn.TurnStartParams{ThreadID: params.ThreadID, Originator: "compact"})
 	if err != nil {
 		return nil, err
@@ -5090,7 +5110,14 @@ func (r *RuntimeRouter) handleThreadCompactStartRuntime(request *Request) (*Thre
 	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnStartedForTurn(params.ThreadID, turnID))
 	r.notify(NotificationTurnStarted, &TurnStartedNotification{ThreadID: params.ThreadID, Turn: appTurn})
 	r.beginGuardianTurn(params.ThreadID, turnID)
-	_ = r.appendRuntimeTurnStarted(params.ThreadID, turnID, rootTurnIDForTurn(nil, turnID), startedAt)
+	var startedModelWindowPtr *int64
+	if startedRecord, startedErr := r.threadRecord(session.ThreadID(params.ThreadID), true, false); startedErr == nil && startedRecord != nil {
+		startedParams := &turn.TurnStartParams{ThreadID: params.ThreadID, CWD: startedRecord.Metadata.CWD, Model: startedRecord.Metadata.Model}
+		if window := r.effectiveModelContextWindowForModel(startedRecord.Metadata.Model, startedParams); window > 0 {
+			startedModelWindowPtr = &window
+		}
+	}
+	_ = r.appendRuntimeTurnStartedWithDetails(params.ThreadID, turnID, rootTurnIDForTurn(nil, turnID), nil, startedAt, "default", startedModelWindowPtr)
 	// Rust #49262: the compaction task runs in its own `codex.compaction`
 	// phase span (core/src/tasks/compact.rs).
 	compactionSpan := r.startCompactionSpan(r.openRequestSpan(request), params.ThreadID, turnID)
@@ -5122,6 +5149,7 @@ func (r *RuntimeRouter) handleThreadCompactStartRuntime(request *Request) (*Thre
 	durationMS := completedAt.UnixMilli() - startedAt.UnixMilli()
 	_ = r.appendRuntimeTurnComplete(params.ThreadID, turnID, turnID, completedAt, durationMS)
 	r.completeTurnRecord(params.ThreadID, turnID, TurnStatusCompleted)
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnCompletedForTurn(params.ThreadID, turnID), params.ThreadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{
 		ThreadID: params.ThreadID,
 		Turn: completedTurnNotificationTurn(
@@ -5134,7 +5162,6 @@ func (r *RuntimeRouter) handleThreadCompactStartRuntime(request *Request) (*Thre
 			&durationMS,
 		),
 	})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnCompletedForTurn(params.ThreadID, turnID))
 	return &ThreadCompactStartResponse{}, nil
 }
 
@@ -5497,6 +5524,208 @@ func mcpEnvironmentAuthorityForTurn(params *turn.TurnStartParams) *mcp.Environme
 	return turnEnvironmentSelections(params).Authority()
 }
 
+// revertPaginatedThreadToImmutableRollout implements Rust's LocalThreadStore
+// revert contract: the old rollout stays intact, a replacement rollout carries
+// the stable logical thread id plus a fresh physical rollout id, its
+// history_base freezes the retained prefix, and SQLite switches only the
+// selected rollout_path when it still matches the expected value.
+//
+// The loaded runtime is closed before the writer lock is acquired. Rust keeps a
+// live thread loaded and reloads it after the switch, so the helper returns the
+// reverted record and the caller re-retains it.
+func (r *RuntimeRouter) revertPaginatedThreadToImmutableRollout(threadID string, beforeTurnID string) (*session.Record, error) {
+	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil || r.services.StateRuntime == nil {
+		return nil, fmt.Errorf("%w: paginated state runtime is not configured", ErrInvalidRequest)
+	}
+	threadID = strings.TrimSpace(threadID)
+	beforeTurnID = strings.TrimSpace(beforeTurnID)
+	stateRuntime := r.services.StateRuntime
+	ctx := context.Background()
+
+	// Rust LocalThreadStore::revert takes the lifecycle lock, then the live
+	// writer lock, then ensures no live recorder remains before acquiring the
+	// cross-process writer lock. Go's close path holds the same session writer
+	// lock, so close the loaded runtime first and then acquire it.
+	lifecycleLocks, err := r.services.ThreadRouter.acquireLifecycleWriters([]session.ThreadID{session.ThreadID(threadID)})
+	if err != nil {
+		return nil, err
+	}
+	defer closeTemporaryWriters(lifecycleLocks)
+	if err := r.services.ThreadRouter.threadManager().CloseLiveThreadsFor([]session.ThreadID{session.ThreadID(threadID)}); err != nil {
+		return nil, fmt.Errorf("failed to close live thread before revert: %w", err)
+	}
+	r.services.ThreadRouter.releaseLiveThreads([]session.ThreadID{session.ThreadID(threadID)})
+
+	currentPath, found, err := stateRuntime.SelectedRolloutPath(ctx, threadID)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, session.ErrThreadNotFound
+	}
+	existingCurrent, ok := rollout.ExistingRolloutPath(currentPath)
+	if !ok {
+		return nil, fmt.Errorf("%w: selected rollout path for %s does not exist", session.ErrThreadNotFound, threadID)
+	}
+	expectedSQLitePath := currentPath
+	sourcePath := existingCurrent
+	sourceMeta, err := rollout.FirstSessionMeta(sourcePath)
+	if err != nil {
+		return nil, fmt.Errorf("read selected paginated rollout for %s: %w", threadID, err)
+	}
+	if strings.TrimSpace(sourceMeta.ID) != threadID {
+		return nil, fmt.Errorf("%w: current rollout for %s belongs to another thread", ErrInvalidRequest, threadID)
+	}
+	if !strings.EqualFold(strings.TrimSpace(sourceMeta.HistoryMode), string(ThreadHistoryPaginated)) {
+		return nil, fmt.Errorf("%w: thread %s does not use paginated history", ErrInvalidRequest, threadID)
+	}
+
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
+	if err != nil {
+		return nil, err
+	}
+	// Rust restores creator identity from the stored row when an older binary
+	// wrote a replacement rollout without those fields.
+	if strings.TrimSpace(sourceMeta.CreatorUserID) == "" {
+		sourceMeta.CreatorUserID = strings.TrimSpace(record.Metadata.CreatorUserID)
+	}
+	if strings.TrimSpace(sourceMeta.CreatorAccountID) == "" {
+		sourceMeta.CreatorAccountID = strings.TrimSpace(record.Metadata.CreatorAccountID)
+	}
+	if !sourceMeta.AccountScoped {
+		sourceMeta.AccountScoped = record.Metadata.AccountScoped
+	}
+
+	position, err := stateRuntime.PreparePaginatedFork(ctx, codexHomeFromSessionStore(r.services.ThreadRouter.store), threadID, state.ThreadHistoryForkBeforeTurn, beforeTurnID)
+	if err != nil {
+		return nil, paginatedForkPrepareError(err)
+	}
+	// No retained prefix means the replacement starts with no history_base,
+	// and its first ordinal is zero. Any non-empty boundary becomes a frozen
+	// immutable reference using the physical rollout id that supplied it.
+	var historyBase *rollout.HistoryPosition
+	if position != nil {
+		historyBase = &rollout.HistoryPosition{
+			ThreadID:            strings.TrimSpace(position.ThreadID),
+			EndOrdinalExclusive: position.EndOrdinalExclusive,
+			EndByteOffset:       position.EndByteOffset,
+		}
+	}
+	var forkedFromOrdinal *uint64
+	if strings.TrimSpace(sourceMeta.ForkedFromID) != "" {
+		if cutoff := rollout.ForkedFromOrdinalAtPath(sourceMeta, sourcePath); cutoff != nil {
+			value := *cutoff
+			if historyBase != nil && historyBase.EndOrdinalExclusive < value {
+				value = historyBase.EndOrdinalExclusive
+			}
+			if historyBase == nil {
+				value = 0
+			}
+			forkedFromOrdinal = &value
+		}
+	}
+	sourceMeta.MultiAgentVersion = firstNonEmpty(strings.TrimSpace(record.Metadata.MultiAgentVersion), strings.TrimSpace(sourceMeta.MultiAgentVersion))
+	rolloutID := ""
+	if newID, err := uuid.NewV7(); err == nil {
+		rolloutID = newID.String()
+	} else {
+		rolloutID = uuid.NewString()
+	}
+	now := runtimeRouterNow(r).UTC()
+	replacementPath := rollout.PathForRollout(codexHomeFromSessionStore(r.services.ThreadRouter.store), threadID, rolloutID, now)
+	recorder, err := rollout.NewRecorder(&rollout.CreateParams{
+		CodexHome:                   codexHomeFromSessionStore(r.services.ThreadRouter.store),
+		Path:                        replacementPath,
+		ThreadID:                    threadID,
+		RolloutID:                   rolloutID,
+		SessionID:                   sourceMeta.SessionID,
+		SessionPrefix:               sourceMeta.SessionPrefix,
+		ForkedFromID:                sourceMeta.ForkedFromID,
+		ForkedFromOrdinalExclusive:  forkedFromOrdinal,
+		AttachedThread:              sourceMeta.AttachedThread,
+		Source:                      sourceMeta.Source,
+		ThreadSource:                sourceMeta.ThreadSource,
+		Originator:                  sourceMeta.Originator,
+		CWD:                         sourceMeta.CWD,
+		Model:                       sourceMeta.Model,
+		ModelProvider:               sourceMeta.ModelProvider,
+		HistoryMode:                 string(ThreadHistoryPaginated),
+		HistoryBase:                 historyBase,
+		SubagentHistoryStartOrdinal: sourceMeta.SubagentHistoryStartOrdinal,
+		ParentThreadID:              sourceMeta.ParentThreadID,
+		BaseInstructions:            sourceMeta.BaseInstructions,
+		BaseInstructionsProvenance:  sourceMeta.BaseInstructionsProvenance,
+		AgentNickname:               sourceMeta.AgentNickname,
+		AgentRole:                   sourceMeta.AgentRole,
+		AgentPath:                   sourceMeta.AgentPath,
+		DynamicTools:                sourceMeta.DynamicTools,
+		SelectedCapabilityRoots:     sourceMeta.SelectedCapabilityRoots,
+		MultiAgentVersion:           sourceMeta.MultiAgentVersion,
+		ContextWindow:               sourceMeta.ContextWindow,
+		CLIVersion:                  sourceMeta.CLIVersion,
+		Git:                         sourceMeta.Git,
+		RuntimeWorkspaceRoots:       sourceMeta.RuntimeWorkspaceRoots,
+		ShortEnvironmentIDs:         sourceMeta.ShortEnvironmentIDs,
+		Extra:                       record.Metadata.Extra,
+		AccountScoped:               &sourceMeta.AccountScoped,
+		CreatorUserID:               sourceMeta.CreatorUserID,
+		CreatorAccountID:            sourceMeta.CreatorAccountID,
+		Now:                         now,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create reverted rollout: %w", err)
+	}
+	if err := recorder.Close(); err != nil {
+		return nil, fmt.Errorf("close reverted rollout: %w", err)
+	}
+	replaced, err := stateRuntime.ReplaceRolloutPathIfCurrent(ctx, threadID, expectedSQLitePath, replacementPath)
+	if err != nil {
+		_ = rollout.Delete(replacementPath)
+		return nil, err
+	}
+	if !replaced {
+		_ = rollout.Delete(replacementPath)
+		return nil, fmt.Errorf("%w: thread %s changed while it was being reverted", session.ErrConflict, threadID)
+	}
+	// Rust materializes the replacement before the SQLite pointer switches; the
+	// logical thread id must not be used as the projection key after a revert.
+	if db, dbErr := stateRuntime.ThreadHistoryDB(ctx); dbErr == nil {
+		initialOrdinal := uint64(0)
+		if historyBase != nil {
+			initialOrdinal = historyBase.EndOrdinalExclusive
+		}
+		if matErr := stateRuntime.MaterializeThreadHistory(ctx, db, rolloutID, replacementPath, initialOrdinal, sourceMeta.SubagentHistoryStartOrdinal); matErr != nil {
+			slog.Warn("reverted thread projection materialization failed", "thread_id", threadID, "rollout_id", rolloutID, "error", matErr)
+		}
+	}
+	record.HistoryBase = nil
+	if historyBase != nil {
+		record.HistoryBase = &session.HistoryPosition{
+			ThreadID:            session.ThreadID(historyBase.ThreadID),
+			EndOrdinalExclusive: historyBase.EndOrdinalExclusive,
+			EndByteOffset:       historyBase.EndByteOffset,
+		}
+	}
+	record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
+	record.Metadata.Extra["rollout_path"] = replacementPath
+	record.Metadata.RolloutTurns = nil
+	record.Items = nil
+	record.InheritedItems = 0
+	record.InheritedTurns = 0
+	record.Metadata.ShortEnvironmentIDs = sourceMeta.ShortEnvironmentIDs
+	if _, exists := record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey]; !exists && r.services.Environment != nil && r.services.Environment.LocalSelectable() {
+		if roots := threadRecordRuntimeWorkspaceRoots(record, record.Metadata.CWD, nil); len(roots) > 0 {
+			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = []map[string]any{{"environmentId": execserverclient.LocalEnvironmentID, "cwd": record.Metadata.CWD, "workspaceRoots": roots}}
+		}
+	}
+	record.UpdatedAt = now
+	record.RecencyAt = now
+	if err := r.runtimeSaveThreadRecord(record); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 func (r *RuntimeRouter) handleThreadRevertRuntime(request *Request) (*ThreadRevertResponse, error) {
 	if r == nil || r.services.ThreadRouter == nil {
 		return nil, fmt.Errorf("%w: thread router is not configured", ErrInvalidRequest)
@@ -5542,13 +5771,38 @@ func (r *RuntimeRouter) handleThreadRevertRuntime(request *Request) (*ThreadReve
 	// cannot carry an outdated decision forward.
 	r.applyThreadRevertApprovalsReviewer(params.ThreadID)
 	receiptRevision := r.threadReadStateRevisionToRetire(params.ThreadID, params.BeforeTurnID)
-	result, err := r.services.ThreadRouter.dispatch(request)
-	if err != nil {
-		return nil, err
-	}
-	response, ok := result.(*ThreadRevertResponse)
-	if !ok {
-		return nil, fmt.Errorf("%w: unexpected thread/revert response %T", ErrInvalidRequest, result)
+	var response *ThreadRevertResponse
+	if r.services.StateRuntime != nil && threadUsesPaginatedHistory(record) {
+		revertedRecord, revertErr := r.revertPaginatedThreadToImmutableRollout(params.ThreadID, params.BeforeTurnID)
+		if revertErr != nil {
+			return nil, revertErr
+		}
+		if !threadRecordEphemeral(revertedRecord) {
+			if retainErr := r.services.ThreadRouter.retainLiveThread(revertedRecord); retainErr != nil {
+				return nil, retainErr
+			}
+		}
+		path := r.services.ThreadRouter.threadRolloutPath(revertedRecord)
+		turnsCursor, itemsCursor := threadResumeHeadCursors(revertedRecord)
+		if head, headErr := r.services.StateRuntime.ReadThreadHistoryHead(context.Background(), params.ThreadID); headErr == nil && head != nil {
+			turnsCursor, itemsCursor = head.TurnsBackwardsCursor, head.ItemsBackwardsCursor
+		}
+		response = &ThreadRevertResponse{
+			Thread:               BuildThread(revertedRecord, path, false),
+			TurnsBackwardsCursor: turnsCursor,
+			ItemsBackwardsCursor: itemsCursor,
+		}
+		r.applyLoadedThreadView(response.Thread, r.loadedThreadStatus(params.ThreadID, IdleStatus()))
+	} else {
+		result, dispatchErr := r.services.ThreadRouter.dispatch(request)
+		if dispatchErr != nil {
+			return nil, dispatchErr
+		}
+		var ok bool
+		response, ok = result.(*ThreadRevertResponse)
+		if !ok {
+			return nil, fmt.Errorf("%w: unexpected thread/revert response %T", ErrInvalidRequest, result)
+		}
 	}
 	r.truncateGuardianReviewHistoryBefore(params.ThreadID, params.BeforeTurnID)
 	r.clearNodeReplReviewEvidence(params.ThreadID)
@@ -5580,7 +5834,7 @@ func (r *RuntimeRouter) applyThreadRevertModelSettings(threadID string) {
 	if r == nil || strings.TrimSpace(threadID) == "" {
 		return
 	}
-	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil || record == nil {
 		return
 	}
@@ -5625,7 +5879,7 @@ func (r *RuntimeRouter) applyThreadRevertApprovalsReviewer(threadID string) {
 	if r == nil || threadID == "" {
 		return
 	}
-	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil || record == nil {
 		return
 	}
@@ -6155,8 +6409,16 @@ func (r *RuntimeRouter) handleThreadReadRuntime(request *Request) (*ThreadReadRe
 		return response, nil
 	}
 	loadedStatus := r.requireThreadStatus().LoadedStatusForThread(params.ThreadID)
-	response.Thread.Status = loadedStatus
-	r.applyLiveThreadModelSettings(response.Thread)
+	if loadedStatus.Type != NotLoadedStatus().Type {
+		// Rust's load_live_thread_view overlays the live runtime (current settings
+		// and can_accept_direct_input) on persisted metadata; otherwise a
+		// persisted thread read keeps the stored fields and leaves capability
+		// unset.
+		r.applyLoadedThreadView(response.Thread, loadedStatus)
+	} else {
+		response.Thread.Status = loadedStatus
+		r.applyLiveThreadModelSettings(response.Thread)
+	}
 	if params.IncludeTurns {
 		normalizeThreadTurnsStatus(response.Thread.Turns, loadedStatus, r.activeRuntimeTurnSnapshot(params.ThreadID) != nil)
 		if response.Thread.HistoryMode == ThreadHistoryPaginated {
@@ -6574,6 +6836,37 @@ func (r *RuntimeRouter) applyRuntimeThreadStatus(thread *Thread) {
 	if status.Type == NotLoadedStatus().Type {
 		return
 	}
+	r.applyListedLoadedThreadView(thread, status)
+}
+
+// applyLoadedThreadView applies the live runtime overlay Rust reports on a
+// loaded thread: status, current model/reasoning/environments, Daybreak
+// propagation enrollment, and direct-input capability. Keep this single path so
+// start, read, resume, fork, and revert cannot drift apart.
+func (r *RuntimeRouter) applyLoadedThreadView(thread *Thread, status ThreadStatus) {
+	if r == nil || thread == nil || strings.TrimSpace(thread.ID) == "" {
+		return
+	}
+	thread.Status = status
+	r.applyLiveThreadModelSettings(thread)
+	record, err := r.threadRecord(session.ThreadID(thread.ID), true, false)
+	if err != nil {
+		record = nil
+	}
+	canAccept := true
+	if runtimeRecordIsThreadSpawn(record) && knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion).UsesV2Runtime() {
+		canAccept = false
+	}
+	thread.CanAcceptDirectInput = &canAccept
+}
+
+// applyListedLoadedThreadView mirrors Rust's enrich_loaded_thread for list and
+// search results: only loaded subagent thread-spawn threads report
+// can_accept_direct_input; ordinary loaded threads keep it null.
+func (r *RuntimeRouter) applyListedLoadedThreadView(thread *Thread, status ThreadStatus) {
+	if r == nil || thread == nil || strings.TrimSpace(thread.ID) == "" {
+		return
+	}
 	thread.Status = status
 	r.applyLiveThreadModelSettings(thread)
 	record, err := r.threadRecord(session.ThreadID(thread.ID), true, false)
@@ -6582,6 +6875,22 @@ func (r *RuntimeRouter) applyRuntimeThreadStatus(thread *Thread) {
 	}
 	canAccept := !knownRuntimeMultiAgentVersion(record.Metadata.MultiAgentVersion).UsesV2Runtime()
 	thread.CanAcceptDirectInput = &canAccept
+}
+
+// loadedThreadStatus returns the current loaded status for a thread, falling
+// back to idle for a freshly retained response whose status manager is absent
+// in a focused test.
+func (r *RuntimeRouter) loadedThreadStatus(threadID string, fallback ThreadStatus) ThreadStatus {
+	if r != nil {
+		status := r.requireThreadStatus().LoadedStatusForThread(threadID)
+		if status.Type != NotLoadedStatus().Type {
+			return status
+		}
+	}
+	if strings.TrimSpace(fallback.Type) == "" {
+		return IdleStatus()
+	}
+	return fallback
 }
 
 func runtimeRecordIsThreadSpawn(record *session.Record) bool {
@@ -6869,6 +7178,9 @@ func (r *RuntimeRouter) handleThreadLifecycleRuntime(request *Request) (any, err
 			}
 			r.applyThreadStartConfigSnapshot(response, request)
 			if request.Method == MethodThreadStart && !response.Thread.Ephemeral {
+				r.applyLoadedThreadView(response.Thread, r.loadedThreadStatus(response.Thread.ID, response.Thread.Status))
+			}
+			if request.Method == MethodThreadStart && !response.Thread.Ephemeral {
 				r.recordPendingThreadProject(response.Thread.ID, startedProjectID)
 			}
 			if strings.TrimSpace(response.Model) == "" && r.threadStartUsesExplicitProviderCatalog(request) {
@@ -6880,6 +7192,9 @@ func (r *RuntimeRouter) handleThreadLifecycleRuntime(request *Request) (any, err
 				return nil, err
 			}
 			r.applyThreadStartOriginator(response, request)
+			if request.Method == MethodThreadStart && !response.Thread.Ephemeral {
+				r.recordPendingThreadProject(response.Thread.ID, startedProjectID)
+			}
 			r.emitThreadReadyLifecycle(response.Thread.ID)
 			r.markRuntimeSeedRollout(response, request)
 			if err := r.installThreadSubscription(response, request.normalizedConnectionID()); err != nil {
@@ -6926,6 +7241,13 @@ func (r *RuntimeRouter) handleThreadLifecycleRuntime(request *Request) (any, err
 				r.recordStartupPhase("thread_start_total", time.Since(threadStartStartedAt), "ready")
 			}
 		} else if response, ok := result.(*ThreadForkResponse); ok && response.Thread != nil {
+			// Rust's thread/fork returns the freshly loaded runtime view with the
+			// current status, settings, and direct-input capability. Apply this
+			// after the embedded Router fork path as well as the active-fork path.
+			if !response.Thread.Ephemeral {
+				r.requireThreadStatus().UpsertThread(response.Thread.ID, false)
+				r.applyLoadedThreadView(response.Thread, r.loadedThreadStatus(response.Thread.ID, IdleStatus()))
+			}
 			r.startThreadSessionSpan(response.Thread.ID, threadSpawnSpan)
 			var forkParams ThreadForkParams
 			suppressThreadStarted := false
@@ -7318,6 +7640,9 @@ func (r *RuntimeRouter) handleEphemeralThreadForkRuntime(request *Request) (*Thr
 		// automatic compaction (#65473).
 		markThreadAutoCompactionDisabled(record)
 	}
+	if params.Ephemeral {
+		r.saveEphemeralThreadRecord(record)
+	}
 	r.forkGuardianReviewHistory(sourceRecord, string(record.ID), params.BeforeTurnID, params.LastTurnID, params.LastN)
 	if !params.Ephemeral {
 		if err := r.services.ThreadRouter.retainLiveThread(record); err != nil {
@@ -7331,10 +7656,18 @@ func (r *RuntimeRouter) handleEphemeralThreadForkRuntime(request *Request) (*Thr
 		record.Metadata.ThreadSource = value
 	}
 	applyThreadForkOverrides(record, &params)
+	if record.Metadata.Extra == nil {
+		record.Metadata.Extra = map[string]any{}
+	}
+	if _, exists := record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey]; !exists && r.services.Environment != nil && r.services.Environment.LocalSelectable() {
+		if roots := threadRecordRuntimeWorkspaceRoots(record, record.Metadata.CWD, nil); len(roots) > 0 {
+			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = []map[string]any{{"environmentId": execserverclient.LocalEnvironmentID, "cwd": record.Metadata.CWD, "workspaceRoots": roots}}
+		}
+	}
 	restoredForkSettings := restoredThreadSettings{}
-	if sourceRecord != nil && !runtimeRouterThreadIsLive(r, sourceRecord.ID) {
-		// Rust #57227: an unloaded source restores the settings it acknowledged
-		// instead of the stale TurnContext recorded by a running turn.
+	if sourceRecord != nil {
+		// Rust #57227: a fork restores the settings its source thread
+		// acknowledged whether the source is live or unloaded.
 		restoredForkSettings = r.services.ThreadRouter.restorePersistedForkSettings(sourceRecord, record, &params)
 	}
 	// Rust #45579: an ephemeral fork carries no attachments.
@@ -7573,6 +7906,7 @@ func (r *RuntimeRouter) applyThreadStartOriginator(response *ThreadStartResponse
 		return
 	}
 	record.Metadata.Originator = strings.TrimSpace(originator)
+	response.Thread.Originator = stringPtrIfNotEmpty(record.Metadata.Originator)
 	// Rust attributes threads started by the VS Code client to `vscode` and
 	// reports the running CLI version on the thread. The extension uses these
 	// fields when grouping and diagnosing sessions.
@@ -7717,6 +8051,34 @@ func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResp
 	if params.Sandbox != nil {
 		sessionDefaults["sandbox_policy"] = params.Sandbox
 	}
+	settingsUpdate := &SettingsUpdateParams{
+		ThreadID:              response.Thread.ID,
+		CWD:                   stringPtrIfNotEmpty(cwd),
+		Model:                 stringPtrIfNotEmpty(modelID),
+		RuntimeWorkspaceRoots: append([]string(nil), runtimeWorkspaceRoots...),
+	}
+	if params.Environments != nil {
+		settingsUpdate.Environments = &params.Environments
+	}
+	if reasoningEffort != "" {
+		settingsUpdate.Effort = stringPtrIfNotEmpty(reasoningEffort)
+	}
+	if params.ServiceTierSet || params.ServiceTier != nil {
+		settingsUpdate.ServiceTier = &ThreadExtraOptionalString{Set: true, Value: cloneString(params.ServiceTier)}
+	}
+	if params.Personality != nil {
+		settingsUpdate.Personality = cloneString(params.Personality)
+		settingsUpdate.PersonalitySet = true
+	}
+	if params.ApprovalsReviewer != nil {
+		settingsUpdate.ApprovalsReviewer = cloneString(params.ApprovalsReviewer)
+	}
+	if resolvedReviewer != "" {
+		settingsUpdate.ApprovalsReviewer = &resolvedReviewer
+	}
+	if params.RequestCountry != nil {
+		settingsUpdate.RequestCountry = cloneString(params.RequestCountry)
+	}
 	if params.Permissions != nil {
 		// The selected profile is Rust's `ConfigOverrides::default_permissions`;
 		// `permissions` is the named-profile table and must not be clobbered by
@@ -7725,16 +8087,43 @@ func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResp
 		// Keep the admitted selection in live settings and checkpoints, too.
 		// Otherwise a later cwd-only update loses the profile label (#61195).
 		record.Metadata.ActivePermissionProfile = strings.TrimSpace(*params.Permissions)
-		_, _ = r.requireThreadExtras().UpdateSettings(&SettingsUpdateParams{
-			ThreadID:    response.Thread.ID,
-			Permissions: cloneString(params.Permissions),
-		})
+		settingsUpdate.Permissions = cloneString(params.Permissions)
+	} else if params.Sandbox != nil {
+		sessionDefaults["sandbox_policy"] = params.Sandbox
+		if _, profile, profileErr := turnSandboxPolicyPermissionProfile(params.Sandbox); profileErr == nil && profile != nil {
+			// A legacy sandbox selection is an unnamed permission profile: carry
+			// the normalized profile and the legacy sandbox mode, never a named
+			// Permissions identity (Rust build_thread_config_overrides sets
+			// sandbox_mode, not default_permissions).
+			if legacy := sandboxPolicyModeString(profile); legacy != "" {
+				settingsUpdate.SandboxPolicy = &legacy
+			}
+			if encoded, encErr := sandbox.RuntimePermissionProfileJSON(*profile); encErr == nil {
+				settingsUpdate.normalizedPermissionProfile = json.RawMessage(encoded)
+			}
+		}
 	}
-	if params.RequestCountry != nil {
-		_, _ = r.requireThreadExtras().UpdateSettings(&SettingsUpdateParams{
-			ThreadID:       response.Thread.ID,
-			RequestCountry: cloneString(params.RequestCountry),
-		})
+	if params.ApprovalPolicy != nil {
+		if policy, ok := parseTurnApprovalPolicy(params.ApprovalPolicy); ok {
+			value := string(policy)
+			settingsUpdate.ApprovalPolicy = &value
+		}
+	}
+	if settingsUpdate.Permissions == nil && params.Sandbox != nil {
+		if legacy, ok := params.Sandbox.(string); ok && strings.TrimSpace(legacy) != "" {
+			settingsUpdate.SandboxPolicy = cloneString(&legacy)
+		}
+	}
+	_, committedSettings, settingsErr := r.requireThreadExtras().UpdateSettingsWithCommit(settingsUpdate)
+	if settingsErr == nil && committedSettings != nil {
+		r.applyThreadStartCommittedSettings(record, committedSettings)
+	}
+	if params.Permissions == nil && params.Sandbox != nil && settingsErr == nil && len(settingsUpdate.normalizedPermissionProfile) > 0 {
+		record.Metadata.ActivePermissionProfile = ""
+		record.Metadata.Extra["permission_profile"] = json.RawMessage(append([]byte(nil), settingsUpdate.normalizedPermissionProfile...))
+	}
+	if params.Sandbox != nil {
+		sessionDefaults["sandbox_policy"] = params.Sandbox
 	}
 	if len(sessionDefaults) > 0 {
 		record.Metadata.Extra["config"] = sessionDefaults
@@ -7767,11 +8156,66 @@ func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResp
 	} else {
 		delete(record.Metadata.Extra, "runtime_workspace_roots")
 	}
+	if params.Environments == nil && len(runtimeWorkspaceRoots) > 0 && r.services.Environment != nil && len(r.services.Environment.DefaultEnvironmentIDs()) > 0 {
+		// Rust thread_start_task fills omitted environment requests with the
+		// manager's defaults before create_thread stores the initial selection.
+		defaults := r.defaultThreadSettingsEnvironments(response.Thread.ID, cwd, runtimeWorkspaceRoots)
+		if len(defaults) > 0 {
+			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = cloneMapSlice(defaults)
+			response.Thread.Environments = threadEnvironmentsFromSelections(defaults)
+		}
+	}
 	if cwd != "" {
 		record.Metadata.CWD = cwd
 	}
 	if err := r.runtimeSaveThreadRecord(record); err != nil {
 		return
+	}
+}
+
+func sandboxPolicyModeString(profile *sandbox.PermissionProfile) string {
+	if profile == nil {
+		return ""
+	}
+	policy := profile.LegacySandboxPolicy()
+	if policy == nil {
+		return ""
+	}
+	switch policy.Kind {
+	case sandbox.SandboxDangerFullAccess:
+		return string(sandbox.SandboxDangerFullAccess)
+	case sandbox.SandboxReadOnly:
+		return string(sandbox.SandboxReadOnly)
+	case sandbox.SandboxWorkspaceWrite:
+		return string(sandbox.SandboxWorkspaceWrite)
+	default:
+		return string(policy.Kind)
+	}
+}
+
+func (r *RuntimeRouter) applyThreadStartCommittedSettings(record *session.Record, committed *Settings) {
+	if record == nil || committed == nil {
+		return
+	}
+	if value := strings.TrimSpace(committed.ApprovalPolicy); value != "" {
+		record.Metadata.ApprovalPolicy = value
+		setThreadRecordConfigOverride(record, "approval_policy", value)
+	}
+	if value := strings.TrimSpace(committed.Model); value != "" {
+		record.Metadata.Model = value
+	}
+	if value := strings.TrimSpace(committed.ModelProvider); value != "" {
+		record.Metadata.ModelProvider = value
+	}
+	if value := strings.TrimSpace(committed.CWD); value != "" {
+		record.Metadata.CWD = value
+	}
+	if committed.ActivePermissionProfile != nil {
+		record.Metadata.ActivePermissionProfile = strings.TrimSpace(*committed.ActivePermissionProfile)
+	}
+	if len(committed.normalizedPermissionProfile) > 0 {
+		record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
+		record.Metadata.Extra["permission_profile"] = json.RawMessage(append([]byte(nil), committed.normalizedPermissionProfile...))
 	}
 }
 
@@ -8612,6 +9056,29 @@ func (r *RuntimeRouter) threadIsLoaded(threadID string) bool {
 	return r != nil && threadID != "" && r.requireThreadStatus().LoadedStatusForThread(threadID).Type != NotLoadedStatus().Type
 }
 
+// createDeferredThreadStartRollout materializes the initial rollout after the
+// thread/start config snapshot, instruction sources and originator have been
+// applied. The provisional Router.handleThreadStart may have skipped rollout
+// creation when deferThreadStartRollout is set.
+func (r *RuntimeRouter) createDeferredThreadStartRollout(threadID string) {
+	if r == nil || r.services.ThreadRouter == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	record, err := r.threadRecord(session.ThreadID(strings.TrimSpace(threadID)), true, true)
+	if err != nil || record == nil || record.Archived {
+		return
+	}
+	path := strings.TrimSpace(r.services.ThreadRouter.threadRolloutPath(record))
+	if path != "" {
+		if _, ok := rollout.ExistingRolloutPath(path); ok {
+			return
+		}
+	}
+	if err := r.services.ThreadRouter.createThreadRollout(record, record.CreatedAt); err != nil {
+		slog.Warn("failed to create deferred thread rollout", "thread_id", threadID, "error", err)
+	}
+}
+
 func (r *RuntimeRouter) rollbackThreadStartInitialization(threadID string) {
 	threadID = strings.TrimSpace(threadID)
 	if r == nil || threadID == "" {
@@ -8673,7 +9140,10 @@ func (r *RuntimeRouter) markThreadUnloaded(threadID string) {
 		r.services.ThreadRouter.forgetDaybreakProgramPropagationEnrollment(session.ThreadID(threadID))
 	}
 	r.setThreadUnloadDelayOverride(threadID, 0, false)
-	r.requireThreadStatus().RemoveThread(threadID)
+	if status := r.requireThreadStatus().RemoveThread(threadID); status != nil {
+		r.notifyThreadStatus(status)
+	}
+	r.forgetRuntimeRateLimits(threadID)
 	r.clearThreadSubscriptions(threadID)
 	r.skillWarningsMu.Lock()
 	delete(r.skillWarnings, threadID)
@@ -9401,6 +9871,8 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 	}
 	r.forkGuardianReviewHistory(sourceRecord, string(record.ID), params.BeforeTurnID, params.LastTurnID, params.LastN)
 	if !params.Ephemeral {
+		record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
+		record.Metadata.Extra["rollout_path"] = rollout.PathForThread(codexHomeFromSessionStore(r.services.ThreadRouter.store), string(record.ID), record.CreatedAt)
 		if err := r.services.ThreadRouter.retainLiveThread(record); err != nil {
 			_ = r.services.ThreadRouter.store.Delete(record.ID)
 			return nil, true, err
@@ -9422,6 +9894,10 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 		record.Metadata.ThreadSource = value
 	}
 	applyThreadForkOverrides(record, &params)
+	restoredForkSettings := restoredThreadSettings{}
+	if sourceRecord != nil {
+		restoredForkSettings = r.services.ThreadRouter.restorePersistedForkSettings(sourceRecord, record, &params)
+	}
 	// Rust #45579: fork attachments are copied before the fork is published, and
 	// an ephemeral fork inherits none.
 	applyThreadForkAttachments(sourceRecord, record, params.Ephemeral, now)
@@ -9473,9 +9949,14 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 	if thread != nil {
 		thread.Status = IdleStatus()
 	}
+	if thread != nil && !params.Ephemeral && !params.ExcludeTurns && thread.HistoryMode == ThreadHistoryPaginated && r.services.StateRuntime != nil {
+		if turns, turnsErr := r.services.ThreadRouter.loadPaginatedThreadFullTurns(string(record.ID)); turnsErr == nil {
+			thread.Turns = turns
+		}
+	}
 	return &ThreadForkResponse{
 		Thread:                  thread,
-		ApprovalPolicy:          params.ApprovalPolicy,
+		ApprovalPolicy:          restoredForkSettings.approvalPolicyResponse(params.ApprovalPolicy),
 		ApprovalsReviewer:       cloneString(params.ApprovalsReviewer),
 		CWD:                     record.Metadata.CWD,
 		Model:                   record.Metadata.Model,
@@ -10035,6 +10516,36 @@ func additionalContextNameError(values map[string]turn.AdditionalContextEntry) e
 	return err
 }
 
+// reserveExistingRuntimeTurnIDs keeps the turn ID generator monotonic across
+// process restarts by reserving IDs already recorded in the durable history.
+func (r *RuntimeRouter) reserveExistingRuntimeTurnIDs(threadID string) {
+	if r == nil || strings.TrimSpace(threadID) == "" || r.services.Turns == nil {
+		return
+	}
+	ids := []string{}
+	if record, err := r.threadRecord(session.ThreadID(threadID), true, true); err == nil && record != nil {
+		for _, snapshot := range record.Metadata.RolloutTurns {
+			ids = append(ids, snapshot.ID)
+		}
+		for i := range record.Items {
+			item := &record.Items[i]
+			if id := firstNonEmpty(stringFromMap(item.Metadata, "turnId"), stringFromMap(item.Metadata, "turn_id"), stringFromMap(item.Data, "turnId"), stringFromMap(item.Data, "turn_id")); id != "" {
+				ids = append(ids, id)
+			}
+		}
+	}
+	if r.services.StateRuntime != nil {
+		if page, err := r.services.StateRuntime.ListThreadHistoryTurns(context.Background(), state.ThreadHistoryListTurnsParams{
+			ThreadID: strings.TrimSpace(threadID), PageSize: 1000, SortDirection: state.ThreadHistorySortAsc,
+		}); err == nil && page != nil {
+			for _, historyTurn := range page.Turns {
+				ids = append(ids, historyTurn.TurnID)
+			}
+		}
+	}
+	r.services.Turns.ReserveExistingTurnIDs(ids)
+}
+
 func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartResponse, error) {
 	params, err := decodeTurnStartParams(request)
 	if err != nil {
@@ -10170,6 +10681,7 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 		}
 		reservedRuntime = true
 	}
+	r.reserveExistingRuntimeTurnIDs(params.ThreadID)
 	response, err := r.requireTurns().Start(params)
 	if err != nil {
 		if reservedRuntime {
@@ -10381,23 +10893,38 @@ func (r *RuntimeRouter) persistTurnStartRuntimeWorkspaceRoots(params *turn.TurnS
 	if params == nil {
 		return nil
 	}
+	var err error
 	if params.RuntimeWorkspaceRoots != nil {
-		if err := r.persistThreadRecordRuntimeWorkspaceRoots(params.ThreadID, threadRuntimeWorkspaceRoots(params.CWD, params.RuntimeWorkspaceRoots)); err != nil {
-			return err
+		roots := threadRuntimeWorkspaceRoots(params.CWD, params.RuntimeWorkspaceRoots)
+		err = r.persistThreadRecordRuntimeWorkspaceRoots(params.ThreadID, roots)
+		if err == nil && r.services.ThreadExtras != nil {
+			update := &SettingsUpdateParams{
+				ThreadID:              params.ThreadID,
+				RuntimeWorkspaceRoots: append([]string(nil), roots...),
+			}
+			if cwd := strings.TrimSpace(params.CWD); cwd != "" {
+				update.CWD = &cwd
+			}
+			// Rust commits the turn-start runtime roots into the live session
+			// settings before the checkpoint snapshot is produced, so later
+			// snapshots and resume see the same selection.
+			_, _, _ = r.services.ThreadExtras.UpdateSettingsWithCommit(update)
 		}
+	} else {
+		var record *session.Record
+		record, err = r.threadRecord(session.ThreadID(params.ThreadID), true, false)
+		if err == nil {
+			roots := threadRecordRuntimeWorkspaceRoots(record, firstNonEmpty(strings.TrimSpace(params.CWD), record.Metadata.CWD), nil)
+			err = r.persistThreadRecordRuntimeWorkspaceRoots(params.ThreadID, roots)
+		}
+	}
+	// Rust's turn/start runtime writes the initial settings snapshot here so
+	// an interrupted first turn still persists its selected model settings.
+	// runTurnRuntime skips the duplicate through checkpointThreadSettingsIfChanged.
+	if err == nil {
 		r.checkpointThreadSettings(params.ThreadID)
-		return nil
 	}
-	record, err := r.threadRecord(session.ThreadID(params.ThreadID), true, false)
-	if err != nil {
-		return err
-	}
-	roots := threadRecordRuntimeWorkspaceRoots(record, firstNonEmpty(strings.TrimSpace(params.CWD), record.Metadata.CWD), nil)
-	if err := r.persistThreadRecordRuntimeWorkspaceRoots(params.ThreadID, roots); err != nil {
-		return err
-	}
-	r.checkpointThreadSettings(params.ThreadID)
-	return nil
+	return err
 }
 
 func (r *RuntimeRouter) applyThreadResumeRuntimeWorkspaceRoots(result any, request *Request) {
@@ -10412,11 +10939,24 @@ func (r *RuntimeRouter) applyThreadResumeRuntimeWorkspaceRoots(result any, reque
 	if params.CWD == nil && params.RuntimeWorkspaceRoots == nil {
 		return
 	}
+	// A running thread keeps its active session configuration; resume overrides
+	// are ignored (Rust `collect_resume_override_mismatches`). Do not persist
+	// request-scoped overrides into the live settings of the running thread.
+	if threadID := strings.TrimSpace(params.ThreadID); threadID != "" && r.activeRuntimeTurnSnapshot(threadID) != nil {
+		return
+	}
 	roots := append([]string(nil), response.RuntimeWorkspaceRoots...)
 	if params.RuntimeWorkspaceRoots != nil && len(roots) == 0 {
 		roots = threadRuntimeWorkspaceRoots(response.CWD, params.RuntimeWorkspaceRoots)
 	}
 	_ = r.persistThreadRecordRuntimeWorkspaceRoots(response.Thread.ID, roots)
+	if len(roots) > 0 {
+		_, _, _ = r.requireThreadExtras().UpdateSettingsWithCommit(&SettingsUpdateParams{
+			ThreadID:              response.Thread.ID,
+			CWD:                   stringPtrIfNotEmpty(response.CWD),
+			RuntimeWorkspaceRoots: append([]string(nil), roots...),
+		})
+	}
 }
 
 // applyThreadResumePersistedModelSettings seeds the live thread settings with
@@ -10476,10 +11016,27 @@ func (r *RuntimeRouter) applyThreadResumeSettingsUpdate(result any, request *Req
 		return
 	}
 	settingsUpdate, hasSettingsUpdate := threadResumeSettingsUpdateParams(&params, response.Thread.ID)
+	explicitSettingsOverride := hasSettingsUpdate
+	// Resumed runtime roots are part of the authoritative response even when the
+	// client omitted overrides; carry them into live settings silently so a
+	// subsequent live read reflects the restored roots.
+	if len(response.RuntimeWorkspaceRoots) > 0 && (settingsUpdate == nil || settingsUpdate.RuntimeWorkspaceRoots == nil) {
+		if settingsUpdate == nil {
+			settingsUpdate = &SettingsUpdateParams{ThreadID: response.Thread.ID}
+		}
+		settingsUpdate.RuntimeWorkspaceRoots = append([]string(nil), response.RuntimeWorkspaceRoots...)
+		hasSettingsUpdate = true
+	}
 	if !hasSettingsUpdate {
 		return
 	}
-	r.applyTurnStartSettingsUpdate(settingsUpdate)
+	if explicitSettingsOverride {
+		r.applyTurnStartSettingsUpdate(settingsUpdate)
+		return
+	}
+	// Silent restore path: update live settings without publishing a
+	// thread/settings/updated notification on resume.
+	_, _, _ = r.services.ThreadExtras.UpdateSettingsWithCommit(settingsUpdate)
 }
 
 // applyThreadResumePersistedPermissions restores the thread-owned permission
@@ -12346,6 +12903,25 @@ func applyThreadViewSettings(thread *Thread, settings *Settings) {
 	applyThreadModelSettings(thread, settings)
 	if environments := cloneThreadEnvironments(settings.Environments); environments != nil {
 		thread.Environments = *environments
+		return
+	}
+	// Rust's loaded thread view always derives environments from the effective
+	// selection. When no persisted selection exists, the local default is the
+	// sole environment rooted at the thread's effective settings cwd and roots.
+	if len(thread.Environments) == 0 {
+		cwd := strings.TrimSpace(firstNonEmpty(settings.CWD, thread.CWD))
+		if cwd == "" {
+			return
+		}
+		roots := append([]string(nil), settings.RuntimeWorkspaceRoots...)
+		if len(roots) == 0 {
+			roots = threadRuntimeWorkspaceRoots(cwd, nil)
+		}
+		thread.Environments = []ThreadEnvironment{{
+			EnvironmentID:         execserverclient.LocalEnvironmentID,
+			CWD:                   cwd,
+			RuntimeWorkspaceRoots: roots,
+		}}
 	}
 }
 
@@ -12358,12 +12934,169 @@ func (r *RuntimeRouter) applyLiveThreadModelSettings(thread *Thread) {
 	applyThreadViewSettings(thread, r.threadSettingsForTurn(thread.ID))
 	// Rust #62879 apply_live_thread_settings: a loaded thread reports whether it
 	// joined the Daybreak propagation experiment at startup.
+	enrolled := false
 	if r.services.ThreadRouter != nil {
-		if enrolled, ok := r.services.ThreadRouter.daybreakProgramPropagationEnrollmentValue(session.ThreadID(strings.TrimSpace(thread.ID))); ok {
-			value := enrolled
-			thread.DaybreakProgramPropagationEnrolled = &value
+		if value, ok := r.services.ThreadRouter.daybreakProgramPropagationEnrollmentValue(session.ThreadID(strings.TrimSpace(thread.ID))); ok {
+			enrolled = value
 		}
 	}
+	thread.DaybreakProgramPropagationEnrolled = &enrolled
+}
+
+// threadSettingsAppliedSnapshot builds the full Rust ThreadSettingsSnapshot
+// persisted with thread_settings_applied and used by resume/fork.
+func (r *RuntimeRouter) threadSettingsAppliedSnapshot(record *session.Record, settings *Settings, cwd string, roots []string, approvalPolicy string) rollout.ThreadSettingsApplied {
+	modelID := ""
+	providerID := ""
+	if settings != nil {
+		modelID = strings.TrimSpace(settings.Model)
+		providerID = strings.TrimSpace(settings.ModelProvider)
+	}
+	if record != nil {
+		modelID = firstNonEmpty(modelID, strings.TrimSpace(record.Metadata.Model))
+		providerID = firstNonEmpty(providerID, strings.TrimSpace(record.Metadata.ModelProvider))
+	}
+	if r != nil {
+		var cfg *config.Config
+		if record != nil {
+			cfg, _ = r.configForThreadRecord(record, threadRecordConfigOverrides(record))
+		} else if r.services.Config != nil {
+			cfg, _ = r.effectiveConfigForTurn(&turn.TurnStartParams{})
+		}
+		if cfg != nil {
+			if modelID == "" {
+				modelID = strings.TrimSpace(stringConfigValue(cfg, "model"))
+			}
+			if providerID == "" {
+				providerID = firstNonEmpty(stringConfigValue(cfg, "model_provider"), stringConfigValue(cfg, "modelProvider"), model.OpenAIProviderID)
+			}
+		}
+	}
+	snapshotRoots := append([]string{}, roots...)
+	snapshotGuardianRetention := r.guardianRetentionForRecord(record)
+	if snapshotGuardianRetention != nil && !r.guardianRetentionExplicitlyConfigured(record) {
+		snapshotGuardianRetention = nil
+	}
+	snapshot := rollout.ThreadSettingsApplied{
+		Model:                      modelID,
+		ModelProviderID:            providerID,
+		GuardianRetention:          snapshotGuardianRetention,
+		ApprovalPolicy:             strings.TrimSpace(approvalPolicy),
+		ApprovalsReviewer:          strings.TrimSpace(settingsApprovalsReviewer(settings)),
+		RequestedApprovalsReviewer: requestedApprovalsReviewerSnapshot(settings, record),
+		CWD:                        strings.TrimSpace(cwd),
+		ServiceTier:                settingsSelectedServiceTier(settings, record),
+		ReasoningEffort:            settingsReasoningEffort(settings, record),
+		ReasoningSummary:           settingsReasoningSummary(settings, record),
+		Personality:                settingsPersonality(settings, record),
+		RuntimeWorkspaceRoots:      &snapshotRoots,
+	}
+	if snapshot.ApprovalsReviewer == "" {
+		snapshot.ApprovalsReviewer = "user"
+	}
+	if snapshot.RequestedApprovalsReviewer == nil {
+		if value := snapshot.ApprovalsReviewer; value != "" {
+			snapshot.RequestedApprovalsReviewer = &value
+		}
+	}
+	snapshot.CollaborationMode = collaborationModeSnapshotForTurn(settings, modelID, snapshot.ReasoningEffort)
+	snapshot.DisabledPluginIDs = r.threadDisabledPluginIDsSnapshot(record)
+	snapshot.ActivePermissionProfile = settingsActivePermissionProfileJSON(settings)
+	snapshot.PermissionProfile = permissionProfileSnapshotJSON(record, settings)
+	return snapshot
+}
+
+// permissionProfileSnapshotJSON resolves the materialized unnamed permission
+// profile carried by ThreadSettingsApplied. Rust always serializes
+// permission_profile; active_permission_profile is only present for a named
+// profile selection.
+func permissionProfileSnapshotJSON(record *session.Record, settings *Settings) json.RawMessage {
+	if settings != nil && len(settings.normalizedPermissionProfile) > 0 {
+		return append(json.RawMessage(nil), settings.normalizedPermissionProfile...)
+	}
+	if raw := recordPermissionProfileJSON(record); len(raw) > 0 {
+		return raw
+	}
+	profile := sandbox.ReadOnlyPermissionProfile()
+	encoded, err := sandbox.RuntimePermissionProfileJSON(profile)
+	if err != nil {
+		return nil
+	}
+	return json.RawMessage(encoded)
+}
+
+// guardianRetentionExplicitlyConfigured reports whether the thread's config
+// opted into Guardian elastic budgeting explicitly. Rust only persists a
+// Guardian retention snapshot when the sync elastic policy was configured, not
+// for the implicit built-in default.
+func (r *RuntimeRouter) guardianRetentionExplicitlyConfigured(record *session.Record) bool {
+	if r == nil || r.services.Config == nil {
+		return false
+	}
+	cfg, err := r.configForThreadRecord(record, threadRecordConfigOverrides(record))
+	if err != nil || cfg == nil {
+		return false
+	}
+	features, _ := cfg.Values["features"].(map[string]any)
+	guardian, _ := features["guardianv2"].(map[string]any)
+	return guardian["sync_elastic_budgeting"] != nil
+}
+
+func (r *RuntimeRouter) threadDisabledPluginIDsSnapshot(record *session.Record) *[]string {
+	ids := []string{}
+	if record != nil && record.Metadata.Extra != nil {
+		if raw, ok := record.Metadata.Extra["disabled_plugin_ids"]; ok {
+			ids = append(ids, stringSliceFromAny(raw)...)
+		}
+	}
+	return &ids
+}
+
+func settingsReasoningEffort(settings *Settings, record *session.Record) *string {
+	if settings != nil && settings.Effort != nil {
+		return cloneString(settings.Effort)
+	}
+	if record != nil {
+		if overrides := threadRecordConfigOverrides(record); overrides != nil {
+			if value, ok := threadConfigStringValue(overrides, "model_reasoning_effort"); ok && strings.TrimSpace(value) != "" {
+				return cloneString(&value)
+			}
+		}
+	}
+	return nil
+}
+
+// collaborationModeSnapshotForTurn returns the persisted Rust
+// CollaborationMode object. Unlike the telemetry mode (which defaults to
+// "default"), turn_context omits collaboration_mode unless the mode is active.
+func collaborationModeSnapshotForTurn(settings *Settings, modelID string, effort *string) json.RawMessage {
+	mode := string(ModeKindDefault)
+	var devInstructions any
+	if settings != nil && settings.CollaborationMode != nil {
+		if value := strings.TrimSpace(stringFromAny(settings.CollaborationMode["mode"])); value != "" {
+			mode = value
+		}
+		if s := collaborationModeSettings(settings.CollaborationMode); s != nil {
+			if m := strings.TrimSpace(stringFromAny(s["model"])); m != "" {
+				modelID = m
+			}
+			if e := strings.TrimSpace(stringFromAny(s["reasoning_effort"])); e != "" {
+				v := e
+				effort = &v
+			}
+			devInstructions = s["developer_instructions"]
+		}
+	}
+	settingsMap := map[string]any{
+		"model":                  modelID,
+		"reasoning_effort":       effort,
+		"developer_instructions": devInstructions,
+	}
+	data, err := json.Marshal(map[string]any{"mode": mode, "settings": settingsMap})
+	if err != nil {
+		return nil
+	}
+	return data
 }
 
 func (r *RuntimeRouter) persistThreadSettingsUpdate(params *SettingsUpdateParams, committed *Settings) error {
@@ -12497,22 +13230,7 @@ func (r *RuntimeRouter) persistThreadSettingsUpdate(params *SettingsUpdateParams
 		appliedPolicy = strings.TrimSpace(committed.ApprovalPolicy)
 	}
 	snapshotRoots := threadRecordRuntimeWorkspaceRoots(record, settingsCWD, nil)
-	snapshot := rollout.ThreadSettingsApplied{
-		GuardianRetention:          r.guardianRetentionForRecord(record),
-		ApprovalPolicy:             appliedPolicy,
-		ApprovalsReviewer:          strings.TrimSpace(settingsApprovalsReviewer(committed)),
-		RequestedApprovalsReviewer: requestedApprovalsReviewerSnapshot(committed, record),
-		CWD:                        settingsCWD,
-		ServiceTier:                settingsSelectedServiceTier(committed, record),
-		ReasoningSummary:           settingsReasoningSummary(committed, record),
-		Personality:                settingsPersonality(committed, record),
-		CollaborationMode:          collaborationModeSnapshotFromSettings(committed),
-		RuntimeWorkspaceRoots:      &snapshotRoots,
-	}
-	snapshot.ActivePermissionProfile = settingsActivePermissionProfileJSON(committed)
-	if len(snapshot.ActivePermissionProfile) == 0 {
-		snapshot.PermissionProfile = recordPermissionProfileJSON(record)
-	}
+	snapshot := r.threadSettingsAppliedSnapshot(record, committed, settingsCWD, snapshotRoots, appliedPolicy)
 	return r.services.ThreadRouter.appendThreadSettingsAppliedSnapshot(threadID, snapshot, runtimeRouterNow(r).UTC())
 }
 
@@ -12533,6 +13251,21 @@ func (r *RuntimeRouter) checkpointThreadSettings(threadID string) {
 		return
 	}
 	settings := r.threadSettingsForTurn(threadID)
+	if settings != nil && (strings.TrimSpace(settings.Model) == "" || strings.TrimSpace(settings.ModelProvider) == "") {
+		// A settings mutation created the entry from a partial update (resume
+		// workspace roots or model switch): fill only the missing identity from
+		// the persisted record and configured provider so the checkpoint never
+		// serializes an empty model/provider pair.
+		filled := cloneSettings(*settings)
+		cfg, _ := r.configForThreadRecord(record, threadRecordConfigOverrides(record))
+		if strings.TrimSpace(filled.Model) == "" {
+			filled.Model = firstNonEmpty(strings.TrimSpace(record.Metadata.Model), stringConfigValue(cfg, "model"))
+		}
+		if strings.TrimSpace(filled.ModelProvider) == "" {
+			filled.ModelProvider = firstNonEmpty(strings.TrimSpace(record.Metadata.ModelProvider), stringConfigValue(cfg, "model_provider"), stringConfigValue(cfg, "modelProvider"), model.OpenAIProviderID)
+		}
+		settings = &filled
+	}
 	cwd := record.Metadata.CWD
 	roots := threadRecordRuntimeWorkspaceRoots(record, cwd, nil)
 	policy := strings.TrimSpace(record.Metadata.ApprovalPolicy)
@@ -12548,21 +13281,63 @@ func (r *RuntimeRouter) checkpointThreadSettings(threadID string) {
 		}
 	}
 	snapshotRoots := append([]string{}, roots...)
-	snapshot := rollout.ThreadSettingsApplied{
-		GuardianRetention:          r.guardianRetentionForRecord(record),
-		ApprovalPolicy:             policy,
-		ApprovalsReviewer:          strings.TrimSpace(settingsApprovalsReviewer(settings)),
-		RequestedApprovalsReviewer: requestedApprovalsReviewerSnapshot(settings, record),
-		CWD:                        cwd,
-		ServiceTier:                settingsSelectedServiceTier(settings, record),
-		ReasoningSummary:           settingsReasoningSummary(settings, record),
-		Personality:                settingsPersonality(settings, record),
-		CollaborationMode:          collaborationModeSnapshotFromSettings(settings),
-		RuntimeWorkspaceRoots:      &snapshotRoots,
+	snapshot := r.threadSettingsAppliedSnapshot(record, settings, cwd, snapshotRoots, policy)
+	// Rust Session::checkpoint_thread_settings appends the current settings
+	// snapshot unconditionally; callers that need deduplication use
+	// checkpointThreadSettingsIfChanged.
+	_ = r.services.ThreadRouter.appendThreadSettingsAppliedSnapshot(session.ThreadID(threadID), snapshot, runtimeRouterNow(r).UTC())
+}
+
+// checkpointThreadSettingsIfChanged writes the live effective thread settings
+// only when the thread's latest persisted snapshot differs, avoiding duplicate
+// thread_settings_applied events after an earlier synchronous turn/start
+// checkpoint.
+func (r *RuntimeRouter) checkpointThreadSettingsIfChanged(threadID string) {
+	if r == nil || r.services.ThreadRouter == nil {
+		return
 	}
-	snapshot.ActivePermissionProfile = settingsActivePermissionProfileJSON(settings)
-	if len(snapshot.ActivePermissionProfile) == 0 {
-		snapshot.PermissionProfile = recordPermissionProfileJSON(record)
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
+	if err != nil || record == nil {
+		return
+	}
+	settings := r.threadSettingsForTurn(threadID)
+	if settings != nil && (strings.TrimSpace(settings.Model) == "" || strings.TrimSpace(settings.ModelProvider) == "") {
+		// A settings mutation created the entry from a partial update (resume
+		// workspace roots or model switch): fill only the missing identity from
+		// the persisted record and configured provider so the checkpoint never
+		// serializes an empty model/provider pair.
+		filled := cloneSettings(*settings)
+		cfg, _ := r.configForThreadRecord(record, threadRecordConfigOverrides(record))
+		if strings.TrimSpace(filled.Model) == "" {
+			filled.Model = firstNonEmpty(strings.TrimSpace(record.Metadata.Model), stringConfigValue(cfg, "model"))
+		}
+		if strings.TrimSpace(filled.ModelProvider) == "" {
+			filled.ModelProvider = firstNonEmpty(strings.TrimSpace(record.Metadata.ModelProvider), stringConfigValue(cfg, "model_provider"), stringConfigValue(cfg, "modelProvider"), model.OpenAIProviderID)
+		}
+		settings = &filled
+	}
+	cwd := record.Metadata.CWD
+	roots := threadRecordRuntimeWorkspaceRoots(record, cwd, nil)
+	policy := strings.TrimSpace(record.Metadata.ApprovalPolicy)
+	if settings != nil {
+		if value := strings.TrimSpace(settings.CWD); value != "" {
+			cwd = value
+		}
+		if settings.RuntimeWorkspaceRoots != nil {
+			roots = threadRuntimeWorkspaceRoots(cwd, settings.RuntimeWorkspaceRoots)
+		}
+		if value := strings.TrimSpace(settings.ApprovalPolicy); value != "" {
+			policy = value
+		}
+	}
+	snapshotRoots := append([]string{}, roots...)
+	snapshot := r.threadSettingsAppliedSnapshot(record, settings, cwd, snapshotRoots, policy)
+	if r.services.ThreadRouter.threadSettingsCheckpointMatches(session.ThreadID(threadID), record, snapshot) {
+		return
 	}
 	_ = r.services.ThreadRouter.appendThreadSettingsAppliedSnapshot(session.ThreadID(threadID), snapshot, runtimeRouterNow(r).UTC())
 }
@@ -18007,7 +18782,12 @@ func accountSpendLimitFromBackend(limit *chatgptapi.SpendControlLimitSnapshot) *
 	if limit == nil {
 		return nil
 	}
+	unit := auth.SpendControlUnitCredit
+	if strings.TrimSpace(limit.Unit) == "usd" {
+		unit = auth.SpendControlUnitUSD
+	}
 	return &auth.SpendControlLimitSnapshot{
+		Unit:             unit,
 		Limit:            limit.Limit,
 		Used:             limit.Used,
 		RemainingPercent: limit.RemainingPercent,

@@ -551,6 +551,57 @@ func TestRuntimeRouterThreadListAndSearchOverlayRuntimeStatus(t *testing.T) {
 	}
 }
 
+func TestRuntimeRouterLoadedThreadViewsReportDirectInputCapability(t *testing.T) {
+	store := session.NewStore(t.TempDir())
+	now := fixedTime()
+	threadID := session.ThreadID("loaded-capability-thread")
+	if err := store.Create(&session.Record{
+		ID: threadID, SessionID: string(threadID), Preview: "capability", CreatedAt: now, UpdatedAt: now, RecencyAt: now,
+		Metadata: session.Metadata{Source: string(SessionSourceCli), ModelProvider: "openai", HistoryMode: string(ThreadHistoryLegacy)},
+	}); err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	router := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store)})
+	router.requireThreadStatus().UpsertThread(string(threadID), false)
+
+	read := router.Handle(requestWithParams(t, IntID(1), MethodThreadRead, ThreadReadParams{ThreadID: string(threadID)}))
+	if read.Error != nil {
+		t.Fatalf("thread/read error = %+v", read.Error)
+	}
+	readThread := read.Result.(*ThreadReadResponse).Thread
+	if readThread.CanAcceptDirectInput == nil || !*readThread.CanAcceptDirectInput {
+		t.Fatalf("loaded thread/read canAcceptDirectInput = %v, want true", readThread.CanAcceptDirectInput)
+	}
+
+	fork := router.Handle(requestWithParams(t, IntID(2), MethodThreadFork, ThreadForkParams{ThreadID: string(threadID)}))
+	if fork.Error != nil {
+		t.Fatalf("thread/fork error = %+v", fork.Error)
+	}
+	forkThread := fork.Result.(*ThreadForkResponse).Thread
+	if forkThread == nil {
+		t.Fatalf("thread/fork returned nil thread")
+	}
+	if forkThread.CanAcceptDirectInput == nil || !*forkThread.CanAcceptDirectInput {
+		t.Fatalf("thread/fork canAcceptDirectInput = %v, want true", forkThread.CanAcceptDirectInput)
+	}
+
+	loaded := router.Handle(requestWithParams(t, IntID(3), MethodThreadList, ThreadListParams{ModelProviders: []string{"openai"}}))
+	if loaded.Error != nil {
+		t.Fatalf("thread/list error = %+v", loaded.Error)
+	}
+	listedByID := map[string]bool{}
+	for _, item := range loaded.Result.(*ThreadListResponse).Data {
+		if item.CanAcceptDirectInput != nil && *item.CanAcceptDirectInput {
+			listedByID[item.ID] = true
+		}
+	}
+	for _, item := range loaded.Result.(*ThreadListResponse).Data {
+		if item.ID == string(threadID) && item.CanAcceptDirectInput != nil {
+			t.Fatalf("ordinary loaded thread/list capability = %v, want null", *item.CanAcceptDirectInput)
+		}
+	}
+}
+
 func TestRuntimeRouterThreadListAndSearchReportSubagentDirectInputCapability(t *testing.T) {
 	store := session.NewStore(t.TempDir())
 	now := fixedTime()
@@ -18047,11 +18098,20 @@ func TestRuntimeRouterTurnStartRepairsRolloutOnlyThread(t *testing.T) {
 		Model:         "gpt-rollout",
 		ModelProvider: "openai",
 		HistoryMode:   "paginated",
-		Extra:         map[string]any{"last_response_id": "resp-rollout-prev"},
 		Now:           fixedTime(),
 	})
 	if err != nil {
 		t.Fatalf("NewRecorder() error = %v", err)
+	}
+	// Rust's SessionMeta no longer persists `model` or `last_response_id`; cold
+	// recovery restores the model from the surviving turn_context and never
+	// resumes an old Responses API response id from the rollout header.
+	if err := recorder.AppendTurnContext(rollout.TurnContextRecord{
+		TurnID: "turn-old",
+		Model:  "gpt-rollout",
+		CWD:    "D:/rollout-runtime",
+	}, fixedTime()); err != nil {
+		t.Fatalf("AppendTurnContext() error = %v", err)
 	}
 	for _, item := range []rollout.Item{
 		{ID: "u1", Type: "message", Role: "user", Text: "rollout older user", Metadata: map[string]any{"turnId": "turn-old"}},
@@ -18084,18 +18144,30 @@ func TestRuntimeRouterTurnStartRepairsRolloutOnlyThread(t *testing.T) {
 	if request.Model != "gpt-rollout" || request.ProviderID != "openai" {
 		t.Fatalf("agent request model/provider = %q/%q", request.Model, request.ProviderID)
 	}
-	if request.PreviousResponseID != "resp-rollout-prev" || request.Store {
+	// A cold-resumed thread replays its full history instead of reusing a
+	// response id persisted before the restart (Rust with_restored_history).
+	if request.PreviousResponseID != "" || request.Store {
 		t.Fatalf("agent request previous/store = %q/%v", request.PreviousResponseID, request.Store)
 	}
 	data, _ := json.Marshal(request.InputItems)
 	if !strings.Contains(string(data), "rollout older user") || !strings.Contains(string(data), "rollout older assistant") {
 		t.Fatalf("input items json = %s", data)
 	}
-	record := waitForSessionItem(t, store, "thread-rollout-runtime", "agent_message")
+	waitForTurnCompletedStatus(t, sink, turnStart.Result.(*turn.TurnStartResponse).Turn.ID, TurnStatusCompleted)
+	// Rust repairs a rollout-only thread with a SessionMeta header and the
+	// surviving history items, not a synthetic record that keeps only the new
+	// prompt and agent answer.
+	record, err := store.Read(session.ThreadID("thread-rollout-runtime"), true, true)
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	data, _ = json.Marshal(record.Items)
+	if !strings.Contains(string(data), "rollout older user") || !strings.Contains(string(data), "rollout older assistant") {
+		t.Fatalf("repaired record lost rollout history: %s", data)
+	}
 	if len(record.Items) < 3 {
 		t.Fatalf("record items = %#v", record.Items)
 	}
-	waitForTurnCompletedStatus(t, sink, turnStart.Result.(*turn.TurnStartResponse).Turn.ID, TurnStatusCompleted)
 }
 
 func TestRuntimeRouterAppTurnDisablesStorageForAllResponsesProviders(t *testing.T) {

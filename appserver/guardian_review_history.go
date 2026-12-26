@@ -479,6 +479,16 @@ func (r *RuntimeRouter) guardianHistoryCheckpointForThread(threadID string, now 
 	if record, err := r.threadRecord(session.ThreadID(strings.TrimSpace(threadID)), true, false); err == nil && guardianReviewerRecord(record) {
 		return nil
 	}
+	// Rust's guardian_history_checkpoint returns None when the session reuses
+	// the parent compaction (guardian_model_provider is absent and the
+	// guardian_reuse_parent_compaction feature is enabled). Keep the in-memory
+	// capture available for transcript selection/revert, but omit it from the
+	// durable checkpoint in that mode.
+	if r.services.Config != nil {
+		if cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{ThreadID: strings.TrimSpace(threadID)}); err == nil && cfg != nil && r.guardianReusesParentCompaction(cfg) {
+			return nil
+		}
+	}
 	return r.guardianReviewHistoryCheckpointWire(threadID, now)
 }
 

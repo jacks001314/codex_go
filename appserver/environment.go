@@ -199,6 +199,7 @@ func (m *EnvironmentManager) ApplyProviderSnapshot(snapshot execserverclient.Env
 	defer m.mu.Unlock()
 	m.providerDefault = snapshot.Default
 	m.hasProvider = true
+	m.includeLocal = snapshot.IncludeLocal
 	for _, environment := range snapshot.Environments {
 		id := strings.TrimSpace(environment.ID)
 		if id == "" || id == execserverclient.LocalEnvironmentID {
@@ -629,6 +630,12 @@ type EnvironmentManager struct {
 	// environment (Rust EnvironmentManager::default_environment).
 	providerDefault execserverclient.EnvironmentDefault
 	hasProvider     bool
+	// includeLocal mirrors EnvironmentProviderSnapshot::include_local. Rust's
+	// EnvironmentManager registers local in its environment map when the
+	// provider includes it and exposes it through default_environment_ids().
+	// Go keeps local implicit for executor records; this flag supplies the
+	// public thread selection semantics without changing tool execution.
+	includeLocal bool
 	// connectionObservers holds the one-shot initial connection observers,
 	// registered through ObserveConnectionAttempts (Rust #52724).
 	connectionObservers map[string]*connectionAttemptObserver
@@ -1450,17 +1457,34 @@ func (m *EnvironmentManager) DefaultEnvironmentID() (string, bool) {
 // DefaultEnvironmentIDs returns the ordered environment selection used for
 // new thread startup (Rust #60655 EnvironmentManager::default_environment_ids):
 // the provider default first, followed by every other registered environment.
+// LocalSelectable reports whether the provider snapshot registered the local
+// environment and it may be selected explicitly in a thread environment list.
+func (m *EnvironmentManager) LocalSelectable() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.hasProvider && m.includeLocal
+}
+
 func (m *EnvironmentManager) DefaultEnvironmentIDs() []string {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.hasProvider || m.providerDefault.Kind != execserverclient.EnvironmentDefaultID {
+	if !m.hasProvider {
+		return nil
+	}
+	if m.providerDefault.Kind != execserverclient.EnvironmentDefaultID {
 		return nil
 	}
 	defaultID := strings.TrimSpace(m.providerDefault.ID)
-	if defaultID == "" || defaultID == execserverclient.LocalEnvironmentID {
+	if defaultID == "" {
+		return nil
+	}
+	if defaultID == execserverclient.LocalEnvironmentID && !m.includeLocal {
 		return nil
 	}
 	ids := make([]string, 0, len(m.records)+1)
@@ -1568,6 +1592,15 @@ func (m *EnvironmentManager) Record(environmentID string) (*EnvironmentRecord, b
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if environmentID == execserverclient.LocalEnvironmentID && m.hasProvider && m.includeLocal {
+		local := EnvironmentRecord{
+			EnvironmentID: execserverclient.LocalEnvironmentID,
+			Shell:         m.defaultShell,
+			CWD:           cloneString(m.defaultCWD),
+			HTTPClient:    m.httpClient,
+		}
+		return &local, true
+	}
 	record, ok := m.records[environmentID]
 	if !ok {
 		return nil, false

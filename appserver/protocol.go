@@ -636,14 +636,26 @@ func jsonRPCErrorData(err error) map[string]any {
 	return nil
 }
 
+// recordAccountScoped reports whether this rollout was created under the
+// active account identity. Rust marks local store-created rollouts true and
+// omits the field for older unscoped histories.
+func (r *Router) recordAccountScoped() bool {
+	if r == nil {
+		return false
+	}
+	userID, accountID := r.creatorIdentityForThread()
+	return strings.TrimSpace(userID) != "" || strings.TrimSpace(accountID) != ""
+}
+
 type Notification struct {
-	JSONRPC string             `json:"jsonrpc,omitempty"`
-	Method  NotificationMethod `json:"method"`
-	Params  any                `json:"params,omitempty"`
+	JSONRPC     string             `json:"jsonrpc,omitempty"`
+	Method      NotificationMethod `json:"method"`
+	Params      any                `json:"params,omitempty"`
+	EmittedAtMs int64              `json:"emittedAtMs,omitempty"`
 }
 
 func NewNotification(method NotificationMethod, params any) *Notification {
-	return &Notification{Method: method, Params: params}
+	return &Notification{Method: method, Params: params, EmittedAtMs: time.Now().UnixMilli()}
 }
 
 type SessionSource string
@@ -865,6 +877,7 @@ func (t *Thread) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		ID                                 string              `json:"id"`
 		Environments                       []ThreadEnvironment `json:"environments"`
+		Extra                              map[string]any      `json:"extra"`
 		SessionID                          string              `json:"sessionId"`
 		ForkedFromID                       *string             `json:"forkedFromId"`
 		AttachedToThreadID                 *string             `json:"attachedToThreadId"`
@@ -877,7 +890,6 @@ func (t *Thread) MarshalJSON() ([]byte, error) {
 		HistoryMode                        ThreadHistoryMode   `json:"historyMode"`
 		ModelProvider                      string              `json:"modelProvider"`
 		Model                              *string             `json:"model"`
-		SelectedModelInfo                  *SelectedModelInfo  `json:"selectedModelInfo"`
 		ReasoningEffort                    *ReasoningEffort    `json:"reasoningEffort"`
 		CreatedAt                          int64               `json:"createdAt"`
 		UpdatedAt                          int64               `json:"updatedAt"`
@@ -900,6 +912,7 @@ func (t *Thread) MarshalJSON() ([]byte, error) {
 	}{
 		ID:                                 t.ID,
 		Environments:                       t.Environments,
+		Extra:                              cloneAnyMapForRouter(t.Extra),
 		SessionID:                          t.SessionID,
 		ForkedFromID:                       t.ForkedFromID,
 		AttachedToThreadID:                 t.AttachedToThreadID,
@@ -912,7 +925,6 @@ func (t *Thread) MarshalJSON() ([]byte, error) {
 		HistoryMode:                        historyMode,
 		ModelProvider:                      t.ModelProvider,
 		Model:                              t.Model,
-		SelectedModelInfo:                  t.SelectedModelInfo,
 		ReasoningEffort:                    t.ReasoningEffort,
 		CreatedAt:                          t.CreatedAt,
 		UpdatedAt:                          t.UpdatedAt,
@@ -990,6 +1002,9 @@ func SystemErrorStatus() ThreadStatus {
 
 type Turn struct {
 	ID string `json:"id"`
+	// ClientTurnID is the caller-supplied opaque turn id recorded on the turn
+	// (Rust #65369). It is always present on the wire, null when absent.
+	ClientTurnID *string `json:"clientTurnId"`
 	// RootTurnID is the first turn in the chain of work that led to this turn
 	// (Rust #51415). Pass it as `rootTurnId` when starting work on behalf of
 	// this turn. It is null in older history or a review/start response.
@@ -1013,25 +1028,27 @@ func (t *Turn) MarshalJSON() ([]byte, error) {
 		itemsView = TurnItemsFull
 	}
 	return json.Marshal(struct {
-		ID          string        `json:"id"`
-		RootTurnID  *string       `json:"rootTurnId"`
-		Items       []ThreadItem  `json:"items"`
-		ItemsView   TurnItemsView `json:"itemsView"`
-		Status      TurnStatus    `json:"status"`
-		Error       *TurnError    `json:"error"`
-		StartedAt   *int64        `json:"startedAt"`
-		CompletedAt *int64        `json:"completedAt"`
-		DurationMS  *int64        `json:"durationMs"`
+		ID           string        `json:"id"`
+		ClientTurnID *string       `json:"clientTurnId"`
+		RootTurnID   *string       `json:"rootTurnId"`
+		Items        []ThreadItem  `json:"items"`
+		ItemsView    TurnItemsView `json:"itemsView"`
+		Status       TurnStatus    `json:"status"`
+		Error        *TurnError    `json:"error"`
+		StartedAt    *int64        `json:"startedAt"`
+		CompletedAt  *int64        `json:"completedAt"`
+		DurationMS   *int64        `json:"durationMs"`
 	}{
-		ID:          t.ID,
-		RootTurnID:  t.RootTurnID,
-		Items:       items,
-		ItemsView:   itemsView,
-		Status:      t.Status,
-		Error:       t.Error,
-		StartedAt:   t.StartedAt,
-		CompletedAt: t.CompletedAt,
-		DurationMS:  t.DurationMS,
+		ID:           t.ID,
+		ClientTurnID: cloneString(t.ClientTurnID),
+		RootTurnID:   t.RootTurnID,
+		Items:        items,
+		ItemsView:    itemsView,
+		Status:       t.Status,
+		Error:        t.Error,
+		StartedAt:    t.StartedAt,
+		CompletedAt:  t.CompletedAt,
+		DurationMS:   t.DurationMS,
 	})
 }
 
@@ -1366,26 +1383,26 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 	case "agentMessage":
 		return json.Marshal(struct {
 			Type            string                           `json:"type"`
+			Moderation      any                              `json:"moderation"`
 			ID              string                           `json:"id"`
 			Text            string                           `json:"text"`
 			Phase           any                              `json:"phase"`
 			MemoryCitation  any                              `json:"memoryCitation"`
 			Delivery        any                              `json:"delivery"`
-			FileEnvironment *protocol.MessageFileEnvironment `json:"fileEnvironment"`
 			Questions       any                              `json:"questions"`
+			FileEnvironment *protocol.MessageFileEnvironment `json:"fileEnvironment"`
 			ResponseID      string                           `json:"responseId,omitempty"`
-			Moderation      any                              `json:"moderation,omitempty"`
 		}{
 			Type:            "agentMessage",
+			Moderation:      i.moderation(),
 			ID:              i.ID,
 			Text:            i.Text,
 			Phase:           threadItemAnyFromData(i.Data, "phase", "messagePhase"),
 			MemoryCitation:  threadItemAnyFromData(i.Data, "memoryCitation", "memory_citation"),
 			Delivery:        agentMessageDelivery(i),
-			FileEnvironment: threadItemFileEnvironment(i),
 			Questions:       threadItemAnyFromData(i.Data, "questions"),
+			FileEnvironment: threadItemFileEnvironment(i),
 			ResponseID:      i.ResponseID,
-			Moderation:      i.moderation(),
 		})
 	case "plan":
 		return json.Marshal(struct {
@@ -5666,7 +5683,7 @@ func threadItemUserInputContentInline(item *ThreadItem) []map[string]any {
 		return []map[string]any{}
 	}
 	if content := threadItemUserInputContentFromData(item.Data); content != nil {
-		return content
+		return normalizeThreadItemUserInputContent(content)
 	}
 	if len(item.Content) == 0 {
 		return []map[string]any{{"type": "text", "text": item.Text, "text_elements": []any{}}}
@@ -5706,6 +5723,44 @@ func threadItemUserInputContentInline(item *ThreadItem) []map[string]any {
 	return content
 }
 
+func normalizeThreadItemUserInputContent(out []map[string]any) []map[string]any {
+	for _, entry := range out {
+		if entry == nil {
+			continue
+		}
+		kind, _ := entry["type"].(string)
+		if kind != "text" {
+			continue
+		}
+		elements := entry["text_elements"]
+		if elements == nil {
+			elements = entry["textElements"]
+		}
+		if camel, ok := elements.([]any); ok {
+			normalized := make([]any, 0, len(camel))
+			for _, raw := range camel {
+				if element, ok := raw.(map[string]any); ok {
+					copy := cloneAnyMap(element)
+					if byteRange, ok := copy["byte_range"]; ok {
+						copy["byteRange"] = byteRange
+						delete(copy, "byte_range")
+					}
+					normalized = append(normalized, copy)
+				} else {
+					normalized = append(normalized, raw)
+				}
+			}
+			elements = normalized
+		}
+		if elements == nil {
+			elements = []any{}
+		}
+		entry["text_elements"] = elements
+		delete(entry, "textElements")
+	}
+	return out
+}
+
 func threadItemUserInputContentFromData(data map[string]any) []map[string]any {
 	raw := threadItemAnyFromData(data, "content")
 	switch content := raw.(type) {
@@ -5714,7 +5769,7 @@ func threadItemUserInputContentFromData(data map[string]any) []map[string]any {
 		for _, entry := range content {
 			out = append(out, cloneAnyMap(entry))
 		}
-		return out
+		return normalizeThreadItemUserInputContent(out)
 	case []any:
 		out := make([]map[string]any, 0, len(content))
 		for _, rawEntry := range content {
@@ -5723,7 +5778,7 @@ func threadItemUserInputContentFromData(data map[string]any) []map[string]any {
 			}
 		}
 		if len(out) > 0 {
-			return out
+			return normalizeThreadItemUserInputContent(out)
 		}
 	}
 	return nil
@@ -7611,6 +7666,7 @@ func applyTurnSnapshot(turn *Turn, snapshot session.TurnSnapshot) {
 	if turnID := strings.TrimSpace(snapshot.ID); turnID != "" {
 		turn.ID = turnID
 	}
+	turn.ClientTurnID = stringPtrIfNotEmpty(strings.TrimSpace(snapshot.ClientTurnID))
 	turn.RootTurnID = stringPtrIfNotEmpty(strings.TrimSpace(snapshot.RootTurnID))
 	turn.Status = turnStatusFromSnapshot(snapshot.Status)
 	turn.StartedAt = cloneInt64PtrAppserver(snapshot.StartedAt)

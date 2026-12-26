@@ -58,7 +58,7 @@ func TestThreadHistoryPageSkipsAncestorCutoffValidationLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("history page lineage error = %v", err)
 	}
-	if len(lineage) != 2 || lineage[0].ThreadID != "lineage-parent" || lineage[1].ThreadID != "lineage-child" {
+	if len(lineage) != 2 || lineage[0].RolloutID != "lineage-parent" || lineage[1].RolloutID != "lineage-child" {
 		t.Fatalf("history page lineage = %#v", lineage)
 	}
 	if _, err := runtime.resolveThreadHistoryLineage(ctx, "lineage-child", false); err == nil ||

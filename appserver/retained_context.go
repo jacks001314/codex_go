@@ -513,6 +513,20 @@ func sessionItemIsCompactionOutput(item *session.Item) bool {
 	if flag, ok := item.Metadata["compaction_output"].(bool); ok && flag {
 		return true
 	}
+	if flag, ok := item.Data["compaction_output"].(bool); ok && flag {
+		return true
+	}
+	if metadata := harnessMetadataFromSessionItem(item); metadata != nil && metadata.CompactionOutput {
+		return true
+	}
+	if raw := harnessMetadataRawFromItem(item); len(raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(raw, &object) == nil {
+			if flag, ok := object["compaction_output"].(bool); ok && flag {
+				return true
+			}
+		}
+	}
 	return false
 }
 

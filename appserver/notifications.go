@@ -3,6 +3,7 @@ package appserver
 import (
 	"encoding/json"
 
+	"codex_go/auth"
 	"codex_go/model"
 	"codex_go/protocol"
 	"codex_go/realtime"
@@ -97,6 +98,10 @@ type TurnStartedNotification struct {
 type TurnCompletedNotification struct {
 	ThreadID string `json:"threadId"`
 	Turn     Turn   `json:"turn"`
+}
+
+type AccountRateLimitsUpdatedNotification struct {
+	RateLimits auth.RateLimitSnapshot `json:"rateLimits"`
 }
 
 type ThreadTokenUsageUpdatedNotification struct {

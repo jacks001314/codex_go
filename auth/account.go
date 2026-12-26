@@ -746,11 +746,19 @@ type CreditsSnapshot struct {
 	Balance    *string `json:"balance"`
 }
 
+type SpendControlUnit string
+
+const (
+	SpendControlUnitCredit SpendControlUnit = "credit"
+	SpendControlUnitUSD    SpendControlUnit = "usd"
+)
+
 type SpendControlLimitSnapshot struct {
-	Limit            string `json:"limit"`
-	Used             string `json:"used"`
-	RemainingPercent int32  `json:"remainingPercent"`
-	ResetsAt         int64  `json:"resetsAt"`
+	Unit             SpendControlUnit `json:"unit"`
+	Limit            string           `json:"limit"`
+	Used             string           `json:"used"`
+	RemainingPercent int32            `json:"remainingPercent"`
+	ResetsAt         int64            `json:"resetsAt"`
 }
 
 type RateLimitResetCreditsSummary struct {

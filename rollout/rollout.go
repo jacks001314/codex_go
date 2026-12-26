@@ -161,8 +161,11 @@ type SessionMeta struct {
 	Git                         map[string]string                   `json:"git,omitempty"`
 	// RuntimeWorkspaceRoots mirrors Rust's SessionMeta field (#43848). A nil
 	// value means unknown; an empty list is an explicit empty selection.
-	RuntimeWorkspaceRoots *[]string      `json:"runtime_workspace_roots,omitempty"`
-	Extra                 map[string]any `json:"extra,omitempty"`
+	RuntimeWorkspaceRoots *[]string `json:"runtime_workspace_roots,omitempty"`
+	// ShortEnvironmentIDs mirrors Rust SessionMeta.short_environment_ids. It is
+	// preserved when a revert replaces an existing paginated rollout.
+	ShortEnvironmentIDs bool           `json:"short_environment_ids,omitempty"`
+	Extra               map[string]any `json:"extra,omitempty"`
 }
 
 // UnmarshalJSON accepts both the legacy Go string representation and the
@@ -216,27 +219,89 @@ func (m *SessionMeta) UnmarshalJSON(data []byte) error {
 // MarshalJSON emits the Rust-compatible object representation while retaining
 // the Go string field internally for callers and legacy metadata.
 func (m SessionMeta) MarshalJSON() ([]byte, error) {
-	type sessionMetaAlias SessionMeta
-	var wire struct {
-		*sessionMetaAlias
-		BaseInstructions any `json:"base_instructions,omitempty"`
-		Source           any `json:"source,omitempty"`
-	}
-	wire.sessionMetaAlias = (*sessionMetaAlias)(&m)
-	// Keep the Rust externally tagged representation for sources whose enum
-	// payload is reconstructible from the canonical display string.
-	if subAgent, ok := session.SubAgentSourceWire(m.Source); ok {
-		wire.Source = map[string]any{"subagent": subAgent}
-	} else if m.Source != "" {
-		wire.Source = m.Source
-	}
+	// Emit the Rust SessionMeta field set explicitly. Legacy Go-only fields
+	// (session_prefix, model) stay readable on input but are not serialized,
+	// and an outer shadowing struct must not erase their real values.
+	var baseInstructions any
 	if m.BaseInstructions != "" {
-		wire.BaseInstructions = struct {
+		baseInstructions = struct {
 			Text       string                              `json:"text"`
 			Provenance *session.BaseInstructionsProvenance `json:"provenance,omitempty"`
 		}{Text: m.BaseInstructions, Provenance: cloneBaseInstructionsProvenance(m.BaseInstructionsProvenance)}
 	}
-	return json.Marshal(&wire)
+	var source any
+	if subAgent, ok := session.SubAgentSourceWire(m.Source); ok {
+		source = map[string]any{"subagent": subAgent}
+	} else if m.Source != "" {
+		source = m.Source
+	}
+	return json.Marshal(struct {
+		AccountScoped               bool              `json:"account_scoped,omitempty"`
+		CreatorUserID               string            `json:"creator_user_id,omitempty"`
+		CreatorAccountID            string            `json:"creator_account_id,omitempty"`
+		SessionID                   string            `json:"session_id"`
+		ID                          string            `json:"id"`
+		ForkedFromID                string            `json:"forked_from_id,omitempty"`
+		AttachedThread              bool              `json:"attached_thread,omitempty"`
+		ForkedFromOrdinalExclusive  *uint64           `json:"forked_from_ordinal_exclusive,omitempty"`
+		ParentThreadID              string            `json:"parent_thread_id,omitempty"`
+		Timestamp                   string            `json:"timestamp"`
+		CWD                         string            `json:"cwd"`
+		RuntimeWorkspaceRoots       *[]string         `json:"runtime_workspace_roots,omitempty"`
+		Originator                  string            `json:"originator"`
+		CLIVersion                  string            `json:"cli_version"`
+		Source                      any               `json:"source,omitempty"`
+		ThreadSource                string            `json:"thread_source,omitempty"`
+		AgentNickname               string            `json:"agent_nickname,omitempty"`
+		AgentRole                   string            `json:"agent_role,omitempty"`
+		AgentPath                   string            `json:"agent_path,omitempty"`
+		ModelProvider               string            `json:"model_provider,omitempty"`
+		BaseInstructions            any               `json:"base_instructions,omitempty"`
+		DynamicTools                []json.RawMessage `json:"dynamic_tools,omitempty"`
+		SelectedCapabilityRoots     []json.RawMessage `json:"selected_capability_roots,omitempty"`
+		MemoryMode                  string            `json:"memory_mode,omitempty"`
+		HistoryMode                 string            `json:"history_mode,omitempty"`
+		HistoryBase                 *HistoryPosition  `json:"history_base,omitempty"`
+		SubagentHistoryStartOrdinal *uint64           `json:"subagent_history_start_ordinal,omitempty"`
+		MultiAgentVersion           string            `json:"multi_agent_version,omitempty"`
+		ShortEnvironmentIDs         bool              `json:"short_environment_ids,omitempty"`
+		ContextWindow               json.RawMessage   `json:"context_window,omitempty"`
+		Git                         map[string]string `json:"git,omitempty"`
+		Extra                       map[string]any    `json:"extra,omitempty"`
+	}{
+		AccountScoped:               m.AccountScoped,
+		CreatorUserID:               m.CreatorUserID,
+		CreatorAccountID:            m.CreatorAccountID,
+		SessionID:                   m.SessionID,
+		ID:                          m.ID,
+		ForkedFromID:                m.ForkedFromID,
+		AttachedThread:              m.AttachedThread,
+		ForkedFromOrdinalExclusive:  m.ForkedFromOrdinalExclusive,
+		ParentThreadID:              m.ParentThreadID,
+		Timestamp:                   m.Timestamp,
+		CWD:                         m.CWD,
+		RuntimeWorkspaceRoots:       m.RuntimeWorkspaceRoots,
+		Originator:                  m.Originator,
+		CLIVersion:                  m.CLIVersion,
+		Source:                      source,
+		ThreadSource:                m.ThreadSource,
+		AgentNickname:               m.AgentNickname,
+		AgentRole:                   m.AgentRole,
+		AgentPath:                   m.AgentPath,
+		ModelProvider:               m.ModelProvider,
+		BaseInstructions:            baseInstructions,
+		DynamicTools:                m.DynamicTools,
+		SelectedCapabilityRoots:     m.SelectedCapabilityRoots,
+		MemoryMode:                  m.MemoryMode,
+		HistoryMode:                 m.HistoryMode,
+		HistoryBase:                 m.HistoryBase,
+		SubagentHistoryStartOrdinal: m.SubagentHistoryStartOrdinal,
+		MultiAgentVersion:           m.MultiAgentVersion,
+		ShortEnvironmentIDs:         m.ShortEnvironmentIDs,
+		ContextWindow:               m.ContextWindow,
+		Git:                         m.Git,
+		Extra:                       m.Extra,
+	})
 }
 
 func cloneBaseInstructionsProvenance(value *session.BaseInstructionsProvenance) *session.BaseInstructionsProvenance {
@@ -251,6 +316,21 @@ type HistoryPosition struct {
 	ThreadID            string `json:"thread_id"`
 	EndOrdinalExclusive uint64 `json:"end_ordinal_exclusive"`
 	EndByteOffset       uint64 `json:"end_byte_offset"`
+}
+
+// MarshalJSON emits the canonical Rust HistoryPosition field set. The Go
+// struct historically also had item/turn indexes for legacy materialized
+// references; those indexes are omitted on the physical rollout wire.
+func (p HistoryPosition) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ThreadID            string `json:"thread_id"`
+		EndOrdinalExclusive uint64 `json:"end_ordinal_exclusive"`
+		EndByteOffset       uint64 `json:"end_byte_offset"`
+	}{
+		ThreadID:            p.ThreadID,
+		EndOrdinalExclusive: p.EndOrdinalExclusive,
+		EndByteOffset:       p.EndByteOffset,
+	})
 }
 
 type Line struct {
@@ -381,11 +461,20 @@ type Recorder struct {
 }
 
 type CreateParams struct {
-	CodexHome                   string
-	SessionID                   string
-	SessionPrefix               string
-	ThreadID                    string
+	CodexHome        string
+	CreatorUserID    string
+	CreatorAccountID string
+	AccountScoped    *bool
+	SessionID        string
+	SessionPrefix    string
+	ThreadID         string
+	// RolloutID is the immutable physical rollout identifier encoded after
+	// `_` in the canonical filename. Empty keeps the legacy ordinary filename
+	// where the rollout id equals the thread id. thread/revert sets a fresh ID
+	// while keeping ThreadID stable.
+	RolloutID                   string
 	ForkedFromID                string
+	ForkedFromOrdinalExclusive  *uint64
 	AttachedThread              bool
 	Source                      string
 	ThreadSource                string
@@ -409,6 +498,8 @@ type CreateParams struct {
 	ContextWindow               json.RawMessage
 	CLIVersion                  string
 	Git                         map[string]string
+	RuntimeWorkspaceRoots       *[]string
+	ShortEnvironmentIDs         bool
 	Extra                       map[string]any
 	Now                         time.Time
 	// Path pins the created rollout file. The app server records a thread's
@@ -419,6 +510,39 @@ type CreateParams struct {
 	// PersistFullMCPArguments keeps oversized MCP tool arguments in paginated
 	// history instead of replacing them with JSON null (Rust #70158).
 	PersistFullMCPArguments bool
+}
+
+func cloneStringSlicePtr(value *[]string) *[]string {
+	if value == nil {
+		return nil
+	}
+	cloned := append([]string{}, (*value)...)
+	return &cloned
+}
+
+// normalizedSessionMetaGit keeps only Rust SessionMetaGitInfo fields.
+func normalizedSessionMetaGit(git map[string]string) map[string]string {
+	if len(git) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	if v := strings.TrimSpace(git["commit_hash"]); v != "" {
+		out["commit_hash"] = v
+	} else if v := strings.TrimSpace(git["sha"]); v != "" {
+		out["commit_hash"] = v
+	}
+	if v := strings.TrimSpace(git["branch"]); v != "" {
+		out["branch"] = v
+	}
+	if v := strings.TrimSpace(git["repository_url"]); v != "" {
+		out["repository_url"] = v
+	} else if v := strings.TrimSpace(git["origin_url"]); v != "" {
+		out["repository_url"] = v
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func NewRecorder(params *CreateParams) (*Recorder, error) {
@@ -438,7 +562,7 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 	}
 	path := strings.TrimSpace(params.Path)
 	if path == "" {
-		path = PathForThread(params.CodexHome, params.ThreadID, now)
+		path = PathForRollout(params.CodexHome, params.ThreadID, params.RolloutID, now)
 	}
 	directoriesToSync, err := rolloutDirectoriesToSync(path)
 	if err != nil {
@@ -466,11 +590,19 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 	if recorder.paginated && params.HistoryBase != nil {
 		recorder.nextOrdinal = params.HistoryBase.EndOrdinalExclusive
 	}
+	accountScoped := true
+	if params.AccountScoped != nil {
+		accountScoped = *params.AccountScoped
+	}
 	meta := &SessionMeta{
+		AccountScoped:               accountScoped,
+		CreatorUserID:               params.CreatorUserID,
+		CreatorAccountID:            params.CreatorAccountID,
 		ID:                          params.ThreadID,
 		SessionID:                   sessionID,
 		SessionPrefix:               params.SessionPrefix,
 		ForkedFromID:                params.ForkedFromID,
+		ForkedFromOrdinalExclusive:  cloneUint64Ptr(params.ForkedFromOrdinalExclusive),
 		AttachedThread:              params.AttachedThread,
 		Timestamp:                   now.UTC().Format(time.RFC3339),
 		CWD:                         params.CWD,
@@ -494,15 +626,19 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 		MultiAgentVersion:           params.MultiAgentVersion,
 		ContextWindow:               append(json.RawMessage(nil), params.ContextWindow...),
 		CLIVersion:                  params.CLIVersion,
-		Git:                         cloneStringMap(params.Git),
-		Extra:                       cloneAnyMap(params.Extra),
+		Git:                         normalizedSessionMetaGit(params.Git),
+		RuntimeWorkspaceRoots:       cloneStringSlicePtr(params.RuntimeWorkspaceRoots),
+		ShortEnvironmentIDs:         params.ShortEnvironmentIDs,
+		Extra:                       nil,
 	}
 	// Go historically kept this selection inside the nested extra object. Write
 	// the Rust-compatible top-level field while still accepting the legacy
-	// spelling when reading.
-	if roots := runtimeWorkspaceRootsFromAny(meta.Extra["runtime_workspace_roots"]); roots != nil {
-		meta.RuntimeWorkspaceRoots = roots
-		delete(meta.Extra, "runtime_workspace_roots")
+	// spelling when reading. An explicit RuntimeWorkspaceRoots parameter (used
+	// by thread/revert) takes precedence over the legacy map.
+	if meta.RuntimeWorkspaceRoots == nil {
+		if roots := runtimeWorkspaceRootsFromAny(params.Extra["runtime_workspace_roots"]); roots != nil {
+			meta.RuntimeWorkspaceRoots = roots
+		}
 	}
 	if err := recorder.AppendLine(Line{Type: "session_meta", Timestamp: now.UTC().Format(time.RFC3339Nano), Meta: meta}); err != nil {
 		file.Close()
@@ -512,8 +648,19 @@ func NewRecorder(params *CreateParams) (*Recorder, error) {
 }
 
 func PathForThread(codexHome string, threadID string, now time.Time) string {
+	return PathForRollout(codexHome, threadID, "", now)
+}
+
+// PathForRollout builds a canonical rollout path. A non-empty rolloutID that
+// differs from threadID appends `_<rolloutID>` to the stable thread id in the
+// filename, matching Rust's reverted-rollout naming.
+func PathForRollout(codexHome string, threadID string, rolloutID string, now time.Time) string {
 	if now.IsZero() {
 		now = time.Now()
+	}
+	suffix := strings.TrimSpace(threadID)
+	if id := strings.TrimSpace(rolloutID); id != "" && id != suffix {
+		suffix += "_" + id
 	}
 	return filepath.Join(
 		codexHome,
@@ -521,7 +668,7 @@ func PathForThread(codexHome string, threadID string, now time.Time) string {
 		now.Format("2006"),
 		now.Format("01"),
 		now.Format("02"),
-		fmt.Sprintf("rollout-%s-%s.jsonl", now.Format("2006-01-02T15-04-05"), threadID),
+		fmt.Sprintf("rollout-%s-%s.jsonl", now.Format("2006-01-02T15-04-05"), suffix),
 	)
 }
 
@@ -1230,7 +1377,20 @@ func (r *Recorder) AppendTurnStartedWithAttribution(attribution *TurnAttribution
 	return r.appendTurnStarted(attribution, clientTurnID, rootTurnID, turnID, startedAt)
 }
 
-func (r *Recorder) appendTurnStarted(attribution *TurnAttribution, clientTurnID string, rootTurnID string, turnID string, startedAt time.Time) error {
+// TurnStartedDetails carries optional fields emitted by Rust's
+// TurnStartedEvent (model context window and collaboration mode kind).
+type TurnStartedDetails struct {
+	ModelContextWindow    *int64
+	CollaborationModeKind string
+}
+
+// AppendTurnStartedWithDetails persists a task_started event with the optional
+// context-window and collaboration-mode fields Rust always serializes.
+func (r *Recorder) AppendTurnStartedWithDetails(attribution *TurnAttribution, rootTurnID string, turnID string, startedAt time.Time, details TurnStartedDetails) error {
+	return r.appendTurnStarted(attribution, "", rootTurnID, turnID, startedAt, &details)
+}
+
+func (r *Recorder) appendTurnStarted(attribution *TurnAttribution, clientTurnID string, rootTurnID string, turnID string, startedAt time.Time, details ...*TurnStartedDetails) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1238,21 +1398,36 @@ func (r *Recorder) appendTurnStarted(attribution *TurnAttribution, clientTurnID 
 	if startedAt.IsZero() {
 		startedAt = time.Now().UTC()
 	}
-	payload, err := json.Marshal(struct {
-		Type            string           `json:"type"`
-		TurnID          string           `json:"turn_id"`
-		ClientTurnID    *string          `json:"client_turn_id,omitempty"`
-		RootTurnID      string           `json:"root_turn_id,omitempty"`
-		StartedAt       int64            `json:"started_at"`
-		TurnAttribution *TurnAttribution `json:"turn_attribution,omitempty"`
-	}{
-		Type:            "task_started",
-		TurnID:          turnID,
-		ClientTurnID:    cloneTrimmedStringPtr(&clientTurnID),
-		RootTurnID:      strings.TrimSpace(rootTurnID),
-		StartedAt:       startedAt.UTC().Unix(),
-		TurnAttribution: attribution,
-	})
+	var extra *TurnStartedDetails
+	if len(details) > 0 {
+		extra = details[0]
+	}
+	type startedPayload struct {
+		Type                  string           `json:"type"`
+		TurnID                string           `json:"turn_id"`
+		ClientTurnID          *string          `json:"client_turn_id,omitempty"`
+		RootTurnID            string           `json:"root_turn_id,omitempty"`
+		StartedAt             int64            `json:"started_at"`
+		TurnAttribution       *TurnAttribution `json:"turn_attribution,omitempty"`
+		ModelContextWindow    *int64           `json:"model_context_window"`
+		CollaborationModeKind string           `json:"collaboration_mode_kind"`
+	}
+	payloadValue := startedPayload{
+		Type:                  "task_started",
+		TurnID:                turnID,
+		ClientTurnID:          cloneTrimmedStringPtr(&clientTurnID),
+		RootTurnID:            strings.TrimSpace(rootTurnID),
+		StartedAt:             startedAt.UTC().Unix(),
+		TurnAttribution:       attribution,
+		CollaborationModeKind: "default",
+	}
+	if extra != nil {
+		payloadValue.ModelContextWindow = extra.ModelContextWindow
+		if strings.TrimSpace(extra.CollaborationModeKind) != "" {
+			payloadValue.CollaborationModeKind = strings.TrimSpace(extra.CollaborationModeKind)
+		}
+	}
+	payload, err := json.Marshal(payloadValue)
 	if err != nil {
 		return err
 	}
@@ -1633,7 +1808,20 @@ func (r *Recorder) AppendTurnCompleteWithRootAndLastMessage(rootTurnID string, t
 	return r.appendTurnComplete(rootTurnID, turnID, "", &lastMessage, nil, completedAt, durationMS)
 }
 
-func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, clientTurnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64) error {
+// TurnCompleteDetails carries optional timing fields emitted by Rust's
+// TurnCompleteEvent.
+type TurnCompleteDetails struct {
+	StartedAt          *int64
+	TimeToFirstTokenMS *int64
+}
+
+// AppendTurnCompleteWithDetails persists completion with Rust's started_at and
+// time_to_first_token_ms fields.
+func (r *Recorder) AppendTurnCompleteWithDetails(rootTurnID string, turnID string, clientTurnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64, details TurnCompleteDetails) error {
+	return r.appendTurnComplete(rootTurnID, turnID, clientTurnID, lastMessage, turnError, completedAt, durationMS, &details)
+}
+
+func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, clientTurnID string, lastMessage *string, turnError *TurnCompleteError, completedAt time.Time, durationMS int64, details ...*TurnCompleteDetails) error {
 	turnID = strings.TrimSpace(turnID)
 	if turnID == "" {
 		return nil
@@ -1641,25 +1829,44 @@ func (r *Recorder) appendTurnComplete(rootTurnID string, turnID string, clientTu
 	if completedAt.IsZero() {
 		completedAt = time.Now().UTC()
 	}
-	payload, err := json.Marshal(struct {
-		Type         string             `json:"type"`
-		RootTurnID   string             `json:"root_turn_id,omitempty"`
-		TurnID       string             `json:"turn_id"`
-		ClientTurnID *string            `json:"client_turn_id,omitempty"`
-		LastMessage  *string            `json:"last_agent_message"`
-		Error        *TurnCompleteError `json:"error,omitempty"`
-		CompletedAt  int64              `json:"completed_at"`
-		DurationMS   int64              `json:"duration_ms"`
-	}{
+	var extra *TurnCompleteDetails
+	if len(details) > 0 {
+		extra = details[0]
+	}
+	completedAtUnix := completedAt.UTC().Unix()
+	type completePayload struct {
+		Type               string             `json:"type"`
+		RootTurnID         string             `json:"root_turn_id,omitempty"`
+		TurnID             string             `json:"turn_id"`
+		ClientTurnID       *string            `json:"client_turn_id,omitempty"`
+		LastMessage        *string            `json:"last_agent_message"`
+		Error              *TurnCompleteError `json:"error,omitempty"`
+		StartedAt          *int64             `json:"started_at,omitempty"`
+		CompletedAt        int64              `json:"completed_at"`
+		DurationMS         int64              `json:"duration_ms"`
+		TimeToFirstTokenMS *int64             `json:"time_to_first_token_ms,omitempty"`
+	}
+	payloadValue := completePayload{
 		Type:         "task_complete",
 		RootTurnID:   strings.TrimSpace(rootTurnID),
 		TurnID:       turnID,
 		ClientTurnID: cloneTrimmedStringPtr(&clientTurnID),
 		LastMessage:  lastMessage,
 		Error:        turnError,
-		CompletedAt:  completedAt.UTC().Unix(),
+		CompletedAt:  completedAtUnix,
 		DurationMS:   durationMS,
-	})
+	}
+	if extra != nil {
+		if extra.StartedAt != nil {
+			started := *extra.StartedAt
+			payloadValue.StartedAt = &started
+		}
+		if extra.TimeToFirstTokenMS != nil {
+			ttft := *extra.TimeToFirstTokenMS
+			payloadValue.TimeToFirstTokenMS = &ttft
+		}
+	}
+	payload, err := json.Marshal(payloadValue)
 	if err != nil {
 		return err
 	}
@@ -1927,7 +2134,7 @@ func (r *Recorder) AppendCompactedWithResumeMetadata(message string, replacement
 
 // AppendCompactedWithCheckpoint also persists the compaction response identity
 // and latest response usage record (Rust #41912).
-func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []Item, retained *retainedctx.RetainedContext, resume *CompactionResumeMetadata, windowNumber *uint64, compactionResponseID string, latestTokenUsage *TokenUsageRecord, guardianHistory json.RawMessage, now time.Time) error {
+func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []Item, retained *retainedctx.RetainedContext, resume *CompactionResumeMetadata, windowNumber *uint64, compactionResponseID string, latestTokenUsage *TokenUsageRecord, guardianHistory json.RawMessage, now time.Time, windowIDs ...string) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -1962,6 +2169,16 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 	if value := strings.TrimSpace(compactionResponseID); value != "" {
 		compactionID = &value
 	}
+	firstWindowID, previousWindowID, currentWindowID := "", "", ""
+	if len(windowIDs) > 0 {
+		firstWindowID = strings.TrimSpace(windowIDs[0])
+	}
+	if len(windowIDs) > 1 {
+		previousWindowID = strings.TrimSpace(windowIDs[1])
+	}
+	if len(windowIDs) > 2 {
+		currentWindowID = strings.TrimSpace(windowIDs[2])
+	}
 	payloadValues := struct {
 		Message                    string                       `json:"message"`
 		ReplacementHistory         []json.RawMessage            `json:"replacement_history,omitempty"`
@@ -1969,6 +2186,9 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 		ReplacementHistoryMetadata []json.RawMessage            `json:"replacement_history_metadata,omitempty"`
 		RetainedContext            *retainedctx.RetainedContext `json:"retained_context,omitempty"`
 		WindowNumber               *uint64                      `json:"window_number,omitempty"`
+		FirstWindowID              string                       `json:"first_window_id,omitempty"`
+		PreviousWindowID           string                       `json:"previous_window_id,omitempty"`
+		WindowID                   string                       `json:"window_id,omitempty"`
 		ResumeMetadata             *CompactionResumeMetadata    `json:"resume_metadata,omitempty"`
 		CompactionResponseID       *string                      `json:"compaction_response_id"`
 		LatestTokenUsageRecord     *TokenUsageRecord            `json:"latest_token_usage_record"`
@@ -1979,6 +2199,9 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 		ReplacementHistoryMetadata: historyMetadata,
 		RetainedContext:            retained,
 		WindowNumber:               windowNumber,
+		FirstWindowID:              firstWindowID,
+		PreviousWindowID:           previousWindowID,
+		WindowID:                   currentWindowID,
 		ResumeMetadata:             resume,
 		CompactionResponseID:       compactionID,
 		LatestTokenUsageRecord:     latestTokenUsage,

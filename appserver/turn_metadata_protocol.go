@@ -245,11 +245,13 @@ func (r ThreadTurnMetadataRecord) MarshalJSON() ([]byte, error) {
 			Failure:               r.GeneratedImage.Failure,
 			TransparentBackground: r.GeneratedImage.TransparentBackground,
 		})
-	default:
+	case ThreadTurnMetadataWebSearchRecordType:
 		return json.Marshal(threadTurnMetadataRecordWire{
 			Type:                              r.Type,
 			threadTurnMetadataWebSearchFields: r.ThreadTurnMetadataWebSearch.wireFields(),
 		})
+	default:
+		return json.Marshal(threadTurnMetadataTypeOnly{Type: r.Type})
 	}
 }
 
@@ -305,7 +307,7 @@ func (r *ThreadTurnMetadataRecord) UnmarshalJSON(data []byte) error {
 			Failure:               fields.Failure,
 			TransparentBackground: fields.TransparentBackground,
 		}
-	default:
+	case ThreadTurnMetadataWebSearchRecordType:
 		var fields threadTurnMetadataWebSearchFields
 		if err := json.Unmarshal(data, &fields); err != nil {
 			return err
@@ -316,6 +318,9 @@ func (r *ThreadTurnMetadataRecord) UnmarshalJSON(data []byte) error {
 			ViewedURL: fields.ViewedURL,
 			Links:     fields.Links,
 		}
+	default:
+		// Type-only records such as command, reasoning, and commentary retain
+		// just their tag; unrecognized tags follow the same serde behavior.
 	}
 	return nil
 }

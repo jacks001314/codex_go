@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"codex_go/rollout"
@@ -72,7 +73,8 @@ type ThreadHistoryItem struct {
 }
 
 type ThreadHistoryTurn struct {
-	TurnID string
+	TurnID       string
+	ClientTurnID *string
 	// RootTurnID is the causal root recorded by Rust #51415; nil when the
 	// writer predates lineage persistence.
 	RootTurnID   *string
@@ -213,11 +215,13 @@ const (
 )
 
 type threadHistoryLineageSegment struct {
-	ThreadID string
-	Path     string
-	Start    uint64
-	End      *rollout.HistoryPosition
-	Meta     *rollout.SessionMeta
+	// RolloutID is the immutable physical rollout identifier encoded in the
+	// canonical rollout filename. SQLite projection rows are keyed by it.
+	RolloutID string
+	Path      string
+	Start     uint64
+	End       *rollout.HistoryPosition
+	Meta      *rollout.SessionMeta
 	// MetadataEligible reports whether this segment's turns may key saved
 	// metadata: it is a readable segment of the requested thread's own rollout
 	// chain (Rust #69503 RolloutLineageSegment::metadata_eligible).
@@ -309,7 +313,7 @@ func (r *StateRuntime) ListThreadHistoryItems(ctx context.Context, params Thread
 		}
 		segment := selected.segment
 		query := threadHistoryItemsPageQuery(params.TurnID != nil, len(params.ItemIDs) > 0)
-		args := []any{segment.ThreadID, sqliteInt(segment.Start)}
+		args := []any{segment.RolloutID, sqliteInt(segment.Start)}
 		if segment.End != nil {
 			query += ` AND rollout_ordinal < ?`
 			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
@@ -356,7 +360,7 @@ func (r *StateRuntime) ListThreadHistoryItems(ctx context.Context, params Thread
 			item.StartedAtMS = historyNullInt64Ptr(startedAtMS)
 			item.CompletedAtMS = historyNullInt64Ptr(completedAtMS)
 			item.ItemJSON = json.RawMessage(itemJSON)
-			item.physicalThreadID = segment.ThreadID
+			item.physicalThreadID = segment.RolloutID
 			item.physicalRolloutPos = rolloutOrdinal
 			rows = append(rows, item)
 		}
@@ -405,15 +409,15 @@ SELECT
   (SELECT MAX(rollout_ordinal) FROM thread_items WHERE thread_id = ? AND rollout_ordinal >= ?` + threadHistorySegmentEndClause(segment) + `),
   (SELECT items_revision FROM thread_history_projection_state
      WHERE thread_id = ? AND items_revision_byte_offset = next_rollout_byte_offset)`
-		args := []any{segment.ThreadID, sqliteInt(segment.Start)}
+		args := []any{segment.RolloutID, sqliteInt(segment.Start)}
 		if segment.End != nil {
 			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
 		}
-		args = append(args, segment.ThreadID, sqliteInt(segment.Start))
+		args = append(args, segment.RolloutID, sqliteInt(segment.Start))
 		if segment.End != nil {
 			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
 		}
-		args = append(args, segment.ThreadID)
+		args = append(args, segment.RolloutID)
 		var turnOrdinal, itemOrdinal sql.NullInt64
 		var revision sql.NullString
 		if scanErr := db.QueryRowContext(ctx, query, args...).Scan(&turnOrdinal, &itemOrdinal, &revision); scanErr != nil {
@@ -513,12 +517,12 @@ func (r *StateRuntime) ListThreadHistoryTurns(ctx context.Context, params Thread
 		}
 		metadataColumn, metadataArgs := threadHistoryMetadataPositionColumn(includeSources, segment)
 		query := `
-SELECT turn_id, root_turn_id, rollout_ordinal, status, error_json, started_at, completed_at,
+SELECT turn_id, client_turn_id, root_turn_id, rollout_ordinal, status, error_json, started_at, completed_at,
        duration_ms, first_user_item_id, final_agent_item_id,` + metadataColumn + `,
        ` + revisionColumn + ` AS items_revision
 FROM thread_turns
 WHERE thread_id = ? AND rollout_ordinal >= ?`
-		args := append(metadataArgs, segment.ThreadID, sqliteInt(segment.Start))
+		args := append(metadataArgs, segment.RolloutID, sqliteInt(segment.Start))
 		if segment.End != nil {
 			query += ` AND rollout_ordinal < ?`
 			args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
@@ -529,7 +533,7 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 		}
 		for _, newer := range selected.newer {
 			query += ` AND NOT EXISTS (SELECT 1 FROM thread_turns AS newer_turn WHERE newer_turn.thread_id = ? AND newer_turn.turn_id = thread_turns.turn_id AND newer_turn.rollout_ordinal >= ?`
-			args = append(args, newer.ThreadID, sqliteInt(newer.Start))
+			args = append(args, newer.RolloutID, sqliteInt(newer.Start))
 			if newer.End != nil {
 				query += ` AND newer_turn.rollout_ordinal < ?`
 				args = append(args, sqliteInt(newer.End.EndOrdinalExclusive))
@@ -546,12 +550,12 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 		for result.Next() {
 			var turn ThreadHistoryTurn
 			var ordinal int64
-			var rootTurnID, errorJSON sql.NullString
+			var clientTurnID, rootTurnID, errorJSON sql.NullString
 			var startedAt, completedAt, durationMS sql.NullInt64
 			var firstUserID, finalAgentID sql.NullString
 			var metadataPosition sql.NullInt64
 			var revisionValue sql.NullString
-			if scanErr := result.Scan(&turn.TurnID, &rootTurnID, &ordinal, &turn.Status, &errorJSON, &startedAt, &completedAt, &durationMS, &firstUserID, &finalAgentID, &metadataPosition, &revisionValue); scanErr != nil {
+			if scanErr := result.Scan(&turn.TurnID, &clientTurnID, &rootTurnID, &ordinal, &turn.Status, &errorJSON, &startedAt, &completedAt, &durationMS, &firstUserID, &finalAgentID, &metadataPosition, &revisionValue); scanErr != nil {
 				_ = result.Close()
 				return nil, fmt.Errorf("scan thread history turn: %w", scanErr)
 			}
@@ -566,6 +570,7 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 				return nil, fmt.Errorf("unknown stored turn status: %s", turn.Status)
 			}
 			turn.ErrorJSON = nullStringJSON(errorJSON)
+			turn.ClientTurnID = nullStringPtr(clientTurnID)
 			turn.RootTurnID = nullStringPtr(rootTurnID)
 			turn.StartedAt = nullInt64Ptr(startedAt)
 			turn.CompletedAt = nullInt64Ptr(completedAt)
@@ -574,11 +579,11 @@ WHERE thread_id = ? AND rollout_ordinal >= ?`
 			turn.finalAgentID = nullStringPtr(finalAgentID)
 			if metadataPosition.Valid {
 				turn.metadataSource = &ThreadHistoryMetadataSource{
-					RolloutID: segment.ThreadID,
+					RolloutID: segment.RolloutID,
 					Position:  metadataPosition.Int64,
 				}
 			}
-			turn.physicalID = segment.ThreadID
+			turn.physicalID = segment.RolloutID
 			turn.rolloutPos = ordinal
 			turn.ItemsView = params.ItemsView
 			if includeSources && params.TurnID == nil && params.ItemsView == ThreadHistoryItemsNotLoaded {
@@ -687,7 +692,7 @@ func (r *StateRuntime) prepareThreadHistoryReadForMode(ctx context.Context, thre
 		if segment.Meta.HistoryBase != nil {
 			initialOrdinal = segment.Meta.HistoryBase.EndOrdinalExclusive
 		}
-		if err := r.MaterializeThreadHistory(ctx, db, segment.ThreadID, segment.Path, initialOrdinal, segment.Meta.SubagentHistoryStartOrdinal); err != nil {
+		if err := r.MaterializeThreadHistory(ctx, db, segment.RolloutID, segment.Path, initialOrdinal, segment.Meta.SubagentHistoryStartOrdinal); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -706,62 +711,144 @@ func (r *StateRuntime) resolveThreadHistoryLineage(ctx context.Context, requeste
 // is retried (Rust #58959/#58960, the same recovery rule as
 // rollout.ResolveHistoryPrefix). The preferred copy's error is returned when no
 // copy can serve the segment.
-func (r *StateRuntime) resolveLineageRolloutCopy(ctx context.Context, threadID string, requestedThreadID string) (string, *rollout.SessionMeta, error) {
-	indexed, found, err := r.FindRolloutPathByID(ctx, threadID, nil)
-	if err != nil {
-		return "", nil, err
+func (r *StateRuntime) resolveLineageRolloutCopy(ctx context.Context, rolloutID string, requestedThreadID string) (string, *rollout.SessionMeta, string, error) {
+	rolloutID = strings.TrimSpace(rolloutID)
+	requestedThreadID = strings.TrimSpace(requestedThreadID)
+	if rolloutID == "" {
+		return "", nil, "", invalidPaginatedLineage(requestedThreadID, "missing source rollout")
+	}
+	candidates := make([]string, 0, 4)
+	seen := map[string]struct{}{}
+	addCandidate := func(path string) {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			return
+		}
+		if existing, ok := rollout.ExistingRolloutPath(path); ok {
+			path = existing
+		}
+		key := filepath.Clean(path)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, path)
+	}
+	// SQLite records the current path by logical thread id. It serves as the
+	// preferred candidate only when its filename carries the requested physical
+	// rollout id; a reverted thread's current path names a different rollout.
+	if indexed, found, err := r.FindRolloutPathByID(ctx, rolloutID, nil); err != nil {
+		return "", nil, "", err
+	} else if found {
+		// FindRolloutPathByID keys SQLite by logical thread id and therefore
+		// returns the selected rollout after a revert. Only accept that row when
+		// its immutable filename id is the rollout being resolved.
+		if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(indexed)); ok && parsed.RolloutID == rolloutID {
+			addCandidate(indexed)
+		}
+	}
+	if indexed, found, err := r.FindRolloutPathByID(ctx, requestedThreadID, nil); err == nil && found {
+		if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(indexed)); ok && parsed.RolloutID == rolloutID {
+			addCandidate(indexed)
+		}
+	}
+	if path, found, err := rollout.FindRolloutPathByRolloutID(r.sqlite.Home(), rolloutID); err != nil {
+		return "", nil, "", err
+	} else if found {
+		addCandidate(path)
+	}
+	for _, logicalID := range []string{requestedThreadID, rolloutID} {
+		if strings.TrimSpace(logicalID) == "" {
+			continue
+		}
+		copies, copyErr := rollout.FindThreadRolloutCopies(r.sqlite.Home(), logicalID)
+		if copyErr != nil {
+			continue
+		}
+		for _, path := range copies {
+			if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(path)); ok && parsed.RolloutID == rolloutID {
+				addCandidate(path)
+			}
+		}
 	}
 	var firstErr error
-	if found {
-		if existing, ok := rollout.ExistingRolloutPath(indexed); ok {
-			meta, metaErr := lineageRolloutCopyMeta(existing, threadID, requestedThreadID)
-			if metaErr == nil {
-				return existing, meta, nil
-			}
-			firstErr = metaErr
-		} else if meta, metaErr := lineageRolloutCopyMeta(indexed, threadID, requestedThreadID); metaErr == nil {
-			return indexed, meta, nil
-		} else {
-			firstErr = metaErr
-		}
-	}
-	// Only scan managed storage when the indexed copy cannot serve the
-	// segment.
-	copies, copyErr := rollout.FindThreadRolloutCopies(r.sqlite.Home(), threadID)
-	if copyErr != nil && firstErr == nil {
-		return "", nil, copyErr
-	}
-	if len(copies) == 0 {
-		if firstErr != nil {
-			return "", nil, firstErr
-		}
-		return "", nil, invalidPaginatedLineage(threadID, "missing source rollout")
-	}
-	for _, path := range copies {
-		if found {
-			if existing, ok := rollout.ExistingRolloutPath(indexed); ok && existing == path {
-				continue
-			}
-		}
-		meta, metaErr := lineageRolloutCopyMeta(path, threadID, requestedThreadID)
+	for _, path := range candidates {
+		meta, metaErr := lineageRolloutCopyMeta(path, rolloutID, requestedThreadID)
 		if metaErr == nil {
-			return path, meta, nil
+			return path, meta, rolloutID, nil
+		}
+		if firstErr == nil {
+			firstErr = metaErr
 		}
 	}
-	if firstErr == nil {
-		firstErr = invalidPaginatedLineage(threadID, "missing source rollout")
+	if firstErr != nil {
+		return "", nil, "", firstErr
 	}
-	return "", nil, firstErr
+	return "", nil, "", invalidPaginatedLineage(requestedThreadID, "missing source rollout")
+}
+
+// resolveCurrentLeafRolloutCopy picks the rollout selected by SQLite for the
+// requested logical thread, then verifies that the canonical filename supplies
+// its immutable physical rollout id.
+func (r *StateRuntime) resolveCurrentLeafRolloutCopy(ctx context.Context, requestedThreadID string) (string, *rollout.SessionMeta, string, error) {
+	requestedThreadID = strings.TrimSpace(requestedThreadID)
+	if indexed, found, err := r.FindRolloutPathByID(ctx, requestedThreadID, nil); err != nil {
+		return "", nil, "", err
+	} else if found {
+		if existing, ok := rollout.ExistingRolloutPath(indexed); ok {
+			parsed, parsedOK := rollout.ParseRolloutFileName(filepath.Base(existing))
+			rolloutID := requestedThreadID
+			if parsedOK && strings.TrimSpace(parsed.RolloutID) != "" {
+				rolloutID = parsed.RolloutID
+			}
+			meta, metaErr := lineageRolloutCopyMeta(existing, rolloutID, requestedThreadID)
+			if metaErr == nil {
+				return existing, meta, rolloutID, nil
+			}
+			if !parsedOK {
+				return "", nil, "", metaErr
+			}
+		}
+	}
+	copies, copyErr := rollout.FindThreadRolloutCopies(r.sqlite.Home(), requestedThreadID)
+	if copyErr != nil {
+		return "", nil, "", copyErr
+	}
+	var firstErr error
+	for _, path := range copies {
+		parsed, ok := rollout.ParseRolloutFileName(filepath.Base(path))
+		if !ok {
+			continue
+		}
+		rolloutID := parsed.RolloutID
+		if rolloutID == "" {
+			rolloutID = requestedThreadID
+		}
+		meta, metaErr := lineageRolloutCopyMeta(path, rolloutID, requestedThreadID)
+		if metaErr == nil {
+			return path, meta, rolloutID, nil
+		}
+		if firstErr == nil {
+			firstErr = metaErr
+		}
+	}
+	if firstErr != nil {
+		return "", nil, "", firstErr
+	}
+	return "", nil, "", invalidPaginatedLineage(requestedThreadID, "missing source rollout")
 }
 
 // lineageRolloutCopyMeta validates that one rollout copy can serve a lineage
 // segment.
-func lineageRolloutCopyMeta(path string, threadID string, requestedThreadID string) (*rollout.SessionMeta, error) {
+func lineageRolloutCopyMeta(path string, rolloutID string, requestedThreadID string) (*rollout.SessionMeta, error) {
 	meta, err := rollout.FirstSessionMeta(path)
 	if err != nil {
 		return nil, fmt.Errorf("read lineage metadata %s: %w", path, err)
 	}
-	if meta.ID != threadID {
+	// A cross-thread fork ancestor has meta.id == rollout_id (its logical thread
+	// id). A same-thread revert replacement keeps meta.id as the requested
+	// logical thread id while its filename carries a new rollout_id.
+	if meta.ID != rolloutID && meta.ID != requestedThreadID {
 		return nil, invalidPaginatedLineage(requestedThreadID, "source rollout belongs to another thread")
 	}
 	if !strings.EqualFold(strings.TrimSpace(meta.HistoryMode), "paginated") {
@@ -805,7 +892,7 @@ func itemsHistoryCursorForPosition(ctx context.Context, db *sql.DB, lineage []th
 	if anchorItemID != "" {
 		for _, segment := range lineage {
 			query := `SELECT rollout_ordinal FROM thread_items WHERE thread_id = ? AND item_id = ? AND turn_id = ? AND rollout_ordinal >= ?`
-			args := []any{segment.ThreadID, anchorItemID, turnID, sqliteInt(segment.Start)}
+			args := []any{segment.RolloutID, anchorItemID, turnID, sqliteInt(segment.Start)}
 			if segment.End != nil {
 				query += ` AND rollout_ordinal < ?`
 				args = append(args, sqliteInt(segment.End.EndOrdinalExclusive))
@@ -923,20 +1010,20 @@ func loadThreadHistorySummaryItems(ctx context.Context, db *sql.DB, walk *thread
 SELECT first_user_item_id, final_agent_item_id
 FROM thread_turns
 WHERE thread_id = ? AND turn_id = ? AND rollout_ordinal >= ? AND (? IS NULL OR rollout_ordinal < ?)`,
-				segment.ThreadID, turn.TurnID, sqliteInt(segment.Start), nullableHistoryEnd(segment.End), nullableHistoryEnd(segment.End))
+				segment.RolloutID, turn.TurnID, sqliteInt(segment.Start), nullableHistoryEnd(segment.End), nullableHistoryEnd(segment.End))
 			var first, final sql.NullString
 			if err := row.Scan(&first, &final); err == sql.ErrNoRows {
 				continue
 			} else if err != nil {
 				return nil, fmt.Errorf("find source turn: %w", err)
 			}
-			owner, firstUserID, finalAgentID = segment.ThreadID, nullStringPtr(first), nullStringPtr(final)
+			owner, firstUserID, finalAgentID = segment.RolloutID, nullStringPtr(first), nullStringPtr(final)
 			break
 		}
 	}
 	var segment *threadHistoryLineageSegment
 	for i := range lineage {
-		if lineage[i].ThreadID == owner {
+		if lineage[i].RolloutID == owner {
 			segment = &lineage[i]
 			break
 		}

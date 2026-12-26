@@ -24,7 +24,7 @@ func developerMessageRolloutItem(item *session.Item) (json.RawMessage, json.RawM
 	if len(payload) == 0 {
 		return nil, nil, false
 	}
-	return payload, harnessMetadataRaw(item), true
+	return payload, responseItemHarnessMetadata(item), true
 }
 
 func developerResponseItemPayload(item *session.Item) json.RawMessage {

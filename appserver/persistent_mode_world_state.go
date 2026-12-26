@@ -34,6 +34,18 @@ func (r *RuntimeRouter) persistentModeWorldStateInputItem(
 	modelInfo *model.ModelInfo,
 	cfg *config.Config,
 ) (any, error) {
+	return r.persistentModeWorldStateInputItemWithFreshWindow(threadID, params, turnID, reasoningEffort, modelInfo, cfg, false)
+}
+
+func (r *RuntimeRouter) persistentModeWorldStateInputItemWithFreshWindow(
+	threadID string,
+	params *turn.TurnStartParams,
+	turnID string,
+	reasoningEffort string,
+	modelInfo *model.ModelInfo,
+	cfg *config.Config,
+	freshWindow bool,
+) (any, error) {
 	if r == nil || cfg == nil || guardianTurnStart(params) {
 		return nil, nil
 	}
@@ -89,7 +101,7 @@ func (r *RuntimeRouter) persistentModeWorldStateInputItem(
 			return nil, err
 		}
 	}
-	if previousKind == "known" && previous == current {
+	if !freshWindow && previousKind == "known" && previous == current {
 		return nil, nil
 	}
 

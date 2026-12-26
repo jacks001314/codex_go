@@ -1610,6 +1610,24 @@ func TestUnifiedExecSpansExportThroughTheRouterLikeRust(t *testing.T) {
 // Rust #49262 also brackets a manual compaction task (`thread/compact/start`,
 // the Go analogue of `CompactTask::run`) with a `codex.compaction` span carrying
 // `codex.turn.phase = "compaction"` and the conversation and turn ids.
+func uuidV7Like(value string) bool {
+	if len(value) != 36 || value[8] != '-' || value[13] != '-' || value[18] != '-' || value[23] != '-' {
+		return false
+	}
+	if value[14] != '7' {
+		return false
+	}
+	for i, ch := range value {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		if (ch < '0' || ch > '9') && (ch < 'a' || ch > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func TestCompactionSpanExportedLikeRust(t *testing.T) {
 	traceBodies := make(chan map[string]any, 16)
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -1670,9 +1688,10 @@ func TestCompactionSpanExportedLikeRust(t *testing.T) {
 					continue
 				}
 				attributes := encodedAttributes(span)
+				turnID := attributes[turn.TurnIDAttribute]
 				if attributes[turn.TurnPhaseAttribute] != turn.TurnPhaseCompaction ||
 					attributes[turn.ConversationIDAttribute] != threadID ||
-					attributes[turn.TurnIDAttribute] != "turn-1" {
+					!uuidV7Like(turnID) {
 					t.Fatalf("compaction span attributes = %#v", attributes)
 				}
 				return

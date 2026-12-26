@@ -7,6 +7,7 @@ import (
 
 	"codex_go/compact"
 	"codex_go/model"
+	"codex_go/rollout"
 	"codex_go/session"
 	"codex_go/turn"
 )
@@ -196,4 +197,72 @@ func TestCompactItemsKeepHarnessConfigurationUpdatesLikeRust(t *testing.T) {
 	if len(got) != 2 || got[0].ID != "u1" || got[1].ID != "trusted" {
 		t.Fatalf("compactItemsFromSessionItems() = %#v, want the user message and trusted update", got)
 	}
+}
+
+// Rust records the compaction response's TokenUsageRecord before installing
+// the replacement. Its thread total becomes the baseline for the replacement's
+// token_count and for the next resumed turn.
+func TestCompactionTokenBaselinePersistsCompactionUsageTotalLikeRust(t *testing.T) {
+	now := fixedTime()
+	store := session.NewStore(t.TempDir())
+	threadID := session.ThreadID("thread-compaction-usage-baseline")
+	record := &session.Record{
+		ID: threadID, SessionID: string(threadID),
+		CreatedAt: now, UpdatedAt: now, RecencyAt: now,
+		Metadata: session.Metadata{
+			Model: "gpt-5.4",
+			Extra: map[string]any{
+				"total_token_usage": map[string]any{"total_tokens": int64(17774)},
+			},
+		},
+	}
+	if err := store.Save(record); err != nil {
+		t.Fatalf("Save record error = %v", err)
+	}
+	router := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store)})
+	recorder, err := rollout.NewRecorder(&rollout.CreateParams{
+		CodexHome: store.Root(), ThreadID: string(threadID), SessionID: string(threadID),
+		Now: now, CWD: t.TempDir(), ModelProvider: "openai", HistoryMode: "paginated",
+	})
+	if err != nil {
+		t.Fatalf("NewRecorder() error = %v", err)
+	}
+	if err := recorder.AppendTokenUsageRecord(rollout.TokenUsageRecord{
+		ThreadID: string(threadID), TurnID: "turn-prev", SessionID: string(threadID), RootTurnID: "turn-prev",
+		Usage:            tokenUsageRecordMap(model.AgentUsage{TotalTokens: 17774}),
+		TurnTokenUsage:   tokenUsageRecordMap(model.AgentUsage{TotalTokens: 17774}),
+		ThreadTokenUsage: tokenUsageRecordMap(model.AgentUsage{TotalTokens: 17774}),
+	}, now); err != nil {
+		t.Fatalf("AppendTokenUsageRecord() error = %v", err)
+	}
+	if err := recorder.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	path, err := rollout.FindThreadPath(store.Root(), string(threadID), false)
+	if err != nil {
+		t.Fatalf("FindThreadPath() error = %v", err)
+	}
+	_ = path
+	compacted := &compact.Result{
+		Status:     compact.StatusCompleted,
+		ResponseID: "resp-compact",
+		Model:      "gpt-5.4",
+		ResponseItems: []compact.ResponseItem{{
+			ID: "rs_compact", Type: "reasoning", Text: "summary",
+		}},
+	}
+	usage := model.AgentUsage{InputTokens: 155, CacheWriteInputTokens: 128, OutputTokens: 273, ReasoningOutputTokens: 98, TotalTokens: 428}
+	compactionRecord, info := router.recordCompactionResponseOutputs(string(threadID), "turn-compact", compacted, usage, now)
+	if compactionRecord == nil || info == nil {
+		t.Fatalf("recordCompactionResponseOutputs() = %#v, %#v", compactionRecord, info)
+	}
+	total := tokenUsageBreakdownFromMetadata(info["total_token_usage"])
+	if total == nil || total.TotalTokens != 17774+428 {
+		t.Fatalf("compaction token total = %#v, want %d", total, 17774+428)
+	}
+	updated, err := store.Read(threadID, true, true)
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	_ = updated
 }

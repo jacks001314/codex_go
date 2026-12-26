@@ -522,6 +522,7 @@ func (r *RuntimeRouter) runThreadShellCommand(ctx context.Context, run *threadSh
 		// The persisted turn must close for replay/history reconstruction, like
 		// Rust's shell-command task (Rust #44611).
 		_ = r.appendRuntimeTurnComplete(run.ThreadID, run.TurnID, run.TurnID, time.UnixMilli(completedAtMS).UTC(), turnDurationMS)
+		r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnCompletedForTurn(run.ThreadID, run.TurnID), run.ThreadID, run.TurnID)
 		r.notifyTurnCompletedOnce(&TurnCompletedNotification{
 			ThreadID: run.ThreadID,
 			Turn:     completedTurnNotificationTurn(run.TurnID, run.TurnID, TurnStatusCompleted, nil, &run.StartedAt, &completedAtMS, &duration),

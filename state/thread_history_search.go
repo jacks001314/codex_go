@@ -124,7 +124,7 @@ func (r *StateRuntime) SearchThreadHistoryOccurrences(ctx context.Context, param
 		if segment.End != nil {
 			endOrdinal = int64(segment.End.EndOrdinalExclusive)
 		}
-		rows, queryErr := queryThreadHistorySearchCandidates(ctx, db, segment.ThreadID, nextOrdinal, int64(segment.Start), endOrdinal)
+		rows, queryErr := queryThreadHistorySearchCandidates(ctx, db, segment.RolloutID, nextOrdinal, int64(segment.Start), endOrdinal)
 		if queryErr != nil {
 			return nil, queryErr
 		}
@@ -250,7 +250,7 @@ func findVisibleThreadHistoryTurnOrdinal(ctx context.Context, db *sql.DB, lineag
 SELECT rollout_ordinal FROM thread_turns
 WHERE thread_id = ? AND turn_id = ? AND rollout_ordinal >= ?
   AND (? IS NULL OR rollout_ordinal < ?)`,
-			segment.ThreadID, turnID, sqliteInt(segment.Start), nullableHistoryEnd(segment.End), nullableHistoryEnd(segment.End)).Scan(&ordinal)
+			segment.RolloutID, turnID, sqliteInt(segment.Start), nullableHistoryEnd(segment.End), nullableHistoryEnd(segment.End)).Scan(&ordinal)
 		if err == sql.ErrNoRows {
 			continue
 		}

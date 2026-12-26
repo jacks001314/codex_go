@@ -31,16 +31,5 @@ func configurationUpdateRolloutItem(item *session.Item) (json.RawMessage, json.R
 	if err != nil {
 		return nil, nil, false
 	}
-	var metadata json.RawMessage
-	switch value := item.Data["harness_metadata"].(type) {
-	case json.RawMessage:
-		if len(value) > 0 && string(value) != "null" {
-			metadata = value
-		}
-	case string:
-		if strings.TrimSpace(value) != "" {
-			metadata = json.RawMessage(value)
-		}
-	}
-	return payload, metadata, true
+	return payload, responseItemHarnessMetadata(item), true
 }

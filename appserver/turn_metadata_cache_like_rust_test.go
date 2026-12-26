@@ -152,8 +152,8 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 	if facts, supported := reasoning(`[""]`); !supported || len(facts) != 0 {
 		t.Fatalf("empty summary = (%v, supported=%t), want no facts and supported", facts, supported)
 	}
-	if _, supported := reasoning(`["","later"]`); supported {
-		t.Fatal("a reasoning item with summary text must stay unsupported")
+	if facts, supported := reasoning(`["","later"]`); !supported || len(facts) != 1 || facts[0].Type != "reasoning" {
+		t.Fatalf("non-empty reasoning summary = (%v, supported=%t), want a reasoning fact", facts, supported)
 	}
 
 	// Unsupported input is staged as null, an empty fact list as [].
@@ -172,8 +172,8 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 	if contributions[1].records != "[]" {
 		t.Fatalf("sleep contribution = %q, want an empty fact list", contributions[1].records)
 	}
-	if contributions[2].records != "null" || contributions[3].records != "null" {
-		t.Fatalf("unsupported contributions = %q/%q, want null", contributions[2].records, contributions[3].records)
+	if contributions[2].records != `[{"type":"command"}]` || contributions[3].records != "null" {
+		t.Fatalf("unsupported contributions = %q/%q, want command/null", contributions[2].records, contributions[3].records)
 	}
 
 	// The cache stores the item ID on every fact, so a repeated long ID is bounded
@@ -185,6 +185,75 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 	}}, "turn")
 	if len(bounded) != 1 || bounded[0].records != "null" {
 		t.Fatalf("bounded contribution = %+v, want null for a long repeated item ID", bounded)
+	}
+}
+
+func TestTurnMetadataActivityExtractionMatchesRust(t *testing.T) {
+	// Reasoning checks every summary section, ignoring raw content.
+	reasoning := func(summary string) ([]ThreadTurnMetadataRecord, bool) {
+		return extractTurnMetadataFacts([]byte(`{"type":"reasoning","id":"r","summary":`+summary+`,"content":["private"]}`), false)
+	}
+	if facts, supported := reasoning(`[]`); !supported || len(facts) != 0 {
+		t.Fatalf("empty summary = (%v, supported=%t), want no facts and supported", facts, supported)
+	}
+	if facts, supported := reasoning(`["","later"]`); !supported || len(facts) != 1 || facts[0].Type != "reasoning" {
+		t.Fatalf("non-empty reasoning summary = (%v, supported=%t), want a reasoning fact", facts, supported)
+	}
+	if _, supported := reasoning(`[null]`); supported {
+		t.Fatal("a non-string reasoning summary entry must stay unsupported")
+	}
+
+	// Commentary is distinct from reasoning and visible messages. Marker lines
+	// and file citations fall back to unsupported.
+	commentary := []byte(`{"type":"agentMessage","id":"message","text":"Checking Foo::new()","phase":"commentary"}`)
+	assertTurnMetadataFacts(t, commentary, `[{"type":"commentary"}]`)
+	for _, text := range []string{
+		"::notice{title=Update}",
+		"I checked 【/repo/brief.pdf†L1】",
+		":codex-file-citation{path=brief.pdf}",
+	} {
+		payload, _ := json.Marshal(map[string]any{"type": "agentMessage", "id": "message", "text": text, "phase": "commentary"})
+		if _, supported := extractTurnMetadataFacts(payload, false); supported {
+			t.Fatalf("commentary marker %q unexpectedly supported", text)
+		}
+	}
+	if facts, supported := extractTurnMetadataFacts([]byte(`{"type":"agentMessage","id":"message","text":"  ","phase":"commentary"}`), false); !supported || len(facts) != 0 {
+		t.Fatalf("blank commentary = (%v, supported=%t), want no facts and supported", facts, supported)
+	}
+	if _, supported := extractTurnMetadataFacts([]byte(`{"type":"agentMessage","id":"message","text":"answer","phase":"final_answer"}`), false); supported {
+		t.Fatal("visible agent messages must stay unsupported")
+	}
+
+	// Commands only need a marker unless they show a skill.
+	command := func(path string) (bool, []ThreadTurnMetadataRecord) {
+		payload, _ := json.Marshal(map[string]any{
+			"type": "commandExecution", "id": "command", "command": "private",
+			"cwd": "/repo", "status": "completed", "aggregatedOutput": "private",
+			"commandActions": []any{map[string]any{"type": "read", "command": "private", "name": "file", "path": path}},
+		})
+		facts, supported := extractTurnMetadataFacts(payload, false)
+		return supported, facts
+	}
+	if supported, facts := command("/repo/skills/README.md"); !supported || len(facts) != 1 || facts[0].Type != "command" {
+		t.Fatalf("ordinary command = (%v, %v)", supported, facts)
+	}
+	if supported, facts := command("/repo/docs/SKILL.md"); !supported || len(facts) != 1 || facts[0].Type != "command" {
+		t.Fatalf("docs skill command = (%v, %v)", supported, facts)
+	}
+	if supported, _ := command("/plugins/helper/SKILL.md"); supported {
+		t.Fatal("plugin skill command must stay unsupported")
+	}
+	if supported, _ := command("/home/.codex/skills/test/SKILL.md"); supported {
+		t.Fatal(".codex skill command must stay unsupported")
+	}
+
+	// Compaction is unsupported, matching Rust's activity fallback.
+	if _, supported := extractTurnMetadataFacts([]byte(`{"type":"contextCompaction","id":"c"}`), false); supported {
+		t.Fatal("compaction must stay unsupported")
+	}
+	// A non-empty reasoning summary yields the reasoning fact; raw content is ignored.
+	if facts, supported := extractTurnMetadataFacts([]byte(`{"type":"reasoning","id":"r","summary":["thinking"],"content":["private"]}`), false); !supported || len(facts) != 1 || facts[0].Type != "reasoning" {
+		t.Fatalf("non-empty reasoning = (%v, supported=%t), want one reasoning fact", facts, supported)
 	}
 }
 

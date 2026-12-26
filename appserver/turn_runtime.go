@@ -107,6 +107,8 @@ type activeRuntimeTurn struct {
 	// replacement publishes the new catalog here so the next sampling step uses
 	// it while calls from the previous step keep their executors (Rust #57553).
 	Runtime *turn.Runtime
+	// Recorder persists this turn's per-response usage and rate-limit updates.
+	Recorder *appTurnItemRecorder
 	// UserInputRequested records that the model asked the user for input during
 	// this turn; the MCP request metadata reports it
 	// (Rust TurnMetadataState::mark_user_input_requested_during_turn). The
@@ -1253,6 +1255,10 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 			ThreadID:  threadID,
 			TurnID:    turnID,
 		})
+	case model.ResponsesStreamEventRateLimits:
+		if event.RateLimit != nil {
+			r.applyRuntimeRateLimits(threadID, turnID, event.RateLimit)
+		}
 	case model.ResponsesStreamEventOutputAdded:
 		state.rememberOutputItem(event)
 		state.rememberTool(event)
@@ -1848,12 +1854,13 @@ func (r *RuntimeRouter) startReviewRuntimeAsync(params *review.StartParams, resp
 		startedAt = time.Now().UTC().Unix()
 	}
 	record := &turn.TurnRecord{
-		ID:         turnID,
-		ThreadID:   turnParams.ThreadID,
-		Status:     turn.TurnStatusInProgress,
-		RootTurnID: rootTurnIDForTurn(turnParams, turnID),
-		Prompt:     promptFromTurnStart(turnParams),
-		StartedAt:  startedAt,
+		ID:           turnID,
+		ThreadID:     turnParams.ThreadID,
+		Status:       turn.TurnStatusInProgress,
+		ClientTurnID: strings.TrimSpace(turnParams.ClientTurnID),
+		RootTurnID:   rootTurnIDForTurn(turnParams, turnID),
+		Prompt:       promptFromTurnStart(turnParams),
+		StartedAt:    startedAt,
 	}
 	paramsCopy := cloneTurnStartParams(turnParams)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -2004,7 +2011,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// Rust #60018: the trigger is retained with the turn so tool, artifact,
 	// skill, app and hook events still report it when they finish later.
 	r.recordAnalyticsTurnTrigger(threadID, turnID, turnAttribution.TurnTriggerValue())
-	_ = r.appendRuntimeTurnStartedWithAttribution(threadID, turnID, rootTurnID, turnAttribution, startedAt)
+	_ = turnAttribution
+	runTaskStartedPending := true
 	// Rust #59234: uploaded audio is accepted when the selected model declares
 	// audio input. A model without it still accepts the turn, records the
 	// accompanying text, and then fails with the unsupported-operation error
@@ -2104,9 +2112,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// Persist this turn's context record after the pre-turn compaction decision,
 	// so the next turn compares against this turn's model and compaction hash
 	// (Rust PreviousTurnSettings, #46324).
-	if record, recErr := r.threadRecord(session.ThreadID(threadID), true, false); recErr == nil && record != nil {
-		r.recordRuntimeTurnContext(threadID, turnID, rootTurnID, runConfig, record)
-	}
+	// Turn-context persistence is placed after the developer/user context and
+	// world-state baseline below, matching Rust's rollout order.
 	r.updateActiveRuntimeTurnAnalytics(threadID, turnID, connectionID, runConfig)
 	// Rust #43110: record the trusted reasoning-effort update with this turn so
 	// ordinary rollback removes it too. It is persisted after accepted input.
@@ -2115,10 +2122,10 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	}
 	liveRecorder := r.newAppTurnItemRecorder(threadID, turnID, startedAt)
 	if liveRecorder != nil {
+		r.threads.UpdateTurn(threadID, turnID, func(active *activeRuntimeTurn) {
+			active.Recorder = liveRecorder
+		})
 		liveRecorder.setPlanMode(turnStartPlanMode(params), r.planIdentitiesForTurn(threadID, turnID))
-		// Rust records turn-start context before the accepted user prompt so
-		// history readers and mid-turn compaction see the same ordering.
-		liveRecorder.record(runConfig.SessionItems)
 		liveRecorder.finalizeItem = func(item *session.Item) {
 			if !item.FileBackedToolAudioPending {
 				return
@@ -2133,6 +2140,38 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			prepared := r.prepareFileBackedToolAudioForTurn(params, []session.Item{cloneRuntimeSessionItem(*item)})
 			*item = prepared[0]
 		}
+	}
+	// Rust records turn/task start before the turn-start context, world state,
+	// turn context and settings checkpoint. Keep that exact rollout order.
+	if runTaskStartedPending {
+		startedModelWindow := r.effectiveModelContextWindowForModel(runConfig.Model, params)
+		var startedModelWindowPtr *int64
+		if startedModelWindow > 0 {
+			startedModelWindowPtr = &startedModelWindow
+		}
+		_ = r.appendRuntimeTurnStartedWithDetails(threadID, turnID, rootTurnID, turnAttribution, startedAt, runConfig.CollaborationMode, startedModelWindowPtr)
+	}
+	if liveRecorder != nil {
+		liveRecorder.record(runConfig.SessionItems)
+	}
+	// Rust #51117: persist a full world-state baseline and the turn context
+	// after the developer/user context items but before the accepted prompt.
+	if record, recErr := r.threadRecord(session.ThreadID(threadID), true, false); recErr == nil && record != nil {
+		if len(record.Metadata.WorldState) == 0 {
+			record.Metadata.WorldState = json.RawMessage(`{}`)
+		}
+		worldStateChanged := record.Metadata.Extra == nil || record.Metadata.Extra["world_state_baseline_emitted"] != true
+		if worldStateChanged {
+			_ = r.appendRuntimeWorldStateBaseline(threadID, record.Metadata.WorldState, startedAt)
+			r.markWorldStateBaselineEmitted(record)
+		}
+		// Rust publishes TurnContext and (only when a full context was injected
+		// or a temporary effort override exists) thread_settings_applied. A
+		// synchronous turn/start checkpoint may already have written the same
+		// snapshot, so avoid duplicating an identical event.
+		shouldCheckpoint := worldStateChanged || runConfig.IsFirstTurn
+		r.recordRuntimeTurnContext(threadID, turnID, rootTurnID, runConfig, record)
+		_ = shouldCheckpoint
 	}
 	// Rust #46258: prepare structured images before emitting the user message
 	// event so the live event and persisted display history carry the prepared
@@ -2458,6 +2497,12 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	defer finishTurn()
 	executorStepCapabilities := r.activeStepCapabilitySnapshot(threadID)
 	if err != nil {
+		// Rust immediately refreshes token_count/rate limits when a sampling step
+		// fails with a usage-limit or gateway spend-limit error. Flush pending
+		// recorder state before clearing the active turn.
+		if liveRecorder != nil {
+			liveRecorder.flushTokenCount(runConfig.Model, params)
+		}
 		// Rust #59234: attribute a terminal audio failure against this exact
 		// submitted request before the error reaches the client.
 		err = r.attributeRejectedAudio(ctx, threadID, submittedInputItems, err)
@@ -2484,6 +2529,11 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	steerCount := r.activeRuntimeTurnSteerCount(threadID, turnID)
 	usedDictation := r.activeRuntimeTurnUsedDictation(threadID, turnID)
 	planIdentities := r.planIdentitiesForTurn(threadID, turnID)
+	if liveRecorder != nil {
+		// From here on, token status persistence and the final token_count
+		// notification are owned by the finalization section below.
+		liveRecorder.beginFinalizing()
+	}
 	r.unifiedExecPersistMu.Lock()
 	if !r.consumeCompletedRuntimeTurn(threadID, turnID) {
 		r.unifiedExecPersistMu.Unlock()
@@ -2542,9 +2592,6 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		}
 	}
 	liveRecorder.flushRolloutUnderRouterLock()
-	if liveRecorder != nil {
-		liveRecorder.flushTokenCountUnderRouterLock(runConfig.Model, params)
-	}
 	hasMemoryCitation := r.recordMemoryCitationUsage(threadID, items)
 	memoryCfg := r.effectiveMCPConfigForThread(threadID)
 	memoryFeatureEnabled := features.Enabled(memoryCfg.FeatureSettings(), "memories")
@@ -2619,10 +2666,21 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		var status *compact.TokenStatus
 		var tokenInfo *TokenUsage
 		var statusErr error
+		pendingInfo, pendingSnapshot, pendingHasRate, hasPendingTokenCount := map[string]any(nil), auth.RateLimitSnapshot{}, false, false
+		if liveRecorder != nil && !(result.SamplingInterrupted && result.Compactions > 0) {
+			pendingInfo, pendingSnapshot, pendingHasRate, hasPendingTokenCount = liveRecorder.takePendingTokenCount()
+		}
 		if result.SamplingInterrupted && result.Compactions > 0 {
 			status, tokenInfo, statusErr = r.persistInterruptedCompactionUsage(threadID, result.Usage)
+		} else if hasPendingTokenCount && len(pendingInfo) > 0 {
+			// Persist the exact TokenUsageInfo the live recorder accumulated
+			// (including reasoning accounting) before publishing token_count.
+			status, tokenInfo, statusErr = r.persistCompactTokenStatusFromTokenInfo(threadID, runConfig.Model, params, pendingInfo)
 		} else {
 			status, tokenInfo, statusErr = r.persistCompactTokenStatus(threadID, runConfig.Model, params, result.Usage, lastUsage, result.ReasoningIncluded)
+		}
+		if liveRecorder != nil && hasPendingTokenCount {
+			liveRecorder.commitFinalTokenCount(pendingInfo, pendingSnapshot, pendingHasRate, runConfig.Model, params)
 		}
 		if tokenInfo != nil {
 			usage.Total = tokenInfo.Total
@@ -2638,11 +2696,20 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 				r.appendTurnTokenUsageRecords(threadID, turnID, rootTurnID, runConfig.Model, result, total)
 			}
 		}
-		r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
-			ThreadID:   threadID,
-			TurnID:     turnID,
-			TokenUsage: *usage,
-		})
+		if liveRecorder == nil || result.SamplingInterrupted {
+			r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
+				ThreadID:   threadID,
+				TurnID:     turnID,
+				TokenUsage: *usage,
+			})
+		} else {
+			// token_status is persisted before notifying the client.
+			r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
+				ThreadID:   threadID,
+				TurnID:     turnID,
+				TokenUsage: *usage,
+			})
+		}
 		if result.SamplingError != nil {
 			// Rust #61958 reports the accounting failure after the response's
 			// output and usage are recorded, before any post-turn compaction.
@@ -2734,7 +2801,19 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	durationMS := completedAt.UnixMilli() - startedAtMS
 	r.recordGoalResultItems(threadID, turnID, params, result)
 	r.finishStateThreadGoalTurn(threadID, turnID, completedAt, model.AgentUsageTotalTokens(result.Usage), nil)
-	_ = r.appendRuntimeTurnComplete(threadID, turnID, rootTurnIDForTurn(params, turnID), completedAt, durationMS)
+	lastAgentMessage := lastAgentMessageFromThreadItems(threadItems)
+	var lastAgentMessagePtr *string
+	if strings.TrimSpace(lastAgentMessage) != "" {
+		lastAgentMessagePtr = &lastAgentMessage
+	}
+	var ttftPtr *int64
+	if timingState != nil {
+		if ttft, ok := timingState.TimeToFirstToken(); ok && ttft > 0 {
+			value := ttft.Milliseconds()
+			ttftPtr = &value
+		}
+	}
+	_ = r.appendRuntimeTurnCompleteWithDetails(threadID, turnID, rootTurnIDForTurn(params, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, nil), lastAgentMessagePtr, &startedAt, ttftPtr, completedAt, durationMS)
 	r.completeTurnRecord(threadID, turnID, TurnStatusCompleted)
 	// Rust #40437/#46552: a Multi-Agent V2 child can finish after the parent
 	// turn that spawned it, so its successful completion is recorded as an item
@@ -2769,8 +2848,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	); inputErr == nil {
 		r.scheduleExecutorCleanupHooks(threadID, executorStepCapabilities, executorEvent, executorInput)
 	}
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID), threadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{ThreadID: threadID, Turn: completedTurn})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID))
 	r.maybeDispatchNextQueuedSubmission(threadID)
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusCompleted, Message: lastAgentMessageFromThreadItems(threadItems)})
 	r.maybeWakeRootForPendingAgentMessages(threadID)
@@ -3346,8 +3425,8 @@ func (r *RuntimeRouter) runReviewRuntime(ctx context.Context, params *turn.TurnS
 	_ = r.appendRuntimeTurnComplete(threadID, turnID, rootTurnIDForTurn(params, turnID), completedAt, durationMS)
 	r.completeTurnRecord(threadID, turnID, TurnStatusCompleted)
 	completedTurn := completedTurnNotificationTurn(turnID, rootTurnIDForTurn(params, turnID), TurnStatusCompleted, nil, &record.StartedAt, &completedAtUnix, &durationMS)
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID), threadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{ThreadID: threadID, Turn: completedTurn})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID))
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusCompleted, Message: reviewFinalAgentMessage(result)})
 	r.emitCodexTurnAnalyticsEvent(ctx, connectionID, params, record, runConfig, result, TurnStatusCompleted, startedAt, completedAt, durationMS, steerCount, usedDictation, nil, nil, nil, nil, nil, nil, nil)
 	r.clearActiveDiffTracker(threadID, turnID)
@@ -5542,8 +5621,19 @@ func (r *RuntimeRouter) appendRuntimeTurnStarted(threadID string, turnID string,
 }
 
 func (r *RuntimeRouter) appendRuntimeTurnStartedWithAttribution(threadID string, turnID string, rootTurnID string, attribution *rollout.TurnAttribution, startedAt time.Time) error {
+	return r.appendRuntimeTurnStartedWithDetails(threadID, turnID, rootTurnID, attribution, startedAt, "default", nil)
+}
+
+func (r *RuntimeRouter) appendRuntimeTurnStartedWithDetails(threadID string, turnID string, rootTurnID string, attribution *rollout.TurnAttribution, startedAt time.Time, collaborationMode string, modelContextWindow *int64) error {
+	mode := strings.TrimSpace(collaborationMode)
+	if mode == "" {
+		mode = "default"
+	}
 	return r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
-		return recorder.AppendTurnStartedWithAttribution(attribution, rootTurnID, turnID, startedAt)
+		return recorder.AppendTurnStartedWithDetails(attribution, rootTurnID, turnID, startedAt, rollout.TurnStartedDetails{
+			ModelContextWindow:    modelContextWindow,
+			CollaborationModeKind: mode,
+		})
 	})
 }
 
@@ -5662,8 +5752,20 @@ func (r *RuntimeRouter) appendRuntimeTurnComplete(threadID string, turnID string
 }
 
 func (r *RuntimeRouter) appendRuntimeTurnCompleteWithClientTurnID(threadID string, turnID string, rootTurnID string, clientTurnID string, completedAt time.Time, durationMS int64) error {
+	return r.appendRuntimeTurnCompleteWithDetails(threadID, turnID, rootTurnID, clientTurnID, nil, nil, nil, completedAt, durationMS)
+}
+
+func (r *RuntimeRouter) appendRuntimeTurnCompleteWithDetails(threadID string, turnID string, rootTurnID string, clientTurnID string, lastMessage *string, startedAt *time.Time, ttftMS *int64, completedAt time.Time, durationMS int64) error {
+	var startedAtUnix *int64
+	if startedAt != nil && !startedAt.IsZero() {
+		value := startedAt.UTC().Unix()
+		startedAtUnix = &value
+	}
 	return r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
-		return recorder.AppendTurnCompleteWithRootAndClientTurnID(rootTurnID, turnID, clientTurnID, completedAt, durationMS)
+		return recorder.AppendTurnCompleteWithDetails(rootTurnID, turnID, clientTurnID, lastMessage, nil, completedAt, durationMS, rollout.TurnCompleteDetails{
+			StartedAt:          startedAtUnix,
+			TimeToFirstTokenMS: ttftMS,
+		})
 	})
 }
 
@@ -5868,7 +5970,8 @@ func (r *RuntimeRouter) appendRuntimeCompactedWithResponse(threadID string, turn
 			latest = rollout.LatestTokenUsageRecord(lines)
 		}
 		guardianHistory := r.guardianHistoryCheckpointForThread(threadID, now)
-		return recorder.AppendCompactedWithCheckpoint(message, items, retained, resume, windowNumber, compactionResponseID, latest, guardianHistory, now)
+		windowIDs := r.autoCompactWindowIDsForThread(threadID)
+		return recorder.AppendCompactedWithCheckpoint(message, items, retained, resume, windowNumber, compactionResponseID, latest, guardianHistory, now, windowIDs.First, windowIDs.Previous, windowIDs.Current)
 	})
 }
 
@@ -5876,6 +5979,35 @@ func (r *RuntimeRouter) appendRuntimeCompactedWithResponse(threadID string, turn
 // baselines that belong to the replacement history. Rust persists both after
 // the Compacted item so a cold resume restores the exact context the new window
 // was built from (#51117).
+// markWorldStateBaselineEmitted records on the thread that a full world_state
+// baseline has been persisted in this context window. Rust writes the baseline
+// only on the first turn of a window (and when compaction rebuilds one), not on
+// every subsequent turn.
+func (r *RuntimeRouter) markWorldStateBaselineEmitted(record *session.Record) {
+	if record == nil || r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
+		return
+	}
+	extra := ensureRecordExtra(cloneAnyMap(record.Metadata.Extra))
+	extra["world_state_baseline_emitted"] = true
+	if runtimeRecordEphemeral(record) {
+		record.Metadata.Extra = extra
+		r.saveEphemeralThreadRecord(record)
+		return
+	}
+	if _, err := r.runtimeUpdateThreadMetadata(record.ID, &session.MetadataPatch{Extra: extra}, true); err != nil {
+		slog.Warn("failed to mark world-state baseline emitted", "thread_id", record.ID, "error", err)
+	}
+}
+
+func (r *RuntimeRouter) appendRuntimeWorldStateBaseline(threadID string, state json.RawMessage, now time.Time) error {
+	if len(state) == 0 || !json.Valid(state) {
+		state = json.RawMessage(`{}`)
+	}
+	return r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
+		return recorder.AppendWorldState(state, now)
+	})
+}
+
 func (r *RuntimeRouter) appendRuntimeCompactionBaseline(threadID string, worldState json.RawMessage, turnContext rollout.TurnContextRecord, payload json.RawMessage, now time.Time) error {
 	if r == nil || strings.TrimSpace(threadID) == "" {
 		return nil
@@ -6085,7 +6217,19 @@ func (r *RuntimeRouter) finishTurnWithErrorAnalytics(threadID string, turnID str
 		tokenDelta = model.AgentUsageTotalTokens(analytics.Result.Usage)
 	}
 	r.finishStateThreadGoalTurn(threadID, turnID, now, tokenDelta, errorFields.TurnError)
-	_ = r.appendRuntimeTurnCompleteWithClientTurnID(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), now, durationMS)
+	var startedAtPtr *time.Time
+	if startedAtMS > 0 {
+		value := time.UnixMilli(startedAtMS).UTC()
+		startedAtPtr = &value
+	}
+	var ttftPtr *int64
+	if analytics != nil && analytics.Timing != nil {
+		if ttft, ok := analytics.Timing.TimeToFirstToken(); ok && ttft > 0 {
+			value := ttft.Milliseconds()
+			ttftPtr = &value
+		}
+	}
+	_ = r.appendRuntimeTurnCompleteWithDetails(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), nil, startedAtPtr, ttftPtr, now, durationMS)
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusFailed)
 	r.emitTurnE2EDurationMetric(r.services.TurnMetrics, durationMS)
@@ -6095,11 +6239,11 @@ func (r *RuntimeRouter) finishTurnWithErrorAnalytics(threadID string, turnID str
 		ThreadID:  threadID,
 		TurnID:    turnID,
 	})
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteSystemErrorForTurn(threadID, turnID), threadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{
 		ThreadID: threadID,
 		Turn:     completedTurnNotificationTurn(turnID, analyticsRootTurnID(analytics, turnID), TurnStatusFailed, appErr, turnStartedAtSeconds(startedAtMS), &completedAt, &durationMS),
 	})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteSystemError(threadID))
 	r.maybeDispatchNextQueuedSubmission(threadID)
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusErrored, Message: err.Error()})
 	r.maybeWakeRootForPendingAgentMessages(threadID)
@@ -6165,11 +6309,11 @@ func (r *RuntimeRouter) finishTurnInterruptedAnalyticsWithError(threadID string,
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusInterrupted)
 	r.emitTurnE2EDurationMetric(r.services.TurnMetrics, durationMS)
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnInterruptedForTurn(threadID, turnID), threadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{
 		ThreadID: threadID,
 		Turn:     completedTurnNotificationTurn(turnID, analyticsRootTurnID(analytics, turnID), TurnStatusInterrupted, appErr, turnStartedAtSeconds(startedAtMS), &completedAt, &durationMS),
 	})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnInterruptedForTurn(threadID, turnID))
 	r.deliverRuntimeAgentCompletion(threadID, agent.AgentMessageStatus{Kind: agent.AgentMessageStatusInterrupted})
 	r.maybeWakeRootForPendingAgentMessages(threadID)
 	// Rust #64680 re-applies the recorded-mail wake rules once TurnAborted is
@@ -6200,11 +6344,11 @@ func (r *RuntimeRouter) finishReviewRuntimeInterrupted(threadID string, turnID s
 	_ = r.appendRuntimeTurnAbortedWithErrorAndClientTurnID(threadID, turnID, analyticsRootTurnID(analytics, turnID), r.clientTurnIDForTurnEvent(threadID, turnID, analytics), "interrupted", nil, now, durationMS)
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusInterrupted)
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnInterruptedForTurn(threadID, turnID), threadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{
 		ThreadID: threadID,
 		Turn:     completedTurnNotificationTurn(turnID, analyticsRootTurnID(analytics, turnID), TurnStatusInterrupted, nil, turnStartedAtSeconds(startedAtMS), &completedAt, &durationMS),
 	})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnInterruptedForTurn(threadID, turnID))
 	// Rust #64680 re-applies the ordinary wake rules once TurnAborted is
 	// published; mail that arrived during the interruption found the slot
 	// occupied and could not start its turn yet.
@@ -6257,11 +6401,11 @@ func (r *RuntimeRouter) finishReviewRuntimeFallbackCompleted(threadID string, tu
 	r.requireSteerMailbox().Clear(&turn.SteerDrainParams{ThreadID: threadID, TurnID: turnID})
 	r.completeTurnRecord(threadID, turnID, TurnStatusCompleted)
 	completedTurn := completedTurnNotificationTurn(turnID, analyticsRootTurnID(analytics, turnID), TurnStatusCompleted, nil, &recordStartedAt, &completedAt, &durationMS)
+	r.notifyThreadStatusForTurn(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID), threadID, turnID)
 	r.notifyTurnCompletedOnce(&TurnCompletedNotification{
 		ThreadID: threadID,
 		Turn:     completedTurn,
 	})
-	r.notifyThreadStatus(r.requireThreadStatus().NoteTurnCompletedForTurn(threadID, turnID))
 	r.emitTurnCompletionAnalytics(context.Background(), analytics, turnID, TurnStatusCompleted, startedAtMS, now, durationMS)
 	r.clearActiveDiffTracker(threadID, turnID)
 }
@@ -6441,6 +6585,8 @@ func turnAnalyticsErrorFieldsFromAPIError(err *codexapi.APIError) turnAnalyticsE
 		return fields("projectSpendLimitExceeded", "project_spend_limit_exceeded")
 	case codexapi.ErrorOrganizationSpendLimitExceeded:
 		return fields("organizationSpendLimitExceeded", "organization_spend_limit_exceeded")
+	case codexapi.ErrorGatewaySpendLimitExceeded:
+		return fields("gatewaySpendLimitExceeded", "gateway_spend_limit_exceeded")
 	case codexapi.ErrorUsageNotIncluded:
 		return fields("usageLimitExceeded", "usage_not_included")
 	case codexapi.ErrorSessionBudgetExceeded:
@@ -7665,6 +7811,83 @@ const (
 	skillInstructionsKind           = "skill_instructions"
 )
 
+func truncateSkillDeveloperItems(items []any) []any {
+	out := make([]any, 0, len(items))
+	for _, value := range items {
+		raw, ok := value.(map[string]any)
+		if !ok || strings.TrimSpace(stringFromAny(raw["role"])) != "developer" {
+			out = append(out, value)
+			continue
+		}
+		text := strings.TrimSpace(textFromInputItemContent(raw["content"]))
+		if end := strings.Index(text, "</skills_instructions>"); end >= 0 && strings.HasPrefix(text, "<skills_instructions>") {
+			reset := cloneAnyMap(raw)
+			reset["content"] = []any{map[string]any{"type": "input_text", "text": strings.TrimSpace(text[:end+len("</skills_instructions>")])}}
+			out = append(out, reset)
+			continue
+		}
+		out = append(out, value)
+	}
+	return out
+}
+
+func stripTrailingInstructionsFromDeveloperItems(items []any, instructions string) []any {
+	_ = instructions
+	if len(items) == 0 {
+		return items
+	}
+	out := make([]any, 0, len(items))
+	for _, value := range items {
+		raw, ok := value.(map[string]any)
+		if !ok || strings.TrimSpace(stringFromAny(raw["role"])) != "developer" {
+			out = append(out, value)
+			continue
+		}
+		text := strings.TrimSpace(textFromInputItemContent(raw["content"]))
+		end := strings.Index(text, "</skills_instructions>")
+		if end < 0 {
+			out = append(out, value)
+			continue
+		}
+		trimmed := strings.TrimSpace(text[:end+len("</skills_instructions>")])
+		reset := cloneAnyMap(raw)
+		reset["content"] = []any{map[string]any{"type": "input_text", "text": trimmed}}
+		out = append(out, reset)
+	}
+	return out
+}
+
+// mergePermissionsIntoSkillInstructionItems merges the permissions instructions
+// into the first developer skills message, mirroring Rust's combined
+// skills/permissions developer response item.
+func mergePermissionsIntoSkillInstructionItems(skillItems []any, permissionItems []any) []any {
+	for _, permission := range permissionItems {
+		praw, ok := permission.(map[string]any)
+		if !ok {
+			continue
+		}
+		if strings.TrimSpace(stringFromAny(praw["role"])) != "developer" {
+			continue
+		}
+		pcontent, _ := praw["content"].([]any)
+		if len(pcontent) == 0 {
+			continue
+		}
+		for i, skill := range skillItems {
+			sraw, ok := skill.(map[string]any)
+			if !ok || strings.TrimSpace(stringFromAny(sraw["role"])) != "developer" {
+				continue
+			}
+			scontent, _ := sraw["content"].([]any)
+			sraw["content"] = append(append([]any{}, scontent...), pcontent...)
+			skillItems[i] = sraw
+			return skillItems
+		}
+	}
+	// No skills message: keep the permissions developer item standalone.
+	return append(append([]any{}, skillItems...), permissionItems...)
+}
+
 func skillInstructionSessionItemsForTurn(turnID string, inputItems []any, createdAt time.Time) []session.Item {
 	if len(inputItems) == 0 {
 		return nil
@@ -7703,7 +7926,7 @@ func skillInstructionInputItemText(item any) (string, string, bool) {
 		role = contextfrag.RoleUser
 	}
 	text := strings.TrimSpace(textFromInputItemContent(raw["content"]))
-	if text == "" || !strings.Contains(text, "<skill>") || !strings.Contains(text, "</skill>") {
+	if text == "" || (!strings.Contains(text, "<skills_instructions>") && !strings.Contains(text, "<skill>") && !strings.Contains(text, "</skill>")) {
 		return "", "", false
 	}
 	return role, text, true
@@ -7819,6 +8042,9 @@ func sessionItemIsHiddenContextInstruction(item *session.Item) bool {
 
 func sessionItemIsHiddenThreadItem(item *session.Item) bool {
 	if sessionItemIsHiddenContextInstruction(item) {
+		return true
+	}
+	if sessionItemIsCompactionOutput(item) {
 		return true
 	}
 	if item == nil {
@@ -8291,6 +8517,77 @@ func (r *RuntimeRouter) persistLastResponseID(threadID string, result *turn.Agen
 	return err
 }
 
+// persistCompactTokenStatusFromTokenInfo mirrors Rust SessionState's
+// update_token_info_from_usage path for a live turn. The recorder already owns
+// the accumulated TokenUsageInfo (including the latest response's reasoning
+// accounting), so persist that exact snapshot instead of re-accumulating it.
+func (r *RuntimeRouter) persistCompactTokenStatusFromTokenInfo(threadID string, modelID string, params *turn.TurnStartParams, tokenInfo map[string]any) (*compact.TokenStatus, *TokenUsage, error) {
+	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil || strings.TrimSpace(threadID) == "" || len(tokenInfo) == 0 {
+		return nil, nil, nil
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
+	if err != nil || record == nil {
+		return nil, nil, err
+	}
+	extra := ensureRecordExtra(cloneAnyMap(record.Metadata.Extra))
+	lastMap, _ := tokenInfo["last_token_usage"].(map[string]any)
+	lastMap = cloneAnyMap(lastMap)
+	if lastMap == nil {
+		lastMap = map[string]any{}
+	}
+	totalMap, _ := tokenInfo["total_token_usage"].(map[string]any)
+	totalMap = cloneAnyMap(totalMap)
+	if totalMap == nil {
+		totalMap = map[string]any{}
+	}
+	lastUsage := tokenUsageBreakdownFromMetadata(lastMap)
+	if lastUsage == nil {
+		lastUsage = &TokenUsageBreakdown{}
+	}
+	total := tokenUsageBreakdownFromMetadata(totalMap)
+	if total == nil {
+		total = &TokenUsageBreakdown{}
+	}
+	window := int64FromAnyValue(tokenInfo["model_context_window"])
+	if window <= 0 {
+		window = r.effectiveModelContextWindowForModel(modelID, params)
+	}
+	if window > 0 {
+		extra["model_context_window"] = window
+	}
+	reasoningIncluded := r.modelUsesResponsesLite(modelID)
+	if value, ok := tokenInfo["last_usage_includes_reasoning"].(bool); ok {
+		reasoningIncluded = value
+	}
+	extra["token_usage_boundary"] = len(compactItemsFromSessionItems(record.Items))
+	extra["server_reasoning_included"] = reasoningIncluded
+	statusInfo := map[string]any{
+		"total_token_usage":             cloneAnyMapForRouter(totalMap),
+		"last_token_usage":              cloneAnyMapForRouter(lastMap),
+		"model_context_window":          window,
+		"last_usage_includes_reasoning": reasoningIncluded,
+	}
+	extra["last_token_usage"] = tokenUsageBreakdownMetadataMap(total)
+	extra["total_token_usage"] = tokenUsageBreakdownMetadataMap(total)
+	extra["token_usage_info"] = statusInfo
+	policy := r.compactPolicyForTurn(modelID, params, extra)
+	status := compact.Evaluate(policy, int(lastUsage.TotalTokens))
+	extra["token_status"] = compactTokenStatusMap(status)
+	if policy.Scope == compact.ScopeBodyAfterPrefix && !boolFromAny(extra["auto_compact_window_prefill_server_observed"]) && lastUsage.InputTokens > 0 {
+		extra["auto_compact_window_prefill"] = lastUsage.InputTokens
+		extra["auto_compact_window_prefill_server_observed"] = true
+	}
+	if runtimeRecordEphemeral(record) {
+		record.Metadata.Extra = extra
+		r.saveEphemeralThreadRecord(record)
+		return &status, &TokenUsage{Total: total, Last: lastUsage, ModelContextWindow: positiveInt64Ptr(window)}, nil
+	}
+	if _, err := r.runtimeUpdateThreadMetadata(session.ThreadID(threadID), &session.MetadataPatch{Extra: extra}, true); err != nil {
+		return nil, nil, err
+	}
+	return &status, &TokenUsage{Total: total, Last: lastUsage, ModelContextWindow: positiveInt64Ptr(window)}, nil
+}
+
 func (r *RuntimeRouter) persistCompactTokenStatus(threadID string, modelID string, params *turn.TurnStartParams, aggregateUsage model.AgentUsage, lastUsage model.AgentUsage, reportedReasoningIncluded ...*bool) (*compact.TokenStatus, *TokenUsage, error) {
 	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil || strings.TrimSpace(threadID) == "" {
 		return nil, nil, nil
@@ -8678,12 +8975,20 @@ func lastAgentResponseUsage(result *turn.AgentLoopResult) model.AgentUsage {
 	if result == nil {
 		return model.AgentUsage{}
 	}
+	// Use the latest response that reported a usable context count. A later
+	// usage-less response (for example a stop or an interrupted follow-up) must
+	// not replace the context baseline with zero, and the aggregate Usage field
+	// is the sum of all responses in the turn rather than the active context.
 	for i := len(result.Responses) - 1; i >= 0; i-- {
-		if result.Responses[i] != nil {
-			return result.Responses[i].Usage
+		response := result.Responses[i]
+		if response == nil {
+			continue
+		}
+		if model.AgentUsageTotalTokens(response.Usage) > 0 {
+			return response.Usage
 		}
 	}
-	if result.Response != nil {
+	if result.Response != nil && model.AgentUsageTotalTokens(result.Response.Usage) > 0 {
 		return result.Response.Usage
 	}
 	return result.Usage
@@ -9270,6 +9575,16 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 				runner.activeContextIDs = r.activeAdditionalContextIDs(params.ThreadID)
 			}
 		}
+		compactionRateLimits := func(snapshot *model.ResponsesRateLimitSnapshot) {
+			if snapshot == nil {
+				return
+			}
+			merged := r.applyRuntimeRateLimits(request.ThreadID, request.TurnID, snapshot)
+			r.emitCompactionTokenCount(request.ThreadID, request.TurnID, params, merged, startedAt)
+		}
+		if runner, ok := baseRunner.(*agentCompactRunner); ok {
+			runner.onRateLimits = compactionRateLimits
+		}
 		var interrupt *turn.SamplingInterrupt
 		if active := r.activeRuntimeTurnStateSnapshot(params.ThreadID, params.TurnID); active != nil {
 			interrupt = active.SamplingInterrupt
@@ -9303,6 +9618,23 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	}
 	if len(compacted.NewHistory) == 0 {
 		return nil, nil, fmt.Errorf("context compaction returned an empty replacement history")
+	}
+	// Rust `drain_to_completed` records the compaction response's output
+	// items (marked compaction_output) and its TokenUsageRecord before it
+	// persists the replacement checkpoint. Group-1 token_count is emitted
+	// immediately when a rate-limit event arrives (stream callback) or as a
+	// fallback below; group-2 carries the compaction response's own usage.
+	compactionUsage := compactUsageToAgentUsage(compacted.Usage)
+	var compactionUsageRecord *rollout.TokenUsageRecord
+	var compactionTokenInfo map[string]any
+	if len(compacted.ResponseItems) > 0 || compactUsageHasTokens(compactionUsage) {
+		compactionUsageRecord, compactionTokenInfo = r.recordCompactionResponseOutputs(request.ThreadID, request.TurnID, compacted, compactionUsage, startedAt)
+	}
+	if merged, ok := r.latestRuntimeRateLimits(request.ThreadID); ok {
+		r.emitCompactionTokenCount(request.ThreadID, request.TurnID, params, merged, startedAt)
+	}
+	if compactionTokenInfo != nil {
+		r.emitCompactionTokenState(request.ThreadID, request.TurnID, compactionTokenInfo, compactionUsageRecord)
 	}
 	// Rust #61390: compaction can drop active client context while
 	// deduplication keeps later turns from re-sending unchanged values.
@@ -9427,6 +9759,29 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	if params.BaseInstructions != nil {
 		baseInstructions = *params.BaseInstructions
 	}
+	// Rust records the compaction response's TokenUsageRecord before replacing
+	// the window, and the replacement's token_count/recompute reads that record's
+	// thread total. Carry the updated total into the record extra so the
+	// compacted token_count and the resumed recorder do not fall back to the
+	// pre-compaction baseline.
+	if compactionTokenInfo != nil {
+		if total, ok := compactionTokenInfo["total_token_usage"]; ok && total != nil {
+			extra["total_token_usage"] = total
+			if usageInfo, ok := extra["token_usage_info"].(map[string]any); ok && usageInfo != nil {
+				usageInfo["total_token_usage"] = total
+				extra["token_usage_info"] = usageInfo
+			}
+		}
+	} else if compactionUsageRecord != nil {
+		if total := tokenUsageBreakdownFromMetadata(compactionUsageRecord.ThreadTokenUsage); total != nil {
+			totalMap := tokenUsageBreakdownRecordMap(total)
+			extra["total_token_usage"] = totalMap
+			if usageInfo, ok := extra["token_usage_info"].(map[string]any); ok && usageInfo != nil {
+				usageInfo["total_token_usage"] = totalMap
+				extra["token_usage_info"] = usageInfo
+			}
+		}
+	}
 	r.recomputeCompactedTokenUsage(record, extra, params.WindowModel, params.ReplacementParams, baseInstructions)
 	if compacted.Source != "" {
 		extra["compaction_source"] = string(compacted.Source)
@@ -9485,7 +9840,11 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	if err := r.runtimeSaveThreadRecord(record); err != nil {
 		return nil, nil, err
 	}
-	if rolloutErr := r.appendRuntimeCompactedWithResponse(request.ThreadID, request.TurnID, compacted.Summary, record.Items, compacted.ResponseID, now); rolloutErr != nil {
+	compactedMessage := strings.TrimSpace(compacted.Summary)
+	if compactedMessage != "" && !strings.HasPrefix(compactedMessage, compact.SummaryPrefix+"\n") {
+		compactedMessage = compact.SummaryPrefix + "\n" + compactedMessage
+	}
+	if rolloutErr := r.appendRuntimeCompactedWithResponse(request.ThreadID, request.TurnID, compactedMessage, compactedItems, compacted.ResponseID, now); rolloutErr != nil {
 		slog.Warn("failed to persist compaction checkpoint to rollout", "thread_id", request.ThreadID, "turn_id", request.TurnID, "phase", request.Phase, "item_count", len(record.Items), "error", rolloutErr)
 	}
 	if replacementContext != nil {
@@ -9493,7 +9852,23 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 			slog.Warn("failed to persist compaction baseline to rollout", "thread_id", request.ThreadID, "turn_id", request.TurnID, "phase", request.Phase, "error", rolloutErr)
 		}
 	}
-	r.notifyContextCompactionItemCompleted(request.ThreadID, request.TurnID, compactionItem)
+	// Rust's compaction checkpoint emits the applied thread settings and a
+	// fresh token_count (with the locally estimated last usage) right after the
+	// replacement world-state/turn-context baseline.
+	if replacementContext != nil {
+		r.checkpointThreadSettings(request.ThreadID)
+		info, latest := r.appendCompactedTokenCount(request.ThreadID, record, replacementContext, params, startedAt, now)
+		if rec := r.activeTurnRecorder(request.ThreadID, request.TurnID); rec != nil {
+			rec.setTokenState(info, latest)
+		}
+	} else {
+		r.checkpointThreadSettings(request.ThreadID)
+		info, latest := r.appendCompactedTokenCount(request.ThreadID, record, nil, params, startedAt, now)
+		if rec := r.activeTurnRecorder(request.ThreadID, request.TurnID); rec != nil {
+			rec.setTokenState(info, latest)
+		}
+	}
+	r.notifyContextCompactionItemCompleted(request.ThreadID, request.TurnID, compactionItem, startedAt)
 	r.emitCompactionAnalyticsEvent(ctx, params.ConnectionID, record, request, compacted, nil, startedAt, now, activeContextTokensBefore)
 	// Rust c2bcb9a26b: restart Guardian review sessions after parent history
 	// rewrites, seeding them with the latest reusable compaction when the
@@ -9705,6 +10080,279 @@ func (r *RuntimeRouter) compactEnvironmentContext(ctx context.Context, record *s
 	}), nil
 }
 
+func compactUsageToAgentUsage(usage *compact.Usage) model.AgentUsage {
+	if usage == nil {
+		return model.AgentUsage{}
+	}
+	return model.AgentUsage{
+		InputTokens:           usage.InputTokens,
+		CachedInputTokens:     usage.CachedInputTokens,
+		CacheWriteInputTokens: usage.CacheWriteInputTokens,
+		OutputTokens:          usage.OutputTokens,
+		ReasoningOutputTokens: usage.ReasoningOutputTokens,
+		TotalTokens:           usage.TotalTokens,
+	}
+}
+
+func compactUsageHasTokens(usage model.AgentUsage) bool {
+	return usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.TotalTokens > 0
+}
+
+func (r *RuntimeRouter) recordCompactionResponseOutputs(threadID, turnID string, compacted *compact.Result, usage model.AgentUsage, startedAt time.Time) (*rollout.TokenUsageRecord, map[string]any) {
+	if r == nil || compacted == nil {
+		return nil, nil
+	}
+	// Rust records each compaction output item as a response_item with
+	// CodexHarnessMetadata::compaction_output. Keep the display-facing
+	// item_completed stream untouched: only ContextCompaction is displayed.
+	items := make([]session.Item, 0, len(compacted.ResponseItems))
+	for i := range compacted.ResponseItems {
+		item := compacted.ResponseItems[i]
+		itemType := firstNonEmpty(item.Type, "message")
+		if strings.EqualFold(itemType, "compaction") || strings.EqualFold(itemType, "context_compaction") {
+			continue
+		}
+		role := strings.TrimSpace(item.Role)
+		if role == "" && (strings.EqualFold(itemType, "message") || strings.EqualFold(itemType, "agent_message")) {
+			role = "assistant"
+		}
+		data := cloneAnyMap(item.Data)
+		if data == nil {
+			data = map[string]any{}
+		}
+		harnessMetadata := map[string]any{
+			"compaction_output": true,
+			"client_authored":   false,
+		}
+		if existing, ok := data["harness_metadata"].(map[string]any); ok {
+			for key, value := range existing {
+				if _, set := harnessMetadata[key]; !set {
+					harnessMetadata[key] = value
+				}
+			}
+		}
+		data["harness_metadata"] = harnessMetadata
+		metadata := appTurnMetadata(turnID, nil)
+		metadata["responseOnly"] = true
+		metadata["hiddenFromThread"] = true
+		metadata["compaction_output"] = true
+		raw := append(json.RawMessage(nil), item.Raw...)
+		if len(raw) == 0 {
+			if encoded, err := json.Marshal(item.Data); err == nil && len(encoded) > 0 && string(encoded) != "null" {
+				raw = encoded
+			}
+		}
+		sessionItem := session.Item{
+			ID: item.ID, Type: itemType, Role: role, Text: item.Text,
+			CreatedAt: startedAt, Metadata: metadata, Data: data,
+			Raw: raw, CallID: item.CallID, ResponseID: compacted.ResponseID,
+		}
+		items = append(items, sessionItem)
+	}
+	if len(items) > 0 {
+		if _, err := r.runtimeAppendItemsWithRawEvents(session.ThreadID(threadID), items, false); err == nil {
+			_ = r.appendRuntimeRollout(threadID, items, startedAt)
+		}
+	}
+	now := time.Now().UTC()
+	var latest *rollout.TokenUsageRecord
+	if path, pathErr := r.runtimeRolloutPath(threadID); pathErr == nil && strings.TrimSpace(path) != "" {
+		if lines, _, loadErr := rollout.Load(path); loadErr == nil {
+			latest = rollout.LatestTokenUsageRecord(lines)
+		}
+	}
+	turnTotal, threadTotal := recordTokenUsageLikeRust(latest, strings.TrimSpace(turnID), usage)
+	record := rollout.TokenUsageRecord{
+		ThreadID: threadID, TurnID: turnID, SessionID: threadID, RootTurnID: turnID,
+		ResponseID: compacted.ResponseID, Model: rollout.TokenUsageModel(compacted.Model, compacted.Model),
+		Usage: tokenUsageRecordMap(usage), TurnTokenUsage: tokenUsageRecordMap(turnTotal),
+		ThreadTokenUsage: tokenUsageRecordMap(threadTotal),
+	}
+	_ = r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenUsageRecord(record, now)
+	})
+	return &record, map[string]any{
+		"total_token_usage":             tokenUsageBreakdownRecordMap(tokenUsageBreakdownFromAgentUsage(threadTotal)),
+		"last_token_usage":              tokenUsageBreakdownRecordMap(tokenUsageBreakdownFromAgentUsage(usage)),
+		"last_usage_includes_reasoning": false,
+	}
+}
+
+func (r *RuntimeRouter) emitCompactionTokenState(threadID, turnID string, info map[string]any, latest *rollout.TokenUsageRecord) {
+	if r == nil || len(info) == 0 {
+		return
+	}
+	rateMap := map[string]any(nil)
+	var snapshot auth.RateLimitSnapshot
+	hasRate := false
+	if merged, ok := r.latestRuntimeRateLimits(threadID); ok {
+		snapshot = merged
+		hasRate = true
+		rateMap = authRateLimitToRolloutMap(merged)
+	}
+	now := time.Now().UTC()
+	_ = r.withRuntimeRollout(strings.TrimSpace(threadID), func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenCount(info, rateMap, now)
+	})
+	r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
+		ThreadID: threadID, TurnID: turnID,
+		TokenUsage: tokenUsageFromTokenInfoMap(info),
+	})
+	if hasRate {
+		r.notifyRateLimitsUpdated(snapshot)
+	}
+	if latest != nil {
+		if rec := r.activeTurnRecorder(threadID, turnID); rec != nil {
+			rec.setTokenState(info, latest)
+		}
+	}
+}
+
+func (r *RuntimeRouter) emitCompactionTokenCount(threadID, turnID string, params *runtimeCompactRequest, rateLimits auth.RateLimitSnapshot, startedAt time.Time) {
+	if r == nil {
+		return
+	}
+	// Rust update_rate_limits emits the current TokenUsageInfo immediately.
+	// During compaction this is the pre-compaction baseline (group 1).
+	info := map[string]any(nil)
+	if rec := r.activeTurnRecorder(threadID, turnID); rec != nil {
+		rec.usageMu.Lock()
+		rec.beginUsageState()
+		info = cloneAnyMapForRouter(rec.latestTokenInfo)
+		rec.usageMu.Unlock()
+	}
+	if len(info) == 0 {
+		if record, recordErr := r.threadRecord(session.ThreadID(threadID), true, false); recordErr == nil && record != nil {
+			if extraInfo, ok := record.Metadata.Extra["token_usage_info"].(map[string]any); ok && len(extraInfo) > 0 {
+				info = cloneAnyMapForRouter(extraInfo)
+			}
+		}
+	}
+	if len(info) == 0 {
+		if path, pathErr := r.runtimeRolloutPath(threadID); pathErr == nil && strings.TrimSpace(path) != "" {
+			if lines, _, loadErr := rollout.Load(path); loadErr == nil {
+				for i := len(lines) - 1; i >= 0; i-- {
+					line := &lines[i]
+					if line.Type != "event_msg" {
+						continue
+					}
+					var event struct {
+						Type string         `json:"type"`
+						Info map[string]any `json:"info"`
+					}
+					if json.Unmarshal(line.Payload, &event) == nil && event.Type == "token_count" && len(event.Info) > 0 {
+						info = cloneAnyMapForRouter(event.Info)
+						break
+					}
+				}
+			}
+		}
+	}
+	if len(info) == 0 {
+		window := int64(258400)
+		if params != nil && params.WindowModel != "" {
+			if resolved := r.effectiveModelContextWindowForModel(params.WindowModel, params.ReplacementParams); resolved > 0 {
+				window = resolved
+			}
+		}
+		info = map[string]any{
+			"total_token_usage":             tokenUsageRecordMap(model.AgentUsage{}),
+			"last_token_usage":              tokenUsageRecordMap(model.AgentUsage{}),
+			"last_usage_includes_reasoning": false,
+			"model_context_window":          window,
+		}
+	}
+	now := time.Now().UTC()
+	rateMap := authRateLimitToRolloutMap(rateLimits)
+	_ = r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenCount(info, rateMap, now)
+	})
+	r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
+		ThreadID: threadID, TurnID: turnID,
+		TokenUsage: tokenUsageFromTokenInfoMap(info),
+	})
+	r.notifyRateLimitsUpdated(rateLimits)
+}
+
+// appendCompactedTokenCount persists the token_count event that follows a
+// compaction checkpoint. Rust recomputes local usage for the replacement window
+// and reports last_usage_includes_reasoning=true with zero last input/output
+// tokens while keeping the accumulated total.
+func (r *RuntimeRouter) appendCompactedTokenCount(threadID string, record *session.Record, replacement *compactionReplacementContext, request *runtimeCompactRequest, startedAt time.Time, now time.Time) (map[string]any, *rollout.TokenUsageRecord) {
+	if r == nil || record == nil {
+		return nil, nil
+	}
+	configParams := &turn.TurnStartParams{ThreadID: threadID, CWD: record.Metadata.CWD, Model: record.Metadata.Model}
+	if replacement != nil && replacement.RunConfig != nil {
+		configParams.Model = firstNonEmpty(replacement.RunConfig.Model, record.Metadata.Model)
+	}
+	modelID := firstNonEmpty(configParams.Model, record.Metadata.Model)
+	window := r.effectiveModelContextWindowForModel(modelID, configParams)
+	total := any(tokenUsageRecordMap(model.AgentUsage{}))
+	if extra := record.Metadata.Extra; extra != nil {
+		if v, ok := extra["total_token_usage"]; ok {
+			if breakdown := tokenUsageBreakdownFromMetadata(v); breakdown != nil {
+				total = tokenUsageBreakdownRecordMap(breakdown)
+			} else {
+				total = v
+			}
+		} else if v, ok := extra["totalTokens"]; ok {
+			total = tokenUsageRecordMap(model.AgentUsage{TotalTokens: int64FromAnyValue(v)})
+		}
+	}
+	last := map[string]any{
+		"input_tokens":             0,
+		"cached_input_tokens":      0,
+		"cache_write_input_tokens": 0,
+		"output_tokens":            0,
+		"reasoning_output_tokens":  0,
+		"total_tokens":             0,
+	}
+	// Rust reports the compacted estimate as total_tokens on the zero last
+	// usage (local estimate of the replacement window).
+	estimated := 0
+	if record.Metadata.Extra != nil {
+		if raw, ok := record.Metadata.Extra["last_token_usage"]; ok {
+			if m, ok := raw.(map[string]any); ok {
+				estimated = int(int64FromAnyValue(firstMapValue(m, "total_tokens", "totalTokens")))
+			}
+		}
+	}
+	if estimated > 0 {
+		last["total_tokens"] = estimated
+	}
+	if window <= 0 {
+		window = 258400
+	}
+	info := map[string]any{
+		"total_token_usage":             total,
+		"last_token_usage":              last,
+		"last_usage_includes_reasoning": true,
+		"model_context_window":          window,
+	}
+	rateMap := map[string]any(nil)
+	if snapshot, ok := r.latestRuntimeRateLimits(threadID); ok {
+		rateMap = authRateLimitToRolloutMap(snapshot)
+	}
+	_ = r.withRuntimeRollout(strings.TrimSpace(threadID), func(recorder *rollout.Recorder) error {
+		return recorder.AppendTokenCount(info, rateMap, now)
+	})
+	r.notify(NotificationThreadTokenUsageUpdated, &ThreadTokenUsageUpdatedNotification{
+		ThreadID: threadID, TurnID: request.TurnID,
+		TokenUsage: tokenUsageFromTokenInfoMap(info),
+	})
+	if snapshot, ok := r.latestRuntimeRateLimits(threadID); ok {
+		r.notifyRateLimitsUpdated(snapshot)
+	}
+	var latest *rollout.TokenUsageRecord
+	if path, pathErr := r.runtimeRolloutPath(threadID); pathErr == nil && strings.TrimSpace(path) != "" {
+		if lines, _, loadErr := rollout.Load(path); loadErr == nil {
+			latest = rollout.LatestTokenUsageRecord(lines)
+		}
+	}
+	return info, latest
+}
+
 func (r *RuntimeRouter) notifyContextCompactionItemStarted(threadID string, turnID string, item session.Item) {
 	threadItem := BuildThreadItem(item)
 	r.notify(NotificationItemStarted, &ItemStartedNotification{
@@ -9715,13 +10363,29 @@ func (r *RuntimeRouter) notifyContextCompactionItemStarted(threadID string, turn
 	})
 }
 
-func (r *RuntimeRouter) notifyContextCompactionItemCompleted(threadID string, turnID string, item session.Item) {
+func (r *RuntimeRouter) notifyContextCompactionItemCompleted(threadID string, turnID string, item session.Item, startedAt ...time.Time) {
 	threadItem := BuildThreadItem(item)
+	completedAtMS := item.CreatedAt.UTC().UnixMilli()
+	startedAtMS := completedAtMS
+	if len(startedAt) > 0 && !startedAt[0].IsZero() {
+		startedAtMS = startedAt[0].UTC().UnixMilli()
+	}
+	// Rust appends an event_msg ItemCompleted(ContextCompaction) when the
+	// compaction item finishes; Go's live notification already carries the
+	// item, so persist the same event in the rollout here.
+	if rawCore, coreTurnID, err := rollout.CoreTurnItemJSONFromSessionItem(&item); err == nil && len(rawCore) > 0 {
+		if strings.TrimSpace(coreTurnID) == "" {
+			coreTurnID = strings.TrimSpace(turnID)
+		}
+		_ = r.withRuntimeRollout(strings.TrimSpace(threadID), func(recorder *rollout.Recorder) error {
+			return recorder.AppendItemCompleted(rawCore, coreTurnID, time.UnixMilli(startedAtMS).UTC(), time.UnixMilli(completedAtMS).UTC())
+		})
+	}
 	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
 		ThreadID:      strings.TrimSpace(threadID),
 		TurnID:        strings.TrimSpace(turnID),
 		Item:          threadItemPayload(threadItem),
-		CompletedAtMS: item.CreatedAt.UTC().UnixMilli(),
+		CompletedAtMS: completedAtMS,
 	})
 }
 
@@ -9742,7 +10406,7 @@ func compactUsageMetadataMap(usage *compact.Usage) map[string]any {
 		"cacheWriteInputTokens": usage.CacheWriteInputTokens,
 		"outputTokens":          usage.OutputTokens,
 		"reasoningOutputTokens": usage.ReasoningOutputTokens,
-		"totalTokens":           usage.InputTokens + usage.OutputTokens,
+		"totalTokens":           usage.TotalTokens,
 	}
 }
 
@@ -10832,6 +11496,14 @@ type appTurnRunConfig struct {
 	// ran with, persisted in the turn-context record for a cold resume
 	// (Rust #53419).
 	PermissionProfileJSON string
+	// SandboxPolicyJSON is the canonical legacy sandbox policy object recorded
+	// on the turn-context line. Rust writes {"type":"read-only"} or
+	// {"type":"workspace-write",...}, while analyticsSandboxPolicy keeps the
+	// underscore-separated telemetry tag.
+	SandboxPolicyJSON json.RawMessage
+	// DisabledPluginIDs is the turn-start plugin selection persisted in the
+	// turn-context record; an empty observed list is preserved.
+	DisabledPluginIDs *[]string
 	// ActivePluginIDsAtTurnStart is the turn-start plugin inventory captured for
 	// turn analytics (Rust #46323). nil means the inventory was not observed.
 	ActivePluginIDsAtTurnStart *[]string
@@ -10937,13 +11609,15 @@ type responsesMetadataLineage struct {
 }
 
 func (r *RuntimeRouter) appTurnConfig(ctx context.Context, threadID string, turnID string, connectionID string, params *turn.TurnStartParams, startedAtMS int64, turnRuntime *turn.Runtime) (*appTurnRunConfig, error) {
-	return r.appTurnConfigWithOptions(ctx, threadID, turnID, connectionID, params, startedAtMS, turnRuntime, true)
+	return r.appTurnConfigWithOptions(ctx, threadID, turnID, connectionID, params, startedAtMS, turnRuntime, true, false)
 }
 
 // appTurnConfigWithOptions builds the turn configuration. Compaction disables
 // prewarm consumption: preparing its replacement context is not a sampling
-// request and must not consume the next turn's prepared response.
-func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID string, turnID string, connectionID string, params *turn.TurnStartParams, startedAtMS int64, turnRuntime *turn.Runtime, consumePrewarm bool) (*appTurnRunConfig, error) {
+// request and must not consume the next turn's prepared response. When
+// freshWindow is true, world-state providers render a complete initial context
+// instead of diffing against the previous window's persisted sections.
+func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID string, turnID string, connectionID string, params *turn.TurnStartParams, startedAtMS int64, turnRuntime *turn.Runtime, consumePrewarm bool, freshWindow bool) (*appTurnRunConfig, error) {
 	cfg, err := r.effectiveConfigForTurn(params)
 	if err != nil {
 		return nil, err
@@ -11016,7 +11690,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	}
 	inputItems := append([]any(nil), historyItems...)
 	historyInputItemCount := len(historyItems)
-	modelWorldStateItems, err := r.modelWorldStateInputItems(threadID, cfg, modelInfo, instructions, modelProviderConfig.ProviderID, historyItems)
+	modelWorldStateItems, err := r.modelWorldStateInputItemsWithFreshWindow(threadID, cfg, modelInfo, instructions, modelProviderConfig.ProviderID, historyItems, freshWindow)
 	if err != nil {
 		return nil, err
 	}
@@ -11065,17 +11739,18 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		modelTokenBudgetGuidanceAllowed(useModelTokenBudgetDefaults, cfg) {
 		guidanceMessage = tokenBudget.GuidanceMessage
 	}
-	if item, err := r.contextWindowGuidanceWorldStateInputItem(
+	if item, err := r.contextWindowGuidanceWorldStateInputItemWithFreshWindow(
 		threadID,
 		guidanceMessage != "",
 		guidanceMessage,
+		freshWindow,
 	); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
 	}
 	realtimeStateSessionItems := []session.Item{}
-	if item, err := r.realtimeWorldStateInputItem(threadID, cfg); err != nil {
+	if item, err := r.realtimeWorldStateInputItemWithFreshWindow(threadID, cfg, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
@@ -11085,7 +11760,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	}
 	instructions, additionalInputItems, additionalContextItems := r.instructionsAndInputItemsWithAdditionalContext(threadID, instructions, params.AdditionalContext, cfg)
 	clockNoticeSessionItems := []session.Item{}
-	if items, sessions, err := r.turnEnvironmentContextInputItemForTurn(ctx, threadID, turnID, params, cfg); err != nil {
+	if items, sessions, err := r.turnEnvironmentContextInputItemForTurnWithFreshWindow(ctx, threadID, turnID, params, cfg, freshWindow); err != nil {
 		return nil, err
 	} else {
 		inputItems = append(inputItems, items...)
@@ -11096,14 +11771,24 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	// as standalone tool-output items.
 	inputItems = append(inputItems, hookEncryptedContextInputItems(params.HookEncryptedContexts)...)
 	permissionsSessionItems := []session.Item{}
-	if items, err := r.permissionsWorldStateInputItems(threadID, params, modelInfo, cfg); err != nil {
-		return nil, err
-	} else if len(items) > 0 {
-		inputItems = append(inputItems, items...)
-		permissionsSessionItems = append(permissionsSessionItems, permissionsWorldStateSessionItemsForTurn(turnID, items, time.UnixMilli(startedAtMS).UTC())...)
+	// The permissions instructions belong to the same developer message as the
+	// skills catalog. Persist its world-state snapshot without appending a
+	// second standalone developer item.
+	if permissionsErr := r.persistPermissionsWorldStateForTurn(threadID, params, modelInfo, cfg); permissionsErr != nil {
+		return nil, permissionsErr
 	}
+	var permissionsItems []any
+	if cfg != nil && cfg.IncludePermissionsInstructions() {
+		options := r.permissionPromptOptionsForTurn(threadID, params, modelInfo, cfg)
+		if rendered, _ := r.permissionsInstructionsForTurn(params, cfg, options); strings.TrimSpace(rendered) != "" {
+			permissionsItems = []any{modelInputTextMessage("developer", rendered)}
+		}
+	}
+	// Rust delivers the permissions instructions inside the skills/harness
+	// developer message (content_item_kinds host_skills.instructions +
+	// permissions.instructions) rather than as a standalone developer item.
 	collaborationModeSessionItems := []session.Item{}
-	if item, err := r.collaborationModeWorldStateInputItem(threadID, params, modelInfo, cfg); err != nil {
+	if item, err := r.collaborationModeWorldStateInputItemWithFreshWindow(threadID, params, modelInfo, cfg, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
@@ -11112,13 +11797,14 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		}
 	}
 	persistentModeSessionItems := []session.Item{}
-	if item, err := r.persistentModeWorldStateInputItem(
+	if item, err := r.persistentModeWorldStateInputItemWithFreshWindow(
 		threadID,
 		params,
 		turnID,
 		appReasoningEffortForTurn(cfg, params),
 		modelInfo,
 		cfg,
+		freshWindow,
 	); err != nil {
 		return nil, err
 	} else if item != nil {
@@ -11132,12 +11818,12 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	} else if item != nil {
 		inputItems = append(inputItems, item)
 	}
-	if item, err := r.multiAgentModeInputItem(threadID, cfg, params); err != nil {
+	if item, err := r.multiAgentModeInputItemWithFreshWindow(threadID, cfg, params, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
 	}
-	if item, err := r.modelCatalogWorldStateInputItem(threadID, cfg); err != nil {
+	if item, err := r.modelCatalogWorldStateInputItemWithFreshWindow(threadID, cfg, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
@@ -11148,7 +11834,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	// reports MCP unavailability through its own notice.
 	preserveParentToolDeclarations := r.threadMCPServersDisabled(threadID) &&
 		features.Enabled(cfg.FeatureSettings(), "prediction_preserve_parent_tools")
-	if item, err := r.deferredToolsWorldStateForTurn(threadID, turnRuntime, cfg, preserveParentToolDeclarations); err != nil {
+	if item, err := r.deferredToolsWorldStateForTurnWithFreshWindow(threadID, turnRuntime, cfg, preserveParentToolDeclarations, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
@@ -11161,19 +11847,19 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		writeStdinAvailable = turnRuntime.ExposesTool(tool.DefaultWriteStdinToolName)
 	}
 	commandSessions := commandSessionsSectionResult{}
-	if result, commandSessionsErr := r.commandSessionsWorldStateSection(threadID, turnID, cfg, writeStdinAvailable, time.UnixMilli(startedAtMS).UTC(), false); commandSessionsErr != nil {
+	if result, commandSessionsErr := r.commandSessionsWorldStateSection(threadID, turnID, cfg, writeStdinAvailable, time.UnixMilli(startedAtMS).UTC(), freshWindow); commandSessionsErr != nil {
 		return nil, commandSessionsErr
 	} else if result.Item != nil {
 		inputItems = append(inputItems, result.Item)
 		commandSessions = result
 	}
-	if item, err := r.pluginGuidanceWorldStateInputItem(threadID, modelInfo); err != nil {
+	if item, err := r.pluginGuidanceWorldStateInputItemWithFreshWindow(threadID, modelInfo, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
 	}
 	var appsGuidanceItems []session.Item
-	if item, err := r.appsGuidanceWorldStateInputItem(threadID, cfg, modelInfo); err != nil {
+	if item, err := r.appsGuidanceWorldStateInputItemWithFreshWindow(threadID, cfg, modelInfo, freshWindow); err != nil {
 		return nil, err
 	} else if item != nil {
 		inputItems = append(inputItems, item)
@@ -11205,11 +11891,35 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	instructions = r.instructionsWithPluginContext(threadID, cfg, params, instructions)
 	var skillInputItems []any
 	var postToolInputItems turn.ToolPostExecutionInputItems
+	skillBaseInstructions := instructions
 	instructions, skillInputItems, postToolInputItems, err = r.instructionsWithSkillsContextForTurn(ctx, threadID, turnID, cfg, params, instructions)
 	if err != nil {
 		return nil, err
 	}
+	if freshWindow {
+		// Rust's fresh-window developer bundle carries only the skills catalog
+		// (and permissions appended below). Keep Instructions separate.
+		_ = skillBaseInstructions
+		skillInputItems = truncateSkillDeveloperItems(skillInputItems)
+	}
+	if r.analyticsThreadSnapshot(threadID).IsFirstTurn {
+		_ = skillBaseInstructions
+		skillInputItems = truncateSkillDeveloperItems(skillInputItems)
+	}
 	instructions = r.instructionsWithMemoryToolContext(cfg, instructions)
+	if len(permissionsItems) > 0 {
+		skillInputItems = mergePermissionsIntoSkillInstructionItems(skillInputItems, permissionsItems)
+	}
+	if len(skillInputItems) == 0 && len(permissionsItems) > 0 && cfg != nil && cfg.IncludeSkillInstructions() {
+		// The skills catalog is delivered through `instructions` in Go; Rust
+		// records the combined skills/permissions developer item even when no
+		// explicit skill mention was selected.
+		skillInputItems = []any{model.DeveloperMessageInputItem("<skills_instructions>\n" + strings.TrimSpace(instructions) + "\n</skills_instructions>")}
+		merged := mergePermissionsIntoSkillInstructionItems(skillInputItems, permissionsItems)
+		if len(merged) > 0 {
+			skillInputItems = merged
+		}
+	}
 	sessionItems := additionalContextSessionItems(turnID, additionalContextItems, time.UnixMilli(startedAtMS).UTC())
 	// Rust #66370: a scheduled run can get its whole prompt from additional
 	// context, so keep the prompt itself ahead of the reply.
@@ -11225,6 +11935,9 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	sessionItems = append(sessionItems, collaborationModeSessionItems...)
 	sessionItems = append(sessionItems, persistentModeSessionItems...)
 	sessionItems = append(sessionItems, skillInstructionSessionItemsForTurn(turnID, skillInputItems, time.UnixMilli(startedAtMS).UTC())...)
+	if len(permissionsItems) > 0 && len(skillInputItems) == 0 {
+		sessionItems = append(sessionItems, permissionsWorldStateSessionItemsForTurn(turnID, permissionsItems, time.UnixMilli(startedAtMS).UTC())...)
+	}
 	if commandSessions.SessionItem.ID != "" {
 		sessionItems = append(sessionItems, commandSessions.SessionItem)
 	}
@@ -11251,6 +11964,17 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	postToolInputItems = r.networkApprovalPostToolInputItems(threadID, turnID, postToolInputItems, appendExtraSessionItems)
 	inputItems = append(inputItems, skillInputItems...)
 	initialContextItems := append([]any(nil), inputItems[historyInputItemCount:]...)
+	// Rust records the window-opening developer/user context as response-only
+	// rollout items on the first turn (before the accepted user prompt), while
+	// keeping it out of the thread-visible item list.
+	if freshWindow || r.analyticsThreadSnapshot(threadID).IsFirstTurn {
+		initialContextItems = ensureInitialContextInstructions(initialContextItems, instructions)
+		initialSessionItems, contextErr := r.initialContextSessionItemsForTurn(turnID, initialContextItems, time.UnixMilli(startedAtMS).UTC())
+		if contextErr != nil {
+			return nil, contextErr
+		}
+		sessionItems = append(initialSessionItems, sessionItems...)
+	}
 	// Rust #54053: the request's client-metadata update (replacement then patch)
 	// lands on the turn's own client metadata, which is then merged over the
 	// configured Responses metadata.
@@ -11430,6 +12154,8 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		SandboxPolicy:           analyticsSandboxPolicy(permissionProfile, cwd),
 		SandboxNetworkAccess:    analyticsSandboxNetworkAccess(permissionProfile),
 		PermissionProfileJSON:   sandboxPermissionProfileJSON(permissionProfile),
+		SandboxPolicyJSON:       turnContextSandboxPolicyJSON(permissionProfile),
+		DisabledPluginIDs:       disabledPluginIDsPointer(r.threadDisabledPluginIDs(threadID)),
 		// The inventory is captured when the turn is admitted so a later plugin
 		// reconciliation cannot change what the turn started with (Rust #46323).
 		ActivePluginIDsAtTurnStart:    r.turnAnalyticsPluginInventory(threadID, turnID),
@@ -11560,6 +12286,10 @@ func approvalPolicyRoutesToGuardian(policy sandbox.AskForApproval) bool {
 // enabled (#46006): the environment context renders without a date and the
 // CurrentTimeUnavailable notice is returned alongside it.
 func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurn(ctx context.Context, threadID string, turnID string, params *turn.TurnStartParams, cfg *config.Config) ([]any, []session.Item, error) {
+	return r.turnEnvironmentContextInputItemForTurnWithFreshWindow(ctx, threadID, turnID, params, cfg, false)
+}
+
+func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurnWithFreshWindow(ctx context.Context, threadID string, turnID string, params *turn.TurnStartParams, cfg *config.Config, freshWindow bool) ([]any, []session.Item, error) {
 	if cfg != nil && !cfg.IncludeEnvironmentContext() {
 		return nil, nil, nil
 	}
@@ -11608,12 +12338,21 @@ func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurn(ctx context.Conte
 	}
 	text := ""
 	if record, recordErr := r.threadRecord(session.ThreadID(threadID), true, true); recordErr == nil && record != nil {
-		transition, transitionErr := r.recordEnvironmentWorldState(record, section, true, true, loadSubagents)
-		if transitionErr != nil {
-			return nil, nil, transitionErr
-		}
-		if transition.Fragment != "" {
-			text = wrapEnvironmentContext(transition.Fragment)
+		if freshWindow {
+			transition, transitionErr := r.recordEnvironmentWorldState(record, section, true, true, loadSubagents)
+			if transitionErr != nil {
+				return nil, nil, transitionErr
+			}
+			_ = transition
+			text = wrapEnvironmentContext(section.renderFull(environmentWorldStateRemovals{}, loadSubagents()))
+		} else {
+			transition, transitionErr := r.recordEnvironmentWorldState(record, section, true, true, loadSubagents)
+			if transitionErr != nil {
+				return nil, nil, transitionErr
+			}
+			if transition.Fragment != "" {
+				text = wrapEnvironmentContext(transition.Fragment)
+			}
 		}
 	} else {
 		// Without a persisted snapshot the section has no previous state, so
@@ -16192,6 +16931,58 @@ func skillMentionInputsFromTurn(params *turn.TurnStartParams) []promptctx.SkillM
 // buildRenderedMessage converts one rendered context fragment into a response
 // message while keeping every typed content item and its positional
 // classification (Rust context_manager::build_rendered_message, #40184).
+func (r *RuntimeRouter) initialContextSessionItemsForTurn(turnID string, items []any, createdAt time.Time) ([]session.Item, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	// The fresh-window context is skills + permissions in one developer message
+	// followed by one environment context user message. Exclude tool catalog
+	// declarations (which have their own persistence path) and entries already
+	// persisted by per-section session items.
+	out := make([]session.Item, 0, len(items))
+	for index, rawItem := range items {
+		raw, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := strings.TrimSpace(stringFromAny(raw["role"]))
+		text := strings.TrimSpace(textFromInputItemContent(raw["content"]))
+		if text == "" {
+			continue
+		}
+		if role != "developer" && role != "user" {
+			continue
+		}
+		if !inputItemLooksLikeInitialContext(role, text) {
+			continue
+		}
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			return nil, err
+		}
+		metadata := appTurnMetadata(turnID, map[string]any{"hiddenFromThread": true, "responseOnly": true})
+		out = append(out, session.Item{
+			ID:        fmt.Sprintf("initial-context-%s-%d", safeIdentifier(turnID), index+1),
+			Type:      "message",
+			Role:      role,
+			Text:      text,
+			Content:   []session.ContentPart{{Type: defaultSessionContentTypeForRole(role), Text: text}},
+			CreatedAt: createdAt,
+			Data:      map[string]any{"hiddenFromThread": true, "responseOnly": true},
+			Metadata:  metadata,
+			Raw:       encoded,
+		})
+	}
+	return out, nil
+}
+
+func inputItemLooksLikeInitialContext(role, text string) bool {
+	if role == "developer" {
+		return strings.Contains(text, "<skills_instructions>") || strings.Contains(text, "<permissions instructions>") || strings.Contains(text, "<environment_context>")
+	}
+	return strings.Contains(text, "<environment_context>")
+}
+
 func buildRenderedMessage(rendered *contextfrag.RenderedFragment) any {
 	if rendered == nil {
 		return nil
@@ -17882,6 +18673,10 @@ type realtimeWorldStateSnapshot struct {
 const collaborationModeInstructionsKind = "collaboration_mode"
 
 func (r *RuntimeRouter) collaborationModeWorldStateInputItem(threadID string, params *turn.TurnStartParams, info *model.ModelInfo, cfg *config.Config) (any, error) {
+	return r.collaborationModeWorldStateInputItemWithFreshWindow(threadID, params, info, cfg, false)
+}
+
+func (r *RuntimeRouter) collaborationModeWorldStateInputItemWithFreshWindow(threadID string, params *turn.TurnStartParams, info *model.ModelInfo, cfg *config.Config, freshWindow bool) (any, error) {
 	// Rust core/src/session/world_state.rs: the section is omitted entirely when
 	// `include_collaboration_mode_instructions` is false.
 	if !cfg.IncludeCollaborationModeInstructions() {
@@ -17919,22 +18714,31 @@ func (r *RuntimeRouter) collaborationModeWorldStateInputItem(threadID string, pa
 	instructions, hasInstructions := collaborationModeInstructions(params, info, updatePlanEnabled, defaultActive)
 
 	emit := false
-	switch previousKind {
-	case "absent":
+	if freshWindow {
 		emit = currentValid && hasInstructions
-	case "legacy":
-		emit = currentValid
-	case "current":
-		switch {
-		case !currentValid:
-			emit = true
-		case previous != current:
-			emit = !collaborationModeEmptyInstructionsUnchanged(previous, current, instructions)
-		case hasInstructions && !recordHasRetainedCollaborationMode(record) && firstNonEmpty(record.Metadata.LastResponseID, record.Metadata.PreviousResponseID) != "":
-			emit = true
+	}
+	if freshWindow && !emit {
+		// Empty/default collaboration mode still needs its snapshot refreshed
+		// for the replacement baseline.
+	}
+	if !freshWindow {
+		switch previousKind {
+		case "absent":
+			emit = currentValid && hasInstructions
+		case "legacy":
+			emit = currentValid
+		case "current":
+			switch {
+			case !currentValid:
+				emit = true
+			case previous != current:
+				emit = !collaborationModeEmptyInstructionsUnchanged(previous, current, instructions)
+			case hasInstructions && !recordHasRetainedCollaborationMode(record) && firstNonEmpty(record.Metadata.LastResponseID, record.Metadata.PreviousResponseID) != "":
+				emit = true
+			}
+		case "unknown":
+			// Unknown retained state is left visible for this turn, matching Rust.
 		}
-	case "unknown":
-		// Unknown retained state is left visible for this turn, matching Rust.
 	}
 
 	var snapshot json.RawMessage
@@ -18122,6 +18926,10 @@ func isRetainedRealtimeStartText(text string) bool {
 }
 
 func (r *RuntimeRouter) realtimeWorldStateInputItem(threadID string, cfg *config.Config) (any, error) {
+	return r.realtimeWorldStateInputItemWithFreshWindow(threadID, cfg, false)
+}
+
+func (r *RuntimeRouter) realtimeWorldStateInputItemWithFreshWindow(threadID string, cfg *config.Config, freshWindow bool) (any, error) {
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil {
 		return nil, err
@@ -18145,6 +18953,9 @@ func (r *RuntimeRouter) realtimeWorldStateInputItem(threadID string, cfg *config
 		previousKnown = false
 	}
 
+	if freshWindow {
+		previousKnown = false
+	}
 	var rendered *contextfrag.RenderedFragment
 	switch {
 	case current.Active && (!previousKnown || !previous.Active):
@@ -18188,6 +18999,10 @@ func (r *RuntimeRouter) realtimeWorldStateInputItem(threadID string, cfg *config
 // the thread moves to a different model. Rust #44946 removed the
 // `<personality_spec>` world-state section entirely.
 func (r *RuntimeRouter) modelWorldStateInputItems(threadID string, cfg *config.Config, info *model.ModelInfo, baseInstructions string, providerID string, historyItems []any) ([]any, error) {
+	return r.modelWorldStateInputItemsWithFreshWindow(threadID, cfg, info, baseInstructions, providerID, historyItems, false)
+}
+
+func (r *RuntimeRouter) modelWorldStateInputItemsWithFreshWindow(threadID string, cfg *config.Config, info *model.ModelInfo, baseInstructions string, providerID string, historyItems []any, freshWindow bool) ([]any, error) {
 	if info == nil || strings.TrimSpace(info.Slug) == "" {
 		return nil, nil
 	}
@@ -18195,7 +19010,7 @@ func (r *RuntimeRouter) modelWorldStateInputItems(threadID string, cfg *config.C
 	if err != nil {
 		return nil, err
 	}
-	if r.incrementalToolsWindowControlsModel(record, cfg, info, providerID, historyItems) {
+	if !freshWindow && r.incrementalToolsWindowControlsModel(record, cfg, info, providerID, historyItems) {
 		// Rust #53872: an incremental-tool window records model identity and
 		// instructions in the same `model` section and refreshes them through
 		// model_instructions fragments, so the ordinary model-switch path must
@@ -18214,6 +19029,9 @@ func (r *RuntimeRouter) modelWorldStateInputItems(threadID string, cfg *config.C
 		contextModel, _, contextKnown := previousTurnContextModelPersonality(record.Metadata.TurnContext)
 		previousModel = firstNonEmpty(contextModel, record.Metadata.Model)
 		modelKnown = contextKnown || strings.TrimSpace(previousModel) != ""
+	}
+	if freshWindow {
+		modelKnown = false
 	}
 	items := []any{}
 	if modelKnown && previousModel != currentModel && strings.TrimSpace(modelInstructions) != "" {
@@ -18315,6 +19133,10 @@ func applyModelTokenBudgetThreadDefaults(sessionDefaults map[string]any, cfg *co
 }
 
 func (r *RuntimeRouter) contextWindowGuidanceWorldStateInputItem(threadID string, enabled bool, message string) (any, error) {
+	return r.contextWindowGuidanceWorldStateInputItemWithFreshWindow(threadID, enabled, message, false)
+}
+
+func (r *RuntimeRouter) contextWindowGuidanceWorldStateInputItemWithFreshWindow(threadID string, enabled bool, message string, freshWindow bool) (any, error) {
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil {
 		return nil, err
@@ -18331,6 +19153,9 @@ func (r *RuntimeRouter) contextWindowGuidanceWorldStateInputItem(threadID string
 	const replacementNotice = "This context-window guidance replaces all previously provided context-window guidance."
 	const removalNotice = "The previously provided context-window guidance no longer applies."
 	hadGuidance := len(state.ContextWindowGuidance) > 0
+	if freshWindow {
+		hadGuidance = false
+	}
 	if !enabled || message == "" {
 		if !hadGuidance {
 			return nil, nil
@@ -18350,7 +19175,7 @@ func (r *RuntimeRouter) contextWindowGuidanceWorldStateInputItem(threadID string
 	if err != nil {
 		return nil, err
 	}
-	if sameJSONValue(state.ContextWindowGuidance, snapshot) {
+	if !freshWindow && sameJSONValue(state.ContextWindowGuidance, snapshot) {
 		return nil, nil
 	}
 	displayMessage := message
@@ -18444,11 +19269,19 @@ func (r *RuntimeRouter) multiAgentModeInputItem(threadID string, cfg *config.Con
 	return r.multiAgentModeInputItemForModel(threadID, cfg, params, nil)
 }
 
+func (r *RuntimeRouter) multiAgentModeInputItemWithFreshWindow(threadID string, cfg *config.Config, params *turn.TurnStartParams, freshWindow bool) (any, error) {
+	return r.multiAgentModeInputItemForModelWithFreshWindow(threadID, cfg, params, nil, freshWindow)
+}
+
 // multiAgentModeInputItemForModel is multiAgentModeInputItem with the model
 // catalog captured for the sampling step. Rust #44200 resolves the multi-agent
 // mode from the step's model info, so a mid-turn model switch also switches the
 // catalog-provided mode text.
 func (r *RuntimeRouter) multiAgentModeInputItemForModel(threadID string, cfg *config.Config, params *turn.TurnStartParams, info *model.ModelInfo) (any, error) {
+	return r.multiAgentModeInputItemForModelWithFreshWindow(threadID, cfg, params, info, false)
+}
+
+func (r *RuntimeRouter) multiAgentModeInputItemForModelWithFreshWindow(threadID string, cfg *config.Config, params *turn.TurnStartParams, info *model.ModelInfo, freshWindow bool) (any, error) {
 	if r == nil {
 		return nil, nil
 	}
@@ -18493,6 +19326,9 @@ func (r *RuntimeRouter) multiAgentModeInputItemForModel(threadID string, cfg *co
 		return nil, err
 	}
 	previous := decodeMultiAgentModeSnapshot(state.MultiAgentMode)
+	if freshWindow {
+		previous = decodedMultiAgentMode{State: worldStateAbsent}
+	}
 	fragmentText := ""
 	switch {
 	case mode.Kind != "none":
@@ -18673,10 +19509,16 @@ func (r *RuntimeRouter) multiAgentCatalogRoleInstructionsForVersion(cfg *config.
 // turn preserves the parent's tool declarations (Rust #65146). In that case the
 // recorded section is left untouched instead of being rewritten or cleared.
 func (r *RuntimeRouter) deferredToolsWorldStateForTurn(threadID string, runtime *turn.Runtime, cfg *config.Config, preserveParentDeclarations bool) (any, error) {
+	return r.deferredToolsWorldStateForTurnWithFreshWindow(threadID, runtime, cfg, preserveParentDeclarations, false)
+}
+
+func (r *RuntimeRouter) deferredToolsWorldStateForTurnWithFreshWindow(threadID string, runtime *turn.Runtime, cfg *config.Config, preserveParentDeclarations bool, freshWindow bool) (any, error) {
 	if preserveParentDeclarations {
 		return nil, nil
 	}
-	return r.deferredToolsWorldStateInputItem(threadID, runtime, features.Enabled(cfg.FeatureSettings(), "deferred_tool_world_state"), deferredToolsWorldStateFormat(cfg))
+	// A fresh window has no prior deferred declarations to diff; render the
+	// full current section even when the old window's snapshot matches.
+	return r.deferredToolsWorldStateInputItemWithFreshWindow(threadID, runtime, features.Enabled(cfg.FeatureSettings(), "deferred_tool_world_state"), deferredToolsWorldStateFormat(cfg), freshWindow)
 }
 
 // deferredToolsWorldStateFormat mirrors Rust #65680: the names-only hint applies
@@ -18689,6 +19531,10 @@ func deferredToolsWorldStateFormat(cfg *config.Config) contextfrag.DeferredNames
 }
 
 func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtime *turn.Runtime, enabled bool, format contextfrag.DeferredNamespaceFormat) (any, error) {
+	return r.deferredToolsWorldStateInputItemWithFreshWindow(threadID, runtime, enabled, format, false)
+}
+
+func (r *RuntimeRouter) deferredToolsWorldStateInputItemWithFreshWindow(threadID string, runtime *turn.Runtime, enabled bool, format contextfrag.DeferredNamespaceFormat, freshWindow bool) (any, error) {
 	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
 	if err != nil {
 		return nil, err
@@ -18699,6 +19545,10 @@ func (r *RuntimeRouter) deferredToolsWorldStateInputItem(threadID string, runtim
 	}
 	previous := map[string]string{}
 	previousKnown := len(state.Tools) > 0
+	if freshWindow {
+		previous = map[string]string{}
+		previousKnown = false
+	}
 	if previousKnown {
 		if err := json.Unmarshal(state.Tools, &previous); err != nil {
 			previousKnown = false

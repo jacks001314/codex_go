@@ -43,5 +43,5 @@ func additionalContextToolOutputRolloutItem(item *session.Item) (json.RawMessage
 	if err != nil {
 		return nil, nil, false
 	}
-	return encoded, append(json.RawMessage(nil), metadata...), true
+	return encoded, responseItemHarnessMetadata(item), true
 }

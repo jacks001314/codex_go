@@ -110,9 +110,11 @@ func appServerVersion() string {
 	if value := strings.TrimSpace(buildVersion); value != "" && value != defaultCodexVersion {
 		return value
 	}
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
-		return info.Main.Version
-	}
+	// Rust's app-server reports "0.0.0" for local workspace builds. Go module
+	// VCS pseudo-versions (v1.1.10-0.2026...+dirty) do not match that wire value
+	// and leak local build metadata, so use the same fixed version unless a
+	// release version was injected above.
+	_ = debug.ReadBuildInfo
 	return defaultCodexVersion
 }
 

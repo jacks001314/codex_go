@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 func TestStartCreatesActiveTurn(t *testing.T) {
@@ -16,14 +18,17 @@ func TestStartCreatesActiveTurn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
-	if response.Turn.ID != "turn-1" || response.Turn.Prompt != "hello" || response.Turn.StartedAt != 123 {
+	if _, err := uuid.Parse(response.Turn.ID); err != nil || len(response.Turn.ID) != 36 {
+		t.Fatalf("expected UUID turn id, got %q (%v)", response.Turn.ID, err)
+	}
+	if response.Turn.Prompt != "hello" || response.Turn.StartedAt != 123 {
 		t.Fatalf("unexpected turn: %#v", response.Turn)
 	}
 	steer, err := service.Steer(&TurnSteerParams{ThreadID: "thread-1", ExpectedTurnID: response.Turn.ID, Prompt: "more"})
 	if err != nil {
 		t.Fatalf("Steer() error = %v", err)
 	}
-	if steer.TurnID != "turn-1" {
+	if steer.TurnID != response.Turn.ID {
 		t.Fatalf("unexpected steer response: %#v", steer)
 	}
 }

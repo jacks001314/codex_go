@@ -20,6 +20,7 @@ const (
 	ErrorAPIKeySpendLimitExceeded       APIErrorKind = "apiKeySpendLimitExceeded"
 	ErrorProjectSpendLimitExceeded      APIErrorKind = "projectSpendLimitExceeded"
 	ErrorOrganizationSpendLimitExceeded APIErrorKind = "organizationSpendLimitExceeded"
+	ErrorGatewaySpendLimitExceeded      APIErrorKind = "gatewaySpendLimitExceeded"
 	ErrorUsageNotIncluded               APIErrorKind = "usageNotIncluded"
 	// ErrorSessionBudgetExceeded is the provider's terminal `budget_reached`
 	// failure (Rust #59228).
@@ -184,6 +185,8 @@ func (e *APIError) Error() string {
 		return "Your API project has reached its spend limit."
 	case ErrorOrganizationSpendLimitExceeded:
 		return "Your API organization has reached its spend limit."
+	case ErrorGatewaySpendLimitExceeded:
+		return e.Message
 	case ErrorUsageNotIncluded:
 		return "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus."
 	case ErrorSessionBudgetExceeded:
