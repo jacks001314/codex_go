@@ -91,6 +91,12 @@ type Router struct {
 	// Rust's local thread store `thread_data_cleanup` callback, which runs
 	// regardless of whether the message-board feature is currently enabled.
 	messageBoardCleanup func(threadIDs []session.ThreadID) error
+	// backendDeleteAck, when installed by the runtime, gate local thread
+	// deletion on a ChatGPT backend acknowledgment before any local cleanup
+	// (Rust #70230). It is only invoked when the runtime enables
+	// features.backend_first_thread_delete and skips ineligible accounts when
+	// disabled or inapplicable.
+	backendDeleteAck func(ctx context.Context, threadIDs []session.ThreadID) error
 	// creatorIdentity captures the authenticated ChatGPT user/account when a
 	// thread or fork is created (Rust #47113). Nil leaves both fields absent.
 	creatorIdentity func() (userID string, accountID string)
@@ -3734,6 +3740,16 @@ func (r *Router) handleThreadDelete(request *Request) (*ThreadDeleteResponse, er
 		return nil, err
 	}
 	defer closeTemporaryWriters(lifecycleLocks)
+	// Rust #70230: when features.backend_first_thread_delete is enabled on a
+	// non-FedRAMP default ChatGPT backend, require one 204 acknowledgment for
+	// the eligible threads in the subtree before any local deletion. The whole
+	// receipt phase shares a five-second deadline; failure leaves the subtree
+	// intact for retry.
+	if r.backendDeleteAck != nil {
+		if ackErr := r.backendDeleteAck(context.Background(), threadIDs); ackErr != nil {
+			return nil, ackErr
+		}
+	}
 	deleteOrder := session.DeleteOrderForSubtree(threadIDs)
 	// Rust's local thread store runs its `thread_data_cleanup` callback as soon
 	// as the reference and writer checks pass, before rollout removal. Keeping

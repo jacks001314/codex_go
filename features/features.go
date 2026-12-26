@@ -623,6 +623,9 @@ var Registry = []Spec{
 	{Key: "code_mode_host_output_truncation", Stage: StageStable, DefaultEnabled: true},
 	{Key: "credential_masking", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "executor_capability_discovery_v2", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #70230: require a 204 acknowledgment from the ChatGPT backend before
+	// deleting eligible local threads. Under development and disabled by default.
+	{Key: "backend_first_thread_delete", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "guardian_trust_orchestrator_connectors", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "output_token_replay", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #58964): client tool output retention
