@@ -215,39 +215,34 @@ func (rec *appTurnItemRecorder) applyFinalMetadata(items []session.Item, profile
 	// turn before token usage and turn/completed notifications are emitted.
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	record, err := rec.router.services.ThreadRouter.store.Read(rec.thread, true, true)
-	if err != nil || record == nil {
-		return
-	}
-	changed := false
-	for i := range items {
-		if items[i].ID == "" {
-			continue
-		}
-		for j := range record.Items {
-			if record.Items[j].ID != items[i].ID {
+	if _, err := rec.router.runtimeMutateThreadItems(rec.thread, func(stored []session.Item) (bool, error) {
+		changed := false
+		for i := range items {
+			if items[i].ID == "" {
 				continue
 			}
-			if profile != nil {
-				if record.Items[j].Metadata == nil {
-					record.Items[j].Metadata = map[string]any{}
+			for j := range stored {
+				if stored[j].ID != items[i].ID {
+					continue
 				}
-				addAppTimingProfileMetadata(record.Items[j].Metadata, profile)
-			}
-			if sampledThrough != nil {
-				if record.Items[j].Metadata == nil {
-					record.Items[j].Metadata = map[string]any{}
+				if profile != nil {
+					if stored[j].Metadata == nil {
+						stored[j].Metadata = map[string]any{}
+					}
+					addAppTimingProfileMetadata(stored[j].Metadata, profile)
 				}
-				record.Items[j].Metadata["sampled_through_sequence"] = *sampledThrough
+				if sampledThrough != nil {
+					if stored[j].Metadata == nil {
+						stored[j].Metadata = map[string]any{}
+					}
+					stored[j].Metadata["sampled_through_sequence"] = *sampledThrough
+				}
+				changed = true
+				break
 			}
-			changed = true
-			break
 		}
-	}
-	if !changed {
-		return
-	}
-	if err := rec.router.runtimeSaveThreadRecord(record); err != nil {
+		return changed, nil
+	}); err != nil {
 		slog.Warn("failed to update live item metadata", "thread_id", rec.thread, "turn_id", rec.turnID, "error", err)
 	}
 }
@@ -1098,61 +1093,56 @@ func (rec *appTurnItemRecorder) backfillToolCall(callID string, enriched session
 	defer rec.router.unifiedExecPersistMu.Unlock()
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
-	record, err := rec.router.threadRecord(rec.thread, true, true)
-	if err != nil || record == nil {
-		return
-	}
-	changed := false
-	for i := range record.Items {
-		item := &record.Items[i]
-		itemCallID := strings.TrimSpace(item.CallID)
-		if itemCallID == "" {
-			itemCallID = firstNonEmpty(runtimeStringFromMap(item.Data, "call_id"), runtimeStringFromMap(item.Data, "callId"))
-		}
-		if itemCallID != callID {
-			continue
-		}
-		if item.Type != enriched.Type && item.Type != "function_call" && item.Type != "custom_tool_call" && item.Type != "tool_search_call" && item.Type != "local_shell_call" {
-			continue
-		}
-		if item.Data == nil {
-			item.Data = map[string]any{}
-		}
-		for key, value := range enriched.Data {
-			if key == "call_id" || key == "payload_kind" {
+	if _, err := rec.router.runtimeMutateThreadItems(rec.thread, func(stored []session.Item) (bool, error) {
+		changed := false
+		for i := range stored {
+			item := &stored[i]
+			itemCallID := strings.TrimSpace(item.CallID)
+			if itemCallID == "" {
+				itemCallID = firstNonEmpty(runtimeStringFromMap(item.Data, "call_id"), runtimeStringFromMap(item.Data, "callId"))
+			}
+			if itemCallID != callID {
 				continue
 			}
-			if existing, exists := item.Data[key]; exists && strings.TrimSpace(fmt.Sprint(existing)) != "" {
+			if item.Type != enriched.Type && item.Type != "function_call" && item.Type != "custom_tool_call" && item.Type != "tool_search_call" && item.Type != "local_shell_call" {
 				continue
 			}
-			item.Data[key] = value
-		}
-		if item.Metadata == nil {
-			item.Metadata = map[string]any{}
-		}
-		for key, value := range enriched.Metadata {
-			if key == "turnId" || key == "startedAtMs" || key == "completedAtMs" || key == "durationMs" ||
-				key == "responseId" || key == "response_id" || key == "model" || key == "providerId" ||
-				key == "provider_id" || key == "callId" {
-				continue
+			if item.Data == nil {
+				item.Data = map[string]any{}
 			}
-			if _, exists := item.Metadata[key]; !exists {
-				item.Metadata[key] = value
+			for key, value := range enriched.Data {
+				if key == "call_id" || key == "payload_kind" {
+					continue
+				}
+				if existing, exists := item.Data[key]; exists && strings.TrimSpace(fmt.Sprint(existing)) != "" {
+					continue
+				}
+				item.Data[key] = value
 			}
+			if item.Metadata == nil {
+				item.Metadata = map[string]any{}
+			}
+			for key, value := range enriched.Metadata {
+				if key == "turnId" || key == "startedAtMs" || key == "completedAtMs" || key == "durationMs" ||
+					key == "responseId" || key == "response_id" || key == "model" || key == "providerId" ||
+					key == "provider_id" || key == "callId" {
+					continue
+				}
+				if _, exists := item.Metadata[key]; !exists {
+					item.Metadata[key] = value
+				}
+			}
+			if strings.TrimSpace(item.Name) == "" {
+				item.Name = enriched.Name
+			}
+			if strings.TrimSpace(item.Text) == "" {
+				item.Text = enriched.Text
+			}
+			changed = true
+			break
 		}
-		if strings.TrimSpace(item.Name) == "" {
-			item.Name = enriched.Name
-		}
-		if strings.TrimSpace(item.Text) == "" {
-			item.Text = enriched.Text
-		}
-		changed = true
-		break
-	}
-	if !changed {
-		return
-	}
-	if err := rec.router.runtimeSaveThreadRecord(record); err != nil {
+		return changed, nil
+	}); err != nil {
 		slog.Warn("failed to backfill live tool call metadata", "thread_id", rec.thread, "turn_id", rec.turnID, "call_id", callID, "error", err)
 	}
 }

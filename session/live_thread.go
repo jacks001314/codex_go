@@ -233,6 +233,21 @@ func (l *LiveThread) AppendItems(items []Item) (*Record, error) {
 	return state.store.AppendItems(state.threadID, items)
 }
 
+// MutateItems applies an atomic item update through the live persistence
+// handle, keeping the same serialization as ordinary live appends.
+func (l *LiveThread) MutateItems(mutate func([]Item) (bool, error)) (*Record, error) {
+	if l == nil || l.state == nil {
+		return nil, fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)
+	}
+	state := l.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
+		return nil, l.closedError()
+	}
+	return state.store.MutateItems(state.threadID, mutate)
+}
+
 func (l *LiveThread) UpdateMetadata(patch *MetadataPatch, includeArchived bool) (*Record, error) {
 	if l == nil || l.state == nil {
 		return nil, fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)

@@ -360,7 +360,18 @@ func TestRuntimeRouterModelListChangedProtocolShape(t *testing.T) {
 	if err != nil {
 		t.Fatalf("marshal notification: %v", err)
 	}
-	if string(encoded) != `{"method":"model/list/changed","params":{"modelProvider":"openai"}}` {
-		t.Fatalf("notification JSON = %s", encoded)
+	var envelope struct {
+		Method      string         `json:"method"`
+		Params      map[string]any `json:"params"`
+		EmittedAtMs int64          `json:"emittedAtMs"`
+	}
+	if err := json.Unmarshal(encoded, &envelope); err != nil {
+		t.Fatalf("unmarshal notification: %v", err)
+	}
+	if envelope.Method != "model/list/changed" || len(envelope.Params) != 1 || envelope.Params["modelProvider"] != "openai" {
+		t.Fatalf("notification payload = %s", encoded)
+	}
+	if envelope.EmittedAtMs <= 0 {
+		t.Fatalf("notification envelope emittedAtMs = %d, want a positive timestamp; JSON = %s", envelope.EmittedAtMs, encoded)
 	}
 }

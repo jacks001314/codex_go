@@ -69,6 +69,8 @@ func startCapabilityDiscoveryV2Executor(t *testing.T) string {
 func TestExecutorCapabilityDiscoveryV2AcquiresInertInventoryAndReusesTurnCacheLikeRust(t *testing.T) {
 	codexHome := t.TempDir()
 	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
 	skillDir := filepath.Join(codexHome, "skills", "inert")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)

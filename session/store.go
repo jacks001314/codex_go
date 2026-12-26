@@ -1265,6 +1265,33 @@ func (s *Store) AppendItem(threadID ThreadID, item Item) (*Record, error) {
 	return record, nil
 }
 
+// MutateItems applies mutate to the stored thread's items under the same lock
+// that serializes the write. It is the safe path for enriching already stored
+// items: a read followed by Save would overwrite items appended concurrently by
+// another writer with the stale snapshot.
+func (s *Store) MutateItems(threadID ThreadID, mutate func([]Item) (bool, error)) (*Record, error) {
+	if s == nil {
+		return nil, ErrThreadNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readLocked(threadID, true, true)
+	if err != nil {
+		return nil, err
+	}
+	changed, err := mutate(record.Items)
+	if err != nil {
+		return nil, err
+	}
+	if !changed {
+		return record, nil
+	}
+	if err := s.saveLocked(record); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
 func (s *Store) AppendItems(threadID ThreadID, items []Item) (*Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

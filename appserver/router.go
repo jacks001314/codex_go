@@ -3364,14 +3364,6 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 			return nil, err
 		}
 	}
-	// Rust #60559: persist the inherited preview so a reference-backed fork is
-	// listed before it records its first local turn.
-	if !params.Ephemeral && r.state != nil && strings.TrimSpace(record.Preview) != "" {
-		if _, err := r.state.SetThreadPreviewIfEmpty(context.Background(), string(record.ID), record.Preview); err != nil {
-			r.rollbackThreadForkInitialization(record)
-			return nil, fmt.Errorf("failed to record inherited preview: %w", err)
-		}
-	}
 	if !params.Ephemeral && explicitThreadName(record) {
 		if err := rollout.AppendThreadName(codexHomeFromSessionStore(r.store), string(record.ID), record.Title); err != nil {
 			r.rollbackThreadForkInitialization(record)
@@ -3399,6 +3391,14 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 				r.rollbackThreadForkInitialization(record)
 				return nil, fmt.Errorf("failed to index attached thread: %w", err)
 			}
+		}
+	}
+	// Rust #60559: persist the inherited preview so a reference-backed fork is
+	// listed before it records its first local turn.
+	if !params.Ephemeral && r.state != nil && strings.TrimSpace(record.Preview) != "" {
+		if _, err := r.state.SetThreadPreviewIfEmpty(context.Background(), string(record.ID), record.Preview); err != nil {
+			r.rollbackThreadForkInitialization(record)
+			return nil, fmt.Errorf("failed to record inherited preview: %w", err)
 		}
 	}
 	if params.ExcludeTurns {

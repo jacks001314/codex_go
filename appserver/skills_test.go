@@ -260,6 +260,7 @@ func TestSkillsServiceIncludesBundledSystemSkillsRoot(t *testing.T) {
 	service := NewSkillsServiceWithOptions(&SkillsServiceOptions{
 		InstallContext:      &install.InstallContext{PackageLayout: &install.CodexPackageLayout{ResourcesDir: &resourcesDir}},
 		IncludeDefaultRoots: true,
+		HomeDir:             t.TempDir(),
 	})
 	response, err := service.List(&SkillsListParams{})
 	if err != nil {
@@ -312,6 +313,8 @@ func TestSkillsListUsesEachCWDBundledSkillsConfigLikeRust(t *testing.T) {
 	service := NewSkillsServiceWithOptions(&SkillsServiceOptions{
 		InstallContext:      &install.InstallContext{PackageLayout: &install.CodexPackageLayout{ResourcesDir: &resourcesDir}},
 		IncludeDefaultRoots: true,
+		CodexHome:           home,
+		HomeDir:             t.TempDir(),
 		Config:              config.NewConfigService(home),
 	})
 	response, err := service.List(&SkillsListParams{CWDs: []string{disabledCWD, enabledCWD}})

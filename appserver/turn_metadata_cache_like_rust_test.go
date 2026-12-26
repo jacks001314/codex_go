@@ -160,11 +160,12 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 	contributions := extractTurnMetadataItems([]turnMetadataItem{
 		{ordinal: 1, itemID: "search", payload: []byte(`{"type":"webSearch","id":"search","query":"one","action":{"type":"search","queries":["one"]}}`)},
 		{ordinal: 2, itemID: "sleep", payload: []byte(`{"type":"sleep","id":"sleep","durationMs":1}`)},
-		{ordinal: 3, itemID: "command", payload: []byte(`{"type":"commandExecution","id":"command"}`)},
+		{ordinal: 3, itemID: "command", payload: []byte(`{"type":"commandExecution","id":"command","command":"private","cwd":"/repo","status":"completed","aggregatedOutput":"private","commandActions":[{"type":"read","command":"private","name":"file","path":"/repo/skills/README.md"}]}`)},
 		{ordinal: 4, itemID: "missing-id", payload: []byte(`{"type":"webSearch","query":"one"}`)},
+		{ordinal: 5, itemID: "partial-command", payload: []byte(`{"type":"commandExecution","id":"partial-command"}`)},
 	}, "turn")
-	if len(contributions) != 4 {
-		t.Fatalf("contributions = %d, want 4", len(contributions))
+	if len(contributions) != 5 {
+		t.Fatalf("contributions = %d, want 5", len(contributions))
 	}
 	if contributions[0].records == "[]" || contributions[0].records == "null" || contributions[0].itemID != "search" {
 		t.Fatalf("search contribution = %+v, want extracted facts", contributions[0])
@@ -172,8 +173,8 @@ func TestTurnMetadataExtractionKeepsFactsSeparateLikeRust(t *testing.T) {
 	if contributions[1].records != "[]" {
 		t.Fatalf("sleep contribution = %q, want an empty fact list", contributions[1].records)
 	}
-	if contributions[2].records != `[{"type":"command"}]` || contributions[3].records != "null" {
-		t.Fatalf("unsupported contributions = %q/%q, want command/null", contributions[2].records, contributions[3].records)
+	if contributions[2].records != `[{"type":"command"}]` || contributions[3].records != "null" || contributions[4].records != "null" {
+		t.Fatalf("unsupported contributions = %q/%q/%q, want command/null/null", contributions[2].records, contributions[3].records, contributions[4].records)
 	}
 
 	// The cache stores the item ID on every fact, so a repeated long ID is bounded

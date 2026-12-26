@@ -670,6 +670,7 @@ type RuntimeRouter struct {
 	// catalog even though the account itself did not change. Guarded by
 	// authRevisionMu.
 	modelCatalogInvalidated bool
+	modelCatalogRefreshMu   sync.Mutex
 	// startupModelProviderRoute is the provider route the app server retained
 	// when it started. model/list and background catalog refreshes must keep
 	// validating it against current managed requirements (Rust #46917).
@@ -6169,6 +6170,12 @@ func (r *RuntimeRouter) refreshModelCatalogAfterAuthChange() {
 	if r == nil {
 		return
 	}
+	r.modelCatalogRefreshMu.Lock()
+	defer r.modelCatalogRefreshMu.Unlock()
+	r.refreshModelCatalogAfterAuthChangeLocked()
+}
+
+func (r *RuntimeRouter) refreshModelCatalogAfterAuthChangeLocked() {
 	// Rust #70618: a reloaded catalog can switch the default provider or back
 	// its watcher with a replacement manager, so the model list watcher must
 	// re-read its source once this reconciliation settles.
@@ -9935,6 +9942,14 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 			if err := r.services.StateRuntime.ReconcileRollout(context.Background(), path, false); err != nil {
 				r.rollbackRuntimeForkInitialization(record)
 				return nil, true, fmt.Errorf("failed to index attached thread: %w", err)
+			}
+		}
+	}
+	if !params.Ephemeral && r.services.StateRuntime != nil {
+		if preview := strings.TrimSpace(record.Preview); preview != "" {
+			if _, err := r.services.StateRuntime.SetThreadPreviewIfEmpty(context.Background(), string(record.ID), preview); err != nil {
+				r.rollbackRuntimeForkInitialization(record)
+				return nil, true, fmt.Errorf("failed to record inherited preview: %w", err)
 			}
 		}
 	}
@@ -14970,6 +14985,26 @@ func (r *RuntimeRouter) runtimeSaveThreadRecord(record *session.Record) error {
 	return r.services.ThreadRouter.store.Save(record)
 }
 
+func (r *RuntimeRouter) runtimeMutateThreadItems(threadID session.ThreadID, mutate func([]session.Item) (bool, error)) (*session.Record, error) {
+	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
+		return nil, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
+	}
+	if record, ok := r.ephemeralThreadRecord(threadID, true); ok && record != nil {
+		changed, err := mutate(record.Items)
+		if err != nil {
+			return nil, err
+		}
+		if changed {
+			_ = r.saveEphemeralThreadRecord(record)
+		}
+		return record, nil
+	}
+	if liveThread := r.threads.LiveThread(threadID); liveThread != nil {
+		return liveThread.MutateItems(mutate)
+	}
+	return r.services.ThreadRouter.store.MutateItems(threadID, mutate)
+}
+
 func (r *RuntimeRouter) runtimeUpdateThreadMetadata(threadID session.ThreadID, patch *session.MetadataPatch, includeArchived bool) (*session.Record, error) {
 	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
 		return nil, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
@@ -16170,9 +16205,11 @@ func (r *RuntimeRouter) handleModelList(request *Request) (*model.ModelListRespo
 	// started with after a successful login or logout, so a pending account
 	// change reloads the effective configuration (provider selection and managed
 	// requirements) before the catalog is read.
+	r.modelCatalogRefreshMu.Lock()
 	if r.modelCatalogRefreshPending() {
-		r.refreshModelCatalogAfterAuthChange()
+		r.refreshModelCatalogAfterAuthChangeLocked()
 	}
+	r.modelCatalogRefreshMu.Unlock()
 	service, err := r.modelListServiceForProvider(params.ModelProvider)
 	if err != nil {
 		return nil, err

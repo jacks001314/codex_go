@@ -88,7 +88,8 @@ func TestFinalAnswerModerationAttachedToCompletedAnswerLikeRust(t *testing.T) {
 		t.Fatalf("takeFinalAnswerModeration() = %#v, want the verdict consumed once", again)
 	}
 
-	// An answer with no verdict serializes without the field at all.
+	// An answer with no verdict still carries the nullable moderation field,
+	// matching Rust ThreadItemPayload::AgentMessage (`moderation: null`).
 	plain := BuildThreadItem(items[1])
 	plainJSON, err := json.Marshal(&plain)
 	if err != nil {
@@ -98,7 +99,8 @@ func TestFinalAnswerModerationAttachedToCompletedAnswerLikeRust(t *testing.T) {
 	if err := json.Unmarshal(plainJSON, &plainWire); err != nil {
 		t.Fatalf("json.Unmarshal(plain) error = %v", err)
 	}
-	if _, ok := plainWire["moderation"]; ok {
-		t.Fatalf("plain answer wire = %s, want no moderation key", plainJSON)
+	moderationValue, ok := plainWire["moderation"]
+	if !ok || moderationValue != nil {
+		t.Fatalf("plain answer wire = %s, want moderation:null", plainJSON)
 	}
 }
