@@ -127,7 +127,11 @@ func TestInteractiveRemoteRecapGenerateHandlerRunsStructuredTurn(t *testing.T) {
 	if threadStartParams.Sandbox != "read-only" {
 		t.Fatalf("sandbox = %#v, want read-only", threadStartParams.Sandbox)
 	}
-	if threadStartParams.Config["features.shell_tool"] != false || threadStartParams.Config["web_search"] != "disabled" {
+	if threadStartParams.Config["features.shell_tool"] != false || threadStartParams.Config["web_search"] != "disabled" ||
+		threadStartParams.Config["features.token_budget"] != false ||
+		threadStartParams.Config["tools.history"] != false ||
+		threadStartParams.Config["tools.notes.enabled"] != false ||
+		threadStartParams.Config["tools.notes.recent"] != "none" {
 		t.Fatalf("config overrides = %#v", threadStartParams.Config)
 	}
 	if threadStartParams.ThreadSource == nil || string(*threadStartParams.ThreadSource) != "thread_title" {

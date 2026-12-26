@@ -105,6 +105,9 @@ func guardianReviewerIsolatedConfig(input guardianReviewerPrepareInput) *config.
 		values = map[string]any{}
 	}
 	isolated := &config.Config{Values: values, Requirements: requirements}
+	// Rust #70013: isolated Guardian reviewers never inherit History/Notes
+	// tools or automatic recent-note preloading.
+	isolated.DisableHistoryNotes()
 
 	reviewerModel := strings.TrimSpace(input.ReviewerModel)
 	values["model"] = reviewerModel

@@ -5,18 +5,24 @@ import (
 	"codex_go/turn"
 )
 
-// historyNotesEnabledForTurn mirrors Rust's HistoryNotesExtension gate
-// (backend_if_enabled, #69017): the configuration captured with the step decides
-// whether the history-notes tools, the prompt context, and history ingestion are
-// active. The backend itself stays resolvable for any eligible OpenAI provider
-// with Codex backend auth, so a later thread configuration change cannot remove
-// the surface of a step that already captured an enabled configuration.
-func (r *RuntimeRouter) historyNotesEnabledForTurn(cfg *config.Config, params *turn.TurnStartParams) bool {
+// historyNotesSelectionForTurn resolves Rust's HistoryNotesConfig for the
+// captured step configuration (#70013/#70026): tools.history and
+// tools.notes.enabled resolve independently against the active token-budget
+// preference, and tools.notes.recent selects none/names/content preloading.
+func (r *RuntimeRouter) historyNotesSelectionForTurn(cfg *config.Config, params *turn.TurnStartParams) config.HistoryNotesConfig {
 	if cfg == nil {
-		return false
+		return config.HistoryNotesConfig{}
 	}
-	if cfg.HistoryNotesEnabled() {
-		return true
+	selection := cfg.HistoryNotes()
+	if r != nil && r.experimentalContextManagementEligible(cfg, params) {
+		return cfg.HistoryNotesWithExperimentalContext()
 	}
-	return r != nil && r.experimentalContextManagementEligible(cfg, params)
+	return selection
+}
+
+// historyNotesEnabledForTurn reports whether any history/notes surface is
+// active for the step. Tool registration and hint preloading use the more
+// precise selection above.
+func (r *RuntimeRouter) historyNotesEnabledForTurn(cfg *config.Config, params *turn.TurnStartParams) bool {
+	return r.historyNotesSelectionForTurn(cfg, params).Enabled()
 }

@@ -336,3 +336,134 @@ func TestResolveTokenBudgetHarnessV1ContextWindowAsToolOutputLikeRust(t *testing
 		})
 	}
 }
+
+func TestHistoryNotesSettingsResolveIndependentlyLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  *Config
+		want HistoryNotesConfig
+	}{
+		{
+			name: "token budget extension enables both by default",
+			cfg: &Config{Values: map[string]any{"features": map[string]any{
+				"token_budget": map[string]any{"enabled": true, "use_history_notes_extension": true},
+			}}},
+			want: HistoryNotesConfig{History: true, Notes: true, RecentNotes: RecentNotesContent},
+		},
+		{
+			name: "plain token budget leaves both off",
+			cfg: &Config{Values: map[string]any{"features": map[string]any{
+				"token_budget": map[string]any{"enabled": true},
+			}}},
+			want: HistoryNotesConfig{RecentNotes: RecentNotesNone},
+		},
+		{
+			name: "history only static settings",
+			cfg: &Config{Values: map[string]any{"tools": map[string]any{
+				"history": true,
+				"notes":   map[string]any{"enabled": false},
+			}}},
+			want: HistoryNotesConfig{History: true, RecentNotes: RecentNotesNone},
+		},
+		{
+			name: "notes only with names preload",
+			cfg: &Config{Values: map[string]any{"tools": map[string]any{
+				"history": false,
+				"notes":   map[string]any{"enabled": true, "recent": "names"},
+			}}},
+			want: HistoryNotesConfig{Notes: true, RecentNotes: RecentNotesNames},
+		},
+		{
+			name: "recent preload survives notes tools disabled",
+			cfg: &Config{Values: map[string]any{"tools": map[string]any{
+				"notes": map[string]any{"enabled": false, "recent": "content"},
+			}}},
+			want: HistoryNotesConfig{RecentNotes: RecentNotesContent},
+		},
+		{
+			name: "omitted recent follows notes enabled when budget off",
+			cfg: &Config{Values: map[string]any{"tools": map[string]any{
+				"notes": map[string]any{"enabled": true},
+			}}},
+			want: HistoryNotesConfig{Notes: true, RecentNotes: RecentNotesContent},
+		},
+		{
+			name: "omitted recent stays none when notes disabled",
+			cfg: &Config{Values: map[string]any{"tools": map[string]any{
+				"history": true,
+				"notes":   map[string]any{"enabled": false},
+			}}},
+			want: HistoryNotesConfig{History: true, RecentNotes: RecentNotesNone},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.cfg.HistoryNotes(); got != tc.want {
+				t.Fatalf("HistoryNotes() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDisableHistoryNotesOverridesInheritedSettingsLikeRust(t *testing.T) {
+	cfg := &Config{Values: map[string]any{
+		"tools": map[string]any{"history": true, "notes": map[string]any{"enabled": true, "recent": "content"}},
+	}}
+	cfg.DisableHistoryNotes()
+	got := cfg.HistoryNotes()
+	if got.Enabled() || got.History || got.Notes || got.RecentNotes != RecentNotesNone {
+		t.Fatalf("HistoryNotes() after DisableHistoryNotes = %+v, want all disabled", got)
+	}
+	if tools, _ := cfg.Values["tools"].(map[string]any); tools["history"] != false {
+		t.Fatalf("tools.history = %#v, want false", tools["history"])
+	}
+}
+
+func TestHistoryNotesConfigValidationLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vals map[string]any
+	}{
+		{"non-boolean history", map[string]any{"tools": map[string]any{"history": "yes"}}},
+		{"non-table notes", map[string]any{"tools": map[string]any{"notes": true}}},
+		{"non-boolean notes enabled", map[string]any{"tools": map[string]any{"notes": map[string]any{"enabled": "yes"}}}},
+		{"unknown recent", map[string]any{"tools": map[string]any{"notes": map[string]any{"recent": "all"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := ValidateConfigValues(tc.vals); err == nil {
+				t.Fatalf("ValidateConfig(%#v) succeeded, want an error", tc.vals)
+			}
+		})
+	}
+}
+
+func TestExplicitTokenBudgetDisabledLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		vals map[string]any
+		want bool
+	}{
+		{"absent", map[string]any{}, false},
+		{"bool false", map[string]any{"features": map[string]any{"token_budget": false}}, true},
+		{"table enabled false", map[string]any{"features": map[string]any{"token_budget": map[string]any{"enabled": false}}}, true},
+		{"table enabled true", map[string]any{"features": map[string]any{"token_budget": map[string]any{"enabled": true}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Values: tc.vals}
+			if got := cfg.ExplicitTokenBudgetDisabled(); got != tc.want {
+				t.Fatalf("ExplicitTokenBudgetDisabled() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHistoryNotesExplicitSettingsSurviveExperimentalContextLikeRust(t *testing.T) {
+	cfg := &Config{Values: map[string]any{"tools": map[string]any{
+		"history": false,
+		"notes":   map[string]any{"enabled": false, "recent": "names"},
+	}}}
+	got := cfg.HistoryNotesWithExperimentalContext()
+	want := HistoryNotesConfig{RecentNotes: RecentNotesNames}
+	if got != want {
+		t.Fatalf("HistoryNotesWithExperimentalContext() = %+v, want %+v", got, want)
+	}
+}

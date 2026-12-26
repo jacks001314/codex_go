@@ -21231,10 +21231,12 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.ThreadID = threadID
 	options.TurnID = strings.TrimSpace(turnID)
 	historyNotesTools := []tool.Executor(nil)
-	// Rust #69017: the step's captured configuration decides whether the
-	// history-notes tools are exposed, not the thread's current configuration.
-	if r.historyNotesEnabledForTurn(cfg, params) {
-		historyNotesTools = r.historyNotesToolsForTurn(cfg, params, threadID, turnModelInfo)
+	// Rust #70013/#70026: the step's captured configuration decides the
+	// independent tools.history and tools.notes.enabled selections, not the
+	// thread's current configuration.
+	historyNotesSelection := r.historyNotesSelectionForTurn(cfg, params)
+	if historyNotesSelection.History || historyNotesSelection.Notes {
+		historyNotesTools = r.historyNotesToolsForTurn(cfg, params, threadID, turnModelInfo, historyNotesSelection)
 	}
 	extraTools := append(goalToolExecutors, historyNotesTools...)
 	options.ExtraTools = extraTools
@@ -21321,7 +21323,7 @@ func runtimeThreadSourceIsInternal(record *session.Record) bool {
 // extension gate is enabled, the provider is OpenAI, and the auth uses the
 // Codex backend. A backend/auth resolution failure disables the surface rather
 // than failing the turn.
-func (r *RuntimeRouter) historyNotesToolsForTurn(cfg *config.Config, params *turn.TurnStartParams, threadID string, modelInfo *model.ModelInfo) []tool.Executor {
+func (r *RuntimeRouter) historyNotesToolsForTurn(cfg *config.Config, params *turn.TurnStartParams, threadID string, modelInfo *model.ModelInfo, selection config.HistoryNotesConfig) []tool.Executor {
 	backend, sessionID, agentName, ok := r.historyNotesBackendForTurn(cfg, params, threadID)
 	if !ok {
 		return nil
@@ -21334,7 +21336,7 @@ func (r *RuntimeRouter) historyNotesToolsForTurn(cfg *config.Config, params *tur
 	// tools live in Code Mode and whether the harness_v1 contract applies
 	// (HttpBackend::for_step).
 	backend = backend.ForStep(modelInfo)
-	return historynotes.ToolsWithCatalog(backend, sessionID, agentName, messages.HistoryTools(), messages.NotesTools())
+	return historynotes.ToolsWithCatalogSelection(backend, sessionID, agentName, messages.HistoryTools(), messages.NotesTools(), selection.History, selection.Notes)
 }
 
 // experimentalContextManagementEligible reports whether the experimental
@@ -21343,6 +21345,11 @@ func (r *RuntimeRouter) historyNotesToolsForTurn(cfg *config.Config, params *tur
 // and ChatGPT subscription restrictions without mutating the config.
 func (r *RuntimeRouter) experimentalContextManagementEligible(cfg *config.Config, params *turn.TurnStartParams) bool {
 	if r == nil || cfg == nil || !features.Enabled(cfg.FeatureSettings(), "context_management") || !cfg.ContextManagementConfig().ExperimentalMode {
+		return false
+	}
+	// Rust #70026: an explicit token-budget opt-out must not be reactivated by
+	// experimental context management.
+	if cfg.ExplicitTokenBudgetDisabled() {
 		return false
 	}
 	modelProviderConfig, err := r.appTurnModelProviderConfig(cfg, params)

@@ -11041,6 +11041,13 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	featureEnabled := configuredTokenBudget.Enabled || features.Enabled(cfg.FeatureSettings(), "token_budget")
 	modelDefaults := modelTokenBudgetDefaults(modelInfo)
 	useModelTokenBudgetDefaults := cfg.UseModelTokenBudgetDefaults(modelDefaults, featureEnabled)
+	if tools, ok := cfg.Values["tools"].(map[string]any); ok {
+		if notes, ok := tools["notes"].(map[string]any); ok {
+			if enabled, ok := notes["enabled"].(bool); ok && !enabled {
+				useModelTokenBudgetDefaults = false
+			}
+		}
+	}
 	tokenBudget := config.ResolveTokenBudgetConfig(
 		configuredTokenBudget,
 		useModelTokenBudgetDefaults,
@@ -11053,10 +11060,15 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	if item := r.contextWindowInputItemForTurn(threadID, cfg, params, modelInfo, tokenBudget); item != nil {
 		inputItems = append(inputItems, item)
 	}
+	guidanceMessage := ""
+	if tokenBudget.Enabled && modelInfo != nil && (modelInfo.ContextWindow > 0 || modelInfo.MaxContextWindow > 0) &&
+		modelTokenBudgetGuidanceAllowed(useModelTokenBudgetDefaults, cfg) {
+		guidanceMessage = tokenBudget.GuidanceMessage
+	}
 	if item, err := r.contextWindowGuidanceWorldStateInputItem(
 		threadID,
-		tokenBudget.Enabled && modelInfo != nil && (modelInfo.ContextWindow > 0 || modelInfo.MaxContextWindow > 0),
-		tokenBudget.GuidanceMessage,
+		guidanceMessage != "",
+		guidanceMessage,
 	); err != nil {
 		return nil, err
 	} else if item != nil {
@@ -11490,9 +11502,9 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			AgentName:                  r.agentNameForThread(threadID),
 			Model:                      modelProviderConfig.Model,
 			ReasoningEffort:            requestReasoningEffort,
-			// Rust with_window_and_fork_metadata: the history-notes extension
-			// asks the backend to ingest the request.
-			HistoryIngestRequested:     tokenBudget.HistoryNotesEnabled(),
+			// Rust #70026: history ingestion follows tools.history, independent
+			// of notes tools and recent-note preloading.
+			HistoryIngestRequested:     r.historyNotesSelectionForTurn(cfg, params).History,
 			HistoryInitialization:      historyInitialization,
 			AutoReviewEnabled:          autoReviewEnabledForTurn(cfg, params),
 			NodeReplAutoReviewRequired: &nodeReplAutoReviewRequired,
@@ -12625,7 +12637,8 @@ func (r *RuntimeRouter) turnStepInputItemsProvider(threadID string, turnID strin
 		)
 		contextWindowAvailable := info != nil && (info.ContextWindow > 0 || info.MaxContextWindow > 0)
 		guidance := ""
-		if budget != nil && budget.Enabled && contextWindowAvailable {
+		if budget != nil && budget.Enabled && contextWindowAvailable &&
+			modelTokenBudgetGuidanceAllowed(runConfig.UseModelTokenBudgetDefaults, runConfig.Config) {
 			guidance = budget.GuidanceMessage
 		}
 		if item, guidanceErr := r.contextWindowGuidanceWorldStateInputItem(threadID, guidance != "", guidance); guidanceErr != nil {
@@ -13465,6 +13478,11 @@ func (r *RuntimeRouter) effectiveConfigForTurn(params *turn.TurnStartParams) (*c
 		if err := r.threads.PrepareGuardianPolicyForStartup(cfg, r.guardianPolicyLoader()); err != nil {
 			return nil, err
 		}
+	}
+	// Rust #70013: isolated sessions opt out of inherited History/Notes tools
+	// and automatic recent-note preloading.
+	if params != nil && r != nil && r.threadIsIsolatedByID(params.ThreadID) {
+		cfg.DisableHistoryNotes()
 	}
 	return cfg, nil
 }
@@ -16608,7 +16626,7 @@ func (r *RuntimeRouter) modelInfoForRuntimeWithPersonality(modelID string, cfg *
 // experimental-context activation. Rust #69017 shares the same
 // `Config::history_notes_enabled` gate with the tools and prompt context.
 func (r *RuntimeRouter) historyIngestRequestedForTurn(cfg *config.Config, params *turn.TurnStartParams) bool {
-	return r.historyNotesEnabledForTurn(cfg, params)
+	return r.historyNotesSelectionForTurn(cfg, params).History
 }
 
 func (r *RuntimeRouter) modelUsesResponsesLite(modelID string) bool {
@@ -18234,6 +18252,22 @@ func (r *RuntimeRouter) incrementalToolsWindowControlsModel(record *session.Reco
 	return mode == model.ToolDeclarationIncremental
 }
 
+// modelTokenBudgetGuidanceAllowed mirrors Rust #70026 world_state.rs: catalog
+// recovery instructions assume History access, so they are omitted when model
+// token-budget defaults are in use and tools.history is explicitly disabled.
+// Custom prompts (model defaults not in use) remain intact.
+func modelTokenBudgetGuidanceAllowed(useModelDefaults bool, cfg *config.Config) bool {
+	if !useModelDefaults || cfg == nil {
+		return true
+	}
+	if tools, ok := cfg.Values["tools"].(map[string]any); ok {
+		if history, ok := tools["history"].(bool); ok && !history {
+			return false
+		}
+	}
+	return true
+}
+
 func modelTokenBudgetDefaults(info *model.ModelInfo) *config.TokenBudgetDefaults {
 	if info == nil || info.ModelMessages == nil || info.ModelMessages.TokenBudget == nil {
 		return nil
@@ -18346,7 +18380,10 @@ func (r *RuntimeRouter) historyNotesThreadHintText(cfg *config.Config, params *t
 	if !ok {
 		return "", false
 	}
-	backend = backend.ForStep(modelInfo)
+	selection := r.historyNotesSelectionForTurn(cfg, params)
+	if selection.RecentNotes == config.RecentNotesContent {
+		backend = backend.ForStep(modelInfo)
+	}
 	text, ok := backend.ThreadHint(context.Background(), sessionID, agentName)
 	trackHistoryNotesThreadHintStatus(r.services.Analytics, threadID, sessionID, text, ok, time.Now().UTC())
 	if !ok || strings.TrimSpace(text) == "" {

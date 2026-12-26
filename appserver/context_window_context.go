@@ -27,7 +27,7 @@ func (r *RuntimeRouter) contextWindowInputItemForTurn(
 	info *model.ModelInfo,
 	budget *config.TokenBudgetConfig,
 ) any {
-	if r == nil || budget == nil || !budget.Enabled || info == nil {
+	if r == nil || budget == nil || info == nil {
 		return nil
 	}
 	if info.ContextWindow <= 0 && info.MaxContextWindow <= 0 {
@@ -42,14 +42,22 @@ func (r *RuntimeRouter) contextWindowInputItemForTurn(
 	ids := r.autoCompactWindowIDsForThread(threadID)
 	description := contextWindowDescription(agentName, ids)
 	hints := make([]string, 0, 1)
-	// Rust #69017: the step's captured token-budget preference gates the
-	// history-notes prompt context the same way it gates the tools.
-	if budget.HistoryNotesEnabled() {
+	selection := r.historyNotesSelectionForTurn(cfg, params)
+	// Rust #70036: History and Notes need the current window identity even when
+	// token budgeting is off; window metadata is emitted when any history/notes
+	// surface is active, without exposing new_context solely for those tools.
+	if !budget.Enabled && !selection.Enabled() {
+		return nil
+	}
+	// Rust #70026: recent-note preloading is selected independently from Notes
+	// tools, and context-window information is agent.thread_hint tool output
+	// whenever any history/notes surface or recent-note preload is active.
+	if selection.RecentNotes != config.RecentNotesNone {
 		if hint, ok := r.historyNotesThreadHintText(cfg, params, threadID, info); ok {
 			hints = append(hints, hint)
 		}
 	}
-	if budget.ContextWindowAsToolOutput {
+	if budget.ContextWindowAsToolOutput || selection.Enabled() {
 		text := description
 		for _, hint := range hints {
 			text += "\n" + hint

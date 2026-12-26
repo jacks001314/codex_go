@@ -440,11 +440,18 @@ var configImageGenerationFields = map[string]configFieldKind{
 	"storage": {kind: configKindEnum, variants: []string{"codex_home", "workspace"}},
 }
 
+var configNotesToolFields = map[string]configFieldKind{
+	"enabled": {kind: configKindBool},
+	"recent":  {kind: configKindEnum, variants: []string{"none", "names", "content"}},
+}
+
 var configToolsFields = map[string]configFieldKind{
 	"web_search":                      {kind: configKindUntaggedStruct, expected: "WebSearchToolConfigInput", allowBool: true, fields: configWebSearchFields},
 	"experimental_request_user_input": {kind: configKindStruct, expected: "ExperimentalRequestUserInput", fields: configRequestUserInputFields},
 	"update_plan":                     {kind: configKindStruct, expected: "UpdatePlanToolConfig", fields: configUpdatePlanFields},
-	"image_generation":                 {kind: configKindStruct, expected: "ImageGenerationToolConfig", fields: configImageGenerationFields},
+	"image_generation":                {kind: configKindStruct, expected: "ImageGenerationToolConfig", fields: configImageGenerationFields},
+	"history":                         {kind: configKindBool},
+	"notes":                           {kind: configKindStruct, expected: "NotesToolConfig", fields: configNotesToolFields},
 }
 
 var configMarketplaceFields = map[string]configFieldKind{

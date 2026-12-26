@@ -241,8 +241,21 @@ func Tools(backend *Backend, sessionID string, currentAgentName string) []tool.E
 // namespace descriptions are applied per tool; runtime arguments and transport
 // stay harness-owned.
 func ToolsWithCatalog(backend *Backend, sessionID string, currentAgentName string, history *model.HistoryToolMessages, notes *model.NotesToolMessages) []tool.Executor {
+	return ToolsWithCatalogSelection(backend, sessionID, currentAgentName, history, notes, true, true)
+}
+
+// ToolsWithCatalogSelection mirrors Rust #70026 history_notes_tools(selection):
+// history and notes executors are registered independently according to tools.history
+// and tools.notes.enabled.
+func ToolsWithCatalogSelection(backend *Backend, sessionID string, currentAgentName string, history *model.HistoryToolMessages, notes *model.NotesToolMessages, includeHistory bool, includeNotes bool) []tool.Executor {
 	out := make([]tool.Executor, 0, len(allActions))
 	for _, action := range allActions {
+		if action.Namespace() == historyNamespace && !includeHistory {
+			continue
+		}
+		if action.Namespace() == notesNamespace && !includeNotes {
+			continue
+		}
 		out = append(out, newToolExecutorWithCatalog(action, backend, sessionID, currentAgentName, history, notes))
 	}
 	return out

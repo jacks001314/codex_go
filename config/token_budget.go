@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -177,6 +178,49 @@ func (c *Config) HasExplicitTokenBudgetConfig() bool {
 	return configured
 }
 
+// ExplicitTokenBudgetDisabled reports whether features.token_budget is
+// explicitly disabled (`token_budget = false` or `token_budget.enabled = false`)
+// in any config layer, including session overrides. Rust #70026 checks the
+// effective layer stack so an explicit opt-out is never reactivated behind the
+// user's back by experimental context management.
+func (c *Config) ExplicitTokenBudgetDisabled() bool {
+	if c == nil {
+		return false
+	}
+	layers := cloneLayers(c.featureLayers)
+	sort.SliceStable(layers, func(i, j int) bool {
+		return layers[i].Name.Precedence() < layers[j].Name.Precedence()
+	})
+	for _, layer := range layers {
+		if layer.DisabledReason != nil {
+			continue
+		}
+		if values, ok := layer.Config.(map[string]any); ok && tokenBudgetDisabledInValues(values) {
+			return true
+		}
+	}
+	return tokenBudgetDisabledInValues(c.Values)
+}
+
+func tokenBudgetDisabledInValues(values map[string]any) bool {
+	if values == nil {
+		return false
+	}
+	features, _ := values["features"].(map[string]any)
+	raw, configured := features["token_budget"]
+	if !configured {
+		return false
+	}
+	if enabled, ok := raw.(bool); ok {
+		return !enabled
+	}
+	if table, ok := raw.(map[string]any); ok {
+		enabled, ok := table["enabled"].(bool)
+		return ok && !enabled
+	}
+	return false
+}
+
 // HasExplicitTokenBudgetSettings reports whether the resolved configuration
 // supplies token-budget values beyond activation and the history-notes gate.
 // Rust token_budget::has_explicit_settings uses the same distinction when it
@@ -290,4 +334,118 @@ func validateTokenBudgetConfig(value *TokenBudgetConfig) error {
 		return fmt.Errorf("features.token_budget.auto_compact_fallback_buffer_tokens must be positive")
 	}
 	return nil
+}
+
+// RecentNotes mirrors Rust's `RecentNotes` enum (#70013): what recent-note
+// preloading contributes to the thread hint independently of Notes tool
+// access.
+type RecentNotes string
+
+const (
+	RecentNotesNone    RecentNotes = "none"
+	RecentNotesNames   RecentNotes = "names"
+	RecentNotesContent RecentNotes = "content"
+)
+
+// NotesToolConfig mirrors Rust's `NotesToolConfig` (#70013). Nil fields mean
+// "follow the active token-budget default".
+type NotesToolConfig struct {
+	Enabled *bool
+	Recent  *RecentNotes
+}
+
+// HistoryNotesConfig mirrors Rust's `HistoryNotesConfig` (#70013): the single
+// selection shared by tool registration, history ingestion, and window hints.
+type HistoryNotesConfig struct {
+	History     bool
+	Notes       bool
+	RecentNotes RecentNotes
+}
+
+// Enabled reports whether any history/notes surface (tools or recent-note
+// preloading) is active for this step.
+func (c HistoryNotesConfig) Enabled() bool {
+	return c.History || c.Notes || c.RecentNotes != RecentNotesNone
+}
+
+// HistoryNotes resolves the independent tools.history, tools.notes.enabled,
+// and tools.notes.recent settings against the active token-budget preference
+// (Rust Config::history_notes, #70013).
+func (c *Config) HistoryNotes() HistoryNotesConfig {
+	return c.historyNotesWithDefaults(c.HistoryNotesEnabled())
+}
+
+// HistoryNotesWithExperimentalContext resolves the selection when experimental
+// context management activates the history-notes extension. Explicit
+// tools.history / tools.notes settings still win over the experimental default
+// (Rust #70013/#70026).
+func (c *Config) HistoryNotesWithExperimentalContext() HistoryNotesConfig {
+	return c.historyNotesWithDefaults(true)
+}
+
+func (c *Config) historyNotesWithDefaults(defaults bool) HistoryNotesConfig {
+	history := defaults
+	notes := defaults
+	recent := RecentNotesNone
+	recentExplicit := false
+	if c != nil && c.Values != nil {
+		if tools, ok := c.Values["tools"].(map[string]any); ok {
+			if value, ok := tools["history"].(bool); ok {
+				history = value
+			}
+			if noteTable, ok := tools["notes"].(map[string]any); ok {
+				if value, ok := noteTable["enabled"].(bool); ok {
+					notes = value
+				}
+				if value, ok := noteTable["recent"].(string); ok {
+					recentExplicit = true
+					switch RecentNotes(strings.TrimSpace(value)) {
+					case RecentNotesNames:
+						recent = RecentNotesNames
+					case RecentNotesContent:
+						recent = RecentNotesContent
+					case RecentNotesNone:
+						recent = RecentNotesNone
+					}
+				}
+			}
+		}
+	}
+	if !recentExplicit && notes {
+		recent = RecentNotesContent
+	}
+	return HistoryNotesConfig{History: history, Notes: notes, RecentNotes: recent}
+}
+
+// DisableHistoryNotes overrides inherited tools and automatic preloading for
+// isolated sessions, Guardian reviewers, and temporary TUI requests (#70013).
+func (c *Config) DisableHistoryNotes() {
+	if c == nil {
+		return
+	}
+	if c.Values == nil {
+		c.Values = map[string]any{}
+	}
+	tools, _ := c.Values["tools"].(map[string]any)
+	if tools == nil {
+		tools = map[string]any{}
+		c.Values["tools"] = tools
+	}
+	tools["history"] = false
+	noteTable, _ := tools["notes"].(map[string]any)
+	noteTable = cloneConfigMap(noteTable)
+	noteTable["enabled"] = false
+	noteTable["recent"] = string(RecentNotesNone)
+	tools["notes"] = noteTable
+}
+
+func cloneConfigMap(values map[string]any) map[string]any {
+	if values == nil {
+		return map[string]any{}
+	}
+	out := make(map[string]any, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
 }

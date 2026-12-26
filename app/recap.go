@@ -153,6 +153,9 @@ func temporaryStructuredLocalOverrides() []string {
 	overrides := []string{
 		`web_search="disabled"`,
 		`default_permissions=":read-only"`,
+		`tools.history=false`,
+		`tools.notes.enabled=false`,
+		`tools.notes.recent="none"`,
 	}
 	keys := append([]string(nil), temporaryStructuredDisabledFeatures...)
 	sort.Strings(keys)
@@ -385,7 +388,10 @@ func mcpServerNamesFromEffectiveConfig(effective map[string]any) []string {
 // the isolated recap turn must not reach (Rust start_temporary_thread).
 func temporaryStructuredConfigOverrides() map[string]any {
 	overrides := map[string]any{
-		"web_search": "disabled",
+		"web_search":          "disabled",
+		"tools.history":       false,
+		"tools.notes.enabled": false,
+		"tools.notes.recent":  "none",
 	}
 	for _, key := range temporaryStructuredDisabledFeatures {
 		overrides[key] = false

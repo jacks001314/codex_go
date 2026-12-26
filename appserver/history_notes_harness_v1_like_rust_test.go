@@ -241,12 +241,15 @@ func TestHistoryNotesHarnessV1LikeRust(t *testing.T) {
 					t.Fatalf("thread_hint truncation policy = %q, want bytes/20000", hintRequests[0].truncation)
 				}
 			} else {
+				// Rust #70026: whenever history-notes tools are enabled the
+				// context window renders as agent.thread_hint tool output even
+				// without the harness_v1 contract.
 				if renderedItemContains(t, item, longNote) {
 					t.Fatal("the default contract carried a hint above MaxThreadHintBytes")
 				}
 				object, _ := item.(map[string]any)
-				if object["type"] == "function_call_output" {
-					t.Fatalf("default contract rendered the context window as tool output: %#v", object)
+				if object["type"] != "function_call_output" || object["namespace"] != "agent" || object["name"] != "thread_hint" {
+					t.Fatalf("default contract context window tool output shape = %#v", object)
 				}
 				if hintRequests[0].version != "" || hintRequests[0].modelSlug != "" {
 					t.Fatalf("thread_hint unexpected harness headers = %q/%q", hintRequests[0].version, hintRequests[0].modelSlug)
