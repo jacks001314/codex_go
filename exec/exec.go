@@ -1683,6 +1683,9 @@ func (rec *execTurnItemRecorder) flushUnderRunnerLock() {
 // next live item is appended even when its content resembles a pre-compaction
 // item. The replacement already incorporates every pre-compaction item, so
 // deferred rollout writes from that boundary must not be appended afterward.
+// The deferred token_count is intentionally kept: Rust emits it for the
+// response that triggered compaction once that response's boundary resolves,
+// and clearing it here dropped the pre-compaction progress event.
 func (rec *execTurnItemRecorder) reset() {
 	if rec == nil {
 		return
@@ -1692,9 +1695,6 @@ func (rec *execTurnItemRecorder) reset() {
 	rec.pending = nil
 	rec.responseByCallID = map[string]map[string]any{}
 	rec.mu.Unlock()
-	rec.usageMu.Lock()
-	rec.pendingTokenCount = false
-	rec.usageMu.Unlock()
 }
 
 // responseMetadataForCallID returns the response metadata captured when the
@@ -1922,8 +1922,9 @@ func (rec *execTurnItemRecorder) recordToolCompleted(execution *turn.ToolExecuti
 
 // recordCompletedResponseItem persists every completed model response item at
 // the same boundary as Rust's record_completed_response_item. Tool calls are
-// recorded at dispatch with the resolved invocation; raw call items here would
-// duplicate them, so they are skipped.
+// persisted here first, so the response item and its TokenUsageRecord keep the
+// model's order; dispatch/enrichment later backfills metadata on the same
+// call identity rather than appending a second item.
 func (rec *execTurnItemRecorder) recordCompletedResponseItem(item model.AgentItem, ctx turn.CompletedResponseItemContext) {
 	if rec == nil || rec.runner == nil {
 		return
@@ -2471,7 +2472,7 @@ func (c *execStreamEventCollector) recordLiveToolExecution(execution *turn.ToolE
 		for i := range items {
 			applyExecResponseIdentity(&items[i], metadata)
 		}
-		c.live.Append(items...)
+		c.live.Upsert(items...)
 	}
 	// Durable persistence is independent of the optional fork overlay. A nil
 	// live overlay (for example when fork support is disabled) must not drop

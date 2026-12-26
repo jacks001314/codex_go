@@ -698,7 +698,11 @@ func (rec *appTurnItemRecorder) callItemExists(callID string, itemType string) b
 	}
 	for i := range record.Items {
 		item := &record.Items[i]
-		if item.CallID != callID {
+		itemCallID := strings.TrimSpace(item.CallID)
+		if itemCallID == "" {
+			itemCallID = firstNonEmpty(runtimeStringFromMap(item.Data, "call_id"), runtimeStringFromMap(item.Data, "callId"))
+		}
+		if itemCallID != callID {
 			continue
 		}
 		if item.Type == itemType || item.Type == "function_call" || item.Type == "custom_tool_call" || item.Type == "tool_search_call" || item.Type == "local_shell_call" {
@@ -730,7 +734,11 @@ func appInvocationForAgentItem(item *model.AgentItem) *tool.Invocation {
 	case tool.PayloadCustom:
 		payload.Input = firstNonEmpty(item.Input, item.Arguments)
 	case tool.PayloadToolSearch:
-		payload.Search = cloneAnyMap(item.Search)
+		// Streamed Responses tool_search_call items expose the search payload
+		// through `arguments`; only callers that already decoded it populate
+		// Search. Mirror model.agentItemSearchArguments and the dispatcher's
+		// toolSearchMapFromAgentItem so both boundaries build the same call.
+		payload.Search = appToolSearchArguments(item)
 	default:
 		payload.Arguments = item.Arguments
 	}
@@ -739,6 +747,25 @@ func appInvocationForAgentItem(item *model.AgentItem) *tool.Invocation {
 		ToolName: tool.ToolName{Namespace: item.Namespace, Name: item.Name},
 		Payload:  payload,
 	}
+}
+
+// appToolSearchArguments returns the tool_search_call payload from either the
+// decoded Search map or the raw Responses `arguments` JSON.
+func appToolSearchArguments(item *model.AgentItem) map[string]any {
+	if item == nil {
+		return nil
+	}
+	if len(item.Search) > 0 {
+		return cloneAnyMap(item.Search)
+	}
+	if strings.TrimSpace(item.Arguments) == "" {
+		return nil
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(item.Arguments), &out); err != nil {
+		return nil
+	}
+	return out
 }
 
 // recordToolCompleted persists the tool output immediately after the handler

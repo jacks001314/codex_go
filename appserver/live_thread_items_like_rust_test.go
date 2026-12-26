@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/session"
 	"codex_go/tool"
@@ -55,6 +56,78 @@ func TestRuntimeLiveThreadItemsRecordCompletedTurnItemsLikeRust(t *testing.T) {
 	}
 	if items[3].Type != "tool_output" || items[3].CallID != "call-live" || items[3].Text != "clean" {
 		t.Fatalf("tool output live item = %#v", items[3])
+	}
+}
+
+// TestRuntimeLiveThreadItemsEnrichMCPCallInPlace verifies that the raw
+// model-response call recorded for fork readers keeps its position and is
+// enriched with the dispatch/completion projection (MCP server, tool,
+// environment, and app metadata) instead of being deduped away.
+func TestRuntimeLiveThreadItemsEnrichMCPCallInPlace(t *testing.T) {
+	root := t.TempDir()
+	router := NewRuntimeRouter(RuntimeServices{
+		ThreadRouter: NewRouter(session.NewStore(root)),
+		ThreadStatus: NewThreadStatusManager(),
+	})
+	t.Cleanup(func() { _ = router.Close() })
+	live := router.openLiveThreadItems("thread-live-mcp-call", "turn-2")
+	if live == nil {
+		t.Fatal("openLiveThreadItems() = nil")
+	}
+	defer live.Close()
+
+	now := time.Now().UTC()
+	router.recordLiveResponseItem(live, "turn-2", model.AgentItem{
+		ID: "fc-calendar", Type: "function_call", Name: "create_event",
+		Namespace: "mcp__codex_apps__calendar", CallID: "call-calendar",
+		Arguments: `{"title":"standup"}`,
+	})
+	router.recordLiveToolExecution(live, "turn-2", &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "call-calendar",
+			ToolName: tool.NamespacedName("mcp__codex_apps__calendar", "create_event"),
+			Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"title":"standup"}`},
+		},
+		Output: &tool.Output{
+			CallID:   "call-calendar",
+			ToolName: tool.NamespacedName("mcp__codex_apps__calendar", "create_event"),
+			Success:  true,
+			Body:     "created",
+			Data: map[string]any{
+				"mcpToolCall":    true,
+				"server":         "codex_apps__calendar",
+				"tool":           "create_event",
+				"environmentId":  "env-1",
+				"mcp_app_ui":     mcp.McpAppUI{ResourceURI: "ui://widgets/calendar"},
+				"connector_id":   "calendar",
+				"connector_name": "Calendar",
+				"link_id":        "link_calendar",
+				"action_name":    "create_event",
+			},
+			CompletedAt: now,
+		},
+		StartedAt:  now,
+		FinishedAt: now.Add(time.Second),
+	})
+
+	items := live.Snapshot()
+	if len(items) != 2 {
+		t.Fatalf("live items = %#v, want enriched call and output", items)
+	}
+	call := items[0]
+	if call.Type != "function_call" || call.CallID != "call-calendar" {
+		t.Fatalf("live call = %#v", call)
+	}
+	if call.Data["mcpToolCall"] != true || call.Data["server"] != "codex_apps__calendar" ||
+		call.Data["tool"] != "create_event" || call.Data["environmentId"] != "env-1" {
+		t.Fatalf("live call data = %#v, want enriched MCP fields", call.Data)
+	}
+	if appUI, ok := call.Data["mcpAppUi"].(mcp.McpAppUI); !ok || appUI.ResourceURI != "ui://widgets/calendar" {
+		t.Fatalf("live call mcpAppUi = %#v", call.Data["mcpAppUi"])
+	}
+	output := items[1]
+	if output.Type != "tool_output" || output.CallID != "call-calendar" || output.Text != "created" {
+		t.Fatalf("live output = %#v", output)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLiveThreadItemsLifecycleAndMissingItems(t *testing.T) {
@@ -55,5 +56,61 @@ func TestLiveThreadItemsRebaseDropsRunningSuffix(t *testing.T) {
 	}
 	if items := live.Snapshot(); len(items) != 0 {
 		t.Fatalf("Snapshot() after rebase = %#v, want empty", items)
+	}
+}
+
+func TestLiveThreadItemsUpsertEnrichesCallInPlace(t *testing.T) {
+	store := NewStore(filepath.Join(t.TempDir(), "sessions"))
+	live := OpenLiveThreadItems(store, "thread-live-upsert", "turn-2")
+	defer live.Close()
+	createdAt := time.Date(2026, 12, 26, 1, 2, 3, 0, time.UTC)
+	live.Append(
+		Item{ID: "assistant-2", Type: "agent_message", Role: "assistant", Text: "Checking."},
+		Item{
+			ID:        "tool-call-turn-2-call-1",
+			Type:      "function_call",
+			Name:      "mcp__codex_apps__calendar.create_event",
+			CallID:    "call-1",
+			Text:      `{"title":"standup"}`,
+			CreatedAt: createdAt,
+			Data:      map[string]any{"call_id": "call-1", "mcpToolCall": false},
+		},
+	)
+	// The completion boundary resolves MCP display metadata for the same call.
+	live.Upsert(Item{
+		ID:        "tool-call-turn-2-call-1",
+		Type:      "function_call",
+		Name:      "mcp__codex_apps__calendar.create_event",
+		CallID:    "call-1",
+		Text:      `{"title":"standup"}`,
+		CreatedAt: createdAt.Add(time.Second),
+		Data: map[string]any{
+			"call_id":       "call-1",
+			"mcpToolCall":   true,
+			"server":        "codex_apps__calendar",
+			"tool":          "create_event",
+			"environmentId": "env-1",
+		},
+		Metadata: map[string]any{"turnId": "turn-2", "startedAtMs": createdAt.UnixMilli()},
+	})
+	live.Upsert(Item{ID: "tool-output-turn-2-call-1", Type: "tool_output", CallID: "call-1", Text: "created"})
+
+	items := live.Snapshot()
+	if len(items) != 3 {
+		t.Fatalf("snapshot = %#v, want assistant, enriched call, and output", items)
+	}
+	if items[0].Type != "agent_message" || items[1].CallID != "call-1" || items[2].Type != "tool_output" {
+		t.Fatalf("order changed: %#v", items)
+	}
+	call := items[1]
+	if call.Data["mcpToolCall"] != true || call.Data["server"] != "codex_apps__calendar" ||
+		call.Data["tool"] != "create_event" || call.Data["environmentId"] != "env-1" {
+		t.Fatalf("enriched call data = %#v", call.Data)
+	}
+	if !call.CreatedAt.Equal(createdAt) {
+		t.Fatalf("call CreatedAt = %v, want original %v", call.CreatedAt, createdAt)
+	}
+	if call.Metadata["startedAtMs"] != createdAt.UnixMilli() {
+		t.Fatalf("call Metadata = %#v, want startedAtMs from the later projection", call.Metadata)
 	}
 }

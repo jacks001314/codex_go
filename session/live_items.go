@@ -93,6 +93,120 @@ func (l *LiveThreadItems) Append(items ...Item) {
 	l.items = append(l.items, items...)
 }
 
+// Upsert appends each item whose merge identity is not yet present and
+// updates items with matching identities in place. The model-response boundary
+// first exposes a raw tool call; the dispatch/completion boundary later
+// resolves display metadata (MCP, dynamic, fileChange) for the same call.
+// Updating in place keeps one call at its original position so fork readers
+// observe the same enriched shape the durable recorder persists.
+func (l *LiveThreadItems) Upsert(items ...Item) {
+	if l == nil || len(items) == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
+	now := time.Now().UTC()
+	for i := range items {
+		candidate := cloneItems(items[i : i+1])[0]
+		if candidate.CreatedAt.IsZero() {
+			candidate.CreatedAt = now
+		}
+		key := itemMergeIdentity(&candidate)
+		index := -1
+		for j := range l.items {
+			if itemMergeIdentity(&l.items[j]) == key {
+				index = j
+				break
+			}
+		}
+		if index < 0 {
+			l.items = append(l.items, candidate)
+			continue
+		}
+		l.items[index] = mergeLiveItem(l.items[index], candidate)
+	}
+}
+
+// mergeLiveItem keeps the identity and position of the first observation while
+// filling in the resolved fields from a later projection of the same item.
+func mergeLiveItem(existing Item, candidate Item) Item {
+	merged := existing
+	if candidate.Type != "" {
+		merged.Type = candidate.Type
+	}
+	if candidate.Role != "" {
+		merged.Role = candidate.Role
+	}
+	if candidate.Name != "" {
+		merged.Name = candidate.Name
+	}
+	if candidate.Namespace != "" {
+		merged.Namespace = candidate.Namespace
+	}
+	if strings.TrimSpace(merged.Text) == "" {
+		merged.Text = candidate.Text
+	}
+	if candidate.CallID != "" {
+		merged.CallID = candidate.CallID
+	}
+	if candidate.Status != "" {
+		merged.Status = candidate.Status
+	}
+	if len(candidate.Content) > 0 {
+		merged.Content = candidate.Content
+	}
+	if candidate.ResponseID != "" {
+		merged.ResponseID = candidate.ResponseID
+	}
+	if candidate.ResponseItemID != "" {
+		merged.ResponseItemID = candidate.ResponseItemID
+	}
+	if len(candidate.Data) > 0 {
+		data := cloneAnyMap(merged.Data)
+		if data == nil {
+			data = map[string]any{}
+		}
+		for key, value := range candidate.Data {
+			if value == nil {
+				continue
+			}
+			if text, ok := value.(string); ok && strings.TrimSpace(text) == "" {
+				if _, exists := data[key]; exists {
+					continue
+				}
+			}
+			data[key] = value
+		}
+		merged.Data = data
+	}
+	if len(candidate.Metadata) > 0 {
+		metadata := cloneAnyMap(merged.Metadata)
+		if metadata == nil {
+			metadata = map[string]any{}
+		}
+		for key, value := range candidate.Metadata {
+			if value == nil {
+				continue
+			}
+			if _, exists := metadata[key]; exists {
+				continue
+			}
+			metadata[key] = value
+		}
+		merged.Metadata = metadata
+	}
+	if len(merged.Raw) == 0 && len(candidate.Raw) > 0 {
+		merged.Raw = candidate.Raw
+	}
+	if merged.CreatedAt.IsZero() {
+		merged.CreatedAt = candidate.CreatedAt
+	}
+	return merged
+}
+
 // Snapshot returns a copy of the completed items in the overlay.
 func (l *LiveThreadItems) Snapshot() []Item {
 	if l == nil {

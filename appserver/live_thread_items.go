@@ -122,5 +122,5 @@ func (r *RuntimeRouter) recordLiveToolExecution(live *session.LiveThreadItems, t
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	live.Append(sessionItemsForAppToolExecution(turnID, execution, createdAt)...)
+	live.Upsert(sessionItemsForAppToolExecution(turnID, execution, createdAt)...)
 }

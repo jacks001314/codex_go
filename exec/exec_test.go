@@ -3620,6 +3620,70 @@ func TestExecStreamCollectorRecordsLiveThreadItems(t *testing.T) {
 	}
 }
 
+// TestExecStreamCollectorEnrichesLiveMcpCallInPlace verifies that the raw
+// completion-boundary call recorded into the fork overlay is updated in place
+// when its tool execution resolves, leaving one call at its original position
+// plus the completed output carrying the MCP display metadata.
+func TestExecStreamCollectorEnrichesLiveMcpCallInPlace(t *testing.T) {
+	store := session.NewStore(filepath.Join(t.TempDir(), "sessions"))
+	live := session.OpenLiveThreadItems(store, "thread-live-mcp", "turn-7")
+	defer live.Close()
+	now := fixedExecTime()
+	collector := &execStreamEventCollector{
+		sink:       newExecEventSink(nil, false),
+		live:       live,
+		liveTurnID: "turn-7",
+		liveNow:    func() time.Time { return now },
+	}
+	item := model.AgentItem{
+		ID: "fc-mcp", Type: "function_call", Name: "create_event",
+		Namespace: "mcp__codex_apps__calendar", CallID: "call-mcp", Arguments: `{"title":"standup"}`,
+	}
+	collector.CompletedResponseItem(item)
+	collector.ToolCompleted(context.Background(), &turn.ToolExecutionResult{
+		Invocation: &tool.Invocation{
+			CallID:   "call-mcp",
+			ToolName: tool.NamespacedName("mcp__codex_apps__calendar", "create_event"),
+			Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"title":"standup"}`},
+		},
+		Output: &tool.Output{
+			CallID:   "call-mcp",
+			ToolName: tool.NamespacedName("mcp__codex_apps__calendar", "create_event"),
+			Success:  true,
+			Body:     "created",
+			Data: map[string]any{
+				"mcpToolCall":   true,
+				"server":        "codex_apps__calendar",
+				"tool":          "create_event",
+				"environmentId": "env-1",
+			},
+		},
+		StartedAt:  now,
+		FinishedAt: now.Add(time.Second),
+	})
+	items := live.Snapshot()
+	if len(items) != 2 {
+		t.Fatalf("live items = %#v, want enriched call and output", items)
+	}
+	call := items[0]
+	if call.Type != "function_call" || call.CallID != "call-mcp" {
+		t.Fatalf("live call = %#v", call)
+	}
+	// The completion projection enriched the identical call in place instead
+	// of appending a second function_call for the same call id.
+	if call.Data["payload_kind"] != string(tool.PayloadFunction) || call.Data["name"] != "mcp__codex_apps__calendar.create_event" {
+		t.Fatalf("live call data = %#v, want invocation metadata backfilled", call.Data)
+	}
+	output := items[1]
+	if output.Type != "tool_output" || output.CallID != "call-mcp" || output.Text != "created" {
+		t.Fatalf("live output = %#v", output)
+	}
+	if output.Data["mcpToolCall"] != true || output.Data["server"] != "codex_apps__calendar" ||
+		output.Data["tool"] != "create_event" || output.Data["environmentId"] != "env-1" {
+		t.Fatalf("live output data = %#v, want MCP display metadata", output.Data)
+	}
+}
+
 func TestRunExecResumeLastSelectsNewestSession(t *testing.T) {
 	home := t.TempDir()
 	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
@@ -8889,6 +8953,56 @@ func TestExecMidTurnRollOverCompactsWhileSamplingLikeRust(t *testing.T) {
 	}
 	if !checkpointFound || !strings.Contains(persisted, "done") {
 		t.Fatalf("compacted history missing checkpoint or final response: %q", persisted)
+	}
+}
+
+// TestExecMidTurnCompactionEmitsPreCompactionTokenCountLikeRust verifies that
+// the deferred token_count for the response that triggered mid-turn compaction
+// still reaches the rollout. Rust emits it after the sampling response settles
+// (compact.rs update_token_usage_info -> send_token_count_event), so resetting
+// the recorder at the compaction boundary must not drop the pending event.
+func TestExecMidTurnCompactionEmitsPreCompactionTokenCountLikeRust(t *testing.T) {
+	home := t.TempDir()
+	if err := auth.NewStore(home).Save(auth.FromAPIKey("sk-test")); err != nil {
+		t.Fatalf("Save auth returned error: %v", err)
+	}
+	if err := os.WriteFile(config.ConfigPath(home), []byte("model_context_window = 272000\n"), 0o600); err != nil {
+		t.Fatalf("Write config returned error: %v", err)
+	}
+	runner := NewRunner(home)
+	runner.Agent = &execMidTurnRolloverAgent{}
+	var stdout, stderr bytes.Buffer
+	result, err := runner.Run(Request{
+		Exec: cli.ExecOptions{Prompt: "run the tool loop", JSON: true},
+	}, strings.NewReader(""), &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("Run returned error: %v stderr=%q", err, stderr.String())
+	}
+	path, err := rollout.FindThreadPath(home, result.ThreadID, false)
+	if err != nil {
+		t.Fatalf("FindThreadPath error = %v", err)
+	}
+	lines, parseErrors, err := rollout.Load(path)
+	if err != nil || parseErrors != 0 {
+		t.Fatalf("Load error = %v, parseErrors = %d", err, parseErrors)
+	}
+	var order []string
+	for i := range lines {
+		switch lines[i].Type {
+		case "token_usage_record":
+			order = append(order, "token_usage_record")
+		case "event_msg":
+			var payload struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(lines[i].Payload, &payload) == nil && payload.Type == "token_count" {
+				order = append(order, "token_count")
+			}
+		}
+	}
+	want := []string{"token_usage_record", "token_count", "token_usage_record", "token_count"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("rollout usage order = %#v, want %#v", order, want)
 	}
 }
 
