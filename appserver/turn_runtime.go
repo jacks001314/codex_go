@@ -43,7 +43,6 @@ import (
 	"codex_go/gitutil"
 	"codex_go/install"
 	"codex_go/mcp"
-	"codex_go/memories"
 	"codex_go/model"
 	"codex_go/network"
 	"codex_go/plugin"
@@ -3015,6 +3014,10 @@ func (r *RuntimeRouter) midTurnSamplingCompaction(threadID string, turnID string
 		} else {
 			prefix = nil
 		}
+		// The compacted replacement already carries the fresh memory fragments
+		// installed from the replacement context, so drop the turn's own copy to
+		// avoid duplicating them in the continued sampling request.
+		prefix = withoutMemoryInstructionItems(prefix)
 		compactedInputItems := session.InputItemsFromItems(compactedItems, &session.HistoryBuildOptions{
 			IncludeToolOutputs: true,
 			CWD:                strings.TrimSpace(record.Metadata.CWD),
@@ -11198,6 +11201,23 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		return nil, err
 	}
 	inputItems = append(inputItems, currentTimeInputItems...)
+	// Rust #70557: memory read-path instructions are contributed as typed
+	// developer-policy fragments (kind "memories.instructions"), not appended to
+	// the base instructions string. V1 is a single fragment; V2 is split at
+	// UTF-8 boundaries into <=8,900-byte fragments. The first turn of a context
+	// window emits them; later turns replay the recorded item from history.
+	// A context window emits the memory fragment once. Later turns replay it
+	// from history instead of contributing it again, which also keeps a
+	// compaction's replacement context as the window's only fresh copy.
+	memoryActive := memoryToolContextActive(cfg)
+	memoryItem := r.memoryToolDeveloperInputItem(cfg)
+	memorySessionItems := []session.Item{}
+	if memoryActive && memoryItem != nil && !inputItemsContainMemoryInstructions(historyItems) {
+		inputItems = append(inputItems, memoryItem)
+		if item, ok := memoryToolDeveloperSessionItem(turnID, memoryItem, time.UnixMilli(startedAtMS).UTC()); ok {
+			memorySessionItems = append(memorySessionItems, item)
+		}
+	}
 	// Rust #47349 appends recommended plugins to the shared developer context
 	// after every other section, so they are emitted last here as well.
 	inputItems = append(inputItems, recommendedPluginItems...)
@@ -11209,7 +11229,6 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	if err != nil {
 		return nil, err
 	}
-	instructions = r.instructionsWithMemoryToolContext(cfg, instructions)
 	sessionItems := additionalContextSessionItems(turnID, additionalContextItems, time.UnixMilli(startedAtMS).UTC())
 	// Rust #66370: a scheduled run can get its whole prompt from additional
 	// context, so keep the prompt itself ahead of the reply.
@@ -11225,6 +11244,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	sessionItems = append(sessionItems, collaborationModeSessionItems...)
 	sessionItems = append(sessionItems, persistentModeSessionItems...)
 	sessionItems = append(sessionItems, skillInstructionSessionItemsForTurn(turnID, skillInputItems, time.UnixMilli(startedAtMS).UTC())...)
+	sessionItems = append(sessionItems, memorySessionItems...)
 	if commandSessions.SessionItem.ID != "" {
 		sessionItems = append(sessionItems, commandSessions.SessionItem)
 	}
@@ -11398,6 +11418,12 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 			inputItems = append(append([]any(nil), declarationItems...), inputItems...)
 			initialContextItems = append(append([]any(nil), declarationItems...), initialContextItems...)
 		}
+	}
+	// A compaction replacement window installs fresh initial context from
+	// InitialContextItems, so the freshly rendered memory fragments belong there
+	// even when this turn replayed them from history instead of re-emitting.
+	if memoryActive && memoryItem != nil && !inputItemsContainMemoryInstructions(initialContextItems) {
+		initialContextItems = append(initialContextItems, memoryItem)
 	}
 	initialContextItems = ensureInitialContextInstructions(initialContextItems, instructions)
 	return &appTurnRunConfig{
@@ -14213,37 +14239,6 @@ func (r *RuntimeRouter) instructionsWithSkillsContextForTurn(ctx context.Context
 	}
 	rendered = append(rendered, instructions)
 	return strings.Join(nonEmpty(rendered), "\n\n"), skillInputItems, postToolInputItems, nil
-}
-
-// instructionsWithMemoryToolContext appends the memory-tool developer policy
-// fragment to the turn's developer instructions, mirroring Rust's
-// MemoriesExtension::contribute_thread_context (ext/memories/src/extension.rs):
-// when the memories feature is enabled and memories.use_memories is true, the
-// persisted memory_summary.md excerpt is contributed as a developer-policy
-// section (ext/memories/src/prompts.rs build_memory_tool_developer_instructions
-// -> read_path.md template, summary truncated at 2,500 tokens). A missing or
-// empty summary, or a disabled gate, leaves the instructions unchanged (Rust
-// returns None). The fragment text itself is byte-pinned by the parity
-// shared-fixture verifier TestRustMemoryToolDeveloperInstructionsMatchesGo.
-func (r *RuntimeRouter) instructionsWithMemoryToolContext(cfg *config.Config, instructions string) string {
-	if r == nil || cfg == nil || r.services.Config == nil {
-		return instructions
-	}
-	if !features.Enabled(cfg.FeatureSettings(), "memories") || !cfg.Memories().UseMemories {
-		return instructions
-	}
-	codexHome := strings.TrimSpace(r.services.Config.CodexHome())
-	if codexHome == "" {
-		return instructions
-	}
-	fragment := memories.BuildMemoryToolDeveloperInstructionsForVersion(codexHome, cfg.Memories().MemoryVersion())
-	if fragment == "" {
-		return instructions
-	}
-	if strings.TrimSpace(instructions) == "" {
-		return fragment
-	}
-	return instructions + "\n\n" + fragment
 }
 
 const maxManagedDeveloperInstructionsTokens = 10000

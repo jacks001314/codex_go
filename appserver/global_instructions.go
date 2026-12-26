@@ -240,7 +240,7 @@ func (r *RuntimeRouter) turnStepInstructionsProvider(threadID string, turnID str
 			})
 			return runConfig.Instructions
 		}
-		return r.instructionsWithMemoryToolContext(runConfig.Config, refreshed)
+		return refreshed
 	}
 }
 
