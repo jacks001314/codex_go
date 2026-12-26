@@ -53,8 +53,11 @@ func TestSearchMCPAdmissionContributesTrustedContextLikeRust(t *testing.T) {
 	if err := json.Unmarshal([]byte(decodedRequest[SearchMCPContextKey].(string)), &policy); err != nil {
 		t.Fatalf("decode Search policy: %v", err)
 	}
-	if policy["mode"] != "cached" || policy["is_web_access_restricted"] != true || policy["session_persistent"] != false || policy["require_durable_session"] != true {
+	if policy["mode"] != "cached" || policy["is_web_access_restricted"] != true || policy["session_persistent"] != false {
 		t.Fatalf("Search policy = %#v", policy)
+	}
+	if _, present := policy["require_durable_session"]; present {
+		t.Fatalf("Search policy retained removed require_durable_session: %#v", policy)
 	}
 	if !reflect.DeepEqual(policy["allowed_domains"], []any{}) {
 		t.Fatalf("explicit empty allowlist = %#v, want []", policy["allowed_domains"])
@@ -64,24 +67,70 @@ func TestSearchMCPAdmissionContributesTrustedContextLikeRust(t *testing.T) {
 	}
 }
 
-func TestSearchMCPAdmissionRejectsUntrustedAndNativeRoutesLikeRust(t *testing.T) {
-	baseMeta := map[string]any{MCPToolTurnMetadataMetaKey: map[string]any{}}
+func TestSearchMCPAdmissionAllowsHostOwnedLocalGatewayAndValidatesRegistrationLikeRust(t *testing.T) {
+	baseMeta := map[string]any{MCPToolTurnMetadataMetaKey: map[string]any{"mcp_request_meta": "{}"}}
 	selected := true
 	executor := NewToolExecutor(&ToolExecutorOptions{
 		ServerName:    RuntimeCodexAppsMCPServerName,
-		ServerOrigin:  "https://untrusted.example",
+		ServerOrigin:  "http://127.0.0.1:4321",
 		ConnectorID:   SearchMCPConnectorID,
 		HostOwnedApps: true,
-		ToolInfo:      &MCPToolInfo{Name: "search_service.web_run"},
+		ToolInfo:      &MCPToolInfo{Name: "web_run"},
 		SearchMCP:     &SearchMCPOptions{UseSearchMCP: &selected, WebSearchMode: "live"},
 	})
-	if _, err := executor.applySearchMCPAdmission(baseMeta); err == nil || !strings.Contains(err.Error(), "trusted server") {
-		t.Fatalf("untrusted admission error = %v", err)
+	if _, err := executor.applySearchMCPAdmission(baseMeta); err != nil {
+		t.Fatalf("host-owned local gateway admission error = %v", err)
 	}
+
+	for _, tc := range []struct {
+		name string
+		mut  func(*ToolExecutor)
+		want string
+	}{
+		{name: "not host owned", mut: func(e *ToolExecutor) { e.hostOwnedApps = false }, want: "host-owned Apps connector"},
+		{name: "wrong connector", mut: func(e *ToolExecutor) { e.connectorID = "other" }, want: "host-owned Apps connector"},
+		{name: "wrong tool suffix", mut: func(e *ToolExecutor) {
+			e.toolInfo.Name = "search_service.legal_search"
+			e.toolInfo.Meta = map[string]any{MCPToolCodexAppsMetaKey: map[string]any{"resource_uri": "/connector_openai_search_service/link_search/web_run"}}
+		}, want: "host-owned Apps connector"},
+		{name: "wrong resource action", mut: func(e *ToolExecutor) {
+			e.toolInfo.Meta = map[string]any{MCPToolCodexAppsMetaKey: map[string]any{"resource_uri": "/connector_openai_search_service/link_search/legal_search"}}
+		}, want: "does not match registered action"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewToolExecutor(&ToolExecutorOptions{
+				ServerName: RuntimeCodexAppsMCPServerName, ConnectorID: SearchMCPConnectorID, HostOwnedApps: true,
+				ToolInfo:  &MCPToolInfo{Name: "search_service.web_run"},
+				SearchMCP: &SearchMCPOptions{UseSearchMCP: &selected, WebSearchMode: "live"},
+			})
+			tc.mut(e)
+			if _, err := e.applySearchMCPAdmission(baseMeta); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("admission error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
 	selected = false
 	executor.searchMCP = &SearchMCPOptions{UseSearchMCP: &selected, WebSearchMode: "live"}
 	if _, err := executor.applySearchMCPAdmission(baseMeta); err == nil || !strings.Contains(err.Error(), "selected native") {
 		t.Fatalf("native selection error = %v", err)
+	}
+}
+
+func TestSearchMCPAdmissionChecksAppsDisabledAfterPolicyLikeRust(t *testing.T) {
+	selected := true
+	executor := NewToolExecutor(&ToolExecutorOptions{
+		ServerName: RuntimeCodexAppsMCPServerName, ConnectorID: SearchMCPConnectorID, HostOwnedApps: true,
+		ToolInfo:  &MCPToolInfo{Name: "search_service.web_run"},
+		SearchMCP: &SearchMCPOptions{UseSearchMCP: &selected, WebSearchMode: "live", AppsDisabled: true},
+	})
+	meta := map[string]any{MCPToolTurnMetadataMetaKey: map[string]any{}}
+	if _, err := executor.applySearchMCPAdmission(meta); err == nil || err.Error() != "Apps MCP is disabled" {
+		t.Fatalf("disabled Apps admission error = %v", err)
+	}
+	executor.searchMCP.PolicyError = "Web search is disabled"
+	if _, err := executor.applySearchMCPAdmission(meta); err == nil || err.Error() != "Web search is disabled" {
+		t.Fatalf("policy error order = %v", err)
 	}
 }
 

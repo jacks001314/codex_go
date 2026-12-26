@@ -2,11 +2,15 @@ package appserver
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 
+	"codex_go/apps"
+	"codex_go/auth"
 	"codex_go/config"
 	"codex_go/features"
 	"codex_go/mcp"
+	"codex_go/model"
 	"codex_go/session"
 	"codex_go/turn"
 )
@@ -49,7 +53,14 @@ func (r *RuntimeRouter) searchMCPOptionsForTurn(cfg *config.Config, params *turn
 	}
 	selection := selected
 	mode := webSearchModeFromConfig(cfg)
-	mode = webSearchModeForTurn(cfg, params, mode, webSearchModeWasExplicit(cfg, params), true)
+	externalWebAccess := true
+	if modelProviderConfig, err := r.appTurnModelProviderConfig(cfg, params); err == nil {
+		if providerInfo, err := model.ProviderForConfigID(configValues(cfg), modelProviderConfig.ProviderID, stringConfigValue(cfg, "openai_base_url")); err == nil {
+			runtimeProvider := model.CreateRuntimeProviderForID(modelProviderConfig.ProviderID, *providerInfo, r.searchMCPAuthSnapshot(cfg, params))
+			externalWebAccess = runtimeProvider.Capabilities().ExternalWebAccess
+		}
+	}
+	mode = webSearchModeForTurn(cfg, params, mode, webSearchModeWasExplicit(cfg, params), externalWebAccess)
 	threadID := ""
 	ephemeral := false
 	if params != nil {
@@ -62,6 +73,7 @@ func (r *RuntimeRouter) searchMCPOptionsForTurn(cfg *config.Config, params *turn
 		UseSearchMCP:  &selection,
 		WebSearchMode: string(mode),
 		Ephemeral:     ephemeral,
+		AppsDisabled:  !r.searchMCPAppsEnabled(cfg, params),
 	}
 	if webSearch := webSearchToolConfig(cfg); webSearch != nil {
 		options.AllowedDomains = stringSliceFromMapAny(webSearch, "allowed_domains", "allowedDomains")
@@ -70,6 +82,153 @@ func (r *RuntimeRouter) searchMCPOptionsForTurn(cfg *config.Config, params *turn
 		options.PolicyError = err.Error()
 	}
 	return options
+}
+
+// searchMCPAppsEnabled mirrors Rust TurnContext::apps_enabled: Apps must be
+// enabled for a Codex-backend credential and orchestrator MCP must be on.
+func (r *RuntimeRouter) searchMCPAppsEnabled(cfg *config.Config, params *turn.TurnStartParams) bool {
+	if cfg == nil || !features.Enabled(cfg.FeatureSettings(), "apps") || !cfg.OrchestratorMCPEnabled() {
+		return false
+	}
+	if !authUsesCodexBackend(r.searchMCPAuthSnapshot(cfg, params)) {
+		return false
+	}
+	return true
+}
+
+func (r *RuntimeRouter) searchMCPAuthSnapshot(cfg *config.Config, params *turn.TurnStartParams) *auth.AuthDotJSON {
+	if r == nil {
+		return nil
+	}
+	if cfg != nil {
+		if modelProviderConfig, err := r.appTurnModelProviderConfig(cfg, params); err == nil {
+			if providerInfo, err := model.ProviderForConfigID(configValues(cfg), modelProviderConfig.ProviderID, stringConfigValue(cfg, "openai_base_url")); err == nil && providerInfo.RequiresOpenAIAuth {
+				if resolved, err := r.resolveAuthWithLoginRestrictions(r.codexHomeForRollout()); err == nil && resolved != nil {
+					return &resolved.Auth
+				}
+				return nil
+			}
+		}
+	}
+	if resolved, err := r.resolveAuthWithLoginRestrictions(r.codexHomeForRollout()); err == nil && resolved != nil {
+		return &resolved.Auth
+	}
+	return nil
+}
+
+// supportsSearchMCP mirrors Rust ConfigManager::supports_search_mcp (#66701):
+// a requested Search MCP backend falls back to native search when the resolved
+// configuration cannot run it.
+func supportsSearchMCP(cfg *config.Config) bool {
+	if cfg == nil || configuredModelProviderID(cfg) != model.OpenAIProviderID {
+		return false
+	}
+	if strings.TrimRight(cfg.ChatGPTBaseURL(), "/") != strings.TrimRight(config.DefaultChatGPTBaseURL, "/") {
+		return false
+	}
+	if cfg.WebSearchModePreference() == "disabled" {
+		return false
+	}
+	if webSearch := webSearchToolConfig(cfg); webSearch != nil {
+		if value, ok := webSearch["location"]; ok && value != nil {
+			return false
+		}
+		if value, ok := webSearch["context_size"]; ok && value != nil {
+			return false
+		}
+	}
+	return appToolPolicyEvaluatorFor(cfg).Policy(apps.AppToolPolicyInput{
+		ConnectorID:     searchMCPConnectorID,
+		ToolName:        "search_service.web_run",
+		ToolTitle:       "web_run",
+		DestructiveHint: &[]bool{false}[0],
+		OpenWorldHint:   &[]bool{true}[0],
+	}).Enabled
+}
+
+func normalizeSearchMCPConfig(cfg *config.Config) *config.Config {
+	if cfg == nil {
+		return nil
+	}
+	selected, present := cfg.UseSearchMcp()
+	if !present || !selected || supportsSearchMCP(cfg) {
+		return cfg
+	}
+	if cfg.Values == nil {
+		cfg.Values = map[string]any{}
+	}
+	cfg.Values[config.UseSearchMcpConfigKey] = false
+	return cfg
+}
+
+func (r *RuntimeRouter) normalizedThreadConfigOverrides(record *session.Record, overrides map[string]any, modelID string, providerID string, cwd string) map[string]any {
+	if r == nil || len(overrides) == 0 {
+		return overrides
+	}
+	selected, present := overrides[config.UseSearchMcpConfigKey].(bool)
+	if !present {
+		if raw, ok := overrides[config.UseSearchMcpConfigKey].(string); ok {
+			selected, present = strings.EqualFold(strings.TrimSpace(raw), "true"), true
+		}
+	}
+	if !present || !selected {
+		return overrides
+	}
+	threadID := ""
+	if record != nil {
+		threadID = string(record.ID)
+	}
+	params := &turn.TurnStartParams{ThreadID: threadID, CWD: cwd, Model: modelID, Config: cloneAnyMap(overrides)}
+	if providerID = strings.TrimSpace(providerID); providerID != "" {
+		params.Config["model_provider"] = providerID
+	}
+	cfg, err := r.effectiveConfigForTurn(params)
+	if err != nil || cfg == nil {
+		return overrides
+	}
+	if selectedAfter, ok := cfg.UseSearchMcp(); ok && selectedAfter {
+		return overrides
+	}
+	out := cloneAnyMap(overrides)
+	if out == nil {
+		out = map[string]any{}
+	}
+	out[config.UseSearchMcpConfigKey] = false
+	return out
+}
+
+func (r *RuntimeRouter) normalizeThreadConfigRecordByID(threadID string) {
+	threadID = strings.TrimSpace(threadID)
+	if r == nil || threadID == "" {
+		return
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), true, true)
+	if err != nil || record == nil {
+		return
+	}
+	before := threadRecordConfigOverrides(record)
+	r.normalizeThreadConfigRecord(record)
+	after := threadRecordConfigOverrides(record)
+	if reflect.DeepEqual(before, after) {
+		return
+	}
+	_ = r.runtimeSaveThreadRecord(record)
+}
+
+func (r *RuntimeRouter) normalizeThreadConfigRecord(record *session.Record) {
+	if r == nil || record == nil {
+		return
+	}
+	overrides := threadRecordConfigOverrides(record)
+	if len(overrides) == 0 {
+		return
+	}
+	normalized := r.normalizedThreadConfigOverrides(record, overrides, record.Metadata.Model, record.Metadata.ModelProvider, record.Metadata.CWD)
+	if normalized == nil {
+		return
+	}
+	record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
+	record.Metadata.Extra["config"] = normalized
 }
 
 // checkSearchWebRunPolicy mirrors Rust core/src/search_mcp.rs
@@ -150,10 +309,16 @@ func isSearchWebRunTool(server string, tool string, meta any) bool {
 }
 
 func isRegisteredSearchWebRunTool(info *mcp.RuntimeToolInfo) bool {
-	return info != nil && info.HostOwnedApps &&
-		strings.EqualFold(strings.TrimSpace(info.ServerName), mcp.RuntimeCodexAppsMCPServerName) &&
-		strings.TrimSpace(info.ConnectorID) == searchMCPConnectorID &&
-		strings.HasSuffix(strings.TrimSpace(info.Tool.Name), ".web_run")
+	if info == nil || !info.HostOwnedApps ||
+		!strings.EqualFold(strings.TrimSpace(info.ServerName), mcp.RuntimeCodexAppsMCPServerName) ||
+		strings.TrimSpace(info.ConnectorID) != searchMCPConnectorID {
+		return false
+	}
+	toolName := strings.TrimSpace(info.Tool.Name)
+	if index := strings.LastIndex(toolName, "."); index >= 0 {
+		toolName = toolName[index+1:]
+	}
+	return toolName == "web_run"
 }
 
 // searchMCPResourceAction extracts the action segment from a Codex Apps

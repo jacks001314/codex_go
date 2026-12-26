@@ -1,8 +1,16 @@
 package appserver
 
 import (
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"reflect"
+	"strconv"
 	"testing"
 
+	"codex_go/config"
+	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/turn"
 )
@@ -117,4 +125,108 @@ func TestStepToolPlanRequiresTheTurnsOwnToolInputsLikeRust(t *testing.T) {
 	if plan, err := router.stepToolPlanForTurn(threadID, "turn-2")("step-model"); err != nil || plan != nil {
 		t.Fatalf("plan from another turn's inputs = %#v, %v; want the turn plan kept", plan, err)
 	}
+}
+
+func TestStepToolPlanRebuildsSearchMCPFromCapturedConfigLikeRust(t *testing.T) {
+	router := stepToolPlanTestRouter(t)
+	cwd := t.TempDir()
+	threadID, turnID := "thread-search-step", "turn-search-step"
+	cfg := &config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"web_search":     "live",
+		"features":       map[string]any{"apps": true},
+		"tools": map[string]any{"web_search": map[string]any{
+			"allowed_domains": []any{"step.example"},
+		}},
+	}}
+	template := turn.DefaultToolRegistryOptions(cwd)
+	template.Model = "turn-model"
+	template.MCPSearch = &mcp.SearchMCPOptions{UseSearchMCP: &[]bool{false}[0], WebSearchMode: "cached"}
+	router.rememberTurnToolOptions(threadID, turnID, cwd, &turn.TurnStartParams{ThreadID: threadID, Model: "turn-model"}, cfg, template)
+	inputs, ok := router.rememberedTurnToolInputs(threadID, turnID)
+	if !ok {
+		t.Fatal("remembered inputs missing")
+	}
+	options, _, err := router.stepToolRegistryOptions(inputs, "step-model")
+	if err != nil {
+		t.Fatalf("stepToolRegistryOptions() error = %v", err)
+	}
+	if options.MCPSearch == nil || options.MCPSearch.UseSearchMCP == nil || !*options.MCPSearch.UseSearchMCP {
+		t.Fatalf("step MCPSearch = %#v, want captured config selection", options.MCPSearch)
+	}
+	if options.MCPSearch.WebSearchMode != "live" || !reflect.DeepEqual(options.MCPSearch.AllowedDomains, []string{"step.example"}) {
+		t.Fatalf("step MCPSearch = %#v", options.MCPSearch)
+	}
+	if template.MCPSearch == options.MCPSearch || template.MCPSearch.WebSearchMode != "cached" {
+		t.Fatal("step rebuild mutated the turn-start MCPSearch template")
+	}
+}
+
+func TestHostedToolsRestoreUsesCapturedConfigSnapshotLikeRust(t *testing.T) {
+	home := writeConfig(t, "use_search_mcp = true\nfeatures.apps = true\nweb_search = \"live\"\nmodel_catalog_json = "+strconv.Quote(writeStepToolPlanCatalog(t))+"\n")
+	router := NewRuntimeRouter(RuntimeServices{
+		Config:     config.NewConfigService(home),
+		Models:     model.NewModelService(model.NewStaticModelsManager(stepToolPlanCatalog())),
+		HTTPClient: noNetworkHTTPDoer{},
+	})
+	captured := &config.Config{Values: map[string]any{
+		"use_search_mcp":  true,
+		"web_search":      "live",
+		"features":        map[string]any{"apps": false},
+		"model_providers": map[string]any{"custom": map[string]any{"name": "Custom", "base_url": "https://example.test/v1"}},
+		"model_provider":  "custom",
+	}}
+	params := &turn.TurnStartParams{Model: "turn-model", CWD: t.TempDir()}
+	hosted, err := router.hostedToolsForTurnWithConfig(captured, params)
+	if err != nil {
+		t.Fatalf("hostedToolsForTurnWithConfig() error = %v", err)
+	}
+	if !hostedToolsContainWebSearch(hosted) {
+		t.Fatalf("captured config hosted tools = %#v, want native web_search", hosted)
+	}
+	current, err := router.hostedToolsForTurn(params)
+	if err != nil {
+		t.Fatalf("hostedToolsForTurn() error = %v", err)
+	}
+	if hostedToolsContainWebSearch(current) {
+		t.Fatalf("current config hosted tools = %#v, search MCP should hide native search", current)
+	}
+
+	inputs := rememberedTurnToolInputs{params: *params, cfg: captured, options: turn.DefaultToolRegistryOptions(params.CWD)}
+	restored, err := router.restoreTurnToolPlan(inputs)
+	if err != nil {
+		t.Fatalf("restoreTurnToolPlan() error = %v", err)
+	}
+	if !hostedToolsContainWebSearch(restored.HostedTools) {
+		t.Fatalf("restoreTurnToolPlan() hosted tools = %#v, want captured native web_search", restored.HostedTools)
+	}
+}
+
+func writeStepToolPlanCatalog(t *testing.T) string {
+	t.Helper()
+	encoded, err := json.Marshal(stepToolPlanCatalog())
+	if err != nil {
+		t.Fatalf("marshal catalog: %v", err)
+	}
+	path := t.TempDir() + "/models.json"
+	if err := os.WriteFile(path, encoded, 0o600); err != nil {
+		t.Fatalf("write catalog: %v", err)
+	}
+	return path
+}
+
+func hostedToolsContainWebSearch(tools []any) bool {
+	for _, raw := range tools {
+		toolMap, ok := raw.(map[string]any)
+		if ok && toolMap["type"] == "web_search" {
+			return true
+		}
+	}
+	return false
+}
+
+type noNetworkHTTPDoer struct{}
+
+func (noNetworkHTTPDoer) Do(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unexpected network")
 }

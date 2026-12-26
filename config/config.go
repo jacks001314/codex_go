@@ -2740,6 +2740,31 @@ func (c *Config) OrchestratorSkillsEnabled() bool {
 	return c.CloudSkillsEnabled()
 }
 
+// OrchestratorMCPEnabled mirrors Rust Config::orchestrator_mcp_enabled and
+// resolve_feature_enabled(orchestrator.mcp): enabled by default, disabled only
+// by an explicit false. Host-only guardian snapshots use the internal marker.
+func (c *Config) OrchestratorMCPEnabled() bool {
+	if c == nil || c.Values == nil {
+		return true
+	}
+	if enabled, ok := c.Values["orchestrator_mcp_enabled"].(bool); ok {
+		return enabled
+	}
+	orchestrator, ok := c.Values["orchestrator"].(map[string]any)
+	if !ok {
+		return true
+	}
+	mcp, ok := orchestrator["mcp"].(map[string]any)
+	if !ok {
+		return true
+	}
+	enabled, ok := mcp["enabled"].(bool)
+	if !ok {
+		return true
+	}
+	return enabled
+}
+
 func (c *Config) UpdatePlanEnabled() bool {
 	if c == nil || c.Values == nil {
 		return false

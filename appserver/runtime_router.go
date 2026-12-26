@@ -7244,6 +7244,7 @@ func (r *RuntimeRouter) handleThreadLifecycleRuntime(request *Request) (any, err
 				r.recordStartupPhase("thread_start_total", time.Since(threadStartStartedAt), "ready")
 			}
 		} else if response, ok := result.(*ThreadForkResponse); ok && response.Thread != nil {
+			r.normalizeThreadConfigRecordByID(response.Thread.ID)
 			// Rust's thread/fork returns the freshly loaded runtime view with the
 			// current status, settings, and direct-input capability. Apply this
 			// after the embedded Router fork path as well as the active-fork path.
@@ -7659,6 +7660,7 @@ func (r *RuntimeRouter) handleEphemeralThreadForkRuntime(request *Request) (*Thr
 		record.Metadata.ThreadSource = value
 	}
 	applyThreadForkOverrides(record, &params)
+	r.normalizeThreadConfigRecord(record)
 	if record.Metadata.Extra == nil {
 		record.Metadata.Extra = map[string]any{}
 	}
@@ -8031,6 +8033,9 @@ func (r *RuntimeRouter) applyThreadStartConfigSnapshot(response *ThreadStartResp
 	if sessionDefaults == nil {
 		sessionDefaults = map[string]any{}
 	}
+	if normalized := r.normalizedThreadConfigOverrides(record, sessionDefaults, params.Model, params.ModelProvider, cwd); normalized != nil {
+		sessionDefaults = normalized
+	}
 	modelInfo := r.modelInfoForRuntimeWithConfigAndOriginator(modelID, cfg, originator)
 	applyModelTokenBudgetThreadDefaults(sessionDefaults, cfg, modelInfo)
 	for key, value := range map[string]string{
@@ -8272,7 +8277,7 @@ func (r *RuntimeRouter) effectiveConfigForThreadStart(params *ThreadStartParams)
 		if err := config.ValidateMCPServerValues(cfg.Values); err != nil {
 			return nil, err
 		}
-		return cfg, nil
+		return normalizeSearchMCPConfig(cfg), nil
 	}
 	codexHome := strings.TrimSpace(r.services.Config.CodexHome())
 	if codexHome == "" {
@@ -8280,7 +8285,7 @@ func (r *RuntimeRouter) effectiveConfigForThreadStart(params *ThreadStartParams)
 		if err := config.ValidateMCPServerValues(cfg.Values); err != nil {
 			return nil, err
 		}
-		return cfg, nil
+		return normalizeSearchMCPConfig(cfg), nil
 	}
 	cwd := r.effectiveThreadStartCWD(params)
 	loaded, err := config.LoadWithOptions(codexHome, &config.LoadOptions{CWD: cwd})
@@ -8321,7 +8326,7 @@ func (r *RuntimeRouter) effectiveConfigForThreadStart(params *ThreadStartParams)
 		}
 		r.trustThreadStartProject(cwd)
 	}
-	return cfg, nil
+	return normalizeSearchMCPConfig(cfg), nil
 }
 
 // threadStartActiveProjectHasNoTrustLevel mirrors Rust #69726's
@@ -8511,6 +8516,7 @@ func (r *RuntimeRouter) persistThreadResumeConfigSnapshot(threadID string, reque
 	}
 	overrides := mergeTurnConfigOverrides(threadRecordConfigOverrides(record), params.Config)
 	overrides = threadConfigOverridesWithUseSearchMcp(overrides, params.UseSearchMcp)
+	overrides = r.normalizedThreadConfigOverrides(record, overrides, stringPtrValue(params.Model), stringPtrValue(params.ModelProvider), firstNonEmpty(stringPtrValue(params.CWD), record.Metadata.CWD))
 	if modelID := stringPtrValue(params.Model); modelID != "" {
 		overrides["model"] = modelID
 	}
@@ -9897,6 +9903,7 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 		record.Metadata.ThreadSource = value
 	}
 	applyThreadForkOverrides(record, &params)
+	r.normalizeThreadConfigRecord(record)
 	restoredForkSettings := restoredThreadSettings{}
 	if sourceRecord != nil {
 		restoredForkSettings = r.services.ThreadRouter.restorePersistedForkSettings(sourceRecord, record, &params)
@@ -18798,7 +18805,7 @@ func authUsesCodexBackend(snapshot *auth.AuthDotJSON) bool {
 		return false
 	}
 	switch snapshot.Mode() {
-	case "chatgpt", "chatgptAuthTokens", "personal-access-token", "agent-identity":
+	case "chatgpt", "chatgptAuthTokens", "headers", "personal-access-token", "agent-identity":
 		return true
 	default:
 		return false

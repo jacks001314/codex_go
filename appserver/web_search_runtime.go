@@ -167,10 +167,10 @@ func hostedWebSearchToolAllowed(cfg *config.Config, standaloneRegistered bool, c
 
 // searchMCPNativeSearchSuppressed reports Rust #66498's suppress_native_search:
 // an explicit Search MCP selection hides native search only when Apps is enabled
-// for the selected ChatGPT session and managed requirements do not force
+// for the selected Codex-backend session and managed requirements do not force
 // standalone web search.
 func searchMCPNativeSearchSuppressed(cfg *config.Config, snapshot *auth.AuthDotJSON) bool {
-	if cfg == nil || !searchMCPSelected(cfg) {
+	if cfg == nil || !searchMCPSelected(cfg) || !cfg.OrchestratorMCPEnabled() {
 		return false
 	}
 	if !features.Enabled(cfg.FeatureSettings(), "apps") {
@@ -181,7 +181,7 @@ func searchMCPNativeSearchSuppressed(cfg *config.Config, snapshot *auth.AuthDotJ
 			return false
 		}
 	}
-	return snapshot != nil && snapshot.Mode() == "chatgpt"
+	return authUsesCodexBackend(snapshot)
 }
 
 func appStandaloneWebSearchEnabled(capabilities model.ProviderCapabilities, info *model.ModelInfo, featureSettings map[string]bool) bool {

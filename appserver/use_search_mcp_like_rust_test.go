@@ -11,6 +11,7 @@ import (
 	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/session"
+	"codex_go/turn"
 )
 
 // Rust #65815 adds useSearchMcp to thread/start, thread/resume and thread/fork.
@@ -323,5 +324,189 @@ func TestSearchMCPHooksCannotBypassManagedSelectionLikeRust(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "Search MCP requires an executing model step") {
 		t.Fatalf("Search hook policy error = %v", err)
+	}
+}
+
+func TestSearchMCPSelectionUsesCodexBackendAndOrchestratorLikeRust(t *testing.T) {
+	cfg := &config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"features":       map[string]any{"apps": true},
+	}}
+	for _, mode := range []string{"chatgpt", "chatgptAuthTokens", "personal-access-token", "agent-identity", "headers"} {
+		if !searchMCPNativeSearchSuppressed(cfg, &auth.AuthDotJSON{AuthMode: mode}) {
+			t.Fatalf("mode %q should suppress native search", mode)
+		}
+	}
+	for _, mode := range []string{"api-key", "bedrock-api-key", "unknown", ""} {
+		if searchMCPNativeSearchSuppressed(cfg, &auth.AuthDotJSON{AuthMode: mode}) {
+			t.Fatalf("mode %q should keep native search", mode)
+		}
+	}
+	if searchMCPNativeSearchSuppressed(&config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"features":       map[string]any{"apps": true},
+		"orchestrator":   map[string]any{"mcp": map[string]any{"enabled": false}},
+	}}, &auth.AuthDotJSON{AuthMode: "chatgpt"}) {
+		t.Fatal("orchestrator.mcp.enabled=false must keep native search")
+	}
+	if searchMCPNativeSearchSuppressed(&config.Config{Values: map[string]any{
+		"use_search_mcp":           true,
+		"features":                 map[string]any{"apps": true},
+		"orchestrator_mcp_enabled": false,
+	}}, &auth.AuthDotJSON{AuthMode: "chatgpt"}) {
+		t.Fatal("guardian host-only orchestrator marker must keep native search")
+	}
+}
+
+func TestSupportsSearchMCPMatchesRustFallbackMatrix(t *testing.T) {
+	base := func() *config.Config {
+		return &config.Config{Values: map[string]any{
+			"model_provider":   "openai",
+			"chatgpt_base_url": config.DefaultChatGPTBaseURL,
+			"web_search":       "cached",
+			"features":         map[string]any{"apps": true},
+		}}
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*config.Config)
+		want bool
+	}{
+		{name: "cached", mut: func(c *config.Config) {}, want: true},
+		{name: "indexed", mut: func(c *config.Config) { c.Values["web_search"] = "indexed" }, want: true},
+		{name: "disabled", mut: func(c *config.Config) { c.Values["web_search"] = "disabled" }, want: false},
+		{name: "custom provider", mut: func(c *config.Config) { c.Values["model_provider"] = "custom" }, want: false},
+		{name: "custom chatgpt base", mut: func(c *config.Config) { c.Values["chatgpt_base_url"] = "https://example.test/backend-api/" }, want: false},
+		{name: "trailing slash", mut: func(c *config.Config) { c.Values["chatgpt_base_url"] = "https://chatgpt.com/backend-api" }, want: true},
+		{name: "mcp server disabled does not disable search", mut: func(c *config.Config) {
+			c.Values["mcp_servers"] = map[string]any{"codex_apps": map[string]any{"enabled": false}}
+		}, want: true},
+		{name: "location", mut: func(c *config.Config) {
+			c.Values["tools"] = map[string]any{"web_search": map[string]any{"location": map[string]any{"city": "Paris"}}}
+		}, want: false},
+		{name: "context size", mut: func(c *config.Config) {
+			c.Values["tools"] = map[string]any{"web_search": map[string]any{"context_size": "high"}}
+		}, want: false},
+		{name: "apps search tool disabled", mut: func(c *config.Config) {
+			c.Values["apps"] = map[string]any{"connector_openai_search_service": map[string]any{"tools": map[string]any{"web_run": map[string]any{"enabled": false}}}}
+		}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base()
+			cfg.Values = cloneAnyMap(cfg.Values)
+			tc.mut(cfg)
+			if got := supportsSearchMCP(cfg); got != tc.want {
+				t.Fatalf("supportsSearchMCP = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSearchMCPOptionsUsesProviderCapabilitiesAndAppsAdmissionLikeRust(t *testing.T) {
+	cfg := &config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"web_search":     "live",
+		"features":       map[string]any{"apps": true},
+		"model_provider": "custom",
+		"model_providers": map[string]any{
+			"custom": map[string]any{
+				"name":         "Custom",
+				"base_url":     "https://example.test/v1",
+				"capabilities": map[string]any{"external_web_access": false},
+			},
+		},
+	}}
+	options := (&RuntimeRouter{}).searchMCPOptionsForTurn(cfg, &turn.TurnStartParams{})
+	if options == nil || options.WebSearchMode != "cached" {
+		t.Fatalf("provider-restricted Search options = %#v, want cached", options)
+	}
+	if options.AppsDisabled != true {
+		t.Fatalf("missing auth AppsDisabled = %v, want true", options.AppsDisabled)
+	}
+	if options.PolicyError != "" {
+		t.Fatalf("custom provider is policy-valid: %#v", options)
+	}
+}
+
+func TestSearchMCPOptionsUsesHeadersAuthAndOrchestratorAdmissionLikeRust(t *testing.T) {
+	home := writeConfig(t, "use_search_mcp = true\nweb_search = \"live\"\nfeatures.apps = true\n")
+	if err := auth.NewStore(home).Save(auth.AuthDotJSON{AuthMode: "headers"}); err != nil {
+		t.Fatalf("save auth: %v", err)
+	}
+	router := NewRuntimeRouter(RuntimeServices{Config: config.NewConfigService(home)})
+	options := router.searchMCPOptionsForTurn(&config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"web_search":     "live",
+		"features":       map[string]any{"apps": true},
+	}}, &turn.TurnStartParams{})
+	if options == nil || options.AppsDisabled {
+		t.Fatalf("headers auth Search options = %#v, want Apps enabled", options)
+	}
+	disabled := router.searchMCPOptionsForTurn(&config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"web_search":     "live",
+		"features":       map[string]any{"apps": true},
+		"orchestrator":   map[string]any{"mcp": map[string]any{"enabled": false}},
+	}}, &turn.TurnStartParams{})
+	if disabled == nil || !disabled.AppsDisabled {
+		t.Fatalf("orchestrator-disabled Search options = %#v, want AppsDisabled", disabled)
+	}
+}
+
+func TestThreadUseSearchMcpFallsBackForCustomProviderAtStartResumeAndForkLikeRust(t *testing.T) {
+	home := writeConfig(t, "use_search_mcp = true\nchatgpt_base_url = \"https://custom.example/backend-api/\"\n")
+	store := session.NewStore(t.TempDir())
+	router := NewRuntimeRouter(RuntimeServices{
+		Config:       config.NewConfigService(home),
+		ThreadRouter: NewRouter(store),
+		DefaultCWD:   t.TempDir(),
+	})
+	start := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
+		CWD:          t.TempDir(),
+		Prompt:       "fallback",
+		UseSearchMcp: boolPtr(true),
+	}))
+	if start.Error != nil {
+		t.Fatalf("thread/start error: %+v", start.Error)
+	}
+	threadID := start.Result.(*ThreadStartResponse).Thread.ID
+	record, err := store.Load(session.ThreadID(threadID))
+	if err != nil {
+		t.Fatalf("load start record: %v", err)
+	}
+	if got := threadRecordConfigOverrides(record)["use_search_mcp"]; got != false {
+		t.Fatalf("start snapshot use_search_mcp = %#v, want false", got)
+	}
+	if err := router.checkRawSearchWebRun(threadID); err == nil || !strings.Contains(err.Error(), "selected native") {
+		t.Fatalf("raw Search admission after start fallback = %v", err)
+	}
+	materializeThreadRolloutForTest(t, router.services.ThreadRouter, store, threadID)
+
+	fork := router.Handle(requestWithParams(t, IntID(2), MethodThreadFork, ThreadForkParams{ThreadID: threadID}))
+	if fork.Error != nil {
+		t.Fatalf("thread/fork error: %+v", fork.Error)
+	}
+	forkID := fork.Result.(*ThreadForkResponse).Thread.ID
+	forkRecord, err := store.Load(session.ThreadID(forkID))
+	if err != nil {
+		t.Fatalf("load fork record: %v", err)
+	}
+	if got := threadRecordConfigOverrides(forkRecord)["use_search_mcp"]; got != false {
+		t.Fatalf("fork snapshot use_search_mcp = %#v, want false", got)
+	}
+	if err := router.checkRawSearchWebRun(forkID); err == nil || !strings.Contains(err.Error(), "selected native") {
+		t.Fatalf("raw Search admission after fork fallback = %v", err)
+	}
+
+	resumeRequest := requestWithParams(t, IntID(3), MethodThreadResume, ThreadResumeParams{ThreadID: threadID, UseSearchMcp: boolPtr(true)})
+	if err := router.persistThreadResumeConfigSnapshot(threadID, resumeRequest); err != nil {
+		t.Fatalf("persistThreadResumeConfigSnapshot error: %v", err)
+	}
+	resumed, err := store.Load(session.ThreadID(threadID))
+	if err != nil {
+		t.Fatalf("load resume record: %v", err)
+	}
+	if got := threadRecordConfigOverrides(resumed)["use_search_mcp"]; got != false {
+		t.Fatalf("resume snapshot use_search_mcp = %#v, want false", got)
 	}
 }

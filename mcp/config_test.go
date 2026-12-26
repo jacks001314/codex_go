@@ -565,7 +565,7 @@ func TestCodexAppsServerConfigUsesConnectorsTokenOverrideLikeRust(t *testing.T) 
 }
 
 func TestRuntimeAuthUsesCodexBackendMatchesRustModes(t *testing.T) {
-	for _, mode := range []string{"chatgpt", "chatgptAuthTokens", "agent-identity", "personal-access-token"} {
+	for _, mode := range []string{"chatgpt", "chatgptAuthTokens", "headers", "agent-identity", "personal-access-token"} {
 		if !RuntimeAuthUsesCodexBackend(mode) {
 			t.Fatalf("mode %q should use Codex backend", mode)
 		}

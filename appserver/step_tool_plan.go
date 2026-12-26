@@ -100,7 +100,7 @@ func (r *RuntimeRouter) restoreTurnToolPlan(inputs rememberedTurnToolInputs) (*t
 	if err != nil {
 		return nil, err
 	}
-	hostedTools, err := r.hostedToolsForTurn(&inputs.params)
+	hostedTools, err := r.hostedToolsForTurnWithConfig(inputs.cfg, &inputs.params)
 	if err != nil {
 		return nil, err
 	}
@@ -220,6 +220,7 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 	// whether the turn still declares the hosted tools.
 	stepParams := inputs.params
 	stepParams.Model = modelID
+	options.MCPSearch = r.searchMCPOptionsForTurn(inputs.cfg, &stepParams)
 	nativeWebSearchOptions, err := r.webSearchOptionsForTurn(inputs.cfg, &stepParams)
 	if err != nil {
 		return nil, nil, err
@@ -230,7 +231,7 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 	}
 	options.WebSearch = nativeWebSearchOptions
 	options.ImageGeneration = imageGenerationOptions
-	hostedTools, err := r.hostedToolsForTurn(&stepParams)
+	hostedTools, err := r.hostedToolsForTurnWithConfig(inputs.cfg, &stepParams)
 	if err != nil {
 		return nil, nil, err
 	}
