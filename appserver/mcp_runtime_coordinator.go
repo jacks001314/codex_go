@@ -19,9 +19,10 @@ import (
 type mcpRefreshReason string
 
 const (
-	mcpRefreshReasonExplicitInvalidation    mcpRefreshReason = "explicit_invalidation"
-	mcpRefreshReasonEffectivePluginsChanged mcpRefreshReason = "effective_plugins_changed"
-	mcpRefreshReasonInstalledPluginMetadata mcpRefreshReason = "installed_plugin_metadata"
+	mcpRefreshReasonExplicitInvalidation         mcpRefreshReason = "explicit_invalidation"
+	mcpRefreshReasonEffectivePluginsChanged      mcpRefreshReason = "effective_plugins_changed"
+	mcpRefreshReasonInstalledPluginMetadata      mcpRefreshReason = "installed_plugin_metadata"
+	mcpRefreshReasonNonCuratedPluginCacheRefresh mcpRefreshReason = "non_curated_plugin_cache_refreshed"
 )
 
 // mcpRuntimeCoordinator owns the MCP service associated with each loaded

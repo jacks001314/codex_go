@@ -63,12 +63,15 @@ type marketplacePluginPolicy struct {
 }
 
 type marketplacePluginSource struct {
-	Source string  `json:"source"`
-	Type   string  `json:"type"`
-	Path   string  `json:"path"`
-	URL    string  `json:"url"`
-	Ref    *string `json:"ref"`
-	SHA    *string `json:"sha"`
+	Source   string  `json:"source"`
+	Type     string  `json:"type"`
+	Path     string  `json:"path"`
+	URL      string  `json:"url"`
+	Ref      *string `json:"ref"`
+	SHA      *string `json:"sha"`
+	Package  string  `json:"package"`
+	Version  *string `json:"version"`
+	Registry *string `json:"registry"`
 }
 
 type pluginManifestFile struct {
@@ -216,7 +219,13 @@ var marketplacePluginManifestLoadHook func(pluginRoot string)
 // Configured IDs are resolved against the plugin store once per entry, as in
 // Rust #70386/#70388/#70617.
 func loadConfiguredMarketplacePlugins(marketplaces []Marketplace, cache *manifestCache, selection *MarketplaceSelection, restrictionProduct string, states configuredPluginStates, codexHome string) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
+	entries, _, loadErrors := loadConfiguredMarketplacePluginDetails(marketplaces, cache, selection, restrictionProduct, states, codexHome)
+	return entries, loadErrors
+}
+
+func loadConfiguredMarketplacePluginDetails(marketplaces []Marketplace, cache *manifestCache, selection *MarketplaceSelection, restrictionProduct string, states configuredPluginStates, codexHome string) ([]PluginMarketplaceEntry, []PluginDetail, []MarketplaceLoadErrorInfo) {
 	var entries []PluginMarketplaceEntry
+	var details []PluginDetail
 	var loadErrors []MarketplaceLoadErrorInfo
 	seenPluginKeys := map[string]bool{}
 	for _, marketplace := range marketplaces {
@@ -271,6 +280,7 @@ func loadConfiguredMarketplacePlugins(marketplaces []Marketplace, cache *manifes
 		plugins := make([]PluginSummary, 0, len(loaded))
 		for _, detail := range loaded {
 			plugins = append(plugins, cloneSummary(detail.Summary))
+			details = append(details, cloneDetail(detail))
 		}
 		path := manifestPath
 		entries = append(entries, PluginMarketplaceEntry{
@@ -283,7 +293,7 @@ func loadConfiguredMarketplacePlugins(marketplaces []Marketplace, cache *manifes
 	sort.SliceStable(loadErrors, func(i int, j int) bool {
 		return loadErrors[i].MarketplacePath < loadErrors[j].MarketplacePath
 	})
-	return entries, loadErrors
+	return entries, details, loadErrors
 }
 
 func claimMarketplaceSelectionPath(selection *MarketplaceSelection, path string) bool {
@@ -716,6 +726,9 @@ func pluginSourceFromMarketplaceManifest(source *marketplacePluginSource, plugin
 	if source != nil {
 		out.URL = strings.TrimSpace(source.URL)
 		out.Path = strings.TrimSpace(source.Path)
+		out.Package = strings.TrimSpace(source.Package)
+		out.Version = cloneStringPtr(source.Version)
+		out.Registry = cloneStringPtr(source.Registry)
 	}
 	// Git/NPM sources keep the marketplace-declared subdirectory on the wire.
 	// Only a local source resolves to an actual filesystem root.

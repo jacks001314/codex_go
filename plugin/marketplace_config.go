@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sort"
@@ -288,6 +289,67 @@ func (s *PluginService) ResolveConfigMarketplacesWithStates(values map[string]an
 	return loadConfiguredMarketplacePlugins(marketplaces, manifests, selection, restrictionProduct, resolvedStates, codexHome)
 }
 
+// ResolveConfigMarketplacesForCWD resolves configured marketplaces plus the
+// supported marketplace manifests discovered under home, cwd, or the nearest
+// Git root (Rust discover_marketplace_paths_from_roots).
+func (s *PluginService) ResolveConfigMarketplacesForCWD(values map[string]any, cwd string, selection *MarketplaceSelection, states *ConfiguredPluginStates) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
+	entries, _, loadErrors := s.resolveConfigMarketplacesForCWD(values, cwd, selection, states)
+	return entries, loadErrors
+}
+
+func (s *PluginService) resolveConfigMarketplacesForCWD(values map[string]any, cwd string, selection *MarketplaceSelection, states *ConfiguredPluginStates) ([]PluginMarketplaceEntry, []PluginDetail, []MarketplaceLoadErrorInfo) {
+	if s == nil || len(values) == 0 {
+		return nil, nil, nil
+	}
+	s.mu.Lock()
+	installRoot := s.marketplaceInstallRoot
+	manifests := s.manifests
+	now := s.now
+	codexHome := s.codexHome
+	marketplacePolicy := s.marketplacePolicy
+	restrictionProduct := s.restrictionProduct
+	s.mu.Unlock()
+	if marketplacePolicy != nil {
+		if filtered, ok := marketplacePolicy.FilterPluginConfig(codexHome, values); ok {
+			values = filtered
+		}
+	}
+	roots := make([]string, 0, 2)
+	if home := pluginUserHomeDir(); home != "" {
+		roots = append(roots, home)
+	}
+	if strings.TrimSpace(cwd) != "" {
+		roots = append(roots, strings.TrimSpace(cwd))
+	}
+	marketplaces := configuredMarketplacesFromConfigWithRoots(values, installRoot, now, roots)
+	if len(marketplaces) == 0 {
+		return nil, nil, nil
+	}
+	sort.SliceStable(marketplaces, func(i int, j int) bool {
+		if marketplaces[i].RootPath == marketplaces[j].RootPath {
+			return marketplaces[i].Name < marketplaces[j].Name
+		}
+		return marketplaces[i].RootPath < marketplaces[j].RootPath
+	})
+	resolvedStates := configuredPluginStatesFromValues(values)
+	if states != nil {
+		resolvedStates = *states
+	}
+	return loadConfiguredMarketplacePluginDetails(marketplaces, manifests, selection, restrictionProduct, resolvedStates, codexHome)
+}
+
+func pluginUserHomeDir() string {
+	for _, key := range []string{"HOME", "USERPROFILE"} {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" && filepath.IsAbs(value) {
+			return value
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return strings.TrimSpace(home)
+	}
+	return ""
+}
+
 func recordMarketplaceConfig(configPath string, marketplace *Marketplace) error {
 	configPath = strings.TrimSpace(configPath)
 	if configPath == "" || marketplace == nil {
@@ -526,46 +588,166 @@ func marketplaceConfigSource(marketplace *Marketplace) string {
 }
 
 func configuredMarketplacesFromConfig(values map[string]any, installRoot string, now func() time.Time) []Marketplace {
-	table, ok := values["marketplaces"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	out := make([]Marketplace, 0, len(table))
-	for name, raw := range table {
-		entry, ok := raw.(map[string]any)
-		if !ok {
-			continue
+	return configuredMarketplacesFromConfigWithRoots(values, installRoot, now, nil)
+}
+
+// configuredMarketplacesFromConfigWithRoots adds repository marketplaces
+// discovered from each requested cwd to the [marketplaces] table entries,
+// mirroring Rust discover_marketplace_paths_from_roots. Configured roots keep
+// precedence on duplicate paths and names; discovered roots are deterministic.
+func configuredMarketplacesFromConfigWithRoots(values map[string]any, installRoot string, now func() time.Time, additionalRoots []string) []Marketplace {
+	out := make([]Marketplace, 0, len(additionalRoots))
+	seenPaths := map[string]bool{}
+	seenNames := map[string]bool{}
+	appendMarketplace := func(marketplace Marketplace, configured bool) {
+		if marketplace.RootPath == "" || marketplace.Name == "" {
+			return
 		}
-		sourceType := stringConfigValue(entry["source_type"])
-		source := stringConfigValue(entry["source"])
-		refName := stringPtrIfNotEmpty(stringConfigValue(entry["ref"]))
-		rootPath := source
-		if sourceType == string(MarketplaceSourceGit) {
-			rootPath = filepath.Join(installRoot, sanitize(name))
+		pathKey := cleanPluginPathForCompare(marketplace.RootPath)
+		if pathKey == "" {
+			pathKey = marketplace.RootPath
 		}
-		if strings.TrimSpace(rootPath) == "" {
-			continue
+		if seenPaths[pathKey] || seenNames[marketplace.Name] {
+			return
 		}
-		addedAt := timeConfigValue(entry["last_updated"])
-		if addedAt.IsZero() {
-			if now == nil {
-				addedAt = time.Now()
-			} else {
-				addedAt = now()
+		if !configured {
+			manifestPath := findMarketplaceManifestPath(marketplace.RootPath)
+			if manifestPath == "" {
+				return
 			}
 		}
-		out = append(out, Marketplace{
-			Name:         name,
-			SourceURL:    source,
-			SourceType:   sourceType,
-			RefName:      refName,
-			LastRevision: stringPtrIfNotEmpty(stringConfigValue(entry["last_revision"])),
-			SparsePaths:  stringSliceConfigValue(entry["sparse_paths"]),
-			RootPath:     filepath.Clean(rootPath),
-			AddedAt:      addedAt.UTC(),
-		})
+		seenPaths[pathKey] = true
+		seenNames[marketplace.Name] = true
+		out = append(out, marketplace)
 	}
+	if table, ok := values["marketplaces"].(map[string]any); ok {
+		names := make([]string, 0, len(table))
+		for name := range table {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			raw := table[name]
+			entry, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			sourceType := stringConfigValue(entry["source_type"])
+			source := stringConfigValue(entry["source"])
+			refName := stringPtrIfNotEmpty(stringConfigValue(entry["ref"]))
+			rootPath := source
+			if sourceType == string(MarketplaceSourceGit) {
+				rootPath = filepath.Join(installRoot, sanitize(name))
+			}
+			if strings.TrimSpace(rootPath) == "" {
+				continue
+			}
+			addedAt := timeConfigValue(entry["last_updated"])
+			if addedAt.IsZero() {
+				if now == nil {
+					addedAt = time.Now()
+				} else {
+					addedAt = now()
+				}
+			}
+			appendMarketplace(Marketplace{
+				Name:         name,
+				SourceURL:    source,
+				SourceType:   sourceType,
+				RefName:      refName,
+				LastRevision: stringPtrIfNotEmpty(stringConfigValue(entry["last_revision"])),
+				SparsePaths:  stringSliceConfigValue(entry["sparse_paths"]),
+				RootPath:     filepath.Clean(rootPath),
+				AddedAt:      addedAt.UTC(),
+			}, true)
+		}
+	}
+	for _, root := range additionalRoots {
+		root = strings.TrimSpace(root)
+		if root == "" {
+			continue
+		}
+		discoveredRoots := []string{root}
+		if gitRoot := discoverGitRepoRoot(root); gitRoot != "" {
+			discoveredRoots = append(discoveredRoots, gitRoot)
+		}
+		for _, candidate := range discoveredRoots {
+			manifestPath := findMarketplaceManifestPath(candidate)
+			if manifestPath == "" {
+				continue
+			}
+			manifestRoot := marketplaceRootForManifest(candidate, manifestPath)
+			name := marketplaceNameFromManifestFile(manifestPath)
+			if name == "" {
+				name = filepath.Base(manifestRoot)
+			}
+			appendMarketplace(Marketplace{
+				Name:       name,
+				SourceType: string(MarketplaceSourceLocal),
+				SourceURL:  manifestRoot,
+				RootPath:   filepath.Clean(manifestRoot),
+				AddedAt:    nowForMarketplaceConfig(now),
+			}, false)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].RootPath == out[j].RootPath {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].RootPath < out[j].RootPath
+	})
 	return out
+}
+
+func nowForMarketplaceConfig(now func() time.Time) time.Time {
+	if now != nil {
+		return now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func marketplaceNameFromManifestFile(manifestPath string) string {
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return ""
+	}
+	var manifest marketplaceManifestFile
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(manifest.Name)
+}
+
+func discoverGitRepoRoot(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = filepath.Clean(path)
+	}
+	if info, statErr := os.Stat(abs); statErr != nil {
+		return ""
+	} else if !info.IsDir() {
+		abs = filepath.Dir(abs)
+	}
+	for current := abs; ; {
+		gitPath := filepath.Join(current, ".git")
+		if info, statErr := os.Stat(gitPath); statErr == nil {
+			if !info.IsDir() {
+				return current
+			}
+			if _, headErr := os.Stat(filepath.Join(gitPath, "HEAD")); headErr == nil {
+				return current
+			}
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		current = parent
+	}
 }
 
 func configuredPluginsFromConfig(values map[string]any, cache *manifestCache) []PluginDetail {

@@ -3568,6 +3568,9 @@ func (r *RuntimeRouter) close() error {
 			closeErr = err
 		}
 	}
+	if r.services.Plugins != nil {
+		r.services.Plugins.CloseNonCuratedCacheRefresh()
+	}
 	if r.services.UnifiedExec != nil {
 		if err := r.services.UnifiedExec.Close(); err != nil && closeErr == nil {
 			closeErr = err
@@ -14793,96 +14796,147 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 	// Refresh the auth-dependent projection before returning the catalog.
 	if r.services.Config != nil {
 		r.configureMCPFromConfig()
+		if r.services.Config.CodexHome() != "" {
+			r.preparePluginsCodexHome(r.services.Config.CodexHome())
+		}
 	}
 	// Rust #40954: the plugin catalog honors the effective config stack. When the
 	// plugins feature is disabled it returns an empty catalog; when `cwds` are
 	// omitted/empty the catalog config excludes project config.
-	if r.pluginCatalogConfigDisabled(params.CWDs) {
+	includeLocal := len(params.MarketplaceKinds) == 0
+	for _, kind := range params.MarketplaceKinds {
+		if kind == string(plugin.PluginListMarketplaceLocal) {
+			includeLocal = true
+		}
+	}
+	marketplaceContext, loadErrors := r.loadPluginMarketplaceContext(params.CWDs, includeLocal)
+	if r.services.Config != nil && !marketplaceContext.Enabled && len(loadErrors) == 0 {
 		return &plugin.PluginListResponse{
 			Marketplaces:          []plugin.PluginMarketplaceEntry{},
 			MarketplaceLoadErrors: []plugin.MarketplaceLoadErrorInfo{},
 			FeaturedPluginIDs:     []string{},
 		}, nil
 	}
-	// A full/local inventory starts the background version check once for
-	// each installed non-curated source.
-	refreshLocal := len(params.MarketplaceKinds) == 0
-	for _, kind := range params.MarketplaceKinds {
-		if kind == "local" {
-			refreshLocal = true
+	if includeLocal && r.services.Config == nil {
+		if params.ForceRefetch {
+			if r.requirePlugins().RefreshInstalledNonCuratedPluginCache(true) {
+				r.effectivePluginsChangedFor(mcpRefreshReasonNonCuratedPluginCacheRefresh, "")
+			}
+		} else {
+			r.requirePlugins().StartNonCuratedCacheRefreshWithCallback(params.ForceRefetch, r.effectivePluginsChangedWithChange)
+		}
+	} else if includeLocal && params.ForceRefetch {
+		if r.requirePlugins().RefreshNonCuratedPluginCacheForScopes(marketplaceContext.Scopes, marketplaceContext.States) {
+			r.effectivePluginsChangedFor(mcpRefreshReasonNonCuratedPluginCacheRefresh, "")
 		}
 	}
-	if refreshLocal && r.services.Config == nil {
-		r.requirePlugins().StartNonCuratedCacheRefreshWithMode(params.ForceRefetch, r.effectivePluginsChanged)
-	}
+
 	response := r.requirePlugins().List(&params)
-	// Rust #40954/#41208: surface marketplaces declared in the effective config
-	// stack for every requested cwd (project plugin/marketplace config) in
-	// addition to the installed store. The first source wins for duplicate
-	// marketplace names while installed/enabled state merges across repos.
-	cwds := cleanStringSlice(params.CWDs)
-	if len(cwds) == 0 {
-		cwds = []string{""}
+	response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
+	entries, contextLoadErrors := r.requirePlugins().ResolveMarketplaceContext(marketplaceContext.Scopes, marketplaceContext.States)
+	if len(entries) > 0 || len(contextLoadErrors) > 0 {
+		response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
+		response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, contextLoadErrors...)
 	}
-	// Rust #70386: configured plugin state is merged across every enabled
-	// repository scope before any marketplace entry is resolved, so a plugin
-	// configured in one scope resolves its installed version in all of them.
-	// Marketplace paths and plugin IDs still follow first-source precedence.
-	type pluginCatalogScope struct {
-		cwd    string
-		values map[string]any
-	}
-	scopes := make([]pluginCatalogScope, 0, len(cwds))
-	var mergedStates plugin.ConfiguredPluginStates
-	for _, cwd := range cwds {
+	if includeLocal && !params.ForceRefetch {
 		if r.services.Config == nil {
-			continue
+			r.requirePlugins().StartNonCuratedCacheRefreshWithCallback(false, r.effectivePluginsChangedWithChange)
+		} else {
+			r.requirePlugins().StartNonCuratedCacheRefreshForScopes(marketplaceContext.Scopes, marketplaceContext.States, r.effectivePluginsChangedWithChange)
 		}
+	}
+	if r.services.Plugins.TargetCuratedMarketplace() == plugin.TargetCuratedOpenAIWithRemote {
+		r.startInstalledRemotePluginSync()
+	} else if !includeLocal {
+		r.maybeStartCuratedRepoSync(true)
+	}
+	return response, nil
+}
+
+type pluginMarketplaceRequestContext struct {
+	Enabled bool
+	Scopes  []plugin.MarketplaceConfigScope
+	States  plugin.ConfiguredPluginStates
+}
+
+// loadPluginMarketplaceContext mirrors Rust PluginRequestProcessor::
+// load_marketplace_context (#70614). It reads the non-project config when no
+// cwd is supplied, loads one config scope per requested cwd, and merges
+// configured plugin state across all enabled scopes.
+func (r *RuntimeRouter) loadPluginMarketplaceContext(cwds []string, includeLocal bool) (pluginMarketplaceRequestContext, []plugin.MarketplaceLoadErrorInfo) {
+	context := pluginMarketplaceRequestContext{States: plugin.MergeConfiguredPluginStates()}
+	if r == nil || r.services.Config == nil {
+		context.Enabled = !includeLocal
+		return context, nil
+	}
+	cleaned := cleanStringSlice(cwds)
+	loadScope := func(cwd string) (map[string]any, bool, error) {
 		readParams := &config.ConfigReadParams{}
 		if cwd != "" {
 			readParams.CWD = &cwd
 		}
 		read, err := r.services.Config.Read(readParams)
-		if err != nil || read == nil || pluginCatalogDisabledFromValues(read.Config) {
+		if err != nil {
+			return nil, false, err
+		}
+		if read == nil {
+			return nil, false, errors.New("config read returned no values")
+		}
+		enabled := !pluginCatalogDisabledFromValues(read.Config)
+		return read.Config, enabled, nil
+	}
+	if len(cleaned) == 0 {
+		values, enabled, err := loadScope("")
+		if err != nil {
+			context.Enabled = false
+			return context, nil
+		}
+		context.Enabled = enabled
+		if includeLocal && enabled {
+			context.Scopes = append(context.Scopes, plugin.MarketplaceConfigScope{
+				Values: values,
+				Reload: func() (map[string]any, error) {
+					current, _, err := loadScope("")
+					return current, err
+				},
+			})
+			context.States = plugin.MergeConfiguredPluginStates(context.States, plugin.ConfiguredPluginStatesFromValues(values))
+		}
+		return context, nil
+	}
+	var loadErrors []plugin.MarketplaceLoadErrorInfo
+	context.Enabled = false
+	for _, cwd := range cleaned {
+		values, enabled, err := loadScope(cwd)
+		if err != nil {
+			loadErrors = append(loadErrors, plugin.MarketplaceLoadErrorInfo{
+				MarketplacePath: cwd,
+				Message:         "failed to reload config: " + err.Error(),
+			})
 			continue
 		}
-		scopes = append(scopes, pluginCatalogScope{cwd: cwd, values: read.Config})
-		mergedStates = plugin.MergeConfiguredPluginStates(mergedStates, plugin.ConfiguredPluginStatesFromValues(read.Config))
-	}
-	selection := plugin.NewMarketplaceSelection()
-	for _, scope := range scopes {
-		if refreshLocal {
-			cwd := scope.cwd
-			reload := func() (map[string]any, error) {
-				readParams := &config.ConfigReadParams{}
-				if cwd != "" {
-					readParams.CWD = &cwd
-				}
-				current, err := r.services.Config.Read(readParams)
+		context.Enabled = context.Enabled || enabled
+		if !includeLocal || !enabled {
+			continue
+		}
+		scopeCWD := cwd
+		context.Scopes = append(context.Scopes, plugin.MarketplaceConfigScope{
+			CWD:    scopeCWD,
+			Values: values,
+			Reload: func() (map[string]any, error) {
+				current, currentEnabled, err := loadScope(scopeCWD)
 				if err != nil {
 					return nil, err
 				}
-				if current == nil {
-					return nil, errors.New("plugin config reload returned no values")
-				}
-				if pluginCatalogDisabledFromValues(current.Config) {
+				if !currentEnabled {
 					return map[string]any{}, nil
 				}
-				return current.Config, nil
-			}
-			r.requirePlugins().StartConfiguredPluginCacheRefresh(scope.values, params.ForceRefetch, reload, r.effectivePluginsChanged)
-		}
-		if entries, loadErrors := r.services.Plugins.ResolveConfigMarketplacesWithStates(scope.values, selection, &mergedStates); len(entries) > 0 || len(loadErrors) > 0 {
-			response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
-			response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
-		}
+				return current, nil
+			},
+		})
+		context.States = plugin.MergeConfiguredPluginStates(context.States, plugin.ConfiguredPluginStatesFromValues(values))
 	}
-	if r.services.Plugins.TargetCuratedMarketplace() == plugin.TargetCuratedOpenAIWithRemote {
-		r.startInstalledRemotePluginSync()
-	} else {
-		r.maybeStartCuratedRepoSync(true)
-	}
-	return response, nil
+	return context, loadErrors
 }
 
 // mergePluginMarketplaceEntries folds config-declared marketplaces into the
@@ -14988,35 +15042,15 @@ func (r *RuntimeRouter) handlePluginInstalled(request *Request) (*plugin.PluginI
 		return nil, err
 	}
 	response := r.requirePlugins().Installed(&params)
-	// Rust #41208/#70386: honor per-repository plugin configuration by
-	// surfacing marketplaces declared in the effective config stack for every
-	// requested cwd, with configured plugin state merged across all scopes.
-	type pluginCatalogScope struct {
-		values map[string]any
+	marketplaceContext, loadErrors := r.loadPluginMarketplaceContext(params.CWDs, true)
+	response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
+	if len(marketplaceContext.Scopes) == 0 {
+		return response, nil
 	}
-	scopes := make([]pluginCatalogScope, 0, len(cleanStringSlice(params.CWDs)))
-	var mergedStates plugin.ConfiguredPluginStates
-	for _, cwd := range cleanStringSlice(params.CWDs) {
-		if r.services.Config == nil {
-			break
-		}
-		readParams := &config.ConfigReadParams{}
-		if cwd != "" {
-			readParams.CWD = &cwd
-		}
-		read, err := r.services.Config.Read(readParams)
-		if err != nil || read == nil || pluginCatalogDisabledFromValues(read.Config) {
-			continue
-		}
-		scopes = append(scopes, pluginCatalogScope{values: read.Config})
-		mergedStates = plugin.MergeConfiguredPluginStates(mergedStates, plugin.ConfiguredPluginStatesFromValues(read.Config))
-	}
-	selection := plugin.NewMarketplaceSelection()
-	for _, scope := range scopes {
-		if entries, loadErrors := r.services.Plugins.ResolveConfigMarketplacesWithStates(scope.values, selection, &mergedStates); len(entries) > 0 || len(loadErrors) > 0 {
-			response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
-			response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
-		}
+	entries, contextLoadErrors := r.requirePlugins().ResolveMarketplaceContext(marketplaceContext.Scopes, marketplaceContext.States)
+	if len(entries) > 0 || len(contextLoadErrors) > 0 {
+		response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
+		response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, contextLoadErrors...)
 	}
 	return response, nil
 }
@@ -17403,6 +17437,20 @@ func (r *RuntimeRouter) clearRecommendedPluginsCache() {
 	r.services.Plugins.ClearRecommendedPluginsCache()
 }
 
+// preparePluginsCodexHome keeps the plugin store and its background cache
+// worker bound to the router's active Codex home without triggering the
+// service constructor or marketplace reload side effects.
+func (r *RuntimeRouter) preparePluginsCodexHome(codexHome string) {
+	if r == nil || r.services.Plugins == nil {
+		return
+	}
+	codexHome = strings.TrimSpace(codexHome)
+	if codexHome == "" {
+		return
+	}
+	r.services.Plugins.SetCodexHome(codexHome)
+}
+
 func (r *RuntimeRouter) effectivePluginsChanged() {
 	r.effectivePluginsChangedFor(mcpRefreshReasonExplicitInvalidation, "")
 }
@@ -17427,6 +17475,26 @@ func (r *RuntimeRouter) effectivePluginsChangedFor(reason mcpRefreshReason, chan
 	if changeID != "" {
 		slog.Info("effective plugins changed", "reason", string(reason), "change_id", changeID)
 	}
+	if err := r.refreshPluginHookRuntimes(); err != nil {
+		slog.Warn("failed to refresh hook runtimes after a plugin change", "error", err)
+	}
+}
+
+// effectivePluginsChangedWithChange mirrors Rust
+// effective_plugins_changed_callback (#70614): background non-curated cache
+// refreshes clear caches and send skills/changed, but defer the expensive MCP
+// and hook invalidation to an overlapping manual plugin/list request.
+func (r *RuntimeRouter) effectivePluginsChangedWithChange(change plugin.EffectivePluginsChange) {
+	if r == nil {
+		return
+	}
+	r.clearConfigDerivedCaches()
+	r.notify(NotificationSkillsChanged, &SkillsChangedNotification{})
+	if change.ManualRefreshPending {
+		return
+	}
+	r.configureMCPFromConfig()
+	r.mcpRuntimes.invalidateAllFor(mcpRefreshReasonEffectivePluginsChanged)
 	if err := r.refreshPluginHookRuntimes(); err != nil {
 		slog.Warn("failed to refresh hook runtimes after a plugin change", "error", err)
 	}

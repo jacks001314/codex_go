@@ -1430,8 +1430,7 @@ type PluginService struct {
 	marketplaceRevision           MarketplaceRevisionResolver
 	marketplaceConfigPath         string
 	marketplaceStartupUpgradeBusy bool
-	cacheRefreshPending           map[string]bool
-	cacheRefreshChecked           map[string]bool
+	cacheRefresh                  *nonCuratedCacheRefreshState
 	suggestedProvider             SuggestedPluginProvider
 	suggestedProviderKey          string
 	suggestedCache                *SuggestedPluginList
@@ -1527,6 +1526,7 @@ func NewPluginService() *PluginService {
 		shares:                        map[string]PluginShareContext{},
 		now:                           time.Now,
 		marketplaceInstallRoot:        defaultMarketplaceInstallRoot(),
+		cacheRefresh:                  newNonCuratedCacheRefreshState(),
 		marketplaceMaterializer:       &GitMarketplaceMaterializer{},
 		marketplacePluginMaterializer: &GitMarketplaceMaterializer{},
 		marketplaceRevision:           &GitMarketplaceRevisionResolver{},
@@ -3918,11 +3918,14 @@ func marketplacePluginSourceFromSummary(source *PluginSource, pluginSubdir strin
 		return marketplacePluginSource{}
 	}
 	return marketplacePluginSource{
-		Source: strings.TrimSpace(source.Type),
-		URL:    strings.TrimSpace(source.URL),
-		Ref:    cloneStringPtr(source.RefName),
-		SHA:    cloneStringPtr(source.SHA),
-		Path:   strings.TrimSpace(pluginSubdir),
+		Source:   strings.TrimSpace(source.Type),
+		URL:      strings.TrimSpace(source.URL),
+		Ref:      cloneStringPtr(source.RefName),
+		SHA:      cloneStringPtr(source.SHA),
+		Path:     strings.TrimSpace(pluginSubdir),
+		Package:  strings.TrimSpace(source.Package),
+		Version:  cloneStringPtr(source.Version),
+		Registry: cloneStringPtr(source.Registry),
 	}
 }
 
