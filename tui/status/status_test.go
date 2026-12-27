@@ -356,11 +356,25 @@ func TestRateLimitRenderingAndCreditFormatting(t *testing.T) {
 	if got := FormatStatusLimitSummary(42.4); got != "42% left" {
 		t.Fatalf("summary = %q", got)
 	}
-	if got, ok := FormatCreditBalance("0.4"); !ok || got != "0" {
+	if got, ok := FormatCreditBalance("0.4"); !ok || got != "<1 credit" {
+		t.Fatalf("credit balance = %q ok=%v", got, ok)
+	}
+	if got, ok := FormatCreditBalance("0.75"); !ok || got != "<1 credit" {
+		t.Fatalf("credit balance = %q ok=%v", got, ok)
+	}
+	if got, ok := FormatCreditBalance("1"); !ok || got != "1 credits" {
+		t.Fatalf("credit balance = %q ok=%v", got, ok)
+	}
+	if got, ok := FormatCreditBalance("12.5"); !ok || got != "13 credits" {
 		t.Fatalf("credit balance = %q ok=%v", got, ok)
 	}
 	if _, ok := FormatCreditBalance("0"); ok {
 		t.Fatalf("zero integer credit balance should be hidden")
+	}
+	for _, input := range []string{"", "  ", "not-a-number", "NaN", "inf", "+Inf", "-Inf", "-1", "0.0"} {
+		if got, ok := FormatCreditBalance(input); ok {
+			t.Fatalf("FormatCreditBalance(%q) = %q ok=true, want hidden like Rust", input, got)
+		}
 	}
 	if got, ok := FormatCreditAmount("12345.6"); !ok || got != "12,346" {
 		t.Fatalf("credit amount = %q ok=%v", got, ok)
@@ -371,3 +385,57 @@ func TestRateLimitRenderingAndCreditFormatting(t *testing.T) {
 		}
 	}
 }
+
+// TestStatusCreditsRenderingLikeRust pins the credit row states from Rust
+// #71006: unlimited is authoritative, hidden or invalid finite balances show
+// Available, and positive sub-credit balances are never rounded away.
+func TestStatusCreditsRenderingLikeRust(t *testing.T) {
+	now := time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name      string
+		hasCred   bool
+		unlimited bool
+		balance   *string
+		wantRow   bool
+		wantText  string
+	}{
+		{name: "unlimited", hasCred: true, unlimited: true, wantRow: true, wantText: "Unlimited"},
+		{name: "unlimited without has_credits", unlimited: true, wantRow: true, wantText: "Unlimited"},
+		{name: "whole balance", hasCred: true, balance: statusStringPtr("12.5"), wantRow: true, wantText: "13 credits"},
+		{name: "quarter credit", hasCred: true, balance: statusStringPtr("0.25"), wantRow: true, wantText: "<1 credit"},
+		{name: "three quarter credit", hasCred: true, balance: statusStringPtr("0.75"), wantRow: true, wantText: "<1 credit"},
+		{name: "available without balance", hasCred: true, wantRow: true, wantText: "Available"},
+		{name: "available with empty balance", hasCred: true, balance: statusStringPtr(""), wantRow: true, wantText: "Available"},
+		{name: "available with zero balance", hasCred: true, balance: statusStringPtr("0"), wantRow: true, wantText: "Available"},
+		{name: "available with invalid balance", hasCred: true, balance: statusStringPtr("not-a-number"), wantRow: true, wantText: "Available"},
+		{name: "available with infinite balance", hasCred: true, balance: statusStringPtr("inf"), wantRow: true, wantText: "Available"},
+		{name: "hidden credits", hasCred: false},
+		{name: "nil credits"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var credits *CreditsSnapshotDisplay
+			if tc.name != "nil credits" {
+				credits = &CreditsSnapshotDisplay{HasCredits: tc.hasCred, Unlimited: tc.unlimited, Balance: tc.balance}
+			}
+			data := ComposeRateLimitData(&RateLimitSnapshotDisplay{CapturedAt: now, Credits: credits}, now)
+			var rows []StatusRateLimitRow
+			for _, row := range data.Rows {
+				if row.Label == "Credits" {
+					rows = append(rows, row)
+				}
+			}
+			if tc.wantRow {
+				if len(rows) != 1 || rows[0].Value.Kind != StatusRateLimitValueText || rows[0].Value.Text != tc.wantText {
+					t.Fatalf("credit rows = %#v, want one text row %q", rows, tc.wantText)
+				}
+				return
+			}
+			if len(rows) != 0 {
+				t.Fatalf("credit rows = %#v, want none", rows)
+			}
+		})
+	}
+}
+
+func statusStringPtr(value string) *string { return &value }

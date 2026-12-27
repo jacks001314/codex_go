@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"codex_go/auth"
+	codextui "codex_go/tui"
 )
 
 func TestInteractiveRateLimitStatuses(t *testing.T) {
@@ -44,3 +45,36 @@ func TestInteractiveRateLimitStatusesPreservesBucketsResetsAndCredits(t *testing
 		t.Fatalf("monthly credit row = %#v", got[2])
 	}
 }
+
+// TestInteractiveRateLimitStatusesRendersSubCreditBalanceLikeRust covers Rust
+// #71006 through the local/remote /status response conversion path.
+func TestInteractiveRateLimitStatusesRendersSubCreditBalanceLikeRust(t *testing.T) {
+	cases := []struct {
+		name    string
+		credits *auth.CreditsSnapshot
+		want    []string
+	}{
+		{name: "quarter credit", credits: &auth.CreditsSnapshot{HasCredits: true, Balance: statusTestStringPtr("0.25")}, want: []string{"Credits:", "<1 credit"}},
+		{name: "three quarter credit", credits: &auth.CreditsSnapshot{HasCredits: true, Balance: statusTestStringPtr("0.75")}, want: []string{"Credits:", "<1 credit"}},
+		{name: "available", credits: &auth.CreditsSnapshot{HasCredits: true}, want: []string{"Credits:", "Available"}},
+		{name: "hidden credits", credits: &auth.CreditsSnapshot{HasCredits: false}, want: []string{"not available for this account"}},
+		{name: "nil credits", want: []string{"not available for this account"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			response := &auth.GetAccountRateLimitsResponse{RateLimits: auth.RateLimitSnapshot{Credits: tc.credits}}
+			statuses := interactiveRateLimitStatuses(response)
+			state := codextui.NewState(&codextui.Options{HasChatGPTAccount: true})
+			state.RateLimits = statuses
+			state.RateLimitsLoaded = true
+			card := state.RenderStatusCardWidth(120)
+			for _, want := range tc.want {
+				if !strings.Contains(card, want) {
+					t.Fatalf("status card missing %q:\n%s", want, card)
+				}
+			}
+		})
+	}
+}
+
+func statusTestStringPtr(value string) *string { return &value }

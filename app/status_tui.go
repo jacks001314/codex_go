@@ -140,13 +140,13 @@ func interactiveRateLimitStatuses(response *auth.GetAccountRateLimitsResponse) [
 			}
 			statuses = append(statuses, interactiveRateLimitWindow(label, snapshot.Secondary, capturedAt))
 		}
-		if credits := snapshot.Credits; credits != nil && credits.HasCredits {
-			if credits.Unlimited {
-				statuses = append(statuses, codextui.RateLimitStatus{Label: "Credits", Text: "Unlimited", IsText: true, CapturedAt: capturedAt})
-			} else if credits.Balance != nil {
-				if balance, ok := statusui.FormatCreditBalance(*credits.Balance); ok {
-					statuses = append(statuses, codextui.RateLimitStatus{Label: "Credits", Text: balance + " credits", IsText: true, CapturedAt: capturedAt})
-				}
+		if credits := snapshot.Credits; credits != nil {
+			if value, ok := statusui.CreditStatusValue(&statusui.CreditsSnapshotDisplay{
+				HasCredits: credits.HasCredits,
+				Unlimited:  credits.Unlimited,
+				Balance:    credits.Balance,
+			}); ok {
+				statuses = append(statuses, codextui.RateLimitStatus{Label: "Credits", Text: value, IsText: true, CapturedAt: capturedAt})
 			}
 		}
 		if individual := snapshot.IndividualLimit; individual != nil {

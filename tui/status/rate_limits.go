@@ -101,6 +101,7 @@ func ComposeRateLimitDataMany(snapshots []RateLimitSnapshotDisplay, now time.Tim
 	stale := false
 
 	for _, snapshot := range snapshots {
+		creditValue, hasCreditValue := CreditStatusValue(snapshot.Credits)
 		if now.Sub(snapshot.CapturedAt) > RateLimitStaleThresholdMins*time.Minute {
 			stale = true
 		}
@@ -143,10 +144,11 @@ func ComposeRateLimitDataMany(snapshots []RateLimitSnapshotDisplay, now time.Tim
 			}
 			rows = append(rows, rateLimitWindowRow(label, snapshot.Secondary))
 		}
-		if snapshot.Credits != nil {
-			if row, ok := creditStatusRow(snapshot.Credits); ok {
-				rows = append(rows, row)
-			}
+		if hasCreditValue {
+			rows = append(rows, StatusRateLimitRow{
+				Label: "Credits",
+				Value: StatusRateLimitValue{Kind: StatusRateLimitValueText, Text: creditValue},
+			})
 		}
 		if snapshot.IndividualLimit != nil {
 			details := snapshot.IndividualLimit.Used + " of " + snapshot.IndividualLimit.Limit + " credits used"
@@ -235,39 +237,45 @@ func rateLimitWindowRow(label string, window *RateLimitWindowDisplay) StatusRate
 	}
 }
 
-func creditStatusRow(credits *CreditsSnapshotDisplay) (StatusRateLimitRow, bool) {
-	if credits == nil || !credits.HasCredits {
-		return StatusRateLimitRow{}, false
+// creditStatusValue renders the workspace credits field when available
+// (Rust #71006): Unlimited takes precedence, hidden or unparsable balances fall
+// back to Available, and positive balances below one credit show `<1 credit`.
+func CreditStatusValue(credits *CreditsSnapshotDisplay) (string, bool) {
+	if credits == nil {
+		return "", false
 	}
 	if credits.Unlimited {
-		return StatusRateLimitRow{
-			Label: "Credits",
-			Value: StatusRateLimitValue{Kind: StatusRateLimitValueText, Text: "Unlimited"},
-		}, true
+		return "Unlimited", true
 	}
-	if credits.Balance == nil {
-		return StatusRateLimitRow{}, false
+	if !credits.HasCredits {
+		return "", false
 	}
-	displayBalance, ok := FormatCreditBalance(*credits.Balance)
-	if !ok {
-		return StatusRateLimitRow{}, false
+	if credits.Balance != nil {
+		if raw := strings.TrimSpace(*credits.Balance); raw != "" {
+			if displayBalance, ok := FormatCreditBalance(raw); ok {
+				return displayBalance, true
+			}
+		}
 	}
-	return StatusRateLimitRow{
-		Label: "Credits",
-		Value: StatusRateLimitValue{Kind: StatusRateLimitValueText, Text: displayBalance + " credits"},
-	}, true
+	return "Available", true
 }
 
+// FormatCreditBalance formats one finite positive credits balance. Positive
+// balances below one credit become `<1 credit`; larger balances round to whole
+// credits. Trailing invalid values return false.
 func FormatCreditBalance(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", false
 	}
 	if intValue, err := strconv.ParseInt(trimmed, 10, 64); err == nil && intValue > 0 {
-		return strconv.FormatInt(intValue, 10), true
+		return strconv.FormatInt(intValue, 10) + " credits", true
 	}
-	if value, err := strconv.ParseFloat(trimmed, 64); err == nil && value > 0 {
-		return strconv.FormatInt(roundToInt64(value), 10), true
+	if value, err := strconv.ParseFloat(trimmed, 64); err == nil && !math.IsNaN(value) && !math.IsInf(value, 0) && value > 0 {
+		if value < 1.0 {
+			return "<1 credit", true
+		}
+		return strconv.FormatInt(roundToInt64(value), 10) + " credits", true
 	}
 	return "", false
 }
