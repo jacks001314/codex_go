@@ -120,7 +120,7 @@ func TestRenderWithThemeCwdLocalFileLinkIsClickable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;file:///qax/dev/codex_go/src/main.rs\x07") {
+	if !strings.Contains(rendered, "\x1b]8;id=cx0;file:///qax/dev/codex_go/src/main.rs\x07") {
 		t.Fatalf("local file link not wrapped in an OSC-8 file hyperlink:\n%q", rendered)
 	}
 	// Visible text still shows the resolved path.

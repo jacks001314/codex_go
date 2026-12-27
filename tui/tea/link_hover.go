@@ -10,90 +10,43 @@ import (
 	"codex_go/utils"
 )
 
-// Rust #62390: the fullscreen TUI recolours the link painted under the pointer
-// so the clickable region is visible before a click. Go paints rows as strings,
-// so the highlight is applied to the finished row: the OSC 8 span under the
-// pointer is located by display column and its foreground is swapped until the
-// span ends, then restored to the sequence that was active when it began.
-// The highlight is recomputed on every draw from the stored pointer position,
-// so scrolling or new output cannot leave it on stale content.
-
+// Rust #62390/#70422: ordinary transcript links respond to hover by removing
+// underline without changing their foreground or background. Find matches that
+// are already reversed keep their reverse video. Disclosure controls and the
+// warning notice still use a foreground emphasis.
 type paintedLinkSpan struct {
-	// bodyStart and bodyEnd bound the link text inside its OSC 8 wrapper.
-	bodyStart int
-	bodyEnd   int
-	// restore is the SGR sequence active when the link text began.
-	restore string
+	bodyStart    int
+	bodyEnd      int
+	restore      string
+	occurrenceID string
 }
 
 // paintedLinkSpanAt reports the OSC 8 link painted at column col of row.
-// Wide glyphs keep the highlight aligned because columns advance by the
-// rune's display width, and a link that is still open at the end of the row is
-// treated as extending to the last painted column.
 func paintedLinkSpanAt(row string, col int) (paintedLinkSpan, bool) {
 	if col < 0 || row == "" {
 		return paintedLinkSpan{}, false
 	}
-	column := 0
-	sgr := ""
-	linkOpen := -1
-	linkStartColumn := 0
-	linkRestore := ""
-	inLink := false
-	for i := 0; i < len(row); {
-		if strings.HasPrefix(row[i:], osc8Prefix) {
-			bodyStart, hasURL, ok := parseOSC8(row, i)
+	links := codextui.TerminalLinksInLine(row)
+	for _, link := range links {
+		if col >= link.Start && col < link.End {
+			bodyStart, bodyEnd, ok := rawLinkBodyBounds(row, link.Start, link.End)
 			if !ok {
 				return paintedLinkSpan{}, false
 			}
-			if hasURL {
-				if !inLink {
-					inLink = true
-					linkOpen = bodyStart
-					linkStartColumn = column
-					linkRestore = sgr
-				}
-			} else if inLink {
-				if col >= linkStartColumn && col < column {
-					return paintedLinkSpan{bodyStart: linkOpen, bodyEnd: i, restore: linkRestore}, true
-				}
-				inLink = false
-			}
-			i = bodyStart
-			continue
+			return paintedLinkSpan{
+				bodyStart:    bodyStart,
+				bodyEnd:      bodyEnd,
+				restore:      activeSGRAt(row, bodyStart),
+				occurrenceID: link.OccurrenceID,
+			}, true
 		}
-		if strings.HasPrefix(row[i:], "\x1b[") {
-			end := csiEnd(row, i)
-			if end < 0 {
-				return paintedLinkSpan{}, false
-			}
-			if row[end-1] == 'm' {
-				sgr = row[i:end]
-			}
-			i = end
-			continue
-		}
-		if row[i] == 0x1b {
-			// An escape this TUI does not paint over (another OSC, DCS, or a
-			// truncated sequence) ends the scan; nothing after it is a link.
-			return paintedLinkSpan{}, false
-		}
-		r, size := utf8.DecodeRuneInString(row[i:])
-		width := runewidth.RuneWidth(r)
-		if width < 0 {
-			width = 0
-		}
-		column += width
-		i += size
-	}
-	if inLink && col >= linkStartColumn && col < column {
-		return paintedLinkSpan{bodyStart: linkOpen, bodyEnd: len(row), restore: linkRestore}, true
 	}
 	return paintedLinkSpan{}, false
 }
 
-// restylePaintedLink paints fg over one link span and restores the surrounding
-// foreground afterwards.
+// restylePaintedLink paints fg over one span and restores surrounding SGR.
+// This remains used for disclosure and warning controls, whose hover keeps the
+// foreground emphasis defined by #62390.
 func restylePaintedLink(row string, span paintedLinkSpan, fg string) string {
 	if fg == "" || span.bodyStart < 0 || span.bodyEnd > len(row) || span.bodyStart > span.bodyEnd {
 		return row
@@ -108,22 +61,150 @@ func restylePaintedLink(row string, span paintedLinkSpan, fg string) string {
 	return builder.String()
 }
 
-const osc8Prefix = "\x1b]8;;"
-
-// parseOSC8 splits one OSC 8 sequence starting at index i. It returns the raw
-// index where the link body starts and whether the sequence opens a link (a
-// closing marker carries an empty URL).
-func parseOSC8(row string, i int) (bodyStart int, hasURL bool, ok bool) {
-	urlStart := i + len(osc8Prefix)
-	for k := urlStart; k < len(row); k++ {
-		if row[k] == '\a' {
-			return k + 1, urlStart < k, true
+// removeUnderlineFromSpan removes UNDERLINED from the cells in one span while
+// preserving colors and every other modifier. A Find hit has REVERSED and is
+// left untouched, matching Rust paint_link_hover.
+func removeUnderlineFromSpan(row string, span paintedLinkSpan) string {
+	if span.bodyStart < 0 || span.bodyEnd > len(row) || span.bodyStart >= span.bodyEnd {
+		return row
+	}
+	body := row[span.bodyStart:span.bodyEnd]
+	if !strings.Contains(body, "\x1b[") {
+		return row[:span.bodyStart] + "\x1b[24m" + body + span.restore + row[span.bodyEnd:]
+	}
+	out := row[:span.bodyStart]
+	active := activeSGRStateAt(row, span.bodyStart)
+	for i := 0; i < len(body); {
+		if body[i] == 0x1b {
+			next, sequence := ansiSequence(body[i:])
+			out += sequence
+			updateSGRState(&active, sequence)
+			i += next
+			continue
 		}
-		if row[k] == 0x1b && k+1 < len(row) && row[k+1] == '\\' {
-			return k + 2, urlStart < k, true
+		if active.reversed {
+			_, size := utf8.DecodeRuneInString(body[i:])
+			out += body[i : i+size]
+			i += size
+			continue
+		}
+		if active.underlined {
+			out += "\x1b[24m"
+			active.underlined = false
+		}
+		r, size := utf8.DecodeRuneInString(body[i:])
+		out += body[i : i+size]
+		i += size
+		_ = r
+	}
+	if active.underlined {
+		out += "\x1b[24m"
+	}
+	return out + row[span.bodyEnd:]
+}
+
+type sgrState struct {
+	bold, dim, underlined, reversed bool
+}
+
+func activeSGRStateAt(row string, end int) sgrState {
+	var state sgrState
+	for i := 0; i < len(row) && i < end; {
+		if row[i] == 0x1b && strings.HasPrefix(row[i:], "\x1b[") {
+			next, sequence := ansiSequence(row[i:])
+			updateSGRState(&state, sequence)
+			i += next
+			continue
+		}
+		_, size := utf8.DecodeRuneInString(row[i:])
+		if size == 0 {
+			break
+		}
+		i += size
+	}
+	return state
+}
+
+func updateSGRState(state *sgrState, sequence string) {
+	if !strings.HasPrefix(sequence, "\x1b[") || !strings.HasSuffix(sequence, "m") {
+		return
+	}
+	parameters := sequence[2 : len(sequence)-1]
+	if parameters == "" {
+		*state = sgrState{}
+		return
+	}
+	parts := strings.Split(parameters, ";")
+	for i := 0; i < len(parts); i++ {
+		switch parts[i] {
+		case "0":
+			*state = sgrState{}
+		case "1":
+			state.bold = true
+		case "2":
+			state.dim = true
+		case "4", "4:1", "4:2", "4:3", "4:4", "4:5", "4:6":
+			state.underlined = true
+		case "7":
+			state.reversed = true
+		case "22":
+			state.bold, state.dim = false, false
+		case "24":
+			state.underlined = false
+		case "27":
+			state.reversed = false
+		case "38", "48", "58":
+			if i+1 < len(parts) {
+				if parts[i+1] == "2" {
+					i += 4
+				} else if parts[i+1] == "5" {
+					i += 2
+				}
+			}
 		}
 	}
-	return 0, false, false
+}
+
+// removeUnderlineFromOccurrence removes underlines from all visible fragments
+// of the occurrence containing span. Rows with the same occurrence id are
+// folded together so wrapped links highlight as one unit.
+func removeUnderlineFromOccurrence(rows []string, rowIndex int, span paintedLinkSpan) []string {
+	if span.occurrenceID == "" {
+		rows[rowIndex] = removeUnderlineFromSpan(rows[rowIndex], span)
+		return rows
+	}
+	for i, row := range rows {
+		for _, link := range codextui.TerminalLinksInLine(row) {
+			if link.OccurrenceID != span.occurrenceID {
+				continue
+			}
+			bodyStart, bodyEnd, ok := rawLinkBodyBounds(row, link.Start, link.End)
+			if !ok {
+				continue
+			}
+			rows[i] = removeUnderlineFromSpan(row, paintedLinkSpan{
+				bodyStart: bodyStart, bodyEnd: bodyEnd,
+				restore: activeSGRAt(row, bodyStart), occurrenceID: link.OccurrenceID,
+			})
+			row = rows[i]
+		}
+	}
+	return rows
+}
+
+const osc8Prefix = "\x1b]8;;"
+
+// parseOSC8 is retained for callers/tests that exercise the small parser.
+func parseOSC8(row string, i int) (bodyStart int, hasURL bool, ok bool) {
+	if i < 0 || i >= len(row) {
+		return 0, false, false
+	}
+	end, params, uri, valid := codextui.ParseOSC8HyperlinkAt(row, i)
+	if !valid {
+		return 0, false, false
+	}
+	_ = params
+	return end, uri != "", true
 }
 
 // csiEnd returns the index just past a CSI sequence that starts at i, or -1.
@@ -137,18 +218,18 @@ func csiEnd(row string, i int) int {
 }
 
 // linkHoverApplies reports whether the pointer may highlight a painted link:
-// the TUI owns the screen and no overlay, modal, dashboard or picker owns the
-// input yet (Rust #62390 hover_pointer).
+// the TUI owns the screen and no overlay, modal, dashboard, picker, or text
+// selection owns the pointer (Rust #62390/#70422).
 func (m *Model) linkHoverApplies() bool {
 	if m == nil || !m.mouseCaptureActive {
 		return false
 	}
-	return m.ownedScreen && m.overlay == nil && m.modal == nil && m.agentsOverview == nil
+	return m.ownedScreen && m.overlay == nil && m.modal == nil && m.agentsOverview == nil &&
+		!m.transcriptSelection.active && !m.renderedSelection.active
 }
 
-// linkHoverSGR is the foreground painted over the hovered link. The theme
-// accent keeps it consistent with the rest of the TUI; a monochrome terminal
-// falls back to a bright ANSI colour.
+// linkHoverSGR is the foreground painted over disclosure controls and warning
+// notices. Ordinary transcript links use underline removal instead.
 func (m *Model) linkHoverSGR() string {
 	if m != nil {
 		if sgr := codextui.ThemeAccentSGR(m.activeTUITheme(), codextui.DetectStdoutColorLevel()); sgr != "" {
@@ -158,9 +239,8 @@ func (m *Model) linkHoverSGR() string {
 	return "\x1b[1;36m"
 }
 
-// applyLinkHover recolours the OSC 8 link painted under the pointer. It runs on
-// every draw, so scrolling, resizing or new output cannot leave the highlight
-// on stale content (Rust #62390 recomputes the highlight on redraw).
+// applyLinkHover updates the painted link under the pointer. Ordinary links
+// lose UNDERLINED, while disclosure/warning controls get foreground emphasis.
 func (m *Model) applyLinkHover(frame string) string {
 	if m != nil {
 		m.hoverTargetActive = false
@@ -174,9 +254,11 @@ func (m *Model) applyLinkHover(frame string) string {
 	}
 	row := rows[m.hoverPointerY]
 	span, ok := paintedLinkSpanAt(row, m.hoverPointerX)
-	if !ok && m.transcriptDisclosureControlsEnabled() {
-		// Rust #62390 recolours transcript disclosure controls through their
-		// hover area; the painted row carries the same label the click hits.
+	if ok {
+		m.hoverTargetActive = true
+		return strings.Join(removeUnderlineFromOccurrence(rows, m.hoverPointerY, span), "\n")
+	}
+	if m.transcriptDisclosureControlsEnabled() {
 		span, ok = paintedDisclosureControlSpan(row, m.hoverPointerX)
 	}
 	if !ok {
@@ -190,9 +272,47 @@ func (m *Model) applyLinkHover(frame string) string {
 	return strings.Join(rows, "\n")
 }
 
+// rawLinkBodyBounds maps a terminal link's display range to the exact raw byte
+// range of its body, excluding the OSC 8 opener and closer.
+func rawLinkBodyBounds(row string, startCol, endCol int) (int, int, bool) {
+	column := 0
+	bodyStart, bodyEnd := -1, -1
+	for i := 0; i < len(row); {
+		if row[i] == 0x1b {
+			next, sequence := ansiSequence(row[i:])
+			if strings.HasPrefix(sequence, "\x1b]8;") {
+				if kind := codextui.ParseOSC8HyperlinkSequence(sequence); kind == codextui.OSC8Open {
+					if column == startCol {
+						bodyStart = i + next
+					}
+				} else if kind == codextui.OSC8Close && column == endCol && bodyStart >= 0 {
+					bodyEnd = i
+					return bodyStart, bodyEnd, true
+				}
+			}
+			i += next
+			continue
+		}
+		if column == endCol && bodyStart >= 0 {
+			return bodyStart, i, true
+		}
+		_, size := utf8.DecodeRuneInString(row[i:])
+		r, _ := utf8.DecodeRuneInString(row[i:])
+		width := runewidth.RuneWidth(r)
+		if width < 0 {
+			width = 0
+		}
+		column += width
+		i += size
+	}
+	if bodyStart >= 0 && column == endCol {
+		return bodyStart, len(row), true
+	}
+	return 0, 0, false
+}
+
 // rawIndexAtDisplayColumn returns the raw byte index where display column col
-// begins, skipping escape sequences. The second result reports whether the row
-// reaches that column.
+// begins, skipping ANSI/OSC escape sequences.
 func rawIndexAtDisplayColumn(row string, col int) (int, bool) {
 	if col < 0 {
 		return 0, false
@@ -200,11 +320,11 @@ func rawIndexAtDisplayColumn(row string, col int) (int, bool) {
 	column := 0
 	for i := 0; i < len(row); {
 		if row[i] == 0x1b {
-			end := csiEnd(row, i)
-			if end < 0 {
+			next, _ := ansiSequence(row[i:])
+			if next <= 0 {
 				return 0, false
 			}
-			i = end
+			i += next
 			continue
 		}
 		if column >= col {
@@ -224,20 +344,18 @@ func rawIndexAtDisplayColumn(row string, col int) (int, bool) {
 	return 0, false
 }
 
-// activeSGRAt returns the last SGR sequence that starts before index, so a
-// restyled span ends back in the style the row had reached.
 func activeSGRAt(row string, index int) string {
 	last := ""
 	for i := 0; i < len(row) && i < index; {
 		if row[i] == 0x1b && strings.HasPrefix(row[i:], "\x1b[") {
-			end := csiEnd(row, i)
-			if end < 0 {
+			next, sequence := ansiSequence(row[i:])
+			if next <= 0 {
 				return last
 			}
-			if row[end-1] == 'm' {
-				last = row[i:end]
+			if strings.HasSuffix(sequence, "m") {
+				last = sequence
 			}
-			i = end
+			i += next
 			continue
 		}
 		_, size := utf8.DecodeRuneInString(row[i:])
@@ -249,14 +367,41 @@ func activeSGRAt(row string, index int) string {
 	return last
 }
 
-// trimTrailingSGRReset returns the index just past the row's last visible
-// character, so a trailing reset stays outside a restyled span.
+func ansiSequence(value string) (int, string) {
+	if len(value) < 2 {
+		return len(value), value
+	}
+	switch value[1] {
+	case '[':
+		for index := 2; index < len(value); index++ {
+			if value[index] >= 0x40 && value[index] <= 0x7e {
+				return index + 1, value[:index+1]
+			}
+		}
+		return len(value), value
+	case ']':
+		for index := 2; index < len(value); index++ {
+			if value[index] == 0x07 {
+				return index + 1, value[:index+1]
+			}
+			if value[index] == 0x1b && index+1 < len(value) && value[index+1] == '\\' {
+				return index + 2, value[:index+2]
+			}
+		}
+		return len(value), value
+	default:
+		return 2, value[:2]
+	}
+}
+
 func trimTrailingSGRReset(row string) int {
 	end := len(row)
-	for {
-		start := strings.LastIndex(row[:end], "\x1b[")
-		sequenceEnd := csiEnd(row, start)
-		if start < 0 || sequenceEnd != end {
+	for end > 0 {
+		if row[end-1] != 'm' {
+			return end
+		}
+		start := strings.LastIndexByte(row[:end], 0x1b)
+		if start < 0 {
 			return end
 		}
 		seq := row[start:end]
@@ -265,12 +410,9 @@ func trimTrailingSGRReset(row string) int {
 		}
 		end = start
 	}
+	return end
 }
 
-// paintedDisclosureControlSpan reports the painted disclosure label under the
-// pointer. Rust #62390 highlights the control area the pointer sits in; Go's
-// paint keeps the label on one dim row, so the visible label bounds are the
-// hover area.
 func paintedDisclosureControlSpan(row string, col int) (paintedLinkSpan, bool) {
 	if col < 0 || !isTranscriptDisclosureControlLine(row) {
 		return paintedLinkSpan{}, false
@@ -297,9 +439,6 @@ func paintedDisclosureControlSpan(row string, col int) (paintedLinkSpan, bool) {
 	return paintedLinkSpan{bodyStart: bodyStart, bodyEnd: bodyEnd, restore: activeSGRAt(row, bodyStart)}, true
 }
 
-// paintedWarningNoticeSpan reports the passive warning notice under the
-// pointer. The notice is right-aligned on its row and starts at the warning
-// glyph (Rust #62390 warning-notice hover area).
 func paintedWarningNoticeSpan(row string, col int) (paintedLinkSpan, bool) {
 	if col < 0 {
 		return paintedLinkSpan{}, false

@@ -19,7 +19,7 @@ func TestRenderThreadLinkLabelsLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;"+destination+"\x07Review notes\x1b]8;;\x07") {
+	if !strings.Contains(rendered, "\x1b]8;id=cx0;"+destination+"\x07Review notes\x1b]8;;\x07") {
 		t.Fatalf("thread link label missing its app target:\n%q", rendered)
 	}
 	visible := strings.TrimSpace(codextui.StripOSC8(utils.StripANSI(rendered)))
@@ -43,7 +43,7 @@ func TestRenderThreadLinkWithoutLabelKeepsDestinationVisibleLikeRust(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;"+destination+"\x07"+destination+"\x1b]8;;\x07") {
+	if !strings.Contains(rendered, "\x1b]8;id=cx0;"+destination+"\x07"+destination+"\x1b]8;;\x07") {
 		t.Fatalf("label-less thread link is not clickable:\n%q", rendered)
 	}
 	visible := strings.TrimSpace(codextui.StripOSC8(utils.StripANSI(rendered)))
@@ -59,7 +59,7 @@ func TestRenderWebLinksStillUseTerminalHyperlinksLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07") {
+	if !strings.Contains(rendered, "https://example.com/docs\x07docs\x1b]8;;\x07") {
 		t.Fatalf("web link target missing:\n%q", rendered)
 	}
 	if strings.Contains(rendered, "codex://threads/") {

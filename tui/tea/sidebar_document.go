@@ -388,10 +388,10 @@ func (m *Model) closeSidebarDocumentTab(id string) bubbletea.Cmd {
 // sidebarDocumentLinkRow is one document link resolved onto a rendered row.
 type sidebarDocumentLinkRow struct {
 	Index int
-	Row   int // -1 when the rendered text does not repeat the destination
+	Row   int // first rendered row, or -1 when the destination is not repeated
 	Path  string
-	// Column is the destination's display column inside the rendered row, so a
-	// row carrying several destinations still hit-tests the one under the
+	// Column is the first destination's display column inside the rendered row,
+	// so a row carrying several destinations still hit-tests the one under the
 	// pointer (Rust resolves the pointer's column through the link spans).
 	Column int
 	// Width is the painted span width: the destination text for a local link and
@@ -399,66 +399,67 @@ type sidebarDocumentLinkRow struct {
 	Width int
 	// Web marks a link the markdown renderer painted as an OSC-8 span; Enter
 	// opens it in the browser instead of the preview (Rust #61889).
-	Web bool
+	Web          bool
+	OccurrenceID string
+	// Fragments keep every wrapped row of one occurrence so hit-testing and
+	// highlighting cover the full link (Rust HyperlinkLine ranges).
+	Fragments []sidebarDocumentLinkFragment
 }
 
 // sidebarDocumentLinkTarget is one activatable preview link. Local links open
 // in the pane; web links go to the host's browser action.
 type sidebarDocumentLinkTarget struct {
-	Path     string
-	Location *markdown.SidebarSourceLocation
-	Web      bool
-	Row      int
-	Column   int
-	Width    int
+	Path         string
+	Location     *markdown.SidebarSourceLocation
+	Web          bool
+	Row          int
+	Column       int
+	Width        int
+	OccurrenceID string
+	Fragments    []sidebarDocumentLinkFragment
+}
+
+// sidebarDocumentLinkFragment is one painted row fragment of a link.
+type sidebarDocumentLinkFragment struct {
+	Row    int
+	Column int
+	Width  int
 }
 
 // sidebarDocumentWebLinkSpan is a web link the renderer wrapped in OSC-8.
 type sidebarDocumentWebLinkSpan struct {
-	Row    int
-	Column int
-	Width  int
-	URL    string
+	Row          int
+	Column       int
+	Width        int
+	URL          string
+	OccurrenceID string
+	Fragments    []sidebarDocumentLinkFragment
 }
 
 // sidebarDocumentWebLinkSpans finds the web links painted in the preview body.
 // Only http(s) destinations count; local file links keep their own resolution.
 func sidebarDocumentWebLinkSpans(lines []string) []sidebarDocumentWebLinkSpan {
-	const open = "\x1b]8;;"
 	var spans []sidebarDocumentWebLinkSpan
+	byOccurrence := map[string]int{}
 	for row, line := range lines {
-		column := 0
-		rest := line
-		for {
-			index := strings.Index(rest, open)
-			if index < 0 {
-				break
+		for _, link := range codextui.TerminalLinksInLine(line) {
+			labelWidth := link.End - link.Start
+			lower := strings.ToLower(link.Destination)
+			if labelWidth <= 0 || (!strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://")) {
+				continue
 			}
-			column += codextui.DisplayWidth(ansi.Strip(rest[:index]))
-			after := rest[index+len(open):]
-			end := strings.Index(after, "\x07")
-			if end < 0 {
-				break
+			fragment := sidebarDocumentLinkFragment{Row: row, Column: link.Start, Width: labelWidth}
+			if link.OccurrenceID != "" {
+				if index, ok := byOccurrence[link.OccurrenceID]; ok {
+					spans[index].Fragments = append(spans[index].Fragments, fragment)
+					continue
+				}
+				byOccurrence[link.OccurrenceID] = len(spans)
 			}
-			destination := after[:end]
-			body := after[end+1:]
-			closeIndex := strings.Index(body, open)
-			if closeIndex < 0 {
-				break
-			}
-			label := body[:closeIndex]
-			labelWidth := codextui.DisplayWidth(ansi.Strip(label))
-			afterClose := body[closeIndex+len(open):]
-			closeEnd := strings.Index(afterClose, "\x07")
-			if closeEnd < 0 {
-				break
-			}
-			rest = afterClose[closeEnd+1:]
-			lower := strings.ToLower(destination)
-			if labelWidth > 0 && (strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")) {
-				spans = append(spans, sidebarDocumentWebLinkSpan{Row: row, Column: column, Width: labelWidth, URL: destination})
-			}
-			column += labelWidth
+			spans = append(spans, sidebarDocumentWebLinkSpan{
+				Row: row, Column: link.Start, Width: labelWidth, URL: link.Destination,
+				OccurrenceID: link.OccurrenceID, Fragments: []sidebarDocumentLinkFragment{fragment},
+			})
 		}
 	}
 	return spans
@@ -511,11 +512,13 @@ func (m *Model) sidebarDocumentLinkTargets(tab *sidebarDocumentTab) []sidebarDoc
 	}
 	for _, span := range spans {
 		targets = append(targets, sidebarDocumentLinkTarget{
-			Path:   span.URL,
-			Web:    true,
-			Row:    span.Row,
-			Column: span.Column,
-			Width:  span.Width,
+			Path:         span.URL,
+			Web:          true,
+			Row:          span.Row,
+			Column:       span.Column,
+			Width:        span.Width,
+			OccurrenceID: span.OccurrenceID,
+			Fragments:    span.Fragments,
 		})
 	}
 	return targets
@@ -533,12 +536,14 @@ func (m *Model) sidebarDocumentLinkRows(tab *sidebarDocumentTab) []sidebarDocume
 	var rows []sidebarDocumentLinkRow
 	for index, target := range targets {
 		rows = append(rows, sidebarDocumentLinkRow{
-			Index:  index,
-			Row:    target.Row,
-			Path:   target.Path,
-			Column: target.Column,
-			Width:  target.Width,
-			Web:    target.Web,
+			Index:        index,
+			Row:          target.Row,
+			Path:         target.Path,
+			Column:       target.Column,
+			Width:        target.Width,
+			Web:          target.Web,
+			OccurrenceID: target.OccurrenceID,
+			Fragments:    target.Fragments,
 		})
 	}
 	tab.linkRowsSet = true
@@ -557,22 +562,28 @@ func (m *Model) sidebarDocumentLinkAtRow(tab *sidebarDocumentTab, row int, colum
 	}
 	best, bestDistance := -1, 0
 	for _, linkRow := range m.sidebarDocumentLinkRows(tab) {
-		if linkRow.Row < 0 || linkRow.Row != row {
-			continue
+		fragments := linkRow.Fragments
+		if len(fragments) == 0 {
+			fragments = []sidebarDocumentLinkFragment{{Row: linkRow.Row, Column: linkRow.Column, Width: linkRow.Width}}
 		}
-		width := linkRow.Width
-		if width <= 0 {
-			width = codextui.DisplayWidth(linkRow.Path)
-		}
-		if column >= linkRow.Column && column < linkRow.Column+width {
-			return linkRow.Index
-		}
-		distance := linkRow.Column - column
-		if column >= linkRow.Column+width {
-			distance = column - (linkRow.Column + width)
-		}
-		if best < 0 || distance < bestDistance {
-			best, bestDistance = linkRow.Index, distance
+		for _, fragment := range fragments {
+			if fragment.Row < 0 || fragment.Row != row {
+				continue
+			}
+			width := fragment.Width
+			if width <= 0 {
+				width = codextui.DisplayWidth(linkRow.Path)
+			}
+			if column >= fragment.Column && column < fragment.Column+width {
+				return linkRow.Index
+			}
+			distance := fragment.Column - column
+			if column >= fragment.Column+width {
+				distance = column - (fragment.Column + width)
+			}
+			if best < 0 || distance < bestDistance {
+				best, bestDistance = linkRow.Index, distance
+			}
 		}
 	}
 	return best
@@ -1062,7 +1073,7 @@ func (m *Model) buildSidebarDocumentLines(tab *sidebarDocumentTab, width int) []
 		return m.sidebarDocumentCodeLines(view, width)
 	}
 	theme := m.activeTUITheme()
-	rendered, err := markdown.RenderUniformListsWithThemeCwd(view.Text, width, theme, "")
+	rendered, err := markdown.RenderReaderUniformListsWithThemeCwd(view.Text, width, theme, "")
 	if err != nil || strings.TrimSpace(rendered) == "" {
 		rendered = view.Text
 	}
@@ -1439,14 +1450,16 @@ func (m *Model) renderSidebarDocument(width int, height int) string {
 		targetColumn = sidebarDocumentTargetColumn(tab.View, bodyWidth)
 	}
 	linkRows := m.sidebarDocumentLinkRows(tab)
-	linkPath := ""
+	linkPath, linkOccurrence := "", ""
 	if tab.Link >= 0 && tab.Link < len(linkRows) {
 		linkPath = linkRows[tab.Link].Path
+		linkOccurrence = linkRows[tab.Link].OccurrenceID
 	}
-	hoverRow, hoverPath := -1, ""
+	hoverRow, hoverPath, hoverOccurrence := -1, "", ""
 	if tab.HoverLink >= 0 && tab.HoverLink < len(linkRows) && tab.HoverLink != tab.Link {
 		hoverRow = linkRows[tab.HoverLink].Row
 		hoverPath = linkRows[tab.HoverLink].Path
+		hoverOccurrence = linkRows[tab.HoverLink].OccurrenceID
 	}
 	matchRow := -1
 	if match, ok := tab.Find.selected(); ok {
@@ -1469,10 +1482,10 @@ func (m *Model) renderSidebarDocument(width int, height int) string {
 			}
 		}
 		if row == hoverRow {
-			line = boldSidebarDocumentLink(line, hoverPath)
+			line = boldSidebarDocumentLinkByOccurrence(line, hoverOccurrence, hoverPath)
 		}
-		if linkPath != "" {
-			line = highlightSidebarDocumentLink(line, linkPath)
+		if linkPath != "" || linkOccurrence != "" {
+			line = highlightSidebarDocumentLinkByOccurrence(line, linkOccurrence, linkPath)
 		}
 		if row == targetRow {
 			line = paintSidebarDocumentTarget(line, bodyWidth, targetColumn)
@@ -1798,6 +1811,57 @@ func sidebarDocumentLinkSpan(line string, path string) (int, int, bool) {
 		start = index
 	}
 	return start, index + len(path), true
+}
+
+// sidebarDocumentRawLinkSpan locates one painted OSC 8 link in a row by its
+// occurrence id (or destination path fallback), returning the byte span that
+// includes its opener and closer.
+func sidebarDocumentRawLinkSpan(line string, occurrenceID string, path string) (int, int, bool) {
+	if occurrenceID != "" {
+		for i := 0; i < len(line); {
+			if line[i] == 0x1b && strings.HasPrefix(line[i:], "\x1b]8;") {
+				openEnd, params, uri, ok := codextui.ParseOSC8HyperlinkAt(line, i)
+				if !ok {
+					break
+				}
+				_, id := codextui.OSC8Parameters(params)
+				if uri != "" && id == occurrenceID {
+					for scan := openEnd; scan < len(line); {
+						rel := strings.Index(line[scan:], "\x1b]8;")
+						if rel < 0 {
+							break
+						}
+						next := scan + rel
+						closeEnd, _, closeURI, valid := codextui.ParseOSC8HyperlinkAt(line, next)
+						if valid && closeURI == "" {
+							return i, closeEnd, true
+						}
+						scan = closeEnd
+					}
+				}
+				i = openEnd
+				continue
+			}
+			i++
+		}
+	}
+	return sidebarDocumentLinkSpan(line, path)
+}
+
+func boldSidebarDocumentLinkByOccurrence(line string, occurrenceID string, path string) string {
+	start, end, ok := sidebarDocumentRawLinkSpan(line, occurrenceID, path)
+	if !ok || end <= start {
+		return line
+	}
+	return line[:start] + "\x1b[1m" + line[start:end] + "\x1b[22m" + line[end:]
+}
+
+func highlightSidebarDocumentLinkByOccurrence(line string, occurrenceID string, path string) string {
+	start, end, ok := sidebarDocumentRawLinkSpan(line, occurrenceID, path)
+	if !ok || end <= start {
+		return line
+	}
+	return line[:start] + "\x1b[7m" + line[start:end] + "\x1b[27m" + line[end:]
 }
 
 // highlightSidebarDocumentLink reverses the destination span of the selected

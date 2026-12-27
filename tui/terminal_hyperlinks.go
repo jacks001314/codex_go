@@ -3,6 +3,7 @@ package tui
 import (
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -15,13 +16,23 @@ type TerminalHyperlink struct {
 	Start       int
 	End         int
 	Destination string
+	// OccurrenceID identifies one source link occurrence when the same destination
+	// appears more than once (or when its rendered fragments wrap across rows).
+	OccurrenceID string
 }
 
 // AnnotateWebURLsInLine wraps web URLs in a rendered terminal line with OSC-8
 // hyperlink sequences. ANSI styling around a URL (e.g. cyan link text) is
 // preserved because the URL bytes are a contiguous run that is wrapped in place.
 func AnnotateWebURLsInLine(line string) string {
-	return annotateWebURLsInLine(line, true)
+	return annotateWebURLsInLine(line, true, "")
+}
+
+// AnnotateWebURLsInLineWithIDs annotates bare URLs with deterministic occurrence
+// ids. When prefix is non-empty each URL gets prefix+index, allowing repeated
+// destinations and wrapped fragments to share one occurrence.
+func AnnotateWebURLsInLineWithIDs(line string, prefix string) string {
+	return annotateWebURLsInLine(line, true, prefix)
 }
 
 // AnnotateCompleteWebURLsInLine annotates a line that the caller rendered from
@@ -30,12 +41,59 @@ func AnnotateWebURLsInLine(line string) string {
 // whole, so it is annotated instead of being skipped as a hard-wrapped
 // fragment.
 func AnnotateCompleteWebURLsInLine(line string) string {
-	return annotateWebURLsInLine(line, false)
+	return annotateWebURLsInLine(line, false, "")
 }
 
 // AnnotateTruncatedWebURLsInLine links visible URL fragments in a clipped line
 // to the complete destination found in the source line. Truncation ellipses
 // remain outside the hyperlink.
+type byteRange struct{ start, end int }
+
+// existingOSC8Ranges returns the byte spans owned by existing OSC 8 links,
+// from the opener through the matching closer. Post-render URL passes must skip
+// the complete span: the opener itself carries a URL, and a linked label may
+// also be a URL. Leaving either range exposed causes nested OSC 8 escapes.
+func existingOSC8Ranges(line string) []byteRange {
+	var ranges []byteRange
+	for i := 0; i < len(line); {
+		if line[i] == 0x1b && strings.HasPrefix(line[i:], "\x1b]8;") {
+			if end, _, uri, ok := parseOSC8Sequence(line, i); ok && uri != "" {
+				closeEnd := len(line)
+				for scan := end; scan < len(line); {
+					rel := strings.Index(line[scan:], "\x1b]8;")
+					if rel < 0 {
+						break
+					}
+					next := scan + rel
+					nextEnd, _, nextURI, valid := parseOSC8Sequence(line, next)
+					if !valid {
+						break
+					}
+					if nextURI == "" {
+						closeEnd = nextEnd
+						break
+					}
+					scan = nextEnd
+				}
+				ranges = append(ranges, byteRange{start: i, end: closeEnd})
+				i = closeEnd
+				continue
+			}
+		}
+		i++
+	}
+	return ranges
+}
+
+func overlapsAnyByteRange(start, end int, ranges []byteRange) bool {
+	for _, r := range ranges {
+		if start < r.end && end > r.start {
+			return true
+		}
+	}
+	return false
+}
+
 func AnnotateTruncatedWebURLsInLine(line string, source string) string {
 	if !strings.Contains(line, "http") {
 		return line
@@ -48,9 +106,13 @@ func AnnotateTruncatedWebURLsInLine(line string, source string) string {
 	if len(locations) == 0 {
 		return line
 	}
+	existing := existingOSC8Ranges(line)
 	var sb strings.Builder
 	cursor := 0
 	for _, loc := range locations {
+		if overlapsAnyByteRange(loc[0], loc[1], existing) {
+			continue
+		}
 		raw := line[loc[0]:loc[1]]
 		visible, trimStart := trimWebToken(raw)
 		ellipsis := strings.Contains(raw, "…")
@@ -83,7 +145,7 @@ func AnnotateTruncatedWebURLsInLine(line string, source string) string {
 	return sb.String()
 }
 
-func annotateWebURLsInLine(line string, skipFragmentsAtLineEnd bool) string {
+func annotateWebURLsInLine(line string, skipFragmentsAtLineEnd bool, occurrencePrefix string) string {
 	if !strings.Contains(line, "http") {
 		return line
 	}
@@ -91,9 +153,14 @@ func annotateWebURLsInLine(line string, skipFragmentsAtLineEnd bool) string {
 	if len(locations) == 0 {
 		return line
 	}
+	existing := existingOSC8Ranges(line)
 	var sb strings.Builder
 	cursor := 0
+	ordinal := 0
 	for _, loc := range locations {
+		if overlapsAnyByteRange(loc[0], loc[1], existing) {
+			continue
+		}
 		raw := line[loc[0]:loc[1]]
 		trimmed, trimStart := trimWebToken(raw)
 		if _, ok := WebDestination(trimmed); !ok {
@@ -108,8 +175,13 @@ func annotateWebURLsInLine(line string, skipFragmentsAtLineEnd bool) string {
 			cursor = loc[1]
 			continue
 		}
+		occurrenceID := ""
+		if occurrencePrefix != "" {
+			occurrenceID = occurrencePrefix + strconv.Itoa(ordinal)
+			ordinal++
+		}
 		sb.WriteString(line[cursor:urlStart])
-		sb.WriteString(OSC8Hyperlink(trimmed, trimmed))
+		sb.WriteString(OSC8HyperlinkWithID(trimmed, trimmed, occurrenceID))
 		cursor = urlStart + len(trimmed)
 	}
 	sb.WriteString(line[cursor:])
@@ -121,6 +193,16 @@ func annotateWebURLsInLine(line string, skipFragmentsAtLineEnd bool) string {
 // and other attributes therefore keep their original styling (Rust
 // `style_bare_web_urls`).
 func StyleWebURLsInLine(line string, linkSGR string) string {
+	return styleWebURLsInLine(line, linkSGR, false)
+}
+
+// StyleBareWebURLsWithIDs styles bare URLs and gives each complete URL a
+// deterministic occurrence id so later hit-testing can distinguish repeats.
+func StyleBareWebURLsWithIDs(line string, linkSGR string) string {
+	return styleWebURLsInLine(line, linkSGR, true)
+}
+
+func styleWebURLsInLine(line string, linkSGR string, withOccurrences bool) string {
 	if linkSGR == "" || !strings.Contains(line, "http") {
 		return line
 	}
@@ -128,10 +210,15 @@ func StyleWebURLsInLine(line string, linkSGR string) string {
 	if len(locations) == 0 {
 		return line
 	}
+	existing := existingOSC8Ranges(line)
 	var sb strings.Builder
 	var active []string
 	cursor := 0
+	ordinal := 0
 	for _, loc := range locations {
+		if overlapsAnyByteRange(loc[0], loc[1], existing) {
+			continue
+		}
 		raw := line[loc[0]:loc[1]]
 		trimmed, trimStart := trimWebToken(raw)
 		if _, ok := WebDestination(trimmed); !ok {
@@ -164,9 +251,18 @@ func StyleWebURLsInLine(line string, linkSGR string) string {
 			cursor = suffixEnd
 			continue
 		}
-		sb.WriteString(linkSGR)
-		sb.WriteString(trimmed)
-		sb.WriteString("\x1b[0m")
+		occurrenceID := ""
+		if withOccurrences {
+			occurrenceID = "bare" + strconv.Itoa(ordinal)
+			ordinal++
+		}
+		if withOccurrences {
+			sb.WriteString(rawStyledWebLink(trimmed, trimmed, linkSGR, occurrenceID))
+		} else {
+			sb.WriteString(linkSGR)
+			sb.WriteString(trimmed)
+			sb.WriteString("\x1b[0m")
+		}
 		for _, sequence := range active {
 			sb.WriteString(sequence)
 		}
@@ -272,18 +368,123 @@ func OSC8Hyperlink(destination string, text string) string {
 	return "\x1b]8;;" + safe + "\x07" + text + "\x1b]8;;\x07"
 }
 
+// OSC8HyperlinkWithID wraps text in an OSC 8 hyperlink carrying an occurrence
+// id. The id keeps repeated destinations and wrapped fragments distinguishable
+// for hover and select-mode highlighting.
+func rawStyledWebLink(destination, text, linkSGR, occurrenceID string) string {
+	opener := "\x1b]8;id=" + occurrenceID + ";" + destination + "\x07"
+	return linkSGR + opener + text + "\x1b]8;;\x07" + "\x1b[0m"
+}
+
+func OSC8HyperlinkWithID(destination, text, occurrenceID string) string {
+	safe, ok := WebDestination(destination)
+	if !ok {
+		return text
+	}
+	if occurrenceID == "" {
+		return "\x1b]8;;" + safe + "\x07" + text + "\x1b]8;;\x07"
+	}
+	return "\x1b]8;id=" + occurrenceID + ";" + safe + "\x07" + text + "\x1b]8;;\x07"
+}
+
+// OSC8HyperlinkKind classifies one complete OSC 8 hyperlink escape sequence.
+type OSC8HyperlinkKind int
+
+const (
+	// OSC8None is not a complete OSC 8 hyperlink sequence.
+	OSC8None OSC8HyperlinkKind = iota
+	// OSC8Open opens a hyperlink with a non-empty URI.
+	OSC8Open
+	// OSC8Close closes the active hyperlink.
+	OSC8Close
+)
+
+// ParseOSC8HyperlinkAt parses one OSC 8 hyperlink escape at start and returns
+// its end offset, parameters, destination URI, and whether it was valid.
+func ParseOSC8HyperlinkAt(text string, start int) (end int, params string, uri string, ok bool) {
+	return parseOSC8Sequence(text, start)
+}
+
+// ParseOSC8HyperlinkSequence classifies one complete OSC 8 hyperlink escape.
+func ParseOSC8HyperlinkSequence(sequence string) OSC8HyperlinkKind {
+	_, _, uri, ok := parseOSC8Sequence(sequence, 0)
+	if !ok {
+		return OSC8None
+	}
+	if uri == "" {
+		return OSC8Close
+	}
+	return OSC8Open
+}
+
+// parseOSC8Sequence parses an OSC 8 hyperlink sequence starting at start.
+// It accepts both 8;;uri and 8;params;uri forms and both BEL and ST
+// terminators. end is the byte offset just past the terminator.
+func parseOSC8Sequence(text string, start int) (end int, params string, uri string, ok bool) {
+	if start < 0 || start+4 > len(text) || !strings.HasPrefix(text[start:], "\x1b]8;") {
+		return 0, "", "", false
+	}
+	// OSC 8 grammar is ESC ] 8 ; params ; URI ST. The prefix already includes
+	// the command number and the first semicolon, so the payload is params;URI.
+	payloadStart := start + len("\x1b]8;")
+	endRel, termLen := oscTerminator(text[payloadStart:])
+	if endRel < 0 {
+		return 0, "", "", false
+	}
+	payload := text[payloadStart : payloadStart+endRel]
+	semi := strings.IndexByte(payload, ';')
+	if semi < 0 {
+		return 0, "", "", false
+	}
+	end = payloadStart + endRel + termLen
+	return end, payload[:semi], payload[semi+1:], true
+}
+
+// osc8Parameters returns the first OSC 8 parameter and occurrence id. Standard
+// params are colon-separated key=value pairs, for example id=occ-1.
+// OSC8Parameters parses the first OSC 8 parameter and occurrence id.
+func OSC8Parameters(params string) (first string, occurrenceID string) {
+	return osc8Parameters(params)
+}
+
+// OSC8Opener writes one OSC 8 opener preserving its parameters.
+func OSC8Opener(params, uri string) string {
+	return osc8Opener(params, uri)
+}
+
+func osc8Parameters(params string) (first string, occurrenceID string) {
+	if params == "" {
+		return "", ""
+	}
+	parts := strings.Split(params, ":")
+	if len(parts) > 0 {
+		first = parts[0]
+	}
+	for _, part := range parts {
+		if value, found := strings.CutPrefix(part, "id="); found {
+			return first, value
+		}
+	}
+	return first, ""
+}
+
+// osc8Opener preserves the original OSC 8 parameters when a transformed link
+// is written back out. The returned string is empty for a close sequence.
+func osc8Opener(params, uri string) string {
+	if uri == "" {
+		return ""
+	}
+	return "\x1b]8;" + params + ";" + uri + "\x07"
+}
+
 func StripOSC8(text string) string {
 	var out strings.Builder
 	for i := 0; i < len(text); {
-		if strings.HasPrefix(text[i:], "\x1b]8;;") {
-			i += len("\x1b]8;;")
-			for i < len(text) && text[i] != '\a' {
-				i++
+		if strings.HasPrefix(text[i:], "\x1b]8;") {
+			if end, _, _, ok := parseOSC8Sequence(text, i); ok {
+				i = end
+				continue
 			}
-			if i < len(text) {
-				i++
-			}
-			continue
 		}
 		r, size := utf8.DecodeRuneInString(text[i:])
 		out.WriteRune(r)
@@ -295,29 +496,36 @@ func StripOSC8(text string) string {
 // OSC8LinksInLine returns the display-column ranges of OSC 8 hyperlinks in one
 // rendered line. Plain web URLs are included as a fallback when the line has no
 // OSC 8 links, so callers can hit-test both Markdown labels and bare URLs.
-func OSC8LinksInLine(line string) []TerminalHyperlink {
-	links := []TerminalHyperlink{}
+// TerminalLinksInLine returns the OSC 8 hyperlinks painted on one rendered
+// line. Wrapped links can open on one row and remain open into the next row;
+// the returned occurrence ids let callers group those fragments.
+//
+// Fallback web URL detection is used only when the row carries no OSC 8
+// marker. Bare URLs that are already styled with link attributes are still
+// returned by that fallback.
+func TerminalLinksInLine(line string) (links []TerminalHyperlink) {
 	column := 0
 	destination := ""
+	occurrenceID := ""
 	start := 0
 	for index := 0; index < len(line); {
-		if strings.HasPrefix(line[index:], "\x1b]8;;") {
-			rest := line[index+len("\x1b]8;;"):]
-			end, terminator := oscTerminator(rest)
-			if end < 0 {
+		if strings.HasPrefix(line[index:], "\x1b]8;") {
+			next, params, uri, ok := parseOSC8Sequence(line, index)
+			if !ok {
 				break
 			}
-			value := rest[:end]
-			if value == "" {
+			if uri == "" {
 				if destination != "" {
-					links = append(links, TerminalHyperlink{Start: start, End: column, Destination: destination})
+					links = append(links, TerminalHyperlink{Start: start, End: column, Destination: destination, OccurrenceID: occurrenceID})
 				}
 				destination = ""
+				occurrenceID = ""
 			} else {
-				destination = value
+				destination = uri
+				_, occurrenceID = osc8Parameters(params)
 				start = column
 			}
-			index += len("\x1b]8;;") + end + terminator
+			index = next
 			continue
 		}
 		if line[index] == 0x1b {
@@ -333,12 +541,16 @@ func OSC8LinksInLine(line string) []TerminalHyperlink {
 		index += size
 	}
 	if destination != "" {
-		links = append(links, TerminalHyperlink{Start: start, End: column, Destination: destination})
+		links = append(links, TerminalHyperlink{Start: start, End: column, Destination: destination, OccurrenceID: occurrenceID})
 	}
-	if len(links) > 0 {
-		return links
+	if len(links) == 0 {
+		links = WebLinksInText(utils.StripANSI(line))
 	}
-	return WebLinksInText(utils.StripANSI(line))
+	return links
+}
+
+func OSC8LinksInLine(line string) []TerminalHyperlink {
+	return TerminalLinksInLine(line)
 }
 
 func oscTerminator(text string) (int, int) {

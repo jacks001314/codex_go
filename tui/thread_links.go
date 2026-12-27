@@ -60,34 +60,40 @@ func StripThreadLinkHyperlinks(text string) string {
 		return text
 	}
 	var out strings.Builder
-	index := 0
-	for index < len(text) {
-		if !strings.HasPrefix(text[index:], "\x1b]8;;") {
-			out.WriteByte(text[index])
-			index++
-			continue
-		}
-		start := index
-		rest := text[index+len("\x1b]8;;"):]
-		end, terminator := oscTerminator(rest)
-		if end < 0 {
-			out.WriteString(text[start:])
-			break
-		}
-		destination := rest[:end]
-		index += len("\x1b]8;;") + end + terminator
-		if _, ok := ThreadIDFromLink(destination); ok {
-			// Drop the opening sequence and the matching closing sequence.
-			if closeStart := index; closeStart < len(text) && strings.HasPrefix(text[closeStart:], "\x1b]8;;") {
-				closeRest := text[closeStart+len("\x1b]8;;"):]
-				closeEnd, closeTerminator := oscTerminator(closeRest)
-				if closeEnd >= 0 && closeRest[:closeEnd] == "" {
-					index += len("\x1b]8;;") + closeEnd + closeTerminator
-				}
+	out.Grow(len(text))
+	stripOpened := false
+	for index := 0; index < len(text); {
+		if strings.HasPrefix(text[index:], "\x1b]8;") {
+			next, _, uri, ok := parseOSC8Sequence(text, index)
+			if !ok {
+				out.WriteString(text[index:])
+				break
 			}
+			if uri == "" {
+				if stripOpened {
+					stripOpened = false
+				} else {
+					out.WriteString(text[index:next])
+				}
+				index = next
+				continue
+			}
+			wasStripping := stripOpened
+			_, isThreadLink := ThreadIDFromLink(uri)
+			if isThreadLink {
+				stripOpened = true
+				index = next
+				continue
+			}
+			if wasStripping {
+				stripOpened = false
+			}
+			out.WriteString(text[index:next])
+			index = next
 			continue
 		}
-		out.WriteString(text[start:index])
+		out.WriteByte(text[index])
+		index++
 	}
 	return out.String()
 }

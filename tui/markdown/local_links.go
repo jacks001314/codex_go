@@ -12,8 +12,10 @@ import (
 // preprocessing so the rendered display path can be wrapped in an OSC-8
 // hyperlink pointing at the original file target (Rust trusted_file_destination).
 type localFileLink struct {
-	Display string
-	Dest    string
+	Display      string
+	Dest         string
+	OccurrenceID string
+	Label        string
 }
 
 // Rust parity: codex-rs/tui/src/markdown_render.rs local file-link display.

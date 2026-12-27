@@ -205,7 +205,7 @@ func restoreRenderedTables(rendered string, tables []sourceTable, width int, lin
 			if table, ok := tableByID[id]; ok {
 				rendered := renderCompactTableSized(table, width)
 				for index, row := range rendered {
-					rendered[index] = codextui.StyleWebURLsInLine(row, linkSGR)
+					rendered[index] = codextui.StyleBareWebURLsWithIDs(row, linkSGR)
 				}
 				if table.blockquote {
 					indent, leading := splitBlockquotePrefix(line)
@@ -356,7 +356,7 @@ func renderTableRowBlock(cells []string, widths []int, alignments []string) []st
 		if i >= len(widths) {
 			break
 		}
-		content := decorateTableInline(cell)
+		content := decorateTableInlinePreserveOSC(cell)
 		lines := splitTableCellLines(content)
 		cellLines[i] = lines
 		if len(lines) > maxLines {
@@ -448,8 +448,8 @@ func renderTableWideRowBlock(cells []string, widths []int, alignments []string) 
 		if i >= len(widths) {
 			break
 		}
-		content := stripInlineMarkdown(cell)
-		lines := wrapCellLines(content, widths[i], tableAlignment(alignments, i))
+		content := decorateTableInlinePreserveOSC(cell)
+		lines := wrapCellRichLines(content, widths[i], tableAlignment(alignments, i))
 		wrapped[i] = lines
 		if len(lines) > maxLines {
 			maxLines = len(lines)
@@ -472,6 +472,31 @@ func renderTableWideRowBlock(cells []string, widths []int, alignments []string) 
 		out = append(out, strings.TrimRight(sb.String(), " "))
 	}
 	return out
+}
+
+// wrapCellRichLines wraps the styled content of one table cell while keeping
+// SGR and OSC 8 escapes intact, re-opening them on continuation rows.
+func wrapCellRichLines(content string, width int, align string) []string {
+	if width <= 0 {
+		return []string{""}
+	}
+	var wrapped []string
+	for _, hardLine := range splitTableCellLines(content) {
+		tokens := styledWrapTokens(hardLine)
+		chunks := styledWrapChunks(tokens, markURLTokens(tokens), width)
+		if len(chunks) == 0 {
+			wrapped = append(wrapped, "")
+			continue
+		}
+		wrapped = append(wrapped, renderStyledChunks("", tokens, chunks)...)
+	}
+	for i, line := range wrapped {
+		wrapped[i] = alignCellLine(line, width, align)
+	}
+	if len(wrapped) == 0 {
+		wrapped = []string{alignCellLine("", width, align)}
+	}
+	return wrapped
 }
 
 // wrapCellLines wraps a cell's plain text to the column content width, padding
@@ -660,7 +685,7 @@ func computeTableColumnWidths(t sourceTable, colCount int) []int {
 			if i >= colCount {
 				break
 			}
-			w := codextui.DisplayWidth(stripInlineMarkdown(cell))
+			w := codextui.DisplayWidth(codextui.StripOSC8(utils.StripANSI(stripInlineMarkdown(cell))))
 			if w > widths[i] {
 				widths[i] = w
 			}
@@ -682,6 +707,51 @@ var (
 	tableItalicRE = regexp.MustCompile(`\*([^*\s][^*]*)\*`)
 	tableCodeRE   = regexp.MustCompile("`([^`]+)`")
 )
+
+// decorateTableInlinePre serveOSC leaves source-level OSC 8 occurrence links
+// untouched while decorating the surrounding inline Markdown.
+func decorateTableInlinePreserveOSC(text string) string {
+	if strings.Contains(text, "\x1b]8;") {
+		return decorateTableOutsideOSC(text)
+	}
+	return decorateTableInline(text)
+}
+
+func decorateTableOutsideOSC(text string) string {
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		if strings.HasPrefix(text[i:], "\x1b]8;") {
+			openEnd, params, uri, ok := codextui.ParseOSC8HyperlinkAt(text, i)
+			if ok && uri != "" {
+				closeStart := -1
+				closeEnd := -1
+				for scan := openEnd; scan < len(text); {
+					rel := strings.Index(text[scan:], "\x1b]8;")
+					if rel < 0 {
+						break
+					}
+					next := scan + rel
+					end, _, nextURI, valid := codextui.ParseOSC8HyperlinkAt(text, next)
+					if valid && nextURI == "" {
+						closeStart, closeEnd = next, end
+						break
+					}
+					scan = end
+				}
+				if closeStart >= 0 {
+					out.WriteString(codextui.OSC8Opener(params, uri))
+					out.WriteString(decorateTableInlinePreserveOSC(text[openEnd:closeStart]))
+					out.WriteString(text[closeStart:closeEnd])
+					i = closeEnd
+					continue
+				}
+			}
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	return decorateTableInline(out.String())
+}
 
 // decorateTableInline applies ANSI styling to common inline markdown inside a
 // table cell (bold, italic, code, links) so table cells are as rich as the
@@ -706,7 +776,7 @@ func renderTableRow(cells []string, widths []int, alignments []string) string {
 		if i >= len(widths) {
 			break
 		}
-		content := decorateTableInline(cell)
+		content := decorateTableInlinePreserveOSC(cell)
 		contentWidth := codextui.DisplayWidth(utils.StripANSI(content))
 		remaining := widths[i] - contentWidth
 		if remaining < 0 {

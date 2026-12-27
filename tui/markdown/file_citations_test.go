@@ -71,7 +71,7 @@ func TestWebFileCitationsRenderAsWebLinksLikeRust(t *testing.T) {
 			if cwd != "" && strings.Contains(clean, cwd+"/http") {
 				t.Fatalf("citation %q was joined with cwd %q:\n%s", destination, cwd, clean)
 			}
-			if !strings.Contains(rendered, "\x1b]8;;"+destination+"\x07") {
+			if !strings.Contains(rendered, "\x1b]8;id=cite0;"+destination+"\x07") {
 				t.Fatalf("citation %q is not an OSC-8 web link (cwd %q):\n%q", destination, cwd, rendered)
 			}
 		}
@@ -192,7 +192,7 @@ func TestFileCitationDirectiveWrapsClickableLocalLink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;file:///repo/src/main.rs\x07") {
+	if !strings.Contains(rendered, "\x1b]8;id=cite0;file:///repo/src/main.rs\x07") {
 		t.Fatalf("citation not wrapped in OSC-8 file hyperlink:\n%q", rendered)
 	}
 	clean := utils.StripANSI(rendered)

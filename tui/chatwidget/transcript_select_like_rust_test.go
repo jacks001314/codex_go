@@ -1,6 +1,7 @@
 package chatwidget
 
 import (
+	codextui "codex_go/tui"
 	mousemsg "codex_go/tui/mousemsg"
 	"strings"
 	"testing"
@@ -185,7 +186,7 @@ func TestTranscriptSelectionMouseDragLikeRust(t *testing.T) {
 	}
 }
 
-// The marked range renders in reverse video and the caret is underlined.
+// The marked range uses Rust selection_style and the caret removes underline.
 func TestTranscriptSelectionRendersLikeRust(t *testing.T) {
 	overlay := newSelectOverlay(t, "abcdef")
 	overlay.HandleSelectCommand(SelectCmdBeginning)
@@ -193,11 +194,15 @@ func TestTranscriptSelectionRendersLikeRust(t *testing.T) {
 	overlay.HandleSelectCommand(SelectCmdRight)
 	overlay.HandleSelectCommand(SelectCmdRight)
 	view := overlay.View()
-	if !strings.Contains(view, "\x1b[7mab") {
-		t.Fatalf("selection is not reversed: %q", view)
+	if strings.Contains(view, "\x1b[4m") {
+		t.Fatalf("caret must not be underlined: %q", view)
 	}
-	if !strings.Contains(view, "\x1b[4m") {
-		t.Fatalf("caret is not underlined: %q", view)
+	if !strings.Contains(view, "\x1b[24m") {
+		t.Fatalf("caret did not explicitly remove underline: %q", view)
+	}
+	selection := codextui.SelectionSGR(codextui.DetectStdoutColorLevel())
+	if !strings.Contains(view, selection) {
+		t.Fatalf("selection did not use Rust selection_style %q: %q", selection, view)
 	}
 }
 

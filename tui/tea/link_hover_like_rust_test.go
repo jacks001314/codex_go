@@ -3,12 +3,13 @@ package tea
 import (
 	"strings"
 	"testing"
+
+	codextui "codex_go/tui"
 )
 
 func hoverOSC8Link(url, text string) string {
 	return "]8;;" + url + "" + text + "]8;;"
 }
-
 
 // Rust #62390: the link under the pointer is located from the painted row, so
 // the highlight follows the visible text instead of a guessed cell range.
@@ -77,12 +78,20 @@ func TestModelLinkHoverRecoloursPointerTargetLikeRust(t *testing.T) {
 	}
 
 	model.mouseCaptureActive = true
+	hoveredRow := "\x1b[36;4mdocs " + hoverOSC8Link("https://example.com", "page") + "\x1b[0m"
+	frame = "header\n" + hoveredRow + "\ntail"
 	got := model.applyLinkHover(frame)
 	if got == frame {
-		t.Fatal("hover did not recolour the link under the pointer")
+		t.Fatal("hover did not remove the link underline")
 	}
-	if !strings.Contains(got, model.linkHoverSGR()+"page") {
-		t.Fatalf("hovered span = %q", got)
+	if strings.Contains(codextui.StripOSC8(got), "\x1b[1;36mpage") {
+		t.Fatalf("ordinary hover must not recolour the link: %q", got)
+	}
+	if !strings.Contains(got, "\x1b[24mpage") {
+		t.Fatalf("hovered link did not lose underline: %q", got)
+	}
+	if !model.hoverTargetActive {
+		t.Fatal("hover target was not marked active")
 	}
 	if !strings.Contains(got, "header") || !strings.Contains(got, "tail") {
 		t.Fatalf("hover changed other rows: %q", got)
@@ -91,5 +100,10 @@ func TestModelLinkHoverRecoloursPointerTargetLikeRust(t *testing.T) {
 	model.hoverPointerY = 0
 	if got := model.applyLinkHover(frame); got != frame {
 		t.Fatalf("hover applied to a row without a link: %q", got)
+	}
+	model.transcriptSelection.active = true
+	model.hoverPointerY = 1
+	if got := model.applyLinkHover(frame); got != frame {
+		t.Fatalf("hover applied during transcript selection: %q", got)
 	}
 }

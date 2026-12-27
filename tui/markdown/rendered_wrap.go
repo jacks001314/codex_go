@@ -273,7 +273,7 @@ func renderStyledChunks(indent string, tokens []styledWrapToken, chunks [][2]int
 			}
 		case isHyperlinkOpen(token.raw):
 			link = token.raw
-		case token.raw == "\x1b]8;;\x07" || token.raw == "\x1b]8;;\x1b\\":
+		case isHyperlinkClose(token.raw):
 			link = ""
 		}
 	}
@@ -302,10 +302,14 @@ func isSGRSequence(sequence string) bool {
 }
 
 func isHyperlinkOpen(sequence string) bool {
-	if !strings.HasPrefix(sequence, "\x1b]8;;") {
+	if !strings.HasPrefix(sequence, "\x1b]8;") {
 		return false
 	}
-	return !strings.HasSuffix(sequence, "\x1b]8;;\x07") && !strings.HasSuffix(sequence, "\x1b]8;;\x1b\\")
+	return codextui.ParseOSC8HyperlinkSequence(sequence) == codextui.OSC8Open
+}
+
+func isHyperlinkClose(sequence string) bool {
+	return codextui.ParseOSC8HyperlinkSequence(sequence) == codextui.OSC8Close
 }
 
 func sgrResetsAll(sequence string) bool {

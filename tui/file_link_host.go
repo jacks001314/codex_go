@@ -450,57 +450,62 @@ func IsTerminalRevealFileLink(path string) bool {
 }
 
 func rewriteOSC8FileLinks(text string, transform func(string) (string, bool)) string {
-	if !strings.Contains(text, "\x1b]8;;") {
+	if !strings.Contains(text, "\x1b]8;") {
 		return text
 	}
 	var out strings.Builder
+	out.Grow(len(text))
 	pos := 0
 	for pos < len(text) {
-		openRel := strings.Index(text[pos:], "\x1b]8;;")
-		if openRel < 0 {
+		rel := strings.Index(text[pos:], "\x1b]8;")
+		if rel < 0 {
 			out.WriteString(text[pos:])
 			break
 		}
-		open := pos + openRel
+		open := pos + rel
 		out.WriteString(text[pos:open])
-		payloadStart := open + len("\x1b]8;;")
-		end, terminator := oscTerminator(text[payloadStart:])
-		if end < 0 {
-			out.WriteString(text[open:])
-			break
+		bodyStart, params, destination, ok := parseOSC8Sequence(text, open)
+		if !ok {
+			return text
 		}
-		destination := text[payloadStart : payloadStart+end]
-		bodyStart := payloadStart + end + terminator
 		if destination == "" {
 			out.WriteString(text[open:bodyStart])
 			pos = bodyStart
 			continue
 		}
-		closeRel := strings.Index(text[bodyStart:], "\x1b]8;;")
-		if closeRel < 0 {
-			out.WriteString(text[open:bodyStart])
-			pos = bodyStart
-			continue
+		close := -1
+		closeEnd := -1
+		for scan := bodyStart; scan < len(text); {
+			nextRel := strings.Index(text[scan:], "\x1b]8;")
+			if nextRel < 0 {
+				break
+			}
+			next := scan + nextRel
+			end, _, uri, valid := parseOSC8Sequence(text, next)
+			if !valid {
+				break
+			}
+			if uri == "" {
+				close = next
+				closeEnd = end
+				break
+			}
+			scan = end
 		}
-		close := bodyStart + closeRel
-		closePayloadStart := close + len("\x1b]8;;")
-		closeEnd, closeTerminator := oscTerminator(text[closePayloadStart:])
-		if closeEnd < 0 || text[closePayloadStart:closePayloadStart+closeEnd] != "" {
+		if close < 0 {
 			out.WriteString(text[open:bodyStart])
 			pos = bodyStart
 			continue
 		}
 		body := text[bodyStart:close]
 		if rewritten, keep := transform(destination); keep {
-			out.WriteString("\x1b]8;;")
-			out.WriteString(rewritten)
-			out.WriteString("\x07")
+			out.WriteString(osc8Opener(params, rewritten))
 			out.WriteString(body)
 			out.WriteString("\x1b]8;;\x07")
 		} else {
 			out.WriteString(body)
 		}
-		pos = closePayloadStart + closeEnd + closeTerminator
+		pos = closeEnd
 	}
 	return out.String()
 }

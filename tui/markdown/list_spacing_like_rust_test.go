@@ -143,10 +143,10 @@ func TestUniformListSpacingPreservesRenderedLinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Count(rendered, "\x1b]8;;https://example.com/one"); got != 1 {
+	if got := strings.Count(rendered, "https://example.com/one\x07One\x1b]8;;\x07"); got != 1 {
 		t.Fatalf("first link occurrences = %d, want 1", got)
 	}
-	if got := strings.Count(rendered, "\x1b]8;;https://example.com/two"); got != 1 {
+	if got := strings.Count(rendered, "https://example.com/two\x07Two\x1b]8;;\x07"); got != 1 {
 		t.Fatalf("second link occurrences = %d, want 1", got)
 	}
 }

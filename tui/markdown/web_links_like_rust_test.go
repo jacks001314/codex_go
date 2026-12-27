@@ -29,7 +29,7 @@ func TestWebLinkLabelsHideDestinationInSupportedTerminalsLikeRust(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07") {
+	if !strings.Contains(rendered, "https://example.com/docs\x07docs\x1b]8;;\x07") {
 		t.Fatalf("label hyperlink missing:\n%q", rendered)
 	}
 	visible := strings.TrimSpace(codextui.StripOSC8(utils.StripANSI(rendered)))

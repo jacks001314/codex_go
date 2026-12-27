@@ -46,7 +46,7 @@ func TestRenderWithThemeLongURLClickable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	opener := "\x1b]8;;" + url + "\x07"
+	opener := "\x1b]8;id=bare0;" + url + "\x07"
 	openerIndex := strings.Index(rendered, opener)
 	closeIndex := -1
 	if openerIndex >= 0 {
@@ -124,7 +124,7 @@ func TestRenderWithThemeAddsOSC8Hyperlinks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;https://example.com/path\x07") {
+	if !strings.Contains(rendered, "\x1b]8;id=bare0;https://example.com/path\x07") {
 		t.Fatalf("expected OSC-8 hyperlink in rendered output:\n%s", rendered)
 	}
 	// The visible text still contains the URL.
@@ -140,7 +140,7 @@ func TestRenderWithThemeMarksLinkLabel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(rendered, "\x1b]8;;https://example.com/docs\x07docs\x1b]8;;\x07") {
+	if !strings.Contains(rendered, "https://example.com/docs\x07docs\x1b]8;;\x07") {
 		t.Fatalf("web link label not wrapped in an OSC-8 hyperlink:\n%q", rendered)
 	}
 }

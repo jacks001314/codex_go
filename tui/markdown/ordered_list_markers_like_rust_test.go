@@ -184,7 +184,7 @@ func TestOrderedListMarkerSnapshotSpansLikeRust(t *testing.T) {
 	if !hasUnderlineSGR(line) {
 		t.Fatalf("link underline style lost: %q", line)
 	}
-	if plain := utils.StripANSI(line); !strings.HasPrefix(plain, "1. plain plain https://example.com code") {
+	if plain := utils.StripANSI(line); !strings.HasPrefix(plain, "1. plain plain (https://example.com) code") {
 		t.Fatalf("snapshot plain text = %q", plain)
 	}
 	if count := strings.Count(line, rustLightBlueSGR); count != 1 {

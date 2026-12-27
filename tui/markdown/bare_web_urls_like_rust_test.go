@@ -70,7 +70,7 @@ func TestBareURLsKeepLinkStyleInTablesLikeRust(t *testing.T) {
 		t.Fatal(err)
 	}
 	linkSGR := markdownLinkSGR()
-	if !strings.Contains(rendered, linkSGR+"https://example.com/docs") {
+	if !strings.Contains(rendered, linkSGR+"\x1b]8;id=bare0;https://example.com/docs\a") || !strings.Contains(rendered, "https://example.com/docs\x1b]8;;\a\x1b[0m") {
 		t.Fatalf("table URL lost its link style: %q", rendered)
 	}
 	if plain := utils.StripANSI(rendered); strings.Contains(plain, "|") || !strings.Contains(plain, "https://example.com/docs") {
@@ -92,7 +92,7 @@ func TestLongBareURLAtNarrowWidthStaysStyledLikeRust(t *testing.T) {
 	if strings.ContainsRune(rendered, '\uE000') {
 		t.Fatalf("long-URL placeholder leaked: %q", rendered)
 	}
-	opener := "\x1b]8;;" + url + "\x07"
+	opener := "\x1b]8;id=bare0;" + url + "\x07"
 	openIndex := strings.Index(rendered, opener)
 	if openIndex < 0 {
 		t.Fatalf("long URL is not a full hyperlink: %q", rendered)

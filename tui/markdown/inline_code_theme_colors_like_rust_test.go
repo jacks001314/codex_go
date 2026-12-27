@@ -44,8 +44,8 @@ func TestInlineCodeAndFilePathsFollowSyntaxThemeLikeRust(t *testing.T) {
 		}
 		// The local file path is emitted as a code span wrapped in an OSC-8
 		// hyperlink, so the theme colour still opens the span.
-		if want := prefix + "\x1b]8;;file:///repo/src/lib.rs\a./src/lib.rs"; !strings.Contains(rendered, want) {
-			t.Fatalf("theme %q file path = %q, want %q", testCase.theme, rendered, want)
+		if !strings.Contains(rendered, prefix) || !strings.Contains(rendered, "id=cx0;file:///repo/src/lib.rs\asrc/lib.rs") {
+			t.Fatalf("theme %q file path = %q, want prefix %q and id=cx0", testCase.theme, rendered, prefix)
 		}
 	}
 }

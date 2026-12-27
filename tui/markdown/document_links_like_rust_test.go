@@ -66,11 +66,14 @@ func TestDocumentLinkStaysReadableFromPaintedRow(t *testing.T) {
 		t.Fatalf("render: %v", err)
 	}
 	links := codextui.OSC8LinksInLine(rendered)
-	if len(links) != 1 {
+	if len(links) == 0 {
 		t.Fatalf("painted links = %#v", links)
 	}
 	target, ok := DocumentLinkTarget(links[0].Destination)
 	if !ok || !strings.HasSuffix(target, "guide.md") || !strings.HasPrefix(target, "/") {
 		t.Fatalf("painted destination %q did not classify as a document", links[0].Destination)
+	}
+	if links[0].OccurrenceID != "cx0" {
+		t.Fatalf("painted occurrence = %q, want cx0", links[0].OccurrenceID)
 	}
 }

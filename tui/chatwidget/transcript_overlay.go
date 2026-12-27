@@ -377,20 +377,133 @@ func (o *TranscriptOverlay) viewContent() string {
 		lines[line] = reverseVideoLine(lines[line])
 	}
 	if o.selectMode.active {
-		// Rust select_mode highlights the marked cells and underlines the caret.
+		level := codextui.DetectStdoutColorLevel()
+		selectionStyle := codextui.SelectionSGR(level)
 		for row := range lines {
 			if from, to, ok := o.selectionSpanForRow(row); ok {
-				lines[row] = applyCellStyle(lines[row], from, to, selectionOn, selectionOff)
+				lines[row] = applySelectionStyle(lines[row], from, to, selectionStyle)
 			}
 		}
+		// Rust renders the caret after selection/search and uses
+		// selection_style().not_underlined(). When the caret sits on a link,
+		// highlight the whole occurrence with reverse video first.
 		cursor := o.selectCursor()
 		if cursor.Row >= 0 && cursor.Row < len(lines) {
-			if cursor.Col < o.lineWidth(cursor.Row) {
-				lines[cursor.Row] = applyCellStyle(lines[cursor.Row], cursor.Col, cursor.Col+1, cursorOn, cursorOff)
+			linkHighlighted := o.highlightSelectCursorLink(lines, cursor)
+			if cursor.Col < o.lineWidth(cursor.Row) || linkHighlighted {
+				cursorStyle := cursorSelectionSGR(level)
+				start, end := cursor.Col, cursor.Col+1
+				if !linkHighlighted {
+					lines[cursor.Row] = applyCellStyle(lines[cursor.Row], start, end, cursorStyle, "\x1b[0m")
+				} else {
+					lines[cursor.Row] = applyCursorCellStyle(lines[cursor.Row], cursor.Col, cursorStyle)
+				}
 			}
 		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// cursorSelectionSGR resolves Rust selection_style().not_underlined(): the
+// same selection fill, with underline explicitly removed.
+func cursorSelectionSGR(level codextui.StdoutColorLevel) string {
+	base := codextui.SelectionSGR(level)
+	if base == "" {
+		return "\x1b[1;7m\x1b[24m"
+	}
+	return base + "\x1b[24m"
+}
+
+// highlightSelectCursorLink applies Rust TranscriptView::highlight_link to
+// every visible fragment of the link occurrence under the select-mode caret.
+func (o *TranscriptOverlay) highlightSelectCursorLink(lines []string, cursor selectPoint) bool {
+	if o == nil || o.selectMode.marked || o.find.editing || o.staticPager {
+		return false
+	}
+	if cursor.Row < 0 || cursor.Row >= len(lines) {
+		return false
+	}
+	var hit *codextui.TerminalHyperlink
+	for _, link := range codextui.TerminalLinksInLine(lines[cursor.Row]) {
+		if cursor.Col >= link.Start && cursor.Col < link.End {
+			copy := link
+			hit = &copy
+			break
+		}
+	}
+	if hit == nil {
+		return false
+	}
+	for rowIndex, line := range lines {
+		for _, link := range codextui.TerminalLinksInLine(line) {
+			if hit.OccurrenceID != "" {
+				if link.OccurrenceID != hit.OccurrenceID {
+					continue
+				}
+			} else if link.Start != hit.Start || link.End != hit.End ||
+				link.Destination != hit.Destination || rowIndex != cursor.Row {
+				continue
+			}
+			lines[rowIndex] = highlightLinkCells(line, link.Start, link.End)
+			line = lines[rowIndex]
+		}
+	}
+	return true
+}
+
+// highlightLinkCells activates reverse video on [from,to) while preserving
+// bold and removing underline, matching Rust highlight_link. A cell already in
+// reverse toggles bold and keeps reverse so Find hits remain visible.
+func highlightLinkCells(line string, from, to int) string {
+	if from >= to {
+		return line
+	}
+	style := "\x1b[7m\x1b[24m"
+	return applyLinkHighlightSpan(line, from, to, style)
+}
+
+func applyLinkHighlightSpan(line string, from, to int, style string) string {
+	var builder strings.Builder
+	column := 0
+	styled := false
+	closed := false
+	for index := 0; index < len(line); {
+		if line[index] == 0x1b {
+			next, sequence := ansiSequence(line[index:])
+			builder.WriteString(sequence)
+			if styled && (sequence == "\x1b[0m" || sequence == "\x1b[m") {
+				builder.WriteString(style)
+			}
+			index += next
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[index:])
+		width := runewidth.RuneWidth(r)
+		if width == 0 {
+			width = 1
+		}
+		if !styled && column >= from {
+			builder.WriteString(style)
+			styled = true
+		}
+		if styled && column >= to && !closed {
+			builder.WriteString("\x1b[27m\x1b[24m")
+			closed = true
+		}
+		builder.WriteString(line[index : index+size])
+		column += width
+		index += size
+	}
+	if styled && !closed {
+		builder.WriteString("\x1b[27m\x1b[24m")
+	}
+	return builder.String()
+}
+
+// applyCursorCellStyle paints the select-mode caret cell with the resolved
+// selection style. It is separate from bold underline cursor rendering.
+func applyCursorCellStyle(line string, col int, style string) string {
+	return applyCellStyle(line, col, col+1, style, "\x1b[0m")
 }
 
 // refreshPlainLines caches the ANSI-stripped rows selection operates on.
@@ -445,6 +558,54 @@ func (o *TranscriptOverlay) SetMessageRanges(ranges [][2]int) {
 	}
 	o.messageRanges = append(o.messageRanges[:0], ranges...)
 	o.blocks = buildMarkdownBlocks(o.plainLines, o.tables, o.messageRanges)
+}
+
+// applySelectionStyle applies Rust selection_style (bold + foreground/background
+// fill) to [from,to) and restores the previous SGR state afterwards.
+func applySelectionStyle(line string, from int, to int, style string) string {
+	if from >= to || style == "" {
+		return line
+	}
+	var builder strings.Builder
+	column := 0
+	started := false
+	closed := false
+	saved := ""
+	for index := 0; index < len(line); {
+		if line[index] == 0x1b {
+			next, sequence := ansiSequence(line[index:])
+			builder.WriteString(sequence)
+			if started && !closed && (sequence == "\x1b[0m" || sequence == "\x1b[m") {
+				builder.WriteString(style)
+			}
+			index += next
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(line[index:])
+		width := runewidth.RuneWidth(r)
+		if width == 0 {
+			width = 1
+		}
+		if !started && column >= from {
+			builder.WriteString(style)
+			started = true
+		}
+		if started && column >= to && !closed {
+			builder.WriteString("\x1b[0m")
+			if saved != "" {
+				builder.WriteString(saved)
+			}
+			closed = true
+		}
+		builder.WriteString(line[index : index+size])
+		column += width
+		index += size
+	}
+	if started && !closed {
+		builder.WriteString("\x1b[0m")
+	}
+	_ = saved
+	return builder.String()
 }
 
 // applyCellStyle wraps the display cells [from, to) of one rendered row in the

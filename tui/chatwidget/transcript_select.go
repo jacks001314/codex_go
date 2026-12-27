@@ -95,12 +95,8 @@ const (
 	SelectCmdRepeatFindNewer
 )
 
-const (
-	selectionOn  = "\x1b[7m"
-	selectionOff = "\x1b[27m"
-	cursorOn     = "\x1b[4m"
-	cursorOff    = "\x1b[24m"
-)
+// Selection and caret colors are resolved at paint time from Rust
+// style::selection_style. The caret has the same fill with underline removed.
 
 type selectPoint struct {
 	Row int

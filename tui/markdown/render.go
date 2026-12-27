@@ -3,6 +3,7 @@ package markdown
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -56,12 +57,25 @@ func RenderWithThemeCwd(text string, width int, themeID string, cwd string) (str
 	return renderWithStyleSpacing(text, width, themeID, cwd, markdownStyleTranscript, false)
 }
 
+// RenderReaderWithThemeCwd renders a sidebar document preview. Reader links
+// never repeat the destination after a visible label, even when the terminal
+// does not advertise label-only web links.
+func RenderReaderWithThemeCwd(text string, width int, themeID string, cwd string) (string, error) {
+	return renderWithStyleSpacingMode(text, width, themeID, cwd, markdownStyleTranscript, true, true)
+}
+
 // RenderUniformListsWithThemeCwd renders completed transcript markdown with
 // Rust #46899's list policy: if any sibling item wraps or spans multiple rows,
 // every sibling in that list is separated by one blank line. Streaming callers
 // use RenderWithThemeCwd so the live tail stays compact until completion.
 func RenderUniformListsWithThemeCwd(text string, width int, themeID string, cwd string) (string, error) {
 	return renderWithStyleSpacing(text, width, themeID, cwd, markdownStyleTranscript, true)
+}
+
+// RenderReaderUniformListsWithThemeCwd is RenderReaderWithThemeCwd with the
+// completed-transcript list spacing policy.
+func RenderReaderUniformListsWithThemeCwd(text string, width int, themeID string, cwd string) (string, error) {
+	return renderWithStyleSpacingMode(text, width, themeID, cwd, markdownStyleTranscript, true, true)
 }
 
 // RenderReasoningWithThemeCwd renders a completed reasoning block the way Rust's
@@ -287,6 +301,10 @@ func renderMarkdown(kind markdownStyleKind, style ansi.StyleConfig, width int, t
 }
 
 func renderWithStyleSpacing(text string, width int, themeID string, cwd string, kind markdownStyleKind, uniformLists bool) (string, error) {
+	return renderWithStyleSpacingMode(text, width, themeID, cwd, kind, uniformLists, false)
+}
+
+func renderWithStyleSpacingMode(text string, width int, themeID string, cwd string, kind markdownStyleKind, uniformLists bool, hideAllDestinations bool) (string, error) {
 	text = codextui.FollowupLabels(text)
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -302,10 +320,14 @@ func renderWithStyleSpacing(text string, width int, themeID string, cwd string, 
 	if CurrentRendering().Tables {
 		text = UnwrapMarkdownFences(text)
 	}
+	colorLevel := codextui.DetectStdoutColorLevel()
+	style := applyThemeMarkupColors(markdownStyleFor(kind), themeID, colorLevel)
+	linkSGR := linkStyleSGR(style.Link, colorLevel)
 	text, citationLinks := rewriteFileCitations(text, cwd)
-	text, localLinks, webLinks, threadLinks := rewriteLinksWithInfo(text, cwd)
+	text = wrapCitationLinks(text, citationLinks, cwd, linkSGR)
+	text, localLinks, webLinks, threadLinks := rewriteLinksWithInfo(text, cwd, linkSGR, true, hideAllDestinations)
 	localLinks = append(citationLinks, localLinks...)
-	urlPlaceholders, text := protectLongBareURLs(text, width)
+	urlPlaceholders, text := protectLongBareURLs(text, width, linkSGR)
 	mathPlaceholders, text := protectMathSpans(text, width)
 	// Mask math before revealing heading markers: a rejected or pending display
 	// restores its source verbatim, and a heading marker injected inside that
@@ -322,17 +344,14 @@ func renderWithStyleSpacing(text string, width int, themeID string, cwd string, 
 	if uniformLists {
 		renderText = insertListParagraphBreaks(renderText)
 	}
-	colorLevel := codextui.DetectStdoutColorLevel()
-	style := applyThemeMarkupColors(markdownStyleFor(kind), themeID, colorLevel)
-	linkSGR := linkStyleSGR(style.Link, colorLevel)
 	out, err := renderMarkdown(kind, style, width, themeID, colorLevel, renderText)
 	if err != nil {
 		return "", err
 	}
-	// glamour v2 emits its own OSC-8 hyperlinks; the TUI annotates links with a
-	// single stable format afterwards (annotateRenderedLineURLs etc.), so its
-	// escapes are removed here to avoid nesting two hyperlinks around one label.
-	out = stripOSC8Hyperlinks(out)
+	// Drop only Glamour-generated OSC 8 escapes. The TUI injects occurrence ids
+	// before layout, and those escapes must survive so wrapped rows keep one
+	// identity; stripOSC8Hyperlinks below keeps id=cx... escapes intact.
+	out = stripGlamourOSC8Hyperlinks(out)
 	out = adaptRenderedColorLevel(out, colorLevel)
 	// glamour v2 emits the short reset "[m"; the TUI keeps the canonical
 	// "[0m" so downstream span handling sees one reset spelling.
@@ -361,7 +380,7 @@ func renderWithStyleSpacing(text string, width int, themeID string, cwd string, 
 	out = restoreRenderedTables(out, tables, width, linkSGR)
 	out = restoreMathPlaceholders(out, mathPlaceholders)
 	out = annotateRenderedLineURLs(out)
-	out = annotateWebLinkLabels(out, webLinks)
+	out = restoreWebLinkPlaceholders(out, webLinks, cwd)
 	out = annotateThreadLinkLabels(out, threadLinks)
 	out = annotateLocalFileLinks(out, localLinks, cwd)
 	out = restoreLocalLinkLabelBreaks(out)
@@ -741,7 +760,7 @@ var bareURLPattern = regexp.MustCompile(`https?://[^\s"'<>]+`)
 // renderer keeps them on one line. After rendering they are restored as a single
 // clickable hyperlink (Rust remap_wrapped_line for over-wide URLs). URLs inside
 // code blocks and markdown link destinations are left untouched.
-func protectLongBareURLs(text string, width int) (map[string]string, string) {
+func protectLongBareURLs(text string, width int, linkSGR string) (map[string]string, string) {
 	if !strings.Contains(text, "http") {
 		return nil, text
 	}
@@ -813,12 +832,27 @@ func restoreURLPlaceholders(rendered string, placeholders map[string]string, lin
 	if len(placeholders) == 0 {
 		return rendered
 	}
+	type barePlaceholder struct {
+		ph  string
+		url string
+		ord int
+	}
+	items := make([]barePlaceholder, 0, len(placeholders))
 	for ph, url := range placeholders {
-		text := url
+		ord := 0
+		body := strings.TrimPrefix(ph, "\uE000")
+		body = strings.TrimSuffix(body, "\uE001")
+		ord, _ = strconv.Atoi(body)
+		items = append(items, barePlaceholder{ph: ph, url: url, ord: ord})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].ord < items[j].ord })
+	for _, item := range items {
+		text := item.url
 		if linkSGR != "" {
-			text = linkSGR + url + "\x1b[0m"
+			text = linkSGR + item.url + "\x1b[0m"
 		}
-		rendered = strings.ReplaceAll(rendered, ph, codextui.OSC8Hyperlink(url, text))
+		occurrenceID := "bare" + strconv.Itoa(item.ord)
+		rendered = strings.ReplaceAll(rendered, item.ph, rawOSC8LinkForDestination(item.url, text, occurrenceID))
 	}
 	return rendered
 }
@@ -826,6 +860,25 @@ func restoreURLPlaceholders(rendered string, placeholders map[string]string, lin
 // markdownLinkRE matches simple markdown link spans "[label](dest)" (with an
 // optional title) that are not necessarily preceded by "!" (image syntax).
 var markdownLinkRE = regexp.MustCompile(`\[([^\]]*)\]\(([^()\s]+)(?:\s+[^)]*)?\)`)
+
+// wrapCitationLinks injects source-level OSC 8 links for file citations so
+// citations and ordinary local links share one occurrence model and preserve
+// their destination when wrapped.
+func wrapCitationLinks(text string, links []localFileLink, cwd, linkSGR string) string {
+	if len(links) == 0 {
+		return text
+	}
+	for i := range links {
+		occurrenceID := "cite" + strconv.Itoa(i)
+		links[i].OccurrenceID = occurrenceID
+		fileURL := linkHyperlinkDestination(links[i].Dest, cwd)
+		if fileURL == "" {
+			continue
+		}
+		text = strings.Replace(text, "`"+links[i].Display+"`", wrapRawOSCLink(linkSGR, fileURL, "`"+links[i].Display+"`", occurrenceID), 1)
+	}
+	return text
+}
 
 // rewriteLocalFileLinks rewrites the label of every local file link in the
 // source to the resolved target path before markdown rendering, so the
@@ -836,19 +889,64 @@ var markdownLinkRE = regexp.MustCompile(`\[([^\]]*)\]\(([^()\s]+)(?:\s+[^)]*)?\)
 // webFileLink records a markdown link with a web destination so the rendered
 // label can be wrapped in an OSC-8 hyperlink (Rust mark_buffer_hyperlinks).
 type webFileLink struct {
-	Label string
-	URL   string
+	Label           string
+	URL             string
+	OccurrenceID    string
+	HideDestination bool
 }
 
 func rewriteLocalFileLinks(source string, cwd string) string {
-	out, _, _, _ := rewriteLinksWithInfo(source, cwd)
+	out, _, _, _ := rewriteLinksWithInfo(source, cwd, "", false, false)
 	return out
 }
 
 // rewriteLinksWithInfo rewrites local file link labels to their resolved target
 // paths and returns the rewritten source plus the annotations needed to add
 // OSC-8 hyperlinks afterward (local file targets and web link labels).
-func rewriteLinksWithInfo(source string, cwd string) (string, []localFileLink, []webFileLink, []threadFileLink) {
+// nextLinkOccurrenceID returns a deterministic id for one source link
+// occurrence. Glamour's own id is derived only from the destination, so repeated
+// URLs would otherwise share one identity after rendering.
+func nextLinkOccurrenceID(counter *int) string {
+	id := *counter
+	*counter++
+	return "cx" + strconv.Itoa(id)
+}
+
+// wrapRawOSCLink injects a source-level OSC 8 occurrence into a Markdown label
+// or bare URL. Glamour preserves the escape and replays it when the label wraps
+// across rows, which gives every row of one source link the same occurrence id.
+func wrapRawOSCLink(linkSGR, destination, body, occurrenceID string) string {
+	if destination == "" || body == "" {
+		return body
+	}
+	opener := "\x1b]8;id=" + occurrenceID + ";" + destination + "\x07"
+	closer := "\x1b]8;;\x07"
+	if linkSGR == "" {
+		return opener + body + closer
+	}
+	return linkSGR + opener + body + closer + "\x1b[0m"
+}
+
+func rawOSC8LinkForDestination(destination, body, occurrenceID string) string {
+	if destination == "" || body == "" {
+		return body
+	}
+	if occurrenceID == "" {
+		return "\x1b]8;;" + destination + "\x07" + body + "\x1b]8;;\x07"
+	}
+	return "\x1b]8;id=" + occurrenceID + ";" + destination + "\x07" + body + "\x1b]8;;\x07"
+}
+
+// linkBootstrapDestination returns a URL-shaped placeholder that Glamour can
+// accept as a Markdown link destination without recognizing it as a web URL.
+// restoreWebLinkPlaceholders swaps it for the real destination after layout.
+func linkBootstrapDestination(occurrenceID string) string {
+	// Keep the bootstrap out of web URL syntax while remaining a URL-shaped
+	// destination that all local and app link paths accept.
+	return "codex-link:" + occurrenceID
+}
+
+func rewriteLinksWithInfo(source string, cwd string, linkSGR string, occurrenceLinks bool, hideAllDestinations bool) (string, []localFileLink, []webFileLink, []threadFileLink) {
 	if !strings.Contains(source, "](") {
 		return source, nil, nil, nil
 	}
@@ -863,6 +961,7 @@ func rewriteLinksWithInfo(source string, cwd string) (string, []localFileLink, [
 	var links []localFileLink
 	var webLinks []webFileLink
 	var threadLinks []threadFileLink
+	occurrenceCounter := 0
 	cursor := 0
 	for _, m := range matches {
 		// Skip matches inside code blocks/code spans so code text is preserved.
@@ -883,6 +982,29 @@ func rewriteLinksWithInfo(source string, cwd string) (string, []localFileLink, [
 			// while explicit local paths use the formatted local-path display.
 			showLabel := strings.TrimSpace(label) != ""
 			labelMatchesDisplay := showLabel && stripInlineMarkdown(label) == display
+			occurrenceID := ""
+			if occurrenceLinks {
+				occurrenceID = nextLinkOccurrenceID(&occurrenceCounter)
+				fileURL := linkHyperlinkDestination(dest, cwd)
+				sb.WriteString(source[cursor:m[0]])
+				if showLabel {
+					label = strings.ReplaceAll(label, "\\\r\n", localLinkBreakMarker+"\n")
+					label = strings.ReplaceAll(label, "\\\n", localLinkBreakMarker+"\n")
+					if labelMatchesDisplay {
+						sb.WriteString(wrapRawOSCLink(linkSGR, fileURL, label, occurrenceID))
+					} else {
+						sb.WriteString(wrapRawOSCLink(linkSGR, fileURL, label, occurrenceID))
+						sb.WriteString(" (")
+						sb.WriteString(wrapRawOSCLink(linkSGR, fileURL, "`"+display+"`", occurrenceID))
+						sb.WriteString(")")
+					}
+				} else {
+					sb.WriteString(wrapRawOSCLink(linkSGR, fileURL, "`"+display+"`", occurrenceID))
+				}
+				cursor = m[1]
+				links = append(links, localFileLink{Display: display, Dest: dest, OccurrenceID: occurrenceID, Label: label})
+				continue
+			}
 			sb.WriteString(source[cursor:m[0]])
 			if showLabel {
 				// Glamour flattens hard breaks inside link labels into spaces. Keep a
@@ -910,23 +1032,60 @@ func rewriteLinksWithInfo(source string, cwd string) (string, []localFileLink, [
 		if threadID, ok := codextui.ThreadIDFromLink(dest); ok {
 			// Rust #62332: a saved-conversation link renders its label and opens
 			// inside the TUI. A blank label keeps the destination text visible.
-			threadLinks = append(threadLinks, threadFileLink{Label: label, ThreadID: threadID})
-			if strings.TrimSpace(label) != "" {
-				sb.WriteString(source[cursor:m[0]])
-				sb.WriteString(label)
-				cursor = m[1]
+			threadOccurrenceID := ""
+			if occurrenceLinks {
+				threadOccurrenceID = nextLinkOccurrenceID(&occurrenceCounter)
 			}
+			threadLinks = append(threadLinks, threadFileLink{Label: label, ThreadID: threadID, OccurrenceID: threadOccurrenceID})
+			if !occurrenceLinks {
+				if strings.TrimSpace(label) != "" {
+					sb.WriteString(source[cursor:m[0]])
+					sb.WriteString(label)
+					cursor = m[1]
+				}
+				continue
+			}
+			occurrenceID := threadOccurrenceID
+			body := label
+			if strings.TrimSpace(body) == "" {
+				// A label-less thread link keeps its destination visible.
+				body = dest
+			}
+			sb.WriteString(source[cursor:m[0]])
+			sb.WriteString(wrapRawOSCLink(linkSGR, dest, body, occurrenceID))
+			cursor = m[1]
 			continue
 		}
 		if webURL, ok := codextui.WebDestination(dest); ok {
-			webLinks = append(webLinks, webFileLink{Label: label, URL: webURL})
-			if strings.TrimSpace(label) != "" && hideWebLinkDestination(webURL) {
-				// Rust #40471: known hyperlink-capable terminals can show the
-				// clickable label without repeating the destination.
-				sb.WriteString(source[cursor:m[0]])
-				sb.WriteString(label)
-				cursor = m[1]
+			if !occurrenceLinks {
+				webLinks = append(webLinks, webFileLink{Label: label, URL: webURL})
+				continue
 			}
+			occurrenceID := nextLinkOccurrenceID(&occurrenceCounter)
+			hideDest := hideAllDestinations || hideWebLinkDestination(webURL)
+			webLinks = append(webLinks, webFileLink{Label: label, URL: webURL, OccurrenceID: occurrenceID, HideDestination: hideDest})
+			sb.WriteString(source[cursor:m[0]])
+			if strings.TrimSpace(label) != "" {
+				// Rust #40471/#70422: known hyperlink-capable terminals show the
+				// clickable label without repeating the destination. Unknown
+				// terminals keep the visible fallback `label (url)`, matching
+				// markdown_render::pop_link. The bootstrap link carries only a
+				// placeholder URI so Glamour does not re-parse the real URL;
+				// restoreWebLinkPlaceholders swaps it for the final target after
+				// layout.
+				body := wrapRawOSCLink(linkSGR, linkBootstrapDestination(occurrenceID), label, occurrenceID)
+				sb.WriteString(body)
+				if !hideDest {
+					sb.WriteString(" (")
+					sb.WriteString(wrapRawOSCLink(linkSGR, linkBootstrapDestination(occurrenceID), webURL, occurrenceID))
+					sb.WriteString(")")
+				}
+			} else {
+				// Empty labels always keep a visible destination for both terminal
+				// capabilities (Rust web_links empty_web_link_labels_keep_visible).
+				sb.WriteString(wrapRawOSCLink(linkSGR, linkBootstrapDestination(occurrenceID), webURL, occurrenceID))
+			}
+			cursor = m[1]
 		}
 	}
 	sb.WriteString(source[cursor:])
@@ -956,23 +1115,41 @@ func restoreLocalLinkLabelBreaks(rendered string) string {
 	return strings.ReplaceAll(rendered, localLinkBreakMarker, "\n")
 }
 
-// annotateWebLinkLabels wraps the rendered label of each markdown web link in an
-// OSC-8 hyperlink to its destination (Rust mark_buffer_hyperlinks).
-func annotateWebLinkLabels(rendered string, webLinks []webFileLink) string {
-	if len(webLinks) == 0 {
+// restoreWebLinkPlaceholders replaces the bootstrap destinations injected before
+// Glamour layout with the final OSC 8 occurrence records. Repeated destinations
+// and wrapped fragments keep the same occurrence id, while distinct source
+// occurrences receive distinct ids.
+func restoreWebLinkPlaceholders(rendered string, webLinks []webFileLink, cwd string) string {
+	if len(webLinks) == 0 || !strings.Contains(rendered, "\x1b]8;") {
 		return rendered
 	}
-	lines := strings.Split(strings.ReplaceAll(rendered, "\r\n", "\n"), "\n")
-	for i, line := range lines {
-		for _, link := range webLinks {
-			if link.Label == "" || !strings.Contains(line, link.Label) {
-				continue
-			}
-			line = strings.ReplaceAll(line, link.Label, osc8FileLink(link.URL, link.Label))
+	byOccurrence := make(map[string]webFileLink, len(webLinks))
+	for _, link := range webLinks {
+		if link.OccurrenceID != "" {
+			byOccurrence[link.OccurrenceID] = link
 		}
-		lines[i] = line
 	}
-	return strings.Join(lines, "\n")
+	var out strings.Builder
+	out.Grow(len(rendered))
+	for i := 0; i < len(rendered); {
+		if rendered[i] == 0x1b && strings.HasPrefix(rendered[i:], "\x1b]8;") {
+			end, params, uri, ok := codextui.ParseOSC8HyperlinkAt(rendered, i)
+			if ok {
+				_, occurrenceID := codextui.OSC8Parameters(params)
+				if target, found := byOccurrence[occurrenceID]; found && uri == linkBootstrapDestination(occurrenceID) {
+					finalURI := linkHyperlinkDestination(target.URL, cwd)
+					if finalURI != "" {
+						out.WriteString(codextui.OSC8Opener(params, finalURI))
+					}
+					i = end
+					continue
+				}
+			}
+		}
+		out.WriteByte(rendered[i])
+		i++
+	}
+	return out.String()
 }
 
 // annotateLocalFileLinks wraps matching local file path text in each rendered
@@ -982,6 +1159,19 @@ func annotateLocalFileLinks(rendered string, links []localFileLink, cwd string) 
 	if len(links) == 0 {
 		return rendered
 	}
+	// Source links that already carry an occurrence id were wrapped before
+	// Glamour layout and survive in rendered form. Only annotate legacy links
+	// that do not already own an OSC 8 occurrence.
+	remaining := make([]localFileLink, 0, len(links))
+	for _, link := range links {
+		if link.OccurrenceID == "" {
+			remaining = append(remaining, link)
+		}
+	}
+	if len(remaining) == 0 {
+		return rendered
+	}
+	links = remaining
 	lines := strings.Split(strings.ReplaceAll(rendered, "\r\n", "\n"), "\n")
 	for i, line := range lines {
 		for _, link := range links {
@@ -993,7 +1183,7 @@ func annotateLocalFileLinks(rendered string, links []localFileLink, cwd string) 
 				continue
 			}
 			var annotated bool
-			line, annotated = annotateVisibleLocalFileLink(line, link.Display, fileURL)
+			line, annotated = annotateVisibleLocalFileLink(line, link.Display, fileURL, link.OccurrenceID)
 			if !annotated {
 				continue
 			}
@@ -1008,7 +1198,7 @@ func annotateLocalFileLinks(rendered string, links []localFileLink, cwd string) 
 // any SGR sequences inside it. Matching file labels can contain inline code or
 // emphasis, so their visible text is not necessarily contiguous in the raw
 // rendered row.
-func annotateVisibleLocalFileLink(line string, display string, fileURL string) (string, bool) {
+func annotateVisibleLocalFileLink(line string, display string, fileURL string, occurrenceID string) (string, bool) {
 	plain := utils.StripANSI(line)
 	start := strings.Index(plain, display)
 	if start < 0 {
@@ -1032,7 +1222,7 @@ func annotateVisibleLocalFileLink(line string, display string, fileURL string) (
 	if !ok {
 		return line, false
 	}
-	return line[:rawStart] + osc8FileLink(fileURL, line[rawStart:rawEnd]) + line[rawEnd:], true
+	return line[:rawStart] + rawOSC8LinkForDestination(fileURL, line[rawStart:rawEnd], occurrenceID) + line[rawEnd:], true
 }
 
 // annotateWrappedLocalFileLinks links a display path that the wrapper split
@@ -1042,14 +1232,14 @@ func annotateVisibleLocalFileLink(line string, display string, fileURL string) (
 func annotateWrappedLocalFileLinks(lines []string, links []localFileLink, cwd string) {
 	for index := 0; index < len(lines); index++ {
 		for _, link := range links {
-			if link.Display == "" {
+			if link.Display == "" || link.OccurrenceID != "" {
 				continue
 			}
 			fileURL := linkHyperlinkDestination(link.Dest, cwd)
 			if fileURL == "" {
 				continue
 			}
-			last, ok := annotateWrappedLocalFileLink(lines, index, link.Display, fileURL)
+			last, ok := annotateWrappedLocalFileLink(lines, index, link.Display, fileURL, link.OccurrenceID)
 			if !ok {
 				continue
 			}
@@ -1063,7 +1253,7 @@ func annotateWrappedLocalFileLinks(lines []string, links []localFileLink, cwd st
 // row that shows its head, and returns the row that shows its tail. The rows
 // must tile the display exactly: every intermediate row is consumed whole, so
 // unrelated text that merely ends with a path fragment stays unlinked.
-func annotateWrappedLocalFileLink(lines []string, start int, display string, fileURL string) (int, bool) {
+func annotateWrappedLocalFileLink(lines []string, start int, display string, fileURL string, occurrenceID string) (int, bool) {
 	offset, head := wrappedSuffixPrefix(lines[start], display)
 	if offset < 0 || head <= 0 || head >= len(display) {
 		return 0, false
@@ -1098,7 +1288,7 @@ func annotateWrappedLocalFileLink(lines []string, start int, display string, fil
 	for _, fragment := range fragments {
 		line := lines[fragment.row]
 		lines[fragment.row] = line[:fragment.start] +
-			osc8FileLink(fileURL, line[fragment.start:fragment.end]) +
+			rawOSC8LinkForDestination(fileURL, line[fragment.start:fragment.end], occurrenceID) +
 			line[fragment.end:]
 	}
 	return row, true
@@ -1243,6 +1433,42 @@ func adaptRenderedColorLevel(rendered string, level codextui.StdoutColorLevel) s
 
 var osc8HyperlinkRE = regexp.MustCompile("\x1b\\]8;[^\x07\x1b]*(?:\x07|\x1b\\\\)")
 
+// stripGlamourOSC8Hyperlinks removes Glamour's destination-hash OSC 8
+// escapes while preserving our pre-injected occurrence links (id=cx...).
+func stripGlamourOSC8Hyperlinks(rendered string) string {
+	if !strings.Contains(rendered, "\x1b]8;") {
+		return rendered
+	}
+	var out strings.Builder
+	out.Grow(len(rendered))
+	keptOpen := 0
+	for i := 0; i < len(rendered); {
+		if rendered[i] == 0x1b && i+4 <= len(rendered) && strings.HasPrefix(rendered[i:], "\x1b]8;") {
+			end, params, uri, ok := codextui.ParseOSC8HyperlinkAt(rendered, i)
+			if ok {
+				if uri == "" {
+					// Preserve a closer only when its opener was one of ours.
+					if keptOpen > 0 {
+						keptOpen--
+						out.WriteString(rendered[i:end])
+					}
+					i = end
+					continue
+				}
+				if strings.Contains(params, "id=cx") || strings.Contains(params, "id=cite") || strings.Contains(params, "id=bare") {
+					keptOpen++
+					out.WriteString(rendered[i:end])
+				}
+				i = end
+				continue
+			}
+		}
+		out.WriteByte(rendered[i])
+		i++
+	}
+	return out.String()
+}
+
 // stripOSC8Hyperlinks removes the terminal hyperlink escapes glamour emits.
 func stripOSC8Hyperlinks(rendered string) string {
 	if !strings.Contains(rendered, "\x1b]8;") {
@@ -1257,7 +1483,7 @@ func annotateRenderedLineURLs(rendered string) string {
 	}
 	lines := strings.Split(strings.ReplaceAll(rendered, "\r\n", "\n"), "\n")
 	for i, line := range lines {
-		lines[i] = codextui.AnnotateWebURLsInLine(line)
+		lines[i] = codextui.AnnotateWebURLsInLineWithIDs(line, "bare")
 	}
 	return strings.Join(lines, "\n")
 }

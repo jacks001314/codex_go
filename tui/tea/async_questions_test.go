@@ -33,7 +33,7 @@ func TestAsyncQuestionChoicesRenderMarkdownLikeRust(t *testing.T) {
 	if !italicChoice.MatchString(view) {
 		t.Fatalf("choice lost italic Markdown styling:\n%q", view)
 	}
-	if !strings.Contains(view, "\x1b]8;;https://example.com/docs\x07") {
+	if !strings.Contains(view, "\x1b]8;id=cx0;https://example.com/docs\x07") {
 		t.Fatalf("choice lost its terminal hyperlink:\n%q", view)
 	}
 	plain := codextui.StripOSC8(utils.StripANSI(view))

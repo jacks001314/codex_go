@@ -6805,7 +6805,9 @@ func (m *Model) frameOutput() string {
 	if m == nil {
 		return ""
 	}
-	return m.applyLinkHover(m.resolveTerminalFileLinks(codextui.StripThreadLinkHyperlinks(m.viewString())))
+	hovered := m.applyLinkHover(m.viewString())
+	hovered = m.resolveTerminalFileLinks(hovered)
+	return codextui.StripThreadLinkHyperlinks(hovered)
 }
 
 func (m *Model) viewString() string {

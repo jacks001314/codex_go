@@ -33,7 +33,7 @@ func TestStartupTooltipLinesKeepLinksLikeRust(t *testing.T) {
 	template := "Visit the [Codex community forum](https://community.openai.com/c/codex/37) to ask questions."
 	lines := renderStartupTooltipLines(template, 85, nil, "", t.TempDir())
 	joined := strings.Join(lines, "\n")
-	if !strings.Contains(joined, "\x1b]8;;"+destination+"\x07") {
+	if !strings.Contains(joined, "\x1b]8;id=cx0;"+destination+"\x07") {
 		t.Fatalf("tip lost its OSC 8 link:\n%q", joined)
 	}
 	if strings.Contains(joined, "](") {
