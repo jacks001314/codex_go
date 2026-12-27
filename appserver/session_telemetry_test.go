@@ -189,6 +189,44 @@ func TestSessionTelemetryMetadataForThread(t *testing.T) {
 	if metadata.Slug != metadata.Model {
 		t.Fatalf("slug = %q model = %q", metadata.Slug, metadata.Model)
 	}
+	if metadata.SessionSource != string(SessionSourceVsCode) {
+		t.Fatalf("session source = %q, want %q", metadata.SessionSource, SessionSourceVsCode)
+	}
+}
+
+func TestSessionTelemetryServiceNameAndSourceFromThreadRecordLikeRust(t *testing.T) {
+	cwd := t.TempDir()
+	home := t.TempDir()
+	router := NewRuntimeRouter(RuntimeServices{
+		Config:       config.NewConfigService(home),
+		ThreadRouter: NewRouter(session.NewStore(filepath.Join(home, "sessions"))),
+		Turns:        turn.NewTurnService(),
+		ThreadStatus: NewThreadStatusManager(),
+	})
+	serviceName := "codex_work_desktop"
+	start := router.Handle(requestWithParams(t, IntID(1), MethodThreadStart, ThreadStartParams{
+		CWD:         cwd,
+		Model:       "gpt-5.4",
+		ServiceName: &serviceName,
+	}))
+	if start.Error != nil {
+		t.Fatalf("thread/start error: %+v", start.Error)
+	}
+	threadID := start.Result.(*ThreadStartResponse).Thread.ID
+	metadata := router.sessionTelemetryMetadataForThread(threadID)
+	if metadata.ServiceName != serviceName {
+		t.Fatalf("service name = %q, want %q (metadata=%#v)", metadata.ServiceName, serviceName, metadata)
+	}
+	if metadata.SessionSource != string(SessionSourceVsCode) {
+		t.Fatalf("session source = %q, want %q", metadata.SessionSource, SessionSourceVsCode)
+	}
+	if metadata.Model != "gpt-5.4" || metadata.Slug != "gpt-5.4" {
+		t.Fatalf("model metadata = %#v", metadata)
+	}
+	withoutServiceName := router.sessionTelemetryMetadataForThread("missing-thread")
+	if withoutServiceName.ServiceName != "" {
+		t.Fatalf("unset service name derived from originator: %q", withoutServiceName.ServiceName)
+	}
 }
 
 // encodedAttributes flattens the string attributes of one encoded span or span

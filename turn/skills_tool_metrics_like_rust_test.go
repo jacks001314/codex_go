@@ -88,3 +88,57 @@ func TestSkillsInstallationsEmitsOutcomeMetricsLikeRust(t *testing.T) {
 		t.Fatalf("empty metric = %#v", second)
 	}
 }
+
+type recordingExtensionMetrics struct {
+	records []recordedSkillMetric
+}
+
+func (m *recordingExtensionMetrics) Counter(name string, inc int, tags map[string]string) {
+	for i := 0; i < inc; i++ {
+		copied := make(map[string]string, len(tags))
+		for key, value := range tags {
+			copied[key] = value
+		}
+		m.records = append(m.records, recordedSkillMetric{name: name, tags: copied})
+	}
+}
+
+func (m *recordingExtensionMetrics) Histogram(name string, value int, tags map[string]string) {}
+func (m *recordingExtensionMetrics) HistogramWithBounds(name string, value int, boundaries []float64, tags map[string]string) {
+}
+
+// Rust #70565: skills outcome counters come from the step's ExtensionMetrics
+// when present, ahead of the explicit SkillMetrics fallback used by direct hosts.
+func TestSkillsReadPrefersStepExtensionMetricsLikeRust(t *testing.T) {
+	fallback := &recordingSkillMetrics{}
+	executor := newSkillMetricsTestExecutor(fallback, skillsToolReadName, false)
+	stepMetrics := &recordingExtensionMetrics{}
+	_, _ = executor.Execute(WithExtensionMetrics(context.Background(), stepMetrics), &tool.Invocation{
+		CallID:   "read",
+		ToolName: tool.NamespacedName("skills", "read"),
+		Payload:  tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"package":""}`},
+	})
+	if len(stepMetrics.records) != 1 {
+		t.Fatalf("step extension metrics = %#v, want one record", stepMetrics.records)
+	}
+	if len(fallback.records) != 0 {
+		t.Fatalf("fallback metrics = %#v, want none when step extension metrics exist", fallback.records)
+	}
+	if record := stepMetrics.records[0]; record.name != "codex.skills.read.result" || record.tags["outcome"] != "source_unavailable" {
+		t.Fatalf("step metric = %#v", record)
+	}
+}
+
+func TestExtensionMetricsContextRoundTripLikeRust(t *testing.T) {
+	if got := ExtensionMetricsFromContext(context.Background()); got != nil {
+		t.Fatalf("ExtensionMetricsFromContext(background) = %#v, want nil", got)
+	}
+	recorder := &recordingExtensionMetrics{}
+	ctx := WithExtensionMetrics(context.Background(), recorder)
+	if got := ExtensionMetricsFromContext(ctx); got != recorder {
+		t.Fatalf("ExtensionMetricsFromContext(ctx) = %#v, want recorder", got)
+	}
+	if got := ExtensionMetricsFromContext(WithExtensionMetrics(context.Background(), nil)); got != nil {
+		t.Fatalf("nil extension metrics context = %#v, want nil", got)
+	}
+}

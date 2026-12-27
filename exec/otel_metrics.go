@@ -167,6 +167,8 @@ func (r *Runner) sessionTelemetryForRun() *telemetry.SessionTelemetry {
 		session.Logs = client
 	}
 	session.Tracer = r.otelProvider.Tracer()
+	session.WithProviderMetrics(r.otelProvider)
+	session.Metadata.SessionSource = "exec"
 	return session
 }
 

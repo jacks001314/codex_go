@@ -3,8 +3,10 @@ package telemetry
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
+	"codex_go/metrics"
 	"codex_go/model"
 )
 
@@ -54,6 +56,12 @@ type SessionTelemetryMetadata struct {
 	// ProductSKU is the bounded product attribution the session reports with
 	// metrics, when the host knows it (Rust metadata.product_sku).
 	ProductSKU string
+	// ServiceName is the session's sanitized metrics service name, when the
+	// host supplies one (Rust metadata.service_name).
+	ServiceName string
+	// SessionSource is the session's low-cardinality source label (Rust
+	// metadata.session_source: cli, vscode, exec, appServer, ...).
+	SessionSource string
 }
 
 // LogRecordSink receives the log-only records the session telemetry emits.
@@ -68,6 +76,7 @@ type LogRecordSink interface {
 // SessionTelemetry emits Rust's session telemetry records.
 type SessionTelemetry struct {
 	Metadata SessionTelemetryMetadata
+	mu       sync.RWMutex
 	// LogSSEDeltas suppresses the per-delta `codex.sse_event` log records when
 	// false, while errors and metrics keep reporting (Rust #58034
 	// `without_sse_delta_logs`). It defaults to true.
@@ -85,11 +94,214 @@ type SessionTelemetry struct {
 	// without a usage block. The app server uses it to retain the latest
 	// reasoning-removal report per live thread for feedback tags (Rust #62883).
 	OnSSECompleted func(model.SSECompletedRecord)
+	// Metrics is the session's metrics client (Rust SessionTelemetry.metrics).
+	// nil keeps session metric methods inert.
+	Metrics *MetricsClient
+	// MetricsUseMetadataTags applies SessionMetricTagValues to the session's
+	// metric observations (Rust metrics_use_metadata_tags, true for WithMetrics).
+	MetricsUseMetadataTags bool
 }
 
 // NewSessionTelemetry builds an emitter for one conversation's metadata.
 func NewSessionTelemetry(metadata SessionTelemetryMetadata) *SessionTelemetry {
-	return &SessionTelemetry{Metadata: metadata, LogSSEDeltas: true}
+	session := &SessionTelemetry{Metadata: metadata, LogSSEDeltas: true, MetricsUseMetadataTags: true}
+	// Rust SessionTelemetry::new starts with crate::metrics::global(), so a
+	// session created after an exporter install inherits that active client and
+	// its later replacement. A non-MetricsClient recorder remains accessible to
+	// the legacy global helpers below instead.
+	if recorder := metrics.Global(); recorder != nil {
+		if client, ok := recorder.(*MetricsClient); ok && client.IsActive() {
+			session.Metrics = client
+		}
+	}
+	return session
+}
+
+// WithMetrics binds a metrics client and enables Rust's session metadata tags
+// on metrics recorded through this session telemetry.
+func (t *SessionTelemetry) WithMetrics(client *MetricsClient) *SessionTelemetry {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	t.Metrics = client
+	t.MetricsUseMetadataTags = true
+	t.mu.Unlock()
+	return t
+}
+
+// WithMetricsWithoutMetadataTags binds a metrics client without adding session
+// metadata tags to its observations (Rust
+// SessionTelemetry::with_metrics_without_metadata_tags).
+func (t *SessionTelemetry) WithMetricsWithoutMetadataTags(client *MetricsClient) *SessionTelemetry {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	t.Metrics = client
+	t.MetricsUseMetadataTags = false
+	t.mu.Unlock()
+	return t
+}
+
+// WithModel sets the model metadata on a copied session telemetry, mirroring
+// Rust SessionTelemetry::with_model used for step model switches.
+func (t *SessionTelemetry) WithModel(model string, slug string) *SessionTelemetry {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	t.Metadata.Model = model
+	t.Metadata.Slug = slug
+	t.mu.Unlock()
+	return t
+}
+
+// WithProviderMetrics binds the provider's metrics client, if any.
+func (t *SessionTelemetry) WithProviderMetrics(provider *OtelProvider) *SessionTelemetry {
+	if t == nil || provider == nil || provider.Metrics() == nil {
+		return t
+	}
+	return t.WithMetrics(provider.Metrics())
+}
+
+// MetricsEnabled reports whether this session currently has an active metrics
+// exporter (Rust SessionTelemetry::metrics_enabled, #70565).
+func (t *SessionTelemetry) MetricsEnabled() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	client := t.Metrics
+	t.mu.RUnlock()
+	return client != nil && client.IsActive()
+}
+
+// Counter records one counter observation through this session's active
+// metrics client with the session's metadata tags.
+func (t *SessionTelemetry) Counter(name string, inc int, tags map[string]string) {
+	if t == nil {
+		return
+	}
+	merged, err := t.tagsWithMetadata(tags)
+	if err != nil {
+		return
+	}
+	t.mu.RLock()
+	client := t.Metrics
+	t.mu.RUnlock()
+	if client != nil {
+		client.Counter(name, inc, merged)
+	}
+}
+
+// Histogram records one histogram observation through this session's active
+// metrics client with the session's metadata tags.
+func (t *SessionTelemetry) Histogram(name string, value int, tags map[string]string) {
+	if t == nil {
+		return
+	}
+	merged, err := t.tagsWithMetadata(tags)
+	if err != nil {
+		return
+	}
+	t.mu.RLock()
+	client := t.Metrics
+	t.mu.RUnlock()
+	if client != nil {
+		client.Histogram(name, value, merged)
+	}
+}
+
+// HistogramWithBounds records one histogram observation with explicit buckets
+// through this session's active metrics client and metadata tags.
+func (t *SessionTelemetry) HistogramWithBounds(name string, value int, boundaries []float64, tags map[string]string) {
+	if t == nil {
+		return
+	}
+	merged, err := t.tagsWithMetadata(tags)
+	if err != nil {
+		return
+	}
+	t.mu.RLock()
+	client := t.Metrics
+	t.mu.RUnlock()
+	if client != nil {
+		client.HistogramWithBounds(name, value, boundaries, merged)
+	}
+}
+
+// RecordDuration records one duration observation through this session's
+// active metrics client and metadata tags.
+func (t *SessionTelemetry) RecordDuration(name string, duration time.Duration, tags map[string]string) {
+	if t == nil {
+		return
+	}
+	merged, err := t.tagsWithMetadata(tags)
+	if err != nil {
+		return
+	}
+	t.mu.RLock()
+	client := t.Metrics
+	t.mu.RUnlock()
+	if client != nil {
+		client.RecordDuration(name, duration, merged)
+	}
+}
+
+// tagsWithMetadata mirrors Rust's SessionTelemetry::tags_with_metadata: the
+// session metadata is appended first and the caller tags win over overlapping
+// keys, matching Rust's `merged.extend(self.metadata_tag_refs()?)`.
+func (t *SessionTelemetry) tagsWithMetadata(tags map[string]string) (map[string]string, error) {
+	t.mu.RLock()
+	useMetadata := t.MetricsUseMetadataTags
+	metadata := SessionTelemetryMetadataTags(
+		t.Metadata.AuthMode,
+		t.Metadata.SessionSource,
+		t.Metadata.Originator,
+		t.Metadata.ServiceName,
+		t.Metadata.Model,
+		t.Metadata.AppVersion,
+	)
+	t.mu.RUnlock()
+	merged := make(map[string]string, len(tags)+6)
+	for key, value := range tags {
+		merged[key] = value
+	}
+	if !useMetadata {
+		return merged, nil
+	}
+	for _, tag := range metadata {
+		if tag.Value == "" {
+			continue
+		}
+		if err := validateMetricTagKey(tag.Key); err != nil {
+			return nil, err
+		}
+		if err := validateMetricTagValue(tag.Value); err != nil {
+			return nil, err
+		}
+	}
+	for _, tag := range metadata {
+		if tag.Value == "" {
+			continue
+		}
+		merged[tag.Key] = tag.Value
+	}
+	return merged, nil
+}
+
+// SessionTelemetryMetadataTags lists the optional session metadata metric tags
+// in Rust's order. Empty optional values are omitted by tagsWithMetadata.
+func SessionTelemetryMetadataTags(authMode string, sessionSource string, originator string, serviceName string, model string, appVersion string) []MetricTagValue {
+	return []MetricTagValue{
+		{Key: AuthModeTag, Value: authMode},
+		{Key: SessionSourceTag, Value: sessionSource},
+		{Key: OriginatorTag, Value: originator},
+		{Key: ServiceNameTag, Value: serviceName},
+		{Key: ModelTag, Value: model},
+		{Key: AppVersionTag, Value: appVersion},
+	}
 }
 
 // WithoutSSEDeltaLogs suppresses successful SSE delta log records while

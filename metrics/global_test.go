@@ -107,3 +107,55 @@ func TestGlobalRecorderInstallAndStartTimerLikeRust(t *testing.T) {
 		t.Fatalf("timer tags were not cloned: %#v", recorder.tags)
 	}
 }
+
+func TestGlobalActiveTracksInstallDisableSuspendAndReplacementLikeRust(t *testing.T) {
+	InstallGlobal(nil)
+	t.Cleanup(func() { InstallGlobal(nil) })
+
+	if GlobalActive() {
+		t.Fatal("GlobalActive() = true after clearing the global recorder")
+	}
+	first := &recordingRecorder{}
+	InstallGlobal(first)
+	if !GlobalActive() || Global() != first {
+		t.Fatalf("after first install: active=%v global=%#v", GlobalActive(), Global())
+	}
+
+	// A newer installation owns the active slot; disabling or suspending the
+	// previous owner must not detach it.
+	second := &recordingRecorder{}
+	InstallGlobal(second)
+	DisableGlobalRecording(first)
+	SuspendGlobal(first)
+	if !GlobalActive() || Global() != second {
+		t.Fatalf("old owner detached successor: active=%v global=%#v", GlobalActive(), Global())
+	}
+
+	DisableGlobalRecording(second)
+	if GlobalActive() || Global() != nil {
+		t.Fatalf("after disabling current owner: active=%v global=%#v", GlobalActive(), Global())
+	}
+	// Explicit disabling suppresses global operation buffering until a
+	// replacement is installed.
+	if err := RecordGlobalOperation("count", "duration", time.Millisecond, nil); err != nil {
+		t.Fatalf("RecordGlobalOperation() error = %v", err)
+	}
+	third := &recordingRecorder{}
+	InstallGlobal(third)
+	if !GlobalActive() || len(third.counters) != 0 {
+		t.Fatalf("disabled buffer drained into replacement: active=%v counters=%#v", GlobalActive(), third.counters)
+	}
+
+	SuspendGlobal(third)
+	if GlobalActive() || Global() != nil {
+		t.Fatalf("after suspending current owner: active=%v global=%#v", GlobalActive(), Global())
+	}
+	if err := RecordGlobalOperation("count", "duration", 2*time.Millisecond, nil); err != nil {
+		t.Fatalf("RecordGlobalOperation() while suspended error = %v", err)
+	}
+	fourth := &recordingRecorder{}
+	InstallGlobal(fourth)
+	if !GlobalActive() || len(fourth.counters) != 1 {
+		t.Fatalf("suspended buffer did not resume: active=%v counters=%#v", GlobalActive(), fourth.counters)
+	}
+}

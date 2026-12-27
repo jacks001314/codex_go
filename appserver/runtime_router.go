@@ -2921,13 +2921,23 @@ func (r *RuntimeRouter) installOtelProvider(provider *telemetry.OtelProvider, me
 		mcp.SetCatalogTracer(mcpCatalogTracerFor(tracer))
 	}
 	if provider == nil {
+		if metrics != nil {
+			metrics.SetExporter(nil)
+		}
+		telemetry.InstallGlobalMetrics(nil)
 		return
 	}
 	if provider.Metrics() != nil {
+		telemetry.InstallGlobalMetrics(provider.Metrics())
 		if metrics != nil {
 			metrics.SetExporter(provider.Metrics())
 		}
 		telemetry.RecordProcessStartOnce(provider.Metrics(), otelAppServerServiceName)
+	} else {
+		if metrics != nil {
+			metrics.SetExporter(nil)
+		}
+		telemetry.InstallGlobalMetrics(nil)
 	}
 	// Rust installs the reloadable OTEL log layer on the app-server's tracing
 	// subscriber; Go chains an slog handler around the current default handler
@@ -7919,6 +7929,12 @@ func (r *RuntimeRouter) applyThreadStartOriginator(response *ThreadStartResponse
 	}
 	record.Metadata.Originator = strings.TrimSpace(originator)
 	response.Thread.Originator = stringPtrIfNotEmpty(record.Metadata.Originator)
+	if params.ServiceName != nil && strings.TrimSpace(*params.ServiceName) != "" {
+		if record.Metadata.Extra == nil {
+			record.Metadata.Extra = map[string]any{}
+		}
+		record.Metadata.Extra["metrics_service_name"] = strings.TrimSpace(*params.ServiceName)
+	}
 	// Rust attributes threads started by the VS Code client to `vscode` and
 	// reports the running CLI version on the thread. The extension uses these
 	// fields when grouping and diagnosing sessions.
@@ -21872,9 +21888,10 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.DiscoveryV2Skills = stepCapabilities != nil && stepCapabilities.executorCapabilityDiscoveryV2Enabled()
 	options.HostSkillsRead = hostSkillsRead
 	options.PathlessHostSkills = pathlessHostSkills
-	// Rust #59295: skills tools report outcome counters through the step's
-	// session telemetry, so a model switch keeps the current model metadata.
-	options.SkillMetrics = r.services.TurnMetrics
+	// Rust #70565: skills tools receive ExtensionMetrics from the step context
+	// only while the session has an active exporter. Leave SkillMetrics nil here
+	// so an inactive session cannot emit skill outcomes through TaskMetrics.
+	options.SkillMetrics = nil
 	// Rust #70558: bind the step's skill tools to the originating turn's
 	// shared SkillTurnMetrics before the step can be retained by Code Mode.
 	options.SkillInvocationSink = r.skillInvocationSinkForTurn(

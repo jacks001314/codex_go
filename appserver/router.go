@@ -1708,6 +1708,9 @@ func threadStartExtra(params *ThreadStartParams) map[string]any {
 	if params.BaseInstructions != nil && strings.TrimSpace(*params.BaseInstructions) == "" {
 		extra["suppress_model_instructions"] = true
 	}
+	if params.ServiceName != nil && strings.TrimSpace(*params.ServiceName) != "" {
+		extra["metrics_service_name"] = strings.TrimSpace(*params.ServiceName)
+	}
 	if len(params.DynamicTools) > 0 {
 		tools := jsonValuesFromRawMessages(params.DynamicTools)
 		if len(tools) > 0 {

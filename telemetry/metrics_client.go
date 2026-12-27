@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_go/metrics"
@@ -137,6 +138,53 @@ type MetricsClient struct {
 	cancel   context.CancelFunc
 	done     chan struct{}
 	closed   bool
+
+	// globalInstalled marks a client handed to InstallGlobalMetrics. Rust's
+	// installed clients share the global active slot, so existing clones follow
+	// provider replacement and report inactive when the active slot is cleared.
+	// An independently constructed client remains active on its own exporter.
+	globalInstalled atomic.Bool
+}
+
+// activeTarget returns the MetricsClient that should receive a recording call
+// for c. An independently constructed client is its own target while enabled.
+// A globally installed client follows the process-global active slot: when the
+// slot is cleared it becomes inactive, and when a replacement is installed it
+// forwards to that replacement.
+func (c *MetricsClient) activeTarget() *MetricsClient {
+	if c == nil {
+		return nil
+	}
+	if !c.globalInstalled.Load() {
+		// A caller may install a *MetricsClient through the lower-level
+		// metrics.InstallGlobal API. Treat it as a shared global installation
+		// once the process-global slot points at it, so cached clients follow a
+		// later replacement exactly like clients installed through
+		// InstallGlobalMetrics.
+		if recorder, ok := metrics.Global().(*MetricsClient); ok && recorder == c && metrics.GlobalActive() {
+			c.globalInstalled.Store(true)
+		} else if c.Enabled() {
+			return c
+		} else {
+			return nil
+		}
+	}
+	if !metrics.GlobalActive() {
+		return nil
+	}
+	recorder := metrics.Global()
+	if recorder == nil {
+		return nil
+	}
+	if target, ok := recorder.(*MetricsClient); ok {
+		if target.Enabled() {
+			return target
+		}
+		return nil
+	}
+	// The global slot in Rust can only hold a MetricsClientInner. A non-metrics
+	// recorder installed by a Go test or host is not this client's active proxy.
+	return nil
 }
 
 type instrumentKey struct {
@@ -277,9 +325,19 @@ func statsigMetricsRouteEnabled() bool {
 	return StatsigMetricsRouteEnabled == "true"
 }
 
-// Enabled reports whether the client will export metrics.
+// Enabled reports whether the client has an exporter configured. It describes
+// the client's own inner exporter; callers that need the current global slot
+// should use IsActive (Rust MetricsClient::is_active).
 func (c *MetricsClient) Enabled() bool {
 	return c != nil && c.exporter != nil
+}
+
+// IsActive reports whether this client can currently record metrics. An
+// independently constructed client with an exporter is active. A client
+// installed globally follows the shared active slot, so it becomes inactive
+// after global disable/suspend and active again after replacement.
+func (c *MetricsClient) IsActive() bool {
+	return c.activeTarget() != nil
 }
 
 // Counter records one counter increment.
@@ -292,19 +350,28 @@ func (c *MetricsClient) Counter(name string, inc int, tags map[string]string) {
 // counter_with_analytics_consent). An explicit OTLP collector stays active even
 // when analytics is disabled.
 func (c *MetricsClient) CounterWithAnalyticsConsent(name string, inc int, tags map[string]string, analyticsEnabled bool) {
-	if c == nil {
+	target := c.activeTarget()
+	if target == nil {
 		return
 	}
-	if c.requiresAnalyticsConsent && !analyticsEnabled {
+	if target.requiresAnalyticsConsent && !analyticsEnabled {
 		return
 	}
-	c.Counter(name, inc, tags)
+	target.Counter(name, inc, tags)
 }
 
 // CounterWithDescription records one counter increment with an instrument
 // description.
 func (c *MetricsClient) CounterWithDescription(name string, description string, inc int, tags map[string]string) {
-	if c == nil || !c.Enabled() {
+	if c == nil {
+		return
+	}
+	target := c.activeTarget()
+	if target == nil {
+		return
+	}
+	if target != c {
+		target.CounterWithDescription(name, description, inc, tags)
 		return
 	}
 	if err := validateMetricName(name); err != nil {
@@ -382,7 +449,15 @@ func (c *MetricsClient) Gauge(name string, value int, tags map[string]string) {
 // GaugeWithDescription records one gauge observation with an instrument
 // description.
 func (c *MetricsClient) GaugeWithDescription(name string, description string, value int, tags map[string]string) {
-	if c == nil || !c.Enabled() {
+	if c == nil {
+		return
+	}
+	target := c.activeTarget()
+	if target == nil {
+		return
+	}
+	if target != c {
+		target.GaugeWithDescription(name, description, value, tags)
 		return
 	}
 	if err := validateMetricName(name); err != nil {
@@ -413,7 +488,15 @@ func (c *MetricsClient) GaugeWithDescription(name string, description string, va
 }
 
 func (c *MetricsClient) recordHistogram(name string, value float64, boundaries []float64, unit string, description string, tags map[string]string) {
-	if c == nil || !c.Enabled() {
+	if c == nil {
+		return
+	}
+	target := c.activeTarget()
+	if target == nil {
+		return
+	}
+	if target != c {
+		target.recordHistogram(name, value, boundaries, unit, description, tags)
 		return
 	}
 	if err := validateMetricName(name); err != nil {
@@ -453,9 +536,18 @@ func (c *MetricsClient) recordHistogram(name string, value float64, boundaries [
 	}
 }
 
-// Flush exports the accumulated delta and resets the delta instruments.
+// Flush exports the accumulated delta and resets the delta instruments from
+// this client's own exporter. The provider owner's explicit flush must still
+// drain observations made before a global suspend cleared the shared slot.
 func (c *MetricsClient) Flush(ctx context.Context) error {
 	if c == nil || !c.Enabled() {
+		return nil
+	}
+	return c.flushOwn(ctx)
+}
+
+func (c *MetricsClient) flushOwn(ctx context.Context) error {
+	if c == nil || c.exporter == nil {
 		return nil
 	}
 	request := c.snapshot()
@@ -469,7 +561,10 @@ func (c *MetricsClient) Flush(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown stops the export loop and flushes.
+// Shutdown stops the export loop and flushes this installation's exporter.
+// Rust's shutdown suspends the global slot only when this installation owns it,
+// then shuts down its own inner provider. An old provider whose successor has
+// already been installed must not detach the successor.
 func (c *MetricsClient) Shutdown(ctx context.Context) error {
 	if c == nil {
 		return nil
@@ -491,13 +586,23 @@ func (c *MetricsClient) Shutdown(ctx context.Context) error {
 		case <-time.After(5 * time.Second):
 		}
 	}
-	if err := c.Flush(ctx); err != nil {
+	if err := c.flushOwn(ctx); err != nil {
 		return err
 	}
 	if c.exporter != nil {
 		return c.exporter.Close()
 	}
 	return nil
+}
+
+// DisableGlobalRecording immediately stops recording for this installed
+// provider when its owner reloads with metrics disabled (Rust #70565). A newer
+// installation is left untouched.
+func (c *MetricsClient) DisableGlobalRecording() {
+	if c == nil {
+		return
+	}
+	metrics.DisableGlobalRecording(c)
 }
 
 func (c *MetricsClient) startExportLoop(interval time.Duration) {

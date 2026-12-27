@@ -11,6 +11,7 @@ func InstallGlobalMetrics(client *MetricsClient) *MetricsClient {
 		metrics.InstallGlobal(nil)
 		return nil
 	}
+	client.globalInstalled.Store(true)
 	metrics.InstallGlobal(client)
 	return client
 }

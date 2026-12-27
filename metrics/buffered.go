@@ -212,6 +212,12 @@ func recordGlobalOperation(recorder Recorder, operation pendingGlobalOperation) 
 // SuspendGlobal resumes buffering when the matching installed metrics client
 // shuts down. A newer installation is left untouched.
 func SuspendGlobal(recorder Recorder) {
+	globalStateMu.Lock()
+	if sameRecorder(Global(), recorder) {
+		globalActive.Store(false)
+		global.Store(recorderBox{})
+	}
+	globalStateMu.Unlock()
 	globalOperationBuffer.suspend(recorder)
 }
 

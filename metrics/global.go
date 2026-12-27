@@ -5,6 +5,7 @@
 package metrics
 
 import (
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -19,16 +20,54 @@ type Recorder interface {
 
 var global atomic.Value // stores Recorder
 
+var (
+	// globalStateMu serializes process-global recorder transitions so a
+	// shutdown of a replaced provider cannot detach its successor.
+	globalStateMu sync.Mutex
+	// globalActive mirrors Rust's shared active MetricsClient slot: false while
+	// metrics are disabled, buffered before installation, or suspended after a
+	// provider owns shutdown.
+	globalActive atomic.Bool
+)
+
 // InstallGlobal installs the process-global recorder. A nil recorder clears it.
 func InstallGlobal(recorder Recorder) Recorder {
+	globalStateMu.Lock()
+	defer globalStateMu.Unlock()
 	if recorder == nil {
+		globalActive.Store(false)
 		globalOperationBuffer.disable()
 		global.Store(recorderBox{})
 		return nil
 	}
 	globalOperationBuffer.enable(recorder)
 	global.Store(recorderBox{recorder: recorder})
+	globalActive.Store(true)
 	return recorder
+}
+
+// GlobalActive reports whether a process-global recorder is currently active.
+// It mirrors Rust's shared active MetricsClient slot: cached clients observe it
+// directly, while a disabled, buffered, or suspended installation is inactive.
+func GlobalActive() bool {
+	return globalActive.Load()
+}
+
+// DisableGlobalRecording stops an installed recorder and suppresses further
+// global operation buffering until another installation. A newer installation
+// is left untouched.
+func DisableGlobalRecording(recorder Recorder) {
+	if recorder == nil {
+		return
+	}
+	globalStateMu.Lock()
+	defer globalStateMu.Unlock()
+	if !sameRecorder(Global(), recorder) {
+		return
+	}
+	globalActive.Store(false)
+	global.Store(recorderBox{})
+	globalOperationBuffer.disable()
 }
 
 // Global returns the installed process-global recorder, if any.

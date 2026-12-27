@@ -78,6 +78,16 @@ func (r *RuntimeRouter) runtimeSamplingStepContext(threadID, turnID string) func
 		if renderer := r.agentMessageRendererForTurn(turnID); renderer != nil {
 			ctx = turn.WithAgentMessageRenderer(ctx, renderer)
 		}
+		// Rust #70565: the step's session telemetry is exposed as
+		// ExtensionMetrics only while the session's exporter is active.
+		if session := r.sessionTelemetryForThread(threadID); session != nil {
+			if modelID = strings.TrimSpace(modelID); modelID != "" {
+				session.WithModel(modelID, modelID)
+			}
+			if session.MetricsEnabled() {
+				ctx = turn.WithExtensionMetrics(ctx, session)
+			}
+		}
 		return context.WithValue(ctx, messageFileEnvironmentKey{}, r.messageFileEnvironmentForTurn(threadID, turnID))
 	}
 }

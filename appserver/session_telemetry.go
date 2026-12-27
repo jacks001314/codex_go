@@ -83,6 +83,9 @@ func (r *RuntimeRouter) sessionTelemetryForThread(threadID string) *telemetry.Se
 			session.Logs = client
 		}
 		session.Tracer = provider.Tracer()
+		if metrics := provider.Metrics(); metrics != nil {
+			session.WithMetrics(metrics)
+		}
 	}
 	return session
 }
@@ -131,6 +134,20 @@ func (r *RuntimeRouter) sessionTelemetryMetadataForThread(threadID string) telem
 	}
 	metadata.Slug = metadata.Model
 	metadata.AgentName = r.agentNameForThread(threadID)
+	if record := r.threadRecordForAnalytics(threadID); record != nil {
+		metadata.SessionSource = strings.TrimSpace(record.Metadata.Source)
+		if record.Metadata.Extra != nil {
+			if value, ok := record.Metadata.Extra["metrics_service_name"].(string); ok && strings.TrimSpace(value) != "" {
+				metadata.ServiceName = telemetry.SanitizeMetricTagValue(strings.TrimSpace(value))
+			}
+		}
+	}
+	// Rust sets metrics_service_name only for an explicit thread/start
+	// service_name (or an equivalent in-process option). Do not derive it from
+	// an unrelated persisted originator.
+	if metadata.SessionSource == "" {
+		metadata.SessionSource = string(SessionSourceVsCode)
+	}
 	if r.services.Account != nil {
 		if snapshot := r.services.Account.AuthSnapshot(); snapshot != nil {
 			metadata.AuthMode = snapshot.Mode()
