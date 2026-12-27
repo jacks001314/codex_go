@@ -18,6 +18,7 @@ import (
 
 	"codex_go/agent"
 	"codex_go/compact"
+	"codex_go/config"
 	"codex_go/eventmap"
 	"codex_go/gitutil"
 	"codex_go/mcp"
@@ -432,6 +433,9 @@ func (r *Router) readThreadRecordForFork(threadID session.ThreadID, includeArchi
 		record, err := liveThread.Read(includeArchived, includeHistory)
 		if err == nil {
 			r.applyIndexedThreadName(record)
+			if includeHistory {
+				record = refreshRouterForkRecordHistory(record)
+			}
 		}
 		return record, err
 	}
@@ -518,8 +522,37 @@ func (r *Router) readThreadRecord(threadID session.ThreadID, includeArchived boo
 	if err == nil {
 		r.applyIndexedThreadName(record)
 		r.applyLiveDaybreakProgramPropagationEnrollment(record)
+		if includeHistory {
+			record = refreshRouterForkRecordHistory(record)
+		}
 	}
 	return record, err
+}
+
+// refreshRouterForkRecordHistory refreshes only the inherited prefix of a root
+// reference-backed fork. It returns a copy so callers never mutate cached live
+// records or write inherited changes back into the child store.
+func refreshRouterForkRecordHistory(record *session.Record) *session.Record {
+	if record == nil || len(record.Items) == 0 || !forkRootHasInheritedHistory(record) ||
+		!boolFromMap(record.Metadata.Extra, forkRestoreContextWindowExtraKey) {
+		return record
+	}
+	windowID, _ := record.Metadata.Extra["auto_compact_context_window_id"].(string)
+	windowID = strings.TrimSpace(windowID)
+	if windowID == "" {
+		return record
+	}
+	prefixEnd := record.InheritedItems
+	if prefixEnd <= 0 || prefixEnd > len(record.Items) {
+		return record
+	}
+	prefix, changed := refreshRootForkContextWindowItems(record.Items[:prefixEnd], windowID)
+	if !changed {
+		return record
+	}
+	cloned := cloneRuntimeSessionRecord(record)
+	copy(cloned.Items[:prefixEnd], prefix)
+	return cloned
 }
 
 func (r *Router) saveThreadRecord(record *session.Record) error {
@@ -3346,6 +3379,14 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 	applyThreadForkOverrides(record, &params)
 	if record.Metadata.Extra == nil {
 		record.Metadata.Extra = map[string]any{}
+	}
+	if r != nil {
+		cfg, cfgErr := config.LoadWithOptions(codexHomeFromSessionStore(r.store), &config.LoadOptions{CWD: record.Metadata.CWD})
+		if cfgErr != nil || cfg == nil {
+			cfg = &config.Config{Values: map[string]any{}}
+		}
+		applyRuntimeConfigOverrides(cfg, threadRecordConfigOverrides(record))
+		_ = resetForkConversationWindowForConfig(record, cfg)
 	}
 	restoredForkSettings := restoredThreadSettings{}
 	if sourceRecord != nil {

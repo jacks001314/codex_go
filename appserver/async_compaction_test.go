@@ -335,8 +335,17 @@ func TestAsyncCompactionTakeReadyValidatesCapturedAttemptLikeRust(t *testing.T) 
 	if _, ok := installBackgroundCompactionCandidate(history, candidate, nil, 4); ok {
 		t.Fatal("candidate installed under a different auth owner")
 	}
-	if _, ok := installBackgroundCompactionCandidate(history[:1], candidate, nil, 3); ok {
+	if appended, ok := installBackgroundCompactionCandidate(append(append([]compact.Item(nil), history...), compact.Item{ID: "three", Type: "message", Role: "user", Text: "third"}), candidate, nil, 3); !ok || len(appended) != 3 || appended[0].ID != "summary" || appended[1].ID != "two" || appended[2].ID != "three" {
+		t.Fatalf("candidate with appended suffix = (%#v, %v), want suffix retained", appended, ok)
+	}
+	truncated := []compact.Item{{ID: "summary", Type: "message", Role: "user", Text: "bad"}}
+	if _, ok := installBackgroundCompactionCandidate(truncated, candidate, nil, 3); ok {
 		t.Fatal("candidate installed against a different history generation")
+	}
+	replaced := append([]compact.Item(nil), history...)
+	replaced[0] = compact.Item{ID: "one", Type: "message", Role: "user", Text: "rewritten"}
+	if _, ok := installBackgroundCompactionCandidate(replaced, candidate, nil, 3); ok {
+		t.Fatal("candidate installed against a rewritten history prefix")
 	}
 }
 

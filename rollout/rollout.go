@@ -2138,8 +2138,12 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	history := make([]json.RawMessage, 0, len(replacement))
-	var historyMetadata []json.RawMessage
+	type historyEntry struct {
+		raw      json.RawMessage
+		metadata json.RawMessage
+	}
+	entries := make([]historyEntry, 0, len(replacement))
+	hasHarnessMetadata := false
 	for i := range replacement {
 		item := replacement[i]
 		line, err := LineFromItem(&item, now)
@@ -2154,15 +2158,29 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 			}
 			raw = data
 		}
-		history = append(history, append(json.RawMessage(nil), raw...))
-		// Rust #38058: carry harness metadata in an aligned sidecar so the
-		// persisted replacement-history payload shape stays backward
-		// compatible. Metadata missing on an item is stored as an empty
-		// object so the sidecar stays aligned.
+		entry := historyEntry{raw: append(json.RawMessage(nil), raw...)}
 		if metadata, ok := rolloutItemHarnessMetadata(item); ok {
-			historyMetadata = append(historyMetadata, append(json.RawMessage(nil), metadata...))
-		} else if len(historyMetadata) > 0 || i > 0 {
-			historyMetadata = append(historyMetadata, json.RawMessage(`{}`))
+			entry.metadata = append(json.RawMessage(nil), metadata...)
+			hasHarnessMetadata = true
+		}
+		entries = append(entries, entry)
+	}
+	history := make([]json.RawMessage, 0, len(entries))
+	var historyMetadata []json.RawMessage
+	if hasHarnessMetadata {
+		// Rust #38058: emit an aligned sidecar only when at least one
+		// replacement item carries harness metadata. Missing items use
+		// CodexHarnessMetadata::default(), which serializes client_authored:false.
+		historyMetadata = make([]json.RawMessage, 0, len(entries))
+	}
+	for i := range entries {
+		history = append(history, entries[i].raw)
+		if hasHarnessMetadata {
+			if len(entries[i].metadata) > 0 {
+				historyMetadata = append(historyMetadata, entries[i].metadata)
+			} else {
+				historyMetadata = append(historyMetadata, json.RawMessage(`{"client_authored":false}`))
+			}
 		}
 	}
 	var compactionID *string
@@ -2179,9 +2197,17 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 	if len(windowIDs) > 2 {
 		currentWindowID = strings.TrimSpace(windowIDs[2])
 	}
+	var encodedReplacementHistory json.RawMessage
+	if replacement != nil {
+		encoded, marshalErr := json.Marshal(history)
+		if marshalErr != nil {
+			return marshalErr
+		}
+		encodedReplacementHistory = encoded
+	}
 	payloadValues := struct {
 		Message                    string                       `json:"message"`
-		ReplacementHistory         []json.RawMessage            `json:"replacement_history,omitempty"`
+		ReplacementHistory         json.RawMessage              `json:"replacement_history,omitempty"`
 		GuardianHistory            json.RawMessage              `json:"guardian_history,omitempty"`
 		ReplacementHistoryMetadata []json.RawMessage            `json:"replacement_history_metadata,omitempty"`
 		RetainedContext            *retainedctx.RetainedContext `json:"retained_context,omitempty"`
@@ -2194,7 +2220,7 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 		LatestTokenUsageRecord     *TokenUsageRecord            `json:"latest_token_usage_record"`
 	}{
 		Message:                    strings.TrimSpace(message),
-		ReplacementHistory:         history,
+		ReplacementHistory:         encodedReplacementHistory,
 		GuardianHistory:            guardianHistory,
 		ReplacementHistoryMetadata: historyMetadata,
 		RetainedContext:            retained,
@@ -2225,17 +2251,33 @@ func rolloutItemHarnessMetadata(item Item) (json.RawMessage, bool) {
 	if len(item.Data) == 0 {
 		return nil, false
 	}
-	switch value := item.Data["harness_metadata"].(type) {
-	case json.RawMessage:
-		if len(value) > 0 && string(value) != "null" {
-			return value, true
-		}
-	case string:
-		if strings.TrimSpace(value) != "" {
-			return json.RawMessage(value), true
-		}
+	value, ok := item.Data["harness_metadata"]
+	if !ok || value == nil {
+		return nil, false
 	}
-	return nil, false
+	var raw json.RawMessage
+	switch typed := value.(type) {
+	case json.RawMessage:
+		raw = append(json.RawMessage(nil), typed...)
+	case []byte:
+		raw = append(json.RawMessage(nil), typed...)
+	case string:
+		if strings.TrimSpace(typed) == "" {
+			return nil, false
+		}
+		raw = json.RawMessage(typed)
+	default:
+		encoded, err := json.Marshal(typed)
+		if err != nil {
+			return nil, false
+		}
+		raw = encoded
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+	return raw, true
 }
 
 func LineFromItem(item *Item, now time.Time) (*Line, error) {
@@ -2955,12 +2997,21 @@ func compactedEventFromPayload(data json.RawMessage) *CompactedEvent {
 	if len(data) == 0 {
 		return nil
 	}
+	fields := decodeCompactedPayloadFields(data)
+	if !fields.Present {
+		return nil
+	}
 	var event CompactedEvent
 	if err := json.Unmarshal(data, &event); err != nil {
 		return nil
 	}
-	if len(event.ReplacementHistory) == 0 && strings.TrimSpace(event.Message) == "" {
-		return nil
+	// Keep the typed event's presence semantics aligned with CompactedItemWire:
+	// absent/null replacement_history is None (nil raw), while [] is Some(empty)
+	// and must remain non-nil after a round trip.
+	if !fields.HasReplacement {
+		event.ReplacementHistory = nil
+	} else {
+		event.ReplacementHistory = append(json.RawMessage(nil), fields.ReplacementHistory...)
 	}
 	return &event
 }
@@ -3113,10 +3164,7 @@ func SavedMessageRetention(threadID string, lines []Line) *retainedctx.MessageRe
 // complete.
 func HasCompactionCheckpoint(lines []Line) bool {
 	for i := range lines {
-		if lines[i].Type != "compacted" {
-			continue
-		}
-		if compactedEventFromPayload(lines[i].Payload) != nil {
+		if lines[i].Type == "compacted" {
 			return true
 		}
 	}
@@ -3124,36 +3172,7 @@ func HasCompactionCheckpoint(lines []Line) bool {
 }
 
 func compactedReplacementItems(payload json.RawMessage) ([]Item, bool) {
-	event := compactedEventFromPayload(payload)
-	if event == nil || len(event.ReplacementHistory) == 0 {
-		return nil, false
-	}
-	var rawItems []json.RawMessage
-	if err := json.Unmarshal(event.ReplacementHistory, &rawItems); err != nil {
-		return nil, false
-	}
-	var historyMetadata []json.RawMessage
-	if len(event.ReplacementHistoryMetadata) > 0 {
-		_ = json.Unmarshal(event.ReplacementHistoryMetadata, &historyMetadata)
-	}
-	items := make([]Item, 0, len(rawItems))
-	for i := range rawItems {
-		line := Line{Type: "item", Item: rawItems[i]}
-		item, ok := ItemFromLine(&line)
-		if !ok {
-			continue
-		}
-		// Rust #38058: restore the aligned harness metadata sidecar so it
-		// survives compaction/truncation and later resume/fork replay.
-		if i < len(historyMetadata) && len(historyMetadata[i]) > 0 && string(historyMetadata[i]) != "null" && string(historyMetadata[i]) != "{}" {
-			if item.Data == nil {
-				item.Data = map[string]any{}
-			}
-			item.Data["harness_metadata"] = append(json.RawMessage(nil), historyMetadata[i]...)
-		}
-		items = append(items, *item)
-	}
-	return items, true
+	return compactedPayloadReplacementHistory(payload)
 }
 
 func rollbackItems(items []Item, numTurns int) []Item {

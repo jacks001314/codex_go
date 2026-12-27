@@ -5721,6 +5721,11 @@ func (r *RuntimeRouter) revertPaginatedThreadToImmutableRollout(threadID string,
 		}
 	}
 	record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
+	if record.HistoryBase != nil {
+		record.Metadata.Extra[historyBaseOriginRevertExtraKey] = "revert"
+	} else {
+		delete(record.Metadata.Extra, historyBaseOriginRevertExtraKey)
+	}
 	record.Metadata.Extra["rollout_path"] = replacementPath
 	record.Metadata.RolloutTurns = nil
 	record.Items = nil
@@ -6973,6 +6978,29 @@ func runtimeRecordIsSubagent(record *session.Record) bool {
 	return false
 }
 
+// forkRecordIsSubagent reports whether the forked child must use the
+// subagent window-restore rule. It intentionally does not rely on an existing
+// AgentPath: forkMetadata reconstructs the child's root path when the parent
+// has no path metadata.
+func forkRecordIsSubagent(record *session.Record) bool {
+	if record == nil {
+		return false
+	}
+	if runtimeRecordIsSubagent(record) {
+		return true
+	}
+	if strings.TrimSpace(string(record.ForkedFromID)) == "" && strings.TrimSpace(string(record.ParentThreadID)) == "" &&
+		session.HistoryInitializationFromExtra(record.Metadata.Extra) != session.HistoryInitializationWarmFork &&
+		session.HistoryInitializationFromExtra(record.Metadata.Extra) != session.HistoryInitializationColdFork {
+		return false
+	}
+	path := strings.TrimSpace(record.Metadata.AgentPath)
+	if path != "" && path != "/root" {
+		return true
+	}
+	return false
+}
+
 // turnThreadIsSubagent reports whether a turn's thread is a delegated subagent,
 // mirroring Rust's SessionSource::is_non_root_agent(). A missing store, unknown
 // thread, or lookup error fails open (treated as a root agent) so a transient
@@ -7681,6 +7709,7 @@ func (r *RuntimeRouter) handleEphemeralThreadForkRuntime(request *Request) (*Thr
 	if record.Metadata.Extra == nil {
 		record.Metadata.Extra = map[string]any{}
 	}
+	r.resetForkConversationWindows(record, r.forkConfigForRecord(record))
 	if _, exists := record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey]; !exists && r.services.Environment != nil && r.services.Environment.LocalSelectable() {
 		if roots := threadRecordRuntimeWorkspaceRoots(record, record.Metadata.CWD, nil); len(roots) > 0 {
 			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = []map[string]any{{"environmentId": execserverclient.LocalEnvironmentID, "cwd": record.Metadata.CWD, "workspaceRoots": roots}}
@@ -9927,6 +9956,7 @@ func (r *RuntimeRouter) handleActiveThreadForkRuntime(request *Request) (any, bo
 	}
 	applyThreadForkOverrides(record, &params)
 	r.normalizeThreadConfigRecord(record)
+	r.resetForkConversationWindows(record, r.forkConfigForRecord(record))
 	restoredForkSettings := restoredThreadSettings{}
 	if sourceRecord != nil {
 		restoredForkSettings = r.services.ThreadRouter.restorePersistedForkSettings(sourceRecord, record, &params)
@@ -14927,12 +14957,18 @@ func (r *RuntimeRouter) threadRecordForFork(threadID session.ThreadID, includeAr
 		return nil, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
 	}
 	if record, ok := r.ephemeralThreadRecord(threadID, includeHistory); ok {
+		if includeHistory {
+			r.ensureForkReadWindow(record)
+			record = r.refreshForkRestoredRecordHistory(record)
+		}
 		return record, nil
 	}
 	record, err := r.services.ThreadRouter.readThreadRecordForFork(threadID, includeArchived, includeHistory)
 	if err == nil {
 		if includeHistory {
 			r.attachRolloutTurnSnapshots(record)
+			r.ensureForkReadWindow(record)
+			record = r.refreshForkRestoredRecordHistory(record)
 		}
 		return record, nil
 	}
@@ -14961,6 +14997,10 @@ func (r *RuntimeRouter) threadRecord(threadID session.ThreadID, includeArchived 
 	// A loaded ephemeral thread only exists in memory, so it stays readable even
 	// when no thread store is configured (Rust #65767).
 	if record, ok := r.ephemeralThreadRecord(threadID, includeHistory); ok {
+		if includeHistory {
+			r.ensureForkReadWindow(record)
+			record = r.refreshForkRestoredRecordHistory(record)
+		}
 		return record, nil
 	}
 	if r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
@@ -14976,6 +15016,8 @@ func (r *RuntimeRouter) threadRecord(threadID session.ThreadID, includeArchived 
 	if err == nil {
 		if includeHistory {
 			r.attachRolloutTurnSnapshots(record)
+			r.ensureForkReadWindow(record)
+			record = r.refreshForkRestoredRecordHistory(record)
 		}
 		return record, nil
 	}
@@ -14986,6 +15028,11 @@ func (r *RuntimeRouter) threadRecord(threadID session.ThreadID, includeArchived 
 	if repairErr != nil {
 		return nil, repairErr
 	}
+	if includeHistory {
+		r.attachRolloutTurnSnapshots(record)
+		r.ensureForkReadWindow(record)
+		record = r.refreshForkRestoredRecordHistory(record)
+	}
 	if err := r.runtimeSaveThreadRecord(record); err != nil {
 		return nil, err
 	}
@@ -14993,6 +15040,251 @@ func (r *RuntimeRouter) threadRecord(threadID session.ThreadID, includeArchived 
 		record.Items = nil
 	}
 	return record, nil
+}
+
+// historyBaseOriginRevertExtraKey marks a HistoryBase written by a same-thread
+// revert. A reverted fork may retain ForkedFromID and an ancestor's physical
+// base id, so origin metadata avoids mistaking that base for inherited fork
+// history. Legacy records without the marker fall back to the id comparison.
+const historyBaseOriginRevertExtraKey = "history_base_origin"
+
+// forkHasInheritedHistoryBase reports whether record's HistoryBase references
+// another thread's history. Rust's `history_base.thread_id` is a physical
+// rollout id, which for a reverted thread can be the same logical id or a newer
+// rollout id. A revert keeps the logical thread id, so compare against both it
+// and the persisted rollout id before treating the base as a fork.
+func forkHasInheritedHistoryBase(record *session.Record) bool {
+	if record == nil || record.HistoryBase == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(stringFromMap(record.Metadata.Extra, historyBaseOriginRevertExtraKey)), "revert") {
+		return false
+	}
+	baseThreadID := strings.TrimSpace(string(record.HistoryBase.ThreadID))
+	if baseThreadID == "" {
+		return false
+	}
+	if baseThreadID == strings.TrimSpace(string(record.ID)) {
+		return false
+	}
+	if rolloutID := strings.TrimSpace(stringFromMap(record.Metadata.Extra, "rollout_id")); rolloutID != "" && baseThreadID == rolloutID {
+		return false
+	}
+	if path := strings.TrimSpace(stringFromMap(record.Metadata.Extra, "rollout_path")); path != "" {
+		if parsed, ok := rollout.ParseRolloutFileName(filepath.Base(path)); ok && baseThreadID == strings.TrimSpace(parsed.RolloutID) {
+			return false
+		}
+	}
+	return true
+}
+
+// recordHasForkProvenance recognizes copied and reference-backed forks. The
+// history_initialization marker is written by fork entry points; the parent
+// links cover legacy records and spawned children.
+func recordHasForkProvenance(record *session.Record) bool {
+	if record == nil {
+		return false
+	}
+	if strings.TrimSpace(string(record.ForkedFromID)) != "" || strings.TrimSpace(string(record.ParentThreadID)) != "" {
+		return true
+	}
+	switch session.HistoryInitializationFromExtra(record.Metadata.Extra) {
+	case session.HistoryInitializationWarmFork, session.HistoryInitializationColdFork:
+		return true
+	default:
+		return false
+	}
+}
+
+func forkRootHasInheritedHistory(record *session.Record) bool {
+	if record == nil || forkRecordIsSubagent(record) || !recordHasForkProvenance(record) {
+		return false
+	}
+	// Reference-backed forks have HistoryBase. Legacy copied forks have no
+	// HistoryBase, so there is nothing to splice out of a parent rollout.
+	return forkHasInheritedHistoryBase(record)
+}
+
+// refreshForkRestoredRecordHistory refreshes inherited hints when a root fork
+// read is materialized from a parent reference. Only the inherited prefix is
+// refreshed; child-owned suffix items remain untouched.
+func (r *RuntimeRouter) refreshForkRestoredRecordHistory(record *session.Record) *session.Record {
+	if record == nil || len(record.Items) == 0 || !forkRootHasInheritedHistory(record) ||
+		!boolFromMap(record.Metadata.Extra, forkRestoreContextWindowExtraKey) {
+		return record
+	}
+	windowID, _ := record.Metadata.Extra["auto_compact_context_window_id"].(string)
+	windowID = strings.TrimSpace(windowID)
+	if windowID == "" {
+		return record
+	}
+	prefixEnd := record.InheritedItems
+	if prefixEnd <= 0 || prefixEnd > len(record.Items) {
+		return record
+	}
+	prefix, changed := refreshRootForkContextWindowItems(record.Items[:prefixEnd], windowID)
+	if !changed {
+		return record
+	}
+	cloned := append([]session.Item(nil), record.Items...)
+	copy(cloned[:prefixEnd], prefix)
+	record.Items = cloned
+	return record
+}
+
+// persistedRecordWindowLineage resolves the window number and any valid
+// UUIDv7 identities stored on a record (Rust #59328). Each identity is
+// validated independently: an invalid persisted id is ignored while its window
+// number remains authoritative and the runtime mints a fresh UUIDv7 on demand.
+// A record without a stored window number still reconstructs window zero from
+// SessionMeta.ContextWindow when that identity is valid. If all persisted
+// extra ids are malformed and no number is stored, a valid SessionMeta identity
+// is used as the fallback rather than treating the fork as windowless.
+func persistedRecordWindowLineage(record *session.Record) (uint64, autoCompactWindowIDs, bool) {
+	if record == nil {
+		return 0, autoCompactWindowIDs{}, false
+	}
+	extra := record.Metadata.Extra
+	windowID, _ := extra["auto_compact_context_window_id"].(string)
+	windowID = strings.TrimSpace(windowID)
+	firstWindowID, _ := extra["auto_compact_first_context_window_id"].(string)
+	firstWindowID = strings.TrimSpace(firstWindowID)
+	previousWindowID, _ := extra["auto_compact_previous_context_window_id"].(string)
+	previousWindowID = strings.TrimSpace(previousWindowID)
+	sessionWindowID := ""
+	if len(record.Metadata.ContextWindow) > 0 {
+		var contextWindow struct {
+			WindowID      string `json:"window_id"`
+			WindowIDCamel string `json:"windowId"`
+		}
+		if json.Unmarshal(record.Metadata.ContextWindow, &contextWindow) == nil {
+			sessionWindowID = strings.TrimSpace(contextWindow.WindowID)
+			if sessionWindowID == "" {
+				sessionWindowID = strings.TrimSpace(contextWindow.WindowIDCamel)
+			}
+		}
+	}
+	if windowID == "" && firstWindowID == "" && previousWindowID == "" {
+		windowID = sessionWindowID
+	}
+	number := uint64(0)
+	hasNumber := false
+	if raw, exists := extra["auto_compact_window_number"]; exists && raw != nil {
+		switch value := raw.(type) {
+		case uint64:
+			number = value
+			hasNumber = true
+		case uint32:
+			number = uint64(value)
+			hasNumber = true
+		case int:
+			if value >= 0 {
+				number = uint64(value)
+				hasNumber = true
+			}
+		case int64:
+			if value >= 0 {
+				number = uint64(value)
+				hasNumber = true
+			}
+		case float64:
+			if value >= 0 && value == float64(uint64(value)) {
+				number = uint64(value)
+				hasNumber = true
+			}
+		case json.Number:
+			if parsed, err := strconv.ParseUint(string(value), 10, 64); err == nil {
+				number = parsed
+				hasNumber = true
+			}
+		case string:
+			if parsed, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64); err == nil {
+				number = parsed
+				hasNumber = true
+			}
+		}
+	}
+	parsedCurrent, hasCurrent := protocol.ParseContextWindowID(windowID)
+	parsedFirst, hasFirst := protocol.ParseContextWindowID(firstWindowID)
+	parsedPrevious, hasPrevious := protocol.ParseContextWindowID(previousWindowID)
+	if !hasCurrent && !hasFirst && !hasPrevious && sessionWindowID != "" {
+		// Extra IDs can all be legacy/malformed while SessionMeta still carries a
+		// valid window identity. Use that identity when there is no number to
+		// override it.
+		windowID = sessionWindowID
+		parsedCurrent, hasCurrent = protocol.ParseContextWindowID(windowID)
+	}
+	ids := autoCompactWindowIDs{}
+	if hasPrevious {
+		ids.Previous = parsedPrevious.String()
+	}
+	if hasFirst {
+		ids.First = parsedFirst.String()
+	}
+	if hasCurrent {
+		ids.Current = parsedCurrent.String()
+	}
+	if ids.First == "" && ids.Current != "" {
+		ids.First = ids.Current
+	}
+	if !hasNumber {
+		if !hasCurrent && ids.Current == "" {
+			return 0, ids, false
+		}
+		return 0, ids, true
+	}
+	return number, ids, true
+}
+
+// ensureForkReadWindow restores a persisted reset-fork window on load. The
+// persisted fork_restore_context_window marker is authoritative: changing the
+// current config after the fork must not reinterpret or discard its window.
+func (r *RuntimeRouter) ensureForkReadWindow(record *session.Record) {
+	if r == nil || record == nil || !recordHasForkProvenance(record) ||
+		!boolFromMap(record.Metadata.Extra, forkRestoreContextWindowExtraKey) {
+		return
+	}
+	number, ids, ok := persistedRecordWindowLineage(record)
+	if !ok {
+		return
+	}
+	r.contextWindowMu.Lock()
+	if r.restoredWindows == nil {
+		r.restoredWindows = map[string]bool{}
+	}
+	threadID := string(record.ID)
+	if r.restoredWindows[threadID] {
+		r.contextWindowMu.Unlock()
+		return
+	}
+	r.restoredWindows[threadID] = true
+	if r.windowNumbers == nil {
+		r.windowNumbers = map[string]uint64{}
+	}
+	if r.contextWindowIDs == nil {
+		r.contextWindowIDs = map[string]string{}
+	}
+	if r.firstContextWindowIDs == nil {
+		r.firstContextWindowIDs = map[string]string{}
+	}
+	if _, exists := r.windowNumbers[threadID]; !exists {
+		r.windowNumbers[threadID] = number
+	}
+	if r.contextWindowIDs[threadID] == "" {
+		r.contextWindowIDs[threadID] = ids.Current
+	}
+	if r.firstContextWindowIDs[threadID] == "" {
+		r.firstContextWindowIDs[threadID] = ids.First
+	}
+	if ids.Previous != "" {
+		if r.previousContextWindowIDs == nil {
+			r.previousContextWindowIDs = map[string]string{}
+		}
+		if r.previousContextWindowIDs[threadID] == "" {
+			r.previousContextWindowIDs[threadID] = ids.Previous
+		}
+	}
+	r.contextWindowMu.Unlock()
 }
 
 func (r *RuntimeRouter) ephemeralThreadRecord(threadID session.ThreadID, includeHistory bool) (*session.Record, bool) {
@@ -15004,6 +15296,163 @@ func (r *RuntimeRouter) ephemeralThreadRecord(threadID session.ThreadID, include
 
 func (r *RuntimeRouter) saveEphemeralThreadRecord(record *session.Record) bool {
 	return r != nil && r.threads.SaveEphemeralRecord(record)
+}
+
+const forkRestoreContextWindowExtraKey = "fork_restore_context_window"
+
+// forkShouldRestoreWindow mirrors Rust `restore_fork_window`: history/notes
+// enables a fresh fork window for every agent, and subagents additionally
+// reset theirs when token_budget is enabled. No-reset forks retain the
+// inherited window lineage.
+func forkShouldRestoreWindow(record *session.Record, cfg *config.Config) bool {
+	if record == nil || cfg == nil || !recordHasForkProvenance(record) {
+		return false
+	}
+	if cfg.HistoryNotes().Enabled() {
+		return true
+	}
+	return forkRecordIsSubagent(record) && features.Enabled(cfg.FeatureSettings(), "token_budget")
+}
+
+// clearForkWindowDecision removes the parent's persisted reset decision and
+// rollout marker copied by Store.ForkRecord. The child always decides its own
+// window treatment after this point.
+func clearForkWindowDecision(record *session.Record) {
+	if record == nil || record.Metadata.Extra == nil {
+		return
+	}
+	delete(record.Metadata.Extra, forkRestoreContextWindowExtraKey)
+	delete(record.Metadata.Extra, historyBaseOriginRevertExtraKey)
+}
+
+// clearInheritedForkWindowMetadata removes parent window state for a resetting
+// fork. It is only called on the restore_fork_window branch.
+func clearInheritedForkWindowMetadata(record *session.Record) {
+	if record == nil {
+		return
+	}
+	record.Metadata.ContextWindow = nil
+	if record.Metadata.Extra == nil {
+		return
+	}
+	for _, key := range []string{
+		"auto_compact_window_number",
+		"auto_compact_context_window_id",
+		"auto_compact_first_context_window_id",
+		"auto_compact_previous_context_window_id",
+	} {
+		delete(record.Metadata.Extra, key)
+	}
+	delete(record.Metadata.Extra, forkRestoreContextWindowExtraKey)
+}
+
+func resetForkConversationWindowForConfig(record *session.Record, cfg *config.Config) autoCompactWindowIDs {
+	if record == nil {
+		return autoCompactWindowIDs{}
+	}
+	clearForkWindowDecision(record)
+	if cfg == nil || !forkShouldRestoreWindow(record, cfg) {
+		// A no-reset fork keeps the rebuilt parent window lineage. If legacy
+		// metadata has no lineage at all, leave the record untouched so the
+		// runtime still allocates its ordinary initial window on first use.
+		number, ids, ok := persistedRecordWindowLineage(record)
+		if !ok {
+			return autoCompactWindowIDs{}
+		}
+		extra := ensureRecordExtra(record.Metadata.Extra)
+		if _, exists := extra["auto_compact_window_number"]; !exists {
+			extra["auto_compact_window_number"] = number
+		}
+		if strings.TrimSpace(stringFromMap(extra, "auto_compact_context_window_id")) == "" {
+			extra["auto_compact_context_window_id"] = ids.Current
+		}
+		if strings.TrimSpace(stringFromMap(extra, "auto_compact_first_context_window_id")) == "" {
+			extra["auto_compact_first_context_window_id"] = ids.First
+		}
+		if ids.Previous != "" && strings.TrimSpace(stringFromMap(extra, "auto_compact_previous_context_window_id")) == "" {
+			extra["auto_compact_previous_context_window_id"] = ids.Previous
+		}
+		record.Metadata.Extra = extra
+		return ids
+	}
+	subagent := forkRecordIsSubagent(record)
+	clearInheritedForkWindowMetadata(record)
+	windowID := newContextWindowID()
+	if parsed, ok := protocol.ParseContextWindowID(windowID); ok {
+		windowID = parsed.String()
+	}
+	ids := autoCompactWindowIDs{First: windowID, Current: windowID}
+	extra := ensureRecordExtra(record.Metadata.Extra)
+	extra["auto_compact_window_number"] = uint64(0)
+	extra["auto_compact_context_window_id"] = ids.Current
+	extra["auto_compact_first_context_window_id"] = ids.First
+	extra[forkRestoreContextWindowExtraKey] = true
+	delete(extra, "auto_compact_previous_context_window_id")
+	record.Metadata.ContextWindow = []byte(`{"window_id":"` + ids.Current + `"}`)
+	record.Metadata.Extra = extra
+	if !subagent {
+		if record.HistoryBase == nil {
+			record.Items, _ = refreshRootForkContextWindowItems(record.Items, ids.Current)
+		} else if prefixEnd := record.InheritedItems; prefixEnd > 0 && prefixEnd <= len(record.Items) {
+			prefix, changed := refreshRootForkContextWindowItems(record.Items[:prefixEnd], ids.Current)
+			if changed {
+				cloned := append([]session.Item(nil), record.Items...)
+				copy(cloned[:prefixEnd], prefix)
+				record.Items = cloned
+			}
+		}
+	}
+	return ids
+}
+
+func (r *RuntimeRouter) forkConfigForRecord(record *session.Record) *config.Config {
+	if r == nil || record == nil {
+		return nil
+	}
+	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{ThreadID: string(record.ID), CWD: record.Metadata.CWD, Config: threadRecordConfigOverrides(record)})
+	if err != nil || cfg == nil {
+		return nil
+	}
+	return cfg
+}
+
+func (r *RuntimeRouter) resetForkConversationWindows(record *session.Record, cfg *config.Config) autoCompactWindowIDs {
+	ids := resetForkConversationWindowForConfig(record, cfg)
+	if r == nil || record == nil {
+		return autoCompactWindowIDs{}
+	}
+	number, ids, ok := persistedRecordWindowLineage(record)
+	if !ok {
+		return autoCompactWindowIDs{}
+	}
+	r.contextWindowMu.Lock()
+	if r.windowNumbers == nil {
+		r.windowNumbers = map[string]uint64{}
+	}
+	if r.contextWindowIDs == nil {
+		r.contextWindowIDs = map[string]string{}
+	}
+	if r.firstContextWindowIDs == nil {
+		r.firstContextWindowIDs = map[string]string{}
+	}
+	threadID := string(record.ID)
+	r.windowNumbers[threadID] = number
+	r.contextWindowIDs[threadID] = ids.Current
+	r.firstContextWindowIDs[threadID] = ids.First
+	if ids.Previous != "" {
+		if r.previousContextWindowIDs == nil {
+			r.previousContextWindowIDs = map[string]string{}
+		}
+		r.previousContextWindowIDs[threadID] = ids.Previous
+	} else {
+		delete(r.previousContextWindowIDs, threadID)
+	}
+	if r.restoredWindows == nil {
+		r.restoredWindows = map[string]bool{}
+	}
+	r.restoredWindows[threadID] = true
+	r.contextWindowMu.Unlock()
+	return ids
 }
 
 func (r *RuntimeRouter) runtimeSaveThreadRecord(record *session.Record) error {
@@ -15020,6 +15469,23 @@ func (r *RuntimeRouter) runtimeSaveThreadRecord(record *session.Record) error {
 		return liveThread.Save(record)
 	}
 	return r.services.ThreadRouter.store.Save(record)
+}
+
+func (r *RuntimeRouter) runtimeMutateThreadRecord(threadID session.ThreadID, mutate func(*session.Record) (bool, error)) (*session.Record, bool, error) {
+	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
+		return nil, false, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
+	}
+	if r.threads != nil {
+		if record, changed, err := r.threads.MutateEphemeralRecord(threadID, mutate); err == nil {
+			return record, changed, nil
+		} else if !errors.Is(err, session.ErrThreadNotFound) {
+			return nil, false, err
+		}
+		if liveThread := r.threads.LiveThread(threadID); liveThread != nil {
+			return liveThread.MutateRecord(mutate)
+		}
+	}
+	return r.services.ThreadRouter.store.MutateRecord(threadID, mutate)
 }
 
 func (r *RuntimeRouter) runtimeMutateThreadItems(threadID session.ThreadID, mutate func([]session.Item) (bool, error)) (*session.Record, error) {
@@ -24936,8 +25402,133 @@ func (r *RuntimeRouter) windowIDForThread(threadID string) string {
 	return turn.ConversationWindowID(threadID, r.windowNumberForThread(threadID))
 }
 
+// autoCompactWindowSnapshot captures the exact per-thread entries under the
+// context-window mutex, including whether each map held the key, so a failed
+// installation can restore the original state without parsing persisted extras.
+type autoCompactWindowSnapshot struct {
+	windowNumber        uint64
+	hasWindowNumber     bool
+	contextWindowID     string
+	hasContextWindowID  bool
+	firstWindowID       string
+	hasFirstWindowID    bool
+	previousWindowID    string
+	hasPreviousWindowID bool
+	restored            bool
+}
+
+func (r *RuntimeRouter) captureAutoCompactWindowSnapshotLocked(threadID string) autoCompactWindowSnapshot {
+	snapshot := autoCompactWindowSnapshot{}
+	if r.windowNumbers != nil {
+		snapshot.windowNumber, snapshot.hasWindowNumber = r.windowNumbers[threadID]
+	}
+	if r.contextWindowIDs != nil {
+		snapshot.contextWindowID, snapshot.hasContextWindowID = r.contextWindowIDs[threadID]
+	}
+	if r.firstContextWindowIDs != nil {
+		snapshot.firstWindowID, snapshot.hasFirstWindowID = r.firstContextWindowIDs[threadID]
+	}
+	if r.previousContextWindowIDs != nil {
+		snapshot.previousWindowID, snapshot.hasPreviousWindowID = r.previousContextWindowIDs[threadID]
+	}
+	if r.restoredWindows != nil {
+		snapshot.restored = r.restoredWindows[threadID]
+	}
+	return snapshot
+}
+
+func (r *RuntimeRouter) restoreAutoCompactWindowSnapshot(threadID string, snapshot autoCompactWindowSnapshot) {
+	threadID = strings.TrimSpace(threadID)
+	if r == nil || threadID == "" {
+		return
+	}
+	r.contextWindowMu.Lock()
+	defer r.contextWindowMu.Unlock()
+	restoreMapValue := func(values map[string]string, value string, present bool) map[string]string {
+		if present {
+			if values == nil {
+				values = map[string]string{}
+			}
+			values[threadID] = value
+			return values
+		}
+		if values != nil {
+			delete(values, threadID)
+		}
+		return values
+	}
+	if snapshot.hasWindowNumber {
+		if r.windowNumbers == nil {
+			r.windowNumbers = map[string]uint64{}
+		}
+		r.windowNumbers[threadID] = snapshot.windowNumber
+	} else if r.windowNumbers != nil {
+		delete(r.windowNumbers, threadID)
+	}
+	r.contextWindowIDs = restoreMapValue(r.contextWindowIDs, snapshot.contextWindowID, snapshot.hasContextWindowID)
+	r.firstContextWindowIDs = restoreMapValue(r.firstContextWindowIDs, snapshot.firstWindowID, snapshot.hasFirstWindowID)
+	r.previousContextWindowIDs = restoreMapValue(r.previousContextWindowIDs, snapshot.previousWindowID, snapshot.hasPreviousWindowID)
+	if snapshot.restored {
+		if r.restoredWindows == nil {
+			r.restoredWindows = map[string]bool{}
+		}
+		r.restoredWindows[threadID] = true
+	} else if r.restoredWindows != nil {
+		delete(r.restoredWindows, threadID)
+	}
+}
+
 func uint64PtrAppserver(value uint64) *uint64 {
 	return &value
+}
+
+// advanceAutoCompactWindowForMutation advances the thread's window number and
+// window ID under the context-window mutex and returns the new lineage plus the
+// exact pre-advance snapshot. Callers invoke it inside a thread record
+// mutation lock after validation succeeds.
+func (r *RuntimeRouter) advanceAutoCompactWindowForMutation(threadID string) (uint64, autoCompactWindowIDs, autoCompactWindowSnapshot) {
+	threadID = strings.TrimSpace(threadID)
+	if r == nil || threadID == "" {
+		return 0, autoCompactWindowIDs{}, autoCompactWindowSnapshot{}
+	}
+	r.contextWindowMu.Lock()
+	defer r.contextWindowMu.Unlock()
+	snapshot := r.captureAutoCompactWindowSnapshotLocked(threadID)
+	if r.windowNumbers == nil {
+		r.windowNumbers = map[string]uint64{}
+	}
+	if r.contextWindowIDs == nil {
+		r.contextWindowIDs = map[string]string{}
+	}
+	current := r.contextWindowIDs[threadID]
+	if current == "" {
+		current = newContextWindowID()
+		r.contextWindowIDs[threadID] = current
+	}
+	if r.firstContextWindowIDs == nil {
+		r.firstContextWindowIDs = map[string]string{}
+	}
+	first := r.firstContextWindowIDs[threadID]
+	if first == "" {
+		first = current
+		r.firstContextWindowIDs[threadID] = first
+	}
+	if r.previousContextWindowIDs == nil {
+		r.previousContextWindowIDs = map[string]string{}
+	}
+	previous := current
+	next := newContextWindowID()
+	if parsed, ok := protocol.ParseContextWindowID(next); ok {
+		next = parsed.String()
+	}
+	r.previousContextWindowIDs[threadID] = previous
+	r.contextWindowIDs[threadID] = next
+	r.windowNumbers[threadID]++
+	return r.windowNumbers[threadID], autoCompactWindowIDs{
+		First:    first,
+		Previous: previous,
+		Current:  next,
+	}, snapshot
 }
 
 // advanceWindowNumber increments a thread's context window number after
@@ -25011,18 +25602,14 @@ func (r *RuntimeRouter) restoreConversationWindow(threadID string) {
 	r.contextWindowMu.Unlock()
 
 	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
-	if err != nil || record == nil || len(record.Metadata.Extra) == 0 {
+	if err != nil || record == nil {
 		return
 	}
-	extra := record.Metadata.Extra
-	number, hasNumber := extra["auto_compact_window_number"]
-	windowID, _ := extra["auto_compact_context_window_id"].(string)
-	windowID = strings.TrimSpace(windowID)
-	firstWindowID, _ := extra["auto_compact_first_context_window_id"].(string)
-	firstWindowID = strings.TrimSpace(firstWindowID)
-	previousWindowID, _ := extra["auto_compact_previous_context_window_id"].(string)
-	previousWindowID = strings.TrimSpace(previousWindowID)
-	if !hasNumber && windowID == "" {
+	// Rust reconstructs window zero from SessionMeta.context_window when the
+	// rollout has no surviving compaction checkpoint, and otherwise restores
+	// the checkpoint's full lineage.
+	number, persisted, ok := persistedRecordWindowLineage(record)
+	if !ok {
 		return
 	}
 	r.contextWindowMu.Lock()
@@ -25030,37 +25617,27 @@ func (r *RuntimeRouter) restoreConversationWindow(threadID string) {
 	if r.windowNumbers == nil {
 		r.windowNumbers = map[string]uint64{}
 	}
-	if restored, err := strconv.ParseUint(strings.TrimSpace(fmt.Sprint(number)), 10, 64); err == nil {
-		if _, known := r.windowNumbers[threadID]; !known {
-			r.windowNumbers[threadID] = restored
-		}
+	if _, known := r.windowNumbers[threadID]; !known {
+		r.windowNumbers[threadID] = number
 	}
-	// Rust #59328: persisted ids outside the UUIDv7 format are ignored, so a
-	// legacy value cannot pin the resumed thread to an unsupported identity.
-	if parsed, ok := protocol.ParseContextWindowID(windowID); ok {
-		if r.contextWindowIDs == nil {
-			r.contextWindowIDs = map[string]string{}
+	if r.contextWindowIDs == nil {
+		r.contextWindowIDs = map[string]string{}
+	}
+	if r.contextWindowIDs[threadID] == "" {
+		r.contextWindowIDs[threadID] = persisted.Current
+	}
+	if r.firstContextWindowIDs == nil {
+		r.firstContextWindowIDs = map[string]string{}
+	}
+	if r.firstContextWindowIDs[threadID] == "" {
+		r.firstContextWindowIDs[threadID] = persisted.First
+	}
+	if persisted.Previous != "" {
+		if r.previousContextWindowIDs == nil {
+			r.previousContextWindowIDs = map[string]string{}
 		}
-		if r.contextWindowIDs[threadID] == "" {
-			r.contextWindowIDs[threadID] = parsed.String()
-		}
-		if r.firstContextWindowIDs == nil {
-			r.firstContextWindowIDs = map[string]string{}
-		}
-		if r.firstContextWindowIDs[threadID] == "" {
-			if parsedFirst, firstOK := protocol.ParseContextWindowID(firstWindowID); firstOK {
-				r.firstContextWindowIDs[threadID] = parsedFirst.String()
-			} else {
-				r.firstContextWindowIDs[threadID] = parsed.String()
-			}
-		}
-		if parsedPrevious, previousOK := protocol.ParseContextWindowID(previousWindowID); previousOK {
-			if r.previousContextWindowIDs == nil {
-				r.previousContextWindowIDs = map[string]string{}
-			}
-			if r.previousContextWindowIDs[threadID] == "" {
-				r.previousContextWindowIDs[threadID] = parsedPrevious.String()
-			}
+		if r.previousContextWindowIDs[threadID] == "" {
+			r.previousContextWindowIDs[threadID] = persisted.Previous
 		}
 	}
 }

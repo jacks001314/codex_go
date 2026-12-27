@@ -214,10 +214,11 @@ func (m *HistoryManager) trimPreTurnContextUpdates(firstInstructionTurn, cut int
 		}
 		switch item.Role {
 		case "developer":
-			if !eventmap.IsContextualDevMessageContent(item.Content) {
+			contextual, nonContextual := eventmap.ContextualDevMessageContentWithKinds(item.Content, item.ContentItemKinds)
+			if !contextual {
 				return cut
 			}
-			if eventmap.HasNonContextualDevMessageContent(item.Content) {
+			if nonContextual {
 				m.referenceContextItem = nil
 			}
 			cut--
@@ -260,7 +261,10 @@ func filterModelSwitchInstructions(item *HistoryItem) bool {
 	hasKinds := len(item.ContentItemKinds) > 0
 	retainedKinds := make([]string, 0, len(item.Content))
 	for index, part := range item.Content {
-		if part.Kind == eventmap.ContentInputText && strings.HasPrefix(strings.TrimSpace(part.Text), "<model_switch>") {
+		trimmedText := strings.TrimSpace(part.Text)
+		if part.Kind == eventmap.ContentInputText &&
+			((strings.HasPrefix(trimmedText, "<model_switch>") && strings.HasSuffix(trimmedText, "</model_switch>")) ||
+				(strings.HasPrefix(trimmedText, "<persistent_mode>") && strings.HasSuffix(trimmedText, "</persistent_mode>"))) {
 			continue
 		}
 		retained = append(retained, part)

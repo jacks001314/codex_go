@@ -1427,6 +1427,32 @@ func (m *ThreadManager) DeleteEphemeralRecord(threadID session.ThreadID) bool {
 	return true
 }
 
+// MutateEphemeralRecord applies mutate to a clone under the ephemeral record
+// write lock and publishes the replacement atomically with concurrent appends.
+func (m *ThreadManager) MutateEphemeralRecord(threadID session.ThreadID, mutate func(*session.Record) (bool, error)) (*session.Record, bool, error) {
+	if m == nil || strings.TrimSpace(string(threadID)) == "" || mutate == nil {
+		return nil, false, session.ErrThreadNotFound
+	}
+	mu, records := m.ephemeralStorage()
+	mu.Lock()
+	defer mu.Unlock()
+	record, ok := records[string(threadID)]
+	if !ok || record == nil {
+		return nil, false, session.ErrThreadNotFound
+	}
+	// Mutate a clone so an error or a stale candidate cannot leave a partially
+	// modified in-memory record behind.
+	working := cloneRuntimeSessionRecord(record)
+	changed, err := mutate(working)
+	if err != nil {
+		return nil, false, err
+	}
+	if changed {
+		records[string(threadID)] = working
+	}
+	return cloneRuntimeSessionRecord(working), changed, nil
+}
+
 func (m *ThreadManager) AppendEphemeralItems(threadID session.ThreadID, items []session.Item) (*session.Record, bool) {
 	if m == nil || strings.TrimSpace(string(threadID)) == "" {
 		return nil, false

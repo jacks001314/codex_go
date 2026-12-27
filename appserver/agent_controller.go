@@ -404,6 +404,11 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 		record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
 		record.Metadata.Extra[requestCountryExtraKey] = requestCountryExtraValue(country)
 	}
+	if forkedHistory {
+		if cfg, configErr := c.router.effectiveConfigForThreadRecord(string(threadID), record); configErr == nil && cfg != nil {
+			c.router.resetForkConversationWindows(record, cfg)
+		}
+	}
 	if err := c.router.runtimeSaveThreadRecord(record); err != nil {
 		c.cleanupProvisionalSpawn(string(threadID))
 		return nil, recordRuntimeAgentSpawnFailure(c, ctx, err, tool.AgentErrorContextChildStartup, forkMode)

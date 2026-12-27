@@ -285,6 +285,7 @@ func TestCompactThreadRejectsStaleCandidateAfterHistoryReplacementLikeRust(t *te
 	state.mu.Lock()
 	state.lastAttempt = &compactionAttemptKey{
 		HistoryVersion:      generation,
+		PrefixLen:           len(originalHistory),
 		ModelSlug:           "gpt-5.4",
 		CompactionHash:      router.modelCompHash("gpt-5.4"),
 		AuthOwnerGeneration: authOwner,

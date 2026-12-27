@@ -144,21 +144,11 @@ func compactionResumeMetadataFromLine(line *Line) *compactionResumeMetadata {
 // resume metadata contributes attribution. An incomplete newest compaction gets
 // no older fallback.
 func selectAttributionCheckpoint(lines []Line) *compactionResumeMetadata {
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := &lines[i]
-		if line.Type != "compacted" {
-			continue
-		}
-		event := compactedEventFromPayload(line.Payload)
-		if event == nil {
-			continue
-		}
-		if len(event.ReplacementHistory) == 0 || event.WindowNumber == nil {
-			return nil
-		}
-		return compactionResumeMetadataFromLine(line)
+	fields, index, ok := selectInputCompaction(lines, historyModeFromLines(lines))
+	if !ok || index < 0 || fields == nil {
+		return nil
 	}
-	return nil
+	return compactionResumeMetadataFromLine(&lines[index])
 }
 
 // attributionEvent is the decoded subset of a `turn_started`, `turn_complete`,

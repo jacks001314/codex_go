@@ -406,6 +406,24 @@ func parseHookPromptFragment(text string) (hookPromptFragment, bool) {
 	return hookPromptFragment{Text: parsed.Text, HookRunID: parsed.HookRunID}, true
 }
 
+const SavedPrefixKind = "permissions.approved_command_prefix_saved"
+
+// ContextualDevFragments mirrors Rust's contextual_dev_fragments
+// (core/src/event_mapping.rs): each positional fragment is classified as
+// rollback-trimmable contextual developer content either by its harness-owned
+// content_item_kinds entry or by its legacy literal prefix.
+func ContextualDevFragments(message []ContentItem, kinds []string) []bool {
+	matched := make([]bool, len(message))
+	for index := range message {
+		if index < len(kinds) && kinds[index] == SavedPrefixKind {
+			matched[index] = true
+			continue
+		}
+		matched[index] = isContextualDevFragment(&message[index])
+	}
+	return matched
+}
+
 func IsContextualDevMessageContent(message []ContentItem) bool {
 	for _, item := range message {
 		if isContextualDevFragment(&item) {
@@ -422,6 +440,17 @@ func HasNonContextualDevMessageContent(message []ContentItem) bool {
 		}
 	}
 	return false
+}
+
+func ContextualDevMessageContentWithKinds(message []ContentItem, kinds []string) (contextual, nonContextual bool) {
+	for _, matched := range ContextualDevFragments(message, kinds) {
+		if matched {
+			contextual = true
+		} else {
+			nonContextual = true
+		}
+	}
+	return contextual, nonContextual
 }
 
 func ParseTurnItem(item *ResponseItem) (*TurnItem, bool) {

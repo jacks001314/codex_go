@@ -233,6 +233,21 @@ func (l *LiveThread) AppendItems(items []Item) (*Record, error) {
 	return state.store.AppendItems(state.threadID, items)
 }
 
+// MutateRecord applies an atomic record mutation through the live persistence
+// handle, keeping the same serialization as ordinary live appends and saves.
+func (l *LiveThread) MutateRecord(mutate func(*Record) (bool, error)) (*Record, bool, error) {
+	if l == nil || l.state == nil {
+		return nil, false, fmt.Errorf("%w: live thread is nil", ErrInvalidThreadID)
+	}
+	state := l.state
+	state.mu.RLock()
+	defer state.mu.RUnlock()
+	if state.closed {
+		return nil, false, l.closedError()
+	}
+	return state.store.MutateRecord(state.threadID, mutate)
+}
+
 // MutateItems applies an atomic item update through the live persistence
 // handle, keeping the same serialization as ordinary live appends.
 func (l *LiveThread) MutateItems(mutate func([]Item) (bool, error)) (*Record, error) {

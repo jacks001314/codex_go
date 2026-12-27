@@ -24,6 +24,25 @@ func RecordFromPathResolved(codexHome string, path string, archived bool) (*sess
 	if err != nil || record.HistoryBase == nil {
 		return record, err
 	}
+	// A compaction checkpoint is a complete replacement for the model-visible
+	// history. When it survives in the child's own rollout, do not prepend the
+	// parent's inherited prefix again: the checkpoint must remain authoritative
+	// after a cold resume. Folded compactions (legacy `message` only) still use
+	// the inherited prefix because they did not persist a replacement history.
+	if hasReplacement, err := recordHasCompactionReplacement(path); err != nil {
+		return nil, err
+	} else if hasReplacement {
+		record.Items = append([]session.Item(nil), record.Items...)
+		record.Metadata.RolloutTurns = append([]session.TurnSnapshot(nil), record.Metadata.RolloutTurns...)
+		record.HistoryBase = nil
+		record.InheritedItems = 0
+		record.InheritedTurns = 0
+		if record.Metadata.Extra != nil {
+			delete(record.Metadata.Extra, "history_base")
+			delete(record.Metadata.Extra, "last_inherited_turn_id")
+		}
+		return record, nil
+	}
 	visiting := map[string]struct{}{}
 	if parsed, ok := ParseRolloutFileName(filepath.Base(path)); ok && strings.TrimSpace(parsed.RolloutID) != "" {
 		visiting[strings.TrimSpace(parsed.RolloutID)] = struct{}{}
@@ -48,6 +67,25 @@ func RecordFromPathResolved(codexHome string, path string, archived bool) (*sess
 		}
 	}
 	return record, nil
+}
+
+// recordHasCompactionReplacement reports whether the child rollout has a
+// surviving replacement-history checkpoint. A rolled-back checkpoint does not
+// replace the inherited prefix; the same reverse segment replay used for cold
+// resumes decides survival.
+func recordHasCompactionReplacement(path string) (bool, error) {
+	lines, _, err := Load(path)
+	if err != nil {
+		return false, err
+	}
+	fallback := time.Time{}
+	for i := range lines {
+		if lines[i].Meta != nil {
+			fallback = parseMetaTimestamp(lines[i].Meta.Timestamp)
+			break
+		}
+	}
+	return reconstructRolloutHistory(lines, fallback).Checkpoint != nil, nil
 }
 
 func resolveHistoryPrefix(codexHome string, position HistoryPosition, visiting map[string]struct{}) ([]session.Item, []session.TurnSnapshot, error) {

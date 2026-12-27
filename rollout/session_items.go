@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	"codex_go/compact"
+	"codex_go/eventmap"
 	"codex_go/retainedctx"
 	"codex_go/session"
 	"codex_go/utils"
@@ -659,7 +661,8 @@ func RecordFromPath(path string, archived bool) (*session.Record, error) {
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	items, rolloutTurns := sessionItemsFromRolloutLines(lines, createdAt)
+	reconstructed := reconstructRolloutHistory(lines, createdAt)
+	items, rolloutTurns := reconstructed.Items, reconstructed.Turns
 	// Rust #57553: a resumed thread uses the newest dynamic-tool catalog in its
 	// rollout, including an explicit clear, instead of only the creation
 	// metadata.
@@ -743,7 +746,51 @@ func RecordFromPath(path string, archived bool) (*session.Record, error) {
 	applyRolloutContextMetadata(record, lines)
 	applyRolloutTurnAttributionMetadata(record, lines)
 	applyRolloutTokenUsageMetadata(record, lines)
+	applyReconstructedRolloutWindow(record, reconstructed.Window)
 	return record, nil
+}
+
+// applyReconstructedRolloutWindow restores the window lineage Rust's
+// reconstruct_rollout derives from the surviving compaction or the initial
+// SessionMeta.context_window. Persisted extras are rebuilt from scratch so a
+// rolled-back checkpoint cannot leave stale identities behind.
+func applyReconstructedRolloutWindow(record *session.Record, window reconstructedContextWindow) {
+	if record == nil {
+		return
+	}
+	extra := cloneAnyMap(record.Metadata.Extra)
+	if window.HasWindow && extra == nil {
+		extra = map[string]any{}
+	}
+	for _, key := range []string{
+		"auto_compact_window_number",
+		"auto_compact_context_window_id",
+		"auto_compact_first_context_window_id",
+		"auto_compact_previous_context_window_id",
+	} {
+		delete(extra, key)
+	}
+	if window.HasWindow && extra != nil {
+		extra["auto_compact_window_number"] = window.Number
+	}
+	if window.FirstID != "" && extra != nil {
+		extra["auto_compact_first_context_window_id"] = window.FirstID
+	}
+	if window.PreviousID != "" && extra != nil {
+		extra["auto_compact_previous_context_window_id"] = window.PreviousID
+	}
+	if window.ID != "" && extra != nil {
+		extra["auto_compact_context_window_id"] = window.ID
+		record.Metadata.ContextWindow = json.RawMessage(`{"window_id":` + strconv.Quote(window.ID) + `}`)
+	} else if window.Source == "compaction" || window.Source == "fallback" {
+		// A surviving compaction or fallback count owns the current window. Do
+		// not leave a stale SessionMeta initial identity for the runtime to reuse
+		// when checkpoint identities were malformed or legacy/fallback suppression won.
+		record.Metadata.ContextWindow = nil
+	}
+	if extra != nil {
+		record.Metadata.Extra = extra
+	}
 }
 
 // attachedThreadParentID mirrors Rust's
@@ -1499,42 +1546,8 @@ func applyTurnContextMetadata(metadata *session.Metadata, raw json.RawMessage) {
 }
 
 func sessionItemsFromRolloutLines(lines []Line, fallback time.Time) ([]session.Item, []session.TurnSnapshot) {
-	builder := newRolloutReplayBuilder(fallback)
-	for i := range lines {
-		builder.rolloutOrdinal = uint64(i + 1)
-		if lines[i].ThreadRolledBack != nil {
-			builder.rollback(int(lines[i].ThreadRolledBack.NumTurns))
-			continue
-		}
-		if lines[i].Type == "compacted" {
-			if replacement, ok := compactedReplacementItems(lines[i].Payload); ok {
-				builder.resetForCompactedReplacement()
-				for j := range replacement {
-					sessionItem := SessionItemFromRolloutItem(&replacement[j], lineItemCreatedAt(&lines[i], fallback), len(builder.items))
-					if sessionItem.ID == "" {
-						continue
-					}
-					builder.appendExistingItem(sessionItem)
-				}
-			} else {
-				builder.markCompacted(i)
-			}
-			continue
-		}
-		if lines[i].Type == "event_msg" && builder.handleEventLine(&lines[i], i) {
-			continue
-		}
-		item, ok := ItemFromLine(&lines[i])
-		if !ok {
-			continue
-		}
-		sessionItem := SessionItemFromRolloutItem(item, lineItemCreatedAt(&lines[i], fallback), len(builder.items))
-		if sessionItem.ID == "" {
-			continue
-		}
-		builder.appendExistingItem(sessionItem)
-	}
-	return builder.finish()
+	reconstructed := reconstructRolloutHistory(lines, fallback)
+	return reconstructed.Items, reconstructed.Turns
 }
 
 // ReviewHistoryItems reconstructs the original review evidence from a rollout,
@@ -1610,6 +1623,8 @@ type rolloutReplayBuilder struct {
 	// rollback after a compaction replacement must still be able to remove a
 	// pre-compaction turn from the ordered turn index.
 	rolledBackTurnIDs map[string]bool
+	HistoryBase       []session.Item
+	HistorySuffix     []session.Item
 }
 
 type rolloutReplayTurn struct {
@@ -1694,18 +1709,27 @@ func (b *rolloutReplayBuilder) rollback(numTurns int) {
 	removedForCompactedHistory := numTurns
 	b.finishCurrentTurn()
 	b.items = rollbackSessionItems(b.items, numTurns)
-	if numTurns >= len(b.turns) {
-		b.turns = nil
-	} else if numTurns > 0 {
-		for _, turn := range b.turns[len(b.turns)-numTurns:] {
-			if turn.ID != "" && !isSyntheticRolloutTurn(turn.ID) {
-				if b.rolledBackTurnIDs == nil {
-					b.rolledBackTurnIDs = map[string]bool{}
-				}
-				b.rolledBackTurnIDs[turn.ID] = true
-			}
+	// Keep the ordered turn index consistent with the instruction-boundary
+	// history cut. Non-user segments do not consume a rollback turn; surviving
+	// turns before the cut stay recorded and removed ones are marked so later
+	// attribution reads cannot resurrect them.
+	remainingItems := b.items
+	if len(b.turns) > 0 {
+		keptTurns := len(b.turns)
+		for keptTurns > 0 && len(instructionBoundaryTurnIDs(remainingItems)) < keptTurns {
+			keptTurns--
 		}
-		b.turns = b.turns[:len(b.turns)-numTurns]
+		if keptTurns < len(b.turns) {
+			for _, turn := range b.turns[keptTurns:] {
+				if turn.ID != "" && !isSyntheticRolloutTurn(turn.ID) {
+					if b.rolledBackTurnIDs == nil {
+						b.rolledBackTurnIDs = map[string]bool{}
+					}
+					b.rolledBackTurnIDs[turn.ID] = true
+				}
+			}
+			b.turns = append([]session.TurnSnapshot(nil), b.turns[:keptTurns]...)
+		}
 	}
 	if b.sawCompactionInReplay && removedForCompactedHistory > 0 {
 		// A compaction replacement cleared the visible window; the rollback
@@ -1714,6 +1738,24 @@ func (b *rolloutReplayBuilder) rollback(numTurns int) {
 		// resurrect a removed turn.
 		b.rollbackRemovedBeforeCompaction += removedForCompactedHistory
 	}
+}
+
+func instructionBoundaryTurnIDs(items []session.Item) map[string]bool {
+	ids := map[string]bool{}
+	for i := range items {
+		if !sessionItemCountsAsInstructionBoundary(&items[i]) {
+			continue
+		}
+		if id := firstNonEmptyString(
+			stringFromMap(items[i].Metadata, "turnId"),
+			stringFromMap(items[i].Metadata, "turn_id"),
+			stringFromMap(items[i].Data, "turnId"),
+			stringFromMap(items[i].Data, "turn_id"),
+		); id != "" && !isSyntheticRolloutTurn(id) {
+			ids[id] = true
+		}
+	}
+	return ids
 }
 
 func (b *rolloutReplayBuilder) markCompacted(lineIndex int) {
@@ -2545,35 +2587,465 @@ func stringPtrFromAnyAt(values []any, index int) *string {
 	return &value
 }
 
+// rollbackSessionItems mirrors Rust ContextManager::drop_last_n_user_turns.
+// Rollbacks cut the model-visible history at instruction-turn boundaries rather
+// than grouping items by synthetic turn IDs: contextual developer/user updates
+// immediately above the cut are trimmed, while session-prefix items before the
+// first instruction turn survive and session-end realtime inputs remain saved
+// context instead of consuming a rollback turn.
 func rollbackSessionItems(items []session.Item, numTurns int) []session.Item {
 	if numTurns <= 0 || len(items) == 0 {
 		return append([]session.Item(nil), items...)
 	}
-	turnIDs := make([]string, 0)
-	seen := make(map[string]bool)
+	positions := make([]int, 0, 4)
 	for i := range items {
-		turnID := sessionItemTurnID(&items[i], i)
-		if seen[turnID] {
-			continue
+		if sessionItemCountsAsInstructionBoundary(&items[i]) {
+			positions = append(positions, i)
 		}
-		seen[turnID] = true
-		turnIDs = append(turnIDs, turnID)
 	}
-	if numTurns >= len(turnIDs) {
-		return []session.Item{}
+	if len(positions) == 0 {
+		return append([]session.Item(nil), items...)
 	}
-	drop := make(map[string]bool)
-	for _, turnID := range turnIDs[len(turnIDs)-numTurns:] {
-		drop[turnID] = true
+	firstInstructionTurn := positions[0]
+	cut := firstInstructionTurn
+	if numTurns < len(positions) {
+		cut = positions[len(positions)-numTurns]
 	}
-	out := make([]session.Item, 0, len(items))
-	for i := range items {
-		if drop[sessionItemTurnID(&items[i], i)] {
-			continue
+	cut = trimPreTurnContextUpdates(items, firstInstructionTurn, cut)
+	out := append([]session.Item(nil), items[:cut]...)
+	if cut == firstInstructionTurn {
+		if firstTurnID := firstNonEmptyString(
+			stringFromMap(items[firstInstructionTurn].Metadata, "turnId"),
+			stringFromMap(items[firstInstructionTurn].Metadata, "turn_id"),
+			stringFromMap(items[firstInstructionTurn].Data, "turnId"),
+			stringFromMap(items[firstInstructionTurn].Data, "turn_id"),
+		); firstTurnID != "" {
+			out = filterRolledBackDeveloperInstructions(out, firstTurnID)
 		}
-		out = append(out, items[i])
 	}
 	return out
+}
+
+func trimPreTurnContextUpdates(items []session.Item, firstInstructionTurn, cut int) int {
+	for cut > firstInstructionTurn {
+		previous := &items[cut-1]
+		if sessionItemRealtimeSessionEndInput(previous) {
+			break
+		}
+		response := sessionItemResponsePayload(previous)
+		if response == nil {
+			break
+		}
+		role := strings.ToLower(strings.TrimSpace(response.role))
+		switch role {
+		case "developer":
+			kinds := sessionItemContentItemKinds(previous)
+			contextual := eventmap.ContextualDevFragments(response.content, kinds)
+			contextualCount := 0
+			for _, matched := range contextual {
+				if matched {
+					contextualCount++
+				}
+			}
+			if contextualCount == 0 {
+				return cut
+			}
+			cut--
+		case "user":
+			if !eventmap.IsContextualUserMessageContent(response.content) {
+				return cut
+			}
+			cut--
+		default:
+			return cut
+		}
+	}
+	return cut
+}
+
+func filterRolledBackDeveloperInstructions(items []session.Item, firstTurnID string) []session.Item {
+	retained := make([]session.Item, 0, len(items))
+	for i := range items {
+		item := items[i]
+		turnID := firstNonEmptyString(
+			stringFromMap(item.Metadata, "turnId"),
+			stringFromMap(item.Metadata, "turn_id"),
+			stringFromMap(item.Data, "turnId"),
+			stringFromMap(item.Data, "turn_id"),
+		)
+		response := sessionItemResponsePayload(&item)
+		if turnID != firstTurnID || response == nil || strings.ToLower(strings.TrimSpace(response.role)) != "developer" {
+			retained = append(retained, item)
+			continue
+		}
+		if filterModelSwitchAndPersistentModeContent(&item, response) {
+			retained = append(retained, item)
+		}
+	}
+	return retained
+}
+
+func filterModelSwitchAndPersistentModeContent(item *session.Item, response *parsedSessionMessage) bool {
+	if item == nil || response == nil {
+		return false
+	}
+	kinds := sessionItemContentItemKinds(item)
+	kept := make([]session.ContentPart, 0, len(response.content))
+	keptEventContent := 0
+	keptKinds := make([]string, 0, len(response.content))
+	for index, part := range response.content {
+		remove := part.Kind == eventmap.ContentInputText && isModelSwitchOrPersistentModeText(part.Text)
+		if !remove {
+			keptEventContent++
+			if index < len(kinds) {
+				keptKinds = append(keptKinds, kinds[index])
+			}
+		}
+	}
+	if keptEventContent == len(response.content) {
+		return true
+	}
+	if keptEventContent == 0 {
+		return false
+	}
+	// Rewrite the raw payload with the surviving fragments, keeping positional
+	// content_item_kinds aligned with the removed fragments.
+	for _, part := range response.content {
+		if part.Kind != eventmap.ContentInputText || !isModelSwitchOrPersistentModeText(part.Text) {
+			kept = append(kept, session.ContentPart{Type: string(part.Kind), Text: part.Text})
+		}
+	}
+	rawParts := make([]map[string]any, 0, len(kept))
+	for _, part := range kept {
+		rawParts = append(rawParts, map[string]any{"type": part.Type, "text": part.Text})
+	}
+	object := map[string]any{}
+	if len(item.Raw) > 0 {
+		if json.Unmarshal(item.Raw, &object) != nil || object == nil {
+			return true
+		}
+	} else {
+		object["id"] = item.ID
+		object["type"] = "message"
+		object["role"] = "developer"
+	}
+	object["content"] = rawParts
+	if len(keptKinds) > 0 {
+		passthrough, _ := object["internal_chat_message_metadata_passthrough"].(map[string]any)
+		if passthrough == nil {
+			passthrough = map[string]any{}
+		}
+		passthrough["content_item_kinds"] = keptKinds
+		object["internal_chat_message_metadata_passthrough"] = passthrough
+	}
+	encoded, err := json.Marshal(object)
+	if err != nil {
+		return true
+	}
+	item.Raw = encoded
+	item.Content = kept
+	item.Text = ""
+	for _, part := range kept {
+		if part.Type == "input_text" {
+			item.Text = part.Text
+			break
+		}
+	}
+	if metadata := cloneAnyMap(item.Metadata); metadata != nil {
+		metadata["rawResponseItem"] = jsonRawToAny(encoded)
+		item.Metadata = metadata
+	}
+	return true
+}
+
+func isModelSwitchOrPersistentModeText(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	return (strings.HasPrefix(trimmed, "<model_switch>") && strings.HasSuffix(trimmed, "</model_switch>")) ||
+		(strings.HasPrefix(trimmed, "<persistent_mode>") && strings.HasSuffix(trimmed, "</persistent_mode>"))
+}
+
+type parsedSessionMessage struct {
+	role    string
+	content []eventmap.ContentItem
+}
+
+func sessionItemHarnessRealtimeSessionEndInput(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	for _, metadata := range []map[string]any{item.Data, item.Metadata} {
+		if metadata == nil {
+			continue
+		}
+		value, ok := metadata["harness_metadata"]
+		if !ok || value == nil {
+			continue
+		}
+		if raw, ok := sessionItemHarnessMetadataRaw(value); ok && lineItemHarnessRealtimeSessionEndInput(raw) {
+			return true
+		}
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil && object != nil {
+			for _, container := range []map[string]any{
+				object,
+				mapValue(object, "metadata"),
+				mapValue(object, "harness_metadata"),
+				mapValue(object, "internal_chat_message_metadata_passthrough"),
+			} {
+				if container == nil {
+					continue
+				}
+				if value, ok := container["realtime_session_end_input"].(bool); ok && value {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func sessionItemHarnessMetadataRaw(value any) (json.RawMessage, bool) {
+	switch typed := value.(type) {
+	case json.RawMessage:
+		if rawJSONNull(typed) {
+			return nil, false
+		}
+		return typed, true
+	case []byte:
+		if len(bytes.TrimSpace(typed)) == 0 {
+			return nil, false
+		}
+		return json.RawMessage(typed), true
+	case string:
+		if strings.TrimSpace(typed) == "" {
+			return nil, false
+		}
+		return json.RawMessage(typed), true
+	default:
+		encoded, err := json.Marshal(typed)
+		if err != nil || rawJSONNull(encoded) {
+			return nil, false
+		}
+		return encoded, true
+	}
+}
+
+func sessionItemRealtimeSessionEndInput(item *session.Item) bool {
+	return sessionItemHarnessRealtimeSessionEndInput(item)
+}
+
+func sessionItemResponsePayload(item *session.Item) *parsedSessionMessage {
+	if item == nil {
+		return nil
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil && object != nil && !legacyRolloutItemWrapper(object) {
+			rawMessage, ok := parsedSessionMessageFromObject(object)
+			if !ok {
+				return nil
+			}
+			return rawMessage
+		}
+	}
+	// No model-visible raw payload: fall back to the session item shape only
+	// for message-like items.
+	normalized := normalizeRolloutItemType(item.Type)
+	if normalized != "message" && normalized != "agent_message" && normalized != "assistant_message" && normalized != "user_message" {
+		return nil
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Role))
+	if role == "" {
+		role = rolloutMessageRole(item)
+	}
+	if normalized == "agent_message" || normalized == "assistant_message" {
+		if item.Role == "" {
+			role = "assistant"
+		}
+	}
+	parts := make([]eventmap.ContentItem, 0, len(item.Content))
+	for _, part := range item.Content {
+		parts = append(parts, eventmap.ContentItem{Kind: eventmap.ContentKind(strings.ToLower(strings.TrimSpace(part.Type))), Text: part.Text})
+	}
+	if len(parts) == 0 && strings.TrimSpace(item.Text) != "" {
+		parts = append(parts, eventmap.ContentItem{Kind: eventmap.ContentInputText, Text: item.Text})
+	}
+	return &parsedSessionMessage{role: role, content: parts}
+}
+
+func parsedSessionMessageFromObject(object map[string]any) (*parsedSessionMessage, bool) {
+	rawType := strings.ToLower(strings.TrimSpace(stringFromAny(object["type"])))
+	if rawType == "agent_message" || rawType == "agentmessage" {
+		// A true ResponseItem::AgentMessage is an instruction boundary. A Go
+		// assistant message normalized to agent_message carries role=assistant
+		// or Message shape instead and is handled below.
+		encoded, err := json.Marshal(object)
+		if err != nil || !isRolloutAgentMessageItem(encoded) {
+			return nil, false
+		}
+		return &parsedSessionMessage{role: "agent_message"}, true
+	}
+	if rawType != "message" {
+		return nil, false
+	}
+	role := strings.ToLower(strings.TrimSpace(stringFromAny(object["role"])))
+	rawContent, exists := object["content"]
+	if !exists || rawContent == nil {
+		return nil, false
+	}
+	encoded, err := json.Marshal(rawContent)
+	if err != nil {
+		return nil, false
+	}
+	content, ok := rawRolloutContentItems(encoded)
+	if !ok {
+		return nil, false
+	}
+	return &parsedSessionMessage{role: role, content: content}, true
+}
+
+func sessionItemContentItemKinds(item *session.Item) []string {
+	if item == nil {
+		return nil
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil {
+			if passthrough := mapValue(object, "internal_chat_message_metadata_passthrough"); passthrough != nil {
+				if kinds := rolloutStringSlice(passthrough["content_item_kinds"]); kinds != nil {
+					return kinds
+				}
+				if kinds := rolloutStringSlice(passthrough["contentItemKinds"]); kinds != nil {
+					return kinds
+				}
+			}
+		}
+	}
+	if len(item.Content) > 0 {
+		kinds := make([]string, 0, len(item.Content))
+		for _, part := range item.Content {
+			kinds = append(kinds, part.Type)
+		}
+		if len(kinds) > 0 {
+			return kinds
+		}
+	}
+	return nil
+}
+
+func rolloutStringSlice(value any) []string {
+	switch typed := value.(type) {
+	case []string:
+		return append([]string(nil), typed...)
+	case []any:
+		out := make([]string, 0, len(typed))
+		for _, entry := range typed {
+			text, ok := entry.(string)
+			if !ok {
+				return nil
+			}
+			out = append(out, text)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func sessionItemCountsAsInstructionBoundary(item *session.Item) bool {
+	if item == nil || sessionItemHarnessRealtimeSessionEndInput(item) {
+		return false
+	}
+	if len(item.Raw) > 0 {
+		var object map[string]any
+		if json.Unmarshal(item.Raw, &object) == nil && object != nil && !legacyRolloutItemWrapper(object) {
+			rawType := strings.ToLower(strings.TrimSpace(stringFromAny(object["type"])))
+			if rawType == "agent_message" || rawType == "agentmessage" {
+				if role := strings.ToLower(strings.TrimSpace(stringFromAny(object["role"]))); role == "assistant" {
+					encoded, err := json.Marshal(object["content"])
+					if err != nil {
+						return false
+					}
+					content, ok := rawRolloutContentItems(encoded)
+					return ok && isInterAgentInstructionContent(content)
+				}
+				encoded, err := json.Marshal(object)
+				if err != nil {
+					return false
+				}
+				return isRolloutAgentMessageItem(encoded)
+			}
+			if rawType == "message" {
+				role := strings.ToLower(strings.TrimSpace(stringFromAny(object["role"])))
+				if role != "user" && role != "assistant" {
+					return false
+				}
+				rawContent, exists := object["content"]
+				if !exists || rawContent == nil {
+					return false
+				}
+				encoded, err := json.Marshal(rawContent)
+				if err != nil {
+					return false
+				}
+				content, ok := rawRolloutContentItems(encoded)
+				if !ok {
+					return false
+				}
+				if eventmap.IsContextualUserMessageContent(content) {
+					return false
+				}
+				if role == "assistant" {
+					return isInterAgentInstructionContent(content)
+				}
+				for _, part := range content {
+					if part.Kind == eventmap.ContentInputText && strings.HasPrefix(part.Text, compact.SummaryPrefix+"\n") {
+						return false
+					}
+				}
+				return true
+			}
+			return false
+		}
+	}
+	normalized := normalizeRolloutItemType(item.Type)
+	if normalized == "agent_message" {
+		// In the session item view, ordinary assistant messages are normalized
+		// to agent_message. Without a recorded raw ResponseItem payload they are
+		// transcript projections, not instruction boundaries.
+		return false
+	}
+	if normalized != "message" && normalized != "user_message" && normalized != "assistant_message" {
+		return false
+	}
+	role := strings.ToLower(strings.TrimSpace(item.Role))
+	if role == "" {
+		role = rolloutMessageRole(item)
+	}
+	if role != "user" && role != "assistant" {
+		return false
+	}
+	content := make([]eventmap.ContentItem, 0, len(item.Content))
+	for _, part := range item.Content {
+		content = append(content, eventmap.ContentItem{Kind: eventmap.ContentKind(strings.ToLower(strings.TrimSpace(part.Type))), Text: part.Text})
+	}
+	if len(content) == 0 && strings.TrimSpace(item.Text) != "" {
+		content = append(content, eventmap.ContentItem{Kind: eventmap.ContentInputText, Text: item.Text})
+	}
+	if eventmap.IsContextualUserMessageContent(content) {
+		return false
+	}
+	if role == "assistant" {
+		return isInterAgentInstructionContent(content)
+	}
+	for _, part := range content {
+		if part.Kind == eventmap.ContentInputText && strings.HasPrefix(part.Text, compact.SummaryPrefix+"\n") {
+			return false
+		}
+	}
+	return true
 }
 
 func sessionItemTurnID(item *session.Item, index int) string {
@@ -2621,6 +3093,13 @@ func SessionItemFromRolloutItem(item *Item, createdAt time.Time, index int) sess
 		var raw any
 		if err := json.Unmarshal(item.Raw, &raw); err == nil {
 			metadata["rawResponseItem"] = raw
+		}
+	}
+	// Legacy or synthetic session items without a stored response payload
+	// still need the summary classification visible to replay consumers.
+	if metadata["kind"] == nil {
+		if kind := firstNonEmptyString(stringFromMap(item.Data, "kind"), stringFromMap(item.Metadata, "kind")); kind != "" {
+			metadata["kind"] = kind
 		}
 	}
 	if turnID := firstNonEmptyString(stringFromMap(item.Metadata, "turnId"), stringFromMap(item.Metadata, "turn_id"), stringFromMap(item.Data, "turnId"), stringFromMap(item.Data, "turn_id")); turnID != "" {

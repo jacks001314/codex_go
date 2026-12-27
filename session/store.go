@@ -949,6 +949,9 @@ func (s *Store) Revert(threadID ThreadID, beforeTurnID string) (*Record, error) 
 	record.InheritedItems = 0
 	record.InheritedTurns = 0
 	record.HistoryBase = nil
+	if record.Metadata.Extra != nil {
+		delete(record.Metadata.Extra, "history_base_origin")
+	}
 	record.UpdatedAt = time.Now().UTC()
 	if err := s.saveLocked(record); err != nil {
 		return nil, err
@@ -1263,6 +1266,33 @@ func (s *Store) AppendItem(threadID ThreadID, item Item) (*Record, error) {
 		return nil, err
 	}
 	return record, nil
+}
+
+// MutateRecord applies mutate to a freshly materialized stored record under the
+// same lock that serializes the write, then saves it when changed. It is the
+// safe primitive for history replacement: a read followed by Save can overwrite
+// items appended concurrently by another writer with the stale snapshot.
+func (s *Store) MutateRecord(threadID ThreadID, mutate func(*Record) (bool, error)) (*Record, bool, error) {
+	if s == nil {
+		return nil, false, ErrThreadNotFound
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readLocked(threadID, true, true)
+	if err != nil {
+		return nil, false, err
+	}
+	changed, err := mutate(record)
+	if err != nil {
+		return nil, false, err
+	}
+	if !changed {
+		return record, false, nil
+	}
+	if err := s.saveLocked(record); err != nil {
+		return nil, false, err
+	}
+	return record, true, nil
 }
 
 // MutateItems applies mutate to the stored thread's items under the same lock
@@ -3300,6 +3330,10 @@ func forkMetadata(source *Record, options ForkOptions, now time.Time, itemCount 
 	// path: it names the parent's immutable rollout and would make idempotent
 	// rollout creation and state reconciliation operate on the parent.
 	delete(metadata.Extra, "rollout_path")
+	// A child always decides its own fork window and history-base treatment;
+	// never inherit the parent's persisted restore/revert markers.
+	delete(metadata.Extra, "fork_restore_context_window")
+	delete(metadata.Extra, "history_base_origin")
 	mode := string(options.Mode)
 	if mode == "" {
 		mode = string(ForkAll)

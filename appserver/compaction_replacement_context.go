@@ -24,6 +24,12 @@ type compactionReplacementContext struct {
 	TurnContextPayload json.RawMessage
 	WorldState         json.RawMessage
 	Record             *session.Record
+	PreparedWindowHint *preparedContextWindowHint
+	// PreparedWindowHintIndex is the position in Items where the prepared
+	// hint renders when a caller does not install a prefix candidate. When a
+	// background candidate is installed, its own initial context retains the
+	// hint at the position observed in the replacement context.
+	PreparedWindowHintIndex int
 }
 
 func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, request *runtimeCompactRequest, record *session.Record) (*compactionReplacementContext, error) {
@@ -92,6 +98,15 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 	}
 	initialContextItems := orderCompactionInitialContextItems(runConfig.InitialContextItems, runConfig.Instructions, contextRecord)
 	initialContextItems = normalizeCompactionReplacementContextItems(initialContextItems, runConfig.Instructions)
+	preparedHintIndex := initialContextWindowHintIndex(initialContextItems)
+	preparedHint := runConfig.PreparedWindowHint
+	if preparedHintIndex >= 0 && preparedHint != nil {
+		// The hint was already rendered once by appTurnConfigWithOptions; only
+		// its window identity changes after compaction advances the window.
+		if shape, ok := initialContextItems[preparedHintIndex].(map[string]any); ok {
+			preparedHint = preparedHint.withShapeFrom(shape)
+		}
+	}
 	_ = latest
 	// Rust #59633 refreshes the command-session snapshot after compaction: the
 	// replacement window starts without the earlier fragment, so re-render it
@@ -130,6 +145,12 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 	// Re-render the final context once more after the apps provider ran so the
 	// replacement window shows exact Rust grouping and no duplicate fragments.
 	initialContextItems = normalizeCompactionReplacementContextItems(initialContextItems, runConfig.Instructions)
+	preparedHintIndex = initialContextWindowHintIndex(initialContextItems)
+	if preparedHintIndex >= 0 && preparedHint != nil {
+		if shape, ok := initialContextItems[preparedHintIndex].(map[string]any); ok {
+			preparedHint = preparedHint.withShapeFrom(shape)
+		}
+	}
 	items, err := compactItemsFromInputItems(initialContextItems, request.TurnID, startedAt)
 	if err != nil {
 		return nil, err
@@ -148,12 +169,14 @@ func (r *RuntimeRouter) buildCompactionReplacementContext(ctx context.Context, r
 		worldState = append(json.RawMessage(nil), latest.Metadata.WorldState...)
 	}
 	return &compactionReplacementContext{
-		Items:              items,
-		RunConfig:          runConfig,
-		TurnContext:        turnContext,
-		TurnContextPayload: payload,
-		WorldState:         worldState,
-		Record:             latest,
+		Items:                   items,
+		RunConfig:               runConfig,
+		TurnContext:             turnContext,
+		TurnContextPayload:      payload,
+		WorldState:              worldState,
+		Record:                  latest,
+		PreparedWindowHint:      preparedHint,
+		PreparedWindowHintIndex: preparedHintIndex,
 	}, nil
 }
 
@@ -273,15 +296,18 @@ func compactItemsFromInputItems(items []any, turnID string, now time.Time) ([]co
 			}
 		}
 		out = append(out, compact.Item{
-			ID:      itemID,
-			Type:    itemType,
-			Role:    role,
-			Text:    text,
-			Kind:    stringFromMap(payload, "kind"),
-			TurnID:  itemTurnID,
-			Created: now,
-			Data:    payload,
-			Raw:     append(json.RawMessage(nil), raw...),
+			ID:        itemID,
+			Type:      itemType,
+			Role:      role,
+			Name:      strings.TrimSpace(stringFromMap(payload, "name")),
+			Namespace: strings.TrimSpace(stringFromMap(payload, "namespace")),
+			CallID:    strings.TrimSpace(stringFromMap(payload, "call_id")),
+			Text:      text,
+			Kind:      stringFromMap(payload, "kind"),
+			TurnID:    itemTurnID,
+			Created:   now,
+			Data:      payload,
+			Raw:       append(json.RawMessage(nil), raw...),
 		})
 	}
 	return out, nil

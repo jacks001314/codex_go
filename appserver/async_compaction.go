@@ -76,6 +76,7 @@ func asyncCompactionNonRootAgent(threadSource string, subagentSource string) boo
 
 type compactionAttemptKey struct {
 	HistoryVersion      uint64
+	PrefixLen           int
 	ModelSlug           string
 	CompactionHash      string
 	AuthOwnerGeneration uint64
@@ -104,8 +105,10 @@ type backgroundCompactionCandidate struct {
 // will summarize. Later history items remain in place when the candidate is
 // installed.
 func captureBackgroundCompactionInput(history []compact.Item, prefixLen int, turnState string, window compactionResponseWindow, baseInstructions string, modelSlug string, compactionHash string, authOwnerGeneration uint64, usableWindow int64, retainClientToolOutputs bool) backgroundCompactionInput {
-	generation := compact.HistoryVersion(history)
 	prefixLen = max(0, min(prefixLen, len(history)))
+	// Rust #70036/#59531: the prefix generation fingerprints the captured prefix,
+	// not the trimmed full history, so a later append leaves the prefix valid.
+	generation := compact.HistoryVersion(history[:prefixLen])
 	history, _ = compact.TrimFunctionCallHistoryToFitContextWindow(history, int(usableWindow), baseInstructions, retainClientToolOutputs)
 	authOwner := authOwnerGeneration
 	return backgroundCompactionInput{
@@ -125,6 +128,16 @@ func captureBackgroundCompactionInput(history []compact.Item, prefixLen int, tur
 }
 
 type backgroundCompactionRunner func(context.Context, backgroundCompactionInput) (*backgroundCompactionCandidate, error)
+
+// backgroundPrefixMatches reports whether history still has the captured
+// prefix at the same length and history version. Appending items after the
+// prefix does not invalidate it; a history replacement or rewrite does.
+func backgroundPrefixMatches(history []compact.Item, prefix compact.CompactionPrefix) bool {
+	if prefix.Generation == 0 || prefix.Len < 0 || prefix.Len > len(history) {
+		return false
+	}
+	return compact.HistoryVersion(history[:prefix.Len]) == prefix.Generation
+}
 
 // asyncCompactionState holds the newest candidate and cancels in-flight
 // speculative requests when its session shuts down. The turn loop is wired in a
@@ -168,8 +181,14 @@ func (s *asyncCompactionState) MaybeStart(ctx context.Context, input backgroundC
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	prefix := input.Prefix
+	if prefix.Generation == 0 || prefix.Len < 0 || prefix.Len > len(input.History) {
+		prefix.Generation = compact.HistoryVersion(input.History)
+		prefix.Len = len(input.History)
+	}
 	key := compactionAttemptKey{
-		HistoryVersion:      compact.HistoryVersion(input.History),
+		HistoryVersion:      prefix.Generation,
+		PrefixLen:           prefix.Len,
 		ModelSlug:           input.ModelSlug,
 		CompactionHash:      input.CompactionHash,
 		AuthOwnerGeneration: input.AuthOwnerGeneration,
@@ -207,7 +226,7 @@ func (s *asyncCompactionState) MaybeStart(ctx context.Context, input backgroundC
 			return
 		}
 		candidate.Key = key
-		candidate.Prefix = input.Prefix
+		candidate.Prefix = prefix
 		candidate.Input = input
 		s.candidate = candidate
 		s.mu.Unlock()
@@ -216,8 +235,9 @@ func (s *asyncCompactionState) MaybeStart(ctx context.Context, input backgroundC
 	return true
 }
 
-// TakeReady returns a completed candidate only when the captured history,
+// TakeReady returns a completed candidate only when the captured prefix,
 // model, compaction hash, and auth owner still match the foreground step.
+// Appends after the captured prefix leave the candidate valid.
 func (s *asyncCompactionState) TakeReady(currentHistory []compact.Item, modelSlug string, compactionHash string, authOwnerGeneration uint64) *backgroundCompactionCandidate {
 	if s == nil {
 		return nil
@@ -225,7 +245,7 @@ func (s *asyncCompactionState) TakeReady(currentHistory []compact.Item, modelSlu
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.lastAttempt == nil || s.resultCh == nil ||
-		s.lastAttempt.HistoryVersion != compact.HistoryVersion(currentHistory) ||
+		!backgroundPrefixMatches(currentHistory, compact.CompactionPrefix{Generation: s.lastAttempt.HistoryVersion, Len: s.lastAttempt.PrefixLen}) ||
 		s.lastAttempt.ModelSlug != strings.TrimSpace(modelSlug) ||
 		s.lastAttempt.CompactionHash != strings.TrimSpace(compactionHash) ||
 		s.lastAttempt.AuthOwnerGeneration != authOwnerGeneration {
@@ -234,7 +254,7 @@ func (s *asyncCompactionState) TakeReady(currentHistory []compact.Item, modelSlu
 	select {
 	case candidate := <-s.resultCh:
 		s.resultCh = nil
-		if candidate == nil || candidate.Prefix.Generation != s.lastAttempt.HistoryVersion {
+		if candidate == nil || candidate.Prefix.Generation != s.lastAttempt.HistoryVersion || candidate.Prefix.Len != s.lastAttempt.PrefixLen {
 			s.candidate = nil
 			return nil
 		}
@@ -247,14 +267,14 @@ func (s *asyncCompactionState) TakeReady(currentHistory []compact.Item, modelSlu
 
 // WaitForPending awaits the current speculative request when foreground
 // compaction is due. It returns nil when the request no longer matches the
-// foreground history/model/hash/auth owner.
+// foreground prefix/model/hash/auth owner.
 func (s *asyncCompactionState) WaitForPending(ctx context.Context, currentHistory []compact.Item, modelSlug string, compactionHash string, authOwnerGeneration uint64) *backgroundCompactionCandidate {
 	if s == nil {
 		return nil
 	}
 	s.mu.Lock()
 	if s.lastAttempt == nil || s.resultCh == nil ||
-		s.lastAttempt.HistoryVersion != compact.HistoryVersion(currentHistory) ||
+		!backgroundPrefixMatches(currentHistory, compact.CompactionPrefix{Generation: s.lastAttempt.HistoryVersion, Len: s.lastAttempt.PrefixLen}) ||
 		s.lastAttempt.ModelSlug != strings.TrimSpace(modelSlug) ||
 		s.lastAttempt.CompactionHash != strings.TrimSpace(compactionHash) ||
 		s.lastAttempt.AuthOwnerGeneration != authOwnerGeneration {
@@ -269,7 +289,7 @@ func (s *asyncCompactionState) WaitForPending(ctx context.Context, currentHistor
 	}
 	select {
 	case candidate := <-resultCh:
-		if candidate == nil || candidate.Prefix.Generation != compact.HistoryVersion(currentHistory) {
+		if candidate == nil || !backgroundPrefixMatches(currentHistory, candidate.Prefix) {
 			return nil
 		}
 		s.mu.Lock()
@@ -288,8 +308,7 @@ func installBackgroundCompactionCandidate(currentHistory []compact.Item, candida
 		return nil, false
 	}
 	prefix := candidate.Prefix
-	if prefix.Generation == 0 || prefix.Generation != compact.HistoryVersion(currentHistory) ||
-		prefix.Len < 0 || prefix.Len > len(currentHistory) {
+	if !backgroundPrefixMatches(currentHistory, prefix) {
 		return nil, false
 	}
 	if prefix.AuthOwnerGeneration != nil && *prefix.AuthOwnerGeneration != currentAuthOwnerGeneration {

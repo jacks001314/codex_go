@@ -6069,6 +6069,10 @@ func (r *RuntimeRouter) appendRuntimeCompacted(threadID string, turnID string, m
 }
 
 func (r *RuntimeRouter) appendRuntimeCompactedWithResponse(threadID string, turnID string, message string, replacement []session.Item, compactionResponseID string, now time.Time) error {
+	return r.appendRuntimeCompactedWithWindow(threadID, turnID, message, replacement, compactionResponseID, now, r.windowNumberForThread(threadID), r.autoCompactWindowIDsForThread(threadID))
+}
+
+func (r *RuntimeRouter) appendRuntimeCompactedWithWindow(threadID string, turnID string, message string, replacement []session.Item, compactionResponseID string, now time.Time, windowNumber uint64, windowIDs autoCompactWindowIDs) error {
 	items := make([]rollout.Item, 0, len(replacement))
 	for i := range replacement {
 		item := rollout.ItemFromSessionItem(&replacement[i])
@@ -6081,10 +6085,6 @@ func (r *RuntimeRouter) appendRuntimeCompactedWithResponse(threadID string, turn
 	// resumed thread can still show its original instructions even though the
 	// model's history was compacted.
 	retained := r.retainedContextForThread(threadID)
-	// Rust stamps the window the compaction starts on the checkpoint
-	// (`CompactedItem::window_number`); the window already advanced above, so
-	// this is the new window, not the replaced one.
-	windowNumber := uint64PtrAppserver(r.windowNumberForThread(threadID))
 	return r.withRuntimeRollout(threadID, func(recorder *rollout.Recorder) error {
 		resume := checkpointResumeMetadata(recorder.Path(), threadID, turnID)
 		var latest *rollout.TokenUsageRecord
@@ -6092,8 +6092,7 @@ func (r *RuntimeRouter) appendRuntimeCompactedWithResponse(threadID string, turn
 			latest = rollout.LatestTokenUsageRecord(lines)
 		}
 		guardianHistory := r.guardianHistoryCheckpointForThread(threadID, now)
-		windowIDs := r.autoCompactWindowIDsForThread(threadID)
-		return recorder.AppendCompactedWithCheckpoint(message, items, retained, resume, windowNumber, compactionResponseID, latest, guardianHistory, now, windowIDs.First, windowIDs.Previous, windowIDs.Current)
+		return recorder.AppendCompactedWithCheckpoint(message, items, retained, resume, uint64PtrAppserver(windowNumber), compactionResponseID, latest, guardianHistory, now, windowIDs.First, windowIDs.Previous, windowIDs.Current)
 	})
 }
 
@@ -9747,9 +9746,7 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		}),
 	}
 	r.notifyContextCompactionItemStarted(request.ThreadID, request.TurnID, compactionItem)
-	var backgroundCompacted *compact.Result
-	var backgroundHistory []compact.Item
-	var backgroundPrefixLen int
+	var backgroundCandidate *backgroundCompactionCandidate
 	// Rust `async_compaction::take_ready` / `wait_for_pending` consult
 	// `enabled(sess, turn_context)`, so a thread that disables automatic
 	// compaction (#65473) never installs a speculative result.
@@ -9762,18 +9759,32 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 			if candidate == nil && ctx.Err() == nil {
 				candidate = state.WaitForPending(ctx, history, modelSlug, compactionHash, authOwner)
 			}
-			if installed, ok := installBackgroundCompactionCandidate(history, candidate, initialContext, authOwner); ok {
-				backgroundCompacted = candidate.Result
-				backgroundHistory = installed
-				backgroundPrefixLen = candidate.Prefix.Len
+			if installed, ok := installBackgroundCompactionCandidate(history, candidate, initialContext, authOwner); ok && len(installed) > 0 {
+				backgroundCandidate = candidate
 			}
 		}
 	}
 	// Rust #59234: an upload that expired since it was recorded cannot reach
 	// Responses. Only an authoritative negative availability check removes it.
 	request.History = r.projectUnavailableAudioForCompaction(request.History)
-	compacted := backgroundCompacted
-	if compacted == nil {
+	baseInstructions := ""
+	if params.BaseInstructions != nil {
+		baseInstructions = *params.BaseInstructions
+	}
+	now := time.Now().UTC()
+	// Rust #51188 (`compact::assemble_compaction_history`): the replaced
+	// window's recorded declaration prefix (the `additional_tools` catalog plus
+	// the base-instruction developer message) opens the rebuilt history, ahead
+	// of the compaction summary and the window's first user message. Capture it
+	// from the history being replaced before the replacement overwrites it.
+	declarationPrefix := incrementalDeclarationPrefixItems(record.Items)
+	if replacementContext != nil {
+		declarationPrefix = incrementalDeclarationPrefixItems(sessionItemsFromCompactItems(initialContext, now))
+	}
+	var compacted *compact.Result
+	if backgroundCandidate != nil {
+		compacted = backgroundCandidate.Result
+	} else {
 		baseRunner := r.compactRunnerForRecord(record, request, params.Model, r.compactProgramForAttempt(params, record), r.capturedRequestCountryForTurn(params.ThreadID, request.TurnID), "", model.SamplingKindForegroundCompaction)
 		cfg, _ := r.effectiveConfigForTurn(&turn.TurnStartParams{ThreadID: params.ThreadID, CWD: strings.TrimSpace(record.Metadata.CWD), Model: firstNonEmpty(params.Model, record.Metadata.Model)})
 		remoteOptions := &compact.RemoteOptions{
@@ -9856,11 +9867,10 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	if len(compacted.NewHistory) == 0 {
 		return nil, nil, fmt.Errorf("context compaction returned an empty replacement history")
 	}
-	// Rust `drain_to_completed` records the compaction response's output
-	// items (marked compaction_output) and its TokenUsageRecord before it
-	// persists the replacement checkpoint. Group-1 token_count is emitted
-	// immediately when a rate-limit event arrives (stream callback) or as a
-	// fallback below; group-2 carries the compaction response's own usage.
+	// Rust `drain_to_completed` records the compaction response's output items
+	// (marked compaction_output) and its TokenUsageRecord before the persistence
+	// checkpoint. Group-1 token_count is emitted immediately when a rate-limit
+	// event arrives; group-2 carries the compaction response's own usage.
 	compactionUsage := compactUsageToAgentUsage(compacted.Usage)
 	var compactionUsageRecord *rollout.TokenUsageRecord
 	var compactionTokenInfo map[string]any
@@ -9873,215 +9883,149 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	if compactionTokenInfo != nil {
 		r.emitCompactionTokenState(request.ThreadID, request.TurnID, compactionTokenInfo, compactionUsageRecord)
 	}
-	// Rust #61390: compaction can drop active client context while
-	// deduplication keeps later turns from re-sending unchanged values.
-	// Refresh entries the replacement kept and reinstall the ones the replaced
-	// prefix carried.
-	replacedHistory := history
-	retainedHistory := compacted.NewHistory
-	var suffixHistory []compact.Item
-	if backgroundHistory != nil {
-		prefixLen := backgroundPrefixLen
-		if prefixLen < 0 {
-			prefixLen = 0
-		}
-		if prefixLen > len(history) {
-			prefixLen = len(history)
-		}
-		replacedHistory = history[:prefixLen]
-		suffixHistory = history[prefixLen:]
-		retainedHistory = backgroundHistory
-	}
-	restoredContext, replayContextKeys := r.restoreCompactedAdditionalContext(request.ThreadID, replacedHistory, suffixHistory, retainedHistory)
-	if len(restoredContext) > 0 {
-		if backgroundHistory != nil {
-			backgroundHistory = compact.InsertInitialContextBeforeLastUserOrSummary(backgroundHistory, restoredContext)
-		} else {
-			compacted.NewHistory = compact.InsertInitialContextBeforeLastUserOrSummary(compacted.NewHistory, restoredContext)
-		}
-	}
-	if len(replayContextKeys) > 0 {
-		r.forgetAdditionalContextKeys(request.ThreadID, replayContextKeys)
-	}
-	// Record the model that produced the checkpoint, including the local
-	// fallback path. Guardian may reuse an opaque checkpoint only when this
-	// producer hash matches the scoring model (Rust #42588).
 	if strings.TrimSpace(compacted.CompactionModelHash) == "" {
 		compacted.CompactionModelHash = r.modelCompHash(firstNonEmpty(strings.TrimSpace(params.Model), strings.TrimSpace(record.Metadata.Model)))
 	}
-	if err := r.runPostCompactHooksUnlessInterrupted(ctx, hookCtx, params.ThreadID, params.TurnID); err != nil {
-		r.emitCompactionAnalyticsEvent(ctx, params.ConnectionID, record, request, compacted, err, startedAt, time.Now().UTC(), activeContextTokensBefore)
-		return nil, nil, err
+	compactionModelID := firstNonEmpty(params.WindowModel, record.Metadata.Model)
+	compactionParams := params.ReplacementParams
+	if compactionParams == nil {
+		compactionParams = &turn.TurnStartParams{ThreadID: request.ThreadID, CWD: record.Metadata.CWD, Model: compactionModelID}
 	}
-	now := time.Now().UTC()
-	// Rust #51188 (`compact::assemble_compaction_history`): the replaced
-	// window's recorded declaration prefix (the `additional_tools` catalog plus
-	// the base-instruction developer message) opens the rebuilt history, ahead
-	// of the compaction summary and the window's first user message. Capture it
-	// from the history being replaced before the replacement overwrites it.
-	declarationPrefix := incrementalDeclarationPrefixItems(record.Items)
-	if replacementContext != nil {
-		declarationPrefix = incrementalDeclarationPrefixItems(sessionItemsFromCompactItems(initialContext, now))
-	}
-	compactedItems := sessionItemsFromCompactItems(compacted.NewHistory, now)
-	if backgroundHistory != nil {
-		compactedItems = sessionItemsFromCompactItems(backgroundHistory, now)
-	}
-	// Rust `Session::replace_compacted_history` / `stamp_response_item_for_history`:
-	// legacy replacement items may predate turn_id pass-through. Fill only
-	// missing identities with the current compaction turn so paginated rollout
-	// encoding can persist the whole replacement without dropping older turn IDs.
-	stampCompactionItemsTurnIDIfMissing(compactedItems, request.TurnID)
-	// Rust #49598 (`Session::replace_compacted_history`): goal edits are
-	// published outside the running compaction task, so an edit accepted after
-	// the compaction input snapshot is neither summarized nor part of the
-	// replacement. Re-read the live history and keep those edits, in their
-	// original order, after it.
-	if backgroundHistory == nil {
-		if latest, latestErr := r.threadRecord(session.ThreadID(request.ThreadID), true, true); latestErr == nil && latest != nil {
-			compactedItems = retainGoalInstructionsAcrossCompaction(compactedItems, latest.Items, userGoalInstructionIDs(history))
-		}
-	}
-	stampCompactionItemsTurnIDIfMissing(compactedItems, request.TurnID)
+	compactionPolicy := r.compactPolicyForTurn(compactionModelID, compactionParams, record.Metadata.Extra)
+	compactionModelWindow := r.effectiveModelContextWindowForModel(compactionModelID, compactionParams)
 	r.captureGuardianReviewHistory(request.ThreadID, record.Items)
-	// Rust `Session::checkpoint_sampling`: the replacement is annotated against
-	// the history it replaces, so its first item acknowledges the live sampling
-	// prefix and any item without an append identity records one before install.
-	session.CheckpointSampling(compactedItems, record.Items)
-	record.Items = compactedItems
 	compactionItem.CreatedAt = now
-	record.Items = append(record.Items, compactionItem)
-	// Rust #62883: Session::replace_history clears the stored reasoning-removal
-	// report, so a successful compaction waits for a new sample.
+	var installedRecord *session.Record
+	var installedHistory []session.Item
+	var installedWindowIDs autoCompactWindowIDs
+	var installedWindowNumber uint64
+	var usedBackground bool
+	var windowAdvanced bool
+	var staleCandidate bool
+	var fallbackHistory []compact.Item
+	var windowSnapshot *autoCompactWindowSnapshot
+	installErr := func() error {
+		_, ok, err := r.runtimeMutateThreadRecord(session.ThreadID(request.ThreadID), func(target *session.Record) (bool, error) {
+			current := compactionLiveHistoryForInstall(target.Items, history, historyProvided)
+			if backgroundCandidate != nil {
+				authOwner := r.authOwnerRevisionSnapshot()
+				if !backgroundPrefixMatches(current, backgroundCandidate.Prefix) ||
+					(backgroundCandidate.Prefix.AuthOwnerGeneration != nil && *backgroundCandidate.Prefix.AuthOwnerGeneration != authOwner) {
+					staleCandidate = true
+					fallbackHistory = append([]compact.Item(nil), current...)
+					return false, nil
+				}
+				usedBackground = true
+			}
+			windowNumber, windowIDs, snapshot := r.advanceAutoCompactWindowForMutation(request.ThreadID)
+			windowSnapshot = &snapshot
+			windowAdvanced = true
+			var freshItem *session.Item
+			if replacementContext != nil && replacementContext.PreparedWindowHint != nil {
+				agentName := "/root"
+				if path := strings.TrimSpace(target.Metadata.AgentPath); path != "" {
+					agentName = path
+				}
+				if hint := replacementContext.PreparedWindowHint.withAgentName(agentName).render(windowIDs); hint != nil {
+					if rendered, convErr := compactItemsFromInputItems([]any{hint}, request.TurnID, now); convErr == nil && len(rendered) == 1 {
+						freshItem = &session.Item{}
+						converted := sessionItemsFromCompactItems(rendered, now)
+						if len(converted) == 1 {
+							*freshItem = converted[0]
+						}
+					}
+				}
+			}
+			var replacementHistory []compact.Item
+			if backgroundCandidate != nil {
+				initial := stripContextWindowHints(initialContext)
+				if freshItem != nil {
+					initial = insertContextWindowHint(initial, compactItemsFromSessionItems([]session.Item{*freshItem}), replacementContext.PreparedWindowHintIndex)
+				}
+				replacementHistory = compact.InstallCompactedHistoryPrefix(current, compact.CloneItems(backgroundCandidate.Result.NewHistory), backgroundCandidate.Prefix, nil, initial)
+			} else {
+				// A fresh replacement is built from current context with the hint
+				// rendered only now, after the new window identity exists.
+				replacement := compact.CloneItems(compacted.NewHistory)
+				if freshItem != nil {
+					replacement = replaceOrInsertContextWindowHint(replacement, compactItemsFromSessionItems([]session.Item{*freshItem}))
+				} else {
+					replacement = stripContextWindowHints(replacement)
+				}
+				items := sessionItemsFromCompactItems(replacement, now)
+				items = retainGoalInstructionsAcrossCompaction(items, target.Items, userGoalInstructionIDs(history))
+				replacementHistory = compactItemsFromSessionItems(items)
+			}
+			replacementHistory = insertRestoredCompactionContext(r, request.ThreadID, current, backgroundCandidate, replacementHistory)
+			installed := sessionItemsFromCompactItems(replacementHistory, now)
+			stampCompactionItemsTurnIDIfMissing(installed, request.TurnID)
+			session.CheckpointSampling(installed, target.Items)
+			target.Items = append(append([]session.Item(nil), installed...), compactionItem)
+			if metadataErr := applyCompactionRecordMetadata(target, replacementContext, compacted, request, params, now, compactionTokenInfo, compactionUsageRecord, compactionPolicy, compactionModelWindow, windowNumber, windowIDs, declarationPrefix, baseInstructions); metadataErr != nil {
+				return false, metadataErr
+			}
+			// A compacted replacement is a complete model-visible history. For a
+			// reference-backed fork, persist it as the child's own history instead
+			// of letting saveLocked strip the new replacement behind the old
+			// inherited item prefix. Preserve ForkedFromID and the window lineage.
+			target.HistoryBase = nil
+			target.InheritedItems = 0
+			target.InheritedTurns = 0
+			if target.Metadata.Extra != nil {
+				delete(target.Metadata.Extra, "history_base")
+				delete(target.Metadata.Extra, "last_inherited_turn_id")
+			}
+			installedRecord = target
+			installedHistory = installed
+			installedWindowIDs = windowIDs
+			installedWindowNumber = windowNumber
+			return true, nil
+		})
+		if err != nil {
+			return err
+		}
+		if !ok {
+			// A background candidate may become stale between TakeReady and this
+			// locked install. The closure already recorded the replacement history
+			// for a foreground retry; return no error so the caller can run it.
+			if staleCandidate {
+				return nil
+			}
+			return fmt.Errorf("%w: failed to install compaction replacement", compact.ErrInvalidCompaction)
+		}
+		return nil
+	}()
+	if installErr != nil {
+		if windowAdvanced && windowSnapshot != nil {
+			r.restoreAutoCompactWindowSnapshot(request.ThreadID, *windowSnapshot)
+		}
+		return nil, nil, installErr
+	}
+	if installedRecord == nil {
+		if staleCandidate && backgroundCandidate != nil {
+			// The candidate became stale between TakeReady and the locked
+			// install. Try the foreground path without reusing it, preserving
+			// the merged live history captured under the mutation lock.
+			followup := *params
+			followup.skipBackground = true
+			followup.History = fallbackHistory
+			return r.compactThreadWithHistory(ctx, &followup, nil)
+		}
+		if windowAdvanced && windowSnapshot != nil {
+			r.restoreAutoCompactWindowSnapshot(request.ThreadID, *windowSnapshot)
+		}
+		return nil, nil, fmt.Errorf("%w: failed to install compaction replacement", compact.ErrInvalidCompaction)
+	}
+	record = installedRecord
+	compactedItems := installedHistory
+	// A successful history replacement invalidates the prior reasoning-removal
+	// report even if a post-compact hook later interrupts the turn.
 	r.clearSamplingCOTRemoved(request.ThreadID)
-	record.UpdatedAt = now
-	record.RecencyAt = now
-	extra := cloneAnyMap(record.Metadata.Extra)
-	if extra == nil {
-		extra = map[string]any{}
-	}
-	extra["compacted_at"] = now.Format(time.RFC3339Nano)
-	if request.Trigger == compact.TriggerAuto {
-		extra["auto_compacted_at"] = now.Format(time.RFC3339Nano)
-	}
-	extra["compaction_summary"] = compacted.Summary
-	extra["compaction_reason"] = string(request.Reason)
-	extra["compaction_trigger"] = string(request.Trigger)
-	extra["compaction_phase"] = string(request.Phase)
-	extra["compaction_status"] = string(compacted.Status)
-	// BodyAfterPrefix scope: Rust recompute_token_usage re-estimates the
-	// carried prefix from the compacted history after the window advances, but
-	// set_estimated_prefill is a no-op for a server-observed baseline. Retain
-	// the observed value; only replace estimated baselines with the compacted
-	// estimate.
-	if _, ok := extra["auto_compact_window_prefill"]; ok && !boolFromAny(extra["auto_compact_window_prefill_server_observed"]) {
-		extra["auto_compact_window_prefill"] = compact.EstimateTokens(compactItemsFromSessionItems(record.Items))
-		extra["auto_compact_window_prefill_server_observed"] = false
-	}
-	// Rust AutoCompactWindow::advance re-arms the token-budget deliveries for
-	// the new window; clear the persisted markers so a later window can deliver
-	// the reminder and fallback prompt again.
-	extra["auto_compact_fallback_delivered"] = false
-	extra["token_budget_reminder_delivered"] = false
-	// Rust Session::advance_auto_compact_window: installing the compacted
-	// history starts a new conversation window, so the window number advances and
-	// the context-window identity is regenerated. Every later Responses request
-	// reports the new `{thread_id}:{window_number}` window (turn, compaction and
-	// MCP request metadata), which is what the thread record below also records.
-	r.advanceWindowNumber(request.ThreadID)
-	r.advanceContextWindowID(request.ThreadID)
-	// A successful compaction replaces the overflowing history regardless of
-	// phase, so the persisted overflow/token-limit marker no longer applies.
-	baseInstructions := ""
-	if params.BaseInstructions != nil {
-		baseInstructions = *params.BaseInstructions
-	}
-	// Rust records the compaction response's TokenUsageRecord before replacing
-	// the window, and the replacement's token_count/recompute reads that record's
-	// thread total. Carry the updated total into the record extra so the
-	// compacted token_count and the resumed recorder do not fall back to the
-	// pre-compaction baseline.
-	if compactionTokenInfo != nil {
-		if total, ok := compactionTokenInfo["total_token_usage"]; ok && total != nil {
-			extra["total_token_usage"] = total
-			if usageInfo, ok := extra["token_usage_info"].(map[string]any); ok && usageInfo != nil {
-				usageInfo["total_token_usage"] = total
-				extra["token_usage_info"] = usageInfo
-			}
-		}
-	} else if compactionUsageRecord != nil {
-		if total := tokenUsageBreakdownFromMetadata(compactionUsageRecord.ThreadTokenUsage); total != nil {
-			totalMap := tokenUsageBreakdownRecordMap(total)
-			extra["total_token_usage"] = totalMap
-			if usageInfo, ok := extra["token_usage_info"].(map[string]any); ok && usageInfo != nil {
-				usageInfo["total_token_usage"] = totalMap
-				extra["token_usage_info"] = usageInfo
-			}
-		}
-	}
-	r.recomputeCompactedTokenUsage(record, extra, params.WindowModel, params.ReplacementParams, baseInstructions)
-	if compacted.Source != "" {
-		extra["compaction_source"] = string(compacted.Source)
-	}
-	if strings.TrimSpace(compacted.ResponseID) != "" {
-		extra["compaction_response_id"] = strings.TrimSpace(compacted.ResponseID)
-	}
-	if strings.TrimSpace(compacted.Model) != "" {
-		extra["compaction_model"] = strings.TrimSpace(compacted.Model)
-	}
-	if strings.TrimSpace(compacted.CompactionModelHash) != "" {
-		extra["compaction_model_hash"] = strings.TrimSpace(compacted.CompactionModelHash)
-	}
-	if strings.TrimSpace(compacted.ProviderID) != "" {
-		extra["compaction_provider_id"] = strings.TrimSpace(compacted.ProviderID)
-	}
-	if compacted.Usage != nil {
-		extra["compaction_token_usage"] = compactUsageMetadataMap(compacted.Usage)
-	}
-	if request.TurnID != "" {
-		extra["compacted_turn_id"] = request.TurnID
-	}
-	// Rust stamps the new window on the compacted item (CompactedHistoryMetadata
-	// window_number/window_ids) so a resumed thread restores it instead of
-	// starting a fresh window; Go keeps the same pair on the record so a later
-	// turn (or process) can restore it.
-	extra["auto_compact_window_number"] = r.windowNumberForThread(request.ThreadID)
-	if windowID := r.contextWindowIDForThread(request.ThreadID); windowID != "" {
-		extra["auto_compact_context_window_id"] = windowID
-	}
-	if ids := r.autoCompactWindowIDsForThread(request.ThreadID); ids.Current != "" {
-		extra["auto_compact_first_context_window_id"] = ids.First
-		if ids.Previous != "" {
-			extra["auto_compact_previous_context_window_id"] = ids.Previous
-		} else {
-			delete(extra, "auto_compact_previous_context_window_id")
-		}
-	}
-	record.Metadata.Extra = extra
-	if replacementContext != nil {
-		record.Metadata.WorldState = append(json.RawMessage(nil), replacementContext.WorldState...)
-		record.Metadata.TurnContext = append(json.RawMessage(nil), replacementContext.TurnContextPayload...)
-	}
-	// Rust #51188: place the replacement window's declaration prefix ahead of the
-	// rebuilt history before the checkpoint is persisted, so a cold replay reads
-	// the tool catalog before the compaction summary. The same call records the
-	// new window's catalog baseline, so the window's first turn replays the
-	// recorded declarations instead of re-declaring them.
-	if replacementContext != nil {
-		if placeErr := recordIncrementalCatalogBaseline(record, declarationPrefix, r.windowNumberForThread(request.ThreadID), params.WindowModel, params.BaseInstructions); placeErr != nil {
-			return nil, nil, placeErr
-		}
-	} else if placeErr := placeIncrementalCatalogBeforeCompactedHistory(record, declarationPrefix, r.windowNumberForThread(request.ThreadID), params.WindowModel, params.BaseInstructions); placeErr != nil {
-		return nil, nil, placeErr
-	}
-	if err := r.runtimeSaveThreadRecord(record); err != nil {
-		return nil, nil, err
-	}
 	compactedMessage := strings.TrimSpace(compacted.Summary)
 	if compactedMessage != "" && !strings.HasPrefix(compactedMessage, compact.SummaryPrefix+"\n") {
 		compactedMessage = compact.SummaryPrefix + "\n" + compactedMessage
 	}
-	if rolloutErr := r.appendRuntimeCompactedWithResponse(request.ThreadID, request.TurnID, compactedMessage, compactedItems, compacted.ResponseID, now); rolloutErr != nil {
+	if rolloutErr := r.appendRuntimeCompactedWithWindow(request.ThreadID, request.TurnID, compactedMessage, compactedItems, compacted.ResponseID, now, installedWindowNumber, installedWindowIDs); rolloutErr != nil {
 		slog.Warn("failed to persist compaction checkpoint to rollout", "thread_id", request.ThreadID, "turn_id", request.TurnID, "phase", request.Phase, "item_count", len(record.Items), "error", rolloutErr)
 	}
 	if replacementContext != nil {
@@ -10106,6 +10050,13 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		}
 	}
 	r.notifyContextCompactionItemCompleted(request.ThreadID, request.TurnID, compactionItem, startedAt)
+	// Rust runs post-compact hooks after the replacement history, rollout
+	// checkpoint, baseline, and token usage have all been persisted. A stopped
+	// hook reports an error but never rolls back the installed replacement.
+	if err := r.runPostCompactHooksUnlessInterrupted(ctx, hookCtx, params.ThreadID, params.TurnID); err != nil {
+		r.emitCompactionAnalyticsEvent(ctx, params.ConnectionID, record, request, compacted, err, startedAt, time.Now().UTC(), activeContextTokensBefore)
+		return nil, nil, err
+	}
 	r.emitCompactionAnalyticsEvent(ctx, params.ConnectionID, record, request, compacted, nil, startedAt, now, activeContextTokensBefore)
 	// Rust c2bcb9a26b: restart Guardian review sessions after parent history
 	// rewrites, seeding them with the latest reusable compaction when the
@@ -10115,7 +10066,7 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 	// the next sampling request re-establishes the selected effort without a
 	// redundant configuration update.
 	r.markReasoningEffortPinCompacted(request.ThreadID)
-	if backgroundCompacted != nil && params.PendingUserTextTokens > 0 {
+	if usedBackground && params.PendingUserTextTokens > 0 {
 		status := r.compactTokenStatusForTurn(request.ThreadID, params.WindowModel, params.ReplacementParams)
 		windowLimit := r.compactPolicyForTurn(params.WindowModel, params.ReplacementParams, record.Metadata.Extra).WindowTokens
 		if status.ShouldCompact || pendingInputReachesCompactionLimit(status, windowLimit, params.PendingUserTextTokens, true) {
@@ -10144,6 +10095,274 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		CompletedAt: compacted.CompletedAt.Format(time.RFC3339Nano),
 		TokenUsage:  compactUsageNotificationValue(compacted.Usage),
 	}, compactedItems, nil
+}
+
+// compactionLiveHistoryForInstall reconstructs the history visible to a
+// running turn while holding the thread mutation lock. The turn snapshot may
+// contain items not persisted yet, and the durable record may contain items
+// appended after that snapshot. Both belong to the live history: start from
+// the durable record, then append only missing in-flight items in their
+// original chronological order.
+func compactionLiveHistoryForInstall(targetItems []session.Item, snapshot []compact.Item, snapshotIsLive bool) []compact.Item {
+	current := compactItemsFromSessionItems(targetItems)
+	if !snapshotIsLive || len(snapshot) == 0 {
+		return current
+	}
+	// The turn's unpersisted items belong before anything concurrently appended
+	// to the durable record after the snapshot. Keep the durable suffix, and put
+	// only the missing snapshot items immediately before it.
+	prefixLen := 0
+	for prefixLen < len(current) && prefixLen < len(snapshot) && sameCompactionItemIdentity(&current[prefixLen], &snapshot[prefixLen]) {
+		prefixLen++
+	}
+	if prefixLen == len(current) {
+		// The durable record is a prefix of the live snapshot; append the
+		// current turn's not-yet-persisted tail.
+		if prefixLen < len(snapshot) {
+			current = append(current, compact.CloneItems(snapshot[prefixLen:])...)
+		}
+		return current
+	}
+	if prefixLen == len(snapshot) {
+		// The durable record already contains the whole snapshot plus a
+		// concurrently appended suffix.
+		return current
+	}
+	suffix := current[prefixLen:]
+	missingSnapshot := snapshot[prefixLen:]
+	snapshotID := func(item *compact.Item) string {
+		return appTurnItemIdentity(&session.Item{
+			ID:         item.ID,
+			Type:       item.Type,
+			Role:       item.Role,
+			Text:       item.Text,
+			CallID:     item.CallID,
+			Data:       cloneAnyMapForRouter(item.Data),
+			Metadata:   map[string]any{"turnId": item.TurnID},
+			ResponseID: "",
+		})
+	}
+	seenSnapshot := make(map[string]int, len(missingSnapshot))
+	for i := range missingSnapshot {
+		seenSnapshot[snapshotID(&missingSnapshot[i])]++
+	}
+	extraSuffix := make([]compact.Item, 0, len(suffix))
+	for i := range suffix {
+		key := snapshotID(&suffix[i])
+		if seenSnapshot[key] > 0 {
+			seenSnapshot[key]--
+			continue
+		}
+		extraSuffix = append(extraSuffix, suffix[i])
+	}
+	out := make([]compact.Item, 0, len(current)+len(missingSnapshot))
+	out = append(out, current[:prefixLen]...)
+	out = append(out, compact.CloneItems(missingSnapshot)...)
+	out = append(out, extraSuffix...)
+	return out
+}
+
+func sameCompactionItemIdentity(left, right *compact.Item) bool {
+	if left == nil || right == nil {
+		return false
+	}
+	if left.ID != "" && right.ID != "" {
+		return left.ID == right.ID && left.Type == right.Type
+	}
+	if left.CallID != "" && right.CallID != "" {
+		return left.CallID == right.CallID && left.Type == right.Type
+	}
+	return left.Type == right.Type && left.Role == right.Role && left.TurnID == right.TurnID && compact.ItemText(left) == compact.ItemText(right)
+}
+
+func insertContextWindowHint(initialContext []compact.Item, replacement []compact.Item, index int) []compact.Item {
+	if len(replacement) == 0 {
+		return initialContext
+	}
+	if index < 0 || index > len(initialContext) {
+		return compact.InsertInitialContextBeforeLastUserOrSummary(initialContext, replacement)
+	}
+	out := make([]compact.Item, 0, len(initialContext)+len(replacement))
+	out = append(out, initialContext[:index]...)
+	out = append(out, replacement...)
+	out = append(out, initialContext[index:]...)
+	return out
+}
+
+func replaceOrInsertContextWindowHint(history []compact.Item, replacement []compact.Item) []compact.Item {
+	if len(replacement) == 0 {
+		return history
+	}
+	out := make([]compact.Item, 0, len(history)+len(replacement))
+	inserted := false
+	for i := range history {
+		if !isContextWindowHintCompactItem(history[i]) {
+			out = append(out, history[i])
+			continue
+		}
+		if !inserted {
+			out = append(out, replacement...)
+			inserted = true
+		}
+	}
+	if inserted {
+		return out
+	}
+	return compact.InsertInitialContextBeforeLastUserOrSummary(history, replacement)
+}
+
+func insertRestoredCompactionContext(r *RuntimeRouter, threadID string, original []compact.Item, candidate *backgroundCompactionCandidate, replacement []compact.Item) []compact.Item {
+	if r == nil || len(replacement) == 0 {
+		return replacement
+	}
+	prefixLen := len(original)
+	if candidate != nil && candidate.Prefix.Len >= 0 && candidate.Prefix.Len <= len(original) {
+		prefixLen = candidate.Prefix.Len
+	}
+	restored, replayKeys := r.restoreCompactedAdditionalContext(threadID, original[:prefixLen], original[prefixLen:], replacement)
+	if len(restored) > 0 {
+		replacement = compact.InsertInitialContextBeforeLastUserOrSummary(replacement, restored)
+	}
+	if len(replayKeys) > 0 {
+		r.forgetAdditionalContextKeys(threadID, replayKeys)
+	}
+	return replacement
+}
+
+// applyCompactionRecordMetadata writes the compaction replacement's persisted
+// state onto target. It is called inside the store/live mutation lock and must
+// not re-read the thread store or call helpers that do.
+func applyCompactionRecordMetadata(
+	target *session.Record,
+	replacementContext *compactionReplacementContext,
+	compacted *compact.Result,
+	request *compact.Request,
+	params *runtimeCompactRequest,
+	now time.Time,
+	compactionTokenInfo map[string]any,
+	compactionUsageRecord *rollout.TokenUsageRecord,
+	policy compact.Policy,
+	modelWindow int64,
+	windowNumber uint64,
+	windowIDs autoCompactWindowIDs,
+	declarationPrefix []session.Item,
+	baseInstructions string,
+) error {
+	if target == nil || request == nil {
+		return nil
+	}
+	target.UpdatedAt = now
+	target.RecencyAt = now
+	extra := cloneAnyMap(target.Metadata.Extra)
+	if extra == nil {
+		extra = map[string]any{}
+	}
+	extra["compacted_at"] = now.Format(time.RFC3339Nano)
+	if request.Trigger == compact.TriggerAuto {
+		extra["auto_compacted_at"] = now.Format(time.RFC3339Nano)
+	}
+	if compacted != nil {
+		extra["compaction_summary"] = compacted.Summary
+		extra["compaction_status"] = string(compacted.Status)
+	}
+	extra["compaction_reason"] = string(request.Reason)
+	extra["compaction_trigger"] = string(request.Trigger)
+	extra["compaction_phase"] = string(request.Phase)
+	extra["auto_compact_fallback_delivered"] = false
+	extra["token_budget_reminder_delivered"] = false
+	extra["auto_compact_window_number"] = windowNumber
+	if windowIDs.Current != "" {
+		extra["auto_compact_context_window_id"] = windowIDs.Current
+		extra["auto_compact_first_context_window_id"] = windowIDs.First
+		target.Metadata.ContextWindow = json.RawMessage(`{"window_id":` + strconv.Quote(windowIDs.Current) + `}`)
+	}
+	if windowIDs.Previous != "" {
+		extra["auto_compact_previous_context_window_id"] = windowIDs.Previous
+	} else {
+		delete(extra, "auto_compact_previous_context_window_id")
+	}
+	if _, ok := extra["auto_compact_window_prefill"]; ok && !boolFromAny(extra["auto_compact_window_prefill_server_observed"]) {
+		extra["auto_compact_window_prefill"] = compact.EstimateTokens(compactItemsFromSessionItems(target.Items))
+		extra["auto_compact_window_prefill_server_observed"] = false
+	}
+	if compactionTokenInfo != nil {
+		if total, ok := compactionTokenInfo["total_token_usage"]; ok && total != nil {
+			extra["total_token_usage"] = total
+			if usageInfo, ok := extra["token_usage_info"].(map[string]any); ok && usageInfo != nil {
+				usageInfo["total_token_usage"] = total
+				extra["token_usage_info"] = usageInfo
+			}
+		}
+	} else if compactionUsageRecord != nil {
+		if total := tokenUsageBreakdownFromMetadata(compactionUsageRecord.ThreadTokenUsage); total != nil {
+			totalMap := tokenUsageBreakdownRecordMap(total)
+			extra["total_token_usage"] = totalMap
+			if usageInfo, ok := extra["token_usage_info"].(map[string]any); ok && usageInfo != nil {
+				usageInfo["total_token_usage"] = totalMap
+				extra["token_usage_info"] = usageInfo
+			}
+		}
+	}
+	if compacted != nil {
+		if compacted.Source != "" {
+			extra["compaction_source"] = string(compacted.Source)
+		}
+		if strings.TrimSpace(compacted.ResponseID) != "" {
+			extra["compaction_response_id"] = strings.TrimSpace(compacted.ResponseID)
+		}
+		if strings.TrimSpace(compacted.Model) != "" {
+			extra["compaction_model"] = strings.TrimSpace(compacted.Model)
+		}
+		if strings.TrimSpace(compacted.CompactionModelHash) != "" {
+			extra["compaction_model_hash"] = strings.TrimSpace(compacted.CompactionModelHash)
+		}
+		if strings.TrimSpace(compacted.ProviderID) != "" {
+			extra["compaction_provider_id"] = strings.TrimSpace(compacted.ProviderID)
+		}
+		if compacted.Usage != nil {
+			extra["compaction_token_usage"] = compactUsageMetadataMap(compacted.Usage)
+		}
+	}
+	if request.TurnID != "" {
+		extra["compacted_turn_id"] = request.TurnID
+	}
+	// Recompute the replacement token usage from the items already installed on
+	// target. The policy was captured before taking the store mutation lock.
+	items := compactItemsFromSessionItems(target.Items)
+	baseTokens := 0
+	if !compactedHistoryHasRecordedInstructions(target.Items) {
+		baseTokens = compact.EstimateTextTokens(strings.TrimSpace(baseInstructions))
+	}
+	estimated := compact.EstimateTokens(items) + baseTokens
+	if estimated < 0 {
+		estimated = 0
+	}
+	lastUsage := tokenUsageMetadataMap(model.AgentUsage{TotalTokens: int64(estimated)})
+	extra["last_token_usage"] = lastUsage
+	extra["token_usage_boundary"] = len(items)
+	extra["server_reasoning_included"] = true
+	if modelWindow > 0 {
+		extra["model_context_window"] = modelWindow
+	}
+	extra["token_usage_info"] = map[string]any{
+		"total_token_usage":             extra["total_token_usage"],
+		"last_token_usage":              lastUsage,
+		"model_context_window":          extra["model_context_window"],
+		"last_usage_includes_reasoning": true,
+	}
+	status := compact.Evaluate(policy, estimated)
+	extra["token_status"] = compactTokenStatusMap(status)
+	target.Metadata.Extra = extra
+	if replacementContext != nil {
+		target.Metadata.WorldState = append(json.RawMessage(nil), replacementContext.WorldState...)
+		target.Metadata.TurnContext = append(json.RawMessage(nil), replacementContext.TurnContextPayload...)
+		if err := recordIncrementalCatalogBaseline(target, declarationPrefix, windowNumber, params.WindowModel, params.BaseInstructions); err != nil {
+			return err
+		}
+	} else if err := placeIncrementalCatalogBeforeCompactedHistory(target, declarationPrefix, windowNumber, params.WindowModel, params.BaseInstructions); err != nil {
+		return err
+	}
+	return nil
 }
 
 // stampCompactionItemsTurnIDIfMissing mirrors Rust `set_turn_id_if_missing` for
@@ -11019,6 +11238,10 @@ func intFromAny(value any) int {
 		return v
 	case int64:
 		return int(v)
+	case uint64:
+		return int(v)
+	case uint32:
+		return int(v)
 	case float64:
 		return int(v)
 	case json.Number:
@@ -11833,6 +12056,11 @@ type appTurnRunConfig struct {
 	// change whether later steps use model-owned token-budget defaults.
 	UseModelTokenBudgetDefaults bool
 	TokenBudgetFeatureEnabled   bool
+	// PreparedWindowHint is the context-window hint shape and note hints
+	// collected before a window identity is assigned (Rust #70036
+	// PreparedInitialContext). Compaction renders it again after advancing the
+	// window; ordinary turns render it immediately.
+	PreparedWindowHint *preparedContextWindowHint
 }
 
 type responsesMetadataLineage struct {
@@ -11973,8 +12201,11 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	if tokenBudget.Enabled {
 		featureEnabled = true
 	}
-	if item := r.contextWindowInputItemForTurn(threadID, cfg, params, modelInfo, tokenBudget); item != nil {
-		inputItems = append(inputItems, item)
+	preparedWindowHint := r.prepareContextWindowHintForTurn(threadID, cfg, params, modelInfo, tokenBudget)
+	if preparedWindowHint != nil {
+		if item := preparedWindowHint.render(r.autoCompactWindowIDsForThread(threadID)); item != nil {
+			inputItems = append(inputItems, item)
+		}
 	}
 	guidanceMessage := ""
 	if tokenBudget.Enabled && modelInfo != nil && (modelInfo.ContextWindow > 0 || modelInfo.MaxContextWindow > 0) &&
@@ -12479,6 +12710,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		ConfiguredTokenBudget:                 configuredTokenBudget,
 		UseModelTokenBudgetDefaults:           useModelTokenBudgetDefaults,
 		TokenBudgetFeatureEnabled:             featureEnabled,
+		PreparedWindowHint:                    preparedWindowHint,
 		ClientMetadata: turn.BuildResponsesClientMetadata(&turn.ResponsesClientMetadataOptions{
 			InstallationID:             installationID,
 			SessionID:                  firstNonEmpty(lineage.SessionID, threadID),
