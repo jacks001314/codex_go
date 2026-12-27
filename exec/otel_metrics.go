@@ -172,6 +172,30 @@ func (r *Runner) sessionTelemetryForRun() *telemetry.SessionTelemetry {
 	return session
 }
 
+// runtimeSamplingStepContext exposes the run's SessionTelemetry to tools and
+// extensions through the turn's ExtensionMetrics contract. Rust's exec uses the
+// core Session with one session-level telemetry, while Go's exec constructs the
+// telemetry per sampling step; only an active exporter exposes the interface
+// (Rust #70565), and step model switches update its metadata tags.
+func (r *Runner) runtimeSamplingStepContext() func(context.Context, string, string) context.Context {
+	return func(ctx context.Context, modelID, _ string) context.Context {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		session := r.sessionTelemetryForRun()
+		if session == nil {
+			return ctx
+		}
+		if modelID = strings.TrimSpace(modelID); modelID != "" {
+			session.WithModel(modelID, modelID)
+		}
+		if session.MetricsEnabled() {
+			return turn.WithExtensionMetrics(ctx, session)
+		}
+		return ctx
+	}
+}
+
 // shutdownOtelProvider flushes and stops the run's provider.
 func (r *Runner) shutdownOtelProvider(ctx context.Context) {
 	if r == nil {

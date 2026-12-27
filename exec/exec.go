@@ -3089,6 +3089,7 @@ func (r *Runner) runAgentTurn(ctx context.Context, req *Request, agent model.Age
 		// Rust #57864: interrupt upstream when a Responses Lite turn is cancelled.
 		InterruptOnCancel: run.Config != nil && features.Enabled(run.Config.FeatureSettings(), "interrupt_on_cancel"),
 	}).Run(ctx, &turn.AgentLoopRequest{
+		SamplingStepContext:     r.runtimeSamplingStepContext(),
 		SamplingInterrupt:       execSamplingInterrupt(req),
 		Prompt:                  run.Prompt,
 		Instructions:            run.Instructions,

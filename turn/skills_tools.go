@@ -407,7 +407,7 @@ func (e *skillsToolExecutor) executeList(ctx context.Context, invocation *tool.I
 
 func (e *skillsToolExecutor) executeInstallations(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
 	outcome, sourceFilter, output, err := e.installationsResult(ctx, invocation)
-	e.recordSkillToolResult(ctx, skillInstallationsResultMetric, outcome, map[string]string{
+	e.recordSkillToolResult(ctx, invocation, skillInstallationsResultMetric, outcome, map[string]string{
 		"source_filter":     sourceFilter,
 		"discovery_version": e.skillDiscoveryVersion(),
 	})
@@ -650,7 +650,7 @@ func parseSkillListCursor(cursor *string, value any, toolName string) (int, *int
 
 func (e *skillsToolExecutor) executeRead(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
 	outcome, output, err := e.readSkillResult(ctx, invocation)
-	e.recordSkillToolResult(ctx, skillReadResultMetric, outcome, map[string]string{
+	e.recordSkillToolResult(ctx, invocation, skillReadResultMetric, outcome, map[string]string{
 		"discovery_version": e.skillDiscoveryVersion(),
 	})
 	return output, err
@@ -850,7 +850,7 @@ func (e *skillsToolExecutor) skillDiscoveryVersion() string {
 	return "v1"
 }
 
-func (e *skillsToolExecutor) recordSkillToolResult(ctx context.Context, name string, outcome string, tags map[string]string) {
+func (e *skillsToolExecutor) recordSkillToolResult(ctx context.Context, invocation *tool.Invocation, name string, outcome string, tags map[string]string) {
 	if outcome == "" {
 		return
 	}
@@ -858,7 +858,11 @@ func (e *skillsToolExecutor) recordSkillToolResult(ctx context.Context, name str
 	// Rust #70565: extensions get the metrics surface from the step context only
 	// while the session's exporter is active; fall back to an explicitly supplied
 	// SkillMetrics sink for hosts and tests that inject it directly.
-	if metrics := ExtensionMetricsFromContext(ctx); metrics != nil {
+	var invocationContext map[string]any
+	if invocation != nil {
+		invocationContext = invocation.Context
+	}
+	if metrics := ExtensionMetricsForInvocation(ctx, invocationContext); metrics != nil {
 		metrics.Counter(name, 1, tags)
 		return
 	}

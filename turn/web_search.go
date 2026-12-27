@@ -24,6 +24,10 @@ const (
 	WebSearchRunTool   = "run"
 )
 
+// Rust #70850: histogram the serialized structured results returned by a
+// successful standalone web search, using the step's ExtensionMetrics.
+const webSearchResultsPayloadBytesMetric = "codex.web_search.results.payload_bytes"
+
 type WebSearchOptions struct {
 	SessionID    string
 	Model        string
@@ -145,6 +149,7 @@ func (h *WebSearchHandler) Execute(ctx context.Context, invocation *tool.Invocat
 		results := make([]any, len(response.Results))
 		copy(results, response.Results)
 		data["web_search_results"] = results
+		recordWebSearchResultsPayloadBytes(ctx, invocation.Context, results)
 	}
 	return &tool.Output{
 		CallID:      invocation.CallID,
@@ -160,6 +165,35 @@ func (h *WebSearchHandler) Execute(ctx context.Context, invocation *tool.Invocat
 		// harness-visible marker.
 		ContainsExternalContext: true,
 	}, nil
+}
+
+// recordWebSearchResultsPayloadBytes records the byte length of the JSON
+// array Rust serializes with serde_json::to_vec after a successful search.
+// It mirrors Rust #70850: metrics only come from the sampling step's
+// ExtensionMetrics, and an absent exporter or serialization failure leaves
+// the tool output unchanged.
+func recordWebSearchResultsPayloadBytes(ctx context.Context, invocationContext map[string]any, results []any) {
+	metrics := ExtensionMetricsForInvocation(ctx, invocationContext)
+	if metrics == nil {
+		return
+	}
+	payload, err := marshalWebSearchPayload(results)
+	if err != nil {
+		return
+	}
+	metrics.Histogram(webSearchResultsPayloadBytesMetric, len(payload), nil)
+}
+
+// marshalWebSearchPayload mirrors serde_json's compact array encoding. Go's
+// json.Marshal escapes <, >, and &, while serde_json leaves them literal.
+func marshalWebSearchPayload(results []any) ([]byte, error) {
+	var buffer bytes.Buffer
+	encoder := json.NewEncoder(&buffer)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(results); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buffer.Bytes(), []byte{'\n'}), nil
 }
 
 // webSearchMaxErrorBytes bounds a failed search message returned to the model

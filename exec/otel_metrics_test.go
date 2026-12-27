@@ -163,3 +163,89 @@ func TestExecTurnMetricsLikeRust(t *testing.T) {
 		}
 	}
 }
+
+// Rust #70850: exec's sampling-step context exposes the run's active
+// ExtensionMetrics so standalone tools (including web search) report through
+// the configured exporter. Without an exporter the step gets no interface.
+type execExtensionMetricsAgent struct {
+	metrics turn.ExtensionMetrics
+}
+
+func (a *execExtensionMetricsAgent) Run(ctx context.Context, request *model.AgentRequest) (*model.AgentResponse, error) {
+	a.metrics = turn.ExtensionMetricsFromContext(ctx)
+	return &model.AgentResponse{
+		Message: "done",
+		Items: []model.AgentItem{{
+			ID: "exec-extension-metrics-message", Type: "agent_message", Text: "done",
+		}},
+		Model:      request.Model,
+		ProviderID: request.ProviderID,
+	}, nil
+}
+
+func TestExecSamplingStepExposesExtensionMetricsOnlyWithActiveExporterLikeRust(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		name := "without_exporter"
+		if active {
+			name = "with_exporter"
+		}
+		t.Run(name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				bodies []string
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				body, _ := io.ReadAll(request.Body)
+				mu.Lock()
+				bodies = append(bodies, string(body))
+				mu.Unlock()
+				writer.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+
+			runner := NewRunner(t.TempDir())
+			if active {
+				cfg := &config.Config{Values: map[string]any{
+					"analytics": map[string]any{"enabled": true},
+					"otel": map[string]any{"metrics_exporter": map[string]any{
+						"otlp-http": map[string]any{
+							"endpoint": server.URL + "/v1/metrics",
+							"protocol": config.OtelHTTPProtocolJSON,
+						},
+					}},
+				}}
+				runner.configureOtelProvider(cfg, &Request{})
+				defer runner.shutdownOtelProvider(context.Background())
+			}
+			agent := &execExtensionMetricsAgent{}
+			_, err := runner.runAgentTurn(context.Background(), &Request{}, agent, &agentRunConfig{
+				Prompt: "run", Model: "gpt-5.4", StreamEvents: &execStreamEventCollector{},
+			})
+			if err != nil {
+				t.Fatalf("runAgentTurn() error = %v", err)
+			}
+			if !active {
+				if agent.metrics != nil {
+					t.Fatalf("extension metrics without exporter = %#v, want nil", agent.metrics)
+				}
+				return
+			}
+			if agent.metrics == nil {
+				t.Fatal("sampling step has no ExtensionMetrics with an active exporter")
+			}
+
+			// Simulate a standalone extension tool reporting through the step.
+			agent.metrics.Histogram("codex.test.exec.extension_metrics", 7, nil)
+			runner.shutdownOtelProvider(context.Background())
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(bodies) == 0 || !strings.Contains(strings.Join(bodies, "\n"), "codex.test.exec.extension_metrics") {
+				t.Fatalf("exported bodies = %#v", bodies)
+			}
+			if !strings.Contains(strings.Join(bodies, "\n"), "gpt-5.4") {
+				t.Fatalf("step model tag missing from exported bodies = %#v", bodies)
+			}
+		})
+	}
+}

@@ -2337,9 +2337,10 @@ func TestBuildToolRegistryRegistersTestSyncWhenModelDeclaresItLikeRust(t *testin
 // originCodeModeProvider is a code-mode host double that issues one nested tool
 // call while the exec invocation that started the cell is still active.
 type originCodeModeProvider struct {
-	mu       sync.Mutex
-	delegate tool.CodeModeRemoteDelegate
-	origins  []map[string]any
+	mu             sync.Mutex
+	delegate       tool.CodeModeRemoteDelegate
+	origins        []map[string]any
+	detachedNested bool
 }
 
 func (p *originCodeModeProvider) NewSession(delegate tool.CodeModeRemoteDelegate) tool.CodeModeRemoteSession {
@@ -2352,7 +2353,11 @@ func (p *originCodeModeProvider) NewSession(delegate tool.CodeModeRemoteDelegate
 type originCodeModeSession struct{ provider *originCodeModeProvider }
 
 func (s *originCodeModeSession) Execute(ctx context.Context, _ tool.CodeModeRemoteExecuteRequest, _ *tool.YieldSignal) (tool.CodeModeRemoteResponse, error) {
-	if _, err := s.provider.delegate.Invoke(ctx, tool.CodeModeRemoteNestedCall{
+	invokeCtx := ctx
+	if s.provider.detachedNested {
+		invokeCtx = context.Background()
+	}
+	if _, err := s.provider.delegate.Invoke(invokeCtx, tool.CodeModeRemoteNestedCall{
 		CellID: "turn-origin-cell", RuntimeToolCallID: "exec-origin-call-nested",
 		ToolName: tool.PlainName("nested-echo"), Kind: tool.PayloadFunction, Input: json.RawMessage(`{}`),
 	}); err != nil {
@@ -2373,6 +2378,46 @@ func (s *originCodeModeSession) Terminate(context.Context, string, *int) (tool.C
 }
 
 func (s *originCodeModeSession) Close() error { return nil }
+
+// Rust #70850: a remote Code Mode cell keeps the ExtensionMetrics of the step
+// that started it, even when nested tool callbacks run with a detached context.
+func TestRemoteCodeModeNestedInvocationRetainsStepExtensionMetricsLikeRust(t *testing.T) {
+	provider := &originCodeModeProvider{detachedNested: true}
+	options := DefaultToolRegistryOptions(t.TempDir())
+	options.EnableMCP = false
+	options.EnableAgents = false
+	options.WindowID = "thread-metrics:0"
+	codeModeRuntime := tool.NewCodeModeRuntime(provider, false)
+	defer func() { _ = codeModeRuntime.Close() }()
+	options.CodeModeRuntime = codeModeRuntime
+	registry, err := BuildToolRegistry(options)
+	if err != nil {
+		t.Fatalf("BuildToolRegistry() error = %v", err)
+	}
+	var nestedMetrics ExtensionMetrics
+	if err := registry.Register(tool.NewExecutorFunc(tool.Spec{Name: tool.PlainName("nested-echo")}, func(ctx context.Context, invocation *tool.Invocation) (*tool.Output, error) {
+		nestedMetrics = ExtensionMetricsForInvocation(ctx, invocation.Context)
+		return &tool.Output{Success: true, Body: "ok"}, nil
+	})); err != nil {
+		t.Fatalf("register nested-echo: %v", err)
+	}
+	router := tool.NewRouter(registry)
+	stepMetrics := &recordingWebSearchStepMetrics{}
+	dispatcher := NewToolDispatcher(&ToolDispatcherOptions{Router: router, ThreadID: "thread-metrics", TurnID: "turn-metrics"})
+	// The remote provider's Execute gets a separately-created context, so only
+	// the invocation retained by the dispatcher can carry the step metrics.
+	ctx := WithExtensionMetrics(context.Background(), stepMetrics)
+	results, err := dispatcher.ExecuteToolItems(ctx, []model.AgentItem{{
+		ID: "fc-exec-metrics", Type: "custom_tool_call", Name: tool.CodeModeExecToolName,
+		CallID: "exec-metrics-call", Input: `text("x")`,
+	}})
+	if err != nil || len(results) != 1 || !results[0].Output.Success {
+		t.Fatalf("ExecuteToolItems() results = %#v, error = %v", results, err)
+	}
+	if nestedMetrics != stepMetrics {
+		t.Fatalf("nested ExtensionMetrics = %#v, want %#v", nestedMetrics, stepMetrics)
+	}
+}
 
 // Mirrors Rust #45409 through the router: the turn's window identity is bound to
 // the Code Mode runtime, so the nested call a cell issues reports the cell's

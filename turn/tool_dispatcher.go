@@ -1263,6 +1263,10 @@ func (d *ToolDispatcher) executeToolInvocationInner(ctx context.Context, invocat
 	}
 	defer reservation.Release()
 	toolCtx, cancel := context.WithCancelCause(ctx)
+	// Rust #70850: the step extension metrics live on the invocation while a
+	// Code Mode cell outlives the original sampling context, so nested tools
+	// still report through the exporter that started the cell.
+	CaptureStepMetrics(toolCtx, invocation)
 	// Rust StepContext::turn_cancellation: Code Mode cells detach from the step
 	// context, so the turn's own signal must travel as a value for nested calls.
 	toolCtx = tool.WithTurnCancellation(toolCtx, ctx.Done())
