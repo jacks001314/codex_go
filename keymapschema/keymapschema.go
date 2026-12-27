@@ -112,6 +112,7 @@ var ContextActions = map[string]map[string]struct{}{
 		"jump_bottom":           {},
 		"delete_char":           {},
 		"replace_char":          {},
+		"toggle_case":           {},
 		"repeat_last_change":    {},
 		"substitute_char":       {},
 		"delete_to_line_end":    {},

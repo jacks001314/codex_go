@@ -114,6 +114,7 @@ var keymapActionCatalog = []KeymapAction{
 	keymapAction("vim_normal", "Vim normal", "jump_bottom", "Jump to the last buffer line.", []string{"shift-g", "G"}),
 	keymapAction("vim_normal", "Vim normal", "delete_char", "Delete the character under the cursor.", []string{"x"}),
 	keymapAction("vim_normal", "Vim normal", "replace_char", "Replace the character under the cursor.", []string{"r"}),
+	keymapAction("vim_normal", "Vim normal", "toggle_case", "Toggle the case of the character under the cursor and move right.", defaultVimToggleCaseBindings()),
 	keymapAction("vim_normal", "Vim normal", "repeat_last_change", "Repeat the last complete edit.", []string{"."}),
 	keymapAction("vim_normal", "Vim normal", "substitute_char", "Delete the character under the cursor and enter insert mode.", []string{"s"}),
 	keymapAction("vim_normal", "Vim normal", "delete_to_line_end", "Delete from cursor to end of line.", []string{"shift-d", "D"}),
@@ -321,6 +322,17 @@ func keymapAction(context string, contextLabel string, action string, descriptio
 
 // defaultComposerUndoBindings mirrors Rust #61954: Ctrl+Z on Windows, Alt+Z
 // elsewhere (Super+Z is also available on macOS), and F7 everywhere.
+// defaultVimToggleCaseBindings mirrors Rust #70261: the plain tilde plus the
+// shifted spelling terminals report when SHIFT survives, and Ctrl+Alt+~ on
+// Windows where AltGr emits the tilde character.
+func defaultVimToggleCaseBindings() []string {
+	bindings := []string{"~", "shift-~"}
+	if runtime.GOOS == "windows" {
+		bindings = append(bindings, "ctrl-alt-~")
+	}
+	return bindings
+}
+
 func defaultComposerUndoBindings() []string {
 	var bindings []string
 	if runtime.GOOS == "windows" {

@@ -222,6 +222,14 @@ func (c *KeymapConfig) Validate() error {
 			}
 		}
 	}
+	// Rust #66562: plain digits 1-9 are reserved for Vim counts as action
+	// bindings in the normal/operator/search contexts. Plain digit chord prefixes
+	// 0-9 are reserved in those contexts, and plain `0` is reserved as a
+	// text-object chord prefix. Standalone `0`, modified digits, and digit
+	// completions remain available.
+	if err := c.validateVimCountBindings(); err != nil {
+		return err
+	}
 	// Rust #65774: chat row scrolling shares the main input surface with global,
 	// chat, and composer actions, yields to editor/Vim editing, and reserves
 	// Ctrl+Space for transcript selection. Pager shortcuts remain independent.
@@ -234,6 +242,41 @@ func (c *KeymapConfig) Validate() error {
 		return err
 	}
 	return nil
+}
+
+// validateVimCountBindings mirrors Rust #66562's validate_conflicts and
+// validate_reserved_strokes rules for Vim numeric prefixes.
+func (c *KeymapConfig) validateVimCountBindings() error {
+	for _, context := range []string{"vim_normal", "vim_operator", "vim_search", "vim_text_object"} {
+		for _, action := range orderedKeymapActions(context) {
+			bindings, _, _ := ResolvedKeymapBindings(c, context, action)
+			path := "tui.keymap." + context + "." + action
+			for _, binding := range bindings {
+				if context != "vim_text_object" && isPlainVimCountDigit(binding, '1', '9') {
+					return fmt.Errorf("Invalid `%s`: plain digits 1-9 are reserved for Vim counts. Choose a different binding.", path)
+				}
+				strokes := strings.Fields(binding)
+				if len(strokes) != 2 || strokes[0] == "leader" {
+					continue
+				}
+				prefix := strokes[0]
+				reserved := false
+				if context == "vim_text_object" {
+					reserved = prefix == "0"
+				} else {
+					reserved = isPlainVimCountDigit(prefix, '0', '9')
+				}
+				if reserved {
+					return fmt.Errorf("Invalid `%s` = `%s`: plain digit prefixes 0-9 are reserved for Vim counts. Choose a different chord prefix.", path, binding)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isPlainVimCountDigit(spec string, low byte, high byte) bool {
+	return len(spec) == 1 && spec[0] >= low && spec[0] <= high
 }
 
 // validateChatScrollBindings mirrors the #65774 validation additions for the
@@ -430,6 +473,41 @@ func ResolvedKeymapBindings(config *KeymapConfig, context string, action string)
 				return bindings, "custom global", true
 			}
 		}
+		// Rust #70261: the new toggle_case defaults yield individually to any
+		// explicitly configured vim_normal binding or chord prefix so enabling the
+		// default never makes an existing user keymap invalid.
+		if context == "vim_normal" && action == "toggle_case" {
+			if descriptor, ok := FindKeymapAction(context, action); ok {
+				used := map[string]bool{}
+				chordPrefixes := map[string]bool{}
+				if config.bindings != nil {
+					for otherAction, configured := range config.bindings["vim_normal"] {
+						if otherAction == action {
+							continue
+						}
+						for _, binding := range configured {
+							normalized, err := NormalizeKeybindingSpec(binding)
+							if err != nil {
+								continue
+							}
+							used[normalized] = true
+							strokes := strings.Fields(normalized)
+							if len(strokes) == 2 && strokes[0] != "leader" {
+								chordPrefixes[strokes[0]] = true
+							}
+						}
+					}
+				}
+				kept := make([]string, 0, len(descriptor.DefaultBindings))
+				for _, binding := range descriptor.DefaultBindings {
+					if used[binding] || chordPrefixes[binding] {
+						continue
+					}
+					kept = append(kept, binding)
+				}
+				return kept, "default", false
+			}
+		}
 		// Rust #52273: voice mute moved from ctrl-x to f9 because ctrl-x is now
 		// the default leader prefix; the f9 default yields to a main-surface f9
 		// binding so it never shadows a shortcut the user already relies on
@@ -543,6 +621,9 @@ func KeymapActionHasBinding(config *KeymapConfig, context string, action string,
 	}
 	bindings, _, _ := ResolvedKeymapBindings(config, context, action)
 	for _, candidate := range bindings {
+		// Rust's normalize_key_parts folds uppercase letters to shift+lowercase,
+		// but punctuation keeps its literal Shift modifier. Match normalized
+		// specs exactly so plain `~` and `shift-~` remain distinct bindings.
 		if candidate == normalized {
 			return true
 		}

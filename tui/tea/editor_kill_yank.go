@@ -48,33 +48,36 @@ func (m *Model) applyEditorKillYankKey(msg keymsg.KeyMsg, keySpec string) bool {
 // killComposerToLineEnd cuts from the cursor to the end of the current line
 // into the kill buffer; at the line end the trailing newline is cut instead.
 func (m *Model) killComposerToLineEnd() {
-	line := m.vimCurrentLine()
-	col := m.vimCursorColumn()
+	value := m.composer.Value()
 	lineStart := m.vimLineStartByteOffset()
-	eol := lineStart + len(line)
-	if col >= len(line) {
+	offset := m.vimValueByteOffset()
+	eol := vimEndOfLine(value, offset)
+	if offset >= eol {
 		// Cursor at the line end: kill the newline when present.
-		if eol < len(m.composer.Value()) {
+		if eol < len(value) {
 			m.editorKillRange(eol, eol+1)
 		}
 		return
 	}
-	m.editorKillRange(lineStart+col, eol)
+	if offset < lineStart {
+		offset = lineStart
+	}
+	m.editorKillRange(offset, eol)
 }
 
 // killComposerToLineStart cuts from the start of the current line to the
 // cursor into the kill buffer; at the line start the preceding newline is cut
 // instead.
 func (m *Model) killComposerToLineStart() {
-	col := m.vimCursorColumn()
 	lineStart := m.vimLineStartByteOffset()
-	if col == 0 {
+	offset := m.vimValueByteOffset()
+	if offset <= lineStart {
 		if lineStart > 0 {
 			m.editorKillRange(lineStart-1, lineStart)
 		}
 		return
 	}
-	m.editorKillRange(lineStart, lineStart+col)
+	m.editorKillRange(lineStart, offset)
 }
 
 // killComposerWholeLine cuts the whole current line (including its newline)

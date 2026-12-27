@@ -120,6 +120,7 @@ func TestEditorKillAtLineBoundaryMergesLinesLikeRust(t *testing.T) {
 	m.composer.CursorUp()
 	m.composer.SetCursorColumn(0)
 	m = vimKeyPress(m, '$')
+	m.composer.SetCursorColumn(len("line one"))
 	updated, _ := m.Update(editorKey(keymsg.KeyCtrlK))
 	m = updated.(*Model)
 	if got := m.composer.Value(); got != "line oneline two" {

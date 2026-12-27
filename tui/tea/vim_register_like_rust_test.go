@@ -75,16 +75,16 @@ func TestVimDeleteOperatorFillsRichRegisterLikeRust(t *testing.T) {
 
 	m = vimKeyPress(m, 'd')
 	m = vimKeyPress(m, 'w')
-	if got := m.vimYank; got != "$tool " {
-		t.Fatalf("register text = %q, want $tool ", got)
+	if got := m.vimYank; got != "$tool" {
+		t.Fatalf("register text = %q, want $tool", got)
 	}
-	if got := m.composer.Value(); got != "rest" {
-		t.Fatalf("value after dw = %q, want rest", got)
+	if got := m.composer.Value(); got != " rest" {
+		t.Fatalf("value after dw = %q, want leading space + rest", got)
 	}
 
 	m = vimKeyPress(m, 'p')
-	if got := m.composer.Value(); got != "$tool rest" {
-		t.Fatalf("value after paste = %q, want $tool rest", got)
+	if got := m.composer.Value(); got != " $toolrest" {
+		t.Fatalf("value after paste = %q, want after-cursor paste $toolrest", got)
 	}
 	if !hasComposerElement(m, "$tool") {
 		t.Fatalf("elements after paste = %#v, want $tool", m.composerElements)
@@ -236,8 +236,8 @@ func TestVimPlainDeleteReplacesRichRegisterLikeRust(t *testing.T) {
 	}
 
 	m = vimKeyPress(m, 'p')
-	if got := m.composer.Value(); got != "abc" {
-		t.Fatalf("value after xp = %q, want abc", got)
+	if got := m.composer.Value(); got != "bac" {
+		t.Fatalf("value after xp = %q, want bac", got)
 	}
 	if len(m.attachments) != 0 || len(m.composerElements) != 0 {
 		t.Fatalf("xp restored stale payloads: attachments:%#v elements:%#v", m.attachments, m.composerElements)

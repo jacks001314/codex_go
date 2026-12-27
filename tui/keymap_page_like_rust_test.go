@@ -1,6 +1,9 @@
 package tui
 
-import "testing"
+import (
+	"runtime"
+	"testing"
+)
 
 func keymapPageTabByLabel(t *testing.T, tabs []KeymapPageTab, label string) KeymapPageTab {
 	t.Helper()
@@ -33,7 +36,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 
 	all := keymapPageTabByLabel(t, tabs, "All")
 	// composer.undo/composer.redo (#61954) join the picker.
-	if all.Summary != "181 actions, 0 customized, 25 unbound." {
+	if all.Summary != "182 actions, 0 customized, 25 unbound." {
 		t.Fatalf("all summary = %q (rows=%d)", all.Summary, len(rows))
 	}
 	if got := keymapPageTabByLabel(t, tabs, "Common").Summary; got != "21 actions." {
@@ -62,7 +65,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	}
 
 	counts := map[string]int{
-		"App": 42, "Composer": 7, "Editor": 17, "Vim": 72,
+		"App": 42, "Composer": 7, "Editor": 17, "Vim": 73,
 		"Navigation": 22, "Agents": 13, "Approval": 8,
 	}
 	for label, want := range counts {
@@ -127,8 +130,8 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 func TestKeymapPageVimTabLikeRust(t *testing.T) {
 	rows := KeymapPageRows(KeymapActionFilter{FastModeEnabled: true}, nil)
 	vim := keymapPageTabByLabel(t, KeymapPageTabs(rows), "Vim")
-	if len(vim.Rows) != 72 {
-		t.Fatalf("Vim rows = %d, want 72", len(vim.Rows))
+	if len(vim.Rows) != 73 {
+		t.Fatalf("Vim rows = %d, want 73", len(vim.Rows))
 	}
 	want := []struct {
 		contextLabel string
@@ -159,6 +162,12 @@ func TestKeymapPageVimTabLikeRust(t *testing.T) {
 		{"Vim normal", "Jump Bottom", "shift-g"},
 		{"Vim normal", "Delete Char", "x"},
 		{"Vim normal", "Replace Char", "r"},
+		{"Vim normal", "Toggle Case", func() string {
+			if runtime.GOOS == "windows" {
+				return "~, shift-~, ctrl-alt-~"
+			}
+			return "~, shift-~"
+		}()},
 	}
 	for index, tc := range want {
 		row := vim.Rows[index]
@@ -176,17 +185,17 @@ func TestKeymapPageVimTabLikeRust(t *testing.T) {
 		{"Previous", "shift-n"},
 	}
 	for offset, tc := range search {
-		index := 39 + offset
+		index := 40 + offset
 		row := vim.Rows[index]
 		if row.Context != "vim_search" || row.ContextLabel != "Vim search" || row.Label != tc.label || row.BindingSummary != tc.summary {
 			t.Fatalf("Vim row %d = %s %q / %q, want vim_search %q / %q", index, row.Context, row.Label, row.BindingSummary, tc.label, tc.summary)
 		}
 	}
-	if row := vim.Rows[43]; row.Context != "vim_operator" || row.Label != "Delete Line" {
-		t.Fatalf("Vim row 43 = %s %q, want the first Vim operator action", row.Context, row.Label)
+	if row := vim.Rows[44]; row.Context != "vim_operator" || row.Label != "Delete Line" {
+		t.Fatalf("Vim row 44 = %s %q, want the first Vim operator action", row.Context, row.Label)
 	}
-	if row := vim.Rows[58]; row.Context != "vim_operator" || row.Label != "Motion Jump Top" || row.BindingSummary != "g g" {
-		t.Fatalf("Vim row 58 = %s %q / %q, want Motion Jump Top with the implicit g g chord", row.Context, row.Label, row.BindingSummary)
+	if row := vim.Rows[59]; row.Context != "vim_operator" || row.Label != "Motion Jump Top" || row.BindingSummary != "g g" {
+		t.Fatalf("Vim row 59 = %s %q / %q, want Motion Jump Top with the implicit g g chord", row.Context, row.Label, row.BindingSummary)
 	}
 }
 

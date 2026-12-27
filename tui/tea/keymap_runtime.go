@@ -402,7 +402,7 @@ func baseKeySpecFromKeyMsg(message keymsg.KeyMsg) string {
 		if key.Alt {
 			parts = append(parts, "alt")
 		}
-		if unicode.IsUpper(r) {
+		if key.Mod.Contains(bubbletea.ModShift) || unicode.IsUpper(r) {
 			parts = append(parts, "shift")
 			r = unicode.ToLower(r)
 		}

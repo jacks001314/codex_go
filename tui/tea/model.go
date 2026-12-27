@@ -3008,6 +3008,27 @@ type Model struct {
 	// completes the chord and jumps to the top buffer line; any other key
 	// cancels the chord and is dispatched normally.
 	vimPendingG bool
+	// vimCountDigits accumulates the numeric prefix typed in Vim Normal mode
+	// (Rust #66562 vim_counts.rs). Digits 1-9 are reserved while the prefix is
+	// active; a leading zero remains the move_line_start motion. vimCountExpires
+	// is the bare-count deadline; zero means the prefix has not started.
+	vimCountDigits   int
+	vimCountOperator int
+	vimCountExpires  time.Time
+	// vimOperatorCount carries the count attached to a pending d/y/c operator
+	// so `2d3w` multiplies to six (Rust #66562 vim_counts.rs).
+	vimOperatorCount int
+	// vimLastEdit flags a semantic counted editor edit for dot-repeat.
+	vimHasLastEditorEdit bool
+	vimLastEditorOp      string
+	vimLastEditorTarget  string
+	vimLastEditorMotion  vimMotion
+	vimLastEditorCount   int
+	vimLastEditorPending string
+	// vimHasLastToggleCase records the last completed `~` edit and its count so
+	// `.` repeats the same number of characters (Rust #70261).
+	vimHasLastToggleCase   bool
+	vimLastToggleCaseCount int
 	// vimSearchMode tracks active Vim composer search query entry (Rust #41586
 	// bottom_pane/textarea/vim_search.rs). While active, typed runes accumulate
 	// into vimSearchQuery; Enter performs the search and Esc cancels it.
@@ -3030,6 +3051,7 @@ type Model struct {
 	// VimCommandState::last_change word-delete edit (#40521).
 	vimHasLastDelete   bool
 	vimLastDeleteWord  bool
+	vimLastDeleteCount int
 	vimHasLastReplace  bool
 	vimLastReplaceText []rune
 	// vimHasLastPaste records the last Vim paste for dot-repeat (`.`), which

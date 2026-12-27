@@ -3,8 +3,11 @@ package tea
 import (
 	keymsg "codex_go/tui/keymsg"
 	"github.com/rivo/uniseg"
+	"golang.org/x/text/cases"
+	"golang.org/x/text/language"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -27,7 +30,7 @@ func (m *Model) shouldHandleVimInsertEscape() bool {
 		return false
 	}
 	return m.vimInsert || m.isVimReplaceMode() || m.vimPendingReplace || m.vimPendingFind ||
-		m.vimPendingOp != "" || m.vimPendingObject != ""
+		m.vimPendingOp != "" || m.vimPendingObject != "" || m.vimCountActiveAt(m.currentTime())
 }
 
 // vimSearchRange is a byte-offset match range in the composer draft.
@@ -60,7 +63,1002 @@ func (m *Model) enterVimInsertAfterSubmission() {
 	m.vimPendingObject = ""
 	m.vimPendingFind = false
 	m.vimPendingReplace = false
+	m.clearVimCount()
 	m.clearVimFindChange()
+}
+
+// vimCountActiveAt mirrors Rust VimCounts::active at a caller-supplied time.
+// A bare count expires ten seconds after the last digit; once an operator is
+// pending the deadline is frozen so the operator can wait indefinitely.
+func (m *Model) vimCountActiveAt(now time.Time) bool {
+	if m == nil || (m.vimCountDigits == 0 && m.vimCountOperator == 0) {
+		return false
+	}
+	return m.vimCountExpires.IsZero() || now.Before(m.vimCountExpires)
+}
+
+// vimCountValueAt mirrors Rust VimCounts::value: digits and operator counts
+// multiply and saturate at 999.
+func (m *Model) vimCountValueAt(now time.Time) int {
+	if !m.vimCountActiveAt(now) {
+		return 1
+	}
+	digits := m.vimCountDigits
+	if digits < 1 {
+		digits = 1
+	}
+	operator := m.vimCountOperator
+	if operator < 1 {
+		operator = 1
+	}
+	value := digits * operator
+	if value > 999 {
+		value = 999
+	}
+	return value
+}
+
+// vimCountValue returns the active count prefix (at least 1), saturating at
+// 999 like Rust's VimCounts (#66562).
+func (m *Model) vimCountValue() int {
+	return m.vimCountValueAt(m.currentTime())
+}
+
+// clearVimCount discards any numeric prefix.
+func (m *Model) clearVimCount() {
+	if m == nil {
+		return
+	}
+	m.vimCountDigits = 0
+	m.vimCountOperator = 0
+	m.vimCountExpires = time.Time{}
+}
+
+// startVimOperatorCount moves a bare count onto the pending operator, matching
+// Rust VimCounts::start_operator. The deadline is cleared while operator pending.
+func (m *Model) startVimOperatorCount(now time.Time) {
+	if m == nil {
+		return
+	}
+	if !m.vimCountActiveAt(now) {
+		m.clearVimCount()
+		return
+	}
+	m.vimCountOperator = m.vimCountDigits
+	m.vimCountDigits = 0
+	m.vimCountExpires = time.Time{}
+}
+
+// consumeVimCount consumes an unmodified digit 1-9 as a Vim count prefix in
+// Normal mode or with an operator pending. A leading zero remains
+// move_line_start, matching Rust VimCounts.
+func (m *Model) consumeVimCount(msg keymsg.KeyMsg, keySpec string) bool {
+	if m == nil || !m.vimMode || m.vimInsert || m.isVimReplaceMode() || m.vimSearchMode || m.vimPendingReplace || m.vimPendingFind || m.vimPendingObject != "" {
+		return false
+	}
+	now := m.currentTime()
+	if !m.vimCountActiveAt(now) {
+		m.clearVimCount()
+	}
+	if msg.Alt || msg.Mod != 0 || msg.Paste || msg.Type != keymsg.KeyRunes || len(msg.Runes) != 1 {
+		return false
+	}
+	r := msg.Runes[0]
+	if r < '0' || r > '9' {
+		return false
+	}
+	if r == '0' && m.vimCountDigits == 0 {
+		return false
+	}
+	_ = keySpec
+	next := m.vimCountDigits*10 + int(r-'0')
+	if next > 999 {
+		next = 999
+	}
+	m.vimCountDigits = next
+	if m.vimPendingOp == "" {
+		m.vimCountExpires = now.Add(10 * time.Second)
+	} else {
+		m.vimCountExpires = time.Time{}
+	}
+	return true
+}
+
+func (m *Model) startVimInsert(position string) {
+	if m == nil {
+		return
+	}
+	m.vimBeginEdit()
+	value := m.composer.Value()
+	offset := m.vimValueByteOffset()
+	switch position {
+	case "after":
+		offset = m.vimNextAtomic(value, offset)
+		m.vimSetCursorAtByteOffset(offset)
+	case "line_start":
+		m.vimSetCursorAtByteOffset(m.vimFirstNonBlankOfCurrentLine(value))
+	case "line_end":
+		m.vimSetCursorAtByteOffset(vimEndOfLine(value, offset))
+	case "open_above":
+		bol := vimBeginningOfLine(value, offset)
+		next := value[:bol] + "\n" + value[bol:]
+		m.composer.SetValue(next)
+		m.composerElements = transformComposerElements(m.composerElements, value, next)
+		m.vimSetCursorAtByteOffset(bol)
+	case "open_below":
+		eol := vimEndOfLine(value, offset)
+		insertAt := eol
+		cursor := eol
+		if eol < len(value) {
+			insertAt = eol + 1
+			cursor = insertAt
+		} else {
+			cursor = insertAt + 1
+		}
+		next := value[:insertAt] + "\n" + value[insertAt:]
+		m.composer.SetValue(next)
+		m.composerElements = transformComposerElements(m.composerElements, value, next)
+		m.vimSetCursorAtByteOffset(cursor)
+	}
+	m.vimInsert = true
+}
+
+// vimRangeForMotion mirrors Rust range_for_motion for line/vertical/horizontal
+// targets. Vertical targets are linewise and count+1 lines for Down.
+func (m *Model) vimRangeForMotion(target string, motion vimMotion, count int) (int, int, bool) {
+	value := m.composer.Value()
+	if target == "line" {
+		start, end := m.vimCountedLines(value, m.vimValueByteOffset(), count)
+		return start, end, start < end || count > 1
+	}
+	if motion == vimMotionUp || motion == vimMotionDown {
+		start, end := m.vimVerticalLinewiseRange(value, motion, count)
+		return start, end, start < end || count > 1
+	}
+	origin := m.vimValueByteOffset()
+	targetPos := m.vimTargetForMotion(motion, count)
+	if origin == targetPos {
+		return 0, 0, false
+	}
+	if targetPos < origin {
+		return targetPos, origin, true
+	}
+	return origin, targetPos, true
+}
+
+func (m *Model) vimVerticalLinewiseRange(value string, motion vimMotion, count int) (int, int) {
+	offset := m.vimValueByteOffset()
+	bol := vimBeginningOfLine(value, offset)
+	eol := vimEndOfLine(value, offset)
+	currentEnd := eol
+	if eol < len(value) {
+		currentEnd++
+	}
+	if motion == vimMotionDown {
+		return m.vimCountedLines(value, offset, count+1)
+	}
+	start := bol
+	limit := len(value)
+	if count > limit {
+		count = limit
+	}
+	for i := 0; i < count; i++ {
+		if start == 0 {
+			break
+		}
+		start = vimBeginningOfLine(value, start-1)
+	}
+	return start, currentEnd
+}
+
+func (m *Model) vimExpandRangeToElements(start int, end int) (int, int) {
+	changed := true
+	for changed {
+		changed = false
+		for _, element := range m.composerElements {
+			if element.Start < end && element.End > start {
+				if element.Start < start {
+					start = element.Start
+					changed = true
+				}
+				if element.End > end {
+					end = element.End
+					changed = true
+				}
+			}
+		}
+	}
+	return start, end
+}
+
+func (m *Model) vimReplaceRangeRaw(start int, end int, replacement string) {
+	value := m.composer.Value()
+	if start < 0 {
+		start = 0
+	}
+	if end > len(value) {
+		end = len(value)
+	}
+	if start > end {
+		start, end = end, start
+	}
+	next := value[:start] + replacement + value[end:]
+	m.composer.SetValue(next)
+	m.composerElements = transformComposerElements(m.composerElements, value, next)
+}
+
+func (m *Model) vimSetLinewiseRegister(value string, start int, end int) {
+	if end < start {
+		end = start
+	}
+	if end > len(value) {
+		end = len(value)
+	}
+	text := value[start:end]
+	m.vimCaptureRegister(value, start, end, text, true)
+}
+
+func (m *Model) vimApplyOperatorToRange(op string, start int, end int) bool {
+	if start > end {
+		start, end = end, start
+	}
+	start, end = m.vimExpandRangeToElements(start, end)
+	value := m.composer.Value()
+	if start < 0 {
+		start = 0
+	}
+	if end > len(value) {
+		end = len(value)
+	}
+	if start >= end {
+		if op == "c" {
+			m.vimSetCursorAtByteOffset(start)
+			m.vimInsert = true
+			return false
+		}
+		return false
+	}
+	switch op {
+	case "d":
+		m.vimCaptureRegister(value, start, end, value[start:end], false)
+		m.vimReplaceRangeRaw(start, end, "")
+		m.vimSetCursorAtByteOffset(start)
+		m.vimRecordSemanticEdit("d", "motion", vimMotionRight, 1, "")
+		return true
+	case "y":
+		m.vimCaptureRegister(value, start, end, value[start:end], false)
+		m.vimSetCursorAtByteOffset(start)
+		return false
+	case "c":
+		m.vimCaptureRegister(value, start, end, value[start:end], false)
+		m.vimReplaceRangeRaw(start, end, "")
+		m.vimSetCursorAtByteOffset(start)
+		m.vimInsert = true
+		m.vimRecordSemanticEdit("c", "motion", vimMotionRight, 1, "")
+		return true
+	}
+	return false
+}
+
+// applyVimEdit mirrors Rust TextArea::apply_vim_editor_action for the counted
+// operator core. It returns true when the buffer changed.
+func (m *Model) applyVimEdit(op string, targetKind string, motion vimMotion, count int, pendingOp string) bool {
+	if m == nil {
+		return false
+	}
+	if count < 1 {
+		count = 1
+	}
+	value := m.composer.Value()
+	origin := m.vimValueByteOffset()
+	isChange := op == "c"
+	priorLen := len(value)
+
+	// Character and line-end targets are dispatched with Rust's target upgrade.
+	if targetKind == "character" {
+		if count > 1 && origin < vimEndOfLine(value, origin) {
+			targetKind = "motion"
+			motion = vimMotionRight
+		} else {
+			if origin < vimEndOfLine(value, origin) {
+				end := m.vimNextAtomic(value, origin)
+				eol := vimEndOfLine(value, origin)
+				if end > eol {
+					end = eol
+				}
+				m.vimApplyOperatorToRange(op, origin, end)
+			} else if isChange {
+				m.vimInsert = true
+			}
+			m.vimRecordSemanticEdit(op, "character", motion, count, pendingOp)
+			return len(m.composer.Value()) != priorLen || isChange
+		}
+	}
+	if targetKind == "line_end" {
+		if count > 1 {
+			targetKind = "motion"
+			motion = vimMotionLineEnd
+		} else {
+			eol := vimEndOfLine(value, origin)
+			if origin < eol {
+				m.vimApplyOperatorToRange(op, origin, eol)
+			}
+			if isChange {
+				m.vimInsert = true
+			}
+			m.vimRecordSemanticEdit(op, "line_end", motion, count, pendingOp)
+			return len(m.composer.Value()) != priorLen || isChange
+		}
+	}
+
+	// Linewise/vertical special cases.
+	if count == 1 && targetKind == "line" {
+		start := vimBeginningOfLine(value, origin)
+		eol := vimEndOfLine(value, origin)
+		end := eol
+		if eol < len(value) {
+			end = eol + 1
+		}
+		switch op {
+		case "d":
+			m.vimCaptureRegister(value, start, end, value[start:end], true)
+			m.vimReplaceRangeRaw(start, end, "")
+			m.vimSetCursorAtByteOffset(start)
+		case "y":
+			m.vimCaptureRegister(value, start, end, value[start:end], true)
+		case "c":
+			m.vimCaptureRegister(value, start, eol, value[start:eol], false)
+			m.vimReplaceRangeRaw(start, eol, "")
+			m.vimSetCursorAtByteOffset(start)
+			m.vimInsert = true
+		}
+		m.vimRecordSemanticEdit(op, "line", 0, count, pendingOp)
+		return len(m.composer.Value()) != priorLen
+	}
+	if isChange && targetKind == "motion" && motion == vimMotionWordForward {
+		var destination int
+		if origin < len(value) {
+			r, _ := utf8.DecodeRuneInString(value[origin:])
+			if !unicode.IsSpace(r) {
+				end := origin
+				for i := 0; i < count; i++ {
+					next := vimEndOfNextWordFrom(value, end)
+					if next == end {
+						break
+					}
+					end = next
+				}
+				destination = end
+			} else if count == 1 {
+				destination = vimBeginningOfNextWord(value, origin)
+				if eol := vimEndOfLine(value, origin); destination > eol {
+					destination = eol
+				}
+			} else {
+				m.moveVimCounted(vimMotionWordForward, count)
+				destination = m.vimValueByteOffset()
+				m.vimSetCursorAtByteOffset(origin)
+			}
+		}
+		if destination > origin {
+			m.vimApplyOperatorToRange("c", origin, destination)
+		} else {
+			m.vimInsert = true
+		}
+		m.vimRecordSemanticEdit("c", "motion", vimMotionWordForward, count, pendingOp)
+		return len(m.composer.Value()) != priorLen || isChange
+	}
+
+	vertical := targetKind == "motion" && (motion == vimMotionUp || motion == vimMotionDown)
+	if isChange && vertical {
+		if (motion == vimMotionUp && vimBeginningOfLine(value, origin) == 0) ||
+			(motion == vimMotionDown && vimEndOfLine(value, origin) == len(value)) {
+			m.vimRecordSemanticEdit(op, "motion", motion, count, pendingOp)
+			return false
+		}
+	}
+	start, end, ok := m.vimRangeForMotion(targetKind, motion, count)
+	if !ok {
+		if isChange && motion == vimMotionLineEnd {
+			m.vimInsert = true
+		}
+		return false
+	}
+	if count == 1 && isChange && vertical {
+		retainNewline := end < len(value) && end > start && value[end-1] == '\n'
+		start, end = m.vimExpandRangeToElements(start, end)
+		m.vimCaptureRegister(value, start, end, value[start:end], true)
+		m.vimReplaceRangeRaw(start, end, "")
+		if retainNewline {
+			m.vimReplaceRangeRaw(start, start, "\n")
+			m.vimSetCursorAtByteOffset(start)
+		} else {
+			m.vimSetCursorAtByteOffset(start)
+		}
+		m.vimInsert = true
+		m.vimRecordSemanticEdit("c", "motion", motion, count, pendingOp)
+		return true
+	}
+	if count > 1 && (vertical || targetKind == "line") {
+		switch op {
+		case "y":
+			m.vimSetLinewiseRegister(value, start, end)
+		case "d":
+			m.vimSetLinewiseRegister(value, start, end)
+			m.vimReplaceRangeRaw(start, end, "")
+			m.vimSetCursorAtByteOffset(start)
+		case "c":
+			selectedFinalEmpty := false
+			if end == len(value) {
+				if motion == vimMotionUp {
+					selectedFinalEmpty = origin == len(value)
+				} else {
+					newlines := strings.Count(value[start:end], "\n")
+					extra := 0
+					if motion == vimMotionDown {
+						extra = 1
+					}
+					selectedFinalEmpty = count+extra > newlines
+				}
+			} else if motion == vimMotionDown || motion == vimMotionUp {
+				// Non-final ranges retain the line break in the buffer; Rust's
+				// final-empty marker only applies at the buffer tail.
+			}
+			registerEnd := end
+			if selectedFinalEmpty && registerEnd < len(value)+1 {
+				// Rust's register capture includes one additional newline for a
+				// selected final empty line.
+				if registerEnd == len(value) && strings.HasSuffix(value[:registerEnd], "\n") {
+					registerEnd++
+				}
+			}
+			if registerEnd > len(value) {
+				registerEnd = len(value)
+			}
+			m.vimSetLinewiseRegister(value, start, registerEnd)
+			rawEnd := end
+			if rawEnd > start && value[rawEnd-1] == '\n' && !selectedFinalEmpty {
+				rawEnd--
+			}
+			rawStart, rawEnd := m.vimExpandRangeToElements(start, rawEnd)
+			m.vimReplaceRangeRaw(rawStart, rawEnd, "")
+			m.vimSetCursorAtByteOffset(start)
+			m.vimInsert = true
+		}
+		m.vimRecordSemanticEdit(op, "motion", motion, count, pendingOp)
+		return len(m.composer.Value()) != priorLen
+	}
+	changed := m.vimApplyOperatorToRange(op, start, end)
+	if isChange {
+		m.vimInsert = true
+	}
+	m.vimRecordSemanticEdit(op, "motion", motion, count, pendingOp)
+	return changed || isChange
+}
+
+func (m *Model) vimRecordSemanticEdit(op string, target string, motion vimMotion, count int, pending string) {
+	if m == nil || m.vimApplyingFindEdit || op == "y" {
+		// A pure yank is not a dot-repeatable change.
+		return
+	}
+	m.vimHasLastEditorEdit = true
+	m.vimLastEditorOp = op
+	m.vimLastEditorTarget = target
+	m.vimLastEditorMotion = motion
+	m.vimLastEditorCount = count
+	m.vimLastEditorPending = pending
+	m.vimHasLastDelete = false
+	m.vimLastDeleteWord = false
+	m.vimHasLastReplace = false
+	m.vimHasLastPaste = false
+	m.vimHasLastToggleCase = false
+	m.clearVimFindChange()
+}
+
+type vimMotion int
+
+const (
+	vimMotionLeft vimMotion = iota
+	vimMotionRight
+	vimMotionUp
+	vimMotionDown
+	vimMotionWordForward
+	vimMotionWordBackward
+	vimMotionWordEnd
+	vimMotionLineStart
+	vimMotionLineEnd
+)
+
+const vimWordSeparators = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?"
+
+func vimBeginningOfLine(value string, pos int) int {
+	if pos <= 0 {
+		return 0
+	}
+	if pos > len(value) {
+		pos = len(value)
+	}
+	if i := strings.LastIndex(value[:pos], "\n"); i >= 0 {
+		return i + 1
+	}
+	return 0
+}
+
+func vimEndOfLine(value string, pos int) int {
+	if pos < 0 {
+		pos = 0
+	}
+	if pos >= len(value) {
+		return len(value)
+	}
+	if i := strings.IndexByte(value[pos:], '\n'); i >= 0 {
+		return pos + i
+	}
+	return len(value)
+}
+
+func (m *Model) vimBeginningOfCurrentLine(value string) int {
+	return vimBeginningOfLine(value, m.vimValueByteOffset())
+}
+
+func (m *Model) vimEndOfCurrentLine(value string) int {
+	return vimEndOfLine(value, m.vimValueByteOffset())
+}
+
+func (m *Model) vimFirstNonBlankOfCurrentLine(value string) int {
+	bol := m.vimBeginningOfCurrentLine(value)
+	eol := m.vimEndOfCurrentLine(value)
+	for offset, r := range value[bol:eol] {
+		if !unicode.IsSpace(r) {
+			return bol + offset
+		}
+	}
+	return eol
+}
+
+func (m *Model) vimPrevAtomic(value string, pos int) int {
+	if pos <= 0 {
+		return 0
+	}
+	if pos > len(value) {
+		pos = len(value)
+	}
+	for _, element := range m.composerElements {
+		if pos > element.Start && pos <= element.End {
+			return element.Start
+		}
+	}
+	// uniseg reports positions relative to the slice; scan a bounded prefix
+	// ending at pos and take the last grapheme boundary strictly before pos.
+	start := 0
+	// Lines do not merge a preceding newline into a grapheme, but scanning
+	// from the line start keeps clusters correct and bounded.
+	start = vimBeginningOfLine(value, pos)
+	g := uniseg.NewGraphemes(value[start:pos])
+	last := start
+	for g.Next() {
+		_, end := g.Positions()
+		absolute := start + end
+		if absolute >= pos {
+			break
+		}
+		last = absolute
+	}
+	for _, element := range m.composerElements {
+		if last > element.Start && last < element.End {
+			return element.Start
+		}
+	}
+	return last
+}
+
+func (m *Model) vimNextAtomic(value string, pos int) int {
+	if pos < 0 {
+		pos = 0
+	}
+	if pos >= len(value) {
+		return len(value)
+	}
+	for _, element := range m.composerElements {
+		if pos >= element.Start && pos < element.End {
+			return element.End
+		}
+	}
+	g := uniseg.NewGraphemes(value[pos:])
+	if g.Next() {
+		_, end := g.Positions()
+		absolute := pos + end
+		for _, element := range m.composerElements {
+			if absolute > element.Start && absolute < element.End {
+				return element.End
+			}
+		}
+		return absolute
+	}
+	return len(value)
+}
+
+func vimIsWordSeparator(r rune) bool {
+	return strings.ContainsRune(vimWordSeparators, r)
+}
+
+func vimIsWordRune(r rune) bool {
+	return !unicode.IsSpace(r) && !vimIsWordSeparator(r)
+}
+
+func vimWordStartForwardAt(value string, pos int) int {
+	if pos < 0 {
+		pos = 0
+	}
+	// Skip whitespace.
+	for pos < len(value) {
+		r, size := utf8.DecodeRuneInString(value[pos:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		pos += size
+	}
+	if pos >= len(value) {
+		return len(value)
+	}
+	return pos
+}
+
+func vimEndOfNextWordFrom(value string, pos int) int {
+	if pos < 0 {
+		pos = 0
+	}
+	// Skip leading whitespace.
+	for pos < len(value) {
+		r, size := utf8.DecodeRuneInString(value[pos:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		pos += size
+	}
+	if pos >= len(value) {
+		return len(value)
+	}
+	r, size := utf8.DecodeRuneInString(value[pos:])
+	if vimIsWordSeparator(r) {
+		// Consecutive punctuation forms its own word piece.
+		for pos < len(value) {
+			rr, ss := utf8.DecodeRuneInString(value[pos:])
+			if !vimIsWordSeparator(rr) {
+				break
+			}
+			pos += ss
+		}
+		return pos
+	}
+	// A word/non-separator run ends at whitespace or punctuation.
+	_ = size
+	for pos < len(value) {
+		rr, ss := utf8.DecodeRuneInString(value[pos:])
+		if unicode.IsSpace(rr) || vimIsWordSeparator(rr) {
+			break
+		}
+		pos += ss
+	}
+	return pos
+}
+
+func vimEndOfNextWord(value string, pos int) int {
+	end := vimEndOfNextWordFrom(value, pos)
+	if end == pos && end < len(value) {
+		// Move one grapheme if no non-whitespace follows within this call.
+		return pos
+	}
+	return end
+}
+
+func vimBeginningOfNextWord(value string, pos int) int {
+	if pos < 0 {
+		pos = 0
+	}
+	if ws := vimWordStartForwardAt(value, pos); ws != pos {
+		return ws
+	}
+	end := vimEndOfNextWordFrom(value, pos)
+	for end < len(value) {
+		r, size := utf8.DecodeRuneInString(value[end:])
+		if !unicode.IsSpace(r) {
+			return end
+		}
+		end += size
+	}
+	return len(value)
+}
+
+func vimBeginningOfPreviousWord(value string, pos int) int {
+	if pos <= 0 {
+		return 0
+	}
+	if pos > len(value) {
+		pos = len(value)
+	}
+	prefix := value[:pos]
+	firstNonWS := len(prefix)
+	for i := len(prefix); i > 0; {
+		r, size := utf8.DecodeLastRuneInString(prefix[:i])
+		if !unicode.IsSpace(r) {
+			firstNonWS = i - size
+			break
+		}
+		i -= size
+	}
+	if firstNonWS == len(prefix) {
+		return 0
+	}
+	// Find the beginning of the whitespace-delimited run.
+	runStart := 0
+	for i := firstNonWS; i > 0; {
+		r, size := utf8.DecodeLastRuneInString(prefix[:i])
+		if unicode.IsSpace(r) {
+			runStart = i
+			break
+		}
+		i -= size
+	}
+	if runStart >= firstNonWS {
+		return runStart
+	}
+	// First rune after runStart.
+	_, size := utf8.DecodeRuneInString(prefix[runStart:])
+	runEnd := firstNonWS + size
+	return vimPreviousWordPieceStart(prefix, runStart, runEnd)
+}
+
+func vimPreviousWordPieceStart(prefix string, runStart int, runEnd int) int {
+	// Determine separator class of the last rune in the run.
+	last := runEnd
+	if last > len(prefix) {
+		last = len(prefix)
+	}
+	if last <= runStart {
+		return runStart
+	}
+	prev := last
+	for prev > runStart {
+		_, size := utf8.DecodeLastRuneInString(prefix[runStart:prev])
+		prev -= size
+		if prev < runStart {
+			prev = runStart
+		}
+		r, _ := utf8.DecodeRuneInString(prefix[prev:])
+		if vimIsWordSeparator(r) {
+			sep := r
+			for prev > runStart {
+				_, size2 := utf8.DecodeLastRuneInString(prefix[runStart:prev])
+				prev2 := prev - size2
+				rr, _ := utf8.DecodeRuneInString(prefix[prev2:])
+				if vimIsWordSeparator(rr) != vimIsWordSeparator(sep) {
+					break
+				}
+				prev = prev2
+			}
+			return prev
+		}
+		// Non-separator piece; punctuation is also a boundary.
+		if !vimIsWordSeparator(r) {
+			for prev > runStart {
+				_, size2 := utf8.DecodeLastRuneInString(prefix[runStart:prev])
+				prev2 := prev - size2
+				rr, _ := utf8.DecodeRuneInString(prefix[prev2:])
+				if unicode.IsSpace(rr) || vimIsWordSeparator(rr) {
+					break
+				}
+				prev = prev2
+			}
+			return prev
+		}
+	}
+	return runStart
+}
+
+func (m *Model) vimWordEndExclusive(value string, pos int) int {
+	end := vimEndOfNextWordFrom(value, pos)
+	target := end
+	if end > pos {
+		target = m.vimPrevAtomic(value, end)
+	}
+	if target == pos && end < len(value) {
+		return vimEndOfNextWordFrom(value, end)
+	}
+	return target
+}
+
+func (m *Model) vimWordEndCursor(value string, pos int) int {
+	end := vimEndOfNextWordFrom(value, pos)
+	target := end
+	if end > pos {
+		target = m.vimPrevAtomic(value, end)
+	}
+	if target == pos && end < len(value) {
+		return vimEndOfNextWordFrom(value, end)
+	}
+	if end > pos {
+		return m.vimPrevAtomic(value, end)
+	}
+	return end
+}
+
+func (m *Model) vimLineEndCursor(value string, pos int) int {
+	bol := vimBeginningOfLine(value, pos)
+	eol := vimEndOfLine(value, pos)
+	if eol > bol {
+		return m.vimPrevAtomic(value, eol)
+	}
+	return eol
+}
+
+// vimCountedLines returns the full byte range covering count logical lines
+// starting at the beginning of the current line, including each trailing
+// newline and matching Rust VimCounts::vim_counted_lines.
+func (m *Model) vimCountedLines(value string, start int, count int) (int, int) {
+	if start < 0 {
+		start = 0
+	}
+	if start > len(value) {
+		start = len(value)
+	}
+	bol := vimBeginningOfLine(value, start)
+	end := bol
+	limit := len(value) + 1
+	if count > limit {
+		count = limit
+	}
+	for i := 0; i < count; i++ {
+		eol := vimEndOfLine(value, end)
+		end = eol
+		if eol < len(value) {
+			end++
+		}
+		if end >= len(value) {
+			end = len(value)
+			break
+		}
+	}
+	return bol, end
+}
+
+func (m *Model) moveVimCounted(motion vimMotion, count int) {
+	if m == nil {
+		return
+	}
+	if count < 1 {
+		count = 1
+	}
+	value := m.composer.Value()
+	if motion == vimMotionLineEnd {
+		if count > 1 {
+			_, end := m.vimCountedLines(value, m.vimValueByteOffset(), count-1)
+			m.vimSetCursorAtByteOffset(end)
+			value = m.composer.Value()
+		}
+		m.vimSetCursorAtByteOffset(m.vimLineEndCursor(value, m.vimValueByteOffset()))
+		return
+	}
+	limit := len(value) + 1
+	if count > limit {
+		count = limit
+	}
+	for i := 0; i < count; i++ {
+		before := m.vimValueByteOffset()
+		value = m.composer.Value()
+		switch motion {
+		case vimMotionLeft:
+			bol := vimBeginningOfLine(value, before)
+			m.vimSetCursorAtByteOffset(m.vimPrevAtomic(value, before))
+			if m.vimValueByteOffset() < bol {
+				m.vimSetCursorAtByteOffset(bol)
+			}
+		case vimMotionRight:
+			eol := vimEndOfLine(value, before)
+			end := m.vimNextAtomic(value, before)
+			if end > eol {
+				end = eol
+			}
+			if end > before {
+				m.vimSetCursorAtByteOffset(end)
+			}
+		case vimMotionUp:
+			m.composer.CursorUp()
+		case vimMotionDown:
+			m.composer.CursorDown()
+		case vimMotionWordForward:
+			m.vimSetCursorAtByteOffset(vimBeginningOfNextWord(value, before))
+		case vimMotionWordBackward:
+			m.vimSetCursorAtByteOffset(vimBeginningOfPreviousWord(value, before))
+		case vimMotionWordEnd:
+			m.vimSetCursorAtByteOffset(m.vimWordEndCursor(value, before))
+		case vimMotionLineStart:
+			m.vimSetCursorAtByteOffset(vimBeginningOfLine(value, before))
+		default:
+			return
+		}
+		if m.vimValueByteOffset() == before {
+			break
+		}
+	}
+}
+
+// vimTargetForMotion returns the exclusive target byte offset for an operator.
+func (m *Model) vimTargetForMotion(motion vimMotion, count int) int {
+	value := m.composer.Value()
+	origin := m.vimValueByteOffset()
+	if count < 1 {
+		count = 1
+	}
+	if count > 1 {
+		if motion == vimMotionRight {
+			pos := origin
+			eol := vimEndOfLine(value, origin)
+			for i := 0; i < count; i++ {
+				next := m.vimNextAtomic(value, pos)
+				if next > eol {
+					next = eol
+				}
+				if next <= pos {
+					break
+				}
+				pos = next
+			}
+			return pos
+		}
+		if motion == vimMotionWordForward {
+			m.moveVimCounted(motion, count-1)
+			pos := m.vimValueByteOffset()
+			value = m.composer.Value()
+			target := vimBeginningOfNextWord(value, pos)
+			if eol := vimEndOfLine(value, pos); target > eol {
+				target = eol
+			}
+			m.vimSetCursorAtByteOffset(origin)
+			return target
+		}
+		// Save the origin before moving. Re-evaluating LineEnd from the bytes
+		// would clamp the motion back to the starting line.
+		original := origin
+		m.moveVimCounted(motion, count)
+		target := m.vimValueByteOffset()
+		value = m.composer.Value()
+		switch motion {
+		case vimMotionLineEnd:
+			target = vimEndOfLine(value, target)
+		case vimMotionWordEnd:
+			target = m.vimNextAtomic(value, target)
+			if target > len(value) {
+				target = len(value)
+			}
+		}
+		_ = original
+		m.vimSetCursorAtByteOffset(origin)
+		return target
+	}
+	switch motion {
+	case vimMotionLeft:
+		return m.vimPrevAtomic(value, origin)
+	case vimMotionRight:
+		end := m.vimNextAtomic(value, origin)
+		if eol := vimEndOfLine(value, origin); end > eol {
+			return eol
+		}
+		return end
+	case vimMotionWordForward:
+		return vimBeginningOfNextWord(value, origin)
+	case vimMotionWordBackward:
+		return vimBeginningOfPreviousWord(value, origin)
+	case vimMotionWordEnd:
+		return m.vimWordEndExclusive(value, origin)
+	case vimMotionLineStart:
+		return vimBeginningOfLine(value, origin)
+	case vimMotionLineEnd:
+		return vimEndOfLine(value, origin)
+	case vimMotionUp, vimMotionDown:
+		return origin
+	}
+	return origin
 }
 
 // applyVimModeKey dispatches Vim normal/insert mode keys when /vim is enabled
@@ -74,6 +1072,9 @@ func (m *Model) enterVimInsertAfterSubmission() {
 func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 	if m == nil || !m.vimMode || m.modal != nil || m.overlay != nil || m.slashPopup.Active || m.skillPopup.Active {
 		return false
+	}
+	if m.consumeVimCount(msg, keySpec) {
+		return true
 	}
 	// Rust #41586: while a Vim search query is being entered, typed runes
 	// accumulate into the query, Enter performs the search and Esc cancels it.
@@ -138,6 +1139,9 @@ func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 			m.jumpToVimBufferLine(false)
 			return true
 		}
+		// The buffer-top chord did not complete. Clear any count it carried and
+		// let the current key dispatch normally below.
+		m.clearVimCount()
 	}
 	// Vim replace mode (R, Rust #42194): typed characters overwrite the draft
 	// under the cursor and advance; Esc returns to normal mode.
@@ -183,59 +1187,53 @@ func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 	if m.vimPendingOp != "" {
 		if m.vimPendingObject != "" {
 			if m.applyVimOperatorTextObject(keySpec) {
+				m.vimPendingOp = ""
 				return true
 			}
-			// An invalid object key cancels the pending operator.
 			m.vimPendingOp = ""
 			m.vimPendingObject = ""
-		} else if keySpec == m.vimPendingOp {
+			m.clearVimCount()
+			return true
+		}
+		if keySpec == m.vimPendingOp {
 			m.applyVimLineOperatorRepeat()
 			return true
-		} else {
-			switch {
-			case keySpec == "i":
-				m.vimPendingObject = "inner"
-				return true
-			case keySpec == "a":
-				m.vimPendingObject = "around"
-				return true
-			case keySpec == "esc":
-				m.vimPendingOp = ""
-				return true
-			case keySpec == "g":
-				// dg / yg / cg begin the `gg` buffer-top chord with the
-				// pending operator attached (Rust operator motion_jump_top).
-				m.vimPendingG = true
-				return true
-			case keySpec == "shift-g":
-				// dG / yG / cG apply the operator over the buffer-bottom
-				// range (Rust operator motion_jump_bottom).
-				m.jumpToVimBufferLine(true)
-				return true
-			case m.keyMatches("vim_search", "forward", keySpec):
-				// d/ y/ c/ start a search with the pending operator attached
-				// (Rust #41586 vim_search.rs operator transaction).
-				m.startVimSearch(true, m.vimPendingOp)
-				return true
-			case m.keyMatches("vim_search", "backward", keySpec):
-				m.startVimSearch(false, m.vimPendingOp)
-				return true
-			case m.keyMatches("vim_search", "next", keySpec):
-				// d n / y n / c n apply the operator to the next match of the
-				// last query (Rust SearchCommand::Next with VimPending::Operator).
-				m.jumpVimSearchMatch(true)
-				return true
-			case m.keyMatches("vim_search", "previous", keySpec):
-				m.jumpVimSearchMatch(false)
-				return true
-			case m.vimOperatorMotion(keySpec):
-				return true
-			default:
-				// A different key cancels the pending operator and dispatches
-				// normally below.
-				m.vimPendingOp = ""
-				m.vimPendingObject = ""
-			}
+		}
+		switch {
+		case keySpec == "i":
+			m.vimPendingObject = "inner"
+			return true
+		case keySpec == "a":
+			m.vimPendingObject = "around"
+			return true
+		case keySpec == "esc":
+			m.cancelVimOperator()
+			return true
+		case keySpec == "g":
+			m.vimPendingG = true
+			return true
+		case keySpec == "shift-g":
+			m.jumpToVimBufferLine(true)
+			return true
+		case m.keyMatches("vim_search", "forward", keySpec):
+			m.startVimSearch(true, m.vimPendingOp)
+			return true
+		case m.keyMatches("vim_search", "backward", keySpec):
+			m.startVimSearch(false, m.vimPendingOp)
+			return true
+		case m.keyMatches("vim_search", "next", keySpec):
+			m.jumpVimSearchMatch(true)
+			return true
+		case m.keyMatches("vim_search", "previous", keySpec):
+			m.jumpVimSearchMatch(false)
+			return true
+		case m.vimOperatorMotion(keySpec):
+			return true
+		default:
+			// Rust consumes an unrecognized operator motion and cancels both the
+			// pending operator and any count without inserting the key.
+			m.cancelVimOperator()
+			return true
 		}
 	}
 	// Buffer-jump motions in normal mode (Rust #40958): `gg` jumps to the
@@ -255,43 +1253,45 @@ func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 	case m.keyMatches("vim_normal", "redo", keySpec):
 		m.vimApplyRedo()
 	case m.keyMatches("vim_normal", "enter_insert", keySpec):
-		m.vimBeginEdit()
-		m.vimInsert = true
+		m.startVimInsert("cursor")
 	case m.keyMatches("vim_normal", "append_after_cursor", keySpec):
-		m.vimBeginEdit()
-		m.vimCursorRight()
-		m.vimInsert = true
+		m.startVimInsert("after")
 	case m.keyMatches("vim_normal", "append_line_end", keySpec):
-		m.vimBeginEdit()
-		m.composer.CursorEnd()
-		m.vimInsert = true
+		m.startVimInsert("line_end")
 	case m.keyMatches("vim_normal", "insert_line_start", keySpec):
-		m.vimBeginEdit()
-		m.vimCursorLineStartNonBlank()
-		m.vimInsert = true
+		m.startVimInsert("line_start")
 	case m.keyMatches("vim_normal", "open_line_below", keySpec):
-		m.vimBeginEdit()
-		m.composer.CursorEnd()
-		m.composer.InsertString("\n")
-		m.vimInsert = true
+		m.startVimInsert("open_below")
 	case m.keyMatches("vim_normal", "open_line_above", keySpec):
-		m.vimBeginEdit()
-		m.composer.CursorStart()
-		m.composer.InsertString("\n")
-		m.composer.CursorUp()
-		m.vimInsert = true
+		m.startVimInsert("open_above")
 	case m.keyMatches("vim_normal", "substitute_char", keySpec):
 		m.vimBeginEdit()
-		m.deleteVimCharAtCursor()
-		m.vimInsert = true
+		if !m.applyVimEdit("c", "character", 0, m.vimCountValue(), "") {
+			m.vimFinishEdit(false)
+		}
+		m.vimFinishEdit(false)
 	case m.keyMatches("vim_normal", "change_to_line_end", keySpec):
 		m.vimBeginEdit()
-		m.deleteVimToLineEnd()
-		m.vimInsert = true
+		if !m.applyVimEdit("c", "line_end", 0, m.vimCountValue(), "") {
+			m.vimFinishEdit(false)
+		} else {
+			m.vimFinishEdit(false)
+		}
 	case m.keyMatches("vim_normal", "delete_char", keySpec):
-		m.deleteVimCharAtCursor()
+		startedEdit := m.vimBeginEdit()
+		changed := m.applyVimEdit("d", "character", 0, m.vimCountValue(), "")
+		m.vimFinishEdit(startedEdit && changed)
 	case m.keyMatches("vim_normal", "repeat_last_change", keySpec):
-		m.applyVimDotRepeat()
+		count := 0
+		if m.vimCountActiveAt(m.currentTime()) {
+			count = m.vimCountValue()
+		}
+		m.clearVimCount()
+		m.applyVimDotRepeat(count)
+	case m.keyMatches("vim_normal", "toggle_case", keySpec):
+		count := m.vimCountValue()
+		m.clearVimCount()
+		m.toggleVimCase(count, true)
 	case m.keyMatches("vim_normal", "replace_char", keySpec):
 		m.vimPendingReplace = true
 	case m.keyMatches("vim_normal", "enter_replace_mode", keySpec):
@@ -299,29 +1299,28 @@ func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 		m.vimReplaceMode = true
 		m.clearVimReplaceRecovery()
 	case m.keyMatches("vim_normal", "delete_to_line_end", keySpec):
-		m.deleteVimToLineEnd()
+		startedEdit := m.vimBeginEdit()
+		changed := m.applyVimEdit("d", "line_end", 0, m.vimCountValue(), "")
+		m.vimFinishEdit(startedEdit && changed)
 	case m.keyMatches("vim_normal", "move_left", keySpec):
-		m.vimCursorLeft()
+		m.moveVimCounted(vimMotionLeft, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_right", keySpec):
-		m.vimCursorRight()
+		m.moveVimCounted(vimMotionRight, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_up", keySpec):
-		m.composer.CursorUp()
+		m.moveVimCounted(vimMotionUp, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_down", keySpec):
-		m.composer.CursorDown()
+		m.moveVimCounted(vimMotionDown, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_word_forward", keySpec):
-		m.vimWordMotion(1)
+		m.moveVimCounted(vimMotionWordForward, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_word_backward", keySpec):
-		m.vimWordMotion(-1)
+		m.moveVimCounted(vimMotionWordBackward, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_word_end", keySpec):
-		m.vimWordMotion(2)
+		m.moveVimCounted(vimMotionWordEnd, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_line_start", keySpec):
-		m.composer.CursorStart()
+		m.moveVimCounted(vimMotionLineStart, m.vimCountValue())
 	case m.keyMatches("vim_normal", "move_line_end", keySpec):
-		m.composer.CursorEnd()
+		m.moveVimCounted(vimMotionLineEnd, m.vimCountValue())
 	case m.keyMatches("vim_search", "forward", keySpec):
-		// Rust #50788: a standalone `/` on an empty draft leaves Vim search and
-		// opens slash-command completion instead, so switch to Insert and let the
-		// key insert `/` through the normal composer path below.
 		if m.vimEmptyNormalSlashOpensCommands(msg) {
 			m.vimBeginEdit()
 			m.vimInsert = true
@@ -343,25 +1342,71 @@ func (m *Model) applyVimModeKey(msg keymsg.KeyMsg, keySpec string) bool {
 	case m.keyMatches("vim_normal", "till_backward", keySpec):
 		m.startVimFind(1, false, "")
 	case m.keyMatches("vim_normal", "yank_line", keySpec):
-		m.yankVimLine()
+		m.yankVimLines(m.vimCountValue())
 	case m.keyMatches("vim_normal", "paste_after", keySpec):
 		m.pasteVimAfterCursor()
 	case m.keyMatches("vim_normal", "paste_before", keySpec):
 		m.pasteVimBeforeCursor()
 	case m.keyMatches("vim_normal", "delete_char_backward", keySpec):
-		m.deleteVimCharBeforeCursor()
+		m.deleteVimCharBeforeCursorCount(m.vimCountValue())
 	case m.keyMatches("vim_normal", "substitute_line", keySpec):
-		m.substituteVimLine()
+		m.vimBeginEdit()
+		if !m.applyVimEdit("c", "line", 0, m.vimCountValue(), "") {
+			m.vimFinishEdit(false)
+		} else {
+			m.vimFinishEdit(false)
+		}
 	case m.keyMatches("vim_normal", "start_delete_operator", keySpec):
+		m.startVimOperatorCount(m.currentTime())
 		m.vimPendingOp = "d"
 	case m.keyMatches("vim_normal", "start_yank_operator", keySpec):
+		m.startVimOperatorCount(m.currentTime())
 		m.vimPendingOp = "y"
 	case m.keyMatches("vim_normal", "start_change_operator", keySpec):
+		m.startVimOperatorCount(m.currentTime())
 		m.vimPendingOp = "c"
 	default:
+		m.clearVimCount()
 		return false
 	}
+	if m.vimPendingOp == "" {
+		m.clearVimCount()
+	}
 	return true
+}
+
+// vimPrevAtomicBoundary returns the previous extended-grapheme boundary on
+// the current line, clamped at the line start and snapped to an atomic element
+// boundary, mirroring Rust's prev_atomic_boundary used when leaving Insert mode.
+func (m *Model) vimPrevAtomicBoundary(value string, offset int) int {
+	if offset <= 0 || m == nil {
+		return 0
+	}
+	lineStart := m.vimLineStartByteOffset()
+	if offset <= lineStart {
+		return lineStart
+	}
+	for _, element := range m.composerElements {
+		if offset > element.Start && offset <= element.End {
+			if element.Start >= lineStart {
+				return element.Start
+			}
+			return lineStart
+		}
+	}
+	candidate := lineStart + vimPreviousGraphemeStart(value[lineStart:offset], offset-lineStart, 0)
+	if candidate < lineStart {
+		return lineStart
+	}
+	for _, element := range m.composerElements {
+		if candidate >= element.Start && candidate < element.End {
+			if element.Start >= lineStart {
+				return element.Start
+			}
+			return lineStart
+		}
+	}
+	return candidate
 }
 
 // applyVimInsertEscape performs the Insert-mode Esc transition. Callers that
@@ -371,11 +1416,17 @@ func (m *Model) applyVimInsertEscape() bool {
 	if m == nil || !m.vimMode || !m.vimInsert {
 		return false
 	}
+	value := m.composer.Value()
+	offset := m.vimValueByteOffset()
+	if offset > 0 {
+		m.vimSetCursorAtByteOffset(m.vimPrevAtomicBoundary(value, offset))
+	}
 	m.vimCommitEdit()
 	m.vimInsert = false
 	m.vimPendingOp = ""
 	m.vimPendingObject = ""
 	m.vimFindChangeRecording = false
+	m.clearVimCount()
 	return true
 }
 
@@ -462,6 +1513,7 @@ func (m *Model) vimValueByteOffset() int {
 
 // deleteVimCharAtCursor removes the rune under the cursor (x / s).
 func (m *Model) deleteVimCharAtCursor() {
+	m.vimLastDeleteCount = 1
 	value := m.composer.Value()
 	offset := m.vimValueByteOffset()
 	if offset >= len(value) {
@@ -487,9 +1539,13 @@ func (m *Model) recordVimDelete(deleted string) {
 	}
 	m.vimHasLastDelete = true
 	m.vimLastDeleteWord = utf8.RuneCountInString(deleted) > 1 || strings.ContainsAny(deleted, " \t")
+	if m.vimLastDeleteCount < 1 {
+		m.vimLastDeleteCount = 1
+	}
 	m.vimHasLastReplace = false
 	m.vimLastReplaceText = nil
 	m.vimHasLastPaste = false
+	m.vimHasLastToggleCase = false
 }
 
 // recordVimPaste makes a completed paste the change `.` repeats.
@@ -498,7 +1554,9 @@ func (m *Model) recordVimPaste() {
 	m.vimHasLastDelete = false
 	m.vimLastDeleteWord = false
 	m.vimHasLastReplace = false
+	m.vimLastDeleteCount = 0
 	m.vimLastReplaceText = nil
+	m.vimHasLastToggleCase = false
 	m.clearVimFindChange()
 }
 
@@ -506,9 +1564,38 @@ func (m *Model) recordVimPaste() {
 // delete/change, a Replace-mode overwrite, a paste, or a delete, mirroring Rust
 // vim_normal.repeat_last_change (#40521, #57564). When no complete edit is
 // recorded the key is a no-op.
-func (m *Model) applyVimDotRepeat() bool {
+func (m *Model) applyVimDotRepeat(count int) bool {
 	if m == nil {
 		return false
+	}
+	if count > 0 {
+		if !m.vimHasLastToggleCase {
+			return false
+		}
+		// Rust's begin_vim_repeat validates the target before overriding the
+		// recorded count. If there is no target under the cursor (for example
+		// on an empty line), the repeat is a no-op and leaves last_change intact.
+		if _, _, ok := m.vimCaseTarget(m.composer.Value(), m.vimValueByteOffset()); !ok {
+			return false
+		}
+		m.vimLastToggleCaseCount = count
+		m.toggleVimCase(count, false)
+		return true
+	}
+	if count == 0 && m.vimHasLastEditorEdit {
+		startedEdit := m.vimBeginEdit()
+		op := m.vimLastEditorOp
+		target := m.vimLastEditorTarget
+		motion := m.vimLastEditorMotion
+		editCount := m.vimLastEditorCount
+		m.applyVimEdit(op, target, motion, editCount, "")
+		if op == "c" && m.vimInsert {
+			// A change operator opens insert mode; the recorder stays open so
+			// the next insert session commits as part of the repeat.
+			return true
+		}
+		m.vimFinishEdit(startedEdit)
+		return true
 	}
 	if m.vimHasLastFindChange {
 		startedEdit := m.vimBeginEdit()
@@ -543,14 +1630,30 @@ func (m *Model) applyVimDotRepeat() bool {
 		m.pasteVimAfterCursorWithRecord(false)
 		return true
 	}
+	if m.vimHasLastToggleCase && m.vimLastToggleCaseCount > 0 {
+		m.toggleVimCase(m.vimLastToggleCaseCount, false)
+		return true
+	}
 	if !m.vimHasLastDelete {
 		return false
 	}
-	if m.vimLastDeleteWord {
-		m.deleteVimWordAtCursor()
-	} else {
-		m.deleteVimCharAtCursor()
+	deleteCount := m.vimLastDeleteCount
+	if deleteCount < 1 {
+		deleteCount = 1
 	}
+	startedEdit := m.vimBeginEdit()
+	for i := 0; i < deleteCount; i++ {
+		before := m.composer.Value()
+		if m.vimLastDeleteWord {
+			m.deleteVimWordAtCursor()
+		} else {
+			m.deleteVimCharAtCursor()
+		}
+		if m.composer.Value() == before {
+			break
+		}
+	}
+	m.vimFinishEdit(startedEdit)
 	return true
 }
 
@@ -574,14 +1677,185 @@ func (m *Model) recordVimReplaceChange() {
 	m.vimHasLastDelete = false
 	m.vimLastDeleteWord = false
 	m.vimHasLastReplace = true
+	m.vimLastDeleteCount = 0
 	m.vimLastReplaceText = text
 	m.vimHasLastPaste = false
+	m.vimHasLastToggleCase = false
 	m.clearVimFindChange()
+}
+
+// adjustVimPositionOutOfElements mirrors Rust's
+// adjust_pos_out_of_elements(pos, prefer_start=false): a position inside an
+// atomic composer element is snapped to the element's right edge.
+func (m *Model) adjustVimPositionOutOfElements(pos int) int {
+	if m == nil {
+		return pos
+	}
+	for _, element := range m.composerElements {
+		if pos > element.Start && pos < element.End {
+			return element.End
+		}
+	}
+	return pos
+}
+
+// isVimCommandTarget reports whether pos is outside every atomic element and
+// on an extended-grapheme boundary, matching Rust is_vim_command_target.
+func (m *Model) isVimCommandTarget(value string, pos int) bool {
+	if m == nil || pos < 0 || pos > len(value) {
+		return false
+	}
+	if pos < len(value) && !utf8.RuneStart(value[pos]) {
+		return false
+	}
+	for _, element := range m.composerElements {
+		if pos >= element.Start && pos < element.End {
+			return false
+		}
+	}
+	return vimIsGraphemeBoundary(value, pos)
+}
+
+// vimIsGraphemeBoundary reports whether offset is an extended grapheme boundary.
+func vimIsGraphemeBoundary(text string, offset int) bool {
+	if offset <= 0 || offset >= len(text) {
+		return true
+	}
+	if !utf8.RuneStart(text[offset]) {
+		return false
+	}
+	graphemes := uniseg.NewGraphemes(text[:offset])
+	for graphemes.Next() {
+		_, end := graphemes.Positions()
+		if end == offset {
+			return true
+		}
+		if end > offset {
+			return false
+		}
+	}
+	return offset == 0
+}
+
+// vimCaseTarget returns the first rune and end offset of the extended grapheme
+// under the cursor, not crossing a line break and snapping out of elements.
+func (m *Model) vimCaseTarget(value string, pos int) (rune, int, bool) {
+	if pos < 0 || pos >= len(value) {
+		return 0, 0, false
+	}
+	cellEnd := vimNextGraphemeBoundary(value, pos)
+	end := m.adjustVimPositionOutOfElements(cellEnd)
+	if strings.ContainsAny(value[pos:end], "\r\n") {
+		return 0, 0, false
+	}
+	r, _ := utf8.DecodeRuneInString(value[pos:])
+	if r == utf8.RuneError {
+		return 0, 0, false
+	}
+	return r, end, true
+}
+
+// toggledVimCaseRune mirrors Rust's toggle_case match: one scalar, with explicit
+// handling for full-uppercase expansions that the Unicode case tables keep as
+// simple mappings in Go.
+func toggledVimCaseRune(ch rune) rune {
+	switch ch {
+	case 'ß':
+		return 'ẞ'
+	case 'ᾳ':
+		return 'ᾼ'
+	case 'ῃ':
+		return 'ῌ'
+	case 'ῳ':
+		return 'ῼ'
+	}
+	if (ch >= 0x1f80 && ch <= 0x1f87) || (ch >= 0x1f90 && ch <= 0x1f97) || (ch >= 0x1fa0 && ch <= 0x1fa7) {
+		if converted := rune(ch + 8); converted != 0 {
+			return converted
+		}
+	}
+	upper := cases.Upper(language.Und).String(string(ch))
+	if upperRunes := []rune(upper); len(upperRunes) == 1 && upperRunes[0] != ch {
+		return upperRunes[0]
+	}
+	lower := cases.Lower(language.Und).String(string(ch))
+	if lowerRunes := []rune(lower); len(lowerRunes) > 0 {
+		return lowerRunes[0]
+	}
+	return ch
+}
+
+// toggleVimCase implements Normal-mode `~` with its count: toggle the first
+// rune of each extended grapheme without crossing a line break, skip atomic
+// elements, and keep exactly one undo step for every non-empty command even
+// when only uncased characters were traversed.
+func (m *Model) toggleVimCase(count int, record bool) bool {
+	if m == nil || count < 1 {
+		return false
+	}
+	startedEdit := m.vimBeginEdit()
+	last := -1
+	for i := 0; i < count; i++ {
+		value := m.composer.Value()
+		pos := m.vimValueByteOffset()
+		ch, end, ok := m.vimCaseTarget(value, pos)
+		if !ok {
+			break
+		}
+		last = pos
+		// Move past the target first so a replacement that changes byte length
+		// keeps the cursor on the next grapheme.
+		m.vimSetCursorAtByteOffset(end)
+		if !m.isVimCommandTarget(value, pos) {
+			continue
+		}
+		toggled := toggledVimCaseRune(ch)
+		if toggled == ch {
+			continue
+		}
+		chLen := utf8.RuneLen(ch)
+		if chLen <= 0 || pos+chLen > len(value) {
+			continue
+		}
+		replacement := string(toggled)
+		next := value[:pos] + replacement + value[pos+chLen:]
+		m.composer.SetValue(next)
+		// The edit only touches the first rune of the grapheme, so surviving
+		// elements after it shift by the byte delta; elements containing the
+		// target are excluded by isVimCommandTarget and stay untouched.
+		m.composerElements = transformComposerElements(m.composerElements, value, next)
+		newEnd := end + len(replacement) - chLen
+		m.vimSetCursorAtByteOffset(newEnd)
+	}
+	if last < 0 {
+		m.vimFinishEdit(startedEdit)
+		return false
+	}
+	m.editHistory.keepVimStep = true
+	value := m.composer.Value()
+	if _, _, ok := m.vimCaseTarget(value, m.vimValueByteOffset()); !ok {
+		m.vimSetCursorAtByteOffset(last)
+	}
+	if record {
+		m.clearVimFindChange()
+		m.vimHasLastDelete = false
+		m.vimLastDeleteWord = false
+		m.vimHasLastReplace = false
+		m.vimLastReplaceText = nil
+		m.vimHasLastPaste = false
+		m.vimHasLastToggleCase = true
+		m.vimLastToggleCaseCount = count
+	}
+	m.vimFinishEdit(startedEdit)
+	return true
 }
 
 // deleteVimWordAtCursor deletes the word under/after the cursor (the `dw` word
 // motion), used to replay a recorded word delete.
 func (m *Model) deleteVimWordAtCursor() {
+	if m.vimLastDeleteCount < 1 {
+		m.vimLastDeleteCount = 1
+	}
 	line := m.vimCurrentLine()
 	col := m.vimCursorColumn()
 	runes := []rune(line)
@@ -595,6 +1869,12 @@ func (m *Model) deleteVimWordAtCursor() {
 		return
 	}
 	startedEdit := m.vimBeginEdit()
+	wordCount := m.vimLastDeleteCount
+	if wordCount < 1 {
+		wordCount = 1
+	}
+	m.recordVimDelete(value[startByte:endByte])
+	m.vimLastDeleteCount = wordCount
 	m.vimCaptureRegister(value, startByte, endByte, value[startByte:endByte], false)
 	next := value[:startByte] + value[endByte:]
 	m.composer.SetValue(next)
@@ -805,6 +2085,14 @@ func (m *Model) yankVimLine() {
 	m.vimCaptureRegister(value, start, start+len(m.vimCurrentLine()), m.vimCurrentLine(), true)
 }
 
+// yankVimLines mirrors Rust yank_vim_lines(count): linewise yank of the current
+// line and the requested number of following lines, including trailing newlines.
+func (m *Model) yankVimLines(count int) {
+	value := m.composer.Value()
+	start, end := m.vimCountedLines(value, m.vimValueByteOffset(), count)
+	m.vimSetLinewiseRegister(value, start, end)
+}
+
 // pasteVimAfterCursor inserts the yank buffer after the cursor (p). Linewise
 // yanks paste on the following line, matching Vim and Rust #44742.
 func (m *Model) pasteVimAfterCursor() {
@@ -821,30 +2109,45 @@ func (m *Model) pasteVimAfterCursorWithRecord(record bool) {
 	startedEdit := m.vimBeginEdit()
 	value := m.composer.Value()
 	if m.vimYankLinewise {
-		lineEnd := m.vimLineStartByteOffset() + len(m.vimCurrentLine())
-		if lineEnd < len(value) && value[lineEnd] == '\n' {
-			// Rust inserts the register after the existing newline and only adds
-			// a trailing newline when the yank does not already carry one.
-			suffix := ""
-			if !strings.HasSuffix(m.vimYank, "\n") {
-				suffix = "\n"
+		offset := m.vimValueByteOffset()
+		eol := vimEndOfLine(value, offset)
+		insertAt := eol
+		cursor := eol
+		text := m.vimYank
+		if len(value) == 0 {
+			text = strings.TrimSuffix(text, "\n")
+			cursor = 0
+		} else if eol < len(value) {
+			insertAt = eol + 1
+			cursor = insertAt
+			if !strings.HasSuffix(text, "\n") {
+				text += "\n"
 			}
-			_, contentStart := m.insertComposerRegisterText(m.vimYank, m.vimRegisterSpans(m.vimYank), lineEnd+1, "", suffix)
-			m.vimSetCursorAtByteOffset(contentStart)
 		} else {
-			// Pasting after the last line prefixes the newline and drops the
-			// register's own trailing newline (Rust trim_end_matches('\n')).
-			text := strings.TrimRight(m.vimYank, "\n")
-			_, contentStart := m.insertComposerRegisterText(text, m.vimRegisterSpans(text), lineEnd, "\n", "")
-			m.vimSetCursorAtByteOffset(contentStart)
+			text = "\n" + strings.TrimSuffix(text, "\n")
+			cursor = insertAt + 1
 		}
+		spans := m.vimRegisterSpans(m.vimYank)
+		if strings.HasPrefix(text, "\n") && !strings.HasPrefix(m.vimYank, "\n") {
+			shifted := make([]composerRegisterSpan, len(spans))
+			copy(shifted, spans)
+			for i := range shifted {
+				shifted[i].Start++
+				shifted[i].End++
+			}
+			spans = shifted
+		}
+		m.insertComposerRegisterText(text, spans, insertAt, "", "")
+		value = m.composer.Value()
+		m.vimSetCursorAtByteOffset(cursor)
 		if record {
 			m.recordVimPaste()
 		}
 		m.vimFinishEdit(startedEdit)
 		return
 	}
-	offset := m.vimValueByteOffset()
+	offset := m.vimNextAtomic(value, m.vimValueByteOffset())
+	m.vimSetCursorAtByteOffset(offset)
 	m.insertComposerRegisterText(m.vimYank, m.vimRegisterSpans(m.vimYank), offset, "", "")
 	if record {
 		m.recordVimPaste()
@@ -890,6 +2193,41 @@ func (m *Model) deleteVimCharBeforeCursor() {
 	m.replaceVimText(offset-size, offset, "")
 	m.vimSetCursorAtByteOffset(offset - size)
 	m.vimFinishEdit(startedEdit)
+}
+
+// deleteVimCharBeforeCursorCount mirrors Counted X / dh: remove count atomic
+// graphemes before the cursor without crossing the current line start.
+func (m *Model) deleteVimCharBeforeCursorCount(count int) {
+	if m == nil {
+		return
+	}
+	if count < 1 {
+		count = 1
+	}
+	value := m.composer.Value()
+	origin := m.vimValueByteOffset()
+	lineStart := vimBeginningOfLine(value, origin)
+	if origin <= lineStart || origin > len(value) {
+		return
+	}
+	target := origin
+	for i := 0; i < count; i++ {
+		target = m.vimPrevAtomic(value, target)
+		if target <= lineStart {
+			target = lineStart
+			break
+		}
+	}
+	if target >= origin {
+		return
+	}
+	startedEdit := m.vimBeginEdit()
+	m.vimCaptureRegister(value, target, origin, value[target:origin], false)
+	m.vimReplaceRangeRaw(target, origin, "")
+	m.vimSetCursorAtByteOffset(target)
+	m.vimFinishEdit(true)
+	m.vimRecordSemanticEdit("d", "backward_char", vimMotionLeft, count, "")
+	_ = startedEdit
 }
 
 // substituteVimLine replaces the current line with an empty one and enters
@@ -1344,6 +2682,7 @@ func (m *Model) recordVimFindChange(operator string, kind int, forward bool, tar
 	m.vimHasLastReplace = false
 	m.vimLastReplaceText = nil
 	m.vimHasLastPaste = false
+	m.vimHasLastToggleCase = false
 }
 
 func (m *Model) clearVimFindChange() {
@@ -1424,29 +2763,30 @@ func runeIndexForByte(s string, byteCol int) int {
 	if byteCol <= 0 {
 		return 0
 	}
-	bytePos := 0
-	for i, r := range s {
-		if bytePos >= byteCol {
-			return i
+	bytePos, runeCount := 0, 0
+	for bytePos < len(s) && bytePos < byteCol {
+		_, size := utf8.DecodeRuneInString(s[bytePos:])
+		if size <= 0 {
+			break
 		}
-		bytePos += len(string(r))
-		if bytePos >= byteCol {
-			return i + 1
-		}
+		bytePos += size
+		runeCount++
 	}
-	return len([]rune(s))
+	return runeCount
 }
 
 func byteOffsetForRuneIndex(s string, runeIndex int) int {
 	if runeIndex <= 0 {
 		return 0
 	}
-	bytePos := 0
-	for i, r := range s {
-		if i >= runeIndex {
+	bytePos, runeCount := 0, 0
+	for bytePos < len(s) && runeCount < runeIndex {
+		_, size := utf8.DecodeRuneInString(s[bytePos:])
+		if size <= 0 {
 			break
 		}
-		bytePos += len(string(r))
+		bytePos += size
+		runeCount++
 	}
 	return bytePos
 }
@@ -1517,29 +2857,32 @@ func (m *Model) vimSetCursorAtByteOffset(offset int) {
 	m.composer.SetCursorColumn(col)
 }
 
-// applyVimLineOperatorRepeat handles dd / yy / cc: the operator repeated on
-// itself acts on the whole current line.
+// applyVimLineOperatorRepeat handles dd / yy / cc from the pending operator,
+// combining the count typed before and after the operator as Rust does.
 func (m *Model) applyVimLineOperatorRepeat() {
 	op := m.vimPendingOp
+	count := m.vimCountValue()
 	m.vimPendingOp = ""
 	m.vimPendingObject = ""
-	switch op {
-	case "d":
-		m.deleteVimLine()
-	case "y":
-		m.yankVimLine()
-	case "c":
-		m.deleteVimLine()
-		m.vimInsert = true
+	m.vimOperatorCount = 0
+	m.clearVimCount()
+	startedEdit := m.vimBeginEdit()
+	changed := m.applyVimEdit(op, "line", 0, count, "")
+	if op == "c" {
+		// Leave the transaction open for the insert session, matching applyVimEdit
+		// callers elsewhere. A no-op change (empty buffer) still commits cleanly.
+		if !m.vimInsert {
+			m.vimFinishEdit(startedEdit && changed)
+		}
+		return
 	}
+	m.vimFinishEdit(startedEdit && changed)
 }
 
-// vimOperatorMotion applies a pending operator to a horizontal motion
-// (h / l / w / b / e / 0 / $). Returns false when keySpec is not an operator
-// motion.
+// vimOperatorMotion applies a pending operator to a motion. The operator count
+// is already stored in vimCountOperator; digits typed after the operator live
+// in vimCountDigits, and VimCounts::value multiplies them.
 func (m *Model) vimOperatorMotion(keySpec string) bool {
-	// Character find/till operator motions (d f / y t etc.): f/F/t/T capture a
-	// pending find with the current operator, mirroring Rust VimPending::Find.
 	switch {
 	case m.keyMatches("vim_operator", "motion_find_forward", keySpec):
 		m.startVimFind(0, true, m.vimPendingOp)
@@ -1554,69 +2897,98 @@ func (m *Model) vimOperatorMotion(keySpec string) bool {
 		m.startVimFind(1, false, m.vimPendingOp)
 		return true
 	}
-	if keySpec == "k" || keySpec == "up" || keySpec == "j" || keySpec == "down" {
-		// dj / dk / yj / yk / cj / ck act on the current line and its neighbor
-		// (Vim line motions).
-		direction := 1
-		if keySpec == "k" || keySpec == "up" {
-			direction = -1
-		}
-		m.vimOperatorLineMotion(direction)
-		return true
-	}
-	line := m.vimCurrentLine()
-	col := m.vimCursorColumn()
-	runes := []rune(line)
-	from := runeIndexForByte(line, col)
-	var start, end int
+	motion := vimMotion(-1)
 	switch {
-	case keySpec == "h" || keySpec == "left":
-		if col <= 0 {
-			m.cancelVimOperator()
-			return true
-		}
-		start, end = col-1, col
-	case keySpec == "l" || keySpec == "right":
-		if col >= len(line) {
-			m.cancelVimOperator()
-			return true
-		}
-		start, end = col, col+1
-	case keySpec == "w":
-		start, end = col, byteOffsetForRuneIndex(line, vimNextWordStart(runes, from))
-	case keySpec == "b":
-		start, end = byteOffsetForRuneIndex(line, vimPrevWordStart(runes, from)), col
-	case keySpec == "e":
-		start, end = col, byteOffsetForRuneIndex(line, vimWordEndIndex(runes, from))+1
-	case keySpec == "0":
-		start, end = 0, col
-	case keySpec == "$" || keySpec == "shift-$":
-		start, end = col, len(line)
-	default:
+	case m.keyMatches("vim_operator", "motion_left", keySpec):
+		motion = vimMotionLeft
+	case m.keyMatches("vim_operator", "motion_right", keySpec):
+		motion = vimMotionRight
+	case m.keyMatches("vim_operator", "motion_up", keySpec):
+		motion = vimMotionUp
+	case m.keyMatches("vim_operator", "motion_down", keySpec):
+		motion = vimMotionDown
+	case m.keyMatches("vim_operator", "motion_word_forward", keySpec):
+		motion = vimMotionWordForward
+	case m.keyMatches("vim_operator", "motion_word_backward", keySpec):
+		motion = vimMotionWordBackward
+	case m.keyMatches("vim_operator", "motion_word_end", keySpec):
+		motion = vimMotionWordEnd
+	case m.keyMatches("vim_operator", "motion_line_start", keySpec):
+		motion = vimMotionLineStart
+	case m.keyMatches("vim_operator", "motion_line_end", keySpec):
+		motion = vimMotionLineEnd
+	}
+	if motion < 0 {
 		return false
 	}
-	m.applyVimOperatorRange(start, end)
+	op := m.vimPendingOp
+	count := m.vimCountValue()
+	m.vimPendingOp = ""
+	m.vimPendingObject = ""
+	m.vimOperatorCount = 0
+	m.clearVimCount()
+	startedEdit := m.vimBeginEdit()
+	changed := m.applyVimEdit(op, "motion", motion, count, "")
+	if op == "c" {
+		if !m.vimInsert {
+			m.vimFinishEdit(startedEdit && changed)
+		}
+		return true
+	}
+	m.vimFinishEdit(startedEdit && changed)
 	return true
+}
+
+// vimNextWordStartCount advances the word-forward motion count times.
+func vimNextWordStartCount(runes []rune, from int, count int) int {
+	pos := from
+	for i := 0; i < count; i++ {
+		next := vimNextWordStart(runes, pos)
+		if next == pos {
+			break
+		}
+		pos = next
+	}
+	return pos
+}
+
+// vimPrevWordStartCount advances the word-backward motion count times.
+func vimPrevWordStartCount(runes []rune, from int, count int) int {
+	pos := from
+	for i := 0; i < count; i++ {
+		next := vimPrevWordStart(runes, pos)
+		if next == pos {
+			break
+		}
+		pos = next
+	}
+	return pos
 }
 
 // applyVimOperatorTextObject applies a pending operator to a text object
 // selected after i / a (inner / around) or directly for parens. Returns false
 // when keySpec is not a valid text-object key for the current selection mode.
 func (m *Model) applyVimOperatorTextObject(keySpec string) bool {
-	line := m.vimCurrentLine()
+	value := m.composer.Value()
+	lineStart := m.vimBeginningOfCurrentLine(value)
+	lineEnd := m.vimEndOfCurrentLine(value)
+	line := value[lineStart:lineEnd]
+	col := m.vimValueByteOffset() - lineStart
 	runes := []rune(line)
-	col := m.vimCursorColumn()
 	from := runeIndexForByte(line, col)
 	var start, end int
 	switch {
 	case keySpec == "w" || keySpec == "shift-w":
-		wordStart := byteOffsetForRuneIndex(line, vimWordStartIndex(runes, from))
-		wordEnd := byteOffsetForRuneIndex(line, vimWordEndIndex(runes, from)) + 1
+		wordStart := vimWordStartIndex(runes, from)
+		wordEnd := vimWordEndIndex(runes, from) + 1
+		if wordEnd > len(runes) {
+			wordEnd = len(runes)
+		}
+		start = byteOffsetForRuneIndex(line, wordStart)
+		end = byteOffsetForRuneIndex(line, wordEnd)
 		if m.vimPendingObject == "around" {
-			start = vimWordAroundStart(line, wordStart)
-			end = vimWordAroundEnd(line, wordEnd)
-		} else {
-			start, end = wordStart, wordEnd
+			start = vimWordAroundStart(line, start)
+			end = vimWordAroundEnd(line, end)
 		}
 	case keySpec == "(" || keySpec == "shift-(" || keySpec == ")" || keySpec == "shift-)" || keySpec == "b":
 		parenStart, parenEnd, ok := vimEnclosingParens(line, col)
@@ -1632,13 +3004,26 @@ func (m *Model) applyVimOperatorTextObject(keySpec string) bool {
 	default:
 		return false
 	}
-	m.applyVimOperatorRange(start, end)
+	op := m.vimPendingOp
+	m.vimPendingOp = ""
+	m.vimPendingObject = ""
+	start += lineStart
+	end += lineStart
+	startedEdit := m.vimBeginEdit()
+	changed := m.vimApplyOperatorToRange(op, start, end)
+	if op == "c" {
+		m.vimInsert = true
+		return true
+	}
+	m.vimFinishEdit(startedEdit && changed)
 	return true
 }
 
 func (m *Model) cancelVimOperator() {
 	m.vimPendingOp = ""
 	m.vimPendingObject = ""
+	m.vimOperatorCount = 0
+	m.clearVimCount()
 }
 
 // vimLineStartOffset returns the byte offset of line row's start in the
@@ -1662,23 +3047,38 @@ func (m *Model) vimLineEndInclusive(row int, lines []string) int {
 }
 
 // vimOperatorLineMotion applies the pending operator to the current line plus
-// its neighbor: direction 1 (j) adds the next line, -1 (k) adds the previous
-// line. At the first/last line the operator acts on the current line only.
+// its immediate neighbor; callers with counts use vimOperatorLineMotionCount.
 func (m *Model) vimOperatorLineMotion(direction int) {
+	m.vimOperatorLineMotionCount(direction, 1)
+}
+
+// vimOperatorLineMotionCount applies a pending linewise operator over count
+// lines starting at the current line in direction (+1 down, -1 up). Rust's
+// counted dj/cj includes the current line plus count-1 neighbors.
+func (m *Model) vimOperatorLineMotionCount(direction int, count int) {
 	value := m.composer.Value()
 	lines := strings.Split(value, "\n")
 	row := m.composer.Line()
-	if row < 0 || row >= len(lines) {
+	if row < 0 || row >= len(lines) || count < 1 {
 		m.cancelVimOperator()
 		return
 	}
-	start := m.vimLineStartOffset(row, lines)
-	end := m.vimLineEndInclusive(row, lines)
-	if direction > 0 && row+1 < len(lines) {
-		end = m.vimLineEndInclusive(row+1, lines)
-	} else if direction < 0 && row > 0 {
-		start = m.vimLineStartOffset(row-1, lines)
+	startRow, endRow := row, row
+	for i := 0; i < count; i++ {
+		if direction > 0 {
+			if endRow+1 < len(lines) {
+				endRow++
+			} else {
+				break
+			}
+		} else if startRow > 0 {
+			startRow--
+		} else {
+			break
+		}
 	}
+	start := m.vimLineStartOffset(startRow, lines)
+	end := m.vimLineEndInclusive(endRow, lines)
 	op := m.vimPendingOp
 	m.applyVimOperatorValueRange(start, end)
 	if op == "d" || op == "y" {
@@ -1721,10 +3121,14 @@ func (m *Model) applyVimOperatorValueRange(start, end int) {
 	if start > end {
 		start, end = end, start
 	}
+	deleteCount := m.vimLastDeleteCount
 	startedEdit := m.vimBeginEdit()
 	switch op {
 	case "d":
 		m.recordVimDelete(value[start:end])
+		if deleteCount > 1 {
+			m.vimLastDeleteCount = deleteCount
+		}
 		m.vimCaptureRegister(value, start, end, value[start:end], false)
 		next := value[:start] + value[end:]
 		m.composer.SetValue(next)

@@ -43,7 +43,7 @@ import (
 // pager.mark_markdown (#61422) joined the catalog with its table-cell consumer,
 // taking it to 173, composer.undo/composer.redo (#61954) took it to 175, and
 // chat.scroll_up/chat.scroll_down (#65774) took it to 179.
-const keymapCatalogEntryCount = 183
+const keymapCatalogEntryCount = 184
 
 // rustOnlyKeymapActions: Rust actions this Go tree does not register and whose
 // behavior is genuinely missing (still blocked). T-b14 landed agents.fork and
@@ -368,7 +368,7 @@ func TestKeymapCatalogMatchesRustActionsLikeRust(t *testing.T) {
 		context, _, _ := strings.Cut(key, ".")
 		contexts[context] = true
 	}
-	if len(rustKeys) != 182 || len(contexts) != 12 {
-		t.Fatalf("parsed %d upstream actions across %d contexts, want 182 across 12", len(rustKeys), len(contexts))
+	if len(rustKeys) != 183 || len(contexts) != 12 {
+		t.Fatalf("parsed %d upstream actions across %d contexts, want 183 across 12", len(rustKeys), len(contexts))
 	}
 }

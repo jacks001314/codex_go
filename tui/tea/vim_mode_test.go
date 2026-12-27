@@ -476,8 +476,8 @@ func TestVimOperatorTextObjectsDeleteInnerAroundParensLikeVim(t *testing.T) {
 		t.Fatalf("yiw yank = %q, want brave", got)
 	}
 	m = vimKeyPress(m, 'p')
-	if got := m.composer.Value(); got != "hello bravebrave world" {
-		t.Fatalf("yiw+p value = %q, want hello bravebrave world (paste after cursor)", got)
+	if got := m.composer.Value(); got != "hello bbraverave world" {
+		t.Fatalf("yiw+p value = %q, want hello bbraverave world (paste after cursor)", got)
 	}
 }
 
@@ -488,8 +488,8 @@ func TestVimLineOperatorRepeatsAndEscCancel(t *testing.T) {
 	m.composer.SetCursorColumn(0)
 	m = vimKeyPress(m, 'c')
 	m = vimKeyPress(m, 'c')
-	if got := m.composer.Value(); got != "line two" || !m.vimInsert {
-		t.Fatalf("cc value = %q insert=%v, want line two + insert", got, m.vimInsert)
+	if got := m.composer.Value(); got != "\nline two" || !m.vimInsert {
+		t.Fatalf("cc value = %q insert=%v, want newline + line two + insert", got, m.vimInsert)
 	}
 
 	m = vimTestModel("alpha beta")
@@ -551,8 +551,8 @@ func TestVimMotionsMoveCursorLikeVim(t *testing.T) {
 		t.Fatalf("0 cursor = %d, want 0", got)
 	}
 	m = vimKeyPress(m, '$')
-	if got := vimCursorColumn(m); got != 16 {
-		t.Fatalf("$ cursor = %d, want 16 (line end)", got)
+	if got := vimCursorColumn(m); got != 15 {
+		t.Fatalf("$ cursor = %d, want 15 (line end)", got)
 	}
 }
 
@@ -842,8 +842,8 @@ func TestVimReplaceCharAndChangeMotionsLikeVim(t *testing.T) {
 	m.composer.SetCursorColumn(6)
 	m = vimKeyPress(m, 'c')
 	m = vimKeyPress(m, 'w')
-	if got := m.composer.Value(); got != "hello world" || !m.vimInsert {
-		t.Fatalf("cw value = %q insert=%v, want hello world + insert", got, m.vimInsert)
+	if got := m.composer.Value(); got != "hello  world" || !m.vimInsert {
+		t.Fatalf("cw value = %q insert=%v, want hello  world + insert", got, m.vimInsert)
 	}
 
 	// cj changes the current line plus the next line.
@@ -853,8 +853,8 @@ func TestVimReplaceCharAndChangeMotionsLikeVim(t *testing.T) {
 	m.composer.SetCursorColumn(0)
 	m = vimKeyPress(m, 'c')
 	m = vimKeyPress(m, 'j')
-	if got := m.composer.Value(); got != "line three" || !m.vimInsert {
-		t.Fatalf("cj value = %q insert=%v, want line three + insert", got, m.vimInsert)
+	if got := m.composer.Value(); got != "\nline three" || !m.vimInsert {
+		t.Fatalf("cj value = %q insert=%v, want newline + line three + insert", got, m.vimInsert)
 	}
 }
 
@@ -1044,8 +1044,8 @@ func TestVimLineYankPasteAndOperators(t *testing.T) {
 	m.composer.SetCursorColumn(0)
 	m = vimKeyPress(m, 'y')
 	m = vimKeyPress(m, 'y')
-	if got := m.vimYank; got != "line one" {
-		t.Fatalf("yy yank = %q, want line one", got)
+	if got := m.vimYank; got != "line one\n" {
+		t.Fatalf("yy yank = %q, want line one with newline", got)
 	}
 }
 

@@ -92,10 +92,14 @@ type editHistory struct {
 	redo            []composerDraftSnapshot
 	pending         bool
 	pendingSnapshot composerDraftSnapshot
-	typing          *typingRun
-	backspace       *backspaceRun
-	edit            typingEditKind
-	editCursor      int
+	// keepVimStep records a Vim edit that took a undo step even when the text
+	// stayed identical (for example `~` over digits), mirroring Rust's
+	// keep_vim_undo_step (#70261).
+	keepVimStep bool
+	typing      *typingRun
+	backspace   *backspaceRun
+	edit        typingEditKind
+	editCursor  int
 }
 
 // begin opens an edit transaction when none is active and reports whether this
@@ -117,9 +121,10 @@ func (h *editHistory) commit(current composerDraftSnapshot) bool {
 		return false
 	}
 	h.pending = false
-	if h.pendingSnapshot.value == current.value {
+	if !h.keepVimStep && h.pendingSnapshot.value == current.value {
 		return false
 	}
+	h.keepVimStep = false
 	h.undo = append(h.undo, h.pendingSnapshot)
 	h.trim()
 	h.redo = nil
@@ -130,6 +135,7 @@ func (h *editHistory) commit(current composerDraftSnapshot) bool {
 // (Rust `EditHistory::step`).
 func (h *editHistory) step(direction editDirection, current composerDraftSnapshot) (composerDraftSnapshot, bool) {
 	h.pending = false
+	h.keepVimStep = false
 	h.typing = nil
 	h.backspace = nil
 	h.edit = typingEditNone
