@@ -102,7 +102,7 @@ func TestRateLimitResetConsumeResultView(t *testing.T) {
 		t.Fatalf("no credit result = %#v", noCredit)
 	}
 	failed := RateLimitResetConsumeResultView("", true)
-	if failed.View.Subtitle != "Couldn't reset usage. Please try again." || len(failed.View.Items) != 2 || failed.View.Items[0].Name != "Try again" {
+	if failed.View.Subtitle != "Couldn't confirm whether your reset went through." || len(failed.View.Items) != 2 || failed.View.Items[0].Name != "Try again" {
 		t.Fatalf("failed result = %#v", failed)
 	}
 }

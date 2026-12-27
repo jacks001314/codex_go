@@ -411,7 +411,7 @@ func RateLimitResetConsumeResultView(outcome RateLimitResetConsumeOutcome, faile
 			View: SelectionView{
 				ViewID:      RateLimitResetViewID,
 				Title:       "Usage limit resets",
-				Subtitle:    "Couldn't reset usage. Please try again.",
+				Subtitle:    "Couldn't confirm whether your reset went through.",
 				AllowCancel: true,
 				Items: []SelectionItem{
 					{
