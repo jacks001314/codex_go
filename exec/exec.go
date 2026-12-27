@@ -124,13 +124,18 @@ type Request struct {
 	// app-server, so the embedded TUI stamps the same identity per request.
 	// Empty falls back to CODEX_INTERNAL_ORIGINATOR_OVERRIDE and then the
 	// standalone CLI originator.
-	Originator        string
-	UserAgent         string
-	SteerMailbox      *turn.SteerMailbox
-	OnTurnStarted     func(threadID string, turnID string)
-	OnSteerCommitted  func(count int)
-	subagent          *execSubagentContext
-	multiAgentVersion multiagent.MultiAgentVersion
+	Originator       string
+	UserAgent        string
+	SteerMailbox     *turn.SteerMailbox
+	OnTurnStarted    func(threadID string, turnID string)
+	OnSteerCommitted func(count int)
+	// AdmittedUserItemUUID and ClientUserMessageID are host-only admission
+	// metadata (Rust #70194). Hosts never assign an admitted id.
+	AdmittedUserItemUUID string
+	ClientUserMessageID  string
+	OnUserItemAdmitted   func(threadID, turnID, itemID, responseItemID, clientID, text string)
+	subagent             *execSubagentContext
+	multiAgentVersion    multiagent.MultiAgentVersion
 }
 
 type Result struct {
@@ -271,6 +276,8 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if req == nil {
 		return nil, errors.New("exec request is nil")
 	}
+	// Hosts never assign an admitted identity; core allocates it below.
+	req.AdmittedUserItemUUID = ""
 	// Rust #66219: a full non-blocking stdout/stderr pipe must not truncate a
 	// line, so every exec write waits for the descriptor and resumes at the
 	// unwritten byte.
@@ -441,6 +448,12 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if strings.TrimSpace(prompt) == "" && len(requestInputs) == 0 && len(req.AdditionalInputItems) == 0 &&
 		(resumeContext == nil || !resumeContext.ForkOnly) {
 		return nil, errors.New("No prompt provided. Either specify one as an argument or pipe the prompt into stdin.")
+	}
+	// Rust #70194: the core allocates the user-message identity once when a
+	// nonempty TurnInput::UserInput enters the turn. Every projection below
+	// uses this same id.
+	if strings.TrimSpace(prompt) != "" || len(requestInputs) > 0 {
+		req.AdmittedUserItemUUID = newExecUserItemUUID()
 	}
 	// Rust #65604: a signed-out user running the built-in OpenAI provider against
 	// its default endpoint gets an actionable error before the session starts. An
@@ -638,6 +651,20 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if err := eventSink.Emit(turnStarted); err != nil {
 		return nil, err
 	}
+	var admitUserItemOnce sync.Once
+	notifyAdmittedUserItem := func() {
+		if req.OnUserItemAdmitted == nil || strings.TrimSpace(req.AdmittedUserItemUUID) == "" {
+			return
+		}
+		admitUserItemOnce.Do(func() {
+			text := strings.TrimSpace(prompt)
+			if text == "" {
+				text = turnUserInputsSummary(requestInputs)
+			}
+			responseID := protocol.AdmittedUserInputItemID(req.AdmittedUserItemUUID)
+			req.OnUserItemAdmitted(threadID, turnID, req.AdmittedUserItemUUID, responseID, strings.TrimSpace(req.ClientUserMessageID), text)
+		})
+	}
 	compactedThisTurn := false
 	turnContextOptions := execTurnContextOptions{
 		ModelInfo:          modelInfo,
@@ -648,6 +675,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	if err := r.persistSessionTaskStarted(req, threadID, turnID, prompt, requestInputs, resumeContext, cfg, modelID, providerID, serviceTier, reasoningEffort, effectiveReasoningSummary(cfg), stringConfigValue(cfg, "personality"), approvalPolicy, approvalsReviewer, turnContextOptions); err != nil {
 		return nil, err
 	}
+	notifyAdmittedUserItem()
 	if resumeContext != nil && resumeContext.Record != nil {
 		var err error
 		compactedThisTurn, err = r.compactResumeBeforeTurn(ctx, resumeContext, threadID, turnID, modelID, providerID, cyberAccessProgram, cfg, agent, eventSink, execSamplingInterrupt(req))
@@ -750,14 +778,27 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	inputItems = append(inputItems, historyInputItems...)
 	// Configuration updates follow the accepted input in the request, matching
 	// the app-server ordering.
-	if len(requestInputs) > 0 {
-		if item := userMessageInputItemFromTurnInputs(prompt, requestInputs, requestCWD(req)); item != nil {
+	if strings.TrimSpace(prompt) != "" || len(requestInputs) > 0 {
+		responseItemID := ""
+		if req.AdmittedUserItemUUID != "" {
+			responseItemID = protocol.AdmittedUserInputItemID(req.AdmittedUserItemUUID)
+		}
+		if item := userMessageInputItemFromTurnInputs(prompt, requestInputs, requestCWD(req), responseItemID); item != nil {
 			inputItems = append(inputItems, item)
 		}
-		if _, local := agent.(*model.LocalAgentRunner); local {
+		switch {
+		case isLocalAgentRunner(agent):
 			runPrompt = firstNonEmpty(prompt, turnUserInputsSummary(requestInputs))
-		} else {
+		case len(requestInputs) > 0:
+			// Structured input carries the admitted user item explicitly.
 			runPrompt = ""
+		case isResponsesAgentRunner(agent):
+			// ResponsesAgentRunner would otherwise append an un-id'd prompt
+			// message after the explicit admitted item.
+			runPrompt = ""
+		default:
+			// Prompt-only fake/recording runners keep the legacy Prompt field.
+			runPrompt = prompt
 		}
 	}
 	mcpService, mcpTools, mcpConnectors := r.configuredMCPRuntimeForConfig(cfg, resolvedAuth)
@@ -766,7 +807,7 @@ func (r *Runner) RunContext(ctx context.Context, req *Request, stdin io.Reader, 
 	var hostedTools []any
 	if req.Exec.Subcommand != "review" {
 		webSearchInputItems := append([]any(nil), inputItems...)
-		if current := model.UserMessageInputItem(runPrompt); current != nil {
+		if current := model.UserMessageInputItem(runPrompt); current != nil && !execInputItemsContainAdmittedUserMessage(inputItems, req.AdmittedUserItemUUID) {
 			webSearchInputItems = append(webSearchInputItems, current)
 		}
 		webSearchOptions, err = r.webSearchOptionsForRun(cfg, resolvedAuth, providerID, modelID, threadID, webSearchInputItems, req.Root.Shared.Search, permissionProfile)
@@ -4207,20 +4248,55 @@ func cloneTurnUserInputs(values []turn.TurnUserInput) []turn.TurnUserInput {
 	return out
 }
 
-func userMessageInputItemFromTurnInputs(prompt string, inputs []turn.TurnUserInput, cwd string) any {
+func userMessageInputItemFromTurnInputs(prompt string, inputs []turn.TurnUserInput, cwd string, responseItemID ...string) any {
 	content := inputContentBlocksFromTurnInputs(prompt, inputs, cwd)
 	if len(content) == 0 {
 		return nil
 	}
-	return map[string]any{
+	item := map[string]any{
 		"type":    "message",
 		"role":    "user",
 		"content": content,
 	}
+	if len(responseItemID) > 0 && strings.TrimSpace(responseItemID[0]) != "" {
+		item["id"] = strings.TrimSpace(responseItemID[0])
+	}
+	return item
 }
 
-func UserMessageInputItemFromTurnInputs(prompt string, inputs []turn.TurnUserInput, cwd string) any {
-	return userMessageInputItemFromTurnInputs(prompt, inputs, cwd)
+func UserMessageInputItemFromTurnInputs(prompt string, inputs []turn.TurnUserInput, cwd string, responseItemID ...string) any {
+	return userMessageInputItemFromTurnInputs(prompt, inputs, cwd, responseItemID...)
+}
+
+func isLocalAgentRunner(agent model.AgentRunner) bool {
+	_, ok := agent.(*model.LocalAgentRunner)
+	return ok
+}
+
+func isResponsesAgentRunner(agent model.AgentRunner) bool {
+	_, ok := agent.(*model.ResponsesAgentRunner)
+	return ok
+}
+
+func newExecUserItemUUID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
+}
+
+func execInputItemsContainAdmittedUserMessage(items []any, admittedUUID string) bool {
+	want := strings.TrimSpace(admittedUUID)
+	if want == "" {
+		return false
+	}
+	for _, item := range items {
+		raw, ok := item.(map[string]any)
+		if ok && strings.TrimSpace(execStringFromAny(raw["id"])) == protocol.AdmittedUserInputItemID(want) {
+			return true
+		}
+	}
+	return false
 }
 
 func inputContentBlocksFromTurnInputs(prompt string, inputs []turn.TurnUserInput, cwd string) []map[string]any {
@@ -4229,6 +4305,7 @@ func inputContentBlocksFromTurnInputs(prompt string, inputs []turn.TurnUserInput
 		content = append(content, map[string]any{"type": "input_text", "text": text})
 	}
 	imageIndex := 0
+	audioIndex := 0
 	for i := range inputs {
 		input := inputs[i]
 		inputType := strings.TrimSpace(input.Type)
@@ -4236,14 +4313,34 @@ func inputContentBlocksFromTurnInputs(prompt string, inputs []turn.TurnUserInput
 			content = append(content, map[string]any{"type": "input_text", "text": text})
 			continue
 		}
+		if fileID := strings.TrimSpace(input.FileID); fileID != "" && strings.EqualFold(inputType, "audio") {
+			audioIndex++
+			content = append(content, map[string]any{"type": "input_audio", "file_id": fileID})
+			continue
+		}
+		if fileID := strings.TrimSpace(input.FileID); fileID != "" && (inputType == "" || strings.EqualFold(inputType, "image")) {
+			imageIndex++
+			content = append(content, map[string]any{"type": "input_image", "file_id": fileID, "detail": inputDetail(input)})
+			continue
+		}
 		if imageURL := strings.TrimSpace(input.URL); imageURL != "" && (inputType == "" || strings.EqualFold(inputType, "image")) {
 			imageIndex++
 			content = append(content, inputImageContentBlock(imageURL, inputDetail(input)))
 			continue
 		}
+		if audioURL := strings.TrimSpace(input.URL); audioURL != "" && strings.EqualFold(inputType, "audio") {
+			audioIndex++
+			content = append(content, map[string]any{"type": "input_audio", "audio_url": audioURL})
+			continue
+		}
 		if path := strings.TrimSpace(input.Path); path != "" && (inputType == "" || strings.EqualFold(inputType, "localImage")) {
 			imageIndex++
-			content = append(content, localImageInputContentBlocks(path, cwd, inputDetail(input), imageIndex)...)
+			content = append(content, execLocalImageInputContentBlocks(input, cwd, imageIndex)...)
+			continue
+		}
+		if path := strings.TrimSpace(input.Path); path != "" && strings.EqualFold(inputType, "localAudio") {
+			audioIndex++
+			content = append(content, execLocalAudioInputContentBlocks(input, cwd, audioIndex)...)
 		}
 	}
 	return content
@@ -4296,6 +4393,37 @@ func localImageInputContentBlocks(path string, cwd string, detail string, imageI
 		inputImageContentBlock(dataURLFromBytes(mimeType, data), detail),
 		{"type": "input_text", "text": "</image>"},
 	}
+}
+
+func execLocalImageInputContentBlocks(input turn.TurnUserInput, cwd string, imageIndex int) []map[string]any {
+	path := strings.TrimSpace(input.Path)
+	detail := inputDetail(input)
+	if input.LocalMediaResolved {
+		if input.LocalImageError != "" {
+			return []map[string]any{{"type": "input_text", "text": input.LocalImageError}}
+		}
+		return []map[string]any{
+			{"type": "input_text", "text": fmt.Sprintf("<image name=[Image #%d] path=\"%s\">", imageIndex, path)},
+			inputImageContentBlock(dataURLFromBytes("image/png", input.LocalImageBytes), detail),
+			{"type": "input_text", "text": "</image>"},
+		}
+	}
+	return localImageInputContentBlocks(path, cwd, detail, imageIndex)
+}
+
+func execLocalAudioInputContentBlocks(input turn.TurnUserInput, cwd string, audioIndex int) []map[string]any {
+	path := strings.TrimSpace(input.Path)
+	if input.LocalMediaResolved {
+		if input.LocalAudioError != "" {
+			return []map[string]any{{"type": "input_text", "text": input.LocalAudioError}}
+		}
+		return []map[string]any{
+			{"type": "input_text", "text": fmt.Sprintf("<audio name=[Audio #%d] path=\"%s\">", audioIndex, path)},
+			{"type": "input_audio", "audio_url": input.LocalAudioURL},
+			{"type": "input_text", "text": "</audio>"},
+		}
+	}
+	return []map[string]any{{"type": "input_audio", "audio_url": path}}
 }
 
 func imageFormatMIME(format string) string {
@@ -6907,10 +7035,10 @@ func (r *Runner) persistSessionResult(req *Request, threadID string, turnID stri
 		itemMetadata = map[string]any{"resumed": true}
 	}
 	items := execAdditionalInputSessionItems(turnID, req.AdditionalInputItems, now, itemMetadata)
-	items = append(items, sessionItemsForTurnWithMode(turnID, newUserPrompt, userInputs, result, now, itemMetadata, &execImageGenerationContext{
+	items = append(items, sessionItemsForTurnAdmitted(turnID, newUserPrompt, userInputs, result, now, itemMetadata, &execImageGenerationContext{
 		CodexHome: r.CodexHome,
 		ThreadID:  threadID,
-	}, execRequestPlanMode(req))...)
+	}, execRequestPlanMode(req), req.AdmittedUserItemUUID, req.ClientUserMessageID)...)
 	items = mergeCodeModeNestedCommandSessionItems(items, streamCollector)
 	items = suppressCodeModeOuterLifecycleWhenNested(items, streamCollector)
 	items = execOrderFinalTurnItems(items)
@@ -7267,7 +7395,7 @@ func (r *Runner) persistSessionTaskStarted(req *Request, threadID string, turnID
 	if resumeContext != nil && resumeContext.Record != nil {
 		itemMetadata = map[string]any{"resumed": true}
 	}
-	turnItems := sessionItemsForTurn(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil)
+	turnItems := sessionItemsForTurnAdmitted(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil, false, req.AdmittedUserItemUUID, req.ClientUserMessageID)
 	record.Items = append(record.Items, execMissingSessionItems(record.Items, turnItems)...)
 	if strings.TrimSpace(record.SessionID) == "" {
 		record.SessionID = execSessionID(req, threadID)
@@ -7381,7 +7509,7 @@ func (r *Runner) persistSessionTurnInput(req *Request, threadID string, turnID s
 	if !execResumeHasDurableHistory(resumeContext) {
 		startupItems = execPreparedStartupSessionItems(turnID, preparedInput, now, itemMetadata)
 	}
-	turnItems := sessionItemsForTurn(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil)
+	turnItems := sessionItemsForTurnAdmitted(turnID, userPrompt, userInputs, nil, now, itemMetadata, nil, false, req.AdmittedUserItemUUID, req.ClientUserMessageID)
 	if preparedInput != nil {
 		turnItems = append(turnItems, execAdditionalInputSessionItems(turnID, req.AdditionalInputItems, now, itemMetadata)...)
 	}
@@ -8046,7 +8174,7 @@ func (r *Runner) execMidTurnSamplingCompaction(cfg *config.Config, modelID strin
 		if resumeContext != nil && resumeContext.Record != nil {
 			itemMetadata = map[string]any{"resumed": true}
 		}
-		turnItems := sessionItemsForTurnWithMode(turnID, userPrompt, userInputs, ctx.Result, r.now().UTC(), itemMetadata, &execImageGenerationContext{CodexHome: r.CodexHome, ThreadID: threadID}, execRequestPlanMode(req))
+		turnItems := sessionItemsForTurnAdmitted(turnID, userPrompt, userInputs, ctx.Result, r.now().UTC(), itemMetadata, &execImageGenerationContext{CodexHome: r.CodexHome, ThreadID: threadID}, execRequestPlanMode(req), req.AdmittedUserItemUUID, req.ClientUserMessageID)
 		seen := make(map[string]struct{}, len(history))
 		for i := range history {
 			if history[i].ID != "" {
@@ -9777,7 +9905,13 @@ func execLiveTurnPrefixSessionItems(turnID string, prompt string, userInputs []t
 	if !execResumeHasDurableHistory(resumeContext) {
 		items = append(items, execPreparedStartupSessionItems(turnID, preparedInput, now, itemMetadata)...)
 	}
-	items = append(items, sessionItemsForTurn(turnID, prompt, userInputs, nil, now, itemMetadata, nil)...)
+	admittedUUID := ""
+	clientID := ""
+	if req != nil {
+		admittedUUID = req.AdmittedUserItemUUID
+		clientID = req.ClientUserMessageID
+	}
+	items = append(items, sessionItemsForTurnAdmitted(turnID, prompt, userInputs, nil, now, itemMetadata, nil, false, admittedUUID, clientID)...)
 	items = append(items, execTurnInputConfigurationSessionItems(turnID, preparedInput, now, itemMetadata)...)
 	if req != nil && len(req.AdditionalInputItems) > 0 {
 		items = append(items, execAdditionalInputSessionItems(turnID, req.AdditionalInputItems, now, itemMetadata)...)
@@ -9988,17 +10122,35 @@ func sessionItemsForTurn(turnID string, userPrompt string, userInputs []turn.Tur
 }
 
 func sessionItemsForTurnWithMode(turnID string, userPrompt string, userInputs []turn.TurnUserInput, result *turn.AgentLoopResult, createdAt time.Time, extraMetadata map[string]any, imageContext *execImageGenerationContext, planMode bool) []session.Item {
+	return sessionItemsForTurnAdmitted(turnID, userPrompt, userInputs, result, createdAt, extraMetadata, imageContext, planMode, "", "")
+}
+
+func sessionItemsForTurnAdmitted(turnID string, userPrompt string, userInputs []turn.TurnUserInput, result *turn.AgentLoopResult, createdAt time.Time, extraMetadata map[string]any, imageContext *execImageGenerationContext, planMode bool, admittedUUID string, clientID string) []session.Item {
 	suffix := strings.TrimPrefix(turnID, "turn-")
 	items := []session.Item{}
 	if content := sessionContentForTurnInputs(userPrompt, userInputs); len(content) > 0 {
+		itemID := strings.TrimSpace(admittedUUID)
+		if itemID == "" {
+			itemID = "user-" + suffix
+		}
+		responseItemID := ""
+		if strings.TrimSpace(admittedUUID) != "" {
+			responseItemID = protocol.AdmittedUserInputItemID(admittedUUID)
+		}
+		metadata := sessionMetadata(turnID, extraMetadata)
+		if strings.TrimSpace(clientID) != "" {
+			metadata["clientId"] = strings.TrimSpace(clientID)
+			metadata["client_user_message"] = strings.TrimSpace(clientID)
+		}
 		items = append(items, session.Item{
-			ID:        "user-" + suffix,
-			Type:      "message",
-			Role:      "user",
-			Text:      userPrompt,
-			Content:   content,
-			CreatedAt: createdAt,
-			Metadata:  sessionMetadata(turnID, extraMetadata),
+			ID:             itemID,
+			ResponseItemID: responseItemID,
+			Type:           "message",
+			Role:           "user",
+			Text:           userPrompt,
+			Content:        content,
+			CreatedAt:      createdAt,
+			Metadata:       metadata,
 		})
 	}
 	if result == nil {
@@ -10051,12 +10203,16 @@ func sessionItemsForTurnWithMode(turnID string, userPrompt string, userInputs []
 		items = append(items, sessionItemsForToolExecution(turnID, suffix, &result.ToolExecutions[executionIndex], createdAt, extraMetadata)...)
 		executionIndex++
 	}
-	items = insertExecSteerSessionItems(items, execSteerSessionItems(turnID, result.SteerInputItems, createdAt, extraMetadata))
+	items = insertExecSteerSessionItems(items, execSteerSessionItemsAligned(turnID, result.SteerInputItems, result.SteerClientUserMessageIDs, createdAt, extraMetadata))
 	items = insertExecContentFilterGuidanceSessionItems(items, execContentFilterGuidanceSessionItems(turnID, currentTurnInputItems(result), createdAt, extraMetadata))
 	return insertExecInterAgentCompletionItems(items, execInterAgentCompletionSessionItems(turnID, currentTurnInputItems(result), createdAt, extraMetadata))
 }
 
 func execSteerSessionItems(turnID string, inputItems []any, createdAt time.Time, extraMetadata map[string]any) []session.Item {
+	return execSteerSessionItemsAligned(turnID, inputItems, nil, createdAt, extraMetadata)
+}
+
+func execSteerSessionItemsAligned(turnID string, inputItems []any, clientIDs []string, createdAt time.Time, extraMetadata map[string]any) []session.Item {
 	out := make([]session.Item, 0)
 	for index, inputItem := range inputItems {
 		raw, ok := inputItem.(map[string]any)
@@ -10070,14 +10226,24 @@ func execSteerSessionItems(turnID string, inputItems []any, createdAt time.Time,
 		}
 		metadata := sessionMetadata(turnID, extraMetadata)
 		metadata["steered"] = true
+		if index < len(clientIDs) && strings.TrimSpace(clientIDs[index]) != "" {
+			metadata["clientId"] = strings.TrimSpace(clientIDs[index])
+			metadata["client_user_message"] = strings.TrimSpace(clientIDs[index])
+		}
+		rawID := strings.TrimSpace(execStringFromAny(raw["id"]))
+		itemID := protocol.UserMessageItemID(rawID)
+		if itemID == "" {
+			itemID = fmt.Sprintf("steer-%s-%d", safeSessionItemID(turnID), index+1)
+		}
 		out = append(out, session.Item{
-			ID:        fmt.Sprintf("steer-%s-%d", safeSessionItemID(turnID), index+1),
-			Type:      "message",
-			Role:      "user",
-			Text:      text,
-			Content:   content,
-			CreatedAt: createdAt,
-			Metadata:  metadata,
+			ID:             itemID,
+			ResponseItemID: rawID,
+			Type:           "message",
+			Role:           "user",
+			Text:           text,
+			Content:        content,
+			CreatedAt:      createdAt,
+			Metadata:       metadata,
 		})
 	}
 	return out
@@ -10358,19 +10524,71 @@ func sessionContentForTurnInputs(userPrompt string, inputs []turn.TurnUserInput)
 	if text := strings.TrimSpace(userPrompt); text != "" {
 		content = append(content, session.ContentPart{Type: "input_text", Text: text})
 	}
+	imageIndex := 0
+	audioIndex := 0
 	for i := range inputs {
 		input := inputs[i]
 		inputType := strings.TrimSpace(input.Type)
-		if text := strings.TrimSpace(input.Text); text != "" {
-			content = append(content, session.ContentPart{Type: "input_text", Text: text})
-			continue
-		}
-		if imageURL := strings.TrimSpace(input.URL); imageURL != "" && (inputType == "" || strings.EqualFold(inputType, "image")) {
-			content = append(content, session.ContentPart{Type: "image", ImageURL: imageURL, Detail: cloneStringPointer(input.Detail)})
-			continue
-		}
-		if path := strings.TrimSpace(input.Path); path != "" && (inputType == "" || strings.EqualFold(inputType, "localImage")) {
-			content = append(content, session.ContentPart{Type: "localImage", ImageURL: path, Detail: cloneStringPointer(input.Detail)})
+		switch {
+		case strings.TrimSpace(input.Text) != "":
+			content = append(content, session.ContentPart{Type: "input_text", Text: strings.TrimSpace(input.Text)})
+		case strings.TrimSpace(input.FileID) != "" && strings.EqualFold(inputType, "audio"):
+			audioIndex++
+			content = append(content, session.ContentPart{Type: "input_audio", FileID: strings.TrimSpace(input.FileID)})
+		case strings.TrimSpace(input.URL) != "" && (inputType == "" || strings.EqualFold(inputType, "image")):
+			imageIndex++
+			content = append(content, session.ContentPart{Type: "image", ImageURL: strings.TrimSpace(input.URL), Detail: cloneStringPointer(input.Detail)})
+		case strings.TrimSpace(input.FileID) != "" && (inputType == "" || strings.EqualFold(inputType, "image")):
+			imageIndex++
+			content = append(content, session.ContentPart{Type: "input_image", FileID: strings.TrimSpace(input.FileID), Detail: cloneStringPointer(input.Detail)})
+		case strings.TrimSpace(input.Path) != "" && (inputType == "" || strings.EqualFold(inputType, "localImage")):
+			imageIndex++
+			if input.LocalMediaResolved {
+				if input.LocalImageError != "" {
+					content = append(content, session.ContentPart{Type: "input_text", Text: input.LocalImageError})
+					continue
+				}
+				content = append(content,
+					session.ContentPart{Type: "input_text", Text: fmt.Sprintf("<image name=[Image #%d] path=\"%s\">", imageIndex, strings.TrimSpace(input.Path))},
+					session.ContentPart{Type: "input_image", ImageURL: dataURLFromBytes("image/png", input.LocalImageBytes), Detail: cloneStringPointer(input.Detail)},
+					session.ContentPart{Type: "input_text", Text: "</image>"},
+				)
+				continue
+			}
+			content = append(content, session.ContentPart{Type: "localImage", ImageURL: strings.TrimSpace(input.Path), Detail: cloneStringPointer(input.Detail)})
+		case strings.TrimSpace(input.URL) != "" && strings.EqualFold(inputType, "audio"):
+			audioIndex++
+			content = append(content, session.ContentPart{Type: "audio", AudioURL: strings.TrimSpace(input.URL)})
+		case strings.TrimSpace(input.Path) != "" && strings.EqualFold(inputType, "localAudio"):
+			audioIndex++
+			if input.LocalMediaResolved {
+				if input.LocalAudioError != "" {
+					content = append(content, session.ContentPart{Type: "input_text", Text: input.LocalAudioError})
+					continue
+				}
+				content = append(content,
+					session.ContentPart{Type: "input_text", Text: fmt.Sprintf("<audio name=[Audio #%d] path=\"%s\">", audioIndex, strings.TrimSpace(input.Path))},
+					session.ContentPart{Type: "audio", AudioURL: input.LocalAudioURL},
+					session.ContentPart{Type: "input_text", Text: "</audio>"},
+				)
+				continue
+			}
+			content = append(content, session.ContentPart{Type: "localAudio", AudioURL: strings.TrimSpace(input.Path)})
+		default:
+			if inputType != "" {
+				// Skill/mention controls still belong to the admitted user turn
+				// item even though they are not passed as model text.
+				entry := map[string]any{"type": inputType}
+				if input.Name != "" {
+					entry["name"] = input.Name
+				}
+				if input.Path != "" {
+					entry["path"] = input.Path
+				}
+				if raw, err := json.Marshal(entry); err == nil {
+					content = append(content, session.ContentPart{Type: "input_text", Text: string(raw)})
+				}
+			}
 		}
 	}
 	if len(content) == 0 {

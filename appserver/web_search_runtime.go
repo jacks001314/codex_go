@@ -194,7 +194,14 @@ func appStandaloneWebSearchEnabled(capabilities model.ProviderCapabilities, info
 func (r *RuntimeRouter) webSearchInputItemsForTurn(threadID string, params *turn.TurnStartParams) []any {
 	historyItems, _ := r.historyInputItemsForTurn(threadID)
 	items := append([]any(nil), historyItems...)
-	if current := model.UserMessageInputItem(promptFromTurnStart(params)); current != nil {
+	if params == nil {
+		return items
+	}
+	var occurred []turn.TurnUserInput
+	if len(params.Input) > 0 {
+		occurred = params.Input
+	}
+	if current := userMessageInputItemFromTurnUserInputs(promptFromTurnStart(params), occurred, userInputResponseItemID(userItemUUIDFromTurnStartWithService(params, r.services.Turns))); current != nil {
 		items = append(items, current)
 	}
 	return items

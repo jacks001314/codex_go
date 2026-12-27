@@ -502,6 +502,7 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		recordToolRegistrationMetrics(r.toolRegistrationMetrics, tool.RegistrationCounts{}, request.ToolMode, request.IncrementalTools)
 		response, err := r.agent.Run(ctx, &model.AgentRequest{
 			Prompt:                       request.Prompt,
+			PromptResponseItemID:         request.PromptResponseItemID,
 			Instructions:                 instructions,
 			InputItems:                   inputItems,
 			Tools:                        tools,
@@ -555,7 +556,13 @@ func (r *Runtime) Run(ctx context.Context, request *AgentLoopRequest) (*AgentLoo
 		recordResponseTiming(timing, response, r.now())
 		resultInputItems := append([]any(nil), inputItems...)
 		if strings.TrimSpace(request.Prompt) != "" {
-			if userMessage := model.UserMessageInputItem(request.Prompt); userMessage != nil {
+			var userMessage any
+			if strings.TrimSpace(request.PromptResponseItemID) != "" {
+				userMessage = model.UserMessageInputItemWithID(request.Prompt, request.PromptResponseItemID)
+			} else {
+				userMessage = model.UserMessageInputItem(request.Prompt)
+			}
+			if userMessage != nil {
 				resultInputItems = append(resultInputItems, userMessage)
 			}
 		}

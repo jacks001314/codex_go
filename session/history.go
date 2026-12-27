@@ -425,6 +425,9 @@ func InputItemFromItem(item *Item, options *HistoryBuildOptions) any {
 	if item == nil {
 		return nil
 	}
+	if sessionItemIsDisplayOnly(item) {
+		return nil
+	}
 	// Trusted configuration updates are reconstructed from their metadata even
 	// when the persisted rollout line carries a raw payload: the Raw fast-path
 	// below would otherwise treat them as untrusted and drop them (Rust #43110).
@@ -887,6 +890,21 @@ func modelVisibleResponseItem(item map[string]any) bool {
 	}
 }
 
+// sessionItemIsDisplayOnly marks transcript-only projections that mirror a
+// Rust TurnItem without a backing model-visible ResponseItem.
+func sessionItemIsDisplayOnly(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	if value, _ := item.Metadata["displayOnly"].(bool); value {
+		return true
+	}
+	if value, _ := item.Data["displayOnly"].(bool); value {
+		return true
+	}
+	return false
+}
+
 // ModelVisibleHistoryItem reports whether a persisted session item belongs to
 // the model-visible conversation (Rust `is_api_message`).
 //
@@ -899,6 +917,9 @@ func modelVisibleResponseItem(item map[string]any) bool {
 // `web_search_call`, `imageGeneration` for an `image_generation_call`).
 func ModelVisibleHistoryItem(item *Item) bool {
 	if item == nil {
+		return false
+	}
+	if sessionItemIsDisplayOnly(item) {
 		return false
 	}
 	// Rust's `is_api_message` admits a configuration update only when the
@@ -972,8 +993,11 @@ func toolOutputInputItem(item *Item, options *HistoryBuildOptions) map[string]an
 	// Rust #39782: call_id is optional for standalone named outputs; the item
 	// id is never used as a call id.
 	callID := firstNonEmpty(item.CallID, stringValue(item.Data, "call_id"), stringValue(item.Metadata, "callId"))
-	output := any(firstNonEmpty(item.Text, stringValue(item.Data, "output")))
-	if value, ok := item.Data["content_items"]; ok {
+	output := any(item.Text)
+	if value, ok := item.Data["output"]; ok && value != nil {
+		output = value
+	}
+	if value, ok := item.Data["content_items"]; ok && value != nil {
 		output = value
 	}
 	outputType := item.Type

@@ -70,3 +70,68 @@ func TestDelegatedOutputEmitsOnlyFirstPreviewInLivePatchLikeRust(t *testing.T) {
 		}
 	}
 }
+
+// Rust #68719 delegated_output_preview: an explicit delegation previews only
+// a text body. Automation and tool-result kinds stay hidden, and structured
+// bodies are rejected even when session.Item.Text carries a lossy projection.
+func TestExplicitDelegationPreviewRejectsStructuredAndMetadataLikeRust(t *testing.T) {
+	plain := Item{
+		Type: "function_call_output", Name: "assign", Namespace: "tasks",
+		Text: "Check the build.",
+		Data: map[string]any{"kind": "delegation", "output": "Check the build."},
+	}
+	if preview, ok := DelegatedItemPreview(&plain); !ok || preview != "Check the build." {
+		t.Fatalf("explicit text preview = %q, %v", preview, ok)
+	}
+	compact := Item{
+		Type: "function_call_output", Name: "assign", Namespace: "tasks",
+		Data: map[string]any{
+			"kind":   "delegation",
+			"output": "<codex_delegation><source_thread_id>s</source_thread_id><source_orbit_id>o</source_orbit_id><input>Check &lt;main&gt;</input></codex_delegation>",
+		},
+	}
+	if preview, ok := DelegatedItemPreview(&compact); !ok || preview != "Check <main>" {
+		t.Fatalf("explicit compact preview = %q, %v", preview, ok)
+	}
+	structured := plain
+	structured.Data = map[string]any{
+		"kind":   "delegation",
+		"output": []any{map[string]any{"type": "input_text", "text": "Check the build."}},
+	}
+	if preview, ok := DelegatedItemPreview(&structured); ok {
+		t.Fatalf("structured explicit delegation preview = %q", preview)
+	}
+	blank := plain
+	blank.Text = "  "
+	blank.Data = map[string]any{"kind": "delegation", "output": "  "}
+	if preview, ok := DelegatedItemPreview(&blank); ok {
+		t.Fatalf("blank explicit delegation preview = %q", preview)
+	}
+	for _, kind := range []string{"automation", "toolResult", "unknown", " delegation "} {
+		hidden := plain
+		hidden.Data = map[string]any{"kind": kind, "output": "Check the build."}
+		if preview, ok := DelegatedItemPreview(&hidden); ok {
+			t.Fatalf("kind %q preview = %q", kind, preview)
+		}
+	}
+	automation := Item{
+		Type: "function_call_output", Name: "automation_run", Namespace: "agent",
+		Text: "Automation: title\nAutomation ID: 1\nAutomation memory: /private/run.md\nLast run: today\n\nRun checks.",
+		Data: map[string]any{"kind": "automation", "output": "Automation: title\nAutomation ID: 1\nAutomation memory: /private/run.md\nLast run: today\n\nRun checks."},
+	}
+	if preview, ok := DelegatedItemPreview(&automation); !ok || preview != "Run checks." {
+		t.Fatalf("automation preview = %q, %v", preview, ok)
+	}
+	malformed := automation
+	malformed.Text = "Automation memory: /private/run.md"
+	malformed.Data = map[string]any{"kind": "automation", "output": "Automation memory: /private/run.md"}
+	if preview, ok := DelegatedItemPreview(&malformed); ok {
+		t.Fatalf("malformed automation preview leaked metadata: %q", preview)
+	}
+	unmarked := Item{
+		Type: "function_call_output", Name: "auto", Namespace: "tasks", Text: "ordinary output",
+	}
+	if preview, ok := DelegatedItemPreview(&unmarked); ok {
+		t.Fatalf("unmarked arbitrary tool preview = %q", preview)
+	}
+}

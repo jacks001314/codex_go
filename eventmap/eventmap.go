@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode"
+
+	"codex_go/protocol"
 )
 
 type ContentKind string
@@ -557,7 +559,7 @@ func parseUserMessage(item *ResponseItem) (*TurnItem, bool) {
 			content = append(content, UserInput{Kind: UserInputImage, ImageURL: contentItem.ImageURL, Detail: contentItem.Detail})
 		}
 	}
-	return &TurnItem{Kind: TurnUserMessage, ID: item.ID, UserContent: content}, true
+	return &TurnItem{Kind: TurnUserMessage, ID: protocol.UserMessageItemID(item.ID), UserContent: content}, true
 }
 
 func parseAgentMessage(item *ResponseItem) *TurnItem {

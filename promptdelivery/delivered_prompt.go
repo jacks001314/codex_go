@@ -4,21 +4,31 @@ package promptdelivery
 
 import "strings"
 
-func normalizedKind(kind string) string {
-	kind = strings.ToLower(strings.TrimSpace(kind))
-	kind = strings.ReplaceAll(kind, "_", "")
-	return strings.ReplaceAll(kind, "-", "")
+func canonicalKind(kind string) (string, bool) {
+	if kind == "" {
+		return "", true
+	}
+	switch kind {
+	case "toolResult", "delegation", "automation":
+		return kind, true
+	default:
+		return "", false
+	}
 }
 
 // AutomationInstructions returns only the task body from a scheduled run's
 // wrapped output. Unknown formats remain hidden because the full output also
 // contains run metadata and memory paths.
 func AutomationInstructions(kind, namespace, name, output string) (string, bool) {
+	canonical, valid := canonicalKind(kind)
+	if !valid {
+		return "", false
+	}
 	isAutomation := false
-	switch normalizedKind(kind) {
+	switch canonical {
 	case "automation":
 		isAutomation = true
-	case "delegation", "toolresult":
+	case "delegation", "toolResult":
 		return "", false
 	case "":
 		isAutomation = (namespace == "agent" && name == "automation_run") ||
@@ -139,9 +149,13 @@ func Preview(kind, namespace, name, output string) (string, bool) {
 	if instructions, ok := AutomationInstructions(kind, namespace, name, output); ok {
 		return instructions, true
 	}
+	canonical, valid := canonicalKind(kind)
+	if !valid {
+		return "", false
+	}
 	legacyDelegation := (namespace == "codex_app" || namespace == "codex_tui") &&
 		(name == "create_thread" || name == "send_message_to_thread")
-	switch normalizedKind(kind) {
+	switch canonical {
 	case "delegation":
 	case "":
 		if !legacyDelegation {
@@ -164,12 +178,16 @@ func Preview(kind, namespace, name, output string) (string, bool) {
 // prompt. Classification is by envelope kind and does not require that the body
 // be displayable.
 func IsDeliveredPrompt(kind, namespace, name, output string) bool {
-	switch normalizedKind(kind) {
+	canonical, valid := canonicalKind(kind)
+	if !valid {
+		return false
+	}
+	switch canonical {
 	case "automation":
 		return true
 	case "delegation":
 		return true
-	case "toolresult":
+	case "toolResult":
 		return false
 	}
 	return (namespace == "agent" && name == "automation_run") ||

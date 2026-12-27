@@ -323,11 +323,20 @@ func additionalContextSessionItems(turnID string, outputs []additionalContextToo
 				role = "user"
 			}
 			content := []map[string]any{{"type": "input_text", "text": output.rendered}}
+			contentKind := "additional_content." + strings.TrimSpace(output.key)
+			// Rust records additional-context messages with harness-owned
+			// positional annotations. Persisting them lets replay recognize the
+			// model-visible item and keep it out of the public thread history.
+			passthrough := map[string]any{
+				"content_item_kinds":    []any{contentKind},
+				"content_item_metadata": []any{map[string]any{"provenance": map[string]any{"type": "harness", "hook": false}}},
+			}
 			payload, _ := json.Marshal(map[string]any{
 				"id":      id,
 				"type":    "message",
 				"role":    role,
 				"content": content,
+				"internal_chat_message_metadata_passthrough": passthrough,
 			})
 			items = append(items, session.Item{
 				ID:        id,
@@ -336,10 +345,12 @@ func additionalContextSessionItems(turnID string, outputs []additionalContextToo
 				Text:      output.rendered,
 				CreatedAt: createdAt,
 				Data: map[string]any{
-					"role":    role,
-					"content": content,
+					"role":             role,
+					"content":          content,
+					"hiddenFromThread": true,
+					"internal_chat_message_metadata_passthrough": passthrough,
 				},
-				Metadata:       appTurnMetadata(turnID, nil),
+				Metadata:       appTurnMetadata(turnID, map[string]any{"hiddenFromThread": true}),
 				Raw:            payload,
 				ResponseItemID: id,
 			})
@@ -360,8 +371,9 @@ func additionalContextSessionItems(turnID string, outputs []additionalContextToo
 				"namespace":        additionalContextToolNamespace,
 				"output":           output.value,
 				"harness_metadata": json.RawMessage(harnessMetadata),
+				"hiddenFromThread": true,
 			},
-			Metadata:       appTurnMetadata(turnID, nil),
+			Metadata:       appTurnMetadata(turnID, map[string]any{"hiddenFromThread": true}),
 			Raw:            payload,
 			ResponseItemID: id,
 		})
@@ -385,14 +397,11 @@ func contextOnlyPromptSessionItem(turnID string, params *turn.TurnStartParams, c
 	if !ok || entry.Kind != turn.AdditionalContextUntrusted || strings.TrimSpace(entry.Value) == "" {
 		return session.Item{}, false
 	}
-	id := "context-only-prompt-" + safeIdentifier(turnID)
-	payload, _ := json.Marshal(map[string]any{
-		"id":        id,
-		"type":      "function_call_output",
-		"name":      contextOnlyPromptSource,
-		"namespace": additionalContextToolNamespace,
-		"output":    entry.Value,
-	})
+	// Rust #66370 emits this TurnItem separately from the model-visible
+	// additional-context response item. Keep it display-only and give it a
+	// core-style turn-item UUID so reloading the thread never exposes the
+	// response-item id as the scheduled prompt.
+	id := newTurnItemUUID()
 	return session.Item{
 		ID:        id,
 		Type:      "function_call_output",
@@ -401,13 +410,13 @@ func contextOnlyPromptSessionItem(turnID string, params *turn.TurnStartParams, c
 		Text:      entry.Value,
 		CreatedAt: createdAt,
 		Data: map[string]any{
-			"name":      contextOnlyPromptSource,
-			"namespace": additionalContextToolNamespace,
-			"output":    entry.Value,
+			"name":        contextOnlyPromptSource,
+			"namespace":   additionalContextToolNamespace,
+			"kind":        "automation",
+			"output":      entry.Value,
+			"displayOnly": true,
 		},
-		Metadata:       appTurnMetadata(turnID, nil),
-		Raw:            payload,
-		ResponseItemID: id,
+		Metadata: appTurnMetadata(turnID, map[string]any{"displayOnly": true}),
 	}, true
 }
 

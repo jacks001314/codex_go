@@ -7859,17 +7859,17 @@ func TestRuntimeRouterReviewStartEmitsEnteredReviewModeLikeRust(t *testing.T) {
 		t.Fatalf("turn id = %q, want review-%s", turnID, threadID)
 	}
 
-	started := waitForItemStarted(t, sink, turnID)
-	startedItem := notificationItemMap(t, started.Item)
+	startedItem, started, enteredID := waitForItemLifecycleTypeID(t, sink, turnID, "enteredReviewMode")
 	if started.ThreadID != threadID || started.TurnID != turnID || started.StartedAtMS == 0 {
 		t.Fatalf("started notification = %#v", started)
 	}
-	if startedItem["type"] != "enteredReviewMode" || startedItem["id"] != turnID || startedItem["review"] != "changes against 'main'" {
+	if startedItem["type"] != "enteredReviewMode" || !isUUIDv7(enteredID) || enteredID == turnID || startedItem["review"] != "changes against 'main'" {
 		t.Fatalf("started item = %#v", startedItem)
 	}
-
-	completed := waitForItemCompleted(t, sink, turnID)
-	completedItem := notificationItemMap(t, completed.Item)
+	completedItem, completed := waitForItemLifecycleTypeIDWithNotif(t, sink, turnID, "enteredReviewMode")
+	if completedItem["id"] != enteredID {
+		t.Fatalf("completed id = %#v, want %q", completedItem["id"], enteredID)
+	}
 	if completed.ThreadID != threadID || completed.TurnID != turnID || completed.CompletedAtMS == 0 {
 		t.Fatalf("completed notification = %#v", completed)
 	}
@@ -7880,12 +7880,12 @@ func TestRuntimeRouterReviewStartEmitsEnteredReviewModeLikeRust(t *testing.T) {
 	}
 	var persisted *session.Item
 	for i := range record.Items {
-		if record.Items[i].Type == "enteredReviewMode" && record.Items[i].ID == turnID {
+		if record.Items[i].Type == "enteredReviewMode" && record.Items[i].ID == enteredID {
 			persisted = &record.Items[i]
 			break
 		}
 	}
-	if persisted == nil || persisted.Text != "changes against 'main'" || persisted.Metadata["kind"] != "review_enter" {
+	if persisted == nil || persisted.ID != enteredID || persisted.Text != "changes against 'main'" || persisted.Metadata["kind"] != "review_enter" {
 		t.Fatalf("persisted entered review item = %#v", persisted)
 	}
 }
@@ -7945,12 +7945,11 @@ func TestRuntimeRouterReviewStartRunsInlineOnlyLikeRust(t *testing.T) {
 		t.Fatalf("review turn = %+v", response.Turn)
 	}
 
-	started := waitForItemStarted(t, sink, response.Turn.ID)
-	startedItem := notificationItemMap(t, started.Item)
+	startedItem, started, enteredID := waitForItemLifecycleTypeID(t, sink, response.Turn.ID, "enteredReviewMode")
 	if started.ThreadID != parentThread.ID || started.TurnID != response.Turn.ID {
 		t.Fatalf("entered review notification = %#v", started)
 	}
-	if startedItem["type"] != "enteredReviewMode" || startedItem["review"] != "inline review" {
+	if startedItem["type"] != "enteredReviewMode" || !isUUIDv7(enteredID) || enteredID == response.Turn.ID || startedItem["review"] != "inline review" {
 		t.Fatalf("entered review item = %#v", startedItem)
 	}
 	parentRecord, err := store.Read(session.ThreadID(parentThread.ID), true, false)
@@ -8029,10 +8028,16 @@ func TestRuntimeRouterReviewStartRunsReviewTurnAndEmitsExitLikeRust(t *testing.T
 		t.Fatalf("DisableHostedImageGeneration = false, want true")
 	}
 
-	exited := waitForItemCompletedType(t, sink, turnID, "exitedReviewMode")
-	exitedItem := notificationItemMap(t, exited.Item)
+	exitedItem, exited := waitForItemLifecycleTypeIDWithNotif(t, sink, turnID, "exitedReviewMode")
+	if exited.TurnID != turnID {
+		t.Fatalf("exited review notification = %#v", exited)
+	}
 	if exited.ThreadID != threadID || exited.TurnID != turnID {
 		t.Fatalf("exited review notification = %#v", exited)
+	}
+	exitedID, _ := exitedItem["id"].(string)
+	if !isUUIDv7(exitedID) || exitedID == turnID {
+		t.Fatalf("exited review id = %q, want UUIDv7 distinct from turn id", exitedID)
 	}
 	reviewText, _ := exitedItem["review"].(string)
 	if !strings.Contains(reviewText, "Unsafe write") || !strings.Contains(reviewText, "/tmp/file.rs:10-20") {
@@ -8122,8 +8127,10 @@ func TestRuntimeRouterReviewStartInterruptEmitsInterruptedExitLikeRust(t *testin
 		t.Fatalf("interrupt review turn = %+v", interrupt.Error)
 	}
 
-	exited := waitForItemCompletedType(t, sink, turnID, "exitedReviewMode")
-	exitedItem := notificationItemMap(t, exited.Item)
+	exitedItem, exited := waitForItemLifecycleTypeIDWithNotif(t, sink, turnID, "exitedReviewMode")
+	if exited.TurnID != turnID {
+		t.Fatalf("exited review notification = %#v", exited)
+	}
 	if exitedItem["review"] != review.FallbackMessage {
 		t.Fatalf("interrupted exited review item = %#v", exitedItem)
 	}
@@ -8163,8 +8170,10 @@ func TestRuntimeRouterReviewStartRuntimeErrorEmitsFallbackExitAndCompletesLikeRu
 	}
 	turnID := reviewStart.Result.(*review.StartResponse).Turn.ID
 
-	exited := waitForItemCompletedType(t, sink, turnID, "exitedReviewMode")
-	exitedItem := notificationItemMap(t, exited.Item)
+	exitedItem, exited := waitForItemLifecycleTypeIDWithNotif(t, sink, turnID, "exitedReviewMode")
+	if exited.TurnID != turnID {
+		t.Fatalf("exited review notification = %#v", exited)
+	}
 	if exitedItem["review"] != review.FallbackMessage {
 		t.Fatalf("runtime-error exited review item = %#v", exitedItem)
 	}
@@ -12704,7 +12713,7 @@ func TestRuntimeRouterTurnSteerPersistsUserInput(t *testing.T) {
 	}
 	var steered *session.Item
 	for i := range record.Items {
-		if record.Items[i].ID == clientID {
+		if record.Items[i].Text == "extra user input" && record.Items[i].Metadata["clientId"] == clientID {
 			steered = &record.Items[i]
 			break
 		}
@@ -12712,16 +12721,19 @@ func TestRuntimeRouterTurnSteerPersistsUserInput(t *testing.T) {
 	if steered == nil || steered.Text != "extra user input" || steered.Metadata["steered"] != true {
 		t.Fatalf("steered item = %#v", steered)
 	}
+	if steered.ID == clientID || strings.HasPrefix(steered.ID, "msg_input_") || steered.ResponseItemID != "msg_input_"+steered.ID {
+		t.Fatalf("admitted steer ids = item %q response %q client %q", steered.ID, steered.ResponseItemID, clientID)
+	}
 	additional, ok := steered.Metadata["additionalContext"].(map[string]any)
 	if !ok || additional["ide"] == nil {
 		t.Fatalf("additional context = %#v", steered.Metadata["additionalContext"])
 	}
-	started := waitForItemStarted(t, sink, clientID)
+	started := waitForItemStarted(t, sink, steered.ID)
 	if started.ThreadID != threadID || started.TurnID != turnID || started.Item["type"] != "userMessage" {
 		t.Fatalf("item started = %#v", started)
 	}
-	if started.Item["clientId"] != clientID {
-		t.Fatalf("started clientId = %#v", started.Item["clientId"])
+	if started.Item["id"] != steered.ID || started.Item["clientId"] != clientID {
+		t.Fatalf("started id/clientId = %#v / %#v", started.Item["id"], started.Item["clientId"])
 	}
 	startedContent, ok := started.Item["content"].([]any)
 	if !ok || len(startedContent) != 1 {
@@ -12740,7 +12752,7 @@ func TestRuntimeRouterTurnSteerPersistsUserInput(t *testing.T) {
 	if !ok || !rangeOK || startedRange["start"] != float64(0) || startedRange["end"] != float64(5) || startedElement["placeholder"] != "<steer>" {
 		t.Fatalf("started text element = %#v", startedElements[0])
 	}
-	completed := waitForItemCompleted(t, sink, clientID)
+	completed := waitForItemCompleted(t, sink, steered.ID)
 	if completed.ThreadID != threadID || completed.TurnID != turnID {
 		t.Fatalf("item completed = %#v", completed)
 	}
@@ -25667,6 +25679,57 @@ func waitForServerRequestFromChannel(t *testing.T, requests <-chan *ServerReques
 		t.Fatalf("timed out waiting for server request %s", method)
 		return nil
 	}
+}
+
+func waitForItemLifecycleTypeID(t *testing.T, sink *NotificationBuffer, turnID string, itemType string) (map[string]any, *ItemStartedNotification, string) {
+	t.Helper()
+	deadline := time.Now().Add(asyncTestWaitTimeout)
+	var last []*Notification
+	for time.Now().Before(deadline) {
+		last = sink.List()
+		for _, notification := range last {
+			if notification.Method != NotificationItemStarted {
+				continue
+			}
+			payload, ok := notification.Params.(*ItemStartedNotification)
+			if !ok || payload == nil || payload.TurnID != turnID {
+				continue
+			}
+			item := notificationItemMap(t, payload.Item)
+			if item["type"] == itemType {
+				id, _ := item["id"].(string)
+				return item, payload, id
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for started item type %s in %s", itemType, notificationsDebugJSON(last))
+	return nil, nil, ""
+}
+
+func waitForItemLifecycleTypeIDWithNotif(t *testing.T, sink *NotificationBuffer, turnID string, itemType string) (map[string]any, *ItemCompletedNotification) {
+	t.Helper()
+	deadline := time.Now().Add(asyncTestWaitTimeout)
+	var last []*Notification
+	for time.Now().Before(deadline) {
+		last = sink.List()
+		for _, notification := range last {
+			if notification.Method != NotificationItemCompleted {
+				continue
+			}
+			payload, ok := notification.Params.(*ItemCompletedNotification)
+			if !ok || payload == nil || payload.TurnID != turnID {
+				continue
+			}
+			item := notificationItemMap(t, payload.Item)
+			if item["type"] == itemType {
+				return item, payload
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for completed item type %s in %s", itemType, notificationsDebugJSON(last))
+	return nil, nil
 }
 
 func waitForItemStarted(t *testing.T, sink *NotificationBuffer, itemID string) *ItemStartedNotification {

@@ -43,7 +43,6 @@ func IsDeliveredPrompt(namespace, name, output string) bool {
 	return false
 }
 
-
 // DeliveredPromptPreview returns the displayable task body for scheduled and
 // delegated outputs. Scheduling metadata is never exposed as preview text.
 func DeliveredPromptPreview(kind, namespace, name, output string) (string, bool) {
@@ -53,13 +52,16 @@ func DeliveredPromptPreview(kind, namespace, name, output string) (string, bool)
 // IsDeliveredPromptWithKind applies the output kind before falling back to the
 // legacy namespace/name classification used by older senders.
 func IsDeliveredPromptWithKind(kind, namespace, name, output string) bool {
-	if strings.TrimSpace(kind) != "" {
-		switch strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(kind), "_", ""), "-", "")) {
-		case "automation", "delegation":
-			return true
-		case "toolresult":
+	if kind != "" {
+		switch kind {
+		case "delegation", "automation":
+			// Rust requires a nonblank text body for marked prompts; a structured
+			// content list never opens a turn summary.
+			return strings.TrimSpace(output) != ""
+		case "toolResult":
 			return false
 		}
+		return false
 	}
 	return IsDeliveredPrompt(namespace, name, output)
 }

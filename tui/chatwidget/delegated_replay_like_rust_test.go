@@ -98,3 +98,94 @@ var delegatedANSIPattern = regexp.MustCompile("\x1b\\[[0-9;]*m")
 func stripDelegatedANSI(text string) string {
 	return delegatedANSIPattern.ReplaceAllString(text, "")
 }
+
+// Rust #68719: an explicit delegation kind renders its task even when the
+// sender is not a legacy tool, unwraps the compact envelope, and never turns a
+// structured output into prompt text. Automation and tool results stay hidden
+// when their body is not a recognized scheduled-task envelope.
+func TestReplayExplicitPromptKindsLikeRust(t *testing.T) {
+	explicit := appserver.ThreadItem{
+		Type: "functionCallOutput", Namespace: "tasks", Name: "assign",
+		Data: map[string]any{"kind": "delegation", "output": "Check the build."},
+	}
+	cell, ok := ReplayDelegatedToolOutputCell(explicit)
+	if !ok {
+		t.Fatal("explicit delegation did not render")
+	}
+	lines := cell.DisplayLines(80)
+	plain := make([]string, len(lines))
+	for i, line := range lines {
+		plain[i] = stripDelegatedANSI(line)
+	}
+	if strings.Join(plain, "\n") != "• Prompt\n  Check the build." {
+		t.Fatalf("explicit delegation lines = %#v", plain)
+	}
+
+	compact := explicit
+	compact.ID = "compact"
+	compact.Data = map[string]any{
+		"kind":   "delegation",
+		"output": "<codex_delegation><source_thread_id>source</source_thread_id><source_orbit_id>orbit</source_orbit_id><input>Check `&lt;main&gt;`.</input></codex_delegation>",
+	}
+	cell, ok = ReplayDelegatedToolOutputCell(compact)
+	if !ok {
+		t.Fatal("compact explicit delegation did not render")
+	}
+	if got := strings.Join(cell.RawLines(), "\n"); got != "Prompt\nCheck `<main>`." {
+		t.Fatalf("compact explicit raw lines = %q", got)
+	}
+
+	for _, kind := range []string{"toolResult", "automation", "delegation ", "unknown"} {
+		item := explicit
+		item.Data = map[string]any{"kind": kind, "output": "Message delivered."}
+		if cell, ok := ReplayDelegatedToolOutputCell(item); ok {
+			t.Fatalf("kind %q rendered as %q", kind, cell.RawLines())
+		}
+	}
+
+	structured := explicit
+	structured.Text = "Captured."
+	structured.Data = map[string]any{
+		"kind": "delegation",
+		"output": []any{
+			map[string]any{"type": "input_text", "text": "<codex_delegation><source_thread_id>s</source_thread_id><input>hidden</input></codex_delegation>"},
+		},
+	}
+	if cell, ok := ReplayDelegatedToolOutputCell(structured); ok {
+		t.Fatalf("structured explicit delegation rendered as %q", cell.RawLines())
+	}
+	if _, _, ok := ReplayDelegatedToolOutput(structured); ok {
+		t.Fatal("structured explicit delegation parsed as a known-tool delegation")
+	}
+
+	known := appserver.ThreadItem{
+		Type: "function_call_output", Name: "create_thread", Namespace: "codex_app",
+		Data: map[string]any{"kind": "delegation", "output": "Message delivered."},
+	}
+	if cell, ok := ReplayDelegatedToolOutputCell(known); !ok || cell.RawLines()[0] != "Prompt" {
+		t.Fatalf("known explicit delegation = %#v, ok=%v", cell, ok)
+	}
+	known.Data = map[string]any{
+		"kind":   "delegation",
+		"output": []any{map[string]any{"type": "input_text", "text": delegatedReplayOutput}},
+	}
+	if cell, ok := ReplayDelegatedToolOutputCell(known); ok {
+		t.Fatalf("known structured explicit delegation rendered as %q", cell.RawLines())
+	}
+
+	automation := appserver.ThreadItem{
+		Type: "functionCallOutput", Namespace: "agent", Name: "automation_run",
+		Data: map[string]any{"kind": "automation", "output": "Automation: title\nAutomation ID: 1\nAutomation memory: /private/run.md\nLast run: now\n\nRun checks."},
+	}
+	cell, ok = ReplayDelegatedToolOutputCell(automation)
+	if !ok {
+		t.Fatal("scheduled prompt did not render")
+	}
+	if strings.Join(cell.RawLines(), "\n") != "Sent by scheduled task\nRun checks." {
+		t.Fatalf("scheduled raw lines = %#v", cell.RawLines())
+	}
+	automation.Data = map[string]any{"kind": "automation", "output": "Automation memory: /private/run.md"}
+	if cell, ok := ReplayDelegatedToolOutputCell(automation); ok {
+		t.Fatalf("unrecognized automation body rendered as %q", cell.RawLines())
+	}
+}

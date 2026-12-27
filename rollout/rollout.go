@@ -3265,8 +3265,22 @@ func InputItemsFromItems(items []Item, includeToolOutputs bool) []any {
 	return out
 }
 
+func rolloutItemDisplayOnly(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	if value, _ := item.Metadata["displayOnly"].(bool); value {
+		return true
+	}
+	value, _ := item.Data["displayOnly"].(bool)
+	return value
+}
+
 func inputItemFromItem(item *Item, includeToolOutputs bool) any {
 	if item == nil {
+		return nil
+	}
+	if rolloutItemDisplayOnly(item) {
 		return nil
 	}
 	if len(item.Raw) > 0 {
@@ -4402,7 +4416,10 @@ func userPreviewFromLine(line *Line) (preview string, fromUser bool) {
 		hasAudio := len(payload.Audio) > 0 || len(payload.AudioReferences) > 0 || len(payload.LocalAudio) > 0
 		return userMessagePreview(firstNonEmpty(payload.Message, payload.Text), hasImages, hasAudio), true
 	case "item_completed":
-		return itemCompletedUserPreview(payload.Item)
+		if preview, fromUser, ok := itemCompletedPreview(payload.Item); ok {
+			return preview, fromUser
+		}
+		return "", false
 	case "thread_goal_updated":
 		return strings.TrimSpace(payload.Goal.Objective), false
 	default:
@@ -4417,6 +4434,88 @@ const (
 
 // itemCompletedUserPreview decodes the paginated ItemCompleted(UserMessage)
 // event that newer rollouts use in place of the legacy user_message event.
+func itemCompletedPreview(raw json.RawMessage) (preview string, fromUser bool, ok bool) {
+	if len(raw) == 0 {
+		return "", false, false
+	}
+	var probe struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return "", false, false
+	}
+	switch normalizeRolloutEventType(probe.Type) {
+	case "user_message":
+		preview, ok := itemCompletedUserPreview(raw)
+		return preview, true, ok
+	case "function_call_output", "functioncalloutput":
+		var item struct {
+			ID        string          `json:"id"`
+			Name      string          `json:"name"`
+			Namespace string          `json:"namespace"`
+			Kind      json.RawMessage `json:"kind"`
+			Output    json.RawMessage `json:"output"`
+		}
+		if err := json.Unmarshal(raw, &item); err != nil {
+			return "", false, false
+		}
+		if len(item.Output) == 0 || string(item.Output) == "null" {
+			return "", false, false
+		}
+		var value any
+		if err := json.Unmarshal(item.Output, &value); err != nil {
+			return "", false, false
+		}
+		text, isText := value.(string)
+		kind := ""
+		if len(item.Kind) > 0 && string(item.Kind) != "null" {
+			if json.Unmarshal(item.Kind, &kind) != nil {
+				return "", false, false
+			}
+		}
+		if !isText {
+			if kind != "" {
+				return "", false, false
+			}
+			parts := []string{}
+			for _, block := range promptdeliveryContentBlocks(value) {
+				blockType, _ := block["type"].(string)
+				if blockType != "" && blockType != "input_text" && blockType != "text" {
+					continue
+				}
+				blockText, _ := block["text"].(string)
+				if strings.TrimSpace(blockText) != "" {
+					parts = append(parts, blockText)
+				}
+			}
+			text = strings.Join(parts, "\n")
+		}
+		preview, ok := DeliveredPromptPreview(kind, item.Namespace, item.Name, text)
+		return preview, false, ok
+	default:
+		return "", false, false
+	}
+}
+
+func promptdeliveryContentBlocks(value any) []map[string]any {
+	switch typed := value.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(typed))
+		for _, entry := range typed {
+			if block, ok := entry.(map[string]any); ok {
+				out = append(out, block)
+			}
+		}
+		return out
+	case []map[string]any:
+		return typed
+	case map[string]any:
+		return []map[string]any{typed}
+	default:
+		return nil
+	}
+}
+
 func itemCompletedUserPreview(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false
@@ -4545,14 +4644,21 @@ func toolCallInputItem(item *Item) map[string]any {
 }
 
 func toolOutputInputItem(item *Item) map[string]any {
-	callID := firstNonEmpty(item.CallID, stringValue(item.Data, "call_id"), item.ID)
+	callID := firstNonEmpty(item.CallID, stringValue(item.Data, "call_id"), stringValue(item.Data, "callId"))
 	outputType := item.Type
 	if outputType == "tool_output" {
 		outputType = "function_call_output"
 	}
+	// Legacy paused-output records without a name paired through their id.
+	// Standalone named outputs carry no call_id and must remain unpaired.
+	if callID == "" && strings.TrimSpace(item.Name) == "" {
+		callID = item.ID
+	}
 	out := map[string]any{
-		"type":    outputType,
-		"call_id": callID,
+		"type": outputType,
+	}
+	if callID != "" {
+		out["call_id"] = callID
 	}
 	if outputType == "tool_search_output" {
 		out["status"] = firstNonEmpty(stringValue(item.Data, "status"), "completed")
@@ -4562,8 +4668,17 @@ func toolOutputInputItem(item *Item) map[string]any {
 		}
 		return out
 	}
-	output := any(firstNonEmpty(item.Text, stringValue(item.Data, "output")))
-	if value, ok := item.Data["content_items"]; ok {
+	if name := firstNonEmpty(item.Name, stringValue(item.Data, "name")); name != "" {
+		out["name"] = name
+	}
+	if namespace := firstNonEmpty(stringValue(item.Data, "namespace")); namespace != "" {
+		out["namespace"] = namespace
+	}
+	output := any(item.Text)
+	if value, ok := item.Data["output"]; ok && value != nil {
+		output = value
+	}
+	if value, ok := item.Data["content_items"]; ok && value != nil {
 		output = value
 	}
 	out["output"] = output

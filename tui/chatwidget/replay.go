@@ -1,6 +1,7 @@
 package chatwidget
 
 import (
+	"encoding/json"
 	"strings"
 
 	"codex_go/appserver"
@@ -166,43 +167,167 @@ func ClassifyReplayThreadItem(kind ReplayThreadItemKind, status string, replay R
 
 // ReplayDelegatedToolOutput parses a replayed function-call output item that
 // carries a delegated prompt from a trusted Codex namespace (Rust #41046
-// parse_delegated_tool_output).
+// parse_delegated_tool_output). Explicit automation and tool-result kinds never
+// qualify, and structured output only participates in the legacy unkinded path.
 func ReplayDelegatedToolOutput(item appserver.ThreadItem) (string, string, bool) {
-	normalized := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(item.Type), "_", ""), "-", "")
-	if !strings.EqualFold(normalized, "functioncalloutput") {
+	if !replayIsFunctionCallOutput(item) {
 		return "", "", false
 	}
-	output := replayFunctionCallOutputText(item)
-	return context.ParseDelegatedToolOutput(item.Name, item.Namespace, output)
+	kind := replayFunctionCallOutputKind(item)
+	if kind != "" && kind != "delegation" {
+		return "", "", false
+	}
+	text, isText := replayFunctionCallOutputText(item)
+	if kind == "delegation" && !isText {
+		return "", "", false
+	}
+	if kind == "" && !isText {
+		text = replayFunctionCallOutputLossyText(item)
+	}
+	if kind == "" && strings.TrimSpace(text) == "" {
+		return "", "", false
+	}
+	if !((item.Namespace == "codex_tui" || item.Namespace == "codex_app") &&
+		(item.Name == "create_thread" || item.Name == "send_message_to_thread")) {
+		return "", "", false
+	}
+	return context.ParseDelegatedPrompt(text)
 }
 
 // ReplayDelegatedToolOutputCell returns the history cell Rust renders for a
-// replayed delegated tool output, reporting whether the item was one (#41046).
+// replayed delivered tool output, reporting whether the item produced one.
 func ReplayDelegatedToolOutputCell(item appserver.ThreadItem) (historycell.HistoryCell, bool) {
-	if instructions, ok := promptdelivery.AutomationInstructions(
-		threadItemKindFromData(item.Data), item.Namespace, item.Name, replayFunctionCallOutputText(item),
-	); ok {
-		return historycell.NewDeliveredPromptCell("Sent by scheduled task", instructions), true
-	}
-	sourceThreadID, prompt, ok := ReplayDelegatedToolOutput(item)
-	if !ok {
+	if !replayIsFunctionCallOutput(item) {
 		return nil, false
 	}
-	return historycell.NewDelegatedPromptCell(sourceThreadID, prompt), true
-}
-
-func replayFunctionCallOutputText(item appserver.ThreadItem) string {
-	if item.Data != nil {
-		if value, ok := item.Data["output"].(string); ok {
-			return value
+	kind := replayFunctionCallOutputKind(item)
+	text, isText := replayFunctionCallOutputText(item)
+	if isText {
+		if instructions, ok := promptdelivery.AutomationInstructions(
+			kind, item.Namespace, item.Name, text,
+		); ok {
+			return historycell.NewDeliveredPromptCell("Sent by scheduled task", instructions), true
 		}
 	}
-	return item.Text
+	sourceThreadID, prompt, ok := ReplayDelegatedToolOutput(item)
+	if ok {
+		return historycell.NewDelegatedPromptCell(sourceThreadID, prompt), true
+	}
+	if prompt, ok := replayMarkedDelegationText(item); ok {
+		return historycell.NewDeliveredPromptCell("Prompt", prompt), true
+	}
+	return nil, false
 }
 
-func threadItemKindFromData(data map[string]any) string {
-	if value, ok := data["kind"].(string); ok {
-		return strings.TrimSpace(value)
+// replayMarkedDelegationText mirrors Rust marked_delegation_text: an explicit
+// delegation label without an attributable sender still renders its prompt,
+// with a compact delegation envelope unwrapped when possible.
+func replayMarkedDelegationText(item appserver.ThreadItem) (string, bool) {
+	if !replayIsFunctionCallOutput(item) || replayFunctionCallOutputKind(item) != "delegation" {
+		return "", false
+	}
+	text, isText := replayFunctionCallOutputText(item)
+	if !isText {
+		return "", false
+	}
+	prompt := text
+	if input, ok := promptdelivery.DelegationInput(text); ok {
+		prompt = input
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return "", false
+	}
+	return prompt, true
+}
+
+func replayIsFunctionCallOutput(item appserver.ThreadItem) bool {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(strings.TrimSpace(item.Type), "_", ""), "-", "")
+	return strings.EqualFold(normalized, "functioncalloutput")
+}
+
+func replayFunctionCallOutputText(item appserver.ThreadItem) (string, bool) {
+	if item.Data != nil {
+		if value, present := item.Data["output"]; present {
+			return replayOutputValueText(value)
+		}
+	}
+	if len(item.Output) > 0 {
+		var value any
+		if json.Unmarshal(item.Output, &value) == nil {
+			return replayOutputValueText(value)
+		}
+	}
+	return item.Text, true
+}
+
+func replayFunctionCallOutputLossyText(item appserver.ThreadItem) string {
+	text, _ := replayFunctionCallOutputText(item)
+	if strings.TrimSpace(text) != "" {
+		return text
+	}
+	if item.Data != nil && item.Data["output"] != nil {
+		if joined := replayJoinedInputText(item.Data["output"]); joined != "" {
+			return joined
+		}
+	}
+	if len(item.Output) > 0 {
+		var value any
+		if json.Unmarshal(item.Output, &value) == nil {
+			return replayJoinedInputText(value)
+		}
+	}
+	return text
+}
+
+func replayOutputValueText(value any) (string, bool) {
+	switch typed := value.(type) {
+	case nil:
+		return "", true
+	case string:
+		return typed, true
+	case []any, []map[string]any:
+		return "", false
+	default:
+		return jsonStringOrEmpty(value), false
+	}
+}
+
+func replayJoinedInputText(value any) string {
+	var entries []map[string]any
+	switch typed := value.(type) {
+	case []any:
+		for _, entry := range typed {
+			if block, ok := entry.(map[string]any); ok {
+				entries = append(entries, block)
+			}
+		}
+	case []map[string]any:
+		entries = typed
+	case map[string]any:
+		entries = []map[string]any{typed}
+	}
+	parts := []string{}
+	for _, block := range entries {
+		kind, _ := block["type"].(string)
+		if kind != "" && kind != "input_text" && kind != "text" {
+			continue
+		}
+		text, _ := block["text"].(string)
+		if strings.TrimSpace(text) != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func jsonStringOrEmpty(value any) string {
+	text, _ := value.(string)
+	return text
+}
+
+func replayFunctionCallOutputKind(item appserver.ThreadItem) string {
+	if value, ok := item.Data["kind"].(string); ok {
+		return value
 	}
 	return ""
 }

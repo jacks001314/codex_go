@@ -6,6 +6,18 @@ func UserMessageInputItem(text string) any {
 	return MessageInputItem("user", text)
 }
 
+// UserMessageInputItemWithID builds a user message while keeping its
+// Responses item id (Rust #57538/#70194). An empty id behaves like
+// UserMessageInputItem.
+func UserMessageInputItemWithID(text string, id string) any {
+	item := MessageInputItem("user", text)
+	if item == nil || strings.TrimSpace(id) == "" {
+		return item
+	}
+	item.(map[string]any)["id"] = strings.TrimSpace(id)
+	return item
+}
+
 func DeveloperMessageInputItem(text string) any {
 	return MessageInputItem("developer", text)
 }

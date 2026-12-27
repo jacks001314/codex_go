@@ -1,6 +1,7 @@
 package session
 
 import (
+	"encoding/json"
 	"strings"
 
 	"codex_go/promptdelivery"
@@ -76,12 +77,59 @@ func DelegatedItemPreview(item *Item) (string, bool) {
 	}
 	namespace := firstNonEmpty(item.Namespace, stringValue(item.Data, "namespace"))
 	name := firstNonEmpty(item.Name, stringValue(item.Data, "name"))
+	kind := stringValue(item.Data, "kind")
 	text, ok := delegatedItemOutputText(item)
 	if !ok {
 		return "", false
 	}
-	kind := stringValue(item.Data, "kind")
+	if kind != "" {
+		plain, plainOK := delegatedItemPlainOutputText(item)
+		if !plainOK {
+			return "", false
+		}
+		text = plain
+	}
 	return promptdelivery.Preview(kind, namespace, name, text)
+}
+
+func delegatedItemPlainOutputText(item *Item) (string, bool) {
+	if item == nil {
+		return "", false
+	}
+	// An explicit output body is authoritative. A structured body can have a
+	// lossy display projection in item.Text; explicit prompt kinds must never
+	// accept that fallback.
+	if item.Data != nil {
+		for _, key := range []string{"output", "content_items", "text"} {
+			if value, ok := item.Data[key]; ok {
+				switch typed := value.(type) {
+				case string:
+					return typed, true
+				case nil:
+					continue
+				default:
+					return "", false
+				}
+			}
+		}
+	}
+	if len(item.Raw) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(item.Raw, &raw) == nil {
+			for _, key := range []string{"output", "content_items"} {
+				if value, ok := raw[key]; ok && value != nil {
+					if text, ok := value.(string); ok {
+						return text, true
+					}
+					return "", false
+				}
+			}
+		}
+	}
+	if item.Text != "" {
+		return item.Text, true
+	}
+	return "", false
 }
 
 // DeliveredItemPreview is the generalized Rust delivered_prompt_preview entry

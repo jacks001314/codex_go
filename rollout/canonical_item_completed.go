@@ -254,6 +254,25 @@ func (o *canonicalItemObject) optionalBoolField(key string) (bool, bool) {
 	return flag, true
 }
 
+func (o *canonicalItemObject) optionalBoolSkipFalseField(key string) {
+	raw, present := o.fields[key]
+	if !present {
+		return
+	}
+	if canonicalRawIsNull(raw) {
+		o.ok = false
+		return
+	}
+	flag, ok := canonicalRawJSONBool(raw)
+	if !ok {
+		o.ok = false
+		return
+	}
+	if flag {
+		_ = o.out.rawField(key, []byte("true"))
+	}
+}
+
 func (o *canonicalItemObject) pathURIField(key string) string {
 	value, ok := canonicalStrictString(o.fields[key])
 	if !ok {
@@ -549,6 +568,8 @@ func canonicalFunctionCallOutputTurnItem(source json.RawMessage) ([]byte, bool, 
 	item.requireStringField("id")
 	item.requireStringField("name")
 	item.optionalStringField("namespace")
+	item.optionalEnumField("kind", "toolResult", "delegation", "automation")
+	item.optionalBoolSkipFalseField("is_steer")
 	output, ok := canonicalFunctionCallOutputBody(item.fields["output"])
 	if !ok {
 		return nil, false, nil

@@ -1110,12 +1110,15 @@ func (r *RuntimeRouter) buildRealtimeTranscriptRecord(threadID string, text stri
 		turnID = "realtime-transcript-" + safeIdentifier(fmt.Sprintf("%d", now.UnixNano()))
 		_ = r.appendRuntimeTurnStarted(threadID, turnID, turnID, now)
 	}
-	itemID := "user-realtime-transcript-" + safeIdentifier(fmt.Sprintf("%d", now.UnixNano()))
+	// Rust #70194: a saved transcript chunk is not admitted through the turn
+	// input queue, so it gets independent UUIDv7 identities for the UI item,
+	// unlike an admitted user message which uses the bare admission UUID. The
+	// Responses identity lets a derived receipt name the saved input
+	// (Rust #62251 input_item_id); the display id stays the thread item id.
+	itemID := newTurnItemUUID()
 	item := session.Item{
-		ID: itemID,
-		// The Responses identity lets a derived receipt name the saved input
-		// (Rust #62251 input_item_id); the display id stays the thread item id.
-		ResponseItemID: userInputResponseItemID(""),
+		ID:             itemID,
+		ResponseItemID: unadmittedUserInputResponseItemID(),
 		Type:           "message",
 		Role:           "user",
 		Text:           text,
@@ -1129,7 +1132,7 @@ func (r *RuntimeRouter) buildRealtimeTranscriptRecord(threadID string, text stri
 	// sessionInputSaved(chunk) receipt from its provenance; a tail flush has no
 	// provenance because it closes the session instead of saving a chunk.
 	if kind == realtimeTranscriptChunkKind {
-		item.Data = attachRealtimeProvenanceMember(nil, "realtime_session_input", r.realtimeSessionInputProvenance(threadID, item.ID, sessionID, sourceEventIDs, now))
+		item.Data = attachRealtimeProvenanceMember(nil, "realtime_session_input", r.realtimeSessionInputProvenance(threadID, newTurnItemUUID(), sessionID, sourceEventIDs, now))
 	}
 	return realtimeTranscriptRecord{item: item, turnID: turnID, recordingTurn: recordingTurn, now: now}, nil
 }
@@ -1366,7 +1369,10 @@ func (r *RuntimeRouter) realtimeSessionInputProvenance(threadID string, itemID s
 // RealtimeHandoffMetadata).
 func (r *RuntimeRouter) realtimeHandoffProvenance(threadID string, event realtime.Event, mode realtime.RealtimeHandoffMode, frames []string) map[string]any {
 	now := runtimeRouterNow(r).UTC()
-	eventID := "realtime-handoff-" + safeIdentifier(firstNonEmpty(strings.TrimSpace(event.HandoffID), strings.TrimSpace(event.ItemID))) + "-" + safeIdentifier(fmt.Sprintf("%d", now.UnixNano()))
+	// Rust #70194: the accepted handoff reuses its advertised UUID as the
+	// admitted user message id. The wire handoff_id stays correlation metadata
+	// and the realtime reservation key remains that raw string.
+	eventID := newTurnItemUUID()
 	sessionID := strings.TrimSpace(event.RealtimeSessionID)
 	if sessionID == "" && r.services.Realtime != nil {
 		sessionID = r.requireRealtime().ActiveRealtimeSessionID(threadID)

@@ -1538,14 +1538,16 @@ func (i *ThreadItem) marshalPayloadJSON() ([]byte, error) {
 			Name      string `json:"name"`
 			Namespace string `json:"namespace,omitempty"`
 			Kind      any    `json:"kind"`
-			Output    string `json:"output"`
+			IsSteer   bool   `json:"isSteer,omitempty"`
+			Output    any    `json:"output"`
 		}{
 			Type:      "functionCallOutput",
 			ID:        threadItemExternalID(i),
 			Name:      threadItemName(i),
 			Namespace: threadItemNamespace(i),
 			Kind:      threadItemAnyFromData(i.Data, "kind"),
-			Output:    threadItemOutputText(i),
+			IsSteer:   threadItemBoolFromData(i.Data, "isSteer", "is_steer"),
+			Output:    threadItemOutputBody(i),
 		})
 	case "mcpToolCall":
 		return json.Marshal(struct {
@@ -5401,11 +5403,18 @@ func threadItemIsDeliveredPrompt(item ThreadItem) bool {
 	default:
 		return false
 	}
+	if threadItemBoolFromData(item.Data, "isSteer", "is_steer") {
+		return false
+	}
+	output, isText := threadItemOutputTextValue(&item)
+	if !isText {
+		return false
+	}
 	return rollout.IsDeliveredPromptWithKind(
 		threadItemStringFromData(item.Data, "kind"),
 		threadItemNamespace(&item),
 		threadItemName(&item),
-		threadItemOutputText(&item),
+		output,
 	)
 }
 func threadItemMessagePhase(item ThreadItem) string {
@@ -5946,6 +5955,20 @@ func threadItemAnyFromData(data map[string]any, keys ...string) any {
 	return nil
 }
 
+func threadItemBoolFromData(data map[string]any, keys ...string) bool {
+	for _, key := range keys {
+		switch value := data[key].(type) {
+		case bool:
+			return value
+		case string:
+			if strings.EqualFold(strings.TrimSpace(value), "true") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func threadItemStringFromData(data map[string]any, keys ...string) string {
 	for _, key := range keys {
 		value, ok := data[key]
@@ -6006,24 +6029,84 @@ func threadItemNamespace(item *ThreadItem) string {
 	return strings.TrimSpace(item.Namespace)
 }
 
-// threadItemOutputText returns the visible output body of a standalone
-// functionCallOutput thread item (Rust #41002 FunctionCallOutput.output).
-func threadItemOutputText(item *ThreadItem) string {
+// threadItemOutputBody returns the FunctionCallOutputBody exactly as recorded:
+// either a plain string or a structured content-item list.
+func threadItemOutputBody(item *ThreadItem) any {
 	if item == nil {
 		return ""
 	}
-	if output := threadItemStringFromData(item.Data, "output"); strings.TrimSpace(output) != "" {
-		return output
-	}
-	// Stored thread items keep the standalone output body on the item itself,
-	// because its wire form is either text or a content list.
-	if len(item.Output) > 0 {
-		var text string
-		if json.Unmarshal(item.Output, &text) == nil && strings.TrimSpace(text) != "" {
-			return text
+	if value, present := item.Data["output"]; present {
+		if decoded, ok := decodeThreadItemOutputValue(value); ok {
+			return decoded
 		}
 	}
-	return strings.TrimSpace(item.Text)
+	if len(item.Output) > 0 {
+		var decoded any
+		if json.Unmarshal(item.Output, &decoded) == nil {
+			return decoded
+		}
+	}
+	return item.Text
+}
+
+// threadItemOutputTextValue returns the body text only when the recorded
+// FunctionCallOutputBody is a text body. A structured content-item list is not
+// a delivered prompt, even if it contains input_text entries or the projection
+// kept a lossy join in item.Text.
+func threadItemOutputTextValue(item *ThreadItem) (string, bool) {
+	if item == nil {
+		return "", false
+	}
+	if value, present := item.Data["output"]; present {
+		if decoded, ok := decodeThreadItemOutputValue(value); ok {
+			text, isText := decoded.(string)
+			return text, isText
+		}
+	}
+	if len(item.Output) > 0 {
+		var decoded any
+		if json.Unmarshal(item.Output, &decoded) == nil {
+			if decoded == nil {
+				return item.Text, true
+			}
+			text, isText := decoded.(string)
+			return text, isText
+		}
+	}
+	return item.Text, true
+}
+
+func decodeThreadItemOutputValue(value any) (any, bool) {
+	switch typed := value.(type) {
+	case json.RawMessage:
+		if len(bytes.TrimSpace(typed)) == 0 {
+			return nil, false
+		}
+		var decoded any
+		if json.Unmarshal(typed, &decoded) == nil {
+			return decoded, true
+		}
+		return nil, false
+	case []byte:
+		return decodeThreadItemOutputValue(json.RawMessage(typed))
+	case string, []any, []map[string]any, []turn.FunctionCallOutputContentItem, map[string]any:
+		return typed, true
+	default:
+		if value == nil {
+			return nil, false
+		}
+		return typed, true
+	}
+}
+
+// threadItemOutputText returns the visible text output of a standalone
+// functionCallOutput thread item. Structured content lists hold no text body.
+func threadItemOutputText(item *ThreadItem) string {
+	text, isText := threadItemOutputTextValue(item)
+	if !isText {
+		return ""
+	}
+	return strings.TrimSpace(text)
 }
 
 func threadItemCommand(item *ThreadItem) string {

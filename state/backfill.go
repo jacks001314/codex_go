@@ -534,19 +534,42 @@ func applyEventToBackfill(metadata *rolloutThreadMetadata, raw json.RawMessage) 
 // codex-rs/state/src/extract.rs). It reuses the shared decoder in the session
 // package, which owns the Go counterpart of FunctionCallOutputItem.
 func delegatedPreviewFromBackfillItem(item map[string]any) (string, bool) {
+	output, hasOutput := item["output"]
 	probe := session.Item{
-		Type:      normalizeBackfillKind(stringFromJSON(item["type"])),
+		Type:      normalizeBackfillItemType(stringFromJSON(item["type"])),
 		Namespace: strings.TrimSpace(stringFromJSON(item["namespace"])),
 		Name:      strings.TrimSpace(stringFromJSON(item["name"])),
 	}
-	if text, ok := item["output"].(string); ok {
-		probe.Text = text
-	} else if output, ok := item["output"]; ok {
-		probe.Data = map[string]any{"output": output}
+	if kind, ok := item["kind"].(string); ok {
+		probe.Data = map[string]any{"kind": kind}
+	}
+	if hasOutput {
+		if probe.Data == nil {
+			probe.Data = map[string]any{}
+		}
+		probe.Data["output"] = output
+		if text, ok := output.(string); ok {
+			probe.Text = text
+		}
 	} else if text, ok := item["text"].(string); ok {
 		probe.Text = text
 	}
 	return session.DelegatedItemPreview(&probe)
+}
+
+// normalizeBackfillItemType mirrors Rust TurnItem's serde tag: the tag is the
+// PascalCase variant name, and the externally tagged `function_call_output`
+// shape is kept as-is because callers only recognize FunctionCallOutput.
+func normalizeBackfillItemType(value string) string {
+	compact := strings.NewReplacer("_", "", "-", "", " ", "").Replace(strings.ToLower(strings.TrimSpace(value)))
+	switch compact {
+	case "functioncalloutput":
+		return "function_call_output"
+	case "usermessage":
+		return "user_message"
+	default:
+		return strings.ToLower(strings.TrimSpace(value))
+	}
 }
 
 // applyDelegatedPreviewToBackfill fills an empty preview without replacing an

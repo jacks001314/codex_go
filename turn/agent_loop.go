@@ -181,8 +181,11 @@ type ContinuedSamplingContext struct {
 
 type AgentLoopRequest struct {
 	// SamplingInterrupt is installed only for an opted-in V2 child.
-	SamplingInterrupt       *SamplingInterrupt
-	Prompt                  string
+	SamplingInterrupt *SamplingInterrupt
+	Prompt            string
+	// PromptResponseItemID is the core-assigned Responses id for a shorthand
+	// Prompt (Rust #70194). Empty keeps the plain model.UserMessageInputItem id.
+	PromptResponseItemID    string
 	Instructions            string
 	Model                   string
 	ToolMode                string
@@ -480,11 +483,14 @@ type AgentLoopResult struct {
 	ToolExecutions      []ToolExecutionResult
 	InputItems          []any
 	SteerInputItems     []any
-	InitialInputCount   int
-	Usage               model.AgentUsage
-	Iterations          int
-	TimingProfile       *Profile
-	SamplingFollowUps   int
+	// SteerClientUserMessageIDs stays aligned with SteerInputItems. Entries carry
+	// the host-only client correlation id for steered user input.
+	SteerClientUserMessageIDs []string
+	InitialInputCount         int
+	Usage                     model.AgentUsage
+	Iterations                int
+	TimingProfile             *Profile
+	SamplingFollowUps         int
 	// SettledResponses counts the completed responses whose bill the sampling
 	// settlement already posted (Rust #61958's posted charge). The caller must
 	// not charge those responses again when the turn ends without a retained
@@ -512,6 +518,17 @@ type AgentLoopResult struct {
 // postPromptInputItemsForIteration only supplies the turn-level post-prompt
 // items to the first sampling request. Later iterations already carry them in
 // the accumulated input history, so re-sending them would duplicate the items.
+// alignedSteerClientUserMessageIDs pads older or partial results so every
+// steer input index has a stable metadata slot.
+func alignedSteerClientUserMessageIDs(steer *SteerDrainResult) []string {
+	if steer == nil {
+		return nil
+	}
+	out := make([]string, len(steer.InputItems))
+	copy(out, steer.ClientUserMessageIDs)
+	return out
+}
+
 func postPromptInputItemsForIteration(items []any, iteration int) []any {
 	if iteration == 0 {
 		return items
@@ -522,10 +539,17 @@ func postPromptInputItemsForIteration(items []any, iteration int) []any {
 // firstPromptInputSnapshot mirrors the first sampling request's model input: the
 // recorded items, the turn's user message, then the post-prompt items. Rust reads
 // the same prompt when it captures the legacy notify messages.
-func firstPromptInputSnapshot(inputItems []any, prompt string, postPrompt []any) []any {
+func promptUserMessageInputItem(prompt string, id string) any {
+	if strings.TrimSpace(id) == "" {
+		return model.UserMessageInputItem(prompt)
+	}
+	return model.UserMessageInputItemWithID(prompt, id)
+}
+
+func firstPromptInputSnapshot(inputItems []any, prompt string, promptResponseItemID string, postPrompt []any) []any {
 	snapshot := make([]any, 0, len(inputItems)+1+len(postPrompt))
 	snapshot = append(snapshot, inputItems...)
-	if message := model.UserMessageInputItem(prompt); message != nil {
+	if message := promptUserMessageInputItem(prompt, promptResponseItemID); message != nil {
 		snapshot = append(snapshot, message)
 	}
 	snapshot = append(snapshot, postPrompt...)
@@ -715,6 +739,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				}
 				result.InputItems = append(result.InputItems, steer.InputItems...)
 				result.SteerInputItems = append(result.SteerInputItems, steer.InputItems...)
+				result.SteerClientUserMessageIDs = append(result.SteerClientUserMessageIDs, alignedSteerClientUserMessageIDs(steer)...)
 				if request.OnSteerInputItems != nil {
 					request.OnSteerInputItems(steer.InputItems)
 				}
@@ -739,7 +764,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 		inputItems := append([]any(nil), result.InputItems...)
 		if iteration > 0 && len(inputItems) == 0 {
-			if userMessage := model.UserMessageInputItem(prompt); userMessage != nil {
+			if userMessage := promptUserMessageInputItem(prompt, request.PromptResponseItemID); userMessage != nil {
 				inputItems = append(inputItems, userMessage)
 			}
 		}
@@ -891,7 +916,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 		postPromptForIteration := postPromptInputItemsForIteration(postPromptItems, iteration)
 		if iteration == 0 {
-			firstPromptInput = firstPromptInputSnapshot(inputItems, prompt, postPromptForIteration)
+			firstPromptInput = firstPromptInputSnapshot(inputItems, prompt, request.PromptResponseItemID, postPromptForIteration)
 		}
 		var sampledThrough *uint64
 		if request.SamplingCheckpoint != nil {
@@ -940,6 +965,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		}
 		response, err := l.agent.Run(sampleCtx, &model.AgentRequest{
 			Prompt:                       prompt,
+			PromptResponseItemID:         request.PromptResponseItemID,
 			Instructions:                 instructions,
 			InputItems:                   inputItems,
 			PostPromptInputItems:         postPromptForIteration,
@@ -1114,7 +1140,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				previousResponseID = responseID
 			}
 			if prompt != "" && !promptAppended {
-				if userMessage := model.UserMessageInputItem(prompt); userMessage != nil {
+				if userMessage := promptUserMessageInputItem(prompt, request.PromptResponseItemID); userMessage != nil {
 					result.InputItems = append(result.InputItems, userMessage)
 					promptAppended = true
 				}
@@ -1202,7 +1228,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			previousResponseID = responseID
 		}
 		if prompt != "" && !promptAppended {
-			if userMessage := model.UserMessageInputItem(prompt); userMessage != nil {
+			if userMessage := promptUserMessageInputItem(prompt, request.PromptResponseItemID); userMessage != nil {
 				result.InputItems = append(result.InputItems, userMessage)
 				promptAppended = true
 			}
@@ -1389,6 +1415,7 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				if steer != nil && (len(steer.InputItems) > 0 || len(steer.ClientMetadata) > 0) {
 					result.InputItems = append(result.InputItems, steer.InputItems...)
 					result.SteerInputItems = append(result.SteerInputItems, steer.InputItems...)
+					result.SteerClientUserMessageIDs = append(result.SteerClientUserMessageIDs, alignedSteerClientUserMessageIDs(steer)...)
 					if len(steer.InputItems) > 0 && request.OnSteerInputItems != nil {
 						request.OnSteerInputItems(steer.InputItems)
 					}

@@ -3759,6 +3759,14 @@ func remoteTUIImageLinksOverSSH() bool {
 	return environment.SSHSession
 }
 
+// remoteTUIHistoryCellMessage converts a delivered-prompt history cell to the
+// flattened message shape the shared transcript renderer consumes.
+func remoteTUIHistoryCellMessage(cell historycell.HistoryCell, width int) codextui.Message {
+	text := strings.Join(cell.DisplayLines(width), "\n")
+	raw := strings.Join(cell.RawLines(), "\n")
+	return codextui.Message{Role: codextui.RoleHistory, Text: text, RawText: raw}
+}
+
 // remoteTUIMessageFromThreadItem renders one restored item without knowing its
 // turn. A reply with no visible text is treated as finished so callers that do
 // not carry a turn status keep the historical behavior.
@@ -3784,6 +3792,11 @@ func remoteTUIMessageFromThreadItemInTurn(item appserver.ThreadItem, projection 
 	itemType := remoteTUINormalizedThreadItemType(item.Type)
 	role := remoteTUINormalizedThreadItemRole(item.Role)
 	switch {
+	case itemType == "functioncalloutput":
+		if cell, ok := chatwidget.ReplayDelegatedToolOutputCell(item); ok {
+			return remoteTUIHistoryCellMessage(cell, interactiveResumeTranscriptWidth), true
+		}
+		return codextui.Message{}, false
 	case itemType == "usermessage" || role == "user":
 		text := remoteTUIThreadItemUserText(item)
 		localImages, remoteImages := remoteTUIThreadItemPromptImages(item.Content)

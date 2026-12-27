@@ -165,3 +165,76 @@ func TestDynamicItemSummaryKeepsFullAssistantAnswerLikeRust(t *testing.T) {
 		t.Fatalf("phase = %#v", summary["phase"])
 	}
 }
+
+// Rust #68719 dynamic_tools::item_summary: explicit delegation uses the
+// prompt field, unknown legacy names stay delegation-free, structured explicit
+// prompts produce no text, and includeOutputs reports a non-text body.
+func TestDynamicItemSummaryFunctionCallOutputKindsLikeRust(t *testing.T) {
+	delegation := dynamicItemSummary(appserver.ThreadItem{
+		ID: "delegated", Type: "functionCallOutput", Name: "assign", Namespace: "tasks",
+		Data: map[string]any{"kind": "delegation", "output": "Check the build."},
+	}, false, dynamicDefaultOutputChars)
+	if delegation["type"] != "functionCallOutput" || delegation["prompt"] != "Check the build." {
+		t.Fatalf("explicit delegation summary = %#v", delegation)
+	}
+	if _, ok := delegation["codexDelegation"]; ok {
+		t.Fatalf("explicit unknown delegation carried codexDelegation: %#v", delegation)
+	}
+
+	known := dynamicItemSummary(appserver.ThreadItem{
+		ID: "known", Type: "functionCallOutput", Name: "create_thread", Namespace: "codex_app",
+		Data: map[string]any{"kind": "delegation", "output": "<codex_delegation>\n  <source_thread_id>source-task</source_thread_id>\n  <input>Inspect `<main>` & report</input>\n</codex_delegation>"},
+	}, false, dynamicDefaultOutputChars)
+	attribution, _ := known["codexDelegation"].(map[string]any)
+	if attribution["sourceThreadId"] != "source-task" {
+		t.Fatalf("known delegation summary = %#v", known)
+	}
+
+	compact := dynamicItemSummary(appserver.ThreadItem{
+		ID: "compact", Type: "functionCallOutput", Name: "assign", Namespace: "tasks",
+		Data: map[string]any{
+			"kind":   "delegation",
+			"output": "<codex_delegation><source_thread_id>s</source_thread_id><input>Run checks.</input></codex_delegation>",
+		},
+	}, false, dynamicDefaultOutputChars)
+	if compact["prompt"] != "Run checks." {
+		t.Fatalf("compact explicit delegation summary = %#v", compact)
+	}
+
+	for _, kind := range []string{"automation", "toolResult", "unknown", " delegation "} {
+		summary := dynamicItemSummary(appserver.ThreadItem{
+			ID: "hidden", Type: "functionCallOutput", Name: "create_thread", Namespace: "codex_app",
+			Data: map[string]any{"kind": kind, "output": "<codex_delegation>\n  <source_thread_id>source-task</source_thread_id>\n  <input>Inspect `<main>` & report</input>\n</codex_delegation>"},
+		}, false, dynamicDefaultOutputChars)
+		if _, ok := summary["codexDelegation"]; ok {
+			t.Fatalf("kind %q produced codexDelegation: %#v", kind, summary)
+		}
+		if _, ok := summary["prompt"]; ok && kind != "automation" {
+			t.Fatalf("kind %q produced prompt: %#v", kind, summary)
+		}
+	}
+
+	structured := dynamicItemSummary(appserver.ThreadItem{
+		ID: "structured", Type: "functionCallOutput", Name: "assign", Namespace: "tasks",
+		Text: "Check the build.",
+		Data: map[string]any{"kind": "delegation", "output": []any{
+			map[string]any{"type": "input_text", "text": "Check the build."},
+		}},
+	}, true, dynamicDefaultOutputChars)
+	if _, ok := structured["prompt"]; ok {
+		t.Fatalf("structured explicit delegation produced prompt: %#v", structured)
+	}
+	output, _ := structured["output"].(map[string]any)
+	if output["text"] != "[non-text output]" {
+		t.Fatalf("structured non-text output summary = %#v", structured)
+	}
+	for _, kind := range []string{"automation", "toolResult"} {
+		summary := dynamicItemSummary(appserver.ThreadItem{
+			ID: "receipt", Type: "functionCallOutput", Name: "assign", Namespace: "tasks",
+			Data: map[string]any{"kind": kind, "output": "Message delivered."},
+		}, false, dynamicDefaultOutputChars)
+		if _, ok := summary["prompt"]; ok {
+			t.Fatalf("kind %q produced prompt: %#v", kind, summary)
+		}
+	}
+}

@@ -19,6 +19,10 @@ type SteerMailbox struct {
 	// with items, so a drain merges them exactly like Rust records every admitted
 	// input (#65370).
 	origins map[string][]inputOrigin
+	// clientUserMessageIDs carries the host-only client correlation IDs aligned
+	// with stored items. It is separate from model-visible input and lets the
+	// session projection keep identical steered text distinct (#70194).
+	clientUserMessageIDs map[string][]string
 	// phases carries the turn's mailbox delivery phase (Rust
 	// state::MailboxDeliveryPhase, held by TurnState in Rust). The absence of a
 	// key is Rust's default CurrentTurn.
@@ -52,6 +56,9 @@ type SteerEnqueueParams struct {
 	TurnID         string
 	InputItems     []any
 	ClientMetadata map[string]string
+	// ClientUserMessageID is the client correlation id for the admitted user
+	// input. It is copied beside the item for session metadata only.
+	ClientUserMessageID string `json:"-"`
 	// Origin is the attribution of this accepted input (Rust #65370). A nil origin
 	// marks injected input - agent mail, hook or Code Mode notifications - which has
 	// no verified source and therefore stays ambiguous.
@@ -66,6 +73,9 @@ type SteerDrainParams struct {
 type SteerDrainResult struct {
 	InputItems     []any
 	ClientMetadata map[string]string
+	// ClientUserMessageIDs is aligned with InputItems. Entries are nonempty only
+	// for inputs that supplied a host client correlation id.
+	ClientUserMessageIDs []string
 	// InputOrigin merges the attribution of the drained batches in admission order
 	// (Rust #65370 `InputOrigin::record`). It is only recorded when the drain carried
 	// an accepted input.
@@ -120,7 +130,7 @@ func (m *SteerMailbox) Enqueue(params *SteerEnqueueParams) error {
 		}
 		m.pendingInjections[key] = true
 	}
-	m.storeLocked(key, items, metadata, enqueueInputOrigin(params.Origin))
+	m.storeLocked(key, items, metadata, enqueueInputOrigin(params.Origin), alignSteerClientUserMessageIDs(items, params.ClientUserMessageID))
 	// Rust input_queue.rs::extend_pending_input_and_accept_mailbox_delivery_for_turn_state:
 	// explicit same-turn input (a steered user message) reopens the current turn
 	// for mailbox delivery after terminal output closed it.
@@ -159,7 +169,7 @@ func (m *SteerMailbox) EnqueueIfAcceptingDelivery(params *SteerEnqueueParams) (b
 	if !m.acceptsMailboxDeliveryLocked(key) {
 		return false, nil
 	}
-	m.storeLocked(key, items, metadata, enqueueInputOrigin(params.Origin))
+	m.storeLocked(key, items, metadata, enqueueInputOrigin(params.Origin), alignSteerClientUserMessageIDs(items, params.ClientUserMessageID))
 	return true, nil
 }
 
@@ -226,11 +236,13 @@ func (m *SteerMailbox) FinishTurnOrTakePending(threadID string, turnID string) (
 		items := append([]any(nil), m.items[key]...)
 		metadata := cloneStringMap(m.metadata[key])
 		origin := mergeStoredOrigins(m.origins[key])
+		clientIDs := append([]string(nil), m.clientUserMessageIDs[key]...)
 		delete(m.items, key)
 		delete(m.metadata, key)
 		delete(m.origins, key)
+		delete(m.clientUserMessageIDs, key)
 		delete(m.pendingInjections, key)
-		return &SteerDrainResult{InputItems: items, ClientMetadata: metadata, InputOrigin: origin}, true
+		return &SteerDrainResult{InputItems: items, ClientMetadata: metadata, ClientUserMessageIDs: clientIDs, InputOrigin: origin}, true
 	}
 	if m.finishing == nil {
 		m.finishing = map[string]chan struct{}{}
@@ -258,8 +270,28 @@ func (m *SteerMailbox) WaitForTurnFinish(threadID string, turnID string) {
 	}
 }
 
+// alignSteerClientUserMessageIDs keeps the client correlation id beside the
+// item it belongs to. Only the first model-visible user item receives it; host
+// notices appended by a router remain unassociated.
+func alignSteerClientUserMessageIDs(items []any, clientID string) []string {
+	out := make([]string, len(items))
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		return out
+	}
+	for i, item := range items {
+		raw, ok := item.(map[string]any)
+		if !ok || !strings.EqualFold(strings.TrimSpace(fmt.Sprint(raw["type"])), "message") || !strings.EqualFold(strings.TrimSpace(fmt.Sprint(raw["role"])), "user") {
+			continue
+		}
+		out[i] = clientID
+		break
+	}
+	return out
+}
+
 // storeLocked appends the input under an already held lock and wakes watchers.
-func (m *SteerMailbox) storeLocked(key string, items []any, metadata map[string]string, origin inputOrigin) {
+func (m *SteerMailbox) storeLocked(key string, items []any, metadata map[string]string, origin inputOrigin, clientUserMessageIDs []string) {
 	if m.items == nil {
 		m.items = map[string][]any{}
 	}
@@ -271,6 +303,10 @@ func (m *SteerMailbox) storeLocked(key string, items []any, metadata map[string]
 		for range items {
 			m.origins[key] = append(m.origins[key], origin)
 		}
+		if m.clientUserMessageIDs == nil {
+			m.clientUserMessageIDs = map[string][]string{}
+		}
+		m.clientUserMessageIDs[key] = append(m.clientUserMessageIDs[key], clientUserMessageIDs...)
 	}
 	if len(metadata) > 0 {
 		if m.metadata == nil {
@@ -754,13 +790,15 @@ func (m *SteerMailbox) DrainWithMetadata(params *SteerDrainParams) *SteerDrainRe
 	items := append([]any(nil), m.items[key]...)
 	metadata := cloneStringMap(m.metadata[key])
 	origin := mergeStoredOrigins(m.origins[key])
+	clientIDs := append([]string(nil), m.clientUserMessageIDs[key]...)
 	delete(m.items, key)
 	delete(m.metadata, key)
 	delete(m.origins, key)
+	delete(m.clientUserMessageIDs, key)
 	// Rust take_pending_input_for_turn_state replaces the whole TurnInputQueue,
 	// so consuming the injection clears its pending bit.
 	delete(m.pendingInjections, key)
-	return &SteerDrainResult{InputItems: items, ClientMetadata: metadata, InputOrigin: origin}
+	return &SteerDrainResult{InputItems: items, ClientMetadata: metadata, ClientUserMessageIDs: clientIDs, InputOrigin: origin}
 }
 
 func (m *SteerMailbox) Clear(params *SteerDrainParams) {
@@ -773,6 +811,7 @@ func (m *SteerMailbox) Clear(params *SteerDrainParams) {
 	delete(m.items, key)
 	delete(m.metadata, key)
 	delete(m.origins, key)
+	delete(m.clientUserMessageIDs, key)
 	delete(m.pendingInjections, key)
 }
 
@@ -792,9 +831,11 @@ func (m *SteerMailbox) Extract(threadID string, turnID string, predicate func(an
 		return nil
 	}
 	storedOrigins := m.origins[key]
+	storedClientIDs := m.clientUserMessageIDs[key]
 	extracted := make([]any, 0, len(items))
 	remaining := make([]any, 0, len(items))
 	remainingOrigins := make([]inputOrigin, 0, len(storedOrigins))
+	remainingClientIDs := make([]string, 0, len(storedClientIDs))
 	for index, item := range items {
 		if predicate(item) {
 			extracted = append(extracted, item)
@@ -804,6 +845,9 @@ func (m *SteerMailbox) Extract(threadID string, turnID string, predicate func(an
 		if index < len(storedOrigins) {
 			remainingOrigins = append(remainingOrigins, storedOrigins[index])
 		}
+		if index < len(storedClientIDs) {
+			remainingClientIDs = append(remainingClientIDs, storedClientIDs[index])
+		}
 	}
 	if len(extracted) == 0 {
 		return nil
@@ -811,6 +855,7 @@ func (m *SteerMailbox) Extract(threadID string, turnID string, predicate func(an
 	if len(remaining) == 0 {
 		delete(m.items, key)
 		delete(m.origins, key)
+		delete(m.clientUserMessageIDs, key)
 		delete(m.pendingInjections, key)
 	} else {
 		m.items[key] = remaining
@@ -818,6 +863,11 @@ func (m *SteerMailbox) Extract(threadID string, turnID string, predicate func(an
 			m.origins[key] = remainingOrigins
 		} else {
 			delete(m.origins, key)
+		}
+		if len(remainingClientIDs) > 0 {
+			m.clientUserMessageIDs[key] = remainingClientIDs
+		} else {
+			delete(m.clientUserMessageIDs, key)
 		}
 	}
 	return extracted

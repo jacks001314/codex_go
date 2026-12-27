@@ -48,6 +48,8 @@ func CoreTurnItemJSONFromSessionItem(item *session.Item) (json.RawMessage, strin
 		core["content"] = coreUserContent(item, values)
 	case "HookPrompt":
 		core["fragments"] = coreHookFragments(item, values)
+	case "FunctionCallOutput":
+		populateCoreFunctionCallOutput(core, item, values)
 	case "AgentMessage":
 		core["content"] = []any{map[string]any{"type": "Text", "text": item.Text}}
 		copyOptional(core, "phase", firstAny(values, "phase", "messagePhase"))
@@ -299,6 +301,10 @@ func PublicThreadItemJSONFromCore(raw json.RawMessage) (json.RawMessage, string,
 	case "FunctionCallOutput":
 		out["name"] = anyString(core, "name")
 		out["namespace"] = nullableAny(core, "namespace")
+		out["kind"] = nullableAny(core, "kind")
+		if rolloutBoolFromAny(firstAny(core, "is_steer", "isSteer")) {
+			out["isSteer"] = true
+		}
 		out["output"] = firstAny(core, "output")
 	default:
 		return nil, "", "", fmt.Errorf("unsupported core turn item type %q", kind)
@@ -395,6 +401,10 @@ func sessionItemCoreKind(item *session.Item, values map[string]any) string {
 		return "McpToolCall"
 	case "contextCompaction":
 		return "ContextCompaction"
+	case "function_call_output":
+		if standaloneFunctionCallOutput(item, values) {
+			return "FunctionCallOutput"
+		}
 	}
 	if rolloutBoolFromAny(firstAny(values, "fileChange", "file_change")) || strings.EqualFold(item.Name, "apply_patch") {
 		return "FileChange"
@@ -954,7 +964,142 @@ func sessionItemHiddenFromThread(item *session.Item) bool {
 	if kind == "skill_instructions" || kind == "image_generation_instructions" {
 		return true
 	}
-	return rolloutBoolFromAny(firstNonNil(firstAny(item.Metadata, "hiddenFromThread"), firstAny(item.Data, "hiddenFromThread")))
+	if rolloutBoolFromAny(firstNonNil(firstAny(item.Metadata, "hiddenFromThread"), firstAny(item.Data, "hiddenFromThread"))) {
+		return true
+	}
+	// Rust persists additional context as model-visible response items, not
+	// TurnItems. Their durable provenance fields therefore double as the
+	// public-history exclusion marker across rollout reloads.
+	if strings.EqualFold(strings.TrimSpace(item.Type), "function_call_output") {
+		if flagged, _ := session.ItemHarnessMetadata(item)["additional_context_tool_output"].(bool); flagged {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(item.Type), "message") {
+		if sessionItemHasAdditionalContextKind(item) {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionItemHasAdditionalContextKind(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	objects := make([]map[string]any, 0, 3)
+	if len(item.Raw) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(item.Raw, &raw) == nil {
+			objects = append(objects, raw)
+		}
+	}
+	if len(item.Data) > 0 {
+		objects = append(objects, item.Data)
+	}
+	if len(item.Metadata) > 0 {
+		objects = append(objects, item.Metadata)
+	}
+	for _, object := range objects {
+		passthrough := firstAny(object, "internal_chat_message_metadata_passthrough", "metadata")
+		if value, found := nestedContentItemKinds(passthrough); found {
+			for _, kind := range anyStringSlice(value) {
+				if strings.HasPrefix(strings.TrimSpace(kind), "additional_content.") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func nestedContentItemKinds(value any) (any, bool) {
+	switch typed := value.(type) {
+	case map[string]any:
+		kinds, ok := typed["content_item_kinds"]
+		return kinds, ok
+	case json.RawMessage:
+		var decoded map[string]any
+		if json.Unmarshal(typed, &decoded) == nil {
+			return nestedContentItemKinds(decoded)
+		}
+	case string:
+		var decoded map[string]any
+		if strings.TrimSpace(typed) != "" && json.Unmarshal([]byte(typed), &decoded) == nil {
+			return nestedContentItemKinds(decoded)
+		}
+	}
+	return nil, false
+}
+
+func standaloneFunctionCallOutput(item *session.Item, values map[string]any) bool {
+	if item == nil {
+		return false
+	}
+	callID := firstNonEmptyString(item.CallID, anyString(values, "call_id", "callId"))
+	if callID != "" {
+		return false
+	}
+	name := firstNonEmptyString(item.Name, anyString(values, "name"))
+	if name == "" {
+		return false
+	}
+	// Hook encrypted context is a standalone ResponseItem, not a display
+	// TurnItem: Rust never emits a FunctionCallOutput TurnItem for it.
+	if flagged, _ := session.ItemHarnessMetadata(item)["hook_encrypted_context"].(bool); flagged {
+		return false
+	}
+	if len(item.Raw) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(item.Raw, &raw) != nil {
+			return false
+		}
+		rawType := normalizeRolloutItemType(anyString(raw, "type"))
+		if rawType != "function_call_output" {
+			return false
+		}
+		if anyString(raw, "id") == "" {
+			return false
+		}
+		return true
+	}
+	// In-memory context-only prompt projections have no Raw payload and no
+	// call id. They are display TurnItems backed by the separate response item.
+	if value, present := values["displayOnly"]; present && rolloutBoolFromAny(value) {
+		return true
+	}
+	return false
+}
+
+func populateCoreFunctionCallOutput(core map[string]any, item *session.Item, values map[string]any) {
+	core["name"] = firstNonEmptyString(anyString(values, "name"), item.Name)
+	copyOptional(core, "namespace", omitEmpty(firstNonEmptyString(anyString(values, "namespace"), item.Namespace)))
+	if kind := canonicalFunctionCallOutputKind(anyString(values, "kind")); kind != "" {
+		core["kind"] = kind
+	}
+	if rolloutBoolFromAny(firstAny(values, "is_steer", "isSteer")) {
+		core["is_steer"] = true
+	}
+	output := firstAny(values, "output")
+	if output == nil {
+		if contentItems := firstAny(values, "content_items", "contentItems"); contentItems != nil {
+			output = contentItems
+		} else {
+			output = item.Text
+		}
+	}
+	core["output"] = output
+}
+
+func canonicalFunctionCallOutputKind(value string) string {
+	switch value {
+	case "toolResult", "delegation", "automation":
+		return value
+	case "tool_result", "tool-result":
+		return "toolResult"
+	default:
+		return ""
+	}
 }
 func coreKindUsesExternalID(kind string) bool {
 	switch kind {

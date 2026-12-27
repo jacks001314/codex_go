@@ -192,6 +192,16 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 		if item == nil {
 			continue
 		}
+		// Display-only TurnItems have no model-visible ResponseItem half. They
+		// still need the legacy event mirror, but must never be written as a
+		// response_item that would replay into the model context.
+		if sessionItemDisplayOnly(&items[i]) {
+			createdAt := itemTime(items[i].CreatedAt, now)
+			if err := AppendSessionItemEvent(recorder, items[i], createdAt); err != nil {
+				return fmt.Errorf("append legacy session item event %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
+			}
+			continue
+		}
 		createdAt := itemTime(items[i].CreatedAt, now)
 		if err := AppendSessionItemEvent(recorder, items[i], createdAt); err != nil {
 			return fmt.Errorf("append legacy session item event %d (%s/%s): %w", i, items[i].Type, items[i].ID, err)
@@ -226,6 +236,17 @@ func responseOnlySessionItem(item *session.Item) bool {
 		return false
 	}
 	value, _ := item.Metadata["responseOnly"].(bool)
+	return value
+}
+
+func sessionItemDisplayOnly(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	if value, _ := item.Metadata["displayOnly"].(bool); value {
+		return true
+	}
+	value, _ := item.Data["displayOnly"].(bool)
 	return value
 }
 
@@ -308,6 +329,11 @@ func responseItemHarnessMetadata(item *session.Item) json.RawMessage {
 // alone are intentionally ignored for ordinary user and agent messages.
 func AppendSessionItemEvent(recorder *Recorder, item session.Item, now time.Time) error {
 	if recorder == nil || recorder.IsPaginated() {
+		return nil
+	}
+	// Additional-context response items are model-visible but hidden from the
+	// public thread transcript; never mirror them into user/agent events.
+	if sessionItemHiddenFromThread(&item) {
 		return nil
 	}
 	if now.IsZero() {
@@ -2105,6 +2131,11 @@ func (b *rolloutReplayBuilder) appendExistingItem(item session.Item) {
 	if item.Metadata == nil {
 		item.Metadata = map[string]any{}
 	}
+	if firstNonEmptyString(stringFromMap(item.Metadata, "turnId"), stringFromMap(item.Metadata, "turn_id")) == "" {
+		if id := firstNonEmptyString(stringFromMap(item.Data, "turnId"), stringFromMap(item.Data, "turn_id")); id != "" {
+			item.Metadata["turnId"] = id
+		}
+	}
 	if b.current != nil && firstNonEmptyString(stringFromMap(item.Metadata, "turnId"), stringFromMap(item.Metadata, "turn_id"), stringFromMap(item.Data, "turnId"), stringFromMap(item.Data, "turn_id")) == "" {
 		item.Metadata["turnId"] = b.current.snapshot.ID
 	}
@@ -2705,11 +2736,50 @@ func normalizeRolloutToolCall(out *session.Item, raw map[string]any) {
 }
 
 func normalizeRolloutToolOutput(out *session.Item, raw map[string]any) {
+	// A standalone named function-call output has no call_id: its id is the
+	// TurnItem/ResponseItem identity, never a tool-call pairing key. Only
+	// legacy paired outputs (no name, no call_id) fall back to their id.
+	if strings.TrimSpace(out.Name) == "" {
+		out.Name = firstNonEmptyString(stringFromMap(raw, "name"), stringFromMap(out.Data, "name"))
+	}
 	if out.CallID == "" {
-		out.CallID = firstNonEmptyString(stringFromMap(out.Data, "call_id"), stringFromMap(out.Data, "callId"), stringFromMap(raw, "call_id"), stringFromMap(raw, "callId"), out.ID)
+		out.CallID = firstNonEmptyString(stringFromMap(out.Data, "call_id"), stringFromMap(out.Data, "callId"), stringFromMap(raw, "call_id"), stringFromMap(raw, "callId"))
+		if out.CallID == "" && strings.TrimSpace(out.Name) == "" {
+			out.CallID = firstNonEmptyString(out.ID, stringFromMap(raw, "id"))
+		}
+	}
+	if out.Data == nil {
+		out.Data = map[string]any{}
+	}
+	if name := strings.TrimSpace(out.Name); name != "" {
+		out.Name = name
+		if _, exists := out.Data["name"]; !exists {
+			out.Data["name"] = name
+		}
+	}
+	copyFirstRolloutValue(out.Data, raw, "namespace", "namespace")
+	if value, exists := raw["kind"]; exists {
+		if _, present := out.Data["kind"]; !present {
+			out.Data["kind"] = value
+		}
+	}
+	if value, exists := raw["is_steer"]; exists {
+		if _, present := out.Data["is_steer"]; !present {
+			out.Data["is_steer"] = value
+		}
+	}
+	if value, exists := raw["isSteer"]; exists {
+		if _, present := out.Data["isSteer"]; !present {
+			out.Data["isSteer"] = value
+		}
 	}
 	if strings.TrimSpace(out.Text) == "" {
 		out.Text = rolloutResponseValueText(firstAny(raw, "output", "body"))
+	}
+	if output, exists := raw["output"]; exists {
+		if _, present := out.Data["output"]; !present {
+			out.Data["output"] = output
+		}
 	}
 	if rolloutBoolFromAny(firstPresentAny(raw, out.Data, "mcpToolCall", "mcp_tool_call")) {
 		markRolloutMCPItem(out, raw)
@@ -2907,6 +2977,8 @@ func normalizeRolloutItemType(value string) string {
 		return "mcpToolCall"
 	case "contextcompaction", "context_compaction":
 		return "contextCompaction"
+	case "functioncalloutput", "function_call_output":
+		return "function_call_output"
 	case "enteredreviewmode", "entered_review_mode":
 		return "enteredReviewMode"
 	case "exitedreviewmode", "exited_review_mode":

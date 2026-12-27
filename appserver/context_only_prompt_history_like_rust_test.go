@@ -74,6 +74,9 @@ func TestScheduledRunKeepsItsPromptInTurnHistoryLikeRust(t *testing.T) {
 		if normalizeThreadItemType(record.Type) != "function_call_output" || record.Name != source || record.Namespace != "agent" || record.Text != text {
 			t.Fatalf("prompt record = %+v, want the full %q prompt", record, source)
 		}
+		if !isUUIDv7(record.ID) {
+			t.Fatalf("prompt record id = %q, want UUIDv7", record.ID)
+		}
 		reply := saved.Items[len(saved.Items)-1]
 		if normalizeThreadItemType(reply.Type) != "agentMessage" {
 			t.Fatalf("reply item = %+v, want the assistant reply last", reply)

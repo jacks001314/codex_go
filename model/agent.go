@@ -23,6 +23,9 @@ const (
 
 type AgentRequest struct {
 	Prompt string
+	// PromptResponseItemID is the core-assigned Responses message id for a
+	// shorthand Prompt (Rust #70194). Empty keeps the legacy prompt shape.
+	PromptResponseItemID string
 	// Instructions carries the response's base instructions. When
 	// InstructionsSpecified is true an empty value is authoritative and
 	// suppresses both the default BaseInstructions and the synthesized

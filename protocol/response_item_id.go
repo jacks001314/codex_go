@@ -18,3 +18,14 @@ func AdmittedUserInputItemID(uuid string) string {
 func IsAdmittedUserInputItemID(id string) bool {
 	return strings.HasPrefix(strings.TrimSpace(id), AdmittedUserInputIDPrefix)
 }
+
+// UserMessageItemID maps a Responses user message id back to its turn item id.
+// Admitted inputs use the bare admission UUID; all other ids are opaque and
+// pass through unchanged (Rust #70194 ResponseItemId::user_message_item_id).
+func UserMessageItemID(id string) string {
+	trimmed := strings.TrimSpace(id)
+	if suffix, ok := strings.CutPrefix(trimmed, AdmittedUserInputIDPrefix); ok {
+		return suffix
+	}
+	return trimmed
+}

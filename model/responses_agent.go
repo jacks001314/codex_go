@@ -3922,7 +3922,11 @@ func responsesInputItemsWithStore(request *AgentRequest, store attachmentstore.S
 		}
 	}
 	if strings.TrimSpace(request.Prompt) != "" {
-		items = append(items, responsesUserMessage(strings.TrimSpace(request.Prompt)))
+		message := responsesUserMessage(strings.TrimSpace(request.Prompt))
+		if id := strings.TrimSpace(request.PromptResponseItemID); id != "" {
+			message.ID = id
+		}
+		items = append(items, message)
 	}
 	for i := range request.PostPromptInputItems {
 		if request.PostPromptInputItems[i] != nil {

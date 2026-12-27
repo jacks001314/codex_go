@@ -8,6 +8,7 @@ import (
 	"unicode/utf8"
 
 	"codex_go/appserver"
+	"codex_go/promptdelivery"
 	"codex_go/turn"
 )
 
@@ -53,8 +54,12 @@ func dynamicParseDelegatedPrompt(prompt string) (string, string, bool) {
 
 // dynamicParseDelegatedToolOutput recognizes a delegation tool output so the
 // read tool can surface who delegated the prompt (Rust
-// parse_delegated_tool_output).
-func dynamicParseDelegatedToolOutput(name string, namespace string, output string) (string, string, bool) {
+// parse_delegated_tool_output). Explicit automation and tool-result kinds are
+// never delegations.
+func dynamicParseDelegatedToolOutput(name string, namespace string, kind string, output string) (string, string, bool) {
+	if kind != "" && kind != "delegation" {
+		return "", "", false
+	}
 	if namespace != DynamicToolNamespace && namespace != "codex_app" {
 		return "", "", false
 	}
@@ -201,20 +206,54 @@ func dynamicItemSummary(item appserver.ThreadItem, includeOutputs bool, outputCh
 			"content": dynamicUserContentSummaries(item),
 		}
 	case "functioncalloutput":
+		kind := dynamicItemKind(item)
+		text, isText := dynamicItemOutputText(item)
 		summary := map[string]any{
 			"type":      "functionCallOutput",
 			"id":        item.ID,
 			"name":      item.Name,
 			"namespace": dynamicStringPointerValue(stringPointerOrNil(item.Namespace)),
 		}
-		if source, delegated, ok := dynamicParseDelegatedToolOutput(item.Name, item.Namespace, dynamicItemOutputText(item)); ok {
-			summary["codexDelegation"] = map[string]any{
-				"sourceThreadId": source,
-				"input":          truncateDynamicText(delegated, dynamicDefaultOutputChars),
+		if isText || kind == "" {
+			if source, delegated, ok := dynamicParseDelegatedToolOutput(item.Name, item.Namespace, kind, text); ok {
+				summary["codexDelegation"] = map[string]any{
+					"sourceThreadId": source,
+					"input":          truncateDynamicText(delegated, dynamicDefaultOutputChars),
+				}
+				if includeOutputs {
+					summary["output"] = dynamicOutputSummary(text, outputChars)
+				}
+				return summary
+			}
+			if kind == "" {
+				lossy := dynamicItemOutputLossyText(item)
+				if source, delegated, ok := dynamicParseDelegatedPrompt(lossy); ok {
+					summary["codexDelegation"] = map[string]any{
+						"sourceThreadId": source,
+						"input":          truncateDynamicText(delegated, dynamicDefaultOutputChars),
+					}
+					if includeOutputs {
+						summary["output"] = dynamicOutputSummary(lossy, outputChars)
+					}
+					return summary
+				}
+			}
+		}
+		if kind == "delegation" && isText {
+			prompt := text
+			if input, ok := promptdelivery.DelegationInput(text); ok {
+				prompt = input
+			}
+			if strings.TrimSpace(prompt) != "" {
+				summary["prompt"] = truncateDynamicText(prompt, dynamicDefaultOutputChars)
 			}
 		}
 		if includeOutputs {
-			summary["output"] = dynamicOutputSummary(dynamicItemOutputText(item), outputChars)
+			outputText := "[non-text output]"
+			if isText {
+				outputText = text
+			}
+			summary["output"] = dynamicOutputSummary(outputText, outputChars)
 		}
 		return summary
 	case "agentmessage":
@@ -313,11 +352,87 @@ func dynamicStringListTruncated(values []string, limit int) []any {
 	return out
 }
 
-func dynamicItemOutputText(item appserver.ThreadItem) string {
-	if text := strings.TrimSpace(item.Text); text != "" {
+// dynamicItemOutputText returns a plain-text FunctionCallOutputBody. The
+// second result is false for a structured content list, matching Rust's
+// FunctionCallOutputBody::Text arm.
+func dynamicItemOutputText(item appserver.ThreadItem) (string, bool) {
+	if item.Data != nil {
+		if value, present := item.Data["output"]; present {
+			return dynamicOutputValueText(value)
+		}
+	}
+	if len(item.Output) > 0 {
+		var value any
+		if json.Unmarshal(item.Output, &value) == nil {
+			return dynamicOutputValueText(value)
+		}
+	}
+	return item.Text, true
+}
+
+func dynamicOutputValueText(value any) (string, bool) {
+	switch typed := value.(type) {
+	case nil:
+		return "", true
+	case string:
+		return typed, true
+	case []any, []map[string]any:
+		return "", false
+	default:
+		return remoteTUIAnyString(value), false
+	}
+}
+
+func dynamicItemOutputLossyText(item appserver.ThreadItem) string {
+	if text, isText := dynamicItemOutputText(item); isText && strings.TrimSpace(text) != "" {
 		return text
 	}
+	if item.Data != nil {
+		if joined := dynamicOutputContentItemsText(item.Data["output"]); joined != "" {
+			return joined
+		}
+	}
+	if len(item.Output) > 0 {
+		var value any
+		if json.Unmarshal(item.Output, &value) == nil {
+			if joined := dynamicOutputContentItemsText(value); joined != "" {
+				return joined
+			}
+		}
+	}
 	return remoteTUIThreadItemToolText(item)
+}
+
+func dynamicOutputContentItemsText(value any) string {
+	var entries []map[string]any
+	switch typed := value.(type) {
+	case []any:
+		for _, entry := range typed {
+			if block, ok := entry.(map[string]any); ok {
+				entries = append(entries, block)
+			}
+		}
+	case []map[string]any:
+		entries = typed
+	}
+	parts := []string{}
+	for _, block := range entries {
+		kind, _ := block["type"].(string)
+		if kind != "" && kind != "input_text" && kind != "text" {
+			continue
+		}
+		if text, ok := block["text"].(string); ok && strings.TrimSpace(text) != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func dynamicItemKind(item appserver.ThreadItem) string {
+	if value, ok := item.Data["kind"].(string); ok {
+		return value
+	}
+	return ""
 }
 
 func dynamicItemDataString(item appserver.ThreadItem, key string) string {

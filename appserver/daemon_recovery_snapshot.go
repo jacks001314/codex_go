@@ -138,15 +138,27 @@ func (r *RuntimeRouter) daemonRecoveryInterruptedTurn(record *session.Record, th
 
 // daemonRecoveryInputRecorded reports whether the turn's accepted input is in
 // the thread record. The recorded user-prompt item carries the turn id, so it is
-// the Go stand-in for Rust's in-memory RecordedTurnInput marker.
+// the Go stand-in for Rust's in-memory RecordedTurnInput marker. Since #70194
+// the live UI item id is the core-assigned admission UUID, while legacy
+// fixtures and old rollouts keep the deterministic user-<turn> id.
 func daemonRecoveryInputRecorded(record *session.Record, turnID string) bool {
 	if record == nil {
 		return false
 	}
-	want := runtimeUserPromptSessionItemID(turnID)
+	trimmedTurnID := strings.TrimSpace(turnID)
+	want := runtimeUserPromptSessionItemID(trimmedTurnID)
 	for i := range record.Items {
-		if record.Items[i].ID == want {
+		item := &record.Items[i]
+		if item.ID == want {
 			return true
+		}
+		if item.Type != "message" || item.Role != "user" {
+			continue
+		}
+		for _, key := range []string{"turnId", "turn_id"} {
+			if value, ok := item.Metadata[key].(string); ok && strings.TrimSpace(value) == trimmedTurnID {
+				return true
+			}
 		}
 	}
 	return false

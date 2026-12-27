@@ -2200,6 +2200,16 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		r.finishTurnWithError(threadID, turnID, startedAtMS, promptErr)
 		return
 	}
+	// Rust #41002 records a standalone named function-call output during input
+	// admission and then emits its FunctionCallOutput display item. Keep that
+	// pair ahead of the agent communications and sampling request.
+	if params.ToolOutput != nil {
+		if !r.persistRuntimeTurnToolOutput(threadID, turnID, params, startedAt) {
+			r.clearActiveRuntimeTurn(threadID, turnID)
+			r.finishTurnWithError(threadID, turnID, startedAtMS, errors.New("persist standalone tool output"))
+			return
+		}
+	}
 	// Rust records an accepted inter-agent communication as soon as the turn
 	// takes it, so the rollout carries the delivery boundary before the first
 	// sampling request.
@@ -2235,9 +2245,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		// Rust #40991/#41002: a standalone named tool output starts the turn
 		// without a user prompt. It is surfaced as a function_call_output item
 		// (no call_id) so it is not treated as a user message.
-		inputItems = append(inputItems, standaloneToolOutputInputItem(
+		inputItems = append(inputItems, standaloneToolOutputInputItemWithID(
 			params.ToolOutput,
-			features.Enabled(runConfig.Config.FeatureSettings(), compact.RetainClientToolOutputsKey),
+			toolOutputResponseItemIDFromTurnStartWithService(params, r.services.Turns),
 		))
 		agentPrompt = ""
 	}
@@ -2327,10 +2337,19 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if cfg, cfgErr := r.effectiveConfigForTurn(params); cfgErr == nil && cfg != nil {
 		responseProcessMode = cfg.ResponseProcessMode()
 	}
+	// Rust #70194 assigns the admitted user message id in core. Go's
+	// prompt-only shorthand stays on AgentLoopRequest.Prompt, whose first model
+	// message is built with this admitted Responses id. Structured inputs are
+	// already explicit message items.
+	promptResponseItemID := ""
+	if params != nil {
+		promptResponseItemID = userInputResponseItemID(userItemUUIDFromTurnStartWithService(params, r.services.Turns))
+	}
 	agentRequest := &turn.AgentLoopRequest{
 		SamplingInterrupt:       samplingInterrupt,
 		WorkerSelfStop:          knownRuntimeMultiAgentVersion(runConfig.MultiAgentVersion) == agent.VersionV3,
 		Prompt:                  agentPrompt,
+		PromptResponseItemID:    promptResponseItemID,
 		Timing:                  timingState,
 		CriticalPathTiming:      criticalPathTiming,
 		Instructions:            runConfig.Instructions,
@@ -2482,6 +2501,10 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			nextSteerInputItems = append(nextSteerInputItems, pending.InputItems...)
 			nextSteerInputItems = append(nextSteerInputItems, next.SteerInputItems...)
 			next.SteerInputItems = nextSteerInputItems
+			nextSteerClientIDs := make([]string, len(pending.InputItems)+len(next.SteerClientUserMessageIDs))
+			copy(nextSteerClientIDs, pending.ClientUserMessageIDs)
+			copy(nextSteerClientIDs[len(pending.InputItems):], next.SteerClientUserMessageIDs)
+			next.SteerClientUserMessageIDs = nextSteerClientIDs
 		}
 		result = mergeAgentLoopAttempts(result, next)
 	}
@@ -2557,7 +2580,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	items = append(items, r.sessionItemsForTurn(turnID, params, result, startedAt, planIdentities)...)
 	items = interleavePendingUnifiedExecItems(items, r.drainPendingUnifiedExecItems(threadID, turnID))
 	if promptPersisted {
-		items = withoutRuntimeUserPromptItem(items, turnID)
+		items = withoutRuntimeUserPromptItemForParams(items, turnID, params, r.services.Turns)
 	}
 	// The durable record already contains live turn-start/generated items,
 	// including live tool audio that was prepared before its append. Only
@@ -3508,6 +3531,7 @@ func reviewRuntimeSessionItems(turnID string, output *review.OutputEvent, result
 	if response != nil {
 		responseID = response.ResponseID
 	}
+	exitedReviewItemID := newTurnItemUUID()
 	return []session.Item{
 		{
 			ID:        review.ReviewRolloutUserMessageID,
@@ -3521,7 +3545,7 @@ func reviewRuntimeSessionItems(turnID string, output *review.OutputEvent, result
 			}),
 		},
 		{
-			ID:        turnID,
+			ID:        exitedReviewItemID,
 			Type:      "exitedReviewMode",
 			Text:      exitedReviewText,
 			CreatedAt: createdAt,
@@ -5376,6 +5400,7 @@ func mergeAgentLoopAttempts(first *turn.AgentLoopResult, second *turn.AgentLoopR
 	merged.Responses = append(responses, second.ModelResponses()...)
 	merged.Usage = addAgentLoopUsage(first.Usage, second.Usage)
 	merged.SteerInputItems = append(append([]any(nil), first.SteerInputItems...), second.SteerInputItems...)
+	merged.SteerClientUserMessageIDs = append(append([]string(nil), first.SteerClientUserMessageIDs...), second.SteerClientUserMessageIDs...)
 	merged.Compactions += first.Compactions
 	merged.SamplingFollowUps += first.SamplingFollowUps
 	merged.SettledResponses += first.SettledResponses
@@ -5496,6 +5521,13 @@ func (r *RuntimeRouter) runtimeUserPromptSessionItemForPersistence(turnID string
 	if r == nil || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
 		return session.Item{}, false
 	}
+	if params != nil && strings.TrimSpace(params.AdmittedUserItemUUID) == "" && r.services.Turns != nil {
+		admittedParams := cloneTurnStartParams(params)
+		if admitted := userItemUUIDFromTurnStartWithService(params, r.services.Turns); admitted != "" {
+			admittedParams.AdmittedUserItemUUID = admitted
+			params = admittedParams
+		}
+	}
 	return r.runtimeUserPromptSessionItem(turnID, params, createdAt)
 }
 
@@ -5552,7 +5584,72 @@ func (r *RuntimeRouter) appendRuntimeUserPromptItem(threadID string, turnID stri
 func (r *RuntimeRouter) persistRuntimeTurnSubmission(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) bool {
 	contextPersisted := r.persistRuntimeTurnAdditionalContext(threadID, turnID, params, createdAt)
 	promptPersisted := r.persistRuntimeTurnPrompt(threadID, turnID, params, createdAt)
-	return contextPersisted || promptPersisted
+	toolOutputPersisted := r.persistRuntimeTurnToolOutput(threadID, turnID, params, createdAt)
+	return contextPersisted || promptPersisted || toolOutputPersisted
+}
+
+// persistRuntimeTurnToolOutput records a standalone named function-call output
+// as both its model-visible ResponseItem and its display FunctionCallOutput
+// TurnItem. Rust records the response item during admission and emits the
+// TurnItem pair immediately afterwards (turn_recording.rs).
+func (r *RuntimeRouter) persistRuntimeTurnToolOutput(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) bool {
+	item, ok := r.standaloneToolOutputSessionItemForPersistence(threadID, turnID, params, createdAt)
+	if !ok {
+		return false
+	}
+	return r.appendRuntimeToolOutputItem(threadID, turnID, item, createdAt)
+}
+
+func (r *RuntimeRouter) standaloneToolOutputSessionItemForPersistence(threadID string, turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {
+	if r == nil || params == nil || params.ToolOutput == nil || !r.hasRuntimeThreadStore() || strings.TrimSpace(threadID) == "" || strings.TrimSpace(turnID) == "" {
+		return session.Item{}, false
+	}
+	resolved := params
+	if strings.TrimSpace(params.ToolOutputResponseItemID) == "" && r.services.Turns != nil {
+		if id := r.AdmittedToolOutputResponseItemID(params); id != "" {
+			clone := cloneTurnStartParams(params)
+			clone.ToolOutputResponseItemID = id
+			resolved = clone
+		}
+	}
+	return standaloneToolOutputSessionItem(turnID, resolved.ToolOutput, resolved.ToolOutputResponseItemID, r.toolOutputRetainClientOutputs(resolved), createdAt), true
+}
+
+func (r *RuntimeRouter) toolOutputRetainClientOutputs(params *turn.TurnStartParams) bool {
+	if r == nil {
+		return false
+	}
+	cfg, err := r.effectiveConfigForTurn(params)
+	if err != nil || cfg == nil {
+		return false
+	}
+	return features.Enabled(cfg.FeatureSettings(), compact.RetainClientToolOutputsKey)
+}
+
+func (r *RuntimeRouter) appendRuntimeToolOutputItem(threadID string, turnID string, item session.Item, createdAt time.Time) bool {
+	if _, err := r.runtimeAppendItem(session.ThreadID(threadID), item); err != nil {
+		return false
+	}
+	// Rust calls ensure_rollout_materialized after recording the input item so a
+	// suspended turn still leaves its durable response_item on disk.
+	if err := r.appendRuntimeRollout(threadID, []session.Item{item}, createdAt); err != nil {
+		return false
+	}
+	threadItem := BuildThreadItem(item)
+	r.notify(NotificationItemStarted, &ItemStartedNotification{
+		Item:        threadItemPayload(threadItem),
+		ThreadID:    threadID,
+		TurnID:      turnID,
+		StartedAtMS: createdAt.UTC().UnixMilli(),
+	})
+	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
+		Item:          threadItemPayload(threadItem),
+		ThreadID:      threadID,
+		TurnID:        turnID,
+		CompletedAtMS: createdAt.UTC().UnixMilli(),
+	})
+	r.emitTurnItemCompletedLifecycle(threadID, turnID, threadItem, nil)
+	return true
 }
 
 // persistRuntimeTurnAdditionalContext makes a parked context-only submission
@@ -7366,8 +7463,14 @@ func (r *RuntimeRouter) sessionItemsForTurn(turnID string, params *turn.TurnStar
 		return nil
 	}
 	items := []session.Item{}
-	if item, ok := r.runtimeUserPromptSessionItem(turnID, params, createdAt); ok {
+	if item, ok := r.runtimeUserPromptSessionItemResolved(turnID, params, createdAt); ok {
 		items = append(items, item)
+	}
+	if params.ToolOutput != nil {
+		responseID := toolOutputResponseItemIDFromTurnStartWithService(params, r.services.Turns)
+		if responseID != "" {
+			items = append(items, standaloneToolOutputSessionItem(turnID, params.ToolOutput, responseID, r.toolOutputRetainClientOutputs(params), createdAt))
+		}
 	}
 	items = append(items, trustedConfigurationUpdateSessionItems(params.AdditionalInputItems, turnID, createdAt)...)
 	if result == nil {
@@ -8068,8 +8171,77 @@ func sessionItemIsHiddenThreadItem(item *session.Item) bool {
 	if hidden, _ := item.Data["hiddenFromThread"].(bool); hidden {
 		return true
 	}
-	hidden, _ := item.Metadata["hiddenFromThread"].(bool)
-	return hidden
+	if hidden, _ := item.Metadata["hiddenFromThread"].(bool); hidden {
+		return true
+	}
+	// Rust records untrusted additional context as model-visible response items
+	// but never projects those response items into the public thread history.
+	// Recognize the durable Rust fields as well as the in-memory marker so a
+	// cold reload keeps the same isolation.
+	if strings.EqualFold(strings.TrimSpace(item.Type), "function_call_output") {
+		if flagged, _ := session.ItemHarnessMetadata(item)["additional_context_tool_output"].(bool); flagged {
+			return true
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(item.Type), "message") {
+		for _, object := range sessionItemMessageObjects(item) {
+			if rawInternalChatMessageMetadataHasKindPrefix(object, "additional_content.") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sessionItemMessageObjects(item *session.Item) []map[string]any {
+	if item == nil {
+		return nil
+	}
+	objects := make([]map[string]any, 0, 3)
+	if len(item.Raw) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(item.Raw, &raw) == nil {
+			objects = append(objects, raw)
+		}
+	}
+	if len(item.Data) > 0 {
+		objects = append(objects, item.Data)
+	}
+	if len(item.Metadata) > 0 {
+		objects = append(objects, item.Metadata)
+	}
+	return objects
+}
+
+func rawInternalChatMessageMetadataHasKindPrefix(object map[string]any, prefix string) bool {
+	if len(object) == 0 {
+		return false
+	}
+	passthrough := firstNonNil(object["internal_chat_message_metadata_passthrough"], object["metadata"])
+	switch typed := passthrough.(type) {
+	case map[string]any:
+		return contentItemKindsContainPrefix(typed["content_item_kinds"], prefix)
+	case json.RawMessage:
+		var decoded map[string]any
+		if json.Unmarshal(typed, &decoded) == nil {
+			return contentItemKindsContainPrefix(decoded["content_item_kinds"], prefix)
+		}
+	case string:
+		var decoded map[string]any
+		if strings.TrimSpace(typed) != "" && json.Unmarshal([]byte(typed), &decoded) == nil {
+			return contentItemKindsContainPrefix(decoded["content_item_kinds"], prefix)
+		}
+	}
+	return false
+}
+
+func contentItemKindsContainPrefix(value any, prefix string) bool {
+	for _, kind := range stringSliceFromAny(value) {
+		if strings.HasPrefix(strings.TrimSpace(kind), prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func runtimeUserPromptSessionItem(turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {
@@ -8077,6 +8249,21 @@ func runtimeUserPromptSessionItem(turnID string, params *turn.TurnStartParams, c
 }
 
 func (r *RuntimeRouter) runtimeUserPromptSessionItem(turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {
+	var prepared []map[string]any
+	if r != nil {
+		prepared = r.preparedUserMessageContentFor(turnID)
+	}
+	return runtimeUserPromptSessionItemWithPreparedContent(turnID, params, createdAt, prepared)
+}
+
+func (r *RuntimeRouter) runtimeUserPromptSessionItemResolved(turnID string, params *turn.TurnStartParams, createdAt time.Time) (session.Item, bool) {
+	if r != nil && params != nil && strings.TrimSpace(params.AdmittedUserItemUUID) == "" && r.services.Turns != nil {
+		if admitted := userItemUUIDFromTurnStartWithService(params, r.services.Turns); admitted != "" {
+			resolved := cloneTurnStartParams(params)
+			resolved.AdmittedUserItemUUID = admitted
+			params = resolved
+		}
+	}
 	var prepared []map[string]any
 	if r != nil {
 		prepared = r.preparedUserMessageContentFor(turnID)
@@ -8150,7 +8337,7 @@ func runtimeUserPromptSessionItemWithPreparedContent(turnID string, params *turn
 		content = sessionContentFromPreparedUserBlocks(prepared)
 		dataContent = threadContentFromPreparedUserBlocks(prepared, dataContent)
 	}
-	if strings.TrimSpace(prompt) == "" && len(content) == 0 {
+	if strings.TrimSpace(prompt) == "" && len(content) == 0 && len(dataContent) == 0 {
 		return session.Item{}, false
 	}
 	clientID := ""
@@ -8162,7 +8349,7 @@ func runtimeUserPromptSessionItemWithPreparedContent(turnID string, params *turn
 		data = attachRealtimeProvenance(data, withRealtimeHandoffTurn(params.RealtimeHandoffProvenance, turnID))
 	}
 	return session.Item{
-		ID:             runtimeUserPromptSessionItemID(turnID),
+		ID:             runtimeUserPromptSessionItemIDForParams(turnID, params),
 		ResponseItemID: userInputResponseItemID(userItemUUIDFromTurnStart(params)),
 		Type:           "message",
 		Role:           "user",
@@ -8361,17 +8548,42 @@ func runtimeUserPromptSessionItemID(turnID string) string {
 	return "user-" + safeIdentifier(turnID)
 }
 
+// runtimeUserPromptSessionItemIDForParams uses the core-assigned admission UUID
+// as the UI user item id (Rust #70194). Unit fixtures and legacy callers that
+// construct params directly still use the deterministic turn-based fallback.
+func runtimeUserPromptSessionItemIDForParams(turnID string, params *turn.TurnStartParams) string {
+	if params != nil {
+		if admitted := userItemUUIDFromTurnStart(params); admitted != "" {
+			return admitted
+		}
+	}
+	return runtimeUserPromptSessionItemID(turnID)
+}
+
 func withoutRuntimeUserPromptItem(items []session.Item, turnID string) []session.Item {
+	return withoutRuntimeUserPromptItemForParams(items, turnID, nil, nil)
+}
+
+func withoutRuntimeUserPromptItemForParams(items []session.Item, turnID string, params *turn.TurnStartParams, turns *turn.TurnService) []session.Item {
 	if len(items) == 0 {
 		return items
 	}
-	promptID := runtimeUserPromptSessionItemID(turnID)
+	promptIDs := map[string]struct{}{
+		runtimeUserPromptSessionItemID(turnID): {},
+	}
+	if params != nil {
+		if admitted := userItemUUIDFromTurnStartWithService(params, turns); admitted != "" {
+			promptIDs[admitted] = struct{}{}
+		}
+	}
 	out := items[:0]
 	removed := false
 	for _, item := range items {
-		if !removed && item.ID == promptID {
-			removed = true
-			continue
+		if !removed {
+			if _, ok := promptIDs[item.ID]; ok {
+				removed = true
+				continue
+			}
 		}
 		out = append(out, item)
 	}
@@ -11958,7 +12170,9 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	}
 	sessionItems := additionalContextSessionItems(turnID, additionalContextItems, time.UnixMilli(startedAtMS).UTC())
 	// Rust #66370: a scheduled run can get its whole prompt from additional
-	// context, so keep the prompt itself ahead of the reply.
+	// context, so keep the prompt itself ahead of the reply. When the rendered
+	// world-state item is already present (for example an unchanged context on a
+	// later turn), append the display-only projection so the prompt stays visible.
 	if item, ok := contextOnlyPromptSessionItem(turnID, params, time.UnixMilli(startedAtMS).UTC()); ok {
 		sessionItems = append(sessionItems, item)
 	}
@@ -17455,13 +17669,51 @@ func (r *RuntimeRouter) modelUsesResponsesLite(modelID string) bool {
 	return info != nil && info.UseResponsesLite
 }
 
-// userInputResponseItemID mirrors Rust #57538's admitted user input identity: a
-// host-assigned UUID becomes the reserved `msg_input_<uuid>` id, otherwise a
-// fresh `msg_<uuid-v7>` id is minted for the admitted input.
-func userInputResponseItemID(hostUUID string) string {
-	if trimmed := strings.TrimSpace(hostUUID); trimmed != "" {
+// userInputResponseItemID mirrors Rust #57538/#70194's admitted user input
+// identity: a core-assigned UUID becomes the reserved `msg_input_<uuid>` id.
+// A missing admission UUID has no Responses identity; an unadmitted caller
+// must not mint a second identity at projection time.
+func userInputResponseItemID(admittedUUID string) string {
+	if trimmed := strings.TrimSpace(admittedUUID); trimmed != "" {
 		return protocol.AdmittedUserInputItemID(trimmed)
 	}
+	return ""
+}
+
+// AdmittedToolOutputResponseItemID returns the core-assigned `fco_<uuidv7>`
+// identity for the live turn whose standalone toolOutput lives in params.
+func (r *RuntimeRouter) AdmittedToolOutputResponseItemID(params *turn.TurnStartParams) string {
+	if r == nil || params == nil || params.ToolOutput == nil || r.services.Turns == nil {
+		return ""
+	}
+	return strings.TrimSpace(r.services.Turns.AdmittedToolOutputResponseItemID(params))
+}
+
+func toolOutputResponseItemIDFromTurnStartWithService(params *turn.TurnStartParams, turns *turn.TurnService) string {
+	if params == nil || params.ToolOutput == nil {
+		return ""
+	}
+	if turns != nil {
+		if id := strings.TrimSpace(turns.AdmittedToolOutputResponseItemID(params)); id != "" {
+			return id
+		}
+	}
+	return strings.TrimSpace(params.ToolOutputResponseItemID)
+}
+
+// newTurnItemUUID mirrors Rust's ThreadContextIds::next_turn_item_id: turn
+// items always carry a UUIDv7, independent of the Responses id allocator.
+func newTurnItemUUID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
+}
+
+// unadmittedUserInputResponseItemID preserves the legacy generated `msg_<uuid>`
+// shape for projections that are intentionally outside turn admission (for
+// example a saved realtime transcript chunk).
+func unadmittedUserInputResponseItemID() string {
 	if id, err := uuid.NewV7(); err == nil {
 		return "msg_" + id.String()
 	}
@@ -17472,7 +17724,24 @@ func userItemUUIDFromTurnStart(params *turn.TurnStartParams) string {
 	if params == nil {
 		return ""
 	}
-	return params.UserItemUUID
+	return params.AdmittedUserItemUUID
+}
+
+func userItemUUIDFromTurnStartWithService(params *turn.TurnStartParams, turns *turn.TurnService) string {
+	if params == nil {
+		return ""
+	}
+	if turns != nil {
+		return strings.TrimSpace(turns.AdmittedUserItemUUID(params))
+	}
+	return strings.TrimSpace(params.AdmittedUserItemUUID)
+}
+
+func userItemUUIDFromTurnSteer(params *turn.TurnSteerParams) string {
+	if params == nil {
+		return ""
+	}
+	return params.AdmittedUserItemUUID
 }
 
 func appTurnMetadata(turnID string, extra map[string]any) map[string]any {
@@ -17495,14 +17764,15 @@ func sessionItemFromTurnSteer(params *turn.TurnSteerParams) (session.Item, bool)
 		return session.Item{}, false
 	}
 	now := time.Now().UTC()
-	itemID := strings.TrimSpace(params.ClientUserMessageID)
+	// Rust #70194: the core-assigned admission UUID is both the bare UI item id
+	// and, with the reserved prefix, the Responses message id. Client IDs remain
+	// correlation metadata so identical steers never collide.
+	admittedUUID := userItemUUIDFromTurnSteer(params)
+	itemID := admittedUUID
 	if itemID == "" {
 		itemID = "steer-" + safeIdentifier(params.ExpectedTurnID) + "-" + safeIdentifier(fmt.Sprintf("%d", now.UnixNano()))
 	}
-	// Rust #57538: identical steered inputs stay distinct by keeping the
-	// Responses item identity (host uuid or a fresh `msg_` id) separate from the
-	// UI item id.
-	responseItemID := userInputResponseItemID(params.UserItemUUID)
+	responseItemID := userInputResponseItemID(admittedUUID)
 	metadata := appTurnMetadata(params.ExpectedTurnID, map[string]any{
 		"clientId":            params.ClientUserMessageID,
 		"client_user_message": params.ClientUserMessageID,
@@ -17546,7 +17816,7 @@ func (r *RuntimeRouter) inputItemsFromTurnSteer(params *turn.TurnSteerParams, no
 			}},
 		})
 	}
-	if item := userMessageInputItemFromTurnUserInputs(params.Prompt, params.Input, userInputResponseItemID(params.UserItemUUID)); item != nil {
+	if item := userMessageInputItemFromTurnUserInputs(params.Prompt, params.Input, userInputResponseItemID(userItemUUIDFromTurnSteer(params))); item != nil {
 		prepared := prepareSteerUserMessageItem(item)
 		items = append(items, prepared[0])
 		if noticeEnabled && len(prepared) > 1 {
@@ -17654,10 +17924,14 @@ func userContentItemKinds(content []map[string]any) []string {
 }
 
 // standaloneToolOutputInputItem builds a standalone function_call_output model
-// input item from a turn/start toolOutput (Rust #41002). It carries a name and
-// optional namespace but no call_id, so it is preserved as external context
-// rather than paired to a tool call.
-func standaloneToolOutputInputItem(output *turn.TurnToolOutput, retainClientToolOutputs bool) any {
+// input item from a turn/start toolOutput (Rust #41002). The model-facing
+// ResponseItem carries only id, type, name, optional namespace, and output.
+// kind, is_steer, retain and harness metadata stay on the display item.
+func standaloneToolOutputInputItem(output *turn.TurnToolOutput, _ bool) any {
+	return standaloneToolOutputInputItemWithID(output, "")
+}
+
+func standaloneToolOutputInputItemWithID(output *turn.TurnToolOutput, responseItemID string) any {
 	if output == nil {
 		return nil
 	}
@@ -17666,16 +17940,76 @@ func standaloneToolOutputInputItem(output *turn.TurnToolOutput, retainClientTool
 		"name":   output.Name,
 		"output": output.Output.WireValue(),
 	}
-	if strings.TrimSpace(output.Namespace) != "" {
-		item["namespace"] = output.Namespace
+	if id := strings.TrimSpace(responseItemID); id != "" {
+		item["id"] = id
 	}
-	if output.Retain && retainClientToolOutputs && strings.TrimSpace(output.Name) != "" {
-		// Rust #61344 `pending_turn_input`: a retained, named client tool output
-		// carries an explicit context-window retention decision. The marker stays
-		// out of model requests (session history sanitization drops it).
-		item["harness_metadata"] = map[string]any{"retain_across_windows": true}
+	if namespace := strings.TrimSpace(output.Namespace); namespace != "" {
+		item["namespace"] = namespace
 	}
 	return item
+}
+
+// standaloneToolOutputSessionItem projects a standalone toolOutput into one
+// session item: model-visible Raw without request-irrelevant annotations and
+// display Data carrying kind / isSteer / retention sidecar fields.
+func standaloneToolOutputSessionItem(turnID string, output *turn.TurnToolOutput, responseItemID string, retainClientToolOutputs bool, createdAt time.Time) session.Item {
+	if output == nil {
+		return session.Item{}
+	}
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+	name := strings.TrimSpace(output.Name)
+	namespace := strings.TrimSpace(output.Namespace)
+	responseID := strings.TrimSpace(responseItemID)
+	rawPayload := standaloneToolOutputInputItemWithID(output, responseID)
+	raw, _ := json.Marshal(rawPayload)
+	wireOutput := output.Output.WireValue()
+	data := map[string]any{
+		"name":   name,
+		"output": wireOutput,
+	}
+	if namespace != "" {
+		data["namespace"] = namespace
+	}
+	if kind := output.KindValue(); kind != "" {
+		data["kind"] = kind
+	}
+	if output.Retain && retainClientToolOutputs && name != "" {
+		data["harness_metadata"] = json.RawMessage(`{"retain_across_windows":true}`)
+	}
+	return session.Item{
+		ID:             firstNonEmpty(responseID, "tool-output-"+safeIdentifier(turnID)),
+		ResponseItemID: responseID,
+		Type:           "function_call_output",
+		Name:           name,
+		Namespace:      namespace,
+		Text:           toolOutputBodyText(output.Output),
+		CreatedAt:      createdAt,
+		Data:           data,
+		Metadata:       appTurnMetadata(turnID, nil),
+		Raw:            raw,
+	}
+}
+
+// toolOutputBodyText is the lossy display text of a FunctionCallOutputBody:
+// input_text segments joined with newlines; images, audio and encrypted items
+// are ignored (Rust function_call_output_content_items_to_text).
+func toolOutputBodyText(body turn.TurnToolOutputBody) string {
+	if body.Items == nil {
+		return body.Text
+	}
+	segments := make([]string, 0, len(body.Items))
+	for _, item := range body.Items {
+		if item.Type != "" && item.Type != "input_text" {
+			continue
+		}
+		if strings.TrimSpace(item.Text) == "" {
+			continue
+		}
+		segments = append(segments, item.Text)
+	}
+	return strings.Join(segments, "\n")
 }
 
 // preparedUserMessageInputItem builds the user message input item and runs the
@@ -17687,7 +18021,7 @@ func standaloneToolOutputInputItem(output *turn.TurnToolOutput, retainClientTool
 // which appends the notice right after the user message.
 func (r *RuntimeRouter) preparedUserMessageInputItem(turnID string, params *turn.TurnStartParams) (any, any) {
 	if r == nil || params == nil {
-		return userMessageInputItemFromTurnUserInputs(promptFromTurnStart(params), params.Input), nil
+		return userMessageInputItemFromTurnUserInputs(promptFromTurnStart(params), params.Input, userInputResponseItemID(userItemUUIDFromTurnStart(params))), nil
 	}
 	item := userMessageInputItemFromTurnUserInputs(promptFromTurnStart(params), params.Input, userInputResponseItemID(userItemUUIDFromTurnStart(params)))
 	if item == nil {

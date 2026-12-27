@@ -10708,6 +10708,12 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 	}
 	r.reserveExistingRuntimeTurnIDs(params.ThreadID)
 	response, err := r.requireTurns().Start(params)
+	if err == nil {
+		params.AdmittedUserItemUUID = ""
+		if response != nil {
+			params.AdmittedUserItemUUID = strings.TrimSpace(response.UserItemUUID)
+		}
+	}
 	if err != nil {
 		if reservedRuntime {
 			r.clearActiveRuntimeTurn(params.ThreadID, "")
@@ -12158,6 +12164,12 @@ func (r *RuntimeRouter) handleTurnSteer(request *Request) (*turn.TurnSteerRespon
 	params.Input = turn.ResolveTurnUserInputs(params.Input)
 	captureTurnSteerDictation(params)
 	response, err := r.requireTurns().Steer(params)
+	if err == nil {
+		params.AdmittedUserItemUUID = ""
+		if response != nil {
+			params.AdmittedUserItemUUID = strings.TrimSpace(response.UserItemUUID)
+		}
+	}
 	if err != nil {
 		r.emitCodexTurnSteerAnalyticsEvent(context.Background(), connectionID, params, nil, telemetry.TurnSteerResultRejected, turnSteerAnalyticsRejectionReason(err), createdAt)
 		return nil, turnSteerRuntimeError(err)
@@ -12234,11 +12246,12 @@ func (r *RuntimeRouter) handleTurnSteer(request *Request) (*turn.TurnSteerRespon
 		// from an attested media call names it while typed input stays typed.
 		origin := turn.AcceptedSteerOrigin(params.RealtimeHandoffProvenance)
 		if err := r.requireSteerMailbox().Enqueue(&turn.SteerEnqueueParams{
-			ThreadID:       params.ThreadID,
-			TurnID:         params.ExpectedTurnID,
-			InputItems:     inputItems,
-			ClientMetadata: steerMetadata,
-			Origin:         &origin,
+			ThreadID:            params.ThreadID,
+			TurnID:              params.ExpectedTurnID,
+			InputItems:          inputItems,
+			ClientMetadata:      steerMetadata,
+			ClientUserMessageID: params.ClientUserMessageID,
+			Origin:              &origin,
 		}); err != nil {
 			return nil, err
 		}
@@ -12668,10 +12681,11 @@ func (r *RuntimeRouter) handleReviewStart(request *Request) (*review.StartRespon
 	if err != nil {
 		return nil, err
 	}
-	if err := r.persistEnteredReviewMode(&params, response); err != nil {
+	itemID := newTurnItemUUID()
+	if err := r.persistEnteredReviewMode(&params, response, itemID); err != nil {
 		return nil, err
 	}
-	r.notifyEnteredReviewMode(&params, response)
+	r.notifyEnteredReviewMode(&params, response, itemID)
 	r.startReviewRuntimeAsync(&params, response, request.normalizedConnectionID())
 	return response, nil
 }
@@ -12688,7 +12702,7 @@ func (r *RuntimeRouter) reviewModelOverride() *string {
 	return stringPtrIfNotEmpty(modelID)
 }
 
-func (r *RuntimeRouter) notifyEnteredReviewMode(params *review.StartParams, response *review.StartResponse) {
+func (r *RuntimeRouter) notifyEnteredReviewMode(params *review.StartParams, response *review.StartResponse, itemID string) {
 	if r == nil || params == nil || response == nil {
 		return
 	}
@@ -12702,7 +12716,7 @@ func (r *RuntimeRouter) notifyEnteredReviewMode(params *review.StartParams, resp
 		turnID = "review-" + strings.TrimSpace(params.ThreadID)
 	}
 	item := ThreadItem{
-		ID:   turnID,
+		ID:   itemID,
 		Type: "enteredReviewMode",
 		Text: review.UserFacingHintForTarget(params.Target.ToTarget()),
 	}
@@ -12721,7 +12735,7 @@ func (r *RuntimeRouter) notifyEnteredReviewMode(params *review.StartParams, resp
 	})
 }
 
-func (r *RuntimeRouter) persistEnteredReviewMode(params *review.StartParams, response *review.StartResponse) error {
+func (r *RuntimeRouter) persistEnteredReviewMode(params *review.StartParams, response *review.StartResponse, itemID string) error {
 	if r == nil || params == nil || response == nil || !r.hasRuntimeThreadStore() {
 		return nil
 	}
@@ -12736,7 +12750,7 @@ func (r *RuntimeRouter) persistEnteredReviewMode(params *review.StartParams, res
 	hint := review.UserFacingHintForTarget(params.Target.ToTarget())
 	createdAt := time.Now().UTC()
 	item := session.Item{
-		ID:        turnID,
+		ID:        itemID,
 		Type:      "enteredReviewMode",
 		Text:      hint,
 		CreatedAt: createdAt,

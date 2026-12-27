@@ -565,12 +565,13 @@ type interactiveUserInputBroker struct {
 }
 
 type interactiveInterruptController struct {
-	mu           sync.Mutex
-	cancel       context.CancelFunc
-	seq          int64
-	threadID     string
-	turnID       string
-	steerMailbox *turn.SteerMailbox
+	mu               sync.Mutex
+	cancel           context.CancelFunc
+	seq              int64
+	threadID         string
+	turnID           string
+	steerMailbox     *turn.SteerMailbox
+	steerReceiptSink func(protocol.ThreadItem)
 }
 
 func newInteractiveApprovalBroker() *interactiveApprovalBroker {
@@ -661,6 +662,24 @@ func (c *interactiveInterruptController) setActive(threadID string, turnID strin
 	c.mu.Unlock()
 }
 
+func (c *interactiveInterruptController) setSteerReceiptSink(sink func(protocol.ThreadItem)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.steerReceiptSink = sink
+	c.mu.Unlock()
+}
+
+func (c *interactiveInterruptController) clearSteerReceiptSink() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.steerReceiptSink = nil
+	c.mu.Unlock()
+}
+
 func (c *interactiveInterruptController) steer(request codextea.SubmitRequest, cwd string) error {
 	if c == nil {
 		return errors.New("no active turn to steer")
@@ -669,6 +688,7 @@ func (c *interactiveInterruptController) steer(request codextea.SubmitRequest, c
 	threadID := c.threadID
 	turnID := c.turnID
 	mailbox := c.steerMailbox
+	receiptSink := c.steerReceiptSink
 	c.mu.Unlock()
 	if threadID == "" || turnID == "" || mailbox == nil {
 		return errors.New("no active turn to steer")
@@ -694,11 +714,37 @@ func (c *interactiveInterruptController) steer(request codextea.SubmitRequest, c
 		prompt = ""
 	}
 	inputs = applySubmitTaskReferences(inputs, request.MentionBindings, threadID)
-	item := codexexec.UserMessageInputItemFromTurnInputs(prompt, inputs, cwd)
+	admittedUUID := newInteractiveUserItemUUID()
+	item := codexexec.UserMessageInputItemFromTurnInputs(prompt, inputs, cwd, protocol.AdmittedUserInputItemID(admittedUUID))
 	if item == nil {
 		return errors.New("steer input must not be empty")
 	}
-	return mailbox.Enqueue(&turn.SteerEnqueueParams{ThreadID: threadID, TurnID: turnID, InputItems: []any{item}})
+	clientID := strings.TrimSpace(request.ClientID)
+	if err := mailbox.Enqueue(&turn.SteerEnqueueParams{
+		ThreadID:            threadID,
+		TurnID:              turnID,
+		InputItems:          []any{item},
+		ClientUserMessageID: clientID,
+	}); err != nil {
+		return err
+	}
+	if receiptSink != nil {
+		userItem := protocol.ThreadItem{
+			ID:       admittedUUID,
+			Type:     "user_message",
+			Text:     strings.TrimSpace(prompt),
+			ClientID: clientID,
+		}
+		receiptSink(userItem)
+	}
+	return nil
+}
+
+func newInteractiveUserItemUUID() string {
+	if id, err := uuid.NewV7(); err == nil {
+		return id.String()
+	}
+	return uuid.NewString()
 }
 
 func (c *interactiveInterruptController) interruptCommand() bubbletea.Cmd {
@@ -753,6 +799,7 @@ func (c *interactiveInterruptController) interruptThread(threadID string) bool {
 	c.cancel = nil
 	c.threadID = ""
 	c.turnID = ""
+	c.steerReceiptSink = nil
 	c.mu.Unlock()
 	// begin()'s done() drains the steer mailbox of the finishing turn; keep that
 	// guarantee when the interrupt short-circuits the turn.
@@ -5308,7 +5355,7 @@ func interactiveSessionMessagesFromItems(items []session.Item, cwd string, proje
 		if interactiveSessionItemIsHiddenContextInstruction(item) || interactiveSessionItemIsReviewUserMessage(item) || (inReviewMode && normalizeInteractiveSessionItemRole(item.Role) == "user") {
 			continue
 		}
-		if interactiveSessionItemIsToolOutput(item) {
+		if interactiveSessionItemIsToolOutput(item) && itemType != "functioncalloutput" {
 			// The paired call owns the rendered row (Rust tools.rs).
 			continue
 		}
@@ -5725,6 +5772,11 @@ func interactiveSessionMessageFromItem(item session.Item, projection reasoningPr
 	itemType := normalizeInteractiveSessionItemType(item.Type)
 	role := normalizeInteractiveSessionItemRole(item.Role)
 	switch {
+	case itemType == "functioncalloutput":
+		if cell, ok := chatwidget.ReplayDelegatedToolOutputCell(sessionItemAsThreadItem(item)); ok {
+			return remoteTUIHistoryCellMessage(cell, interactiveResumeTranscriptWidth), true
+		}
+		return codextui.Message{}, false
 	case itemType == "usermessage" || role == "user":
 		text := interactiveSessionItemUserText(item)
 		localImages, remoteImages := interactiveSessionPromptImages(item.Content)
@@ -5943,12 +5995,38 @@ func interactiveSessionItemReasoningText(item session.Item) string {
 // sessionItemAsThreadItem adapts a local session item to the app-server thread
 // item the shared reasoning projection reads (its id, type, text, and data).
 func sessionItemAsThreadItem(item session.Item) appserver.ThreadItem {
+	data := map[string]any(item.Data)
+	output, _ := sessionItemOutputJSON(item, data)
 	return appserver.ThreadItem{
-		ID:   strings.TrimSpace(item.ID),
-		Type: item.Type,
-		Text: strings.TrimSpace(item.Text),
-		Data: map[string]any(item.Data),
+		ID:        strings.TrimSpace(item.ID),
+		Type:      item.Type,
+		Name:      strings.TrimSpace(item.Name),
+		Namespace: strings.TrimSpace(item.Namespace),
+		Text:      strings.TrimSpace(item.Text),
+		Data:      data,
+		Output:    output,
 	}
+}
+
+// sessionItemOutputJSON extracts the standalone FunctionCallOutput body without
+// treating the whole recorded ResponseItem as the output body.
+func sessionItemOutputJSON(item session.Item, data map[string]any) ([]byte, bool) {
+	if data != nil {
+		if value, present := data["output"]; present && value != nil {
+			encoded, err := json.Marshal(value)
+			return encoded, err == nil
+		}
+	}
+	if len(item.Raw) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(item.Raw, &raw) == nil {
+			if value, present := raw["output"]; present && value != nil {
+				encoded, err := json.Marshal(value)
+				return encoded, err == nil
+			}
+		}
+	}
+	return nil, false
 }
 
 func interactiveSessionItemToolText(item session.Item) string {
@@ -6525,19 +6603,20 @@ func runInteractiveTurn(ctx context.Context, root *cli.RootOptions, runner inter
 				send(codextea.SteerCommittedMsg{Count: count})
 			}
 		}
+		controller.setSteerReceiptSink(func(userItem protocol.ThreadItem) {
+			streamWriter.HandleEvent(protocol.ItemStarted(userItem))
+			streamWriter.HandleEvent(protocol.ItemCompleted(userItem))
+		})
+		defer controller.clearSteerReceiptSink()
 	}
-	// Rust records an admitted user input as a turn item before sampling
-	// (session/mod.rs record_user_message -> ItemStarted + ItemCompleted). The
-	// TUI relies on that receipt to acknowledge the prompt and to start the
-	// automatic thread title; the embedded Go TUI drives codexexec directly, so
-	// it mirrors the same receipt here. Internal-only inputs stay invisible.
-	if userText := strings.TrimSpace(request.Prompt); userText != "" || len(inputs) > 0 {
-		clientID := strings.TrimSpace(request.ClientID)
-		itemID := clientID
-		if itemID == "" {
-			itemID = "user-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	execRequest.ClientUserMessageID = strings.TrimSpace(request.ClientID)
+	execRequest.OnUserItemAdmitted = func(threadID, turnID, itemID, responseItemID, clientID, text string) {
+		userItem := protocol.ThreadItem{
+			ID:       itemID,
+			Type:     "user_message",
+			Text:     text,
+			ClientID: clientID,
 		}
-		userItem := protocol.ThreadItem{ID: itemID, Type: "user_message", Text: userText, ClientID: clientID}
 		streamWriter.HandleEvent(protocol.ItemStarted(userItem))
 		streamWriter.HandleEvent(protocol.ItemCompleted(userItem))
 	}

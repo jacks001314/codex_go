@@ -134,10 +134,34 @@ type TurnToolOutput struct {
 	Name      string             `json:"name"`
 	Namespace string             `json:"namespace,omitempty"`
 	Output    TurnToolOutputBody `json:"output"`
+	// Kind is the sender-provided display classification (Rust
+	// FunctionCallOutputKind). Delegation and automation prompts must be text.
+	Kind any `json:"kind,omitempty"`
 	// Retain marks a client-submitted tool output that must be retained as
 	// client-authored history (Rust #52671 `retain` annotation). The marker is
 	// stored as harness metadata and never reaches a model request.
 	Retain bool `json:"retain,omitempty"`
+}
+
+// TurnToolOutputKind returns the canonical camelCase classification, or empty
+// when the sender omitted it or supplied an unsupported value.
+func (o *TurnToolOutput) KindValue() string {
+	if o == nil {
+		return ""
+	}
+	value, _ := o.Kind.(string)
+	switch value {
+	case "toolResult", "delegation", "automation":
+		return value
+	default:
+		return ""
+	}
+}
+
+// IsPrompt reports whether the classification identifies a delivered prompt.
+func (o *TurnToolOutput) IsPrompt() bool {
+	kind := o.KindValue()
+	return kind == "delegation" || kind == "automation"
 }
 
 // TurnToolOutputBody is the on-wire FunctionCallOutputBody of a standalone tool
@@ -330,10 +354,18 @@ type TurnStartParams struct {
 	// app-server wire: the queue extension carries it beside the queued input, so
 	// it stays host-only and reaches the turn through Request.InternalParams.
 	ClientTurnID string `json:"-"`
-	// UserItemUUID is the host-assigned UUID for this input's Responses item
-	// (Rust #57538 TurnInputRequest::user_item_uuid). It is never part of the
-	// app-server wire; in-process hosts set it directly.
-	UserItemUUID string `json:"-"`
+	// AdmittedUserItemUUID is assigned by TurnService when a nonempty
+	// TurnInput::UserInput enters the turn (Rust #70194 core admission).
+	// Hosts never set it; the service overwrites or clears it on every Start
+	// call. AdmittedUserStatus distinguishes a raw Responses item (no new id)
+	// from an empty input.
+	AdmittedUserItemUUID string `json:"-"`
+	admittedTurnID       string
+	admittedUUID         string
+	// ToolOutputResponseItemID is the core-assigned Responses identity for a
+	// standalone toolOutput (Rust ResponseItem::id_prefix -> `fco_<uuidv7>`).
+	// Hosts cannot inject it; TurnService clears it and mints one on admission.
+	ToolOutputResponseItemID string `json:"-"`
 	// UsedDictation records the per-input provenance removed from Responses
 	// metadata before sampling (Rust #61215 codex_app_used_dictation).
 	UsedDictation *bool `json:"-"`
@@ -553,8 +585,17 @@ func (p *TurnStartParams) Validate() error {
 		if strings.TrimSpace(p.ToolOutput.Name) == "" {
 			return fmt.Errorf("%w: toolOutput.name must not be empty", ErrInvalidTurnRequest)
 		}
-		if userInputTextChars(p.Prompt, p.Input) > 0 {
+		if strings.TrimSpace(p.Prompt) != "" || len(p.Input) > 0 {
 			return fmt.Errorf("%w: toolOutput cannot be combined with nonempty input", ErrInvalidTurnRequest)
+		}
+		if p.ToolOutput.Kind != nil {
+			value, ok := p.ToolOutput.Kind.(string)
+			if !ok || value != p.ToolOutput.KindValue() || p.ToolOutput.KindValue() == "" {
+				return fmt.Errorf("%w: toolOutput.kind must be toolResult, delegation, or automation", ErrInvalidTurnRequest)
+			}
+		}
+		if p.ToolOutput.IsPrompt() && p.ToolOutput.Output.Items != nil {
+			return fmt.Errorf("%w: toolOutput.output must be a string when toolOutput.kind is delegation or automation", ErrInvalidTurnRequest)
 		}
 		if p.ToolOutput.Output.Items != nil && p.ToolOutput.Output.Text != "" {
 			return fmt.Errorf("%w: toolOutput.output must be either text or content items", ErrInvalidTurnRequest)
@@ -629,9 +670,11 @@ type TurnSteerParams struct {
 	Prompt              string          `json:"prompt,omitempty"`
 	ApprovalsReviewer   *string         `json:"approvalsReviewer,omitempty"`
 	ClientUserMessageID string          `json:"clientUserMessageId,omitempty"`
-	// UserItemUUID is the host-assigned UUID for this steer's Responses item
-	// (Rust #57538); it is never part of the app-server wire.
-	UserItemUUID string `json:"-"`
+	// AdmittedUserItemUUID is assigned by TurnService when a nonempty
+	// TurnInput::UserInput is admitted (Rust #70194). Hosts never set it.
+	AdmittedUserItemUUID string `json:"-"`
+	admittedTurnID       string
+	admittedUUID         string
 	// UsedDictation records the steer's per-input provenance after the metadata
 	// key is removed before sampling (Rust #61215 codex_app_used_dictation).
 	UsedDictation *bool `json:"-"`
@@ -727,10 +770,18 @@ func (p *TurnCompleteParams) Validate() error {
 
 type TurnStartResponse struct {
 	Turn TurnRecord `json:"turn"`
+	// UserItemUUID is the core-assigned admission id for the submitted user
+	// input (Rust #70194 TurnInputSubmission::Started::user_item_uuid). It is
+	// published to in-process callers, not on the app-server wire.
+	UserItemUUID string `json:"-"`
 }
 
 type TurnSteerResponse struct {
 	TurnID string `json:"turnId"`
+	// UserItemUUID is the core-assigned admission id for this steer input
+	// (Rust #70194 SteerSubmission::Steered::user_item_uuid). Hosts never
+	// provide this value; it is returned for in-process correlation.
+	UserItemUUID string `json:"-"`
 }
 
 // TurnSettingsUpdateParams mirrors the Rust turn/settings/update request
@@ -1012,6 +1063,40 @@ func NewTurnService() *TurnService {
 	return &TurnService{reserved: map[string]struct{}{}, active: map[string]TurnRecord{}, now: time.Now}
 }
 
+// AdmittedUserItemUUID returns the admission identity assigned to the live turn
+// whose inputs live in params. The service stores the admission id in private
+// per-params fields, so hosts can never inject or rewrite an admitted message id.
+func (s *TurnService) AdmittedUserItemUUID(params *TurnStartParams) string {
+	if s == nil || params == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	threadID := strings.TrimSpace(params.ThreadID)
+	active, ok := s.active[threadID]
+	if !ok || params.admittedTurnID == "" || strings.TrimSpace(params.admittedTurnID) != active.ID {
+		return ""
+	}
+	return strings.TrimSpace(params.admittedUUID)
+}
+
+// AdmittedToolOutputResponseItemID returns the `fco_<uuidv7>` identity assigned
+// to the live turn whose standalone toolOutput lives in params. The service
+// verifies the private admission marker, so hosts cannot inject or rewrite it.
+func (s *TurnService) AdmittedToolOutputResponseItemID(params *TurnStartParams) string {
+	if s == nil || params == nil || params.ToolOutput == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	threadID := strings.TrimSpace(params.ThreadID)
+	active, ok := s.active[threadID]
+	if !ok || params.admittedTurnID == "" || strings.TrimSpace(params.admittedTurnID) != active.ID {
+		return ""
+	}
+	return strings.TrimSpace(params.ToolOutputResponseItemID)
+}
+
 // ReserveExistingTurnIDs records turn IDs already persisted on a thread so a
 // recovered process does not allocate one of them again. Sequential legacy IDs
 // advance the generator past the highest reserved number.
@@ -1062,6 +1147,12 @@ func (s *TurnService) Start(params *TurnStartParams) (*TurnStartResponse, error)
 	if err := params.Validate(); err != nil {
 		return nil, err
 	}
+	// The core assigns identity on admission (Rust #70194). A caller cannot
+	// inject a pre-admitted ID, and an empty submission cannot inherit one.
+	params.AdmittedUserItemUUID = ""
+	params.admittedTurnID = ""
+	params.admittedUUID = ""
+	params.ToolOutputResponseItemID = ""
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var turnID string
@@ -1086,13 +1177,23 @@ func (s *TurnService) Start(params *TurnStartParams) (*TurnStartResponse, error)
 		Inputs:       append([]TurnUserInput(nil), params.Input...),
 	}
 	s.active[params.ThreadID] = turn
-	return &TurnStartResponse{Turn: turn}, nil
+	admittedUUID := admittedUserItemUUID(params.Prompt, params.Input, params.ToolOutput != nil, params.RealtimeHandoffProvenance)
+	params.AdmittedUserItemUUID = admittedUUID
+	params.admittedTurnID = turnID
+	params.admittedUUID = admittedUUID
+	if params.ToolOutput != nil {
+		params.ToolOutputResponseItemID = newToolOutputResponseItemID()
+	}
+	return &TurnStartResponse{Turn: turn, UserItemUUID: admittedUUID}, nil
 }
 
 func (s *TurnService) Steer(params *TurnSteerParams) (*TurnSteerResponse, error) {
 	if err := params.Validate(); err != nil {
 		return nil, err
 	}
+	params.AdmittedUserItemUUID = ""
+	params.admittedTurnID = ""
+	params.admittedUUID = ""
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	turn, ok := s.active[params.ThreadID]
@@ -1102,7 +1203,50 @@ func (s *TurnService) Steer(params *TurnSteerParams) (*TurnSteerResponse, error)
 	if turn.ID != params.ExpectedTurnID {
 		return nil, fmt.Errorf("%w: expected active turn id `%s` but found `%s`", ErrExpectedTurnMismatch, params.ExpectedTurnID, turn.ID)
 	}
-	return &TurnSteerResponse{TurnID: turn.ID}, nil
+	admittedUUID := admittedUserItemUUID(params.Prompt, params.Input, false, params.RealtimeHandoffProvenance)
+	params.AdmittedUserItemUUID = admittedUUID
+	params.admittedTurnID = turn.ID
+	params.admittedUUID = admittedUUID
+	return &TurnSteerResponse{TurnID: turn.ID, UserItemUUID: admittedUUID}, nil
+}
+
+// newToolOutputResponseItemID mirrors Rust's assign_missing_item_id for a
+// standalone FunctionCallOutput: id_prefix is `fco`, suffixed with UUIDv7.
+func newToolOutputResponseItemID() string {
+	if generated, err := uuid.NewV7(); err == nil {
+		return "fco_" + generated.String()
+	}
+	return "fco_" + uuid.NewString()
+}
+
+// admittedUserItemUUID implements the core admission identity from Rust #70194:
+// only a nonempty TurnInput::UserInput receives an id, and realtime handoffs
+// reuse their already-advertised event UUID. Empty inputs and raw Responses
+// items (including standalone toolOutput) receive none. Every other submission
+// gets a fresh UUIDv7 so identical text and client ids remain distinct.
+func admittedUserItemUUID(prompt string, inputs []TurnUserInput, standaloneToolOutput bool, realtimeProvenance map[string]any) string {
+	if standaloneToolOutput || (strings.TrimSpace(prompt) == "" && len(inputs) == 0) {
+		return ""
+	}
+	if realtimeProvenance != nil {
+		if raw, ok := realtimeProvenance["event_id"].(string); ok {
+			if parsed, err := uuid.Parse(strings.TrimSpace(raw)); err == nil {
+				return parsed.String()
+			}
+		}
+	}
+	if generated, err := uuid.NewV7(); err == nil {
+		return generated.String()
+	}
+	return uuid.NewString()
+}
+
+// turnUserInputsHaveUserContent mirrors Rust TurnInput::UserInput's nonempty
+// input-vector check (#70194). Admission looks at whether the submitted input
+// vector is empty; later model-content projection may skip control entries such
+// as skill and mention, but the admitted user message still receives an id.
+func turnUserInputsHaveUserContent(inputs []TurnUserInput) bool {
+	return len(inputs) > 0
 }
 
 func (s *TurnService) Interrupt(params *TurnInterruptParams) (*TurnInterruptResponse, error) {

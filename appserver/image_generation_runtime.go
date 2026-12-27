@@ -168,7 +168,7 @@ func (r *RuntimeRouter) imageGenerationInputItemsForTurn(threadID string, params
 	if params != nil {
 		inputs = params.Input
 	}
-	if current := userMessageInputItemFromTurnUserInputs(promptFromTurnStart(params), inputs); current != nil {
+	if current := userMessageInputItemFromTurnUserInputs(promptFromTurnStart(params), inputs, userInputResponseItemID(userItemUUIDFromTurnStartWithService(params, r.services.Turns))); current != nil {
 		items = append(items, current)
 	}
 	return items

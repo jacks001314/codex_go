@@ -116,3 +116,72 @@ func TestDelegatedThreadIsListedBeforeUserFollowupLikeRust(t *testing.T) {
 		}
 	}
 }
+
+// Rust #68719/#66370: state extraction applies the delivered-prompt rules to
+// explicit kinds, hiding scheduled metadata and structured output.
+func TestBackfillDeliveredPromptPreviewHonorsExplicitKindLikeRust(t *testing.T) {
+	scheduledOutput := "Automation: nightly\nAutomation ID: 42\nAutomation memory: /private/run.md\nLast run: 2026-12-26\n\nRun the checks."
+	cases := []struct {
+		name string
+		item map[string]any
+		want string
+	}{
+		{
+			name: "explicit delegation text",
+			item: map[string]any{
+				"type": "FunctionCallOutput", "name": "assign", "namespace": "tasks",
+				"kind": "delegation", "output": "Check the delegated build.",
+			},
+			want: "Check the delegated build.",
+		},
+		{
+			name: "explicit automation hides metadata",
+			item: map[string]any{
+				"type": "FunctionCallOutput", "name": "send_schedule", "namespace": "tasks",
+				"kind": "automation", "output": scheduledOutput,
+			},
+			want: "Run the checks.",
+		},
+		{
+			name: "externally tagged legacy function call output",
+			item: map[string]any{
+				"type": "function_call_output", "name": "create_thread", "namespace": "codex_app",
+				"output": "<codex_delegation>\n  <source_thread_id>s</source_thread_id>\n  <input>Legacy task.</input>\n</codex_delegation>",
+			},
+			want: "Legacy task.",
+		},
+		{
+			name: "structured explicit delegation is hidden",
+			item: map[string]any{
+				"type": "FunctionCallOutput", "name": "assign", "namespace": "tasks", "kind": "delegation",
+				"output": []any{map[string]any{"type": "input_text", "text": "Check the build."}},
+			},
+		},
+		{
+			name: "toolResult kind is hidden",
+			item: map[string]any{
+				"type": "FunctionCallOutput", "name": "create_thread", "namespace": "codex_app",
+				"kind": "toolResult", "output": "<codex_delegation><source_thread_id>s</source_thread_id><input>x</input></codex_delegation>",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata := &rolloutThreadMetadata{}
+			raw, err := json.Marshal(map[string]any{
+				"type": "item_completed",
+				"item": tc.item,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			applyEventToBackfill(metadata, raw)
+			if metadata.preview != tc.want {
+				t.Fatalf("preview = %q, want %q", metadata.preview, tc.want)
+			}
+			if metadata.firstUserMessage != "" || metadata.title != "" {
+				t.Fatalf("delivered prompt polluted user metadata: %+v", metadata)
+			}
+		})
+	}
+}

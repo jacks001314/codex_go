@@ -100,3 +100,30 @@ func TestTurnToolOutputStructuredValidationLikeRust(t *testing.T) {
 		t.Fatalf("mixed tool output error = %v, want ErrInvalidTurnRequest", err)
 	}
 }
+
+// Rust #68719 FunctionCallOutputKind is a closed camelCase enum. Unknown or
+// padded values are rejected instead of being normalized into a prompt kind.
+func TestTurnToolOutputKindValidationLikeRust(t *testing.T) {
+	for _, kind := range []any{"toolResult", "delegation", "automation", nil} {
+		body := ToolOutputText("ok")
+		params := TurnStartParams{ThreadID: "thread-kind", ToolOutput: &TurnToolOutput{Name: "assign", Output: body, Kind: kind}}
+		if err := params.Validate(); err != nil {
+			t.Fatalf("Validate(kind=%#v) error = %v", kind, err)
+		}
+	}
+	for _, kind := range []any{" toolResult ", " delegation ", "unknown", "DELEGATION", "tool_result", 7, true, map[string]any{}} {
+		params := TurnStartParams{ThreadID: "thread-kind", ToolOutput: &TurnToolOutput{Name: "assign", Output: ToolOutputText("ok"), Kind: kind}}
+		if err := params.Validate(); !errors.Is(err, ErrInvalidTurnRequest) {
+			t.Fatalf("Validate(kind=%#v) error = %v, want ErrInvalidTurnRequest", kind, err)
+		}
+	}
+	for _, kind := range []string{"delegation", "automation"} {
+		params := TurnStartParams{ThreadID: "thread-kind", ToolOutput: &TurnToolOutput{
+			Name: "assign", Kind: kind,
+			Output: ToolOutputContentItems(FunctionCallOutputContentItem{Type: "input_text", Text: "ok"}),
+		}}
+		if err := params.Validate(); !errors.Is(err, ErrInvalidTurnRequest) {
+			t.Fatalf("Validate(structured kind=%q) error = %v, want ErrInvalidTurnRequest", kind, err)
+		}
+	}
+}
