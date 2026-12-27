@@ -31,16 +31,19 @@ func (m *Model) applySafetyBufferingUpdate(msg ModelSafetyBufferingMsg) {
 		return
 	}
 	m.safetyBuffering.RecordTurn(turnID)
+	m.safetyBufferingDaybreakPaused = m.currentTurnDaybreakPaused(turnID)
 	fasterModel := ""
 	if msg.FasterModel != nil {
 		fasterModel = strings.TrimSpace(*msg.FasterModel)
 	}
+	canRetry := fasterModel != "" && !m.isDaybreakSideChatThread(m.currentThreadID()) &&
+		m.canRetryTurnWithModel(fasterModel, m.safetyBufferingDaybreakPaused)
 	result := m.safetyBuffering.ApplyWithContext(
 		chatwidget.SafetyBufferingUpdate{
 			TurnID:          turnID,
 			ShowBufferingUI: true,
 			FasterModel:     fasterModel,
-			CanRetry:        fasterModel != "",
+			CanRetry:        canRetry,
 		},
 		chatwidget.SafetyBufferingContext{
 			AgentTurnRunning: m.isTaskRunning(),
@@ -60,6 +63,69 @@ func (m *Model) applySafetyBufferingUpdate(msg ModelSafetyBufferingMsg) {
 	}
 }
 
+// recordTurnSubmission associates the active user submission with its admitted
+// turn id (Rust #70381 safety_retry_turn). The association is what lets a later
+// safety-buffering notification recover whether that turn was submitted while
+// Daybreak was paused, even after newer submissions exist.
+func (m *Model) recordTurnSubmission(turnID string) {
+	if m == nil || len(m.submitRequests) == 0 {
+		return
+	}
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
+	if m.turnSubmitRequests == nil {
+		m.turnSubmitRequests = map[string]SubmitRequest{}
+	}
+	if _, ok := m.turnSubmitRequests[turnID]; ok {
+		return
+	}
+	request := cloneSubmitRequest(m.submitRequests[len(m.submitRequests)-1])
+	if !request.DaybreakPaused {
+		servingModel := strings.TrimSpace(request.Model)
+		if servingModel == "" && m.State != nil {
+			servingModel = strings.TrimSpace(m.State.Model)
+		}
+		if paused := m.pausedDaybreakModel(); paused != "" && paused == servingModel {
+			request.DaybreakPaused = true
+		}
+	}
+	m.turnSubmitRequests[turnID] = request
+}
+
+// currentTurnDaybreakPaused reports whether the active turn was submitted while
+// Daybreak was paused for its serving model (Rust #70381 safety_retry_turn).
+func (m *Model) currentTurnDaybreakPaused(turnID string) bool {
+	if m == nil {
+		return false
+	}
+	turnID = strings.TrimSpace(turnID)
+	if turnID != "" {
+		if request, ok := m.turnSubmitRequests[turnID]; ok {
+			return request.DaybreakPaused
+		}
+	}
+	if len(m.submitRequests) == 0 {
+		return false
+	}
+	if current := strings.TrimSpace(m.currentTurnID); current != "" && turnID != "" && current != turnID {
+		return false
+	}
+	if len(m.submitRequests) != 1 {
+		return false
+	}
+	request := m.submitRequests[0]
+	if request.DaybreakPaused {
+		return true
+	}
+	servingModel := strings.TrimSpace(request.Model)
+	if servingModel == "" && m.State != nil {
+		servingModel = strings.TrimSpace(m.State.Model)
+	}
+	return servingModel != "" && m.pausedDaybreakModel() == servingModel
+}
+
 // clearSafetyBuffering dismisses the buffering/confirmation view and drops the
 // active buffering state.
 func (m *Model) clearSafetyBuffering() {
@@ -69,6 +135,7 @@ func (m *Model) clearSafetyBuffering() {
 	m.safetyBuffering.Clear()
 	m.safetyBufferingThreadID = ""
 	m.safetyBufferingFasterModel = ""
+	m.safetyBufferingDaybreakPaused = false
 	if m.modal != nil && m.modal.id == chatwidget.SafetyBufferingPromptViewID {
 		m.modal = nil
 	}
@@ -83,6 +150,9 @@ func (m *Model) applySafetyBufferingModalOption(optionID string) bubbletea.Cmd {
 	}
 	switch strings.TrimSpace(optionID) {
 	case "retry":
+		if !m.canRetryTurnWithModel(m.safetyBufferingFasterModel, m.safetyBufferingDaybreakPaused) {
+			return nil
+		}
 		m.openSelectionViewModal(ModalKindGeneric, chatwidget.NewSafetyBufferingConfirmationView(m.modelDisplayName(m.safetyBufferingFasterModel)))
 		return nil
 	case "wait":
@@ -94,7 +164,8 @@ func (m *Model) applySafetyBufferingModalOption(optionID string) bubbletea.Cmd {
 	case "learn-more":
 		m.openSelectionViewModal(ModalKindGeneric, chatwidget.NewSafetyBufferingPromptView(
 			m.safetyBufferingFasterModel,
-			strings.TrimSpace(m.safetyBufferingFasterModel) != "",
+			strings.TrimSpace(m.safetyBufferingFasterModel) != "" &&
+				m.canRetryTurnWithModel(m.safetyBufferingFasterModel, m.safetyBufferingDaybreakPaused),
 		))
 		if m.onAppLinkAction == nil {
 			return nil
@@ -104,6 +175,11 @@ func (m *Model) applySafetyBufferingModalOption(optionID string) bubbletea.Cmd {
 		threadID := m.safetyBufferingThreadID
 		turnID := strings.TrimSpace(m.safetyBuffering.ActiveTurnID)
 		model := m.safetyBufferingFasterModel
+		daybreakPaused := m.safetyBufferingDaybreakPaused
+		if !m.canRetryTurnWithModel(model, daybreakPaused) {
+			m.clearSafetyBuffering()
+			return nil
+		}
 		prompt := m.lastUserMessagePrompt()
 		m.clearSafetyBuffering()
 		if m.onSafetyBufferingRetry == nil {
@@ -112,7 +188,7 @@ func (m *Model) applySafetyBufferingModalOption(optionID string) bubbletea.Cmd {
 			m.refreshTranscript()
 			return nil
 		}
-		return m.onSafetyBufferingRetry(threadID, turnID, model, prompt)
+		return m.onSafetyBufferingRetry(threadID, turnID, model, prompt, daybreakPaused)
 	default:
 		return nil
 	}

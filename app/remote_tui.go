@@ -899,8 +899,8 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnInterrupt: func() bubbletea.Cmd {
 			return interrupts.interruptCommand()
 		},
-		OnSafetyBufferingRetry: func(threadID, turnID, model, prompt string) bubbletea.Cmd {
-			return interactiveRemoteSafetyBufferingRetryCommand(ctx, root, endpoint, state, threadID, turnID, model, prompt, brokers, taskToolsHost)
+		OnSafetyBufferingRetry: func(threadID, turnID, model, prompt string, daybreakPaused bool) bubbletea.Cmd {
+			return interactiveRemoteSafetyBufferingRetryCommand(ctx, root, endpoint, state, threadID, turnID, model, prompt, daybreakPaused, brokers, taskToolsHost)
 		},
 		OnModalResponse: func(response codextea.ModalResponse) bubbletea.Cmd {
 			brokers.respond(response)
@@ -4305,7 +4305,7 @@ func interactiveRemoteGoalContinuationCommand(ctx context.Context, root *cli.Roo
 // retry: it interrupts the buffered turn, forks the thread before that turn
 // with the server-selected faster model, and starts a retry on the fork (Rust
 // #42380).
-func interactiveRemoteSafetyBufferingRetryCommand(ctx context.Context, root *cli.RootOptions, endpoint *appserverdaemon.RemoteAppServerEndpoint, state *codextui.State, threadID string, turnID string, model string, prompt string, brokers remoteTUIBrokers, taskTools ...*taskToolsMCPHost) bubbletea.Cmd {
+func interactiveRemoteSafetyBufferingRetryCommand(ctx context.Context, root *cli.RootOptions, endpoint *appserverdaemon.RemoteAppServerEndpoint, state *codextui.State, threadID string, turnID string, model string, prompt string, daybreakPaused bool, brokers remoteTUIBrokers, taskTools ...*taskToolsMCPHost) bubbletea.Cmd {
 	var taskToolsHost *taskToolsMCPHost
 	if len(taskTools) > 0 {
 		taskToolsHost = taskTools[0]
@@ -4356,7 +4356,11 @@ func interactiveRemoteSafetyBufferingRetryCommand(ctx context.Context, root *cli
 			if state != nil {
 				state.SetThreadID(strings.TrimSpace(forkResponse.Thread.ID))
 			}
-			runInteractiveRemoteTurn(ctx, root, endpoint, state, codextea.SubmitRequest{Prompt: strings.TrimSpace(prompt), Model: fasterModel}, messages, brokers, nil, taskToolsHost)
+			retryRequest := codextea.SubmitRequest{Prompt: strings.TrimSpace(prompt), Model: fasterModel, DaybreakPaused: daybreakPaused}
+			if daybreakPaused {
+				retryRequest.CyberAccessProgram = "standard"
+			}
+			runInteractiveRemoteTurn(ctx, root, endpoint, state, retryRequest, messages, brokers, nil, taskToolsHost)
 		}()
 		return codextea.StreamStartedMsg{Messages: messages}
 	}

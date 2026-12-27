@@ -858,7 +858,7 @@ func (m *Model) statusControlsRuntime() chatwidget.StatusControlsRuntime {
 		PullRequestLookupProfile:      pullRequestLookup.PermissionProfile,
 		PullRequestLookupContext:      pullRequestLookup.Context,
 		RawOutput:                     m.rawOutput,
-		DaybreakEnabled:               m.daybreakEnabled,
+		DaybreakEnabled:               m.daybreakEnabledForModel(selectedModel),
 		SideConversationActive:        m.inSideConversation(),
 		ProcessingTier:                m.processingTierDisplayName(),
 		ThreadName:                    strings.TrimSpace(m.State.ThreadName),

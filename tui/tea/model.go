@@ -126,6 +126,10 @@ type SubmitRequest struct {
 	// (standard/daybreak_blue/daybreak_red). Rust #49859 computes it from the
 	// account, model catalog and thread Daybreak setting.
 	CyberAccessProgram string
+	// DaybreakPaused marks a turn submitted while Daybreak was paused for a
+	// Standard-only serving model (Rust #70381). A safety retry of this turn
+	// must explicitly preserve Standard access across the fork.
+	DaybreakPaused bool
 	// ResponsesAPIClientMetadata adds per-turn Responses client metadata.
 	// Misalignment continuation uses it for `misalignment_override`.
 	ResponsesAPIClientMetadata map[string]string
@@ -1997,7 +2001,7 @@ type Options struct {
 	// it with the server-selected faster model after user confirmation (Rust
 	// #42380). prompt is the last user message that triggered the buffered
 	// turn so the host can re-submit it on the retried thread.
-	OnSafetyBufferingRetry func(threadID, turnID, model, prompt string) bubbletea.Cmd
+	OnSafetyBufferingRetry func(threadID, turnID, model, prompt string, daybreakPaused bool) bubbletea.Cmd
 	OnStartSide            SideStartFunc
 	OnCloseSide            SideCloseFunc
 	// OnListSideChats discovers the saved side chats for the chooser; nil keeps
@@ -2610,7 +2614,10 @@ type Model struct {
 	livePalettePayload string
 	// daybreakEnabled mirrors Rust `ChatWidget::daybreak_enabled` (#49861): the
 	// current thread's Daybreak preference, gated by the cli_daybreak feature.
-	daybreakEnabled          bool
+	daybreakEnabled bool
+	// daybreakPauseNoticeModel records the Standard-only model for which the
+	// pause warning was already shown on this thread (Rust #70381).
+	daybreakPauseNoticeModel string
 	rateLimitSwitchPrompt    chatwidget.RateLimitSwitchPromptState
 	hideRateLimitModelNudge  bool
 	rateLimitSwitchModel     string
@@ -3141,25 +3148,25 @@ type Model struct {
 	pickerQueueHold bool
 	// pendingFeatureEnableLabel names the feature whose opt-in write is in
 	// flight, so its notice uses the same label Rust reports (#43113).
-	pendingFeatureEnableLabel       string
-	agentsOverviewEmbedded          bool
-	onAgentsOverviewRefresh         AgentsOverviewRefreshFunc
-	onAgentsOverviewSearch          AgentsOverviewSearchFunc
-	agentsOverviewSearchRequestID   uint64
-	onAcknowledgeThreadRead         ThreadReadAcknowledgeFunc
-	onAgentsOverviewUsage           AgentsOverviewUsageReaderFunc
-	onAgentsOverviewNewSession      AgentsOverviewNewSessionFunc
-	onAgentsOverviewNewWorktree     AgentsOverviewNewWorktreeFunc
-	onAgentsOverviewStop            AgentsOverviewStopFunc
-	onAgentsOverviewRename          AgentsOverviewRenameFunc
-	onAgentsOverviewArchive         AgentsOverviewArchiveFunc
-	onAgentsOverviewDelete          AgentsOverviewDeleteFunc
-	onAgentsOverviewPinnedThreads   AgentsOverviewPinnedThreadsFunc
-	onAgentsOverviewTogglePin       AgentsOverviewTogglePinFunc
-	onAgentsOverviewToggleDevicePin AgentsOverviewDevicePinToggleFunc
-	onAgentsOverviewDevicePins      AgentsOverviewDevicePinsFunc
+	pendingFeatureEnableLabel          string
+	agentsOverviewEmbedded             bool
+	onAgentsOverviewRefresh            AgentsOverviewRefreshFunc
+	onAgentsOverviewSearch             AgentsOverviewSearchFunc
+	agentsOverviewSearchRequestID      uint64
+	onAcknowledgeThreadRead            ThreadReadAcknowledgeFunc
+	onAgentsOverviewUsage              AgentsOverviewUsageReaderFunc
+	onAgentsOverviewNewSession         AgentsOverviewNewSessionFunc
+	onAgentsOverviewNewWorktree        AgentsOverviewNewWorktreeFunc
+	onAgentsOverviewStop               AgentsOverviewStopFunc
+	onAgentsOverviewRename             AgentsOverviewRenameFunc
+	onAgentsOverviewArchive            AgentsOverviewArchiveFunc
+	onAgentsOverviewDelete             AgentsOverviewDeleteFunc
+	onAgentsOverviewPinnedThreads      AgentsOverviewPinnedThreadsFunc
+	onAgentsOverviewTogglePin          AgentsOverviewTogglePinFunc
+	onAgentsOverviewToggleDevicePin    AgentsOverviewDevicePinToggleFunc
+	onAgentsOverviewDevicePins         AgentsOverviewDevicePinsFunc
 	onAgentsOverviewDiscoverDevicePins AgentsOverviewDiscoverDevicePinsFunc
-	agentsOverviewLifecycle         *agentsOverviewLifecycleRequest
+	agentsOverviewLifecycle            *agentsOverviewLifecycleRequest
 	// agentsOverviewBlankSessions retains the live snapshot of a session started
 	// from the command center until its first turn materializes a rollout
 	// (Rust #45255 agents_overview.blank_sessions).
@@ -3422,10 +3429,12 @@ type Model struct {
 	onStartReview                      ReviewStartFunc
 	onStartReviewCommand               ReviewStartCommandFunc
 	onStartCompactCommand              CompactStartCommandFunc
-	onSafetyBufferingRetry             func(threadID, turnID, model, prompt string) bubbletea.Cmd
+	onSafetyBufferingRetry             func(threadID, turnID, model, prompt string, daybreakPaused bool) bubbletea.Cmd
 	safetyBuffering                    chatwidget.SafetyBufferingState
 	safetyBufferingThreadID            string
 	safetyBufferingFasterModel         string
+	safetyBufferingDaybreakPaused      bool
+	turnSubmitRequests                 map[string]SubmitRequest
 	reviewState                        chatwidget.ReviewState
 	reviewTurnID                       string
 	reviewTokenSnapshot                *reviewTokenSnapshot
@@ -4819,6 +4828,21 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 	}
 	_, keyUpdate := message.(keymsg.KeyMsg)
 	m.keyUpdate = keyUpdate
+	beforeDaybreakEnabled := m.daybreakEnabled
+	beforeDaybreakPausedModel := ""
+	beforeDaybreakThread := ""
+	beforeDaybreakModel := ""
+	beforeDaybreakSupport := daybreakSupportUnknown
+	beforeDaybreakEffective := false
+	beforeDaybreakSide := false
+	if m.State != nil {
+		beforeDaybreakThread = strings.TrimSpace(m.currentThreadID())
+		beforeDaybreakModel, _, _ = m.selectedModelAndEffortForStatus()
+		beforeDaybreakSupport = m.modelDaybreakSupport(beforeDaybreakModel)
+		beforeDaybreakPausedModel = m.pausedDaybreakModel()
+		beforeDaybreakEffective = m.daybreakEnabledForModel(beforeDaybreakModel)
+		beforeDaybreakSide = m.isDaybreakSideChatThread(beforeDaybreakThread)
+	}
 	model, cmd := m.update(message)
 	next, ok := model.(*Model)
 	if !ok || next == nil {
@@ -4878,13 +4902,32 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 			cmd = bubbletea.Batch(cmd, historyCmd)
 		}
 	}
-	// Rust #60526: a model switch or catalog refresh that proves Daybreak is
-	// unavailable for the selected model turns it off for the thread.
-	if daybreakCmd := next.maybeDisableUnavailableDaybreak(); daybreakCmd != nil {
-		if cmd == nil {
-			cmd = daybreakCmd
-		} else {
-			cmd = bubbletea.Batch(cmd, daybreakCmd)
+	if next.State != nil && strings.TrimSpace(next.currentThreadID()) == beforeDaybreakThread {
+		afterModel, _, _ := next.selectedModelAndEffortForStatus()
+		afterSupport := next.modelDaybreakSupport(afterModel)
+		afterPausedModel := next.pausedDaybreakModel()
+		afterEffective := next.daybreakEnabledForModel(afterModel)
+		afterSide := next.isDaybreakSideChatThread(beforeDaybreakThread)
+		previousPauseNoticeModel := next.daybreakPauseNoticeModel
+		stateChanged := afterModel != beforeDaybreakModel ||
+			afterSupport != beforeDaybreakSupport ||
+			afterPausedModel != beforeDaybreakPausedModel
+		noticeChanged := previousPauseNoticeModel != afterPausedModel
+		// Explicit /daybreak changes only the saved preference, matching Rust
+		// set_daybreak_enabled, which does not emit model-switch notices.
+		if (stateChanged || noticeChanged) &&
+			(beforeDaybreakThread == "" || next.daybreakEnabled == beforeDaybreakEnabled) {
+			wasPaused := beforeDaybreakPausedModel != ""
+			if !stateChanged {
+				wasPaused = previousPauseNoticeModel != ""
+			}
+			next.notifyDaybreakChange(wasPaused)
+		}
+		next.daybreakPauseNoticeModel = afterPausedModel
+		if stateChanged || noticeChanged || afterEffective != beforeDaybreakEffective || afterSide != beforeDaybreakSide {
+			next.ensureStatusControls()
+			next.syncStatusControlsRuntime()
+			next.refreshSlashPopup()
 		}
 	}
 	if pickerQueueCmd := next.maybeReleasePickerQueue(); pickerQueueCmd != nil {
@@ -8699,6 +8742,13 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 			}
 		}
 	}
+	servingModel := strings.TrimSpace(request.Model)
+	if servingModel == "" && m.State != nil {
+		servingModel = strings.TrimSpace(m.State.Model)
+	}
+	if paused := m.pausedDaybreakModel(); paused != "" && paused == servingModel {
+		request.DaybreakPaused = true
+	}
 	request.Prompt = strings.TrimSpace(request.Prompt)
 	if request.Prompt == "" && len(request.Attachments) == 0 {
 		return nil
@@ -8753,7 +8803,7 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 		if programModel == "" {
 			programModel = strings.TrimSpace(m.State.Model)
 		}
-		program, err := m.cyberAccessProgramForModel(programModel)
+		program, err := m.cyberAccessProgramForModelWithSide(programModel, m.isDaybreakSideChatThread(m.currentThreadID()))
 		if err != nil {
 			m.notice = err.Error()
 			m.refreshTranscript()
@@ -10455,6 +10505,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		// `frame_requester.schedule_frame_in(remaining)`).
 		m.resetPendingGeneratedImages()
 		m.currentTurnID = strings.TrimSpace(firstNonEmpty(event.TurnID, event.InternalTurnID))
+		m.recordTurnSubmission(m.currentTurnID)
 		// Rust on_task_started clears user_turn_pending_start (turn_runtime.rs:93);
 		// the server now has an active turn, so later input can steer it.
 		userTurnPendingStart := m.userTurnPendingStart

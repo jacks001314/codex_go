@@ -2164,8 +2164,8 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		OnStartCompactCommand:      interactiveLocalCompactStartCommand(ctx, state, nil, effectiveSearchMCPPreference(root)),
 		OnStartSide:                sideCoordinator.Start,
 		OnCloseSide:                interactiveLocalSideClose(interrupts, sideCoordinator),
-		OnSafetyBufferingRetry: func(threadID, turnID, model, prompt string) bubbletea.Cmd {
-			return interactiveLocalSafetyBufferingRetryCommand(ctx, root, interactiveTurnRunner(runner), state, store, threadID, turnID, model, prompt, approvalBroker, elicitationBroker, userInputBroker, interrupts)
+		OnSafetyBufferingRetry: func(threadID, turnID, model, prompt string, daybreakPaused bool) bubbletea.Cmd {
+			return interactiveLocalSafetyBufferingRetryCommand(ctx, root, interactiveTurnRunner(runner), state, store, threadID, turnID, model, prompt, daybreakPaused, approvalBroker, elicitationBroker, userInputBroker, interrupts)
 		},
 		OnSubmitRequest: func(request codextea.SubmitRequest) bubbletea.Cmd {
 			turnRunner := interactiveTurnRunner(runner)
@@ -6316,7 +6316,7 @@ func interactiveGoalContinuationInputItem(goal appserver.Goal) any {
 	}
 }
 
-func interactiveLocalSafetyBufferingRetryCommand(ctx context.Context, root *cli.RootOptions, runner interactiveTurnRunner, state *codextui.State, store *session.Store, threadID string, turnID string, model string, prompt string, approvalBroker *interactiveApprovalBroker, elicitationBroker *interactiveElicitationBroker, userInputBroker *interactiveUserInputBroker, interrupts ...*interactiveInterruptController) bubbletea.Cmd {
+func interactiveLocalSafetyBufferingRetryCommand(ctx context.Context, root *cli.RootOptions, runner interactiveTurnRunner, state *codextui.State, store *session.Store, threadID string, turnID string, model string, prompt string, daybreakPaused bool, approvalBroker *interactiveApprovalBroker, elicitationBroker *interactiveElicitationBroker, userInputBroker *interactiveUserInputBroker, interrupts ...*interactiveInterruptController) bubbletea.Cmd {
 	return func() bubbletea.Msg {
 		interrupted := false
 		if len(interrupts) > 0 && interrupts[0] != nil {
@@ -6353,7 +6353,11 @@ func interactiveLocalSafetyBufferingRetryCommand(ctx context.Context, root *cli.
 				state.Model = fasterModel
 			}
 		}
-		return interactiveTurnCommandWithRequest(ctx, root, runner, state, codextea.SubmitRequest{Prompt: strings.TrimSpace(prompt), Model: fasterModel}, approvalBroker, elicitationBroker, userInputBroker, interrupts...)()
+		retryRequest := codextea.SubmitRequest{Prompt: strings.TrimSpace(prompt), Model: fasterModel, DaybreakPaused: daybreakPaused}
+		if daybreakPaused {
+			retryRequest.CyberAccessProgram = "standard"
+		}
+		return interactiveTurnCommandWithRequest(ctx, root, runner, state, retryRequest, approvalBroker, elicitationBroker, userInputBroker, interrupts...)()
 	}
 }
 

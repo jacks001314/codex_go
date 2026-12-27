@@ -151,7 +151,7 @@ func TestCloudForkRejectsANonIndependentChildLikeRust(t *testing.T) {
 
 // A safety-buffered retry forks at a turn cutoff, which Cloud cannot honour.
 func TestCloudSafetyRetryForkRejectedLikeRust(t *testing.T) {
-	command := interactiveRemoteSafetyBufferingRetryCommand(context.Background(), &cli.RootOptions{}, appserverdaemon.NewCloudEndpoint(), nil, cloudForkParentID, "turn-1", "gpt-5", "retry", newRemoteTUIBrokers())
+	command := interactiveRemoteSafetyBufferingRetryCommand(context.Background(), &cli.RootOptions{}, appserverdaemon.NewCloudEndpoint(), nil, cloudForkParentID, "turn-1", "gpt-5", "retry", false, newRemoteTUIBrokers())
 	msg := command()
 	started, ok := msg.(codextea.StreamStartedMsg)
 	if !ok {

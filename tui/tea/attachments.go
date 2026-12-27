@@ -130,6 +130,8 @@ func cloneSubmitRequest(request SubmitRequest) SubmitRequest {
 		AdditionalContext:          cloneAnyMap(request.AdditionalContext),
 		ResponsesAPIClientMetadata: cloneStringMapTea(request.ResponsesAPIClientMetadata),
 		LiteralInput:               request.LiteralInput,
+		CyberAccessProgram:         request.CyberAccessProgram,
+		DaybreakPaused:             request.DaybreakPaused,
 		Source:                     request.Source,
 		DuringTurn:                 request.DuringTurn,
 	}

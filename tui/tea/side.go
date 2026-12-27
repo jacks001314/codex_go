@@ -1060,7 +1060,36 @@ func (m *Model) finishReturnFromSideConversation(side *activeSideConversation, n
 }
 
 func (m *Model) inSideConversation() bool {
-	return m != nil && m.activeSide != nil && m.activeSide.ShowingSide
+	return m != nil && m.activeSide != nil && m.activeSide.ShowingSide && !m.activeSide.WatchOnly
+}
+
+// isDaybreakSideChatThread mirrors Rust app/daybreak.rs: side chats include the
+// active side conversation and retained side threads, but not watch-only
+// subagent readers.
+func (m *Model) isDaybreakSideChatThread(threadID string) bool {
+	if m == nil {
+		return false
+	}
+	if m.inSideConversation() {
+		return true
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return false
+	}
+	for _, side := range m.sideConversations {
+		if side != nil && !side.WatchOnly && strings.TrimSpace(side.SideThreadID) == threadID {
+			return true
+		}
+	}
+	for _, tabs := range m.sidebarTabs {
+		for _, side := range tabs {
+			if side != nil && !side.WatchOnly && strings.TrimSpace(side.SideThreadID) == threadID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Model) sideContextLabel() string {

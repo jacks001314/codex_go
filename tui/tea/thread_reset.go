@@ -95,6 +95,8 @@ func (m *Model) resetThreadScopedState() {
 	m.lastTurnError = ""
 	// The previous thread's Daybreak preference is thread-scoped (Rust #49861).
 	m.daybreakEnabled = false
+	m.daybreakPauseNoticeModel = ""
+	m.turnSubmitRequests = nil
 	m.needsFinalMessageSeparator = false
 	m.activeAssistantDeltaItemID = ""
 	m.deferredSubAgentActivity = nil

@@ -40,8 +40,8 @@ func (m *Model) applyCyberPolicyErrorMsg(msg CyberPolicyErrorMsg) bubbletea.Cmd 
 	m.clearSafetyRecourse()
 	notice := m.cyberPolicyNotice()
 	m.applyHistoryCell(historycell.NewCyberPolicyErrorEvent(notice))
-	if supported, _ := m.daybreakModelSupport(); supported && m.daybreakAccountEligible() &&
-		!m.daybreakEnabled && m.activeSide == nil && strings.TrimSpace(m.currentThreadID()) != "" {
+	if m.cyberPolicyNotice() == codextui.DaybreakNoticeDisabled && !m.inSideConversation() &&
+		strings.TrimSpace(m.currentThreadID()) != "" {
 		m.openSelectionViewModal(ModalKindGeneric, chatwidget.DaybreakEnableView())
 	}
 	return nil
@@ -51,11 +51,12 @@ func (m *Model) cyberPolicyNotice() codextui.DaybreakNotice {
 	if m == nil || m.State == nil {
 		return codextui.DaybreakNoticeApply
 	}
-	// Rust ChatWidget::cyber_policy_notice: `enabled` only counts while the
-	// account can use Daybreak and no side conversation is active.
-	canEnable := m.daybreakAccountEligible() && m.activeSide == nil
-	enabled := m.daybreakEnabled && canEnable
-	modelID := strings.TrimSpace(m.State.Model)
+	// Rust ChatWidget::cyber_policy_notice: the selected model's effective
+	// Daybreak state drives the notice; a Standard-only model pauses Daybreak
+	// without clearing the thread preference.
+	canEnable := m.daybreakAccountEligible() && !m.inSideConversation()
+	modelID, _, _ := m.selectedModelAndEffortForStatus()
+	enabled := m.daybreakEnabledForModel(modelID) && canEnable
 	option, ok := m.currentModelCatalogOption(modelID)
 	if !ok {
 		return codextui.DaybreakNoticeForSetting(modelID, nil, enabled, canEnable)
@@ -77,22 +78,57 @@ func (m *Model) currentModelCatalogOption(modelID string) (codextui.ModelPickerO
 	return codextui.ModelPickerOption{}, false
 }
 
-// daybreakModelSupport reports whether the current catalog advertises Daybreak.
-// A nil catalog is unknown; an empty/advertised list without daybreak_blue is
-// definitely unavailable.
-func (m *Model) daybreakModelSupport() (supported bool, known bool) {
-	if m == nil || m.State == nil {
-		return false, false
+// daybreakSupport mirrors Rust daybreak::DaybreakSupport (#70381).
+type daybreakSupport int
+
+const (
+	daybreakSupportUnknown daybreakSupport = iota
+	daybreakSupportOptional
+	daybreakSupportRequired
+	daybreakSupportStandardOnly
+)
+
+func (s daybreakSupport) supported() bool {
+	return s == daybreakSupportOptional || s == daybreakSupportRequired
+}
+
+// daybreakSupportForPrograms classifies one model's advertised access programs.
+// Missing or empty metadata stays Unknown; only explicit standard metadata is
+// StandardOnly.
+func daybreakSupportForPrograms(programs []string) daybreakSupport {
+	if programs == nil {
+		return daybreakSupportUnknown
 	}
-	modelID := strings.TrimSpace(m.State.Model)
-	option, ok := m.currentModelCatalogOption(modelID)
+	hasDaybreak := daybreakProgram(programs) != ""
+	hasStandard := false
+	for _, program := range programs {
+		if strings.EqualFold(strings.TrimSpace(program), "standard") {
+			hasStandard = true
+			break
+		}
+	}
+	switch {
+	case hasDaybreak && hasStandard:
+		return daybreakSupportOptional
+	case hasDaybreak:
+		return daybreakSupportRequired
+	case hasStandard:
+		return daybreakSupportStandardOnly
+	default:
+		return daybreakSupportUnknown
+	}
+}
+
+// modelDaybreakSupport returns the selected catalog entry's Daybreak support.
+func (m *Model) modelDaybreakSupport(modelID string) daybreakSupport {
+	if m == nil {
+		return daybreakSupportUnknown
+	}
+	option, ok := m.currentModelCatalogOption(strings.TrimSpace(modelID))
 	if !ok {
-		return false, false
+		return daybreakSupportUnknown
 	}
-	if option.AvailableCyberPrograms == nil {
-		return false, false
-	}
-	return daybreakProgram(option.AvailableCyberPrograms) != "", true
+	return daybreakSupportForPrograms(option.AvailableCyberPrograms)
 }
 
 // daybreakProgram selects the catalog's preferred Daybreak program. Rust
@@ -109,9 +145,10 @@ func daybreakProgram(programs []string) string {
 	return ""
 }
 
-// daybreakCatalogAvailability mirrors Rust daybreak::availability: any model
-// advertising Daybreak proves availability, while absence is conclusive only
-// when every catalog entry carries program metadata.
+// daybreakCatalogAvailability mirrors Rust daybreak::availability (#70381):
+// any model advertising Daybreak proves availability, while absence is
+// conclusive only when every catalog entry is explicitly StandardOnly. Missing
+// or empty metadata remains Unknown.
 func (m *Model) daybreakCatalogAvailability() (available bool, known bool) {
 	if m == nil {
 		return false, false
@@ -123,38 +160,62 @@ func (m *Model) daybreakCatalogAvailability() (available bool, known bool) {
 	if len(options) == 0 {
 		return false, false
 	}
-	allKnown := true
+	allStandardOnly := true
 	for _, option := range options {
-		if daybreakProgram(option.AvailableCyberPrograms) != "" {
+		support := daybreakSupportForPrograms(option.AvailableCyberPrograms)
+		if support.supported() {
 			return true, true
 		}
-		if option.AvailableCyberPrograms == nil {
-			allKnown = false
+		if support != daybreakSupportStandardOnly {
+			allStandardOnly = false
 		}
 	}
-	return false, allKnown
+	return false, allStandardOnly
 }
 
 // daybreakCommandDescription mirrors Rust ChatWidget::daybreak_command_description.
 // The bool is false when the /daybreak row must be hidden.
 func (m *Model) daybreakCommandDescription() (string, bool) {
-	if m == nil {
+	if m == nil || m.State == nil || !m.daybreakFeatureEnabled() {
 		return "", false
 	}
-	if m.daybreakEnabled && m.daybreakFeatureEnabled() {
-		return "Disable broader access for cybersecurity work", true
-	}
-	if !m.daybreakAccountEligible() {
-		return "", false
-	}
-	available, known := m.daybreakCatalogAvailability()
+	modelID, _, _ := m.selectedModelAndEffortForStatus()
+	support := m.modelDaybreakSupport(modelID)
+	eligible := m.daybreakAccountEligible()
 	switch {
-	case available:
+	case eligible && support == daybreakSupportRequired:
+		return "", false
+	case m.daybreakEnabled && support == daybreakSupportStandardOnly:
+		return "Turn off Daybreak for compatible models", true
+	case m.daybreakEnabled:
+		return "Disable broader access for cybersecurity work", true
+	case !eligible:
+		return "", false
+	case support == daybreakSupportOptional:
 		return "Enable broader access for cybersecurity work", true
-	case known:
-		return "Learn about broader access for cybersecurity work", true
 	default:
-		return "Manage broader access for cybersecurity work", true
+		available, known := m.daybreakCatalogAvailability()
+		if known && !available {
+			return "Learn about broader access for cybersecurity work", true
+		}
+		return "", false
+	}
+}
+
+// daybreakEnableError rechecks the selected model at save time, including a
+// staged Cloud model change (Rust ChatWidget::daybreak_enable_error, #70381).
+func (m *Model) daybreakEnableError() string {
+	if m == nil || m.State == nil {
+		return ""
+	}
+	modelID, _, _ := m.selectedModelAndEffortForStatus()
+	switch m.modelDaybreakSupport(modelID) {
+	case daybreakSupportOptional, daybreakSupportRequired:
+		return ""
+	case daybreakSupportStandardOnly:
+		return fmt.Sprintf("Daybreak is unavailable for %s.", modelID)
+	default:
+		return fmt.Sprintf("Couldn\u2019t verify Daybreak for %s.", modelID)
 	}
 }
 
@@ -167,14 +228,19 @@ func (m *Model) applyDaybreakCommand() bubbletea.Cmd {
 	if !m.daybreakFeatureEnabled() {
 		return nil
 	}
+	modelID, _, _ := m.selectedModelAndEffortForStatus()
+	if m.modelRequiresDaybreak(modelID) {
+		m.addInfoHistoryMessage(modelID + " requires Daybreak. Use /model to choose a model with Standard access.")
+		return nil
+	}
 	if !m.daybreakEnabled {
 		if !m.daybreakAccountEligible() {
 			m.addErrorHistoryMessage("Daybreak requires the OpenAI provider with either ChatGPT sign-in or an API key with Daybreak support enabled.")
 			return nil
 		}
-		if supported, known := m.daybreakModelSupport(); !supported {
+		if available, known := m.daybreakCatalogAvailability(); !available {
 			if known {
-				m.addErrorHistoryMessage("Daybreak is not available for this account. Apply at https://openai.com/form/enterprise-trusted-access-for-cyber/. Learn more at https://help.openai.com/en/articles/20001326.")
+				m.addInfoHistoryMessage("Daybreak is not available for this account. Apply at https://openai.com/form/enterprise-trusted-access-for-cyber/. Learn more at https://help.openai.com/en/articles/20001326.")
 			} else {
 				m.addErrorHistoryMessage("Daybreak availability could not be determined from the connected host's model catalog.")
 			}
@@ -195,6 +261,12 @@ func (m *Model) setDaybreakPreference(enabled bool) bubbletea.Cmd {
 	if m == nil || m.State == nil {
 		return nil
 	}
+	if enabled {
+		if message := m.daybreakEnableError(); message != "" {
+			m.addErrorHistoryMessage(message)
+			return nil
+		}
+	}
 	threadID := strings.TrimSpace(m.currentThreadID())
 	if threadID == "" {
 		m.addErrorHistoryMessage("Daybreak is unavailable until the thread starts.")
@@ -207,55 +279,84 @@ func (m *Model) setDaybreakPreference(enabled bool) bubbletea.Cmd {
 		}
 	}
 	m.daybreakEnabled = enabled && m.daybreakFeatureEnabled()
-	if enabled {
-		m.notice = "Daybreak is on for new turns."
-	} else {
-		m.notice = "Daybreak is off for new turns."
+	if !m.daybreakEnabled {
+		m.daybreakPauseNoticeModel = ""
 	}
+	if enabled {
+		m.addInfoHistoryMessage("Daybreak on. Applies to new turns.")
+	} else {
+		m.addInfoHistoryMessage("Daybreak off. Applies to new turns.")
+	}
+	m.notice = ""
 	m.refreshTranscript()
 	return m.refreshStatusControlsCmd()
 }
 
-// shouldDisableDaybreak mirrors Rust ChatWidget::should_disable_daybreak: only
-// explicit catalog metadata that excludes Daybreak for this exact model turns
-// an enabled Daybreak off. Unknown metadata (no access programs reported) or an
-// advertised Daybreak program leaves the preference alone.
-func (m *Model) shouldDisableDaybreak(model string) bool {
-	if m == nil || !m.daybreakEnabled {
-		return false
-	}
-	option, ok := m.currentModelCatalogOption(model)
-	if !ok || option.AvailableCyberPrograms == nil {
-		return false
-	}
-	return daybreakProgram(option.AvailableCyberPrograms) == ""
+// catalogRequiresDaybreak reports whether the catalog marks this model as
+// Daybreak-only (Rust ChatWidget::catalog_requires_daybreak, #70381).
+func (m *Model) catalogRequiresDaybreak(model string) bool {
+	return m.modelDaybreakSupport(model) == daybreakSupportRequired
 }
 
-// maybeDisableUnavailableDaybreak mirrors Rust #60526's DisableUnavailableDaybreak
-// event: a model switch or catalog refresh that proves the selected model has no
-// Daybreak access turns Daybreak off for the thread, persists the preference and
-// warns that earlier cybersecurity context may still cause refusals. The check
-// re-reads the live model, so a queued change only applies while that model is
-// still selected.
-func (m *Model) maybeDisableUnavailableDaybreak() bubbletea.Cmd {
-	if m == nil || m.State == nil || !m.daybreakEnabled || !m.daybreakFeatureEnabled() {
-		return nil
+// modelRequiresDaybreak reports whether this account is eligible and the model
+// can only be used with Daybreak.
+func (m *Model) modelRequiresDaybreak(model string) bool {
+	return m.daybreakAccountEligible() && m.catalogRequiresDaybreak(model)
+}
+
+// pausedDaybreakModel returns the selected Standard-only model while the saved
+// thread preference remains on. Daybreak is temporarily paused for that model
+// and resumes automatically on a compatible model.
+func (m *Model) pausedDaybreakModel() string {
+	if m == nil || m.State == nil || !m.daybreakEnabled || !m.daybreakAccountEligible() {
+		return ""
 	}
-	model := strings.TrimSpace(m.State.Model)
-	if !m.shouldDisableDaybreak(model) || strings.TrimSpace(m.currentThreadID()) == "" {
-		return nil
+	modelID, _, _ := m.selectedModelAndEffortForStatus()
+	if m.modelDaybreakSupport(modelID) == daybreakSupportStandardOnly {
+		return modelID
 	}
-	cmd := m.setDaybreakPreference(false)
-	if m.daybreakEnabled {
-		// Persisting the preference failed and already reported the error;
-		// Rust keeps Daybreak enabled in that case.
-		return cmd
+	return ""
+}
+
+// daybreakEnabledForModel reports whether Daybreak applies to turns served by
+// this model. Side conversations always use Standard; saved preferences are
+// overridden by Daybreak-required models and paused for Standard-only ones.
+func (m *Model) daybreakEnabledForModel(model string) bool {
+	if m == nil || m.inSideConversation() {
+		return false
 	}
-	m.addInfoHistoryMessage("Daybreak has been turned off for new turns because it is not available for " + model +
-		" with your current account and server. Prior cybersecurity context in this thread may cause a refusal. " +
-		"You can switch back to a model where you have Daybreak access and use /daybreak to re-enable it.")
-	m.refreshTranscript()
-	return cmd
+	model = strings.TrimSpace(model)
+	if !m.daybreakEnabled {
+		return m.modelRequiresDaybreak(model)
+	}
+	paused := m.pausedDaybreakModel()
+	return paused == "" || paused != model
+}
+
+// notifyDaybreakChange emits the model-switch/catalog-refresh notice after the
+// selected model's support changes (Rust ChatWidget::notify_daybreak_change).
+func (m *Model) notifyDaybreakChange(wasPaused bool) {
+	if m == nil || m.State == nil || !m.daybreakEnabled || !m.daybreakAccountEligible() ||
+		m.inSideConversation() || strings.TrimSpace(m.currentThreadID()) == "" {
+		return
+	}
+	modelID, _, _ := m.selectedModelAndEffortForStatus()
+	support := m.modelDaybreakSupport(modelID)
+	switch {
+	case !wasPaused && support == daybreakSupportStandardOnly:
+		cell := historycell.NewWarningEvent(fmt.Sprintf(
+			"Daybreak is unavailable for %s. You can continue with standard safeguards. Daybreak will resume automatically when you switch to a compatible model.",
+			modelID,
+		))
+		cell.VisibleInTranscript = true
+		m.applyHistoryCell(cell)
+		m.refreshTranscript()
+		m.daybreakPauseNoticeModel = modelID
+	case wasPaused && support.supported():
+		m.addInfoHistoryMessage("Daybreak is back on for " + modelID + ".")
+		m.refreshTranscript()
+		m.daybreakPauseNoticeModel = ""
+	}
 }
 
 // syncDaybreakFeatureGate re-applies cli_daybreak to the live thread

@@ -475,10 +475,11 @@ func TestModelSafetyRecourseReadyKeepsSourceDraftLikeRust(t *testing.T) {
 	}
 }
 
-// TestModelSafetyRecourseReadyRestoresRejectedRewriteLikeRust mirrors
-// continue_with_rewrite: when the fork submission is rejected, the rewrite goes
-// back to the fork's composer instead of disappearing with the reset.
-func TestModelSafetyRecourseReadyRestoresRejectedRewriteLikeRust(t *testing.T) {
+// TestModelSafetyRecourseReadyPausedDaybreakSubmitsStandardRewriteLikeRust mirrors
+// continue_with_rewrite under Rust #70381: a Standard-only fork with a saved
+// Daybreak preference pauses Daybreak and serves the rewrite on Standard access
+// instead of rejecting it.
+func TestModelSafetyRecourseReadyPausedDaybreakSubmitsStandardRewriteLikeRust(t *testing.T) {
 	var submitted []SubmitRequest
 	model := newSafetyRecourseModel(Options{
 		HasChatGPTAccount: true,
@@ -498,10 +499,50 @@ func TestModelSafetyRecourseReadyRestoresRejectedRewriteLikeRust(t *testing.T) {
 		SourceThreadID: "thread-safety",
 		Prompt:         "Explain the general background.",
 		Response: SessionResumeResponse{
-			// The fork has Daybreak on and its model advertises cyber programs
-			// without Daybreak, so the turn is rejected before reaching the
-			// backend (Rust #53717 keeps rejecting a nonempty list that does not
-			// offer Daybreak, while missing metadata no longer fails).
+			// The fork has Daybreak saved on and its model is Standard-only.
+			Summary: &codextui.SessionSummary{ThreadID: "thread-fork", DaybreakEnabled: true},
+			Status:  "idle",
+		},
+	})
+	if model.State.ThreadID != "thread-fork" {
+		t.Fatalf("active thread = %q", model.State.ThreadID)
+	}
+	if len(submitted) != 1 ||
+		submitted[0].Prompt != "Explain the general background." ||
+		submitted[0].TurnTrigger != safetyRecourseFollowUpTrigger ||
+		submitted[0].CyberAccessProgram != "standard" ||
+		!submitted[0].DaybreakPaused {
+		t.Fatalf("paused Daybreak rewrite = %#v", submitted)
+	}
+	if got := model.composerText(); got != "" {
+		t.Fatalf("fork composer = %q, want empty after submission", got)
+	}
+}
+
+// TestModelSafetyRecourseReadyRestoresRejectedRewriteLikeRust mirrors
+// continue_with_rewrite: when the fork submission is rejected (for example,
+// because Daybreak support cannot be confirmed for its model), the rewrite goes
+// back to the fork's composer instead of disappearing with the reset.
+func TestModelSafetyRecourseReadyRestoresRejectedRewriteLikeRust(t *testing.T) {
+	var submitted []SubmitRequest
+	model := newSafetyRecourseModel(Options{
+		HasChatGPTAccount: true,
+		FeatureSettings:   map[string]bool{"cli_daybreak": true},
+		ModelPickerOptions: []codextui.ModelPickerOption{{
+			ID:                     "gpt-5",
+			AvailableCyberPrograms: []string{"unrecognized"},
+		}},
+		OnSubmitRequest: func(request SubmitRequest) bubbletea.Cmd {
+			submitted = append(submitted, request)
+			return nil
+		},
+	})
+	model.State.Model = "gpt-5"
+	model.setStatus("idle")
+	model.applySafetyRecourseRewriteReady(SafetyRecourseRewriteReadyMsg{
+		SourceThreadID: "thread-safety",
+		Prompt:         "Explain the general background.",
+		Response: SessionResumeResponse{
 			Summary: &codextui.SessionSummary{ThreadID: "thread-fork", DaybreakEnabled: true},
 			Status:  "idle",
 		},
@@ -514,6 +555,9 @@ func TestModelSafetyRecourseReadyRestoresRejectedRewriteLikeRust(t *testing.T) {
 	}
 	if got := model.composerText(); got != "Explain the general background." {
 		t.Fatalf("fork composer = %q, want the rewrite restored", got)
+	}
+	if got := model.notice; !strings.Contains(got, "Daybreak support for model gpt-5 could not be confirmed") {
+		t.Fatalf("rejection notice = %q", got)
 	}
 }
 

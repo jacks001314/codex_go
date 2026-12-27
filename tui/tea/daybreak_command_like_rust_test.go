@@ -48,12 +48,15 @@ func TestDaybreakCommandTogglesAndPersistsLikeRust(t *testing.T) {
 	if !model.daybreakEnabled || len(*updates) != 1 || !(*updates)[0] {
 		t.Fatalf("daybreak=%v updates=%v", model.daybreakEnabled, *updates)
 	}
-	if !strings.Contains(utils.StripANSI(model.viewString()), "Daybreak is on for new turns") {
+	if !strings.Contains(utils.StripANSI(model.viewString()), "Daybreak on. Applies to new turns.") {
 		t.Fatalf("missing enable notice:\n%s", utils.StripANSI(model.viewString()))
 	}
 	model.applyCommand(invocation)
 	if model.daybreakEnabled || len(*updates) != 2 || (*updates)[1] {
 		t.Fatalf("daybreak=%v updates=%v", model.daybreakEnabled, *updates)
+	}
+	if !strings.Contains(modelRawMessageText(model), "Daybreak off. Applies to new turns.") {
+		t.Fatalf("missing disable notice:\n%s", modelRawMessageText(model))
 	}
 
 	disabled, disabledUpdates := daybreakCommandModel(t)
@@ -86,5 +89,47 @@ func TestCyberRefusalDaybreakPickerLikeRust(t *testing.T) {
 	on.Update(CyberPolicyErrorMsg{ThreadID: "thread-daybreak"})
 	if on.modal != nil && on.modal.id == chatwidget.DaybreakPromptViewID {
 		t.Fatal("picker shown with Daybreak already on")
+	}
+}
+
+func TestDaybreakEnableRejectedForUnavailableAndUnknownModelsLikeRust(t *testing.T) {
+	tests := []struct {
+		name     string
+		catalog  []codextui.ModelPickerOption
+		wantText string
+	}{
+		{
+			name:     "standard only",
+			catalog:  []codextui.ModelPickerOption{{ID: "gpt-5", AvailableCyberPrograms: []string{"standard"}}},
+			wantText: "Daybreak is unavailable for gpt-5.",
+		},
+		{
+			name:     "unknown metadata",
+			catalog:  []codextui.ModelPickerOption{{ID: "gpt-5"}},
+			wantText: "Couldn’t verify Daybreak for gpt-5.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			model, updates := daybreakCommandModel(t)
+			model.modelPickerOpts = tc.catalog
+			model.setDaybreakPreference(true)
+			if model.daybreakEnabled || len(*updates) != 0 {
+				t.Fatalf("rejected enable changed preference: enabled=%v updates=%v", model.daybreakEnabled, *updates)
+			}
+			if got := modelRawMessageText(model); !strings.Contains(got, tc.wantText) {
+				t.Fatalf("rejected enable history = %q, want %q", got, tc.wantText)
+			}
+		})
+	}
+
+	required, updates := daybreakCommandModel(t)
+	required.modelPickerOpts = []codextui.ModelPickerOption{{ID: "gpt-5", AvailableCyberPrograms: []string{"daybreak_blue"}}}
+	required.applyDaybreakCommand()
+	if required.daybreakEnabled || len(*updates) != 0 {
+		t.Fatalf("required model changed preference: enabled=%v updates=%v", required.daybreakEnabled, *updates)
+	}
+	if got := modelRawMessageText(required); !strings.Contains(got, "gpt-5 requires Daybreak. Use /model to choose a model with Standard access.") {
+		t.Fatalf("required model history = %q", got)
 	}
 }
