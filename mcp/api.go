@@ -199,6 +199,10 @@ type MCPListServerStatusParams struct {
 	// server that still needs a live start as deferred instead of launching it
 	// (Rust #60423: discovery leaves dormant servers unstarted).
 	SkipDeferredStartup bool `json:"-"`
+	// DiscoveryModel is the active model for hosted Codex Apps tools/list
+	// metadata. It applies only to trusted host-owned Apps registrations and
+	// is scoped per model in caches and persistence (Rust #66744).
+	DiscoveryModel string `json:"-"`
 }
 
 type MCPServerInfo struct {
@@ -297,6 +301,9 @@ type MCPServerStatus struct {
 	// reused. Empty means this call did not materialize the catalog.
 	// Internal-only: the wire status never carries it.
 	catalogSource string
+	// catalogModel records the model that produced a model-scoped hosted Apps
+	// catalog. Empty for account-wide and ordinary MCP catalogs (Rust #66744).
+	catalogModel string
 	// RuntimeStatus reports the current thread-runtime connection state; nil
 	// when unavailable or the active configuration changed (Rust #40068).
 	RuntimeStatus *MCPConnectionStatus `json:"runtimeStatus,omitempty"`
@@ -1971,8 +1978,8 @@ func (s *MCPService) mcpNow() time.Time {
 
 // beginToolCatalogFetch allocates the generation for one discovery attempt, or
 // 0 when this server's catalog is not cacheable.
-func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig) uint64 {
-	identity, ok := s.toolCatalogIdentity(name, config)
+func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig, discoveryModel ...string) uint64 {
+	identity, ok := s.toolCatalogIdentity(name, config, discoveryModel...)
 	if !ok {
 		return 0
 	}
@@ -1981,17 +1988,17 @@ func (s *MCPService) beginToolCatalogFetch(name string, config *ServerConfig) ui
 		return 0
 	}
 	generation := entry.BeginFetch(s.mcpNow())
-	s.rememberAppsCatalogFetchRevision(name, config, generation)
+	s.rememberAppsCatalogFetchRevision(name, config, generation, discoveryModel...)
 	return generation
 }
 
 // publishToolCatalog stores a successful catalog so a later chat can satisfy
 // startup from it, and honours the server's opt-out capability.
-func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, toolListMeta any, serverCapabilities any) {
+func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, toolListMeta any, serverCapabilities any, discoveryModel ...string) {
 	if generation == 0 {
 		return
 	}
-	identity, ok := s.toolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config, discoveryModel...)
 	if !ok {
 		return
 	}
@@ -2004,7 +2011,7 @@ func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, gener
 		return
 	}
 	if entry.PublishIfNewest(generation, tools, toolListMeta, s.mcpNow()) {
-		s.persistAppsCatalog(name, config, generation, tools, toolListMeta)
+		s.persistAppsCatalog(name, config, generation, tools, toolListMeta, discoveryModel...)
 	}
 }
 
@@ -2013,11 +2020,11 @@ func (s *MCPService) publishToolCatalog(name string, config *ServerConfig, gener
 // published before that handshake while a legacy client still may (Rust #60037).
 // It runs before the publish so the fresh catalog is not older than the
 // handshake it belongs to.
-func (s *MCPService) recordModernToolCatalogDiscovery(name string, config *ServerConfig, generation uint64) {
+func (s *MCPService) recordModernToolCatalogDiscovery(name string, config *ServerConfig, generation uint64, discoveryModel ...string) {
 	if generation == 0 {
 		return
 	}
-	identity, ok := s.toolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config, discoveryModel...)
 	if !ok {
 		return
 	}
@@ -2145,8 +2152,12 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 		detail = params.Detail
 	}
 	threadID := ""
+	discoveryModel := ""
 	if params != nil && params.ThreadID != nil {
 		threadID = strings.TrimSpace(*params.ThreadID)
+	}
+	if params != nil {
+		discoveryModel = strings.TrimSpace(params.DiscoveryModel)
 	}
 	s.mu.Lock()
 	servers := make([]MCPServerStatus, 0, len(s.servers))
@@ -2245,7 +2256,7 @@ func (s *MCPService) ListStatusCheckedWithObserver(params *MCPListServerStatusPa
 	if err != nil {
 		return nil, err
 	}
-	page = s.populateStatusInventories(params, detail, observer, page, configs, dynamicConfigs, threadID)
+	page = s.populateStatusInventories(params, detail, observer, page, configs, dynamicConfigs, threadID, discoveryModel)
 	// Rust #64527: a connector selector narrows each page's tool inventory after
 	// it is materialized, so pagination still walks every selected server.
 	if params != nil && params.ConnectorID != nil {
@@ -2479,9 +2490,27 @@ func mcpHasStaticAuthorizationHeader(headers map[string]string) bool {
 // read can answer from this server's live connection and already materialized
 // catalog instead of repeating initialize/tools/list (Rust #61738
 // McpConnectionSet::has_reusable_status_catalog).
-func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfig, status MCPServerStatus) bool {
+func (s *MCPService) reusableThreadStatusCatalog(key string, config *ServerConfig, status MCPServerStatus, discoveryModel ...string) bool {
 	if status.State != MCPServerReady || len(status.Tools) == 0 {
 		return false
+	}
+	requestedModel := ""
+	if len(discoveryModel) > 0 {
+		requestedModel = strings.TrimSpace(discoveryModel[0])
+	}
+	if requestedModel != "" && IsCodexAppsMCPServerName(status.effectiveName()) {
+		requestedModel = s.effectiveDiscoveryModel(status.effectiveName(), config, requestedModel)
+		if requestedModel != "" {
+			if status.catalogModel != "" && status.catalogModel != requestedModel {
+				return false
+			}
+			if catalog := s.liveClientToolCatalog(key); catalog != nil {
+				initial := strings.TrimSpace(catalog.discoveryModelName())
+				if initial != "" && initial != requestedModel {
+					return false
+				}
+			}
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2547,9 +2576,9 @@ func (s *MCPService) listReusedStatusResources(name string, config *ServerConfig
 // revision it was listed at and whether that listing stayed stable across its
 // own pages. A listing that raced a notification is reported as not stable, so
 // it is never published as the current catalog (Rust #54656).
-func (s *MCPService) listCatalogIfStable(name string, config *ServerConfig, threadID string, includeInventory bool, skipResourceTemplates bool) (*stdioInventory, uint64, bool, error) {
+func (s *MCPService) listCatalogIfStable(name string, config *ServerConfig, threadID string, includeInventory bool, skipResourceTemplates bool, discoveryModel ...string) (*stdioInventory, uint64, bool, error) {
 	revision := s.cachedToolListRevision(name)
-	inventory, err := s.listStatusInventory(name, config, threadID, includeInventory, skipResourceTemplates)
+	inventory, err := s.listStatusInventory(name, config, threadID, includeInventory, skipResourceTemplates, discoveryModel...)
 	if err != nil {
 		return nil, revision, false, err
 	}
@@ -2564,8 +2593,12 @@ func (s *MCPService) listCatalogIfStable(name string, config *ServerConfig, thre
 // that fails (or keeps churning) keeps the previously published catalog and
 // starts a short retry cooldown, so a flapping server neither drops its catalog
 // nor hammers the connection.
-func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerConfig, threadID string, retained MCPServerStatus, includeInventory bool) (*stdioInventory, error) {
+func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerConfig, threadID string, retained MCPServerStatus, includeInventory bool, discoveryModel ...string) (*stdioInventory, error) {
 	skipResourceTemplates := retained.hostOwnedApps
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = strings.TrimSpace(discoveryModel[0])
+	}
 	if retained.hostOwnedApps && config != nil && config.URL != "" {
 		client := s.httpClientForServer(name, config)
 		if !client.isInitialized() {
@@ -2576,14 +2609,14 @@ func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerCon
 				return nil, err
 			}
 			roots := s.rootsForThread(threadID)
-			scope := s.appsStartupDiscoveryScope(name, config, roots)
+			scope := s.appsStartupDiscoveryScope(name, config, roots, model)
 			if scope != "" {
-				return listMCPHTTPInventoryWithDetail(client, name, threadID, roots, includeInventory, skipResourceTemplates, scope)
+				return listMCPHTTPInventoryWithDetailAndModel(client, name, threadID, roots, includeInventory, skipResourceTemplates, model, scope)
 			}
 		}
 	}
 	if !s.mcpToolListRefreshApplies(name) {
-		return s.listStatusInventory(name, config, threadID, includeInventory, skipResourceTemplates)
+		return s.listStatusInventory(name, config, threadID, includeInventory, skipResourceTemplates, model)
 	}
 	state := s.toolListRefreshStateFor(name)
 	state.mu.Lock()
@@ -2599,7 +2632,7 @@ func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerCon
 	case mcpToolListNoChange:
 		// Nothing was invalidated on this connection, so the read lists the
 		// server exactly as a read without the feature does.
-		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, includeInventory, skipResourceTemplates)
+		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, includeInventory, skipResourceTemplates, model)
 		if err != nil {
 			return nil, err
 		}
@@ -2613,7 +2646,7 @@ func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerCon
 	// own pages is published.
 	var lastErr error
 	for attempt := 0; attempt < mcpToolListNotificationRefreshAttempts; attempt++ {
-		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, includeInventory, skipResourceTemplates)
+		inventory, revision, stable, err := s.listCatalogIfStable(name, config, threadID, includeInventory, skipResourceTemplates, model)
 		if err != nil {
 			lastErr = err
 			break
@@ -2640,9 +2673,13 @@ func (s *MCPService) discoverToolCatalogForStatus(name string, config *ServerCon
 	return nil, lastErr
 }
 
-func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams, detail *MCPServerStatusDetail, observer MCPStartupObserver, servers []MCPServerStatus, configs map[string]ServerConfig, dynamicConfigs map[string]bool, threadID string) []MCPServerStatus {
+func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams, detail *MCPServerStatusDetail, observer MCPStartupObserver, servers []MCPServerStatus, configs map[string]ServerConfig, dynamicConfigs map[string]bool, threadID string, discoveryModel ...string) []MCPServerStatus {
 	if !detail.includesTools() {
 		return servers
+	}
+	requestedModel := ""
+	if len(discoveryModel) > 0 {
+		requestedModel = strings.TrimSpace(discoveryModel[0])
 	}
 	resultCh := make(chan mcpInventoryStatusResult, len(servers))
 	pending := make(map[int]string, len(servers))
@@ -2675,6 +2712,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		if !ok {
 			continue
 		}
+		serverModel := s.effectiveDiscoveryModelForRegistration(name, &config, servers[i].hostOwnedApps, requestedModel)
 		if dynamicConfigs[key] && (params == nil || params.Detail == nil) {
 			notifyMCPStartupObserver(observer, name, servers[i].State, servers[i].FailureReason, nil)
 			continue
@@ -2685,7 +2723,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 		// the page are still discovered separately. A reused Full read still
 		// lists resources and resource templates on the existing connection so
 		// those stay current without materializing the tool catalog again.
-		if threadID != "" && s.reusableThreadStatusCatalog(key, &config, servers[i]) {
+		if threadID != "" && s.reusableThreadStatusCatalog(key, &config, servers[i], serverModel) {
 			if detail.includesInventory() {
 				servers[i].Resources, servers[i].ResourceTemplates = s.listReusedStatusResources(name, &config, threadID, servers[i].hostOwnedApps)
 			}
@@ -2744,7 +2782,7 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 					servers[i].State == MCPServerReady && config.Required) ||
 				lazyStdioStartup)
 		if cachedStartupCandidate {
-			if tools, ok := s.cachedCatalogStartupTools(name, &config, servers[i]); ok {
+			if tools, ok := s.cachedCatalogStartupTools(name, &config, servers[i], serverModel); ok {
 				servers[i].Tools = tools
 				// Rust #51215: the retained catalog is the cached source, so the
 				// raw size telemetry reports "cached" rather than a stale live
@@ -2765,9 +2803,9 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 			requiredIndexes[i] = true
 		}
 		s.markServerStartupStarted(key)
-		go func(index int, serverName string, serverConfig ServerConfig, status MCPServerStatus) {
-			resultCh <- s.inventoryStatusForConfig(index, serverName, &serverConfig, status, detail.includesInventory(), threadID)
-		}(i, key, config, cloneMCPServerStatus(servers[i]))
+		go func(index int, serverName string, serverConfig ServerConfig, status MCPServerStatus, model string) {
+			resultCh <- s.inventoryStatusForConfig(index, serverName, &serverConfig, status, detail.includesInventory(), threadID, model)
+		}(i, key, config, cloneMCPServerStatus(servers[i]), serverModel)
 	}
 	applyResult := func(result mcpInventoryStatusResult) {
 		if _, ok := pending[result.Index]; !ok {
@@ -2931,16 +2969,21 @@ func (s *MCPService) populateStatusInventories(params *MCPListServerStatusParams
 	return servers
 }
 
-func (s *MCPService) inventoryStatusForConfig(index int, name string, config *ServerConfig, status MCPServerStatus, includeInventory bool, threadID string) mcpInventoryStatusResult {
+func (s *MCPService) inventoryStatusForConfig(index int, name string, config *ServerConfig, status MCPServerStatus, includeInventory bool, threadID string, discoveryModel ...string) mcpInventoryStatusResult {
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = strings.TrimSpace(discoveryModel[0])
+	}
+	model = s.effectiveDiscoveryModelForRegistration(name, config, status.hostOwnedApps, model)
 	// The catalog comes from the server itself on this path, so the raw size
 	// telemetry reports a live source even when discovery fails (Rust #51215).
 	status.catalogSource = BindingCatalogSourceLive
 	// Rust #54656: an ordinary server whose connection reported a tool-list
 	// change is listed again before its catalog is published, and the previous
 	// catalog is retained when that refresh fails.
-	catalogGeneration := s.beginToolCatalogFetch(name, config)
-	defer s.discardAppsCatalogFetchRevision(name, config, catalogGeneration)
-	inventory, err := s.discoverToolCatalogForStatus(name, config, threadID, status, includeInventory)
+	catalogGeneration := s.beginToolCatalogFetch(name, config, model)
+	defer s.discardAppsCatalogFetchRevision(name, config, catalogGeneration, model)
+	inventory, err := s.discoverToolCatalogForStatus(name, config, threadID, status, includeInventory, model)
 	status.ServerCapabilities = nil
 	// A failed discovery reports no catalog metadata either, so the wire field
 	// stays null (Rust #54686).
@@ -2949,6 +2992,9 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		status.ServerCapabilities = cloneMCPRawMessage(inventory.ServerCapabilities)
 	}
 	if err == nil {
+		if IsCodexAppsMCPServerName(name) && status.hostOwnedApps && model != "" {
+			status.catalogModel = model
+		}
 		status.Tools = FilterMCPTools(inventory.Tools, ToolFilterFromServerConfig(config))
 		status.Tools = appendMissingEnabledMCPTools(status.Tools, config.EnabledTools)
 		// The catalog metadata is published with the catalog it came from
@@ -2967,11 +3013,11 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		// generation before publishing, so a discovery client never reuses a
 		// catalog that predates this handshake (Rust #60037).
 		if inventory.NegotiatedModern {
-			s.recordModernToolCatalogDiscovery(name, config, catalogGeneration)
+			s.recordModernToolCatalogDiscovery(name, config, catalogGeneration, model)
 		}
 		// Publish into the process-scoped cache so a later chat can start from
 		// this catalog instead of launching the server (Rust ToolCatalogCache).
-		s.publishToolCatalog(name, config, catalogGeneration, status.Tools, inventory.ToolListMeta, inventory.ServerCapabilities)
+		s.publishToolCatalog(name, config, catalogGeneration, status.Tools, inventory.ToolListMeta, inventory.ServerCapabilities, model)
 	} else if isRunnableMCPConfig(config) {
 		message := mcpStartupErrorMessage(err)
 		authStatus := s.authStatusForConfig(name, config)
@@ -3009,7 +3055,7 @@ func (s *MCPService) inventoryStatusForConfig(index int, name string, config *Se
 		// Rust #65798 also lets a failed first startup fall back to the host's
 		// prefetched connection-scoped Apps catalog.
 		if IsCodexAppsMCPServerName(name) && len(status.Tools) == 0 {
-			if cached, ok := s.cachedCatalogStartupTools(name, config, status); ok {
+			if cached, ok := s.cachedCatalogStartupTools(name, config, status, model); ok {
 				status.Tools = cached
 				status.catalogSource = BindingCatalogSourceCached
 			}
@@ -3145,6 +3191,7 @@ func (s *MCPService) recordInventoryStatus(name string, status MCPServerStatus, 
 	current.Error = cloneStringPtr(status.Error)
 	current.AuthStatus = status.AuthStatus
 	current.catalogSource = status.catalogSource
+	current.catalogModel = status.catalogModel
 	// Capabilities come from the latest connection attempt; a failed
 	// initialization clears them (Rust #44826).
 	current.ServerCapabilities = cloneMCPRawMessage(status.ServerCapabilities)
@@ -4445,7 +4492,11 @@ func (s *MCPService) listInventoryForConfig(name string, config *ServerConfig, t
 // listStatusInventory lists one server for a status read, skipping the resource
 // and template listings a ToolsAndAuthOnly read does not publish (Rust
 // McpSnapshotDetail).
-func (s *MCPService) listStatusInventory(name string, config *ServerConfig, threadID string, includeInventory bool, skipResourceTemplates bool) (*stdioInventory, error) {
+func (s *MCPService) listStatusInventory(name string, config *ServerConfig, threadID string, includeInventory bool, skipResourceTemplates bool, discoveryModel ...string) (*stdioInventory, error) {
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = strings.TrimSpace(discoveryModel[0])
+	}
 	// Rust #48143: an executor-discovered declaration may only reach a remote
 	// HTTP transport that needs no host environment headers, helpers or bearer
 	// tokens, and the rejection happens before any host value is read.
@@ -4457,10 +4508,10 @@ func (s *MCPService) listStatusInventory(name string, config *ServerConfig, thre
 		if err := ValidateServerAuth(name, config); err != nil {
 			return nil, err
 		}
-		return listMCPHTTPInventoryWithDetail(s.httpClientForServer(name, config), name, threadID, roots, includeInventory, skipResourceTemplates)
+		return listMCPHTTPInventoryWithDetailAndModel(s.httpClientForServer(name, config), name, threadID, roots, includeInventory, skipResourceTemplates, model)
 	}
 	if config != nil && strings.TrimSpace(config.Command) != "" {
-		return listMCPStdioInventoryWithDetail(s.stdioClientForServer(name, config), name, threadID, roots, includeInventory, skipResourceTemplates)
+		return listMCPStdioInventoryWithDetailAndModel(s.stdioClientForServer(name, config), name, threadID, roots, includeInventory, skipResourceTemplates, model)
 	}
 	return listMCPInventory(config)
 }
@@ -5472,4 +5523,34 @@ func cloneAnyMap(in map[string]any) map[string]any {
 		out[key] = value
 	}
 	return out
+}
+
+// effectiveDiscoveryModelForRegistration restricts model-scoped Apps discovery
+// to the trusted host-owned registration on a trusted ChatGPT origin (Rust
+// #66744). Ordinary MCP servers never receive the model metadata.
+func (s *MCPService) effectiveDiscoveryModelForRegistration(name string, config *ServerConfig, hostOwned bool, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" || !hostOwned || config == nil || !IsCodexAppsMCPServerName(name) {
+		return ""
+	}
+	if !mcpIsTrustedChatGPTMCPServer(config, s.chatGPTBaseURL) {
+		return ""
+	}
+	return model
+}
+
+func (s *MCPService) effectiveDiscoveryModel(name string, config *ServerConfig, model string) string {
+	hostOwned := false
+	if s != nil {
+		s.mu.Lock()
+		if key, ok := s.serverKeyLocked(name); ok {
+			if status, ok := s.servers[key]; ok {
+				hostOwned = status.hostOwnedApps
+			}
+		} else if status, ok := s.servers[strings.TrimSpace(name)]; ok {
+			hostOwned = status.hostOwnedApps
+		}
+		s.mu.Unlock()
+	}
+	return s.effectiveDiscoveryModelForRegistration(name, config, hostOwned, model)
 }

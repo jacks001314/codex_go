@@ -26,9 +26,13 @@ func mcpServerCanDeferStdioStartup(config *ServerConfig) bool {
 //
 // Either way the catalog must still pass the server's tool filter and contain a
 // model-visible tool.
-func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig, status MCPServerStatus) ([]MCPToolInfo, bool) {
+func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig, status MCPServerStatus, discoveryModel ...string) ([]MCPToolInfo, bool) {
 	if s == nil {
 		return nil, false
+	}
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = s.effectiveDiscoveryModelForRegistration(name, config, status.hostOwnedApps, discoveryModel[0])
 	}
 	if len(status.Tools) > 0 {
 		// A published local catalog is authoritative while it is retained. When a
@@ -38,10 +42,27 @@ func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig
 			return nil, false
 		}
 		if tools, ok := usableCachedStartupTools(name, config, status.Tools); ok {
+			if model != "" && IsCodexAppsMCPServerName(name) && status.catalogModel != "" && status.catalogModel != model {
+				// A retained status produced for another model must not be
+				// advertised as this model's startup catalog (Rust #66744).
+				return nil, false
+			}
+			if model != "" && IsCodexAppsMCPServerName(name) {
+				// The retained status is already materialized for this model.
+				// Adopt it on the connection before returning so the next step
+				// can switch away and restore the original startup definitions.
+				if catalog := s.liveClientToolCatalog(name); catalog != nil {
+					catalog.setDiscoveryModel(model)
+				} else if strings.TrimSpace(config.URL) != "" {
+					s.httpClientForServer(name, config).toolCatalog().setDiscoveryModel(model)
+				} else if strings.TrimSpace(config.Command) != "" {
+					s.stdioClientForServer(name, config).toolCatalog().setDiscoveryModel(model)
+				}
+			}
 			return tools, true
 		}
 	}
-	identity, ok := s.toolCatalogIdentity(name, config)
+	identity, ok := s.toolCatalogIdentity(name, config, model)
 	if !ok {
 		return nil, false
 	}
@@ -61,6 +82,14 @@ func (s *MCPService) cachedCatalogStartupTools(name string, config *ServerConfig
 	tools, ok := entry.currentTools(s.mcpNow(), config.ProtocolMode.usesModernMCPLifecycle())
 	if !ok {
 		return nil, false
+	}
+	if model != "" && IsCodexAppsMCPServerName(name) {
+		client := s.httpClientForServer(name, config)
+		if strings.TrimSpace(config.URL) != "" && client != nil {
+			client.toolCatalog().setDiscoveryModel(model)
+		} else if stdio := s.stdioClientForServer(name, config); stdio != nil {
+			stdio.toolCatalog().setDiscoveryModel(model)
+		}
 	}
 	return usableCachedStartupTools(name, config, tools)
 }

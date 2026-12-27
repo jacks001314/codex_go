@@ -1,10 +1,13 @@
 package appserver
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 
 	"codex_go/config"
 	"codex_go/features"
+	"codex_go/mcp"
 	"codex_go/model"
 	"codex_go/tool"
 	"codex_go/turn"
@@ -28,7 +31,7 @@ type rememberedTurnToolInputs struct {
 // sampling step can be planned from its own model. The newest turn of a thread
 // replaces the previous one, which keeps the store bounded by the live threads
 // without hooking the turn lifecycle.
-func (r *RuntimeRouter) rememberTurnToolOptions(threadID string, turnID string, cwd string, params *turn.TurnStartParams, cfg *config.Config, options *turn.ToolRegistryOptions) {
+func (r *RuntimeRouter) rememberTurnToolOptions(threadID string, turnID string, cwd string, params *turn.TurnStartParams, cfg *config.Config, options *turn.ToolRegistryOptions, effectiveModel ...string) {
 	if r == nil || params == nil || options == nil {
 		return
 	}
@@ -37,9 +40,16 @@ func (r *RuntimeRouter) rememberTurnToolOptions(threadID string, turnID string, 
 	if threadID == "" || turnID == "" {
 		return
 	}
+	model := strings.TrimSpace(params.Model)
+	if len(effectiveModel) > 0 && strings.TrimSpace(effectiveModel[0]) != "" {
+		model = strings.TrimSpace(effectiveModel[0])
+	}
+	if model == "" {
+		model = strings.TrimSpace(options.Model)
+	}
 	inputs := rememberedTurnToolInputs{
 		turnID:  turnID,
-		model:   strings.TrimSpace(params.Model),
+		model:   model,
 		cwd:     strings.TrimSpace(cwd),
 		params:  *params,
 		cfg:     cfg,
@@ -135,6 +145,10 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 		featureSettings = inputs.cfg.FeatureSettings()
 	}
 	options.Model = modelID
+	// Keep MCP tools independent from the turn-start slice. A model-switched
+	// Search definition is applied to this step only and must never mutate the
+	// remembered turn template (Rust #66744).
+	options.MCPTools = cloneRuntimeToolInfosForStep(inputs.options.MCPTools)
 	if info != nil {
 		options.ToolMode = model.ResolveToolMode(info.ToolMode, featureSettings)
 	}
@@ -221,6 +235,17 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 	stepParams := inputs.params
 	stepParams.Model = modelID
 	options.MCPSearch = r.searchMCPOptionsForTurn(inputs.cfg, &stepParams)
+	if options.MCPSearch != nil && options.MCPSearch.UseSearchMCP != nil && *options.MCPSearch.UseSearchMCP &&
+		!options.MCPSearch.AppsDisabled && strings.TrimSpace(options.MCPSearch.PolicyError) == "" &&
+		options.MCPService != nil && len(options.MCPTools) > 0 {
+		if selected, selectErr := options.MCPService.SelectSearchToolsForModel(context.Background(), modelID, options.MCPTools); selectErr == nil {
+			options.MCPTools = selected
+		} else {
+			// A failed model-switch listing keeps the original Search definitions
+			// for this step; a later step can retry (Rust #66744).
+			options.MCPTools = cloneRuntimeToolInfosForStep(inputs.options.MCPTools)
+		}
+	}
 	nativeWebSearchOptions, err := r.webSearchOptionsForTurn(inputs.cfg, &stepParams)
 	if err != nil {
 		return nil, nil, err
@@ -236,4 +261,58 @@ func (r *RuntimeRouter) stepToolRegistryOptions(inputs rememberedTurnToolInputs,
 		return nil, nil, err
 	}
 	return &options, hostedTools, nil
+}
+
+func cloneRuntimeToolInfosForStep(tools []mcp.RuntimeToolInfo) []mcp.RuntimeToolInfo {
+	if len(tools) == 0 {
+		return nil
+	}
+	out := make([]mcp.RuntimeToolInfo, len(tools))
+	for i := range tools {
+		out[i] = cloneOneRuntimeToolInfo(tools[i])
+	}
+	return out
+}
+
+func cloneOneRuntimeToolInfo(info mcp.RuntimeToolInfo) mcp.RuntimeToolInfo {
+	out := info
+	out.PluginDisplayNames = append([]string(nil), info.PluginDisplayNames...)
+	out.Tool.InputSchema = cloneStepAnyMap(info.Tool.InputSchema)
+	if info.OpenAIFileInputOptionalFields != nil {
+		out.OpenAIFileInputOptionalFields = make(map[string][]string, len(info.OpenAIFileInputOptionalFields))
+		for key, fields := range info.OpenAIFileInputOptionalFields {
+			out.OpenAIFileInputOptionalFields[key] = append([]string(nil), fields...)
+		}
+	}
+	out.Meta = cloneStepJSONValue(info.Meta)
+	return out
+}
+
+func cloneStepAnyMap(in map[string]any) map[string]any {
+	if in == nil {
+		return nil
+	}
+	cloned, _ := cloneStepJSONValue(in).(map[string]any)
+	if cloned == nil {
+		cloned = make(map[string]any, len(in))
+		for key, value := range in {
+			cloned[key] = value
+		}
+	}
+	return cloned
+}
+
+func cloneStepJSONValue(value any) any {
+	if value == nil {
+		return nil
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return value
+	}
+	var cloned any
+	if err := json.Unmarshal(encoded, &cloned); err != nil {
+		return value
+	}
+	return cloned
 }

@@ -162,6 +162,43 @@ func TestStepToolPlanRebuildsSearchMCPFromCapturedConfigLikeRust(t *testing.T) {
 	}
 }
 
+func TestStepToolPlanSearchModelSwitchFailFallbackAndTemplateIsolationLikeRust(t *testing.T) {
+	// The Search model selector gets a deep copy of the step MCP tools. On a
+	// failed listing the step keeps the original definition while the
+	// remembered turn template remains untouched for the next step's retry.
+	router := stepToolPlanTestRouter(t)
+	cwd := t.TempDir()
+	threadID, turnID := "thread-search-model-step", "turn-search-model-step"
+	cfg := &config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"web_search":     "live",
+		"features":       map[string]any{"apps": true},
+	}}
+	template := turn.DefaultToolRegistryOptions(cwd)
+	template.Model = "turn-model"
+	template.MCPTools = []mcp.RuntimeToolInfo{
+		{ServerName: mcp.RuntimeCodexAppsMCPServerName, ConnectorID: mcp.SearchMCPConnectorID, HostOwnedApps: true, Tool: mcp.RuntimeTool{Name: "search_service.web_run", InputSchema: map[string]any{"properties": map[string]any{"query": map[string]any{"type": "string"}}}}},
+	}
+	router.rememberTurnToolOptions(threadID, turnID, cwd, &turn.TurnStartParams{ThreadID: threadID, Model: "turn-model"}, cfg, template)
+	inputs, ok := router.rememberedTurnToolInputs(threadID, turnID)
+	if !ok {
+		t.Fatal("remembered inputs missing")
+	}
+	options, _, err := router.stepToolRegistryOptions(inputs, "step-model")
+	if err != nil {
+		t.Fatalf("stepToolRegistryOptions() error = %v", err)
+	}
+	if len(options.MCPTools) != 1 || options.MCPTools[0].Tool.Name != "search_service.web_run" {
+		t.Fatalf("step MCP tools = %#v", options.MCPTools)
+	}
+	// Even when no live selector changes the definition, the step must own a
+	// deep copy so later mutation cannot modify the turn template.
+	options.MCPTools[0].Tool.InputSchema["properties"].(map[string]any)["n_results"] = map[string]any{"type": "integer"}
+	if _, changed := template.MCPTools[0].Tool.InputSchema["properties"].(map[string]any)["n_results"]; changed {
+		t.Fatalf("step MCP schema mutation leaked into turn template: %#v", template.MCPTools[0].Tool.InputSchema)
+	}
+}
+
 func TestHostedToolsRestoreUsesCapturedConfigSnapshotLikeRust(t *testing.T) {
 	home := writeConfig(t, "use_search_mcp = true\nfeatures.apps = true\nweb_search = \"live\"\nmodel_catalog_json = "+strconv.Quote(writeStepToolPlanCatalog(t))+"\n")
 	router := NewRuntimeRouter(RuntimeServices{

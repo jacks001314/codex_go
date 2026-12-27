@@ -159,15 +159,19 @@ func (s *MCPService) refreshClientToolCatalogUnpublished(name string, config *Se
 	if catalog == nil {
 		return nil, fmt.Errorf("MCP server %q has no tool catalog", name)
 	}
+	model := ""
+	if catalog != nil {
+		model = strings.TrimSpace(catalog.discoveryModelName())
+	}
 	err = catalog.refresh(func() ([]MCPToolInfo, error) {
 		if httpTarget != nil {
 			if err := ValidateServerAuth(name, config); err != nil {
 				return nil, err
 			}
-			tools, _, err := listMCPHTTPTools(httpTarget, &httpClientCallOptions{ServerName: name})
+			tools, _, err := listMCPHTTPTools(httpTarget, &httpClientCallOptions{ServerName: name, DiscoveryModel: model})
 			return tools, err
 		}
-		tools, _, err := listMCPStdioTools(stdioTarget, &stdioCallOptions{ServerName: name})
+		tools, _, err := listMCPStdioTools(stdioTarget, &stdioCallOptions{ServerName: name, DiscoveryModel: model})
 		return tools, err
 	})
 	if err != nil {

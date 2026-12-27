@@ -21457,7 +21457,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		requiredMCPServers = nil
 		requiredPlugins = nil
 	}
-	candidates, mcpTools, mcpConnectors, _, err := r.prepareTurnToolInputs(ctx, threadID, cfg, mcpService, requiredMCPServers, requiredPlugins)
+	candidates, mcpTools, mcpConnectors, _, err := r.prepareTurnToolInputs(ctx, threadID, cfg, mcpService, requiredMCPServers, requiredPlugins, r.mcpDiscoveryModelForTurn(cfg, params, turnModelID))
 	if err != nil {
 		return nil, err
 	}
@@ -21920,7 +21920,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		options.MCPAuthElicitation = r.mcpAuthElicitationOptions(mcpService)
 	}
 	if params != nil {
-		options.Model = strings.TrimSpace(params.Model)
+		options.Model = firstNonEmpty(strings.TrimSpace(params.Model), stringConfigValue(cfg, "model"))
 	}
 	if runtimeToolsUseOpenAIFileUpload(mcpTools) {
 		runtimeAuth := mcp.RuntimeAuthFromSnapshot(r.requireAccount().AuthSnapshot())
@@ -22234,7 +22234,7 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	}
 	// Rust #44242: a later sampling step plans its tools from that step's
 	// captured settings, so keep the assembled options for the step rebuild.
-	r.rememberTurnToolOptions(threadID, strings.TrimSpace(turnID), cwd, params, cfg, options)
+	r.rememberTurnToolOptions(threadID, strings.TrimSpace(turnID), cwd, params, cfg, options, turnModelID)
 	// Rust #53369: an unavailable message board must not reject turn
 	// construction. Calls to the missing board tools reach the model as ordinary
 	// unsupported-call errors while the rest of the turn continues.
@@ -22605,7 +22605,23 @@ type turnMCPPreparation struct {
 	binding    *mcp.Binding
 }
 
-func (r *RuntimeRouter) prepareTurnToolInputs(ctx context.Context, threadID string, cfg *config.Config, mcpService *mcp.MCPService, requiredMCPServers []string, requiredPlugins []string) ([]plugin.DiscoverableInfo, []mcp.RuntimeToolInfo, []mcp.RuntimeConnector, *mcp.Binding, error) {
+// mcpDiscoveryModelForTurn mirrors Rust #66744's Search MCP gate: only a
+// trusted hosted Apps listing carries the active model when Search MCP is
+// enabled, Apps are available, and the Search web_run policy admits a call.
+func (r *RuntimeRouter) mcpDiscoveryModelForTurn(cfg *config.Config, params *turn.TurnStartParams, model string) string {
+	model = strings.TrimSpace(model)
+	if model == "" || cfg == nil {
+		return ""
+	}
+	options := r.searchMCPOptionsForTurn(cfg, params)
+	if options == nil || options.UseSearchMCP == nil || !*options.UseSearchMCP ||
+		options.AppsDisabled || strings.TrimSpace(options.PolicyError) != "" {
+		return ""
+	}
+	return model
+}
+
+func (r *RuntimeRouter) prepareTurnToolInputs(ctx context.Context, threadID string, cfg *config.Config, mcpService *mcp.MCPService, requiredMCPServers []string, requiredPlugins []string, discoveryModel ...string) ([]plugin.DiscoverableInfo, []mcp.RuntimeToolInfo, []mcp.RuntimeConnector, *mcp.Binding, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -22634,7 +22650,7 @@ func (r *RuntimeRouter) prepareTurnToolInputs(ctx context.Context, threadID stri
 		if mcpService != nil {
 			_ = mcpService.WaitForAppsToolRefresh(ctx)
 		}
-		tools, connectors, binding := r.mcpRuntimeInputsForServiceWithRequirementsAndBinding(threadID, cfg, mcpService, requiredMCPServers, requiredPlugins)
+		tools, connectors, binding := r.mcpRuntimeInputsForServiceWithRequirementsAndBinding(threadID, cfg, mcpService, requiredMCPServers, requiredPlugins, discoveryModel...)
 		mcpPrepared <- turnMCPPreparation{tools: tools, connectors: connectors, binding: binding}
 	}()
 
@@ -24445,7 +24461,7 @@ func (r *RuntimeRouter) mcpRuntimeInputsForServiceWithRequirements(threadID stri
 	return tools, connectors
 }
 
-func (r *RuntimeRouter) mcpRuntimeInputsForServiceWithRequirementsAndBinding(threadID string, cfg *config.Config, service *mcp.MCPService, requiredServers []string, requiredPlugins []string) ([]mcp.RuntimeToolInfo, []mcp.RuntimeConnector, *mcp.Binding) {
+func (r *RuntimeRouter) mcpRuntimeInputsForServiceWithRequirementsAndBinding(threadID string, cfg *config.Config, service *mcp.MCPService, requiredServers []string, requiredPlugins []string, discoveryModel ...string) ([]mcp.RuntimeToolInfo, []mcp.RuntimeConnector, *mcp.Binding) {
 	if r == nil || service == nil {
 		return nil, nil, nil
 	}
@@ -24455,6 +24471,10 @@ func (r *RuntimeRouter) mcpRuntimeInputsForServiceWithRequirementsAndBinding(thr
 	if cfg != nil {
 		optionalStartupGrace = cfg.MCPOptionalStartupGrace()
 	}
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = strings.TrimSpace(discoveryModel[0])
+	}
 	response, err := service.ListStatusChecked(&mcp.MCPListServerStatusParams{
 		ThreadID:             stringPtrIfNotEmpty(strings.TrimSpace(threadID)),
 		Detail:               &mcp.MCPServerStatusDetail{Mode: mcp.MCPServerStatusDetailToolsAndAuthOnly},
@@ -24462,6 +24482,7 @@ func (r *RuntimeRouter) mcpRuntimeInputsForServiceWithRequirementsAndBinding(thr
 		RequiredPlugins:      append([]string(nil), requiredPlugins...),
 		NonBlockingOptional:  true,
 		OptionalStartupGrace: optionalStartupGrace,
+		DiscoveryModel:       model,
 	})
 	if err != nil || response == nil {
 		return nil, nil, nil

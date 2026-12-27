@@ -28,8 +28,9 @@ type AppsCatalogIdentity struct {
 // AppsMCPConfig gives a persistence provider the effective server declaration
 // and the normalized discovery scope for this connection.
 type AppsMCPConfig struct {
-	Server      ServerConfig
-	ClientScope string
+	Server         ServerConfig
+	ClientScope    string
+	DiscoveryModel string
 }
 
 // AppsCatalogSnapshot is a persisted model-visible Apps catalog.
@@ -37,7 +38,12 @@ type AppsCatalogSnapshot struct {
 	Tools          []MCPToolInfo
 	ToolListMeta   any
 	DiscoveryScope string
+	DiscoveryModel string
 	ServerInfo     *MCPServerInfo
+	// ModelScoped separates a model-specific Apps schema from the account-wide
+	// startup inventory (Rust #66744). The default false keeps existing
+	// account-wide persistence providers compatible.
+	ModelScoped bool
 }
 
 // AppsCatalogPersistence is installed by a host for the lifetime of an MCP
@@ -65,7 +71,7 @@ type appsCatalogLoadState struct {
 	err      error
 }
 
-func (s *MCPService) appsCatalogContext(name string, config *ServerConfig) (ToolCatalogIdentity, AppsCatalogIdentity, *AppsMCPConfig, bool) {
+func (s *MCPService) appsCatalogContext(name string, config *ServerConfig, discoveryModel ...string) (ToolCatalogIdentity, AppsCatalogIdentity, *AppsMCPConfig, bool) {
 	if s == nil || s.appsCatalogPersistence == nil || config == nil || !IsCodexAppsMCPServerName(name) {
 		return ToolCatalogIdentity{}, AppsCatalogIdentity{}, nil, false
 	}
@@ -73,17 +79,21 @@ func (s *MCPService) appsCatalogContext(name string, config *ServerConfig) (Tool
 	if owner == "" {
 		return ToolCatalogIdentity{}, AppsCatalogIdentity{}, nil, false
 	}
-	scope := s.appsStartupDiscoveryScope(name, config, nil)
+	scope := s.appsStartupDiscoveryScope(name, config, nil, discoveryModel...)
 	if scope == "" {
 		return ToolCatalogIdentity{}, AppsCatalogIdentity{}, nil, false
 	}
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = strings.TrimSpace(discoveryModel[0])
+	}
 	identity := AppsCatalogIdentity{CodexHome: strings.TrimSpace(config.CodexHome), Key: owner}
-	appsConfig := &AppsMCPConfig{Server: cloneServerConfig(config), ClientScope: scope}
+	appsConfig := &AppsMCPConfig{Server: cloneServerConfig(config), ClientScope: scope, DiscoveryModel: model}
 	return ToolCatalogIdentity{Server: strings.TrimSpace(name), Transport: "apps:" + scope}, identity, appsConfig, true
 }
 
-func (s *MCPService) toolCatalogIdentity(name string, config *ServerConfig) (ToolCatalogIdentity, bool) {
-	if cacheIdentity, _, _, ok := s.appsCatalogContext(name, config); ok {
+func (s *MCPService) toolCatalogIdentity(name string, config *ServerConfig, discoveryModel ...string) (ToolCatalogIdentity, bool) {
+	if cacheIdentity, _, _, ok := s.appsCatalogContext(name, config, discoveryModel...); ok {
 		return cacheIdentity, true
 	}
 	return mcpToolCatalogIdentity(name, config)
@@ -131,6 +141,18 @@ func (s *MCPService) startAppsCatalogPrefetches() {
 				if !valid || current != state.revision || (snapshot.DiscoveryScope != "" && snapshot.DiscoveryScope != config.ClientScope) {
 					snapshot = nil
 				}
+				// Model-scoped snapshots must never satisfy an account-wide or
+				// wrong-model reader (Rust #66744).
+				if snapshot != nil {
+					requestedModel := ""
+					if config != nil {
+						requestedModel = strings.TrimSpace(config.DiscoveryModel)
+					}
+					if snapshot.ModelScoped != (requestedModel != "") || (snapshot.ModelScoped && snapshot.DiscoveryScope == "") ||
+						(snapshot.ModelScoped && strings.TrimSpace(snapshot.DiscoveryModel) != requestedModel) {
+						snapshot = nil
+					}
+				}
 			}
 			state.snapshot, state.err = cloneAppsCatalogSnapshot(snapshot), err
 			if snapshot != nil {
@@ -140,8 +162,8 @@ func (s *MCPService) startAppsCatalogPrefetches() {
 	}
 }
 
-func (s *MCPService) discardAppsCatalogFetchRevision(name string, config *ServerConfig, generation uint64) {
-	cacheIdentity, _, _, ok := s.appsCatalogContext(name, config)
+func (s *MCPService) discardAppsCatalogFetchRevision(name string, config *ServerConfig, generation uint64, discoveryModel ...string) {
+	cacheIdentity, _, _, ok := s.appsCatalogContext(name, config, discoveryModel...)
 	if !ok || generation == 0 {
 		return
 	}
@@ -175,8 +197,8 @@ func (s *MCPService) waitAppsCatalogPrefetch(identity ToolCatalogIdentity, timeo
 	}
 }
 
-func (s *MCPService) rememberAppsCatalogFetchRevision(name string, config *ServerConfig, generation uint64) {
-	cacheIdentity, identity, appsConfig, ok := s.appsCatalogContext(name, config)
+func (s *MCPService) rememberAppsCatalogFetchRevision(name string, config *ServerConfig, generation uint64, discoveryModel ...string) {
+	cacheIdentity, identity, appsConfig, ok := s.appsCatalogContext(name, config, discoveryModel...)
 	if !ok || generation == 0 {
 		return
 	}
@@ -192,8 +214,8 @@ func (s *MCPService) rememberAppsCatalogFetchRevision(name string, config *Serve
 	s.appsCatalogMu.Unlock()
 }
 
-func (s *MCPService) persistAppsCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, meta any) {
-	cacheIdentity, identity, appsConfig, ok := s.appsCatalogContext(name, config)
+func (s *MCPService) persistAppsCatalog(name string, config *ServerConfig, generation uint64, tools []MCPToolInfo, meta any, discoveryModel ...string) {
+	cacheIdentity, identity, appsConfig, ok := s.appsCatalogContext(name, config, discoveryModel...)
 	if !ok || generation == 0 {
 		return
 	}
@@ -205,11 +227,21 @@ func (s *MCPService) persistAppsCatalog(name string, config *ServerConfig, gener
 		return
 	}
 	serverInfo := &MCPServerInfo{Name: strings.TrimSpace(name), Command: firstNonEmptyMCP(config.Command, config.URL), Args: append([]string(nil), config.Args...)}
+	modelScoped := false
+	if len(discoveryModel) > 0 {
+		modelScoped = strings.TrimSpace(discoveryModel[0]) != ""
+	}
+	model := ""
+	if modelScoped {
+		model = strings.TrimSpace(discoveryModel[0])
+	}
 	snapshot := &AppsCatalogSnapshot{
 		Tools:          cloneAppsStartupTools(tools),
 		ToolListMeta:   cloneJSONValue(meta),
 		DiscoveryScope: appsConfig.ClientScope,
+		DiscoveryModel: model,
 		ServerInfo:     cloneMCPServerInfoForApps(serverInfo),
+		ModelScoped:    modelScoped,
 	}
 	s.appsCatalogPersistence.Store(identity, appsConfig, revision, serverInfo, snapshot)
 }
@@ -222,7 +254,9 @@ func cloneAppsCatalogSnapshot(snapshot *AppsCatalogSnapshot) *AppsCatalogSnapsho
 		Tools:          cloneAppsStartupTools(snapshot.Tools),
 		ToolListMeta:   cloneJSONValue(snapshot.ToolListMeta),
 		DiscoveryScope: snapshot.DiscoveryScope,
+		DiscoveryModel: snapshot.DiscoveryModel,
 		ServerInfo:     cloneMCPServerInfoForApps(snapshot.ServerInfo),
+		ModelScoped:    snapshot.ModelScoped,
 	}
 }
 

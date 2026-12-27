@@ -510,3 +510,34 @@ func TestThreadUseSearchMcpFallsBackForCustomProviderAtStartResumeAndForkLikeRus
 		t.Fatalf("resume snapshot use_search_mcp = %#v, want false", got)
 	}
 }
+
+func TestMCPDiscoveryModelGateFollowsSearchMCPPolicyLikeRust(t *testing.T) {
+	cfg := &config.Config{Values: map[string]any{
+		"use_search_mcp": true,
+		"web_search":     "live",
+		"features":       map[string]any{"apps": true},
+	}}
+	home := writeConfig(t, "use_search_mcp = true\nweb_search = \"live\"\nfeatures.apps = true\n")
+	if err := auth.NewStore(home).Save(auth.AuthDotJSON{AuthMode: "headers"}); err != nil {
+		t.Fatalf("save auth: %v", err)
+	}
+	router := NewRuntimeRouter(RuntimeServices{Config: config.NewConfigService(home)})
+	if got := router.mcpDiscoveryModelForTurn(cfg, &turn.TurnStartParams{}, "gpt-5.5"); got != "gpt-5.5" {
+		t.Fatalf("discovery model = %q, want gpt-5.5", got)
+	}
+	for _, tc := range []struct {
+		name  string
+		cfg   *config.Config
+		model string
+	}{
+		{name: "empty model", cfg: cfg, model: ""},
+		{name: "native selected", cfg: &config.Config{Values: map[string]any{"use_search_mcp": false, "web_search": "live", "features": map[string]any{"apps": true}}}, model: "gpt-5.5"},
+		{name: "apps disabled", cfg: &config.Config{Values: map[string]any{"use_search_mcp": true, "web_search": "live", "features": map[string]any{"apps": false}}}, model: "gpt-5.5"},
+		{name: "search disabled", cfg: &config.Config{Values: map[string]any{"use_search_mcp": true, "web_search": "disabled", "features": map[string]any{"apps": true}}}, model: "gpt-5.5"},
+		{name: "missing config", cfg: nil, model: "gpt-5.5"},
+	} {
+		if got := router.mcpDiscoveryModelForTurn(tc.cfg, &turn.TurnStartParams{}, tc.model); got != "" {
+			t.Fatalf("%s discovery model = %q, want empty", tc.name, got)
+		}
+	}
+}

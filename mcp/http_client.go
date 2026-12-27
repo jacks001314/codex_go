@@ -248,6 +248,13 @@ type httpClientCallOptions struct {
 	Roots       []MCPRoot
 	Elicitation MCPElicitationHandler
 	Progress    MCPProgressHandler
+	// DiscoveryModel is the active model for the hosted Apps tools/list
+	// metadata. It applies to discovery only; the value is an object in _meta.
+	DiscoveryModel string
+	// DisableTransientRetries is used by bounded model-switch listings: a
+	// failed attempt must surface once so the step can keep its fallback and
+	// retry on the next step (Rust #66744).
+	DisableTransientRetries bool
 	// MetaForSession rebuilds the request _meta against the session that sends
 	// each attempt, so a recovery retry resolves policy metadata against the
 	// capabilities it negotiated (Rust #56278).
@@ -322,8 +329,15 @@ func listMCPHTTPInventoryWithOptions(client *httpClient, serverName string, thre
 // skipping the resource listings a ToolsAndAuthOnly status read does not need
 // (Rust McpSnapshotDetail).
 func listMCPHTTPInventoryWithDetail(client *httpClient, serverName string, threadID string, roots []MCPRoot, includeInventory bool, skipResourceTemplates bool, startupScope ...string) (*stdioInventory, error) {
+	return listMCPHTTPInventoryWithDetailAndModel(client, serverName, threadID, roots, includeInventory, skipResourceTemplates, "", startupScope...)
+}
+
+// listMCPHTTPInventoryWithDetailAndModel lists with the active discovery model
+// for the hosted Codex Apps tools/list metadata. The legacy entry point keeps
+// the existing call sites and tests unchanged.
+func listMCPHTTPInventoryWithDetailAndModel(client *httpClient, serverName string, threadID string, roots []MCPRoot, includeInventory bool, skipResourceTemplates bool, discoveryModel string, startupScope ...string) (*stdioInventory, error) {
 	result := &stdioInventory{}
-	options := &httpClientCallOptions{ServerName: serverName, ThreadID: threadID, Roots: roots}
+	options := &httpClientCallOptions{ServerName: serverName, ThreadID: threadID, Roots: roots, DiscoveryModel: discoveryModel}
 	var tools []MCPToolInfo
 	var toolListMeta json.RawMessage
 	var err error
@@ -347,6 +361,9 @@ func listMCPHTTPInventoryWithDetail(client *httpClient, serverName string, threa
 	if err != nil {
 		return result, err
 	}
+	if client != nil && IsCodexAppsMCPServerName(serverName) && strings.TrimSpace(discoveryModel) != "" {
+		client.toolCatalog().setDiscoveryModel(discoveryModel)
+	}
 	result.Tools = tools
 	// Only a successful listing carries catalog metadata (Rust #54686).
 	result.ToolListMeta = toolListMeta
@@ -369,13 +386,17 @@ func listMCPHTTPTools(client *httpClient, options *httpClientCallOptions) ([]MCP
 }
 
 func listMCPHTTPToolsWithContext(ctx context.Context, client *httpClient, options *httpClientCallOptions) ([]MCPToolInfo, json.RawMessage, error) {
+	discoveryModel := ""
+	if options != nil {
+		discoveryModel = options.DiscoveryModel
+	}
 	return collectMCPPaginatedWithLimitAndMeta(ctx, "tools/list", mcpPaginationTimeout(client.config), mcpCatalogItemLimit(client.config), func(ctx context.Context, cursor *string) ([]MCPToolInfo, json.RawMessage, *string, error) {
 		var response struct {
 			Tools      []MCPToolInfo   `json:"tools"`
 			NextCursor *string         `json:"nextCursor,omitempty"`
 			Meta       json.RawMessage `json:"_meta,omitempty"`
 		}
-		if err := client.CallWithOptionsContext(ctx, options, "tools/list", mcpListParamsForCursorWithConfig(client.config, cursor), &response); err != nil {
+		if err := client.CallWithOptionsContext(ctx, options, "tools/list", mcpListParamsForCursorWithConfigAndModel(client.config, cursor, discoveryModel), &response); err != nil {
 			if mcpUnadvertisedListingNotFound(err, cursor, client.serverCapabilitiesRaw(), "tools") {
 				return nil, nil, nil, nil
 			}
@@ -1319,6 +1340,9 @@ func (c *httpClient) callWithTransientRetries(ctx context.Context, options *http
 		submittedProof = submittedProof || proof
 		if err == nil {
 			return submittedProof, nil
+		}
+		if options != nil && options.DisableTransientRetries {
+			return submittedProof, err
 		}
 		if method != "tools/list" || attempt >= len(mcpStreamableHTTPRetryDelays) || !isRetryableMCPStreamableHTTPError(err) {
 			return submittedProof, err

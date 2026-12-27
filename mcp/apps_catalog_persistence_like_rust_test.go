@@ -227,3 +227,46 @@ func TestHostAppsCatalogDelayedLoadCannotReplaceLiveListingLikeRust(t *testing.T
 		t.Fatalf("final cached tools = %#v, want live", got)
 	}
 }
+
+func TestHostAppsCatalogModelScopedPersistenceIsolationLikeRust(t *testing.T) {
+	server := newClientCatalogTestServer(t, "first")
+	persistence := &fakeAppsCatalogPersistence{
+		enabled:  true,
+		revision: AppsDiscoveryRevision{1},
+		snapshot: &AppsCatalogSnapshot{
+			Tools:          []MCPToolInfo{cachedAppsTool("first")},
+			ModelScoped:    true,
+			DiscoveryModel: "first",
+			DiscoveryScope: "first-scope",
+		},
+	}
+	service, config := newAppsCatalogPersistenceService(t, server, persistence)
+	if got, ok := service.cachedCatalogStartupTools(CodexAppsServerName, &config, MCPServerStatus{hostOwnedApps: true}, "first"); ok || len(got) != 0 {
+		// The persisted snapshot's scope does not match this connection's
+		// digest; it is intentionally rejected instead of leaking between
+		// models or connections.
+		if len(got) != 0 {
+			t.Fatalf("mismatched model-scoped snapshot leaked: %#v", got)
+		}
+	}
+	cfg, ok := service.ServerConfigForServer(CodexAppsServerName)
+	if !ok {
+		t.Fatal("Apps server config missing")
+	}
+	firstScope := service.appsStartupDiscoveryScope(CodexAppsServerName, &cfg, nil, "first")
+	otherScope := service.appsStartupDiscoveryScope(CodexAppsServerName, &cfg, nil, "other")
+	if firstScope == "" || otherScope == "" || firstScope == otherScope {
+		t.Fatalf("model discovery scopes = %q and %q, want distinct non-empty scopes", firstScope, otherScope)
+	}
+	firstIdentity, ok := service.toolCatalogIdentity(CodexAppsServerName, &cfg, "first")
+	if !ok {
+		t.Fatal("first model catalog identity missing")
+	}
+	otherIdentity, ok := service.toolCatalogIdentity(CodexAppsServerName, &cfg, "other")
+	if !ok {
+		t.Fatal("other model catalog identity missing")
+	}
+	if firstIdentity == otherIdentity {
+		t.Fatalf("different models shared catalog identity: %#v", firstIdentity)
+	}
+}

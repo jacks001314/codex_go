@@ -194,6 +194,8 @@ type stdioCallOptions struct {
 	Roots       []MCPRoot
 	Elicitation MCPElicitationHandler
 	Progress    MCPProgressHandler
+	// DiscoveryModel is the active model for hosted Apps tools/list metadata.
+	DiscoveryModel string
 	// Lease is the calling chat's server-side connection lease. It is opened
 	// after initialization and tags the request with the host-owned id, so a
 	// release can cancel exactly this chat's pending requests (Rust #57978).
@@ -243,8 +245,14 @@ func listMCPStdioInventoryWithOptions(client *stdioClient, serverName string, th
 // skipping the resource listings a ToolsAndAuthOnly status read does not need
 // (Rust McpSnapshotDetail).
 func listMCPStdioInventoryWithDetail(client *stdioClient, serverName string, threadID string, roots []MCPRoot, includeInventory bool, skipResourceTemplates bool) (*stdioInventory, error) {
+	return listMCPStdioInventoryWithDetailAndModel(client, serverName, threadID, roots, includeInventory, skipResourceTemplates, "")
+}
+
+// listMCPStdioInventoryWithDetailAndModel carries the discovery model through
+// the stdio tools/list path for parity with the HTTP transport.
+func listMCPStdioInventoryWithDetailAndModel(client *stdioClient, serverName string, threadID string, roots []MCPRoot, includeInventory bool, skipResourceTemplates bool, discoveryModel string) (*stdioInventory, error) {
 	result := &stdioInventory{}
-	options := &stdioCallOptions{ServerName: serverName, ThreadID: threadID, Roots: roots}
+	options := &stdioCallOptions{ServerName: serverName, ThreadID: threadID, Roots: roots, DiscoveryModel: discoveryModel}
 	tools, toolListMeta, err := listMCPStdioTools(client, options)
 	// Capabilities are captured during the initialization that the tools call
 	// triggers, so read them after the attempt even when discovery failed.
@@ -254,6 +262,9 @@ func listMCPStdioInventoryWithDetail(client *stdioClient, serverName string, thr
 	}
 	if err != nil {
 		return result, err
+	}
+	if client != nil && IsCodexAppsMCPServerName(serverName) && strings.TrimSpace(discoveryModel) != "" {
+		client.toolCatalog().setDiscoveryModel(discoveryModel)
 	}
 	result.Tools = tools
 	// Only a successful listing carries catalog metadata (Rust #54686).
@@ -273,13 +284,24 @@ func listMCPStdioInventoryWithDetail(client *stdioClient, serverName string, thr
 }
 
 func listMCPStdioTools(client *stdioClient, options *stdioCallOptions) ([]MCPToolInfo, json.RawMessage, error) {
-	return collectMCPPaginatedWithLimitAndMeta(context.Background(), "tools/list", mcpPaginationTimeout(client.config), mcpCatalogItemLimit(client.config), func(ctx context.Context, cursor *string) ([]MCPToolInfo, json.RawMessage, *string, error) {
+	return listMCPStdioToolsWithContext(context.Background(), client, options)
+}
+
+func listMCPStdioToolsWithContext(ctx context.Context, client *stdioClient, options *stdioCallOptions) ([]MCPToolInfo, json.RawMessage, error) {
+	discoveryModel := ""
+	if options != nil {
+		discoveryModel = options.DiscoveryModel
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return collectMCPPaginatedWithLimitAndMeta(ctx, "tools/list", mcpPaginationTimeout(client.config), mcpCatalogItemLimit(client.config), func(ctx context.Context, cursor *string) ([]MCPToolInfo, json.RawMessage, *string, error) {
 		var response struct {
 			Tools      []MCPToolInfo   `json:"tools"`
 			NextCursor *string         `json:"nextCursor,omitempty"`
 			Meta       json.RawMessage `json:"_meta,omitempty"`
 		}
-		if err := client.CallWithOptionsContext(ctx, options, "tools/list", mcpListParamsForCursorWithConfig(client.config, cursor), &response); err != nil {
+		if err := client.CallWithOptionsContext(ctx, options, "tools/list", mcpListParamsForCursorWithConfigAndModel(client.config, cursor, discoveryModel), &response); err != nil {
 			if mcpUnadvertisedListingNotFound(err, cursor, client.serverCapabilitiesRaw(), "tools") {
 				return nil, nil, nil, nil
 			}

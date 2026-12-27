@@ -1,5 +1,11 @@
 package mcp
 
+import (
+	"strings"
+
+	"codex_go/codexapi"
+)
+
 // mcpReadOnlyToolsMetaKey mirrors Rust
 // rmcp-client::READ_ONLY_TOOLS_META_KEY.
 const mcpReadOnlyToolsMetaKey = "openai/readOnly"
@@ -35,8 +41,25 @@ func mcpMetaWithReadOnlyTools(meta any, config *ServerConfig) any {
 // mcpListParamsForCursorWithConfig is the tools/list parameter builder: it adds
 // the read-only marker on top of Rust's `PaginatedRequestParams`.
 func mcpListParamsForCursorWithConfig(config *ServerConfig, cursor *string) map[string]any {
+	return mcpListParamsForCursorWithConfigAndModel(config, cursor, "")
+}
+
+// mcpListParamsForCursorWithConfigAndModel adds the active model to every
+// tools/list page for the trusted hosted Codex Apps registration (Rust #66744).
+// The value is an object under x-codex-turn-metadata, matching the Rust
+// serde_json::json!({"model": model}) payload.
+func mcpListParamsForCursorWithConfigAndModel(config *ServerConfig, cursor *string, model string) map[string]any {
 	params := mcpListParamsForCursor(cursor)
 	applyMCPReadOnlyToolsMeta(params, config)
+	if model = strings.TrimSpace(model); model != "" {
+		meta, _ := params["_meta"].(map[string]any)
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta = cloneAnyMap(meta)
+		meta[codexapi.TurnMetadataHeader] = map[string]any{"model": model}
+		params["_meta"] = meta
+	}
 	return params
 }
 

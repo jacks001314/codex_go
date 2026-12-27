@@ -163,48 +163,58 @@ func RuntimeToolsFromStatuses(statuses []MCPServerStatus) []RuntimeToolInfo {
 		}
 		for j := range status.Tools {
 			toolInfo := status.Tools[j]
-			toolName := strings.TrimSpace(toolInfo.Name)
-			if toolName == "" || ToolSyntheticLink(toolInfo.Meta) {
-				continue
-			}
-			runtimeTool := RuntimeToolInfo{
-				ServerName:           runtimeServerName,
-				NamespaceDescription: runtimeNamespaceDescription(serverName),
-				AgentPlugin:          status.PluginID != nil,
-				HostOwnedApps:        status.hostOwnedApps,
-				Meta:                 cloneJSONValue(toolInfo.Meta),
-				Tool: RuntimeTool{
-					Name:         toolName,
-					Title:        strings.TrimSpace(toolInfo.Title),
-					Description:  strings.TrimSpace(toolInfo.Description),
-					InputSchema:  cloneAnyMap(toolInfo.InputSchema),
-					Annotations:  RuntimeToolAnnotationsFromMCP(toolInfo.Annotations),
-					ModelVisible: ToolModelVisible(&toolInfo),
-				},
-			}
+			pluginID := ""
 			if status.PluginID != nil {
-				runtimeTool.PluginID = strings.TrimSpace(*status.PluginID)
+				pluginID = strings.TrimSpace(*status.PluginID)
 			}
-			if IsCodexAppsMCPServerName(serverName) {
-				runtimeTool.OpenAIFileInputOptionalFields = prepareOpenAIFileParamsForModel(&runtimeTool.Tool, toolInfo.Meta)
-			}
-			if connector := ConnectorToolInfoFromMCPTool(serverName, &toolInfo); connector != nil {
-				runtimeTool.ConnectorID = strings.TrimSpace(connector.ConnectorID)
-				runtimeTool.ConnectorName = strings.TrimSpace(connector.ConnectorName)
-				runtimeTool.ConnectorDescription = strings.TrimSpace(connector.ConnectorDescription)
-				runtimeTool.NamespaceDescription = firstNonEmpty(
-					strings.TrimSpace(connector.NamespaceDescription),
-					strings.TrimSpace(connector.ConnectorDescription),
-				)
-				runtimeTool.PluginDisplayNames = append([]string(nil), connector.PluginDisplayNames...)
-				if runtimeTool.Tool.Description == "" {
-					runtimeTool.Tool.Description = runtimeTool.NamespaceDescription
-				}
+			runtimeTool, ok := runtimeToolInfoFromMCPToolInfo(serverName, runtimeServerName, toolInfo, status.hostOwnedApps, status.PluginID != nil, pluginID)
+			if !ok {
+				continue
 			}
 			out = append(out, runtimeTool)
 		}
 	}
 	return NormalizeRuntimeToolsForModel(out)
+}
+
+func runtimeToolInfoFromMCPToolInfo(serverName string, runtimeServerName string, toolInfo MCPToolInfo, hostOwned bool, agentPlugin bool, pluginID string) (RuntimeToolInfo, bool) {
+	toolName := strings.TrimSpace(toolInfo.Name)
+	if toolName == "" || ToolSyntheticLink(toolInfo.Meta) {
+		return RuntimeToolInfo{}, false
+	}
+	runtimeTool := RuntimeToolInfo{
+		ServerName:           runtimeServerName,
+		NamespaceDescription: runtimeNamespaceDescription(serverName),
+		AgentPlugin:          agentPlugin,
+		HostOwnedApps:        hostOwned,
+		PluginID:             strings.TrimSpace(pluginID),
+		Meta:                 cloneJSONValue(toolInfo.Meta),
+		Tool: RuntimeTool{
+			Name:         toolName,
+			Title:        strings.TrimSpace(toolInfo.Title),
+			Description:  strings.TrimSpace(toolInfo.Description),
+			InputSchema:  cloneAnyMap(toolInfo.InputSchema),
+			Annotations:  RuntimeToolAnnotationsFromMCP(toolInfo.Annotations),
+			ModelVisible: ToolModelVisible(&toolInfo),
+		},
+	}
+	if IsCodexAppsMCPServerName(serverName) {
+		runtimeTool.OpenAIFileInputOptionalFields = prepareOpenAIFileParamsForModel(&runtimeTool.Tool, toolInfo.Meta)
+	}
+	if connector := ConnectorToolInfoFromMCPTool(serverName, &toolInfo); connector != nil {
+		runtimeTool.ConnectorID = strings.TrimSpace(connector.ConnectorID)
+		runtimeTool.ConnectorName = strings.TrimSpace(connector.ConnectorName)
+		runtimeTool.ConnectorDescription = strings.TrimSpace(connector.ConnectorDescription)
+		runtimeTool.NamespaceDescription = firstNonEmpty(
+			strings.TrimSpace(connector.NamespaceDescription),
+			strings.TrimSpace(connector.ConnectorDescription),
+		)
+		runtimeTool.PluginDisplayNames = append([]string(nil), connector.PluginDisplayNames...)
+		if runtimeTool.Tool.Description == "" {
+			runtimeTool.Tool.Description = runtimeTool.NamespaceDescription
+		}
+	}
+	return runtimeTool, true
 }
 
 func runtimeNamespaceDescription(serverName string) string {

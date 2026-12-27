@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -95,6 +96,9 @@ func listAppsStartupTools(ctx context.Context, client *httpClient, options *http
 	var err error
 	if !client.initialized {
 		err = client.reinitialize(ctx)
+		if err == nil && options != nil {
+			client.toolCatalog().setDiscoveryModel(options.DiscoveryModel)
+		}
 	}
 	client.mu.Unlock()
 	if err != nil {
@@ -103,17 +107,28 @@ func listAppsStartupTools(ctx context.Context, client *httpClient, options *http
 	fetch := func(ctx context.Context) ([]MCPToolInfo, json.RawMessage, error) {
 		return listMCPHTTPToolsWithContext(ctx, client, options)
 	}
+	var tools []MCPToolInfo
+	var meta json.RawMessage
 	if scope == "" || listings == nil || mcpServerOptsOutOfToolCatalogCache(client.serverCapabilitiesRaw()) {
-		return fetch(ctx)
+		tools, meta, err = fetch(ctx)
+	} else {
+		tools, meta, err = listings.fetch(ctx, scope, fetch)
 	}
-	return listings.fetch(ctx, scope, fetch)
+	if err == nil && options != nil {
+		client.toolCatalog().setDiscoveryModel(options.DiscoveryModel)
+	}
+	return tools, meta, err
 }
 
 var sharedAppsStartupListings appsStartupListings
 
-func (s *MCPService) appsStartupDiscoveryScope(name string, config *ServerConfig, roots []MCPRoot) string {
+func (s *MCPService) appsStartupDiscoveryScope(name string, config *ServerConfig, roots []MCPRoot, discoveryModel ...string) string {
 	if config == nil || config.appsDiscoveryOwner == "" {
 		return ""
+	}
+	model := ""
+	if len(discoveryModel) > 0 {
+		model = strings.TrimSpace(discoveryModel[0])
 	}
 	s.mu.Lock()
 	httpKey := s.sharedHTTPClientKey
@@ -122,7 +137,7 @@ func (s *MCPService) appsStartupDiscoveryScope(name string, config *ServerConfig
 	}
 	features := s.mcpHTTPClientCacheKey(config, s.openAIForm, s.serverAllowsUserVerificationLocked(name), httpKey)
 	s.mu.Unlock()
-	encoded, err := json.Marshal([]any{config.CodexHome, config.appsDiscoveryOwner, features, roots})
+	encoded, err := json.Marshal([]any{config.CodexHome, config.appsDiscoveryOwner, features, roots, model})
 	if err != nil {
 		return ""
 	}

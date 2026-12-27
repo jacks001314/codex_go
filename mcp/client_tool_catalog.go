@@ -1,6 +1,9 @@
 package mcp
 
-import "sync"
+import (
+	"strings"
+	"sync"
+)
 
 // clientToolCatalog stores the tool catalog state owned by one live MCP
 // connection, mirroring Rust #43031's per-client ClientToolCatalog. Reusing a
@@ -12,9 +15,24 @@ type clientToolCatalog struct {
 	mu       sync.RWMutex
 	revision uint64
 	tools    []MCPToolInfo
+	// discoveryModel records the initial model-scoped Apps listing for this
+	// connection. Model switches use it to decide whether another listing is
+	// needed; they never overwrite this startup value (Rust #66744).
+	discoveryModel string
+	// searchListing holds the last successful model-switched Search subset,
+	// keyed by model and this catalog's current revision. It is deliberately
+	// separate from tools so switched definitions never enter the shared
+	// Apps inventory.
+	searchListing *searchListing
 	// refresh serializes fetches without blocking calls against the current
 	// catalog.
 	refreshMu sync.Mutex
+}
+
+type searchListing struct {
+	model    string
+	revision uint64
+	tools    []MCPToolInfo
 }
 
 func newClientToolCatalog(tools []MCPToolInfo) *clientToolCatalog {
@@ -50,6 +68,60 @@ func (c *clientToolCatalog) listedTools() []MCPToolInfo {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return cloneMCPToolInfos(c.tools)
+}
+
+// refresh serializes fetching and publication. The current catalog stays
+// readable during the fetch, and a successful fetch advances the revision.
+// setDiscoveryModel records the initial model-scoped Apps listing. It is called
+// only when a connection's initial discovery succeeds or its own snapshot is
+// adopted, never from a model-switch refresh.
+func (c *clientToolCatalog) setDiscoveryModel(model string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.discoveryModel = strings.TrimSpace(model)
+	c.mu.Unlock()
+}
+
+func (c *clientToolCatalog) discoveryModelName() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.discoveryModel
+}
+
+// searchListingFor returns a deep copy of the cached Search subset when both
+// the requested model and the current catalog revision match (Rust #66744).
+func (c *clientToolCatalog) searchListingFor(model string, revision uint64) ([]MCPToolInfo, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry := c.searchListing
+	if entry == nil || entry.model != strings.TrimSpace(model) || entry.revision != revision {
+		return nil, false
+	}
+	return cloneAppsStartupTools(entry.tools), true
+}
+
+// storeSearchListing saves only the filtered Search tool definitions returned
+// by a successful model-switched listing. The shared Apps catalog and revision
+// are unchanged.
+func (c *clientToolCatalog) storeSearchListing(model string, revision uint64, tools []MCPToolInfo) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.searchListing = &searchListing{
+		model:    strings.TrimSpace(model),
+		revision: revision,
+		tools:    cloneAppsStartupTools(tools),
+	}
+	c.mu.Unlock()
 }
 
 // refresh serializes fetching and publication. The current catalog stays
