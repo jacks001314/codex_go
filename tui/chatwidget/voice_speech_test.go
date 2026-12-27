@@ -109,6 +109,29 @@ func TestVoicePendingSpeechFiltersSupersededInputLikeRust(t *testing.T) {
 	}
 }
 
+func TestCloudVoiceDelegatedTurnStaysVisibleLikeRust(t *testing.T) {
+	state := VoiceConversationState{}
+	state.BeginCloudVoiceConversation("thread-cloud", 1)
+	state.MarkVoiceBackendStarted()
+	state.MarkVoiceWebRTCConnected()
+	if !state.CloudCall {
+		t.Fatal("Cloud voice session lost its CloudCall marker")
+	}
+	if state.MarkVoiceDelegatedTurn() {
+		t.Fatal("a Cloud delegated turn became locally speakable")
+	}
+	if state.DelegatedVoiceTurnSpeakable() {
+		t.Fatal("a Cloud delegated turn left DelegatedSpeakable set")
+	}
+	if _, ok := state.TakeVoiceSpeech("item-cloud", "answer"); ok {
+		t.Fatal("a Cloud answer was queued for local appendSpeech")
+	}
+	// Cloud answers stay ordinary history, never a pending local speech item.
+	if len(state.PendingSpeech) != 0 {
+		t.Fatalf("pending speech = %#v", state.PendingSpeech)
+	}
+}
+
 func TestVoiceSpeechRequiresRunningDelegatedTurn(t *testing.T) {
 	// No session at all.
 	var idle VoiceConversationState

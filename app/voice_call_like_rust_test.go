@@ -68,7 +68,7 @@ func TestRemoteVoiceOwnedCallCreatesClientCallLikeRust(t *testing.T) {
 	}
 
 	params, answer, err := negotiateVoiceOwnedCall(context.Background(), home, func() string { return home }, nil,
-		"thread-voice", "v=0 offer", VoiceSettings{Model: "gpt-live-1.1-codex", Voice: "marin", VoiceSet: true})
+		"thread-voice", "v=0 offer", VoiceSettings{Model: "gpt-live-1.1-codex", Voice: "marin", VoiceSet: true}, true)
 	if err != nil {
 		t.Fatalf("negotiateVoiceOwnedCall() error = %v", err)
 	}
@@ -128,6 +128,37 @@ func TestRemoteVoiceOwnedCallCreatesClientCallLikeRust(t *testing.T) {
 	}
 }
 
+func TestRemoteVoiceOwnedCallCarriesClientManagedHandoffsForCloudLikeRust(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		_, _ = io.ReadAll(request.Body)
+		writer.Header().Set("Location", "/v1/live/rtc_cloud_call")
+		writer.WriteHeader(http.StatusOK)
+		_, _ = writer.Write([]byte("v=0 answer"))
+	}))
+	defer server.Close()
+
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(`openai_base_url = "`+server.URL+`/v1"`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.NewStoreWithOptions(home, auth.StoreOptionsFromConfig("file", false)).Save(auth.AuthDotJSON{
+		OpenAIAPIKey: "sk-test",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, clientManaged := range []bool{true, false} {
+		params, _, err := negotiateVoiceOwnedCall(context.Background(), home, nil, nil,
+			"thread-voice", "v=0 offer", VoiceSettings{}, clientManaged)
+		if err != nil {
+			t.Fatalf("negotiateVoiceOwnedCall(%v) error = %v", clientManaged, err)
+		}
+		if params.ClientManagedHandoffs == nil || *params.ClientManagedHandoffs != clientManaged {
+			t.Fatalf("clientManagedHandoffs = %#v, want explicit %v", params.ClientManagedHandoffs, clientManaged)
+		}
+	}
+}
+
 // canonicalUUIDv4 is lowercase hyphenated RFC 4122 output with the version and
 // variant nibbles fixed, matching `Uuid::to_string` for `Uuid::new_v4`.
 var canonicalUUIDv4 = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
@@ -183,7 +214,7 @@ func TestRemoteVoiceOwnedCallsUseDistinctCallIDsLikeRust(t *testing.T) {
 	var sessions []string
 	for i := 0; i < 2; i++ {
 		params, _, err := negotiateVoiceOwnedCall(context.Background(), home, nil, nil,
-			"thread-voice", "v=0 offer", VoiceSettings{})
+			"thread-voice", "v=0 offer", VoiceSettings{}, true)
 		if err != nil {
 			t.Fatalf("negotiateVoiceOwnedCall() %d error = %v", i, err)
 		}
@@ -203,7 +234,7 @@ func TestRemoteVoiceOwnedCallsUseDistinctCallIDsLikeRust(t *testing.T) {
 // A missing credential fails the attempt before any call is created.
 func TestRemoteVoiceOwnedCallRequiresCredentialsLikeRust(t *testing.T) {
 	home := t.TempDir()
-	_, _, err := negotiateVoiceOwnedCall(context.Background(), home, nil, nil, "thread-voice", "v=0 offer", VoiceSettings{})
+	_, _, err := negotiateVoiceOwnedCall(context.Background(), home, nil, nil, "thread-voice", "v=0 offer", VoiceSettings{}, true)
 	if err == nil || !strings.Contains(err.Error(), "signed-in account or API key") {
 		t.Fatalf("error = %v", err)
 	}

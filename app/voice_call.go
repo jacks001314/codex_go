@@ -24,9 +24,9 @@ const realtimeCallTimeout = 30 * time.Second
 // process's provider and credentials, then returns the start request that
 // attaches the app-server through existingCall (Rust #61172). The returned
 // answer is the provider's SDP answer the helper applies.
-func clientOwnedVoiceCall(codexHome string, cwd func() string, client *http.Client) func(context.Context, string, string, VoiceSettings) (realtime.StartParams, string, error) {
+func clientOwnedVoiceCall(codexHome string, cwd func() string, client *http.Client, clientManagedHandoffs bool) func(context.Context, string, string, VoiceSettings) (realtime.StartParams, string, error) {
 	return func(ctx context.Context, threadID string, offerSDP string, settings VoiceSettings) (realtime.StartParams, string, error) {
-		return negotiateVoiceOwnedCall(ctx, codexHome, cwd, client, threadID, offerSDP, settings)
+		return negotiateVoiceOwnedCall(ctx, codexHome, cwd, client, threadID, offerSDP, settings, clientManagedHandoffs)
 	}
 }
 
@@ -41,6 +41,7 @@ func negotiateVoiceOwnedCall(
 	threadID string,
 	offerSDP string,
 	settings VoiceSettings,
+	clientManagedHandoffs bool,
 ) (realtime.StartParams, string, error) {
 	var empty realtime.StartParams
 	threadID = strings.TrimSpace(threadID)
@@ -115,7 +116,7 @@ func negotiateVoiceOwnedCall(
 		Model:                 firstNonEmptyLocal(strings.TrimSpace(settings.Model), voiceConfigString(loaded.Values, "experimental_realtime_ws_model")),
 		OutputModality:        realtime.OutputAudio,
 		Version:               realtime.VersionV3,
-		ClientManagedHandoffs: true,
+		ClientManagedHandoffs: clientManagedHandoffs,
 		// The TUI sends no startup context, so the call carries the shared
 		// realtime prompt the app-server would otherwise prepare.
 		Prompt:    prompt.PrepareRealtime(nil, voiceConfigString(loaded.Values, "experimental_realtime_ws_backend_prompt")),
@@ -136,7 +137,6 @@ func negotiateVoiceOwnedCall(
 	if err != nil {
 		return empty, "", err
 	}
-	clientManagedHandoffs := true
 	includeStartupContext := false
 	version := realtime.VersionV3
 	// Rust #62299: attach history to the call this TUI just created, so two

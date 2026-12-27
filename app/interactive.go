@@ -1865,9 +1865,10 @@ func runInteractiveTUI(ctx context.Context, root *cli.RootOptions, stdin io.Read
 		buildCommit:      doctor.Version(),
 		realtimeSettings: voiceSettings,
 		listVoices:       voiceVoices,
+		threadParamsMode: ThreadParamsModeEmbedded,
 		// Rust #61172: the embedded TUI also owns the peer connection, so the
 		// in-process app-server joins the call instead of creating one.
-		ownCall:      clientOwnedVoiceCall(auth.DefaultCodexHome(), func() string { return state.CWD }, nil),
+		ownCall:      clientOwnedVoiceCall(auth.DefaultCodexHome(), func() string { return state.CWD }, nil, true),
 		startSession: voiceStart,
 		stopSession:  voiceStop,
 	})

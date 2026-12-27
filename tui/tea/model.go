@@ -10902,7 +10902,13 @@ func (m *Model) applyItemCompleted(item *protocol.ThreadItem) bubbletea.Cmd {
 		// its final answer is voiced into the conversation instead of only
 		// rendered.
 		if _, ok := chatwidget.RealtimeDelegationInput(firstNonEmpty(item.Text, item.Message)); ok {
-			m.VoiceConversation.MarkVoiceDelegatedTurn()
+			if m.VoiceConversation.CloudCall {
+				// Rust #67747: Cloud answers remain in the transcript and Core
+				// forwards them over the realtime call sideband.
+				m.VoiceConversation.ClearVoiceDelegatedTurn()
+			} else {
+				m.VoiceConversation.MarkVoiceDelegatedTurn()
+			}
 		}
 		// Rust #42451: completion receipts acknowledge the front pending steer
 		// by submission id, falling back to the content compare key only for
@@ -14072,14 +14078,6 @@ func (m *Model) applyVoiceCommand(args string) bubbletea.Cmd {
 		m.stopVoiceConversation()
 		return nil
 	}
-	// Rust #67743: a Cloud conversation has no local voice session, so the
-	// toggle explains why before any call setup or audio capture starts.
-	if m.serverOwnedSettings {
-		m.notice = cloudVoiceUnavailableMessage
-		m.addErrorHistoryMessage(cloudVoiceUnavailableMessage)
-		m.refreshTranscript()
-		return nil
-	}
 	// Rust #59330: an already locked session never opens audio.
 	if m.voiceSessionInitiallyLocked() {
 		m.recordVoiceCommandResult(voiceSessionLockedMessage)
@@ -14088,8 +14086,8 @@ func (m *Model) applyVoiceCommand(args string) bubbletea.Cmd {
 	availability := chatwidget.CheckVoiceCommandAvailability(chatwidget.VoiceCommandContext{
 		Phase:             m.VoiceConversation.Phase,
 		FeatureEnabled:    true,
-		PlatformSupported: voicehost.IsSupported(),
-		PlatformMessage:   voicehost.SupportMessage(),
+		PlatformSupported: voicePlatformSupported(),
+		PlatformMessage:   voicePlatformMessage(),
 		ThreadID:          m.State.ThreadID,
 		SideConversation:  m.inSideConversation(),
 	})
@@ -14102,7 +14100,11 @@ func (m *Model) applyVoiceCommand(args string) bubbletea.Cmd {
 		return nil
 	}
 	m.voiceAttemptCounter++
-	m.VoiceConversation.BeginVoiceConversation(m.State.ThreadID, m.voiceAttemptCounter)
+	if m.serverOwnedSettings {
+		m.VoiceConversation.BeginCloudVoiceConversation(m.State.ThreadID, m.voiceAttemptCounter)
+	} else {
+		m.VoiceConversation.BeginVoiceConversation(m.State.ThreadID, m.voiceAttemptCounter)
+	}
 	m.recordVoiceCommandResult("Starting voice conversation.")
 	return bubbletea.Batch(
 		m.onVoiceConversationStart(m.VoiceConversation.ThreadID, m.VoiceConversation.AttemptID),
@@ -14110,6 +14112,12 @@ func (m *Model) applyVoiceCommand(args string) bubbletea.Cmd {
 		m.watchVoiceSessionLockCmd(m.VoiceConversation.AttemptID),
 	)
 }
+
+// voicePlatformSupported and voicePlatformMessage let tests exercise the
+// command path on hosts where the packaged helper is not installed.
+var voicePlatformSupported = voicehost.IsSupported
+
+var voicePlatformMessage = voicehost.SupportMessage
 
 // waitVoiceNotificationCmd receives the next realtime voice notification. The
 // caller re-issues it after each message so exactly one reader is outstanding.

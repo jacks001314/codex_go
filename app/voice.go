@@ -52,6 +52,10 @@ type voiceRuntimeOptions struct {
 	// helper must apply (Rust #61172 client-created calls). When set it replaces
 	// startSession's server-side negotiation.
 	ownCall func(ctx context.Context, threadID string, offerSDP string, settings VoiceSettings) (realtime.StartParams, string, error)
+	// threadParamsMode mirrors Rust's ThreadParamsMode. Cloud sessions let
+	// Core forward realtime handoffs over the call sideband, while local and
+	// remote app servers keep client-managed handoffs enabled (#70431).
+	threadParamsMode ThreadParamsMode
 	// stopSession ends the thread's realtime session.
 	stopSession func(ctx context.Context, threadID string) error
 }
@@ -163,6 +167,11 @@ func (r *voiceRuntime) startCmd(threadID string, attemptID uint64) bubbletea.Cmd
 					Message:   "Failed to start voice mode: " + err.Error(),
 				}
 			}
+			// The start request is the authority for handoff ownership. Keep
+			// it tied to the session mode even when ownCall supplied its own
+			// client-managed value (#70431).
+			clientManagedHandoffs := r.clientManagedHandoffs()
+			params.ClientManagedHandoffs = &clientManagedHandoffs
 			if !r.acceptsStartAttempt(generation, attemptID) {
 				// A retired attempt must not touch the helper or the observer:
 				// Rust drops the queued call result after a stop (Rust #61172).
@@ -267,11 +276,22 @@ func (r *voiceRuntime) voiceSettings(ctx context.Context) VoiceSettings {
 	return r.options.realtimeSettings(ctx)
 }
 
+// clientManagedHandoffs reports whether the TUI should deliver realtime
+// handoffs itself. Cloud sessions let Core forward them over the call sideband
+// (#70431); local and remote app servers keep the client-managed path.
+func (r *voiceRuntime) clientManagedHandoffs() bool {
+	if r == nil {
+		return true
+	}
+	return r.options.threadParamsMode != ThreadParamsModeCloud
+}
+
 // startParams builds the app-server start request the TUI sends for a voice
-// session: a V3 WebRTC conversation with client-managed handoffs and no startup
-// context. The ChatGPT account owns the selected voice.
+// session: a V3 WebRTC conversation with client-managed handoffs for local and
+// remote app servers, Core-managed handoffs for Cloud, and no startup context.
+// The ChatGPT account owns the selected voice.
 func (r *voiceRuntime) startParams(_ context.Context, threadID string, offerSDP string, settings VoiceSettings) (realtime.StartParams, error) {
-	clientManagedHandoffs := true
+	clientManagedHandoffs := r.clientManagedHandoffs()
 	includeStartupContext := false
 	version := realtime.VersionV3
 	params := realtime.StartParams{

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"strings"
@@ -83,6 +84,70 @@ func TestVoiceRuntimeStartsHelperAndPostsOffer(t *testing.T) {
 	}
 	if !runtime.running() {
 		t.Fatal("the helper was not retained")
+	}
+}
+
+func TestVoiceRuntimeClientManagedHandoffsFollowsThreadParamsModeLikeRust(t *testing.T) {
+	for _, testCase := range []struct {
+		name string
+		mode ThreadParamsMode
+		want bool
+	}{
+		{name: "embedded", mode: ThreadParamsModeEmbedded, want: true},
+		{name: "remote", mode: ThreadParamsModeRemote, want: true},
+		{name: "cloud", mode: ThreadParamsModeCloud, want: false},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			runtime := newVoiceRuntime(voiceRuntimeOptions{threadParamsMode: testCase.mode})
+			params, err := runtime.startParams(context.Background(), "thread-1", "v=0 offer", VoiceSettings{Model: "gpt-realtime-test"})
+			if err != nil {
+				t.Fatalf("startParams() error = %v", err)
+			}
+			if params.ClientManagedHandoffs == nil || *params.ClientManagedHandoffs != testCase.want {
+				t.Fatalf("clientManagedHandoffs = %#v, want explicit %v", params.ClientManagedHandoffs, testCase.want)
+			}
+			encoded, err := json.Marshal(params)
+			if err != nil {
+				t.Fatalf("marshal start params: %v", err)
+			}
+			wantField := `"clientManagedHandoffs":true`
+			if !testCase.want {
+				wantField = `"clientManagedHandoffs":false`
+			}
+			if !strings.Contains(string(encoded), wantField) {
+				t.Fatalf("start params JSON = %s, want %s", encoded, wantField)
+			}
+		})
+	}
+}
+
+func TestVoiceRuntimeOwnedCallCloudOverridesClientManagedHandoffsLikeRust(t *testing.T) {
+	withFakeVoiceSession(t, &voicehost.StartedSession{
+		OfferSDP: "v=0 offer",
+		Handle:   &voicehost.SessionHandle{},
+	}, nil)
+	var gotParams realtime.StartParams
+	runtime := newVoiceRuntime(voiceRuntimeOptions{
+		threadParamsMode: ThreadParamsModeCloud,
+		ownCall: func(context.Context, string, string, VoiceSettings) (realtime.StartParams, string, error) {
+			clientManaged := true
+			return realtime.StartParams{
+				ThreadID:              "thread-cloud",
+				ClientManagedHandoffs: &clientManaged,
+				Transport:             realtime.ExistingCallTransport("rtc_cloud"),
+			}, "", nil
+		},
+		startSession: func(_ context.Context, params realtime.StartParams) error {
+			gotParams = params
+			return nil
+		},
+	})
+	msg := runtime.startCmd("thread-cloud", 7)()
+	if attached, ok := msg.(codextea.VoiceHelperAttachedMsg); !ok || attached.AttemptID != 7 {
+		t.Fatalf("start reported %#v", msg)
+	}
+	if gotParams.ClientManagedHandoffs == nil || *gotParams.ClientManagedHandoffs {
+		t.Fatalf("cloud clientManagedHandoffs = %#v, want explicit false", gotParams.ClientManagedHandoffs)
 	}
 }
 

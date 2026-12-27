@@ -123,6 +123,11 @@ type VoiceConversationState struct {
 	DelegatedSpeakable bool
 	// PendingSpeech holds spoken answers awaiting delivery.
 	PendingSpeech []PendingVoiceSpeech
+	// CloudCall marks a native hosted session whose realtime handoffs are
+	// forwarded by Core over the call sideband (#67747 / #70431). A Cloud call
+	// keeps its agent answer in ordinary history instead of speaking it through
+	// the local helper.
+	CloudCall bool
 
 	// InputGeneration increments whenever a new user input supersedes the
 	// audio of the previous turn.
@@ -313,8 +318,23 @@ func (s *VoiceConversationState) BeginVoiceConversation(threadID string, attempt
 	if s == nil {
 		return
 	}
+	s.beginVoiceConversation(threadID, attemptID, false)
+}
+
+// BeginCloudVoiceConversation starts a hosted Cloud session. Cloud handoffs
+// stay client-visible and Core forwards progress and the final answer over the
+// call sideband, so this session never queues local appendSpeech delivery.
+func (s *VoiceConversationState) BeginCloudVoiceConversation(threadID string, attemptID uint64) {
+	if s == nil {
+		return
+	}
+	s.beginVoiceConversation(threadID, attemptID, true)
+}
+
+func (s *VoiceConversationState) beginVoiceConversation(threadID string, attemptID uint64, cloud bool) {
 	s.finishVoiceSessionMetrics()
 	s.Phase = VoicePhaseStarting
+	s.CloudCall = cloud
 	s.ThreadID = threadID
 	s.AttemptID = attemptID
 	s.BackendStarted = false
@@ -758,7 +778,7 @@ func RecordVoiceSpeechInputNote(role VoiceTranscriptRole, text string) bool {
 // delegation. It reports false when no voice session is running, which is when
 // the answer must render normally instead of being spoken.
 func (s *VoiceConversationState) MarkVoiceDelegatedTurn() bool {
-	if s == nil || !s.Running() {
+	if s == nil || !s.Running() || s.CloudCall {
 		return false
 	}
 	s.DelegatedSpeakable = true

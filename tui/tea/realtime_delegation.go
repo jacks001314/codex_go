@@ -67,6 +67,11 @@ func (m *Model) currentTurnIsDelegated() bool {
 	if m == nil {
 		return false
 	}
+	// Rust #67747: Cloud calls keep delegated agent answers and private
+	// reasoning in ordinary history because Core forwards the sideband result.
+	if m.VoiceConversation.CloudCall {
+		return false
+	}
 	return m.turnIsDelegated(m.currentTurnID)
 }
 
