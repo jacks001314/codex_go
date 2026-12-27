@@ -3,7 +3,6 @@ package tui
 import (
 	"encoding/json"
 	"path/filepath"
-	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -129,45 +128,6 @@ func CenterTruncatePath(path string, maxWidth int) string {
 	}
 
 	segmentCount := len(rawSegments)
-	combos := make([][2]int, 0)
-	for left := 1; left <= segmentCount; left++ {
-		minRight := 1
-		if left == segmentCount {
-			minRight = 0
-		}
-		for right := minRight; right <= segmentCount-left; right++ {
-			combos = append(combos, [2]int{left, right})
-		}
-	}
-	desiredSuffix := 0
-	if segmentCount > 1 {
-		desiredSuffix = min(2, segmentCount-1)
-	}
-	prioritized := make([][2]int, 0, len(combos))
-	fallback := make([][2]int, 0, len(combos))
-	for _, combo := range combos {
-		if combo[1] >= desiredSuffix {
-			prioritized = append(prioritized, combo)
-		} else {
-			fallback = append(fallback, combo)
-		}
-	}
-	sortCombos := func(items [][2]int) {
-		sort.Slice(items, func(i, j int) bool {
-			leftA, rightA := items[i][0], items[i][1]
-			leftB, rightB := items[j][0], items[j][1]
-			if leftA != leftB {
-				return leftA > leftB
-			}
-			if rightA != rightB {
-				return rightA > rightB
-			}
-			return leftA+rightA > leftB+rightB
-		})
-	}
-	sortCombos(prioritized)
-	sortCombos(fallback)
-
 	fitSegments := func(segments []pathSegment, allowFrontTruncate bool) (string, bool) {
 		for {
 			candidate := assemble(hasLeadingSep, segments)
@@ -214,13 +174,53 @@ func CenterTruncatePath(path string, maxWidth int) string {
 		}
 	}
 
-	for _, combo := range append(prioritized, fallback...) {
-		leftCount, rightCount := combo[0], combo[1]
+	// For paths with a gap, each nonempty segment needs a separator and its
+	// display width. Only segments wider than the budget can shrink to "…".
+	// Interior empty segments collapse, but a final empty segment leaves a
+	// separator after the suffix (or directly after the ellipsis).
+	outerSeparators := 0
+	if hasLeadingSep {
+		outerSeparators++
+	}
+	if len(rawSegments) > 0 && rawSegments[len(rawSegments)-1] == "" {
+		outerSeparators++
+	}
+	prefixWidths := make([]int, 0, segmentCount+1)
+	prefixWidths = append(prefixWidths, 0)
+	total := 0
+	for _, segment := range rawSegments {
+		if segment != "" {
+			width := DisplayWidth(segment)
+			segmentWidth := width
+			if width > maxWidth {
+				segmentWidth = 1
+			}
+			total += 1 + segmentWidth
+		}
+		prefixWidths = append(prefixWidths, total)
+	}
+	canFit := func(left, right int) bool {
+		suffixWidth := total - prefixWidths[segmentCount-right]
+		return outerSeparators+prefixWidths[left]+1+suffixWidth <= maxWidth
+	}
+
+	// The full path was already too wide. Retry it only if separators can
+	// collapse or individual segments can be shortened without a gap.
+	hasInteriorEmpty := false
+	for _, segment := range rawSegments {
+		if segment == "" {
+			hasInteriorEmpty = true
+			break
+		}
+	}
+	fullCandidate := segmentCount <= 2 || hasTrailingSep || hasInteriorEmpty
+
+	tryCombo := func(leftCount, rightCount int) (string, bool) {
 		segments := make([]pathSegment, 0, leftCount+rightCount+1)
 		for _, segment := range rawSegments[:leftCount] {
 			segments = append(segments, pathSegment{original: segment, text: segment, truncatable: true})
 		}
-		needEllipsis := leftCount+rightCount < segmentCount
+		needEllipsis := rightCount > 0
 		if needEllipsis {
 			segments = append(segments, pathSegment{original: "…", text: "…"})
 		}
@@ -230,7 +230,34 @@ func CenterTruncatePath(path string, maxWidth int) string {
 			}
 		}
 		allowFrontTruncate := needEllipsis || segmentCount <= 2
-		if candidate, ok := fitSegments(segments, allowFrontTruncate); ok {
+		return fitSegments(segments, allowFrontTruncate)
+	}
+
+	if fullCandidate {
+		if candidate, ok := tryCombo(segmentCount, 0); ok {
+			return candidate
+		}
+	}
+	// Prefer at least two trailing segments, then longer prefixes and suffixes.
+	// Skip an entire prefix if even the shortest preferred suffix cannot fit.
+	for left := segmentCount - 3; left >= 1; left-- {
+		if !canFit(left, 2) {
+			continue
+		}
+		for right := segmentCount - left - 1; right >= 2; right-- {
+			if !canFit(left, right) {
+				continue
+			}
+			if candidate, ok := tryCombo(left, right); ok {
+				return candidate
+			}
+		}
+	}
+	for left := segmentCount - 2; left >= 1; left-- {
+		if !canFit(left, 1) {
+			continue
+		}
+		if candidate, ok := tryCombo(left, 1); ok {
 			return candidate
 		}
 	}

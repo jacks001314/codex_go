@@ -65,6 +65,31 @@ func TestTextFormattingHelpers(t *testing.T) {
 	}
 }
 
+func TestCenterTruncatePathLikeRust(t *testing.T) {
+	sep := string(filepath.Separator)
+	cases := []struct {
+		path  string
+		width int
+		want  string
+	}{
+		{"~/hello/the/fox/is/very/fast", 24, "~/hello/the/…/very/fast"},
+		{"根/甲/目录/乙/丙/文/件", 10, "根/…/文/件"},
+		{"a/\u0301/long/dir/b/c", 8, "a/\u0301/…/b/c"},
+		{"a//b//long/other/c", 7, "a/b/…/c"},
+		{"a//long//c//", 6, "a/…/c/"},
+		{"a//long//c//", 5, "a/…/"},
+		{"a/b/c/d/e/", 9, "a/b/c/d/e"},
+		{"a/b/c/d/verylongfilename", 8, "a/…/d/…e"},
+	}
+	for _, tc := range cases {
+		got := CenterTruncatePath(strings.ReplaceAll(tc.path, "/", sep), tc.width)
+		want := strings.ReplaceAll(tc.want, "/", sep)
+		if got != want {
+			t.Errorf("CenterTruncatePath(%q, %d) = %q, want %q", tc.path, tc.width, got, want)
+		}
+	}
+}
+
 func TestTerminalTitleSanitizesAndBuildsOSC(t *testing.T) {
 	got := SanitizeTerminalTitle(" hello\t\nworld \x1b \u200b end ")
 	if got != "hello world end" {
