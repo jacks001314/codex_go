@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"os/exec"
@@ -1332,13 +1333,24 @@ func (c *stdioClient) isCurrentTransport(transport *stdioTransport) bool {
 func (c *stdioClient) readLoop(transport *stdioTransport, reader io.Reader) {
 	buffered := bufio.NewReader(reader)
 	for {
-		data, err := readMCPFrameWithLimit(buffered, c.messageLimitSnapshot())
+		maxBytes := c.messageLimitSnapshot()
+		data, oversized, err := readMCPStdioFrame(buffered, maxBytes)
 		if err != nil {
 			c.failTransportFor(transport, err)
 			return
 		}
 		if !c.isCurrentTransport(transport) {
 			return
+		}
+		if oversized != nil {
+			// Rust #70628: fail only the call whose reply exceeded the limit.
+			errorLine, recoverErr := oversized.intoErrorLine(maxBytes)
+			if recoverErr != nil {
+				slog.Warn("cannot recover oversized MCP reply; closing transport", "error", recoverErr)
+				c.failTransportFor(transport, recoverErr)
+				return
+			}
+			data = errorLine
 		}
 		if err := c.handleReadFrame(data); err != nil {
 			c.failTransportFor(transport, err)
@@ -2004,6 +2016,150 @@ func readMCPFrameWithLimit(reader *bufio.Reader, maxBytes int64) ([]byte, error)
 	data := make([]byte, contentLength)
 	_, err = io.ReadFull(reader, data)
 	return data, err
+}
+
+// readMCPStdioFrame reads one MCP frame. When a newline-delimited reply (or a
+// Content-Length body) exceeds maxBytes, its payload is drained through a
+// bounded oversizedReply so the shared transport stays alive (Rust #70628).
+func readMCPStdioFrame(reader *bufio.Reader, maxBytes int64) ([]byte, *oversizedReply, error) {
+	if maxBytes <= 0 {
+		data, err := readMCPFrame(reader)
+		return data, nil, err
+	}
+	lineBytes, oversized, err := readMCPBoundedLine(reader, maxBytes)
+	if err != nil || oversized != nil {
+		return nil, oversized, err
+	}
+	line := string(lineBytes)
+	trimmed := strings.TrimSpace(line)
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return []byte(trimmed), nil, nil
+	}
+	contentLength := -1
+	for {
+		if line == "" {
+			break
+		}
+		key, value, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "content-length") {
+			parsed, parseErr := strconv.Atoi(strings.TrimSpace(value))
+			if parseErr != nil {
+				return nil, nil, parseErr
+			}
+			contentLength = parsed
+		}
+		nextBytes, nextOversized, nextErr := readMCPBoundedLine(reader, maxBytes)
+		if nextErr != nil {
+			return nil, nil, nextErr
+		}
+		if nextOversized != nil {
+			// A header line is not a JSON-RPC response, so it cannot be
+			// recovered into a per-call error.
+			return nil, nil, errInvalidOversizedMCPReply
+		}
+		line = string(nextBytes)
+	}
+	if contentLength < 0 {
+		return nil, nil, errors.New("MCP response missing Content-Length")
+	}
+	if int64(contentLength) > maxBytes {
+		reply, drainErr := drainOversizedMCPBody(reader, contentLength)
+		return nil, reply, drainErr
+	}
+	data := make([]byte, contentLength)
+	_, err = io.ReadFull(reader, data)
+	return data, nil, err
+}
+
+// readMCPBoundedLine reads one newline-terminated line and strips its line
+// ending. Lines over maxBytes are drained without retaining their payload and
+// returned as an oversizedReply.
+func readMCPBoundedLine(reader *bufio.Reader, maxBytes int64) ([]byte, *oversizedReply, error) {
+	var line []byte
+	for {
+		fragment, err := reader.ReadSlice('\n')
+		if err == nil {
+			if int64(len(line))+int64(len(fragment)) > maxBytes {
+				reply, drainErr := drainOversizedMCPLine(reader, append(line, fragment...), true)
+				return nil, reply, drainErr
+			}
+			line = append(line, fragment...)
+			return bytes.TrimRight(line, "\r\n"), nil, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if int64(len(line))+int64(len(fragment)) > maxBytes {
+				reply, drainErr := drainOversizedMCPLine(reader, append(line, fragment...), false)
+				return nil, reply, drainErr
+			}
+			line = append(line, fragment...)
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			line = append(line, fragment...)
+			if len(line) == 0 {
+				return nil, nil, io.EOF
+			}
+			if int64(len(line)) > maxBytes {
+				// A truncated oversized line cannot be identified.
+				return nil, nil, errInvalidOversizedMCPReply
+			}
+			return bytes.TrimRight(line, "\r\n"), nil, nil
+		}
+		return nil, nil, err
+	}
+}
+
+// drainOversizedMCPLine finishes draining the rest of one oversized line.
+func drainOversizedMCPLine(reader *bufio.Reader, initial []byte, complete bool) (*oversizedReply, error) {
+	if complete && len(initial) > 0 && initial[len(initial)-1] == '\n' {
+		initial = initial[:len(initial)-1]
+	}
+	reply := &oversizedReply{remaining: maxOversizedMCPReplyBytes}
+	if err := reply.push(initial); err != nil {
+		return nil, err
+	}
+	for !complete {
+		fragment, err := reader.ReadSlice('\n')
+		if err == nil {
+			if len(fragment) > 0 && fragment[len(fragment)-1] == '\n' {
+				fragment = fragment[:len(fragment)-1]
+			}
+			if err := reply.push(fragment); err != nil {
+				return nil, err
+			}
+			return reply, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			if err := reply.push(fragment); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		return nil, errInvalidOversizedMCPReply
+	}
+	return reply, nil
+}
+
+// drainOversizedMCPBody consumes a Content-Length body whose length exceeds the
+// message limit so its ID can still be recovered.
+func drainOversizedMCPBody(reader *bufio.Reader, length int) (*oversizedReply, error) {
+	reply := &oversizedReply{remaining: maxOversizedMCPReplyBytes}
+	buf := make([]byte, 32*1024)
+	remaining := length
+	for remaining > 0 {
+		chunk := remaining
+		if chunk > len(buf) {
+			chunk = len(buf)
+		}
+		if _, err := io.ReadFull(reader, buf[:chunk]); err != nil {
+			return nil, err
+		}
+		if err := reply.push(buf[:chunk]); err != nil {
+			return nil, err
+		}
+		remaining -= chunk
+	}
+	return reply, nil
 }
 
 func mcpStdioLaunchConfig(config *ServerConfig) (MCPProtocolMode, map[string]string, bool, error) {
