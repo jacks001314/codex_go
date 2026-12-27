@@ -6345,15 +6345,20 @@ func threadItemCommandStatus(item *ThreadItem) CommandExecutionStatus {
 	if item.Type == "function_call" {
 		return CommandExecutionInProgress
 	}
+	// The explicit approval decision is authoritative over an earlier generic
+	// status: a rejection completes an otherwise "in_progress" row as declined.
+	// An explicit declined status is preserved as well.
+	switch strings.ToLower(strings.TrimSpace(threadItemStringFromData(item.Data, "approvalDecision", "approval_decision"))) {
+	case "deny", "denied", string(CommandExecutionApprovalDecline), "declined", string(CommandExecutionApprovalCancel), "cancelled", "canceled", "turntransition", "turn_transition":
+		return CommandExecutionDeclined
+	case "error", "failed", "failure":
+		return CommandExecutionFailed
+	}
 	if status := CommandExecutionStatus(threadItemStringFromData(item.Data, "status")); status != "" {
 		switch status {
 		case CommandExecutionInProgress, CommandExecutionCompleted, CommandExecutionFailed, CommandExecutionDeclined:
 			return status
 		}
-	}
-	switch strings.TrimSpace(threadItemStringFromData(item.Data, "approvalDecision", "approval_decision")) {
-	case "deny", string(CommandExecutionApprovalDecline), string(CommandExecutionApprovalCancel):
-		return CommandExecutionDeclined
 	}
 	if success, ok := item.Data["success"].(bool); ok && !success {
 		return CommandExecutionFailed
@@ -6457,9 +6462,6 @@ func threadItemCommandActionType(value string) string {
 
 func threadItemAggregatedOutput(item *ThreadItem) *string {
 	if item == nil {
-		return nil
-	}
-	if threadItemCommandStatus(item) == CommandExecutionDeclined {
 		return nil
 	}
 	if output := threadItemStringFromData(item.Data, "aggregatedOutput", "aggregated_output", "hook_response", "output", "formattedOutput", "formatted_output"); output != "" {

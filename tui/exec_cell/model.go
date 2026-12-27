@@ -38,14 +38,79 @@ type ParsedCommand struct {
 }
 
 type CommandOutput struct {
-	ExitCode            int
+	// ExitCode is nil for a declined command, which has no process exit even
+	// when the server supplied a sentinel value. A nil pointer on a completed
+	// call is normalized by CommandOutputFromExecution.
+	ExitCode            *int
 	AggregatedOutput    string
 	FormattedOutput     string
 	LiveOutputTruncated bool
 }
 
+func intPtr(value int) *int { return &value }
+
+// NewCommandOutput creates a command output with a real process exit code.
+func NewCommandOutput(exitCode int, output string) CommandOutput {
+	return CommandOutput{ExitCode: intPtr(exitCode), AggregatedOutput: output, FormattedOutput: output}
+}
+
+// CommandOutputFromExecution mirrors Rust CommandOutput::from_execution:
+// declined commands never have an exit code, completed commands default to 0,
+// and failed/in-progress commands default to 1.
+func CommandOutputFromExecution(status string, exitCode *int, source ExecCommandSource, output string) CommandOutput {
+	var resolved *int
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "declined":
+		resolved = nil
+	case "completed":
+		if exitCode != nil {
+			resolved = intPtr(*exitCode)
+		} else {
+			resolved = intPtr(0)
+		}
+	case "failed", "in_progress", "inprogress", "running":
+		if exitCode != nil && *exitCode != 0 {
+			resolved = intPtr(*exitCode)
+		} else {
+			resolved = intPtr(1)
+		}
+	default:
+		if exitCode != nil {
+			resolved = intPtr(*exitCode)
+		} else {
+			resolved = intPtr(0)
+		}
+	}
+	if source == ExecSourceUnifiedExecInteraction {
+		output = ""
+	}
+	return CommandOutput{ExitCode: resolved, AggregatedOutput: output, FormattedOutput: output}
+}
+
+func (c ExecCall) IsDeclined() bool {
+	return c.Declined || (c.Output != nil && c.Output.ExitCode == nil)
+}
+
+func (c ExecCall) NonzeroExit() (int, bool) {
+	if c.Output == nil || c.Output.ExitCode == nil || *c.Output.ExitCode == 0 {
+		return 0, false
+	}
+	return *c.Output.ExitCode, true
+}
+
+func (c ExecCell) DeclinedCount() int {
+	count := 0
+	for _, call := range c.Calls {
+		if call.IsDeclined() {
+			count++
+		}
+	}
+	return count
+}
+
 type ExecCall struct {
 	CallID           string
+	Declined         bool
 	Command          []string
 	Parsed           []ParsedCommand
 	Output           *CommandOutput
@@ -125,7 +190,7 @@ func (c ExecCell) ShouldFlush() bool {
 
 func (c *ExecCell) MarkFailed() {
 	for i := range c.Calls {
-		if c.Calls[i].Output != nil || c.Calls[i].Source == ExecSourceUnifiedExecStartup {
+		if c.Calls[i].Output != nil || c.Calls[i].Source == ExecSourceUnifiedExecStartup || c.Calls[i].Declined {
 			continue
 		}
 		var elapsed time.Duration
@@ -134,7 +199,7 @@ func (c *ExecCell) MarkFailed() {
 		}
 		c.Calls[i].StartTime = nil
 		c.Calls[i].Duration = &elapsed
-		c.Calls[i].Output = &CommandOutput{ExitCode: 1}
+		c.Calls[i].Output = &CommandOutput{ExitCode: intPtr(1)}
 	}
 }
 
@@ -204,7 +269,7 @@ func (c *ExecCell) AppendOutput(callID string, chunk string) bool {
 			continue
 		}
 		if c.Calls[i].Output == nil {
-			c.Calls[i].Output = &CommandOutput{}
+			c.Calls[i].Output = &CommandOutput{ExitCode: intPtr(0)}
 		}
 		c.Calls[i].Output.AggregatedOutput += chunk
 		if len(c.Calls[i].Output.AggregatedOutput) > MaxLiveOutputBytes {

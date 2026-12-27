@@ -835,6 +835,14 @@ type ApprovalDecisionMsg struct {
 	Command        []string
 	CommandDisplay string
 	Decision       historycell.ReviewDecision
+	// HasCommandRow mirrors Rust #70397's ExecApprovalRequest::has_command_row:
+	// an initial command approval with a tracked running row reports its
+	// refusal on that row instead of inserting a duplicate cancellation cell.
+	HasCommandRow bool
+	// SandboxDenialRetry marks a second approval for an attempt that already
+	// ran inside the sandbox. Cancelling it must retain that attempt's exit
+	// code and output while still showing the cancellation cell.
+	SandboxDenialRetry bool
 }
 
 // NewSessionStartFailedMsg reports that a replacement thread could not be
@@ -4023,15 +4031,16 @@ type rangesOnlyCacheEntry struct {
 }
 
 type toolCallDisplayState struct {
-	ID           string
-	CallID       string
-	ToolName     string
-	Input        string
-	MessageIndex int
-	StartedAt    time.Time
-	ExecSource   execcell.ExecCommandSource
-	Completed    bool
-	PlanUpdate   bool
+	ID               string
+	CallID           string
+	ToolName         string
+	Input            string
+	MessageIndex     int
+	StartedAt        time.Time
+	ExecSource       execcell.ExecCommandSource
+	Completed        bool
+	PlanUpdate       bool
+	DeclinedApproval bool
 }
 
 type backgroundCommandDisplayState struct {
@@ -10221,6 +10230,8 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 		return
 	}
 	m.flushComputerActivityGroup()
+	m.markActiveExecCellDeclined()
+	m.rerenderActiveExecCell()
 	m.flushActiveExecCell()
 	retryRequested := m.steerInterruptThreadID != "" && m.steerInterruptThreadID == m.currentThreadID() &&
 		m.steerInterruptTurnID == firstNonEmpty(message.TurnID, m.currentTurnID)
@@ -10273,41 +10284,39 @@ func (m *Model) applyApprovalDecision(message ApprovalDecisionMsg) {
 	// it on the stamped thread ID: a fresh local session replaces its provisional
 	// ID when the first turn starts, while the in-flight approval keeps the ID
 	// captured before that handoff.
+	if !isDeniedApprovalDecision(message.Decision) {
+		m.applyHistoryCell(historycell.NewApprovalDecisionCell(
+			historycell.NewCommandApprovalSubject(message.Command),
+			message.Decision,
+			historycell.ApprovalActorUser,
+		))
+		return
+	}
+	// Rust #70397: an initial command approval with a tracked command row
+	// completes that row as Declined, without adding a second cancellation cell.
+	// A sandbox retry instead keeps the original attempt and appends the cancel
+	// message; its exit code and output remain owned by the canonical completion.
+	declineOnCommand := message.HasCommandRow ||
+		(!message.SandboxDenialRetry && m.hasRunningApprovalCommandRow(message.CallID))
+	if declineOnCommand && !message.SandboxDenialRetry {
+		resolvedCallID := firstNonEmpty(strings.TrimSpace(message.CallID), strings.TrimSpace(message.CommandDisplay))
+		if m.normalizePendingApprovalCommandRow(resolvedCallID, message) {
+			m.pendingApprovalDecisions = append(m.pendingApprovalDecisions, message)
+			return
+		}
+	}
+	// Older in-process approval messages may predate CallID. Only use the
+	// unambiguous legacy command-row owner then; never let an outer tool state
+	// stand in for a nested command row.
+	if message.CallID == "" && !message.SandboxDenialRetry && message.CommandDisplay != "" &&
+		m.legacyRunningApprovalCommandRow(message.CommandDisplay) != nil && m.normalizePendingApprovalCommandRow(message.CommandDisplay, message) {
+		m.pendingApprovalDecisions = append(m.pendingApprovalDecisions, message)
+		return
+	}
+	// The persisted pendingApprovalDecisions list lets late diagnostics that
+	// predate the structured approval metadata normalize without swallowing
+	// canonical command completions.
 	m.pendingApprovalDecisions = append(m.pendingApprovalDecisions, message)
-	if message.Decision != historycell.ReviewAbort {
-		m.applyHistoryCell(historycell.NewApprovalDecisionCell(
-			historycell.NewCommandApprovalSubject(message.Command),
-			message.Decision,
-			historycell.ApprovalActorUser,
-		))
-		return
-	}
-	if state := m.completedApprovalToolCallState(message.CallID, message.CommandDisplay); state != nil {
-		m.normalizeDeniedApprovalActivity(state, message)
-		m.applyHistoryCell(historycell.NewApprovalDecisionCell(
-			historycell.NewCommandApprovalSubject(message.Command),
-			message.Decision,
-			historycell.ApprovalActorUser,
-		))
-		return
-	}
-	state := m.approvalToolCallState(message.CallID, message.CommandDisplay)
-	if state != nil {
-		if m.replaceApprovalActivity(state, message) {
-			return
-		}
-		if owner := m.approvalActivityOwner(state.MessageIndex); owner != nil && m.replaceApprovalActivity(owner, message) {
-			state.Completed = true
-			return
-		}
-		// A code-mode outer call can share the nested command's message index.
-		// Retire the non-owning outer state, then resolve the visible command by
-		// its exact display text.
-		state.Completed = true
-		if nested := m.approvalToolCallState("", message.CommandDisplay); nested != nil && m.replaceApprovalActivity(nested, message) {
-			return
-		}
-	}
 	m.applyHistoryCell(historycell.NewApprovalDecisionCell(
 		historycell.NewCommandApprovalSubject(message.Command),
 		message.Decision,
@@ -10315,101 +10324,75 @@ func (m *Model) applyApprovalDecision(message ApprovalDecisionMsg) {
 	))
 }
 
-func (m *Model) approvalActivityOwner(messageIndex int) *toolCallDisplayState {
-	if m == nil || m.State == nil || messageIndex < 0 || messageIndex >= len(m.State.Messages) {
-		return nil
-	}
-	ids := normalizeActivityIDs(m.State.Messages[messageIndex].ActivityIDs)
-	if len(ids) != 1 {
-		return nil
-	}
-	owner := m.toolCalls[ids[0]]
-	if owner == nil || owner.MessageIndex != messageIndex {
-		return nil
-	}
-	return owner
+func isDeniedApprovalDecision(decision historycell.ReviewDecision) bool {
+	return decision == historycell.ReviewDenied || decision == historycell.ReviewAbort
 }
 
-func (m *Model) replaceApprovalActivity(state *toolCallDisplayState, message ApprovalDecisionMsg) bool {
-	if m == nil || m.State == nil || state == nil || state.Completed || state.MessageIndex < 0 || state.MessageIndex >= len(m.State.Messages) {
+// hasRunningApprovalCommandRow mirrors Rust's has_command_row requirement that
+// the TUI owns a pending command row for this exact call id. Approval ids do
+// not establish ownership of the parent command item.
+func (m *Model) hasRunningApprovalCommandRow(callID string) bool {
+	if m == nil {
 		return false
 	}
-	entry := m.State.Messages[state.MessageIndex]
-	activityIDs := normalizeActivityIDs(entry.ActivityIDs)
-	if len(activityIDs) != 1 || (activityIDs[0] != strings.TrimSpace(state.CallID) && activityIDs[0] != strings.TrimSpace(state.ID)) {
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
 		return false
 	}
-	cell := historycell.NewApprovalDecisionCell(
-		historycell.NewCommandApprovalSubject(message.Command),
-		message.Decision,
-		historycell.ApprovalActorUser,
-	)
-	m.updateHistory(func(view *ThreadView, output *historyOutput) {
-		if view.replaceHistoryEntryAt(m.State, state.MessageIndex, historyMessageFromCell(cell, m.transcriptWidth())) {
-			output.overlayRefresh = true
+	state := m.toolCalls[callID]
+	return state != nil && !state.Completed && state.MessageIndex >= 0 && isShellToolName(state.ToolName)
+}
+
+func (m *Model) legacyRunningApprovalCommandRow(command string) *toolCallDisplayState {
+	if m == nil {
+		return nil
+	}
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return nil
+	}
+	var match *toolCallDisplayState
+	for _, state := range m.toolCalls {
+		if state == nil || state.Completed || state.MessageIndex < 0 || !isShellToolName(state.ToolName) {
+			continue
 		}
-	})
+		if !approvalCommandsMatch(state.Input, command) {
+			continue
+		}
+		if match != nil && match != state {
+			return nil
+		}
+		match = state
+	}
+	return match
+}
+
+func (m *Model) normalizePendingApprovalCommandRow(callID string, message ApprovalDecisionMsg) bool {
+	callID = strings.TrimSpace(callID)
+	if m == nil || callID == "" {
+		return false
+	}
+	state := m.toolCalls[callID]
+	if state == nil && callID == message.CommandDisplay {
+		state = m.legacyRunningApprovalCommandRow(message.CommandDisplay)
+	}
+	if state == nil || (!state.Completed && !isShellToolName(state.ToolName)) {
+		return false
+	}
+	if state == nil {
+		return false
+	}
+	state.DeclinedApproval = true
+	if state.Completed {
+		m.normalizeDeniedApprovalActivity(state, message)
+		return true
+	}
 	state.Completed = true
-	if m.activeExecCellMessageIndex == state.MessageIndex {
-		m.flushActiveExecCell()
-	}
-	m.refreshTranscript()
+	// Rust leaves the running row in place until the canonical declined item
+	// arrives. Re-render it immediately with a neutral Declined outcome so an
+	// interrupted turn cannot make the pending spinner look like a failure.
+	m.renderToolCallState(state, &protocol.ThreadItem{Type: "command_execution", Command: message.CommandDisplay, Status: "declined"})
 	return true
-}
-
-// approvalToolCallState first resolves the originating call alias. Code-mode
-// approvals use the outer tool call ID while the visible command activity has
-// a nested execution ID, so an exact, unique command match is the safe fallback.
-func (m *Model) approvalToolCallState(callID string, command string) *toolCallDisplayState {
-	if m == nil {
-		return nil
-	}
-	if state := m.toolCalls[strings.TrimSpace(callID)]; state != nil && !state.Completed && state.MessageIndex >= 0 {
-		return state
-	}
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return nil
-	}
-	var match *toolCallDisplayState
-	seen := map[*toolCallDisplayState]bool{}
-	for _, state := range m.toolCalls {
-		if state == nil || seen[state] || state.Completed || !approvalCommandsMatch(state.Input, command) {
-			continue
-		}
-		seen[state] = true
-		if match != nil {
-			return nil
-		}
-		match = state
-	}
-	return match
-}
-
-func (m *Model) completedApprovalToolCallState(callID string, command string) *toolCallDisplayState {
-	if m == nil {
-		return nil
-	}
-	if state := m.toolCalls[strings.TrimSpace(callID)]; state != nil && state.Completed && state.MessageIndex >= 0 {
-		return state
-	}
-	command = strings.TrimSpace(command)
-	if command == "" {
-		return nil
-	}
-	var match *toolCallDisplayState
-	seen := map[*toolCallDisplayState]bool{}
-	for _, state := range m.toolCalls {
-		if state == nil || seen[state] || !state.Completed || !approvalCommandsMatch(state.Input, command) {
-			continue
-		}
-		seen[state] = true
-		if match != nil {
-			return nil
-		}
-		match = state
-	}
-	return match
 }
 
 func (m *Model) normalizeDeniedApprovalActivity(state *toolCallDisplayState, message ApprovalDecisionMsg) {
@@ -10417,12 +10400,11 @@ func (m *Model) normalizeDeniedApprovalActivity(state *toolCallDisplayState, mes
 		return
 	}
 	call := execcell.ExecCall{
-		CallID:  firstNonEmpty(state.CallID, state.ID),
-		Command: append([]string(nil), message.Command...),
-		Output: &execcell.CommandOutput{
-			ExitCode: 1,
-		},
-		Source: execcell.ExecSourceAgent,
+		CallID:   firstNonEmpty(state.CallID, state.ID),
+		Command:  append([]string(nil), message.Command...),
+		Output:   ptrCommandOutput(execcell.CommandOutputFromExecution("declined", nil, execcell.ExecSourceAgent, "")),
+		Source:   execcell.ExecSourceAgent,
+		Declined: true,
 	}
 	cell := execcell.NewExecCell(call, m.progressEffectsEnabled())
 	m.updateHistory(func(view *ThreadView, output *historyOutput) {
@@ -10430,6 +10412,7 @@ func (m *Model) normalizeDeniedApprovalActivity(state *toolCallDisplayState, mes
 			output.overlayRefresh = true
 		}
 	})
+	state.Completed = true
 	m.refreshTranscript()
 }
 
@@ -11654,7 +11637,7 @@ func (m *Model) deniedApprovalDecisionForToolOutput(state *toolCallDisplayState,
 	}
 	for index := len(m.pendingApprovalDecisions) - 1; index >= 0; index-- {
 		decision := m.pendingApprovalDecisions[index]
-		if decision.Decision != historycell.ReviewAbort || strings.TrimSpace(decision.CommandDisplay) == "" {
+		if decision.SandboxDenialRetry || !isDeniedApprovalDecision(decision.Decision) || strings.TrimSpace(decision.CommandDisplay) == "" {
 			continue
 		}
 		if callID := strings.TrimSpace(decision.CallID); callID != "" &&
@@ -11679,7 +11662,10 @@ func cloneDeniedApprovalToolOutput(item *protocol.ThreadItem) *protocol.ThreadIt
 	delete(clone.Metadata, "hook_response")
 	delete(clone.Metadata, "command")
 	delete(clone.Metadata, "hook_command")
-	clone.Metadata["exit_code"] = 1
+	delete(clone.Metadata, "exit_code")
+	clone.Status = "declined"
+	clone.ExitCode = nil
+	clone.Metadata["approval_decision"] = "decline"
 	return &clone
 }
 
@@ -11705,26 +11691,28 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		return
 	}
 	state.ToolName = "exec_command"
+	state.ExecSource = execCommandSourceForItem(item)
+	if deniedApproval {
+		state.DeclinedApproval = true
+	}
 	state.Input = strings.TrimSpace(item.Command)
 	state.CallID = firstNonEmpty(strings.TrimSpace(item.CallID), strings.TrimSpace(item.ID))
 	if state.StartedAt.IsZero() {
 		state.StartedAt = m.currentTime()
 	}
 	m.registerToolCallState(state, toolCallAliasesFromItem(item)...)
-	if !deniedApproval && m.consumePendingApprovalDecision(item) {
-		state.Completed = true
-		return
-	}
-	if state.Completed && !deniedApproval {
+	canonicalDeclined := strings.EqualFold(strings.TrimSpace(item.Status), "declined") && state.DeclinedApproval
+	if state.Completed && !deniedApproval && !canonicalDeclined {
 		return
 	}
 
 	width := m.transcriptWidth()
 	call := execcell.ExecCall{
-		CallID:  firstNonEmpty(state.CallID, state.ID),
-		Command: shellScriptCommandForDisplay(item.Command),
-		Parsed:  parsedCommandsForExecCellItem(item),
-		Source:  execCommandSourceForItem(item),
+		CallID:   firstNonEmpty(state.CallID, state.ID),
+		Command:  shellScriptCommandForDisplay(item.Command),
+		Parsed:   parsedCommandsForExecCellItem(item),
+		Source:   execCommandSourceForItem(item),
+		Declined: deniedApproval || state.DeclinedApproval || strings.EqualFold(strings.TrimSpace(item.Status), "declined"),
 	}
 	state.ExecSource = call.Source
 	inProgress := commandExecutionInProgress(item.Status)
@@ -11741,21 +11729,11 @@ func (m *Model) renderCommandExecutionItem(item *protocol.ThreadItem) {
 		started := state.StartedAt
 		call.StartTime = &started
 	} else {
-		exitCode := 0
-		if item.ExitCode != nil {
-			exitCode = *item.ExitCode
-		} else if strings.EqualFold(strings.TrimSpace(item.Status), "failed") || strings.EqualFold(strings.TrimSpace(item.Status), "declined") {
-			exitCode = 1
-		}
 		output := ""
 		if item.AggregatedOutput != nil {
 			output = *item.AggregatedOutput
 		}
-		call.Output = &execcell.CommandOutput{
-			ExitCode:         exitCode,
-			AggregatedOutput: output,
-			FormattedOutput:  output,
-		}
+		call.Output = ptrCommandOutput(execcell.CommandOutputFromExecution(item.Status, item.ExitCode, call.Source, output))
 		call.Duration = m.commandExecutionDurationForItem(state)
 		state.Completed = true
 	}
@@ -11842,46 +11820,44 @@ func (m *Model) normalizeDeniedApprovalItem(item *protocol.ThreadItem) (*protoco
 	}
 	for index := len(m.pendingApprovalDecisions) - 1; index >= 0; index-- {
 		decision := m.pendingApprovalDecisions[index]
-		if decision.Decision != historycell.ReviewAbort || strings.TrimSpace(decision.CommandDisplay) == "" {
+		if decision.SandboxDenialRetry || !isDeniedApprovalDecision(decision.Decision) || strings.TrimSpace(decision.CommandDisplay) == "" {
 			continue
 		}
-		if !approvalCommandsMatch(item.Command, decision.CommandDisplay) && len(m.pendingApprovalDecisions) != 1 {
+		callID := strings.TrimSpace(decision.CallID)
+		exactCallID := callID != "" &&
+			(callID == strings.TrimSpace(item.CallID) || callID == strings.TrimSpace(item.ID) ||
+				callID == metadataString(item.Metadata, "call_id"))
+		legacyUnscoped := callID == "" || (callID == strings.TrimSpace(decision.CommandDisplay) && len(m.pendingApprovalDecisions) == 1)
+		if !exactCallID && !legacyUnscoped && !approvalCommandsMatch(item.Command, decision.CommandDisplay) {
+			continue
+		}
+		if callID != "" && !exactCallID && !legacyUnscoped && len(m.pendingApprovalDecisions) != 1 {
 			continue
 		}
 		clone := *item
 		clone.Command = decision.CommandDisplay
+		clone.Status = "declined"
+		clone.ExitCode = nil
+		clone.Metadata = make(map[string]any, len(item.Metadata)+1)
+		for key, value := range item.Metadata {
+			clone.Metadata[key] = value
+		}
+		delete(clone.Metadata, "stdout")
+		delete(clone.Metadata, "stderr")
+		delete(clone.Metadata, "hook_response")
+		delete(clone.Metadata, "exit_code")
+		clone.Metadata["approval_decision"] = "deny"
+		if state := m.toolCalls[strings.TrimSpace(item.ID)]; state != nil {
+			state.DeclinedApproval = true
+		}
+		if state := m.toolCalls[strings.TrimSpace(item.CallID)]; state != nil {
+			state.DeclinedApproval = true
+		}
 		empty := ""
 		clone.AggregatedOutput = &empty
 		return &clone, true
 	}
 	return item, false
-}
-
-func (m *Model) consumePendingApprovalDecision(item *protocol.ThreadItem) bool {
-	if m == nil || item == nil || len(m.pendingApprovalDecisions) == 0 {
-		return false
-	}
-	aliases := toolCallAliasesFromItem(item)
-	for _, decision := range m.pendingApprovalDecisions {
-		if decision.Decision != historycell.ReviewAbort {
-			continue
-		}
-		matched := false
-		for _, alias := range aliases {
-			if strings.TrimSpace(alias) != "" && strings.TrimSpace(alias) == strings.TrimSpace(decision.CallID) {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			matched = approvalCommandsMatch(item.Command, decision.CommandDisplay)
-		}
-		if !matched {
-			continue
-		}
-		return true
-	}
-	return false
 }
 
 // addCallToActiveExecCell folds one started call into the open exploring group
@@ -12482,13 +12458,23 @@ func (m *Model) renderToolCallState(state *toolCallDisplayState, outputItem *pro
 	}
 	command := commandForToolDisplay(state.ToolName, state.Input, outputMetadata(outputItem))
 	output, duration := commandOutputForToolOutput(outputItem)
+	if state.DeclinedApproval {
+		if output == nil || output.ExitCode != nil {
+			return
+		}
+	}
 	callID := firstNonEmpty(state.CallID, state.ID)
+	source := state.ExecSource
+	if source == execcell.ExecSourceUnifiedExecStartup && state.DeclinedApproval {
+		source = execcell.ExecSourceAgent
+	}
 	call := execcell.ExecCall{
 		CallID:   callID,
 		Command:  command,
 		Output:   output,
-		Source:   execcell.ExecSourceAgent,
+		Source:   source,
 		Duration: duration,
+		Declined: state.DeclinedApproval || (output != nil && output.ExitCode == nil),
 	}
 	if output == nil {
 		// Rust tool_lifecycle.rs ensures the indicator for in-flight tools.
@@ -12510,6 +12496,18 @@ func (m *Model) renderToolCallState(state *toolCallDisplayState, outputItem *pro
 	)
 	if output != nil {
 		state.Completed = true
+	}
+}
+
+func (m *Model) markActiveExecCellDeclined() {
+	if m == nil || m.activeExecCell == nil {
+		return
+	}
+	for i := range m.activeExecCell.Calls {
+		call := &m.activeExecCell.Calls[i]
+		if state := m.toolCalls[call.CallID]; state != nil && state.DeclinedApproval {
+			call.Declined = true
+		}
 	}
 }
 
@@ -12540,7 +12538,8 @@ func (m *Model) markActiveToolCallsFailed(message string) {
 	}
 	// Rust finalize_active_cell_as_failed: running exploring calls fail with the
 	// turn and their group closes.
-	if m.activeExecCell != nil && m.activeExecCell.IsActive() {
+	if m.activeExecCell != nil && m.activeExecCell.IsActive() && m.activeExecCellMessageIndex >= 0 {
+		m.markActiveExecCellDeclined()
 		m.activeExecCell.MarkFailed()
 		m.rerenderActiveExecCell()
 		m.flushActiveExecCell()
@@ -12557,7 +12556,7 @@ func (m *Model) markActiveToolCallsFailed(message string) {
 		// Unified-exec startup processes survive turn completion, failure, and
 		// interruption. Their own item/completed event supplies the authoritative
 		// output and exit status, potentially after this turn has gone idle.
-		if state.ExecSource == execcell.ExecSourceUnifiedExecStartup {
+		if state.ExecSource == execcell.ExecSourceUnifiedExecStartup || state.DeclinedApproval {
 			continue
 		}
 		m.renderToolCallFailure(state, message)
@@ -12565,7 +12564,7 @@ func (m *Model) markActiveToolCallsFailed(message string) {
 }
 
 func (m *Model) renderToolCallFailure(state *toolCallDisplayState, message string) {
-	if m == nil || state == nil {
+	if m == nil || state == nil || state.DeclinedApproval {
 		return
 	}
 	if !toolCallStateReadyForDisplay(state, nil) {
@@ -12595,7 +12594,7 @@ func (m *Model) renderToolCallFailure(state *toolCallDisplayState, message strin
 		CallID:  firstNonEmpty(state.CallID, state.ID),
 		Command: commandForToolDisplay(state.ToolName, state.Input, nil),
 		Output: &execcell.CommandOutput{
-			ExitCode:         1,
+			ExitCode:         intPtrForTea(1),
 			AggregatedOutput: message,
 			FormattedOutput:  message,
 		},
@@ -12950,21 +12949,33 @@ func commandOutputForToolOutput(item *protocol.ThreadItem) (*execcell.CommandOut
 	if item == nil {
 		return nil, nil
 	}
-	exitCode := 0
-	if item.Success != nil && !*item.Success {
-		exitCode = 1
+	status := strings.ToLower(strings.TrimSpace(item.Status))
+	if status == "" {
+		if item.Success != nil && !*item.Success {
+			status = "failed"
+		} else {
+			status = "completed"
+		}
 	}
-	if code, ok := metadataInt(item.Metadata, "exit_code"); ok {
-		exitCode = code
-	} else if code, ok := shellExitCodeFromBody(item.Output); ok {
-		exitCode = code
+	switch strings.ToLower(strings.TrimSpace(metadataString(item.Metadata, "approval_decision"))) {
+	case "deny", "denied", "decline", "declined", "cancel", "cancelled", "canceled", "turntransition", "turn_transition":
+		status = "declined"
+	case "error", "failed", "failure":
+		status = "failed"
+	}
+	var exitCode *int
+	if status != "declined" {
+		if code, ok := metadataInt(item.Metadata, "exit_code"); ok {
+			codeCopy := code
+			exitCode = &codeCopy
+		} else if code, ok := shellExitCodeFromBody(item.Output); ok {
+			codeCopy := code
+			exitCode = &codeCopy
+		}
 	}
 	text := commandOutputText(item)
-	output := &execcell.CommandOutput{
-		ExitCode:         exitCode,
-		AggregatedOutput: text,
-		FormattedOutput:  text,
-	}
+	outputValue := execcell.CommandOutputFromExecution(status, exitCode, execcell.ExecSourceAgent, text)
+	output := &outputValue
 	var duration *time.Duration
 	if durationMS, ok := metadataInt(item.Metadata, "duration_ms"); ok {
 		value := time.Duration(durationMS) * time.Millisecond
@@ -13357,6 +13368,7 @@ func historyMessageFromCell(cell historycell.HistoryCell, width int) codextui.Me
 		}
 	}
 	message.ToolCallSummaryClass = historycell.ToolCallSummaryClassFor(cell)
+	message.ToolCallDeclinedCount = historycell.ToolCallDeclinedCountFor(cell)
 	if recapCell, ok := cell.(historycell.RecapCell); ok && recapCell.IsRecap() {
 		message.Recap = true
 	}
@@ -17066,3 +17078,7 @@ func displayValue(value string, fallback string) string {
 	}
 	return value
 }
+
+func intPtrForTea(value int) *int { return &value }
+
+func ptrCommandOutput(output execcell.CommandOutput) *execcell.CommandOutput { return &output }

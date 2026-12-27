@@ -122,21 +122,17 @@ func (b *ResumeTranscriptBuilder) flushThenPlain(lines []string) []codextui.Mess
 func (b *ResumeTranscriptBuilder) projectCommand(item protocol.ThreadItem) []codextui.Message {
 	source := execCommandSourceForItem(&item)
 	status := normalizeResumeStatus(item.Status)
-	if source == execcell.ExecSourceUnifiedExecInteraction || status == "in_progress" || status == "declined" {
-		// Declined commands never ran, terminal interactions do not carry stdin
-		// details, and a pending command retains its last known state without a
-		// running clock (Rust historical_tool_fallback).
+	if source == execcell.ExecSourceUnifiedExecInteraction || status == "in_progress" {
+		// Terminal interactions do not carry stdin details, and a pending command
+		// retains its last known state without a running clock (Rust
+		// historical_tool_fallback). Declined commands project to a rich cell so
+		// the transcript and exploration counters keep the refusal distinct from
+		// a nonzero exit (#70397).
 		return b.flushThen(resumeCommandFallbackCell(item, source, status))
 	}
 	args := resumeCommandArgs(item)
 	if len(args) == 0 {
 		return b.flushThen(resumeCommandFallbackCell(item, source, status))
-	}
-	exitCode := 0
-	if item.ExitCode != nil {
-		exitCode = *item.ExitCode
-	} else if status == "failed" {
-		exitCode = 1
 	}
 	output := ""
 	if item.AggregatedOutput != nil {
@@ -144,15 +140,11 @@ func (b *ResumeTranscriptBuilder) projectCommand(item protocol.ThreadItem) []cod
 	}
 	duration := resumeItemDuration(item)
 	call := execcell.ExecCall{
-		CallID:  firstNonEmpty(strings.TrimSpace(item.CallID), strings.TrimSpace(item.ID)),
-		Command: args,
-		Parsed:  parsedCommandsForExecCellItem(&item),
-		Source:  source,
-		Output: &execcell.CommandOutput{
-			ExitCode:         exitCode,
-			AggregatedOutput: output,
-			FormattedOutput:  output,
-		},
+		CallID:   firstNonEmpty(strings.TrimSpace(item.CallID), strings.TrimSpace(item.ID)),
+		Command:  args,
+		Parsed:   parsedCommandsForExecCellItem(&item),
+		Source:   source,
+		Output:   ptrCommandOutput(execcell.CommandOutputFromExecution(status, item.ExitCode, source, output)),
 		Duration: &duration,
 	}
 	if b.pending != nil {
@@ -378,7 +370,9 @@ func resumeCommandArgs(item protocol.ThreadItem) []string {
 		return nil
 	}
 	args := shell.SplitCommandLine(command)
-	if len(args) == 0 {
+	if len(args) == 0 || shell.ShlexJoin(args) != command {
+		// Rust replay_command_args preserves noncanonical legacy commands
+		// verbatim through historical_tool_fallback.
 		return nil
 	}
 	return args
@@ -387,7 +381,9 @@ func resumeCommandArgs(item protocol.ThreadItem) []string {
 func resumeCommandFallbackCell(item protocol.ThreadItem, source execcell.ExecCommandSource, status string) historycell.PlainHistoryCell {
 	cell := historycell.NewPlainHistoryCell(resumeCommandFallbackLines(item, source, status))
 	label := resumeStatusLabel(status)
-	if source == execcell.ExecSourceUnifiedExecInteraction {
+	if status == "declined" {
+		label = "Declined · " + strings.TrimSpace(item.Command)
+	} else if source == execcell.ExecSourceUnifiedExecInteraction {
 		label = "Terminal interaction · " + label
 	}
 	return cell.WithToolCallLabel(label)

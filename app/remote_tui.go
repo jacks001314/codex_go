@@ -5345,7 +5345,9 @@ func remoteDecodeServerRequestParams(params json.RawMessage, target any) error {
 }
 
 func (c *remoteAppServerTUIClient) commandExecutionApproval(ctx context.Context, params *appserver.CommandExecutionRequestApprovalParams, requestID string) (*appserver.CommandExecutionRequestApprovalResponse, error) {
-	response, err := c.remoteApproval(ctx, codextea.ApprovalRequestMsg{
+	plainCommand := remoteCommandExecutionApprovalIsPlainCommand(params)
+	sandboxRetry := remoteCommandExecutionApprovalIsSandboxRetry(params)
+	message := codextea.ApprovalRequestMsg{
 		Title:               "Run command?",
 		Body:                remoteCommandExecutionApprovalBody(params),
 		Command:             remoteCommandExecutionApprovalCommand(params),
@@ -5353,11 +5355,61 @@ func (c *remoteAppServerTUIClient) commandExecutionApproval(ctx context.Context,
 		Options:             remoteCommandExecutionApprovalOptions(params),
 		ThreadID:            strings.TrimSpace(params.ThreadID),
 		ServerRequestID:     requestID,
-	}, requestID)
+		CallID:              strings.TrimSpace(params.ItemID),
+		CommandApproval:     plainCommand && !sandboxRetry,
+		SandboxDenialRetry:  sandboxRetry,
+	}
+	response, err := c.remoteApproval(ctx, message, requestID)
 	if err != nil {
 		return nil, err
 	}
-	return &appserver.CommandExecutionRequestApprovalResponse{Decision: remoteCommandExecutionDecision(response, params)}, nil
+	decision := remoteCommandExecutionDecision(response, params)
+	mapped := remoteCommandApprovalReviewDecision(decision)
+	c.send(codextea.ApprovalDecisionMsg{
+		ThreadID:           strings.TrimSpace(params.ThreadID),
+		CallID:             firstNonEmptyLocal(strings.TrimSpace(response.CommandCallID), strings.TrimSpace(params.ItemID)),
+		Command:            []string{remoteCommandExecutionApprovalCommand(params)},
+		CommandDisplay:     remoteCommandExecutionApprovalCommand(params),
+		Decision:           mapped,
+		HasCommandRow:      response.HasCommandRow,
+		SandboxDenialRetry: response.SandboxDenialRetry || sandboxRetry,
+	})
+	return &appserver.CommandExecutionRequestApprovalResponse{Decision: decision}, nil
+}
+
+func remoteCommandExecutionApprovalIsPlainCommand(params *appserver.CommandExecutionRequestApprovalParams) bool {
+	if params == nil {
+		return false
+	}
+	kind := params.Kind
+	if strings.TrimSpace(string(kind)) == "" {
+		kind = appserver.ExecApprovalKindCommand
+	}
+	return kind == appserver.ExecApprovalKindCommand &&
+		params.NetworkApprovalContext == nil && params.ApprovalID == nil &&
+		params.AdditionalPermissions == nil && params.Action == nil
+}
+
+func remoteCommandExecutionApprovalIsSandboxRetry(params *appserver.CommandExecutionRequestApprovalParams) bool {
+	if params == nil {
+		return false
+	}
+	if params.SandboxDenied {
+		return true
+	}
+	return params.ApprovalID != nil && strings.HasPrefix(strings.TrimSpace(*params.ApprovalID), "sandbox-retry:")
+}
+
+func remoteCommandApprovalReviewDecision(decision any) historycell.ReviewDecision {
+	name, _ := remoteApprovalDecisionEntry(decision)
+	switch name {
+	case string(appserver.CommandExecutionApprovalDecline):
+		return historycell.ReviewDenied
+	case string(appserver.CommandExecutionApprovalCancel):
+		return historycell.ReviewAbort
+	default:
+		return historycell.ReviewApproved
+	}
 }
 
 func (c *remoteAppServerTUIClient) fileChangeApproval(ctx context.Context, params *appserver.FileChangeRequestApprovalParams, requestID string) (*appserver.FileChangeRequestApprovalResponse, error) {
@@ -5817,6 +5869,12 @@ func remoteApprovalDecisionEntry(value any) (string, any) {
 	switch typed := value.(type) {
 	case string:
 		return strings.TrimSpace(typed), nil
+	case appserver.CommandExecutionApprovalDecision:
+		return strings.TrimSpace(string(typed)), nil
+	case appserver.FileChangeApprovalDecision:
+		return strings.TrimSpace(string(typed)), nil
+	case appserver.ReviewDecision:
+		return strings.TrimSpace(string(typed)), nil
 	case map[string]any:
 		if len(typed) == 1 {
 			for name, payload := range typed {

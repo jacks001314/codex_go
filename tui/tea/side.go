@@ -1562,18 +1562,12 @@ func upsertSideSnapshotCommand(messages []codextui.Message, item *protocol.Threa
 		started := time.Now()
 		call.StartTime = &started
 	} else {
-		exitCode := 0
-		if item.ExitCode != nil {
-			exitCode = *item.ExitCode
-		} else if strings.EqualFold(strings.TrimSpace(item.Status), "failed") || strings.EqualFold(strings.TrimSpace(item.Status), "declined") {
-			exitCode = 1
-		}
 		output := ""
 		if item.AggregatedOutput != nil {
 			output = *item.AggregatedOutput
 		}
 		duration := time.Duration(0)
-		call.Output = &execcell.CommandOutput{ExitCode: exitCode, AggregatedOutput: output, FormattedOutput: output}
+		call.Output = ptrCommandOutput(execcell.CommandOutputFromExecution(item.Status, item.ExitCode, call.Source, output))
 		call.Duration = &duration
 	}
 	cell := execcell.NewExecCell(call, false)

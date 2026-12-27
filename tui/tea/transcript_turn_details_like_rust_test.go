@@ -226,3 +226,23 @@ func TestTurnDetailSummaryKeepsExplicitLabelLessCellsOutLikeRust(t *testing.T) {
 		t.Fatalf("label-less generated artifact was collapsed: %#v", collapsed)
 	}
 }
+
+func TestTurnDetailDeclinedCountsLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "inspect"},
+		{Role: codextui.RoleHistory, Text: "Declined cat a.txt", ToolCallLabels: []string{"Declined cat a.txt"}, ToolCallLabelsKnown: true, ToolCallDeclinedCount: 1},
+		{Role: codextui.RoleHistory, Text: "Declined cat b.txt", ToolCallLabels: []string{"Declined cat b.txt"}, ToolCallLabelsKnown: true, ToolCallDeclinedCount: 1},
+		{Role: codextui.RoleAssistant, Text: "done"},
+	}
+	collapsed := CollapseTurnDetails(messages, nil)
+	if collapsed == nil || collapsed[1].Text != "\u25b8 Declined 2 commands" {
+		t.Fatalf("all-declined summary = %#v", collapsed)
+	}
+
+	mixed := messages
+	mixed[2] = codextui.Message{Role: codextui.RoleHistory, Text: "Ran go test ./...", ToolCallLabels: []string{"Ran go test ./..."}, ToolCallLabelsKnown: true}
+	collapsed = CollapseTurnDetails(mixed, nil)
+	if collapsed == nil || collapsed[1].Text != "\u25b8 2 tool calls \u00b7 1 declined \u00b7 Ran go test ./..." {
+		t.Fatalf("mixed declined summary = %#v", collapsed)
+	}
+}

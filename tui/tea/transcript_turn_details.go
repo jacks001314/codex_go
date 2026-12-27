@@ -102,7 +102,7 @@ func sanitizeTurnDetailControl(label string) string {
 // Counts are accumulated per call while only the newest cell's final label is
 // retained. A cell can explicitly report zero labels and contribute no calls.
 func turnDetailCollapsedLabel(messages []codextui.Message, start, end int) string {
-	count, explored, ran := 0, 0, 0
+	count, explored, ran, declined := 0, 0, 0, 0
 	var latest []string
 	for index := start; index <= end; index++ {
 		message := messages[index]
@@ -111,6 +111,7 @@ func turnDetailCollapsedLabel(messages []codextui.Message, start, end int) strin
 			continue
 		}
 		count += len(labels)
+		declined += message.ToolCallDeclinedCount
 		if message.ToolCallLabelsKnown {
 			if message.ToolCallSummaryClass == codextui.ToolCallSummaryExplored {
 				explored += len(labels)
@@ -136,7 +137,13 @@ func turnDetailCollapsedLabel(messages []codextui.Message, start, end int) strin
 	if count > 1 && explored+ran == count {
 		return turnDetailSummaryLabelCounts(explored, ran)
 	}
+	if count > 1 && declined == count {
+		return "Declined " + itoaTurnDetail(count) + " commands"
+	}
 	label := turnDetailLatestLabel(latest)
+	if count > 1 && declined > 0 {
+		label = itoaTurnDetail(declined) + " declined · " + label
+	}
 	if count > 1 {
 		return itoaTurnDetail(count) + " tool calls · " + label
 	}

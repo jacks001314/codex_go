@@ -46,7 +46,7 @@ func TestExecCellModelLifecycle(t *testing.T) {
 		t.Fatalf("append output = %#v", next.Calls[1].Output)
 	}
 	duration := 2 * time.Second
-	if !next.CompleteCall("search-1", CommandOutput{ExitCode: 0}, duration) {
+	if !next.CompleteCall("search-1", CommandOutput{ExitCode: intPtr(0)}, duration) {
 		t.Fatal("CompleteCall returned false")
 	}
 	if next.Calls[1].Output == nil || next.Calls[1].Duration == nil || next.Calls[1].StartTime != nil {
@@ -57,14 +57,14 @@ func TestExecCellModelLifecycle(t *testing.T) {
 	}
 
 	next.MarkFailed()
-	if next.Calls[0].Output == nil || next.Calls[0].Output.ExitCode != 1 {
+	if next.Calls[0].Output == nil || next.Calls[0].Output.ExitCode == nil || *next.Calls[0].Output.ExitCode != 1 {
 		t.Fatalf("MarkFailed = %#v", next.Calls[0])
 	}
 }
 
 func TestOutputLinesTruncatesWithTranscriptHint(t *testing.T) {
 	output := &CommandOutput{
-		ExitCode:         0,
+		ExitCode:         intPtr(0),
 		AggregatedOutput: "1\n2\n3\n4\n5\n6\n7\n",
 	}
 	lines := OutputLinesFor(output, OutputLinesParams{LineLimit: 2})
@@ -75,7 +75,7 @@ func TestOutputLinesTruncatesWithTranscriptHint(t *testing.T) {
 	if !strings.Contains(joined, "… +3 lines (ctrl+t to view transcript)") {
 		t.Fatalf("output lines:\n%s", joined)
 	}
-	if got := OutputLinesFor(&CommandOutput{ExitCode: 0, AggregatedOutput: "ok"}, OutputLinesParams{OnlyErr: true}); len(got.Lines) != 0 {
+	if got := OutputLinesFor(&CommandOutput{ExitCode: intPtr(0), AggregatedOutput: "ok"}, OutputLinesParams{OnlyErr: true}); len(got.Lines) != 0 {
 		t.Fatalf("OnlyErr success output = %#v", got)
 	}
 }
@@ -93,7 +93,7 @@ func TestExecCellDisplayAndTranscript(t *testing.T) {
 		CallID:  "call-1",
 		Command: []string{"bash", "-lc", "echo hello"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "hello\n",
 			FormattedOutput:  "hello\n",
 		},
@@ -128,7 +128,7 @@ func TestExecCellDisplayMatchesRustContinuationAndOutputLayout(t *testing.T) {
 		CallID:  "call-1",
 		Command: []string{"pwsh", "-NoProfile", "-Command", "Get-NetIPConfiguration | Format-List InterfaceAlias,InterfaceIndex,NetProfile.Name,IPv4Address,IPv6Address,IPv4DefaultGateway,IPv6DefaultGateway,DNSServer; Get-NetAdapter | Format-Table -AutoSize Name,InterfaceDescription,Status,MacAddress,LinkSpeed"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\n",
 		},
 		Source: ExecSourceAgent,
@@ -167,7 +167,7 @@ func TestExecCellCompactDisplayKeepsOneHeaderRowLikeRust(t *testing.T) {
 		CallID:  "call-1",
 		Command: []string{"bash", "-lc", "printf 'first row'\nprintf 'second row'"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "first row\nsecond row\n",
 		},
 		Source: ExecSourceAgent,
@@ -206,7 +206,7 @@ func TestExecCellDoesNotDimSyntaxHighlightedOutputLikeRust(t *testing.T) {
 		CallID:  "call-1",
 		Command: []string{"git", "diff"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "\x1b[31m+red line\x1b[0m\nplain line\n",
 		},
 		Source: ExecSourceUserShell,
@@ -237,7 +237,7 @@ func TestExecCellDisplayUsesSharedThreeRowPreviewLikeRust(t *testing.T) {
 		CallID:  "call-1",
 		Command: []string{"bash", "-lc", "run"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "one\ntwo\nthree\nfour\nfive\nsix\n",
 			FormattedOutput:  "one\ntwo\nthree\nfour\nfive\nsix\n",
 		},
@@ -275,7 +275,7 @@ func TestExecCellDisplayWithThemeHighlightsCommandAndKeepsRawPlain(t *testing.T)
 		CallID:  "call-1",
 		Command: []string{"bash", "-lc", "echo 'hello'"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "hello\n",
 			FormattedOutput:  "hello\n",
 		},
@@ -349,7 +349,7 @@ func TestExecCellNonExploringCommandsRenderIndividuallyLikeRust(t *testing.T) {
 		Command: []string{"bash", "-lc", "printf first"},
 		Source:  ExecSourceAgent,
 	}, false)
-	if !cell.CompleteCall("call-first", CommandOutput{ExitCode: 0, AggregatedOutput: "first\n", FormattedOutput: "first\n"}, time.Second) {
+	if !cell.CompleteCall("call-first", CommandOutput{ExitCode: intPtr(0), AggregatedOutput: "first\n", FormattedOutput: "first\n"}, time.Second) {
 		t.Fatal("first CompleteCall failed")
 	}
 	// Rust #41893: a completed non-exploring command flushes and renders on its
@@ -375,7 +375,7 @@ func TestExecCellExploringGroupStaysOpenLikeRust(t *testing.T) {
 		Parsed:  []ParsedCommand{{Kind: ParsedRead, Name: "README.md"}},
 		Source:  ExecSourceAgent,
 	}, false)
-	if !cell.CompleteCall("read-1", CommandOutput{ExitCode: 1, AggregatedOutput: "missing\n"}, time.Second) {
+	if !cell.CompleteCall("read-1", CommandOutput{ExitCode: intPtr(1), AggregatedOutput: "missing\n"}, time.Second) {
 		t.Fatal("CompleteCall failed")
 	}
 	if cell.ShouldFlush() {
@@ -392,7 +392,7 @@ func TestExecCellExploringGroupStaysOpenLikeRust(t *testing.T) {
 	if !strings.Contains(display, "Exploring") || !strings.Contains(display, "Read README.md") || !strings.Contains(display, "Search TODO") {
 		t.Fatalf("active exploring group display:\n%s", display)
 	}
-	if !next.CompleteCall("search-1", CommandOutput{ExitCode: 0}, time.Second) {
+	if !next.CompleteCall("search-1", CommandOutput{ExitCode: intPtr(0)}, time.Second) {
 		t.Fatal("search CompleteCall failed")
 	}
 	if next.ShouldFlush() {
@@ -410,7 +410,7 @@ func TestExecCellDropsDisclosureHintWhenItDoesNotFitLikeRust(t *testing.T) {
 		CallID:  "call-hint",
 		Command: []string{"bash", "-lc", "run"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n",
 			FormattedOutput:  "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\n",
 		},
@@ -440,7 +440,7 @@ func TestExecCellNonzeroExitUsesNeutralCompactLabelLikeRust(t *testing.T) {
 		CallID:  "call-1",
 		Command: []string{"bash", "-lc", "echo output"},
 		Output: &CommandOutput{
-			ExitCode:         1,
+			ExitCode:         intPtr(1),
 			AggregatedOutput: "boom\n",
 			FormattedOutput:  "boom\n",
 		},
@@ -463,7 +463,7 @@ func TestExecCellNonzeroExitUsesNeutralCompactLabelLikeRust(t *testing.T) {
 		CallID:  "call-2",
 		Command: []string{"bash", "-lc", "echo output"},
 		Output: &CommandOutput{
-			ExitCode:         0,
+			ExitCode:         intPtr(0),
 			AggregatedOutput: "ok\n",
 			FormattedOutput:  "ok\n",
 		},
@@ -488,12 +488,20 @@ func TestExecCellExploringSummaryUsesNeutralNonzeroExitCountsLikeRust(t *testing
 			CallID:  id,
 			Command: []string{"bash", "-lc", "cat " + id},
 			Parsed:  []ParsedCommand{{Kind: ParsedRead, Name: id + ".txt"}},
-			Output:  &CommandOutput{ExitCode: code},
+			Output:  &CommandOutput{ExitCode: intPtr(code)},
 			Source:  ExecSourceAgent,
 		}
 	}
 
-	singular := strings.Join(ExecCell{Calls: []ExecCall{readCall("first", 1), readCall("second", 0)}}.DisplayLines(80), "\n")
+	full := strings.Join(ExecCell{Calls: []ExecCall{readCall("first", 1), readCall("second", 0)}}.DisplayLines(80), "\n")
+	if strings.Contains(full, "nonzero exit") {
+		t.Fatalf("full exploration display should not carry the compact count: %q", full)
+	}
+	if !strings.Contains(full, "Read first.txt (exit 1)") || !strings.Contains(full, "Read second.txt") {
+		t.Fatalf("full exploration display = %q", full)
+	}
+
+	singular := strings.Join(ExecCell{Calls: []ExecCall{readCall("first", 1), readCall("second", 0)}}.CompactDisplayLinesWithTheme(80, ""), "\n")
 	if !strings.Contains(singular, "\u00b7 1 nonzero exit") {
 		t.Fatalf("singular nonzero exit summary = %q", singular)
 	}
@@ -505,7 +513,7 @@ func TestExecCellExploringSummaryUsesNeutralNonzeroExitCountsLikeRust(t *testing
 	}
 
 	plural := ExecCell{Calls: []ExecCall{readCall("a", 1), readCall("b", 1), readCall("c", 1), readCall("d", 1)}}
-	rows := plural.DisplayLines(80)
+	rows := plural.CompactDisplayLinesWithTheme(80, "")
 	got := strings.Join(rows, "\n")
 	if !strings.Contains(got, "\u00b7 4 nonzero exits") {
 		t.Fatalf("plural nonzero exit summary = %q", got)

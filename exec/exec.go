@@ -2428,19 +2428,20 @@ func (c *execStreamEventCollector) recordNestedCommandExecution(execution *turn.
 		createdAt = c.liveTime()
 	}
 	status := firstNonEmpty(item.Status, commandExecutionStatusFromOutput(execution.Output))
+	aggregated := commandExecutionAggregatedOutput(execution.Output)
 	data := map[string]any{
 		"command":          command,
-		"aggregatedOutput": commandExecutionAggregatedOutput(execution.Output),
+		"aggregatedOutput": aggregated,
 		"source":           "unifiedExecStartup",
 		"status":           status,
 	}
-	if item.ExitCode != nil {
+	if item.ExitCode != nil && status != "declined" {
 		data["exitCode"] = *item.ExitCode
 	}
 	nested := session.Item{
 		ID:        firstNonEmpty(item.ID, "command-execution"),
 		Type:      "commandExecution",
-		Text:      commandExecutionAggregatedOutput(execution.Output),
+		Text:      aggregated,
 		Data:      data,
 		CreatedAt: createdAt,
 		Metadata: addTimingMetadata(map[string]any{
@@ -5959,6 +5960,9 @@ func isCommandExecution(execution *turn.ToolExecutionResult) bool {
 	if _, ok := intFromAny(execution.Output.Data["process_id"]); ok {
 		return true
 	}
+	if strings.TrimSpace(execStringFromAny(execution.Output.Data["approval_decision"])) != "" {
+		return true
+	}
 	return !execution.Output.Success && strings.Contains(strings.ToLower(outputBodyText(execution.Output)), "approval policy is never")
 }
 
@@ -5982,8 +5986,10 @@ func commandExecutionProtocolItem(execution *turn.ToolExecutionResult, status st
 	var exitCode *int
 	if execution.Output != nil && status != "in_progress" {
 		aggregated = commandExecutionAggregatedOutput(execution.Output)
-		if code, ok := intFromAny(execution.Output.Data["exit_code"]); ok {
-			exitCode = &code
+		if status != "declined" {
+			if code, ok := intFromAny(execution.Output.Data["exit_code"]); ok {
+				exitCode = &code
+			}
 		}
 	}
 	return protocol.CommandExecutionItem(
@@ -6018,8 +6024,10 @@ func commandExecutionProtocolItemFromOutput(output *tool.Output, status string) 
 	command, _ := output.Data["hook_command"].(string)
 	aggregated, _ := output.Data["hook_response"].(string)
 	var exitCode *int
-	if code, ok := intFromAny(output.Data["exit_code"]); ok {
-		exitCode = &code
+	if status != "declined" {
+		if code, ok := intFromAny(output.Data["exit_code"]); ok {
+			exitCode = &code
+		}
 	}
 	return protocol.CommandExecutionItem(firstNonEmpty(callID, output.CallID, "command-execution"), command, aggregated, exitCode, status)
 }
@@ -6180,6 +6188,12 @@ func execJSONCommandExecutionPayload(event protocol.ThreadEvent) (execJSONComman
 func commandExecutionStatusFromOutput(output *tool.Output) string {
 	if output == nil {
 		return "in_progress"
+	}
+	switch strings.ToLower(strings.TrimSpace(execStringFromAny(output.Data["approval_decision"]))) {
+	case "deny", "denied", "decline", "declined", "cancel", "cancelled", "canceled", "turntransition", "turn_transition":
+		return "declined"
+	case "error", "failed", "failure":
+		return "failed"
 	}
 	if exitCode, ok := intFromAny(output.Data["exit_code"]); ok {
 		if exitCode == 0 {

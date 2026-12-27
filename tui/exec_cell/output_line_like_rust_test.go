@@ -67,7 +67,7 @@ func TestOverwrittenColorsDoNotConsumeThePreviewBudgetLikeRust(t *testing.T) {
 	if got := PlainOutputText(pending.Render()); got != "Done!" {
 		t.Fatalf("pending plain text = %q", got)
 	}
-	output := CommandOutput{ExitCode: 0, AggregatedOutput: raw}
+	output := CommandOutput{ExitCode: intPtr(0), AggregatedOutput: raw}
 	lines := OutputLinesFor(&output, OutputLinesParams{LineLimit: 5})
 	if len(lines.Lines) != 1 || styledSummary(lines.Lines[0]) != styledSummary("Done!") {
 		t.Fatalf("preview lines = %#v", lines.Lines)
@@ -79,7 +79,7 @@ func TestCommandPreviewMatchesStreamedAndCompletedOutputLikeRust(t *testing.T) {
 	output := "first\nsecond\nthird\nupdating\r\x1b[Kfourth\r\nfifth\n"
 	cell.AppendOutput("call-preview", output)
 	live := cell.DisplayLines(80)
-	cell.CompleteCall("call-preview", CommandOutput{ExitCode: 0, AggregatedOutput: output, FormattedOutput: output}, time.Duration(0))
+	cell.CompleteCall("call-preview", CommandOutput{ExitCode: intPtr(0), AggregatedOutput: output, FormattedOutput: output}, time.Duration(0))
 	completed := cell.DisplayLines(80)
 	if len(live) < 2 || len(completed) < 2 {
 		t.Fatalf("live=%#v completed=%#v", live, completed)

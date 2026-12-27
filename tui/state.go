@@ -115,6 +115,10 @@ type Message struct {
 	// calls belong to Rust's explored/ran summary counters. Other tool cells
 	// still contribute to the generic call count and latest label.
 	ToolCallSummaryClass ToolCallSummaryClass
+	// ToolCallDeclinedCount counts tool calls that were declined before
+	// running (Rust ExecCell::declined_count). Turn detail summaries report
+	// these separately from nonzero exits.
+	ToolCallDeclinedCount int
 	// ToolActivity marks a history entry that renders one tool invocation even
 	// when the producing cell reports no activity ids (restored MCP, dynamic,
 	// patch, image and agent cells). Rust #60555 summarizes those cells too:

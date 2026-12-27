@@ -57,6 +57,20 @@ type ToolCallSummaryCell interface {
 	ToolCallSummaryClass() tui.ToolCallSummaryClass
 }
 
+// ToolCallDeclinedCell reports how many invocations in a tool cell were
+// declined before running (Rust ExecCell::declined_count).
+type ToolCallDeclinedCell interface {
+	DeclinedCount() int
+}
+
+// ToolCallDeclinedCountFor resolves a cell's declined-call count.
+func ToolCallDeclinedCountFor(cell HistoryCell) int {
+	if declinedCell, ok := cell.(ToolCallDeclinedCell); ok {
+		return declinedCell.DeclinedCount()
+	}
+	return 0
+}
+
 // ToolCallLabelsFor resolves a cell's invocation labels without falling back
 // to rendered output. Cells without a tool label contribute none.
 func ToolCallLabelsFor(cell HistoryCell) []string {

@@ -61,7 +61,7 @@ func TestExecCellToolLabelsStayOutputFreeLikeRust(t *testing.T) {
 			CallID:   "call-read",
 			Command:  []string{"cat", "a.go"},
 			Parsed:   []execcell.ParsedCommand{{Kind: execcell.ParsedRead, Name: "a.go"}},
-			Output:   &execcell.CommandOutput{ExitCode: 0, AggregatedOutput: "private output one"},
+			Output:   ptrOutput(execcell.NewCommandOutput(0, "private output one")),
 			Duration: &duration,
 			Source:   execcell.ExecSourceAgent,
 		},
@@ -69,7 +69,7 @@ func TestExecCellToolLabelsStayOutputFreeLikeRust(t *testing.T) {
 			CallID:   "call-search",
 			Command:  []string{"rg", "needle"},
 			Parsed:   []execcell.ParsedCommand{{Kind: execcell.ParsedSearch, Query: "needle", Path: "a.go"}},
-			Output:   &execcell.CommandOutput{ExitCode: 0, AggregatedOutput: "private output two"},
+			Output:   ptrOutput(execcell.NewCommandOutput(0, "private output two")),
 			Duration: &duration,
 			Source:   execcell.ExecSourceAgent,
 		},
@@ -88,5 +88,23 @@ func TestExecCellToolLabelsStayOutputFreeLikeRust(t *testing.T) {
 	}, nil)
 	if collapsed == nil || collapsed[1].Text != "\u25b8 Explored files" {
 		t.Fatalf("collapsed exploring group = %#v", collapsed)
+	}
+}
+
+func ptrOutput(output execcell.CommandOutput) *execcell.CommandOutput { return &output }
+
+func TestHistoryMessageCarriesDeclinedCountLikeRust(t *testing.T) {
+	cell := execcell.ExecCell{Calls: []execcell.ExecCall{
+		{CallID: "declined", Declined: true, Command: []string{"bash", "-lc", "cat a.txt"}, Parsed: []execcell.ParsedCommand{{Kind: execcell.ParsedRead, Name: "a.txt"}}, Source: execcell.ExecSourceAgent},
+	}}
+	message := historyMessageFromCell(cell, 80)
+	if message.ToolCallDeclinedCount != 1 || len(message.ToolCallLabels) != 1 || message.ToolCallLabels[0] != "Declined cat a.txt" {
+		t.Fatalf("declined history message = %#v", message)
+	}
+	model := newThreadViewTestModel()
+	index := model.upsertHistoryCell(-1, cell, 80)
+	got := model.State.Messages[index]
+	if got.ToolCallDeclinedCount != 1 || len(got.ToolCallLabels) != 1 || got.ToolCallLabels[0] != "Declined cat a.txt" {
+		t.Fatalf("upserted declined message = %#v", got)
 	}
 }

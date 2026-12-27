@@ -97,8 +97,14 @@ func TestSessionMessagesKeepDeclinedCommandStatusLikeRust(t *testing.T) {
 	if len(messages) != 1 {
 		t.Fatalf("messages = %d, want 1", len(messages))
 	}
-	if !strings.Contains(messages[0].Text, "Declined") || !strings.Contains(messages[0].Text, "$ rm -rf build") {
+	if !strings.Contains(messages[0].Text, "Declined rm -rf build") {
 		t.Fatalf("declined command lost its outcome:\n%s", messages[0].Text)
+	}
+	if !strings.Contains(messages[0].TranscriptText, "$ rm -rf build") || !strings.Contains(messages[0].TranscriptText, "Declined") {
+		t.Fatalf("declined transcript lost its outcome:\n%s", messages[0].TranscriptText)
+	}
+	if strings.Contains(messages[0].Text, "Exited (status") || strings.Contains(messages[0].TranscriptText, "Exited (status") {
+		t.Fatalf("declined command leaked an exit status:\n%s", messages[0].Text)
 	}
 }
 

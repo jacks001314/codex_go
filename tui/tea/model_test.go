@@ -1143,22 +1143,133 @@ func TestModelApprovalAbortReplacesPendingCommandLikeRust(t *testing.T) {
 
 	model.Update(ApprovalDecisionMsg{
 		ThreadID:       "thread-1",
-		CallID:         "outer-code-call",
+		CallID:         "call-approval",
 		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
 		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
 		Decision:       historycell.ReviewAbort,
+		HasCommandRow:  true,
 	})
 	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
 
-	view := model.viewString()
-	if !strings.Contains(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") {
-		t.Fatalf("approval cancellation row missing:\n%s", view)
+	view := plainView(model.viewString())
+	if !strings.Contains(view, "Declined Write-Output APPROVAL_TOOL_OK") {
+		t.Fatalf("pending command row was not marked declined:\n%s", view)
+	}
+	if strings.Contains(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") {
+		t.Fatalf("initial command refusal duplicated the cancellation row:\n%s", view)
 	}
 	if strings.Contains(view, "Exited (status 1)") || strings.Contains(view, "\u2514 Interrupted current turn.") {
 		t.Fatalf("approval cancellation was rewritten as a command failure:\n%s", view)
 	}
 	if !strings.Contains(view, "Conversation interrupted - use /feedback if something went wrong") {
 		t.Fatalf("turn interruption notice missing:\n%s", view)
+	}
+}
+
+func TestModelApprovalCanonicalDeclinedUpdatesInitialCommandRowLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"declined-command", "printf demo", "", nil, "in_progress",
+	))})
+	// Both initial-approval decision spellings must complete the pending row
+	// without appending a separate cancellation cell.
+	for _, decision := range []historycell.ReviewDecision{historycell.ReviewDenied, historycell.ReviewAbort} {
+		state = codextui.NewState(nil)
+		state.ThreadID = "thread-1"
+		state.SetStatus("running")
+		model = NewModel(state, Options{Width: 80, Height: 24})
+		model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+			"declined-command", "printf demo", "", nil, "in_progress",
+		))})
+		model.Update(ApprovalDecisionMsg{
+			ThreadID:       "thread-1",
+			CallID:         "declined-command",
+			Command:        []string{"bash", "-lc", "printf demo"},
+			CommandDisplay: "printf demo",
+			Decision:       decision,
+			HasCommandRow:  true,
+		})
+		model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+			"declined-command", "printf demo", "", nil, "declined",
+		))})
+		view := plainView(model.viewString())
+		if !strings.Contains(view, "Declined printf demo") {
+			t.Fatalf("declined command row missing for %v:\n%s", decision, view)
+		}
+		if strings.Contains(view, "You canceled the request to run printf demo") {
+			t.Fatalf("initial refusal duplicated the decision cell for %v:\n%s", decision, view)
+		}
+		if strings.Contains(view, "Exited (status") || strings.Contains(view, "(no output)") {
+			t.Fatalf("declined row leaked process output state for %v:\n%s", decision, view)
+		}
+	}
+}
+
+func TestModelApprovalDeniedToolOutputNormalizesForReviewDeniedLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.ToolCallItemWithCallID(
+		"tool-item", "outer-code-call", "exec_command", `{"cmd":"Write-Output APPROVAL_TOOL_OK"}`,
+	))})
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:       "thread-1",
+		CallID:         "outer-code-call",
+		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
+		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
+		Decision:       historycell.ReviewDenied,
+	})
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.ToolOutputItemWithCallID(
+		"tool-output", "outer-code-call", "exec_command", "Approval denied before running command.", false, map[string]any{
+			"exit_code":    1,
+			"stderr":       "Approval denied before running command.",
+			"command":      []string{"pwsh", "-NoProfile", "-Command", "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {} Write-Output APPROVAL_TOOL_OK"},
+			"hook_command": "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {} Write-Output APPROVAL_TOOL_OK",
+		},
+	))})
+	view := plainView(model.viewString())
+	if !strings.Contains(view, "Declined Write-Output APPROVAL_TOOL_OK") || strings.Contains(view, "Exited (status 1)") || strings.Contains(view, "(no output)") {
+		t.Fatalf("ReviewDenied tool output was not normalized like Rust:\n%s", view)
+	}
+	if strings.Contains(view, "Approval denied before running command.") || strings.Contains(view, "try { [Console]::OutputEncoding") {
+		t.Fatalf("ReviewDenied tool output leaked internal diagnostics:\n%s", view)
+	}
+}
+
+func TestModelApprovalRetryPreservesAttemptForReviewDeniedLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"retry-command", "printf demo", "", nil, "in_progress",
+	))})
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:           "thread-1",
+		CallID:             "retry-command",
+		Command:            []string{"bash", "-lc", "printf demo"},
+		CommandDisplay:     "printf demo",
+		Decision:           historycell.ReviewDenied,
+		HasCommandRow:      false,
+		SandboxDenialRetry: true,
+	})
+	exitCode := 7
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"retry-command", "printf demo", "Command denied by sandbox", &exitCode, "failed",
+	))})
+	view := plainView(model.viewString())
+	if strings.Count(view, "You did not approve codex to run printf demo") != 1 {
+		t.Fatalf("sandbox retry decision row missing or duplicated:\n%s", view)
+	}
+	if !strings.Contains(view, "Exited (status 7) printf demo") || !strings.Contains(view, "Command denied by sandbox") {
+		t.Fatalf("sandbox retry lost the attempt that ran:\n%s", view)
+	}
+	if strings.Contains(view, "Declined printf demo") {
+		t.Fatalf("sandbox retry was rewritten as an unexecuted command:\n%s", view)
 	}
 }
 
@@ -1199,7 +1310,7 @@ func TestModelApprovalAbortBeforeCommandActivitySuppressesFailureLikeRust(t *tes
 
 	model.Update(ApprovalDecisionMsg{
 		ThreadID:       "provisional-thread",
-		CallID:         "outer-code-call",
+		CallID:         "nested-command",
 		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
 		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
 		Decision:       historycell.ReviewAbort,
@@ -1218,7 +1329,7 @@ func TestModelApprovalAbortBeforeCommandActivitySuppressesFailureLikeRust(t *tes
 	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 {
 		t.Fatalf("approval cancellation row missing or duplicated:\n%s", view)
 	}
-	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
+	if !strings.Contains(view, "Declined Write-Output APPROVAL_TOOL_OK") || strings.Contains(view, "Exited (status 1)") || strings.Contains(view, "(no output)") {
 		t.Fatalf("late denied command was not normalized like Rust:\n%s", view)
 	}
 	if strings.Contains(view, "try { [Console]::OutputEncoding") || strings.Contains(view, "Approval denied before running command.") {
@@ -1231,30 +1342,66 @@ func TestModelApprovalAbortAfterDeniedCommandReplacesFailureLikeRust(t *testing.
 	state.ThreadID = "thread-1"
 	state.SetStatus("running")
 	model := NewModel(state, Options{Width: 80, Height: 24})
-	command := "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\nWrite-Output APPROVAL_TOOL_OK"
-	exitCode := 1
-	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
-		"nested-command", command, "Approval denied before running command.", &exitCode, "failed",
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"declined-command", "printf demo", "", nil, "in_progress",
 	))})
-
 	model.Update(ApprovalDecisionMsg{
-		ThreadID:       "thread-1",
-		CallID:         "outer-code-call",
-		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
-		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
-		Decision:       historycell.ReviewAbort,
+		ThreadID:           "thread-1",
+		CallID:             "declined-command",
+		Command:            []string{"bash", "-lc", "printf demo"},
+		CommandDisplay:     "printf demo",
+		Decision:           historycell.ReviewDenied,
+		HasCommandRow:      true,
+		SandboxDenialRetry: false,
 	})
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"declined-command", "printf demo", "", nil, "declined",
+	))})
 	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
 
 	view := plainView(model.viewString())
-	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 {
-		t.Fatalf("approval cancellation row missing or duplicated:\n%s", view)
+	if !strings.Contains(view, "Declined printf demo") {
+		t.Fatalf("completed declined command row missing:\n%s", view)
 	}
-	if strings.Contains(view, "try { [Console]::OutputEncoding") || strings.Contains(view, "Approval denied before running command.") || strings.Contains(view, "+ Show details") {
-		t.Fatalf("completed denial leaked its internal command or diagnostic:\n%s", view)
+	if strings.Contains(view, "You canceled the request to run printf demo") {
+		t.Fatalf("declined initial approval duplicated the decision cell:\n%s", view)
 	}
-	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
-		t.Fatalf("completed denied command was not normalized like Rust:\n%s", view)
+	if strings.Contains(view, "Exited (status") || strings.Contains(view, "(no output)") {
+		t.Fatalf("declined command leaked process output state:\n%s", view)
+	}
+}
+
+func TestModelApprovalAbortKeepsSandboxRetryAttemptLikeRust(t *testing.T) {
+	state := codextui.NewState(nil)
+	state.ThreadID = "thread-1"
+	state.SetStatus("running")
+	model := NewModel(state, Options{Width: 80, Height: 24})
+	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
+		"retry-command", "printf demo", "", nil, "in_progress",
+	))})
+	model.Update(ApprovalDecisionMsg{
+		ThreadID:           "thread-1",
+		CallID:             "retry-command",
+		Command:            []string{"bash", "-lc", "printf demo"},
+		CommandDisplay:     "printf demo",
+		Decision:           historycell.ReviewAbort,
+		HasCommandRow:      false,
+		SandboxDenialRetry: true,
+	})
+	exitCode := 7
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"retry-command", "printf demo", "Command denied by sandbox", &exitCode, "failed",
+	))})
+
+	view := plainView(model.viewString())
+	if strings.Count(view, "You canceled the request to run printf demo") != 1 {
+		t.Fatalf("sandbox retry cancellation row missing or duplicated:\n%s", view)
+	}
+	if !strings.Contains(view, "Exited (status 7) printf demo") || !strings.Contains(view, "Command denied by sandbox") {
+		t.Fatalf("sandbox retry lost the attempt that ran:\n%s", view)
+	}
+	if strings.Contains(view, "Declined printf demo") {
+		t.Fatalf("sandbox retry was rewritten as an unexecuted command:\n%s", view)
 	}
 }
 
@@ -1283,7 +1430,7 @@ func TestModelApprovalAbortNormalizesOuterToolOutputLikeRust(t *testing.T) {
 	))})
 
 	view := plainView(model.viewString())
-	if !strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") || !strings.Contains(view, "(no output)") {
+	if !strings.Contains(view, "Declined Write-Output APPROVAL_TOOL_OK") || strings.Contains(view, "Exited (status 1)") || strings.Contains(view, "(no output)") {
 		t.Fatalf("denied outer tool output was not normalized like Rust:\n%s", view)
 	}
 	if strings.Contains(view, "Approval denied before running command.") || strings.Contains(view, "try { [Console]::OutputEncoding") || strings.Contains(view, "+ Show details") {
@@ -1296,8 +1443,8 @@ func TestModelApprovalAbortIgnoresInvisibleOuterToolStateLikeRust(t *testing.T) 
 	state.ThreadID = "thread-1"
 	state.SetStatus("running")
 	model := NewModel(state, Options{Width: 80, Height: 24})
-	outer := &toolCallDisplayState{CallID: "outer-code-call", ToolName: "exec", MessageIndex: -1}
-	model.registerToolCallState(outer, outer.CallID)
+	outer := &toolCallDisplayState{ID: "outer-code-call", ToolName: "exec", MessageIndex: -1, Completed: true}
+	model.registerToolCallState(outer, outer.ID)
 
 	model.Update(ApprovalDecisionMsg{
 		CallID:         outer.CallID,
@@ -1313,8 +1460,9 @@ func TestModelApprovalAbortIgnoresInvisibleOuterToolStateLikeRust(t *testing.T) 
 
 	view := plainView(model.viewString())
 	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 ||
-		!strings.Contains(view, "Exited (status 1) Write-Output APPROVAL_TOOL_OK") ||
-		!strings.Contains(view, "(no output)") || strings.Contains(view, "Approval denied before running command.") {
+		!strings.Contains(view, "Declined Write-Output APPROVAL_TOOL_OK") ||
+		strings.Contains(view, "Exited (status 1)") ||
+		strings.Contains(view, "(no output)") || strings.Contains(view, "Approval denied before running command.") {
 		t.Fatalf("outer tool state prevented cancellation rendering:\n%s", view)
 	}
 }
@@ -1327,20 +1475,28 @@ func TestModelApprovalAbortIgnoresOuterStatePointingAtNestedActivityLikeRust(t *
 	model.Update(ThreadEventMsg{Event: protocol.ItemStarted(protocol.CommandExecutionItem(
 		"nested-command", "Write-Output APPROVAL_TOOL_OK", "", nil, "in_progress",
 	))})
-	outer := &toolCallDisplayState{CallID: "outer-code-call", ToolName: "exec", MessageIndex: 0}
-	model.registerToolCallState(outer, outer.CallID)
+	outer := &toolCallDisplayState{ID: "outer-code-call", ToolName: "exec", MessageIndex: -1, Completed: true}
+	model.registerToolCallState(outer, outer.ID)
 
 	model.Update(ApprovalDecisionMsg{
-		CallID:         outer.CallID,
+		ThreadID:       "thread-1",
+		CallID:         "nested-command",
 		Command:        []string{"pwsh", "-NoProfile", "-Command", "Write-Output APPROVAL_TOOL_OK"},
 		CommandDisplay: "Write-Output APPROVAL_TOOL_OK",
 		Decision:       historycell.ReviewAbort,
+		HasCommandRow:  true,
 	})
+	model.Update(ThreadEventMsg{Event: protocol.ItemCompleted(protocol.CommandExecutionItem(
+		"nested-command", "Write-Output APPROVAL_TOOL_OK", "", nil, "declined",
+	))})
 	model.Update(TurnInterruptedMsg{ThreadID: "thread-1"})
 
-	view := model.viewString()
-	if strings.Count(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") != 1 || strings.Contains(view, "Exited (status 1)") {
-		t.Fatalf("outer state activity alias prevented cancellation rendering:\n%s", view)
+	view := plainView(model.viewString())
+	if !strings.Contains(view, "Declined Write-Output APPROVAL_TOOL_OK") {
+		t.Fatalf("nested command was not marked declined:\n%s", view)
+	}
+	if strings.Contains(view, "You canceled the request to run Write-Output APPROVAL_TOOL_OK") || strings.Contains(view, "Exited (status 1)") {
+		t.Fatalf("nested command duplicated the decision or failed after interruption:\n%s", view)
 	}
 }
 

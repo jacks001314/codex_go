@@ -127,6 +127,21 @@ type ApprovalRequestMsg struct {
 	// to Command.
 	NotificationSubject string
 	Options             []ModalOption
+	// CallID is the command execution row this approval belongs to. It is
+	// needed to decide whether cancelling the request completes that row as
+	// Declined (Rust #70397).
+	CallID string
+	// CommandApproval is true for a plain command execution approval whose
+	// effective approval id and network context are absent. The TUI combines it
+	// with its own running-command state to mirror Rust's has_command_row.
+	CommandApproval bool
+	// HasCommandRow is true when the approval owns an already-pending command
+	// row. Initial command approvals set it only when the row is running;
+	// sandbox retries, network approvals, and terminal-input approvals do not.
+	HasCommandRow bool
+	// SandboxDenialRetry distinguishes a retry approval for an attempt that
+	// already ran from the initial command approval.
+	SandboxDenialRetry bool
 }
 
 // AppLinkAction is one host-side effect of the app-link popup (Rust
@@ -149,9 +164,14 @@ type ModalResponse struct {
 	OptionID    string
 	OptionLabel string
 	Cancelled   bool
-	Elicitation *ElicitationDecision
-	Picker      *PickerDecision
-	UserInput   *UserInputDecision
+	// CommandCallID/HasCommandRow/SandboxDenialRetry let the host emit the
+	// command approval decision with Rust #70397's initial-vs-retry semantics.
+	CommandCallID      string
+	HasCommandRow      bool
+	SandboxDenialRetry bool
+	Elicitation        *ElicitationDecision
+	Picker             *PickerDecision
+	UserInput          *UserInputDecision
 }
 
 type ModalResponseFunc func(ModalResponse) bubbletea.Cmd
@@ -187,13 +207,18 @@ type modalState struct {
 	serverRequestID string
 	// threadID is the thread that asked for this approval; empty for requests
 	// that are not thread scoped (Rust #58720).
-	threadID   string
-	kind       ModalKind
-	title      string
-	body       string
-	bodyOffset int
-	options    []ModalOption
-	selected   int
+	threadID string
+	// commandCallID/HasCommandRow/SandboxDenialRetry carry the Rust #70397
+	// command-row distinction to the response handler.
+	commandCallID      string
+	hasCommandRow      bool
+	sandboxDenialRetry bool
+	kind               ModalKind
+	title              string
+	body               string
+	bodyOffset         int
+	options            []ModalOption
+	selected           int
 	// optionScrollTop/optionVisibleRows track the rendered result viewport so
 	// page navigation uses the rows that actually fit (Rust #46680).
 	optionScrollTop   int
@@ -370,6 +395,10 @@ func (m *Model) openApprovalModal(message ApprovalRequestMsg) bubbletea.Cmd {
 	})
 	if m.modal != nil && m.modal.kind == ModalKindApproval {
 		m.modal.threadID = strings.TrimSpace(message.ThreadID)
+		m.modal.commandCallID = strings.TrimSpace(message.CallID)
+		m.modal.sandboxDenialRetry = message.SandboxDenialRetry
+		m.modal.hasCommandRow = m.modal.hasCommandRow || message.HasCommandRow ||
+			(message.CommandApproval && !message.SandboxDenialRetry && m.hasRunningCommandRow(message.ThreadID, message.CallID))
 	}
 	subject := strings.TrimSpace(message.NotificationSubject)
 	if subject == "" {
@@ -381,6 +410,21 @@ func (m *Model) openApprovalModal(message ApprovalRequestMsg) bubbletea.Cmd {
 // openApprovalRequest preserves every concurrent approval. Rust's bottom pane
 // keeps delayed approval requests in FIFO order, so an approval that arrives
 // while another approval modal is visible must not overwrite the first one.
+func (m *Model) hasRunningCommandRow(threadID string, callID string) bool {
+	if m == nil {
+		return false
+	}
+	if strings.TrimSpace(threadID) != "" && strings.TrimSpace(m.currentThreadID()) != "" && strings.TrimSpace(threadID) != strings.TrimSpace(m.currentThreadID()) {
+		return false
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" {
+		return false
+	}
+	state := m.toolCalls[callID]
+	return state != nil && !state.Completed && state.MessageIndex >= 0 && isShellToolName(state.ToolName)
+}
+
 func (m *Model) openApprovalRequest(message ApprovalRequestMsg) bubbletea.Cmd {
 	if m == nil {
 		return nil
@@ -1174,9 +1218,12 @@ func (m *Model) respondModal(cancelled bool) bubbletea.Cmd {
 		return nil
 	}
 	response := ModalResponse{
-		ID:        modal.id,
-		Kind:      modal.kind,
-		Cancelled: cancelled,
+		ID:                 modal.id,
+		Kind:               modal.kind,
+		Cancelled:          cancelled,
+		CommandCallID:      modal.commandCallID,
+		HasCommandRow:      modal.hasCommandRow,
+		SandboxDenialRetry: modal.sandboxDenialRetry,
 	}
 	if !cancelled && modal.sessionPicker != nil {
 		if item, ok := modal.sessionPicker.SelectedItem(); ok {

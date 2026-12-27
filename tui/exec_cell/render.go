@@ -48,7 +48,7 @@ func NewActiveExecCommand(callID string, command []string, parsed []ParsedComman
 }
 
 func OutputLinesFor(output *CommandOutput, params OutputLinesParams) OutputLines {
-	if output == nil || (params.OnlyErr && output.ExitCode == 0) {
+	if output == nil || (params.OnlyErr && output.ExitCode != nil && *output.ExitCode == 0) {
 		return OutputLines{}
 	}
 	lineLimit := params.LineLimit
@@ -84,7 +84,7 @@ func OutputLinesFor(output *CommandOutput, params OutputLinesParams) OutputLines
 }
 
 func (c ExecCell) DisplayLines(width int) []string {
-	if c.IsExploringCell() {
+	if c.showExplorationSummary() {
 		return c.exploringDisplayLines(width)
 	}
 	return c.commandDisplayLines(width)
@@ -94,7 +94,7 @@ func (c ExecCell) DisplayLinesWithTheme(width int, themeID string) []string {
 	if strings.TrimSpace(themeID) == "" {
 		return c.DisplayLines(width)
 	}
-	if c.IsExploringCell() {
+	if c.showExplorationSummary() {
 		return c.exploringDisplayLines(width)
 	}
 	return c.commandDisplayLinesWithTheme(width, themeID)
@@ -125,7 +125,10 @@ func (c ExecCell) ScrollbackDisplayLinesWithTheme(width int, themeID string) []s
 // cell width with an ellipsis. Inline scrollback keeps the wrapping renderer
 // from exec_cell::render.
 func (c ExecCell) CompactDisplayLinesWithTheme(width int, themeID string) []string {
-	if c.IsExploringCell() || len(c.Calls) != 1 {
+	if c.showExplorationSummary() {
+		return c.compactExploringDisplayLines(width)
+	}
+	if len(c.Calls) != 1 || c.Calls[0].IsUserShellCommand() {
 		return c.DisplayLinesWithTheme(width, themeID)
 	}
 	return commandCallDisplayLinesStyledMode(width, c.Calls[0], themeID, strings.TrimSpace(themeID) != "", true, c.AnimationsEnabled, time.Now())
@@ -140,10 +143,14 @@ func (c ExecCell) ToolCallLabels() []string {
 		if call.IsUserShellCommand() {
 			continue
 		}
+		if call.IsDeclined() {
+			labels = append(labels, "Declined "+StripShellCommand(call.Command))
+			continue
+		}
 		active := call.Duration == nil
 		label := execCallToolCallLabel(call, active)
-		if call.Output != nil && call.Output.ExitCode != 0 {
-			label += " (exit " + strconv.Itoa(call.Output.ExitCode) + ")"
+		if code, ok := call.NonzeroExit(); ok {
+			label += " (exit " + strconv.Itoa(code) + ")"
 		}
 		labels = append(labels, label)
 	}
@@ -189,7 +196,7 @@ func (c ExecCell) ToolCallSummaryClass() tui.ToolCallSummaryClass {
 		return tui.ToolCallSummaryNone
 	}
 	for _, call := range c.Calls {
-		if call.Output == nil || call.Output.ExitCode != 0 {
+		if call.Output == nil || call.Output.ExitCode == nil || *call.Output.ExitCode != 0 {
 			return tui.ToolCallSummaryNone
 		}
 	}
@@ -204,7 +211,7 @@ func (c ExecCell) ToolCallSummaryClass() tui.ToolCallSummaryClass {
 // details; a completed command reports the retained output lines its compact
 // preview hides.
 func (c ExecCell) ActivityDisclosure(width int) tui.ActivityDisclosure {
-	if c.IsExploringCell() {
+	if c.showExplorationSummary() {
 		return tui.ActivityDisclosure{Generic: true}
 	}
 	if len(c.Calls) != 1 {
@@ -288,14 +295,23 @@ func (c ExecCell) TranscriptLines(width int) []string {
 			out = append(out, splitCommandOutputLines(call.Output.FormattedOutput)...)
 		}
 		if call.Output != nil {
-			result := "✓"
-			if call.Output.ExitCode != 0 {
-				result += " (" + tui.FormatInt(int64(call.Output.ExitCode)) + ")"
+			if call.IsDeclined() {
+				out = append(out, "Declined")
+			} else if call.Output.ExitCode != nil && (*call.Output.ExitCode != 0 || call.Duration != nil) {
+				code := *call.Output.ExitCode
+				result := "✓"
+				if code != 0 {
+					result = "✗"
+					result += " (" + tui.FormatInt(int64(code)) + ")"
+				}
+				if call.Duration != nil {
+					result += " - " + call.Duration.String()
+				}
+				out = append(out, result)
+			} else if call.Duration != nil {
+				result := "✓ - " + call.Duration.String()
+				out = append(out, result)
 			}
-			if call.Duration != nil {
-				result += " - " + call.Duration.String()
-			}
-			out = append(out, result)
 		}
 	}
 	return out
@@ -323,10 +339,19 @@ func (c ExecCell) RawLines() []string {
 	return c.TranscriptLines(1 << 15)
 }
 
+func (c ExecCell) showExplorationSummary() bool {
+	if !c.IsExploringCell() {
+		return false
+	}
+	return !(len(c.Calls) == 1 && c.Calls[0].IsDeclined())
+}
+
 func (c ExecCell) exploringDisplayLines(width int) []string {
 	title := "Explored"
 	if c.IsActive() {
 		title = "Exploring"
+	} else if c.DeclinedCount() == len(c.Calls) {
+		title = "Declined"
 	}
 	out := []string{"• " + title}
 	appendEntry := func(label string, body string) {
@@ -339,9 +364,14 @@ func (c ExecCell) exploringDisplayLines(width int) []string {
 	}
 	for index := 0; index < len(c.Calls); {
 		call := c.Calls[index]
-		if _, failed := exploringNonzeroExit(call); !failed && exploringReadsOnly(call) {
+		if call.IsDeclined() {
+			appendEntry("Declined", StripShellCommand(call.Command))
+			index++
+			continue
+		}
+		if _, failed := call.NonzeroExit(); !failed && exploringReadsOnly(call) {
 			// Rust #46487: adjacent successful reads collapse into one summary.
-			// The group stops before a failed call, or one that is not a read,
+			// The group stops before a failed, declined, or non-read call,
 			// so unsuccessful reads stay separate from successful read summaries.
 			names := []string{}
 			seen := map[string]bool{}
@@ -358,7 +388,10 @@ func (c ExecCell) exploringDisplayLines(width int) []string {
 			end := index + 1
 			for end < len(c.Calls) {
 				next := c.Calls[end]
-				if _, failed := exploringNonzeroExit(next); failed || !exploringReadsOnly(next) {
+				if next.IsDeclined() {
+					break
+				}
+				if _, failed := next.NonzeroExit(); failed || !exploringReadsOnly(next) {
 					break
 				}
 				collect(next)
@@ -368,7 +401,7 @@ func (c ExecCell) exploringDisplayLines(width int) []string {
 			index = end
 			continue
 		}
-		exitCode, failed := exploringNonzeroExit(call)
+		exitCode, failed := call.NonzeroExit()
 		for position, parsed := range call.Parsed {
 			label, body := parsedDisplay(parsed)
 			if failed && position == len(call.Parsed)-1 {
@@ -384,15 +417,27 @@ func (c ExecCell) exploringDisplayLines(width int) []string {
 		}
 		index++
 	}
-	// Rust #54433: the compact exploration summary counts the calls that exited
-	// nonzero with a neutral label, and the preview keeps the header plus the
-	// shared detail budget (Rust compact_hyperlink_lines).
-	if len(out) > 1+tui.PreviewLines {
-		out = out[:1+tui.PreviewLines]
+	return out
+}
+
+// compactExploringDisplayLines mirrors Rust ExecCell::compact_hyperlink_lines
+// for exploration groups (#54433/#70397): append neutral nonzero/declined counts
+// to the header, keep the header plus the shared detail budget, and clip each
+// row to the available width.
+func (c ExecCell) compactExploringDisplayLines(width int) []string {
+	out := c.exploringDisplayLines(width)
+	limit := 1 + tui.PreviewLines
+	declined := c.DeclinedCount()
+	showDeclines := len(out) > limit && declined > 0 && declined < len(c.Calls)
+	if showDeclines {
+		out[0] += " · " + tui.FormatInt(int64(declined)) + " declined"
+	}
+	if len(out) > limit {
+		out = out[:limit]
 	}
 	nonzeroExits := 0
 	for _, call := range c.Calls {
-		if call.Output != nil && call.Output.ExitCode != 0 {
+		if _, ok := call.NonzeroExit(); ok {
 			nonzeroExits++
 		}
 	}
@@ -402,6 +447,12 @@ func (c ExecCell) exploringDisplayLines(width int) []string {
 			label = "nonzero exit"
 		}
 		out[0] += " · " + tui.FormatInt(int64(nonzeroExits)) + " " + label
+		if showDeclines && tui.DisplayWidth(utils.StripANSI(out[0])) > max(width, 1) {
+			out[0] = "• " + tui.FormatInt(int64(nonzeroExits)) + " nonzero · " + tui.FormatInt(int64(declined)) + " declined"
+		}
+	}
+	for i := range out {
+		out[i] = tui.TruncateWithEllipsis(out[i], max(width, 1))
 	}
 	return out
 }
@@ -409,10 +460,7 @@ func (c ExecCell) exploringDisplayLines(width int) []string {
 // exploringNonzeroExit reports the call's nonzero exit code once its output is
 // known, mirroring Rust's exploring_display_lines exit annotation (#46487).
 func exploringNonzeroExit(call ExecCall) (int, bool) {
-	if call.Output == nil || call.Output.ExitCode == 0 {
-		return 0, false
-	}
-	return call.Output.ExitCode, true
+	return call.NonzeroExit()
 }
 
 // exploringReadsOnly reports whether every parsed action is a read, which is
@@ -454,11 +502,11 @@ func commandCallDisplayLinesStyledMode(width int, call ExecCall, themeID string,
 
 func commandCallDisplayLinesStyledModeTitle(width int, call ExecCall, themeID string, styled bool, compact bool, animationsEnabled bool, now time.Time, runningTitle string) []string {
 	width = max(width, 1)
-	success := call.Output != nil && call.Output.ExitCode == 0
-	// Rust #54433: a nonzero exit is a neutral compact outcome, so the marker
-	// keeps bold without the red styling and the title reports the exit status
-	// instead of labelling the command as failed.
-	nonzeroExit := call.Output != nil && call.Output.ExitCode != 0
+	success := call.Output != nil && call.Output.ExitCode != nil && *call.Output.ExitCode == 0
+	// Rust #54433/#70397: a nonzero exit is a neutral compact outcome, a
+	// declined command is bold without color, and neither is labelled failed.
+	nonzeroExit, hasNonzeroExit := call.NonzeroExit()
+	declined := call.IsDeclined()
 	// Rust exec_cell::render::activity_marker: an in-flight call spins the
 	// activity indicator (or the static bullet when progress effects are off),
 	// while a finished call freezes the outcome marker.
@@ -478,7 +526,7 @@ func commandCallDisplayLinesStyledModeTitle(width int, call ExecCall, themeID st
 		}
 	} else if styled {
 		switch {
-		case nonzeroExit:
+		case hasNonzeroExit, declined:
 			bullet = ansiWrap(ansiBold, bullet)
 		case success:
 			bullet = ansiWrap(ansiGreenBold, bullet)
@@ -488,8 +536,10 @@ func commandCallDisplayLinesStyledModeTitle(width int, call ExecCall, themeID st
 	}
 	title := runningTitle
 	switch {
-	case nonzeroExit:
-		title = "Exited (status " + tui.FormatInt(int64(call.Output.ExitCode)) + ")"
+	case declined:
+		title = "Declined"
+	case hasNonzeroExit:
+		title = "Exited (status " + tui.FormatInt(int64(nonzeroExit)) + ")"
 	case call.Output != nil && call.IsUserShellCommand():
 		title = "You ran"
 	case call.Output != nil:
@@ -520,7 +570,7 @@ func commandCallDisplayLinesStyledModeTitle(width int, call ExecCall, themeID st
 			// with a hidden-line count, so a long result cannot flood the cell.
 			sourceLines := splitCommandOutputLines(call.Output.AggregatedOutput)
 			preview := tui.ToolOutputPreviewLines(sourceLines, max(width-4, 1), len(sourceLines))
-			if len(preview) == 0 && !call.IsUnifiedExecInteraction() {
+			if len(preview) == 0 && !declined && !call.IsUnifiedExecInteraction() {
 				preview = []string{"(no output)"}
 			}
 			for index, line := range preview {
@@ -543,7 +593,7 @@ func commandCallDisplayLinesStyledModeTitle(width int, call ExecCall, themeID st
 			displayLimit = UserShellToolCallMaxLines
 		}
 		output := OutputLinesFor(call.Output, OutputLinesParams{LineLimit: limit})
-		if len(output.Lines) == 0 && !call.IsUnifiedExecInteraction() {
+		if len(output.Lines) == 0 && !declined && !call.IsUnifiedExecInteraction() {
 			line := "  └ (no output)"
 			if styled {
 				line = dimOutputUnlessStyled(line)

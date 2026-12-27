@@ -4009,8 +4009,18 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 					exitCode = intFromAny(execution.Output.Data["exit_code"])
 					hasExitCode = true
 				}
+				switch strings.ToLower(strings.TrimSpace(stringFromAny(execution.Output.Data["approval_decision"]))) {
+				case "deny", "denied", "decline", "declined", "cancel", "cancelled", "canceled", "turntransition", "turn_transition":
+					status = CommandExecutionDeclined
+					hasExitCode = false
+					if output == "" {
+						output = "exec command rejected by user"
+					}
+				case "error", "failed", "failure":
+					status = CommandExecutionFailed
+				}
 			}
-			if !execution.Output.Success {
+			if !execution.Output.Success && status == CommandExecutionCompleted {
 				status = CommandExecutionFailed
 			}
 		}
@@ -4020,7 +4030,7 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 		item.Data["status"] = string(status)
 		item.Data["aggregatedOutput"] = output
 		item.Data["aggregated_output"] = output
-		if hasExitCode {
+		if hasExitCode && status != CommandExecutionDeclined {
 			item.Data["exitCode"] = exitCode
 			item.Data["exit_code"] = exitCode
 		}

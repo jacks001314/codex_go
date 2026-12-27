@@ -847,22 +847,27 @@ func (b *interactiveApprovalBroker) shellApprovalFuncForThread(threadID string, 
 		}
 		id, responses := b.registerRequest()
 		send(codextea.ApprovalRequestMsg{
-			ID:       id,
-			ThreadID: strings.TrimSpace(threadID),
-			Title:    "Would you like to run the following command?",
-			Body:     interactiveShellApprovalBody(request),
-			Command:  interactiveShellApprovalCommand(request),
-			Options:  interactiveShellApprovalOptions(request),
+			ID:                 id,
+			ThreadID:           strings.TrimSpace(threadID),
+			Title:              "Would you like to run the following command?",
+			Body:               interactiveShellApprovalBody(request),
+			Command:            interactiveShellApprovalCommand(request),
+			Options:            interactiveShellApprovalOptions(request),
+			CallID:             interactiveShellApprovalCallID(request),
+			CommandApproval:    interactiveShellApprovalHasCommandRow(request),
+			SandboxDenialRetry: interactiveShellApprovalIsSandboxRetry(request),
 		})
 		select {
 		case response := <-responses:
 			if approvalResponseAborts(response) {
 				send(codextea.ApprovalDecisionMsg{
-					ThreadID:       strings.TrimSpace(threadID),
-					CallID:         interactiveShellApprovalCallID(request),
-					Command:        interactiveShellApprovalArgv(request),
-					CommandDisplay: interactiveShellApprovalCommand(request),
-					Decision:       historycell.ReviewAbort,
+					ThreadID:           strings.TrimSpace(threadID),
+					CallID:             firstNonEmptyLocal(strings.TrimSpace(response.CommandCallID), interactiveShellApprovalCallID(request)),
+					Command:            interactiveShellApprovalArgv(request),
+					CommandDisplay:     interactiveShellApprovalCommand(request),
+					Decision:           historycell.ReviewAbort,
+					HasCommandRow:      response.HasCommandRow,
+					SandboxDenialRetry: response.SandboxDenialRetry || interactiveShellApprovalIsSandboxRetry(request),
 				})
 				if b.interruptTurn != nil {
 					b.interruptTurn(strings.TrimSpace(threadID))
@@ -878,11 +883,13 @@ func (b *interactiveApprovalBroker) shellApprovalFuncForThread(threadID string, 
 					reviewDecision = historycell.ReviewApprovedExecpolicyAmendment
 				}
 				send(codextea.ApprovalDecisionMsg{
-					ThreadID:       strings.TrimSpace(threadID),
-					CallID:         interactiveShellApprovalCallID(request),
-					Command:        interactiveShellApprovalArgv(request),
-					CommandDisplay: interactiveShellApprovalCommand(request),
-					Decision:       reviewDecision,
+					ThreadID:           strings.TrimSpace(threadID),
+					CallID:             firstNonEmptyLocal(strings.TrimSpace(response.CommandCallID), interactiveShellApprovalCallID(request)),
+					Command:            interactiveShellApprovalArgv(request),
+					CommandDisplay:     interactiveShellApprovalCommand(request),
+					Decision:           reviewDecision,
+					HasCommandRow:      response.HasCommandRow,
+					SandboxDenialRetry: response.SandboxDenialRetry || interactiveShellApprovalIsSandboxRetry(request),
 				})
 			}
 			return decision, nil
@@ -1507,6 +1514,23 @@ func interactiveShellApprovalCommand(request *tool.ShellApprovalRequest) string 
 		return strings.TrimSpace(req.HookCommand)
 	}
 	return strings.Join(req.Command, " ")
+}
+
+func interactiveShellApprovalIsSandboxRetry(request *tool.ShellApprovalRequest) bool {
+	return request != nil && request.Request != nil && request.Request.SandboxDenialRetry
+}
+
+func interactiveShellApprovalHasCommandRow(request *tool.ShellApprovalRequest) bool {
+	if request == nil || request.Request == nil {
+		return false
+	}
+	req := request.Request
+	// Rust #70397: only a plain, non-retry command approval can own the
+	// pending command row. Network approvals, terminal input, and sandbox
+	// retries keep the separate cancellation cell.
+	return !req.SandboxDenialRetry &&
+		!req.EnforceManagedNetwork && req.ManagedNetwork == nil && req.RemoteNetworkProxy == nil &&
+		req.AdditionalPermissions == nil && !req.TTY
 }
 
 func interactiveShellApprovalCallID(request *tool.ShellApprovalRequest) string {
