@@ -945,6 +945,8 @@ func (m *Model) updateCustomPromptModal(message keymsg.KeyMsg) bubbletea.Cmd {
 			prompt.HandleKey("enter")
 		case keymsg.KeyBackspace:
 			prompt.HandleKey("backspace")
+		case keymsg.KeyDelete:
+			prompt.HandleKey("delete")
 		case keymsg.KeyLeft:
 			prompt.HandleKey("left")
 		case keymsg.KeyRight:

@@ -4,6 +4,9 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
 )
 
 // Rust parity: codex-rs/tui/src/bottom_pane/custom_prompt_view.rs.
@@ -103,14 +106,16 @@ func (v *CustomPromptView) WithTextSuggestion(requestID uint64, loadingLabel str
 }
 
 // ApplyTextSuggestion pre-fills a matching prompt only when the user has not
-// edited it yet, and reports whether the request belonged to this prompt.
+// edited it yet and the cursor is at the end, and reports whether the request
+// belonged to this prompt. A late suggestion must not move the user's
+// insertion point within an existing name (Rust #71323).
 func (v *CustomPromptView) ApplyTextSuggestion(requestID uint64, suggestion string, ok bool) bool {
 	if v == nil || !v.suggestionPending || requestID != v.suggestionRequestID {
 		return false
 	}
 	v.suggestionPending = false
 	v.ContextLabel = ""
-	if !v.userEdited && ok && strings.TrimSpace(suggestion) != "" {
+	if !v.userEdited && v.cursor == len([]rune(v.Text)) && ok && strings.TrimSpace(suggestion) != "" {
 		v.Text = suggestion
 		v.cursor = len([]rune(suggestion))
 		v.ContextLabel = v.suggestionLabel
@@ -139,8 +144,8 @@ func (v *CustomPromptView) HandleKeyAt(key string, now time.Time) {
 			v.Completion = CustomPromptCancelled
 		} else if v.vimEnabled && v.vimInsert {
 			// First Esc in a Vim prompt enters normal mode (Rust #39618).
-			v.vimInsert = false
-			v.vimPendingOp = ""
+			v.leaveVimInsertMode()
+			v.pasteBurst.ClearAfterExplicitPaste()
 		} else {
 			v.Completion = CustomPromptCancelled
 		}
@@ -157,6 +162,8 @@ func (v *CustomPromptView) HandleKeyAt(key string, now time.Time) {
 		v.Submit()
 	case "backspace":
 		v.Backspace()
+	case "delete":
+		v.DeleteCharAtCursor()
 	case "left", "ctrl-b":
 		v.MoveCursor(-1)
 	case "right", "ctrl-f":
@@ -188,6 +195,52 @@ func (v *CustomPromptView) HandleKeyAt(key string, now time.Time) {
 			v.HandlePaste(strings.TrimPrefix(key, "paste:"))
 		}
 	}
+}
+
+// leaveVimInsertMode mirrors Rust textarea.rs leave_vim_insert_mode: leaving
+// insert mode moves the cursor back to the previous grapheme boundary on the
+// current line before switching to normal mode.
+func (v *CustomPromptView) leaveVimInsertMode() {
+	if v == nil {
+		return
+	}
+	runes := []rune(v.Text)
+	if v.cursor < 0 {
+		v.cursor = 0
+	}
+	if v.cursor > len(runes) {
+		v.cursor = len(runes)
+	}
+	lineStart := v.lineStartOffset(v.lineAtCursor())
+	if v.cursor > lineStart {
+		v.cursor = lineStart + previousGraphemeBoundaryRunes(runes[lineStart:], v.cursor-lineStart)
+	}
+	v.vimInsert = false
+	v.vimPendingOp = ""
+}
+
+// previousGraphemeBoundaryRunes returns the rune index where the grapheme
+// immediately before cursor starts. It mirrors TextArea::prev_atomic_boundary
+// for prompt text without attached elements.
+func previousGraphemeBoundaryRunes(line []rune, cursor int) int {
+	if cursor <= 0 || len(line) == 0 {
+		return 0
+	}
+	if cursor > len(line) {
+		cursor = len(line)
+	}
+	text := string(line)
+	byteCursor := len(string(line[:cursor]))
+	best := 0
+	graphemes := uniseg.NewGraphemes(text)
+	for graphemes.Next() {
+		start, _ := graphemes.Positions()
+		if start >= byteCursor {
+			break
+		}
+		best = start
+	}
+	return utf8.RuneCountInString(text[:best])
 }
 
 // handleVimNormalKey dispatches Vim normal-mode keys: i/a/A/I/O/o enter

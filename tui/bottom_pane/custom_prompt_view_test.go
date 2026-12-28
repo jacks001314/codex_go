@@ -207,3 +207,30 @@ func TestCustomPromptEditorMotionsMatchComposer(t *testing.T) {
 		t.Fatalf("DeleteWordBackward = %q, want 'one two '", got)
 	}
 }
+
+func TestCustomPromptVimEscapeMovesToPreviousGraphemeBoundaryLikeRust(t *testing.T) {
+	name := NewCustomPromptView("Edit goal", "Type a goal objective", "Draft 1", "")
+	name.SetVimEnabled(true)
+	name.HandleKeyAt("esc", time.Unix(100, 0))
+	if got := name.Cursor(); got != len([]rune("Draft ")) {
+		t.Fatalf("cursor after Vim insert escape = %d, want %d", got, len([]rune("Draft ")))
+	}
+	name.HandleKeyAt("x", time.Unix(100, 0))
+	if got := name.Text; got != "Draft " {
+		t.Fatalf("x after Vim insert escape = %q, want Draft ", got)
+	}
+
+	emoji := NewCustomPromptView("Edit goal", "Type a goal objective", "a👍🏽", "")
+	emoji.SetVimEnabled(true)
+	emoji.HandleKeyAt("esc", time.Unix(100, 0))
+	if got := emoji.Cursor(); got != 1 {
+		t.Fatalf("cursor after Vim insert escape on emoji = %d, want 1 (before emoji grapheme)", got)
+	}
+
+	multiline := NewCustomPromptView("Edit goal", "Type a goal objective", "one\ntwo", "")
+	multiline.SetVimEnabled(true)
+	multiline.HandleKeyAt("esc", time.Unix(100, 0))
+	if got := multiline.Cursor(); got != len([]rune("one\ntw")) {
+		t.Fatalf("multiline cursor after Vim insert escape = %d, want %d", got, len([]rune("one\ntw")))
+	}
+}

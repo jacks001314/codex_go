@@ -69,3 +69,69 @@ func TestCustomPromptTextSuggestionPreservesPastedTextLikeRust(t *testing.T) {
 		t.Fatalf("text = %q, want the pasted text", view.Text)
 	}
 }
+
+// TestCustomPromptTextSuggestionPreservesEditPositionInExistingNameLikeRust
+// covers Rust #71323: moving the cursor into an existing name leaves the text
+// unedited, so a late suggestion must not replace it or move the cursor.
+func TestCustomPromptTextSuggestionPreservesEditPositionInExistingNameLikeRust(t *testing.T) {
+	view := NewCustomPromptView("Name thread", "Type a name", "Draft 1", "").
+		WithTextSuggestion(13, "Loading", "Ready")
+	view.HandleKeyAt("left", time.Unix(100, 0))
+	if !view.ApplyTextSuggestion(13, "Plan", true) {
+		t.Fatal("matching suggestion was not consumed")
+	}
+	if view.Text != "Draft 1" || view.Cursor() != len([]rune("Draft ")) {
+		t.Fatalf("late suggestion changed existing name: text=%q cursor=%d", view.Text, view.Cursor())
+	}
+	if view.ContextLabel != "" {
+		t.Fatalf("loading label survived preserving the edit position: %q", view.ContextLabel)
+	}
+	base := time.Unix(100, 0)
+	view.HandleKeyAt("delete", base)
+	view.HandleRuneAt('2', base.Add(20*time.Millisecond))
+	view.HandleKeyAt("enter", base.Add(270*time.Millisecond))
+	if got, ok := view.LastSubmitted(); !ok || got != "Draft 2" {
+		t.Fatalf("submitted = %q ok=%v, want Draft 2", got, ok)
+	}
+}
+
+// TestCustomPromptTextSuggestionPreservesVimNormalCursorLikeRust covers the
+// Vim normal-mode cursor guard for late rename suggestions (Rust #71323).
+func TestCustomPromptTextSuggestionPreservesVimNormalCursorLikeRust(t *testing.T) {
+	view := NewCustomPromptView("Name thread", "Type a name", "Draft 1", "").
+		WithTextSuggestion(17, "Loading", "Ready")
+	view.SetVimEnabled(true)
+	view.HandleKeyAt("esc", time.Unix(100, 0))
+	if view.Cursor() != len([]rune("Draft ")) {
+		t.Fatalf("Vim normal cursor = %d, want %d", view.Cursor(), len([]rune("Draft ")))
+	}
+	if !view.ApplyTextSuggestion(17, "Plan", true) {
+		t.Fatal("matching suggestion was not consumed")
+	}
+	if view.Text != "Draft 1" || view.Cursor() != len([]rune("Draft ")) {
+		t.Fatalf("late suggestion changed Vim cursor state: text=%q cursor=%d", view.Text, view.Cursor())
+	}
+	view.HandleKeyAt("x", time.Unix(100, 0))
+	if view.Text != "Draft " {
+		t.Fatalf("x after late suggestion = %q, want Draft ", view.Text)
+	}
+}
+
+// TestCustomPromptTextSuggestionAppliesAfterReturningToEndLikeRust verifies
+// that moving left and back to the end before the response arrives still
+// allows the prefill (Rust #71323).
+func TestCustomPromptTextSuggestionAppliesAfterReturningToEndLikeRust(t *testing.T) {
+	view := NewCustomPromptView("Name thread", "Type a name", "Existing", "").
+		WithTextSuggestion(19, "Loading", "Ready")
+	view.HandleKeyAt("left", time.Unix(100, 0))
+	view.HandleKeyAt("right", time.Unix(100, 0))
+	if !view.ApplyTextSuggestion(19, "Generated", true) {
+		t.Fatal("matching suggestion was not consumed")
+	}
+	if view.Text != "Generated" || view.Cursor() != len([]rune("Generated")) {
+		t.Fatalf("returned-to-end suggestion = %q/%d", view.Text, view.Cursor())
+	}
+	if view.ContextLabel != "Ready" {
+		t.Fatalf("applied label = %q, want Ready", view.ContextLabel)
+	}
+}
