@@ -152,19 +152,23 @@ func (m *Model) startFreshNamedSession(args string, defaultNotice string) {
 	m.refreshTranscript()
 }
 
-func (m *Model) applyPlanCommand(args string) bubbletea.Cmd {
+// applyPlanCommand mirrors Rust apply_plan_slash_command + the inline /plan
+// branch (#70205). It returns accepted=false when Plan mode is unavailable so
+// the caller can restore "/plan ..." (or bare "/plan") to the composer and
+// keep later queued input paused for the user.
+func (m *Model) applyPlanCommand(args string) (bubbletea.Cmd, bool) {
 	if m == nil || m.State == nil {
-		return nil
+		return nil, false
 	}
 	if !features.Enabled(m.featureSettings, "collaboration_modes") {
 		m.applyHistoryCell(historycell.NewInfoEvent("Collaboration modes are disabled.", "Enable collaboration modes to use /plan."))
 		m.notice = ""
-		return nil
+		return nil, false
 	}
 	if !m.planModeAvailable() {
 		m.applyHistoryCell(historycell.NewInfoEvent("Plan mode unavailable right now.", ""))
 		m.notice = ""
-		return nil
+		return nil, false
 	}
 	previousMode := m.State.PlanMode
 	previousEffort := m.State.EffectiveReasoningEffort()
@@ -181,10 +185,34 @@ func (m *Model) applyPlanCommand(args string) bubbletea.Cmd {
 		}
 	}
 	if strings.TrimSpace(args) != "" {
-		return m.submitRequest(SubmitRequest{Prompt: strings.TrimSpace(args), CollaborationMode: mode}, false)
+		return m.submitRequest(SubmitRequest{Prompt: strings.TrimSpace(args), CollaborationMode: mode}, false), true
 	}
 	m.refreshTranscript()
-	return m.refreshStatusControlsCmd()
+	return m.refreshStatusControlsCmd(), true
+}
+
+// restorePlanCommandToComposer is Rust restore_user_message_to_composer for
+// a rejected /plan. It prepends "/plan " (or the bare command) while retaining
+// any draft the user has already typed, with existing draft text kept after
+// the recovered command and attachments untouched.
+func (m *Model) restorePlanCommandToComposer(command string) {
+	if m == nil {
+		return
+	}
+	command = strings.TrimSpace(command)
+	if command == "" {
+		command = "/plan"
+	}
+	existing := strings.TrimSpace(m.composerText())
+	m.setComposerPrompt(command)
+	if existing != "" && existing != command {
+		m.composer.SetValue(m.composer.Value() + "\n\n" + existing)
+	}
+	m.composerElements = nil
+	m.syncComposerElements(command)
+	m.composerMentionBindings = nil
+	m.resetVimEditHistory()
+	m.refreshSlashPopup()
 }
 
 func (m *Model) effectiveSubmissionCollaborationMode() *chatwidget.CollaborationMode {

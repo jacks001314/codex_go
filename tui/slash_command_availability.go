@@ -5,36 +5,12 @@ package tui
 // dispatcher (tui/chatwidget) and the tea model each kept their own copy of
 // these lists, and the copies had drifted apart from each other *and* from
 // upstream (round-90 batch T5, section T5.13 of update/r90tui_2026_10_16.md).
-// Every consumer now reads these two methods.
+// Every consumer now reads these methods.
 
 // AvailableDuringTask reports whether the command can run while a task is in
-// progress; mirrors SlashCommand::available_during_task
-// (codex-rs/tui/src/slash_command.rs:249-313). Everything not listed here runs
-// during a task. /archive is deliberately absent, so it stays available while a
-// turn runs (Rust #50764).
-//
+// progress; mirrors SlashCommand::available_during_task (Rust #70205).
 func (c Command) AvailableDuringTask() bool {
-	switch c {
-	case CommandDelete,
-		CommandFork,
-		CommandWorktree,
-		CommandInit,
-		CommandCompact,
-		CommandRecap,
-		CommandExport,
-		CommandElevateSandbox,
-		CommandImport,
-		CommandReview,
-		CommandPlan,
-		CommandCd,
-		CommandClear,
-		CommandLogout,
-		CommandMemoryDrop,
-		CommandMemoryUpdate:
-		return false
-	default:
-		return true
-	}
+	return c.DuringTask() != DuringTaskDisable
 }
 
 // AvailableWhenDisconnected reports whether the TUI can handle the command
@@ -56,17 +32,9 @@ func (c Command) AvailableWhenDisconnected() bool {
 
 // RequiresDispatchValidation reports whether dispatch must prove the thread
 // state allows this command before the composer consumes its draft; mirrors
-// SlashCommand::requires_dispatch_validation (Rust #58767, #68939). /fork and
-// /review can be rejected for pending foreground work. /new and /resume are
-// allowed during a started turn, but reject input that still owns an
-// undelivered submission. Rejections keep the draft and its image attachments.
+// SlashCommand::requires_dispatch_validation (Rust #58767, #70205).
 func (c Command) RequiresDispatchValidation() bool {
-	switch c {
-	case CommandFork, CommandReview, CommandNew, CommandResume:
-		return true
-	default:
-		return false
-	}
+	return c.SwitchesSession() || c.QueuesDuringTask()
 }
 
 // AvailableInSideConversation reports whether the command stays available inside

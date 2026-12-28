@@ -267,13 +267,19 @@ type modalState struct {
 	modelPicker             *codextui.ModelPicker
 	// modelPickerLoading marks Rust #63553's model loading view: the picker
 	// opened before the provider's catalog arrived.
-	modelPickerLoading     bool
-	modelReasoning         *codextui.ModelReasoningPicker
-	planReasoningScope     *codextui.PlanReasoningScopePicker
-	sessionPicker          *codextui.SessionPickerState
-	sessionPickerNotice    string
-	sessionAction          *codextui.SessionSelection
+	modelPickerLoading  bool
+	modelReasoning      *codextui.ModelReasoningPicker
+	planReasoningScope  *codextui.PlanReasoningScopePicker
+	sessionPicker       *codextui.SessionPickerState
+	sessionPickerNotice string
+	sessionAction       *codextui.SessionSelection
+	// sessionActionCommand distinguishes /logout from /delete while reusing
+	// the runtime confirmation modal (#70205).
+	sessionActionCommand   codextui.Command
 	exitAfterSessionAction bool
+	// transcriptExportLoadedOnly captures the running-turn loaded-only choice
+	// when the /export picker opens (Rust #70205).
+	transcriptExportLoadedOnly bool
 	// unarchivePrompt hosts the archived-conversation confirmation and
 	// retrySelection is the resume/fork to retry after unarchiving (Rust
 	// unarchive_prompt.rs + session_start.rs).
@@ -523,14 +529,15 @@ func modalIsQueuePicker(modal *modalState) bool {
 		ModalKindTheme,
 		ModalKindMemories,
 		ModalKindPets,
-		ModalKindExperimental:
+		ModalKindExperimental,
+		ModalKindReview:
 		return true
 	}
 	return modal.keymapPanel != nil || modal.configPanel != nil || modal.sessionCheckout != nil || modal.sessionPicker != nil
 }
 
 func (m *Model) holdQueueForPicker() {
-	if m != nil && m.isUserTurnPendingOrRunning() {
+	if m != nil && (m.isUserTurnPendingOrRunning() || len(m.queued) > 0 || len(m.rejectedSteers) > 0) {
 		m.pickerQueueHold = true
 	}
 }
@@ -1308,6 +1315,14 @@ func (m *Model) respondModal(cancelled bool) bubbletea.Cmd {
 			}
 			return nil
 		}
+		if modal.sessionActionCommand == codextui.CommandLogout {
+			m.modal = nil
+			if cancelled || response.OptionID != "confirm" {
+				m.notice = "Cancelled"
+				return nil
+			}
+			return m.applyLogoutCommand()
+		}
 		response.Picker = decision
 		notice = pickerNotice
 	}
@@ -1537,12 +1552,13 @@ func (m *Model) respondModal(cancelled bool) bubbletea.Cmd {
 		return m.applyCopyTargetModalOption(response.OptionID)
 	}
 	if modal.kind == ModalKindGeneric && modal.id == chatwidget.TranscriptExportPickerViewID {
+		loadedOnly := modal.transcriptExportLoadedOnly
 		m.modal = nil
 		if cancelled {
 			m.notice = "Cancelled"
 			return nil
 		}
-		return m.applyTranscriptExportModalOption(response.OptionID)
+		return m.applyTranscriptExportModalOptionWithLoadedOnly(response.OptionID, loadedOnly)
 	}
 	if modal.kind == ModalKindGeneric && modal.id == chatwidget.PlanImplementationViewID {
 		m.modal = nil
@@ -1921,6 +1937,11 @@ func (m *Model) resolveModelPickerModal(modal *modalState, optionID string, canc
 		selection := *modal.sessionAction
 		if optionID != "confirm" {
 			return nil, "Cancelled", true
+		}
+		// Logout has no session selection; the confirmation flag stops the
+		// follow-up logout from being treated as a session handoff.
+		if modal.sessionActionCommand == codextui.CommandLogout {
+			return &PickerDecision{Kind: string(codextui.CommandLogout), Value: string(codextui.CommandLogout)}, "", true
 		}
 		decision, notice, ok := m.applySessionSelection(selection)
 		return decision, notice, ok

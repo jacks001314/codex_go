@@ -6669,10 +6669,13 @@ func runInteractiveTurn(ctx context.Context, root *cli.RootOptions, runner inter
 		send(codextea.TurnCompletedMsg{ThreadID: requestedThreadID, Err: err})
 		return
 	}
-	msg := codextea.TurnCompletedMsg{ThreadID: requestedThreadID}
+	msg := codextea.TurnCompletedMsg{ThreadID: requestedThreadID, TurnID: streamWriter.TurnID()}
 	if result != nil {
 		if strings.TrimSpace(msg.ThreadID) == "" {
 			msg.ThreadID = result.ThreadID
+		}
+		if strings.TrimSpace(msg.TurnID) == "" {
+			msg.TurnID = result.TurnID
 		}
 		if result.TokenUsage != nil && !streamWriter.SawTokenUsage() {
 			streamWriter.HandleEvent(protocol.TokenUsageUpdated(*result.TokenUsage))

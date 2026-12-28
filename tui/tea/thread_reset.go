@@ -33,6 +33,8 @@ func (m *Model) resetThreadScopedState() {
 	// listener, snapshots, and pending state so /side can reopen it later.
 	m.deactivateSideConversation()
 	m.currentTurnID = ""
+	m.currentTurnThreadID = ""
+	m.completionBoundaries = nil
 	// Rust rebuilds the widget per thread, so a submission that was still
 	// waiting for turn/started does not carry over to the next thread. The
 	// staged Cloud choices themselves stay keyed by thread.
@@ -130,6 +132,7 @@ func (m *Model) resetThreadScopedState() {
 	// restores them unless a completion receipt already acknowledged them.
 	m.stashPendingSteers()
 	m.stashQueuedThreadInput()
+	m.recoveredQueueHold = false
 	// Rust history_ui clears the active skill-load diagnostics with the
 	// thread-scoped history; the view owns that state now (Rust #65785).
 	m.ThreadViews.resetSelectedPresentation()

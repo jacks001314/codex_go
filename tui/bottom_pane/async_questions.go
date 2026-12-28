@@ -79,6 +79,55 @@ func NewAsyncQuestions() *AsyncQuestions {
 	return &AsyncQuestions{seen: map[string]struct{}{}, answered: map[string]struct{}{}}
 }
 
+// Clone returns an independent copy of the pending questions, selection,
+// drafts, expiration times, handled IDs, and expansion state. Thread switches
+// retain this snapshot so returning to a conversation restores its question
+// editor instead of turning the answer into plain composer text (Rust #70205).
+func (q AsyncQuestions) Clone() AsyncQuestions {
+	cloned := AsyncQuestions{
+		current:  q.current,
+		expanded: q.expanded,
+		seen:     make(map[string]struct{}, len(q.seen)),
+		answered: make(map[string]struct{}, len(q.answered)),
+	}
+	cloned.pending = make([]PendingAsyncQuestion, len(q.pending))
+	for index, question := range q.pending {
+		cloned.pending[index] = question
+		cloned.pending[index].Question.Options = append([]string(nil), question.Question.Options...)
+	}
+	for id := range q.seen {
+		cloned.seen[id] = struct{}{}
+	}
+	for id := range q.answered {
+		cloned.answered[id] = struct{}{}
+	}
+	return cloned
+}
+
+// RestorePendingSnapshot replaces the editor with a deep copy of snapshot, or
+// clears it when no snapshot exists for the destination conversation.
+func (q *AsyncQuestions) RestorePendingSnapshot(snapshot AsyncQuestions, found bool) {
+	if q == nil {
+		return
+	}
+	if !found {
+		*q = *NewAsyncQuestions()
+		return
+	}
+	restored := snapshot.Clone()
+	if restored.seen == nil {
+		restored.seen = map[string]struct{}{}
+	}
+	if restored.answered == nil {
+		restored.answered = map[string]struct{}{}
+	}
+	if restored.current < 0 || restored.current >= len(restored.pending) {
+		restored.current = 0
+	}
+	restored.expanded = restored.expanded && len(restored.pending) > 0
+	*q = restored
+}
+
 // asyncQuestionIdentity mirrors the desktop's JSON.stringify([tool name, item
 // id, question index]) identity (Rust #46486).
 func asyncQuestionIdentity(messageID string, index int) string {

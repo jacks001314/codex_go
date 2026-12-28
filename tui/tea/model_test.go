@@ -8946,7 +8946,7 @@ func TestModelDeleteCommandConfirmsCurrentSessionAndExits(t *testing.T) {
 
 	typeText(t, model, "/delete")
 	model.Update(key(keymsg.KeyEnter))
-	if view := model.viewString(); !strings.Contains(view, "Delete this session?") || !strings.Contains(view, "Cannot be undone. Subagent threads will also be deleted.") || !strings.Contains(view, "No, keep this session") {
+	if view := model.viewString(); !strings.Contains(view, "Delete this session?") || !strings.Contains(view, "Also deletes subagents and saved side chats. Cannot be undone.") || !strings.Contains(view, "No, keep this session") {
 		t.Fatalf("delete confirmation view:\n%s", view)
 	}
 	model.Update(key(keymsg.KeyDown))

@@ -17,6 +17,7 @@ import (
 	codextui "codex_go/tui"
 	tuiapp "codex_go/tui/app"
 	chatwidget "codex_go/tui/chatwidget"
+	historycell "codex_go/tui/history_cell"
 )
 
 // threadViewKey is the backend-qualified identity of the selected conversation
@@ -132,9 +133,10 @@ type threadPresentation struct {
 
 	// Recap deadline/turn accounting and the transient loading row are part of
 	// the selected conversation's presentation (Rust ThreadView::recap).
-	recap             tuiapp.RecapState
-	recapInFlight     bool
-	recapLoadingIndex int
+	recap                 tuiapp.RecapState
+	recapInFlight         bool
+	recapLoadingIndex     int
+	recapDeferredFeedback *historycell.HistoryCell
 }
 
 // ThreadViews owns the selected conversation's presentation. Go keeps the
@@ -258,6 +260,7 @@ func (v *ThreadViews) resetSelectedPresentation() {
 	v.transcriptUnseenActivity = false
 	v.transcriptHistoryPartial = false
 	v.transcriptSeenRevisionSet = false
+	v.recapDeferredFeedback = nil
 }
 
 // threadViewKey resolves a thread's backend-qualified view key. Recorded

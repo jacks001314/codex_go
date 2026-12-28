@@ -97,7 +97,7 @@ func runInteractiveLocalReview(ctx context.Context, state *codextui.State, inter
 	select {
 	case <-completed:
 		if !client.turnInterrupted {
-			messages <- codextea.TurnCompletedMsg{ThreadID: strings.TrimSpace(params.ThreadID)}
+			messages <- codextea.TurnCompletedMsg{ThreadID: strings.TrimSpace(params.ThreadID), TurnID: strings.TrimSpace(response.Turn.ID)}
 		}
 	case <-reviewCtx.Done():
 		_ = localReviewInterrupt(router, params.ThreadID, response.Turn.ID)
@@ -225,7 +225,7 @@ func runInteractiveRemoteReview(ctx context.Context, root *cli.RootOptions, endp
 		return
 	}
 	if !client.turnInterrupted {
-		messages <- codextea.TurnCompletedMsg{ThreadID: strings.TrimSpace(params.ThreadID)}
+		messages <- codextea.TurnCompletedMsg{ThreadID: strings.TrimSpace(params.ThreadID), TurnID: turnID}
 	}
 }
 

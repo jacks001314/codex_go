@@ -27,10 +27,11 @@ func TestSlashArchiveAvailableDuringTaskLikeRust(t *testing.T) {
 	if !item.AvailableDuringTask() {
 		t.Fatal("SlashCommandItem.AvailableDuringTask(archive) = false, want true")
 	}
-	// Control: archive-only sibling commands stay disabled during a task.
+	// Rust #70205: delete asks for confirmation during a turn, while session
+	// switches may leave a started turn. Disabled commands stay unavailable.
 	for _, command := range []codextui.Command{codextui.CommandDelete, codextui.CommandFork} {
-		if commandAvailableDuringTask(command) {
-			t.Fatalf("commandAvailableDuringTask(%s) = true, want false", command)
+		if !commandAvailableDuringTask(command) {
+			t.Fatalf("commandAvailableDuringTask(%s) = false, want true after #70205", command)
 		}
 	}
 }

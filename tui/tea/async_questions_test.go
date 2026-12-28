@@ -1047,6 +1047,68 @@ func TestAsyncQuestionsBufferedLiveQuestionsAppearOnAgentSwitch(t *testing.T) {
 	}
 }
 
+// TestForkKeepsCollapsedQuestionDraftInSourceChatLikeRust mirrors Rust #70205
+// fork_keeps_a_collapsed_question_draft_in_the_source_chat: a question draft is
+// part of the source conversation, stays out of the fork, and can still be
+// reopened with Alt+Up after returning to the source.
+func TestForkKeepsCollapsedQuestionDraftInSourceChatLikeRust(t *testing.T) {
+	model := newAsyncQuestionModel()
+	model.State.SetThreadID("thread-source")
+	var actions []codextui.SessionSelection
+	model.onSessionAction = func(selection codextui.SessionSelection) (*codextui.SessionSummary, error) {
+		actions = append(actions, selection)
+		return &codextui.SessionSummary{ThreadID: "thread-forked", Title: "Forked"}, nil
+	}
+	model = feedAsyncQuestions(t, model, "question-region", []any{
+		map[string]any{"title": "Which region?"},
+	})
+	updated, _ := model.Update(keymsg.KeyMsg{Type: keymsg.KeyUp, Alt: true})
+	model = updated.(*Model)
+	if !model.asyncQuestions.Expanded() {
+		t.Fatalf("Alt+Up must expand the async question editor: %#v", model.asyncQuestions)
+	}
+
+	model.composer.SetValue("Northern Europe")
+	updated, _ = model.Update(keymsg.KeyMsg{Type: keymsg.KeyDown, Alt: true})
+	model = updated.(*Model)
+	if model.asyncQuestions.Expanded() || model.composer.Value() != "" {
+		t.Fatalf("collapsed state expanded=%v composer=%q", model.asyncQuestions.Expanded(), model.composer.Value())
+	}
+
+	typeText(t, model, "/fork")
+	_, cmd := model.Update(key(keymsg.KeyEnter))
+	runTeaCmd(t, model, cmd)
+	if len(actions) != 1 || actions[0].Kind != codextui.SessionSelectionFork {
+		t.Fatalf("fork actions = %#v", actions)
+	}
+	if model.State.ThreadID != "thread-forked" {
+		t.Fatalf("thread after fork = %q, want thread-forked", model.State.ThreadID)
+	}
+	if model.asyncQuestions.UnansweredCount() != 0 || model.asyncQuestions.Expanded() {
+		t.Fatalf("fork inherited source questions: count=%d expanded=%v", model.asyncQuestions.UnansweredCount(), model.asyncQuestions.Expanded())
+	}
+	if model.composer.Value() != "" {
+		t.Fatalf("fork inherited source question draft: %q", model.composer.Value())
+	}
+
+	model.switchThreadID("thread-source")
+	if model.asyncQuestions.UnansweredCount() != 1 || model.asyncQuestions.Expanded() {
+		t.Fatalf("restored source questions: count=%d expanded=%v", model.asyncQuestions.UnansweredCount(), model.asyncQuestions.Expanded())
+	}
+	updated, _ = model.Update(keymsg.KeyMsg{Type: keymsg.KeyUp, Alt: true})
+	model = updated.(*Model)
+	if !model.asyncQuestions.Expanded() {
+		t.Fatal("Alt+Up must reopen the restored question editor")
+	}
+	question, ok := model.asyncQuestions.CurrentQuestion()
+	if !ok || question.Title != "Which region?" {
+		t.Fatalf("restored current question = %#v (ok=%v)", question, ok)
+	}
+	if got := strings.Count(model.composer.Value(), "Northern Europe"); got != 1 {
+		t.Fatalf("restored draft count = %d, value=%q", got, model.composer.Value())
+	}
+}
+
 // TestAsyncQuestionTitleLinksWrappedURLsLikeRust mirrors Rust #51391: a web URL
 // in an asynchronous question title is rendered as a terminal hyperlink whose
 // complete destination survives wrapping.

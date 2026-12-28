@@ -49,6 +49,9 @@ const (
 	ManualRecapInProgressMessage = "A recap is already being generated."
 	// ManualRecapEmptyHistoryMessage is shown when there is nothing to recap.
 	ManualRecapEmptyHistoryMessage = "There is no conversation history to recap."
+	// ManualRecapRunningEmptyHistoryMessage is shown when /recap runs during a turn
+	// before any completed turn boundary exists (Rust #70205).
+	ManualRecapRunningEmptyHistoryMessage = "There are no completed turns to recap yet."
 
 	// RecapPromptPrefix is the shared instruction preceding the bounded history
 	// (Rust context-fragments RecapPrompt PROMPT_PREFIX).
@@ -152,6 +155,26 @@ func recentRecapExchanges(messages []codextui.Message) []recapExchange {
 		exchanges[i], exchanges[j] = exchanges[j], exchanges[i]
 	}
 	return exchanges
+}
+
+// CompletedRecapMessages returns the completed-turn prefix of the visible
+// transcript: everything before the most recent history boundary that carries
+// a turn ID (Rust #70205 history::completed_history). A running turn can already
+// contain steers and assistant fragments that must stay out of a manual recap.
+func CompletedRecapMessages(messages []codextui.Message) []codextui.Message {
+	end := 0
+	found := false
+	for index := len(messages) - 1; index >= 0; index-- {
+		if messages[index].Role == codextui.RoleHistory && strings.TrimSpace(messages[index].TurnID) != "" {
+			end = index
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	return messages[:end]
 }
 
 // RecapHistory selects recent visible exchanges that fit the history budget and

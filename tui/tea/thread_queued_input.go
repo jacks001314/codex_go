@@ -1,6 +1,12 @@
 package tea
 
-import bubbletea "charm.land/bubbletea/v2"
+import (
+	"strings"
+
+	bubbletea "charm.land/bubbletea/v2"
+
+	bottompane "codex_go/tui/bottom_pane"
+)
 
 // queuedThreadInput contains unsent input belonging to one conversation.
 // Submitted steers are stored separately until their receipts arrive.
@@ -53,4 +59,37 @@ func (m *Model) consumeResumedQueue() bubbletea.Cmd {
 		return nil
 	}
 	return m.submitNextQueued()
+}
+
+// stashQuestionStateForCurrentThread retains pending async questions, drafts,
+// and the covered main composer draft before a fork or session switch replaces
+// the conversation. Rust #70205 fork_keeps_a_collapsed_question_draft_in_the_source_chat.
+func (m *Model) stashQuestionStateForCurrentThread() {
+	if m == nil || m.State == nil {
+		return
+	}
+	threadID := strings.TrimSpace(m.currentThreadID())
+	if threadID == "" {
+		return
+	}
+	snapshot, ok := m.snapshotQuestionState()
+	if !ok {
+		return
+	}
+	if m.threadQuestionStates == nil {
+		m.threadQuestionStates = map[string]threadAsyncQuestionState{}
+	}
+	m.threadQuestionStates[threadID] = snapshot
+	m.asyncQuestions.RestorePendingSnapshot(bottompane.AsyncQuestions{}, false)
+	m.asyncQuestionMainDraft = ""
+	m.asyncQuestionMainElements = nil
+}
+
+// restoreQuestionStateForThread restores the target conversation's pending
+// question editor and its covered main draft.
+func (m *Model) restoreQuestionStateForThread(threadID string) {
+	if m == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	m.restoreQuestionState(strings.TrimSpace(threadID))
 }

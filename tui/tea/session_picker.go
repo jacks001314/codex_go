@@ -426,7 +426,12 @@ func (m *Model) openCurrentSessionActionConfirmation(kind codextui.SessionSelect
 	}
 	if kind == codextui.SessionSelectionDelete {
 		title = "Delete this session?"
-		body = "Cannot be undone. Subagent threads will also be deleted."
+		running := m.isUserTurnPendingOrRunning()
+		if running {
+			body = "Stops the current turn and deletes this session, subagents and saved side chats. Cannot be undone."
+		} else {
+			body = "Also deletes subagents and saved side chats. Cannot be undone."
+		}
 		confirmLabel = "Yes, delete and exit"
 		confirmDescription = "Permanently delete this session now"
 		if m.sharedServerCommandCenterAvailable() {
@@ -442,7 +447,36 @@ func (m *Model) openCurrentSessionActionConfirmation(kind codextui.SessionSelect
 		exitAfterSessionAction: true,
 		options: []ModalOption{
 			{ID: "cancel", Label: "No, keep this session", Description: "Return to the current session"},
-			{ID: "confirm", Label: confirmLabel, Description: confirmDescription},
+			{ID: "confirm", Label: confirmLabel, Description: confirmDescription, RequireConfirmation: m.isUserTurnPendingOrRunning()},
+		},
+	})
+	m.notice = ""
+}
+
+// openCurrentSessionLogoutConfirmation mirrors Rust #70205's running-turn
+// logout confirmation. Logging out exits Codex and may stop the current turn.
+func (m *Model) openCurrentSessionLogoutConfirmation() {
+	if m == nil || m.State == nil {
+		return
+	}
+	selection := codextui.SessionSelection{
+		Kind: codextui.SessionSelectionExit,
+		Target: codextui.SessionTarget{
+			BackendID: m.backendID,
+			ThreadID:  strings.TrimSpace(m.State.ThreadID),
+		},
+	}
+	m.replaceModal(&modalState{
+		id:                     "current-session-action-logout",
+		kind:                   ModalKindPicker,
+		title:                  "Log out of Codex?",
+		body:                   "This will exit Codex and may stop the current turn.",
+		sessionAction:          &selection,
+		sessionActionCommand:   codextui.CommandLogout,
+		exitAfterSessionAction: true,
+		options: []ModalOption{
+			{ID: "cancel", Label: "No, stay signed in", Description: "Return to the current session"},
+			{ID: "confirm", Label: "Yes, log out", Description: "Sign out and exit Codex", RequireConfirmation: true},
 		},
 	})
 	m.notice = ""

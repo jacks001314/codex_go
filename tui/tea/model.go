@@ -28,6 +28,7 @@ import (
 	"codex_go/auth"
 	"codex_go/config"
 	"codex_go/eventmap"
+	"codex_go/features"
 	"codex_go/filesearch"
 	"codex_go/plugin"
 	"codex_go/protocol"
@@ -811,6 +812,7 @@ type CompactStartResultMsg struct {
 
 type TurnCompletedMsg struct {
 	ThreadID         string
+	TurnID           string
 	AssistantMessage string
 	// DurationMS is the protocol turn duration, when the completion carried one.
 	DurationMS *int64
@@ -2751,6 +2753,7 @@ type Model struct {
 	misalignmentReview        *misalignmentReview
 	misalignmentReviewSerial  uint64
 	currentTurnID             string
+	currentTurnThreadID       string
 	pendingGeneratedImages    map[string][]pendingGeneratedImage
 	// userTurnPendingStart mirrors Rust input_queue.user_turn_pending_start:
 	// a user turn was dispatched but its turn/started has not arrived yet, so
@@ -3114,6 +3117,10 @@ type Model struct {
 	// asyncQuestions retains pending async questions with their drafts
 	// (Rust #42891 bottom_pane.questions).
 	asyncQuestions bottompane.AsyncQuestions
+	// completionBoundaries records per-turn footer levels, mirroring Rust
+	// ChatWidget.turn_lifecycle.rendered_completion_turn_ids. A later completion
+	// for the same turn may upgrade timing metadata but never adds a second row.
+	completionBoundaries map[string]completionBoundaryLevel
 	// asyncQuestionOptions tracks the scroll window of the expanded question's
 	// choices so PageUp/PageDown can page through an oversized choice without
 	// changing the selection (Rust #62209 async_questions/options.rs).
@@ -3178,6 +3185,9 @@ type Model struct {
 	// replace it when the turn ends. The hold is released after the picker or
 	// its eventual handoff closes.
 	pickerQueueHold bool
+	// recoveredQueueHold mirrors Rust input_queue.recovered_queue when a queued
+	// /plan is rejected: it keeps later follow-ups paused instead of being sent.
+	recoveredQueueHold bool
 	// pendingFeatureEnableLabel names the feature whose opt-in write is in
 	// flight, so its notice uses the same label Rust reports (#43113).
 	pendingFeatureEnableLabel          string
@@ -3817,6 +3827,7 @@ type Model struct {
 	submitRequests               []SubmitRequest
 	queued                       []queuedSubmission
 	threadQueuedInput            map[string]queuedThreadInput
+	threadQuestionStates         map[string]threadAsyncQuestionState
 	resumedQueueThreadID         string
 	pendingSteers                []pendingSteerSubmission
 	steerInterruptThreadID       string
@@ -5434,6 +5445,14 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	case ThreadEventMsg:
 		if m.holdCloudResyncEvent(msg.Event) {
 			return m, nil
+		}
+		if m.lateSideTurnCompleted(msg.Event) {
+			// A late side completion cannot append a parent footer or clear the
+			// parent's current turn. Release the side image before the completion
+			// message arrives.
+			m.flushGeneratedImages(firstNonEmpty(msg.Event.TurnID, m.currentTurnID))
+			m.refreshTranscript()
+			return m, m.refreshStatusControlsCmd()
 		}
 		cmd := m.applyThreadEvent(msg.Event)
 		if m.agentsOverview != nil {
@@ -8726,13 +8745,45 @@ func (m *Model) submitRunningSlashCommand() (bubbletea.Cmd, bool) {
 		m.showSlashCommandBusyError(invocation.Name)
 		return nil, true
 	}
-	if len(m.attachments) > 0 {
-		if invocation.Command != codextui.CommandGoal {
-			return nil, false
+	attachments := cloneComposerAttachments(m.attachments)
+	commandText := strings.TrimSpace(m.composerText())
+	if commandText == "" {
+		commandText = "/" + strings.TrimSpace(strings.TrimPrefix(invocation.Name, "/"))
+		if strings.TrimSpace(invocation.Args) != "" && invocation.Command.SupportsInlineArgs() {
+			commandText += " " + strings.TrimSpace(invocation.Args)
 		}
+	}
+	if len(attachments) > 0 && invocation.Command == codextui.CommandGoal {
+		m.attachments = attachments
 		if draft := m.collectGoalDraft(invocation.Args); draft != nil {
 			m.pendingGoalDraft = draft
 		}
+		attachments = nil
+	}
+	if !commandAvailableDuringTask(invocation.Command) {
+		// Unavailable commands drain the pending draft, matching Rust's error
+		// branch after the active-task guard rejects dispatch.
+		m.resetComposer()
+		m.resetVimEditHistory()
+		m.enterVimInsertAfterSubmission()
+		m.slashPopup = slashCommandPopup{}
+		m.skillPopup = skillPopupState{}
+		m.attachments = nil
+		m.composerMentionBindings = nil
+		message := "'" + strings.TrimSpace(invocation.Name) + "' is disabled while a task is in progress."
+		m.State.AddHistoryLines([]string{message}, []string{message})
+		m.notice = message
+		m.refreshTranscript()
+		return nil, true
+	}
+	if invocation.Command.QueuesDuringTask() {
+		// Keep composer images for the next draft; queue just the slash command
+		// text (Rust #70205 InputResult::Queued: images belong to the next draft).
+		// /plan arguments are preserved with the command so the next turn can
+		// apply them and recover the full literal draft when Plan mode refuses.
+		cmd := m.planQueueComposer(invocation, commandText)
+		m.refreshTranscript()
+		return cmd, true
 	}
 	m.resetComposer()
 	m.resetVimEditHistory()
@@ -8740,14 +8791,47 @@ func (m *Model) submitRunningSlashCommand() (bubbletea.Cmd, bool) {
 	m.slashPopup = slashCommandPopup{}
 	m.skillPopup = skillPopupState{}
 	m.composerMentionBindings = nil
-	if !commandAvailableDuringTask(invocation.Command) {
-		message := "'" + strings.TrimSpace(invocation.Name) + "' is disabled while a task is in progress."
-		m.State.AddHistoryLines([]string{message}, []string{message})
-		m.notice = message
-		m.refreshTranscript()
-		return nil, true
+	if len(attachments) > 0 {
+		m.attachments = attachments
+	} else {
+		m.attachments = nil
 	}
 	return m.applyCommand(invocation), true
+}
+
+// planQueueComposer queues one running-turn slash command without disturbing
+// the composer elements of /plan arguments (those ranges are re-anchored by
+// queueComposer after the canonical prompt is rebuilt).
+func (m *Model) planQueueComposer(invocation *codextui.CommandInvocation, commandText string) bubbletea.Cmd {
+	if m == nil || invocation == nil {
+		return nil
+	}
+	if invocation.Command != codextui.CommandPlan {
+		saved := cloneComposerAttachments(m.attachments)
+		m.attachments = nil
+		cmd := m.queueComposer(true)
+		m.attachments = saved
+		m.slashPopup = slashCommandPopup{}
+		m.skillPopup = skillPopupState{}
+		return cmd
+	}
+	commandText = strings.TrimSpace(commandText)
+	if commandText == "" {
+		commandText = "/plan"
+	}
+	m.composerPrefix = composerPrefixNone
+	m.composer.SetValue(commandText)
+	m.composerElements = nil
+	m.composerMentionBindings = nil
+	m.slashPopup = slashCommandPopup{}
+	m.skillPopup = skillPopupState{}
+	m.refreshComposerPrompt()
+	// queueComposer uses the canonical prompt and resets the composer itself.
+	saved := cloneComposerAttachments(m.attachments)
+	m.attachments = nil
+	cmd := m.queueComposer(true)
+	m.attachments = saved
+	return cmd
 }
 
 // collectGoalDraft converts the composer attachments into a goal draft,
@@ -8901,14 +8985,14 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 	m.refreshTranscript()
 	if m.onSubmitRequest != nil {
 		cmd := m.onSubmitRequest(request)
-		if cmd != nil {
-			// Rust input_submission.rs:552-555 marks the submission pending
-			// start until the turn/started receipt arrives.
-			m.userTurnPendingStart = true
-		}
+		// Rust input_submission.rs:552-555 marks the submission pending start
+		// until the turn/started receipt arrives. A nil-returning hook can still
+		// have accepted the submission, so the receipt owns the transition.
+		m.userTurnPendingStart = true
 		return cmd
 	}
 	if m.onSubmit != nil {
+		m.userTurnPendingStart = true
 		return m.onSubmit(displayPrompt)
 	}
 	return nil
@@ -9186,6 +9270,24 @@ func (m *Model) setPendingSteerThread(threadID string) {
 	m.pendingSteersThreadID = threadID
 }
 
+// lateSideTurnCompleted reports an app-server completion for a retained side
+// thread while the parent conversation is frontmost. The completion message
+// still owns finalizing that side snapshot; applying the event to the visible
+// parent would mutate its turn state and footer.
+func (m *Model) lateSideTurnCompleted(event protocol.ThreadEvent) bool {
+	if m == nil || m.State == nil || m.activeSide == nil || m.activeSide.ShowingSide {
+		return false
+	}
+	if event.Type != "turn.completed" && event.Type != "turn.failed" && event.Type != "error" {
+		return false
+	}
+	sideThreadID := strings.TrimSpace(m.activeSide.SideThreadID)
+	if sideThreadID == "" || strings.TrimSpace(event.ThreadID) != sideThreadID {
+		return false
+	}
+	return strings.TrimSpace(m.State.ThreadID) != sideThreadID
+}
+
 // switchThreadID changes the displayed thread and swaps its pending steer
 // snapshot, so a steer submitted before switching away is restored (with its
 // submission id) when the user returns.
@@ -9196,6 +9298,9 @@ func (m *Model) switchThreadID(threadID string) {
 	threadID = strings.TrimSpace(threadID)
 	previousThreadID := strings.TrimSpace(m.State.ThreadID)
 	m.stashQueuedThreadInput()
+	if previousThreadID != "" && previousThreadID != threadID {
+		m.stashQuestionStateForCurrentThread()
+	}
 	m.State.SetThreadID(threadID)
 	// Rust #65785: binding updates the view's backend-qualified key without
 	// replacing the widget, draft, or history it already holds.
@@ -9206,6 +9311,7 @@ func (m *Model) switchThreadID(threadID string) {
 		m.statuslineMetrics.BeginVisit()
 	}
 	m.restoreQueuedThreadInput(threadID)
+	m.restoreQuestionStateForThread(threadID)
 	m.syncGoalForCurrentThread()
 	m.setPendingSteerThread(threadID)
 	m.noteThreadBackend(threadID, m.backendID)
@@ -9481,21 +9587,31 @@ func (m *Model) submitNextQueued() bubbletea.Cmd {
 	}
 	// Rust #55682: a permissions selection holds queued prompts until the
 	// settings settle; the turn-completion path must not bypass that hold.
-	if m.queueAutoSendSuppressed || m.pickerQueueHold {
+	if m.queueAutoSendSuppressed || m.pickerQueueHold || m.recoveredQueueHold {
 		return nil
 	}
-	if len(m.rejectedSteers) > 0 {
-		next := m.rejectedSteers[0]
-		m.rejectedSteers = append([]queuedSubmission(nil), m.rejectedSteers[1:]...)
-		return m.submitQueuedRequest(next)
+	var cmd bubbletea.Cmd
+	for !m.isUserTurnPendingOrRunning() && !m.pickerQueueHold && !m.recoveredQueueHold && !m.queueAutoSendSuppressed {
+		var next queuedSubmission
+		if len(m.rejectedSteers) > 0 {
+			next = m.rejectedSteers[0]
+			m.rejectedSteers = append([]queuedSubmission(nil), m.rejectedSteers[1:]...)
+		} else if len(m.queued) > 0 {
+			next = m.queued[0]
+			copy(m.queued, m.queued[1:])
+			m.queued = m.queued[:len(m.queued)-1]
+		} else {
+			break
+		}
+		step, stop := m.submitQueuedRequestWithDrain(next)
+		if step != nil {
+			cmd = bubbletea.Batch(cmd, step)
+		}
+		if stop {
+			break
+		}
 	}
-	if len(m.queued) == 0 {
-		return nil
-	}
-	next := m.queued[0]
-	copy(m.queued, m.queued[1:])
-	m.queued = m.queued[:len(m.queued)-1]
-	return m.submitQueuedRequest(next)
+	return cmd
 }
 
 func (m *Model) submitQueuedRequest(next queuedSubmission) bubbletea.Cmd {
@@ -9507,6 +9623,109 @@ func (m *Model) submitQueuedRequest(next queuedSubmission) bubbletea.Cmd {
 		request.LiteralInput = true
 	}
 	return m.submitRequest(request, next.ParseCommand)
+}
+
+// submitQueuedRequestWithDrain dispatches one queued item and mirrors Rust
+// #70205's drain rules: commands that start a turn or open a picker stop the
+// drain, while lightweight commands reveal the next queued item (for example a
+// bare /plan then a follow-up prompt).
+func (m *Model) submitQueuedRequestWithDrain(next queuedSubmission) (bubbletea.Cmd, bool) {
+	if m == nil {
+		return nil, true
+	}
+	request := cloneSubmitRequest(next.Request)
+	if next.Literal {
+		request.LiteralInput = true
+	}
+	invocation, parsed := codextui.ParseCommand(strings.TrimSpace(request.Prompt))
+	command := codextui.CommandUnknown
+	if parsed && next.ParseCommand && len(request.Attachments) == 0 && slashInvocationDispatchable(invocation) {
+		command = invocation.Command
+	}
+	prompt := strings.TrimSpace(request.Prompt)
+	// Per Rust #70205 queued_command_drain_result, a session switch must hand off
+	// rather than let the next queued input run on the source chat. The caller
+	// holds the remaining queue; the switch does not start a new turn.
+	sessionSwitch := command.SwitchesSession()
+	if sessionSwitch && (len(m.queued) > 0 || len(m.rejectedSteers) > 0) {
+		m.pickerQueueHold = true
+	}
+	cmd := m.submitRequest(request, next.ParseCommand)
+	if !parsed || !next.ParseCommand || len(request.Attachments) > 0 || command == codextui.CommandUnknown || strings.TrimSpace(request.Prompt) == "" {
+		return cmd, m.isUserTurnPendingOrRunning() || m.modal != nil || m.pickerQueueHold
+	}
+
+	if command == codextui.CommandPlan {
+		planAvailable := m.State != nil && features.Enabled(m.featureSettings, "collaboration_modes") && m.planModeAvailable()
+		if !planAvailable {
+			// Rust #70205: a rejected /plan is restored verbatim, and the later
+			// queued prompt stays paused until the user resubmits the draft.
+			m.restorePlanCommandToComposer(prompt)
+			if len(m.queued) > 0 || len(m.rejectedSteers) > 0 {
+				m.recoveredQueueHold = true
+			}
+		}
+	}
+	if command == codextui.CommandReview && m.modal != nil {
+		m.holdQueueForPicker()
+		return cmd, true
+	}
+	if command == codextui.CommandReview || sessionSwitch {
+		return cmd, true
+	}
+	if m.isUserTurnPendingOrRunning() || m.modal != nil {
+		return cmd, true
+	}
+	if m.queueDrainContinueExact(command) {
+		return cmd, false
+	}
+	return cmd, true
+}
+
+// queueDrainContinueExact mirrors the Continue arms of Rust
+// queued_command_drain_result (#70205). Commands not listed stop the drain.
+func (m *Model) queueDrainContinueExact(command codextui.Command) bool {
+	switch command {
+	case codextui.CommandIde,
+		codextui.CommandStatus,
+		codextui.CommandDaemon,
+		codextui.CommandPwd,
+		codextui.CommandUsage,
+		codextui.CommandDebugConfig,
+		codextui.CommandPs,
+		codextui.CommandStop,
+		codextui.CommandMemoryDrop,
+		codextui.CommandMemoryUpdate,
+		codextui.CommandMcp,
+		codextui.CommandApps,
+		codextui.CommandPlugins,
+		codextui.CommandRollout,
+		codextui.CommandCopy,
+		codextui.CommandRaw,
+		codextui.CommandVim,
+		codextui.CommandDiff,
+		codextui.CommandApp,
+		codextui.CommandRename,
+		codextui.CommandVoice,
+		codextui.CommandRecap,
+		codextui.CommandTestApproval:
+		if m.isUserTurnPendingOrRunning() || m.modal != nil {
+			return false
+		}
+		return true
+	case codextui.CommandCd:
+		// Go currently keeps /cd disabled during task and has no interactive
+		// thread working-directory change here; when it runs without a modal it
+		// behaves like Rust's Continue for an unbound thread.
+		return !m.isUserTurnPendingOrRunning() && m.modal == nil && strings.TrimSpace(m.currentThreadID()) == ""
+	case codextui.CommandWorktree:
+		return !m.isUserTurnPendingOrRunning() && m.modal == nil
+	case codextui.CommandPlan:
+		// Rust #70205: once /plan has switched the active mode to Plan, later
+		// queued follow-ups continue (for example bare /plan then the prompt).
+		return m.State != nil && m.State.PlanMode && !m.isUserTurnPendingOrRunning() && m.modal == nil
+	}
+	return false
 }
 
 func (m *Model) applyMCPStartupUpdate(message MCPStartupUpdateMsg) bubbletea.Cmd {
@@ -9742,7 +9961,20 @@ func (m *Model) embeddedRunner() bool {
 }
 
 func (m *Model) isUserTurnPendingOrRunning() bool {
-	return m != nil && ((m.State != nil && strings.EqualFold(strings.TrimSpace(m.State.Status), "running")) || m.reviewState.IsReviewMode)
+	if m == nil || m.State == nil {
+		return false
+	}
+	status := strings.ToLower(strings.TrimSpace(m.State.Status))
+	if status == "running" || m.reviewState.IsReviewMode || m.userTurnPendingStart {
+		return true
+	}
+	if status != "pending" {
+		return false
+	}
+	// Rust considers a pending start active while the composer/receipt path
+	// owns it; a locally pending turn with no submit hook has already left to
+	// the host, so input history and navigation behave as idle.
+	return m.onSubmit != nil || m.onSubmitRequest != nil
 }
 
 func (m *Model) isIdle() bool {
@@ -10076,6 +10308,27 @@ func (m *Model) addInfoHistoryMessage(message string) {
 	m.Transcript.addInfoHistoryMessage(m.State, message, m.width)
 }
 
+// addCommandFeedbackError mirrors Rust ChatWidget::add_command_feedback(Err):
+// during a turn, feedback must not commit a history cell into the live stream,
+// so it surfaces as a footer notice without interrupting the stream. Idle
+// errors keep the normal history insertion.
+func (m *Model) addCommandFeedbackError(message string) {
+	if m == nil || m.State == nil {
+		return
+	}
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return
+	}
+	if m.isUserTurnPendingOrRunning() {
+		m.notice = message
+		m.refreshTranscript()
+		return
+	}
+	m.addErrorHistoryMessage(message)
+	m.refreshTranscript()
+}
+
 func (m *Model) applyAuthRecoveryMessage(msg AuthRecoveryMsg) {
 	if m == nil || m.State == nil || strings.TrimSpace(msg.Message) == "" {
 		return
@@ -10212,7 +10465,9 @@ func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
 			elapsedSeconds = &value
 		}
 	}
-	m.Transcript.appendCompletionFooter(m.State, m.width, elapsedSeconds, time.Now(), m.currentTurnID)
+	m.flushDeferredRecapFeedback()
+	turnID := strings.TrimSpace(firstNonEmpty(message.TurnID, m.currentTurnID))
+	m.turnCompletedBoundary(turnID, elapsedSeconds, m.currentTime())
 	// Rust #54114: a live completion is reported as done until acknowledged.
 	m.programStatusAfterTurn = codextui.ProgramStatus{State: codextui.ProgramStatusDone}
 	m.setStatus("idle")
@@ -10269,6 +10524,7 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	// Rust #54114: cancellation is idle, not a failed task.
 	m.programStatusAfterTurn = codextui.ProgramStatus{}
 	m.setStatus("idle")
+	m.flushDeferredRecapFeedback()
 	text := "Interrupted current turn."
 	if message.Err != nil {
 		text = "Interrupted current turn: " + message.Err.Error()
@@ -10540,6 +10796,7 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		// `frame_requester.schedule_frame_in(remaining)`).
 		m.resetPendingGeneratedImages()
 		m.currentTurnID = strings.TrimSpace(firstNonEmpty(event.TurnID, event.InternalTurnID))
+		m.currentTurnThreadID = strings.TrimSpace(firstNonEmpty(event.ThreadID, m.currentThreadID()))
 		m.recordTurnSubmission(m.currentTurnID)
 		// Rust on_task_started clears user_turn_pending_start (turn_runtime.rs:93);
 		// the server now has an active turn, so later input can steer it.
@@ -10682,8 +10939,16 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 			return cmd
 		}
 		m.captureTurnElapsed()
+		completedTurnID := strings.TrimSpace(firstNonEmpty(event.TurnID, event.InternalTurnID, m.currentTurnID))
 		m.setStatus("idle")
-		m.turnTips.observeTurnCompleted(firstNonEmpty(event.ThreadID, m.State.ThreadID), strings.TrimSpace(event.TurnID), true, m.turnFinalAnswerSeen)
+		m.flushDeferredRecapFeedback()
+		if m.currentTurnThreadID == "" || m.currentTurnThreadID == strings.TrimSpace(m.currentThreadID()) {
+			// The completion event records the settled-turn boundary without
+			// metadata. The explicit TurnCompletedMsg following it owns the
+			// timed footer, matching Rust's untimed completion_cell replay path.
+			m.turnCompletedBoundary(completedTurnID, nil, time.Time{})
+		}
+		m.turnTips.observeTurnCompleted(firstNonEmpty(event.ThreadID, m.State.ThreadID), completedTurnID, true, m.turnFinalAnswerSeen)
 		// Rust ChatWidget::on_task_complete -> finalize_turn ->
 		// maybe_send_next_queued_input releases locally queued prompts when a
 		// turn ends. The in-process TurnCompletedMsg path batches the same call;
@@ -13400,6 +13665,10 @@ func historyMessageFromCell(cell historycell.HistoryCell, width int) codextui.Me
 	if recapCell, ok := cell.(historycell.RecapCell); ok && recapCell.IsRecap() {
 		message.Recap = true
 	}
+	switch cell.(type) {
+	case historycell.ProposedPlanCell, *historycell.ProposedPlanCell:
+		message.ProposedPlan = true
+	}
 	switch notice := cell.(type) {
 	case historycell.DeprecationNoticeCell:
 		message.DeprecationNotice = &codextui.DeprecationNoticeContent{Summary: notice.Summary, Details: notice.Details}
@@ -13932,7 +14201,15 @@ func (m *Model) applyCommand(invocation *codextui.CommandInvocation) bubbletea.C
 	case codextui.CommandFast:
 		return m.applyFastServiceTier()
 	case codextui.CommandPlan:
-		return m.applyPlanCommand(invocation.Args)
+		cmd, accepted := m.applyPlanCommand(invocation.Args)
+		if !accepted {
+			commandText := "/plan"
+			if strings.TrimSpace(invocation.Args) != "" {
+				commandText += " " + strings.TrimSpace(invocation.Args)
+			}
+			m.restorePlanCommandToComposer(commandText)
+		}
+		return cmd
 	case codextui.CommandAgent:
 		return m.applyAgentCommand()
 	case codextui.CommandAgents:
@@ -14061,6 +14338,10 @@ func (m *Model) applyCommand(invocation *codextui.CommandInvocation) bubbletea.C
 	case codextui.CommandVoice:
 		return m.applyVoiceCommand(invocation.Args)
 	case codextui.CommandLogout:
+		if m.isUserTurnPendingOrRunning() {
+			m.openCurrentSessionLogoutConfirmation()
+			return nil
+		}
 		return m.applyLogoutCommand()
 	default:
 		// Rust answers an unknown slash input with an info line in the

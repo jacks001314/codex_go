@@ -131,6 +131,8 @@ type SlashCommandGuardContext struct {
 	AgentTurnRunning       bool
 	SessionRequestPending  bool
 	PendingSubmission      bool
+	HasImageAttachments    bool
+	HasQueuedFollowUps     bool
 }
 
 type SlashCommandGuardDecision struct {
@@ -177,19 +179,10 @@ func GuardSlashCommandDispatch(context SlashCommandGuardContext) SlashCommandGua
 			DrainPendingSubmission: !CommandRequiresDispatchValidation(context.Command),
 		}
 	}
-	// Rust #58767: /fork and /review validate the thread state before the draft
-	// is consumed; only pending or running foreground work rejects them.
+	// Rust #70205: session switches and commands that queue during a task
+	// validate the thread state before consuming the composer draft.
 	if CommandRequiresDispatchValidation(context.Command) {
-		if context.Command == codextui.CommandNew || context.Command == codextui.CommandResume {
-			if context.SessionRequestPending || context.PendingSubmission || context.ReviewMode {
-				return SlashCommandGuardDecision{
-					ErrorMessage:  "'/" + commandName + "' is disabled while a task is in progress.",
-					RequestRedraw: true,
-				}
-			}
-			return SlashCommandGuardDecision{Allowed: true}
-		}
-		if context.ResumePendingStart || context.AgentTurnRunning {
+		if SlashCommandBlockedByActiveTask(context) {
 			return SlashCommandGuardDecision{
 				ErrorMessage:  "'/" + commandName + "' is disabled while a task is in progress.",
 				RequestRedraw: true,
@@ -208,10 +201,27 @@ func GuardSlashCommandDispatch(context SlashCommandGuardContext) SlashCommandGua
 }
 
 func SlashCommandBlockedByActiveTask(context SlashCommandGuardContext) bool {
-	if context.Command == codextui.CommandNew || context.Command == codextui.CommandResume {
-		return context.SessionRequestPending || context.PendingSubmission || context.ReviewMode
+	if context.Command.SwitchesSession() {
+		busy := context.AgentTurnRunning || context.ReviewMode
+		return context.PendingSubmission || context.SessionRequestPending ||
+			(busy && !context.AgentTurnRunning)
 	}
-	return !CommandAvailableDuringTask(context.Command) && context.TaskRunning
+	if context.Command.QueuesDuringTask() {
+		if context.Command == codextui.CommandReview {
+			if context.AgentTurnRunning {
+				return context.HasImageAttachments
+			}
+			return context.HasQueuedFollowUps
+		}
+		if context.ResumePendingStart {
+			return true
+		}
+		return false
+	}
+	if CommandAvailableDuringTask(context.Command) {
+		return false
+	}
+	return context.TaskRunning || context.ReviewMode
 }
 
 func DispatchPreparedSlashArgs(context PreparedSlashArgsContext) PreparedSlashArgsDecision {
@@ -464,6 +474,8 @@ type QueuedCommandDrainFacts struct {
 	CanChangeWorkingDirectory bool
 	// ManagedWorktreeAvailable mirrors ChatWidget::managed_worktree_available.
 	ManagedWorktreeAvailable bool
+	// PlanModeActive mirrors ChatWidget::active_mode_kind == ModeKind::Plan.
+	PlanModeActive bool
 }
 
 // QueuedCommandDrainResult mirrors ChatWidget::queued_command_drain_result
@@ -477,6 +489,12 @@ func QueuedCommandDrainResult(command codextui.Command, pendingOrRunning bool, m
 // QueuedCommandDrainResultWithFacts is QueuedCommandDrainResult with the runtime
 // facts that upstream reads off `self`.
 func QueuedCommandDrainResultWithFacts(command codextui.Command, pendingOrRunning bool, modalActive bool, facts QueuedCommandDrainFacts) QueueDrain {
+	if command == codextui.CommandResume {
+		return QueueDrainStop
+	}
+	if command == codextui.CommandPlan && facts.PlanModeActive {
+		return QueueDrainContinue
+	}
 	if pendingOrRunning || modalActive {
 		return QueueDrainStop
 	}

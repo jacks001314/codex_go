@@ -7,34 +7,55 @@ import (
 
 	"codex_go/review"
 	codextui "codex_go/tui"
+	bottompane "codex_go/tui/bottom_pane"
 	chatwidget "codex_go/tui/chatwidget"
 	historycell "codex_go/tui/history_cell"
 )
 
 const reviewBusyMessage = "'/review' is disabled while a task is in progress."
 
+func (m *Model) hasComposerAttachments() bool {
+	if m == nil {
+		return false
+	}
+	for _, attachment := range m.attachments {
+		if attachment.Kind == bottompane.AttachmentImage || attachment.Kind == bottompane.AttachmentRemoteImage {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *Model) reviewBlockedDuringForegroundWork() bool {
-	return m != nil && (m.isUserTurnPendingOrRunning() || len(m.queued) > 0 || len(m.pendingSteers) > 0)
+	if m == nil {
+		return false
+	}
+	if m.isUserTurnPendingOrRunning() {
+		// Review instructions have no image field. Keep the draft intact.
+		return m.hasComposerAttachments()
+	}
+	// Rust #70205: once no turn is pending or running, a new review preset
+	// yields to queued follow-ups so it cannot jump ahead of them. Pending
+	// steers belong to an active turn and are not follow-up messages.
+	return len(m.queued) > 0 || len(m.rejectedSteers) > 0
 }
 
 // slashDispatchValidationBlocked mirrors Rust's dispatch-validation gate for
-// commands whose busy state is more specific than available_during_task. /fork
-// rejects pending or running work, while /review also yields to queued input.
-// /new and /resume may leave a started turn, but wait until a submission that
-// has not received turn.started has settled.
+// commands whose busy state is more specific than available_during_task.
+// Session switches (/new, /resume, /clear, /fork) may leave a started turn,
+// but wait until a submission that has not received turn.started has settled.
 func (m *Model) slashDispatchValidationBlocked(command codextui.Command) bool {
 	if m == nil {
 		return false
 	}
+	if command.SwitchesSession() {
+		busy := m.isAgentTurnRunning() || m.reviewState.IsReviewMode
+		return m.userTurnPendingStart || m.reviewState.IsReviewMode ||
+			(busy && !m.isAgentTurnRunning())
+	}
 	switch command {
 	case codextui.CommandReview:
 		return m.reviewBlockedDuringForegroundWork()
-	case codextui.CommandNew, codextui.CommandResume:
-		// A started ordinary turn can navigate away. Pending start is the
-		// unsent submission interval, and review keeps its own session rules.
-		return m.userTurnPendingStart || m.reviewState.IsReviewMode
-	case codextui.CommandFork:
-		return m.isUserTurnPendingOrRunning()
 	default:
 		return false
 	}

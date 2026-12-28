@@ -2,15 +2,13 @@ package tui
 
 import "testing"
 
-// The false arm of Rust SlashCommand::available_during_task
-// (codex-rs/tui/src/slash_command.rs:249-313), expressed in Go commands.
-// #68939 permits session switches and settings menus during a turn; their
-// narrower pending-submission and /resume-picker checks live in dispatch.
-var rustCommandsBlockedDuringTask = []Command{
-	CommandDelete, CommandFork, CommandWorktree, CommandInit,
-	CommandCompact, CommandRecap, CommandExport,
-	CommandElevateSandbox, CommandImport,
-	CommandReview, CommandPlan, CommandCd, CommandClear, CommandLogout,
+// Rust SlashCommand::during_task (Rust #70205): Queue /compact, /review,
+// /plan, /init; Disable the operational commands incompatible with an active
+// turn; everything else runs during a task.
+var rustCommandsQueuedDuringTask = []Command{CommandCompact, CommandReview, CommandPlan, CommandInit}
+
+var rustCommandsDisabledDuringTask = []Command{
+	CommandWorktree, CommandElevateSandbox, CommandImport, CommandCd,
 	CommandMemoryDrop, CommandMemoryUpdate,
 }
 
@@ -24,9 +22,19 @@ var rustCommandsAllowedInSideConversation = []Command{
 }
 
 func TestCommandAvailabilityMatchesRustSlashCommandLists(t *testing.T) {
-	blocked := map[Command]bool{}
-	for _, command := range rustCommandsBlockedDuringTask {
-		blocked[command] = true
+	queued := map[Command]bool{}
+	for _, command := range rustCommandsQueuedDuringTask {
+		queued[command] = true
+		if command.DuringTask() != DuringTaskQueue || !command.QueuesDuringTask() {
+			t.Fatalf("/%s DuringTask() = %v, want Queue", command, command.DuringTask())
+		}
+	}
+	disabled := map[Command]bool{}
+	for _, command := range rustCommandsDisabledDuringTask {
+		disabled[command] = true
+		if command.DuringTask() != DuringTaskDisable || command.QueuesDuringTask() {
+			t.Fatalf("/%s DuringTask() = %v, want Disable", command, command.DuringTask())
+		}
 	}
 	allowed := map[Command]bool{}
 	for _, command := range rustCommandsAllowedInSideConversation {
@@ -39,15 +47,29 @@ func TestCommandAvailabilityMatchesRustSlashCommandLists(t *testing.T) {
 			continue
 		}
 		seen[frame.Command] = true
-		if got, want := frame.Command.AvailableDuringTask(), !blocked[frame.Command]; got != want {
-			t.Fatalf("/%s AvailableDuringTask() = %v, want %v (slash_command.rs:249-313)", frame.Name, got, want)
+		if got, want := frame.Command.AvailableDuringTask(), !disabled[frame.Command]; got != want {
+			t.Fatalf("/%s AvailableDuringTask() = %v, want %v (slash_command.rs during_task)", frame.Name, got, want)
+		}
+		if got, want := frame.Command.QueuesDuringTask(), queued[frame.Command]; got != want {
+			t.Fatalf("/%s QueuesDuringTask() = %v, want %v", frame.Name, got, want)
+		}
+		if got, want := frame.Command.RequiresDispatchValidation(), frame.Command.SwitchesSession() || queued[frame.Command]; got != want {
+			t.Fatalf("/%s RequiresDispatchValidation() = %v, want %v", frame.Name, got, want)
 		}
 		if got, want := frame.Command.AvailableInSideConversation(), allowed[frame.Command]; got != want {
 			t.Fatalf("/%s AvailableInSideConversation() = %v, want %v (slash_command.rs available_in_side_conversation)", frame.Name, got, want)
 		}
 	}
 
-	// The two commands without a popup frame still answer for their upstream slot.
+	for _, command := range []Command{CommandNew, CommandResume, CommandClear, CommandFork} {
+		if !command.SwitchesSession() {
+			t.Fatalf("/%s SwitchesSession() = false, want true", command)
+		}
+	}
+	if CommandArchive.SwitchesSession() {
+		t.Fatal("CommandArchive must not switch sessions")
+	}
+
 	if !CommandAgents.AvailableInSideConversation() {
 		t.Fatal("CommandAgents must stay available in a side conversation (slash_command.rs:207)")
 	}

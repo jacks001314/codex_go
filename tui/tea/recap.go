@@ -62,23 +62,72 @@ func (m *Model) applyRecapCommand() bubbletea.Cmd {
 		return nil
 	}
 	if m.recapInFlight {
-		m.addErrorHistoryMessage(tuiapp.ManualRecapInProgressMessage)
-		m.refreshTranscript()
+		m.addCommandFeedbackError(tuiapp.ManualRecapInProgressMessage)
 		return nil
 	}
-	history := tuiapp.RecapHistory(m.State.Messages)
+	running := m.isUserTurnPendingOrRunning()
+	messages := m.State.Messages
+	if running {
+		messages = tuiapp.CompletedRecapMessages(messages)
+	}
+	history := tuiapp.RecapHistory(messages)
 	if strings.TrimSpace(history) == "" {
-		m.addErrorHistoryMessage(tuiapp.ManualRecapEmptyHistoryMessage)
-		m.refreshTranscript()
+		message := tuiapp.ManualRecapEmptyHistoryMessage
+		if running {
+			message = tuiapp.ManualRecapRunningEmptyHistoryMessage
+		}
+		m.addCommandFeedbackError(message)
 		return nil
 	}
 	if m.onGenerateRecap == nil {
-		m.addErrorHistoryMessage(tuiapp.ManualRecapFailureMessage)
-		m.refreshTranscript()
+		m.addCommandFeedbackError(tuiapp.ManualRecapFailureMessage)
 		return nil
 	}
-	m.showRecapLoading()
+	if !running {
+		m.showRecapLoading()
+	}
 	return m.startRecapRequest(RecapTriggerManual, history)
+}
+
+// deferRecapFeedback holds a manual recap result until the active turn ends.
+// The Rust app queues InsertHistoryCell asynchronously; Go defers the same
+// feedback here so streamed assistant deltas keep appending to the live tail.
+func (m *Model) deferRecapFeedback(msg RecapGeneratedMsg) {
+	if m == nil {
+		return
+	}
+	var message string
+	isErr := msg.Err != nil
+	if isErr {
+		message = tuiapp.ManualRecapFailureMessage
+	} else {
+		summary, nextAction, ok := tuiapp.ParseRecap(msg.Response)
+		if !ok {
+			isErr = true
+			message = tuiapp.ManualRecapFailureMessage
+		} else {
+			cell := styledRecapCell{historycell.NewThreadRecapHistoryCell(summary).WithNextAction(nextAction)}
+			var hc historycell.HistoryCell = cell
+			m.recapDeferredFeedback = &hc
+			return
+		}
+	}
+	if isErr && message != "" {
+		var hc historycell.HistoryCell = historycell.NewErrorEvent(message)
+		m.recapDeferredFeedback = &hc
+	}
+}
+
+// flushDeferredRecapFeedback commits a held manual recap after the turn ends.
+func (m *Model) flushDeferredRecapFeedback() {
+	if m == nil || m.recapDeferredFeedback == nil {
+		return
+	}
+	cell := *m.recapDeferredFeedback
+	m.recapDeferredFeedback = nil
+	if cell != nil {
+		m.applyHistoryCell(cell)
+	}
 }
 
 // startRecapRequest launches the temporary structured recap turn.
@@ -127,7 +176,15 @@ func (m *Model) applyRecapGeneratedMsg(msg RecapGeneratedMsg) bubbletea.Cmd {
 	if strings.TrimSpace(msg.ThreadID) != m.currentThreadID() {
 		return nil
 	}
-	if msg.TurnRevision != m.recap.TurnRevision || msg.CompletedTurns != m.recap.CompletedTurns {
+	if msg.Trigger == RecapTriggerAutomatic &&
+		(msg.TurnRevision != m.recap.TurnRevision || msg.CompletedTurns != m.recap.CompletedTurns) {
+		return nil
+	}
+	// Rust #70205 manual recap snapshots stay valid after the turn finishes.
+	// If the active turn is still streaming, hold the feedback until the turn
+	// ends so the final answer is not split by an inserted cell.
+	if m.isUserTurnPendingOrRunning() && msg.Trigger == RecapTriggerManual {
+		m.deferRecapFeedback(msg)
 		return nil
 	}
 	if msg.Err != nil {
@@ -156,8 +213,7 @@ func (c styledRecapCell) DisplayLines(width int) []string {
 // revision (Rust retry_or_report_recap_failure).
 func (m *Model) failRecap(trigger RecapTrigger, turnRevision int) bubbletea.Cmd {
 	if trigger == RecapTriggerManual {
-		m.addErrorHistoryMessage(tuiapp.ManualRecapFailureMessage)
-		m.refreshTranscript()
+		m.addCommandFeedbackError(tuiapp.ManualRecapFailureMessage)
 		return nil
 	}
 	if m.disableAutoRecap || !m.recap.BeginRetry(turnRevision) {

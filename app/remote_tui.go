@@ -4505,7 +4505,7 @@ func runInteractiveRemoteTurn(ctx context.Context, root *cli.RootOptions, endpoi
 		return
 	}
 	if !client.turnInterrupted {
-		messages <- codextea.TurnCompletedMsg{ThreadID: threadID, DurationMS: client.turnDurationMS, Failed: client.turnFailed}
+		messages <- codextea.TurnCompletedMsg{ThreadID: threadID, TurnID: turnID, DurationMS: client.turnDurationMS, Failed: client.turnFailed}
 	}
 }
 

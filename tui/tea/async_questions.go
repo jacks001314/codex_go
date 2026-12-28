@@ -43,6 +43,74 @@ func (m *Model) asyncQuestionEditorActive() bool {
 	return m != nil && m.asyncQuestions.UnansweredCount() > 0
 }
 
+// threadAsyncQuestionState is the question-editor half of a conversation's
+// retained input state. It keeps pending questions and their drafts intact so
+// switching away and back can reopen the same question editor, matching Rust
+// ThreadInputState.questions (#70205).
+type threadAsyncQuestionState struct {
+	questions    bottompane.AsyncQuestions
+	mainDraft    string
+	mainElements []ComposerTextElement
+}
+
+// snapshotQuestionState captures the current async-question editor and the
+// main composer draft it covers. It mirrors Rust ChatWidget::capture_questions
+// and capture_thread_input_state: collapse the focused question into its own
+// pending draft first, and retain the main draft separately so returning does
+// not lose either.
+func (m *Model) snapshotQuestionState() (threadAsyncQuestionState, bool) {
+	if m == nil {
+		return threadAsyncQuestionState{}, false
+	}
+	questions := m.asyncQuestions.Clone()
+	mainDraft := m.composerText()
+	mainElements := cloneComposerTextElements(m.composerElements)
+	if questions.Expanded() {
+		questions.SetExpanded(false, mainDraft)
+		mainDraft = m.asyncQuestionMainDraft
+		mainElements = cloneComposerTextElements(m.asyncQuestionMainElements)
+	}
+	if questions.UnansweredCount() == 0 && mainDraft == "" && len(mainElements) == 0 {
+		return threadAsyncQuestionState{}, false
+	}
+	return threadAsyncQuestionState{
+		questions:    questions,
+		mainDraft:    mainDraft,
+		mainElements: mainElements,
+	}, true
+}
+
+// restoreQuestionState installs the target conversation's retained question
+// editor and main composer draft. Without a retained snapshot, a stale
+// question from the conversation being left is retired while the destination's
+// ordinary composer draft stays untouched.
+func (m *Model) restoreQuestionState(threadID string) {
+	if m == nil || threadID == "" {
+		return
+	}
+	saved, found := m.threadQuestionStates[threadID]
+	if !found {
+		if m.asyncQuestions.UnansweredCount() > 0 || m.asyncQuestions.Expanded() {
+			m.asyncQuestions.RestorePendingSnapshot(bottompane.AsyncQuestions{}, false)
+			m.asyncQuestionMainDraft = ""
+			m.asyncQuestionMainElements = nil
+		}
+		return
+	}
+	delete(m.threadQuestionStates, threadID)
+	m.asyncQuestions.RestorePendingSnapshot(saved.questions, true)
+	m.asyncQuestionMainDraft = saved.mainDraft
+	m.asyncQuestionMainElements = cloneComposerTextElements(saved.mainElements)
+	if m.asyncQuestions.Expanded() {
+		m.setComposerPrompt(m.asyncQuestions.CurrentDraft())
+		m.resetVimEditHistory()
+	} else {
+		m.setComposerPrompt(saved.mainDraft)
+		m.composerElements = cloneComposerTextElements(saved.mainElements)
+		m.resetVimEditHistory()
+	}
+}
+
 // asyncQuestionCountdownMsg refreshes the collapsed question countdown. Bubble
 // Tea has no frame delay, so the model schedules its own one-second tick while
 // a countdown is active (Rust #42903 next_frame_delay).
@@ -303,7 +371,7 @@ func (m *Model) expandAsyncQuestions() {
 	}
 	m.asyncQuestionMainDraft = m.composerText()
 	m.asyncQuestionMainElements = cloneComposerTextElements(m.composerElements)
-	m.asyncQuestions.SetExpanded(true, "")
+	m.asyncQuestions.SetExpanded(true, m.asyncQuestions.CurrentDraft())
 	m.setComposerPrompt(m.asyncQuestions.CurrentDraft())
 	m.resetVimEditHistory()
 	m.clearComposerPasteWindow()

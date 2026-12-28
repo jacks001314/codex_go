@@ -642,11 +642,64 @@ func (t *ThreadView) insertFinalMessageSeparatorIfNeeded(state *codextui.State, 
 	t.needsFinalMessageSeparator = false
 }
 
+// completionBoundaryLevel orders settled-turn metadata, matching Rust
+// CompletionBoundary::{Deferred,Untimed,Timed}. A newer completion for the
+// same turn can only upgrade this level and never adds a second footer row.
+type completionBoundaryLevel int
+
+const (
+	completionBoundaryDeferred completionBoundaryLevel = iota
+	completionBoundaryUntimed
+	completionBoundaryTimed
+)
+
+// turnCompletedBoundary records one successful completion footer for turnID.
+// Completion notifications and the in-process TurnCompletedMsg can both arrive
+// for the same turn; the second one upgrades timing metadata in place instead
+// of duplicating the separator. A turn-less legacy event keeps the historical
+// append behavior because it has no identity to deduplicate against.
+func (m *Model) turnCompletedBoundary(turnID string, elapsedSeconds *int64, completedAt time.Time) {
+	if m == nil || m.State == nil {
+		return
+	}
+	turnID = strings.TrimSpace(turnID)
+	if m.completionBoundaries == nil {
+		m.completionBoundaries = map[string]completionBoundaryLevel{}
+	}
+	level := completionBoundaryUntimed
+	if elapsedSeconds != nil || !completedAt.IsZero() {
+		level = completionBoundaryTimed
+	}
+	if turnID != "" {
+		if previous, ok := m.completionBoundaries[turnID]; ok && previous >= level {
+			return
+		}
+		m.completionBoundaries[turnID] = level
+	}
+	m.Transcript.appendCompletionFooter(m.State, m.width, elapsedSeconds, completedAt, turnID)
+}
+
+// completionFooterIndex returns the retained final-message separator belonging
+// to turnID. Turn-less legacy completions have no stable identity to merge.
+func completionFooterIndex(state *codextui.State, turnID string) int {
+	turnID = strings.TrimSpace(turnID)
+	if state == nil || turnID == "" {
+		return -1
+	}
+	for index := len(state.Messages) - 1; index >= 0; index-- {
+		message := state.Messages[index]
+		if message.Role == codextui.RoleHistory && message.CompletionFooter &&
+			strings.TrimSpace(message.TurnID) == turnID {
+			return index
+		}
+	}
+	return -1
+}
+
 // appendCompletionFooter adds the turn's completion metadata after its final
-// answer (Rust #43558). The footer is emitted once per completed turn; a live
-// completion falls back to the local clock when no saved timestamp exists.
-// elapsedSeconds comes from the protocol turn duration and is only shown when
-// it exceeds sixty seconds.
+// answer (Rust #43558). A live completion falls back to the local clock when no
+// saved timestamp exists. A repeated completion for the same turn updates the
+// existing separator instead of adding a second footer.
 func (t *ThreadView) appendCompletionFooter(state *codextui.State, width int, elapsedSeconds *int64, completedAt time.Time, turnID string) {
 	if t == nil || state == nil {
 		return
@@ -654,8 +707,29 @@ func (t *ThreadView) appendCompletionFooter(state *codextui.State, width int, el
 	if width < 20 {
 		width = 20
 	}
-	cell := historycell.NewFinalMessageSeparator(elapsedSeconds, nil).WithCompletedAt(completedAt)
-	state.AddHistoryLines(cell.DisplayLines(width), cell.RawLines())
+	cell := historycell.NewFinalMessageSeparator(elapsedSeconds, nil)
+	if !completedAt.IsZero() {
+		cell = cell.WithCompletedAt(completedAt)
+	}
+	turnID = strings.TrimSpace(turnID)
+	if index := completionFooterIndex(state, turnID); index >= 0 {
+		state.Messages[index].Text = strings.Join(cell.DisplayLines(width), "\n")
+		state.Messages[index].RawText = strings.Join(cell.RawLines(), "\n")
+		state.BumpMessagesRevisionFrom(index)
+		return
+	}
+	cellTurnID := ""
+	if turnID != "" {
+		cellTurnID = turnID
+	}
+	state.Messages = append(state.Messages, codextui.Message{
+		Role:             codextui.RoleHistory,
+		Text:             strings.Join(cell.DisplayLines(width), "\n"),
+		RawText:          strings.Join(cell.RawLines(), "\n"),
+		TurnID:           cellTurnID,
+		CompletionFooter: true,
+	})
+	state.BumpMessagesRevision()
 }
 
 // appendAssistantDeltaToMessages is a helper for appending delta text.

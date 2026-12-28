@@ -276,6 +276,7 @@ type historyCellToolCallMetadata struct {
 	known        bool
 	summaryClass codextui.ToolCallSummaryClass
 	declined     int
+	proposedPlan bool
 }
 
 func toolCallMetadataFromCell(cell historycell.HistoryCell) historyCellToolCallMetadata {
@@ -289,6 +290,10 @@ func toolCallMetadataFromCell(cell historycell.HistoryCell) historyCellToolCallM
 		if metadata.labels == nil {
 			metadata.labels = []string{}
 		}
+	}
+	switch cell.(type) {
+	case historycell.ProposedPlanCell, *historycell.ProposedPlanCell:
+		metadata.proposedPlan = true
 	}
 	return metadata
 }
@@ -356,6 +361,7 @@ func (t *ThreadView) upsertHistoryMessageWithMetadata(state *codextui.State, ind
 		ToolCallLabelsKnown:     toolMetadata.known,
 		ToolCallSummaryClass:    toolMetadata.summaryClass,
 		ToolCallDeclinedCount:   toolMetadata.declined,
+		ProposedPlan:            toolMetadata.proposedPlan,
 	}
 	if toolMetadata.known && message.ToolCallLabels == nil {
 		message.ToolCallLabels = []string{}

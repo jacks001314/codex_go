@@ -479,3 +479,28 @@ func TestRecapHistoryOversizedRequestUsesSpaceLeftByShortReply(t *testing.T) {
 		}
 	}
 }
+
+// Rust #70205: a mid-turn manual recap snapshot stops before live replies and
+// steers, using the most recent completed-turn history boundary.
+func TestRecapCompletedMessagesStopBeforeLiveTurnLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "previous"},
+		{Role: codextui.RoleAssistant, Text: "done"},
+	}
+	if got := CompletedRecapMessages(messages); len(got) != 0 {
+		t.Fatalf("no boundary should yield no completed messages, got %#v", got)
+	}
+	messages = append(messages,
+		codextui.Message{Role: codextui.RoleHistory, Text: "footer", TurnID: "turn-1"},
+		codextui.Message{Role: codextui.RoleUser, Text: "current"},
+		codextui.Message{Role: codextui.RoleAssistant, Text: "working"},
+		codextui.Message{Role: codextui.RoleUser, Text: "steer"},
+	)
+	got := CompletedRecapMessages(messages)
+	if len(got) != 2 || got[0].Text != "previous" || got[1].Text != "done" {
+		t.Fatalf("completed messages = %#v, want the completed prefix only", got)
+	}
+	if history := RecapHistory(got); history != "User: previous\n\nAssistant: done" {
+		t.Fatalf("completed recap history = %q", history)
+	}
+}

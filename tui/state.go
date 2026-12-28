@@ -96,6 +96,9 @@ type Message struct {
 	// overlay renders, mirroring Rust's transcript-only history cells (a
 	// completed reasoning block belongs to Ctrl+T, not to the live scrollback).
 	TranscriptOnly bool
+	// ProposedPlan marks a proposed-plan history cell, so /export's loaded-only
+	// snapshot renders it under the Plan heading like Rust #70205.
+	ProposedPlan bool
 	// TurnDetailSummary marks the collapsed row that stands in for one
 	// completed turn's consecutive tool activity. The full-screen transcript
 	// renders only its summary line; expanding the group restores the original
@@ -134,6 +137,10 @@ type Message struct {
 	// that was split onto an older page next to its own answer (Rust
 	// history_pagination::split_image_insertion).
 	TurnID string
+	// CompletionFooter marks the retained final-message separator, so a second
+	// local or app-server completion for the same turn can update that exact
+	// row rather than appending another footer (Rust #70205).
+	CompletionFooter bool
 	// StartupTip marks the retained startup tooltip row. Fullscreen rendering
 	// hides it while raw output and terminal scrollback keep the copy
 	// (Rust #48513).

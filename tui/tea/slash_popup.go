@@ -598,6 +598,21 @@ func (m *Model) dispatchSelectedSlashCommand() (bubbletea.Cmd, bool) {
 		m.showSlashCommandBusyError(invocation.Name)
 		return nil, true
 	}
+	if m.isUserTurnPendingOrRunning() {
+		commandText := strings.TrimSpace(m.composerText())
+		fullInvocation := invocation
+		if full, ok := codextui.ParseCommand(commandText); ok {
+			fullInvocation = full
+		}
+		if fullInvocation.Command.QueuesDuringTask() {
+			// Rust #70205: a highlighted running-turn command queues an exact copy
+			// of the composer draft, keeping images for the next draft.
+			if commandText == "" {
+				commandText = "/" + item.Name
+			}
+			return m.planQueueComposer(fullInvocation, commandText), true
+		}
+	}
 	m.resetComposer()
 	// Rust #41921: slash-command dispatch returns the composer to Vim Insert.
 	m.enterVimInsertAfterSubmission()
