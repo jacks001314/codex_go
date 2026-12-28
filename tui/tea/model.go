@@ -2760,6 +2760,14 @@ type Model struct {
 	// the server has no active turn to steer (chatwidget/input_queue.rs:35,
 	// input_flow.rs:64-81).
 	userTurnPendingStart bool
+	// persistentTurn pins whether the running turn uses the persistent
+	// reasoning effort. It is captured at submission (including a staged Cloud
+	// selection) and re-read from accepted settings for replayed turns, matching
+	// Rust #67313 turn_lifecycle.persistent_turn.
+	persistentTurn bool
+	// sleepItemID tracks the in-flight sleep item of a persistent turn so the
+	// footer can show the sleeping indicator until that exact item completes.
+	sleepItemID string
 	// delegatedTurns is the append-only set of turns opened by a realtime voice
 	// handoff. Rust keeps the marker past TurnCompleted (ThreadEventStore::
 	// delegated_turns); the thread-scoped reset clears it on a thread switch.
@@ -6521,6 +6529,13 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 				if cmd, handled := m.submitRunningSlashCommand(); handled {
 					return m, cmd
 				}
+				// Rust #67313 handle_queue_key: during a persistent turn Tab sends
+				// ordinary prompts as steering input. Shell and slash commands keep
+				// their existing dispatch paths instead of becoming steering text.
+				if m.persistentTurn && m.isAgentTurnRunning() && !m.isBangShellCommand() &&
+					!m.composerStartsSlashCommand() {
+					return m, m.steerComposer()
+				}
 				return m, m.queueComposer(true)
 			}
 			if m.shouldSubmitOnTab() {
@@ -7156,7 +7171,7 @@ func (m *Model) renderConversationBody() string {
 	if agentLabel := strings.TrimSpace(m.activeAgentLabel); agentLabel != "" && agentLabel != strings.TrimSpace(m.notice) {
 		sections = append(sections, m.footerStyle.Render(fitTerminalLine(agentLabel, m.width)))
 	}
-	if m.ideContext.Enabled {
+	if m.ideContext.Enabled && !(footerVisible && strings.Contains(m.footerIndicatorLineVisible(), "IDE context")) {
 		sections = append(sections, m.footerStyle.Render("IDE context"))
 	}
 	if footerVisible {
@@ -7212,6 +7227,125 @@ func (m *Model) renderConversationBody() string {
 	return m.overlayKeyChordHUD(rendered)
 }
 
+// currentFooterGoalStatusIndicator mirrors Rust ChatWidget::goal_status_indicator
+// (#67313 + #70621): ordinary goal indicators win, then persistent idle or
+// running/sleeping indicators take over when no collaboration mode is active.
+func (m *Model) currentFooterGoalStatusIndicator() *bottompane.FooterGoalStatusIndicator {
+	if m == nil || m.currentCollaborationModeIndicator() != "" {
+		return nil
+	}
+	if features.Enabled(m.featureSettings, "goals") && m.currentGoal != nil {
+		var activeTurnStartedAt *time.Time
+		if m.isAgentTurnRunning() {
+			if m.taskStartedAt.IsZero() {
+				m.taskStartedAt = m.currentTime()
+			}
+			activeTurnStartedAt = &m.taskStartedAt
+		}
+		indicator, ok := chatwidget.NewGoalStatusState(*m.currentGoal, m.goalObservedAt).Indicator(m.currentTime(), activeTurnStartedAt)
+		if ok {
+			usage := ""
+			if indicator.Usage != nil {
+				usage = *indicator.Usage
+			}
+			mapped := &bottompane.FooterGoalStatusIndicator{Usage: usage, HasUsage: indicator.Usage != nil}
+			switch indicator.Kind {
+			case chatwidget.GoalStatusIndicatorActive:
+				mapped.Kind = bottompane.GoalStatusActive
+			case chatwidget.GoalStatusIndicatorPaused:
+				mapped.Kind = bottompane.GoalStatusPaused
+			case chatwidget.GoalStatusIndicatorBlocked:
+				mapped.Kind = bottompane.GoalStatusBlocked
+			case chatwidget.GoalStatusIndicatorUsageLimited:
+				mapped.Kind = bottompane.GoalStatusUsageLimited
+			case chatwidget.GoalStatusIndicatorBudgetLimited:
+				mapped.Kind = bottompane.GoalStatusBudgetLimited
+			case chatwidget.GoalStatusIndicatorComplete:
+				mapped.Kind = bottompane.GoalStatusComplete
+			default:
+				return nil
+			}
+			return mapped
+		}
+	}
+	if !m.isAgentTurnRunning() {
+		if m.selectedReasoningEffortIsPersistent() {
+			return &bottompane.FooterGoalStatusIndicator{Kind: bottompane.GoalStatusPersistent}
+		}
+		return nil
+	}
+	if !m.persistentTurn {
+		return nil
+	}
+	if strings.TrimSpace(m.sleepItemID) != "" {
+		return &bottompane.FooterGoalStatusIndicator{Kind: bottompane.GoalStatusSleeping}
+	}
+	elapsed := uint64(max(m.statusTimer.ElapsedAt(m.currentTime())/time.Second, 0))
+	return &bottompane.FooterGoalStatusIndicator{Kind: bottompane.GoalStatusPersistent, ElapsedSeconds: &elapsed}
+}
+
+// currentCollaborationModeIndicator mirrors Rust collaboration_mode_indicator:
+// Plan mode is visible only while collaboration modes are enabled.
+func (m *Model) currentCollaborationModeIndicator() bottompane.CollaborationModeIndicator {
+	if m == nil || m.State == nil || !m.State.PlanMode || !features.Enabled(m.featureSettings, "collaboration_modes") {
+		return ""
+	}
+	return bottompane.CollaborationModePlan
+}
+
+func (m *Model) hasInfinityPrefix() bool {
+	if m == nil || m.currentCollaborationModeIndicator() != "" {
+		return false
+	}
+	return bottompane.FooterGoalStatusHasInfinityPrefix(m.currentFooterGoalStatusIndicator())
+}
+
+func (m *Model) hasPersistentIndicator() bool {
+	if m == nil || m.currentCollaborationModeIndicator() != "" {
+		return false
+	}
+	return bottompane.FooterGoalStatusHasPersistentIndicator(m.currentFooterGoalStatusIndicator())
+}
+
+// footerIndicatorLine is the right-aligned footer row content. Plan mode is
+// intentionally rendered by the status header in Go, so the footer row only
+// carries persistent indicators and IDE context.
+func (m *Model) footerIndicatorLine() string {
+	if m == nil {
+		return ""
+	}
+	return bottompane.FooterIndicatorRowLine("", m.currentFooterGoalStatusIndicator(), m.ideContext.Enabled, false)
+}
+
+// footerIndicatorRowEnabled mirrors Rust FooterState::status_line_enabled: the
+// right-aligned indicator (persistent goal or IDE context) only paints when the
+// status line is enabled. In Go the built-in status line is enabled by default
+// and becomes disabled when the user explicitly configures an empty item list.
+func (m *Model) footerIndicatorRowEnabled() bool {
+	if m == nil || m.statusControls == nil {
+		return true
+	}
+	if m.statusLineConfiguredByUser && len(m.statusControls.ConfiguredStatusLineItems()) == 0 {
+		return false
+	}
+	return true
+}
+
+// footerIndicatorLineVisible is the indicator row gated by status_line_enabled.
+func (m *Model) footerIndicatorLineVisible() string {
+	if !m.footerIndicatorRowEnabled() {
+		return ""
+	}
+	return m.footerIndicatorLine()
+}
+
+func (m *Model) passiveFooterHintSeparator() string {
+	if m != nil && m.hasPersistentIndicator() {
+		return bottompane.FooterRowJoiner
+	}
+	return bottompane.FooterContextJoiner
+}
+
 func (m *Model) footerHelpLine() (string, bool) {
 	footerLine := footerHelpText
 	footerAlreadyStyled := false
@@ -7250,7 +7384,7 @@ func (m *Model) footerHelpLine() (string, bool) {
 			// output is unseen or the reader can return to the latest row.
 			footerLine = followLine
 		} else {
-			footerLine = strings.Join(m.passiveFooterHintSegmentsWithSide(), " \u00b7 ")
+			footerLine = strings.Join(m.passiveFooterHintSegmentsWithSide(), m.passiveFooterHintSeparator())
 		}
 		if usageNotice == "" {
 			// Rust #48205/#48206: the passive hint row right-aligns the retained
@@ -7277,7 +7411,7 @@ func (m *Model) passiveFooterHintText() string {
 		return ""
 	}
 	if !m.composerIsEmpty() {
-		if m.isTaskRunning() {
+		if m.isTaskRunning() && !m.persistentTurn {
 			return PlainKey(keymsg.KeyTab).Label() + " to queue message"
 		}
 		return ""
@@ -7297,7 +7431,11 @@ func (m *Model) passiveFooterHintSegments() []string {
 	}
 	var segments []string
 	if m.agentsNavigationAvailable() {
-		segments = append(segments, PlainKey(keymsg.KeyLeft).Label()+" for agents")
+		agentsKey := PlainKey(keymsg.KeyLeft).Label()
+		if m.hasInfinityPrefix() && agentsKey == "\u2190" {
+			agentsKey = "left"
+		}
+		segments = append(segments, agentsKey+" for agents")
 	}
 	if hint := m.passiveFooterHintText(); hint != "" {
 		segments = append(segments, hint)
@@ -7368,20 +7506,66 @@ func (m *Model) footerRowCarriesSideLabel(footerLine string, alreadyStyled bool)
 	if strings.TrimSpace(m.visibleSideContextLabel()) == "" {
 		return false
 	}
-	return footerLine == strings.Join(m.passiveFooterHintSegmentsWithSide(), " \u00b7 ")
+	joined := strings.Join(m.passiveFooterHintSegmentsWithSide(), m.passiveFooterHintSeparator())
+	return footerLine == joined || footerLine == strings.Join(m.passiveFooterHintSegmentsWithSide(), " \u00b7 ")
 }
 
 func (m *Model) renderFooterHelpSection(footerLine string, alreadyStyled bool) string {
 	// Rust indents the passive hint row by LIVE_PREFIX_COLS (2) so it lines up
-	// with the composer text and the status line.
-	width := max(m.width-2, 1)
+	// with the composer text and the status line. Persistent/IDE indicators
+	// share this row on the right and reserve a spare cell when the indicator
+	// starts with an ambiguous-width infinity glyph (#70621).
+	innerWidth := max(m.width-2, 1)
+	indicator := m.footerIndicatorLineVisible()
+	if indicator != "" {
+		indicatorWidth := codextui.DisplayWidth(indicator)
+		positionWidth := innerWidth
+		if m.hasInfinityPrefix() {
+			positionWidth = max(innerWidth-1, 1)
+		}
+		if !alreadyStyled {
+			segments := m.passiveFooterHintSegmentsWithSide()
+			separator := m.passiveFooterHintSeparator()
+			joined := strings.Join(segments, separator)
+			if len(segments) > 0 && joined == footerLine {
+				if label := strings.TrimSpace(m.visibleSideContextLabel()); label != "" && segments[len(segments)-1] == label {
+					return m.renderSideFooterHintRow(segments[:len(segments)-1], label, innerWidth)
+				}
+				if fits := leftFitsWithIndicator(segments, separator, positionWidth, indicatorWidth); fits {
+					left := strings.Join(segments, separator)
+					gap := max(positionWidth-codextui.DisplayWidth(left)-indicatorWidth, 1)
+					return renderPassiveFooterLine("  " + left + strings.Repeat(" ", gap) + indicator)
+				}
+			}
+		}
+		if strings.TrimSpace(footerLine) != "" {
+			left := fitTerminalLine(footerLine, innerWidth)
+			leftWidth := codextui.DisplayWidth(left)
+			gap := max(positionWidth-leftWidth-indicatorWidth, 1)
+			if leftWidth+gap+indicatorWidth <= positionWidth {
+				if alreadyStyled {
+					return "  " + left + strings.Repeat(" ", gap) + indicator
+				}
+				return renderPassiveFooterLine("  " + left + strings.Repeat(" ", gap) + indicator)
+			}
+		}
+		if indicatorWidth <= positionWidth {
+			plain := strings.Repeat(" ", max(positionWidth-indicatorWidth, 0)) + indicator
+			if alreadyStyled {
+				return "  " + plain
+			}
+			return renderPassiveFooterLine("  " + plain)
+		}
+	}
 	if !alreadyStyled {
 		segments := m.passiveFooterHintSegmentsWithSide()
-		if len(segments) > 0 && strings.Join(segments, " \u00b7 ") == footerLine {
+		separator := m.passiveFooterHintSeparator()
+		joined := strings.Join(segments, separator)
+		if len(segments) > 0 && (joined == footerLine || strings.Join(segments, " \u00b7 ") == footerLine) {
 			if label := strings.TrimSpace(m.visibleSideContextLabel()); label != "" && segments[len(segments)-1] == label {
-				return m.renderSideFooterHintRow(segments[:len(segments)-1], label, width)
+				return m.renderSideFooterHintRow(segments[:len(segments)-1], label, innerWidth)
 			}
-			rows := renderFooterHintRows(segments, width, m.footerHintRowBudget())
+			rows := renderFooterHintRows(segments, innerWidth, m.footerHintRowBudget(), separator)
 			lines := make([]string, 0, len(rows))
 			for _, row := range rows {
 				lines = append(lines, renderPassiveFooterLine("  "+row))
@@ -7389,11 +7573,19 @@ func (m *Model) renderFooterHelpSection(footerLine string, alreadyStyled bool) s
 			return strings.Join(lines, "\n")
 		}
 	}
-	line := "  " + fitTerminalLine(footerLine, width)
+	line := "  " + fitTerminalLine(footerLine, innerWidth)
 	if alreadyStyled {
 		return line
 	}
 	return renderPassiveFooterLine(line)
+}
+
+func leftFitsWithIndicator(segments []string, separator string, positionWidth int, indicatorWidth int) bool {
+	if len(segments) == 0 {
+		return true
+	}
+	leftWidth := codextui.DisplayWidth(strings.Join(segments, separator))
+	return leftWidth+1+indicatorWidth <= positionWidth
 }
 
 // footerHintRowBudget caps passive hint rows. Inline scrollback keeps one row;
@@ -7407,9 +7599,13 @@ func (m *Model) footerHintRowBudget() int {
 
 // renderFooterHintRows packs whole hints into rows, dropping overflow hints
 // rather than splitting a shortcut from its label (Rust #60683).
-func renderFooterHintRows(segments []string, width int, budget int) []string {
+func renderFooterHintRows(segments []string, width int, budget int, separators ...string) []string {
 	if width < 1 || budget < 1 || len(segments) == 0 {
 		return nil
+	}
+	separator := bottompane.FooterContextJoiner
+	if len(separators) > 0 && separators[0] != "" {
+		separator = separators[0]
 	}
 	rows := footerhint.WrapHintRows(segments, width, 3, codextui.DisplayWidth)
 	if len(rows) > budget {
@@ -7417,7 +7613,7 @@ func renderFooterHintRows(segments []string, width int, budget int) []string {
 	}
 	out := make([]string, 0, len(rows))
 	for _, row := range rows {
-		out = append(out, strings.Join(row, " \u00b7 "))
+		out = append(out, strings.Join(row, separator))
 	}
 	return out
 }
@@ -7464,8 +7660,9 @@ func (m *Model) renderSideFooterHintRow(hints []string, label string, width int)
 	if len(kept) == 0 {
 		return "  " + styledLabel
 	}
-	plain := strings.Join(kept, " \u00b7 ")
-	return renderPassiveFooterLine("  "+plain+" \u00b7 ") + styledLabel
+	separator := m.passiveFooterHintSeparator()
+	plain := strings.Join(kept, separator)
+	return renderPassiveFooterLine("  "+plain+separator) + styledLabel
 }
 
 // shouldRenderFooterHintRow mirrors Rust #60681 and #62174: a non-empty footer
@@ -7474,7 +7671,7 @@ func (m *Model) renderSideFooterHintRow(hints []string, label string, width int)
 // so typing the first character (which drops the shortcut hint) cannot move the
 // caret vertically.
 func (m *Model) shouldRenderFooterHintRow(statusLine string, footerLine string) bool {
-	if strings.TrimSpace(footerLine) != "" {
+	if strings.TrimSpace(footerLine) != "" || strings.TrimSpace(m.footerIndicatorLineVisible()) != "" {
 		return true
 	}
 	if strings.TrimSpace(statusLine) == "" {
@@ -7540,13 +7737,14 @@ func (m *Model) footerHintRowsForLayout() int {
 		return 0
 	}
 	line, alreadyStyled := m.footerHelpLine()
-	if strings.TrimSpace(line) == "" {
+	if strings.TrimSpace(line) == "" && strings.TrimSpace(m.footerIndicatorLineVisible()) == "" {
 		return 0
 	}
 	if !alreadyStyled {
 		segments := m.passiveFooterHintSegmentsWithSide()
-		if len(segments) > 0 && strings.Join(segments, " \u00b7 ") == line {
-			return len(renderFooterHintRows(segments, max(m.width-2, 1), m.footerHintRowBudget()))
+		joined := strings.Join(segments, m.passiveFooterHintSeparator())
+		if len(segments) > 0 && (joined == line || strings.Join(segments, " \u00b7 ") == line) {
+			return len(renderFooterHintRows(segments, max(m.width-2, 1), m.footerHintRowBudget(), m.passiveFooterHintSeparator()))
 		}
 	}
 	return 1
@@ -8873,6 +9071,7 @@ func (m *Model) submitRequest(request SubmitRequest, parseCommand bool) bubblete
 		return nil
 	}
 	request = cloneSubmitRequest(request)
+	m.pinPersistentTurnForSubmission(request)
 	if request.CollaborationMode == nil {
 		request.CollaborationMode = m.effectiveSubmissionCollaborationMode()
 	}
@@ -9053,6 +9252,8 @@ func (m *Model) submitUserShellCommand(request SubmitRequest) bubbletea.Cmd {
 	// receipt, so queued input waits for it and /copy stops targeting the last
 	// assistant response.
 	m.statusCopyTargets = nil
+	m.persistentTurn = false
+	m.sleepItemID = ""
 	m.userTurnPendingStart = true
 	m.Transcript.lastTurnError = ""
 	m.setStatus("running")
@@ -9080,6 +9281,8 @@ func (m *Model) applyUserShellCommandResult(msg UserShellCommandResultMsg) bubbl
 		message = "Shell command failed."
 	}
 	m.userTurnPendingStart = false
+	m.persistentTurn = false
+	m.sleepItemID = ""
 	m.setStatus("idle")
 	m.addErrorHistoryMessage(message)
 	m.notice = ""
@@ -10373,6 +10576,11 @@ func (m *Model) captureTurnElapsed() {
 }
 
 func (m *Model) applyTurnCompleted(message TurnCompletedMsg) bubbletea.Cmd {
+	// Rust #67313 on_task_complete: the finished turn no longer owns persistent
+	// status or a sleeping item. Clear both before any error/failure return so
+	// terminal outcomes cannot leave the footer stuck in a running state.
+	m.persistentTurn = false
+	m.sleepItemID = ""
 	m.Transcript.finishAssistantStream()
 	if message.Err != nil || message.Failed {
 		m.flushGeneratedImages(m.currentTurnID)
@@ -10508,6 +10716,10 @@ func (m *Model) applyTurnInterrupted(message TurnInterruptedMsg) {
 	m.Transcript.finishAssistantStream()
 	questionDrafts := m.takeQuestionDrafts()
 	m.clearSafetyBuffering()
+	// Rust #67313 finish clears the persistent marker and sleeping item before
+	// the interrupted turn yields back to idle, including when no task is active.
+	m.persistentTurn = false
+	m.sleepItemID = ""
 	// Rust finalizes the pending start alongside the interrupted turn
 	// (turn_runtime.rs:372).
 	m.userTurnPendingStart = false
@@ -10811,6 +11023,15 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		if userTurnPendingStart && m.stagesCloudModelSelections() {
 			m.acceptStagedCloudModelSelection(firstNonEmpty(event.ThreadID, m.State.ThreadID))
 		}
+		// Rust #67313 on_task_started: a replayed or automatic turn derives the
+		// persistent pin from accepted settings, while a user submission keeps
+		// the selection captured before its turn/started receipt.
+		if !userTurnPendingStart {
+			m.persistentTurn = m.acceptedReasoningEffortIsPersistent()
+		}
+		// Rust #67313 turn_lifecycle.start: a fresh turn never inherits the
+		// previous turn's sleeping item.
+		m.sleepItemID = ""
 		m.turnFinalAnswerSeen = false
 		m.clearMisalignmentForNewTurn(event.TurnID)
 		// Rust #54114: a new turn clears the retained result before any work.
@@ -10890,6 +11111,10 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 	case "item.plan.delta":
 		m.applyProposedPlanDelta(event.Delta)
 	case "turn.completed":
+		// Rust #67313 finish: terminal completion clears the persistent turn
+		// marker and sleeping item regardless of deferred-error or failed paths.
+		m.persistentTurn = false
+		m.sleepItemID = ""
 		m.Transcript.finishAssistantStream()
 		m.flushGeneratedImages(firstNonEmpty(event.TurnID, m.currentTurnID))
 		// Rust sidebar_agent_status::observe keeps explicit outcomes visible in
@@ -10959,6 +11184,10 @@ func (m *Model) applyThreadEvent(event protocol.ThreadEvent) bubbletea.Cmd {
 		// turn until the user touches the composer again.
 		cmd = bubbletea.Batch(cmd, m.submitNextQueued())
 	case "turn.failed", "error":
+		// Rust #67313 finish: failed turns cannot keep persistent footer state or
+		// a sleeping item alive after the task stops running.
+		m.persistentTurn = false
+		m.sleepItemID = ""
 		if event.Type == "turn.failed" {
 			m.Transcript.finishAssistantStream()
 			m.flushGeneratedImages(firstNonEmpty(event.TurnID, m.currentTurnID))
@@ -11070,6 +11299,13 @@ func (m *Model) applyItemStarted(item *protocol.ThreadItem, startedAtMS int64) {
 	if m.suppressPrivateRealtimeItem(item) {
 		return
 	}
+	// Rust #67313 protocol item/started Sleep: remember the exact sleep item so
+	// the persistent footer reports Sleeping until that item completes. Sleep
+	// is not rendered in the transcript and has no activity side effects.
+	if strings.EqualFold(strings.TrimSpace(item.Type), "sleep") {
+		m.sleepItemID = strings.TrimSpace(item.ID)
+		return
+	}
 	// Rust #43576: any item other than a CUA call ends the computer-activity
 	// group. Intervening transcript-only reasoning shares the cell (Rust #46565).
 	if !isComputerActivityItem(item) && !isTranscriptOnlyReasoningItem(item) {
@@ -11160,6 +11396,14 @@ func (m *Model) applyItemCompleted(item *protocol.ThreadItem) bubbletea.Cmd {
 	// itself is recorded first so the delegation prompt takes effect.
 	m.observeRealtimeItem(item)
 	if m.suppressPrivateRealtimeItem(item) {
+		return nil
+	}
+	// Rust #67313 protocol item/completed Sleep: only the matching item clears
+	// the sleeping marker. Sleep has no transcript or activity side effects.
+	if strings.EqualFold(strings.TrimSpace(item.Type), "sleep") {
+		if m.sleepItemID != "" && m.sleepItemID == strings.TrimSpace(item.ID) {
+			m.sleepItemID = ""
+		}
 		return nil
 	}
 	var countdownCmd bubbletea.Cmd
@@ -15091,7 +15335,7 @@ func (m *Model) trailingBottomRowsExceptVoice() int {
 	if agentLabel := strings.TrimSpace(m.activeAgentLabel); agentLabel != "" && agentLabel != strings.TrimSpace(m.notice) {
 		rows++
 	}
-	if m.ideContext.Enabled {
+	if m.ideContext.Enabled && !(footerVisible && strings.Contains(m.footerIndicatorLineVisible(), "IDE context")) {
 		rows++
 	}
 	if footerVisible {

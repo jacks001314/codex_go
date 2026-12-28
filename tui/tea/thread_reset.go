@@ -39,6 +39,8 @@ func (m *Model) resetThreadScopedState() {
 	// waiting for turn/started does not carry over to the next thread. The
 	// staged Cloud choices themselves stay keyed by thread.
 	m.userTurnPendingStart = false
+	m.persistentTurn = false
+	m.sleepItemID = ""
 	m.cloudStagedSubmissionThreadID = ""
 	// Rust swaps in a freshly built widget per thread; delegated-turn markers
 	// are thread-scoped, so the next thread must not inherit them.

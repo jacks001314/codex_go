@@ -131,6 +131,35 @@ func TestSingleLineFooterLayoutCollapseAndRender(t *testing.T) {
 }
 
 func TestFooterStatusIndicatorsMatchRustText(t *testing.T) {
+	persistentZero := uint64(0)
+	if got, ok := GoalStatusIndicatorLine(&FooterGoalStatusIndicator{Kind: GoalStatusPersistent}); !ok || got != "\u221e Persistent" {
+		t.Fatalf("idle persistent goal = %q ok=%v", got, ok)
+	}
+	if got, ok := GoalStatusIndicatorLine(&FooterGoalStatusIndicator{Kind: GoalStatusPersistent, ElapsedSeconds: &persistentZero}); !ok || got != "  Persistent (0s)" {
+		t.Fatalf("zero persistent goal = %q ok=%v", got, ok)
+	}
+	persistent135 := uint64(135)
+	if got, ok := GoalStatusIndicatorLine(&FooterGoalStatusIndicator{Kind: GoalStatusPersistent, ElapsedSeconds: &persistent135}); !ok || got != "  Persistent (2m 15s)" {
+		t.Fatalf("running persistent goal = %q ok=%v", got, ok)
+	}
+	persistent3661 := uint64(3661)
+	if got, ok := GoalStatusIndicatorLine(&FooterGoalStatusIndicator{Kind: GoalStatusPersistent, ElapsedSeconds: &persistent3661}); !ok || got != "  Persistent (1h 01m 01s)" {
+		t.Fatalf("hour persistent goal = %q ok=%v", got, ok)
+	}
+	if got, ok := GoalStatusIndicatorLine(&FooterGoalStatusIndicator{Kind: GoalStatusSleeping}); !ok || got != "\u221e Sleeping" {
+		t.Fatalf("sleeping persistent goal = %q ok=%v", got, ok)
+	}
+	if got := FooterIndicatorRowLine("", &FooterGoalStatusIndicator{Kind: GoalStatusSleeping}, true, false); got != "\u221e Sleeping | IDE context" {
+		t.Fatalf("sleeping row indicator = %q", got)
+	}
+	if got := FooterIndicatorRowLine("", &FooterGoalStatusIndicator{Kind: GoalStatusPersistent, ElapsedSeconds: &persistent135}, true, false); got != "  Persistent (2m 15s) | IDE context" {
+		t.Fatalf("running persistent row indicator = %q", got)
+	}
+	if !FooterGoalStatusHasInfinityPrefix(&FooterGoalStatusIndicator{Kind: GoalStatusPersistent}) ||
+		FooterGoalStatusHasInfinityPrefix(&FooterGoalStatusIndicator{Kind: GoalStatusPersistent, ElapsedSeconds: &persistentZero}) ||
+		!FooterGoalStatusHasInfinityPrefix(&FooterGoalStatusIndicator{Kind: GoalStatusSleeping}) {
+		t.Fatal("infinity prefix classification does not match Rust #70621")
+	}
 	usage := "10K / 20K"
 	active := &FooterGoalStatusIndicator{Kind: GoalStatusActive, Usage: usage, HasUsage: true}
 	if got, ok := GoalStatusIndicatorLine(active); !ok || got != "Pursuing goal (10K / 20K)" {

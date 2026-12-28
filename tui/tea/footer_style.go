@@ -118,12 +118,30 @@ func renderFooterHintText(text string) string {
 	}
 	secondarySGR := footerSecondarySGR()
 	keySGR := footerKeyHintSGR()
-	separator := " \u00b7 "
-	parts := strings.Split(text, separator)
-	for index, part := range parts {
-		parts[index] = renderFooterHintPart(part, secondarySGR, keySGR)
+	// Passive rows normally use the secondary-text dot joiner. Persistent goal
+	// rows switch to the single-cell pipe joiner; render both with the same
+	// semantic spans while preserving the original two-space padding around the
+	// separator and the leading alignment gap.
+	var out strings.Builder
+	start := 0
+	for index := 0; index < len(text); {
+		joiner := ""
+		if strings.HasPrefix(text[index:], " \u00b7 ") {
+			joiner = " \u00b7 "
+		} else if strings.HasPrefix(text[index:], " | ") {
+			joiner = " | "
+		}
+		if joiner == "" {
+			index++
+			continue
+		}
+		out.WriteString(renderFooterHintPart(text[start:index], secondarySGR, keySGR))
+		out.WriteString(paintFooterText(joiner, secondarySGR))
+		index += len(joiner)
+		start = index
 	}
-	return strings.Join(parts, paintFooterText(separator, secondarySGR))
+	out.WriteString(renderFooterHintPart(text[start:], secondarySGR, keySGR))
+	return out.String()
 }
 
 func renderFooterHintPart(part string, secondarySGR string, keySGR string) string {

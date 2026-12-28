@@ -29,6 +29,8 @@ func (m *Model) applyNewSessionStartFailed(message NewSessionStartFailedMsg) {
 	// submission is rejected). Leaving it set would hold queued follow-ups
 	// forever even though the composer is editable again.
 	m.userTurnPendingStart = false
+	m.persistentTurn = false
+	m.sleepItemID = ""
 	m.programStatusAfterTurn = codextui.ProgramStatus{State: codextui.ProgramStatusError}
 	m.setStatus("error")
 	m.addErrorHistoryMessage(text)

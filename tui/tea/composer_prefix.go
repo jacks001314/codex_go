@@ -277,3 +277,13 @@ func (m *Model) setComposerCursorOffset(offset int) {
 	}
 	m.composer.SetCursorColumn(col)
 }
+
+// composerStartsSlashCommand reports whether the draft has a slash command
+// prefix. It is used to keep Tab steering ordinary text during persistent turns
+// while leaving slash commands and shell escapes on their dedicated paths.
+func (m *Model) composerStartsSlashCommand() bool {
+	if m == nil || m.composerPrefix != composerPrefixNone {
+		return false
+	}
+	return strings.HasPrefix(strings.TrimSpace(m.composerText()), "/")
+}

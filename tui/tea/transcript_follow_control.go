@@ -190,12 +190,13 @@ func (m *Model) transcriptFollowFooterLine() string {
 	// transcript resident, so the same footer state is reached whenever the
 	// reader is paused above earlier messages.
 	showEarlier := m.transcriptHistoryPartial || (canReturn && m.transcript.YOffset > 0)
+	separator := m.passiveFooterHintSeparator()
 	var line strings.Builder
 	if unseen {
 		if !canReturn && !showEarlier {
 			line.WriteString("New activity")
 		} else {
-			line.WriteString("New activity \u00b7 ")
+			line.WriteString("New activity" + separator)
 		}
 	}
 	if showEarlier {
@@ -218,13 +219,13 @@ func (m *Model) transcriptFollowFooterLine() string {
 		case !canReturn:
 			status = "New activity"
 		case unseen:
-			status = "New \u00b7 " + navigation
+			status = "New" + separator + navigation
 		default:
 			status = navigation
 		}
 	}
 	if m.composerIsEmpty() {
-		candidate := status + " \u00b7 " + CharKey('?').Label() + " shortcuts"
+		candidate := status + separator + CharKey('?').Label() + " shortcuts"
 		if codextui.DisplayWidth(candidate) <= width {
 			status = candidate
 		}

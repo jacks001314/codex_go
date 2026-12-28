@@ -12,6 +12,7 @@ import (
 const (
 	FooterContextGapCols  = 1
 	FooterContextJoiner   = " \u00b7 "
+	FooterRowJoiner       = " | "
 	DefaultQuitShortcut   = "ctrl+c"
 	DefaultQueueShortcut  = "tab"
 	DefaultToggleShortcut = "?"
@@ -53,6 +54,8 @@ const (
 type GoalStatusIndicator string
 
 const (
+	GoalStatusPersistent    GoalStatusIndicator = "persistent"
+	GoalStatusSleeping      GoalStatusIndicator = "sleeping"
 	GoalStatusActive        GoalStatusIndicator = "active"
 	GoalStatusPaused        GoalStatusIndicator = "paused"
 	GoalStatusBlocked       GoalStatusIndicator = "blocked"
@@ -65,6 +68,29 @@ type FooterGoalStatusIndicator struct {
 	Kind     GoalStatusIndicator
 	Usage    string
 	HasUsage bool
+	// ElapsedSeconds distinguishes a running persistent turn (including 0s)
+	// from the idle persistent indicator, which has no elapsed time yet.
+	ElapsedSeconds *uint64
+}
+
+// FooterGoalStatusHasInfinityPrefix reports whether the indicator starts with
+// the ambiguous-width infinity glyph and therefore needs an extra reserved
+// column for terminals that render it two cells wide.
+func FooterGoalStatusHasInfinityPrefix(indicator *FooterGoalStatusIndicator) bool {
+	if indicator == nil {
+		return false
+	}
+	return indicator.Kind == GoalStatusSleeping ||
+		(indicator.Kind == GoalStatusPersistent && indicator.ElapsedSeconds == nil)
+}
+
+// FooterGoalStatusHasPersistentIndicator reports whether the indicator belongs
+// to the persistent-goal footer family that uses single-cell row separators.
+func FooterGoalStatusHasPersistentIndicator(indicator *FooterGoalStatusIndicator) bool {
+	if indicator == nil {
+		return false
+	}
+	return indicator.Kind == GoalStatusPersistent || indicator.Kind == GoalStatusSleeping
 }
 
 type FooterKeyHints struct {
@@ -309,6 +335,13 @@ func GoalStatusIndicatorLine(indicator *FooterGoalStatusIndicator) (string, bool
 		return "", false
 	}
 	switch indicator.Kind {
+	case GoalStatusPersistent:
+		if indicator.ElapsedSeconds == nil {
+			return "\u221e Persistent", true
+		}
+		return "  Persistent (" + tui.FormatElapsedCompact(int64(*indicator.ElapsedSeconds)) + ")", true
+	case GoalStatusSleeping:
+		return "\u221e Sleeping", true
 	case GoalStatusActive:
 		if indicator.HasUsage {
 			return "Pursuing goal (" + indicator.Usage + ")", true
@@ -346,6 +379,27 @@ func StatusLineRightIndicatorLine(mode CollaborationModeIndicator, goal *FooterG
 		parts = append(parts, "IDE context")
 	}
 	return strings.Join(parts, FooterContextJoiner)
+}
+
+// FooterIndicatorRowLine mirrors the native ChatComposer right-aligned row
+// composition. Persistent indicators use single-cell " | " separators so a
+// wide ambiguous glyph cannot shift the elapsed timer, while ordinary mode and
+// goal indicators keep the secondary-text joiner.
+func FooterIndicatorRowLine(mode CollaborationModeIndicator, goal *FooterGoalStatusIndicator, ideContextActive bool, showCycleHint bool) string {
+	parts := []string{}
+	if modeLabel := CollaborationModeLabel(mode, showCycleHint); modeLabel != "" {
+		parts = append(parts, modeLabel)
+	} else if goalLabel, ok := GoalStatusIndicatorLine(goal); ok {
+		parts = append(parts, goalLabel)
+	}
+	if ideContextActive {
+		parts = append(parts, "IDE context")
+	}
+	joiner := FooterContextJoiner
+	if mode == "" && FooterGoalStatusHasPersistentIndicator(goal) {
+		joiner = FooterRowJoiner
+	}
+	return strings.Join(parts, joiner)
 }
 
 func SideConversationContextLine(label string) string {
