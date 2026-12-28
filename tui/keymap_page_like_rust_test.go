@@ -36,7 +36,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 
 	all := keymapPageTabByLabel(t, tabs, "All")
 	// composer.undo/composer.redo (#61954) join the picker.
-	if all.Summary != "182 actions, 0 customized, 25 unbound." {
+	if all.Summary != "184 actions, 0 customized, 25 unbound." {
 		t.Fatalf("all summary = %q (rows=%d)", all.Summary, len(rows))
 	}
 	if got := keymapPageTabByLabel(t, tabs, "Common").Summary; got != "21 actions." {
@@ -65,7 +65,7 @@ func TestKeymapPageRowsLikeRust(t *testing.T) {
 	}
 
 	counts := map[string]int{
-		"App": 42, "Composer": 7, "Editor": 17, "Vim": 73,
+		"App": 44, "Composer": 7, "Editor": 17, "Vim": 73,
 		"Navigation": 22, "Agents": 13, "Approval": 8,
 	}
 	for label, want := range counts {

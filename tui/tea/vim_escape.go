@@ -40,7 +40,7 @@ func (m *Model) shouldRecoverVimInsertEscape(msg keymsg.KeyMsg, unix bool) bool 
 		return false
 	}
 	modalOrPopupActive := m.modal != nil || m.slashPopup.Active || m.skillPopup.Active ||
-		m.mentionPopup != nil || m.agentsOverview != nil || m.readOnlyThread || m.windowsSandboxSetupActive ||
+		m.mentionPopup != nil || (m.agentsOverview != nil && m.agentsOverviewCenterOwnsInput()) || m.readOnlyThread || m.windowsSandboxSetupActive ||
 		m.warningsView != nil || m.quickDialMenu || m.mainFind.active() || m.activityFocus.active
 	spec := keySpecFromKeyMsg(msg)
 	imagePaste := character == 'v' || character == 'V'
@@ -70,6 +70,23 @@ func (m *Model) keymapClaimsAltCharacter(spec string) bool {
 		case "global", "chat", "voice", "composer", "editor", "vim_normal", "vim_operator", "vim_text_object":
 		default:
 			continue
+		}
+		// Rust #70413: the new default Back/Forward Alt+h/Alt+l bindings are
+		// implicit navigation on legacy terminals, so they must not prevent
+		// Vim insert from splitting Alt+h/l into Esc+h/l. An explicit binding
+		// (or a user binding that shadows the default) keeps its meaning.
+		if action.Context == "global" && (action.Action == "back" || action.Action == "forward") {
+			resolved, _, custom := codextui.ResolvedKeymapBindings(m.keymapConfig, "global", action.Action)
+			activeDefault := false
+			for _, binding := range resolved {
+				if normalized, err := codextui.NormalizeKeybindingSpec(binding); err == nil && normalized == spec {
+					activeDefault = true
+					break
+				}
+			}
+			if !custom && activeDefault && m.allowsViewNavigation() {
+				continue
+			}
 		}
 		if m.keyMatches(action.Context, action.Action, spec) {
 			return true

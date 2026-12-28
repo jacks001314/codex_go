@@ -45,6 +45,8 @@ var keymapActionCatalog = []KeymapAction{
 	keymapAction("global", "Global", "hide_pane", "Hide the focused side conversation pane.", nil),
 	keymapAction("global", "Global", "hide_all_sidebars", "Show the main conversation only with a key chord. A matching Agents binding takes priority in Command Center.", nil),
 	keymapAction("global", "Global", "toggle_pane_zoom", "Zoom or restore the focused conversation pane.", nil),
+	keymapAction("global", "Global", "back", "Return to the previous main view.", []string{"alt-shift-left", "alt-h"}),
+	keymapAction("global", "Global", "forward", "Revisit the next main view after going back.", []string{"alt-shift-right", "alt-l"}),
 	keymapAction("global", "Global", "minimize_pane_width", "Minimize the focused pane width.", nil),
 	keymapAction("global", "Global", "maximize_pane_width", "Maximize the focused pane width.", nil),
 	keymapAction("global", "Global", "equalize_pane_widths", "Equalize visible pane widths.", nil),

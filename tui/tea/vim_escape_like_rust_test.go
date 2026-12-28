@@ -175,3 +175,43 @@ func TestVimEscapeRecoveryRespectsCustomAltBindingLikeRust(t *testing.T) {
 		t.Fatal("a configured alt-h binding must not be split")
 	}
 }
+
+// Rust #70413: default Alt+h/Alt+l Back/Forward shortcuts are implicit on
+// legacy terminals. Vim insert still recovers Esc+h/l unless explicitly bound.
+func TestLegacyVimEscapeRecoveryDefaultNavigationLikeRust(t *testing.T) {
+	model := NewModel(nil, Options{})
+	model.legacyVimEscapeRecovery = true
+	model.vimMode = true
+	model.vimInsert = true
+	model.setComposerPrompt("abc")
+	model.composer.SetCursorColumn(len("abc"))
+	model.Update(altRuneMsg('h'))
+	if model.vimInsert {
+		t.Fatal("default Alt+h should split into Esc+h and leave insert mode")
+	}
+	if got := model.composerText(); got != "abc" {
+		t.Fatalf("draft = %q, want abc after recovered motion", got)
+	}
+	model.vimInsert = true
+	model.Update(altRuneMsg('l'))
+	if model.vimInsert {
+		t.Fatal("default Alt+l should split into Esc+l and leave insert mode")
+	}
+	if got := model.composerText(); got != "abc" {
+		t.Fatalf("draft after Alt+l = %q, want abc", got)
+	}
+
+	// Explicitly binding Back to Alt+h keeps Alt+h as navigation (no split).
+	config := codextui.NewKeymapConfig()
+	if err := config.Set("global", "back", []string{"alt-h"}); err != nil {
+		t.Fatal(err)
+	}
+	explicit := NewModel(nil, Options{KeymapConfig: config})
+	explicit.legacyVimEscapeRecovery = true
+	explicit.vimMode = true
+	explicit.vimInsert = true
+	if explicit.shouldRecoverVimInsertEscape(altRuneMsg('h'), true) {
+		t.Fatal("explicit Alt+h navigation binding must not be split")
+	}
+
+}

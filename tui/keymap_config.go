@@ -236,6 +236,12 @@ func (c *KeymapConfig) Validate() error {
 	if err := c.validateChatScrollBindings(); err != nil {
 		return err
 	}
+	// Rust #70413: Back/Forward yield to existing bindings and chords, reserve
+	// Ctrl+Space, and remain unique against the main input surface, the list,
+	// and the agents contexts.
+	if err := c.validateViewNavigationBindings(); err != nil {
+		return err
+	}
 	// Rust #52273: an unusable leader prefix is a configuration error rather
 	// than a silent fallback (tui/src/keymap/leader.rs:24-66).
 	if _, err := LeaderKeybindings(c); err != nil {
@@ -495,6 +501,32 @@ func ResolvedKeymapBindings(config *KeymapConfig, context string, action string)
 							if len(strokes) == 2 && strokes[0] != "leader" {
 								chordPrefixes[strokes[0]] = true
 							}
+						}
+					}
+				}
+				kept := make([]string, 0, len(descriptor.DefaultBindings))
+				for _, binding := range descriptor.DefaultBindings {
+					if used[binding] || chordPrefixes[binding] {
+						continue
+					}
+					kept = append(kept, binding)
+				}
+				return kept, "default", false
+			}
+		}
+		// Rust #70413: the new Back/Forward defaults yield individually to
+		// explicitly configured bindings or chord prefixes in overlapping
+		// contexts, and to an explicitly configured leader prefix. An explicitly
+		// configured (including explicitly empty) navigation binding never takes
+		// this fallback path.
+		if context == "global" && (action == "back" || action == "forward") {
+			if descriptor, ok := FindKeymapAction(context, action); ok {
+				used := config.configuredOverlapBindingStrokes("global")
+				chordPrefixes := config.configuredChordPrefixes("global")
+				if leader, configured := config.Binding("global", "leader"); configured {
+					for _, prefix := range leader {
+						if normalized, err := NormalizeKeybindingSpec(prefix); err == nil {
+							used[normalized] = true
 						}
 					}
 				}
@@ -1138,4 +1170,162 @@ func sortedKeymapContexts() []string {
 	}
 	sort.Strings(contexts)
 	return contexts
+}
+
+// viewNavigationOverlapContexts are the keymap contexts whose active bindings
+// can conflict with global Back/Forward. Rust's KeymapActionId::overlaps gives
+// view navigation the root Command Center and conversation input surfaces:
+// global/chat/voice/composer and every editor/Vim context, plus list and agents.
+// Pager and approval overlays do not overlap view navigation.
+var viewNavigationOverlapContexts = []string{
+	"global", "chat", "voice", "composer",
+	"editor", "vim_normal", "vim_operator", "vim_search", "vim_text_object",
+	"list", "agents",
+}
+
+// configuredOverlapBindingStrokes returns normalized single-stroke bindings
+// explicitly configured in the given context or in another context that
+// overlaps view navigation. Multi-stroke chords are handled separately as
+// prefixes.
+func (c *KeymapConfig) configuredOverlapBindingStrokes(context string) map[string]bool {
+	used := map[string]bool{}
+	if c == nil || c.bindings == nil {
+		return used
+	}
+	for _, candidate := range viewNavigationOverlapContexts {
+		for _, bindings := range c.bindings[candidate] {
+			for _, binding := range bindings {
+				normalized, err := NormalizeKeybindingSpec(binding)
+				if err != nil {
+					continue
+				}
+				if candidate == context && strings.Contains(normalized, " ") {
+					continue
+				}
+				used[normalized] = true
+			}
+		}
+	}
+	return used
+}
+
+// configuredChordPrefixes returns the first strokes of explicitly configured
+// two-stroke chords in overlapping contexts. A new single-key default must not
+// steal the first stroke from an existing chord.
+func (c *KeymapConfig) configuredChordPrefixes(context string) map[string]bool {
+	prefixes := map[string]bool{}
+	if c == nil || c.bindings == nil {
+		return prefixes
+	}
+	for _, candidate := range viewNavigationOverlapContexts {
+		for _, bindings := range c.bindings[candidate] {
+			for _, binding := range bindings {
+				normalized, err := NormalizeKeybindingSpec(binding)
+				if err != nil {
+					continue
+				}
+				strokes := strings.Fields(normalized)
+				if len(strokes) == 2 && strokes[0] != "leader" {
+					prefixes[strokes[0]] = true
+				}
+			}
+		}
+	}
+	return prefixes
+}
+
+// strokeUsesPrintableKey reports whether one resolved stroke is literal text
+// input. On Windows, Ctrl+Alt characters are AltGr input and therefore
+// reserved for the composer.
+func strokeUsesPrintableKey(stroke string) bool {
+	if strings.Contains(stroke, " ") {
+		return false
+	}
+	return chatScrollStrokeUsesPrintableKey(stroke)
+}
+
+// viewNavigationTranscriptJump reports whether a stroke is a direct transcript
+// jump target in Rust's JumpTarget::from_key: Ctrl+Home/End and the four
+// Alt+Shift bracket/angle variants (Shift is optional for < and > after Rust
+// removes SHIFT for those symbols).
+func viewNavigationTranscriptJump(stroke string) bool {
+	parts := strings.Split(strings.ToLower(stroke), "-")
+	if len(parts) < 2 {
+		return false
+	}
+	key := parts[len(parts)-1]
+	mods := map[string]bool{}
+	for _, modifier := range parts[:len(parts)-1] {
+		mods[modifier] = true
+	}
+	ctrl, alt, shift := mods["ctrl"] || mods["control"], mods["alt"] || mods["option"], mods["shift"]
+	if ctrl && !alt && (key == "home" || key == "end") {
+		return true
+	}
+	if !alt {
+		return false
+	}
+	switch key {
+	case "<", ">":
+		return true
+	case ",", ".":
+		return shift
+	default:
+		return false
+	}
+}
+
+// validateViewNavigationBindings implements Rust #70413's validation additions
+// for global Back/Forward. Navigation binds the main conversation and the root
+// Command Center, so it reserves direct transcript jumps and fixed bindings,
+// rejects printable/AltGr input and Unix Ctrl+Z, and conflicts with the main
+// input surface, editor/Vim contexts, list, and agents.
+func (c *KeymapConfig) validateViewNavigationBindings() error {
+	for _, action := range []string{"back", "forward"} {
+		bindings, _, _ := ResolvedKeymapBindings(c, "global", action)
+		for _, binding := range bindings {
+			for _, concrete := range c.concreteKeymapBindings(binding) {
+				for _, stroke := range strings.Fields(concrete) {
+					if stroke == "ctrl-space" {
+						return fmt.Errorf("tui.keymap.global.%s: %s is reserved for transcript selection", action, KeybindingDisplayLabel("ctrl-space"))
+					}
+					if strokeUsesPrintableKey(stroke) {
+						return fmt.Errorf("tui.keymap.global.%s: printable keys are reserved for text input", action)
+					}
+					if runtime.GOOS != "windows" && stroke == "ctrl-z" {
+						return fmt.Errorf("tui.keymap.global.%s: ctrl-z is reserved for suspend", action)
+					}
+					if reserved, ok := chatScrollReservedBinding(stroke); ok {
+						return fmt.Errorf("tui.keymap.global.%s uses a key reserved by `%s`", action, reserved)
+					}
+					if viewNavigationTranscriptJump(stroke) {
+						return fmt.Errorf("tui.keymap.global.%s: %s is reserved for transcript jumps", action, KeybindingDisplayLabel(stroke))
+					}
+				}
+			}
+		}
+	}
+	for _, action := range []string{"back", "forward"} {
+		bindings, _, _ := ResolvedKeymapBindings(c, "global", action)
+		for _, binding := range bindings {
+			for _, concrete := range c.concreteKeymapBindings(binding) {
+				for _, otherContext := range viewNavigationOverlapContexts {
+					for _, otherAction := range orderedKeymapActions(otherContext) {
+						if otherContext == "global" && (otherAction == "back" || otherAction == "forward") {
+							continue
+						}
+						otherBindings, _, _ := ResolvedKeymapBindings(c, otherContext, otherAction)
+						for _, otherBinding := range otherBindings {
+							for _, concreteOther := range c.concreteKeymapBindings(otherBinding) {
+								if concrete == concreteOther {
+									return fmt.Errorf("tui.keymap.%s: keybinding `%s` is assigned to both global.%s and %s.%s", otherContext, concrete, action, otherContext, otherAction)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil
 }

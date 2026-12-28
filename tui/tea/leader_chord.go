@@ -71,6 +71,8 @@ var leaderShortcuts = []struct {
 }{
 	{"global", "select_transcript", true},
 	{"global", "open_agents", true},
+	{"global", "back", false},
+	{"global", "forward", false},
 	{"chat", "open_presets", true},
 	{"chat", "scroll_up", false},
 	{"chat", "scroll_down", false},
@@ -142,7 +144,8 @@ func (m *Model) leaderBindingsFor(keySpec string, allow func(action string) bool
 	}
 	actions := map[string]string{}
 	for _, shortcut := range leaderShortcuts {
-		if !m.chatScrollActionActive(shortcut.context, shortcut.action) {
+		if !m.chatScrollActionActive(shortcut.context, shortcut.action) ||
+			!m.viewNavigationActionActive(shortcut.context, shortcut.action) {
 			continue
 		}
 		bindings, _, custom := codextui.ResolvedKeymapBindings(m.keymapConfig, shortcut.context, shortcut.action)
@@ -235,6 +238,16 @@ func (m *Model) dispatchLeaderAction(action string) bubbletea.Cmd {
 	switch action {
 	case "global.select_transcript":
 		return m.beginTranscriptSelection()
+	case "global.back", "global.forward":
+		// A configured leader completion follows the same queue as the direct
+		// Back/Forward binding. The outer Update records the outgoing view and
+		// executes the queued direction.
+		if direction := globalViewNavigationDirection(action); direction != nil {
+			m.viewNavigation.pending = *direction
+			m.viewNavigation.hasPending = true
+			m.navigationSuppressKey()
+		}
+		return nil
 	case "global.open_agents":
 		// Rust #62990: leader a opens the Command Center, or focuses the dock
 		// that is already beside the conversation.
@@ -312,4 +325,24 @@ func (m *Model) clearLeaderChord() {
 	m.leaderChordCompletion = ""
 	m.leaderChordActions = nil
 	m.leaderChordAction = ""
+}
+
+// viewNavigationActionActive gates configured chord/leader completions on the
+// same keymap contexts that own Back/Forward at runtime. In particular, agents
+// h/l stay agents actions in Command Center.
+func (m *Model) viewNavigationActionActive(context string, action string) bool {
+	if context != "global" || (action != "back" && action != "forward") {
+		return true
+	}
+	return m.allowsViewNavigation()
+}
+
+// globalViewNavigationDirection maps the two global action names to the queue
+// direction.
+func globalViewNavigationDirection(action string) *viewNavigationDirection {
+	direction := viewNavigationBack
+	if action == "global.forward" {
+		direction = viewNavigationForward
+	}
+	return &direction
 }

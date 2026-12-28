@@ -2336,6 +2336,8 @@ type Model struct {
 	// for the exact draft it was dismissed on (Rust dismissed_argument_token).
 	slashArgumentDismissed string
 	agentsOverview         *agentsoverview.View
+	// viewNavigation is the Rust #70413 Back/Forward history for main screens.
+	viewNavigation viewNavigation
 	// agentsOverviewDockFocus is the docked Command Center's input owner:
 	// agentsOverviewDockCenter or agentsOverviewDockConversation, empty while
 	// the dock is closed (Rust #62986 workspace focus).
@@ -4273,6 +4275,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		terminalSize:                       options.TerminalSize,
 		sizeMonitorEnabled:                 terminalSizeMonitorNeeded(runtime.GOOS, os.Getenv),
 		agentsOverviewEmbedded:             options.AgentsOverviewEmbedded,
+		viewNavigation:                     newViewNavigation(),
 		onAgentsOverviewRefresh:            options.OnAgentsOverviewRefresh,
 		onAgentsOverviewSearch:             options.OnAgentsOverviewSearch,
 		onAcknowledgeThreadRead:            options.OnAcknowledgeThreadRead,
@@ -4879,6 +4882,14 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 	if !ok || next == nil {
 		m.keyUpdate = false
 		return model, cmd
+	}
+	next.recordMainView()
+	if navigationCmd := next.applyPendingViewNavigation(); navigationCmd != nil {
+		if cmd == nil {
+			cmd = navigationCmd
+		} else {
+			cmd = bubbletea.Batch(cmd, navigationCmd)
+		}
 	}
 	if next.recapOffered && next.recapPreferenceSeen {
 		next.recapOffered = false
@@ -5802,7 +5813,8 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		// Rust #63184: returning to the calling conversation shows the file the
 		// model asked for while another thread was visible.
-		return m, batchSideCommands(m.refreshStatusControlsCmd(), m.drainPendingSidebarOpens())
+		navigationCmd := m.completePendingViewNavigationArrival(msg.ThreadID, msg.Err)
+		return m, batchSideCommands(m.refreshStatusControlsCmd(), m.drainPendingSidebarOpens(), navigationCmd)
 	case SidebarOpenRequestMsg:
 		return m, m.applySidebarOpenRequest(msg)
 	case SideChatsLoadedMsg:
@@ -6052,8 +6064,19 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 				return m, cmd
 			}
 			if m.agentsOverviewCenterOwnsInput() {
+				// Rust #70413: the root Command Center accepts Back/Forward
+				// until a nested editor (search, rename, help, ...) owns the keys.
+				// Chords still complete before navigation is checked.
+				if handled, cmd := m.handleKeyChordKey(keySpecFromKeyMsg(msg), m.currentTime()); handled {
+					return m, cmd
+				}
+				// Completed chords (and an already-pending leader prefix) are
+				// routed before direct Back/Forward and before Agents' h/l.
 				if handled, cmd := m.handleAgentsOverviewWorkspaceChord(keySpecFromKeyMsg(msg)); handled {
 					return m, cmd
+				}
+				if m.requestViewNavigationKey(msg) {
+					return m, nil
 				}
 				return m, m.updateAgentsOverviewKey(msg)
 			}
@@ -6243,6 +6266,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		}
 		if handled, cmd := m.handleLeaderChordKey(keySpec, nil); handled {
 			return m, cmd
+		}
+		// Rust #70413: Back/Forward run against the main screens. The outer
+		// Update executes the queued direction after recording this view.
+		if m.requestViewNavigationKey(msg) {
+			return m, nil
 		}
 		// Rust #65774: configured chat row-scroll shortcuts move the owned
 		// transcript one wrapped row without touching the composer draft.

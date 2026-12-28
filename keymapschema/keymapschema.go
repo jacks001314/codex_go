@@ -33,6 +33,8 @@ var ContextActions = map[string]map[string]struct{}{
 		"hide_pane":                {},
 		"hide_all_sidebars":        {},
 		"toggle_pane_zoom":         {},
+		"back":                     {},
+		"forward":                  {},
 		"minimize_pane_width":      {},
 		"maximize_pane_width":      {},
 		"equalize_pane_widths":     {},
