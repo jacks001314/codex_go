@@ -256,7 +256,7 @@ func (s *PluginService) ResolveConfigMarketplacesWithSelection(values map[string
 // (Rust PluginMarketplaceContext::list_marketplaces, #70386). A nil states
 // value falls back to the configured table in values.
 func (s *PluginService) ResolveConfigMarketplacesWithStates(values map[string]any, selection *MarketplaceSelection, states *ConfiguredPluginStates) ([]PluginMarketplaceEntry, []MarketplaceLoadErrorInfo) {
-	if s == nil || len(values) == 0 {
+	if s == nil || len(values) == 0 || !s.HasLocalMarketplaceProvider() {
 		return nil, nil
 	}
 	s.mu.Lock()
@@ -298,7 +298,7 @@ func (s *PluginService) ResolveConfigMarketplacesForCWD(values map[string]any, c
 }
 
 func (s *PluginService) resolveConfigMarketplacesForCWD(values map[string]any, cwd string, selection *MarketplaceSelection, states *ConfiguredPluginStates) ([]PluginMarketplaceEntry, []PluginDetail, []MarketplaceLoadErrorInfo) {
-	if s == nil || len(values) == 0 {
+	if s == nil || len(values) == 0 || !s.HasLocalMarketplaceProvider() {
 		return nil, nil, nil
 	}
 	s.mu.Lock()

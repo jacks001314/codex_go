@@ -1465,6 +1465,11 @@ type PluginService struct {
 	// #49100 PluginsConfigInput::remote_http_clients). A shallow copy of the
 	// service shares the pool; independently created services do not.
 	remoteHTTPPool *RemotePluginHTTPPool
+	// discoveryProvider selects and combines host plugin catalog layers. The
+	// default stack combines local configured marketplaces and the account-
+	// backed remote directory in that order.
+	discoveryProvider           PluginDiscoveryProvider
+	discoveryProviderConfigured bool
 	// runtimeAuthProvider resolves runtime request credentials for remote
 	// plugin traffic when runtime agent instances are enabled (Rust #59564).
 	runtimeAuthProvider RuntimeAuthProvider
@@ -1534,7 +1539,91 @@ func NewPluginService() *PluginService {
 		restrictionProduct:            "codex",
 		manifests:                     newManifestCache(),
 		remoteHTTPPool:                NewRemotePluginHTTPPool(),
+		discoveryProvider: NewCompositePluginProvider(
+			LocalMarketplaceProvider{},
+			RemoteMarketplaceProvider{},
+		),
 	}
+}
+
+// SetDiscoveryProvider installs the host's plugin discovery layers. A nil
+// provider intentionally disables implicit host discovery; use an empty
+// CompositePluginProvider for the same behavior explicitly.
+func (s *PluginService) SetDiscoveryProvider(provider PluginDiscoveryProvider) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.discoveryProvider = provider
+	s.discoveryProviderConfigured = true
+	s.mu.Unlock()
+}
+
+// DiscoveryProvider returns the installed discovery provider.
+func (s *PluginService) DiscoveryProvider() PluginDiscoveryProvider {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.discoveryProvider
+}
+
+func (s *PluginService) discoveryProviderLocked() PluginDiscoveryProvider {
+	if s == nil {
+		return nil
+	}
+	return s.discoveryProvider
+}
+
+func (s *PluginService) hasLocalMarketplaceProviderLocked() bool {
+	if s == nil {
+		return false
+	}
+	if s.discoveryProvider == nil {
+		// Preserve legacy behavior for zero-value services that never installed a
+		// provider, while an explicit SetDiscoveryProvider(nil) disables local
+		// discovery just like an empty provider stack.
+		return !s.discoveryProviderConfigured
+	}
+	return s.discoveryProvider.LocalMarketplaces()
+}
+
+// HasLocalMarketplaceProvider reports whether the installed discovery stack
+// contains a local marketplace layer.
+func (s *PluginService) HasLocalMarketplaceProvider() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	hasLocal := s.hasLocalMarketplaceProviderLocked()
+	s.mu.Unlock()
+	return hasLocal
+}
+
+// MarketplaceSources selects the local and remote discovery sources for this
+// request from the installed provider stack.
+func (s *PluginService) MarketplaceSources(remotePluginEnabled bool, authMode string) MarketplaceSources {
+	if s == nil {
+		return MarketplaceSources{}
+	}
+	s.mu.Lock()
+	provider := s.discoveryProviderLocked()
+	// A zero-value service (no provider ever installed) predates provider
+	// injection and keeps local discovery as its compatible default. An
+	// explicit SetDiscoveryProvider(nil) or an empty composite disables it.
+	hasLocal := s.hasLocalMarketplaceProviderLocked()
+	s.mu.Unlock()
+	if provider == nil {
+		if hasLocal {
+			return MarketplaceSources{Local: true}
+		}
+		return MarketplaceSources{}
+	}
+	return provider.MarketplaceSources(MarketplaceQuery{
+		RemotePluginEnabled: remotePluginEnabled,
+		AuthMode:            authMode,
+	})
 }
 
 // SetRestrictionProduct overrides the session product matched against
@@ -2342,22 +2431,46 @@ func resolvePluginDetailInstallation(codexHome string, detail *PluginDetail) {
 }
 
 func (s *PluginService) List(params *PluginListParams) *PluginListResponse {
+	return s.ListWithSources(params, s.MarketplaceSources(true, s.runtimeAuthMode()))
+}
+
+func (s *PluginService) runtimeAuthMode() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.TrimSpace(s.authMode)
+}
+
+// ListWithSources returns the catalog selected by the caller's provider
+// source set. Installed packages remain available independently of discovery.
+func (s *PluginService) ListWithSources(params *PluginListParams, sources MarketplaceSources) *PluginListResponse {
 	if params == nil {
 		params = &PluginListParams{}
+	}
+	if s == nil {
+		return &PluginListResponse{Marketplaces: []PluginMarketplaceEntry{}, MarketplaceLoadErrors: []MarketplaceLoadErrorInfo{}, FeaturedPluginIDs: []string{}}
 	}
 	s.mu.Lock()
 	storedDetails := make([]PluginDetail, 0, len(s.plugins))
 	for _, detail := range s.plugins {
 		storedDetails = append(storedDetails, cloneDetail(detail))
 	}
-	marketplaces := s.marketplaceListLocked()
+	provider := s.discoveryProviderLocked()
 	target := s.targetCuratedMarketplace
 	policy := s.activationPolicy
 	marketplacePolicy := s.marketplacePolicy
-	codexHome := s.codexHome
+	codexHome := s.codexHostForDiscovery()
 	states := s.configuredPluginStatesLocked()
 	s.mu.Unlock()
-	loadedDetails, loadErrors := loadMarketplacePlugins(marketplaces, s.manifests)
+	var discoveredOutcome MarketplaceDiscoveryOutcome
+	if provider != nil {
+		discoveredOutcome = provider.ListMarketplaces(s, sources)
+	}
+	marketplaces := append([]Marketplace(nil), discoveredOutcome.Marketplaces...)
+	loadedDetails, marketplaceLoadErrors := loadMarketplacePlugins(marketplaces, s.manifests)
+	loadErrors := append(append([]MarketplaceLoadErrorInfo(nil), discoveredOutcome.Errors...), marketplaceLoadErrors...)
 	// Rust #70386: a marketplace entry that is not configured reports neither
 	// installed nor an installed path, even if a cached package exists on disk.
 	for i := range loadedDetails {
@@ -2372,6 +2485,8 @@ func (s *PluginService) List(params *PluginListParams) *PluginListResponse {
 			summary.InstalledPath = nil
 		}
 	}
+	// Stored installed packages survive missing discovery layers, while the
+	// marketplace-derived rows are governed by the selected sources.
 	details := routePluginDetails(filterPluginDetailsByMarketplacePolicy(mergePluginDetails(storedDetails, loadedDetails, policy), marketplaces, marketplacePolicy), target)
 	plugins := make([]PluginSummary, 0, len(details))
 	for _, detail := range details {
@@ -2393,22 +2508,45 @@ func (s *PluginService) List(params *PluginListParams) *PluginListResponse {
 	}
 }
 
+func (s *PluginService) codexHostForDiscovery() string {
+	if s == nil {
+		return ""
+	}
+	return s.codexHome
+}
+
 func (s *PluginService) Installed(params *PluginInstalledParams) *PluginInstalledResponse {
+	return s.InstalledWithSources(params, s.MarketplaceSources(true, s.runtimeAuthMode()))
+}
+
+// InstalledWithSources lists installed packages for the selected discovery
+// sources. An empty provider stack keeps stored installed packages visible.
+func (s *PluginService) InstalledWithSources(params *PluginInstalledParams, sources MarketplaceSources) *PluginInstalledResponse {
 	if params == nil {
 		params = &PluginInstalledParams{}
 	}
+	if s == nil {
+		return &PluginInstalledResponse{Marketplaces: []PluginMarketplaceEntry{}, MarketplaceLoadErrors: []MarketplaceLoadErrorInfo{}}
+	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	marketplaces := s.marketplaceListLocked()
-	codexHome := s.codexHome
+	target := s.targetCuratedMarketplace
+	provider := s.discoveryProviderLocked()
+	codexHome := s.codexHostForDiscovery()
+	marketplacePolicy := s.marketplacePolicy
 	details := make([]PluginDetail, 0, len(s.plugins))
 	for _, detail := range s.plugins {
 		details = append(details, cloneDetail(detail))
 	}
-	details = s.filterPluginDetailsForPolicyLocked(details, marketplaces)
+	s.mu.Unlock()
+	var discovered MarketplaceDiscoveryOutcome
+	if provider != nil {
+		discovered = provider.ListInstalledPlugins(s, sources)
+	}
+	marketplaces := append([]Marketplace(nil), discovered.Marketplaces...)
+	details = filterPluginDetailsByMarketplacePolicy(details, marketplaces, marketplacePolicy)
 	plugins := make([]PluginSummary, 0, len(details))
 	for _, detail := range details {
-		if detail.Summary.Installed && pluginEligibleForCuratedTarget(detail.Summary.ID, detail.Summary.MarketplaceName, s.targetCuratedMarketplace) {
+		if detail.Summary.Installed && pluginEligibleForCuratedTarget(detail.Summary.ID, detail.Summary.MarketplaceName, target) {
 			summary := cloneSummary(detail.Summary)
 			resolvePluginSummaryInstallation(codexHome, &summary)
 			plugins = append(plugins, summary)
@@ -2427,13 +2565,13 @@ func (s *PluginService) Installed(params *PluginInstalledParams) *PluginInstalle
 			Keywords:          []string{},
 		})
 	}
-	plugins = routePluginSummaries(plugins, s.targetCuratedMarketplace)
+	plugins = routePluginSummaries(plugins, target)
 	sort.SliceStable(plugins, func(i int, j int) bool {
 		return plugins[i].ID < plugins[j].ID
 	})
 	return &PluginInstalledResponse{
 		Marketplaces:          marketplaceEntries(marketplaces, plugins),
-		MarketplaceLoadErrors: []MarketplaceLoadErrorInfo{},
+		MarketplaceLoadErrors: append([]MarketplaceLoadErrorInfo(nil), discovered.Errors...),
 		Plugins:               plugins,
 	}
 }
@@ -2666,39 +2804,33 @@ func (s *PluginService) DiscoverableInstallCandidatesContext(ctx context.Context
 		ctx = context.Background()
 	}
 	s.mu.Lock()
-	storedDetails := make([]PluginDetail, 0, len(s.plugins))
-	for _, detail := range s.plugins {
-		storedDetails = append(storedDetails, cloneDetail(detail))
-	}
-	marketplaces := s.marketplaceListLocked()
-	target := s.targetCuratedMarketplace
-	policy := s.activationPolicy
+	remoteEnabled := s.targetCuratedMarketplace == TargetCuratedOpenAIWithRemote
+	authMode := strings.TrimSpace(s.authMode)
+	provider := s.discoveryProviderLocked()
+	hasLocal := s.hasLocalMarketplaceProviderLocked()
 	s.mu.Unlock()
-	loadedDetails, _ := loadMarketplacePlugins(marketplaces, s.manifests)
-	details := routePluginDetails(mergePluginDetails(storedDetails, loadedDetails, policy), target)
-	details = s.materializeInstalledDiscoverableDetailsBestEffort(details)
-	if endpointCandidates, ok := s.suggestedDiscoverableCandidates(ctx); ok {
-		return endpointCandidates
+	input := &PluginDiscoveryInput{}
+	if provider == nil {
+		if !hasLocal {
+			return nil
+		}
+		out, err := s.localDiscoverySuggestions(ctx, input)
+		if err != nil {
+			return nil
+		}
+		return out
 	}
-	out := make([]DiscoverableInfo, 0, len(details))
-	for _, detail := range details {
-		summary := detail.Summary
-		if summary.InstallPolicy == InstallBlocked || summary.ID == "" {
-			continue
-		}
-		if summary.Installed {
-			out = append(out, discoverableConnectorCandidatesFromDetail(&detail)...)
-			continue
-		}
-		out = append(out, discoverablePluginCandidateFromDetail(&detail))
-	}
-	out = dedupeDiscoverableCandidates(out)
-	sort.SliceStable(out, func(i int, j int) bool {
-		if out[i].Name == out[j].Name {
-			return out[i].ID < out[j].ID
-		}
-		return out[i].Name < out[j].Name
+	sources := provider.MarketplaceSources(MarketplaceQuery{
+		RemotePluginEnabled: remoteEnabled,
+		AuthMode:            authMode,
 	})
+	if !hasLocal && !sources.Local && !sources.Remote {
+		return nil
+	}
+	out, err := provider.ListSuggestions(s, ctx, input, sources)
+	if err != nil {
+		return nil
+	}
 	return out
 }
 
@@ -2884,6 +3016,7 @@ func (s *PluginService) Read(params *PluginReadParams) (*PluginReadResponse, err
 	for _, detail := range s.plugins {
 		storedDetails = append(storedDetails, cloneDetail(detail))
 	}
+	hasLocal := s.hasLocalMarketplaceProviderLocked()
 	marketplaces := s.marketplaceListLocked()
 	target := s.targetCuratedMarketplace
 	policy := s.activationPolicy
@@ -2892,7 +3025,13 @@ func (s *PluginService) Read(params *PluginReadParams) (*PluginReadResponse, err
 	states := s.configuredPluginStatesLocked()
 	s.mu.Unlock()
 	loadedDetails, _ := loadMarketplacePlugins(marketplaces, s.manifests)
-	details := filterPluginDetailsByMarketplacePolicy(mergePluginDetails(storedDetails, loadedDetails, policy), marketplaces, marketplacePolicy)
+	merged := mergePluginDetails(storedDetails, loadedDetails, policy)
+	if hasLocal {
+		merged = filterPluginDetailsByMarketplacePolicy(merged, marketplaces, marketplacePolicy)
+	} else {
+		merged = storedDetails
+	}
+	details := merged
 	for _, detail := range routePluginDetails(details, target) {
 		response := readPluginDetailResponse(detail, params)
 		if response == nil {
@@ -3087,13 +3226,20 @@ func (s *PluginService) readInstalledPluginSkill(params *PluginSkillReadParams) 
 	for _, detail := range s.plugins {
 		storedDetails = append(storedDetails, cloneDetail(detail))
 	}
+	hasLocal := s.hasLocalMarketplaceProviderLocked()
 	marketplaces := s.marketplaceListLocked()
 	target := s.targetCuratedMarketplace
 	policy := s.activationPolicy
 	marketplacePolicy := s.marketplacePolicy
 	s.mu.Unlock()
 	loadedDetails, _ := loadMarketplacePlugins(marketplaces, s.manifests)
-	details := filterPluginDetailsByMarketplacePolicy(mergePluginDetails(storedDetails, loadedDetails, policy), marketplaces, marketplacePolicy)
+	merged := mergePluginDetails(storedDetails, loadedDetails, policy)
+	if hasLocal {
+		merged = filterPluginDetailsByMarketplacePolicy(merged, marketplaces, marketplacePolicy)
+	} else {
+		merged = storedDetails
+	}
+	details := merged
 	for _, detail := range routePluginDetails(details, target) {
 		if !pluginDetailMatchesSkillRead(&detail, params) {
 			continue
@@ -3641,7 +3787,7 @@ func (s *PluginService) Install(params *PluginInstallParams) (*PluginInstallResp
 		s.syncConfiguredPluginStatesFromConfig()
 		return &PluginInstallResponse{PluginID: detail.Summary.ID, AuthPolicy: detail.Summary.AuthPolicy, AppsNeedingAuth: appsNeedingAuthForInstall(&detail)}, nil
 	}
-	marketplaces := s.marketplaceListLocked()
+	marketplaces := s.runtimeLocalMarketplaceListLocked()
 	target := s.targetCuratedMarketplace
 	s.mu.Unlock()
 	loadedDetails, _ := loadMarketplacePlugins(marketplaces, s.manifests)
@@ -3719,7 +3865,7 @@ func (s *PluginService) HydrateRecommendedPluginMetadata(remotePluginID string) 
 		}
 		return materialized, true, nil
 	}
-	marketplaces := s.marketplaceListLocked()
+	marketplaces := s.runtimeLocalMarketplaceListLocked()
 	target := s.targetCuratedMarketplace
 	s.mu.Unlock()
 	loadedDetails, _ := loadMarketplacePlugins(marketplaces, s.manifests)
@@ -4207,23 +4353,18 @@ func (s *PluginService) DeleteShare(params *PluginShareDeleteParams) (*PluginSha
 	return &PluginShareDeleteResponse{}, nil
 }
 
+func (s *PluginService) runtimeLocalMarketplaceListLocked() []Marketplace {
+	if !s.hasLocalMarketplaceProviderLocked() {
+		return nil
+	}
+	return s.marketplaceListLocked()
+}
+
 func (s *PluginService) marketplaceListLocked() []Marketplace {
-	marketplaces := make([]Marketplace, 0, len(s.marketplaces))
-	for _, marketplace := range s.marketplaces {
-		marketplaces = append(marketplaces, marketplace)
+	if !s.hasLocalMarketplaceProviderLocked() {
+		return nil
 	}
-	curated := s.implicitCuratedMarketplaceLocked()
-	marketplaces = appendImplicitCuratedMarketplace(marketplaces, curated)
-	if s.marketplacePolicy != nil && s.marketplacePolicy.IsRestricted() {
-		marketplaces = s.filterMarketplacesByPolicyLocked(marketplaces)
-	} else {
-		marketplaces = filterReservedMarketplaceSpoofs(marketplaces, curated)
-	}
-	marketplaces = routeMarketplaces(marketplaces, s.targetCuratedMarketplace)
-	sort.SliceStable(marketplaces, func(i int, j int) bool {
-		return marketplaces[i].Name < marketplaces[j].Name
-	})
-	return marketplaces
+	return s.localMarketplacesLocked(true)
 }
 
 // filterReservedMarketplaceSpoofs drops marketplaces that claim names reserved

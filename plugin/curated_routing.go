@@ -192,6 +192,7 @@ func (s *PluginService) enabledPluginDetailsSnapshot() []PluginDetail {
 	for _, detail := range s.plugins {
 		stored = append(stored, cloneDetail(detail))
 	}
+	hasLocal := s.hasLocalMarketplaceProviderLocked()
 	marketplaces := s.marketplaceListLocked()
 	target := s.targetCuratedMarketplace
 	manifests := s.manifests
@@ -199,7 +200,15 @@ func (s *PluginService) enabledPluginDetailsSnapshot() []PluginDetail {
 	marketplacePolicy := s.marketplacePolicy
 	s.mu.Unlock()
 	discovered, _ := loadMarketplacePlugins(marketplaces, manifests)
-	details := routePluginDetails(filterPluginDetailsByMarketplacePolicy(mergePluginDetails(stored, discovered, policy), marketplaces, marketplacePolicy), target)
+	merged := mergePluginDetails(stored, discovered, policy)
+	if hasLocal {
+		merged = filterPluginDetailsByMarketplacePolicy(merged, marketplaces, marketplacePolicy)
+	} else {
+		// Without a local discovery layer, stored installed packages and hooks
+		// remain available independently of marketplace discovery.
+		merged = stored
+	}
+	details := routePluginDetails(merged, target)
 	out := make([]PluginDetail, 0, len(details))
 	for _, detail := range details {
 		if detail.Summary.Installed && detail.Summary.Enabled {

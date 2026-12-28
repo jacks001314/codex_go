@@ -65,10 +65,14 @@ func (s *PluginService) HasConfiguredCuratedPlugins() bool {
 // StartCuratedRepoSync materializes the shared OpenAI plugin repository once per
 // service at a time. Completion is reported only after the new catalog is on disk.
 func (s *PluginService) StartCuratedRepoSync(onChanged func()) bool {
-	if s == nil || s.TargetCuratedMarketplace() == TargetCuratedOpenAIWithRemote {
+	if s == nil {
 		return false
 	}
 	s.mu.Lock()
+	if !s.hasLocalMarketplaceProviderLocked() || s.targetCuratedMarketplace == TargetCuratedOpenAIWithRemote {
+		s.mu.Unlock()
+		return false
+	}
 	if s.curatedSyncInFlight || strings.TrimSpace(s.codexHome) == "" {
 		s.mu.Unlock()
 		return false

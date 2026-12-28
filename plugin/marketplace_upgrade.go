@@ -33,7 +33,7 @@ func (s *PluginService) UpgradeConfiguredMarketplaces(values map[string]any, mar
 // background Git operations ignore repository-scoped configuration, and a
 // successful activation refreshes derived plugin state.
 func (s *PluginService) StartConfiguredMarketplaceAutoUpgrade(values map[string]any, reload MarketplaceConfigReload, onChanged func()) bool {
-	if s == nil {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
 		return false
 	}
 	s.mu.Lock()
@@ -67,6 +67,9 @@ func (s *PluginService) StartConfiguredMarketplaceAutoUpgrade(values map[string]
 func (s *PluginService) upgradeConfiguredMarketplaces(values map[string]any, marketplaceName string, reload MarketplaceConfigReload, automatic bool) (*MarketplaceUpgradeResponse, error) {
 	if s == nil {
 		return &MarketplaceUpgradeResponse{SelectedMarketplaces: []string{}, UpgradedRoots: []string{}, Errors: []MarketplaceUpgradeErrorInfo{}}, nil
+	}
+	if !s.HasLocalMarketplaceProvider() {
+		return nil, fmt.Errorf("%w: local marketplace upgrades are unavailable", ErrInvalidPluginRequest)
 	}
 	s.mu.Lock()
 	installRoot := s.marketplaceInstallRoot

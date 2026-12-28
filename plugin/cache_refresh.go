@@ -784,6 +784,9 @@ func (s *PluginService) startNonCuratedCacheRefresh(force bool, configured []Plu
 }
 
 func (s *PluginService) startNonCuratedCacheRefreshMode(force bool, configured []PluginDetail, reload MarketplaceConfigReload, onChanged EffectivePluginsChangedCallback, legacyNotify bool) bool {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
+		return false
+	}
 	candidates := configured
 	if candidates == nil {
 		s.mu.Lock()

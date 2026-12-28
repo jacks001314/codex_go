@@ -14654,10 +14654,14 @@ func (r *RuntimeRouter) configureSuggestedPluginProviderForTurn(cfg *config.Conf
 	}
 	codexHome := strings.TrimSpace(r.services.Config.CodexHome())
 	resolved, err := r.resolveAuthWithLoginRestrictions(codexHome)
-	if err != nil || resolved == nil || (&resolved.Auth).BackendMode() != "chatgpt" {
+	if err != nil || resolved == nil || !r.services.Plugins.MarketplaceSources(features.Enabled(cfg.FeatureSettings(), "remote_plugin"), (&resolved.Auth).Mode()).Remote {
 		r.services.Plugins.SetSuggestedPluginProviderWithKey(nil, "")
 		return
 	}
+	// Remote plugin discovery is available to every Codex-backend auth mode.
+	// Token-backed modes (ChatGPT OAuth and external tokens) can fetch the
+	// recommendation endpoint. Modes without an access token retain cached
+	// catalog discovery without sending unauthenticated requests.
 	accessToken := suggestedPluginAccessTokenFromAuth(&resolved.Auth)
 	if accessToken == "" {
 		r.services.Plugins.SetSuggestedPluginProviderWithKey(nil, "")

@@ -26,7 +26,7 @@ func (s *PluginService) ResolveMarketplaceContext(scopes []MarketplaceConfigScop
 // the marketplace manifest fallback bytes needed to compare materialized Git
 // and NPM sources during cache refresh (Rust #70614).
 func (s *PluginService) resolveMarketplaceContext(scopes []MarketplaceConfigScope, states ConfiguredPluginStates) ([]PluginMarketplaceEntry, []PluginDetail, []MarketplaceLoadErrorInfo) {
-	if s == nil {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
 		return nil, nil, nil
 	}
 	selection := NewMarketplaceSelection()
@@ -46,6 +46,9 @@ func (s *PluginService) resolveMarketplaceContext(scopes []MarketplaceConfigScop
 // request from resolved marketplace entries, mirroring
 // PluginMarketplaceContext::non_curated_cache_refresh_request (#70614).
 func (s *PluginService) NonCuratedCacheRefreshRequestForMarketplaces(entries []PluginMarketplaceEntry, states ConfiguredPluginStates) (NonCuratedCacheRefreshRequest, bool) {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
+		return NonCuratedCacheRefreshRequest{}, false
+	}
 	request := NonCuratedCacheRefreshRequest{
 		Mode:    NonCuratedCacheRefreshIfVersionChanged,
 		GitMode: PluginGitAutomatic,
@@ -279,6 +282,9 @@ func sameConfiguredSource(left, right PluginSource) bool {
 // and synchronously refreshes configured non-curated plugins (Rust
 // refresh_non_curated_plugin_cache_for_context + PluginGitMode::Manual).
 func (s *PluginService) RefreshNonCuratedPluginCacheForScopes(scopes []MarketplaceConfigScope, states ConfiguredPluginStates) bool {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
+		return false
+	}
 	request, ok := s.refreshRequestForScopes(scopes, states)
 	if !ok {
 		return false
@@ -291,6 +297,9 @@ func (s *PluginService) RefreshNonCuratedPluginCacheForScopes(scopes []Marketpla
 // StartNonCuratedCacheRefreshForScopes resolves the request-wide marketplaces
 // and schedules a background refresh for configured non-curated plugins.
 func (s *PluginService) StartNonCuratedCacheRefreshForScopes(scopes []MarketplaceConfigScope, states ConfiguredPluginStates, onChanged EffectivePluginsChangedCallback) bool {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
+		return false
+	}
 	request, ok := s.refreshRequestForScopes(scopes, states)
 	if !ok {
 		return false
@@ -314,6 +323,9 @@ func (s *PluginService) refreshRequestForScopes(scopes []MarketplaceConfigScope,
 // non-curated sources on a router without a Config service. It mirrors the
 // sync branch of plugin/list for direct PluginService embedders.
 func (s *PluginService) RefreshInstalledNonCuratedPluginCache(force bool) bool {
+	if s == nil || !s.HasLocalMarketplaceProvider() {
+		return false
+	}
 	request, ok := s.installedNonCuratedCacheRefreshRequest(force)
 	if !ok {
 		return false

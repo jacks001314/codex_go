@@ -16116,7 +16116,8 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 	// Rust #40954: the plugin catalog honors the effective config stack. When the
 	// plugins feature is disabled it returns an empty catalog; when `cwds` are
 	// omitted/empty the catalog config excludes project config.
-	includeLocal := len(params.MarketplaceKinds) == 0
+	explicitMarketplaceKinds := len(params.MarketplaceKinds) > 0
+	includeLocal := !explicitMarketplaceKinds
 	for _, kind := range params.MarketplaceKinds {
 		if kind == string(plugin.PluginListMarketplaceLocal) {
 			includeLocal = true
@@ -16130,6 +16131,10 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 			FeaturedPluginIDs:     []string{},
 		}, nil
 	}
+	settings := r.pluginRequestSettings(params.CWDs)
+	includeGlobalRemote := settings.remotePluginEnabled && !explicitMarketplaceKinds
+	sources := r.requirePlugins().MarketplaceSources(includeGlobalRemote, settings.authMode)
+	includeLocal = includeLocal && sources.Local
 	if includeLocal && r.services.Config == nil {
 		if params.ForceRefetch {
 			if r.requirePlugins().RefreshInstalledNonCuratedPluginCache(true) {
@@ -16144,12 +16149,14 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 		}
 	}
 
-	response := r.requirePlugins().List(&params)
+	response := r.requirePlugins().ListWithSources(&params, sources)
 	response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
-	entries, contextLoadErrors := r.requirePlugins().ResolveMarketplaceContext(marketplaceContext.Scopes, marketplaceContext.States)
-	if len(entries) > 0 || len(contextLoadErrors) > 0 {
-		response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
-		response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, contextLoadErrors...)
+	if sources.Local {
+		entries, contextLoadErrors := r.requirePlugins().ResolveMarketplaceContext(marketplaceContext.Scopes, marketplaceContext.States)
+		if len(entries) > 0 || len(contextLoadErrors) > 0 {
+			response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
+			response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, contextLoadErrors...)
+		}
 	}
 	if includeLocal && !params.ForceRefetch {
 		if r.services.Config == nil {
@@ -16158,9 +16165,10 @@ func (r *RuntimeRouter) handlePluginList(request *Request) (*plugin.PluginListRe
 			r.requirePlugins().StartNonCuratedCacheRefreshForScopes(marketplaceContext.Scopes, marketplaceContext.States, r.effectivePluginsChangedWithChange)
 		}
 	}
-	if r.services.Plugins.TargetCuratedMarketplace() == plugin.TargetCuratedOpenAIWithRemote {
+	if sources.RemoteMarketplace() != "" {
 		r.startInstalledRemotePluginSync()
-	} else if !includeLocal {
+	}
+	if sources.CuratedSync() && !includeLocal {
 		r.maybeStartCuratedRepoSync(true)
 	}
 	return response, nil
@@ -16354,16 +16362,21 @@ func (r *RuntimeRouter) handlePluginInstalled(request *Request) (*plugin.PluginI
 	if err := request.DecodeParams(&params); err != nil {
 		return nil, err
 	}
-	response := r.requirePlugins().Installed(&params)
-	marketplaceContext, loadErrors := r.loadPluginMarketplaceContext(params.CWDs, true)
+	settings := r.pluginRequestSettings(params.CWDs)
+	sources := r.requirePlugins().MarketplaceSources(settings.remotePluginEnabled, settings.authMode)
+	response := r.requirePlugins().InstalledWithSources(&params, sources)
+	marketplaceContext, loadErrors := r.loadPluginMarketplaceContext(params.CWDs, sources.Local)
 	response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, loadErrors...)
-	if len(marketplaceContext.Scopes) == 0 {
-		return response, nil
+	if sources.Local && len(marketplaceContext.Scopes) > 0 {
+		entries, contextLoadErrors := r.requirePlugins().ResolveMarketplaceContext(marketplaceContext.Scopes, marketplaceContext.States)
+		if len(entries) > 0 || len(contextLoadErrors) > 0 {
+			response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
+			response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, contextLoadErrors...)
+		}
 	}
-	entries, contextLoadErrors := r.requirePlugins().ResolveMarketplaceContext(marketplaceContext.Scopes, marketplaceContext.States)
-	if len(entries) > 0 || len(contextLoadErrors) > 0 {
-		response.Marketplaces = mergePluginMarketplaceEntries(response.Marketplaces, entries)
-		response.MarketplaceLoadErrors = append(response.MarketplaceLoadErrors, contextLoadErrors...)
+	response.Marketplaces = filterPluginInstalledMarketplaces(response.Marketplaces, sources, settings)
+	if sources.RemoteMarketplace() != "" {
+		r.startInstalledRemotePluginSync()
 	}
 	return response, nil
 }
@@ -18825,13 +18838,123 @@ func (r *RuntimeRouter) maybeStartCuratedRepoSync(force bool) {
 	}
 	applyPluginMarketplacePolicy(r.services.Plugins, r.services.Config, read.Config)
 	cfg := config.NewConfigFromRead(read)
-	if !features.Enabled(cfg.FeatureSettings(), "plugins") || r.services.Plugins.TargetCuratedMarketplace() == plugin.TargetCuratedOpenAIWithRemote {
+	if !features.Enabled(cfg.FeatureSettings(), "plugins") {
+		return
+	}
+	snapshot := r.accountAuthSnapshot(strings.TrimSpace(r.services.Config.CodexHome()))
+	authMode := ""
+	if snapshot != nil {
+		authMode = snapshot.Mode()
+	}
+	sources := r.services.Plugins.MarketplaceSources(features.Enabled(cfg.FeatureSettings(), "remote_plugin"), authMode)
+	if !sources.CuratedSync() {
 		return
 	}
 	if !force && !r.services.Plugins.HasConfiguredCuratedPlugins() {
 		return
 	}
 	r.services.Plugins.StartCuratedRepoSync(r.effectivePluginsChanged)
+}
+
+type pluginRequestSettings struct {
+	remotePluginEnabled  bool
+	pluginSharingEnabled bool
+	authMode             string
+}
+
+// pluginRequestSettings captures the request's effective feature and auth
+// selection used to choose discovery providers before any catalog I/O.
+func (r *RuntimeRouter) pluginRequestSettings(cwds []string) pluginRequestSettings {
+	settings := pluginRequestSettings{}
+	read, err := r.pluginCatalogConfig(cwds)
+	if err == nil && read != nil {
+		cfg := config.NewConfigFromRead(read)
+		featuresSettings := cfg.FeatureSettings()
+		settings.remotePluginEnabled = features.Enabled(featuresSettings, "plugins") && features.Enabled(featuresSettings, "remote_plugin")
+		settings.pluginSharingEnabled = features.Enabled(featuresSettings, "plugins") && features.Enabled(featuresSettings, "plugin_sharing")
+	}
+	codexHome := ""
+	if r != nil && r.services.Config != nil {
+		codexHome = strings.TrimSpace(r.services.Config.CodexHome())
+	}
+	if snapshot := r.accountAuthSnapshot(codexHome); snapshot != nil {
+		settings.authMode = snapshot.Mode()
+	}
+	return settings
+}
+
+// filterPluginInstalledMarketplaces mirrors Rust's plugin/installed visibility
+// filter: only installed remote marketplace scopes selected by the effective
+// features are returned, and a superseding remote source hides conflicting
+// installed curated entries.
+func filterPluginInstalledMarketplaces(entries []plugin.PluginMarketplaceEntry, sources plugin.MarketplaceSources, settings pluginRequestSettings) []plugin.PluginMarketplaceEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	visibleRemote := map[string]bool{plugin.RemoteWorkspaceMarketplaceName: true}
+	if sources.RemoteMarketplace() != "" {
+		visibleRemote[sources.RemoteMarketplace()] = true
+	}
+	if settings.remotePluginEnabled {
+		visibleRemote[plugin.RemoteCreatedByMeMarketplaceName] = true
+	}
+	if settings.pluginSharingEnabled {
+		visibleRemote[plugin.RemoteWorkspaceSharedWithMeMarketplace] = true
+		visibleRemote[plugin.RemoteWorkspaceSharedWithMePrivate] = true
+		visibleRemote[plugin.RemoteWorkspaceSharedWithMeUnlisted] = true
+	}
+	installedNames := func(marketplace plugin.PluginMarketplaceEntry) map[string]bool {
+		names := map[string]bool{}
+		for _, summary := range marketplace.Plugins {
+			if summary.Installed && strings.TrimSpace(summary.Name) != "" {
+				names[strings.TrimSpace(summary.Name)] = true
+			}
+		}
+		return names
+	}
+	localInstalled := map[string]bool{}
+	remoteInstalled := map[string]bool{}
+	for _, marketplace := range entries {
+		switch marketplace.Name {
+		case plugin.OpenAICuratedMarketplaceName, plugin.OpenAIAPICuratedMarketplaceName:
+			for name := range installedNames(marketplace) {
+				localInstalled[name] = true
+			}
+		case plugin.RemoteGlobalMarketplaceName:
+			for name := range installedNames(marketplace) {
+				remoteInstalled[name] = true
+			}
+		}
+	}
+	conflicts := map[string]bool{}
+	for name := range localInstalled {
+		if remoteInstalled[name] {
+			conflicts[name] = true
+		}
+	}
+	filtered := make([]plugin.PluginMarketplaceEntry, 0, len(entries))
+	for _, marketplace := range entries {
+		if _, exists := plugin.RemoteCatalogScopeForMarketplace(marketplace.Name); exists {
+			if !visibleRemote[marketplace.Name] {
+				continue
+			}
+		}
+		if len(conflicts) > 0 && sources.ShadowsInstalled(marketplace.Name) {
+			plugins := make([]plugin.PluginSummary, 0, len(marketplace.Plugins))
+			for _, summary := range marketplace.Plugins {
+				if summary.Installed && conflicts[strings.TrimSpace(summary.Name)] {
+					continue
+				}
+				plugins = append(plugins, summary)
+			}
+			marketplace.Plugins = plugins
+			if len(marketplace.Plugins) == 0 {
+				continue
+			}
+		}
+		filtered = append(filtered, marketplace)
+	}
+	return filtered
 }
 
 // startPluginStartupTasks starts the startup-only plugin synchronization
