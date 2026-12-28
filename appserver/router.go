@@ -1400,6 +1400,7 @@ func (r *Router) applyIndexedThreadName(record *session.Record) {
 // aggregated output is charged (and compacted) as if the model had received it
 // twice.
 func compactItemsFromSessionItems(items []session.Item) []compact.Item {
+	items = session.HistoryItemsFromActiveCompaction(items)
 	out := make([]compact.Item, 0, len(items))
 	for i := range items {
 		item := items[i]

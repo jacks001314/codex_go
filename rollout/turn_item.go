@@ -367,7 +367,7 @@ func sessionItemCoreKind(item *session.Item, values map[string]any) string {
 			return "AgentMessage"
 		}
 		return "UserMessage"
-	case "agent_message":
+	case "agent_message", "assistant_message":
 		return "AgentMessage"
 	case "hookPrompt":
 		return "HookPrompt"

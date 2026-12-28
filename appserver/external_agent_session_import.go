@@ -16,9 +16,37 @@ import (
 )
 
 const (
-	externalSessionImportedMarker     = "<EXTERNAL SESSION IMPORTED>"
-	externalSessionImportedMarkerType = "external_session_import_marker"
+	externalSessionImportedMarker     = rollout.ExternalSessionImportedMarker
+	externalSessionImportedMarkerType = rollout.ExternalSessionImportedMarkerType
 )
+
+// isExternalAgentImportMarker reports whether the item is the import completion
+// placeholder. Rust records it as an AgentMessage event with the fixed text;
+// the Go record keeps a dedicated item type until persistence.
+func isExternalAgentImportMarker(item *session.Item) bool {
+	if item == nil || strings.TrimSpace(item.Text) != externalSessionImportedMarker {
+		return false
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Type))
+	return itemType == externalSessionImportedMarkerType || itemType == "agent_message"
+}
+
+func hasExternalAgentDisplayOnlyMarker(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	if item.Metadata != nil {
+		if display, _ := item.Metadata["displayOnly"].(bool); display {
+			return true
+		}
+	}
+	if item.Data != nil {
+		if display, _ := item.Data["displayOnly"].(bool); display {
+			return true
+		}
+	}
+	return false
+}
 
 func (r *RuntimeRouter) importExternalAgentSessions(params *config.ExternalAgentConfigImportParams) []config.ExternalAgentConfigImportTypeResult {
 	if params == nil {
@@ -143,6 +171,15 @@ func (r *RuntimeRouter) importExternalAgentSession(migration config.SessionMigra
 		_ = r.services.ThreadRouter.store.Delete(record.ID)
 		return fail("session_persist", "session_rollout_failed", err)
 	}
+	if err := r.refreshExternalAgentImportTokenCount(record.ID, now); err != nil {
+		r.services.ThreadRouter.deleteThreadRollouts(record.ID)
+		_ = r.services.ThreadRouter.store.Delete(record.ID)
+		return fail("session_persist", "session_rollout_failed", err)
+	}
+	refreshExternalAgentImportWindow(record)
+	if err := r.services.ThreadRouter.store.Save(record); err != nil {
+		return fail("session_persist", "session_persist_failed", err)
+	}
 	target := string(record.ID)
 	return &config.ExternalAgentConfigImportItemTypeSuccess{
 		ItemType: config.MigrationSessions, Source: externalAgentStringPointer(path), Target: &target,
@@ -225,6 +262,14 @@ func (r *RuntimeRouter) appendExistingExternalAgentSession(sourcePath string, so
 		return false
 	}
 	original := target
+	path, err := r.services.ThreadRouter.findThreadRolloutPath(threadID, false)
+	if err != nil || strings.TrimSpace(path) == "" {
+		return false
+	}
+	rolloutBefore, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
 	if _, err := r.services.ThreadRouter.store.AppendItems(threadID, suffix); err != nil {
 		return false
 	}
@@ -232,12 +277,31 @@ func (r *RuntimeRouter) appendExistingExternalAgentSession(sourcePath string, so
 	if r.services.ThreadRouter.now != nil {
 		now = r.services.ThreadRouter.now().UTC()
 	}
-	if err := r.services.ThreadRouter.appendThreadRollout(threadID, suffix, now); err != nil {
+	rollback := func() {
 		_ = r.services.ThreadRouter.store.Save(original)
+		_ = os.WriteFile(path, rolloutBefore, 0o600)
+	}
+	if err := r.services.ThreadRouter.appendThreadRollout(threadID, suffix, now); err != nil {
+		rollback()
+		return false
+	}
+	if err := r.refreshExternalAgentImportTokenCount(threadID, now); err != nil {
+		rollback()
+		return false
+	}
+	fresh, err := r.services.ThreadRouter.store.Read(threadID, true, true)
+	if err != nil || fresh == nil {
+		rollback()
+		return false
+	}
+	refreshExternalAgentImportWindow(fresh)
+	if err := r.services.ThreadRouter.store.Save(fresh); err != nil {
+		rollback()
 		return false
 	}
 	verified, err := r.services.ThreadRouter.store.Read(threadID, true, true)
 	if err != nil || verified == nil || verified.Archived || !externalAgentTranscriptsMatch(source.Items, verified.Items) {
+		rollback()
 		return false
 	}
 	checkpointed, err := config.CheckpointExternalSessionImport(
@@ -262,45 +326,88 @@ func (r *RuntimeRouter) externalAgentTargetLoaded(threadID session.ThreadID) boo
 	return false
 }
 
-type externalAgentTranscriptItem struct {
-	Role string
-	Text string
+type externalAgentModelItem struct {
+	item       session.Item
+	index      int
+	role       string
+	text       string
+	checkpoint bool
+	window     uint64
 }
 
 func externalAgentAppendPlan(source []session.Item, target []session.Item) ([]session.Item, bool) {
-	sourceTranscript, sourceOK := externalAgentModelTranscript(source)
-	targetTranscript, targetOK := externalAgentModelTranscript(target)
-	if !sourceOK || !targetOK || len(targetTranscript) >= len(sourceTranscript) {
+	sourceItems, sourceOK := externalAgentSourceModelItems(source)
+	targetItems, targetOK := externalAgentTargetModelItems(target)
+	if !sourceOK || !targetOK || len(targetItems) >= len(sourceItems) {
 		return nil, false
 	}
-	for index := range targetTranscript {
-		if targetTranscript[index] != sourceTranscript[index] {
-			return nil, false
-		}
+	if !externalAgentMatchingPrefix(sourceItems, targetItems) {
+		return nil, false
 	}
-	missing := len(sourceTranscript) - len(targetTranscript)
-	suffix := append([]session.Item(nil), source[len(source)-missing:]...)
+	start := sourceItems[len(targetItems)].index
+	if start < 0 || start >= len(source) {
+		return nil, false
+	}
+	suffix := make([]session.Item, 0, len(source)-start)
+	for _, item := range source[start:] {
+		if isExternalAgentImportMarker(&item) {
+			continue
+		}
+		suffix = append(suffix, item)
+	}
 	return suffix, len(suffix) > 0
 }
 
 func externalAgentTranscriptsMatch(source []session.Item, target []session.Item) bool {
-	sourceTranscript, sourceOK := externalAgentModelTranscript(source)
-	targetTranscript, targetOK := externalAgentModelTranscript(target)
-	if !sourceOK || !targetOK || len(sourceTranscript) != len(targetTranscript) {
+	sourceItems, sourceOK := externalAgentSourceModelItems(source)
+	targetItems, targetOK := externalAgentTargetModelItems(target)
+	return sourceOK && targetOK && len(sourceItems) == len(targetItems) && externalAgentMatchingPrefix(sourceItems, targetItems)
+}
+
+func externalAgentMatchingPrefix(sourceItems []externalAgentModelItem, targetItems []externalAgentModelItem) bool {
+	if len(targetItems) > len(sourceItems) {
 		return false
 	}
-	for index := range sourceTranscript {
-		if sourceTranscript[index] != targetTranscript[index] {
+	for i := range targetItems {
+		source := sourceItems[i]
+		target := targetItems[i]
+		if target.role != source.role || target.text != source.text {
 			return false
+		}
+		if target.checkpoint {
+			if !source.checkpoint || target.window != source.window {
+				return false
+			}
+			// A checkpoint attached to a mismatched response item is refused; a
+			// matching checkpoint has already passed the role/text identity check.
+			continue
+		}
+		if !source.checkpoint && hasExternalImportCompactionMarker(target.item) {
+			return false
+		}
+		// An older importer wrote the same summary as a plain message without a
+		// checkpoint. Rust accepts that only at a source position that has a
+		// verified checkpoint; `target.checkpoint` was already true above.
+		if source.checkpoint && !target.checkpoint {
+			continue
 		}
 	}
 	return true
 }
 
-func externalAgentModelTranscript(items []session.Item) ([]externalAgentTranscriptItem, bool) {
-	transcript := make([]externalAgentTranscriptItem, 0, len(items))
-	for _, item := range items {
-		if item.Type == externalSessionImportedMarkerType && item.Text == externalSessionImportedMarker {
+func externalAgentSourceModelItems(items []session.Item) ([]externalAgentModelItem, bool) {
+	out := make([]externalAgentModelItem, 0, len(items))
+	pendingDisplay := -1
+	for index := range items {
+		item := items[index]
+		if isExternalAgentImportMarker(&item) {
+			continue
+		}
+		if isExternalAgentDisplaySummary(&item) {
+			pendingDisplay = index
+			continue
+		}
+		if hasExternalAgentDisplayOnlyMarker(&item) {
 			continue
 		}
 		role := strings.ToLower(strings.TrimSpace(item.Role))
@@ -315,9 +422,146 @@ func externalAgentModelTranscript(items []session.Item) ([]externalAgentTranscri
 		if (role != "user" && role != "assistant") || strings.TrimSpace(item.Text) == "" {
 			return nil, false
 		}
-		transcript = append(transcript, externalAgentTranscriptItem{Role: role, Text: item.Text})
+		checkpoint := session.ImportedCompactionMarker(&item)
+		entry := externalAgentModelItem{item: item, index: index, role: role, text: item.Text}
+		if checkpoint {
+			entry.checkpoint = true
+			entry.window = externalAgentImportWindowNumber(&item)
+			if pendingDisplay >= 0 {
+				entry.index = pendingDisplay
+			}
+		}
+		pendingDisplay = -1
+		out = append(out, entry)
 	}
-	return transcript, true
+	return out, true
+}
+
+func externalAgentTargetModelItems(items []session.Item) ([]externalAgentModelItem, bool) {
+	out := make([]externalAgentModelItem, 0, len(items))
+	for index := range items {
+		item := items[index]
+		if isExternalAgentImportMarker(&item) {
+			continue
+		}
+		if isExternalAgentDisplaySummary(&item) {
+			continue
+		}
+		if hasExternalAgentDisplayOnlyMarker(&item) {
+			continue
+		}
+		role := strings.ToLower(strings.TrimSpace(item.Role))
+		if role == "" {
+			switch strings.TrimSpace(item.Type) {
+			case "message", "user_message":
+				role = "user"
+			case "agent_message", "assistant_message":
+				role = "assistant"
+			}
+		}
+		if (role != "user" && role != "assistant") || strings.TrimSpace(item.Text) == "" {
+			return nil, false
+		}
+		checkpoint := session.ImportedCompactionMarker(&item)
+		entry := externalAgentModelItem{item: item, index: index, role: role, text: item.Text}
+		if checkpoint {
+			entry.checkpoint = true
+			entry.window = externalAgentImportWindowNumber(&item)
+		}
+		out = append(out, entry)
+	}
+	return out, true
+}
+
+func isExternalAgentDisplaySummary(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	display := false
+	if item.Metadata != nil {
+		display, _ = item.Metadata["displayOnly"].(bool)
+	}
+	return display && strings.EqualFold(strings.TrimSpace(item.Role), "user") && strings.TrimSpace(item.Text) != ""
+}
+
+func externalAgentImportWindowNumber(item *session.Item) uint64 {
+	if item == nil {
+		return 0
+	}
+	for _, fields := range []map[string]any{item.Metadata, item.Data} {
+		switch value := fields["externalImportWindowNumber"].(type) {
+		case uint64:
+			return value
+		case int:
+			if value > 0 {
+				return uint64(value)
+			}
+		case int64:
+			if value > 0 {
+				return uint64(value)
+			}
+		case float64:
+			if value > 0 {
+				return uint64(value)
+			}
+		}
+	}
+	return 0
+}
+
+func hasExternalImportCompactionMarker(item session.Item) bool {
+	if item.Metadata != nil {
+		if flag, ok := item.Metadata["externalImportCompaction"].(bool); ok && flag {
+			return true
+		}
+	}
+	if item.Data != nil {
+		if flag, ok := item.Data["externalImportCompaction"].(bool); ok && flag {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *RuntimeRouter) refreshExternalAgentImportTokenCount(threadID session.ThreadID, now time.Time) error {
+	path, err := r.services.ThreadRouter.findThreadRolloutPath(threadID, false)
+	if err != nil || strings.TrimSpace(path) == "" {
+		return err
+	}
+	lines, _, err := rollout.Load(path)
+	if err != nil {
+		return err
+	}
+	info := rollout.ExternalAgentImportTokenCount(lines)
+	recorder, err := rollout.Resume(path)
+	if err != nil {
+		return err
+	}
+	r.services.ThreadRouter.configureThreadHistoryRecorder(recorder, threadID)
+	defer recorder.Close()
+	return recorder.AppendTokenCount(info, nil, now)
+}
+
+func refreshExternalAgentImportWindow(record *session.Record) {
+	if record == nil {
+		return
+	}
+	window := uint64(0)
+	for i := range record.Items {
+		if !session.ImportedCompactionMarker(&record.Items[i]) {
+			continue
+		}
+		if value := externalAgentImportWindowNumber(&record.Items[i]); value > window {
+			window = value
+		}
+	}
+	if window == 0 {
+		return
+	}
+	if record.Metadata.Extra == nil {
+		record.Metadata.Extra = map[string]any{}
+	}
+	record.Metadata.Extra["auto_compact_window_number"] = window
 }
 
 func prepareExternalAgentImportedItems(record *session.Record) {
@@ -326,15 +570,24 @@ func prepareExternalAgentImportedItems(record *session.Record) {
 	}
 	turn := 0
 	for index := range record.Items {
-		if strings.EqualFold(strings.TrimSpace(record.Items[index].Role), "user") || turn == 0 {
+		item := &record.Items[index]
+		hidden := false
+		if item.Metadata != nil {
+			hidden, _ = item.Metadata["hiddenFromThread"].(bool)
+		}
+		// The model half of an imported summary shares its visible turn.
+		if !hidden && (strings.EqualFold(strings.TrimSpace(item.Role), "user") || turn == 0) {
 			turn++
 		}
-		turnID := "external-import-turn-" + strconv.Itoa(turn)
-		if record.Items[index].Metadata == nil {
-			record.Items[index].Metadata = map[string]any{}
+		if turn == 0 {
+			turn = 1
 		}
-		record.Items[index].Metadata["turn_id"] = turnID
-		record.Items[index].Metadata["turnId"] = turnID
+		turnID := "external-import-turn-" + strconv.Itoa(turn)
+		if item.Metadata == nil {
+			item.Metadata = map[string]any{}
+		}
+		item.Metadata["turn_id"] = turnID
+		item.Metadata["turnId"] = turnID
 	}
 }
 
@@ -349,6 +602,8 @@ func appendExternalAgentImportMarker(record *session.Record) {
 			metadata[key] = value
 		}
 	}
+	metadata["kind"] = "external_session_import_marker"
+	metadata["displayOnly"] = true
 	record.Items = append(record.Items, session.Item{
 		ID:        "external-import-marker",
 		Type:      externalSessionImportedMarkerType,

@@ -252,7 +252,39 @@ func InputItemsFromRecord(record *Record, options *HistoryBuildOptions) []any {
 	return InputItemsFromItems(record.Items, options)
 }
 
+// HistoryItemsFromActiveCompaction returns the model-visible items starting at
+// the newest imported compaction summary. Native compaction checkpoints are
+// represented by rollout replay rather than a persisted marker, so only the
+// explicit external import marker activates this truncation.
+func HistoryItemsFromActiveCompaction(items []Item) []Item {
+	for i := len(items) - 1; i >= 0; i-- {
+		if importedCompactionMarker(&items[i]) {
+			return items[i:]
+		}
+	}
+	return items
+}
+
+// ImportedCompactionMarker reports whether an item is the hidden model-visible
+// response half of an external imported compaction summary.
+func ImportedCompactionMarker(item *Item) bool {
+	return importedCompactionMarker(item)
+}
+
+func importedCompactionMarker(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	for _, fields := range []map[string]any{item.Metadata, item.Data} {
+		if flag, ok := fields["externalImportCompaction"].(bool); ok && flag {
+			return true
+		}
+	}
+	return false
+}
+
 func InputItemsFromItems(items []Item, options *HistoryBuildOptions) []any {
+	items = HistoryItemsFromActiveCompaction(items)
 	out := make([]any, 0, len(items))
 	for i := range items {
 		if input := InputItemFromItem(&items[i], options); input != nil {
@@ -768,6 +800,9 @@ func sanitizeHistoryInputItem(input any) any {
 			preserved := map[string]any{}
 			if kinds, ok := passthrough["content_item_kinds"]; ok {
 				preserved["content_item_kinds"] = kinds
+			}
+			if metadata, ok := passthrough["content_item_metadata"]; ok {
+				preserved["content_item_metadata"] = metadata
 			}
 			if replaySources != nil {
 				preserved["image_replay_sources"] = replaySources

@@ -56,7 +56,19 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 		return nil
 	}
 	for i := range items {
+		if externalImportMarkerItem(&items[i]) {
+			if err := appendExternalImportMarkerEvent(recorder, &items[i], itemTime(items[i].CreatedAt, now)); err != nil {
+				return fmt.Errorf("append external import marker %d (%s): %w", i, items[i].ID, err)
+			}
+			continue
+		}
 		if recorder.IsPaginated() {
+			if importedCompactionModelItem(&items[i]) {
+				if err := appendImportedCompactionModelItemPaginated(recorder, &items[i], now); err != nil {
+					return err
+				}
+				continue
+			}
 			var deferredModelResponse *Line
 			// Additional-context tool outputs keep their ResponseItem shape and
 			// provenance instead of being rewritten as DynamicToolCall items.
@@ -194,6 +206,20 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 		if item == nil {
 			continue
 		}
+		if externalImportMarkerItem(&items[i]) {
+			createdAt := itemTime(items[i].CreatedAt, now)
+			if err := appendExternalImportMarkerEvent(recorder, &items[i], createdAt); err != nil {
+				return fmt.Errorf("append external import marker %d (%s): %w", i, items[i].ID, err)
+			}
+			continue
+		}
+		if importedCompactionModelItem(&items[i]) {
+			createdAt := itemTime(items[i].CreatedAt, now)
+			if err := appendImportedCompactionModelItemLegacy(recorder, &items[i], createdAt); err != nil {
+				return err
+			}
+			continue
+		}
 		// Display-only TurnItems have no model-visible ResponseItem half. They
 		// still need the legacy event mirror, but must never be written as a
 		// response_item that would replay into the model context.
@@ -217,6 +243,142 @@ func AppendSessionItems(recorder *Recorder, items []session.Item, now time.Time)
 		}
 	}
 	return nil
+}
+
+// externalImportMarkerItem reports whether the item is the external import
+// completion marker. Rust persists it as an AgentMessage event carrying the
+// fixed placeholder text; the record-side representation is an
+// external_session_import_marker item.
+func externalImportMarkerItem(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	if strings.TrimSpace(item.Text) != ExternalSessionImportedMarker {
+		return false
+	}
+	itemType := strings.ToLower(strings.TrimSpace(item.Type))
+	return itemType == "external_session_import_marker" || itemType == externalSessionImportedMarkerEventType
+}
+
+const externalSessionImportedMarkerEventType = "agent_message"
+
+func appendExternalImportMarkerEvent(recorder *Recorder, item *session.Item, now time.Time) error {
+	if recorder == nil || item == nil {
+		return nil
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	payload := map[string]any{
+		"type":    "agent_message",
+		"message": ExternalSessionImportedMarker,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return recorder.AppendLine(Line{
+		Type:      "event_msg",
+		Timestamp: now.UTC().Format(time.RFC3339Nano),
+		Payload:   raw,
+	})
+}
+
+func importedCompactionModelItem(item *session.Item) bool {
+	if item == nil || !session.ImportedCompactionMarker(item) {
+		return false
+	}
+	return session.ModelVisibleHistoryItem(item)
+}
+
+func importedCompactionWindowNumber(item *session.Item) uint64 {
+	if item == nil {
+		return 0
+	}
+	for _, fields := range []map[string]any{item.Metadata, item.Data} {
+		switch value := fields["externalImportWindowNumber"].(type) {
+		case uint64:
+			return value
+		case int:
+			if value > 0 {
+				return uint64(value)
+			}
+		case int64:
+			if value > 0 {
+				return uint64(value)
+			}
+		case float64:
+			if value > 0 {
+				return uint64(value)
+			}
+		case json.Number:
+			if parsed, err := value.Int64(); err == nil && parsed > 0 {
+				return uint64(parsed)
+			}
+		}
+	}
+	return 0
+}
+
+func appendImportedCompactionModelItemPaginated(recorder *Recorder, item *session.Item, now time.Time) error {
+	return appendImportedCompactionModelItem(recorder, item, now)
+}
+
+func appendImportedCompactionModelItemLegacy(recorder *Recorder, item *session.Item, createdAt time.Time) error {
+	return appendImportedCompactionModelItem(recorder, item, createdAt)
+}
+
+func appendImportedCompactionModelItem(recorder *Recorder, item *session.Item, now time.Time) error {
+	createdAt := itemTime(item.CreatedAt, now)
+	itemForStore := ItemFromSessionItem(item)
+	if itemForStore == nil {
+		return fmt.Errorf("imported compaction summary %s is nil", item.ID)
+	}
+	line, ok := importedCompactionResponseLine(itemForStore, item, createdAt)
+	if !ok {
+		return fmt.Errorf("imported compaction summary %s has no response payload", item.ID)
+	}
+	if err := recorder.AppendLine(line); err != nil {
+		return fmt.Errorf("append imported summary %s: %w", item.ID, err)
+	}
+	replacement := []Item{*itemForStore}
+	window := importedCompactionWindowNumber(item)
+	if window == 0 {
+		window = 1
+	}
+	return recorder.AppendCompactedWithCheckpoint("", replacement, nil, nil, &window, "", nil, nil, createdAt)
+}
+
+// importedCompactionResponseLine constructs the persisted ResponseItemEnvelope
+// for an imported summary. The summary's raw payload is already the canonical
+// Responses message (including content_item_kinds/metadata passthrough), so it
+// must be persisted verbatim instead of being re-rendered through the generic
+// session-item path, which would stamp a turn_id/create_time and lose its
+// positional metadata contract.
+func importedCompactionResponseLine(stored *Item, source *session.Item, createdAt time.Time) (Line, bool) {
+	if stored == nil || stored.Raw == nil {
+		return Line{}, false
+	}
+	var object map[string]any
+	if err := json.Unmarshal(stored.Raw, &object); err != nil || object == nil {
+		return Line{}, false
+	}
+	if strings.TrimSpace(stringFromMap(object, "type")) != "message" || strings.TrimSpace(stringFromMap(object, "role")) != "user" {
+		return Line{}, false
+	}
+	payload := append(json.RawMessage(nil), stored.Raw...)
+	line := Line{
+		Type:         "response_item",
+		Timestamp:    createdAt.UTC().Format(time.RFC3339Nano),
+		Item:         payload,
+		ItemMetadata: responseItemHarnessMetadata(source),
+		ItemID:       stored.ID,
+		TurnID:       firstNonEmptyString(stringFromMap(stored.Metadata, "turnId"), stringFromMap(stored.Metadata, "turn_id"), stringFromMap(stored.Data, "turnId"), stringFromMap(stored.Data, "turn_id")),
+	}
+	if line.TurnID == "" && source != nil {
+		line.TurnID = firstNonEmptyString(stringFromMap(source.Metadata, "turnId"), stringFromMap(source.Metadata, "turn_id"))
+	}
+	return line, true
 }
 
 func assistantMessageSessionItem(item *session.Item) bool {
@@ -1763,6 +1925,63 @@ func (b *rolloutReplayBuilder) markCompacted(lineIndex int) {
 	turn.sawCompaction = true
 }
 
+// markImportedCompaction tags the response item immediately preceding an
+// imported checkpoint so a cold replay keeps the model-history truncation
+// marker even though the checkpoint itself does not replace scrollback.
+func (b *rolloutReplayBuilder) markImportedCompaction(lineIndex int) {
+	if b == nil {
+		return
+	}
+	for i := len(b.items) - 1; i >= 0; i-- {
+		item := &b.items[i]
+		if !session.ModelVisibleHistoryItem(item) || !session.HasResponseItemPayload(item) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(item.Role), "user") || strings.TrimSpace(item.Text) == "" {
+			continue
+		}
+		if item.Metadata == nil {
+			item.Metadata = map[string]any{}
+		}
+		if item.Data == nil {
+			item.Data = map[string]any{}
+		}
+		item.Metadata["externalImportCompaction"] = true
+		item.Metadata["hiddenFromThread"] = true
+		item.Metadata["responseOnly"] = true
+		item.Metadata["compaction_output"] = true
+		item.Metadata["kind"] = "compaction_summary"
+		item.Data["externalImportCompaction"] = true
+		item.Data["hiddenFromThread"] = true
+		item.Data["responseOnly"] = true
+		item.Data["compaction_output"] = true
+		item.Data["kind"] = "compaction_summary"
+		// The imported transcript keeps the summary's visible turn beside the
+		// hidden model response item. Rust stores that turn as a UserMessage
+		// event projection, which never enters model history; mark the replayed
+		// projection so Go's single-item record keeps the same split.
+		if i > 0 {
+			if display := &b.items[i-1]; !session.HasResponseItemPayload(display) &&
+				rolloutItemIsMessage(display) &&
+				strings.EqualFold(strings.TrimSpace(rolloutMessageRole(display)), "user") &&
+				strings.TrimSpace(display.Text) == strings.TrimSpace(item.Text) {
+				if display.Metadata == nil {
+					display.Metadata = map[string]any{}
+				}
+				display.Metadata["displayOnly"] = true
+				display.Metadata["kind"] = "compaction_summary"
+				display.Metadata["compaction_output"] = true
+				if display.Data == nil {
+					display.Data = map[string]any{}
+				}
+				display.Data["displayOnly"] = true
+				display.Data["kind"] = "compaction_summary"
+			}
+		}
+		return
+	}
+}
+
 func (b *rolloutReplayBuilder) handleEventLine(line *Line, lineIndex int) bool {
 	if b == nil || line == nil || len(line.Payload) == 0 {
 		return false
@@ -2127,6 +2346,16 @@ func (b *rolloutReplayBuilder) handleAgentMessage(payload rolloutEventPayload, l
 		CreatedAt: lineItemCreatedAt(line, b.fallback),
 		Metadata:  map[string]any{"turnId": turn.snapshot.ID, "kind": "agent_message"},
 	}
+	if payload.Message == ExternalSessionImportedMarker {
+		// Rust persists the import completion placeholder as EventMsg::AgentMessage.
+		// It is visible in the transcript but never part of model history, so the
+		// rebuilt record item keeps the marker type and its display-only nature.
+		item.Type = ExternalSessionImportedMarkerType
+		item.Metadata["kind"] = "external_session_import_marker"
+		item.Metadata["displayOnly"] = true
+		b.appendGeneratedItem(item)
+		return
+	}
 	if b.hasCanonicalEventMirror(item, "agent_message") {
 		return
 	}
@@ -2263,6 +2492,7 @@ func (b *rolloutReplayBuilder) rolloutMessageTwinIndex(item *session.Item, turnI
 		return -1
 	}
 	incomingModel := session.HasResponseItemPayload(item)
+	incomingSummary := sessionItemIsCompactionSummaryResponse(item)
 	role := rolloutMessageRole(item)
 	text := strings.TrimSpace(item.Text)
 	for i := len(b.items) - 1; i >= 0; i-- {
@@ -2276,7 +2506,19 @@ func (b *rolloutReplayBuilder) rolloutMessageTwinIndex(item *session.Item, turnI
 		if session.HasResponseItemPayload(candidate) == incomingModel {
 			continue
 		}
+		if sessionItemIsCompactionSummaryResponse(candidate) != incomingSummary {
+			continue
+		}
 		if rolloutMessageRole(candidate) != role || strings.TrimSpace(candidate.Text) != text {
+			continue
+		}
+		if session.ImportedCompactionMarker(candidate) != session.ImportedCompactionMarker(item) {
+			continue
+		}
+		if sessionItemIsCompactionOutputLike(candidate) != sessionItemIsCompactionOutputLike(item) {
+			continue
+		}
+		if sessionItemIsCompactionSummaryResponse(candidate) != sessionItemIsCompactionSummaryResponse(item) {
 			continue
 		}
 		return i
@@ -2329,6 +2571,47 @@ func rolloutItemIsMessage(item *session.Item) bool {
 
 // rolloutMessageRole resolves the message role for both streams: record items
 // carry it explicitly, while Rust TurnItems encode it in the type.
+func sessionItemIsCompactionOutputLike(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	if flag, _ := item.Metadata["compaction_output"].(bool); flag {
+		return true
+	}
+	if flag, _ := item.Data["compaction_output"].(bool); flag {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(stringFromMap(item.Metadata, "kind")), "compaction_summary") && session.HasResponseItemPayload(item)
+}
+
+// sessionItemIsCompactionSummaryResponse reports whether a model-visible
+// response item is a compaction summary (Rust ResponseItemEnvelope with
+// compaction_output / content_item_kinds == ["compaction.summary"]). External
+// import stores that summary beside a visible display message with the same
+// role and text; the two must never collapse into one rollout twin.
+func sessionItemIsCompactionSummaryResponse(item *session.Item) bool {
+	if item == nil || !session.HasResponseItemPayload(item) {
+		return false
+	}
+	for _, kind := range sessionItemContentItemKinds(item) {
+		if strings.TrimSpace(kind) == "compaction.summary" {
+			return true
+		}
+	}
+	if metadata := session.ItemHarnessMetadata(item); metadata != nil {
+		if flag, _ := metadata["compaction_output"].(bool); flag {
+			return true
+		}
+	}
+	if flag, _ := item.Metadata["compaction_output"].(bool); flag {
+		return true
+	}
+	if flag, _ := item.Data["compaction_output"].(bool); flag {
+		return true
+	}
+	return false
+}
+
 func rolloutMessageRole(item *session.Item) string {
 	if item == nil {
 		return ""
@@ -2429,6 +2712,9 @@ func (b *rolloutReplayBuilder) generatedEventMirrorIndex(item session.Item, turn
 		// hosted under a synthetic "rollout-N" turn is replaced by the canonical
 		// response item regardless of the canonical's real turn.
 		if !isSyntheticRolloutTurn(candidateTurn) && candidateTurn != turnID {
+			continue
+		}
+		if sessionItemIsCompactionSummaryResponse(candidate) != sessionItemIsCompactionSummaryResponse(&item) {
 			continue
 		}
 		if rolloutItemsMirror(candidate, &item, kind) {

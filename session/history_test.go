@@ -786,6 +786,51 @@ func TestSanitizeHistoryInputItemPreservesContentItemKinds(t *testing.T) {
 	}
 }
 
+func TestSanitizeHistoryInputItemPreservesContentItemMetadata(t *testing.T) {
+	input := map[string]any{
+		"type":    "message",
+		"role":    "user",
+		"content": []any{map[string]any{"type": "input_text", "text": "summary"}},
+		"internal_chat_message_metadata_passthrough": map[string]any{
+			"content_item_kinds":    []any{"compaction.summary"},
+			"content_item_metadata": []any{map[string]any{"provenance": map[string]any{"type": "harness", "hook": false}}},
+			"turn_id":               "secret",
+		},
+	}
+	got := sanitizeHistoryInputItem(input)
+	md, _ := got.(map[string]any)["internal_chat_message_metadata_passthrough"].(map[string]any)
+	if md == nil {
+		t.Fatal("passthrough missing")
+	}
+	if kinds, ok := md["content_item_kinds"].([]any); !ok || len(kinds) != 1 || kinds[0] != "compaction.summary" {
+		t.Fatalf("content_item_kinds = %#v", md["content_item_kinds"])
+	}
+	metadata, ok := md["content_item_metadata"].([]any)
+	if !ok || len(metadata) != 1 {
+		t.Fatalf("content_item_metadata = %#v", md["content_item_metadata"])
+	}
+	if _, ok := md["turn_id"]; ok {
+		t.Fatalf("non-model-visible passthrough should be stripped: %#v", md)
+	}
+}
+
+func TestHistoryItemsFromActiveCompactionOnlyCutsAtImportedMarker(t *testing.T) {
+	plain := Item{ID: "plain", Type: "message", Role: "user", Text: "before"}
+	summary := Item{ID: "summary", Type: "message", Role: "user", Text: "summary", Data: map[string]any{"kind": "compaction_summary"}}
+	response := Item{ID: "answer", Type: "agent_message", Role: "assistant", Text: "after"}
+	// Native compaction is represented by rollout replacement, not a marker, so
+	// a plain compaction_summary item must not truncate the record history.
+	items := []Item{plain, summary, response}
+	if got := HistoryItemsFromActiveCompaction(items); len(got) != len(items) {
+		t.Fatalf("native summary diverged from Rust: %#v", got)
+	}
+	imported := Item{ID: "imported", Type: "message", Role: "user", Text: "imported summary", Metadata: map[string]any{"externalImportCompaction": true}}
+	items = []Item{plain, imported, response}
+	if got := HistoryItemsFromActiveCompaction(items); len(got) != 2 || got[0].ID != "imported" || got[1].ID != "answer" {
+		t.Fatalf("imported marker cut is wrong: %#v", got)
+	}
+}
+
 // TestInputItemsFromRecordPreservesToolDeclarationsLikeRust covers the history
 // half of Rust #51480: a context window's recorded `additional_tools` item
 // (written as a trusted response_item rollout line, Rust #50435) must rebuild

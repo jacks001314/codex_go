@@ -214,6 +214,67 @@ func rawJSONString(raw json.RawMessage) string {
 	return strings.TrimSpace(value)
 }
 
+// importedCompactionCheckpoint reports whether a compacted line is the
+// synthetic checkpoint emitted by external-agent import. Native compaction has
+// a non-empty summary message or resume metadata; imported checkpoints are the
+// empty-message, single compaction-output replacement shape.
+func importedCompactionCheckpoint(payload json.RawMessage) (uint64, bool) {
+	fields := decodeCompactedPayloadFields(payload)
+	if !fields.Present || fields.WindowNumber == nil || fields.HasResumeMetadata || strings.TrimSpace(fields.Message) != "" || !fields.HasReplacement {
+		return 0, false
+	}
+	replacement, ok := compactedPayloadReplacementHistory(payload)
+	if !ok || len(replacement) != 1 || !externalImportSummaryItem(&replacement[0]) {
+		return 0, false
+	}
+	return *fields.WindowNumber, true
+}
+
+func isNativeCompactionCheckpoint(payload json.RawMessage) bool {
+	fields := decodeCompactedPayloadFields(payload)
+	if !fields.Present || !fields.HasReplacement {
+		return false
+	}
+	_, imported := importedCompactionCheckpoint(payload)
+	return !imported
+}
+
+func externalImportSummaryItem(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	if item.Type != "message" || strings.TrimSpace(item.Role) != "user" {
+		return false
+	}
+	compactionOutput := false
+	if value, ok := item.Data["harness_metadata"]; ok {
+		encoded, err := json.Marshal(value)
+		if err == nil {
+			var metadata map[string]any
+			if json.Unmarshal(encoded, &metadata) == nil {
+				compactionOutput, _ = metadata["compaction_output"].(bool)
+			}
+		}
+	}
+	if !compactionOutput {
+		return false
+	}
+	if len(item.Raw) == 0 {
+		return false
+	}
+	var object map[string]any
+	if json.Unmarshal(item.Raw, &object) != nil {
+		return false
+	}
+	passthrough, _ := object["internal_chat_message_metadata_passthrough"].(map[string]any)
+	kinds, ok := passthrough["content_item_kinds"].([]any)
+	if !ok || len(kinds) != 1 || strings.TrimSpace(jsonStringValue(kinds[0])) != "compaction.summary" {
+		return false
+	}
+	content, _ := object["content"].([]any)
+	return len(content) == 1
+}
+
 func compactedPayloadReplacementHistory(payload json.RawMessage) ([]Item, bool) {
 	fields := decodeCompactedPayloadFields(payload)
 	if !fields.Present || !fields.HasReplacement {
@@ -375,6 +436,14 @@ func selectInputCompaction(lines []Line, historyMode string) (*compactedPayloadF
 		return nil, index, false
 	}
 	if _, ok := compactedPayloadReplacementHistory(lines[index].Payload); !ok {
+		return nil, index, false
+	}
+	// Imported summary checkpoints are not native replacement boundaries. The
+	// full replay below recognizes them, keeps scrollback, and marks the model
+	// history cut. Returning false here also handles an older native checkpoint
+	// followed by an imported checkpoint without accidentally choosing the old
+	// native boundary.
+	if _, imported := importedCompactionCheckpoint(lines[index].Payload); imported {
 		return nil, index, false
 	}
 	if !fields.HasResumeMetadata && !strings.EqualFold(strings.TrimSpace(historyMode), "paginated") {
@@ -918,12 +987,15 @@ func reconstructRolloutHistory(lines []Line, fallback time.Time) reconstructedRo
 			if !fields.Present {
 				continue
 			}
+			_, imported := importedCompactionCheckpoint(line.Payload)
 			if candidate, has := reconstructedWindowFromCompaction(fields); has && active.window == nil {
-				copyWindow := candidate
-				active.window = &copyWindow
+				active.window = &candidate
 			}
-			// Only the newest replacement checkpoint inside a segment survives.
-			if active.checkpoint == nil && fields.HasReplacement {
+			// Only the newest native replacement checkpoint inside a segment
+			// survives. Imported summary checkpoints preserve prior scrollback
+			// and only advance the context window; model replay truncates them
+			// separately.
+			if !imported && isNativeCompactionCheckpoint(line.Payload) && active.checkpoint == nil && fields.HasReplacement {
 				replacement, okItems := compactedPayloadReplacementHistory(line.Payload)
 				if okItems {
 					active.checkpoint = &compactionSurvivingCheckpoint{
@@ -1078,6 +1150,11 @@ func replayOneRolloutLine(builder *rolloutReplayBuilder, line *Line, index int, 
 			return
 		}
 		if fields.HasReplacement {
+			if _, imported := importedCompactionCheckpoint(line.Payload); imported {
+				builder.markCompacted(index)
+				builder.markImportedCompaction(index)
+				return
+			}
 			if survivedCheckpoint {
 				// Any replacement after the surviving checkpoint is newer and still
 				// belongs to the suffix; a second replacement cannot appear before

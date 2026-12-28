@@ -8167,11 +8167,23 @@ func sessionItemIsHiddenContextInstruction(item *session.Item) bool {
 	return sessionItemIsImageGenerationInstructions(item) || sessionItemIsSkillInstructions(item)
 }
 
+func isImportedCompactionDisplayItem(item *session.Item) bool {
+	if item == nil {
+		return false
+	}
+	display, _ := item.Metadata["displayOnly"].(bool)
+	kind, _ := item.Metadata["kind"].(string)
+	return display && strings.EqualFold(strings.TrimSpace(kind), "compaction_summary")
+}
+
 func sessionItemIsHiddenThreadItem(item *session.Item) bool {
 	if sessionItemIsHiddenContextInstruction(item) {
 		return true
 	}
-	if sessionItemIsCompactionOutput(item) {
+	// External import stores the visible compaction-summary turn as a display
+	// item beside the hidden model response item. Only the response half is
+	// hidden from the public transcript.
+	if sessionItemIsCompactionOutput(item) && !isImportedCompactionDisplayItem(item) {
 		return true
 	}
 	if item == nil {

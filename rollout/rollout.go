@@ -2146,11 +2146,19 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 	hasHarnessMetadata := false
 	for i := range replacement {
 		item := replacement[i]
-		line, err := LineFromItem(&item, now)
-		if err != nil {
-			return err
+		raw := json.RawMessage(nil)
+		if importedCompactedItemMarker(&item) && len(item.Raw) > 0 {
+			// Imported compaction summaries mirror Rust's freshly exported
+			// ResponseItemEnvelope: preserve the raw message verbatim and do not
+			// synthesize turn_id/create_time fields that were never part of it.
+			raw = append(json.RawMessage(nil), item.Raw...)
+		} else {
+			line, err := LineFromItem(&item, now)
+			if err != nil {
+				return err
+			}
+			raw = line.Item
 		}
-		raw := line.Item
 		if len(raw) == 0 {
 			data, marshalErr := json.Marshal(item)
 			if marshalErr != nil {
@@ -2247,6 +2255,19 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 // replacement history item (Rust CodexHarnessMetadata, #38058). It is stored
 // out-of-band in the item's data map and never included in the model-visible
 // response item payload.
+
+func importedCompactedItemMarker(item *Item) bool {
+	if item == nil {
+		return false
+	}
+	for _, fields := range []map[string]any{item.Metadata, item.Data} {
+		if flag, ok := fields["externalImportCompaction"].(bool); ok && flag {
+			return true
+		}
+	}
+	return false
+}
+
 func rolloutItemHarnessMetadata(item Item) (json.RawMessage, bool) {
 	if len(item.Data) == 0 {
 		return nil, false
@@ -3275,6 +3296,12 @@ func InputItemsFromLines(lines []Line, includeToolOutputs bool) []any {
 }
 
 func InputItemsFromItems(items []Item, includeToolOutputs bool) []any {
+	for i := len(items) - 1; i >= 0; i-- {
+		if importedCompactedItemMarker(&items[i]) {
+			items = items[i:]
+			break
+		}
+	}
 	out := make([]any, 0, len(items))
 	for i := range items {
 		if input := inputItemFromItem(&items[i], includeToolOutputs); input != nil {
