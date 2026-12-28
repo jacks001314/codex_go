@@ -476,9 +476,20 @@ func downloadRemotePluginBundle(ctx context.Context, client interface {
 }
 
 func installRemotePluginBundle(codexHome string, marketplaceName string, pluginName string, version string, remotePluginID string, appManifest json.RawMessage, bundle []byte) (string, error) {
-	stagingRoot := filepath.Join(codexHome, "plugins", ".remote-plugin-install-staging")
+	if err := validateRemotePluginPathSegment(marketplaceName); err != nil {
+		return "", err
+	}
+	// Keep staging inside the marketplace cache directory so activation renames
+	// stay on the marketplace's filesystem (Rust #70157).
+	pluginBase := filepath.Join(codexHome, "plugins", "cache", marketplaceName, pluginName)
+	stagingRoot := filepath.Join(filepath.Dir(pluginBase), plugin.RemotePluginStagingDir)
 	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
 		return "", err
+	}
+	if info, err := os.Lstat(stagingRoot); err != nil {
+		return "", err
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("remote plugin staging path must be a real directory")
 	}
 	extractRoot, err := os.MkdirTemp(stagingRoot, "remote-plugin-bundle-")
 	if err != nil {
@@ -536,7 +547,6 @@ func installRemotePluginBundle(codexHome string, marketplaceName string, pluginN
 		}
 	}
 
-	pluginBase := filepath.Join(codexHome, "plugins", "cache", marketplaceName, pluginName)
 	targetRoot := filepath.Join(pluginBase, version)
 	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
 		return "", err
@@ -796,6 +806,9 @@ func removeStaleRemoteInstalledPluginCaches(codexHome string, installed map[stri
 			return err
 		}
 		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".") {
+				continue
+			}
 			if _, ok := installed[marketplaceName][entry.Name()]; ok {
 				continue
 			}

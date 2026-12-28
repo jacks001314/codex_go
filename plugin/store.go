@@ -28,6 +28,10 @@ const (
 	// RemotePluginInstallMetadataFile is the filename for remote plugin identifier metadata.
 	RemotePluginInstallMetadataFile = ".codex-remote-plugin-install.json"
 
+	// RemotePluginStagingDir lives inside each marketplace cache directory so
+	// staging and activation stay on the same filesystem (Rust #70157).
+	RemotePluginStagingDir = ".remote-plugin-install-staging"
+
 	// RemotePluginInstallMetadataSchemaVersion is the current schema version for remote metadata.
 	RemotePluginInstallMetadataSchemaVersion = 1
 )
@@ -655,6 +659,23 @@ func removeExistingTarget(path string) error {
 	return os.RemoveAll(path)
 }
 
+// validatePluginStagingRoot creates and validates one marketplace's staging
+// directory. A symlink or non-directory at that path is rejected so staging
+// cannot be redirected into the live cache or another filesystem.
+func validatePluginStagingRoot(stagingRoot string) error {
+	if err := os.MkdirAll(stagingRoot, 0o755); err != nil {
+		return pluginStoreIOError("failed to create plugin staging directory", err)
+	}
+	info, err := os.Lstat(stagingRoot)
+	if err != nil {
+		return pluginStoreIOError("failed to inspect plugin staging directory", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return pluginStoreInvalidError("plugin staging path must be a real directory")
+	}
+	return nil
+}
+
 func replacePluginRootAtomically(source string, targetRoot string, pluginVersion string, fallbackManifest []byte) error {
 	parent := filepath.Dir(targetRoot)
 	if parent == "" {
@@ -670,7 +691,11 @@ func replacePluginRootAtomically(source string, targetRoot string, pluginVersion
 		return pluginStoreInvalidError("plugin cache path has no directory name")
 	}
 
-	stagedDir, err := os.MkdirTemp(parent, "plugin-install-")
+	stagingRoot := filepath.Join(parent, RemotePluginStagingDir)
+	if err := validatePluginStagingRoot(stagingRoot); err != nil {
+		return err
+	}
+	stagedDir, err := os.MkdirTemp(stagingRoot, "plugin-install-")
 	if err != nil {
 		return pluginStoreIOError("failed to create temporary plugin cache directory", err)
 	}
@@ -773,8 +798,9 @@ func replacePluginRootAtomically(source string, targetRoot string, pluginVersion
 	}
 
 	if targetExists {
-		// Backup existing target, then replace
-		backupDir, err := os.MkdirTemp(parent, "plugin-backup-")
+		// Backup existing target, then replace. The backup shares the
+		// marketplace staging directory so both renames stay on one filesystem.
+		backupDir, err := os.MkdirTemp(stagingRoot, "plugin-backup-")
 		if err != nil {
 			return pluginStoreIOError("failed to create plugin cache backup directory", err)
 		}

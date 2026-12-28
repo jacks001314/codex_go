@@ -3,6 +3,7 @@ package execserver
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -10,6 +11,8 @@ import (
 	"strings"
 
 	"codex_go/utils"
+
+	"golang.org/x/mod/semver"
 )
 
 type v2CapabilityLocation struct {
@@ -109,11 +112,16 @@ func discoverV2PluginRoots(cacheRoot string, sandbox *FileSystemSandboxContext) 
 	if err != nil {
 		return nil, []string{"could not resolve plugin cache " + cacheRoot + ": " + err.Error()}
 	}
+	// Rust #70157 enumerates marketplace and package directories, then selects
+	// each package's active version directory. Hidden staging directories are
+	// pruned so they can never shadow a real marketplace.
 	walk, err := walkPath(context.Background(), &FSWalkParams{
 		Path: cacheURI.String(),
 		Options: FSWalkOptions{
-			MaxDepth: 5, MaxDirectories: maxCapabilityDirectoriesPerRoot,
-			MaxEntries: maxCapabilityEntriesPerRoot,
+			MaxDepth: 1, MaxDirectories: maxCapabilityDirectoriesPerRoot,
+			MaxEntries:              maxCapabilityEntriesPerRoot,
+			FollowDirectorySymlinks: true,
+			PruneHiddenDirectories:  true,
 		},
 		Sandbox: sandbox,
 	})
@@ -126,7 +134,7 @@ func discoverV2PluginRoots(cacheRoot string, sandbox *FileSystemSandboxContext) 
 	seen := map[string]bool{}
 	var roots []v2CapabilityLocation
 	for _, entry := range walk.Entries {
-		if entry.Kind != "file" {
+		if entry.Kind != "directory" {
 			continue
 		}
 		uri, ok := utils.InferredPathURI(entry.Path)
@@ -137,28 +145,84 @@ func discoverV2PluginRoots(cacheRoot string, sandbox *FileSystemSandboxContext) 
 		if err != nil {
 			continue
 		}
-		if filepath.Base(native) != "plugin.json" || filepath.Base(filepath.Dir(native)) != ".codex-plugin" {
-			continue
-		}
-		root := filepath.Dir(filepath.Dir(native))
-		if seen[root] {
-			continue
-		}
-		relative, err := filepath.Rel(cacheRoot, root)
+		relative, err := filepath.Rel(cacheRoot, native)
 		if err != nil || relative == "." || strings.HasPrefix(relative, "..") {
 			continue
 		}
 		parts := strings.Split(filepath.ToSlash(relative), "/")
-		if len(parts) < 3 {
+		if len(parts) != 2 || !validV2PluginCacheSegment(parts[0]) || !validV2PluginCacheSegment(parts[1]) {
+			continue
+		}
+		packageRoot := filepath.Join(cacheRoot, parts[0], parts[1])
+		version, ok := activeV2PluginVersion(packageRoot)
+		if !ok {
+			continue
+		}
+		root := filepath.Join(packageRoot, version)
+		if seen[root] {
 			continue
 		}
 		seen[root] = true
 		roots = append(roots, v2CapabilityLocation{
 			root: root, id: parts[1], marketplace: parts[0],
-			plugin: parts[1], version: parts[2], pluginRoot: true,
+			plugin: parts[1], version: version, pluginRoot: true,
 		})
 	}
 	return roots, nil
+}
+
+func validV2PluginCacheSegment(segment string) bool {
+	if segment == "" || segment == "." || segment == ".." || strings.HasPrefix(segment, ".") {
+		return false
+	}
+	return !strings.ContainsAny(segment, "/\\\x00")
+}
+
+// activeV2PluginVersion mirrors Rust active_plugin_version: prefer "local",
+// then the highest semver-comparable version directory. Hidden staging
+// directories are never versions.
+func activeV2PluginVersion(packageRoot string) (string, bool) {
+	entries, err := os.ReadDir(packageRoot)
+	if err != nil {
+		return "", false
+	}
+	var versions []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || validateV2PluginVersion(name) != nil {
+			continue
+		}
+		versions = append(versions, name)
+	}
+	if len(versions) == 0 {
+		return "", false
+	}
+	for _, version := range versions {
+		if version == "local" {
+			return version, true
+		}
+	}
+	sort.SliceStable(versions, func(i, j int) bool { return compareV2PluginVersions(versions[i], versions[j]) > 0 })
+	return versions[0], true
+}
+
+func validateV2PluginVersion(version string) error {
+	if version == "" || version == "." || version == ".." || strings.ContainsAny(version, "/\\\x00") {
+		return errors.New("invalid plugin version")
+	}
+	return nil
+}
+
+func compareV2PluginVersions(left string, right string) int {
+	leftSemver := "v" + left
+	rightSemver := "v" + right
+	if semver.IsValid(leftSemver) && semver.IsValid(rightSemver) {
+		return semver.Compare(leftSemver, rightSemver)
+	}
+	return strings.Compare(left, right)
 }
 
 func v2PluginMetadata(discovery CapabilityRootDiscovery) (string, string, DiscoveredPluginFiles) {

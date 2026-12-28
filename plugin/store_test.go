@@ -342,3 +342,76 @@ func TestComparePluginVersions(t *testing.T) {
 		}
 	}
 }
+
+// TestPluginStoreStagesInsideMarketplaceLikeRust mirrors Rust #70157 for the
+// local store: staging and backup live inside the marketplace cache directory
+// so activation renames stay on the marketplace filesystem.
+func TestPluginStoreStagesInsideMarketplaceLikeRust(t *testing.T) {
+	home := t.TempDir()
+	store, err := NewPluginStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pluginID, _ := NewPluginId("sample", "debug")
+	source := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(source, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, ".codex-plugin", "plugin.json"), []byte(`{"name":"sample","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := store.Install(source, pluginID)
+	if err != nil {
+		t.Fatalf("Install() error = %v", err)
+	}
+	stagingRoot := filepath.Join(home, "plugins", "cache", "debug", RemotePluginStagingDir)
+	if info, err := os.Stat(stagingRoot); err != nil || !info.IsDir() {
+		t.Fatalf("per-marketplace staging directory = %v, %v", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(home, "plugins", RemotePluginStagingDir)); !os.IsNotExist(err) {
+		t.Fatalf("legacy shared staging directory should not be created: %v", err)
+	}
+	if entries, err := os.ReadDir(stagingRoot); err != nil || len(entries) != 0 {
+		t.Fatalf("staging directory retained temporary entries: %#v err=%v", entries, err)
+	}
+	if result.InstalledPath != store.PluginRoot(pluginID, result.PluginVersion) {
+		t.Fatalf("installed path = %q", result.InstalledPath)
+	}
+}
+
+// TestPluginStoreSymlinkedStagingOnlyBlocksItsMarketplaceLikeRust rejects a
+// symlinked staging directory for its own marketplace while another
+// marketplace remains installable.
+func TestPluginStoreSymlinkedStagingOnlyBlocksItsMarketplaceLikeRust(t *testing.T) {
+	home := t.TempDir()
+	store, err := NewPluginStore(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(source, ".codex-plugin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, ".codex-plugin", "plugin.json"), []byte(`{"name":"sample","version":"1.0.0"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marketplace := filepath.Join(home, "plugins", "cache", "debug")
+	if err := os.MkdirAll(marketplace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(marketplace, filepath.Join(marketplace, RemotePluginStagingDir)); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	blockedID, _ := NewPluginId("sample", "debug")
+	if _, err := store.Install(source, blockedID); err == nil {
+		t.Fatal("symlinked staging directory was accepted")
+	}
+	otherID, _ := NewPluginId("sample", "other")
+	result, err := store.Install(source, otherID)
+	if err != nil {
+		t.Fatalf("install in another marketplace error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(result.InstalledPath, ".codex-plugin", "plugin.json")); err != nil {
+		t.Fatalf("other marketplace plugin was not installed: %v", err)
+	}
+}

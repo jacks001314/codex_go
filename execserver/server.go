@@ -1092,6 +1092,9 @@ type FSWalkOptions struct {
 	MaxDirectories          int  `json:"maxDirectories"`
 	MaxEntries              int  `json:"maxEntries"`
 	FollowDirectorySymlinks bool `json:"followDirectorySymlinks"`
+	// PruneHiddenDirectories returns hidden directories without traversing
+	// them (Rust #70157 WalkOptions.prune_hidden_directories).
+	PruneHiddenDirectories bool `json:"pruneHiddenDirectories,omitempty"`
 }
 
 type FSWalkEntry struct {
@@ -5432,6 +5435,9 @@ func (w *walkState) walk(root string) {
 			}
 			w.entries = append(w.entries, FSWalkEntry{Path: uri, Kind: kind})
 			if kind != "directory" || current.depth >= w.options.MaxDepth {
+				continue
+			}
+			if w.options.PruneHiddenDirectories && strings.HasPrefix(entry.Name(), ".") {
 				continue
 			}
 			identity := path

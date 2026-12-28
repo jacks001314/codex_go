@@ -1,6 +1,7 @@
 package execserver
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -128,5 +129,132 @@ func writeV2File(t *testing.T, path string, contents string) {
 	}
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestV2PluginCacheSkipsHiddenStagingDirectoriesLikeRust mirrors Rust #70157:
+// each marketplace keeps its staging directory inside its own cache directory,
+// and discovery must return hidden directories without traversing them.
+func TestV2PluginCacheSkipsHiddenStagingDirectoriesLikeRust(t *testing.T) {
+	codexHome := t.TempDir()
+	userHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	t.Setenv("HOME", userHome)
+	t.Setenv("USERPROFILE", userHome)
+	manifest := `{"name":"mail","interface":{"displayName":"Mail"}}`
+	writeV2File(t, filepath.Join(codexHome, "plugins", "cache", "test", "mail", "1.0.0", ".codex-plugin", "plugin.json"), manifest)
+	writeV2File(t, filepath.Join(codexHome, "plugins", "cache", "test", ".remote-plugin-install-staging", "tmp", "entry", "2.0.0", ".codex-plugin", "plugin.json"), manifest)
+	// An alias whose name looks like a marketplace must not shadow a real one.
+	alias := filepath.Join(codexHome, "plugins", "cache", ".hidden-alias")
+	if err := os.Symlink(filepath.Join(codexHome, "plugins", "cache", "test"), alias); err != nil {
+		t.Logf("skipping symlink alias check: %v", err)
+	}
+	cwd, err := utils.FromHostNativePath(codexHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := discoverCapabilitiesV2(&DiscoverV2CapabilitiesParams{CWD: cwd.String()})
+	if err != nil {
+		t.Fatalf("discoverCapabilitiesV2() error = %v", err)
+	}
+	if len(response.Plugins) != 1 {
+		t.Fatalf("plugins = %#v, want only the live marketplace entry", response.Plugins)
+	}
+	if response.Plugins[0].ID != "mail@test" || response.Plugins[0].Version != "1.0.0" {
+		t.Fatalf("plugin = %#v, want mail@test 1.0.0", response.Plugins[0])
+	}
+}
+
+// TestWalkPrunesHiddenDirectoriesWithoutHidingAliasesLikeRust mirrors Rust
+// #70157: hidden directories are reported but not traversed, so a visible
+// symlink alias still reaches its contents.
+func TestWalkPrunesHiddenDirectoriesWithoutHidingAliasesLikeRust(t *testing.T) {
+	root := t.TempDir()
+	hidden := filepath.Join(root, ".hidden")
+	hiddenNested := filepath.Join(hidden, "nested")
+	visible := filepath.Join(root, "visible")
+	if err := os.MkdirAll(hiddenNested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(visible, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(hiddenNested, "note.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(visible, "live.txt"), []byte("y"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	aliasAvailable := os.Symlink(hidden, filepath.Join(visible, "alias")) == nil
+	response, err := walkPath(context.Background(), &FSWalkParams{
+		Path: root,
+		Options: FSWalkOptions{
+			MaxDepth: 3, MaxDirectories: 3, MaxEntries: 6,
+			FollowDirectorySymlinks: true, PruneHiddenDirectories: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := make([]string, 0, len(response.Entries))
+	for _, entry := range response.Entries {
+		paths = append(paths, entry.Path)
+	}
+	wantNative := []string{hidden, visible, filepath.Join(visible, "live.txt")}
+	if aliasAvailable {
+		wantNative = []string{hidden, visible, filepath.Join(visible, "alias"), filepath.Join(visible, "alias", "nested"), filepath.Join(visible, "alias", "nested", "note.txt"), filepath.Join(visible, "live.txt")}
+	}
+	want := make([]string, 0, len(wantNative))
+	for _, native := range wantNative {
+		uri, err := utils.FromHostNativePath(native)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, uri.String())
+	}
+	if len(paths) != len(want) {
+		t.Fatalf("walk paths = %#v, want %#v", paths, want)
+	}
+	for i := range want {
+		if paths[i] != want[i] {
+			t.Fatalf("walk paths = %#v, want %#v", paths, want)
+		}
+	}
+}
+
+// TestV2DiscoveryWatcherIgnoresStagingLikeRust verifies staging churn and a
+// symlink alias of a staging directory do not invalidate discovery while real
+// capability changes still do.
+func TestV2DiscoveryWatcherIgnoresStagingLikeRust(t *testing.T) {
+	codexHome := t.TempDir()
+	t.Setenv("CODEX_HOME", codexHome)
+	cache := filepath.Join(codexHome, "plugins", "cache")
+	for _, marketplace := range []string{"openai-curated-remote", "workspace-directory"} {
+		if err := os.MkdirAll(filepath.Join(cache, marketplace, ".remote-plugin-install-staging", "tmp"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	excluded := v2DiscoveryWatcherExclusions(codexHome, []string{filepath.Join(codexHome, "skills"), cache})
+	staged := filepath.Join(cache, "openai-curated-remote", ".remote-plugin-install-staging", "tmp", "entry")
+	if !v2DiscoveryWatcherPathExcluded(staged, excluded) {
+		t.Fatalf("staging path was not excluded: %q (excluded=%#v)", staged, excluded)
+	}
+	live := filepath.Join(cache, "openai-curated-remote", "linear")
+	if v2DiscoveryWatcherPathExcluded(live, excluded) {
+		t.Fatalf("live plugin path was excluded: %q (excluded=%#v)", live, excluded)
+	}
+	// Another marketplace's staging directory is excluded too.
+	other := filepath.Join(cache, "workspace-directory", ".remote-plugin-install-staging", "tmp")
+	if !v2DiscoveryWatcherPathExcluded(other, excluded) {
+		t.Fatalf("other marketplace staging path was not excluded: %q", other)
+	}
+	// A hidden symlink alias to a real marketplace is never traversed by the
+	// walker, so it cannot shadow the marketplace or evade staging exclusions.
+	alias := filepath.Join(cache, ".alias")
+	if err := os.Symlink(filepath.Join(cache, "workspace-directory"), alias); err == nil {
+		excluded = v2DiscoveryWatcherExclusions(codexHome, []string{cache})
+		if !v2DiscoveryWatcherPathExcluded(filepath.Join(alias, ".remote-plugin-install-staging", "tmp"), excluded) {
+			t.Fatalf("symlink alias staging path was not excluded: %#v", excluded)
+		}
 	}
 }

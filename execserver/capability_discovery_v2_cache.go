@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/fsnotify/fsnotify"
@@ -99,14 +101,21 @@ func (m *v2DiscoveryManager) ensureWatcherLocked() {
 			succeeded = false
 		}
 	}
+	excluded := v2DiscoveryWatcherExclusions(fsHelperCodexHome(), roots)
 	m.watcher = watcher
 	m.registrationSucceeded = succeeded
 	go func() {
 		for {
 			select {
-			case _, ok := <-watcher.Events:
+			case event, ok := <-watcher.Events:
 				if !ok {
 					return
+				}
+				// Staging churn must not invalidate discovery. A rename that
+				// crosses the staging boundary still reports its live side
+				// (Rust #70157).
+				if v2DiscoveryWatcherPathExcluded(event.Name, excluded) {
+					continue
 				}
 				m.mu.Lock()
 				m.dirty = true
@@ -122,6 +131,115 @@ func (m *v2DiscoveryManager) ensureWatcherLocked() {
 			}
 		}
 	}()
+}
+
+// v2DiscoveryWatcherExclusions lists per-marketplace plugin staging directories
+// plus any symlink aliases of those directories. Each marketplace can be a
+// separate mount, so its staging directory lives inside it (Rust #70157).
+func v2DiscoveryWatcherExclusions(codexHome string, watchedRoots []string) []string {
+	cacheRoot := filepath.Join(strings.TrimSpace(codexHome), "plugins", "cache")
+	var canonical []string
+	addUnique := func(list *[]string, path string) {
+		if strings.TrimSpace(path) == "" {
+			return
+		}
+		cleaned := filepath.Clean(path)
+		for _, existing := range *list {
+			if existing == cleaned {
+				return
+			}
+		}
+		*list = append(*list, cleaned)
+	}
+	addStaging := func(path string) {
+		addUnique(&canonical, path)
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			addUnique(&canonical, resolved)
+		}
+	}
+	addStaging(filepath.Join(cacheRoot, ".remote-plugin-install-staging"))
+	if entries, err := os.ReadDir(cacheRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			addStaging(filepath.Join(cacheRoot, entry.Name(), ".remote-plugin-install-staging"))
+		}
+	}
+	// A watched root can resolve through a symlink or be replaced by an existing
+	// ancestor when it does not exist yet. Map exclusions onto those paths.
+	var excluded []string
+	for _, path := range canonical {
+		addUnique(&excluded, path)
+	}
+	for _, root := range watchedRoots {
+		base := watchedRootForExclusion(root)
+		if base == "" {
+			continue
+		}
+		if resolved, err := filepath.EvalSymlinks(base); err == nil {
+			base = resolved
+		}
+		for _, staging := range canonical {
+			relative, err := filepath.Rel(filepath.Clean(root), staging)
+			if err != nil || relative == "." || strings.HasPrefix(relative, "..") {
+				continue
+			}
+			addUnique(&excluded, filepath.Join(base, relative))
+		}
+	}
+	return excluded
+}
+
+// watchedRootForExclusion mirrors watchExistingAncestor: the deepest existing
+// directory at or above path is the one fsnotify actually watches.
+func watchedRootForExclusion(path string) string {
+	for candidate := filepath.Clean(path); ; candidate = filepath.Dir(candidate) {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+		if filepath.Dir(candidate) == candidate {
+			return ""
+		}
+	}
+}
+
+func v2DiscoveryWatcherPathExcluded(path string, excluded []string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	cleaned := filepath.Clean(path)
+	for _, segment := range strings.FieldsFunc(cleaned, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if segment == ".remote-plugin-install-staging" {
+			return true
+		}
+	}
+	candidates := []string{cleaned}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		candidates = append(candidates, filepath.Clean(resolved))
+	}
+	for _, excludedRoot := range excluded {
+		for _, candidate := range candidates {
+			if pathsWithin(candidate, excludedRoot) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pathsWithin(path string, root string) bool {
+	if path == "" || root == "" {
+		return false
+	}
+	if path == root {
+		return true
+	}
+	expected := root + string(filepath.Separator)
+	if runtime.GOOS == "windows" {
+		return strings.HasPrefix(strings.ToLower(path), strings.ToLower(expected))
+	}
+	return strings.HasPrefix(path, expected)
 }
 
 func watchExistingAncestor(watcher *fsnotify.Watcher, path string) bool {
