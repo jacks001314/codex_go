@@ -93,6 +93,17 @@ type TranscriptOverlay struct {
 	selectMode selectModeState
 	// dragActive keeps a mouse drag extending the current selection.
 	dragActive bool
+	// pressedLink is the link under an unmodified plain press. It survives
+	// same-cell motion and opens only when the pointer stays until release
+	// (Rust #46884/#70404).
+	pressedLink string
+	hasPointer  bool
+	pointerX    int
+	pointerY    int
+	// OnOpenLink receives a link destination activated by a stationary plain
+	// click on the pager. The owning TUI model dispatches thread, document and
+	// web targets so chatwidget stays independent of the app package.
+	OnOpenLink func(destination string) bubbletea.Cmd
 	// dragOriginRow is the pointer row where the drag started. A horizontal drag
 	// on an edge row must not start autoscroll (Rust #47137).
 	dragOriginRow int
@@ -823,12 +834,42 @@ func (o *TranscriptOverlay) wheelRows(msg mousemsg.MouseMsg) (int, bool) {
 	}
 	switch msg.Button {
 	case mousemsg.MouseButtonWheelUp:
+		o.cancelPressedLink()
 		return o.mouseScroll.Rows(-1), true
 	case mousemsg.MouseButtonWheelDown:
+		o.cancelPressedLink()
 		return o.mouseScroll.Rows(1), true
 	default:
 		return 0, false
 	}
+}
+
+func (o *TranscriptOverlay) cancelPressedLink() {
+	if o == nil {
+		return
+	}
+	o.pressedLink = ""
+	o.hasPointer = false
+}
+
+func (o *TranscriptOverlay) linkDestinationAt(x, y int) string {
+	if o == nil || y < 0 || y <= o.headerRows() || o.staticPager {
+		return ""
+	}
+	row := o.viewport.YOffset() + y - 1 - o.headerRows()
+	if row < 0 || row >= len(o.plainLines) {
+		return ""
+	}
+	rawRows := strings.Split(o.content, "\n")
+	if row >= len(rawRows) {
+		return ""
+	}
+	for _, link := range codextui.TerminalLinksInLine(rawRows[row]) {
+		if x >= link.Start && x < link.End {
+			return link.Destination
+		}
+	}
+	return ""
 }
 
 // EndPointerDrag drops a live pointer drag (Rust TranscriptView::end_drag). A
@@ -841,6 +882,8 @@ func (o *TranscriptOverlay) EndPointerDrag() {
 	o.dragActive = false
 	o.dragOriginRow = 0
 	o.dragMovedVertically = false
+	o.pressedLink = ""
+	o.hasPointer = false
 }
 func (o *TranscriptOverlay) Update(message bubbletea.Msg) bubbletea.Cmd {
 	if o == nil {
@@ -857,8 +900,8 @@ func (o *TranscriptOverlay) Update(message bubbletea.Msg) bubbletea.Cmd {
 			}
 			return nil
 		}
-		if o.handleSelectMouse(msg) {
-			return nil
+		if handled, _, cmd := o.handleSelectMouseLink(msg); handled {
+			return cmd
 		}
 	}
 	var cmd bubbletea.Cmd
@@ -870,37 +913,51 @@ func (o *TranscriptOverlay) Update(message bubbletea.Msg) bubbletea.Cmd {
 // (Rust transcript_view::input mouse selection). The overlay header occupies
 // screen row 0, so body rows are offset by one.
 func (o *TranscriptOverlay) handleSelectMouse(msg mousemsg.MouseMsg) bool {
+	handled, _, _ := o.handleSelectMouseLink(msg)
+	return handled
+}
+
+func (o *TranscriptOverlay) handleSelectMouseLink(msg mousemsg.MouseMsg) (bool, string, bubbletea.Cmd) {
 	if o == nil {
-		return false
+		return false, "", nil
 	}
 	switch msg.Action {
 	case mousemsg.MouseActionPress:
 		if msg.Button != mousemsg.MouseButtonLeft {
-			return false
+			return false, "", nil
+		}
+		if msg.Ctrl {
+			if destination := o.linkDestinationAt(msg.X, msg.Y); destination != "" {
+				if o.OnOpenLink != nil {
+					return true, destination, o.OnOpenLink(destination)
+				}
+				return true, destination, nil
+			}
 		}
 		// The pinned prompt header is chrome; a press on it never starts a
 		// selection over the content row it covers (Rust keeps hit rows aligned
 		// with the reserved header row).
 		if msg.Y >= 0 && msg.Y <= o.headerRows() {
-			return false
+			return false, "", nil
 		}
 		point := o.mouseSelectPoint(msg)
 		// Rust #47414: Shift-click extends the existing range from its original
 		// anchor and unit instead of starting a new gesture.
 		if msg.Shift && o.hasSelectionRange() {
+			o.pressedLink = ""
 			o.lastClickAt = time.Time{}
 			o.extendMouseSelection(point)
 			o.dragActive = true
 			o.dragOriginRow = msg.Y
 			o.dragMovedVertically = false
 			o.viewport.SetContent(o.viewContent())
-			return true
+			return true, "", nil
 		}
 		clicks := o.mouseClickCount(msg)
 		if clicks >= 2 && point.Col >= o.lineWidth(point.Row) {
 			// Rust ignores repeated clicks past the end of a row so empty space
 			// never selects a word or line.
-			return false
+			return false, "", nil
 		}
 		if !o.selectMode.active {
 			o.selectMode = selectModeState{
@@ -912,6 +969,12 @@ func (o *TranscriptOverlay) handleSelectMouse(msg mousemsg.MouseMsg) bool {
 		}
 		// A pointer gesture always starts a text range; Rust replaces a block
 		// scope with the click's unit range.
+		o.pressedLink = ""
+		o.hasPointer = true
+		o.pointerX, o.pointerY = msg.X, msg.Y
+		if clicks == 1 && !msg.Ctrl && !msg.Shift && !msg.Alt {
+			o.pressedLink = o.linkDestinationAt(msg.X, msg.Y)
+		}
 		o.selectMode.blockMark = false
 		o.selectMode.anchorBlock = noBlock
 		o.selectMode.activeBlock = noBlock
@@ -937,7 +1000,7 @@ func (o *TranscriptOverlay) handleSelectMouse(msg mousemsg.MouseMsg) bool {
 				o.dragOriginRow = msg.Y
 				o.dragMovedVertically = false
 				o.viewport.SetContent(o.viewContent())
-				return true
+				return true, "", nil
 			}
 		}
 		unit := selectUnitForClicks(clicks)
@@ -953,10 +1016,19 @@ func (o *TranscriptOverlay) handleSelectMouse(msg mousemsg.MouseMsg) bool {
 		o.dragOriginRow = msg.Y
 		o.dragMovedVertically = false
 		o.viewport.SetContent(o.viewContent())
-		return true
+		return true, "", nil
 	case mousemsg.MouseActionMotion:
 		if !o.dragActive {
-			return false
+			return false, "", nil
+		}
+		if o.pressedLink != "" {
+			if o.hasPointer && msg.X == o.pointerX && msg.Y == o.pointerY {
+				// Same-cell motion on a link is not a drag or glyph selection (#70404).
+				return true, "", nil
+			}
+			o.pressedLink = ""
+			o.hasPointer = false
+			o.lastClickAt = time.Time{}
 		}
 		if msg.Y != o.dragOriginRow {
 			o.dragMovedVertically = true
@@ -967,15 +1039,39 @@ func (o *TranscriptOverlay) handleSelectMouse(msg mousemsg.MouseMsg) bool {
 		point := o.mouseSelectPoint(msg)
 		o.extendMouseSelection(point)
 		o.viewport.SetContent(o.viewContent())
-		return true
+		return true, "", nil
 	case mousemsg.MouseActionRelease:
 		if !o.dragActive {
-			return false
+			return false, "", nil
 		}
+		link := ""
+		if o.pressedLink != "" && o.hasPointer &&
+			msg.X == o.pointerX && msg.Y == o.pointerY &&
+			!msg.Ctrl && !msg.Shift && !msg.Alt {
+			if o.linkDestinationAt(msg.X, msg.Y) == o.pressedLink {
+				link = o.pressedLink
+			}
+		}
+		if o.pressedLink != "" && o.hasPointer &&
+			(msg.X != o.pointerX || msg.Y != o.pointerY) {
+			o.lastClickAt = time.Time{}
+		}
+		o.pressedLink = ""
+		o.hasPointer = false
 		o.dragActive = false
-		return true
+		if link != "" {
+			o.EndSelection()
+			if o.OnOpenLink != nil {
+				return true, link, o.OnOpenLink(link)
+			}
+			return true, link, nil
+		}
+		if !o.hasSelectionRange() {
+			o.EndSelection()
+		}
+		return true, "", nil
 	}
-	return false
+	return false, "", nil
 }
 
 // autoscrollDuringDrag scrolls one row when the pointer sits on the top or

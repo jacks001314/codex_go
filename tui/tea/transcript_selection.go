@@ -23,6 +23,12 @@ type transcriptMouseSelection struct {
 	endY         int
 	snapshot     []string
 	snapshotHash string
+	pointerX     int
+	pointerY     int
+	hasPointer   bool
+	pressedLink  regionLinkTarget
+	moved        bool
+	motionSeen   bool
 }
 
 type transcriptMouseSelectionRegion struct {
@@ -33,6 +39,7 @@ type transcriptMouseSelectionRegion struct {
 	text      []string
 	links     map[int][]regionThreadLink
 	documents map[int][]regionDocumentLink
+	webs      map[int][]regionWebLink
 	hash      string
 }
 
@@ -47,6 +54,12 @@ func (s *transcriptMouseSelection) clear() {
 	s.endY = 0
 	s.snapshot = nil
 	s.snapshotHash = ""
+	s.pointerX = 0
+	s.pointerY = 0
+	s.hasPointer = false
+	s.pressedLink = regionLinkTarget{}
+	s.moved = false
+	s.motionSeen = false
 }
 
 // captureTranscriptSelectionRegion records the painted transcript rows for the
@@ -90,6 +103,7 @@ func (m *Model) captureTranscriptSelectionRegion(sections []string, transcriptIn
 		text:      text,
 		links:     filterRegionLinks(threadLinkRanges(sections[transcriptIndex]), height),
 		documents: filterRegionDocuments(documentLinkRanges(sections[transcriptIndex]), height),
+		webs:      filterRegionWebLinks(webLinkRanges(sections[transcriptIndex]), height),
 		hash:      hash,
 	}
 }
@@ -106,6 +120,17 @@ func (m *Model) transcriptSelectionRegionAt(x, y int) (transcriptMouseSelectionR
 		return region, true
 	}
 	return transcriptMouseSelectionRegion{}, false
+}
+
+// hasRealRange reports whether the current gesture selected more than the
+// single cell where the pointer went down. Copy and highlight only apply to a
+// nonempty range, matching Rust TranscriptView::selected_text (None for an
+// unmoved anchor).
+func (s *transcriptMouseSelection) hasRealRange() bool {
+	if s == nil || !s.active || !s.moved {
+		return false
+	}
+	return s.anchorX != s.endX || s.anchorY != s.endY
 }
 
 // handleTranscriptSelectionMouse captures a drag over the visible transcript.
@@ -140,6 +165,14 @@ func (m *Model) handleTranscriptSelectionMouse(msg mousemsg.MouseMsg) (bool, bub
 		state.active = true
 		state.anchorX, state.anchorY = msg.X, msg.Y
 		state.endX, state.endY = msg.X, msg.Y
+		state.pointerX, state.pointerY = msg.X, msg.Y
+		state.hasPointer = true
+		state.moved = false
+		state.motionSeen = false
+		state.pressedLink = regionLinkTarget{}
+		if !msg.Ctrl && !msg.Shift && !msg.Alt {
+			state.pressedLink = transcriptLinkTargetAt(region, msg.X-region.x, msg.Y-region.y)
+		}
 		state.snapshot = append([]string(nil), region.text...)
 		state.snapshotHash = region.hash
 		return true, nil
@@ -147,14 +180,52 @@ func (m *Model) handleTranscriptSelectionMouse(msg mousemsg.MouseMsg) (bool, bub
 		if !state.active {
 			return false, nil
 		}
+		state.motionSeen = true
+		if state.pressedLink.valid() {
+			if state.hasPointer && msg.X == state.pointerX && msg.Y == state.pointerY {
+				// Terminals may emit a same-cell drag on press. Keep the link alive
+				// without selecting the glyph under the pointer (Rust #70404).
+				state.moved = true
+				return true, nil
+			}
+			state.pressedLink = regionLinkTarget{}
+		}
+		state.moved = true
 		m.extendTranscriptSelection(msg.X, msg.Y)
 		return true, nil
 	case mousemsg.MouseActionRelease:
 		if msg.Button != mousemsg.MouseButtonLeft || !state.active {
 			return false, nil
 		}
-		m.extendTranscriptSelection(msg.X, msg.Y)
-		if state.anchorX == state.endX && state.anchorY == state.endY {
+		if state.hasPointer && (msg.X != state.pointerX || msg.Y != state.pointerY) &&
+			!state.motionSeen && !state.pressedLink.valid() {
+			// Older test and terminal event streams may deliver a drag
+			// endpoint only on release. Preserve that behavior for plain
+			// text while keeping a link press strictly stationary.
+			state.moved = true
+		}
+		if state.moved && state.hasPointer {
+			m.extendTranscriptSelection(msg.X, msg.Y)
+		}
+		target := regionLinkTarget{}
+		if state.hasPointer && msg.X == state.pointerX && msg.Y == state.pointerY && !msg.Ctrl && !msg.Shift && !msg.Alt {
+			if region, ok := m.transcriptSelectionRegionAt(msg.X, msg.Y); ok {
+				current := transcriptLinkTargetAt(region, msg.X-region.x, msg.Y-region.y)
+				if current.valid() && current == state.pressedLink {
+					target = current
+				}
+			}
+		}
+		// A release away from the press cell cancels link activation even if
+		// the pointer later returns before release. Only a real moved range is
+		// eligible for selection copying.
+		state.pressedLink = regionLinkTarget{}
+		state.hasPointer = false
+		if target.valid() {
+			state.clear()
+			return m.openRegionLinkTarget(target)
+		}
+		if !state.moved || (state.anchorX == state.endX && state.anchorY == state.endY) {
 			state.clear()
 			return true, nil
 		}
@@ -201,6 +272,9 @@ func (m *Model) transcriptSelectionText() string {
 		return ""
 	}
 	state := &m.transcriptSelection
+	if !state.hasRealRange() {
+		return ""
+	}
 	region := m.transcriptSelectionRegion
 	startX, startY := state.anchorX-region.x, state.anchorY-region.y
 	endX, endY := state.endX-region.x, state.endY-region.y
@@ -246,6 +320,9 @@ func (m *Model) applyTranscriptSelection(sections []string, transcriptIndex int)
 	region := m.transcriptSelectionRegion
 	if region.w <= 0 || region.h <= 0 || region.hash != state.snapshotHash {
 		state.clear()
+		return sections
+	}
+	if !state.hasRealRange() {
 		return sections
 	}
 	lines := strings.Split(sections[transcriptIndex], "\n")

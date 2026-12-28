@@ -126,6 +126,16 @@ func (m *Model) handleDocumentLinkClick(msg mousemsg.MouseMsg) (bool, bubbletea.
 	if !ok {
 		return false, nil
 	}
+	return m.openDocumentLinkTarget(link)
+}
+
+// openDocumentLinkTarget opens one resolved local transcript link. Ctrl-press
+// and stationary plain release share this path so routing and delayed desktop
+// fallbacks stay identical.
+func (m *Model) openDocumentLinkTarget(link regionDocumentLink) (bool, bubbletea.Cmd) {
+	if m == nil {
+		return false, nil
+	}
 	// Any new file click supersedes a delayed desktop fallback, including a
 	// click that opens directly in the sidebar reader.
 	m.documentClickRequest++

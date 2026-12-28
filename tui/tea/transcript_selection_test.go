@@ -43,6 +43,21 @@ func transcriptSelectionPoint(t *testing.T, model *Model, needle string) (int, i
 	return 0, 0
 }
 
+func pressReleaseTranscriptPoint(t *testing.T, model *Model, x, y int) bubbletea.Cmd {
+	t.Helper()
+	_, _ = model.Update(mousemsg.MouseMsg{X: x, Y: y, Action: mousemsg.MouseActionPress, Button: mousemsg.MouseButtonLeft})
+	_, cmd := model.Update(mousemsg.MouseMsg{X: x, Y: y, Action: mousemsg.MouseActionRelease, Button: mousemsg.MouseButtonLeft})
+	return cmd
+}
+
+func pressMotionTranscriptPoint(t *testing.T, model *Model, pressX, pressY, moveX, moveY int) bubbletea.Cmd {
+	t.Helper()
+	_, _ = model.Update(mousemsg.MouseMsg{X: pressX, Y: pressY, Action: mousemsg.MouseActionPress, Button: mousemsg.MouseButtonLeft})
+	_, _ = model.Update(mousemsg.MouseMsg{X: moveX, Y: moveY, Action: mousemsg.MouseActionMotion, Button: mousemsg.MouseButtonLeft})
+	_, cmd := model.Update(mousemsg.MouseMsg{X: moveX, Y: moveY, Action: mousemsg.MouseActionRelease, Button: mousemsg.MouseButtonLeft})
+	return cmd
+}
+
 func dragTranscriptSelection(t *testing.T, model *Model, from, to string) bubbletea.Cmd {
 	t.Helper()
 	region := model.transcriptSelectionRegion

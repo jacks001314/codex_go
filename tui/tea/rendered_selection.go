@@ -39,6 +39,8 @@ type renderedRegion struct {
 	h            int
 	text         []string
 	links        map[int][]regionThreadLink
+	documents    map[int][]regionDocumentLink
+	webs         map[int][]regionWebLink
 	hash         string
 }
 
@@ -83,6 +85,12 @@ type renderedSelectionState struct {
 	endY         int
 	snapshot     []string
 	snapshotHash string
+	pointerX     int
+	pointerY     int
+	hasPointer   bool
+	pressedLink  regionLinkTarget
+	moved        bool
+	motionSeen   bool
 	regions      [renderedRegionCount]renderedRegion
 }
 
@@ -94,6 +102,12 @@ func (s *renderedSelectionState) clear() {
 	s.region = 0
 	s.snapshot = nil
 	s.snapshotHash = ""
+	s.pointerX = 0
+	s.pointerY = 0
+	s.hasPointer = false
+	s.pressedLink = regionLinkTarget{}
+	s.moved = false
+	s.motionSeen = false
 }
 
 func renderedRegionHash(text []string) string {
@@ -121,7 +135,8 @@ func (m *Model) captureRenderedSelectionRegions(sections []string, statusIndex i
 		for _, section := range sections[:statusIndex] {
 			y += sectionHeight(section)
 		}
-		m.captureRenderedRegion(renderedRegionStatus, statusIndex, 0, 0, y, m.width, len(statusText), statusText, threadLinkRanges(sections[statusIndex]))
+		m.captureRenderedRegion(renderedRegionStatus, statusIndex, 0, 0, y, m.width, len(statusText), statusText,
+			threadLinkRanges(sections[statusIndex]), documentLinkRanges(sections[statusIndex]), webLinkRanges(sections[statusIndex]))
 	} else {
 		m.clearRenderedRegion(renderedRegionStatus)
 	}
@@ -131,7 +146,8 @@ func (m *Model) captureRenderedSelectionRegions(sections []string, statusIndex i
 		for _, section := range sections[:footerIndex] {
 			y += sectionHeight(section)
 		}
-		m.captureRenderedRegion(renderedRegionFooter, footerIndex, 0, 0, y, m.width, len(footerText), footerText, threadLinkRanges(sections[footerIndex]))
+		m.captureRenderedRegion(renderedRegionFooter, footerIndex, 0, 0, y, m.width, len(footerText), footerText,
+			threadLinkRanges(sections[footerIndex]), documentLinkRanges(sections[footerIndex]), webLinkRanges(sections[footerIndex]))
 	}
 }
 
@@ -160,10 +176,10 @@ func (m *Model) captureWarningsSelectionRegion(sections []string, warningIndex i
 	y := sectionTop(sections, warningIndex) + row
 	left := m.warningsView.BodyLeft()
 	width := max(m.width-left, 1)
-	m.captureRenderedRegion(renderedRegionWarnings, warningIndex, row, left, y, width, len(rows), plain, nil)
+	m.captureRenderedRegion(renderedRegionWarnings, warningIndex, row, left, y, width, len(rows), plain, nil, nil, nil)
 }
 
-func (m *Model) captureRenderedRegion(kind renderedRegionKind, sectionIndex, sectionRow, x, y, width, height int, text []string, links map[int][]regionThreadLink) {
+func (m *Model) captureRenderedRegion(kind renderedRegionKind, sectionIndex, sectionRow, x, y, width, height int, text []string, links map[int][]regionThreadLink, documents map[int][]regionDocumentLink, webs map[int][]regionWebLink) {
 	region := &m.renderedSelection.regions[kind]
 	hash := renderedRegionHash(text)
 	if m.renderedSelection.active && m.renderedSelection.region == kind {
@@ -192,6 +208,8 @@ func (m *Model) captureRenderedRegion(kind renderedRegionKind, sectionIndex, sec
 		h:            height,
 		text:         text,
 		links:        filterRegionLinks(links, height),
+		documents:    filterRegionDocuments(documents, height),
+		webs:         filterRegionWebLinks(webs, height),
 		hash:         hash,
 	}
 }
@@ -230,7 +248,8 @@ func (m *Model) captureTurnTipSelectionRegion(kind renderedRegionKind, sections 
 		return
 	}
 	y := sectionTop(sections, sectionIndex) + row
-	m.captureRenderedRegion(kind, sectionIndex, row, 0, y, m.width, 1, []string{lines[row]}, threadLinkRanges(sections[sectionIndex]))
+	m.captureRenderedRegion(kind, sectionIndex, row, 0, y, m.width, 1, []string{lines[row]},
+		threadLinkRanges(sections[sectionIndex]), documentLinkRanges(sections[sectionIndex]), webLinkRanges(sections[sectionIndex]))
 }
 
 func sectionTop(sections []string, index int) int {
@@ -304,6 +323,13 @@ func (m *Model) renderedSelectionRegionAt(x, y int) (renderedRegion, bool) {
 	return renderedRegion{}, false
 }
 
+func (s *renderedSelectionState) hasRealRange() bool {
+	if s == nil || !s.active || !s.moved {
+		return false
+	}
+	return s.anchorX != s.endX || s.anchorY != s.endY
+}
+
 // handleRenderedSelectionMouse captures a drag over registered passive rows.
 // It returns true when the gesture belongs to the selection.
 func (m *Model) handleRenderedSelectionMouse(msg mousemsg.MouseMsg) (bool, bubbletea.Cmd) {
@@ -334,6 +360,14 @@ func (m *Model) handleRenderedSelectionMouse(msg mousemsg.MouseMsg) (bool, bubbl
 		state.region = region.kind
 		state.anchorX, state.anchorY = msg.X, msg.Y
 		state.endX, state.endY = msg.X, msg.Y
+		state.pointerX, state.pointerY = msg.X, msg.Y
+		state.hasPointer = true
+		state.moved = false
+		state.motionSeen = false
+		state.pressedLink = regionLinkTarget{}
+		if !msg.Ctrl && !msg.Shift && !msg.Alt {
+			state.pressedLink = renderedLinkTargetAt(region, msg.X-region.x, msg.Y-region.y)
+		}
 		state.snapshot = append([]string(nil), region.text...)
 		state.snapshotHash = region.hash
 		return true, nil
@@ -341,7 +375,16 @@ func (m *Model) handleRenderedSelectionMouse(msg mousemsg.MouseMsg) (bool, bubbl
 		if !state.active {
 			return false, nil
 		}
+		state.motionSeen = true
 		region := state.regions[state.region]
+		if state.pressedLink.valid() {
+			if state.hasPointer && msg.X == state.pointerX && msg.Y == state.pointerY {
+				state.moved = true
+				return true, nil
+			}
+			state.pressedLink = regionLinkTarget{}
+		}
+		state.moved = true
 		state.endX = clampModalInt(msg.X, region.x, region.x+max(region.w-1, 0))
 		state.endY = clampModalInt(msg.Y, region.y, region.y+max(region.h-1, 0))
 		return true, nil
@@ -350,9 +393,31 @@ func (m *Model) handleRenderedSelectionMouse(msg mousemsg.MouseMsg) (bool, bubbl
 			return false, nil
 		}
 		region := state.regions[state.region]
-		state.endX = clampModalInt(msg.X, region.x, region.x+max(region.w-1, 0))
-		state.endY = clampModalInt(msg.Y, region.y, region.y+max(region.h-1, 0))
-		if state.anchorX == state.endX && state.anchorY == state.endY {
+		if state.hasPointer && (msg.X != state.pointerX || msg.Y != state.pointerY) &&
+			!state.motionSeen && !state.pressedLink.valid() {
+			// Older test and terminal event streams may deliver a drag
+			// endpoint only on release. Preserve that behavior for plain
+			// text while keeping a link press strictly stationary.
+			state.moved = true
+		}
+		if state.moved && state.hasPointer {
+			state.endX = clampModalInt(msg.X, region.x, region.x+max(region.w-1, 0))
+			state.endY = clampModalInt(msg.Y, region.y, region.y+max(region.h-1, 0))
+		}
+		target := regionLinkTarget{}
+		if state.hasPointer && msg.X == state.pointerX && msg.Y == state.pointerY && !msg.Ctrl && !msg.Shift && !msg.Alt {
+			current := renderedLinkTargetAt(region, msg.X-region.x, msg.Y-region.y)
+			if current.valid() && current == state.pressedLink {
+				target = current
+			}
+		}
+		state.pressedLink = regionLinkTarget{}
+		state.hasPointer = false
+		if target.valid() {
+			state.clear()
+			return m.openRegionLinkTarget(target)
+		}
+		if !state.moved || (state.anchorX == state.endX && state.anchorY == state.endY) {
 			state.clear()
 			return true, nil
 		}
@@ -393,6 +458,9 @@ func (m *Model) renderedSelectionText() string {
 		return ""
 	}
 	state := &m.renderedSelection
+	if !state.hasRealRange() {
+		return ""
+	}
 	region := state.regions[state.region]
 	startX, startY := state.anchorX-region.x, state.anchorY-region.y
 	endX, endY := state.endX-region.x, state.endY-region.y
@@ -463,6 +531,9 @@ func (m *Model) applyRenderedSelection(sections []string) []string {
 	}
 	if region.hash != state.snapshotHash {
 		state.clear()
+		return sections
+	}
+	if !state.hasRealRange() {
 		return sections
 	}
 	lines := strings.Split(sections[index], "\n")

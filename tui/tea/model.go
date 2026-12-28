@@ -6618,6 +6618,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		if handled, cmd := m.handleDocumentLinkClick(msg); handled {
 			return m, cmd
 		}
+		if handled, cmd := m.handleWebLinkClick(msg); handled {
+			return m, cmd
+		}
 		// Rust pointer_down toggles an activity disclosure before it starts a
 		// text selection, so the control wins an unmodified left press.
 		if m.handleTranscriptDisclosureClick(msg) {
@@ -15425,6 +15428,7 @@ func (m *Model) openTranscriptOverlay() bubbletea.Cmd {
 		content, ranges := m.renderTranscriptOverlayRanged()
 		m.overlay = chatwidget.NewTranscriptOverlay(m.width, m.height, content)
 		m.overlay.SetMessageRanges(ranges)
+		m.overlay.OnOpenLink = m.openTranscriptOverlayLink
 		m.syncOverlayFindVim()
 		m.seedOverlayMouseScrollSpeed()
 		m.overlayTranscript = true
@@ -15706,7 +15710,33 @@ func (m *Model) updateTranscriptOverlayMouse(msg mousemsg.MouseMsg) bubbletea.Cm
 	if m == nil || m.overlay == nil {
 		return nil
 	}
+	if m.overlay.OnOpenLink == nil {
+		m.overlay.OnOpenLink = m.openTranscriptOverlayLink
+	}
 	return m.overlay.Update(msg)
+}
+
+// openTranscriptOverlayLink dispatches a stationary plain click from the Ctrl+T
+// pager to the same thread, document and browser handlers as the owned
+// transcript. chatwidget reports only the painted destination.
+func (m *Model) openTranscriptOverlayLink(destination string) bubbletea.Cmd {
+	if m == nil {
+		return nil
+	}
+	if threadID, ok := codextui.ThreadIDFromLink(destination); ok {
+		return m.openThreadLink(threadID)
+	}
+	if link, ok := markdown.LocalTranscriptFileLink(destination); ok {
+		_, cmd := m.openDocumentLinkTarget(regionDocumentLink{Path: link.Path, Location: link.Location})
+		return cmd
+	}
+	if _, ok := codextui.WebDestination(destination); !ok || m.onOpenURL == nil {
+		return nil
+	}
+	opener := m.onOpenURL
+	return func() bubbletea.Msg {
+		return OpenURLResultMsg{URL: destination, Err: opener(destination)}
+	}
 }
 
 func (m *Model) copyLastAgentResponse() {
