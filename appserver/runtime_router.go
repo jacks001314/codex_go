@@ -21647,7 +21647,12 @@ func (r *RuntimeRouter) buildTurnRuntimeContext(ctx context.Context, params *tur
 		StepToolSurface:             r.stepToolSurfaceRefresher(router, params, turnID, cwd),
 		// Rust #44242: a step that switches models is planned from that
 		// step's captured settings instead of the turn-start plan.
-		StepToolPlan:       r.stepToolPlanForTurn(params.ThreadID, turnID),
+		StepToolPlan: r.stepToolPlanForTurn(params.ThreadID, turnID),
+		// Rust #70068: accepted steer input can add MCP requirements; the
+		// revision lets the runtime rebuild the same-model tool plan.
+		StepToolPlanRevision: func() uint64 {
+			return r.turnMCPPlanRevision(params.ThreadID, turnID)
+		},
 		InvocationRegistry: invocationRegistry,
 	})
 	// A replacement accepted while this turn is running publishes onto this
@@ -21923,6 +21928,10 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 		requiredMCPServers = nil
 		requiredPlugins = nil
 	}
+	// Rust #70068: the turn's startup requirements stay with the turn worker so
+	// later sampling attempts (including a finish-window steer) still wait for
+	// every MCP server accepted for this turn.
+	r.recordTurnMCPRequirements(threadID, strings.TrimSpace(turnID), requiredMCPServers, requiredPlugins, false)
 	candidates, mcpTools, mcpConnectors, _, err := r.prepareTurnToolInputs(ctx, threadID, cfg, mcpService, requiredMCPServers, requiredPlugins, r.mcpDiscoveryModelForTurn(cfg, params, turnModelID))
 	if err != nil {
 		return nil, err

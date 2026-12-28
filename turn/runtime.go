@@ -128,6 +128,11 @@ type RuntimeOptions struct {
 	// router replaces the turn's for that step and for dispatch until the next
 	// rebuild; a nil plan keeps the turn-start tool plan.
 	StepToolPlan func(model string) (*StepToolPlan, error)
+	// StepToolPlanRevision reports the turn's current MCP requirement revision
+	// (Rust #70068). A revision change rebuilds the plan even when the step's
+	// model did not change, so a steer that mentions a new MCP server refreshes
+	// the model-visible tool list for the following sampling step.
+	StepToolPlanRevision func() uint64
 	// InvocationRegistry opts this turn into live V2 tool-call lookup and unique
 	// active call IDs (Rust #57586 HostToolInvocationLookup). A nil registry
 	// leaves dispatch unchanged.
@@ -185,7 +190,9 @@ type Runtime struct {
 	multiAgentOverridesForModel func(model string)
 	stepToolSurface             func(model string)
 	stepToolPlan                func(model string) (*StepToolPlan, error)
+	stepToolPlanRevision        func() uint64
 	stepToolPlanModel           string
+	stepToolPlanAppliedRevision uint64
 	dynamicToolCatalog          []DynamicToolSpec
 	invocationRegistry          *agent.InvocationRegistry
 }
@@ -258,6 +265,7 @@ func NewRuntime(options *RuntimeOptions) *Runtime {
 		multiAgentOverridesForModel:  options.MultiAgentOverridesForModel,
 		stepToolSurface:              options.StepToolSurface,
 		stepToolPlan:                 options.StepToolPlan,
+		stepToolPlanRevision:         options.StepToolPlanRevision,
 		dynamicToolCatalog:           append([]DynamicToolSpec(nil), options.DynamicTools...),
 		invocationRegistry:           options.InvocationRegistry,
 	}
@@ -354,7 +362,14 @@ func (r *Runtime) applyStepToolPlan(modelID string, dispatcher *ToolDispatcher) 
 		return
 	}
 	modelID = strings.TrimSpace(modelID)
-	if modelID == "" || modelID == r.stepToolPlanModel {
+	if modelID == "" {
+		return
+	}
+	revision := uint64(0)
+	if r.stepToolPlanRevision != nil {
+		revision = r.stepToolPlanRevision()
+	}
+	if modelID == r.stepToolPlanModel && revision == r.stepToolPlanAppliedRevision {
 		return
 	}
 	plan, err := r.stepToolPlan(modelID)
@@ -362,6 +377,7 @@ func (r *Runtime) applyStepToolPlan(modelID string, dispatcher *ToolDispatcher) 
 		return
 	}
 	r.stepToolPlanModel = modelID
+	r.stepToolPlanAppliedRevision = revision
 	r.router = plan.Router
 	if dispatcher != nil {
 		dispatcher.SetRouter(plan.Router)
@@ -370,6 +386,17 @@ func (r *Runtime) applyStepToolPlan(modelID string, dispatcher *ToolDispatcher) 
 		r.hostedTools = append([]any(nil), plan.HostedTools...)
 	}
 	r.reapplyDynamicToolCatalog()
+}
+
+// RefreshStepToolPlan rebuilds the turn's tool plan for the next sampling
+// attempt. Rust #70068 keeps MCP startup requirements with the turn worker and
+// re-runs `built_tools` after a steer, so the caller explicitly refreshes the
+// plan before a follow-up Run where the loop restarts at iteration zero.
+func (r *Runtime) RefreshStepToolPlan(modelID string) {
+	if r == nil {
+		return
+	}
+	r.applyStepToolPlan(modelID, nil)
 }
 
 func isDynamicToolSpec(spec tool.Spec) bool {

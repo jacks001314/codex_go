@@ -19,12 +19,13 @@ import (
 // environments) stay fixed for the turn, so Go keeps the options assembled at
 // turn start and re-derives only the model-dependent fields per step.
 type rememberedTurnToolInputs struct {
-	turnID  string
-	model   string
-	cwd     string
-	params  turn.TurnStartParams
-	cfg     *config.Config
-	options *turn.ToolRegistryOptions
+	turnID       string
+	model        string
+	cwd          string
+	params       turn.TurnStartParams
+	cfg          *config.Config
+	options      *turn.ToolRegistryOptions
+	planRevision uint64
 }
 
 // rememberTurnToolOptions records the tool options a turn assembled so a later
@@ -47,13 +48,15 @@ func (r *RuntimeRouter) rememberTurnToolOptions(threadID string, turnID string, 
 	if model == "" {
 		model = strings.TrimSpace(options.Model)
 	}
+	planRevision := r.turnMCPPlanRevision(threadID, turnID)
 	inputs := rememberedTurnToolInputs{
-		turnID:  turnID,
-		model:   model,
-		cwd:     strings.TrimSpace(cwd),
-		params:  *params,
-		cfg:     cfg,
-		options: options,
+		turnID:       turnID,
+		model:        model,
+		cwd:          strings.TrimSpace(cwd),
+		params:       *params,
+		cfg:          cfg,
+		options:      options,
+		planRevision: planRevision,
 	}
 	r.stepToolPlansMu.Lock()
 	if r.stepToolPlans == nil {
@@ -77,6 +80,7 @@ func (r *RuntimeRouter) stepToolPlanForTurn(threadID string, turnID string) func
 	}
 	return func(modelID string) (*turn.StepToolPlan, error) {
 		modelID = strings.TrimSpace(modelID)
+		r.refreshRememberedTurnMCPInputs(threadID, turnID)
 		inputs, ok := r.rememberedTurnToolInputs(threadID, turnID)
 		if !ok || modelID == "" {
 			return nil, nil
@@ -98,6 +102,67 @@ func (r *RuntimeRouter) rememberedTurnToolInputs(threadID string, turnID string)
 		return rememberedTurnToolInputs{}, false
 	}
 	return inputs, true
+}
+
+// refreshRememberedTurnMCPInputs rebuilds the turn's remembered MCP tool and
+// connector options when accepted steer input raised its MCP requirement
+// revision (Rust #70068). The MCP service is asked for its current status with
+// the accumulated requirements, so an accepted requirement that is still
+// starting keeps the following sampling attempt waiting through the optional
+// startup grace.
+func (r *RuntimeRouter) refreshRememberedTurnMCPInputs(threadID string, turnID string) {
+	if r == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	turnID = strings.TrimSpace(turnID)
+	if threadID == "" || turnID == "" {
+		return
+	}
+	inputs, ok := r.rememberedTurnToolInputs(threadID, turnID)
+	if !ok || inputs.options == nil {
+		return
+	}
+	active := r.threads.ActiveTurn(threadID)
+	if active == nil || active.TurnID != turnID {
+		return
+	}
+	if inputs.planRevision == active.MCPPlanRevision {
+		return
+	}
+	service := r.mcpServiceForThread(threadID, inputs.cfg)
+	if service == nil {
+		return
+	}
+	_ = service.WaitForAppsToolRefresh(context.Background())
+	var tools []mcp.RuntimeToolInfo
+	var connectors []mcp.RuntimeConnector
+	if !r.threadIsIsolatedByID(threadID) {
+		activeParams := &inputs.params
+		if active.Params != nil {
+			activeParams = active.Params
+		}
+		tools, connectors, _ = r.mcpRuntimeInputsForServiceWithRequirementsAndBinding(
+			threadID,
+			inputs.cfg,
+			service,
+			active.RequiredMCPServers,
+			active.RequiredPlugins,
+			r.mcpDiscoveryModelForTurn(inputs.cfg, activeParams, inputs.model),
+		)
+	}
+	options := *inputs.options
+	options.MCPTools = cloneRuntimeToolInfosForStep(tools)
+	options.MCPConnectors = append([]mcp.RuntimeConnector(nil), connectors...)
+	options.EnableMCP = len(tools) > 0
+	r.stepToolPlansMu.Lock()
+	current, exists := r.stepToolPlans[threadID]
+	if exists && current.turnID == turnID {
+		current.options = &options
+		current.planRevision = active.MCPPlanRevision
+		r.stepToolPlans[threadID] = current
+	}
+	r.stepToolPlansMu.Unlock()
 }
 
 // restoreTurnToolPlan rebuilds the plan the turn started with, which a step

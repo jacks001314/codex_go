@@ -197,3 +197,109 @@ func TestRuntimeKeepsPreviousPlanWhenStepRebuildFailsLikeRust(t *testing.T) {
 		t.Fatalf("dispatch calls = %d, want the turn plan to serve both steps", calls)
 	}
 }
+
+// Rust #70068: a same-model step still rebuilds its tool plan when the turn's
+// MCP plan revision changes (for example after a steer adds an MCP mention).
+func TestRuntimeRebuildsSameModelStepPlanOnRevisionChangeLikeRust(t *testing.T) {
+	calls := 0
+	registry := tool.NewRegistry()
+	if err := registry.Register(stepToolPlanExecutor("echo", &calls)); err != nil {
+		t.Fatalf("register echo: %v", err)
+	}
+	stepRegistry := tool.NewRegistry()
+	if err := stepRegistry.Register(stepToolPlanExecutor("echo", &calls)); err != nil {
+		t.Fatalf("register step echo: %v", err)
+	}
+	if err := stepRegistry.Register(stepToolPlanExecutor("step_only", &calls)); err != nil {
+		t.Fatalf("register step_only: %v", err)
+	}
+	var mu sync.Mutex
+	var planned []string
+	revision := uint64(0)
+	agent := &stepToolPlanAgent{}
+	runtime := NewRuntime(&RuntimeOptions{
+		Agent:  agent,
+		Router: tool.NewRouter(registry),
+		StepToolPlanRevision: func() uint64 {
+			mu.Lock()
+			defer mu.Unlock()
+			return revision
+		},
+		StepToolPlan: func(modelID string) (*StepToolPlan, error) {
+			mu.Lock()
+			planned = append(planned, modelID)
+			rev := revision
+			mu.Unlock()
+			if rev == 0 {
+				return &StepToolPlan{Router: tool.NewRouter(registry)}, nil
+			}
+			return &StepToolPlan{Router: tool.NewRouter(stepRegistry)}, nil
+		},
+	})
+	if _, err := runtime.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "use tools",
+		Model:  "turn-model",
+		StepSettings: func() *AgentStepSettings {
+			return &AgentStepSettings{Model: "turn-model"}
+		},
+	}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(agent.requests) != 4 {
+		t.Fatalf("requests = %d, want 4", len(agent.requests))
+	}
+	mu.Lock()
+	plannedModels := append([]string(nil), planned...)
+	mu.Unlock()
+	if len(plannedModels) != 0 {
+		t.Fatalf("initial same-model plan rebuilds = %#v, want none", plannedModels)
+	}
+	// Now run a turn that starts on the same model, changes revision in the
+	// middle, and verify the second sampling step rebuilds the plan.
+	revision = 0
+	mu.Lock()
+	planned = nil
+	mu.Unlock()
+	calls = 0
+	agent = &stepToolPlanAgent{}
+	runtime = NewRuntime(&RuntimeOptions{
+		Agent:  agent,
+		Router: tool.NewRouter(registry),
+		StepToolPlanRevision: func() uint64 {
+			mu.Lock()
+			defer mu.Unlock()
+			return revision
+		},
+		StepToolPlan: func(modelID string) (*StepToolPlan, error) {
+			mu.Lock()
+			planned = append(planned, modelID)
+			mu.Unlock()
+			return &StepToolPlan{Router: tool.NewRouter(stepRegistry)}, nil
+		},
+	})
+	// Change the revision after the first step is planned, before the second
+	// model response (the agent asks for the second tool on the second step).
+	stepIndex := 0
+	if _, err := runtime.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "use tools",
+		Model:  "turn-model",
+		StepSettings: func() *AgentStepSettings {
+			stepIndex++
+			mu.Lock()
+			revision = 1
+			mu.Unlock()
+			return &AgentStepSettings{Model: "turn-model"}
+		},
+	}); err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	mu.Lock()
+	plannedModels = append([]string(nil), planned...)
+	mu.Unlock()
+	if len(plannedModels) != 1 || plannedModels[0] != "turn-model" {
+		t.Fatalf("same-model revision rebuilds = %#v, want [turn-model]", plannedModels)
+	}
+	if !runtimeRequestToolNames(agent.requests[1].Tools)["step_only"] {
+		t.Fatalf("second step tools = %#v, want rebuilt plan", runtimeRequestToolNames(agent.requests[1].Tools))
+	}
+}

@@ -1544,5 +1544,7 @@ func cloneActiveRuntimeTurn(active *activeRuntimeTurn) *activeRuntimeTurn {
 	}
 	clone.PendingInitialInput = cloneTurnStartParams(active.PendingInitialInput)
 	clone.TurnClientMetadata = cloneStringMap(active.TurnClientMetadata)
+	clone.RequiredMCPServers = append([]string(nil), active.RequiredMCPServers...)
+	clone.RequiredPlugins = append([]string(nil), active.RequiredPlugins...)
 	return &clone
 }

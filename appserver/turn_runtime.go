@@ -165,6 +165,15 @@ type activeRuntimeTurn struct {
 	// A mid-turn model change replaces its contents so the next sampling step
 	// publishes that model's message-board descriptions (Rust #47670).
 	MessageBoardOverrides *agentboard.MessageBoardToolOverrides
+	// RequiredMCPServers and RequiredPlugins accumulate the MCP startup
+	// requirements accepted for this turn (Rust #70068 McpStartupRequirements
+	// kept in the turn worker). A steer adds its mentions to the live turn so a
+	// later sampling attempt still waits for every accepted requirement.
+	RequiredMCPServers []string
+	RequiredPlugins    []string
+	// MCPPlanRevision increments whenever accepted steer input adds or changes
+	// the turn's MCP requirements, so the runtime rebuilds the step tool plan.
+	MCPPlanRevision uint64
 }
 
 // recordRuntimeTurnResponseID stores the turn's newest response id (Rust #45441).
@@ -2429,6 +2438,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		// history and rollout at the same point.
 		OnSteerInputItems: func(items []any) {
 			r.persistRuntimeSteerAgentCommunications(threadID, turnID, items, time.Now().UTC())
+			r.accumulateTurnMCPRequirementsForSteerItems(threadID, turnID, items)
 		},
 		ValidateSteerInput: func(items []any) error {
 			if modelSupportsAudioInput(runConfig.ModelInfo) {
@@ -2478,6 +2488,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 				break
 			}
 		}
+		r.accumulateTurnMCPRequirementsForSteerItems(threadID, turnID, pending.InputItems)
 		nextRequest := *agentRequest
 		nextRequest.Prompt = ""
 		nextRequest.PostPromptInputItems = nil
@@ -2488,6 +2499,11 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 			}
 		}
 		nextRequest.PreviousResponseFromPrewarm = false
+		// Rust #70068: a steer accepted at the finish boundary starts a fresh
+		// sampling attempt. Refresh the turn's tool plan before the first
+		// iteration of that attempt, since AgentLoop only calls ToolsForStep for
+		// iterations after the first.
+		runtime.RefreshStepToolPlan(nextRequest.Model)
 		next, nextErr := runtime.Run(ctx, &nextRequest)
 		if nextErr != nil {
 			err = nextErr
@@ -8061,6 +8077,8 @@ func skillInstructionInputItemText(item any) (string, string, bool) {
 
 func textFromInputItemContent(content any) string {
 	switch typed := content.(type) {
+	case string:
+		return strings.TrimSpace(typed)
 	case []map[string]any:
 		parts := make([]string, 0, len(typed))
 		for _, block := range typed {
@@ -12390,7 +12408,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	// after every other section, so they are emitted last here as well.
 	inputItems = append(inputItems, recommendedPluginItems...)
 	stepInstructionBase := instructions
-	instructions = r.instructionsWithPluginContext(threadID, cfg, params, instructions)
+	instructions = r.instructionsWithPluginContextForTurn(threadID, turnID, cfg, params, instructions)
 	var skillInputItems []any
 	var postToolInputItems turn.ToolPostExecutionInputItems
 	skillBaseInstructions := instructions
@@ -15198,6 +15216,10 @@ func currentTimeUnavailableSessionItem(turnID string, rendered *contextfrag.Rend
 }
 
 func (r *RuntimeRouter) instructionsWithPluginContext(threadID string, cfg *config.Config, params *turn.TurnStartParams, instructions string) string {
+	return r.instructionsWithPluginContextForTurn(threadID, "", cfg, params, instructions)
+}
+
+func (r *RuntimeRouter) instructionsWithPluginContextForTurn(threadID string, turnID string, cfg *config.Config, params *turn.TurnStartParams, instructions string) string {
 	if r == nil || r.services.Plugins == nil {
 		return strings.TrimSpace(instructions)
 	}
@@ -15212,7 +15234,8 @@ func (r *RuntimeRouter) instructionsWithPluginContext(threadID string, cfg *conf
 	modelInfo := r.modelInfoForRuntimeWithConfig(params.Model, cfg)
 	mentioned := plugin.CollectExplicitPluginMentions(pluginUserInputFromTurn(params), capabilities)
 	if len(mentioned) > 0 {
-		mcpTools, _ := r.mcpRuntimeInputsForServiceWithRequirements(threadID, cfg, r.mcpServiceForThread(threadID, cfg), r.requiredMCPServersForTurn(threadID, cfg, params), r.requiredPluginsForTurn(threadID, cfg, params))
+		servers, plugins := r.turnMCPRequirementsForContext(threadID, turnID, cfg, params)
+		mcpTools, _ := r.mcpRuntimeInputsForServiceWithRequirements(threadID, cfg, r.mcpServiceForThread(threadID, cfg), servers, plugins)
 		appsByID := r.appsForExplicitMentions(threadID, cfg)
 		for _, text := range plugin.BuildPluginInjectionsWithMessages(
 			mentioned,
