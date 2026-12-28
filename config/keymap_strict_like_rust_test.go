@@ -32,7 +32,7 @@ func TestStrictConfigReportsUnknownTuiKeymapFieldsLikeRust(t *testing.T) {
 		},
 		{
 			name: "unknown profile tui setting",
-			body: "profile = \"work\"\n\n[profiles.work.tui]\ntheme = \"dark\"\n",
+			body: "[profiles.work.tui]\ntheme = \"dark\"\n",
 			want: "unknown configuration field `profiles.work.tui.theme`",
 		},
 	}
@@ -55,8 +55,7 @@ func TestStrictConfigReportsUnknownTuiKeymapFieldsLikeRust(t *testing.T) {
 
 func TestStrictConfigAcceptsKnownTuiKeymapFieldsLikeRust(t *testing.T) {
 	dir := t.TempDir()
-	body := "profile = \"work\"\n\n" +
-		"[tui.keymap.global]\nopen_external_editor = \"ctrl-e\"\n\n" +
+	body := "[tui.keymap.global]\nopen_external_editor = \"ctrl-e\"\n\n" +
 		"[tui.keymap.chat]\nscroll_up = \"ctrl-y\"\nscroll_down = \"ctrl-e\"\n\n" +
 		"[tui.keymap.vim_text_object]\ndouble_quote = \"shift-quote\"\n\n" +
 		// Upstream spellings for behavior Go implements under another name
@@ -64,7 +63,7 @@ func TestStrictConfigAcceptsKnownTuiKeymapFieldsLikeRust(t *testing.T) {
 		"[tui.keymap.vim_normal]\nenter_replace_mode = \"shift-r\"\n" +
 		"find_forward = \"f\"\n\n" +
 		"[tui.keymap.vim_search]\nforward = \"ctrl-f\"\n\n" +
-		"[profiles.work.tui]\nsession_picker_view = \"fuzzy\"\n"
+		"[profiles.work.tui]\nsession_picker_view = \"dense\"\n"
 	if err := os.WriteFile(ConfigPath(dir), []byte(body), 0o600); err != nil {
 		t.Fatalf("WriteFile error = %v", err)
 	}

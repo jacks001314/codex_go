@@ -17,7 +17,9 @@ import (
 	"codex_go/appserverdaemon"
 	"codex_go/auth"
 	"codex_go/cli"
+	"codex_go/codexuds"
 	"codex_go/config"
+	"codex_go/execserver"
 	"codex_go/prompt"
 	"codex_go/rollout"
 	"codex_go/sandbox"
@@ -26,6 +28,30 @@ import (
 	codextui "codex_go/tui"
 
 	"github.com/google/uuid"
+)
+
+// Local and remote session-command seams are package variables so tests can
+// exercise the implicit-daemon fallback and daemon ownership guard without
+// depending on a host-wide socket.
+var (
+	probeSessionLocalDaemonSocket = func(socketPath string) error {
+		conn, err := codexuds.ConnectUnixSocket(context.Background(), socketPath)
+		if err != nil {
+			return err
+		}
+		_ = conn.Close()
+		return nil
+	}
+	openSessionRemoteClient     = openRemoteSessionClientWithRoot
+	openSessionLocalQueueRouter = localSessionRouterRequest
+	// sessionOpenLocalDaemonClient is a test seam used by connectSessionLocalDaemon.
+	sessionOpenLocalDaemonClient func(context.Context, *appserverdaemon.RemoteAppServerEndpoint, *cli.RootOptions) (*remoteAppServerTUIClient, error)
+	// sessionLocalDaemonEndpointOverride replaces default socket discovery in tests.
+	sessionLocalDaemonEndpointOverride func(opts *cli.SessionOptions, root *cli.RootOptions) *appserverdaemon.RemoteAppServerEndpoint
+	sessionLocalDaemonProbeFunc        func(string) error
+	// sessionDefaultEnvironmentIsRemoteFunc replaces the executor-environment
+	// probe in daemon client config tests.
+	sessionDefaultEnvironmentIsRemoteFunc func() bool
 )
 
 // guardSessionTUIStart mirrors Rust run_interactive_tui for the commands that
@@ -166,15 +192,33 @@ func runSessionResume(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.
 }
 
 func runSessionArchive(opts *cli.SessionOptions, root *cli.RootOptions, stdout io.Writer) error {
-	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "failed to parse -c overrides: ", false); err != nil {
-		return err
-	}
-	endpoint, err := resolveSessionRemoteEndpoint(opts, root)
+	endpoint, err := sessionRemoteEndpointForCommand(opts, root, "failed to parse -c overrides: ", false)
 	if err != nil {
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionArchive(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdout)
+		clientRoot := sessionClientPreferenceRoot(root, opts)
+		ctx := context.Background()
+		client, clientErr := openSessionRemoteClient(ctx, endpoint, clientRoot)
+		if clientErr != nil {
+			return clientErr
+		}
+		defer client.close()
+		return runRemoteSessionArchiveWithClient(ctx, client, opts, stdout)
+	}
+	if localEndpoint := resolveSessionLocalDaemonEndpoint(opts, root); localEndpoint != nil {
+		ctx := context.Background()
+		client, clientErr := connectSessionLocalDaemon(ctx, localEndpoint, opts, root)
+		if clientErr != nil {
+			return clientErr
+		}
+		if client != nil {
+			defer client.close()
+			return runRemoteSessionArchiveWithClient(ctx, client, opts, stdout)
+		}
+	}
+	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "failed to parse -c overrides: ", false); err != nil {
+		return err
 	}
 	store := newSessionStore()
 	target, err := resolveSessionMutationTarget(store, opts, sessionArchivedFilter(false))
@@ -201,15 +245,33 @@ func runSessionArchive(opts *cli.SessionOptions, root *cli.RootOptions, stdout i
 }
 
 func runSessionUnarchive(opts *cli.SessionOptions, root *cli.RootOptions, stdout io.Writer) error {
-	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "failed to parse -c overrides: ", false); err != nil {
-		return err
-	}
-	endpoint, err := resolveSessionRemoteEndpoint(opts, root)
+	endpoint, err := sessionRemoteEndpointForCommand(opts, root, "failed to parse -c overrides: ", false)
 	if err != nil {
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionUnarchive(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdout)
+		clientRoot := sessionClientPreferenceRoot(root, opts)
+		ctx := context.Background()
+		client, clientErr := openSessionRemoteClient(ctx, endpoint, clientRoot)
+		if clientErr != nil {
+			return clientErr
+		}
+		defer client.close()
+		return runRemoteSessionUnarchiveWithClient(ctx, client, opts, stdout)
+	}
+	if localEndpoint := resolveSessionLocalDaemonEndpoint(opts, root); localEndpoint != nil {
+		ctx := context.Background()
+		client, clientErr := connectSessionLocalDaemon(ctx, localEndpoint, opts, root)
+		if clientErr != nil {
+			return clientErr
+		}
+		if client != nil {
+			defer client.close()
+			return runRemoteSessionUnarchiveWithClient(ctx, client, opts, stdout)
+		}
+	}
+	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "failed to parse -c overrides: ", false); err != nil {
+		return err
 	}
 	store := newSessionStore()
 	target, err := resolveSessionMutationTarget(store, opts, sessionArchivedFilter(true))
@@ -243,15 +305,33 @@ func runSessionUnarchive(opts *cli.SessionOptions, root *cli.RootOptions, stdout
 }
 
 func runSessionDelete(opts *cli.SessionOptions, root *cli.RootOptions, stdin io.Reader, stdout, stderr io.Writer) error {
-	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "failed to parse -c overrides: ", false); err != nil {
-		return err
-	}
-	endpoint, err := resolveSessionRemoteEndpoint(opts, root)
+	endpoint, err := sessionRemoteEndpointForCommand(opts, root, "failed to parse -c overrides: ", false)
 	if err != nil {
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionDelete(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, opts), opts, stdin, stdout, stderr)
+		clientRoot := sessionClientPreferenceRoot(root, opts)
+		ctx := context.Background()
+		client, clientErr := openSessionRemoteClient(ctx, endpoint, clientRoot)
+		if clientErr != nil {
+			return clientErr
+		}
+		defer client.close()
+		return runRemoteSessionDeleteWithClient(ctx, client, opts, stdin, stdout, stderr)
+	}
+	if localEndpoint := resolveSessionLocalDaemonEndpoint(opts, root); localEndpoint != nil {
+		ctx := context.Background()
+		client, clientErr := connectSessionLocalDaemon(ctx, localEndpoint, opts, root)
+		if clientErr != nil {
+			return clientErr
+		}
+		if client != nil {
+			defer client.close()
+			return runRemoteSessionDeleteWithClient(ctx, client, opts, stdin, stdout, stderr)
+		}
+	}
+	if err := loadSessionRuntimeConfigWithPrefix(opts, root, "failed to parse -c overrides: ", false); err != nil {
+		return err
 	}
 	store := newSessionStore()
 	target, err := resolveSessionMutationTarget(store, opts, nil)
@@ -470,20 +550,12 @@ func loadSessionRuntimeConfig(opts *cli.SessionOptions, root *cli.RootOptions) e
 	return loadSessionRuntimeConfigWithPrefix(opts, root, "", false)
 }
 
-// loadSessionRuntimeConfigWithPrefix renders the override diagnostics the way
-// the calling command does in Rust: the interactive resume/fork path prints
-// `Error parsing -c overrides: ...` without the runtime head, while the archive
-// family reports `Error: failed to parse -c overrides: ...`.
+// loadSessionRuntimeConfigWithPrefix merges every launch-scoped configuration
+// input and runs the full local loader. It is only used by embedded session
+// startup; explicit remote and local-daemon connections use the client loader
+// below and avoid local execution checks.
 func loadSessionRuntimeConfigWithPrefix(opts *cli.SessionOptions, root *cli.RootOptions, prefix string, silent bool) error {
-	loadOpts := &config.EffectiveOptions{}
-	if root != nil {
-		loadOpts.RawOverrides = append(loadOpts.RawOverrides, root.ConfigOverrides...)
-		loadOpts.StrictConfig = loadOpts.StrictConfig || root.StrictConfig
-	}
-	if opts != nil {
-		loadOpts.RawOverrides = append(loadOpts.RawOverrides, opts.ConfigOverrides...)
-		loadOpts.StrictConfig = loadOpts.StrictConfig || opts.StrictConfig
-	}
+	loadOpts := sessionClientConfigOptions(opts, root)
 	if prefix != "" && len(loadOpts.RawOverrides) > 0 {
 		if err := config.ValidateOverrides(loadOpts.RawOverrides); err != nil {
 			message := prefix + err.Error()
@@ -495,6 +567,339 @@ func loadSessionRuntimeConfigWithPrefix(opts *cli.SessionOptions, root *cli.Root
 	}
 	_, err := config.LoadEffectiveWithOptions(auth.DefaultCodexHome(), loadOpts)
 	return err
+}
+
+// sessionClientConfigOptions merges root- and subcommand-scoped launch settings
+// for client-only validation. The full loader is reserved for embedded startup.
+func sessionClientConfigOptions(opts *cli.SessionOptions, root *cli.RootOptions) *config.EffectiveOptions {
+	merged := sessionConfigRoot(opts, root)
+	loadOpts := &config.EffectiveOptions{}
+	if merged != nil {
+		loadOpts.Profile = merged.Shared.Profile
+		loadOpts.CWD = merged.Shared.CWD
+		loadOpts.RawOverrides = append(loadOpts.RawOverrides, merged.ConfigOverrides...)
+		loadOpts.EnableFeatures = append(loadOpts.EnableFeatures, merged.EnableFeatures...)
+		loadOpts.DisableFeatures = append(loadOpts.DisableFeatures, merged.DisableFeatures...)
+		loadOpts.StrictConfig = merged.StrictConfig
+	}
+	return loadOpts
+}
+
+// sessionConfigRoot merges the subcommand and root launch flags for daemon
+// eligibility and client bootstrap. It preserves the existing full-loader
+// behavior while making --profile and feature flags visible to the route.
+func sessionConfigRoot(opts *cli.SessionOptions, root *cli.RootOptions) *cli.RootOptions {
+	if root == nil && opts == nil {
+		return nil
+	}
+	merged := interactiveSessionRoot(root, opts)
+	if opts == nil {
+		return merged
+	}
+	merged.StrictConfig = merged.StrictConfig || opts.StrictConfig
+	return merged
+}
+
+// sessionClientPreferenceRoot merges launch options without pinning the search
+// MCP preference through the full loader. The client loader supplies that value
+// after validating only the client-visible configuration.
+func sessionClientPreferenceRoot(root *cli.RootOptions, opts *cli.SessionOptions) *cli.RootOptions {
+	merged := interactiveSessionRoot(root, opts)
+	if opts != nil {
+		if strings.TrimSpace(opts.Remote) != "" {
+			merged.Remote = opts.Remote
+		}
+		if strings.TrimSpace(opts.RemoteAuthEnv) != "" {
+			merged.RemoteAuthEnv = opts.RemoteAuthEnv
+		}
+		merged.Cloud = merged.Cloud || opts.Cloud
+		if opts.CloudEnvironmentSet {
+			merged.CloudEnvironment = opts.CloudEnvironment
+			merged.CloudEnvironmentSet = true
+		} else if strings.TrimSpace(opts.CloudEnvironment) != "" {
+			merged.CloudEnvironment = opts.CloudEnvironment
+		}
+	}
+	// Explicit remote commands never run a local search-MCP preference probe.
+	// The bool is false because server-owned execution decides the preference.
+	merged.PreferSearchMCP = searchMCPBoolPtr(false)
+	return merged
+}
+
+func loadSessionClientConfigWithCWD(opts *cli.SessionOptions, root *cli.RootOptions, prefix string, silent bool, cwd string, replaceCWD bool) (*config.Config, error) {
+	loadOpts := sessionClientConfigOptions(opts, root)
+	if replaceCWD {
+		loadOpts.CWD = canonicalSessionCWD(cwd)
+	}
+	if prefix != "" && len(loadOpts.RawOverrides) > 0 {
+		if err := config.ValidateOverrides(loadOpts.RawOverrides); err != nil {
+			message := prefix + err.Error()
+			if silent {
+				return nil, exitMessagef("%s", message)
+			}
+			return nil, errors.New(message)
+		}
+	}
+	cfg, err := config.LoadEffectiveClientConfigWithOptions(auth.DefaultCodexHome(), loadOpts)
+	if err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
+
+// loadSessionRemoteClientConfig mirrors Rust's explicit-remote bootstrap: the
+// remote server owns login, execution, and the requested working directory, so
+// the client config uses the caller's current directory only.
+func loadSessionRemoteClientConfig(opts *cli.SessionOptions, root *cli.RootOptions, prefix string, silent bool) (*config.Config, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := loadSessionClientConfigWithCWD(opts, root, prefix, silent, wd, true)
+	if err != nil {
+		if prefix != "" && strings.HasPrefix(err.Error(), prefix) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to load config.toml: %w", err)
+	}
+	return cfg, nil
+}
+
+// loadSessionLocalDaemonClientConfig mirrors Rust's implicit-local-daemon
+// bootstrap. An explicit existing --cd directory is canonicalized. A missing or
+// executor-only directory is omitted so the daemon can still own execution.
+func loadSessionLocalDaemonClientConfig(opts *cli.SessionOptions, root *cli.RootOptions, prefix string, silent bool) (*config.Config, error) {
+	merged := sessionConfigRoot(opts, root)
+	cwd := ""
+	hasExplicitCWD := false
+	if merged != nil {
+		cwd = strings.TrimSpace(merged.Shared.CWD)
+		hasExplicitCWD = cwd != ""
+	}
+	defaultEnvironmentRemote := defaultEnvironmentIsRemoteForSessionClient()
+	if !hasExplicitCWD {
+		wd, err := os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("failed to load configuration: %w", err)
+		}
+		cwd = wd
+	} else if resolved := canonicalSessionCWD(cwd); resolved != "" {
+		if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+			cwd = resolved
+		} else {
+			// Rust allows executor-only directories to be absent locally when
+			// the default environment is remote; otherwise it is a real error.
+			if !defaultEnvironmentRemote {
+				if statErr == nil {
+					statErr = errors.New("is not a directory")
+				}
+				return nil, fmt.Errorf("failed to resolve config cwd: %w", statErr)
+			}
+			cwd = ""
+		}
+	} else {
+		cwd = ""
+	}
+	// Rust's config_cwd_for_app_server_target omits a remote-workspace cwd
+	// when the caller supplied --cd (or a default cwd) but the directory is
+	// unavailable locally. It preserves the current directory for an implicit
+	// cwd and preserves an existing local directory as a project-config input.
+	if defaultEnvironmentRemote && hasExplicitCWD {
+		if merged == nil || !merged.Cloud {
+			if strings.TrimSpace(cwd) != "" {
+				cwd = ""
+			}
+		}
+	}
+	cfg, err := loadSessionClientConfigWithCWD(opts, root, prefix, silent, cwd, true)
+	if err != nil {
+		// Preserve malformed -c diagnostics verbatim; they are not config.toml
+		// errors and callers rely on the command-specific prefix.
+		if prefix != "" && strings.HasPrefix(err.Error(), prefix) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("failed to load configuration: %w", err)
+	}
+	return cfg, nil
+}
+
+// defaultEnvironmentIsRemoteForSessionClient mirrors Rust's
+// PreparedEnvironmentManager::default_environment_is_remote for the daemon
+// client bootstrap. An incomplete executor environment is treated like remote
+// discovery for the purpose of omitting local project configuration.
+func defaultEnvironmentIsRemoteForSessionClient() bool {
+	if sessionDefaultEnvironmentIsRemoteFunc != nil {
+		return sessionDefaultEnvironmentIsRemoteFunc()
+	}
+	snapshot, err := execserver.PrepareEnvironmentProviderFromCodexHome(auth.DefaultCodexHome())
+	if err != nil {
+		return true
+	}
+	return snapshot.DefaultEnvironmentIsRemote()
+}
+
+func canonicalSessionCWD(cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	absolute, err := filepath.Abs(cwd)
+	if err != nil {
+		return filepath.Clean(cwd)
+	}
+	if resolved, err := filepath.EvalSymlinks(absolute); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(absolute)
+}
+
+// resolveSessionLocalDaemonEndpoint returns the default daemon endpoint only
+// when the route is eligible and an already-running socket answers. It never
+// starts a daemon and never reuses one for workload identity, --no-daemon, or
+// an explicit executor selection.
+func resolveSessionLocalDaemonEndpoint(opts *cli.SessionOptions, root *cli.RootOptions) *appserverdaemon.RemoteAppServerEndpoint {
+	if sessionLocalDaemonEndpointOverride != nil {
+		return sessionLocalDaemonEndpointOverride(opts, root)
+	}
+	if opts == nil {
+		return nil
+	}
+	merged := sessionConfigRoot(opts, root)
+	if merged == nil || !optsCanReuseSessionDaemon(merged) {
+		return nil
+	}
+	socketPath := defaultLocalDaemonSocketPath()
+	probe := probeSessionLocalDaemonSocket
+	if sessionLocalDaemonProbeFunc != nil {
+		probe = sessionLocalDaemonProbeFunc
+	}
+	if strings.TrimSpace(socketPath) == "" || probe(socketPath) != nil {
+		return nil
+	}
+	return appserverdaemon.NewUnixSocketEndpoint(socketPath)
+}
+
+// sessionConfigOverrideExclusion mirrors Rust daemon_startup::CONFIG_OVERRIDE_EXCLUSION
+// used by the session command path.
+const sessionConfigOverrideExclusion = "a command-line configuration override (-c, --enable, or --disable)"
+
+// sessionDaemonConfigExclusion mirrors Rust daemon_startup::config_exclusion for
+// session archive/unarchive/delete/queue commands. Unlike the interactive CLI
+// eligibility predicate, this rule is independent of --search and accepts the
+// replayable boolean features and TUI transcript switches.
+func sessionDaemonConfigExclusion(root *cli.RootOptions) string {
+	if root == nil {
+		return ""
+	}
+	overrides, err := config.ParseOverrides(daemonRawLaunchOverridesWithoutSearch(root))
+	if err != nil {
+		return sessionConfigOverrideExclusion
+	}
+	for _, override := range overrides {
+		allowed := false
+		switch override.Path {
+		case "suppress_unstable_features_warning", "tui.fullscreen_transcript":
+			_, allowed = override.Value.(bool)
+		case "tui":
+			if table, ok := override.Value.(map[string]any); ok && len(table) == 1 {
+				if _, present := table["fullscreen_transcript"]; present {
+					_, allowed = table["fullscreen_transcript"].(bool)
+				}
+			}
+		case "features":
+			if table, ok := override.Value.(map[string]any); ok && len(table) > 0 {
+				allowed = true
+				for _, value := range table {
+					if _, ok := value.(bool); !ok {
+						allowed = false
+						break
+					}
+				}
+			}
+		default:
+			if name, ok := strings.CutPrefix(override.Path, "features."); ok && name != "" && !strings.Contains(name, ".") {
+				_, allowed = override.Value.(bool)
+			}
+		}
+		if !allowed {
+			return sessionConfigOverrideExclusion
+		}
+	}
+	if strings.TrimSpace(root.Shared.Profile) != "" {
+		return "custom configuration loader"
+	}
+	if root.StrictConfig {
+		return "--strict-config"
+	}
+	if root.Shared.DangerouslyBypassHookTrust {
+		return "--dangerously-bypass-hook-trust"
+	}
+	return ""
+}
+
+func optsCanReuseSessionDaemon(root *cli.RootOptions) bool {
+	if root == nil {
+		return false
+	}
+	if root.Shared.NoDaemon {
+		return false
+	}
+	if auth.IsWorkloadIdentitySelected() {
+		return false
+	}
+	if strings.TrimSpace(os.Getenv(appserver.CodexExecServerURLEnvVar)) != "" {
+		return false
+	}
+	return sessionDaemonConfigExclusion(root) == ""
+}
+
+func connectSessionLocalDaemon(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, opts *cli.SessionOptions, root *cli.RootOptions) (*remoteAppServerTUIClient, error) {
+	cfg, err := loadSessionLocalDaemonClientConfig(opts, root, "failed to parse -c overrides: ", false)
+	if err != nil {
+		return nil, err
+	}
+	clientRoot := sessionClientPreferenceRoot(root, opts)
+	clientRoot.PreferSearchMCP = searchMCPBoolPtr(searchMCPPreferenceEnabledFromConfig(cfg))
+	if sessionOpenLocalDaemonClient != nil {
+		return sessionOpenLocalDaemonClient(ctx, endpoint, clientRoot)
+	}
+	client, err := openSessionRemoteClient(ctx, endpoint, clientRoot)
+	if err != nil {
+		return nil, nil
+	}
+	return client, nil
+}
+
+func sessionRemoteEndpointForCommand(opts *cli.SessionOptions, root *cli.RootOptions, prefix string, silent bool) (*appserverdaemon.RemoteAppServerEndpoint, error) {
+	endpoint, err := resolveSessionRemoteEndpoint(opts, root)
+	if err != nil {
+		return nil, err
+	}
+	if endpoint != nil {
+		if _, err := loadSessionRemoteClientConfig(opts, root, prefix, silent); err != nil {
+			return nil, err
+		}
+		return endpoint, nil
+	}
+	return nil, nil
+}
+
+// persistEmbeddedQueueGuard mirrors Rust ensure_no_local_daemon: once the
+// embedded route is selected, a daemon that still owns storage must win before
+// the embedded router can write a second queue.
+func ensureNoLocalDaemonForQueue(codexHome string) error {
+	socketPath := appserver.AppServerControlSocketPath(codexHome)
+	if strings.TrimSpace(socketPath) == "" {
+		return nil
+	}
+	probe := probeSessionLocalDaemonSocket
+	if sessionLocalDaemonProbeFunc != nil {
+		probe = sessionLocalDaemonProbeFunc
+	}
+	if probe(socketPath) == nil {
+		return errors.New("cannot queue through an embedded app server while a local app-server daemon is running; remove configuration overrides or use --remote")
+	}
+	return nil
 }
 
 func resolveSessionRemoteEndpoint(opts *cli.SessionOptions, root *cli.RootOptions) (*appserverdaemon.RemoteAppServerEndpoint, error) {
@@ -619,11 +1024,15 @@ func runRemoteSessionResume(ctx context.Context, endpoint *appserverdaemon.Remot
 }
 
 func runRemoteSessionArchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdout io.Writer) error {
-	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
+	client, err := openSessionRemoteClient(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
 	defer client.close()
+	return runRemoteSessionArchiveWithClient(ctx, client, opts, stdout)
+}
+
+func runRemoteSessionArchiveWithClient(ctx context.Context, client *remoteAppServerTUIClient, opts *cli.SessionOptions, stdout io.Writer) error {
 	target, err := resolveRemoteSessionMutationTarget(ctx, client, opts, remoteSessionActionArchive)
 	if err != nil {
 		return err
@@ -637,11 +1046,15 @@ func runRemoteSessionArchive(ctx context.Context, endpoint *appserverdaemon.Remo
 }
 
 func runRemoteSessionUnarchive(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdout io.Writer) error {
-	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
+	client, err := openSessionRemoteClient(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
 	defer client.close()
+	return runRemoteSessionUnarchiveWithClient(ctx, client, opts, stdout)
+}
+
+func runRemoteSessionUnarchiveWithClient(ctx context.Context, client *remoteAppServerTUIClient, opts *cli.SessionOptions, stdout io.Writer) error {
 	target, err := resolveRemoteSessionMutationTarget(ctx, client, opts, remoteSessionActionUnarchive)
 	if err != nil {
 		return err
@@ -659,11 +1072,15 @@ func runRemoteSessionUnarchive(ctx context.Context, endpoint *appserverdaemon.Re
 }
 
 func runRemoteSessionDelete(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, stdin io.Reader, stdout, stderr io.Writer) error {
-	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
+	client, err := openSessionRemoteClient(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
 	defer client.close()
+	return runRemoteSessionDeleteWithClient(ctx, client, opts, stdin, stdout, stderr)
+}
+
+func runRemoteSessionDeleteWithClient(ctx context.Context, client *remoteAppServerTUIClient, opts *cli.SessionOptions, stdin io.Reader, stdout, stderr io.Writer) error {
 	target, err := resolveRemoteSessionMutationTarget(ctx, client, opts, remoteSessionActionDelete)
 	if err != nil {
 		return err
@@ -1935,7 +2352,14 @@ func runSessionQueue(opts *cli.QueueOptions, root *cli.RootOptions, stdout, stde
 	}
 	// Rust #46088: queuing must discover the shared server, so --no-daemon is
 	// rejected unless the caller supplied an explicit remote endpoint.
-	if interactiveRootNoDaemon(root, &opts.Shared) && strings.TrimSpace(opts.Remote) == "" {
+	remoteRoot := mergedSessionRemoteOptions(&cli.SessionOptions{Remote: opts.Remote, RemoteAuthEnv: opts.RemoteAuthEnv}, root)
+	if interactiveRootNoDaemon(root, &opts.Shared) {
+		if strings.TrimSpace(remoteRoot.Remote) != "" {
+			return errors.New(daemonNoDaemonWithRemote)
+		}
+		if strings.TrimSpace(remoteRoot.RemoteAuthEnv) != "" {
+			return errors.New("`--remote-auth-token-env` requires `--remote`.")
+		}
 		return errors.New(daemonNoDaemonWithQueue)
 	}
 	if len(opts.Shared.Images) > 0 || (root != nil && len(root.Shared.Images) > 0) {
@@ -1967,15 +2391,40 @@ func runSessionQueue(opts *cli.QueueOptions, root *cli.RootOptions, stdout, stde
 		StrictConfig:    opts.StrictConfig,
 		ConfigOverrides: append([]string(nil), opts.ConfigOverrides...),
 	}
-	if err := loadSessionRuntimeConfigWithPrefix(sessionOpts, root, "failed to parse -c overrides: ", false); err != nil {
-		return err
-	}
-	endpoint, err := resolveSessionRemoteEndpoint(sessionOpts, root)
+	endpoint, err := sessionRemoteEndpointForCommand(sessionOpts, root, "failed to parse -c overrides: ", false)
 	if err != nil {
 		return err
 	}
 	if endpoint != nil {
-		return runRemoteSessionQueue(context.Background(), endpoint, sessionSearchMCPPreferenceRoot(root, sessionOpts), sessionOpts, message, opts.Resume, stdout, stderr)
+		ctx := context.Background()
+		client, clientErr := openSessionRemoteClient(ctx, endpoint, sessionClientPreferenceRoot(root, sessionOpts))
+		if clientErr != nil {
+			return clientErr
+		}
+		defer client.close()
+		return runRemoteSessionQueueCommand(ctx, client, sessionOpts, message, opts.Resume, true, stdout, stderr)
+	}
+	if localEndpoint := resolveSessionLocalDaemonEndpoint(sessionOpts, root); localEndpoint != nil {
+		ctx := context.Background()
+		client, clientErr := connectSessionLocalDaemon(ctx, localEndpoint, sessionOpts, root)
+		if clientErr != nil {
+			return clientErr
+		}
+		if client != nil {
+			defer client.close()
+			return runRemoteSessionQueueCommand(ctx, client, sessionOpts, message, opts.Resume, false, stdout, stderr)
+		}
+		// The probe answered but initialization failed. Rust falls through to
+		// embedded setup only after rechecking that no daemon still owns storage.
+		if guardErr := ensureNoLocalDaemonForQueue(auth.DefaultCodexHome()); guardErr != nil {
+			return guardErr
+		}
+	}
+	if err := loadSessionRuntimeConfigWithPrefix(sessionOpts, root, "failed to parse -c overrides: ", false); err != nil {
+		return err
+	}
+	if guardErr := ensureNoLocalDaemonForQueue(auth.DefaultCodexHome()); guardErr != nil {
+		return guardErr
 	}
 	return runLocalSessionQueue(sessionOpts, message, opts.Resume, stdout, stderr)
 }
@@ -1986,7 +2435,10 @@ func runLocalSessionQueue(opts *cli.SessionOptions, message string, resume bool,
 	if err != nil {
 		return err
 	}
-	result, closeRuntime, err := localSessionRouterRequest(store, appserver.MethodThreadQueueAdd, appserver.ThreadQueueAddParams{
+	if err := ensureNoLocalDaemonForQueue(sessionCodexHome(store)); err != nil {
+		return err
+	}
+	result, closeRuntime, err := openSessionLocalQueueRouter(store, appserver.MethodThreadQueueAdd, appserver.ThreadQueueAddParams{
 		ThreadID:            string(threadID),
 		Input:               []any{map[string]any{"type": "text", "text": message}},
 		ClientUserMessageID: newQueueClientMessageID(),
@@ -1995,7 +2447,7 @@ func runLocalSessionQueue(opts *cli.SessionOptions, message string, resume bool,
 		defer closeRuntime()
 	}
 	if err != nil {
-		return queueUnsupportedServerError(err, false)
+		return err
 	}
 	response, ok := result.(*appserver.ThreadQueueAddResponse)
 	if !ok || response == nil || response.QueuedSubmission == nil {
@@ -2012,11 +2464,15 @@ func runLocalSessionQueue(opts *cli.SessionOptions, message string, resume bool,
 }
 
 func runRemoteSessionQueue(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, opts *cli.SessionOptions, message string, resume bool, stdout, stderr io.Writer) error {
-	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
+	client, err := openSessionRemoteClient(ctx, endpoint, root)
 	if err != nil {
 		return err
 	}
 	defer client.close()
+	return runRemoteSessionQueueCommand(ctx, client, opts, message, resume, true, stdout, stderr)
+}
+
+func runRemoteSessionQueueCommand(ctx context.Context, client *remoteAppServerTUIClient, opts *cli.SessionOptions, message string, resume bool, explicitRemote bool, stdout, stderr io.Writer) error {
 	threadID := ""
 	target := strings.TrimSpace(opts.Target)
 	if isUUIDLike(target) {
@@ -2034,7 +2490,7 @@ func runRemoteSessionQueue(ctx context.Context, endpoint *appserverdaemon.Remote
 		Input:               []any{map[string]any{"type": "text", "text": message}},
 		ClientUserMessageID: newQueueClientMessageID(),
 	}, &response); err != nil {
-		return queueUnsupportedServerError(err, true)
+		return queueUnsupportedServerError(err, explicitRemote)
 	}
 	if response.QueuedSubmission == nil {
 		return errors.New("queue submission response missing")

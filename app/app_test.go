@@ -7407,7 +7407,7 @@ func TestLocalThreadStartForwardsOnlyExplicitModelProviderLikeRust(t *testing.T)
 		t.Fatalf("CLI provider = %q, want ollama", got)
 	}
 
-	if err := os.WriteFile(config.ConfigPath(home), []byte("profile = \"work\"\n\n[profiles.work]\nmodel_provider = \"ollama\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(config.ProfileConfigPath(home, "work"), []byte("model_provider = \"ollama\"\n"), 0o600); err != nil {
 		t.Fatalf("write profile config: %v", err)
 	}
 	profile := &cli.RootOptions{}

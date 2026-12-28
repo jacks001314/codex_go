@@ -1184,12 +1184,12 @@ func TestGuardianV3FeatureConfigLikeRust(t *testing.T) {
 	base := `
 [features]
 guardianv3 = true
-
-[profiles.review.features.guardianv3]
-enabled = false
 `
 	dir := t.TempDir()
 	if err := os.WriteFile(ConfigPath(dir), []byte(base), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ProfileConfigPath(dir, "review"), []byte("[features.guardianv3]\nenabled = false\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadEffectiveWithOptions(dir, &EffectiveOptions{Profile: "review", StrictConfig: true})
@@ -1783,15 +1783,10 @@ shell_tool = false
 	if err := os.WriteFile(ConfigPath(dir), []byte(body), 0o600); err != nil {
 		t.Fatalf("WriteFile config returned error: %v", err)
 	}
-	cfg, err := LoadWithOptions(dir, &LoadOptions{Profile: "work"})
-	if err != nil {
-		t.Fatalf("LoadWithOptions returned error: %v", err)
-	}
-	if cfg.Values["model"] != "gpt-legacy-work" {
-		t.Fatalf("model = %#v", cfg.Values["model"])
-	}
-	if cfg.FeatureSettings()["shell_tool"] {
-		t.Fatalf("shell_tool = true, want legacy profile override false")
+	_, err := LoadWithOptions(dir, &LoadOptions{Profile: "work"})
+	if err == nil || !strings.Contains(err.Error(), "--profile `work` cannot be used") ||
+		!strings.Contains(err.Error(), "[profiles.work]") {
+		t.Fatalf("LoadWithOptions error = %v, want profile-v2 conflict", err)
 	}
 }
 
@@ -2469,8 +2464,8 @@ mode = "always_on"
 
 func TestLoadWithOptionsRejectsMissingOrInvalidProfile(t *testing.T) {
 	dir := t.TempDir()
-	if _, err := LoadWithOptions(dir, &LoadOptions{Profile: "missing"}); err == nil {
-		t.Fatal("LoadWithOptions missing profile returned nil error")
+	if _, err := LoadWithOptions(dir, &LoadOptions{Profile: "missing"}); err != nil {
+		t.Fatalf("LoadWithOptions missing profile error = %v, want valid empty profile-v2 layer", err)
 	}
 	if _, err := LoadWithOptions(dir, &LoadOptions{Profile: "../bad"}); err == nil {
 		t.Fatal("LoadWithOptions invalid profile returned nil error")

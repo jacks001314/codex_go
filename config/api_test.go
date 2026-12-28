@@ -717,8 +717,18 @@ func TestServiceProfileReadAndWriteUseSelectedConfigFile(t *testing.T) {
 	if read.Config["features"].(map[string]any)["shell_tool"] != true {
 		t.Fatalf("base feature not preserved in effective read: %+v", read.Config)
 	}
-	if len(read.Layers) != 1 || read.Layers[0].Name.Profile == nil || *read.Layers[0].Name.Profile != "work" {
-		t.Fatalf("layers = %+v", read.Layers)
+	if len(read.Layers) != 2 {
+		t.Fatalf("len(layers) = %d, want base + profile layers: %+v", len(read.Layers), read.Layers)
+	}
+	if read.Layers[0].Name.Profile != nil || read.Layers[0].Config.(map[string]any)["model"] != "gpt-main" {
+		t.Fatalf("base user layer = %+v", read.Layers[0])
+	}
+	profileLayer := read.Layers[1]
+	if profileLayer.Name.Profile == nil || *profileLayer.Name.Profile != "work" || profileLayer.Name.File != ProfileConfigPath(home, "work") {
+		t.Fatalf("profile layer = %+v", profileLayer)
+	}
+	if profileLayer.Name.Precedence() <= read.Layers[0].Name.Precedence() {
+		t.Fatalf("profile precedence %d <= base precedence %d", profileLayer.Name.Precedence(), read.Layers[0].Name.Precedence())
 	}
 
 	response, err := service.WriteValue(&ConfigValueWriteParams{

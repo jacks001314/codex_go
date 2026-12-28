@@ -248,8 +248,11 @@ func TestSessionSearchMCPPreferenceRootMergesSubcommandLikeRust(t *testing.T) {
 	home := privateTempHome(t)
 	t.Setenv("CODEX_HOME", home)
 	oldCWD, newCWD := t.TempDir(), t.TempDir()
-	if err := os.WriteFile(config.ConfigPath(home), []byte("[profiles.work]\n[profiles.personal]\n"), 0o600); err != nil {
+	if err := os.WriteFile(config.ConfigPath(home), []byte("[profiles.dev]\n"), 0o600); err != nil {
 		t.Fatalf("write profiles: %v", err)
+	}
+	if err := os.WriteFile(config.ProfileConfigPath(home, "personal"), []byte(""), 0o600); err != nil {
+		t.Fatalf("write personal profile: %v", err)
 	}
 	root := &cli.RootOptions{
 		Remote:          "ws://old.example/rpc",

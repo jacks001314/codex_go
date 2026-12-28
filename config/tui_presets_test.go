@@ -83,7 +83,7 @@ func TestTUIPresetsRejectInvalidEntriesLikeRust(t *testing.T) {
 		{
 			name:    "missing input",
 			body:    "[tui.presets.1]\nlabel = \"only a label\"\n",
-			wantErr: "tui.presets.1: missing field `input`",
+			wantErr: "missing field `input`",
 		},
 	}
 	for _, test := range cases {

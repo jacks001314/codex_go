@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -28,7 +29,7 @@ func TestChatGPTBackendURLResolvesCredentialDefaultsLikeRust(t *testing.T) {
 			"https://example.test/backend-api/",
 		},
 		"profile URL": {
-			"[profiles.gov]\nchatgpt_base_url = \"https://profile.example.test/backend-api/\"\n",
+			"gov.config.toml",
 			&LoadOptions{Profile: "gov"},
 			"https://profile.example.test/backend-api/",
 		},
@@ -36,7 +37,13 @@ func TestChatGPTBackendURLResolvesCredentialDefaultsLikeRust(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			home := t.TempDir()
 			if testCase.body != "" {
-				writeConfig(t, home, testCase.body)
+				if strings.HasSuffix(testCase.body, ".config.toml") {
+					if err := os.WriteFile(filepath.Join(home, testCase.body), []byte("chatgpt_base_url = \"https://profile.example.test/backend-api/\"\n"), 0o600); err != nil {
+						t.Fatalf("write profile config: %v", err)
+					}
+				} else {
+					writeConfig(t, home, testCase.body)
+				}
 			}
 			cfg, err := LoadWithOptions(home, testCase.opts)
 			if err != nil {

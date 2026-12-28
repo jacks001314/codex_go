@@ -469,6 +469,37 @@ func Load(codexHome string) (*Config, error) {
 }
 
 func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
+	cfg, err := loadLayeredConfig(codexHome, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateConfigValues(cfg.Values); err != nil {
+		return nil, err
+	}
+	if err := ValidateClientConfig(cfg.Values); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateWindowsMXCRequirement(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateGuardianSyncElasticBudget(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateGuardianAsyncElasticBudget(); err != nil {
+		return nil, err
+	}
+	if err := cfg.ValidateModelProviderSelection(); err != nil {
+		return nil, err
+	}
+	cfg.refreshStartupWarnings()
+	return cfg, nil
+}
+
+// loadLayeredConfig merges the precedence layers and managed requirements into
+// an unvalidated Config. Callers that only need the typed client view
+// (LoadEffectiveClientConfigWithOptions) stop here after the ConfigToml and
+// client checks, mirroring Rust's load_config_toml_with_layer_stack.
+func loadLayeredConfig(codexHome string, opts *LoadOptions) (*Config, error) {
 	values := map[string]any{}
 	packagedDefaultsPath := ""
 	if opts != nil {
@@ -505,6 +536,12 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	}
 	featureLayers := []Layer{packagedLayer}
 	ignoreUserConfig := opts != nil && opts.IgnoreUserConfig
+	profile := ""
+	cwd := ""
+	if opts != nil {
+		profile = strings.TrimSpace(opts.Profile)
+		cwd = strings.TrimSpace(opts.CWD)
+	}
 	// Rust's load_user_config_layer (codex-rs/config/src/loader/mod.rs)
 	// returns an empty User layer when ignore_user_config is set instead of
 	// reading the file, which is why an
@@ -521,6 +558,9 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		}
 		userValues = loaded
 	}
+	if err := validateProfileV2LegacyConflict(codexHome, profile, userValues, ignoreUserConfig); err != nil {
+		return nil, err
+	}
 	allowedSymlinkedCodexHome := resolveAllowedSymlinkedCodexHome(codexHome, userValues)
 	// Packaged defaults always supply a URL, so explicitness needs the layers
 	// above them rather than the merged value (Rust #57178).
@@ -531,11 +571,38 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		Name:   userSource,
 		Config: cloneMap(userValues),
 	})
-	profile := ""
-	cwd := ""
-	if opts != nil {
-		profile = strings.TrimSpace(opts.Profile)
-		cwd = strings.TrimSpace(opts.CWD)
+	// A selected profile is a second user layer (profile-v2): <name>.config.toml.
+	// Rust keeps the layer even when --ignore-user-config is set or the profile
+	// file does not exist, with an empty config map, so precedence and writable
+	// target selection stay stable. The profile layer has user-profile
+	// precedence (21) and therefore stays below the project layer (25).
+	if profile != "" {
+		if ignoreUserConfig {
+			profileSource := LayerSource{Type: LayerSourceUser, File: ConfigPath(codexHome), Profile: stringPtrIfNotEmpty(profile)}
+			featureLayers = append(featureLayers, Layer{
+				Name:   profileSource,
+				Config: map[string]any{},
+			})
+		} else {
+			profilePath, err := ResolveProfileConfigPath(codexHome, profile)
+			if err != nil {
+				return nil, err
+			}
+			profileValues, exists, err := loadConfigFileIfExists(profilePath)
+			if err != nil {
+				return nil, err
+			}
+			if !exists {
+				profileValues = map[string]any{}
+			}
+			profileSource := LayerSource{Type: LayerSourceUser, File: profilePath, Profile: stringPtrIfNotEmpty(profile)}
+			chatgptBaseURLExplicit = chatgptBaseURLExplicit || configValuePresent(profileValues, "chatgpt_base_url")
+			mergeConfigMaps(values, effectiveStatusLineLayerValues(profileSource, profileValues))
+			featureLayers = append(featureLayers, Layer{
+				Name:   profileSource,
+				Config: cloneMap(profileValues),
+			})
+		}
 	}
 	ignoreProjectConfig := opts != nil && opts.IgnoreProjectConfig
 	// Rust #39306: legacy managed-file settings also govern the project
@@ -586,22 +653,6 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 	isProjectless := false
 	if cwd != "" && !ignoreProjectConfig {
 		isProjectless = projectDiscoveryIsProjectless(cwd, codexHome, projectRootMarkersFromValues(discoveryValues))
-	}
-	// A selected profile is user configuration: with --ignore-user-config Rust
-	// keeps only the empty User layer (its metadata still records the profile),
-	// so the profile file and any [profiles.*] table contribute nothing and an
-	// unknown profile is not an error either.
-	if profile != "" && !ignoreUserConfig {
-		profileSetsBaseURL, profileValues, err := applyProfileLayer(codexHome, values, profile)
-		if err != nil {
-			return nil, err
-		}
-		profilePath, _ := ResolveProfileConfigPath(codexHome, profile)
-		chatgptBaseURLExplicit = chatgptBaseURLExplicit || profileSetsBaseURL
-		featureLayers = append(featureLayers, Layer{
-			Name:   LayerSource{Type: LayerSourceUser, File: profilePath, Profile: stringPtrIfNotEmpty(profile)},
-			Config: cloneMap(profileValues),
-		})
 	}
 	if opts != nil && opts.IncludeManagedConfig {
 		if shouldIgnoreDefaultManagedConfig(opts.ManagedConfigPath) {
@@ -723,19 +774,6 @@ func LoadWithOptions(codexHome string, opts *LoadOptions) (*Config, error) {
 		webSearchModeExplicitKnown:   true,
 		filesystemRequirementsSource: filesystemRequirementsSource,
 	}
-	if err := cfg.ValidateWindowsMXCRequirement(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateGuardianSyncElasticBudget(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateGuardianAsyncElasticBudget(); err != nil {
-		return nil, err
-	}
-	if err := cfg.ValidateModelProviderSelection(); err != nil {
-		return nil, err
-	}
-	cfg.refreshStartupWarnings()
 	return cfg, nil
 }
 
@@ -1026,7 +1064,7 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 		loadOpts.IgnoreProjectConfig = opts.IgnoreProjectConfig
 		loadOpts.IgnoreUserConfig = opts.IgnoreUserConfig
 	}
-	cfg, err := LoadWithOptions(codexHome, loadOpts)
+	cfg, err := loadLayeredConfig(codexHome, loadOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -1077,17 +1115,38 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 	// Feature overrides can enable memories, so the fresh-profile memory version
 	// is resolved again after the CLI layers land (Rust #56211).
 	cfg.resolveFreshMemoryVersion(codexHome)
-	// Rust #39630: the untrusted approval policy is retired. Explicit
-	// `approval_policy = "untrusted"` settings fail with an actionable error
-	// regardless of strict mode so callers cannot silently fall back.
-	if policy, ok := cfg.Values["approval_policy"].(string); ok && strings.TrimSpace(policy) == "untrusted" {
-		return nil, fmt.Errorf(`approval_policy = "untrusted" is no longer supported; remove this setting`)
+	// Rust's client validator runs after CLI overrides land so a session flag
+	// or selected profile cannot bypass the removed-setting checks.
+	if err := ValidateConfigValues(cfg.Values); err != nil {
+		return nil, err
 	}
-	// Rust core/src/config/mod.rs::load_config rejects the removed remote
-	// thread-store endpoint for the same reason: a stale config must fail fast
-	// instead of silently falling back to local persistence.
-	if _, ok := cfg.Values["experimental_thread_store_endpoint"]; ok {
-		return nil, errors.New("`experimental_thread_store_endpoint` is no longer supported; remove it from config.toml")
+	if err := ValidateClientConfig(cfg.Values); err != nil {
+		return nil, err
+	}
+	if err := ValidateLoadedConfigSemantics(cfg.Values); err != nil {
+		return nil, err
+	}
+	// The same bootstrap-time checks the client and bootstrap loaders run also
+	// belong to the full loader so direct callers cannot bypass them.
+	if opts != nil && opts.StrictConfig {
+		if _, err := statusLineProviderWarning(cfg.ConfigLayers(), true); err != nil {
+			return nil, err
+		}
+		if err := validateKnownTopLevelConfigFields(cfg.Values); err != nil {
+			return nil, err
+		}
+		if err := validateCloudConfigValues(cfg.Values); err != nil {
+			return nil, err
+		}
+		if err := validateBrowserComputerUseConfigValues(cfg.Values); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateSleepToolConfigValues(cfg.Values); err != nil {
+		return nil, err
+	}
+	if percent, ok := configInt(cfg.Values["model_post_turn_compact_threshold_percent"]); ok && percent > 100 {
+		return nil, fmt.Errorf("model_post_turn_compact_threshold_percent must be between 0 and 100")
 	}
 	// Rust's experimental_thread_store schema exposes the local selector. Go
 	// always uses the local thread store, so accept that selector and reject
@@ -1137,28 +1196,14 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 			}
 		}
 	}
-	// Rust #41243: `features.sleep_tool.mode` is a closed enum
-	// (SleepToolMode::ModelDriven | AlwaysOn), so an unrecognized value fails
-	// config load instead of silently falling back to model_driven.
-	if err := validateSleepToolConfigValues(cfg.Values); err != nil {
-		return nil, err
-	}
+
 	// Rust #42320 deserializes `thread_unload_delay_secs` as an optional u64 and
 	// rejects a deadline that cannot fit a monotonic clock. Validate at load time
 	// instead of letting the accessor silently fall back to the default.
 	if err := validateThreadUnloadDelayValue(cfg.Values); err != nil {
 		return nil, err
 	}
-	// Rust #46541: the post-turn compaction threshold is a percentage of the
-	// usable context window; values above 100 are rejected at load time.
-	if percent, ok := configInt(cfg.Values["model_post_turn_compact_threshold_percent"]); ok && percent > 100 {
-		return nil, fmt.Errorf("model_post_turn_compact_threshold_percent must be between 0 and 100")
-	}
-	// Rust #54379: `tui.presets` entries must use a single-digit slot, carry a
-	// nonempty prompt or slash command, and stay under the 8,000-byte limit.
-	if err := ValidateTUIPresets(cfg.Values); err != nil {
-		return nil, err
-	}
+
 	// Rust Config::load resolves features.rollout_budget and fails the load
 	// with the resolver's message, so an enabled section without a positive
 	// allowance or with an out-of-range reminder threshold never reaches a
@@ -1166,7 +1211,47 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 	if _, err := cfg.RolloutBudgetConfig(); err != nil {
 		return nil, err
 	}
+	cfg.resolveFreshMemoryVersion(codexHome)
+	cfg.refreshStartupWarnings()
+	return cfg, nil
+}
+
+// LoadEffectiveBootstrapConfigWithOptions mirrors Rust's
+// load_config_toml_with_layer_stack: it merges the configuration layers and CLI
+// overrides into the typed ConfigToml representation, applying bootstrap-time
+// validation without constructing a local execution runtime or resolving the
+// selected model provider. The TUI, MCP and exec-server bootstrap paths use it
+// before any managed cloud bundle can introduce providers and before a local
+// execution environment exists.
+func LoadEffectiveBootstrapConfigWithOptions(codexHome string, opts *EffectiveOptions) (*Config, error) {
+	loadOpts := &LoadOptions{}
+	if opts != nil {
+		loadOpts.Profile = opts.Profile
+		loadOpts.CWD = opts.CWD
+		loadOpts.PackagedDefaultsPath = opts.PackagedDefaultsPath
+		loadOpts.IncludeManagedConfig = opts.IncludeManagedConfig
+		loadOpts.ManagedConfigPath = opts.ManagedConfigPath
+		loadOpts.CloudConfigBundle = opts.CloudConfigBundle
+		loadOpts.IgnoreProjectConfig = opts.IgnoreProjectConfig
+		loadOpts.IgnoreUserConfig = opts.IgnoreUserConfig
+	}
+	cfg, err := loadLayeredConfig(codexHome, loadOpts)
+	if err != nil {
+		return nil, err
+	}
+	overrides, err := parseEffectiveOverrides(opts)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ApplyOverrides(overrides)
+	applyDisablePasteBurstOverride(overrides, cfg.Values)
+	if err := ValidateConfigValues(cfg.Values); err != nil {
+		return nil, err
+	}
 	if opts != nil && opts.StrictConfig {
+		if _, err := statusLineProviderWarning(cfg.ConfigLayers(), true); err != nil {
+			return nil, err
+		}
 		if err := validateKnownTopLevelConfigFields(cfg.Values); err != nil {
 			return nil, err
 		}
@@ -1176,8 +1261,91 @@ func LoadEffectiveWithOptions(codexHome string, opts *EffectiveOptions) (*Config
 		if err := validateBrowserComputerUseConfigValues(cfg.Values); err != nil {
 			return nil, err
 		}
+	} else {
+		applyEffectiveStatusLineProvider(cfg.Values)
 	}
-	cfg.resolveFreshMemoryVersion(codexHome)
+	cfg.refreshStartupWarnings()
+	return cfg, nil
+}
+
+// parseEffectiveOverrides parses raw `-c` overrides plus --enable/--disable
+// feature flags in the same order the full and client loaders use.
+func parseEffectiveOverrides(opts *EffectiveOptions) ([]Override, error) {
+	rawOverrides := []string(nil)
+	enableFeatures := []string(nil)
+	disableFeatures := []string(nil)
+	if opts != nil {
+		rawOverrides = opts.RawOverrides
+		enableFeatures = opts.EnableFeatures
+		disableFeatures = opts.DisableFeatures
+	}
+	overrides, err := ParseOverrides(rawOverrides)
+	if err != nil {
+		return nil, err
+	}
+	for _, feature := range enableFeatures {
+		overrides = append(overrides, Override{
+			Path:  "features." + feature,
+			Value: true,
+		})
+	}
+	for _, feature := range disableFeatures {
+		overrides = append(overrides, Override{
+			Path:  "features." + feature,
+			Value: false,
+		})
+	}
+	return overrides, nil
+}
+
+// LoadEffectiveClientConfigWithOptions merges layers and CLI overrides and
+// validates the typed ConfigToml shape, strict fields, and client compatibility
+// rules. Session commands use this before connecting to a remote app server or
+// local daemon, without constructing a full local execution runtime.
+func LoadEffectiveClientConfigWithOptions(codexHome string, opts *EffectiveOptions) (*Config, error) {
+	loadOpts := &LoadOptions{}
+	if opts != nil {
+		loadOpts.Profile = opts.Profile
+		loadOpts.CWD = opts.CWD
+		loadOpts.PackagedDefaultsPath = opts.PackagedDefaultsPath
+		loadOpts.IncludeManagedConfig = opts.IncludeManagedConfig
+		loadOpts.ManagedConfigPath = opts.ManagedConfigPath
+		loadOpts.CloudConfigBundle = opts.CloudConfigBundle
+		loadOpts.IgnoreProjectConfig = opts.IgnoreProjectConfig
+		loadOpts.IgnoreUserConfig = opts.IgnoreUserConfig
+	}
+	cfg, err := loadLayeredConfig(codexHome, loadOpts)
+	if err != nil {
+		return nil, err
+	}
+	overrides, err := parseEffectiveOverrides(opts)
+	if err != nil {
+		return nil, err
+	}
+	cfg.ApplyOverrides(overrides)
+	applyDisablePasteBurstOverride(overrides, cfg.Values)
+	if err := ValidateConfigValues(cfg.Values); err != nil {
+		return nil, err
+	}
+	if err := ValidateClientConfig(cfg.Values); err != nil {
+		return nil, err
+	}
+	if opts != nil && opts.StrictConfig {
+		if _, err := statusLineProviderWarning(cfg.ConfigLayers(), true); err != nil {
+			return nil, err
+		}
+		if err := validateKnownTopLevelConfigFields(cfg.Values); err != nil {
+			return nil, err
+		}
+		if err := validateCloudConfigValues(cfg.Values); err != nil {
+			return nil, err
+		}
+		if err := validateBrowserComputerUseConfigValues(cfg.Values); err != nil {
+			return nil, err
+		}
+	} else {
+		applyEffectiveStatusLineProvider(cfg.Values)
+	}
 	cfg.refreshStartupWarnings()
 	return cfg, nil
 }
@@ -1444,6 +1612,10 @@ var knownTuiConfigFields = map[string]struct{}{
 	"status_line":                         {},
 	"status_line_provider":                {},
 	"status_line_use_colors":              {},
+	"copy_on_select_clear_selection":      {},
+	"default_hosts":                       {},
+	"default_cloud_environments":          {},
+	"recap_2026_seen":                     {},
 	"terminal_title":                      {},
 	"theme":                               {},
 	"pet":                                 {},
@@ -4506,51 +4678,32 @@ func resolveConfigFileRelativePath(value string, baseDir string) string {
 	return filepath.Clean(filepath.Join(baseDir, value))
 }
 
-// applyProfileLayer merges a selected profile and reports whether that profile
-// selected chatgpt_base_url, together with the profile's own values for layer
-// precedence checks.
-func applyProfileLayer(codexHome string, values map[string]any, profile string) (bool, map[string]any, error) {
+// validateProfileV2LegacyConflict mirrors Rust config/src/loader/mod.rs: a
+// selected profile-v2 user file may not coexist with the same legacy selector
+// or [profiles.<name>] table in the base config.toml. Unrelated legacy profiles
+// remain valid and are left untouched.
+func validateProfileV2LegacyConflict(codexHome, profile string, userValues map[string]any, ignoreUserConfig bool) error {
+	profile = strings.TrimSpace(profile)
+	if profile == "" || userValues == nil {
+		return nil
+	}
+	legacySelector := false
+	if selected, ok := userValues["profile"].(string); ok && selected == profile {
+		legacySelector = true
+	}
+	legacyTable := false
+	if profiles, ok := userValues["profiles"].(map[string]any); ok {
+		_, legacyTable = profiles[profile]
+	}
+	if !legacySelector && !legacyTable {
+		return nil
+	}
 	profilePath, err := ResolveProfileConfigPath(codexHome, profile)
 	if err != nil {
-		return false, nil, err
+		return err
 	}
-	profileValues, exists, err := loadConfigFileIfExists(profilePath)
-	if err != nil {
-		return false, nil, err
-	}
-	profileSource := LayerSource{Type: LayerSourceUser, File: profilePath, Profile: stringPtrIfNotEmpty(profile)}
-	if exists {
-		setsBaseURL := configValuePresent(profileValues, "chatgpt_base_url")
-		// Rust #61915: an invalid profile selection falls back to the built-in
-		// status line while the layer keeps the configured choice.
-		mergeConfigMaps(values, effectiveStatusLineLayerValues(profileSource, profileValues))
-		return setsBaseURL, profileValues, nil
-	}
-	if legacyProfile, ok, err := legacyProfileValues(values, profile); ok || err != nil {
-		if err != nil {
-			return false, nil, err
-		}
-		setsBaseURL := configValuePresent(legacyProfile, "chatgpt_base_url")
-		mergeConfigMaps(values, effectiveStatusLineLayerValues(LayerSource{Type: LayerSourceUser, File: ConfigPath(codexHome)}, legacyProfile))
-		return setsBaseURL, legacyProfile, nil
-	}
-	return false, nil, fmt.Errorf("profile %q not found", profile)
-}
-
-func legacyProfileValues(values map[string]any, profile string) (map[string]any, bool, error) {
-	profiles, ok := values["profiles"].(map[string]any)
-	if !ok {
-		return nil, false, nil
-	}
-	raw, ok := profiles[profile]
-	if !ok {
-		return nil, false, nil
-	}
-	profileValues, ok := raw.(map[string]any)
-	if !ok {
-		return nil, true, fmt.Errorf("profile %q is not a table", profile)
-	}
-	return profileValues, true, nil
+	return fmt.Errorf(`--profile `+"`%s`"+` cannot be used while %s contains legacy `+"`profile = \"%s\"`"+` or `+"`[profiles.%s]`"+` config; move those settings into %s and remove the legacy profile selector/table. See https://developers.openai.com/codex/config-advanced#profiles for more information.`,
+		profile, ConfigPath(codexHome), profile, profile, profilePath)
 }
 
 func mergeConfigMaps(dst map[string]any, src map[string]any) {

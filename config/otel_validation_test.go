@@ -85,7 +85,8 @@ func TestLoadRejectsMalformedOtelConfigLikeRust(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("otel = \"enabled\"\n"), 0o600); err != nil {
 		t.Fatalf("write config.toml: %v", err)
 	}
-	if _, err := LoadEffective(home, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "otel must be a table") {
+	if _, err := LoadEffective(home, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "invalid type: string \"enabled\", expected struct OtelConfigToml") ||
+		!strings.Contains(err.Error(), "in `otel`") {
 		t.Fatalf("malformed otel error = %v", err)
 	}
 

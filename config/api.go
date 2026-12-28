@@ -2526,25 +2526,11 @@ func (s *ConfigService) Read(params *ConfigReadParams) (*ConfigReadResponse, err
 		}
 		return s.readResponseForLayers(layers, params)
 	}
-	userConfigPath, err := s.currentUserConfigPath()
+	userLayers, err := s.userConfigLayersForRead(profile, false)
 	if err != nil {
 		return nil, err
 	}
-	userValues, err := loadConfigFile(ConfigPath(s.codexHome))
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(profile) != "" {
-		if _, _, err := applyProfileLayer(s.codexHome, userValues, profile); err != nil {
-			return nil, err
-		}
-	}
-	userLayer := Layer{
-		Name:    LayerSource{Type: LayerSourceUser, File: userConfigPath, Profile: stringPtrIfNotEmpty(profile)},
-		Version: configVersion(userValues),
-		Config:  cloneMap(userValues),
-	}
-	layers := s.readLayers(userLayer)
+	layers := s.readLayers(userLayers...)
 	return s.readResponseForLayers(layers, params)
 }
 
@@ -2867,25 +2853,11 @@ func (s *ConfigService) startupConfigLayers(cwd string, profile string) ([]Layer
 	if cwd = strings.TrimSpace(cwd); cwd != "" {
 		return s.readLayersForCWD(cwd, profile)
 	}
-	userConfigPath, err := s.currentUserConfigPath()
+	userLayers, err := s.userConfigLayersForRead(profile, false)
 	if err != nil {
 		return nil, err
 	}
-	userValues, err := loadConfigFile(ConfigPath(s.codexHome))
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(profile) != "" {
-		if _, _, err := applyProfileLayer(s.codexHome, userValues, profile); err != nil {
-			return nil, err
-		}
-	}
-	userLayer := Layer{
-		Name:    LayerSource{Type: LayerSourceUser, File: userConfigPath, Profile: stringPtrIfNotEmpty(profile)},
-		Version: configVersion(userValues),
-		Config:  cloneMap(userValues),
-	}
-	return s.readLayers(userLayer), nil
+	return s.readLayers(userLayers...), nil
 }
 
 // overridingLayerForPath returns Rust's override_message for the
@@ -3308,14 +3280,14 @@ func credentialProviderSourceOverride(read *ConfigReadResponse, keyPath string, 
 	return nil
 }
 
-func (s *ConfigService) readLayers(userLayer Layer) []Layer {
+func (s *ConfigService) readLayers(userLayers ...Layer) []Layer {
 	managed := s.managedLayersForRead()
 	packagedDefaults := s.packagedDefaultsLayerForRead()
-	layers := make([]Layer, 0, 1+len(managed))
+	layers := make([]Layer, 0, 1+len(userLayers)+len(managed))
 	if packagedDefaults != nil {
 		layers = append(layers, *packagedDefaults)
 	}
-	layers = append(layers, userLayer)
+	layers = append(layers, userLayers...)
 	layers = append(layers, managed...)
 	sort.SliceStable(layers, func(i int, j int) bool {
 		return layers[i].Name.Precedence() < layers[j].Name.Precedence()
@@ -3327,31 +3299,83 @@ func (s *ConfigService) readLayersForCWD(cwd string, profile string) ([]Layer, e
 	return s.readLayersForCWDOptions(cwd, profile, false, false)
 }
 
+// userConfigLayersForRead builds the user layer stack in the same order as
+// Rust's load_config_layers_state: the base config.toml layer, then a selected
+// profile-v2 layer (<profile>.config.toml), even when that profile file is
+// absent. The base layer remains below the profile layer, and both stay below
+// project (25). A service configured with SetUserConfigPath uses that single
+// path as the active user layer.
+func (s *ConfigService) userConfigLayersForRead(profile string, ignoreUserConfig bool) ([]Layer, error) {
+	profile = strings.TrimSpace(profile)
+	basePath := ConfigPath(s.codexHome)
+	baseValues := map[string]any{}
+	if !ignoreUserConfig {
+		var err error
+		baseValues, err = loadConfigFile(basePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := validateProfileV2LegacyConflict(s.codexHome, profile, baseValues, ignoreUserConfig); err != nil {
+		return nil, err
+	}
+	layers := []Layer{{
+		Name:    LayerSource{Type: LayerSourceUser, File: basePath},
+		Version: configVersion(baseValues),
+		Config:  cloneMap(baseValues),
+	}}
+
+	activePath := basePath
+	activeProfile := profile
+	activeProfileValue := stringPtrIfNotEmpty(profile)
+	if s.userConfig != "" && normalizeConfigWritePath(s.userConfig) != normalizeConfigWritePath(basePath) {
+		activePath = s.userConfig
+		activeProfileValue = stringPtrIfNotEmpty(profile)
+	} else if profile != "" {
+		profilePath, err := ResolveProfileConfigPath(s.codexHome, profile)
+		if err != nil {
+			return nil, err
+		}
+		activePath = profilePath
+	}
+	if normalizeConfigWritePath(activePath) == normalizeConfigWritePath(basePath) {
+		return layers, nil
+	}
+
+	activeValues := map[string]any{}
+	if !ignoreUserConfig {
+		var err error
+		activeValues, _, err = loadConfigFileIfExists(activePath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	name := LayerSource{Type: LayerSourceUser, File: activePath, Profile: activeProfileValue}
+	if s.userConfig != "" && activeProfile == "" {
+		name.Profile = nil
+	}
+	layers = append(layers, Layer{
+		Name:    name,
+		Version: configVersion(activeValues),
+		Config:  cloneMap(activeValues),
+	})
+	return layers, nil
+}
+
 // readLayersForCWDOptions loads the effective layer stack for a workspace.
 // ignoreUserConfig and ignoreProjectConfig mirror Rust's LoaderOverrides used
 // by the plugin startup fallback loader (#42149).
 func (s *ConfigService) readLayersForCWDOptions(cwd string, profile string, ignoreUserConfig bool, ignoreProjectConfig bool) ([]Layer, error) {
-	userPath := ConfigPath(s.codexHome)
-	userValues := map[string]any{}
-	if !ignoreUserConfig {
-		var err error
-		userValues, err = loadConfigFile(userPath)
-		if err != nil {
-			return nil, err
-		}
+	userLayers, err := s.userConfigLayersForRead(profile, ignoreUserConfig)
+	if err != nil {
+		return nil, err
 	}
 	packagedDefaults := s.packagedDefaultsLayerForRead()
 	layers := []Layer{}
 	if packagedDefaults != nil {
 		layers = append(layers, *packagedDefaults)
 	}
-	if !ignoreUserConfig {
-		layers = append(layers, Layer{
-			Name:    LayerSource{Type: LayerSourceUser, File: userPath},
-			Version: configVersion(userValues),
-			Config:  cloneMap(userValues),
-		})
-	}
+	layers = append(layers, userLayers...)
 	managedLayers := s.managedLayersForRead()
 	// Rust #44241: the project sanitizer reads the credential-broker state and
 	// provider env bindings from the trusted layers (packaged defaults, user,
@@ -3362,7 +3386,11 @@ func (s *ConfigService) readLayersForCWDOptions(cwd string, profile string, igno
 			mergeConfigMaps(trustedBrokerValues, cloneMap(values))
 		}
 	}
-	mergeConfigMaps(trustedBrokerValues, cloneMap(userValues))
+	for _, userLayer := range userLayers {
+		if values, ok := userLayer.Config.(map[string]any); ok {
+			mergeConfigMaps(trustedBrokerValues, cloneMap(values))
+		}
+	}
 	for _, managed := range managedLayers {
 		if values, ok := managed.Config.(map[string]any); ok {
 			mergeConfigMaps(trustedBrokerValues, cloneMap(values))
@@ -3373,7 +3401,7 @@ func (s *ConfigService) readLayersForCWDOptions(cwd string, profile string, igno
 	// like the loader does (Rust config/src/loader/mod.rs:995-1031).
 	brokerState := CredentialBrokerProjectStateForValuesWithRequirements(trustedBrokerValues, s.requirementsSnapshot())
 	trustedProviderEnvKeys := CredentialBrokerProviderEnvKeys(trustedBrokerValues)
-	if !ignoreProjectConfig && ProjectConfigEnabled(userValues, cwd) {
+	if !ignoreProjectConfig && ProjectConfigEnabled(userLayersValue(userLayers), cwd) {
 		for _, dotCodexFolder := range ProjectDotCodexFolders(cwd) {
 			path := filepath.Join(dotCodexFolder, "config.toml")
 			projectValues, exists, err := loadConfigFileIfExists(path)
@@ -3396,17 +3424,22 @@ func (s *ConfigService) readLayersForCWDOptions(cwd string, profile string, igno
 			})
 		}
 	}
-	if !ignoreUserConfig && strings.TrimSpace(profile) != "" {
-		profileLayer, err := s.profileLayer(profile)
-		if err != nil {
-			return nil, err
-		}
-		if profileLayer != nil {
-			layers = append(layers, *profileLayer)
-		}
-	}
 	layers = append(layers, managedLayers...)
 	return layers, nil
+}
+
+// userLayersValue merges user layers low to high for project-trust discovery.
+func userLayersValue(layers []Layer) map[string]any {
+	values := map[string]any{}
+	for _, layer := range layers {
+		if layer.Config == nil {
+			continue
+		}
+		if table, ok := layer.Config.(map[string]any); ok {
+			mergeConfigMaps(values, cloneMap(table))
+		}
+	}
+	return values
 }
 
 // packagedDefaultsLayerForRead returns the explicit packaged-defaults layer
@@ -3447,36 +3480,6 @@ func rpcLayers(layers []Layer) []Layer {
 		out = append(out, layers[i])
 	}
 	return out
-}
-
-func (s *ConfigService) profileLayer(profile string) (*Layer, error) {
-	profilePath, err := ResolveProfileConfigPath(s.codexHome, profile)
-	if err != nil {
-		return nil, err
-	}
-	profileValues, exists, err := loadConfigFileIfExists(profilePath)
-	if err != nil {
-		return nil, err
-	}
-	if !exists {
-		userValues, err := loadConfigFile(ConfigPath(s.codexHome))
-		if err != nil {
-			return nil, err
-		}
-		legacyValues, ok, err := legacyProfileValues(userValues, profile)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, fmt.Errorf("profile %q not found", profile)
-		}
-		profileValues = cloneMap(legacyValues)
-	}
-	return &Layer{
-		Name:    LayerSource{Type: LayerSourceUser, File: profilePath, Profile: stringPtrIfNotEmpty(profile)},
-		Version: configVersion(profileValues),
-		Config:  cloneMap(profileValues),
-	}, nil
 }
 
 func (s *ConfigService) managedLayersForRead() []Layer {

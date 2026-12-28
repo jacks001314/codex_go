@@ -44,7 +44,8 @@ func TestLoadEffectiveRejectsInvalidMemoriesVersion(t *testing.T) {
 	if err := os.WriteFile(configPath, []byte("[memories]\nversion = \"v3\"\n"), 0o600); err != nil {
 		t.Fatalf("write config.toml: %v", err)
 	}
-	if _, err := LoadEffective(home, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "invalid memories.version") {
+	if _, err := LoadEffective(home, nil, nil, nil); err == nil || !strings.Contains(err.Error(), "unknown variant `v3`, expected `v1` or `v2`") ||
+		!strings.Contains(err.Error(), "in `memories.version`") {
 		t.Fatalf("invalid version error = %v", err)
 	}
 

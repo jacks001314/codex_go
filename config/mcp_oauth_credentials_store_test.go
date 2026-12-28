@@ -62,7 +62,8 @@ func TestLoadRejectsInvalidMCPOAuthCredentialsStoreModeLikeRust(t *testing.T) {
 		t.Fatalf("write config error = %v", err)
 	}
 	_, err := LoadEffectiveWithOptions(home, nil)
-	if err == nil || !strings.Contains(err.Error(), "invalid mcp_oauth_credentials_store") {
+	if err == nil || !strings.Contains(err.Error(), "unknown variant `secrets`, expected one of `auto`, `file`, `keyring`, `disabled`") ||
+		!strings.Contains(err.Error(), "in `mcp_oauth_credentials_store`") {
 		t.Fatalf("error = %v, want an invalid-mode rejection", err)
 	}
 

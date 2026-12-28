@@ -1226,7 +1226,7 @@ func runExecServerRemote(ctx context.Context, opts *cli.ExecServerOptions, rootC
 	}
 	defer configCancel()
 	codexHome := auth.DefaultCodexHome()
-	bootstrapConfig, err := config.LoadEffectiveWithOptions(codexHome, &config.EffectiveOptions{
+	bootstrapConfig, err := config.LoadEffectiveBootstrapConfigWithOptions(codexHome, &config.EffectiveOptions{
 		RawOverrides:         rootConfigOverrides,
 		StrictConfig:         strictConfig,
 		IncludeManagedConfig: true,

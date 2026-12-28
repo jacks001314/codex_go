@@ -61,17 +61,6 @@ func ValidateConfigDocumentValues(values map[string]any, document *ConfigDocumen
 			return err
 		}
 	}
-	if features, ok := values["features"]; ok {
-		// FeaturesToml is a map of booleans and serde reports the child failure
-		// against the table itself, not against `features.<name>`.
-		if table, ok := features.(map[string]any); ok {
-			for _, name := range sortedConfigKeys(table) {
-				if _, ok := table[name].(bool); !ok {
-					return configInvalidType(table[name], "a boolean", "features")
-				}
-			}
-		}
-	}
 	if err := validatePermissionCredentialsProfiles(values); err != nil {
 		return err
 	}
@@ -492,9 +481,50 @@ func validateConfigFieldValue(kind configFieldKind, value any, path string, coll
 	return nil
 }
 
+// structuredFeatureTomlKeys are the named FeaturesToml fields that deserialize
+// as a boolean or a feature-specific table in Rust. Everything else is the
+// flattened BTreeMap<String, bool>, so serde reports a non-boolean against the
+// enclosing features table.
+var structuredFeatureTomlKeys = map[string]bool{
+	"tool_registry":               true,
+	"code_mode":                   true,
+	"code_mode_host":              true,
+	"non_prefixed_mcp_tool_names": true,
+	"guardianv2":                  true,
+	"guardianv3":                  true,
+	"multi_agent_v2":              true,
+	"token_budget":                true,
+	"async_compaction":            true,
+	"context_management":          true,
+	"rollout_budget":              true,
+	"current_time_reminder":       true,
+	"send_message_to_user_async":  true,
+	"sleep_tool":                  true,
+	"runtime_agent_instances":     true,
+	"apps_mcp_path_override":      true,
+	"network_proxy":               true,
+}
+
+func validateFeaturesTomlValue(table map[string]any, path string) error {
+	for _, name := range sortedConfigKeys(table) {
+		value := table[name]
+		if _, ok := value.(bool); ok {
+			continue
+		}
+		if _, ok := value.(map[string]any); ok && structuredFeatureTomlKeys[name] {
+			continue
+		}
+		return configInvalidType(value, "a boolean", path)
+	}
+	return nil
+}
+
 // validateConfigStructFields descends into a struct's own fields in the order
 // serde walks them. Unknown keys stay allowed, as they do in Rust.
 func validateConfigStructFields(kind configFieldKind, table map[string]any, path string, collapse bool) error {
+	if kind.expected == "FeaturesToml" {
+		return validateFeaturesTomlValue(table, path)
+	}
 	if kind.boolValues {
 		for _, name := range sortedConfigKeys(table) {
 			if _, ok := table[name].(bool); !ok {

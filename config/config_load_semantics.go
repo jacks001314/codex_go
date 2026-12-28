@@ -8,6 +8,22 @@ import (
 	"codex_go/model"
 )
 
+// ValidateClientConfig replays Rust's `validate_client_config`: settings that
+// the CLI can reject without constructing a local runtime. The order matches
+// the upstream validator so the first reported incompatibility is stable.
+func ValidateClientConfig(values map[string]any) error {
+	if _, ok := values["experimental_thread_store_endpoint"]; ok {
+		return errors.New("`experimental_thread_store_endpoint` is no longer supported; remove it from config.toml")
+	}
+	if err := validateLegacyProfileSelector(values); err != nil {
+		return err
+	}
+	if policy, ok := values["approval_policy"].(string); ok && strings.TrimSpace(policy) == "untrusted" {
+		return fmt.Errorf(`approval_policy = "untrusted" is no longer supported; remove this setting`)
+	}
+	return ValidateTUIPresets(values)
+}
+
 // ValidateLoadedConfigSemantics replays the Config::load checks Rust runs on the
 // merged layers: a caller that only needs raw values (the mcp CLI) must still
 // reject a document the full config loader would refuse.
@@ -29,7 +45,10 @@ func validateLegacyProfileSelector(values map[string]any) error {
 	if !ok {
 		return nil
 	}
-	profile, _ := raw.(string)
+	profile, ok := raw.(string)
+	if !ok {
+		return configInvalidType(raw, "a string", "profile")
+	}
 	return fmt.Errorf(
 		"legacy `profile = %q` config is no longer supported; use `--profile %s` with `%s.config.toml` instead",
 		profile, profile, profile,

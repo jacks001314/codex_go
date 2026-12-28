@@ -367,25 +367,11 @@ func (s *ConfigService) configLayersForWarning(cwd string) ([]Layer, error) {
 	if strings.TrimSpace(cwd) != "" {
 		return s.readLayersForCWD(cwd, profile)
 	}
-	userConfigPath, err := s.currentUserConfigPath()
+	userLayers, err := s.userConfigLayersForRead(profile, false)
 	if err != nil {
 		return nil, err
 	}
-	userValues, err := loadConfigFile(ConfigPath(s.codexHome))
-	if err != nil {
-		return nil, err
-	}
-	if strings.TrimSpace(profile) != "" {
-		if _, _, err := applyProfileLayer(s.codexHome, userValues, profile); err != nil {
-			return nil, err
-		}
-	}
-	userLayer := Layer{
-		Name:    LayerSource{Type: LayerSourceUser, File: userConfigPath, Profile: stringPtrIfNotEmpty(profile)},
-		Version: configVersion(userValues),
-		Config:  cloneMap(userValues),
-	}
-	return s.readLayers(userLayer), nil
+	return s.readLayers(userLayers...), nil
 }
 
 func (s *ConfigService) rawRequirementsValues() map[string]any {

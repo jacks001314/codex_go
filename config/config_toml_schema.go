@@ -150,7 +150,7 @@ var configProfileFields = map[string]configFieldKind{
 	"analytics":                               {kind: configKindStruct, expected: "AnalyticsConfigToml"},
 	"tui":                                     {kind: configKindStruct, expected: "ProfileTui", fields: configProfileTuiFields},
 	"windows":                                 {kind: configKindStruct, expected: "WindowsToml"},
-	"features":                                {kind: configKindStruct, expected: "FeaturesToml", boolValues: true},
+	"features":                                {kind: configKindStruct, expected: "FeaturesToml"},
 	"oss_provider":                            {kind: configKindString},
 }
 
@@ -248,9 +248,14 @@ var configTuiFields = map[string]configFieldKind{
 	"presets":                             {kind: configKindStructMap, expected: "QuickDial", fields: configQuickDialFields, required: []string{"input"}},
 	"model_availability_nux":              {kind: configKindStruct, expected: "ModelAvailabilityNuxConfig"},
 	"terminal_resize_reflow_max_rows":     {kind: configKindUsize, expected: "usize"},
-	"notifications":                       {kind: configKindUntaggedEnum, expected: "Notifications", allowBool: true, flattenPath: true},
-	"notification_method":                 {kind: configKindEnum, variants: []string{"auto", "osc9", "osc777", "bel"}, stringOrMap: true, flattenPath: true},
-	"notification_condition":              {kind: configKindEnum, variants: []string{"unfocused", "always"}, stringOrMap: true, flattenPath: true},
+	"default_hosts":                       {kind: configKindStringMapOfMaps},
+	"default_cloud_environments":          {kind: configKindStringMapOfMaps},
+	// TUI-owned persisted settings present in newer upstream configs. They are
+	// not read by the CLI runtime, but must deserialize with the same types.
+	"recap_2026_seen":        {kind: configKindBool},
+	"notifications":          {kind: configKindUntaggedEnum, expected: "Notifications", allowBool: true, flattenPath: true},
+	"notification_method":    {kind: configKindEnum, variants: []string{"auto", "osc9", "osc777", "bel"}, stringOrMap: true, flattenPath: true},
+	"notification_condition": {kind: configKindEnum, variants: []string{"unfocused", "always"}, stringOrMap: true, flattenPath: true},
 }
 
 // configTuiEffectsFields is TuiEffects: six boolean toggles.

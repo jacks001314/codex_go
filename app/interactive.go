@@ -2740,7 +2740,7 @@ func interactiveAccountDisplay(account *auth.Account) (string, bool) {
 // other provider on the current session instead of saving it as the user
 // default.
 func interactiveDefaultModelProvider(root *cli.RootOptions) string {
-	loaded, err := config.LoadEffectiveWithOptions(auth.DefaultCodexHome(), interactiveKeymapLoadOptions(root))
+	loaded, err := config.LoadEffectiveBootstrapConfigWithOptions(auth.DefaultCodexHome(), interactiveKeymapLoadOptions(root))
 	if err != nil || loaded == nil {
 		return ""
 	}
@@ -3473,7 +3473,7 @@ func interactiveThreadMemoryMode(enabled bool) appserver.ThreadMemoryMode {
 }
 
 func interactiveLoadSettings(root *cli.RootOptions) (codextea.SettingsWriteResult, error) {
-	loaded, err := config.LoadEffectiveWithOptions(auth.DefaultCodexHome(), interactiveKeymapLoadOptions(root))
+	loaded, err := config.LoadEffectiveBootstrapConfigWithOptions(auth.DefaultCodexHome(), interactiveKeymapLoadOptions(root))
 	if err != nil {
 		return codextea.SettingsWriteResult{}, err
 	}
