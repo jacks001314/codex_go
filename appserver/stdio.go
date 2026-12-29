@@ -210,6 +210,8 @@ func serveJSONLineConnectionContext(router *RuntimeRouter, ctx context.Context, 
 		ctx = context.Background()
 	}
 	connectionID := "stdio"
+	connectionCtx, cancelConnection := context.WithCancel(ctx)
+	defer cancelConnection()
 	var writeMu sync.Mutex
 	var errMu sync.Mutex
 	var writeErr error
@@ -299,6 +301,7 @@ readLoop:
 				continue
 			}
 			request.ConnectionID = connectionID
+			request.hostContext = connectionCtx
 			requestSeq++
 			request.deferredNotificationScope = fmt.Sprintf("%s#%d", connectionID, requestSeq)
 			if admitErr := router.admitDispatchedRequest(request); admitErr != nil {
@@ -351,6 +354,10 @@ readLoop:
 	if onShutdown != nil {
 		onShutdown()
 	}
+	// EOF ends this connection just like a SIGTERM cancellation. Cancel the
+	// request scope before draining so a pending startup persistence acquisition
+	// hands off its guard instead of blocking the connection forever (Rust #70552).
+	cancelConnection()
 	// Close turn admission before waiting for in-flight requests so automatic
 	// continuations cannot start new work while the connection drains
 	// (Rust #43959). Active turns keep running until Router.Close.

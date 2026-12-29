@@ -26,6 +26,7 @@ type RemoteControlTransportServer struct {
 	connections      map[remotecontrol.RemoteClientConnectionID]*remoteControlTransportConnection
 	requests         sync.WaitGroup
 	lastRemoteStatus *remotecontrol.StatusChangedNotification
+	transportCtx     context.Context
 }
 
 type remoteControlTransportConnection struct {
@@ -40,6 +41,12 @@ type remoteControlTransportConnection struct {
 	// incoming messages and queued RPCs are rejected so work cannot carry over to
 	// a different signed-in user or account.
 	authOwner uint64
+
+	// ctx scopes requests to this peer connection. Closing the peer cancels
+	// pending startup persistence acquisitions so they hand off their guards to
+	// cleanup instead of blocking for the writer (Rust #70552).
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 type remoteControlRecipient struct {
@@ -73,6 +80,9 @@ func (s *RemoteControlTransportServer) Serve(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.mu.Lock()
+	s.transportCtx = ctx
+	s.mu.Unlock()
 	s.ensure()
 	s.setLastRemoteControlStatus(s.Router.requireRemote().StatusChanged())
 	s.Router.SetNotificationSink(remoteControlNotificationSink{server: s, ctx: ctx})
@@ -87,10 +97,12 @@ func (s *RemoteControlTransportServer) Serve(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
+			s.cancelConnections()
 			s.requests.Wait()
 			return nil
 		case event, ok := <-s.Events:
 			if !ok {
+				s.cancelConnections()
 				s.requests.Wait()
 				return nil
 			}
@@ -117,12 +129,22 @@ func (s *RemoteControlTransportServer) openConnection(event remotecontrol.Remote
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.ensureLocked()
+	if previous := s.connections[event.ConnectionID]; previous != nil && previous.cancel != nil {
+		previous.cancel()
+	}
+	parentCtx := s.transportCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	connectionCtx, cancelConnection := context.WithCancel(parentCtx)
 	s.connections[event.ConnectionID] = &remoteControlTransportConnection{
 		remoteID:     event.ConnectionID,
 		connectionID: remoteControlConnectionIDString(event.ConnectionID),
 		writer:       event.Writer,
 		disconnect:   event.Disconnect,
 		authOwner:    connectionAuthOwner(s.Router),
+		ctx:          connectionCtx,
+		cancel:       cancelConnection,
 	}
 }
 
@@ -131,7 +153,26 @@ func (s *RemoteControlTransportServer) closeConnection(remoteID remotecontrol.Re
 	if conn == nil {
 		return
 	}
+	if conn.cancel != nil {
+		conn.cancel()
+	}
 	s.Router.ConnectionClosed(conn.connectionID)
+}
+
+// cancelConnections cancels every peer's in-flight request scope. Serve uses it
+// when its own event loop stops so startup persistence acquisitions are handed
+// off before request drain (Rust #70552).
+func (s *RemoteControlTransportServer) cancelConnections() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, conn := range s.connections {
+		if conn != nil && conn.cancel != nil {
+			conn.cancel()
+		}
+	}
 }
 
 func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context, event remotecontrol.RemoteClientTransportEvent) {
@@ -153,6 +194,11 @@ func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context
 		return
 	}
 	request.ConnectionID = conn.connectionID
+	if conn.ctx != nil {
+		request.hostContext = conn.ctx
+	} else {
+		request.hostContext = ctx
+	}
 	if !conn.initialized && request.Method != MethodInitialize {
 		s.sendValueToRemoteID(ctx, event.ConnectionID, ErrorResponse(request.ID, -32600, "Not initialized", nil))
 		return

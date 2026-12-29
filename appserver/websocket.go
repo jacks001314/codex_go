@@ -326,6 +326,11 @@ func serveWebSocketConnectionWithCompression(
 	var cleanupOnce sync.Once
 	cleanupConnection := func() {
 		cleanupOnce.Do(func() {
+			// A closed WebSocket cancels its in-flight request contexts before
+			// draining. Pending startup persistence acquisitions then hand off
+			// their guards to cleanup instead of blocking the connection
+			// (Rust #70552).
+			cancel()
 			// Rust #43959: once the transport stops reading, turn admission
 			// closes before the handler waits for in-flight requests. Active
 			// turns stay owned by Router.Close.
@@ -444,6 +449,7 @@ func serveWebSocketConnectionWithCompression(
 			continue
 		}
 		request.ConnectionID = connectionID
+		request.hostContext = ctx
 		requestSeq++
 		request.deferredNotificationScope = fmt.Sprintf("%s#%d", connectionID, requestSeq)
 		if !initialized && request.Method != MethodInitialize {

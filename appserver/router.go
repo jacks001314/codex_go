@@ -360,14 +360,22 @@ func (r *Router) threadManager() *ThreadManager {
 }
 
 func (r *Router) retainLiveThread(record *session.Record) error {
-	return r.threadManager().RetainLiveThread(r.store, record)
+	return r.retainLiveThreadContext(context.Background(), record)
+}
+
+func (r *Router) retainLiveThreadContext(ctx context.Context, record *session.Record) error {
+	return r.threadManager().RetainLiveThreadContext(ctx, r.store, record)
 }
 
 // acquireLiveThreadRetention opens thread persistence without marking the
 // thread live yet, so a failed initialization can discard the writer
 // (Rust #45487 LiveThreadInitGuard).
 func (r *Router) acquireLiveThreadRetention(record *session.Record) (*LiveThreadRetention, error) {
-	return r.threadManager().AcquireLiveThreadRetention(r.store, record)
+	return r.acquireLiveThreadRetentionContext(context.Background(), record)
+}
+
+func (r *Router) acquireLiveThreadRetentionContext(ctx context.Context, record *session.Record) (*LiveThreadRetention, error) {
+	return r.threadManager().AcquireLiveThreadRetentionContext(ctx, r.store, record)
 }
 
 func (r *Router) acquireLifecycleWriters(threadIDs []session.ThreadID) ([]*session.WriterLock, error) {
@@ -2096,7 +2104,7 @@ func (r *Router) handleThreadStart(request *Request) (*ThreadStartResponse, erro
 		return nil, err
 	}
 	r.setHistoryInitialization(record.ID, session.HistoryInitializationNew)
-	if err := r.retainLiveThread(record); err != nil {
+	if err := r.retainLiveThreadContext(hostRequestContext(request), record); err != nil {
 		_ = r.store.Delete(record.ID)
 		return nil, err
 	}
@@ -2295,7 +2303,7 @@ func (r *Router) handleThreadResume(request *Request) (response *ThreadResumeRes
 	// Rust #45487: the writer acquired for a cold resume stays owned by this
 	// request until the resume succeeds, so a later failure discards it instead
 	// of leaving persistence acquired for a thread the client never received.
-	retention, retainErr := r.acquireLiveThreadRetention(record)
+	retention, retainErr := r.acquireLiveThreadRetentionContext(hostRequestContext(request), record)
 	if retainErr != nil {
 		return nil, retainErr
 	}
@@ -2605,7 +2613,7 @@ func (r *Router) handleThreadResumeHistory(request *Request, params *ThreadResum
 	// Rust #45487: a supplied-history resume creates a thread with inherited
 	// context, so it acquires persistence like thread creation and releases the
 	// writer if initialization fails.
-	retention, retainErr := r.acquireLiveThreadRetention(record)
+	retention, retainErr := r.acquireLiveThreadRetentionContext(hostRequestContext(request), record)
 	if retainErr != nil {
 		_ = r.store.Delete(record.ID)
 		return nil, retainErr
@@ -3366,7 +3374,7 @@ func (r *Router) handleThreadFork(request *Request) (*ThreadForkResponse, error)
 	if !params.Ephemeral {
 		record.Metadata.Extra = ensureRecordExtra(record.Metadata.Extra)
 		record.Metadata.Extra["rollout_path"] = rollout.PathForThread(codexHomeFromSessionStore(r.store), string(record.ID), record.CreatedAt)
-		if err := r.retainLiveThread(record); err != nil {
+		if err := r.retainLiveThreadContext(hostRequestContext(request), record); err != nil {
 			_ = r.store.Delete(record.ID)
 			return nil, err
 		}

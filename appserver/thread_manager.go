@@ -2,6 +2,7 @@ package appserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -59,6 +60,14 @@ type ThreadManager struct {
 
 	liveThreadsMu sync.Mutex
 	liveThreads   map[session.ThreadID]*managedLiveThread
+	// openLiveThreadHook is a test seam for deterministic writer-acquisition
+	// timing. Production managers use the session writer locks.
+	openLiveThreadHook func(store *session.Store, record *session.Record) (*session.LiveThreadInitGuard, error)
+	// startupCleanupMu/startupCleanups track cancelled startup acquisitions whose
+	// cleanup must wait for the pending writer before closing it (Rust #70552).
+	startupCleanupMu   sync.Mutex
+	startupCleanups    int
+	startupCleanupDone chan struct{}
 	// reuseProcessLiveThreads lets daemon connection routers lease the live
 	// persistence handle held by another connection in the same process. Rust
 	// has one process-wide ThreadManager for all daemon connections.
@@ -283,20 +292,49 @@ func (m *ThreadManager) SetGuardianV3Lifecycle(ready func(*session.Record), turn
 }
 
 func (m *ThreadManager) RetainLiveThread(store *session.Store, record *session.Record) error {
+	return m.RetainLiveThreadContext(context.Background(), store, record)
+}
+
+// RetainLiveThreadContext opens persistence outside liveThreadsMu, then
+// registers the thread. Rust #70552 moved startup persistence acquisition out
+// of a held mutex; a cancelled waiter here leaves the pending acquisition with
+// StartupPersistence so cleanup waits for it and discards the writer once.
+func (m *ThreadManager) RetainLiveThreadContext(ctx context.Context, store *session.Store, record *session.Record) error {
 	if m == nil || record == nil {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.HasLiveThread(record.ID) {
+		return nil
+	}
+	persistence := session.NewStartupPersistence()
+	if err := persistence.Acquire(ctx, func() (*session.LiveThreadInitGuard, error) {
+		return m.openLiveThread(store, record)
+	}); err != nil {
+		if isStartupCancellation(err) {
+			m.scheduleStartupCleanup(persistence)
+		}
+		return writerOwnershipError(err)
+	}
+	guard, err := persistence.Take(context.Background())
+	if err != nil {
+		return writerOwnershipError(err)
+	}
+	if guard == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		_ = guard.Discard()
+		return writerOwnershipError(err)
+	}
+	defer func() { _ = guard.Discard() }()
 	m.liveThreadsMu.Lock()
 	if _, ok := m.liveThreads[record.ID]; ok {
 		m.liveThreadsMu.Unlock()
 		return nil
 	}
-	guard, err := m.openLiveThread(store, record)
-	if err != nil {
-		m.liveThreadsMu.Unlock()
-		return writerOwnershipError(err)
-	}
-	defer func() { _ = guard.Discard() }()
 	m.liveThreads[record.ID] = &managedLiveThread{persistence: guard.Commit()}
 	hook := m.retainedHook
 	guardianReady := m.guardianV3Ready
@@ -321,11 +359,81 @@ func (m *ThreadManager) EnableProcessLiveThreadReuse() {
 }
 
 func (m *ThreadManager) openLiveThread(store *session.Store, record *session.Record) (*session.LiveThreadInitGuard, error) {
+	if m != nil && m.openLiveThreadHook != nil {
+		return m.openLiveThreadHook(store, record)
+	}
 	retainWriter := threadUsesPaginatedHistory(record)
-	if m.reuseProcessLiveThreads {
+	if m.reusesProcessLiveThreads() {
 		return session.OpenLiveThreadWithProcessLease(store, record, retainWriter)
 	}
 	return session.OpenLiveThread(store, record, retainWriter)
+}
+
+func isStartupCancellation(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// scheduleStartupCleanup runs the handoff cleanup off the request goroutine:
+// the caller returned after cancellation, while the pending acquisition keeps
+// owning its writer until StartupPersistence finishes and discards it.
+func (m *ThreadManager) scheduleStartupCleanup(persistence *session.StartupPersistence) {
+	if m == nil || persistence == nil {
+		return
+	}
+	m.beginStartupCleanup()
+	go func() {
+		defer m.endStartupCleanup()
+		_ = persistence.Discard()
+	}()
+}
+
+func (m *ThreadManager) beginStartupCleanup() {
+	m.startupCleanupMu.Lock()
+	if m.startupCleanups == 0 {
+		m.startupCleanupDone = make(chan struct{})
+	}
+	m.startupCleanups++
+	m.startupCleanupMu.Unlock()
+}
+
+func (m *ThreadManager) endStartupCleanup() {
+	m.startupCleanupMu.Lock()
+	if m.startupCleanups > 0 {
+		m.startupCleanups--
+	}
+	if m.startupCleanups == 0 && m.startupCleanupDone != nil {
+		close(m.startupCleanupDone)
+		m.startupCleanupDone = nil
+	}
+	m.startupCleanupMu.Unlock()
+}
+
+// waitStartupCleanups waits until all cancelled startup handoffs have finished
+// acquiring and discarding their writers.
+func (m *ThreadManager) waitStartupCleanups(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		m.startupCleanupMu.Lock()
+		if m.startupCleanups == 0 {
+			m.startupCleanupMu.Unlock()
+			return nil
+		}
+		done := m.startupCleanupDone
+		m.startupCleanupMu.Unlock()
+		if done == nil {
+			continue
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 func (m *ThreadManager) reusesProcessLiveThreads() bool {
@@ -365,17 +473,46 @@ func (retention *LiveThreadRetention) ReadRecord(includeArchived bool, includeHi
 // AcquireLiveThreadRetention opens persistence for a thread that is about to
 // become live. It returns nil when the thread is already retained.
 func (m *ThreadManager) AcquireLiveThreadRetention(store *session.Store, record *session.Record) (*LiveThreadRetention, error) {
+	return m.AcquireLiveThreadRetentionContext(context.Background(), store, record)
+}
+
+// AcquireLiveThreadRetentionContext opens persistence outside liveThreadsMu.
+// A cancellation while the writer acquisition is pending hands the guard back
+// to StartupPersistence and runs cleanup off the request goroutine; cleanup
+// waits for that acquisition before discarding the writer (Rust #70552).
+func (m *ThreadManager) AcquireLiveThreadRetentionContext(ctx context.Context, store *session.Store, record *session.Record) (*LiveThreadRetention, error) {
 	if m == nil || record == nil {
 		return nil, nil
 	}
-	m.liveThreadsMu.Lock()
-	defer m.liveThreadsMu.Unlock()
-	if _, ok := m.liveThreads[record.ID]; ok {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.HasLiveThread(record.ID) {
 		return nil, nil
 	}
-	guard, err := m.openLiveThread(store, record)
+	persistence := session.NewStartupPersistence()
+	if err := persistence.Acquire(ctx, func() (*session.LiveThreadInitGuard, error) {
+		return m.openLiveThread(store, record)
+	}); err != nil {
+		if isStartupCancellation(err) {
+			m.scheduleStartupCleanup(persistence)
+		}
+		return nil, writerOwnershipError(err)
+	}
+	guard, err := persistence.Take(context.Background())
 	if err != nil {
 		return nil, writerOwnershipError(err)
+	}
+	if guard == nil || guard.LiveThread() == nil {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		_ = guard.Discard()
+		return nil, writerOwnershipError(err)
+	}
+	if m.HasLiveThread(record.ID) {
+		_ = guard.Discard()
+		return nil, nil
 	}
 	return &LiveThreadRetention{manager: m, record: record, guard: guard}, nil
 }
@@ -503,6 +640,9 @@ func (m *ThreadManager) CloseLiveThreads() error {
 	if m == nil {
 		return nil
 	}
+	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 5*time.Second)
+	_ = m.waitStartupCleanups(cleanupCtx)
+	cancelCleanup()
 	m.liveThreadsMu.Lock()
 	threadIDs := make([]session.ThreadID, 0, len(m.liveThreads))
 	for threadID := range m.liveThreads {
