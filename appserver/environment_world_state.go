@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"codex_go/config"
+	"codex_go/features"
 	"codex_go/modelfacingid"
 	"codex_go/sandbox"
 	"codex_go/session"
@@ -179,11 +180,44 @@ func (s environmentWorldStateSection) normalized() environmentWorldStateSection 
 	return s
 }
 
-// environmentWorldStateSectionForTurn builds Rust's EnvironmentsState from the
-// turn's selected environments. The captured environment shell, working
-// directory, and (with per_environment_context) its own network and filesystem
-// rules are the values the model is about to see.
+// environmentStatusMode mirrors Rust EnvironmentStatusMode. Inline preserves
+// prompt-visible readiness; OnUse omits it and reports it through tool calls.
+type environmentStatusMode int
+
+const (
+	environmentStatusModeInline environmentStatusMode = iota
+	environmentStatusModeOnUse
+)
+
+func environmentStatusModeForConfig(cfg *config.Config) environmentStatusMode {
+	if cfg != nil && features.Enabled(cfg.FeatureSettings(), "truthful_environment_status") {
+		return environmentStatusModeOnUse
+	}
+	return environmentStatusModeInline
+}
+
+func environmentStatusModeForTurnParams(r *RuntimeRouter, params *turn.TurnStartParams) environmentStatusMode {
+	if r == nil {
+		return environmentStatusModeInline
+	}
+	cfg, err := r.effectiveConfigForTurn(params)
+	if err != nil {
+		return environmentStatusModeInline
+	}
+	return environmentStatusModeForConfig(cfg)
+}
+
+// environmentWorldStateSectionForTurn preserves the historical inline signature
+// for existing callers and tests. New call sites pass the turn status mode
+// explicitly via environmentWorldStateSectionForTurnWithMode.
 func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context, params *turn.TurnStartParams, date *time.Time, timezone string, shellVersion string, includeTime bool, utcDate bool, perEnvironment bool, filesystemFormat sandbox.FileSystemContextFormat, networkRequirements *config.NetworkRequirements) environmentWorldStateSection {
+	return r.environmentWorldStateSectionForTurnWithMode(ctx, params, date, timezone, shellVersion, includeTime, utcDate, perEnvironment, filesystemFormat, networkRequirements, environmentStatusModeInline)
+}
+
+// environmentWorldStateSectionForTurnWithMode builds Rust's EnvironmentsState
+// from the turn's selected environments. OnUse keeps captured cwd and metadata
+// but omits live readiness/error/shell from the prompt.
+func (r *RuntimeRouter) environmentWorldStateSectionForTurnWithMode(ctx context.Context, params *turn.TurnStartParams, date *time.Time, timezone string, shellVersion string, includeTime bool, utcDate bool, perEnvironment bool, filesystemFormat sandbox.FileSystemContextFormat, networkRequirements *config.NetworkRequirements, statusMode environmentStatusMode) environmentWorldStateSection {
 	section := environmentWorldStateSection{
 		Environments:   map[string]environmentWorldStateEnvironment{},
 		PerEnvironment: perEnvironment,
@@ -201,6 +235,12 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 		}
 	}
 	environments := r.unifiedExecEnvironmentsForTurn(params)
+	usableByID := make(map[string]*tool.UnifiedExecEnvironment, len(environments))
+	for index := range environments {
+		if id := strings.TrimSpace(environments[index].ID); id != "" {
+			usableByID[id] = &environments[index]
+		}
+	}
 	defaultShellName := r.defaultEnvironmentShellName()
 	fallbackShell := ""
 	if !perEnvironment && len(environments) <= 1 {
@@ -227,22 +267,31 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 			}
 		}
 	}
-	for _, environment := range environments {
+	addUsableEnvironment := func(environment *tool.UnifiedExecEnvironment) {
+		if environment == nil {
+			return
+		}
 		id := strings.TrimSpace(environment.ID)
 		if id == "" {
-			continue
+			return
 		}
 		cwd := strings.TrimSpace(firstNonEmpty(environment.CWD, turnCWD(params), r.services.DefaultCWD, "."))
 		entry := environmentWorldStateEnvironment{CWD: cwd, Status: environmentStatusStarting}
-		if shellName := strings.TrimSpace(unifiedEnvironmentShellName(environment, fallbackShell)); shellName != "" {
+		if statusMode == environmentStatusModeOnUse {
+			// Rust project_environment: captured metadata only. Status/error/shell
+			// are live readiness and are reported through tools instead.
 			entry.Status = environmentStatusAvailable
-			entry.Shell = shellName
-		}
-		// Rust #65679: an attached environment reports its live connection state,
-		// so a selected environment that dropped its exec-server connection is
-		// no longer presented to the model as ready.
-		if attached, ok := r.attachedEnvironmentWorldStateStatus(id); ok {
-			entry.Status = attached
+		} else {
+			if shellName := strings.TrimSpace(unifiedEnvironmentShellName(*environment, fallbackShell)); shellName != "" {
+				entry.Status = environmentStatusAvailable
+				entry.Shell = shellName
+			}
+			// Rust #65679: an attached environment reports its live connection state,
+			// so a selected environment that dropped its exec-server connection is
+			// no longer presented to the model as ready.
+			if attached, ok := r.attachedEnvironmentWorldStateStatus(id); ok {
+				entry.Status = attached
+			}
 		}
 		entry.IsPrimary = !perEnvironment && legacyEnvironmentID != "" && id == legacyEnvironmentID
 		if perEnvironment && environment.PermissionProfile != nil {
@@ -261,18 +310,78 @@ func (r *RuntimeRouter) environmentWorldStateSectionForTurn(ctx context.Context,
 		}
 		section.Environments[id] = entry
 	}
-	if len(environments) == 0 {
-		// Rust's TurnEnvironmentSnapshot always carries the primary local
-		// environment; Go's implicit default has no explicit selection.
-		entry := environmentWorldStateEnvironment{
-			CWD:    strings.TrimSpace(firstNonEmpty(turnCWD(params), r.services.DefaultCWD, ".")),
-			Status: environmentStatusStarting,
+	// An explicit selection is part of the model-visible target list even while
+	// it is pending, failed, or waiting on an offline remote. Losing that entry
+	// would make another environment look like the implicit default.
+	if params != nil && len(params.Environments) > 0 {
+		for _, selection := range params.Environments {
+			id := strings.TrimSpace(selectionEnvironmentID(selection))
+			if id == "" {
+				continue
+			}
+			if environment, ok := usableByID[id]; ok {
+				addUsableEnvironment(environment)
+				continue
+			}
+			state, stateErr := environmentConfigStateFromAnyMap(selection)
+			entry := environmentWorldStateEnvironment{
+				CWD:    strings.TrimSpace(firstNonEmpty(environmentSelectionCWD(selection), turnCWD(params), r.services.DefaultCWD, ".")),
+				Status: environmentStatusStarting,
+			}
+			if statusMode == environmentStatusModeOnUse {
+				// Rust project_environment for unresolved states: capture cwd only.
+				entry.Status = environmentStatusAvailable
+				section.Environments[id] = entry
+				continue
+			}
+			switch {
+			case stateErr != nil:
+				entry.Status = environmentStatusFailed
+				entry.Error = stateErr.Error()
+			case state.Kind == EnvironmentConfigFailed:
+				entry.Status = environmentStatusFailed
+				entry.Error = state.Error
+			case state.Kind == EnvironmentConfigPending:
+				entry.Status = environmentStatusStarting
+			case id == localEnvironmentID && !environmentSelectionInheritedOffline(selection):
+				// The implicit local executor has no registry record when no
+				// provider configured local, but a ready/from-thread local
+				// selection is still the host shell.
+				if shellName := strings.TrimSpace(defaultShellName); shellName != "" {
+					entry.Status = environmentStatusAvailable
+					entry.Shell = shellName
+				}
+				if attached, ok := r.attachedEnvironmentWorldStateStatus(id); ok {
+					entry.Status = attached
+				}
+			default:
+				// A resolved configuration with no usable executor generation
+				// cannot run this turn. Keep it visible as unavailable rather
+				// than fabricating a healthy default.
+				entry.Status = environmentStatusFailed
+				entry.Error = "environment is unavailable"
+			}
+			section.Environments[id] = entry
 		}
-		if shellName := strings.TrimSpace(defaultShellName); shellName != "" {
-			entry.Status = environmentStatusAvailable
-			entry.Shell = shellName
+	} else {
+		for index := range environments {
+			addUsableEnvironment(&environments[index])
 		}
-		section.Environments[localEnvironmentID] = entry
+		if len(environments) == 0 {
+			// Rust's TurnEnvironmentSnapshot always carries the primary local
+			// environment; Go's implicit default has no explicit selection.
+			entry := environmentWorldStateEnvironment{
+				CWD:    strings.TrimSpace(firstNonEmpty(turnCWD(params), r.services.DefaultCWD, ".")),
+				Status: environmentStatusStarting,
+			}
+			if statusMode == environmentStatusModeOnUse {
+				entry.Status = environmentStatusAvailable
+			} else if shellName := strings.TrimSpace(defaultShellName); shellName != "" {
+				entry.Status = environmentStatusAvailable
+				entry.Shell = shellName
+			}
+			section.Environments[localEnvironmentID] = entry
+		}
 	}
 	if legacyEnvironment != nil && legacyEnvironment.PermissionProfile != nil {
 		cwd := strings.TrimSpace(firstNonEmpty(legacyEnvironment.CWD, turnCWD(params), r.services.DefaultCWD, "."))
@@ -403,6 +512,10 @@ func environmentWorldStateNetwork(requirements *config.NetworkRequirements, perE
 // diff filtering. The compaction window uses it so a missing value is explicit
 // rather than reported as unavailable.
 func (s environmentWorldStateSection) renderFull(removals environmentWorldStateRemovals, subagents string) string {
+	return s.renderFullWithMode(removals, subagents, environmentStatusModeInline)
+}
+
+func (s environmentWorldStateSection) renderFullWithMode(removals environmentWorldStateRemovals, subagents string, statusMode environmentStatusMode) string {
 	if s.Roster != nil {
 		return renderedEnvironmentWorldState{
 			roster:    append([]string(nil), s.Roster...),
@@ -415,7 +528,7 @@ func (s environmentWorldStateSection) renderFull(removals environmentWorldStateR
 	}
 	rendered := renderedEnvironmentWorldState{
 		updates:          updates,
-		legacySingle:     !s.PerEnvironment && isLegacySingleEnvironment(s.Environments),
+		legacySingle:     !s.PerEnvironment && isLegacySingleEnvironmentWithMode(s.Environments, statusMode),
 		includePrimary:   !s.PerEnvironment && len(s.Environments) > 1,
 		shellVersion:     s.ShellVersion,
 		currentDate:      s.CurrentDate,
@@ -440,6 +553,10 @@ func (s environmentWorldStateSection) renderFull(removals environmentWorldStateR
 // current snapshot and only what changed since the previous one. An empty
 // fragment means the model already saw everything in this turn's state.
 func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateSection, known bool, subagents func() string) (environmentWorldStateSection, string) {
+	return s.renderDiffWithMode(previous, known, subagents, environmentStatusModeInline)
+}
+
+func (s environmentWorldStateSection) renderDiffWithMode(previous environmentWorldStateSection, known bool, subagents func() string, statusMode environmentStatusMode) (environmentWorldStateSection, string) {
 	current := s.normalized()
 	// Rust #65118: the host roster is attached while rendering the first
 	// fragment, and it may be the only content the model needs to see.
@@ -501,7 +618,7 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 			multipleEnvironments == previousMultipleEnvironments &&
 			!(shellVersionAdded && previousEnvironment.Shell == "") &&
 			sameEnvironmentModelID(environment.ModelID, previousEnvironment.ModelID) &&
-			environment.sameDiffValue(previousEnvironment) {
+			environment.sameDiffValueWithMode(previousEnvironment, statusMode) {
 			continue
 		}
 		updates[environmentDisplayName(registered, environment)] = environmentWorldStateUpdate{environment: environment}
@@ -520,7 +637,7 @@ func (s environmentWorldStateSection) renderDiff(previous environmentWorldStateS
 	}
 	rendered := renderedEnvironmentWorldState{
 		updates:             updates,
-		legacySingle:        !current.PerEnvironment && isLegacySingleEnvironment(current.Environments) && allEnvironmentUpdatesCurrent(updates),
+		legacySingle:        !current.PerEnvironment && isLegacySingleEnvironmentWithMode(current.Environments, statusMode) && allEnvironmentUpdatesCurrent(updates),
 		includePrimary:      !current.PerEnvironment && (multipleEnvironments || previousMultipleEnvironments),
 		shellVersion:        current.ShellVersion,
 		shellVersionRemoved: current.ShellVersion == "" && previous.ShellVersion != "",
@@ -570,12 +687,25 @@ func currentDateBasis(current, previous environmentWorldStateSection) bool {
 // shell that appears or disappears on its own does not restate the
 // environment, because the rendered context never showed it.
 func (e environmentWorldStateEnvironment) sameDiffValue(other environmentWorldStateEnvironment) bool {
+	return e.sameDiffValueWithMode(other, environmentStatusModeInline)
+}
+
+func (e environmentWorldStateEnvironment) sameDiffValueWithMode(other environmentWorldStateEnvironment, statusMode environmentStatusMode) bool {
 	if e.CWD != other.CWD ||
-		e.Status != other.Status ||
-		e.Error != other.Error ||
 		e.IsPrimary != other.IsPrimary ||
 		e.Filesystem != other.Filesystem ||
 		e.NetworkAccess != other.NetworkAccess {
+		return false
+	}
+	if statusMode == environmentStatusModeOnUse {
+		// Ignore readiness changes, but still publish a newly discovered shell.
+		if e.Shell == "" {
+			return true
+		}
+		return e.Shell == other.Shell
+	}
+	if e.Status != other.Status ||
+		e.Error != other.Error {
 		return false
 	}
 	if e.Shell != "" && other.Shell != "" {
@@ -605,10 +735,17 @@ func (s environmentWorldStateSection) hasLegacyDesignation() bool {
 }
 
 func isLegacySingleEnvironment(environments map[string]environmentWorldStateEnvironment) bool {
+	return isLegacySingleEnvironmentWithMode(environments, environmentStatusModeInline)
+}
+
+func isLegacySingleEnvironmentWithMode(environments map[string]environmentWorldStateEnvironment, statusMode environmentStatusMode) bool {
 	if len(environments) != 1 {
 		return false
 	}
 	for _, environment := range environments {
+		if statusMode == environmentStatusModeOnUse {
+			return environment.IsPrimary
+		}
 		return environment.Status == environmentStatusAvailable
 	}
 	return false
@@ -853,6 +990,10 @@ func wrapEnvironmentContext(body string) string {
 // the persisted value is always the current state of the section, exactly like
 // Rust's merge patch after `remove_null_object_fields`.
 func (r *RuntimeRouter) recordEnvironmentWorldState(record *session.Record, current environmentWorldStateSection, emitDiff bool, save bool, subagents func() string) (environmentWorldStateTransition, error) {
+	return r.recordEnvironmentWorldStateWithMode(record, current, emitDiff, save, subagents, environmentStatusModeInline)
+}
+
+func (r *RuntimeRouter) recordEnvironmentWorldStateWithMode(record *session.Record, current environmentWorldStateSection, emitDiff bool, save bool, subagents func() string, statusMode environmentStatusMode) (environmentWorldStateTransition, error) {
 	transition := environmentWorldStateTransition{}
 	if record == nil {
 		return transition, nil
@@ -865,7 +1006,7 @@ func (r *RuntimeRouter) recordEnvironmentWorldState(record *session.Record, curr
 	previous, known := decodeEnvironmentWorldStateSnapshot(state.Environments)
 	if emitDiff {
 		var fragment string
-		current, fragment = current.renderDiff(previous, known, subagents)
+		current, fragment = current.renderDiffWithMode(previous, known, subagents, statusMode)
 		transition.Fragment = fragment
 		if known {
 			transition.Removals.CurrentDate = previous.CurrentDate != "" && current.CurrentDate == ""

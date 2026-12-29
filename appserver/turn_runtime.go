@@ -10566,13 +10566,14 @@ func (r *RuntimeRouter) compactEnvironmentContext(ctx context.Context, record *s
 	// Rust renders the whole world state for a compaction window (render_full),
 	// so a value that disappeared is already explicit and no unavailable marker
 	// is emitted; the snapshot still records what the model will see.
-	section := r.environmentWorldStateSectionForTurn(ctx, contextParams, current, localTimezoneName(), "", cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, perEnvironment, filesystemFormat, managedNetwork)
+	statusMode := environmentStatusModeForConfig(cfg)
+	section := r.environmentWorldStateSectionForTurnWithMode(ctx, contextParams, current, localTimezoneName(), "", cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, perEnvironment, filesystemFormat, managedNetwork, statusMode)
 	// No diff is rendered here, so the host roster is not read (Rust resolves it
 	// only for an emitted environment fragment).
-	if _, err := r.recordEnvironmentWorldState(record, section, false, false, nil); err != nil {
+	if _, err := r.recordEnvironmentWorldStateWithMode(record, section, false, false, nil, statusMode); err != nil {
 		return nil, err
 	}
-	text := r.turnEnvironmentContextTextWithOptions(ctx, contextParams, current, localTimezoneName(), "", cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, environmentWorldStateRemovals{}, perEnvironment, filesystemFormat == sandbox.FileSystemContextCompact, managedNetwork)
+	text := r.turnEnvironmentContextTextWithOptionsAndMode(ctx, contextParams, current, localTimezoneName(), "", cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, environmentWorldStateRemovals{}, perEnvironment, filesystemFormat == sandbox.FileSystemContextCompact, managedNetwork, statusMode)
 	return append(items, compact.Item{
 		ID: "environment-context-" + safeIdentifier(request.TurnID), Type: "message", Role: "user", Kind: "environment_context", Text: text, Created: created,
 	}), nil
@@ -12275,6 +12276,12 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	}
 	instructions, additionalInputItems, additionalContextItems := r.instructionsAndInputItemsWithAdditionalContext(threadID, instructions, params.AdditionalContext, cfg)
 	clockNoticeSessionItems := []session.Item{}
+	waitAvailable := cfg != nil && features.Enabled(cfg.FeatureSettings(), "deferred_executor")
+	if item, envErr := r.environmentsInstructionsWorldStateInputItem(threadID, cfg, waitAvailable, freshWindow); envErr != nil {
+		return nil, envErr
+	} else if item != nil {
+		inputItems = append(inputItems, item)
+	}
 	if items, sessions, err := r.turnEnvironmentContextInputItemForTurnWithFreshWindow(ctx, threadID, turnID, params, cfg, freshWindow); err != nil {
 		return nil, err
 	} else {
@@ -12865,7 +12872,8 @@ func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurnWithFreshWindow(ct
 		managedNetwork = cfg.Requirements.Network
 	}
 	utcEnvironmentDate := features.Enabled(cfg.FeatureSettings(), "utc_environment_date")
-	section := r.environmentWorldStateSectionForTurn(ctx, params, current, localTimezoneName(), shellVersion, cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, perEnvironment, filesystemFormat, managedNetwork)
+	statusMode := environmentStatusModeForConfig(cfg)
+	section := r.environmentWorldStateSectionForTurnWithMode(ctx, params, current, localTimezoneName(), shellVersion, cfg.IncludeEnvironmentContextTime(), utcEnvironmentDate, perEnvironment, filesystemFormat, managedNetwork, statusMode)
 	if deferEnvironmentContext {
 		// Rust #68048: the active model's catalog entry decides whether the
 		// prompt carries environment IDs only; details stay behind
@@ -12887,14 +12895,14 @@ func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurnWithFreshWindow(ct
 	text := ""
 	if record, recordErr := r.threadRecord(session.ThreadID(threadID), true, true); recordErr == nil && record != nil {
 		if freshWindow {
-			transition, transitionErr := r.recordEnvironmentWorldState(record, section, true, true, loadSubagents)
+			transition, transitionErr := r.recordEnvironmentWorldStateWithMode(record, section, true, true, loadSubagents, statusMode)
 			if transitionErr != nil {
 				return nil, nil, transitionErr
 			}
 			_ = transition
-			text = wrapEnvironmentContext(section.renderFull(environmentWorldStateRemovals{}, loadSubagents()))
+			text = wrapEnvironmentContext(section.renderFullWithMode(environmentWorldStateRemovals{}, loadSubagents(), statusMode))
 		} else {
-			transition, transitionErr := r.recordEnvironmentWorldState(record, section, true, true, loadSubagents)
+			transition, transitionErr := r.recordEnvironmentWorldStateWithMode(record, section, true, true, loadSubagents, statusMode)
 			if transitionErr != nil {
 				return nil, nil, transitionErr
 			}
@@ -12905,7 +12913,7 @@ func (r *RuntimeRouter) turnEnvironmentContextInputItemForTurnWithFreshWindow(ct
 	} else {
 		// Without a persisted snapshot the section has no previous state, so
 		// Rust renders it in full (PreviousSectionState::Absent).
-		text = wrapEnvironmentContext(section.renderFull(environmentWorldStateRemovals{}, loadSubagents()))
+		text = wrapEnvironmentContext(section.renderFullWithMode(environmentWorldStateRemovals{}, loadSubagents(), statusMode))
 	}
 	items := []any{}
 	sessionItems := []session.Item{}
@@ -13033,16 +13041,20 @@ func (r *RuntimeRouter) turnEnvironmentContextTextWithContext(ctx context.Contex
 // <thread_network_requirements> so they are not mistaken for an environment's
 // own domains.
 func (r *RuntimeRouter) turnEnvironmentContextTextWithOptions(ctx context.Context, params *turn.TurnStartParams, date *time.Time, timezone string, shellVersion string, includeTime bool, utcDate bool, removals environmentWorldStateRemovals, perEnvironment bool, compactFilesystem bool, networkRequirements *config.NetworkRequirements) string {
+	return r.turnEnvironmentContextTextWithOptionsAndMode(ctx, params, date, timezone, shellVersion, includeTime, utcDate, removals, perEnvironment, compactFilesystem, networkRequirements, environmentStatusModeInline)
+}
+
+func (r *RuntimeRouter) turnEnvironmentContextTextWithOptionsAndMode(ctx context.Context, params *turn.TurnStartParams, date *time.Time, timezone string, shellVersion string, includeTime bool, utcDate bool, removals environmentWorldStateRemovals, perEnvironment bool, compactFilesystem bool, networkRequirements *config.NetworkRequirements, statusMode environmentStatusMode) string {
 	filesystemFormat := sandbox.FileSystemContextFull
 	if compactFilesystem {
 		filesystemFormat = sandbox.FileSystemContextCompact
 	}
-	section := r.environmentWorldStateSectionForTurn(ctx, params, date, timezone, shellVersion, includeTime, utcDate, perEnvironment, filesystemFormat, networkRequirements)
+	section := r.environmentWorldStateSectionForTurnWithMode(ctx, params, date, timezone, shellVersion, includeTime, utcDate, perEnvironment, filesystemFormat, networkRequirements, statusMode)
 	threadID := ""
 	if params != nil {
 		threadID = strings.TrimSpace(params.ThreadID)
 	}
-	return wrapEnvironmentContext(section.renderFull(removals, r.environmentWorldStateSubagents(ctx, threadID)))
+	return wrapEnvironmentContext(section.renderFullWithMode(removals, r.environmentWorldStateSubagents(ctx, threadID), statusMode))
 }
 
 // renderThreadNetworkRequirements ports Rust's NetworkContext::render behind

@@ -32,11 +32,17 @@ type ToolRegistryOptions struct {
 	UserInputCallIDResponder tool.UserInputCallIDResponder
 	// VerifiedAnswerRecorder receives the accepted request_user_input answers
 	// (Rust request_user_input.rs's retained verified-answer capture).
-	VerifiedAnswerRecorder       tool.VerifiedAnswerRecorder
-	DynamicToolCaller            DynamicToolCaller
-	ClockProvider                tool.ClockProvider
-	EnvironmentWaiter            tool.EnvironmentWaiter
-	SelectedEnvironmentIDs       []string
+	VerifiedAnswerRecorder tool.VerifiedAnswerRecorder
+	DynamicToolCaller      DynamicToolCaller
+	ClockProvider          tool.ClockProvider
+	EnvironmentWaiter      tool.EnvironmentWaiter
+	SelectedEnvironmentIDs []string
+	// ReadyEnvironmentIDs is the exact usable subset of SelectedEnvironmentIDs.
+	// A non-nil empty slice means the host resolved readiness and nothing is
+	// usable; nil keeps the legacy count-only behavior.
+	ReadyEnvironmentIDs          []string
+	TruthfulEnvironmentStatus    bool
+	EnvironmentFailures          map[string]string
 	WaitForEnvironmentToolConfig *tool.WaitForEnvironmentToolConfig
 	// EnvironmentFileSystems resolves the selected environment's filesystem for
 	// the environment-backed handlers (apply_patch / view_image /
@@ -522,10 +528,23 @@ func resolveTurnEnvironmentPlan(options *ToolRegistryOptions) TurnEnvironmentPla
 	if !known {
 		return plan
 	}
-	plan.Check = &tool.UnifiedExecEnvironmentCheck{
+	check := &tool.UnifiedExecEnvironmentCheck{
 		SelectedEnvironmentIDs: append([]string(nil), options.SelectedEnvironmentIDs...),
 		ReadyEnvironmentCount:  ready,
 	}
+	if options != nil && options.ReadyEnvironmentIDs != nil {
+		check.ReadyEnvironmentIDs = append([]string{}, options.ReadyEnvironmentIDs...)
+	}
+	if options != nil {
+		check.TruthfulStatus = options.TruthfulEnvironmentStatus
+		if len(options.EnvironmentFailures) > 0 {
+			check.EnvironmentFailures = make(map[string]string, len(options.EnvironmentFailures))
+			for id, reason := range options.EnvironmentFailures {
+				check.EnvironmentFailures[id] = reason
+			}
+		}
+	}
+	plan.Check = check
 	// Rust `tool_environment_mode` counts the turn's selections, so the
 	// selector stays stable while executors come online. The host supplies the
 	// description when the turn's feature set changes the wording
@@ -560,6 +579,9 @@ func resolveTurnEnvironmentPlan(options *ToolRegistryOptions) TurnEnvironmentPla
 func readyEnvironmentCount(options *ToolRegistryOptions) (int, bool) {
 	if options == nil {
 		return 1, false
+	}
+	if options.ReadyEnvironmentIDs != nil {
+		return len(options.ReadyEnvironmentIDs), true
 	}
 	resolved := 0
 	if options.Shell != nil {
@@ -863,7 +885,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		}
 	}
 	if options.EnableWaitForEnvironment {
-		if err := registry.Register(tool.NewWaitForEnvironmentHandler(options.EnvironmentWaiter, options.SelectedEnvironmentIDs, options.WaitForEnvironmentToolConfig)); err != nil {
+		if err := registry.Register(tool.NewWaitForEnvironmentHandlerWithMode(options.EnvironmentWaiter, options.SelectedEnvironmentIDs, options.WaitForEnvironmentToolConfig, options.TruthfulEnvironmentStatus)); err != nil {
 			return nil, err
 		}
 	}

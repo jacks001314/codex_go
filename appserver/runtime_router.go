@@ -10635,7 +10635,7 @@ func (r *RuntimeRouter) handleTurnStart(request *Request) (*turn.TurnStartRespon
 		return nil, err
 	}
 	if !request.Internal {
-		stripEnvironmentExecutorInstances(params.Environments)
+		stripClientEnvironmentMetadata(params.Environments)
 	}
 	if !request.Internal && r.hostTierChild(params.ThreadID) && (params.ServiceTierForTurn != nil || params.ServiceTierSet || params.ServiceTier != nil) {
 		return nil, jsonRPCInvalidRequest(hostSharedServiceTierOverrideRejection)
@@ -10853,6 +10853,7 @@ func (r *RuntimeRouter) inheritTurnEnvironmentSelections(params *turn.TurnStartP
 		return
 	}
 	params.Environments = environmentSelectionsFromAny(record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey])
+	params.Environments = r.reconcileInheritedOfflineEnvironmentSelections(params.ThreadID, params.Environments, false)
 }
 
 func (r *RuntimeRouter) persistTurnEnvironmentSelections(params *turn.TurnStartParams) error {
@@ -10861,6 +10862,7 @@ func (r *RuntimeRouter) persistTurnEnvironmentSelections(params *turn.TurnStartP
 	}
 	params.Environments = r.adoptTurnEnvironmentBindings(params.ThreadID, params.Environments)
 	params.Environments = r.captureEnvironmentExecutorInstances(params.Environments)
+	params.Environments = r.reconcileInheritedOfflineEnvironmentSelections(params.ThreadID, params.Environments, false)
 	return r.persistThreadEnvironmentSelections(params.ThreadID, params.Environments)
 }
 
@@ -11475,7 +11477,7 @@ func (r *RuntimeRouter) validateTurnEnvironmentSelections(environments []map[str
 		if len(cwd) > 8*1024 {
 			return jsonRPCInvalidRequest("turn environment working directory exceeds the maximum size")
 		}
-		if _, ok := manager.Record(environmentID); !ok {
+		if !environmentSelectionHasLiveOrCapturedExecutor(environments[i], manager, r) {
 			return jsonRPCInvalidRequest(fmt.Sprintf("unknown turn environment id `%s`", environmentID))
 		}
 		normalizedConfig, err := validateEnvironmentSelectionConfig(environmentID, environments[i])
@@ -12381,7 +12383,7 @@ func (r *RuntimeRouter) handleTurnSettingsUpdate(request *Request) (*turn.TurnSe
 	}
 	if params.Environments != nil {
 		if !request.Internal {
-			stripEnvironmentExecutorInstances(params.Environments)
+			stripClientEnvironmentMetadata(params.Environments)
 		}
 		if err := r.validateTurnEnvironmentSelections(params.Environments); err != nil {
 			return nil, jsonRPCInvalidRequest(err.Error())
@@ -13234,9 +13236,12 @@ func (r *RuntimeRouter) persistThreadSettingsUpdate(params *SettingsUpdateParams
 			// An explicit settings list is a reselection: give every entry a new
 			// binding generation even when the workspace values are unchanged.
 			bound := cloneMapSlice(*params.Environments)
-			stripEnvironmentExecutorInstances(bound)
+			existing := environmentSelectionsFromAny(record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey])
 			if strings.TrimSpace(string(record.ParentThreadID)) != "" {
-				bound = r.carryEnvironmentExecutorInstances(environmentSelectionsFromAny(record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey]), bound)
+				bound = r.carryEnvironmentExecutorInstances(existing, bound)
+				bound = carryInheritedOfflineEnvironmentMarkers(existing, bound)
+			} else {
+				stripClientEnvironmentMetadata(bound)
 			}
 			bound = reselectedEnvironmentBindings(bound)
 			record.Metadata.Extra[runtimeEnvironmentSelectionsExtraKey] = bound
@@ -22186,7 +22191,8 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	}
 	goalToolExecutors := r.goalToolExecutorsForTurnWithExposure(cfg, threadID, strings.TrimSpace(turnID), goalToolExposure)
 	catalogEnablesApplyPatch := catalogModelInfo != nil && strings.TrimSpace(catalogModelInfo.ApplyPatchToolType) != ""
-	if !isolatedSession && allowedTools == nil && catalogEnablesApplyPatch && r != nil && r.services.ToolRouter != nil && turnToolMode != model.ToolModeCodeModeOnly && turn.SupportsLegacyShellCommand(selectedEnvironmentIDs(params)) && executorSkillProviders == nil && r.services.CloudSkills == nil && !requestUserInputDefaultMode && !waitForEnvironmentEnabled && !enableCurrentTimeTool && !enableSleepTool && !disableUpdatePlan && !disableWaitAgent && webSearchOptions == nil && imageGenerationOptions == nil && len(goalToolExecutors) == 0 && (params == nil || len(params.DynamicTools) == 0) && len(candidates) == 0 && len(mcpTools) == 0 && (params == nil || params.DirectOnlyToolNamespaces == nil) {
+	truthfulEnvironmentStatus := cfg != nil && features.Enabled(cfg.FeatureSettings(), "truthful_environment_status")
+	if !isolatedSession && allowedTools == nil && catalogEnablesApplyPatch && r != nil && r.services.ToolRouter != nil && turnToolMode != model.ToolModeCodeModeOnly && turn.SupportsLegacyShellCommand(selectedEnvironmentIDs(params)) && executorSkillProviders == nil && r.services.CloudSkills == nil && !requestUserInputDefaultMode && !waitForEnvironmentEnabled && !enableCurrentTimeTool && !enableSleepTool && !disableUpdatePlan && !disableWaitAgent && webSearchOptions == nil && imageGenerationOptions == nil && len(goalToolExecutors) == 0 && (params == nil || len(params.DynamicTools) == 0) && len(candidates) == 0 && len(mcpTools) == 0 && (params == nil || params.DirectOnlyToolNamespaces == nil) && !truthfulEnvironmentStatus && r.services.Environment == nil {
 		return r.services.ToolRouter, nil
 	}
 	options := turn.DefaultToolRegistryOptions(cwd)
@@ -22208,7 +22214,9 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 				environmentNetworkRequirements = cfg.Requirements.Network
 			}
 			options.EnvironmentInfo = func(environmentID string) (map[string]any, bool) {
-				section := r.environmentWorldStateSectionForTurn(ctx, params, nil, "", "", false, false, true, sandbox.FileSystemContextFull, environmentNetworkRequirements)
+				// environment_info is an explicit lookup; it always reports live
+				// readiness even when the prompt uses on-use status display.
+				section := r.environmentWorldStateSectionForTurnWithMode(ctx, params, nil, "", "", false, false, true, sandbox.FileSystemContextFull, environmentNetworkRequirements, environmentStatusModeInline)
 				for registered, environment := range section.Environments {
 					displayID := environmentDisplayName(registered, environment)
 					if displayID != environmentID && registered != environmentID {
@@ -22291,6 +22299,8 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	options.EnableWaitForEnvironment = waitForEnvironmentEnabled
 	options.EnvironmentWaiter = appServerEnvironmentWaiter{manager: r.services.Environment}
 	options.SelectedEnvironmentIDs = selectedEnvironmentIDs(params)
+	options.ReadyEnvironmentIDs, options.EnvironmentFailures = r.readyEnvironmentIDsForTurn(params)
+	options.TruthfulEnvironmentStatus = truthfulEnvironmentStatus
 	options.WaitForEnvironmentToolConfig = r.services.WaitForEnvironmentToolConfig
 	// Rust #45124: the free-form async user message tool is available to root
 	// agents when the model catalog advertises it or the
@@ -23667,6 +23677,64 @@ func (w appServerEnvironmentWaiter) Status(ctx context.Context, environmentID st
 		}
 	}
 	return tool.EnvironmentStatus(status.Status), message, nil
+}
+
+// readyEnvironmentIDsForTurn resolves the exact usable subset of a turn's
+// selected environments (Rust turn_environments()). A non-nil result is
+// authoritative: a failed local target cannot borrow a ready remote's count.
+func (r *RuntimeRouter) readyEnvironmentIDsForTurn(params *turn.TurnStartParams) ([]string, map[string]string) {
+	if r == nil || r.services.Environment == nil {
+		return nil, nil
+	}
+	selections := []map[string]any(nil)
+	if params != nil {
+		selections = params.Environments
+	}
+	if len(selections) == 0 {
+		if defaultID, ok := r.services.Environment.DefaultEnvironmentID(); ok {
+			if _, available := r.environmentRecordForSelection(map[string]any{"environmentId": defaultID}); available {
+				return []string{defaultID}, nil
+			}
+			return []string{}, nil
+		}
+		return []string{execserver.LocalEnvironmentID}, nil
+	}
+	ready := make([]string, 0, len(selections))
+	failures := map[string]string{}
+	threadConfig := r.threadEnvironmentConfigForTurn(params)
+	for _, selection := range selections {
+		environmentID := selectionEnvironmentID(selection)
+		if environmentID == "" {
+			continue
+		}
+		state, _ := resolveEnvironmentConfig(selection, threadConfig)
+		switch state.Kind {
+		case EnvironmentConfigFailed:
+			failures[environmentID] = state.Error
+			continue
+		case EnvironmentConfigPending:
+			continue
+		}
+		if environmentID == localEnvironmentID {
+			if environmentSelectionInheritedOffline(selection) {
+				failures[environmentID] = environmentResumeVerificationError
+				continue
+			}
+			ready = append(ready, environmentID)
+			continue
+		}
+		record, ok := r.environmentRecordForSelection(selection)
+		if ok && record != nil {
+			ready = append(ready, environmentID)
+			continue
+		}
+		if state.Kind == EnvironmentConfigReady {
+			// Resolved owner configuration without a live/captured executor is a
+			// startup failure in Go's host model, not a ready target.
+			failures[environmentID] = "environment is unavailable"
+		}
+	}
+	return ready, failures
 }
 
 func selectedEnvironmentIDs(params *turn.TurnStartParams) []string {

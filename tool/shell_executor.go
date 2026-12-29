@@ -1678,6 +1678,15 @@ func cloneUnifiedExecEnvironmentCheck(value *UnifiedExecEnvironmentCheck) *Unifi
 	}
 	cloned := *value
 	cloned.SelectedEnvironmentIDs = append([]string(nil), value.SelectedEnvironmentIDs...)
+	if value.ReadyEnvironmentIDs != nil {
+		cloned.ReadyEnvironmentIDs = append([]string{}, value.ReadyEnvironmentIDs...)
+	}
+	if value.EnvironmentFailures != nil {
+		cloned.EnvironmentFailures = make(map[string]string, len(value.EnvironmentFailures))
+		for id, reason := range value.EnvironmentFailures {
+			cloned.EnvironmentFailures[id] = reason
+		}
+	}
 	return &cloned
 }
 

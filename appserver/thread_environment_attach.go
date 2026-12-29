@@ -67,12 +67,13 @@ func (r *RuntimeRouter) handleThreadEnvironmentAttach(request *Request) (*Thread
 	}
 	// A turn may override its thread's defaults, so each list grows from its own
 	// selection before both are validated (Rust Session::append_environment).
+	threadSelections := r.threadInheritedEnvironmentSelections(params.ThreadID)
 	activeSelections := appendThreadEnvironmentSelection(cloneMapSlice(active.Params.Environments), params.selection())
-	inherited := appendThreadEnvironmentSelection(r.threadInheritedEnvironmentSelections(params.ThreadID), params.selection())
-	if err := r.validateTurnEnvironmentSelections(activeSelections); err != nil {
+	inherited := appendThreadEnvironmentSelection(threadSelections, params.selection())
+	if err := r.validateTurnEnvironmentSelectionsForAttach(activeSelections, active.Params.Environments, params.EnvironmentID); err != nil {
 		return nil, err
 	}
-	if err := r.validateTurnEnvironmentSelections(inherited); err != nil {
+	if err := r.validateTurnEnvironmentSelectionsForAttach(inherited, threadSelections, params.EnvironmentID); err != nil {
 		return nil, err
 	}
 	if !r.updateActiveTurnRuntimeSettings(&turn.TurnSettingsUpdateParams{
@@ -134,4 +135,31 @@ func appendThreadEnvironmentSelection(selections []map[string]any, selection map
 			strings.TrimSpace(threadItemStringFromAnyMap(selections[j], "cwd"))
 	})
 	return selections
+}
+
+// validateTurnEnvironmentSelectionsForAttach mirrors Rust #70549
+// Session::append_environment: existing inherited-offline targets stay bound
+// even after deregistration, while the newly appended ID is always validated.
+func (r *RuntimeRouter) validateTurnEnvironmentSelectionsForAttach(environments, existing []map[string]any, appendedID string) error {
+	if len(environments) == 0 {
+		return nil
+	}
+	appendedID = strings.TrimSpace(appendedID)
+	oldByID := make(map[string]map[string]any, len(existing))
+	for _, selection := range existing {
+		if id := selectionEnvironmentID(selection); id != "" {
+			oldByID[id] = selection
+		}
+	}
+	toValidate := make([]map[string]any, 0, len(environments))
+	for _, selection := range environments {
+		id := selectionEnvironmentID(selection)
+		if id != appendedID {
+			if bound, ok := oldByID[id]; ok && environmentSelectionInheritedOffline(bound) && sameEnvironmentAttachment(bound, selection) {
+				continue
+			}
+		}
+		toValidate = append(toValidate, selection)
+	}
+	return r.validateTurnEnvironmentSelections(toValidate)
 }

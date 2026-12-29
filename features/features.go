@@ -75,6 +75,8 @@ var Registry = []Spec{
 	{Key: "shell_snapshot", Stage: StageStable, DefaultEnabled: true},
 	{Key: "shell_snapshot_v2", Stage: StageUnderDevelopment},
 	{Key: "deferred_executor", Stage: StageUnderDevelopment},
+	// Rust #70444: report live environment readiness on demand, keeping the prompt stable. Under development and off by default.
+	{Key: "truthful_environment_status", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust #64164: summarize repeated generated metadata read rules across
 	// workspace-write paths. Under development and off by default.
 	{Key: "compact_filesystem_context", Stage: StageUnderDevelopment, DefaultEnabled: false},

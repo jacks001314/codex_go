@@ -13,6 +13,8 @@ const (
 	WaitForEnvironmentToolName                    = "wait_for_environment"
 	DefaultWaitForEnvironmentToolDescription      = "Wait for a selected execution environment marked as `starting` to become available. Use this when the current task needs that environment's files, commands, or installed capabilities. Do not wait if the task can be completed using tools already available, such as connectors. Waiting may take several minutes and blocks other tool calls. If startup fails, continue without that environment."
 	DefaultWaitForEnvironmentIDDescription        = "The exact environment ID marked as `starting` in `<environment_context>`."
+	TruthfulWaitForEnvironmentToolDescription     = "Wait for a selected execution environment to finish starting. Use this when the current task needs that environment's files, commands, or installed capabilities. Do not wait if the task can be completed using tools already available, such as connectors. Waiting may take several minutes and blocks other tool calls. If startup fails, continue without that environment."
+	TruthfulWaitForEnvironmentIDDescription       = "The exact environment ID from the lookup or tool result that reported startup."
 	maxWaitForEnvironmentCombinedDescriptionBytes = 1024
 	maxWaitForEnvironmentSerializedToolSpecBytes  = 1000
 	defaultWaitForEnvironmentPollInterval         = time.Second
@@ -56,11 +58,19 @@ type WaitForEnvironmentHandler struct {
 }
 
 func NewWaitForEnvironmentHandler(waiter EnvironmentWaiter, selectedEnvironmentIDs []string, config *WaitForEnvironmentToolConfig) *WaitForEnvironmentHandler {
+	return NewWaitForEnvironmentHandlerWithMode(waiter, selectedEnvironmentIDs, config, false)
+}
+
+func NewWaitForEnvironmentHandlerWithMode(waiter EnvironmentWaiter, selectedEnvironmentIDs []string, config *WaitForEnvironmentToolConfig, truthful bool) *WaitForEnvironmentHandler {
+	defaultTool, defaultID := DefaultWaitForEnvironmentToolDescription, DefaultWaitForEnvironmentIDDescription
+	if truthful {
+		defaultTool, defaultID = TruthfulWaitForEnvironmentToolDescription, TruthfulWaitForEnvironmentIDDescription
+	}
 	handler := &WaitForEnvironmentHandler{
 		waiter:                 waiter,
 		selected:               map[string]struct{}{},
-		toolDescription:        DefaultWaitForEnvironmentToolDescription,
-		environmentDescription: DefaultWaitForEnvironmentIDDescription,
+		toolDescription:        defaultTool,
+		environmentDescription: defaultID,
 		pollInterval:           defaultWaitForEnvironmentPollInterval,
 	}
 	for _, environmentID := range selectedEnvironmentIDs {
@@ -72,8 +82,8 @@ func NewWaitForEnvironmentHandler(waiter EnvironmentWaiter, selectedEnvironmentI
 		handler.toolDescription = config.ToolDescription
 		handler.environmentDescription = config.EnvironmentIDDescription
 		if encoded, err := json.Marshal(handler.Spec()); err != nil || len(encoded) > maxWaitForEnvironmentSerializedToolSpecBytes {
-			handler.toolDescription = DefaultWaitForEnvironmentToolDescription
-			handler.environmentDescription = DefaultWaitForEnvironmentIDDescription
+			handler.toolDescription = defaultTool
+			handler.environmentDescription = defaultID
 		}
 	}
 	return handler

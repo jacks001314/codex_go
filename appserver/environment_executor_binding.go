@@ -7,6 +7,19 @@ const runtimeEnvironmentExecutorInstanceKey = "_executor_instance"
 func stripEnvironmentExecutorInstances(environments []map[string]any) {
 	for _, selection := range environments {
 		delete(selection, runtimeEnvironmentExecutorInstanceKey)
+		delete(selection, runtimeEnvironmentInheritedOfflineKey)
+	}
+}
+
+// stripClientEnvironmentMetadata removes internal executor and offline markers
+// from a public settings/turn request. Explicit settings updates are
+// reselections, so they also discard any retained identity; thread-internal
+// turns keep the captured metadata.
+func stripClientEnvironmentMetadata(environments []map[string]any) {
+	for _, selection := range environments {
+		delete(selection, runtimeEnvironmentExecutorInstanceKey)
+		delete(selection, runtimeEnvironmentInheritedOfflineKey)
+		delete(selection, runtimeEnvironmentBindingKey)
 	}
 }
 
@@ -152,4 +165,55 @@ func (r *RuntimeRouter) capturedEnvironmentRecordForThread(threadID string, envi
 		}
 	}
 	return nil, false
+}
+
+// environmentSelectionHasLiveOrCapturedExecutor accepts a selected target when
+// either the live registry or the selection's captured executor generation
+// proves it exists. Internal inherited-offline targets remain valid after their
+// live registration is removed, while unknown new IDs still fail validation.
+func environmentSelectionHasLiveOrCapturedExecutor(selection map[string]any, manager *EnvironmentManager, router *RuntimeRouter) bool {
+	environmentID := selectionEnvironmentID(selection)
+	if environmentID == "" || manager == nil {
+		return false
+	}
+	// An explicit `_executor_instance` is a captured generation. A replacement
+	// registered under the same environment ID can never satisfy it.
+	if instance := environmentSelectionExecutorInstance(selection); instance != "" {
+		record, ok := manager.RecordInstance(environmentID, instance)
+		return ok && record != nil
+	}
+	if _, ok := manager.Record(environmentID); ok {
+		return true
+	}
+	if router != nil {
+		record, ok := router.environmentRecordForSelection(selection)
+		return ok && record != nil
+	}
+	return false
+}
+
+// carryInheritedOfflineEnvironmentMarkers keeps a child's inherited-offline
+// designation when an internal settings write preserves the same delegated
+// workspace. A fresh workspace selection never becomes inherited-offline.
+func carryInheritedOfflineEnvironmentMarkers(existing, next []map[string]any) []map[string]any {
+	if len(existing) == 0 || len(next) == 0 {
+		return next
+	}
+	out := make([]map[string]any, 0, len(next))
+	for _, selection := range next {
+		cloned := cloneAnyMap(selection)
+		if cloned != nil && !environmentSelectionInheritedOffline(cloned) {
+			for _, current := range existing {
+				if environmentSelectionInheritedOffline(current) &&
+					selectionEnvironmentID(current) == selectionEnvironmentID(cloned) &&
+					environmentSelectionCWD(current) == environmentSelectionCWD(cloned) &&
+					sameEnvironmentAttachment(current, cloned) {
+					cloned[runtimeEnvironmentInheritedOfflineKey] = true
+					break
+				}
+			}
+		}
+		out = append(out, cloned)
+	}
+	return out
 }

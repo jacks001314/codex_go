@@ -351,6 +351,17 @@ type UnifiedExecEnvironmentCheck struct {
 	// (Rust `turn_environments().count()`); Go counts the implicit local
 	// environment when the turn selects none.
 	ReadyEnvironmentCount int
+	// ReadyEnvironmentIDs names the exact selected environments whose executor
+	// is usable. A non-nil list is authoritative for every environment,
+	// including the local one, so a failed local target cannot borrow a ready
+	// remote target's availability. Nil keeps the legacy count-only behavior.
+	ReadyEnvironmentIDs []string
+	// StatusMode mirrors Rust EnvironmentStatusMode: when true, tool calls
+	// distinguish starting/failed environments instead of the inline wording.
+	TruthfulStatus bool
+	// EnvironmentFailures maps a selected environment ID to its startup failure
+	// reason (already bounded at the tool boundary).
+	EnvironmentFailures map[string]string
 }
 
 // EnvironmentIDLegacyDescription is Rust #65434's

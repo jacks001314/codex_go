@@ -88,7 +88,7 @@ func resolveToolEnvironmentID(check *UnifiedExecEnvironmentCheck, provider Envir
 		if toolEnvironmentUsable(check, provider, requested) {
 			return requested, nil
 		}
-		return "", ToolEnvironmentUnavailableError(requested)
+		return "", toolEnvironmentUnavailableErrorForMode(check, requested)
 	}
 	selections := check.environmentSelections()
 	switch len(selections) {
@@ -102,7 +102,35 @@ func resolveToolEnvironmentID(check *UnifiedExecEnvironmentCheck, provider Envir
 	if toolEnvironmentUsable(check, provider, only) {
 		return only, nil
 	}
-	return "", ToolEnvironmentUnavailableError(firstNonEmptyString(only, execserver.LocalEnvironmentID))
+	return "", toolEnvironmentUnavailableErrorForMode(check, firstNonEmptyString(only, execserver.LocalEnvironmentID))
+}
+
+// toolEnvironmentUnavailableErrorForMode mirrors Rust ResolveEnvError::for_model
+// in truthful mode: distinguish starting/failed startup from generic unavailability.
+func toolEnvironmentUnavailableErrorForMode(check *UnifiedExecEnvironmentCheck, environmentID string) error {
+	if check != nil && check.TruthfulStatus {
+		for _, selected := range check.SelectedEnvironmentIDs {
+			if strings.TrimSpace(selected) == environmentID {
+				if check.ReadyEnvironmentIDs == nil {
+					return ToolEnvironmentStartingError(environmentID)
+				}
+				break
+			}
+		}
+		if reason, failed := check.EnvironmentFailures[environmentID]; failed {
+			return ToolEnvironmentFailedError(environmentID, reason)
+		}
+		return ToolEnvironmentStartingError(environmentID)
+	}
+	return ToolEnvironmentUnavailableError(environmentID)
+}
+
+func ToolEnvironmentStartingError(environmentID string) error {
+	return fmt.Errorf("Environment `%s` is starting.", environmentID)
+}
+
+func ToolEnvironmentFailedError(environmentID, reason string) error {
+	return fmt.Errorf("Environment `%s` failed to start: %s", environmentID, truncateUTF8Bytes(strings.TrimSpace(reason), maxWaitForEnvironmentFailureBytes))
 }
 
 // environmentSelections lists every environment the turn selected, in selection
@@ -169,12 +197,36 @@ func (c *UnifiedExecEnvironmentCheck) selectsEnvironment(environmentID string) b
 // host-resolved usable executors plus the always-usable implicit local
 // environment.
 func toolEnvironmentUsable(check *UnifiedExecEnvironmentCheck, provider EnvironmentFileSystemProvider, environmentID string) bool {
-	if environmentID == "" || isLocalEnvironmentID(environmentID) {
+	normalized := strings.TrimSpace(environmentID)
+	if normalized == "" {
+		normalized = execserver.LocalEnvironmentID
+	}
+	if check != nil && check.ReadyEnvironmentIDs != nil {
+		ready := false
+		for _, id := range check.ReadyEnvironmentIDs {
+			if strings.TrimSpace(id) == normalized {
+				ready = true
+				break
+			}
+		}
+		if !ready {
+			return false
+		}
+		if normalized == execserver.LocalEnvironmentID {
+			return true
+		}
+		if provider == nil {
+			return false
+		}
+		_, ok := provider.FileSystemFor(normalized)
+		return ok
+	}
+	if normalized == execserver.LocalEnvironmentID {
 		return check == nil || check.ReadyEnvironmentCount > 0
 	}
 	if provider == nil {
 		return false
 	}
-	_, ok := provider.FileSystemFor(environmentID)
+	_, ok := provider.FileSystemFor(normalized)
 	return ok
 }

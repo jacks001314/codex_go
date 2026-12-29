@@ -262,7 +262,12 @@ func (c *runtimeAgentController) spawnAgentWithReservedID(ctx context.Context, a
 	// failed one instead of inheriting it verbatim.
 	// Rust #55331: a spawned agent inherits the invoking step's environment
 	// snapshot; the pre-#55331 configured-only mode and its feature flag are gone.
-	inheritedEnvironments := inheritableEnvironmentSelections(c.environments)
+	// Capture the spawning step's executor generations before exporting the
+	// child snapshot. A failed remote keeps its original executor and the full
+	// target list; a failed local attachment is still dropped by the legacy
+	// inheritance path.
+	c.environments = c.router.captureEnvironmentExecutorInstances(c.environments)
+	inheritedEnvironments := c.router.prepareNativeWorkerSelections(c.environments, false)
 	extra := map[string]any{}
 	if parentKeepsUsageAttribution {
 		extra[experimentalRawEventsExtraKey] = true
