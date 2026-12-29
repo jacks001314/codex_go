@@ -96,13 +96,25 @@ const (
 type agentsOverviewLifecycleRequest struct {
 	threadID string
 	action   agentsOverviewLifecycleAction
+	// cloud is captured when confirmation opens. Rust #70011 archives only the
+	// selected Cloud conversation and leaves its child agents unchanged, even if
+	// the row or backend ownership changes while the request is in flight.
+	cloud bool
 }
 
 type agentsOverviewLifecycleMsg struct {
 	threadID string
 	action   agentsOverviewLifecycleAction
+	cloud    bool
 	err      error
 }
+
+// archiveSignInError is Rust's ARCHIVE_SIGN_IN_ERROR (#70011). The Cloud
+// transport returns CloudRecoverySignInChanged to show that sign-in cannot be
+// verified before the archive is dispatched.
+const archiveSignInError = "Could not verify Cloud sign-in. Sign in again and reopen Codex."
+
+const cloudArchiveSignInChanged = "Your cloud sign-in changed or expired. Sign in again to access this conversation."
 
 type agentsOverviewListMsg struct {
 	rows      []agentsoverview.Row
@@ -1643,18 +1655,27 @@ func (m *Model) openAgentsOverviewLifecycleConfirmation(action agentsOverviewLif
 		return
 	}
 	name := "Untitled task"
-	if row := m.agentsOverview.SelectedRow(); row != nil {
-		name = row.Title()
+	selectedRow := m.agentsOverview.SelectedRow()
+	if selectedRow != nil {
+		name = selectedRow.Title()
 	}
+	isCloudArchive := action == agentsOverviewActionArchive &&
+		(m.threadLabelCloud(threadID, m.backendID) || (selectedRow != nil && selectedRow.Cloud))
 	title := "Archive \"" + name + "\"?"
 	body := "This stops any running work in this task and its child agents, then archives them. Their history can be restored from the resume picker."
 	confirmLabel := "Archive task and child agents"
+	if isCloudArchive {
+		// Rust #70011: Cloud archives act on the selected conversation only
+		// and leave child agents unchanged.
+		body = "This stops any running work in this task and archives it. Child agents stay unchanged. Its history can be restored from the resume picker."
+		confirmLabel = "Archive task"
+	}
 	if action == agentsOverviewActionDelete {
 		title = "Permanently delete \"" + name + "\"?"
-		body = "This stops any running work in this task and its child agents, then permanently deletes their history. This cannot be undone."
-		confirmLabel = "Permanently delete task and child agents"
+		body = "This stops running work and permanently deletes this task, its child agents, and its saved side chats."
+		confirmLabel = "Permanently delete task and history"
 	}
-	m.agentsOverviewLifecycle = &agentsOverviewLifecycleRequest{threadID: threadID, action: action}
+	m.agentsOverviewLifecycle = &agentsOverviewLifecycleRequest{threadID: threadID, action: action, cloud: isCloudArchive}
 	m.openModal(ModalRequestMsg{
 		ID:    agentsOverviewLifecycleModalID,
 		Kind:  ModalKindAgents,
@@ -1710,6 +1731,7 @@ func (m *Model) runAgentsOverviewLifecycleCmd(request *agentsOverviewLifecycleRe
 		m.agentsOverview.HideThread(threadID)
 	}
 	m.refreshTranscript()
+	cloud := request.cloud
 	return func() bubbletea.Msg {
 		var err error
 		if action == agentsOverviewActionDelete {
@@ -1717,7 +1739,7 @@ func (m *Model) runAgentsOverviewLifecycleCmd(request *agentsOverviewLifecycleRe
 		} else {
 			err = m.onAgentsOverviewArchive(threadID)
 		}
-		return agentsOverviewLifecycleMsg{threadID: threadID, action: action, err: err}
+		return agentsOverviewLifecycleMsg{threadID: threadID, action: action, cloud: cloud, err: err}
 	}
 }
 
@@ -1739,7 +1761,11 @@ func (m *Model) applyAgentsOverviewLifecycleResult(msg agentsOverviewLifecycleMs
 		if m.agentsOverview != nil {
 			m.agentsOverview.UnhideThread(msg.threadID)
 		}
-		m.agentsOverviewNotice = "Failed to " + label + " task: " + strings.TrimSpace(msg.err.Error())
+		if msg.action == agentsOverviewActionArchive && msg.cloud && strings.TrimSpace(msg.err.Error()) == cloudArchiveSignInChanged {
+			m.agentsOverviewNotice = archiveSignInError
+		} else {
+			m.agentsOverviewNotice = "Failed to " + label + " task: " + strings.TrimSpace(msg.err.Error())
+		}
 		m.refreshTranscript()
 		return nil
 	}
@@ -1760,7 +1786,13 @@ func (m *Model) applyAgentsOverviewLifecycleResult(msg agentsOverviewLifecycleMs
 	m.dropPendingSteersForThread(msg.threadID)
 	var agentCmd bubbletea.Cmd
 	if msg.action == agentsOverviewActionArchive {
-		agentCmd = m.setAgentPickerThreadVisibility(msg.threadID, true)
+		if msg.cloud {
+			// Rust #70011: Cloud archives remove only the selected task; child
+			// agents remain visible and are not marked archived.
+			agentCmd = m.setAgentPickerThreadVisibilitySingle(msg.threadID, true)
+		} else {
+			agentCmd = m.setAgentPickerThreadVisibility(msg.threadID, true)
+		}
 	} else if msg.action == agentsOverviewActionDelete {
 		m.removeAgentEntry(msg.threadID)
 	}

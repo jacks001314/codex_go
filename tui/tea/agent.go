@@ -898,17 +898,27 @@ func (m *Model) agentThreadArchived(threadID string) bool {
 // setAgentPickerThreadVisibility updates picker visibility after a local archive or
 // unarchive, preserving the selected thread id while rows change.
 func (m *Model) setAgentPickerThreadVisibility(threadID string, archived bool) bubbletea.Cmd {
-	return m.setAgentThreadVisibility(threadID, archived, false)
+	return m.setAgentThreadVisibilityMode(threadID, archived, false, true)
+}
+
+// setAgentPickerThreadVisibilitySingle updates only the named thread. Cloud
+// Command Center archives leave child and grandchild agents unchanged (#70011).
+func (m *Model) setAgentPickerThreadVisibilitySingle(threadID string, archived bool) bubbletea.Cmd {
+	return m.setAgentThreadVisibilityMode(threadID, archived, false, false)
 }
 
 // setAgentThreadVisibilityFromNotification applies an archive/unarchive
 // notification. Rust's update_archived_thread path (#61486) keeps a displayed
 // thread's pending steers for recovery, unlike a local archive (#42451).
 func (m *Model) setAgentThreadVisibilityFromNotification(threadID string, archived bool) bubbletea.Cmd {
-	return m.setAgentThreadVisibility(threadID, archived, true)
+	return m.setAgentThreadVisibilityMode(threadID, archived, true, true)
 }
 
 func (m *Model) setAgentThreadVisibility(threadID string, archived bool, preserveSteers bool) bubbletea.Cmd {
+	return m.setAgentThreadVisibilityMode(threadID, archived, preserveSteers, true)
+}
+
+func (m *Model) setAgentThreadVisibilityMode(threadID string, archived bool, preserveSteers bool, cascade bool) bubbletea.Cmd {
 	if m == nil {
 		return nil
 	}
@@ -927,7 +937,10 @@ func (m *Model) setAgentThreadVisibility(threadID string, archived bool, preserv
 	if m.agentsOverviewRemoved == nil {
 		m.agentsOverviewRemoved = map[string]bool{}
 	}
-	closure := m.agentThreadVisibilityClosure(threadID)
+	closure := []string{threadID}
+	if cascade {
+		closure = m.agentThreadVisibilityClosure(threadID)
+	}
 	for _, visibleID := range closure {
 		if archived {
 			m.noteAgentsOverviewRemovedThread(visibleID)

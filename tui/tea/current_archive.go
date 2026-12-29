@@ -21,11 +21,22 @@ import (
 // archive requests before reporting them as unconfirmed (Rust: five seconds).
 var currentArchiveExitWait = 5 * time.Second
 
+// currentArchiveCloudLoginTimeout mirrors Rust CLOUD_ARCHIVE_LOGIN_TIMEOUT.
+// A Cloud archive may still be inside its sign-in preflight when shutdown
+// begins, so its remaining preflight time is reserved on top of the exit wait.
+var currentArchiveCloudLoginTimeout = 8 * time.Second
+
 type pendingCurrentArchive struct {
 	selection codextui.SessionSelection
 	threadID  string
 	done      chan struct{}
 	err       error
+
+	// preflightBy is when the Cloud archive entered its login preflight. Rust
+	// #70011 reserves the remaining 8-second login budget for Cloud archives
+	// when shutdown waits for them.
+	preflightBy time.Time
+	cloud       bool
 
 	// Side-chat cleanup runs before the archive request, so the task stays
 	// displayed until every side chat is closed.
@@ -78,6 +89,8 @@ func (m *Model) beginCurrentThreadArchive(selection codextui.SessionSelection) b
 		selection:     selection,
 		threadID:      threadID,
 		done:          make(chan struct{}),
+		preflightBy:   time.Now(),
+		cloud:         m.threadLabelCloud(threadID, m.backendID),
 		cleaning:      true,
 		sides:         sides,
 		sideRemaining: len(sides),
@@ -197,9 +210,11 @@ func (m *Model) startPendingCurrentArchive(selection codextui.SessionSelection) 
 		return nil
 	}
 	record := &pendingCurrentArchive{
-		selection: selection,
-		threadID:  threadID,
-		done:      make(chan struct{}),
+		selection:   selection,
+		threadID:    threadID,
+		done:        make(chan struct{}),
+		preflightBy: time.Now(),
+		cloud:       m.threadLabelCloud(threadID, m.backendID),
 	}
 	if m.pendingCurrentArchives == nil {
 		m.pendingCurrentArchives = map[string]*pendingCurrentArchive{}
@@ -297,21 +312,44 @@ func (m *Model) currentThreadArchivePending(threadID string) bool {
 }
 
 // waitForPendingArchives reports failures and unconfirmed archives within the
-// shutdown budget (Rust App::finish_pending_archives).
+// shutdown budget (Rust App::finish_pending_archives). Each Cloud archive
+// reserves only the sign-in preflight time still remaining on its own check;
+// that time is added to the shared exit deadline rather than accumulated
+// across archives.
 func (m *Model) waitForPendingArchivesCmd(pending []*pendingCurrentArchive) bubbletea.Cmd {
 	return func() bubbletea.Msg {
-		deadline := time.After(currentArchiveExitWait)
+		now := time.Now()
+		baseDeadline := now.Add(currentArchiveExitWait)
 		warnings := make([]string, 0, len(pending))
 		for _, record := range pending {
 			if record == nil {
 				continue
 			}
+			// A record that already finished must be reported from its actual
+			// outcome even when the shared exit budget has elapsed.
 			select {
 			case <-record.done:
 				if record.err != nil {
 					warnings = append(warnings, "Failed to archive thread "+record.threadID+": "+strings.TrimSpace(record.err.Error()))
 				}
-			case <-deadline:
+				continue
+			default:
+			}
+			waitUntil := baseDeadline
+			if record.cloud && !record.preflightBy.IsZero() {
+				dispatchBy := record.preflightBy.Add(currentArchiveCloudLoginTimeout)
+				if dispatchBy.After(now) {
+					waitUntil = waitUntil.Add(dispatchBy.Sub(now))
+				}
+			}
+			timer := time.NewTimer(time.Until(waitUntil))
+			select {
+			case <-record.done:
+				timer.Stop()
+				if record.err != nil {
+					warnings = append(warnings, "Failed to archive thread "+record.threadID+": "+strings.TrimSpace(record.err.Error()))
+				}
+			case <-timer.C:
 				warnings = append(warnings, "Archive of thread "+record.threadID+" was not confirmed.")
 			}
 		}

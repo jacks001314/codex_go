@@ -138,6 +138,7 @@ type Client struct {
 	nameSaves chan *threadNameSaved
 	done      chan struct{}
 	closed    chan struct{}
+	stopping  chan struct{}
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 
@@ -237,6 +238,7 @@ func ConnectWithOptions(ctx context.Context, source cloudSource, account json.Ra
 		nameSaves:       make(chan *threadNameSaved),
 		done:            make(chan struct{}),
 		closed:          make(chan struct{}),
+		stopping:        make(chan struct{}),
 		cancel:          cancel,
 		outCh:           make(chan Notification),
 		status:          map[string]any{},
@@ -380,6 +382,9 @@ func (c *Client) Close() {
 		return
 	}
 	c.closeOnce.Do(func() {
+		if c.stopping != nil {
+			close(c.stopping)
+		}
 		close(c.closed)
 		c.cancelIdleRecovery()
 		c.cancel()
@@ -398,82 +403,108 @@ func (c *Client) run(ctx context.Context) {
 	defer c.stopNotifications()
 	// Held replacements are dispatch-owned, so retire them from this goroutine.
 	defer c.cancelHeldRecovery()
+	// waiting preserves command order for a task while an archive waits for its
+	// Cloud login check. interrupted carries that check across an independent
+	// read/interrupt command (Rust #70011).
+	var waiting []*pendingRequest
+	var interrupted *archiveLoginWait
 	for {
 		c.serviceHeldRecovery()
-		select {
-		case <-ctx.Done():
+		if len(waiting) > 0 && ctx.Err() != nil {
 			return
-		case request := <-c.prepared:
-			if request == nil {
+		}
+		var pending *pendingRequest
+		if len(waiting) > 0 {
+			pending = waiting[0]
+			waiting = waiting[1:]
+		} else {
+			select {
+			case <-ctx.Done():
 				return
-			}
-			c.handlePreparedRequest(request)
-			continue
-		case saved := <-c.nameSaves:
-			if saved == nil {
-				return
-			}
-			c.applyThreadNameSaved(saved.params)
-			close(saved.done)
-			continue
-		case pending := <-c.requests:
-			if pending == nil {
-				return
-			}
-			// Rust #61481: a queued start whose caller already went away must not
-			// replace the active attachment, and it must leave any existing
-			// recovery alone. The caller has no way to observe the reply, so
-			// answer it non-blockingly and move on.
-			if pending.method == appserver.MethodThreadStart && pending.ctx != nil && pending.ctx.Err() != nil {
-				if pending.cancel != nil {
-					pending.cancel()
+			case request := <-c.prepared:
+				if request == nil {
+					return
 				}
-				select {
-				case pending.reply <- requestReply{err: &RPCError{Code: internalErrorCode, Message: pending.ctx.Err().Error()}}:
-				default:
+				c.handlePreparedRequest(request)
+				continue
+			case saved := <-c.nameSaves:
+				if saved == nil {
+					return
+				}
+				c.applyThreadNameSaved(saved.params)
+				close(saved.done)
+				continue
+			case pending = <-c.requests:
+			case resume := <-c.resumes:
+				if resume == nil {
+					return
+				}
+				c.handleResumeDisconnectedThread(resume)
+				continue
+			case opened := <-c.heldOpened:
+				c.installHeldRecovery(opened)
+				continue
+			case held := <-c.heldFinished:
+				if c.held == held {
+					c.held = nil
 				}
 				continue
 			}
-			// A deliberate selection owns the next attachment, even when its
-			// handshake fails (Rust cloud_backend run_worker).
-			var canceledRoot string
-			var canceledOpening bool
-			if pending.method == appserver.MethodThreadStart || pending.method == appserver.MethodThreadResume {
-				canceledRoot, canceledOpening = c.cancelIdleRecovery()
+		}
+		if pending == nil {
+			return
+		}
+		if pending.method == appserver.MethodThreadArchive && c.recoveryOptions.LoginCurrent != nil {
+			if threadID, ok := requestThreadScope(pending.method, pending.params); ok {
+				var keepRunning bool
+				pending, keepRunning = c.waitForArchiveLogin(ctx, pending, threadID, &waiting, &interrupted)
+				if !keepRunning {
+					return
+				}
+				if pending == nil {
+					continue
+				}
 			}
-			requestCtx := pending.ctx
-			if requestCtx == nil {
-				requestCtx = ctx
-			}
-			unloads := c.pendingUnloadsPrepared(pending)
-			result, rpcErr := c.handlePendingRequest(requestCtx, pending)
-			if unloads && rpcErr == nil {
-				// A successful archive or unsubscribe removes the provisional
-				// attachment the same way it removes a loaded conversation.
-				c.discardPrepared()
-			}
+		}
+		// Rust #61481: a queued start whose caller already went away must not
+		// replace the active attachment, and it must leave any existing
+		// recovery alone. The caller has no way to observe the reply, so
+		// answer it non-blockingly and move on.
+		if pending.method == appserver.MethodThreadStart && pending.ctx != nil && pending.ctx.Err() != nil {
 			if pending.cancel != nil {
 				pending.cancel()
 			}
-			if rpcErr != nil && canceledOpening {
-				c.reportStreamLoss(canceledRoot)
-			}
-			pending.reply <- requestReply{result: result, err: rpcErr}
-		case resume := <-c.resumes:
-			if resume == nil {
-				return
-			}
-			c.handleResumeDisconnectedThread(resume)
-			continue
-		case opened := <-c.heldOpened:
-			c.installHeldRecovery(opened)
-			continue
-		case held := <-c.heldFinished:
-			if c.held == held {
-				c.held = nil
+			select {
+			case pending.reply <- requestReply{err: &RPCError{Code: internalErrorCode, Message: pending.ctx.Err().Error()}}:
+			default:
 			}
 			continue
 		}
+		// A deliberate selection owns the next attachment, even when its
+		// handshake fails (Rust cloud_backend run_worker).
+		var canceledRoot string
+		var canceledOpening bool
+		if pending.method == appserver.MethodThreadStart || pending.method == appserver.MethodThreadResume {
+			canceledRoot, canceledOpening = c.cancelIdleRecovery()
+		}
+		requestCtx := pending.ctx
+		if requestCtx == nil {
+			requestCtx = ctx
+		}
+		unloads := c.pendingUnloadsPrepared(pending)
+		result, rpcErr := c.handlePendingRequest(requestCtx, pending)
+		if unloads && rpcErr == nil {
+			// A successful archive or unsubscribe removes the provisional
+			// attachment the same way it removes a loaded conversation.
+			c.discardPrepared()
+		}
+		if pending.cancel != nil {
+			pending.cancel()
+		}
+		if rpcErr != nil && canceledOpening {
+			c.reportStreamLoss(canceledRoot)
+		}
+		pending.reply <- requestReply{result: result, err: rpcErr}
 	}
 }
 
@@ -506,6 +537,9 @@ func waitWhileListening[T any](c *Client, ctx context.Context, op func() (T, err
 		c.serviceHeldRecovery()
 		if active := c.active; active != nil {
 			select {
+			case <-c.stopping:
+				var zero T
+				return zero, errors.New("cloud client is closed")
 			case result := <-finished:
 				return result.value, result.err
 			case recovered := <-c.recoveryResults:
@@ -528,6 +562,9 @@ func waitWhileListening[T any](c *Client, ctx context.Context, op func() (T, err
 			}
 		}
 		select {
+		case <-c.stopping:
+			var zero T
+			return zero, errors.New("cloud client is closed")
 		case result := <-finished:
 			return result.value, result.err
 		case recovered := <-c.recoveryResults:

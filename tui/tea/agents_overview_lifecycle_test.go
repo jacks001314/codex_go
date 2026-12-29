@@ -13,6 +13,60 @@ import (
 	"codex_go/utils"
 )
 
+// Rust #70011: a Cloud task's archive confirmation names only the selected
+// conversation and adjusts the labels while retaining local-task copy.
+func TestAgentsOverviewCloudArchiveConfirmationCopyLikeRust(t *testing.T) {
+	calls := &agentsLifecycleCalls{}
+	model := newAgentsLifecycleModel(t, calls, nil, nil)
+	model.cloudBackends = map[codextui.BackendID]bool{model.backendID: true}
+	openAgentsDashboard(t, model)
+
+	model.Update(agentsKeyEvent('a'))
+	if model.modal == nil {
+		t.Fatal("a did not open the Cloud archive confirmation")
+	}
+	if model.modal.body != "This stops any running work in this task and archives it. Child agents stay unchanged. Its history can be restored from the resume picker." {
+		t.Fatalf("Cloud archive body = %q", model.modal.body)
+	}
+	if len(model.modal.options) != 2 || model.modal.options[1].Label != "Archive task" {
+		t.Fatalf("Cloud archive options = %#v", model.modal.options)
+	}
+	model.Update(key(keymsg.KeyEsc))
+	model.Update(key(keymsg.KeyBackspace))
+	if model.modal == nil || model.modal.options[1].Label != "Permanently delete task and history" {
+		t.Fatalf("delete confirmation = %#v", model.modal)
+	}
+	if model.modal.body != "This stops running work and permanently deletes this task, its child agents, and its saved side chats." {
+		t.Fatalf("delete body = %q", model.modal.body)
+	}
+}
+
+// Rust #70011: a disconnect notice does not block the confirmation or the
+// archive callback for a Cloud task.
+func TestAgentsOverviewCloudArchiveConfirmationAcceptsDisconnectedInputLikeRust(t *testing.T) {
+	calls := &agentsLifecycleCalls{}
+	model := newAgentsLifecycleModel(t, calls, nil, nil)
+	model.cloudBackends = map[codextui.BackendID]bool{model.backendID: true}
+	openAgentsDashboard(t, model)
+	model.appServerDisconnected = true
+
+	model.Update(agentsKeyEvent('a'))
+	if model.modal == nil || model.modal.options[1].Label != "Archive task" {
+		t.Fatalf("offline Cloud confirmation = %#v", model.modal)
+	}
+	model.Update(key(keymsg.KeyDown))
+	updated, cmd := model.Update(key(keymsg.KeyEnter))
+	model = updated.(*Model)
+	if cmd == nil {
+		t.Fatal("offline Cloud archive confirmation returned no command")
+	}
+	updated, _ = model.Update(cmd())
+	model = updated.(*Model)
+	if len(calls.archived) != 1 || calls.archived[0] != "root-1" {
+		t.Fatalf("offline archive calls = %#v", calls.archived)
+	}
+}
+
 func TestAgentsOverviewLifecycleProgressKeepsBackdropLikeRust(t *testing.T) {
 	model := NewModel(codextui.NewState(nil), Options{Width: 80, Height: 20})
 	model.agentsOverview = agentsoverview.New([]agentsoverview.Row{{
@@ -425,4 +479,107 @@ func TestModelEmbeddedCommandCenterArchivesAndReturnsToDashboardLikeRust(t *test
 	if model.agentsOverview == nil {
 		t.Fatal("embedded command center closed after the refresh")
 	}
+}
+
+// Rust #70011: a Cloud archive whose sign-in changed while the request was in
+// flight reports the dedicated sign-in error and restores the selected task
+// without dropping the current attachment.
+func TestModelAgentsCloudArchiveSignInChangedMapsSignInErrorLikeRust(t *testing.T) {
+	calls := &agentsLifecycleCalls{}
+	model := newAgentsLifecycleModel(t, calls, errors.New(cloudArchiveSignInChanged), nil)
+	model.cloudBackends = map[codextui.BackendID]bool{model.backendID: true}
+	model.State.SetThreadID("root-1")
+	openAgentsDashboard(t, model)
+
+	model.Update(agentsKeyEvent('a'))
+	model.Update(key(keymsg.KeyDown))
+	updated, cmd := model.Update(key(keymsg.KeyEnter))
+	model = updated.(*Model)
+	if cmd == nil {
+		t.Fatal("Cloud archive confirmation returned no lifecycle command")
+	}
+	updated, _ = model.Update(cmd())
+	model = updated.(*Model)
+
+	if got := model.agentsOverviewNotice; got != archiveSignInError {
+		t.Fatalf("Cloud sign-in notice = %q, want %q", got, archiveSignInError)
+	}
+	if got := strings.TrimSpace(model.State.ThreadID); got != "root-1" {
+		t.Fatalf("attachment after failed Cloud archive = %q, want root-1", got)
+	}
+	if model.agentThreadArchived("root-1") {
+		t.Fatal("failed Cloud archive marked the task archived")
+	}
+	if visible := model.agentsOverview.VisibleIndices(); len(visible) != 3 {
+		t.Fatalf("failed Cloud archive visible rows = %v, want all 3 restored", visible)
+	}
+}
+
+// Rust #70011: Command Center archives from a Cloud task affect only the
+// selected conversation. Child and grandchild agents stay visible and
+// unarchived, while local Command Center archives still cascade.
+func TestModelAgentsCloudArchiveLeavesDescendantsUnchangedLikeRust(t *testing.T) {
+	entries := []codextui.AgentThreadEntry{
+		{ThreadID: "root-1", IsPrimary: true},
+		{ThreadID: "child-1", ParentThreadID: "root-1"},
+		{ThreadID: "grandchild-1", ParentThreadID: "child-1"},
+	}
+
+	t.Run("cloud", func(t *testing.T) {
+		calls := &agentsLifecycleCalls{}
+		model := newAgentsLifecycleModel(t, calls, nil, nil)
+		model.cloudBackends = map[codextui.BackendID]bool{model.backendID: true}
+		model.agentItems = append([]codextui.AgentThreadEntry(nil), entries...)
+		openAgentsDashboard(t, model)
+
+		model.Update(agentsKeyEvent('a'))
+		model.Update(key(keymsg.KeyDown))
+		updated, cmd := model.Update(key(keymsg.KeyEnter))
+		model = updated.(*Model)
+		if cmd == nil {
+			t.Fatal("Cloud archive confirmation returned no lifecycle command")
+		}
+		updated, _ = model.Update(cmd())
+		model = updated.(*Model)
+
+		if !model.agentThreadArchived("root-1") {
+			t.Fatal("Cloud archive did not hide the selected root task")
+		}
+		for _, descendant := range []string{"child-1", "grandchild-1"} {
+			if model.agentThreadArchived(descendant) {
+				t.Fatalf("Cloud archive cascaded to descendant %s", descendant)
+			}
+			if visible := model.visibleThreads(); !agentEntriesContainThread(visible, descendant) {
+				t.Fatalf("Cloud archive hid descendant %s from the picker; visible=%#v", descendant, visible)
+			}
+		}
+		for _, entry := range model.agentItems {
+			if entry.ThreadID != "root-1" && entry.Archived {
+				t.Fatalf("Cloud archive mutated descendant row: %#v", entry)
+			}
+		}
+	})
+
+	t.Run("local", func(t *testing.T) {
+		calls := &agentsLifecycleCalls{}
+		model := newAgentsLifecycleModel(t, calls, nil, nil)
+		model.agentItems = append([]codextui.AgentThreadEntry(nil), entries...)
+		openAgentsDashboard(t, model)
+
+		model.Update(agentsKeyEvent('a'))
+		model.Update(key(keymsg.KeyDown))
+		updated, cmd := model.Update(key(keymsg.KeyEnter))
+		model = updated.(*Model)
+		if cmd == nil {
+			t.Fatal("local archive confirmation returned no lifecycle command")
+		}
+		updated, _ = model.Update(cmd())
+		model = updated.(*Model)
+
+		for _, id := range []string{"root-1", "child-1", "grandchild-1"} {
+			if !model.agentThreadArchived(id) {
+				t.Fatalf("local archive did not cascade to %s", id)
+			}
+		}
+	})
 }

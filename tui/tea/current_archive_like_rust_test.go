@@ -376,6 +376,100 @@ func TestQuitWaitsForPendingArchivesLikeRust(t *testing.T) {
 	}
 }
 
+// Rust #70011: a Cloud archive inside its login preflight reserves the remaining
+// preflight budget on top of the shutdown wait, using each archive's own start.
+func TestQuitReservesRemainingCloudArchiveLoginTimeLikeRust(t *testing.T) {
+	previousWait := currentArchiveExitWait
+	previousLogin := currentArchiveCloudLoginTimeout
+	currentArchiveExitWait = 20 * time.Millisecond
+	currentArchiveCloudLoginTimeout = 120 * time.Millisecond
+	t.Cleanup(func() {
+		currentArchiveExitWait = previousWait
+		currentArchiveCloudLoginTimeout = previousLogin
+	})
+
+	model := NewModel(codextui.NewState(nil), Options{Width: 80, Height: 24})
+	started := time.Now()
+	pending := &pendingCurrentArchive{
+		threadID:    "cloud-pending",
+		done:        make(chan struct{}),
+		cloud:       true,
+		preflightBy: started.Add(40 * time.Millisecond),
+	}
+	model.pendingCurrentArchives = map[string]*pendingCurrentArchive{"cloud-pending": pending}
+	cmd := model.quitCmd()
+	if cmd == nil {
+		t.Fatal("quit with pending Cloud archive returned no command")
+	}
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(pending.done)
+	}()
+	msg, ok := cmd().(archiveWaitFinishedMsg)
+	if !ok {
+		t.Fatalf("quit message = %T, want archiveWaitFinishedMsg", msg)
+	}
+	if len(msg.warnings) != 0 {
+		t.Fatalf("Cloud archive finished inside its reserved wait but warned: %v", msg.warnings)
+	}
+	if elapsed := time.Since(started); elapsed < 70*time.Millisecond {
+		t.Fatalf("quit returned after %s, before the Cloud login window was reserved", elapsed)
+	}
+}
+
+// Rust #70011: an expired Cloud preflight adds no new budget, and two Cloud
+// archives share the exit deadline instead of adding their preflight twice.
+func TestQuitDoesNotDoubleCountCloudArchivePreflightLikeRust(t *testing.T) {
+	previousWait := currentArchiveExitWait
+	previousLogin := currentArchiveCloudLoginTimeout
+	currentArchiveExitWait = 30 * time.Millisecond
+	currentArchiveCloudLoginTimeout = 120 * time.Millisecond
+	t.Cleanup(func() {
+		currentArchiveExitWait = previousWait
+		currentArchiveCloudLoginTimeout = previousLogin
+	})
+
+	model := NewModel(codextui.NewState(nil), Options{Width: 80, Height: 24})
+	started := time.Now()
+	expired := &pendingCurrentArchive{
+		threadID:    "expired",
+		done:        make(chan struct{}),
+		cloud:       true,
+		preflightBy: started.Add(-2 * currentArchiveCloudLoginTimeout),
+	}
+	first := &pendingCurrentArchive{
+		threadID:    "first",
+		done:        make(chan struct{}),
+		cloud:       true,
+		preflightBy: started,
+	}
+	second := &pendingCurrentArchive{
+		threadID:    "second",
+		done:        make(chan struct{}),
+		cloud:       true,
+		preflightBy: started,
+	}
+	model.pendingCurrentArchives = map[string]*pendingCurrentArchive{
+		"expired": expired,
+		"first":   first,
+		"second":  second,
+	}
+	msg, ok := model.quitCmd()().(archiveWaitFinishedMsg)
+	if !ok {
+		t.Fatalf("quit message = %T, want archiveWaitFinishedMsg", msg)
+	}
+	if len(msg.warnings) != 3 {
+		t.Fatalf("unconfirmed warnings = %v, want all three", msg.warnings)
+	}
+	elapsed := time.Since(started)
+	if elapsed < 140*time.Millisecond {
+		t.Fatalf("quit returned after %s, too early for one shared Cloud preflight window", elapsed)
+	}
+	if elapsed > 260*time.Millisecond {
+		t.Fatalf("quit returned after %s, Cloud preflight was accumulated across archives", elapsed)
+	}
+}
+
 func TestQuitWithoutPendingArchivesQuitsImmediately(t *testing.T) {
 	model := NewModel(codextui.NewState(nil), Options{Width: 80, Height: 24})
 	cmd := model.quitCmd()
@@ -385,4 +479,81 @@ func TestQuitWithoutPendingArchivesQuitsImmediately(t *testing.T) {
 	if _, ok := cmd().(bubbletea.QuitMsg); !ok {
 		t.Fatalf("quit returned %T, want QuitMsg", cmd())
 	}
+}
+
+// Rust #70011: /archive keeps the thread-specific failure format even when
+// the Cloud transport reports a changed sign-in. The dedicated sign-in error
+// belongs to Command Center Cloud archives.
+func TestCurrentArchiveCloudSignInFailureKeepsThreadErrorFormatLikeRust(t *testing.T) {
+	model := currentArchiveTestModel(t, func() error {
+		return errors.New(cloudArchiveSignInChanged)
+	})
+	model.cloudBackends = map[codextui.BackendID]bool{model.backendID: true}
+
+	model, cmd := confirmCurrentArchive(t, model)
+	if cmd == nil {
+		t.Fatal("confirmed archive returned no command")
+	}
+	model = runTeaCmdTree(t, model, cmd)
+
+	want := "Failed to archive thread archive-me: " + cloudArchiveSignInChanged
+	if got := model.agentsOverviewNotice; got != want {
+		t.Fatalf("archive failure notice = %q, want %q", got, want)
+	}
+	if visible := model.agentsOverview.VisibleIndices(); len(visible) != 2 {
+		t.Fatalf("failed archive left the task hidden: visible=%v", visible)
+	}
+}
+
+// Rust #70011: pending archives do not make the resume picker unavailable for
+// browsing or for other tasks. Selecting the thread that is still being
+// archived remains rejected.
+func TestResumePickerRemainsBrowsableWhileArchivePendingLikeRust(t *testing.T) {
+	model := currentArchiveTestModel(t, nil)
+	keeper := codextui.SessionSummary{ThreadID: "keep-me", Title: "Keep me"}
+	model.sessionItems = append(model.sessionItems, keeper)
+	model.pendingCurrentArchives = map[string]*pendingCurrentArchive{
+		"archive-me": {threadID: "archive-me", done: make(chan struct{})},
+	}
+
+	// openSessionPicker may return refresh/repo-filter commands; the modal must
+	// be present immediately so pending archive work never blocks browsing.
+	_ = model.openSessionPicker(codextui.SessionPickerResume)
+	if model.modal == nil || model.modal.sessionPicker == nil {
+		t.Fatal("resume picker did not open while an archive was pending")
+	}
+	if got := model.modal.sessionPicker.VisibleItems(); !sessionSummariesContainThread(got, "keep-me") {
+		t.Fatalf("resume picker did not list keep-me while archive pending: %#v", got)
+	}
+
+	decision, notice, complete := model.applyResumePickerSelection(codextui.SessionSelection{
+		Kind:   codextui.SessionSelectionResume,
+		Target: codextui.SessionTarget{ThreadID: "archive-me"},
+	})
+	if complete || decision != nil {
+		t.Fatalf("pending archive resumed: decision=%#v complete=%v", decision, complete)
+	}
+	if !strings.Contains(notice, "This task is still being archived.") {
+		t.Fatalf("pending archive resume notice = %q", notice)
+	}
+
+	decision, _, complete = model.applyResumePickerSelection(codextui.SessionSelection{
+		Kind:   codextui.SessionSelectionResume,
+		Target: codextui.SessionTarget{ThreadID: "keep-me"},
+	})
+	if !complete || decision == nil || decision.Value != "keep-me" {
+		t.Fatalf("keeping another task failed: decision=%#v complete=%v", decision, complete)
+	}
+	if got := strings.TrimSpace(model.State.ThreadID); got != "keep-me" {
+		t.Fatalf("resumed thread = %q, want keep-me", got)
+	}
+}
+
+func sessionSummariesContainThread(items []codextui.SessionSummary, threadID string) bool {
+	for _, item := range items {
+		if strings.TrimSpace(item.ThreadID) == threadID {
+			return true
+		}
+	}
+	return false
 }
