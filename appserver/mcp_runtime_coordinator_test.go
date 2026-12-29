@@ -967,3 +967,36 @@ func guardianMCPRequestForAuthorityTest() *mcp.MCPElicitationRequest {
 		},
 	}
 }
+
+// TestMCPRuntimeCoordinatorMigratesThreadResourceOriginsLikeRust pins Rust
+// #39192/#70172: when auth/config replacement creates a new service handle,
+// the thread's bounded resource-origin provenance survives the replacement.
+func TestMCPRuntimeCoordinatorMigratesThreadResourceOriginsLikeRust(t *testing.T) {
+	coordinator := newMCPRuntimeCoordinator()
+	defer func() {
+		if err := coordinator.close(); err != nil {
+			t.Fatalf("close() error = %v", err)
+		}
+	}()
+	threadID := "thread-origin"
+	first := mcp.NewMCPService(nil)
+	first.ObserveResourceOriginTurnStartedForThread(threadID, "turn-1")
+	first.RecordResourceOriginFromCallForThread(threadID, mcp.ResourceOriginEvent{
+		CallID: "call-1", ThreadID: threadID, Server: mcp.RuntimeCodexAppsMCPServerName,
+		Tool: "show", ConnectorID: "app", LinkID: "work", URI: "ui://widget",
+	})
+	createA := func(*config.Config) *mcp.MCPService { return first }
+	got := coordinator.serviceForThread(threadID, nil, 1, "", createA, nil)
+	if got != first || got.ResourceOriginCheckpointForThread(threadID) == nil {
+		t.Fatalf("initial service/origins = %p, %#v", got, got.ResourceOriginCheckpointForThread(threadID))
+	}
+	replacement := mcp.NewMCPService(nil)
+	got = coordinator.serviceForThread(threadID, nil, 2, "", func(*config.Config) *mcp.MCPService { return replacement }, nil)
+	if got != replacement {
+		t.Fatalf("auth change did not replace service: got=%p want=%p", got, replacement)
+	}
+	checkpoint := replacement.ResourceOriginCheckpointForThread(threadID)
+	if checkpoint == nil || len(checkpoint.Origins) != 1 || checkpoint.Origins[0].CallID != "call-1" || len(checkpoint.Turns) != 1 {
+		t.Fatalf("migrated checkpoint = %#v", checkpoint)
+	}
+}

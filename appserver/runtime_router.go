@@ -748,7 +748,11 @@ type RuntimeRouter struct {
 	startupPrewarmMu         sync.Mutex
 	startupPrewarms          map[string]*startupPrewarmState
 	mcpRuntimes              *mcpRuntimeCoordinator
-	mcpConfigManaged         atomic.Bool
+	// mcpOriginReplayMu guards mcpOriginReplayKeys, the last rollout
+	// path:line-count replayed into each thread's MCP resource-origin store.
+	mcpOriginReplayMu   sync.Mutex
+	mcpOriginReplayKeys map[string]string
+	mcpConfigManaged    atomic.Bool
 	// mcpConfigMu guards mcpAppliedRuntimeConfig, the process-wide runtime MCP
 	// configuration that was last published. A failed refresh republishes it
 	// with enterprise MCP disabled (Rust #49260 fail-closed reload).
@@ -1571,6 +1575,10 @@ func (r *RuntimeRouter) notify(method NotificationMethod, params any) {
 	if r == nil {
 		return
 	}
+	// Rust #39192/#70172: the session observes core events into its persistent
+	// MCP runtime before delivery filters/opt-outs. Keep resource origins in
+	// sync even when no notification sink is attached.
+	r.observeLiveMcpResourceOrigin(method, params)
 	// Rust keeps the first command start and drops the duplicate core item, and
 	// a turn transition can close an approval-opened item before the tool result
 	// arrives (Rust #61841). Both dedupes live here so every emitter agrees.
@@ -4673,6 +4681,9 @@ func (r *RuntimeRouter) dispatch(request *Request) (result any, err error) {
 					r.rollbackThreadResumeInitialization(response.Thread.ID, request)
 					return nil, snapshotErr
 				}
+				// Rust #39192/#70172: a cold resume restores the bounded app
+				// widget provenance checkpoint from the newest compaction.
+				r.restoreMcpResourceOriginCheckpoint(response.Thread.ID)
 			}
 			r.applyThreadResumeRuntimeWorkspaceRoots(result, request)
 			r.applyThreadResumePersistedModelSettings(result, request)
@@ -5825,6 +5836,7 @@ func (r *RuntimeRouter) handleThreadRevertRuntime(request *Request) (*ThreadReve
 	}
 	r.truncateGuardianReviewHistoryBefore(params.ThreadID, params.BeforeTurnID)
 	r.clearNodeReplReviewEvidence(params.ThreadID)
+	r.resetAndReplayMcpResourceOrigins(params.ThreadID)
 	r.notify(NotificationThreadReverted, &ThreadIDNotification{ThreadID: params.ThreadID})
 	if receiptRevision != "" && r.services.StateRuntime != nil {
 		outcome, readStateErr := r.services.StateRuntime.UpdateThreadReadState(
@@ -17037,7 +17049,9 @@ func (r *RuntimeRouter) configureMCPFromConfigChecked() error {
 	// grant and a revoked grant reaches open threads on reload.
 	appliedRuntimeConfig.ApplyHTTPHeadersHelperEnvGrants(featureConfig.HTTPHeadersHelperEnvGrants())
 	appliedRuntimeConfig, enterpriseProfileFingerprint := r.admitEnterpriseMCPAuthority(read.Config, featureSettings, appliedRuntimeConfig)
-	r.requireMCP().ApplyRuntimeConfig(appliedRuntimeConfig)
+	globalMCP := r.requireMCP()
+	globalMCP.ApplyRuntimeConfig(appliedRuntimeConfig)
+	globalMCP.SetAppsPolicy(configuredAppsToolPolicy(featureConfig))
 	r.rememberAppliedMCPRuntimeConfig(appliedRuntimeConfig, enterpriseProfileFingerprint)
 	if snapshot != nil {
 		httpClient := r.httpClientForConfig(config.NewConfigFromRead(read))
@@ -17493,6 +17507,7 @@ func (r *RuntimeRouter) handleMCPServerResourceRead(request *Request) (*mcp.MCPR
 		if err := r.ensureMCPThread(*params.ThreadID); err != nil {
 			return nil, err
 		}
+		r.restoreMcpResourceOriginCheckpoint(*params.ThreadID)
 	}
 	params.Context = requestTraceContext(request)
 	return r.mcpServiceForThread(stringPtrValue(params.ThreadID), nil).ReadResource(&params)
@@ -20442,7 +20457,29 @@ func (r *RuntimeRouter) requireCollaboration() *CollaborationModeService {
 func (r *RuntimeRouter) requireMCP() *mcp.MCPService {
 	service := requireServiceSlot(r, &r.services.MCP, func() *mcp.MCPService { return mcp.NewMCPService(nil) })
 	r.configureMCPService(service)
+	// Rust #70172: the process-wide handle also needs an effective Apps policy
+	// before any turn is assembled (direct mcpServer/resource/read calls).
+	service.SetAppsPolicy(configuredAppsToolPolicy(r.effectiveMCPConfigForThread("")))
 	return service
+}
+
+// configuredAppsToolPolicy builds the Codex Apps policy snapshot for a
+// configuration (Rust AppToolPolicyEvaluator::new). A nil config yields the
+// permissive empty policy snapshot, so scoped resource reads always evaluate
+// policy instead of skipping it.
+func configuredAppsToolPolicy(cfg *config.Config) *apps.AppToolPolicyEvaluator {
+	values := map[string]any{}
+	var requirements apps.AppsRequirements
+	if cfg != nil {
+		if cfg.Values != nil {
+			values = cfg.Values
+		}
+		requirements = appsRequirementsForConfig(cfg)
+	}
+	return apps.NewAppToolPolicyEvaluatorWithRequirements(
+		apps.AppsConfigFromValues(values),
+		requirements,
+	)
 }
 
 func (r *RuntimeRouter) configureMCPService(service *mcp.MCPService) {
@@ -20613,11 +20650,13 @@ func (r *RuntimeRouter) managedMCPServiceForThread(threadID string, cfg *config.
 	}
 	service := r.mcpRuntimes.serviceForThread(threadID, cfg, authRevision, environmentFingerprint, func(cfg *config.Config) *mcp.MCPService {
 		service := mcp.NewMCPService(runtimeConfig(cfg))
+		service.SetAppsPolicy(configuredAppsToolPolicy(cfg))
 		r.configureMCPService(service)
 		r.observeMCPStartupStatus(service, threadID)
 		return service
 	}, func(service *mcp.MCPService, cfg *config.Config) {
 		service.ApplyRuntimeConfig(runtimeConfig(cfg))
+		service.SetAppsPolicy(configuredAppsToolPolicy(cfg))
 		r.configureMCPService(service)
 	})
 	if service == nil {
@@ -22465,6 +22504,23 @@ func (r *RuntimeRouter) toolRouterForTurnContext(ctx context.Context, cwd string
 	}
 	options.EnableMCP = len(mcpTools) > 0
 	options.MCPService = mcpService
+	// Rust #70172: the apps_resource_links feature gates provenance recording,
+	// resource_link annotation, and the read_mcp_resource origin_call_id field.
+	if mcpService != nil {
+		// Prefer the effective config when available; cfg is normally
+		// non-nil here, but guard defensively to avoid a nil dereference.
+		policyCfg := cfg
+		if policyCfg == nil {
+			policyCfg = r.effectiveMCPConfigForThread(threadID)
+			cfg = policyCfg
+		}
+		mcpService.SetAppsPolicy(configuredAppsToolPolicy(policyCfg))
+		if cfg != nil && features.Enabled(cfg.FeatureSettings(), "apps_resource_links") {
+			_, codexAppsConfigured := mcpService.ServerConfigForServer(mcp.RuntimeCodexAppsMCPServerName)
+			options.MCPAppsResourceLinks = true
+			options.MCPResourceOriginCallID = codexAppsConfigured
+		}
+	}
 	orchestratorSkillsEnabled := cfg == nil || cfg.OrchestratorSkillsEnabled()
 	options.OrchestratorSkillsEnabled = &orchestratorSkillsEnabled
 	hostSkillsRead, pathlessHostSkills := r.hostSkillReadFlags(cfg, turnModelInfo)

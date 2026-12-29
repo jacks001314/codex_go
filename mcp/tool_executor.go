@@ -184,6 +184,10 @@ type ToolExecutorOptions struct {
 	// model-facing rewrite can change it (Rust #45716's classification). Nil
 	// leaves the report off.
 	ConnectorAuthFailureObserver func(callID string)
+	// AppsResourceLinks mirrors features.apps_resource_links (Rust #70172):
+	// record app widget/link provenance and annotate eligible resource_link
+	// blocks with origin_call_id.
+	AppsResourceLinks bool
 }
 
 // AuthElicitationOptions carries the turn-scoped hooks the Codex Apps auth
@@ -252,6 +256,7 @@ type ToolExecutor struct {
 	toolInputSchemaMaxBytes       int
 	codeModeInputSchemaMaxBytes   int
 	safeImageDecoder              bool
+	appsResourceLinks             bool
 }
 
 func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
@@ -309,6 +314,7 @@ func NewToolExecutor(options *ToolExecutorOptions) *ToolExecutor {
 	executor.captureResultBody = options.CaptureResultBody
 	executor.connectorAuthFailureObserver = options.ConnectorAuthFailureObserver
 	executor.safeImageDecoder = options.SafeImageDecoder
+	executor.appsResourceLinks = options.AppsResourceLinks
 	return executor
 }
 
@@ -539,6 +545,27 @@ func (e *ToolExecutor) Execute(ctx context.Context, invocation *tool.Invocation)
 			return output, nil
 		}
 		return nil, err
+	}
+	// Rust #39187/#39192: record app-hosted provenance for successful
+	// codex_apps calls (even before the feature flips on) so scoped widget
+	// reads work. The Rust #70172 feature adds resource_link annotation.
+	if IsCodexAppsMCPServerName(e.resolvedServerName()) && e.service != nil {
+		e.service.RecordResourceOriginFromCallForThread(e.threadID, ResourceOriginEvent{
+			CallID:      invocation.CallID,
+			TurnID:      e.turnID,
+			HasTurnID:   true,
+			Server:      e.resolvedServerName(),
+			Tool:        e.resolvedRemoteToolName(),
+			Arguments:   arguments,
+			ConnectorID: e.connectorID,
+			LinkID:      linkID,
+			URI:         MCPAppResourceURIFromToolMeta(e.toolInfo.Meta),
+			IsError:     mcpToolCallIsError(response),
+			Result:      response,
+		})
+		if e.appsResourceLinks && response != nil {
+			response.Content = e.service.AnnotateResourceLinksForThread(e.threadID, invocation.CallID, response.Content)
+		}
 	}
 	// Rust captures the eligible connector result body from the server's own
 	// result, before elicitation or truncation can rewrite it (#62392).
@@ -1157,7 +1184,29 @@ func mcpFunctionCallOutput(response *MCPToolCallResponse, decoder utils.Decoder)
 		if err != nil {
 			return err.Error(), nil, false
 		}
-		return string(encoded), nil, false
+		body := string(encoded)
+		// Rust #70172: structured content normally replaces content blocks.
+		// Keep annotated hosted resource references available to direct calls.
+		for _, content := range response.Content {
+			block := content.Map()
+			if stringFromAnyMap(block, "type") != "resource_link" {
+				continue
+			}
+			originCallID, ok := block["origin_call_id"].(string)
+			if !ok || originCallID == "" {
+				continue
+			}
+			line, marshalErr := json.Marshal(map[string]any{
+				"type":           "resource_link",
+				"uri":            block["uri"],
+				"origin_call_id": originCallID,
+			})
+			if marshalErr != nil {
+				continue
+			}
+			body += "\n" + string(line)
+		}
+		return body, nil, false
 	}
 	return MCPToolResponseText(response), contentItems, true
 }

@@ -170,6 +170,14 @@ func (c *mcpRuntimeCoordinator) serviceForThread(
 			next = newService(cfg)
 		}
 
+		// Rust keeps ResourceOrigins inside each Session's persistent MCP
+		// runtime. Go replaces service handles on auth/config changes, so carry
+		// the existing thread's bounded provenance onto the replacement before
+		// closing the old handle (Rust #39192/#70172).
+		if current != nil && current.service != nil && next != nil && next != current.service {
+			current.service.CopyResourceOriginsTo(next)
+		}
+
 		c.mu.Lock()
 		delete(c.inflight, threadID)
 		close(build.ready)

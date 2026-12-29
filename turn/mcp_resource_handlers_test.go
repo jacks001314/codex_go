@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"codex_go/mcp"
+	"codex_go/model"
 	"codex_go/tool"
 )
 
@@ -77,5 +78,86 @@ func TestMCPResourceReadUsesThreadScopedRootsAndPayloadErrorsLikeRust(t *testing
 	}
 	if seenThread != "thread-live" {
 		t.Fatalf("roots provider thread = %q", seenThread)
+	}
+}
+
+// TestMCPResourceReadOriginCallIDSchemaGatedLikeRust covers Rust #70172: the
+// optional origin_call_id parameter is only advertised when the caller passes
+// the apps_resource_links gate, while required stays server/uri.
+func TestMCPResourceReadOriginCallIDSchemaGatedLikeRust(t *testing.T) {
+	off := &mcpResourceReadExecutor{service: mcp.NewMCPService(nil)}
+	offSpec := off.Spec()
+	offProps, _ := offSpec.InputSchema["properties"].(map[string]any)
+	if _, present := offProps["origin_call_id"]; present {
+		t.Fatalf("disabled schema unexpectedly exposes origin_call_id: %#v", offProps)
+	}
+	if got := offProps["server"].(map[string]any)["description"]; got != "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources." {
+		t.Fatalf("disabled server description = %#v", got)
+	}
+
+	on := &mcpResourceReadExecutor{service: mcp.NewMCPService(nil), includeOriginCallID: true}
+	onSpec := on.Spec()
+	onProps, _ := onSpec.InputSchema["properties"].(map[string]any)
+	originProp, ok := onProps["origin_call_id"].(map[string]any)
+	if !ok || originProp["type"] != "string" {
+		t.Fatalf("enabled schema missing origin_call_id: %#v", onProps)
+	}
+	if got := onProps["server"].(map[string]any)["description"]; got != "MCP server name exactly as configured." {
+		t.Fatalf("enabled server description = %#v", got)
+	}
+	if got := onProps["uri"].(map[string]any)["description"]; got != "Resource URI from a resource listing or resource_link." {
+		t.Fatalf("enabled uri description = %#v", got)
+	}
+	required, _ := onSpec.InputSchema["required"].([]string)
+	if len(required) != 2 || required[0] != "server" || required[1] != "uri" {
+		t.Fatalf("required = %#v, want server/uri only", onSpec.InputSchema["required"])
+	}
+}
+
+func TestMCPResourceReadOriginCallIDRequiresCodexAppsLikeRust(t *testing.T) {
+	service := mcp.NewMCPService(nil)
+	for _, test := range []struct {
+		name    string
+		enabled bool
+		server  string
+	}{
+		{name: "feature off", enabled: false, server: "codex_apps"},
+		{name: "other server", enabled: true, server: "docs"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := &mcpResourceReadExecutor{service: service, threadID: "thread-1", includeOriginCallID: test.enabled}
+			raw, _ := json.Marshal(map[string]any{"server": test.server, "uri": "package://one", "origin_call_id": "call-1"})
+			_, err := h.Execute(context.Background(), &tool.Invocation{Payload: tool.Payload{Kind: tool.PayloadFunction, Arguments: string(raw)}})
+			if err == nil || !strings.Contains(err.Error(), "origin_call_id requires codex_apps") {
+				t.Fatalf("Execute() error = %v", err)
+			}
+		})
+	}
+}
+
+func TestMCPResourceReadOriginCallIDRejectsMissingLinkLikeRust(t *testing.T) {
+	service := mcp.NewMCPService(nil)
+	h := &mcpResourceReadExecutor{service: service, threadID: "thread-1", includeOriginCallID: true}
+	_, err := h.Execute(context.Background(), &tool.Invocation{Payload: tool.Payload{Kind: tool.PayloadFunction, Arguments: `{"server":"codex_apps","uri":"package://one","origin_call_id":"expired"}`}})
+	if err == nil || !strings.Contains(err.Error(), "resources/read failed:") || !strings.Contains(err.Error(), "expired or does not match") {
+		t.Fatalf("Execute() error = %v", err)
+	}
+}
+
+// TestMCPResourceReadOriginCallIDSchemaCreatesPropertiesLikeRust pins Rust
+// #70172 get_or_insert_default: a catalog override with missing or non-map
+// properties still receives origin_call_id.
+func TestMCPResourceReadOriginCallIDSchemaCreatesPropertiesLikeRust(t *testing.T) {
+	h := &mcpResourceReadExecutor{service: mcp.NewMCPService(nil), includeOriginCallID: true}
+	overrideBytes, err := json.Marshal(map[string]any{"type": "object", "properties": "not-a-map", "required": []string{"uri"}})
+	if err != nil {
+		t.Fatalf("marshal override: %v", err)
+	}
+	override := string(overrideBytes)
+	h.message = &model.ToolMessage{Parameters: &override}
+	spec := h.Spec()
+	props, ok := spec.InputSchema["properties"].(map[string]any)
+	if !ok || props["origin_call_id"] == nil {
+		t.Fatalf("schema properties = %#v, want created map with origin_call_id", spec.InputSchema["properties"])
 	}
 }

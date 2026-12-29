@@ -388,6 +388,9 @@ type CompactedEvent struct {
 	// so a resumed thread can still show its original instructions to the
 	// Guardian reviewer.
 	RetainedContext *retainedctx.RetainedContext `json:"retained_context,omitempty"`
+	// McpResourceOrigins is the bounded app widget provenance checkpoint
+	// (Rust #39192/#70172). Kept as raw JSON here so rollout does not import mcp.
+	McpResourceOrigins json.RawMessage `json:"mcp_resource_origins,omitempty"`
 	// CompactionResponseID and LatestTokenUsageRecord mirror Rust #41912's
 	// checkpoint fields. They serialize as null when absent, matching the Rust
 	// wire shape.
@@ -2135,6 +2138,12 @@ func (r *Recorder) AppendCompactedWithResumeMetadata(message string, replacement
 // AppendCompactedWithCheckpoint also persists the compaction response identity
 // and latest response usage record (Rust #41912).
 func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []Item, retained *retainedctx.RetainedContext, resume *CompactionResumeMetadata, windowNumber *uint64, compactionResponseID string, latestTokenUsage *TokenUsageRecord, guardianHistory json.RawMessage, now time.Time, windowIDs ...string) error {
+	return r.AppendCompactedWithCheckpointAndOrigins(message, replacement, retained, resume, windowNumber, compactionResponseID, latestTokenUsage, guardianHistory, nil, now, windowIDs...)
+}
+
+// AppendCompactedWithCheckpointAndOrigins is AppendCompactedWithCheckpoint plus
+// Rust #39192/#70172's bounded MCP resource-origin provenance snapshot.
+func (r *Recorder) AppendCompactedWithCheckpointAndOrigins(message string, replacement []Item, retained *retainedctx.RetainedContext, resume *CompactionResumeMetadata, windowNumber *uint64, compactionResponseID string, latestTokenUsage *TokenUsageRecord, guardianHistory json.RawMessage, mcpResourceOrigins json.RawMessage, now time.Time, windowIDs ...string) error {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -2219,6 +2228,7 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 		GuardianHistory            json.RawMessage              `json:"guardian_history,omitempty"`
 		ReplacementHistoryMetadata []json.RawMessage            `json:"replacement_history_metadata,omitempty"`
 		RetainedContext            *retainedctx.RetainedContext `json:"retained_context,omitempty"`
+		McpResourceOrigins         json.RawMessage              `json:"mcp_resource_origins,omitempty"`
 		WindowNumber               *uint64                      `json:"window_number,omitempty"`
 		FirstWindowID              string                       `json:"first_window_id,omitempty"`
 		PreviousWindowID           string                       `json:"previous_window_id,omitempty"`
@@ -2232,6 +2242,7 @@ func (r *Recorder) AppendCompactedWithCheckpoint(message string, replacement []I
 		GuardianHistory:            guardianHistory,
 		ReplacementHistoryMetadata: historyMetadata,
 		RetainedContext:            retained,
+		McpResourceOrigins:         mcpResourceOrigins,
 		WindowNumber:               windowNumber,
 		FirstWindowID:              firstWindowID,
 		PreviousWindowID:           previousWindowID,
@@ -3014,6 +3025,32 @@ func unmarshalLine(data []byte, line *Line) error {
 	return nil
 }
 
+// RustCompactedMcpResourceOrigins extracts the mcp_resource_origins raw field
+// from a compacted payload (snake_case per Rust CompactedItemWire). It is
+// parsed independently because decodeCompactedPayloadFields may normalize
+// unrelated keys.
+func RustCompactedMcpResourceOrigins(data json.RawMessage) json.RawMessage {
+	if len(data) == 0 {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil
+	}
+	value, ok := raw["mcp_resource_origins"]
+	if !ok {
+		value, ok = raw["mcpResourceOrigins"]
+		if !ok {
+			return nil
+		}
+	}
+	trimmed := strings.TrimSpace(string(value))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	return append(json.RawMessage(nil), value...)
+}
+
 func compactedEventFromPayload(data json.RawMessage) *CompactedEvent {
 	if len(data) == 0 {
 		return nil
@@ -3035,6 +3072,181 @@ func compactedEventFromPayload(data json.RawMessage) *CompactedEvent {
 		event.ReplacementHistory = append(json.RawMessage(nil), fields.ReplacementHistory...)
 	}
 	return &event
+}
+
+// ReplayMcpResourceOriginsEvent decodes one rollout event_msg payload into a
+// provider-neutral resource-origin observation for cold-resume replay. It
+// mirrors Rust ResourceOrigins::observe for TurnStarted, ItemCompleted
+// (McpToolCall completed), legacy McpToolCallEnd, and ThreadRolledBack.
+// callCurrentTurn is used only by legacy McpToolCallEnd (Rust uses
+// current_turn_id, not event.turn_id, for that variant).
+type ReplayMcpResourceOriginsEvent struct {
+	Kind            string
+	TurnID          string
+	HasTurnID       bool
+	CallID          string
+	Server          string
+	Tool            string
+	Arguments       any
+	ConnectorID     string
+	HasConnectorID  bool
+	LinkID          string
+	HasLinkID       bool
+	URI             string
+	IsError         bool
+	Content         []any
+	IsSuccess       bool
+	NumTurns        int
+	CallCurrentTurn bool
+}
+
+// DecodeReplayMcpResourceOriginsEvent parses one event_msg payload. It returns
+// ok=false for unrelated events. Unknown shapes are ignored like Rust observe.
+func DecodeReplayMcpResourceOriginsEvent(data json.RawMessage) (ReplayMcpResourceOriginsEvent, bool) {
+	payload := mapFromAny(data)
+	if payload == nil {
+		return ReplayMcpResourceOriginsEvent{}, false
+	}
+	kind, _ := payload["type"].(string)
+	switch strings.ToLower(kind) {
+	case "task_started", "turn_started", "turnstarted":
+		turnID, _ := payload["turn_id"].(string)
+		if turnID == "" {
+			if camel, ok := payload["turnId"].(string); ok {
+				turnID = camel
+			}
+		}
+		return ReplayMcpResourceOriginsEvent{Kind: "turn_started", TurnID: turnID, HasTurnID: true}, true
+	case "item_completed", "itemcompleted":
+		item := mapFromAny(payload["item"])
+		if item == nil {
+			return ReplayMcpResourceOriginsEvent{}, false
+		}
+		itemType, _ := item["type"].(string)
+		if strings.ToLower(itemType) != "mcptoolcall" && strings.ToLower(itemType) != "mcp_tool_call" {
+			if itemType == "" && item["server"] != nil && item["tool"] != nil {
+				itemType = "mcpToolCall"
+			} else {
+				return ReplayMcpResourceOriginsEvent{}, false
+			}
+		}
+		status, _ := item["status"].(string)
+		if strings.ToLower(status) != "completed" {
+			return ReplayMcpResourceOriginsEvent{}, false
+		}
+		turnID, _ := payload["turn_id"].(string)
+		if turnID == "" {
+			if camel, ok := payload["turnId"].(string); ok {
+				turnID = camel
+			}
+		}
+		callID := firstNonEmpty(anyString(item, "id", "call_id", "callId"), anyString(mapFromAny(item["appContext"]), "callId"))
+		server, _ := item["server"].(string)
+		tool, _ := item["tool"].(string)
+		appContext := mapFromAny(item["appContext"])
+		if appContext == nil {
+			appContext = mapFromAny(item["app_context"])
+		}
+		connectorID, hasConnector := rawFirstStringField(item, "connectorId", "connector_id")
+		if !hasConnector && appContext != nil {
+			connectorID, hasConnector = rawFirstStringField(appContext, "connectorId", "connector_id")
+		}
+		linkID, hasLink := rawFirstStringField(item, "linkId", "link_id")
+		if !hasLink && appContext != nil {
+			linkID, hasLink = rawFirstStringField(appContext, "linkId", "link_id")
+		}
+		uri, _ := rawFirstStringField(item, "mcpAppResourceUri", "mcp_app_resource_uri")
+		if uri == "" && appContext != nil {
+			uri, _ = rawFirstStringField(appContext, "resourceUri", "resource_uri")
+		}
+		ev := ReplayMcpResourceOriginsEvent{
+			Kind:           "item_completed",
+			TurnID:         turnID,
+			HasTurnID:      true,
+			CallID:         callID,
+			Server:         server,
+			Tool:           tool,
+			Arguments:      item["arguments"],
+			ConnectorID:    connectorID,
+			HasConnectorID: hasConnector,
+			LinkID:         linkID,
+			HasLinkID:      hasLink,
+			URI:            uri,
+		}
+		if result := mapFromAny(item["result"]); result != nil {
+			if isError, ok := mcpResultIsError(result); ok {
+				ev.IsError = isError
+			}
+			if content, ok := result["content"].([]any); ok {
+				ev.Content = content
+			}
+		}
+		ev.IsSuccess = !ev.IsError
+		return ev, true
+	case "mcp_tool_call_end", "mcptoolcallend":
+		callID, _ := payload["call_id"].(string)
+		if callID == "" {
+			callID, _ = payload["callId"].(string)
+		}
+		invocation := mapFromAny(payload["invocation"])
+		if invocation == nil {
+			return ReplayMcpResourceOriginsEvent{}, false
+		}
+		server, _ := invocation["server"].(string)
+		tool, _ := invocation["tool"].(string)
+		connectorID, hasConnector := rawFirstStringField(payload, "connector_id", "connectorId")
+		linkID, hasLink := rawFirstStringField(payload, "link_id", "linkId")
+		uri, _ := rawFirstStringField(payload, "mcp_app_resource_uri", "mcpAppResourceUri")
+		if uri == "" {
+			uri, _ = rawFirstStringField(payload, "resource_uri", "resourceUri")
+		}
+		ev := ReplayMcpResourceOriginsEvent{
+			Kind:            "legacy_mcp_tool_call_end",
+			CallID:          callID,
+			Server:          server,
+			Tool:            tool,
+			Arguments:       invocation["arguments"],
+			ConnectorID:     connectorID,
+			HasConnectorID:  hasConnector,
+			LinkID:          linkID,
+			HasLinkID:       hasLink,
+			URI:             uri,
+			CallCurrentTurn: true,
+		}
+		resultEnvelope := mapFromAny(payload["result"])
+		if resultEnvelope == nil {
+			return ev, true
+		}
+		if okResult, present := resultEnvelope["Ok"]; present {
+			if result := mapFromAny(okResult); result != nil {
+				if isError, ok := mcpResultIsError(result); ok {
+					ev.IsError = isError
+				}
+				if content, ok := result["content"].([]any); ok {
+					ev.Content = content
+				}
+			}
+			ev.IsSuccess = !ev.IsError
+		} else {
+			// Err(_) is not a successful call; do not record an origin.
+			ev.IsSuccess = false
+		}
+		return ev, true
+	case "thread_rolled_back", "threadrolledback":
+		numTurns := 0
+		if value, ok := payload["num_turns"].(float64); ok {
+			numTurns = int(value)
+		} else if value, ok := payload["numTurns"].(float64); ok {
+			numTurns = int(value)
+		} else if value, ok := payload["num_turns"].(json.Number); ok {
+			if n, err := value.Int64(); err == nil {
+				numTurns = int(n)
+			}
+		}
+		return ReplayMcpResourceOriginsEvent{Kind: "thread_rolled_back", NumTurns: numTurns}, true
+	default:
+		return ReplayMcpResourceOriginsEvent{}, false
+	}
 }
 
 func rollbackEventFromPayload(data json.RawMessage) *RollbackEvent {
@@ -4875,4 +5087,24 @@ func contains(values []string, needle string) bool {
 		}
 	}
 	return false
+}
+
+// LatestCompactionMcpResourceOrigins returns the raw mcp_resource_origins
+// checkpoint from the newest compacted line carrying one (Rust #39192/#70172).
+func LatestCompactionMcpResourceOrigins(lines []Line) json.RawMessage {
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i].Type != "compacted" {
+			continue
+		}
+		event := compactedEventFromPayload(lines[i].Payload)
+		if event == nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(string(event.McpResourceOrigins))
+		if trimmed == "" || trimmed == "null" {
+			continue
+		}
+		return append(json.RawMessage(nil), event.McpResourceOrigins...)
+	}
+	return nil
 }

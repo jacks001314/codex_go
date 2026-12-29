@@ -237,6 +237,10 @@ var Registry = []Spec{
 	// reads overlap the initial tool inventory. The Go resource path never waits
 	// for the inventory, so only the registry entry is required here.
 	{Key: "apps_early_resource_discovery", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust (codex-rs/features/src/lib.rs #70172): annotate eligible codex_apps
+	// resource_link blocks with origin_call_id and route read_mcp_resource
+	// through the returning app account.
+	{Key: "apps_resource_links", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	// Rust (codex-rs/features/src/lib.rs #54656): honor ordinary MCP server
 	// tools/list_changed notifications within a turn.
 	{Key: "mcp_tool_list_changed", Stage: StageUnderDevelopment, DefaultEnabled: false},

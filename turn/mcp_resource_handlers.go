@@ -59,6 +59,12 @@ func (n mcpResourceToolNamespace) applyNamespace(spec tool.Spec) tool.Spec {
 }
 
 func registerMCPResourceHandlersWithNamespace(registry *tool.Registry, service *mcp.MCPService, messages *model.McpResourceToolMessages, namespace mcpResourceToolNamespace, threadID ...string) error {
+	return registerMCPResourceHandlersWithOptions(registry, service, messages, namespace, false, threadID...)
+}
+
+// registerMCPResourceHandlersWithOptions also carries the Rust #70172
+// apps_resource_links gate that exposes origin_call_id on read_mcp_resource.
+func registerMCPResourceHandlersWithOptions(registry *tool.Registry, service *mcp.MCPService, messages *model.McpResourceToolMessages, namespace mcpResourceToolNamespace, includeOriginCallID bool, threadID ...string) error {
 	if service == nil {
 		return nil
 	}
@@ -75,7 +81,7 @@ func registerMCPResourceHandlersWithNamespace(registry *tool.Registry, service *
 		readMessages = messages.ReadMCPResource
 	}
 	for _, executor := range []tool.Executor{
-		&mcpResourceListExecutor{service: service, threadID: id, message: listMessages, namespace: namespace}, &mcpResourceListExecutor{service: service, templates: true, threadID: id, message: templateMessages, namespace: namespace}, &mcpResourceReadExecutor{service: service, threadID: id, message: readMessages, namespace: namespace},
+		&mcpResourceListExecutor{service: service, threadID: id, message: listMessages, namespace: namespace}, &mcpResourceListExecutor{service: service, templates: true, threadID: id, message: templateMessages, namespace: namespace}, &mcpResourceReadExecutor{service: service, threadID: id, message: readMessages, namespace: namespace, includeOriginCallID: includeOriginCallID},
 	} {
 		if err := registry.Register(executor); err != nil {
 			return err
@@ -206,15 +212,45 @@ func mcpDeferredServerNames(statuses []mcp.MCPServerStatus, server string) []str
 }
 
 type mcpResourceReadExecutor struct {
-	service   *mcp.MCPService
-	threadID  string
-	message   *model.ToolMessage
-	namespace mcpResourceToolNamespace
+	service             *mcp.MCPService
+	threadID            string
+	message             *model.ToolMessage
+	namespace           mcpResourceToolNamespace
+	includeOriginCallID bool
 }
 
 func (h *mcpResourceReadExecutor) Spec() tool.Spec {
-	spec := tool.Spec{Name: h.namespace.toolName(readMCPResourceToolName), Description: "Read a specific resource from an MCP server given the server name and resource URI.", Parallel: true, InputSchema: map[string]any{"type": "object", "properties": map[string]any{"server": map[string]any{"type": "string", "description": "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources."}, "uri": map[string]any{"type": "string", "description": "Resource URI to read. Must be one of the URIs returned by list_mcp_resources."}}, "required": []string{"server", "uri"}, "additionalProperties": false}}
-	return h.namespace.applyNamespace(applyMCPResourceCatalogMessage(spec, h.message))
+	serverDescription := "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources."
+	uriDescription := "Resource URI to read. Must be one of the URIs returned by list_mcp_resources."
+	if h.includeOriginCallID {
+		serverDescription = "MCP server name exactly as configured."
+		uriDescription = "Resource URI from a resource listing or resource_link."
+	}
+	properties := map[string]any{
+		"server": map[string]any{"type": "string", "description": serverDescription},
+		"uri":    map[string]any{"type": "string", "description": uriDescription},
+	}
+	spec := tool.Spec{Name: h.namespace.toolName(readMCPResourceToolName), Description: "Read a specific resource from an MCP server given the server name and resource URI.", Parallel: true, InputSchema: map[string]any{"type": "object", "properties": properties, "required": []string{"server", "uri"}, "additionalProperties": false}}
+	spec = applyMCPResourceCatalogMessage(spec, h.message)
+	if h.includeOriginCallID {
+		// Rust #70172: the schema gate survives catalog message overrides, so
+		// insert origin_call_id after applyMCPResourceCatalogMessage. Rust's
+		// get_or_insert_default creates the properties object when a catalog
+		// override omitted or replaced it with a non-map value.
+		properties, ok := spec.InputSchema["properties"].(map[string]any)
+		if !ok || properties == nil {
+			properties = map[string]any{}
+			if spec.InputSchema == nil {
+				spec.InputSchema = map[string]any{}
+			}
+			spec.InputSchema["properties"] = properties
+		}
+		properties["origin_call_id"] = map[string]any{
+			"type":        "string",
+			"description": "For a resource_link with origin_call_id, copy that ID and URI and use server 'codex_apps'. Omit for listed resources.",
+		}
+	}
+	return h.namespace.applyNamespace(spec)
 }
 func (h *mcpResourceReadExecutor) Execute(ctx context.Context, inv *tool.Invocation) (*tool.Output, error) {
 	_ = ctx
@@ -229,13 +265,28 @@ func (h *mcpResourceReadExecutor) Execute(ctx context.Context, inv *tool.Invocat
 		return nil, err
 	}
 	if err := a.Validate(); err != nil {
-		return nil, tool.RespondToModel("server and uri are required")
+		return nil, tool.RespondToModel(err.Error())
 	}
 	params := &mcp.MCPResourceReadParams{Server: a.Server, URI: a.URI}
 	if h.threadID != "" {
 		params.ThreadID = &h.threadID
 	}
-	r, err := h.service.ReadResource(params)
+	var (
+		r   *mcp.MCPResourceReadResponse
+		err error
+	)
+	if a.OriginCallID != nil {
+		if !h.includeOriginCallID || strings.TrimSpace(a.Server) != mcp.RuntimeCodexAppsMCPServerName {
+			return nil, tool.RespondToModel("origin_call_id requires codex_apps")
+		}
+		params.OriginCallID = *a.OriginCallID
+		if h.threadID == "" {
+			return nil, tool.RespondToModel("resources/read failed: originCallId requires threadId")
+		}
+		r, err = h.service.ReadResourceForLink(*a.OriginCallID, params)
+	} else {
+		r, err = h.service.ReadResource(params)
+	}
 	if err != nil {
 		return nil, tool.RespondToModel(fmt.Sprintf("resources/read failed: %v", err))
 	}

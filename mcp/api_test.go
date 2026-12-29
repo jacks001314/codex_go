@@ -1868,18 +1868,25 @@ func TestMCPToolCatalogGraceKeyTracksRemoteHeadersButNotExecutorBearer(t *testin
 	}
 }
 
-func TestValidateMCPResourceOriginRejectsAmbiguousScope(t *testing.T) {
-	if err := validateMCPResourceOrigin(&MCPResourceReadParams{OriginCallID: "call-1", ConnectorID: "connector-1"}); err == nil {
-		t.Fatal("origin + connector should be rejected")
+// TestMCPResourceReadOriginRequiresThreadLikeRust covers current Rust #39187:
+// originCallId requires a thread for every server, while connectorId and
+// arbitrary call ids are no longer rejected by a legacy combined-scope check.
+func TestMCPResourceReadOriginRequiresThreadLikeRust(t *testing.T) {
+	service := NewMCPService(nil)
+	thread := "thread-1"
+	if _, err := service.ReadResource(&MCPResourceReadParams{Server: "codex_apps", URI: "ui://widget", OriginCallID: "call-1"}); err == nil || !strings.Contains(err.Error(), "requires threadId") {
+		t.Fatalf("missing thread error = %v", err)
 	}
-	if err := validateMCPResourceOrigin(&MCPResourceReadParams{OriginCallID: "call with space"}); err == nil {
-		t.Fatal("whitespace origin should be rejected")
+	if _, err := service.ReadResource(&MCPResourceReadParams{Server: "docs", URI: "file://x", OriginCallID: "call-1"}); err == nil || !strings.Contains(err.Error(), "requires threadId") {
+		t.Fatalf("non-apps missing thread error = %v", err)
 	}
-	if err := validateMCPResourceOrigin(&MCPResourceReadParams{OriginCallID: "call-1"}); err != nil {
-		t.Fatalf("valid origin rejected: %v", err)
+	// With a thread, unrecognized codex_apps origins report not-found.
+	if _, err := service.ReadResource(&MCPResourceReadParams{Server: "codex_apps", URI: "ui://widget", OriginCallID: "call with space", ThreadID: &thread}); err == nil || !strings.Contains(err.Error(), "was not found") {
+		t.Fatalf("unknown origin error = %v", err)
 	}
-	if err := validateMCPResourceOrigin(&MCPResourceReadParams{ConnectorID: "connector-1"}); err != nil {
-		t.Fatalf("valid connector rejected: %v", err)
+	// Non-codex_apps origins with a thread are ignored and execute a normal read.
+	if _, err := service.ReadResource(&MCPResourceReadParams{Server: "docs", URI: "file://x", OriginCallID: "call-1", ThreadID: &thread}); err != nil {
+		t.Fatalf("non-apps origin read error = %v", err)
 	}
 }
 

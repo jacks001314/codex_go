@@ -17,7 +17,7 @@ func TestResolveMCPToolAccountLikeRust(t *testing.T) {
 		"_codex_apps": map[string]any{"requires_explicit_link_id": true},
 	}}
 	legacy := &MCPToolInfo{Meta: map[string]any{
-		"_codex_apps": map[string]any{"link_id": "catalog-link"},
+		"link_id": "catalog-link",
 	}}
 	tests := []struct {
 		name      string
@@ -26,7 +26,7 @@ func TestResolveMCPToolAccountLikeRust(t *testing.T) {
 		want      string
 		wantErr   bool
 	}{
-		{name: "required argument", toolInfo: required, arguments: map[string]any{"link_id": " argument-link "}, want: "argument-link"},
+		{name: "required argument", toolInfo: required, arguments: map[string]any{"link_id": " argument-link "}, want: " argument-link "},
 		{name: "required missing", toolInfo: required, arguments: map[string]any{}, wantErr: true},
 		{name: "required null", toolInfo: required, arguments: map[string]any{"link_id": nil}, wantErr: true},
 		{name: "required non-string", toolInfo: required, arguments: map[string]any{"link_id": 42}, wantErr: true},
@@ -65,7 +65,7 @@ func TestApplyMCPAppOutputMetadataPrefersResolvedArgumentLinkIDLikeRust(t *testi
 	ApplyMCPAppOutputMetadata(
 		data,
 		RuntimeCodexAppsMCPServerName,
-		map[string]any{"_codex_apps": map[string]any{"link_id": "catalog-link"}},
+		map[string]any{"link_id": "catalog-link"},
 		"calendar",
 		"Calendar",
 		"",

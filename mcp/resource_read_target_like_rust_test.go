@@ -63,6 +63,12 @@ func TestMCPResourceReadTargetValidationLikeRust(t *testing.T) {
 			name:   "synthetic link",
 			server: "codex_apps",
 			params: &MCPResourceReadParams{Target: &MCPResourceReadTarget{ConnectorID: "calendar", LinkID: stringPtrForResourceTarget("synthetic_link::calendar"), LinkIDSet: true}},
+			want:   true,
+		},
+		{
+			name:   "environment scoped",
+			server: "codex_apps",
+			params: &MCPResourceReadParams{EnvironmentID: stringPtrForResourceTarget("env-1"), Target: &MCPResourceReadTarget{ConnectorID: "calendar", LinkIDSet: true}},
 		},
 		{
 			name:   "origin scope wins",
@@ -81,7 +87,7 @@ func TestMCPResourceReadTargetValidationLikeRust(t *testing.T) {
 				if err == nil {
 					t.Fatal("validateMCPResourceTarget() = nil, want rejection")
 				}
-				if !strings.Contains(err.Error(), "target requires codex_apps") {
+				if !strings.Contains(err.Error(), "target requires unscoped codex_apps") {
 					t.Fatalf("error = %v", err)
 				}
 			}

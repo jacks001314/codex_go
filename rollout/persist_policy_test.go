@@ -166,3 +166,47 @@ func TestApplyPersistedItemTruncationCapsMCPResult(t *testing.T) {
 		t.Fatalf("serialized result len = %d, want <= %d", len(encoded), persistedMCPResultMaxBytes)
 	}
 }
+
+// TestTruncateMCPResultKeepsSmallResourceLinksLikeRust covers Rust #70172:
+// oversized MCP results retain small resource_link blocks after the text
+// preview, reserve at least half the budget for preview/metadata, and stay
+// within maxBytes.
+func TestTruncateMCPResultKeepsSmallResourceLinksLikeRust(t *testing.T) {
+	const maxBytes = 1024
+	result := map[string]any{
+		"content": []any{
+			map[string]any{"type": "text", "text": strings.Repeat("x", 4000)},
+			map[string]any{"type": "resource_link", "uri": "package://one", "name": "one", "origin_call_id": "call-1"},
+			map[string]any{"type": "resource_link", "uri": "package://" + strings.Repeat("b", 600), "name": "big"},
+		},
+		"structuredContent": map[string]any{"big": strings.Repeat("z", 4000)},
+	}
+	truncated, changed := truncateMCPResultValue(result, maxBytes)
+	if !changed {
+		t.Fatal("expected truncation")
+	}
+	m := mapFromAny(truncated)
+	content, _ := m["content"].([]any)
+	if len(content) != 2 {
+		t.Fatalf("content = %#v, want preview plus one small link", content)
+	}
+	preview := mapFromAny(content[0])
+	if preview["type"] != "text" {
+		t.Fatalf("content[0] = %#v, want text preview first", content[0])
+	}
+	link := mapFromAny(content[1])
+	if link["type"] != "resource_link" || link["uri"] != "package://one" || link["origin_call_id"] != "call-1" {
+		t.Fatalf("preserved link = %#v", content[1])
+	}
+	encoded, err := json.Marshal(m)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if len(encoded) > maxBytes {
+		t.Fatalf("serialized result len = %d, want <= %d", len(encoded), maxBytes)
+	}
+	// Idempotent once bounded.
+	if _, again := truncateMCPResultValue(truncated, maxBytes); again {
+		t.Fatal("re-truncating a bounded result should be a no-op")
+	}
+}

@@ -65,14 +65,17 @@ func mcpToolUIResourceURI(meta any) string {
 		return ""
 	}
 	if ui := metadataMap(base[mcpToolUIMetaKey]); ui != nil {
-		if value := stringFromMetadata(ui["resourceUri"]); value != "" {
+		if value, ok := ui["resourceUri"].(string); ok && value != "" {
 			return value
 		}
 	}
-	if value := stringFromMetadata(base[mcpToolUIResourceURIMetaKey]); value != "" {
+	if value, ok := base[mcpToolUIResourceURIMetaKey].(string); ok && value != "" {
 		return value
 	}
-	return stringFromMetadata(base[mcpToolOpenAIOutputTemplateMetaKey])
+	if value, ok := base[mcpToolOpenAIOutputTemplateMetaKey].(string); ok {
+		return value
+	}
+	return ""
 }
 
 func mcpToolPreferredModelDisplayMode(meta any) (McpAppDisplayMode, bool) {
@@ -182,17 +185,19 @@ func ApplyMCPAppOutputMetadata(data map[string]any, server string, toolMeta any,
 	if !IsCodexAppsMCPServerName(strings.TrimSpace(server)) {
 		return
 	}
-	if value := strings.TrimSpace(connectorID); value != "" {
-		data["connector_id"] = value
+	if strings.TrimSpace(connectorID) != "" {
+		data["connector_id"] = connectorID
 	}
-	if value := strings.TrimSpace(connectorName); value != "" {
-		data["connector_name"] = value
+	if strings.TrimSpace(connectorName) != "" {
+		data["connector_name"] = connectorName
 	}
-	value := strings.TrimSpace(linkID)
-	if value == "" {
-		value = MCPToolCallLinkID(toolMeta)
+	value := linkID
+	if strings.TrimSpace(value) == "" {
+		if catalog, ok := catalogLinkID(&MCPToolInfo{Meta: toolMeta}); ok {
+			value = catalog
+		}
 	}
-	if value != "" {
+	if strings.TrimSpace(value) != "" {
 		data["link_id"] = value
 	}
 	if value := mcpToolCallActionName(toolMeta); value != "" {

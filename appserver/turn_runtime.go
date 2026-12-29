@@ -2668,6 +2668,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		r.attributeCommandExecutionItem(&threadItem)
 		applyFinalAnswerModeration(&threadItem, finalAnswerID, finalAnswerModeration)
 		threadItems = append(threadItems, threadItem)
+		// Rust's Session observes the core ItemCompleted event regardless of
+		// whether the app-server client opted into this notification.
+		r.observeRuntimeMcpToolCallItem(threadID, turnID, threadItem)
 		payload := threadItemPayload(threadItem)
 		if item.Type == "configuration_update" && params.ExperimentalRawEvents {
 			if raw := configurationUpdateRawResponseItem(item); len(raw) > 0 {
@@ -3765,6 +3768,7 @@ func (r *RuntimeRouter) notifyRuntimeTurnItem(threadID string, turnID string, it
 	}
 	threadItem := BuildThreadItem(item)
 	atMS := item.CreatedAt.UTC().UnixMilli()
+	r.observeRuntimeMcpToolCallItem(threadID, turnID, threadItem)
 	r.notify(NotificationItemStarted, &ItemStartedNotification{
 		ThreadID:    strings.TrimSpace(threadID),
 		TurnID:      strings.TrimSpace(turnID),
@@ -6108,7 +6112,15 @@ func (r *RuntimeRouter) appendRuntimeCompactedWithWindow(threadID string, turnID
 			latest = rollout.LatestTokenUsageRecord(lines)
 		}
 		guardianHistory := r.guardianHistoryCheckpointForThread(threadID, now)
-		return recorder.AppendCompactedWithCheckpoint(message, items, retained, resume, uint64PtrAppserver(windowNumber), compactionResponseID, latest, guardianHistory, now, windowIDs.First, windowIDs.Previous, windowIDs.Current)
+		var resourceOrigins json.RawMessage
+		if mcpService := r.mcpServiceForThread(threadID, nil); mcpService != nil {
+			if checkpoint := mcpService.ResourceOriginCheckpointForThread(threadID); checkpoint != nil {
+				if encoded, encodeErr := mcp.MarshalResourceOriginCheckpoint(checkpoint); encodeErr == nil {
+					resourceOrigins = encoded
+				}
+			}
+		}
+		return recorder.AppendCompactedWithCheckpointAndOrigins(message, items, retained, resume, uint64PtrAppserver(windowNumber), compactionResponseID, latest, guardianHistory, resourceOrigins, now, windowIDs.First, windowIDs.Previous, windowIDs.Current)
 	})
 }
 
@@ -19171,9 +19183,9 @@ func applyMCPAppMetadata(data map[string]any, output map[string]any) {
 	// Rust #48764: the resource URI is preserved even when the widget
 	// presentation is unset because the descriptor declared no explicit
 	// display-mode preference.
-	resourceURI := strings.TrimSpace(stringFromMap(output, "mcp_app_resource_uri"))
+	resourceURI := stringFromMap(output, "mcp_app_resource_uri")
 	if resourceURI == "" && appUI != nil {
-		resourceURI = strings.TrimSpace(appUI.ResourceURI)
+		resourceURI = appUI.ResourceURI
 	}
 	if resourceURI != "" {
 		data["mcpAppResourceUri"] = resourceURI
@@ -19181,11 +19193,14 @@ func applyMCPAppMetadata(data map[string]any, output map[string]any) {
 	if pluginID := strings.TrimSpace(stringFromMap(output, "plugin_id")); pluginID != "" {
 		data["pluginId"] = pluginID
 	}
-	connectorID := strings.TrimSpace(stringFromMap(output, "connector_id"))
+	connectorID := stringFromMap(output, "connector_id")
 	connectorName := strings.TrimSpace(stringFromMap(output, "connector_name"))
-	linkID := strings.TrimSpace(stringFromMap(output, "link_id"))
+	linkID := stringFromMap(output, "link_id")
 	actionName := strings.TrimSpace(stringFromMap(output, "action_name"))
-	if connectorID == "" && connectorName == "" && linkID == "" && actionName == "" {
+	if strings.TrimSpace(connectorID) == "" {
+		// Rust's core McpToolCallItem derives appContext from
+		// connector_id.map(...), so a missing connector means no app context;
+		// link/app/action values are carried inside appContext only.
 		return
 	}
 	context := map[string]any{"connectorId": connectorID}
@@ -19198,7 +19213,7 @@ func applyMCPAppMetadata(data map[string]any, output map[string]any) {
 	if actionName != "" {
 		context["actionName"] = actionName
 	}
-	if current := strings.TrimSpace(stringFromMap(data, "mcpAppResourceUri")); current != "" {
+	if current := stringFromMap(data, "mcpAppResourceUri"); current != "" {
 		context["resourceUri"] = current
 	}
 	data["appContext"] = context

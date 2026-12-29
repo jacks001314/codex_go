@@ -102,6 +102,13 @@ func (s *MCPService) CaptureBinding(statuses []MCPServerStatus) *Binding {
 		}
 		b.tools[server] = set
 		b.toolInfos[server] = toolInfos
+		if IsCodexAppsMCPServerName(server) && s != nil {
+			revision := s.Generation()
+			if entry, ok := b.catalogs[server]; ok && entry.revision > revision {
+				revision = entry.revision
+			}
+			s.SetCapturedAppToolCatalog(toolInfos, revision)
+		}
 		b.hostOwnedApps[server] = status.hostOwnedApps
 		if source, ok := s.PermissionSourceForServer(server); ok {
 			if b.permissionSources == nil {
@@ -135,6 +142,27 @@ func (b *Binding) Generation() uint64 {
 		return 0
 	}
 	return b.generation
+}
+
+// ToolInfoForServer returns the tool declaration captured by this binding for
+// server and raw tool name. Rust's McpBinding::tool_info includes app-only
+// tools that are not model-visible so scoped widget reads can verify their
+// originating app account (#39187).
+func (b *Binding) ToolInfoForServer(server string, toolName string) (MCPToolInfo, bool) {
+	if b == nil {
+		return MCPToolInfo{}, false
+	}
+	server = strings.TrimSpace(server)
+	toolName = strings.TrimSpace(toolName)
+	if server == "" || toolName == "" {
+		return MCPToolInfo{}, false
+	}
+	for _, info := range b.toolInfos[server] {
+		if strings.TrimSpace(info.Name) == toolName {
+			return cloneMCPToolInfoForDefinition(info), true
+		}
+	}
+	return MCPToolInfo{}, false
 }
 
 // PermissionSourceForServer returns the permission authority captured by this

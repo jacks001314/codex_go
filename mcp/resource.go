@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -68,8 +69,9 @@ func (a *ListMCPResourceTemplatesArgs) Normalize() {
 }
 
 type ReadMCPResourceArgs struct {
-	Server string `json:"server"`
-	URI    string `json:"uri"`
+	Server       string  `json:"server"`
+	URI          string  `json:"uri"`
+	OriginCallID *string `json:"origin_call_id,omitempty"`
 }
 
 func (a *ReadMCPResourceArgs) Validate() error {
@@ -78,8 +80,18 @@ func (a *ReadMCPResourceArgs) Validate() error {
 	}
 	a.Server = strings.TrimSpace(a.Server)
 	a.URI = strings.TrimSpace(a.URI)
-	if a.Server == "" || a.URI == "" {
-		return ErrInvalidMCPResourceArguments
+	if a.Server == "" {
+		return fmt.Errorf("%w: server must be provided", ErrInvalidMCPResourceArguments)
+	}
+	if a.OriginCallID != nil {
+		trimmed := strings.TrimSpace(*a.OriginCallID)
+		if trimmed == "" {
+			return fmt.Errorf("%w: origin_call_id must be provided", ErrInvalidMCPResourceArguments)
+		}
+		a.OriginCallID = &trimmed
+	}
+	if a.URI == "" {
+		return fmt.Errorf("%w: uri must be provided", ErrInvalidMCPResourceArguments)
 	}
 	return nil
 }

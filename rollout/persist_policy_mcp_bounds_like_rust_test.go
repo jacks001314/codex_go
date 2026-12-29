@@ -71,6 +71,11 @@ func TestPaginatedMCPArgumentsBoundLikeRust(t *testing.T) {
 			t.Fatalf("%s = %#v, want the widget origin dropped", key, value)
 		}
 	}
+	// Rust #70172: an ambiguous call retains its requested link_id selector so
+	// replay can still detect the mismatch.
+	if selector := mapFromAny(got["arguments"]); selector == nil || selector["link_id"] != "requested" || len(selector) != 1 {
+		t.Fatalf("ambiguous arguments = %#v, want link_id selector", got["arguments"])
+	}
 
 	otherServer := base(strings.Repeat("x", persistedMCPArgumentsMaxBytes-len(encoded)+1))
 	otherServer["server"] = "test"
@@ -142,5 +147,68 @@ func TestPaginatedMCPErrorBoundedWithoutResultLikeRust(t *testing.T) {
 	}
 	if message := anyString(mapFromAny(item["error"]), "message"); len(message) > persistedMCPErrorMaxBytes {
 		t.Fatalf("error message len = %d, want independently bounded", len(message))
+	}
+}
+
+// TestPaginatedMCPAmbiguousSelectorOversizeClearsConnectorLikeRust covers Rust
+// #70172: when the link_id selector itself exceeds the persisted bound, the
+// connector is cleared so replay cannot restore the widget under the wrong
+// account.
+func TestPaginatedMCPAmbiguousSelectorOversizeClearsConnectorLikeRust(t *testing.T) {
+	hugeLink := strings.Repeat("l", persistedMCPArgumentsMaxBytes+10)
+	item := map[string]any{
+		"type":              "McpToolCall",
+		"id":                "call",
+		"server":            "codex_apps",
+		"tool":              "show",
+		"status":            "completed",
+		"mcpAppResourceUri": "ui://widget",
+		"connectorId":       "app",
+		"linkId":            "other",
+		"arguments":         map[string]any{"link_id": hugeLink, "q": strings.Repeat("x", persistedMCPArgumentsMaxBytes)},
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(applyPersistedItemTruncation(raw), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["arguments"] != nil {
+		t.Fatalf("arguments = %#v, want null when selector is oversized", got["arguments"])
+	}
+	if connector, present := got["connectorId"]; present && connector != nil {
+		t.Fatalf("connectorId = %#v, want cleared", connector)
+	}
+	if value, present := got["mcpAppResourceUri"]; present && value != nil {
+		t.Fatalf("mcpAppResourceUri = %#v, want widget origin dropped", value)
+	}
+}
+
+// TestPaginatedMCPAmbiguousNonStringLinkSelectorLikeRust covers Rust #70172's
+// selector projection for a non-string link_id: the JSON value is preserved
+// when it fits instead of being normalized away.
+func TestPaginatedMCPAmbiguousNonStringLinkSelectorLikeRust(t *testing.T) {
+	item := map[string]any{
+		"type":              "McpToolCall",
+		"id":                "call",
+		"server":            "codex_apps",
+		"tool":              "show",
+		"status":            "completed",
+		"mcpAppResourceUri": "ui://widget",
+		"linkId":            "other",
+		"arguments":         map[string]any{"link_id": 42, "q": strings.Repeat("x", persistedMCPArgumentsMaxBytes)},
+	}
+	raw, err := json.Marshal(item)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(applyPersistedItemTruncation(raw), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got["arguments"] != nil {
+		t.Fatalf("arguments = %#v, want null for non-string selector", got["arguments"])
 	}
 }

@@ -23,6 +23,41 @@ const (
 	persistedMCPErrorTruncationMarker = "\n... MCP error truncated for persistence ...\n"
 )
 
+// marshalJSONNoEscape serializes like serde_json::to_string (compact, without
+// Go's HTML escaping of <, >, and &), matching Rust's serialized_json_bytes.
+func marshalJSONNoEscape(value any) ([]byte, error) {
+	var buf bytes.Buffer
+	encoder := json.NewEncoder(&buf)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(value); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// withoutMCPAuthChallenge removes the transport-only mcp/www_authenticate
+// header from MCP result metadata (Rust CallToolResult::without_auth_challenge).
+// Rust's CallToolResult has only the `_meta` field; a legacy `meta` key is not
+// part of the wire result and is ignored here as well.
+func withoutMCPAuthChallenge(result any) (any, bool) {
+	values := mapFromAny(result)
+	if values == nil {
+		return result, false
+	}
+	meta := mapFromAny(values["_meta"])
+	if meta == nil {
+		return result, false
+	}
+	if _, present := meta["mcp/www_authenticate"]; !present {
+		return result, false
+	}
+	cloned := mapFromAny(result)
+	copiedMeta := mapFromAny(meta)
+	delete(copiedMeta, "mcp/www_authenticate")
+	cloned["_meta"] = copiedMeta
+	return cloned, true
+}
+
 // applyPersistedItemTruncation rewrites the persisted form of a paginated turn
 // item, mirroring Rust's processed ItemCompleted representation
 // (rollout/src/policy.rs). CommandExecution aggregated output is capped at 64
@@ -67,6 +102,11 @@ func applyPersistedItemTruncationWithPolicy(raw json.RawMessage, resolvePersistF
 			changed = true
 		}
 		if result, ok := item["result"]; ok && result != nil {
+			if redacted, ok := withoutMCPAuthChallenge(result); ok {
+				result = redacted
+				item["result"] = result
+				changed = true
+			}
 			if truncated, ok := truncateMCPResultValue(result, persistedMCPResultMaxBytes); ok {
 				item["result"] = truncated
 				changed = true
@@ -94,9 +134,16 @@ func applyPersistedItemTruncationWithPolicy(raw json.RawMessage, resolvePersistF
 // preview budget is progressively reduced to absorb JSON escaping overhead, and
 // the function is idempotent for an already-bounded result.
 func truncateMCPResultValue(result any, maxBytes int) (any, bool) {
-	serialized, err := json.Marshal(result)
+	serialized, err := marshalJSONNoEscape(result)
 	if err != nil || len(serialized) <= maxBytes {
 		return result, false
+	}
+	if redacted, ok := withoutMCPAuthChallenge(result); ok {
+		result = redacted
+		serialized, err = marshalJSONNoEscape(result)
+		if err != nil {
+			return result, false
+		}
 	}
 	isError, hasIsError := mcpResultIsError(mapFromAny(result))
 	previewSource := string(serialized)
@@ -105,19 +152,42 @@ func truncateMCPResultValue(result any, maxBytes int) (any, bool) {
 	if plain, ok := plainMCPTruncationPreview(result); ok {
 		previewSource = plain
 	}
+	// Rust #70172: live events and replay both need typed links to recover the
+	// originating account. Reserve at least half the budget for the preview
+	// and metadata; small resource_link blocks come after the text preview.
+	content := []any{map[string]any{"type": "text", "text": ""}}
+	linkBudget := maxBytes / 2
+	for _, raw := range contentBlocksOf(result) {
+		block := mapFromAny(raw)
+		if block == nil {
+			continue
+		}
+		kind, _ := block["type"].(string)
+		if kind != "resource_link" {
+			continue
+		}
+		if _, ok := block["uri"].(string); !ok {
+			continue
+		}
+		encodedBlock, err := marshalJSONNoEscape(block)
+		if err != nil || len(encodedBlock) >= linkBudget {
+			continue
+		}
+		linkBudget -= len(encodedBlock) + 1
+		content = append(content, block)
+	}
 	previewBudget := maxBytes
 	for {
 		preview := ""
 		if previewBudget > 0 {
 			preview = utils.TruncateText(previewSource, utils.BytesPolicy(previewBudget))
 		}
-		truncated := map[string]any{
-			"content": []any{map[string]any{"type": "text", "text": preview}},
-		}
+		content[0] = map[string]any{"type": "text", "text": preview}
+		truncated := map[string]any{"content": content}
 		if hasIsError {
 			truncated["isError"] = isError
 		}
-		encoded, err := json.Marshal(truncated)
+		encoded, err := marshalJSONNoEscape(truncated)
 		if err != nil {
 			return result, false
 		}
@@ -130,6 +200,15 @@ func truncateMCPResultValue(result any, maxBytes int) (any, bool) {
 		}
 		previewBudget = scaled
 	}
+}
+
+func contentBlocksOf(result any) []any {
+	values := mapFromAny(result)
+	if values == nil {
+		return nil
+	}
+	content, _ := values["content"].([]any)
+	return content
 }
 
 func plainMCPTruncationPreview(result any) (string, bool) {
@@ -211,25 +290,48 @@ func truncatePersistedMCPArguments(item map[string]any) bool {
 	if err != nil || len(encoded) <= persistedMCPArgumentsMaxBytes {
 		return false
 	}
+	item["arguments"] = nil
 	if mcpCallHasAmbiguousAccount(item, arguments) {
 		for _, key := range []string{"mcpAppResourceUri", "mcpAppUi", "mcp_app_resource_uri", "mcp_app_ui"} {
 			delete(item, key)
 		}
+		// Rust #70172: retain the mismatch for resource links when replaying.
+		// Keep the original link_id selector when it fits, otherwise clear the
+		// connector so the origin cannot be restored under the wrong account.
+		requested := mapFromAny(arguments)["link_id"]
+		selector := map[string]any{"link_id": requested}
+		if selectorBytes, err := marshalJSONNoEscape(selector); err == nil && len(selectorBytes) <= persistedMCPArgumentsMaxBytes {
+			item["arguments"] = selector
+		} else {
+			for _, key := range []string{"connectorId", "connector_id"} {
+				delete(item, key)
+			}
+		}
 	}
-	item["arguments"] = nil
 	return true
 }
 
 func mcpCallHasAmbiguousAccount(item map[string]any, arguments any) bool {
-	if server := strings.TrimSpace(anyString(item, "server")); server != "codex_apps" {
+	if anyString(item, "server") != "codex_apps" {
 		return false
 	}
-	requested := strings.TrimSpace(anyString(mapFromAny(arguments), "link_id"))
-	if requested == "" {
+	requested, ok := mapFromAny(arguments)["link_id"].(string)
+	if !ok || strings.TrimSpace(requested) == "" {
 		return false
 	}
-	resolved := strings.TrimSpace(firstStringField(item, "linkId", "link_id"))
-	return requested != resolved
+	resolved, hasResolved := rawFirstStringField(item, "linkId", "link_id")
+	return !hasResolved || requested != resolved
+}
+
+// rawFirstStringField returns the first present string field without trimming
+// or requiring non-blank content, matching Option<String> presence on the wire.
+func rawFirstStringField(values map[string]any, keys ...string) (string, bool) {
+	for _, key := range keys {
+		if value, ok := values[key].(string); ok {
+			return value, true
+		}
+	}
+	return "", false
 }
 
 // truncatePersistedMCPError mirrors Rust #66519: an error message over 64 KiB is

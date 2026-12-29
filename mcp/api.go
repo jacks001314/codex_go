@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"codex_go/apps"
 	managedconfig "codex_go/config"
 	"codex_go/sandbox"
 )
@@ -621,6 +622,10 @@ type MCPResourceReadParams struct {
 	// outbound HTTP request keeps its W3C trace context when tracing is disabled
 	// (Rust #60506). It is never serialized.
 	Context context.Context `json:"-"`
+	// routedConnectorID/routedLinkID carry a host-verified origin route to the
+	// outbound _meta after caller metadata validation (Rust #70172 read_for_origin).
+	routedConnectorID string
+	routedLinkID      *string
 }
 
 // MCPResourceReadTarget is a direct hosted app/account resource target
@@ -638,7 +643,7 @@ func (t MCPResourceReadTarget) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		ConnectorID string  `json:"connectorId"`
 		LinkID      *string `json:"linkId"`
-	}{ConnectorID: strings.TrimSpace(t.ConnectorID), LinkID: cloneStringPtr(t.LinkID)})
+	}{ConnectorID: t.ConnectorID, LinkID: cloneStringPtr(t.LinkID)})
 }
 
 func (t *MCPResourceReadTarget) UnmarshalJSON(data []byte) error {
@@ -652,7 +657,7 @@ func (t *MCPResourceReadTarget) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	t.ConnectorID = strings.TrimSpace(wire.ConnectorID)
+	t.ConnectorID = wire.ConnectorID
 	t.LinkID = nil
 	t.LinkIDSet = false
 	if len(wire.LinkID) == 0 {
@@ -671,23 +676,28 @@ func (t *MCPResourceReadTarget) UnmarshalJSON(data []byte) error {
 }
 
 func (p MCPResourceReadParams) MarshalJSON() ([]byte, error) {
+	// Rust's McpResourceReadParams serializes the full app-server wire shape:
+	// environmentId/connectorId/target are optional/nullable and omitted only
+	// when absent; server and uri stay verbatim.
 	type payload struct {
-		ThreadID     *string                `json:"threadId,omitempty"`
-		Server       string                 `json:"server"`
-		URI          string                 `json:"uri"`
-		Meta         map[string]any         `json:"_meta,omitempty"`
-		OriginCallID string                 `json:"originCallId,omitempty"`
-		ConnectorID  string                 `json:"connectorId,omitempty"`
-		Target       *MCPResourceReadTarget `json:"target,omitempty"`
+		ThreadID      *string                `json:"threadId,omitempty"`
+		Server        string                 `json:"server"`
+		EnvironmentID *string                `json:"environmentId,omitempty"`
+		URI           string                 `json:"uri"`
+		Meta          map[string]any         `json:"_meta,omitempty"`
+		OriginCallID  string                 `json:"originCallId,omitempty"`
+		ConnectorID   string                 `json:"connectorId,omitempty"`
+		Target        *MCPResourceReadTarget `json:"target,omitempty"`
 	}
 	return json.Marshal(payload{
-		ThreadID:     cloneStringPtr(p.ThreadID),
-		Server:       firstNonEmptyMCP(p.Server, p.ServerName),
-		URI:          p.URI,
-		Meta:         cloneAnyMap(p.Meta),
-		OriginCallID: strings.TrimSpace(p.OriginCallID),
-		ConnectorID:  strings.TrimSpace(p.ConnectorID),
-		Target:       p.Target,
+		ThreadID:      cloneStringPtr(p.ThreadID),
+		Server:        firstNonEmptyMCP(p.Server, p.ServerName),
+		EnvironmentID: cloneStringPtr(p.EnvironmentID),
+		URI:           p.URI,
+		Meta:          cloneAnyMap(p.Meta),
+		OriginCallID:  p.OriginCallID,
+		ConnectorID:   p.ConnectorID,
+		Target:        p.Target,
 	})
 }
 
@@ -705,7 +715,7 @@ func (r *MCPResourceReadResponse) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Contents     []MCPResourceContent `json:"contents"`
 		OriginCallID string               `json:"originCallId,omitempty"`
-	}{Contents: contents, OriginCallID: strings.TrimSpace(r.OriginCallID)})
+	}{Contents: contents, OriginCallID: r.OriginCallID})
 }
 
 type MCPResourceContent struct {
@@ -966,11 +976,22 @@ type MCPService struct {
 	nextStartupListenerID uint64
 	oauth                 *OAuthStore
 	resourceCache         *MCPResourceCache
-	elicitation           MCPElicitationHandler
-	progress              MCPProgressHandler
-	roots                 MCPRootsProvider
-	oauthComplete         MCPOAuthLoginCompletionHandler
-	invocations           *MCPInvocationRegistry
+	// resourceOrigins holds bounded provenance for app-hosted widgets and
+	// resource links (Rust #39187/#70172). Guarded by its own lock so reads
+	// never hold the service lock across MCP I/O.
+	resourceOriginsMu       sync.Mutex
+	resourceOriginsByThread map[string]*ResourceOrigins
+	// capturedAppTools retains the raw codex_apps declarations captured for
+	// recent tool bindings (Rust #39187/#70172 binding.tool_info).
+	capturedAppTools map[uint64][]MCPToolInfo
+	// appsPolicy revalidates app tool enablement when a scoped resource read
+	// replays the originating call account (Rust #70172).
+	appsPolicy    *apps.AppToolPolicyEvaluator
+	elicitation   MCPElicitationHandler
+	progress      MCPProgressHandler
+	roots         MCPRootsProvider
+	oauthComplete MCPOAuthLoginCompletionHandler
+	invocations   *MCPInvocationRegistry
 	// oauthCompleteListeners let multiple in-process consumers observe the same
 	// login completion while the app-server handler remains installed.
 	oauthCompleteListeners map[uint64]MCPOAuthLoginCompletionHandlerFunc
@@ -3826,6 +3847,35 @@ func (s *MCPService) InvalidateResourceCaches() {
 	s.clearResourceCache()
 }
 
+// SetCapturedAppToolCatalog snapshots the raw codex_apps declarations captured
+// when a model step binds tools. Rust read_for_origin resolves the tool from
+// the binding captured at the step, which includes app-only tools the model
+// does not see; this snapshot keeps that ability after the connection refreshes.
+func (s *MCPService) SetCapturedAppToolCatalog(tools []MCPToolInfo, revision uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.capturedAppTools == nil {
+		s.capturedAppTools = map[uint64][]MCPToolInfo{}
+	}
+	s.capturedAppTools[revision] = cloneMCPToolInfos(tools)
+	// Preserve a small recent history so concurrent readers using an older
+	// binding revision can still resolve their tool descriptor.
+	if len(s.capturedAppTools) > 4 {
+		var oldest uint64
+		first := true
+		for key := range s.capturedAppTools {
+			if first || key < oldest {
+				oldest = key
+				first = false
+			}
+		}
+		delete(s.capturedAppTools, oldest)
+	}
+	s.mu.Unlock()
+}
+
 func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceReadResponse, error) {
 	if params == nil {
 		params = &MCPResourceReadParams{}
@@ -3834,8 +3884,57 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 	if server == "" {
 		server = strings.TrimSpace(params.ServerName)
 	}
-	uri := strings.TrimSpace(params.URI)
-	if server == "" || uri == "" {
+	uri := params.URI
+	if server == "" || strings.TrimSpace(uri) == "" {
+		return nil, invalidMCPRequest("server and uri are required")
+	}
+	if err := validateMCPResourceReadCallerMeta(params.Meta, server); err != nil {
+		return nil, err
+	}
+	// Rust #39187: originCallId requires a thread for every server. Only the
+	// unscoped codex_apps registration consumes the origin; other servers (and
+	// scoped registrations) read normally and do not echo originCallId.
+	if params.OriginCallID != "" {
+		if params.ThreadID == nil || strings.TrimSpace(*params.ThreadID) == "" {
+			return nil, invalidMCPRequest("originCallId requires threadId")
+		}
+		if IsCodexAppsMCPServerName(server) {
+			if params.EnvironmentID != nil && strings.TrimSpace(*params.EnvironmentID) != "" {
+				return nil, invalidMCPRequest("originCallId requires the unscoped codex_apps registration")
+			}
+			threadID := threadIDFromResourceReadParams(params)
+			s.resourceOriginsMu.Lock()
+			origin, findErr := s.resourceOriginsForThreadLocked(threadID).findWidget(params.OriginCallID)
+			s.resourceOriginsMu.Unlock()
+			if findErr != nil {
+				return nil, findErr
+			}
+			return s.readResourceForOrigin(origin, params.OriginCallID, params)
+		}
+		// Non-codex_apps origins are ignored; clear the field and target on a
+		// copy so cache scoping, target validation, and response echoing match
+		// the ordinary read path (Rust ignores target whenever origin_call_id
+		// is present).
+		cleaned := *params
+		cleaned.OriginCallID = ""
+		cleaned.Target = nil
+		params = &cleaned
+	}
+	return s.readResourceDirect(params)
+}
+
+// readResourceDirect performs the ordinary (non-origin) resources/read path
+// after the caller has resolved validation and app-account routing.
+func (s *MCPService) readResourceDirect(params *MCPResourceReadParams) (*MCPResourceReadResponse, error) {
+	if params == nil {
+		params = &MCPResourceReadParams{}
+	}
+	server := strings.TrimSpace(params.Server)
+	if server == "" {
+		server = strings.TrimSpace(params.ServerName)
+	}
+	uri := params.URI
+	if server == "" || strings.TrimSpace(uri) == "" {
 		return nil, invalidMCPRequest("server and uri are required")
 	}
 	serverKey := server
@@ -3845,12 +3944,9 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 	} else if err := mcpEnvironmentSelectorRegistrationError(server, params.EnvironmentID); err != nil {
 		return nil, err
 	}
-	if err := validateMCPResourceOrigin(params); err != nil {
-		return nil, err
-	}
-	if err := validateMCPResourceReadCallerMeta(params.Meta, server); err != nil {
-		return nil, err
-	}
+	// Caller metadata was validated by ReadResource / ReadResourceForLink.
+	// Origin reads intentionally carry host-written threadId/connector_id in
+	// Meta, so only the target check runs here (and is skipped for origins).
 	if err := validateMCPResourceTarget(params, server); err != nil {
 		return nil, err
 	}
@@ -3867,9 +3963,9 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 		Scope:    resourceReadScopeKey(params),
 		Target:   resourceReadTargetKey(params),
 	}
-	// Caller metadata can change server-side routing or content, so a read that
-	// carries it always reaches the server and is not stored in the cache.
-	cacheable := len(params.Meta) == 0
+	// Caller metadata and target routing can change server-side content, so a
+	// read that carries them always reaches the server and is not cached.
+	cacheable := len(params.Meta) == 0 && params.ConnectorID == "" && params.Target == nil
 	if cacheable {
 		if cached, ok := s.readCachedResource(cacheKey); ok {
 			return cached, nil
@@ -3879,13 +3975,19 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 	request.Server = server
 	request.ServerName = ""
 	request.URI = uri
-	var response *MCPResourceReadResponse
-	var err error
-	setOrigin := func() {
-		if response != nil && strings.TrimSpace(params.OriginCallID) != "" {
-			response.OriginCallID = strings.TrimSpace(params.OriginCallID)
+	if request.routedConnectorID != "" {
+		if request.Meta == nil {
+			request.Meta = map[string]any{}
+		} else {
+			request.Meta = cloneAnyMap(request.Meta)
+		}
+		request.Meta["connector_id"] = request.routedConnectorID
+		if request.routedLinkID != nil {
+			request.Meta["link_id"] = *request.routedLinkID
 		}
 	}
+	var response *MCPResourceReadResponse
+	var err error
 	if configOK {
 		if strings.TrimSpace(config.URL) != "" {
 			if err := ValidateServerAuth(server, &config); err != nil {
@@ -3895,7 +3997,6 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 			if err != nil {
 				return nil, err
 			}
-			setOrigin()
 			if cacheable {
 				s.writeCachedResource(cacheKey, response)
 			}
@@ -3906,7 +4007,6 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 			if err != nil {
 				return nil, err
 			}
-			setOrigin()
 			if cacheable {
 				s.writeCachedResource(cacheKey, response)
 			}
@@ -3914,29 +4014,10 @@ func (s *MCPService) ReadResource(params *MCPResourceReadParams) (*MCPResourceRe
 		}
 	}
 	response = &MCPResourceReadResponse{Contents: []MCPResourceContent{{URI: uri, MimeType: "text/plain", Text: ""}}}
-	setOrigin()
 	if cacheable {
 		s.writeCachedResource(cacheKey, response)
 	}
 	return response, nil
-}
-
-// validateMCPResourceOrigin mirrors Rust #39187/#39244: scoped reads carry
-// either a connector id (hosted app resources) or an originating call id;
-// providing both, or a connector without the app-only surface, is rejected.
-func validateMCPResourceOrigin(params *MCPResourceReadParams) error {
-	if params == nil {
-		return nil
-	}
-	origin := strings.TrimSpace(params.OriginCallID)
-	connector := strings.TrimSpace(params.ConnectorID)
-	if origin != "" && connector != "" {
-		return invalidMCPRequest("resource read cannot combine originCallId and connectorId")
-	}
-	if origin != "" && strings.ContainsAny(origin, " \t\r\n") {
-		return invalidMCPRequest("originCallId must be a single call id")
-	}
-	return nil
 }
 
 // validateMCPResourceReadCallerMeta rejects metadata the host owns. A normal
@@ -3968,17 +4049,16 @@ func validateMCPResourceReadCallerMeta(meta map[string]any, server string) error
 // that is either a real account string or null. An originCallId scope wins, so
 // a target supplied alongside one is ignored rather than rejected.
 func validateMCPResourceTarget(params *MCPResourceReadParams, server string) error {
-	if params == nil || params.Target == nil || strings.TrimSpace(params.OriginCallID) != "" {
+	if params == nil || params.Target == nil || params.OriginCallID != "" {
 		return nil
 	}
 	target := params.Target
 	invalidLink := !target.LinkIDSet
 	if !invalidLink && target.LinkID != nil {
-		link := strings.TrimSpace(*target.LinkID)
-		invalidLink = link == "" || strings.HasPrefix(link, "synthetic_link::")
+		invalidLink = strings.TrimSpace(*target.LinkID) == ""
 	}
-	if !IsCodexAppsMCPServerName(server) || strings.TrimSpace(target.ConnectorID) == "" || invalidLink {
-		return invalidMCPRequest("target requires codex_apps, a connectorId, and a real linkId or null")
+	if !IsCodexAppsMCPServerName(server) || params.EnvironmentID != nil || strings.TrimSpace(target.ConnectorID) == "" || invalidLink {
+		return invalidMCPRequest("target requires unscoped codex_apps, a connectorId, and a nonblank linkId or null")
 	}
 	return nil
 }
@@ -3989,21 +4069,21 @@ func resourceReadScopeKey(params *MCPResourceReadParams) string {
 	if params == nil {
 		return ""
 	}
-	return strings.TrimSpace(params.OriginCallID)
+	return params.OriginCallID
 }
 
 // resourceReadTargetKey distinguishes cached reads by direct app/account target
 // (Rust #47248): the same URI under two accounts must not share contents.
 func resourceReadTargetKey(params *MCPResourceReadParams) string {
-	if params == nil || params.Target == nil || strings.TrimSpace(params.OriginCallID) != "" {
+	if params == nil || params.Target == nil || params.OriginCallID != "" {
 		return ""
 	}
 	target := params.Target
 	link := "null"
 	if target.LinkID != nil {
-		link = "link:" + strings.TrimSpace(*target.LinkID)
+		link = "link:" + *target.LinkID
 	}
-	return "connector:" + strings.TrimSpace(target.ConnectorID) + "|" + link
+	return "connector:" + target.ConnectorID + "|" + link
 }
 
 func (s *MCPService) CallTool(params *MCPToolCallParams) (*MCPToolCallResponse, error) {

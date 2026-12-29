@@ -2,11 +2,13 @@ package appserver
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"time"
 
 	codexctx "codex_go/context"
 	"codex_go/features"
+	"codex_go/mcp"
 	"codex_go/retainedctx"
 	"codex_go/rollout"
 	"codex_go/session"
@@ -1340,5 +1342,257 @@ func markInheritedUserMessages(items []session.Item) {
 			item.Data = map[string]any{}
 		}
 		item.Data[harnessMetadataKey] = json.RawMessage(encoded)
+	}
+}
+
+// restoreMcpResourceOriginCheckpoint replays the thread's rollout into its
+// thread-owned MCP resource-origin store, mirroring Rust #39192/#70172's
+// Session cold-resume loop. It walks every rollout line in order:
+//   - compacted: restore mcp_resource_origins when present (null/absent leaves
+//     the current store untouched, matching Option<McpResourceOriginCheckpoint>)
+//   - event_msg: observe task_started/turn_started, completed McpToolCall items,
+//     legacy successful mcp_tool_call_end events, and thread_rolled_back
+//
+// Re-running replay is idempotent on the service (compaction restores replace
+// state and insert dedupes by call id + URI), and the router records the last
+// replayed rollout path/line count to avoid duplicate work unless history
+// changed or the service/thread was reset.
+func (r *RuntimeRouter) restoreMcpResourceOriginCheckpoint(threadID string) {
+	r.replayMcpResourceOrigins(threadID, false)
+}
+
+// resetAndReplayMcpResourceOrigins clears a thread's origins and replays its
+// retained rollout (used after revert / rollback so removed turns cannot leak).
+func (r *RuntimeRouter) resetAndReplayMcpResourceOrigins(threadID string) {
+	r.replayMcpResourceOrigins(threadID, true)
+}
+
+func (r *RuntimeRouter) replayMcpResourceOrigins(threadID string, reset bool) {
+	if r == nil {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" || r.services.ThreadRouter == nil {
+		return
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), false, false)
+	if err != nil || record == nil {
+		return
+	}
+	path := r.services.ThreadRouter.threadRolloutPath(record)
+	if strings.TrimSpace(path) == "" {
+		return
+	}
+	lines, _, err := rollout.Load(path)
+	if err != nil {
+		return
+	}
+	key := path + ":" + strconv.Itoa(len(lines))
+	r.mcpOriginReplayMu.Lock()
+	if r.mcpOriginReplayKeys == nil {
+		r.mcpOriginReplayKeys = map[string]string{}
+	}
+	if !reset && r.mcpOriginReplayKeys[threadID] == key {
+		r.mcpOriginReplayMu.Unlock()
+		return
+	}
+	r.mcpOriginReplayMu.Unlock()
+
+	service, managed := r.managedMCPServiceForThread(threadID, nil)
+	if !managed || service == nil {
+		service = r.mcpServiceForThread(threadID, nil)
+	}
+	if service == nil {
+		return
+	}
+	if reset {
+		service.ResetResourceOriginsForThread(threadID)
+	}
+	replayMcpResourceOriginsLines(service, threadID, lines)
+	r.mcpOriginReplayMu.Lock()
+	if r.mcpOriginReplayKeys == nil {
+		r.mcpOriginReplayKeys = map[string]string{}
+	}
+	r.mcpOriginReplayKeys[threadID] = key
+	r.mcpOriginReplayMu.Unlock()
+}
+
+// replayMcpResourceOriginsLines is the pure rollout->origins reducer mirroring
+// Rust Session cold resume (session.rs): compacted checkpoints restore when
+// present, and event_msg lines are observed in order.
+func replayMcpResourceOriginsLines(service *mcp.MCPService, threadID string, lines []rollout.Line) {
+	if service == nil {
+		return
+	}
+	for i := range lines {
+		line := &lines[i]
+		if line.Type == "compacted" {
+			payload := line.Payload
+			if len(payload) == 0 {
+				// Line structs built by tests may inline fields; use the payload
+				// only when present (Load always supplies payload for compacted).
+				continue
+			}
+			raw := rollout.RustCompactedMcpResourceOrigins(payload)
+			if len(raw) == 0 {
+				continue
+			}
+			checkpoint, decodeErr := mcp.UnmarshalResourceOriginCheckpoint(raw)
+			if decodeErr != nil || checkpoint == nil {
+				continue
+			}
+			service.RestoreResourceOriginCheckpointForThread(threadID, checkpoint)
+			continue
+		}
+		if line.Type == "event_msg" {
+			if line.ThreadRolledBack != nil {
+				service.ObserveResourceOriginRollbackForThread(threadID, int(line.ThreadRolledBack.NumTurns))
+				continue
+			}
+			event, ok := rollout.DecodeReplayMcpResourceOriginsEvent(line.Payload)
+			if !ok {
+				continue
+			}
+			applyReplayMcpResourceOriginEvent(service, threadID, event)
+			continue
+		}
+		if line.Type == "item" || len(line.Item) > 0 {
+			// Direct response-item lines are not event observations in Rust
+			// (McpToolCall items arrive via ItemCompleted / legacy end).
+			continue
+		}
+	}
+}
+
+func applyReplayMcpResourceOriginEvent(service *mcp.MCPService, threadID string, event rollout.ReplayMcpResourceOriginsEvent) {
+	if service == nil {
+		return
+	}
+	switch event.Kind {
+	case "turn_started":
+		service.ObserveResourceOriginTurnStartedForThread(threadID, event.TurnID)
+	case "thread_rolled_back":
+		service.ObserveResourceOriginRollbackForThread(threadID, event.NumTurns)
+	case "item_completed", "legacy_mcp_tool_call_end":
+		if !event.IsSuccess {
+			return
+		}
+		response := replayMcpResourceOriginResponse(event.Content)
+		originEvent := mcp.ResourceOriginEvent{
+			CallID:         event.CallID,
+			ThreadID:       threadID,
+			Server:         event.Server,
+			Tool:           event.Tool,
+			Arguments:      event.Arguments,
+			ConnectorID:    event.ConnectorID,
+			HasConnectorID: event.HasConnectorID,
+			LinkID:         event.LinkID,
+			HasLinkID:      event.HasLinkID,
+			URI:            event.URI,
+			HasURI:         event.URI != "",
+			Result:         response,
+		}
+		if event.CallCurrentTurn {
+			// Rust's legacy McpToolCallEnd observe uses the runtime's current
+			// turn id, not event.turn_id; HasTurnID=false makes remember use
+			// the observed current turn.
+			originEvent.HasTurnID = false
+		} else {
+			originEvent.TurnID = event.TurnID
+			originEvent.HasTurnID = true
+		}
+		service.RecordResourceOriginFromCall(originEvent)
+	}
+}
+
+func replayMcpResourceOriginResponse(content []any) *mcp.MCPToolCallResponse {
+	if content == nil {
+		return nil
+	}
+	blocks := make([]mcp.MCPToolCallContent, 0, len(content))
+	for _, raw := range content {
+		encoded, err := json.Marshal(raw)
+		if err != nil {
+			continue
+		}
+		var block mcp.MCPToolCallContent
+		if err := json.Unmarshal(encoded, &block); err != nil {
+			continue
+		}
+		blocks = append(blocks, block)
+	}
+	return &mcp.MCPToolCallResponse{Content: blocks}
+}
+
+// observeRuntimeMcpToolCallItem observes a completed runtime MCP tool-call
+// ThreadItem directly from the core item lifecycle, before any app-server
+// notification filtering. Rust's Session::record_event calls
+// mcp_runtime.observe_event(ItemCompleted) for every core item completion.
+func (r *RuntimeRouter) observeRuntimeMcpToolCallItem(threadID string, turnID string, threadItem ThreadItem) {
+	if r == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	payload := threadItemPayload(threadItem)
+	if payload == nil {
+		return
+	}
+	wrapped, err := json.Marshal(map[string]any{
+		"type":    "item_completed",
+		"turn_id": turnID,
+		"item":    map[string]any(payload),
+	})
+	if err != nil {
+		return
+	}
+	event, ok := rollout.DecodeReplayMcpResourceOriginsEvent(wrapped)
+	if !ok {
+		return
+	}
+	service := r.mcpServiceForThread(threadID, nil)
+	applyReplayMcpResourceOriginEvent(service, threadID, event)
+}
+
+// observeLiveMcpResourceOrigin records TurnStarted and completed McpToolCall
+// item notifications into the thread's MCP resource-origin store. Rust's
+// session observes every core event (not only delivered notifications), so
+// this runs before notification opt-out/sink checks.
+func (r *RuntimeRouter) observeLiveMcpResourceOrigin(method NotificationMethod, params any) {
+	if r == nil || params == nil {
+		return
+	}
+	switch method {
+	case NotificationTurnStarted:
+		notification, ok := params.(*TurnStartedNotification)
+		if !ok || notification == nil {
+			return
+		}
+		threadID := strings.TrimSpace(notification.ThreadID)
+		if threadID == "" || notification.Turn.ID == "" {
+			return
+		}
+		r.mcpServiceForThread(threadID, nil).ObserveResourceOriginTurnStartedForThread(threadID, notification.Turn.ID)
+	case NotificationItemCompleted:
+		notification, ok := params.(*ItemCompletedNotification)
+		if !ok || notification == nil {
+			return
+		}
+		threadID := strings.TrimSpace(notification.ThreadID)
+		if threadID == "" || notification.Item == nil {
+			return
+		}
+		wrapped, err := json.Marshal(map[string]any{
+			"type":    "item_completed",
+			"turn_id": notification.TurnID,
+			"item":    map[string]any(notification.Item),
+		})
+		if err != nil {
+			return
+		}
+		event, ok := rollout.DecodeReplayMcpResourceOriginsEvent(wrapped)
+		if !ok {
+			return
+		}
+		service := r.mcpServiceForThread(threadID, nil)
+		applyReplayMcpResourceOriginEvent(service, threadID, event)
 	}
 }

@@ -332,6 +332,13 @@ type ToolRegistryOptions struct {
 	// MCPResourceMessages carries the model catalog's `mcp_resources` entries
 	// for the built-in resource helpers (Rust #47677).
 	MCPResourceMessages *model.McpResourceToolMessages
+	// MCPResourceOriginCallID mirrors Rust #70172: the feature
+	// apps_resource_links is enabled and codex_apps is configured, so
+	// read_mcp_resource exposes origin_call_id.
+	MCPResourceOriginCallID bool
+	// MCPAppsResourceLinks mirrors features.apps_resource_links for the MCP
+	// executors' provenance recording and link annotation.
+	MCPAppsResourceLinks bool
 	// ContextManagementMessages carries the model catalog entries for
 	// new_context and get_context_remaining (Rust #56313).
 	ContextManagementMessages *model.ContextManagementToolMessages
@@ -877,7 +884,7 @@ func BuildToolRegistry(options *ToolRegistryOptions) (*tool.Registry, error) {
 		// Rust #67955: an opted-in model gets the helpers grouped under mcp_utils so
 		// tool search and Code Mode discover them; every other model keeps the direct
 		// functions, including one whose MCP server already claims that namespace.
-		if err := registerMCPResourceHandlersWithNamespace(registry, options.MCPService, options.MCPResourceMessages, mcpResourceToolNamespaceFor(options), options.ThreadID); err != nil {
+		if err := registerMCPResourceHandlersWithOptions(registry, options.MCPService, options.MCPResourceMessages, mcpResourceToolNamespaceFor(options), options.MCPResourceOriginCallID, options.ThreadID); err != nil {
 			return nil, err
 		}
 	}
@@ -1429,6 +1436,7 @@ func registerMCPToolSet(registry *tool.Registry, options *ToolRegistryOptions, t
 			SessionID:                         options.SessionID,
 			WindowID:                          options.WindowID,
 			ConnectorAuthFailureObserver:      options.MCPConnectorAuthFailureObserver,
+			AppsResourceLinks:                 options.MCPAppsResourceLinks,
 		})
 		// Rust drops a tool whose declaration cannot be built: an encrypted schema
 		// that would lose its markers or exceed its budget is refused rather than

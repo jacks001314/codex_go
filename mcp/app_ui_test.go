@@ -95,8 +95,8 @@ func TestApplyMCPAppOutputMetadataMirrorsTrustedCapture(t *testing.T) {
 	appsMeta := map[string]any{
 		"ui":        map[string]any{"resourceUri": "ui://widgets/calendar"},
 		"openai/ui": map[string]any{"preferredModelDisplayMode": "fullscreen"},
+		"link_id":   "link_calendar",
 		"_codex_apps": map[string]any{
-			"link_id":      "link_calendar",
 			"resource_uri": "ui://widgets/calendar/create_event",
 		},
 	}
