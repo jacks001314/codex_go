@@ -69,6 +69,15 @@ type threadPresentation struct {
 	olderHistoryCursor string
 	// olderHistoryLoading guards one in-flight older-history fetch.
 	olderHistoryLoading bool
+	// transcriptPreloadedCloud marks the bounded Cloud transcript window that
+	// refills spare viewport rows after completed turns collapse (Rust #70209).
+	transcriptPreloadedCloud bool
+	// cloudViewportPages counts automatic refill requests, including empty pages.
+	// Four is the Rust #70209 limit; an upward scroll lifts it for manual paging.
+	cloudViewportPages int
+	// cloudManualHistoryPaging becomes true after the reader scrolls upward,
+	// turning bounded automatic refill into manual PageUp/Home paging.
+	cloudManualHistoryPaging bool
 	// loadOlderHistory fetches the page before olderHistoryCursor.
 	loadOlderHistory OlderHistoryLoadFunc
 	// followControlRow/Column/Width locate the painted return-to-latest control
@@ -222,12 +231,21 @@ func (v *ThreadViews) scrollTranscript(rows int) {
 	v.resumeFollowAfterApproval = ""
 	if rows < 0 {
 		v.transcript.ScrollUp(-rows)
+		v.markCloudHistoryPrefetch()
 	} else {
 		v.transcript.ScrollDown(rows)
 	}
 	v.activityFollow = v.transcript.AtBottom()
 	if v.activityFollow {
 		v.transcriptUnseenActivity = false
+	}
+}
+
+// markCloudHistoryPrefetch lifts the automatic Cloud refill bound once the
+// reader scrolls up, matching Rust #70209's prefetch-on-scroll behavior.
+func (v *ThreadViews) markCloudHistoryPrefetch() {
+	if v != nil && v.transcriptPreloadedCloud {
+		v.cloudManualHistoryPaging = true
 	}
 }
 
@@ -259,6 +277,9 @@ func (v *ThreadViews) resetSelectedPresentation() {
 	v.transcriptSelectionRegion = transcriptMouseSelectionRegion{}
 	v.transcriptUnseenActivity = false
 	v.transcriptHistoryPartial = false
+	v.transcriptPreloadedCloud = false
+	v.cloudViewportPages = 0
+	v.cloudManualHistoryPaging = false
 	v.transcriptSeenRevisionSet = false
 	v.recapDeferredFeedback = nil
 }

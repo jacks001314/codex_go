@@ -792,7 +792,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		OnSaveCloudThreadName:          cloudThreadNameSaver,
 		OnLoadTranscriptPreview:        interactiveRemoteTranscriptPreviewHandler(ctx, endpoint),
 		OnReadSessionTranscript:        interactiveRemoteSessionTranscriptHandler(ctx, endpoint, showRawReasoning),
-		LoadOlderHistory:               interactiveRemoteOlderHistoryLoaderWithRegistry(ctx, endpoint, historyRegistry),
+		LoadOlderHistory:               interactiveRemoteOlderHistoryLoaderWithRegistryAndRoot(ctx, endpoint, root, historyRegistry),
 		OnSidebarFiles:                 onSidebarFiles,
 		OnSidebarDocument:              onSidebarDocument,
 		OnOpenTranscriptFile: func(request codextea.TranscriptFileOpenRequest) error {
@@ -819,7 +819,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 			return interactiveRemoteAgentThreadEntries(ctx, endpoint, currentThreadID)
 		},
 		OnSwitchAgent: func(threadID string) (codextea.AgentThreadSwitchResponse, error) {
-			return interactiveRemoteSwitchAgentThread(ctx, endpoint, root, threadID)
+			return interactiveRemoteSwitchAgentThreadWithHistory(ctx, endpoint, root, threadID, historyRegistry)
 		},
 		OnReleaseStartupThread: interactiveRemoteReleaseStartupThreadHandler(ctx, endpoint),
 		// Rust #58720: after a transport failure the server replays the
@@ -2422,19 +2422,24 @@ func interactiveRemoteResumeSessionHandlerWithHistory(ctx context.Context, endpo
 			return codextea.SessionResumeResponse{}, err
 		}
 		resumeParams.ExcludeTurns = paginatedHistory
-		resumed, resumeErr := remoteTUIResumeThreadForNavigation(ctx, client, resumeParams)
+		resumed, cloudWindow, resumeErr := remoteTUIResumeThreadForNavigationWindow(ctx, client, resumeParams, "")
 		if resumeErr == nil && resumed != nil && resumed.Thread != nil {
-			olderCursor := ""
-			if paginatedHistory {
+			olderCursor := cloudWindow.NextItemCursor
+			cloudPreload := client.threadParamsMode == ThreadParamsModeCloud
+			if paginatedHistory && !cloudPreload {
 				olderCursor, err = remoteTUIHydrateInitialPaginatedHistory(ctx, client, resumed.Thread, historyRegistry)
 				if err != nil {
 					return codextea.SessionResumeResponse{}, err
 				}
 			}
+			if cloudPreload {
+				registerCloudInitialHistoryWindow(resumed.Thread, cloudWindow, historyRegistry)
+			}
 			response := remoteTUIResumeResponseFromThread(resumed.Thread)
 			response.ThreadSettings = remoteTUISettingsFromResume(resumed)
 			response.HasOlderHistory = olderCursor != ""
 			response.OlderHistoryCursor = olderCursor
+			response.PreloadedCloud = cloudPreload
 			return response, nil
 		}
 		providerErr := remoteTUIModelProviderError(resumeErr)
@@ -3040,6 +3045,10 @@ func remoteTUIAgentDescendantThreads(ctx context.Context, client *remoteAppServe
 }
 
 func interactiveRemoteSwitchAgentThread(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, threadID string) (codextea.AgentThreadSwitchResponse, error) {
+	return interactiveRemoteSwitchAgentThreadWithHistory(ctx, endpoint, root, threadID, nil)
+}
+
+func interactiveRemoteSwitchAgentThreadWithHistory(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, threadID string, historyRegistry *interactiveHistoryRegistry) (codextea.AgentThreadSwitchResponse, error) {
 	threadID = strings.TrimSpace(threadID)
 	if threadID == "" {
 		return codextea.AgentThreadSwitchResponse{}, errors.New("agent switch requires a thread id")
@@ -3066,10 +3075,17 @@ func interactiveRemoteSwitchAgentThread(ctx context.Context, endpoint *appserver
 	if err != nil {
 		return codextea.AgentThreadSwitchResponse{}, err
 	}
-	resumed, resumeErr := remoteTUIResumeThreadForNavigation(ctx, client, resumeParams)
+	resumed, cloudWindow, resumeErr := remoteTUIResumeThreadForNavigationWindow(ctx, client, resumeParams, "")
 	if resumeErr == nil && resumed != nil && resumed.Thread != nil {
+		cloudPreload := client.threadParamsMode == ThreadParamsModeCloud
+		if cloudPreload {
+			registerCloudInitialHistoryWindow(resumed.Thread, cloudWindow, historyRegistry)
+		}
 		response := remoteTUIAgentSwitchResponseFromThread(resumed.Thread)
 		response.ThreadSettings = remoteTUISettingsFromResume(resumed)
+		response.HasOlderHistory = cloudWindow.NextItemCursor != ""
+		response.OlderHistoryCursor = cloudWindow.NextItemCursor
+		response.PreloadedCloud = cloudPreload
 		return response, nil
 	}
 	providerErr := remoteTUIModelProviderError(resumeErr)
@@ -3307,13 +3323,25 @@ func interactiveRemoteOlderHistoryLoader(ctx context.Context, endpoint *appserve
 }
 
 func interactiveRemoteOlderHistoryLoaderWithRegistry(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, registry *interactiveHistoryRegistry) codextea.OlderHistoryLoadFunc {
+	return interactiveRemoteOlderHistoryLoaderWithRegistryAndRoot(ctx, endpoint, nil, registry)
+}
+
+func interactiveRemoteOlderHistoryLoaderWithRegistryAndRoot(ctx context.Context, endpoint *appserverdaemon.RemoteAppServerEndpoint, root *cli.RootOptions, registry *interactiveHistoryRegistry) codextea.OlderHistoryLoadFunc {
 	return func(threadID string, cursor string) (codextea.OlderHistoryPage, error) {
 		threadID = strings.TrimSpace(threadID)
 		cursor = strings.TrimSpace(cursor)
 		if threadID == "" || cursor == "" {
 			return codextea.OlderHistoryPage{}, nil
 		}
-		client, err := openRemoteSessionClient(ctx, endpoint)
+		if registry != nil {
+			registry.mu.Lock()
+			state := registry.threads[threadID]
+			registry.mu.Unlock()
+			if state != nil && state.cloud {
+				return remoteTUIFetchOlderHistoryPage(ctx, endpoint, root, registry, threadID, cursor)
+			}
+		}
+		client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
 		if err != nil {
 			return codextea.OlderHistoryPage{}, err
 		}
@@ -3367,6 +3395,28 @@ func interactiveRemoteOlderHistoryLoaderWithRegistry(ctx context.Context, endpoi
 		messages := remoteTUIThreadMessagesFromOlderTurns(turns, reasoningProjectionChatWidget, false)
 		return codextea.OlderHistoryPage{Messages: messages, Cursor: next, HasOlder: next != ""}, nil
 	}
+}
+
+// registerCloudInitialHistoryWindow records the bounded Cloud transcript so
+// later older-page reads can extend the item window and fetch missing turn
+// metadata through the same attachment state.
+func registerCloudInitialHistoryWindow(thread *appserver.Thread, window cloudInitialHistoryWindow, registry *interactiveHistoryRegistry) {
+	if thread == nil || registry == nil {
+		return
+	}
+	threadID := strings.TrimSpace(thread.ID)
+	if threadID == "" {
+		return
+	}
+	var nextTurnCursor *string
+	if strings.TrimSpace(window.NextTurnCursor) != "" {
+		cursor := window.NextTurnCursor
+		nextTurnCursor = &cursor
+	}
+	state := &interactiveHistoryState{thread: thread, cloud: true, nextTurnCursor: nextTurnCursor}
+	registry.mu.Lock()
+	registry.threads[threadID] = state
+	registry.mu.Unlock()
 }
 
 // remoteTUIReadThreadForViewing loads a read-only history snapshot of a
@@ -3820,6 +3870,7 @@ func remoteTUIMessageFromThreadItemInTurn(item appserver.ThreadItem, projection 
 			Role:            codextui.RoleAssistant,
 			Text:            text,
 			RawText:         text,
+			Phase:           remoteTUIAnyString(item.Data["phase"]),
 			AsyncQuestions:  tuiMessageAsyncQuestions(item.Data["questions"]),
 			FileEnvironment: item.FileEnvironment,
 			// Rust #60335: keep the restored item identity so the live

@@ -26,6 +26,9 @@ var errInteractivePaginatedHistoryUnavailable = errors.New("paginated history is
 type interactiveHistoryState struct {
 	thread         *appserver.Thread
 	nextTurnCursor *string
+	// cloud marks a prepared Cloud transcript whose separate turn window can
+	// require metadata-only extension before an item can be projected.
+	cloud bool
 }
 
 type interactiveHistoryRegistry struct {

@@ -1,7 +1,9 @@
 package tea
 
 import (
+	"errors"
 	"strings"
+	"time"
 
 	bubbletea "charm.land/bubbletea/v2"
 
@@ -41,15 +43,24 @@ type OlderHistoryPage struct {
 
 // olderHistoryLoadedMsg carries the async result of one page fetch.
 type olderHistoryLoadedMsg struct {
-	threadID string
-	page     OlderHistoryPage
-	err      error
+	threadID  string
+	page      OlderHistoryPage
+	err       error
+	automatic bool
 }
 
+const (
+	cloudViewportHistoryPageLimit = 4
+	cloudViewportHistoryTimeout   = 5 * time.Second
+)
+
 // maybeLoadOlderHistory starts the next older page when the reader sits on the
-// top row of a partial transcript (Rust App::maybe_load_older_history). A
-// transcript shorter than the view keeps asking until the screen is filled or
-// the thread begins.
+// top row of a partial transcript (Rust App::maybe_load_older_history). For a
+// preloaded Cloud transcript with collapsed turns it also refills spare
+// viewport rows automatically, bounded to four pages (Rust #70209). An empty
+// page still consumes one of those four reads; an upward scroll turns on manual
+// paging, so interaction that merely pins the viewport (selection or Find) does
+// not lift the bound.
 func (m *Model) maybeLoadOlderHistory() bubbletea.Cmd {
 	if m == nil || m.loadOlderHistory == nil || m.olderHistoryLoading || !m.transcriptHistoryPartial {
 		return nil
@@ -59,24 +70,127 @@ func (m *Model) maybeLoadOlderHistory() bubbletea.Cmd {
 	if cursor == "" || threadID == "" {
 		return nil
 	}
+	automatic := false
+	if m.transcriptPreloadedCloud {
+		if m.cloudAutomaticRefillEligible() && !m.cloudManualHistoryPaging {
+			if m.cloudViewportPages >= cloudViewportHistoryPageLimit {
+				return nil
+			}
+			automatic = true
+		} else if m.cloudTranscriptControlsNeedHistory() {
+			return nil
+		}
+	}
+	nearStart := false
+	if m.transcriptPreloadedCloud {
+		nearStart = m.transcript.YOffset <= m.cloudNearStartThreshold()
+	}
 	if m.overlay != nil {
-		if !m.overlayTranscript || m.overlay.YOffset() > 0 {
+		if !m.overlayTranscript {
+			return nil
+		}
+		offset := m.overlay.YOffset()
+		limit := 0
+		if m.transcriptPreloadedCloud {
+			limit = m.cloudNearStartThreshold()
+		}
+		if offset > limit {
+			return nil
+		}
+	} else if m.transcriptPreloadedCloud {
+		if !nearStart {
 			return nil
 		}
 	} else if m.transcript.YOffset > 0 {
 		return nil
 	}
+	if automatic {
+		if m.transcript.Height <= 0 || len(m.transcript.lines) >= m.transcript.Height || !m.activityFollow || !m.transcript.AtBottom() {
+			return nil
+		}
+	} else if m.transcriptPreloadedCloud && !m.cloudManualHistoryPaging {
+		// Rust #70209: selecting text or opening Find can pin the viewport near
+		// the start; only an upward scroll may turn that into manual paging.
+		return nil
+	}
 	load := m.loadOlderHistory
 	m.olderHistoryLoading = true
-	return func() bubbletea.Msg {
-		page, err := load(threadID, cursor)
-		return olderHistoryLoadedMsg{threadID: threadID, page: page, err: err}
+	if automatic {
+		m.cloudViewportPages++
 	}
+	return func() bubbletea.Msg {
+		page, err := loadOlderHistoryWithTimeout(load, threadID, cursor, automatic)
+		return olderHistoryLoadedMsg{threadID: threadID, page: page, err: err, automatic: automatic}
+	}
+}
+
+// cloudNearStartThreshold mirrors Rust TranscriptView::near_start: a Cloud
+// preload starts manual/automatic paging once the viewport is within one
+// screen height of the oldest loaded row, rather than requiring exact y=0.
+func (m *Model) cloudNearStartThreshold() int {
+	if m == nil {
+		return 0
+	}
+	return max(m.transcript.Height, 0)
+}
+
+// loadOlderHistoryWithTimeout bounds optional automatic Cloud refill reads to
+// Rust #70209's SCROLLBACK_REFILL_MAX_WAIT so they cannot hold the viewport
+// indefinitely. Manual paging keeps the existing unbounded request semantics.
+func loadOlderHistoryWithTimeout(load OlderHistoryLoadFunc, threadID, cursor string, automatic bool) (OlderHistoryPage, error) {
+	if !automatic || load == nil {
+		if load == nil {
+			return OlderHistoryPage{}, nil
+		}
+		return load(threadID, cursor)
+	}
+	type outcome struct {
+		page OlderHistoryPage
+		err  error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		page, err := load(threadID, cursor)
+		done <- outcome{page: page, err: err}
+	}()
+	timer := time.NewTimer(cloudViewportHistoryTimeout)
+	defer timer.Stop()
+	select {
+	case result := <-done:
+		return result.page, result.err
+	case <-timer.C:
+		return OlderHistoryPage{}, errors.New("history request timed out")
+	}
+}
+
+// cloudAutomaticRefillEligible mirrors the Rust #70209 viewport refill gates:
+// owned Rich transcript, collapse enabled, no active selection/find/focus.
+func (m *Model) cloudAutomaticRefillEligible() bool {
+	if m == nil || !m.ownedScreen || m.rawOutput || !m.collapseTurnDetails || m.overlay != nil {
+		return false
+	}
+	if m.transcriptPreloadedCloud && (m.transcriptSelection.active || m.renderedSelection.active || m.mainFind.active() || m.activityFocus.active || m.modal != nil) {
+		return false
+	}
+	return true
+}
+
+// cloudTranscriptControlsNeedHistory keeps interactive transcript modes from
+// requesting older history on their own.
+func (m *Model) cloudTranscriptControlsNeedHistory() bool {
+	if m == nil || !m.transcriptPreloadedCloud {
+		return false
+	}
+	return m.transcriptSelection.active || m.renderedSelection.active || m.mainFind.active() || m.activityFocus.active || m.modal != nil
 }
 
 // applyOlderHistoryPage splices a loaded page above the window and keeps the
 // reading position and backtrack selection on the prompts that were visible.
 func (m *Model) applyOlderHistoryPage(threadID string, page OlderHistoryPage, err error) {
+	m.applyOlderHistoryPageWithMode(threadID, page, err, false)
+}
+
+func (m *Model) applyOlderHistoryPageWithMode(threadID string, page OlderHistoryPage, err error, automatic bool) {
 	if m == nil || m.State == nil {
 		return
 	}
@@ -86,10 +200,18 @@ func (m *Model) applyOlderHistoryPage(threadID string, page OlderHistoryPage, er
 		return
 	}
 	if err != nil {
+		if automatic {
+			m.cloudViewportPages = cloudViewportHistoryPageLimit
+		}
 		return
 	}
 	m.olderHistoryCursor = page.Cursor
 	m.transcriptHistoryPartial = page.HasOlder
+	if automatic && len(page.Messages) == 0 {
+		// Empty pages count toward the four automatic reads. Returning here
+		// leaves the next Update pass to schedule the next bounded fill.
+		return
+	}
 	if len(page.Messages) == 0 {
 		return
 	}

@@ -10,8 +10,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"codex_go/appserver"
+	"codex_go/appserverdaemon"
 	"codex_go/cli"
 	"codex_go/cloudbackend"
 	"codex_go/cloudclient"
@@ -264,7 +266,7 @@ func TestCloudNavigationExtendsTurnWindowForItemPagesLikeRust(t *testing.T) {
 		root:             &cli.RootOptions{Remote: "cloud"},
 	}
 
-	resumed, err := remoteTUIResumeThreadForNavigation(context.Background(), client, appserver.ThreadResumeParams{ThreadID: "new"})
+	resumed, cloudWindow, err := remoteTUIResumeThreadForNavigationWindow(context.Background(), client, appserver.ThreadResumeParams{ThreadID: "new"}, "")
 	if err != nil {
 		t.Fatalf("resume: %v", err)
 	}
@@ -275,21 +277,77 @@ func TestCloudNavigationExtendsTurnWindowForItemPagesLikeRust(t *testing.T) {
 		t.Fatalf("turn order = %q, %q", resumed.Thread.Turns[0].ID, resumed.Thread.Turns[1].ID)
 	}
 	items := resumed.Thread.Turns[0].Items
-	if len(items) != 2 || items[0].ID != "item-1" || items[1].ID != "item-2" {
-		t.Fatalf("items = %#v, want chronological item-1 then item-2", items)
+	if len(items) != 1 || items[0].ID != "item-2" {
+		t.Fatalf("initial items = %#v, want only the first newer item page", items)
+	}
+	if cloudWindow.NextItemCursor != "items-2" {
+		t.Fatalf("next item cursor = %q, want items-2", cloudWindow.NextItemCursor)
 	}
 	response := remoteTUIAgentSwitchResponseFromThread(resumed.Thread)
-	older := -1
-	newer := -1
-	for index, message := range response.Messages {
-		switch message.Text {
-		case "older":
-			older = index
-		case "newer":
-			newer = index
-		}
+	if len(response.Messages) == 0 || response.Messages[0].Text != "newer" {
+		t.Fatalf("initial transcript = %#v, want only newer", response.Messages)
 	}
-	if older < 0 || newer < 0 || older > newer {
-		t.Fatalf("transcript order = %#v", response.Messages)
+}
+
+// TestCloudPreloadPagesOlderHistoryLikeRust covers the #70209 Cloud path: the
+// initial preload keeps only the first item page behind an explicit cursor, and
+// the registered Cloud history loader subsequently projects the older page and
+// advances the thread's merged items.
+func TestCloudPreloadPagesOlderHistoryLikeRust(t *testing.T) {
+	source := &pagedPreparedCloudSource{}
+	previous := openCloudTUIAppServerForSession
+	openCloudTUIAppServerForSession = func(ctx context.Context, _ *cli.RootOptions) (cloudAppServerRequester, error) {
+		return cloudbackend.Connect(ctx, source, nil), nil
+	}
+	defer func() { openCloudTUIAppServerForSession = previous }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	endpoint := appserverdaemon.NewCloudEndpoint()
+	root := &cli.RootOptions{Remote: "cloud"}
+
+	backend := cloudbackend.Connect(ctx, source, nil)
+	t.Cleanup(backend.Close)
+	transport := newCloudAppServerTransport(ctx, backend)
+	t.Cleanup(transport.close)
+	client := &remoteAppServerTUIClient{
+		transport:        transport,
+		threadParamsMode: ThreadParamsModeCloud,
+		root:             root,
+	}
+
+	resumed, window, err := remoteTUIResumeThreadForNavigationWindow(ctx, client, appserver.ThreadResumeParams{ThreadID: "new"}, "")
+	if err != nil {
+		t.Fatalf("resume: %v", err)
+	}
+	if resumed.Thread == nil || len(resumed.Thread.Turns) != 2 {
+		t.Fatalf("hydrated turns = %#v", resumed.Thread)
+	}
+	if window.NextItemCursor != "items-2" {
+		t.Fatalf("initial older cursor = %q, want items-2", window.NextItemCursor)
+	}
+	response := remoteTUIAgentSwitchResponseFromThread(resumed.Thread)
+	if got := response.Messages; len(got) != 1 || got[0].Text != "newer" {
+		t.Fatalf("initial messages = %#v, want only newer item", got)
+	}
+
+	registry := &interactiveHistoryRegistry{threads: map[string]*interactiveHistoryState{}}
+	registerCloudInitialHistoryWindow(resumed.Thread, window, registry)
+	loader := interactiveRemoteOlderHistoryLoaderWithRegistryAndRoot(ctx, endpoint, root, registry)
+	page, err := loader("new", window.NextItemCursor)
+	if err != nil {
+		t.Fatalf("Cloud older history loader: %v", err)
+	}
+	if len(page.Messages) != 1 || page.Messages[0].Text != "older" {
+		t.Fatalf("older page messages = %#v, want older item", page.Messages)
+	}
+	if page.HasOlder || page.Cursor != "" {
+		t.Fatalf("older page cursor = %q hasOlder=%v, want exhausted", page.Cursor, page.HasOlder)
+	}
+	registry.mu.Lock()
+	items := append([]appserver.ThreadItem(nil), registry.threads["new"].thread.Turns[0].Items...)
+	registry.mu.Unlock()
+	if len(items) != 2 || items[0].ID != "item-1" || items[1].ID != "item-2" {
+		t.Fatalf("merged turn items = %#v, want [item-1, item-2]", items)
 	}
 }

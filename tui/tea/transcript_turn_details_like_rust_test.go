@@ -246,3 +246,126 @@ func TestTurnDetailDeclinedCountsLikeRust(t *testing.T) {
 		t.Fatalf("mixed declined summary = %#v", collapsed)
 	}
 }
+
+// TestTurnDetailFinalAnswerPhaseClosesCompletedTurnLikeRust ensures a restored
+// Cloud final_answer phase can close the preceding tool run without a plain
+// assistant completion message.
+func TestTurnDetailFinalAnswerPhaseClosesCompletedTurnLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "check the build"},
+		turnDetailToolMessage("exec-1", "Ran go test\n  └ ok"),
+		{Role: codextui.RoleAssistant, Text: "all checks passed", Phase: messagePhaseFinalAnswer},
+	}
+	collapsed := CollapseTurnDetails(messages, nil)
+	if collapsed == nil {
+		t.Fatal("final_answer phase did not close the completed tool run")
+	}
+	if !collapsed[1].TurnDetailSummary || collapsed[1].Text != "▸ Ran go test" {
+		t.Fatalf("final_answer turn summary = %#v", collapsed[1])
+	}
+}
+
+// TestCollapseTurnDetailsPreviewUsesExplicitFinalAnswerLikeRust covers the
+// cached-preview completion rule: an explicit final answer folds earlier
+// progress, keeps partial/final answers, stops at the next prompt, and never
+// treats commentary or partial_answer alone as completion.
+func TestCollapseTurnDetailsPreviewUsesExplicitFinalAnswerLikeRust(t *testing.T) {
+	messages := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "first"},
+		{Role: codextui.RoleAssistant, Text: "earlier progress", Phase: "commentary"},
+		{Role: codextui.RoleAssistant, Text: "partial answer", Phase: messagePhasePartialAnswer},
+		{Role: codextui.RoleAssistant, Text: "saved response", Phase: messagePhaseFinalAnswer},
+		{Role: codextui.RoleUser, Text: "next"},
+		{Role: codextui.RoleAssistant, Text: "live progress", Phase: "commentary"},
+	}
+	collapsed := CollapseTurnDetailsPreview(messages, nil)
+	if collapsed == nil {
+		t.Fatal("explicit final answer did not fold earlier progress")
+	}
+	if strings.TrimSpace(collapsed[1].Text) != "" {
+		t.Fatalf("earlier progress was not folded: %#v", collapsed[1])
+	}
+	if collapsed[2].Text != "partial answer" || collapsed[3].Text != "saved response" {
+		t.Fatalf("partial/final answers changed: %#v", collapsed)
+	}
+	if collapsed[4].Text != "next" || collapsed[5].Text != "live progress" {
+		t.Fatalf("next prompt or live progress changed: %#v", collapsed)
+	}
+
+	noPreviewFinal := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "first"},
+		{Role: codextui.RoleAssistant, Text: "working", Phase: "commentary"},
+		{Role: codextui.RoleAssistant, Text: "partial", Phase: messagePhasePartialAnswer},
+	}
+	if got := CollapseTurnDetailsPreview(noPreviewFinal, nil); got != nil {
+		t.Fatalf("preview without explicit final answer was folded: %#v", got)
+	}
+
+	withTwoProgress := []codextui.Message{
+		{Role: codextui.RoleUser, Text: "first"},
+		{Role: codextui.RoleAssistant, Text: "keep this progress", Phase: "commentary"},
+		{Role: codextui.RoleAssistant, Text: "fold this progress", Phase: "commentary"},
+		{Role: codextui.RoleAssistant, Text: "saved response", Phase: messagePhaseFinalAnswer},
+	}
+	expanded := map[int]bool{1: true}
+	kept := CollapseTurnDetailsPreview(withTwoProgress, func(index int) bool { return expanded[index] })
+	if kept == nil || kept[1].Text != "keep this progress" || strings.TrimSpace(kept[2].Text) != "" {
+		t.Fatalf("expanded preview progress was not preserved selectively: %#v", kept)
+	}
+}
+
+// TestWiredTranscriptCollapsesAndFindRevealsCompletedTurnLikeRust exercises the
+// owned main transcript: collapsed rows are summarized, expansion restores the
+// tool output, and Find temporarily reveals the matched folded message.
+func TestWiredTranscriptCollapsesAndFindRevealsCompletedTurnLikeRust(t *testing.T) {
+	enabled := true
+	state := codextui.NewState(nil)
+	state.SetThreadID("thread-collapse-main")
+	state.AddMessage(codextui.RoleUser, "inspect the repo")
+	state.AddHistoryMessage(turnDetailToolMessage("exec-1", "Ran ls\n  └ tool-output-one"))
+	state.AddHistoryMessage(turnDetailToolMessage("exec-2", "Ran pwd\n  └ tool-output-two"))
+	state.AddMessage(codextui.RoleAssistant, "all done")
+	state.Messages[len(state.Messages)-1].Phase = messagePhaseFinalAnswer
+	model := NewModel(state, Options{Width: 80, Height: 20, CollapseTurnDetails: &enabled})
+	model.refreshTranscript()
+	content := strings.Join(model.transcript.lines, "\n")
+	if !strings.Contains(content, "▸ Ran 2 commands") {
+		t.Fatalf("main transcript lost the turn summary:\n%s", content)
+	}
+	if strings.Contains(content, "tool-output-one") || strings.Contains(content, "tool-output-two") {
+		t.Fatalf("main transcript kept folded tool output:\n%s", content)
+	}
+	index := model.transcriptActivityMessageForIDs([]string{"exec-1"})
+	if index < 0 {
+		t.Fatal("collapsed activity row is not addressable")
+	}
+	model.activityFocus.expanded = map[string]bool{}
+	for _, key := range model.transcriptActivityKeys(index) {
+		model.activityFocus.expanded[key] = true
+	}
+	model.refreshTranscript()
+	expanded := strings.Join(model.transcript.lines, "\n")
+	if !strings.Contains(expanded, "tool-output-one") || strings.Contains(expanded, "▸ Ran 2 commands") {
+		t.Fatalf("expanded main transcript did not restore details:\n%s", expanded)
+	}
+
+	// Find relies on a temporary per-message expansion map. It must reveal a
+	// matched tool row without mutating the disclosure state.
+	model.activityFocus.expanded = nil
+	model.mainFind = mainTranscriptFind{
+		accepted:        true,
+		query:           "tool-output-two",
+		matches:         []transcriptFindMatch{{message: 2, line: 1}},
+		index:           0,
+		matchesRevision: model.State.MessagesRevision,
+		matchesWidth:    firstPositive(model.transcript.Width, model.width),
+	}
+	findContent, _ := model.renderMainTranscriptFindContent()
+	findStrip := utils.StripANSI(findContent)
+	if !strings.Contains(findStrip, "tool-output-two") {
+		t.Fatalf("Find did not reveal the folded matched message:\n%s", findStrip)
+	}
+	if strings.Contains(findStrip, "▸ Ran 2 commands") {
+		t.Fatalf("Find left the matched tool group collapsed:\n%s", findStrip)
+	}
+}

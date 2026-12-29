@@ -421,6 +421,9 @@ func (m *Model) applyAgentSwitchResult(message AgentSwitchResultMsg) {
 		m.transcriptHistoryPartial = message.Response.HasOlderHistory
 		m.olderHistoryCursor = strings.TrimSpace(message.Response.OlderHistoryCursor)
 		m.olderHistoryLoading = false
+		m.transcriptPreloadedCloud = message.Response.PreloadedCloud
+		m.cloudViewportPages = 0
+		m.cloudManualHistoryPaging = false
 		// Rust agents_overview.rs #45980: a summary-only read-only snapshot
 		// tells the user that intermediate items are unavailable.
 		if notice := strings.TrimSpace(message.Response.HistoryNotice); notice != "" {

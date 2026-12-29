@@ -229,12 +229,58 @@ func turnDetailCompletes(messages []codextui.Message, from int) bool {
 			return false
 		case codextui.RoleAssistant:
 			phase := strings.ToLower(strings.TrimSpace(message.Phase))
-			if phase == "" || phase == "final" {
+			if phase == "" || phase == "final" || phase == messagePhaseFinalAnswer {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// CollapseTurnDetailsPreview rewrites a cached Cloud preview that has no turn
+// metadata (Rust #70209). An explicit final answer closes the progress and
+// commentary before it while ongoing work stays visible. Partial answers and
+// commentary are never treated as completion markers.
+func CollapseTurnDetailsPreview(messages []codextui.Message, expanded func(index int) bool) []codextui.Message {
+	if len(messages) == 0 {
+		return nil
+	}
+	collapsed := make([]codextui.Message, len(messages))
+	copy(collapsed, messages)
+	changed := false
+	for index := len(messages) - 1; index >= 0; index-- {
+		message := messages[index]
+		if message.Role != codextui.RoleAssistant {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(message.Phase)) != messagePhaseFinalAnswer {
+			continue
+		}
+		for progress := index - 1; progress >= 0; progress-- {
+			candidate := messages[progress]
+			if candidate.Role == codextui.RoleUser {
+				break
+			}
+			if candidate.Role != codextui.RoleAssistant {
+				continue
+			}
+			phase := strings.ToLower(strings.TrimSpace(candidate.Phase))
+			if phase == messagePhasePartialAnswer || phase == messagePhaseFinalAnswer {
+				continue
+			}
+			if expanded != nil && expanded(progress) {
+				continue
+			}
+			// Progress/commentary emitted before the final answer belongs to
+			// the completed turn and is folded while the final answer remains.
+			collapsed[progress] = codextui.Message{}
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return collapsed
 }
 
 // CollapseTurnDetails rewrites a conversation for the full-screen transcript so

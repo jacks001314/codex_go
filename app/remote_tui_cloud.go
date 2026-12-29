@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"codex_go/appserver"
+	"codex_go/appserverdaemon"
 	"codex_go/auth"
 	"codex_go/cli"
 	"codex_go/cloudbackend"
@@ -496,14 +497,33 @@ const remoteTUICloudInitialHistoryTurns = 5
 // remoteTUICloudHistoryItemPageLimit mirrors Rust HISTORY_ITEM_PAGE_LIMIT.
 const remoteTUICloudHistoryItemPageLimit = 100
 
-// remoteTUILoadCloudInitialHistory hydrates a provisional Cloud attachment:
-// the newest turn page plus every thread item page that continues from it,
-// extending the turn window when an item belongs to an older turn (Rust
-// hydrate_initial_thread_history, HistoryHydrationScope::Initial). The
-// attachment is not displayed until the caller commits it.
+// cloudInitialHistoryWindow is the bounded initial Cloud history window.
+// Rust #70209 loads one item page for a visible/preloaded conversation and
+// retains the continuation cursor for viewport refill and manual paging.
+type cloudInitialHistoryWindow struct {
+	Turns          []appserver.Turn
+	NextTurnCursor string
+	NextItemCursor string
+}
+
+// remoteTUILoadCloudInitialHistory keeps the legacy helper contract for tests
+// and callers that only need the loaded turns.
 func remoteTUILoadCloudInitialHistory(ctx context.Context, prepared *cloudbackend.PreparedResume, threadID string) ([]appserver.Turn, error) {
+	window, err := remoteTUILoadCloudInitialHistoryWindow(ctx, prepared, threadID)
+	if err != nil {
+		return nil, err
+	}
+	return window.Turns, nil
+}
+
+// remoteTUILoadCloudInitialHistoryWindow hydrates a provisional Cloud
+// attachment with the newest turn page plus the first thread item page. Older
+// pages stay behind NextItemCursor so the transcript can fill the viewport or
+// page manually (Rust #70209, HistoryHydrationScope::VisibleCloud). The
+// attachment is not displayed until the caller commits it.
+func remoteTUILoadCloudInitialHistoryWindow(ctx context.Context, prepared *cloudbackend.PreparedResume, threadID string) (cloudInitialHistoryWindow, error) {
 	if prepared == nil {
-		return nil, errors.New("Cloud resume preparation is unavailable")
+		return cloudInitialHistoryWindow{}, errors.New("Cloud resume preparation is unavailable")
 	}
 	threadID = strings.TrimSpace(threadID)
 	turnLimit := remoteTUICloudInitialHistoryTurns
@@ -534,10 +554,10 @@ func remoteTUILoadCloudInitialHistory(ctx context.Context, prepared *cloudbacken
 	// The item read owns the worker, so when it fails as the scope retires its
 	// error is the cause rather than the cancellation it triggered.
 	if items.err != nil {
-		return nil, items.err
+		return cloudInitialHistoryWindow{}, items.err
 	}
 	if turnsErr != nil {
-		return nil, turnsErr
+		return cloudInitialHistoryWindow{}, turnsErr
 	}
 	turns := make([]appserver.Turn, 0, len(turnsPage.Data))
 	// The page arrives newest first; the transcript replays chronologically.
@@ -551,54 +571,37 @@ func remoteTUILoadCloudInitialHistory(ctx context.Context, prepared *cloudbacken
 	seenTurnCursors := map[string]bool{}
 	seenItemCursors := map[string]bool{}
 	itemsPage := items.page
-	itemCursor := ""
-	for {
-		for _, entry := range itemsPage.Data {
-			turnID := strings.TrimSpace(entry.TurnID)
-			// The item window can reach past the first turn page when the
-			// newest turns are itemless, so fetch the turns it belongs to.
-			for turnID != "" && cloudHistoryTurnIndex(turns, turnID) < 0 && nextTurnCursor != "" {
-				turnCursor := nextTurnCursor
-				turnLimit := remoteTUICloudHistoryItemPageLimit
-				turnPage, turnErr := cloudHistoryTurnsPage(ctx, prepared, appserver.ThreadTurnsListParams{
-					ThreadID:      threadID,
-					Cursor:        &turnCursor,
-					Limit:         &turnLimit,
-					SortDirection: appserver.SortDesc,
-					ItemsView:     appserver.TurnItemsNotLoaded,
-				})
-				if turnErr != nil {
-					return nil, turnErr
-				}
-				prependCloudHistoryTurns(&turns, turnPage.Data)
-				nextTurnCursor = advanceCloudHistoryCursor(nextTurnCursor, turnPage.NextCursor, seenTurnCursors)
+	for _, entry := range itemsPage.Data {
+		turnID := strings.TrimSpace(entry.TurnID)
+		// The item window can reach past the first turn page when the newest
+		// turns are itemless, so fetch the turns it belongs to.
+		for turnID != "" && cloudHistoryTurnIndex(turns, turnID) < 0 && nextTurnCursor != "" {
+			turnCursor := nextTurnCursor
+			turnLimit := remoteTUICloudHistoryItemPageLimit
+			turnPage, turnErr := cloudHistoryTurnsPage(ctx, prepared, appserver.ThreadTurnsListParams{
+				ThreadID:      threadID,
+				Cursor:        &turnCursor,
+				Limit:         &turnLimit,
+				SortDirection: appserver.SortDesc,
+				ItemsView:     appserver.TurnItemsNotLoaded,
+			})
+			if turnErr != nil {
+				return cloudInitialHistoryWindow{}, turnErr
 			}
-			index := cloudHistoryTurnIndex(turns, turnID)
-			if index < 0 || cloudHistoryTurnHasItem(turns[index].Items, entry.Item.ID) {
-				continue
-			}
-			// Item pages arrive newest first; prepending keeps each turn in
-			// chronological order.
-			turns[index].Items = append([]appserver.ThreadItem{entry.Item}, turns[index].Items...)
-			turns[index].ItemsView = appserver.TurnItemsSummary
+			prependCloudHistoryTurns(&turns, turnPage.Data)
+			nextTurnCursor = advanceCloudHistoryCursor(nextTurnCursor, turnPage.NextCursor, seenTurnCursors)
 		}
-		itemCursor = advanceCloudHistoryCursor(itemCursor, itemsPage.NextCursor, seenItemCursors)
-		if itemCursor == "" {
-			break
+		index := cloudHistoryTurnIndex(turns, turnID)
+		if index < 0 || cloudHistoryTurnHasItem(turns[index].Items, entry.Item.ID) {
+			continue
 		}
-		cursor := itemCursor
-		next, err := cloudHistoryItemsPage(ctx, prepared, appserver.ThreadItemsListParams{
-			ThreadID:      threadID,
-			Cursor:        &appserver.ThreadItemsListCursor{Opaque: cursor},
-			Limit:         &itemLimit,
-			SortDirection: appserver.SortDesc,
-		})
-		if err != nil {
-			return nil, err
-		}
-		itemsPage = next
+		// Item pages arrive newest first; prepending keeps each turn in
+		// chronological order.
+		turns[index].Items = append([]appserver.ThreadItem{entry.Item}, turns[index].Items...)
+		turns[index].ItemsView = appserver.TurnItemsSummary
 	}
-	return turns, nil
+	itemCursor := advanceCloudHistoryCursor("", itemsPage.NextCursor, seenItemCursors)
+	return cloudInitialHistoryWindow{Turns: turns, NextTurnCursor: nextTurnCursor, NextItemCursor: itemCursor}, nil
 }
 
 // cloudHistoryTurnsPage reads one turn-metadata page from the prepared resume.
@@ -691,7 +694,8 @@ func advanceCloudHistoryCursor(current string, next *string, seen map[string]boo
 // remoteTUIResumeThreadForNavigation resumes a saved task without displacing
 // the displayed conversation until its initial history is ready (Rust #61490).
 func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppServerTUIClient, params appserver.ThreadResumeParams) (*appserver.ThreadResumeResponse, error) {
-	return remoteTUIResumeThreadForNavigationWithForkParent(ctx, client, params, "")
+	response, _, err := remoteTUIResumeThreadForNavigationWindow(ctx, client, params, "")
+	return response, err
 }
 
 // remoteTUIResumeThreadForNavigationWithForkParent resumes a saved task, and
@@ -699,69 +703,137 @@ func remoteTUIResumeThreadForNavigation(ctx context.Context, client *remoteAppSe
 // that the response really is an independent child of that parent (Rust #69107
 // prepare_thread_for_navigation).
 func remoteTUIResumeThreadForNavigationWithForkParent(ctx context.Context, client *remoteAppServerTUIClient, params appserver.ThreadResumeParams, forkParent string) (*appserver.ThreadResumeResponse, error) {
+	response, _, err := remoteTUIResumeThreadForNavigationWindow(ctx, client, params, forkParent)
+	return response, err
+}
+
+// remoteTUIResumeThreadForNavigationWindow also returns the preload's older
+// history cursor (Rust #70209) so resume, switch and fork callers can wire the
+// bounded Cloud transcript window without changing the public resume response.
+func remoteTUIResumeThreadForNavigationWindow(ctx context.Context, client *remoteAppServerTUIClient, params appserver.ThreadResumeParams, forkParent string) (*appserver.ThreadResumeResponse, cloudInitialHistoryWindow, error) {
 	forkParent = strings.TrimSpace(forkParent)
 	if client == nil {
-		return nil, errors.New("remote app-server transport is not connected")
+		return nil, cloudInitialHistoryWindow{}, errors.New("remote app-server transport is not connected")
 	}
 	if client.threadParamsMode != ThreadParamsModeCloud {
 		if forkParent != "" {
-			return nil, errors.New("Cloud connection unavailable")
+			return nil, cloudInitialHistoryWindow{}, errors.New("Cloud connection unavailable")
 		}
 		var resumed appserver.ThreadResumeResponse
 		if err := remoteSessionRequest(ctx, client, appserver.MethodThreadResume, params, &resumed); err != nil {
-			return nil, err
+			return nil, cloudInitialHistoryWindow{}, err
 		}
 		// Rust #65190: a resume names one thread, so another thread's payload is
 		// refused before its history or settings reach the TUI.
 		if err := remoteTUIValidateThreadResponse(resumed.Thread, params.ThreadID); err != nil {
-			return nil, err
+			return nil, cloudInitialHistoryWindow{}, err
 		}
-		return &resumed, nil
+		return &resumed, cloudInitialHistoryWindow{}, nil
 	}
 	preparer, ok := client.cloudPreparedResume()
 	if !ok {
-		return nil, errors.New("Cloud task navigation is unavailable. Reopen Codex to reconnect.")
+		return nil, cloudInitialHistoryWindow{}, errors.New("Cloud task navigation is unavailable. Reopen Codex to reconnect.")
 	}
 	params.ThreadID = strings.TrimSpace(params.ThreadID)
 	params.CWD = nil
 	params.ExcludeTurns = true
 	settings, prepared, rpcErr := preparer.PrepareThreadResume(ctx, params)
 	if rpcErr != nil {
-		return nil, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
+		return nil, cloudInitialHistoryWindow{}, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
 	}
 	if prepared == nil {
-		return nil, errors.New("Cloud resume did not return a prepared conversation.")
+		return nil, cloudInitialHistoryWindow{}, errors.New("Cloud resume did not return a prepared conversation.")
 	}
 	if settings == nil {
 		prepared.Discard()
-		return nil, errors.New("Cloud resume did not return thread settings.")
+		return nil, cloudInitialHistoryWindow{}, errors.New("Cloud resume did not return thread settings.")
 	}
 	// Rust #65190: the server subscribed this connection even though the payload
 	// is about another thread, so release the prepared attachment instead of
 	// hydrating that thread's history as this one.
 	if err := remoteTUIValidateThreadResponse(settings.Thread, params.ThreadID); err != nil {
 		prepared.Discard()
-		return nil, err
+		return nil, cloudInitialHistoryWindow{}, err
 	}
 	if forkParent != "" {
 		if err := cloudForkIndependenceError(settings.Thread, forkParent); err != nil {
 			prepared.Discard()
-			return nil, err
+			return nil, cloudInitialHistoryWindow{}, err
 		}
 	}
-	turns, err := remoteTUILoadCloudInitialHistory(ctx, prepared, params.ThreadID)
+	window, err := remoteTUILoadCloudInitialHistoryWindow(ctx, prepared, params.ThreadID)
 	if err != nil {
 		prepared.Discard()
-		return nil, err
+		return nil, cloudInitialHistoryWindow{}, err
 	}
 	if rpcErr := prepared.Commit(ctx); rpcErr != nil {
 		prepared.Discard()
-		return nil, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
+		return nil, cloudInitialHistoryWindow{}, &remoteRPCError{Code: rpcErr.Code, Message: rpcErr.Message}
 	}
 	if settings.Thread != nil {
-		settings.Thread.Turns = turns
+		settings.Thread.Turns = window.Turns
 	}
-	return settings, nil
+	return settings, window, nil
+}
+
+// remoteTUIFetchOlderHistoryPage reads one older item page from the prepared
+// Cloud attachment and projects the resulting turns in chronological order.
+// Paging either resumes the sealed prepared worker or reads the committed
+// attachment through a short-lived connection without replacing the displayed
+// conversation.
+func remoteTUIFetchOlderHistoryPage(
+	ctx context.Context,
+	endpoint *appserverdaemon.RemoteAppServerEndpoint,
+	root *cli.RootOptions,
+	registry *interactiveHistoryRegistry,
+	threadID string,
+	cursor string,
+) (codextea.OlderHistoryPage, error) {
+	threadID = strings.TrimSpace(threadID)
+	cursor = strings.TrimSpace(cursor)
+	if threadID == "" || cursor == "" {
+		return codextea.OlderHistoryPage{}, nil
+	}
+	if endpoint == nil {
+		return codextea.OlderHistoryPage{}, errors.New("Cloud history paging is unavailable")
+	}
+	client, err := openRemoteSessionClientWithRoot(ctx, endpoint, root)
+	if err != nil {
+		return codextea.OlderHistoryPage{}, err
+	}
+	defer client.close()
+	if registry == nil {
+		return codextea.OlderHistoryPage{}, errors.New("Cloud history paging is unavailable")
+	}
+	registry.mu.Lock()
+	defer registry.mu.Unlock()
+	state := registry.threads[threadID]
+	if state == nil || state.thread == nil {
+		return codextea.OlderHistoryPage{}, nil
+	}
+	if state.cloud && client.threadParamsMode != ThreadParamsModeCloud {
+		return codextea.OlderHistoryPage{}, errors.New("Cloud history paging is unavailable")
+	}
+	page, err := remoteTUIHistoryItemsPage(ctx, client, threadID, cursor)
+	if err != nil {
+		return codextea.OlderHistoryPage{}, err
+	}
+	loadTurns := func(threadID string, cursor *string, limit int) (*appserver.TurnsPage, error) {
+		return remoteTUIHistoryTurnsPage(ctx, client, threadID, cursor, limit)
+	}
+	turns, err := mergeInteractiveHistoryItems(state, threadID, page, loadTurns)
+	if err != nil {
+		return codextea.OlderHistoryPage{}, err
+	}
+	next := ""
+	if page.NextCursor != nil {
+		next = strings.TrimSpace(*page.NextCursor)
+	}
+	return codextea.OlderHistoryPage{
+		Messages: remoteTUIThreadMessagesFromOlderTurns(turns, reasoningProjectionChatWidget, false),
+		Cursor:   next,
+		HasOlder: next != "",
+	}, nil
 }
 
 // cloudForkIndependenceError mirrors Rust #69107's fork-parent check in

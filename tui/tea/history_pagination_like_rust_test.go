@@ -153,3 +153,133 @@ func TestOlderHistoryFollowsTailAndIgnoresStaleThreadLikeRust(t *testing.T) {
 		t.Fatal("stale page did not clear the in-flight flag")
 	}
 }
+
+func cloudViewportRefillModel(t *testing.T, loader OlderHistoryLoadFunc) *Model {
+	t.Helper()
+	enabled := true
+	state := codextui.NewState(nil)
+	state.SetThreadID("thread-cloud-refill")
+	state.AddMessage(codextui.RoleUser, "recent prompt")
+	state.AddHistoryMessage(turnDetailToolMessage("exec-cloud-1", "Ran ls\n  └ hidden-output"))
+	state.AddMessage(codextui.RoleAssistant, "recent final")
+	state.Messages[len(state.Messages)-1].Phase = messagePhaseFinalAnswer
+	model := NewModel(state, Options{
+		Width:               80,
+		Height:              24,
+		CollapseTurnDetails: &enabled,
+		LoadOlderHistory:    loader,
+		AlternateScreenMode: "always",
+	})
+	model.transcriptPreloadedCloud = true
+	model.transcriptHistoryPartial = true
+	model.olderHistoryCursor = "cursor-1"
+	model.activityFollow = true
+	model.refreshTranscript()
+	model.transcript.GotoBottom()
+	return model
+}
+
+func drainCloudViewportRefill(t *testing.T, model *Model, maxSteps int) int {
+	t.Helper()
+	requests := 0
+	for step := 0; step < maxSteps; step++ {
+		cmd := model.maybeLoadOlderHistory()
+		if cmd == nil {
+			return requests
+		}
+		requests++
+		_, _ = model.update(cmd())
+		model.refreshTranscript()
+		model.transcript.GotoBottom()
+	}
+	t.Fatalf("automatic Cloud refill did not stop after %d steps", maxSteps)
+	return requests
+}
+
+// TestCloudViewportRefillStopsAtFourPagesLikeRust covers Rust #70209: a
+// preloaded Cloud transcript with collapsed turns and spare viewport rows
+// automatically fills up to four pages, counting empty pages, and leaves the
+// fifth request to manual navigation.
+func TestCloudViewportRefillStopsAtFourPagesLikeRust(t *testing.T) {
+	requests := 0
+	loader := func(threadID string, cursor string) (OlderHistoryPage, error) {
+		requests++
+		return OlderHistoryPage{
+			Messages: nil,
+			Cursor:   fmt.Sprintf("cursor-%d", requests+1),
+			HasOlder: true,
+		}, nil
+	}
+	model := cloudViewportRefillModel(t, loader)
+	if len(model.transcript.lines) >= model.transcript.Height {
+		t.Skipf("fixture is not shorter than viewport: rows=%d height=%d", len(model.transcript.lines), model.transcript.Height)
+	}
+	if got := drainCloudViewportRefill(t, model, 10); got != cloudViewportHistoryPageLimit {
+		t.Fatalf("automatic Cloud refill requests = %d, want %d", got, cloudViewportHistoryPageLimit)
+	}
+	if requests != cloudViewportHistoryPageLimit {
+		t.Fatalf("loader calls = %d, want %d", requests, cloudViewportHistoryPageLimit)
+	}
+	if model.cloudViewportPages != cloudViewportHistoryPageLimit {
+		t.Fatalf("cloudViewportPages = %d, want %d", model.cloudViewportPages, cloudViewportHistoryPageLimit)
+	}
+	if cmd := model.maybeLoadOlderHistory(); cmd != nil {
+		t.Fatal("automatic Cloud refill exceeded the four-page bound")
+	}
+}
+
+// TestCloudViewportRefillHonorsInteractionGatesLikeRust ensures selecting text,
+// opening Find, focusing activity, or an open modal prevents automatic refill.
+func TestCloudViewportRefillHonorsInteractionGatesLikeRust(t *testing.T) {
+	loader := func(string, string) (OlderHistoryPage, error) {
+		return OlderHistoryPage{Messages: nil, Cursor: "cursor-2", HasOlder: true}, nil
+	}
+	cases := []struct {
+		name string
+		set  func(*Model)
+	}{
+		{name: "transcript-selection", set: func(m *Model) { m.transcriptSelection.active = true }},
+		{name: "rendered-selection", set: func(m *Model) { m.renderedSelection.active = true }},
+		{name: "find", set: func(m *Model) { m.mainFind.editing = true }},
+		{name: "activity-focus", set: func(m *Model) { m.activityFocus.active = true }},
+		{name: "modal", set: func(m *Model) { m.modal = &modalState{} }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model := cloudViewportRefillModel(t, loader)
+			tc.set(model)
+			if cmd := model.maybeLoadOlderHistory(); cmd != nil {
+				t.Fatalf("automatic Cloud refill ran while %s was active", tc.name)
+			}
+		})
+	}
+}
+
+// TestCloudViewportRefillManualScrollWithinHeightLikeRust covers the manual
+// paging boundary: an upward scroll from the short transcript lifts automatic
+// refill into manual paging, and offsets within one viewport height still page.
+func TestCloudViewportRefillManualScrollWithinHeightLikeRust(t *testing.T) {
+	requests := 0
+	loader := func(string, string) (OlderHistoryPage, error) {
+		requests++
+		return OlderHistoryPage{Messages: nil, Cursor: "cursor-next", HasOlder: true}, nil
+	}
+	model := cloudViewportRefillModel(t, loader)
+	model.cloudViewportPages = cloudViewportHistoryPageLimit
+	model.markCloudHistoryPrefetch()
+	if !model.cloudManualHistoryPaging {
+		t.Fatal("upward scroll did not enable manual Cloud history paging")
+	}
+	model.transcript.YOffset = max(1, model.transcript.Height/2)
+	if model.transcript.YOffset > model.transcript.Height {
+		t.Fatalf("fixture offset %d exceeds viewport height %d", model.transcript.YOffset, model.transcript.Height)
+	}
+	cmd := model.maybeLoadOlderHistory()
+	if cmd == nil {
+		t.Fatal("manual Cloud paging within one viewport height did not request older history")
+	}
+	model.Update(cmd())
+	if requests != 1 {
+		t.Fatalf("manual loader calls = %d, want 1", requests)
+	}
+}

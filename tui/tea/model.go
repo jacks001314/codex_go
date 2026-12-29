@@ -365,6 +365,10 @@ type SessionResumeResponse struct {
 	// OlderHistoryCursor is the page cursor for the messages before Messages;
 	// empty means the window starts at the beginning of the thread.
 	OlderHistoryCursor string
+	// PreloadedCloud marks a bounded Cloud transcript window that may refill
+	// spare viewport rows automatically after completed turns collapse
+	// (Rust #70209).
+	PreloadedCloud bool
 	// ProviderError carries the model provider admission failure that made this
 	// resume a read-only snapshot (Rust #58202), so the transcript stays readable
 	// and the composer offers continuing the chat in a fresh session.
@@ -418,6 +422,10 @@ type AgentThreadSwitchResponse struct {
 	HasOlderHistory bool
 	// OlderHistoryCursor is the page cursor for the messages before Messages.
 	OlderHistoryCursor string
+	// PreloadedCloud marks a bounded Cloud transcript window that may refill
+	// spare viewport rows automatically after completed turns collapse
+	// (Rust #70209).
+	PreloadedCloud bool
 	// ProviderError carries the provider admission failure that made this
 	// switch a read-only snapshot (Rust #58202).
 	ProviderError *appserver.ModelProviderError
@@ -5100,7 +5108,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		return m, nil
 	}
 	if loaded, ok := message.(olderHistoryLoadedMsg); ok {
-		m.applyOlderHistoryPage(loaded.threadID, loaded.page, loaded.err)
+		m.applyOlderHistoryPageWithMode(loaded.threadID, loaded.page, loaded.err, loaded.automatic)
 		return m, nil
 	}
 	if key, ok := message.(keymsg.KeyMsg); ok {
@@ -15399,8 +15407,17 @@ func (m *Model) transcriptRenderCached(state *codextui.State, width int) (string
 	if state == nil {
 		return "No messages yet.", nil, []string{"No messages yet."}
 	}
+	cache := &m.transcriptMessages
+	if m.collapseTurnDetails && m.ownedScreen && !m.rawOutput {
+		if collapsed := CollapseTurnDetails(state.Messages, m.transcriptActivityExpanded); collapsed != nil {
+			shadow := *state
+			shadow.Messages = collapsed
+			state = &shadow
+			cache = nil
+		}
+	}
 	content, ranges, plans, lines := renderTranscriptLayout(
-		&m.transcriptMessages,
+		cache,
 		state,
 		m.rawOutput,
 		width,
@@ -15424,8 +15441,18 @@ func (m *Model) transcriptRenderRowsCached(state *codextui.State, width int) ([]
 	if state == nil {
 		return nil, []string{"No messages yet."}, 0, false
 	}
+	cache := &m.transcriptMessages
+	if m.collapseTurnDetails && m.ownedScreen && !m.rawOutput {
+		collapsed := CollapseTurnDetails(state.Messages, m.transcriptActivityExpanded)
+		if collapsed != nil {
+			shadow := *state
+			shadow.Messages = collapsed
+			state = &shadow
+			cache = nil
+		}
+	}
 	_, ranges, plans, lines, generation, reused := renderTranscriptLayoutRows(
-		&m.transcriptMessages,
+		cache,
 		state,
 		m.rawOutput,
 		width,
@@ -15449,8 +15476,21 @@ func (m *Model) renderTranscriptWithExpandedMessages(state *codextui.State, widt
 	if m == nil || state == nil {
 		return "No messages yet.", nil, []string{"No messages yet."}
 	}
+	cache := &m.transcriptMessages
+	if m.collapseTurnDetails && m.ownedScreen && !m.rawOutput {
+		expandedState := func(index int) bool {
+			return m.transcriptActivityExpanded(index) || (expanded != nil && expanded[index])
+		}
+		collapsed := CollapseTurnDetails(state.Messages, expandedState)
+		if collapsed != nil {
+			shadow := *state
+			shadow.Messages = collapsed
+			state = &shadow
+			cache = nil
+		}
+	}
 	content, ranges, plans, lines := renderTranscriptLayout(
-		&m.transcriptMessages,
+		cache,
 		state,
 		m.rawOutput,
 		width,
@@ -15915,6 +15955,18 @@ func (m *Model) updateTranscriptOverlayKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 	return m.updatePagerOverlayKey(msg)
 }
 
+// markOverlayCloudHistoryPrefetch mirrors owned Rust transcript viewing:
+// an upward pager action lifts the bounded Cloud viewport refill limit.
+func (m *Model) markOverlayCloudHistoryPrefetch(action string) {
+	if m == nil || m.overlay == nil || !m.overlayTranscript {
+		return
+	}
+	switch action {
+	case chatwidget.PagerScrollUp, chatwidget.PagerPageUp, chatwidget.PagerHalfPageUp, chatwidget.PagerJumpTop:
+		m.markCloudHistoryPrefetch()
+	}
+}
+
 // updatePagerOverlayKey applies the pager keymap to an open overlay.
 func (m *Model) updatePagerOverlayKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 	if m == nil || m.overlay == nil {
@@ -15944,6 +15996,7 @@ func (m *Model) updatePagerOverlayKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 	for _, action := range actions {
 		if m.keyMatches("pager", action, keySpec) {
 			m.overlay.ApplyPagerAction(action)
+			m.markOverlayCloudHistoryPrefetch(action)
 			return nil
 		}
 	}
@@ -15957,7 +16010,12 @@ func (m *Model) updateTranscriptOverlayMouse(msg mousemsg.MouseMsg) bubbletea.Cm
 	if m.overlay.OnOpenLink == nil {
 		m.overlay.OnOpenLink = m.openTranscriptOverlayLink
 	}
-	return m.overlay.Update(msg)
+	before := m.overlay.YOffset()
+	cmd := m.overlay.Update(msg)
+	if m.overlayTranscript && msg.Action == mousemsg.MouseActionPress && m.overlay.YOffset() < before {
+		m.markCloudHistoryPrefetch()
+	}
+	return cmd
 }
 
 // openTranscriptOverlayLink dispatches a stationary plain click from the Ctrl+T
@@ -16439,6 +16497,7 @@ func (m *Model) applyTranscriptNavigationKey(msg keymsg.KeyMsg) bool {
 	switch msg.Type {
 	case keymsg.KeyHome, keymsg.KeyCtrlHome:
 		m.transcript.GotoTop()
+		m.markCloudHistoryPrefetch()
 	case keymsg.KeyEnd, keymsg.KeyCtrlEnd:
 		m.transcript.GotoBottom()
 	}
@@ -16477,6 +16536,7 @@ func (m *Model) applyTranscriptPagerPageKey(msg keymsg.KeyMsg) {
 		}
 		if action.delta < 0 {
 			m.transcript.ScrollUp(-action.delta)
+			m.markCloudHistoryPrefetch()
 		} else {
 			m.transcript.ScrollDown(action.delta)
 		}
