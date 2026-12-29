@@ -27,6 +27,11 @@ func (r *RuntimeRouter) remoteSelectedSkillCatalog(ctx context.Context, threadID
 			cached.err = nil
 		}
 		applyExecutorSkillDisplayPaths(cached.entries, selected.ID)
+		for i := range cached.entries {
+			if strings.TrimSpace(cached.entries[i].ExecutorInstanceID) == "" && record != nil {
+				cached.entries[i].ExecutorInstanceID = strings.TrimSpace(record.InstanceID)
+			}
+		}
 		if len(cached.entries) == 0 && len(cached.warnings) == 0 && !cached.partial {
 			r.observeEmptyRemoteSkillRoot(threadID, cacheKey, cached, record, selected.Location.Path)
 		}

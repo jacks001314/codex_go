@@ -29,13 +29,15 @@ func (r *RuntimeRouter) captureEnvironmentExecutorInstances(environments []map[s
 		next := cloneAnyMap(selection)
 		environmentID := selectionEnvironmentID(next)
 		instance := environmentSelectionExecutorInstance(next)
-		if _, known := r.services.Environment.RecordInstance(environmentID, instance); instance == "" || !known {
+		if instance == "" {
 			if environmentID != "" && environmentID != "local" {
 				if _, instanceID, ok := r.services.Environment.CaptureExecutor(environmentID); ok {
 					next[runtimeEnvironmentExecutorInstanceKey] = instanceID
 				}
 			}
 		}
+		// An explicit instance stays bound to that executor generation. Only a
+		// legacy selection without an instance captures the current registry.
 		out = append(out, next)
 	}
 	return out
@@ -64,29 +66,90 @@ func (r *RuntimeRouter) carryEnvironmentExecutorInstances(existing, next []map[s
 	return out
 }
 
+// environmentRecordForSelection resolves the exact executor captured in the
+// selection. A non-empty instance ID is an explicit binding: once that
+// generation is unavailable the selection must not fall back to a replacement
+// executor registered under the same environment ID (Rust #70539).
 func (r *RuntimeRouter) environmentRecordForSelection(selection map[string]any) (*EnvironmentRecord, bool) {
 	if r == nil || r.services.Environment == nil {
 		return nil, false
 	}
-	record, ok := r.services.Environment.RecordInstance(
-		selectionEnvironmentID(selection),
-		environmentSelectionExecutorInstance(selection),
-	)
-	if ok {
-		return record, true
+	environmentID := selectionEnvironmentID(selection)
+	instance := environmentSelectionExecutorInstance(selection)
+	if instance != "" {
+		return r.services.Environment.RecordInstance(environmentID, instance)
 	}
-	// Snapshot instance IDs are local to one app-server lifetime.
-	return r.services.Environment.Record(selectionEnvironmentID(selection))
+	// Older snapshots without an explicit instance retain the current-registry
+	// lookup for backwards compatibility.
+	return r.services.Environment.Record(environmentID)
 }
 
 func (r *RuntimeRouter) environmentRecordForThreadSelection(threadID string, environmentID string) (*EnvironmentRecord, bool) {
 	if r == nil || r.services.Environment == nil {
 		return nil, false
 	}
-	for _, selection := range r.threadEnvironmentSelections(threadID) {
-		if selectionEnvironmentID(selection) == strings.TrimSpace(environmentID) {
+	environmentID = strings.TrimSpace(environmentID)
+	selections := r.threadEnvironmentSelections(threadID)
+	if selections == nil {
+		return r.services.Environment.Record(environmentID)
+	}
+	for _, selection := range selections {
+		if selectionEnvironmentID(selection) == environmentID {
 			return r.environmentRecordForSelection(selection)
 		}
 	}
-	return r.services.Environment.Record(environmentID)
+	return nil, false
+}
+
+func environmentRecordInstanceKey(record *EnvironmentRecord) string {
+	if record == nil {
+		return ""
+	}
+	if instance := strings.TrimSpace(record.InstanceID); instance != "" {
+		return instance
+	}
+	return strings.TrimSpace(record.EnvironmentID) + "\x00" + strings.TrimSpace(record.ExecServerURL)
+}
+
+// environmentRecordsForSelections freezes the executor generation for every
+// selected environment. Keys are environment IDs. A nil map means no selection
+// was supplied; an entry with a nil value records an explicitly unavailable
+// executor so later lookups never fall back to a replacement registration.
+func (r *RuntimeRouter) environmentRecordsForSelections(selections []map[string]any) map[string]*EnvironmentRecord {
+	if r == nil || r.services.Environment == nil || selections == nil {
+		return nil
+	}
+	records := make(map[string]*EnvironmentRecord, len(selections))
+	for _, selection := range selections {
+		environmentID := strings.TrimSpace(selectionEnvironmentID(selection))
+		if environmentID == "" {
+			continue
+		}
+		if existing, seen := records[environmentID]; seen && existing != nil {
+			continue
+		}
+		record, ok := r.environmentRecordForSelection(selection)
+		if !ok {
+			record = nil
+		}
+		records[environmentID] = record
+	}
+	return records
+}
+
+func (r *RuntimeRouter) capturedEnvironmentRecordForThread(threadID string, environmentID string) (*EnvironmentRecord, bool) {
+	if r == nil || r.services.Environment == nil {
+		return nil, false
+	}
+	selections := r.threadEnvironmentSelections(threadID)
+	if selections == nil {
+		return r.services.Environment.Record(environmentID)
+	}
+	environmentID = strings.TrimSpace(environmentID)
+	for _, selection := range selections {
+		if selectionEnvironmentID(selection) == environmentID {
+			return r.environmentRecordForSelection(selection)
+		}
+	}
+	return nil, false
 }

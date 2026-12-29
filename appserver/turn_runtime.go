@@ -15810,6 +15810,7 @@ func (r *RuntimeRouter) selectedCapabilitySkillEntriesForRuntimeSnapshotWithSand
 	if snapshot != nil && snapshot.executorCapabilityDiscoveryV2Enabled() {
 		discoveryV2 := snapshot.executorCapabilityDiscoveryV2()
 		entries := skillEntriesFromDiscoveryV2WithPolicy(discoveryV2, snapshot.disabledPluginIDsSnapshot(), snapshot.executorPluginEnabled)
+		entries = r.bindDiscoveryV2SkillEntriesToCapturedExecutors(entries, snapshot)
 		// Rust #56530: a failed or missing executor inventory makes the
 		// projected skill catalog partial.
 		partial := false
@@ -15846,8 +15847,9 @@ func (r *RuntimeRouter) selectedCapabilitySkillEntriesForRuntimeSnapshotWithSand
 			warnings = append(warnings, "executor skills unavailable: "+sandboxErr.Error())
 			continue
 		}
-		cacheKey := executorSkillRootCacheKey(selected) + "\x00" + executorSkillSandboxContextKey(sandboxContext)
-		if environmentRecord, ok := r.selectedCapabilityEnvironmentRecord(&selected.Location); ok {
+		environmentRecord, recordOK := r.selectedCapabilityEnvironmentRecordForSnapshot(snapshot, &selected.Location)
+		cacheKey := executorSkillRootCacheKey(selected) + "\x00" + executorSkillSandboxContextKey(sandboxContext) + "\x00" + environmentRecordInstanceKey(environmentRecord)
+		if recordOK && environmentRecord != nil {
 			cloned, catalogWarnings, catalogPartial := r.remoteSelectedSkillCatalog(ctx, threadID, cacheKey, selected, environmentRecord, sandboxContext)
 			attributeExecutorSkillPluginIDs(cloned, selected.ID, rootPluginIDs)
 			entries = append(entries, cloned...)
@@ -16006,6 +16008,54 @@ func (r *RuntimeRouter) selectedCapabilityEnvironmentRecord(location *Capability
 		return nil, false
 	}
 	return r.services.Environment.Record(location.EnvironmentID)
+}
+
+// selectedCapabilityEnvironmentRecordForSnapshot resolves the executor
+// generation captured for the current step. When the snapshot captured
+// environment selections, a missing or unavailable non-local record is
+// authoritative and must not fall back to a replacement executor registered
+// under the same environment ID (Rust #70539).
+func (r *RuntimeRouter) selectedCapabilityEnvironmentRecordForSnapshot(snapshot *runtimeStepCapabilitySnapshot, location *CapabilityRootLocation) (*EnvironmentRecord, bool) {
+	if snapshot == nil || !snapshot.environmentExecutorsCaptured() {
+		return r.selectedCapabilityEnvironmentRecord(location)
+	}
+	if location == nil || r == nil || r.services.Environment == nil {
+		return nil, false
+	}
+	environmentID := strings.TrimSpace(location.EnvironmentID)
+	if environmentID == "" || environmentID == "local" {
+		return r.selectedCapabilityEnvironmentRecord(location)
+	}
+	record, ok := snapshot.environmentExecutor(environmentID)
+	if !ok || record == nil {
+		return nil, false
+	}
+	return record, true
+}
+
+// bindDiscoveryV2SkillEntriesToCapturedExecutors stamps the executor generation
+// captured for the step onto each projected skill entry. Consumers can then
+// resolve resource reads against the same generation (Rust #70539).
+func (r *RuntimeRouter) bindDiscoveryV2SkillEntriesToCapturedExecutors(entries []SkillsListEntry, snapshot *runtimeStepCapabilitySnapshot) []SkillsListEntry {
+	if snapshot == nil || !snapshot.environmentExecutorsCaptured() {
+		return entries
+	}
+	bound := make([]SkillsListEntry, 0, len(entries))
+	for i := range entries {
+		environmentID := strings.TrimSpace(entries[i].EnvironmentID)
+		if environmentID == "" {
+			environmentID = "local"
+		}
+		record, ok := snapshot.environmentExecutor(environmentID)
+		if environmentID != "local" && (!ok || record == nil) {
+			continue
+		}
+		if ok && record != nil {
+			entries[i].ExecutorInstanceID = strings.TrimSpace(record.InstanceID)
+		}
+		bound = append(bound, entries[i])
+	}
+	return bound
 }
 
 func (r *RuntimeRouter) selectedCapabilityEnvironmentRequired(location *CapabilityRootLocation) bool {

@@ -28,8 +28,12 @@ type runtimeStepCapabilitySnapshot struct {
 	pluginInstallations map[string]bool
 	pluginSkillRoots    []plugin.EnabledSkillRoot
 	sandboxContexts     map[string]*execserverclient.FileSystemSandboxContext
-	discoveryV2Cache    *runtimeCapabilityDiscoveryV2Cache
-	discoveryV2         *[]execserverclient.ExecutorCapabilityDiscoveryV2Snapshot
+	// environmentExecutors freezes the executor generation selected for this
+	// step. A nil map means no environment selection was captured; an entry
+	// with a nil value records an explicitly unavailable executor.
+	environmentExecutors map[string]*EnvironmentRecord
+	discoveryV2Cache     *runtimeCapabilityDiscoveryV2Cache
+	discoveryV2          *[]execserverclient.ExecutorCapabilityDiscoveryV2Snapshot
 	// executorPluginsEnabled is nil until the snapshot is refreshed, so callers
 	// can distinguish "not captured" from an explicit feature-off value.
 	executorPluginsEnabled *bool
@@ -67,7 +71,9 @@ func (s *runtimeStepCapabilitySnapshot) refreshContext(ctx context.Context, rout
 	if s == nil {
 		return
 	}
-	roots := router.readySelectedCapabilityRootsForStep(threadID, params)
+	stepSelections := stepEnvironmentSelections(router, threadID, params)
+	environmentExecutors := router.environmentRecordsForSelections(stepSelections)
+	roots := router.readySelectedCapabilityRootsForStepWithExecutors(threadID, params, environmentExecutors)
 	disabled := append([]string(nil), router.threadDisabledPluginIDs(threadID)...)
 	var capabilities []plugin.CapabilitySummary
 	var skillRoots []plugin.EnabledSkillRoot
@@ -123,6 +129,7 @@ func (s *runtimeStepCapabilitySnapshot) refreshContext(ctx context.Context, rout
 	s.pluginInstallations = pluginInstallations
 	s.pluginSkillRoots = skillRoots
 	s.sandboxContexts = sandboxContexts
+	s.environmentExecutors = environmentExecutors
 	s.discoveryV2 = discoveryV2
 	s.executorPluginsEnabled = executorPluginsEnabled
 	s.mu.Unlock()
@@ -351,6 +358,27 @@ func clonePluginsConfigToml(config plugin.PluginsConfigToml) plugin.PluginsConfi
 	return out
 }
 
+func (s *runtimeStepCapabilitySnapshot) environmentExecutor(environmentID string) (*EnvironmentRecord, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.environmentExecutors == nil {
+		return nil, false
+	}
+	record, ok := s.environmentExecutors[strings.TrimSpace(environmentID)]
+	return record, ok
+}
+
+func (s *runtimeStepCapabilitySnapshot) environmentExecutorsCaptured() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.environmentExecutors != nil
+}
 func (s *runtimeStepCapabilitySnapshot) executorSandboxContexts() map[string]*execserverclient.FileSystemSandboxContext {
 	if s == nil {
 		return nil
@@ -398,6 +426,10 @@ func (s *runtimeStepCapabilitySnapshot) executorPluginsEnabledForStep() (bool, b
 // Thread roots are restricted to selected environments first, then refreshed by
 // any ready attachment roots reported by the environment manager.
 func (r *RuntimeRouter) readySelectedCapabilityRootsForStep(threadID string, params *turn.TurnStartParams) []SelectedCapabilityRoot {
+	return r.readySelectedCapabilityRootsForStepWithExecutors(threadID, params, nil)
+}
+
+func (r *RuntimeRouter) readySelectedCapabilityRootsForStepWithExecutors(threadID string, params *turn.TurnStartParams, captured map[string]*EnvironmentRecord) []SelectedCapabilityRoot {
 	if r == nil || strings.TrimSpace(threadID) == "" || r.services.ThreadRouter == nil || r.services.ThreadRouter.store == nil {
 		return nil
 	}
@@ -421,10 +453,24 @@ func (r *RuntimeRouter) readySelectedCapabilityRootsForStep(threadID string, par
 		seen[strings.TrimSpace(root.ID)] = struct{}{}
 		unique = append(unique, root)
 	}
-	if r.services.Environment == nil || params == nil || params.Environments == nil {
+	stepSelections := stepEnvironmentSelections(r, threadID, params)
+	if r.services.Environment == nil || stepSelections == nil || (params != nil && params.Environments == nil) {
 		return unique
 	}
-	return r.services.Environment.InspectSelectedCapabilityRoots(unique).ReadyRoots
+	if captured == nil {
+		captured = r.environmentRecordsForSelections(stepSelections)
+	}
+	return r.services.Environment.InspectSelectedCapabilityRootsWithCapturedRecords(unique, captured).ReadyRoots
+}
+
+func stepEnvironmentSelections(router *RuntimeRouter, threadID string, params *turn.TurnStartParams) []map[string]any {
+	if params != nil && params.Environments != nil {
+		return params.Environments
+	}
+	if router != nil {
+		return router.threadEnvironmentSelections(threadID)
+	}
+	return nil
 }
 
 func readyAttachmentRootsFromEnvironmentSelections(selections []map[string]any) []SelectedCapabilityRoot {

@@ -167,7 +167,11 @@ type SkillsListEntry struct {
 	PackageID        string              `json:"-"`
 	ResourceID       string              `json:"-"`
 	EnvironmentID    string              `json:"-"`
-	SourcePath       string              `json:"-"`
+	// ExecutorInstanceID is the captured executor generation that produced
+	// this entry. Resource reads bind back to it; a replacement registered under
+	// the same environment ID must not satisfy the read (Rust #70539).
+	ExecutorInstanceID string `json:"-"`
+	SourcePath         string `json:"-"`
 }
 
 func (e *SkillsListEntry) MarshalJSON() ([]byte, error) {

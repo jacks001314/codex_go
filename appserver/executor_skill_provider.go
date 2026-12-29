@@ -315,7 +315,15 @@ func (r *RuntimeRouter) readExecutorSkillEntryResource(ctx context.Context, entr
 		if r == nil || r.services.Environment == nil {
 			return "", fmt.Errorf("executor skill resource references unavailable environment `%s`", entry.EnvironmentID)
 		}
-		record, ok := r.services.Environment.Record(entry.EnvironmentID)
+		var (
+			record *EnvironmentRecord
+			ok     bool
+		)
+		if instanceID := strings.TrimSpace(entry.ExecutorInstanceID); instanceID != "" {
+			record, ok = r.services.Environment.RecordInstance(entry.EnvironmentID, instanceID)
+		} else {
+			record, ok = r.services.Environment.Record(entry.EnvironmentID)
+		}
 		if !ok || record == nil {
 			return "", fmt.Errorf("executor skill resource references unavailable environment `%s`", entry.EnvironmentID)
 		}

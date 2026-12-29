@@ -1120,6 +1120,47 @@ func (m *EnvironmentManager) InspectSelectedCapabilityRoots(threadRoots []Select
 	return status
 }
 
+// InspectSelectedCapabilityRootsWithCapturedRecords evaluates readiness using
+// the executor generations captured for the current step. A missing or nil
+// captured record means the selected executor is unavailable, even if another
+// generation is registered under the same environment ID (Rust #70539).
+func (m *EnvironmentManager) InspectSelectedCapabilityRootsWithCapturedRecords(threadRoots []SelectedCapabilityRoot, captured map[string]*EnvironmentRecord) SelectedCapabilityRootsStatus {
+	status := SelectedCapabilityRootsStatus{}
+	if m == nil {
+		status.ReadyRoots = cloneSelectedCapabilityRoots(threadRoots)
+		return status
+	}
+	if captured == nil {
+		return m.InspectSelectedCapabilityRoots(threadRoots)
+	}
+	records := make(map[string]EnvironmentRecord, len(captured))
+	attachmentRecords := make(map[string]EnvironmentRecord, len(captured))
+	for id, capturedRecord := range captured {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if capturedRecord == nil {
+			records[id] = EnvironmentRecord{EnvironmentID: id}
+			continue
+		}
+		record := cloneEnvironmentRecord(*capturedRecord)
+		records[id] = record
+		attachmentRecords[id] = record
+	}
+	merged := combineSelectedCapabilityRoots(threadRoots, m.readyAttachmentRoots(attachmentRecords))
+	seen := make(map[string]struct{}, len(merged))
+	for _, root := range merged {
+		if _, dup := seen[root.ID]; dup {
+			continue
+		}
+		seen[root.ID] = struct{}{}
+		status.ReadyRoots = append(status.ReadyRoots, root)
+	}
+	status.ReadyRoots = m.filterReadyRoots(status.ReadyRoots, records, &status.Warnings)
+	return status
+}
+
 // combineSelectedCapabilityRoots mirrors Rust combine_selected_capability_roots
 // (#39746): a matching live attachment root (same root id and environment id)
 // refreshes the persisted thread-owned location, while persisted roots remain
@@ -1241,6 +1282,14 @@ func (m *EnvironmentManager) SetInfo(environmentID string, shell EnvironmentShel
 	record.CWD = pathURI(cwd)
 	record.InfoOverride = true
 	m.records[environmentID] = record
+	// Keep the captured generation in sync with host-reported readiness so a
+	// previously captured selection observes an InfoOverride it reported.
+	if instanceID := strings.TrimSpace(record.InstanceID); instanceID != "" {
+		if m.capturedInstances == nil {
+			m.capturedInstances = map[string]EnvironmentRecord{}
+		}
+		m.capturedInstances[instanceID] = cloneEnvironmentRecord(record)
+	}
 	return nil
 }
 
