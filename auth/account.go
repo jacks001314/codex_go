@@ -658,6 +658,11 @@ type GetAccountRateLimitsResponse struct {
 // requesting client (Rust v2 GetAccountRateLimitsParams, #42358). Capabilities
 // are never inferred from the caller's experiment arm.
 type GetAccountRateLimitsParams struct {
+	// ThreadID scopes a usage read to a loaded thread's provider. Omitted or
+	// explicit null both read the global account/provider route. Thread
+	// overrides select the provider, but never redirect ChatGPT credentials
+	// (Rust GetAccountRateLimitsParams::thread_id).
+	ThreadID json.RawMessage `json:"threadId,omitempty"`
 	// SupportsLunaReserve lets an eligible ChatGPT session record automatic
 	// Luna Reserve fallback exposure after ordinary usage is blocked.
 	SupportsLunaReserve bool `json:"supportsLunaReserve,omitempty"`
@@ -670,6 +675,21 @@ type GetAccountRateLimitsParams struct {
 // NullableGetAccountRateLimitsParams preserves omitted and null parameters,
 // mirroring Rust's Option<GetAccountRateLimitsParams>.
 type NullableGetAccountRateLimitsParams = *GetAccountRateLimitsParams
+
+// ThreadIDValue distinguishes omitted/null (ok=false) from an explicit string
+// (ok=true, value=raw). A JSON null is treated as no thread scope, matching
+// Rust Option<String>; non-string values fail the same way serde would.
+func (p GetAccountRateLimitsParams) ThreadIDValue() (string, bool, error) {
+	raw := strings.TrimSpace(string(p.ThreadID))
+	if raw == "" || raw == "null" {
+		return "", false, nil
+	}
+	var value string
+	if err := json.Unmarshal(p.ThreadID, &value); err != nil {
+		return "", true, err
+	}
+	return strings.TrimSpace(value), true, nil
+}
 
 func (r *GetAccountRateLimitsResponse) MarshalJSON() ([]byte, error) {
 	rateLimits := RateLimitSnapshot{}

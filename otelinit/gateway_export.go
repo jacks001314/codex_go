@@ -58,11 +58,15 @@ func resolveGatewayExport(options Options) (*gatewayExport, error) {
 		// enrolled OAuth configuration and rebuilds these exporters.
 		return nil, nil
 	}
-	delivery := provider.GatewayOAuth.Delivery.Effective()
+	settings := provider.GatewayOAuth.GatewayOAuthGatewaySSO()
+	if settings == nil {
+		return nil, errors.New("OTLP gateway export requires gateway OAuth")
+	}
+	delivery := settings.Delivery.Effective()
 	if delivery.Kind != "header" {
 		return nil, errors.New("OTLP gateway export requires OAuth header delivery")
 	}
-	session, err := model.SharedGatewayOAuthSession(provider.GatewayOAuth, otelCodexHome(options.CodexHome))
+	session, err := model.SharedGatewayOAuthSession(settings, otelCodexHome(options.CodexHome))
 	if err != nil {
 		return nil, err
 	}

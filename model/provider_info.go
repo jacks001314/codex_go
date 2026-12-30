@@ -1,14 +1,18 @@
 package model
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -199,9 +203,150 @@ func (a ProviderAuthRefreshInfo) Format(f fmt.State, verb rune) {
 		a.Command, redactedFormatValue, a.TimeoutMS)
 }
 
+// CurrentUserSpend is the decoded monthly gateway usage response (Rust
+// codex-api endpoint::CurrentUserSpend). It preserves decimal strings and only
+// accepts the exact wire shape documented by Rust: one UTC monthly period with
+// USD amounts and a valid positive duration.
+type CurrentUserSpend struct {
+	UsedUSD     string
+	LimitUSD    string
+	UsedPercent *int32
+	Reached     bool
+	PeriodStart int64
+	ResetsAt    int64
+}
+
+type currentUserSpendWire struct {
+	Reached      *bool                     `json:"reached"`
+	UsagePeriods *[]currentUsagePeriodWire `json:"usage_periods"`
+}
+
+type currentUsagePeriodWire struct {
+	Period              *string             `json:"period"`
+	PeriodStart         *int64              `json:"period_start"`
+	PeriodEnd           *int64              `json:"period_end"`
+	CurrentUsageAmount  *currentUsageAmount `json:"current_usage_amount"`
+	EffectiveUsageLimit json.RawMessage     `json:"effective_usage_limit"`
+}
+
+type currentUsageAmount struct {
+	Amount *string `json:"amount"`
+	Unit   *string `json:"unit"`
+}
+
+func parseUSDNanos(value string) (uint64, uint64, bool) {
+	wholePart, fraction, ok := strings.Cut(value, ".")
+	if !ok || wholePart == "" || len(fraction) < 2 || len(fraction) > 9 {
+		return 0, 0, false
+	}
+	for _, ch := range wholePart {
+		if ch < '0' || ch > '9' {
+			return 0, 0, false
+		}
+	}
+	for _, ch := range fraction {
+		if ch < '0' || ch > '9' {
+			return 0, 0, false
+		}
+	}
+	var whole uint64
+	for _, ch := range wholePart {
+		if whole > (^uint64(0)-uint64(ch-'0'))/10 {
+			return 0, 0, false
+		}
+		whole = whole*10 + uint64(ch-'0')
+	}
+	fractionValue := uint64(0)
+	for _, ch := range fraction {
+		fractionValue = fractionValue*10 + uint64(ch-'0')
+	}
+	for i := len(fraction); i < 9; i++ {
+		fractionValue *= 10
+	}
+	return whole, fractionValue, true
+}
+
+// DecodeCurrentUserSpend parses Rust's monthly usage JSON. It rejects missing
+// or malformed fields, non-monthly periods, non-USD units, invalid decimals,
+// overflowing whole-dollar values, and non-positive period durations.
+func DecodeCurrentUserSpend(body []byte) (CurrentUserSpend, bool) {
+	var wire currentUserSpendWire
+	if err := json.Unmarshal(body, &wire); err != nil || wire.Reached == nil || wire.UsagePeriods == nil || len(*wire.UsagePeriods) != 1 {
+		return CurrentUserSpend{}, false
+	}
+	period := (*wire.UsagePeriods)[0]
+	if period.Period == nil || *period.Period != "month" || period.PeriodStart == nil || period.PeriodEnd == nil ||
+		period.CurrentUsageAmount == nil || period.CurrentUsageAmount.Amount == nil || period.CurrentUsageAmount.Unit == nil ||
+		*period.CurrentUsageAmount.Unit != "usd" || *period.PeriodEnd <= *period.PeriodStart ||
+		(*period.PeriodStart < 0 && *period.PeriodEnd > math.MaxInt64+*period.PeriodStart) {
+		return CurrentUserSpend{}, false
+	}
+	usedWhole, usedFraction, ok := parseUSDNanos(*period.CurrentUsageAmount.Amount)
+	if !ok {
+		return CurrentUserSpend{}, false
+	}
+	// Only an explicit JSON null means uncapped. The field is required by Rust
+	// (serde deserialize_with Option::deserialize), so a missing field is invalid.
+	if len(period.EffectiveUsageLimit) == 0 {
+		return CurrentUserSpend{}, false
+	}
+	limit := ""
+	var usedPercent *int32
+	if rawLimit := strings.TrimSpace(string(period.EffectiveUsageLimit)); rawLimit != "null" {
+		var limitAmount currentUsageAmount
+		if err := json.Unmarshal(period.EffectiveUsageLimit, &limitAmount); err != nil ||
+			limitAmount.Amount == nil || limitAmount.Unit == nil || *limitAmount.Unit != "usd" {
+			return CurrentUserSpend{}, false
+		}
+		limitWhole, limitFraction, valid := parseUSDNanos(*limitAmount.Amount)
+		if !valid {
+			return CurrentUserSpend{}, false
+		}
+		used := new(big.Int).SetUint64(usedWhole)
+		used.Mul(used, big.NewInt(1_000_000_000))
+		used.Add(used, new(big.Int).SetUint64(usedFraction))
+		limitNanos := new(big.Int).SetUint64(limitWhole)
+		limitNanos.Mul(limitNanos, big.NewInt(1_000_000_000))
+		limitNanos.Add(limitNanos, new(big.Int).SetUint64(limitFraction))
+		if used.Cmp(limitNanos) >= 0 {
+			value := int32(100)
+			usedPercent = &value
+		} else {
+			// Match Rust's ties-to-even rounding of used * 100 / limit in u128.
+			if limitNanos.Sign() > 0 {
+				scaled := new(big.Int).Mul(used, big.NewInt(100))
+				percent := new(big.Int).Quo(scaled, limitNanos)
+				remainder := new(big.Int).Rem(scaled, limitNanos)
+				twice := new(big.Int).Lsh(remainder, 1)
+				cmp := twice.Cmp(limitNanos)
+				if cmp > 0 || (cmp == 0 && percent.Bit(0) == 1) {
+					percent.Add(percent, big.NewInt(1))
+				}
+				if percent.IsInt64() {
+					value := int32(percent.Int64())
+					usedPercent = &value
+				} else {
+					value := int32(100)
+					usedPercent = &value
+				}
+			}
+		}
+		limit = *limitAmount.Amount
+	}
+	return CurrentUserSpend{
+		UsedUSD:     *period.CurrentUsageAmount.Amount,
+		LimitUSD:    limit,
+		UsedPercent: usedPercent,
+		Reached:     *wire.Reached,
+		PeriodStart: *period.PeriodStart,
+		ResetsAt:    *period.PeriodEnd,
+	}, true
+}
+
 // GatewayOAuthConfig mirrors Rust model-provider-info's GatewayOAuthConfig
-// (#46482): secondary OAuth credentials delivered alongside the provider's
-// primary authentication.
+// (#46482, #70412): secondary OAuth credentials delivered alongside the
+// provider's primary authentication. The flat fields describe the single OAuth
+// form; Named contains Rust's table of named sign-ins and wins when non-empty.
 type GatewayOAuthConfig struct {
 	AuthorizationURL string `json:"authorization_url,omitempty"`
 	// DeviceAuthorizationURL enables device-code sign-in for terminals that
@@ -220,7 +365,129 @@ type GatewayOAuthConfig struct {
 	// gateway access token (Rust #59787).
 	CredentialExport *GatewayCredentialExportConfig `json:"credential_export,omitempty"`
 	Delivery         GatewayOAuthDelivery           `json:"delivery"`
+	// OpenAIDelivery forwards the model provider's selected credential to a
+	// custom header when gateway delivery is Authorization (Rust #70412).
+	OpenAIDelivery *OpenAIDelivery `json:"openai_delivery,omitempty"`
+	// Named maps nonempty sign-in names to their OAuth settings. Rust uses an
+	// untagged enum: the named form is a bare map of sign-in names, not a
+	// "named" field. MarshalJSON emits that shape so model-catalog identities
+	// match Rust. isNamed also preserves the named arm when the map is empty.
+	Named   map[string]*GatewayOAuthSettings `json:"-"`
+	isNamed bool
 }
+
+// gatewayOAuthSettingsWire is Rust's GatewayOAuthSettings serde shape. It is
+// shared by the flat OAuth form and each named sign-in.
+type gatewayOAuthSettingsWire struct {
+	AuthorizationURL       string               `json:"authorization_url"`
+	DeviceAuthorizationURL string               `json:"device_authorization_url,omitempty"`
+	TokenURL               string               `json:"token_url"`
+	ClientID               string               `json:"client_id"`
+	Resource               *string              `json:"resource"`
+	Scopes                 []string             `json:"scopes"`
+	RedirectPort           *uint16              `json:"redirect_port"`
+	CredentialsStore       string               `json:"credentials_store,omitempty"`
+	Delivery               GatewayOAuthDelivery `json:"delivery"`
+	OpenAIDelivery         *OpenAIDelivery      `json:"openai_delivery,omitempty"`
+}
+
+func (s GatewayOAuthSettings) wire() gatewayOAuthSettingsWire {
+	delivery := s.Delivery
+	if strings.TrimSpace(delivery.Kind) == "" {
+		delivery = delivery.Effective()
+	}
+	return gatewayOAuthSettingsWire{
+		AuthorizationURL:       s.AuthorizationURL,
+		DeviceAuthorizationURL: s.DeviceAuthorizationURL,
+		TokenURL:               s.TokenURL,
+		ClientID:               s.ClientID,
+		Resource:               s.Resource,
+		Scopes:                 append([]string{}, s.Scopes...),
+		RedirectPort:           s.RedirectPort,
+		CredentialsStore:       s.CredentialsStore,
+		Delivery:               delivery,
+		OpenAIDelivery:         cloneOpenAIDelivery(s.OpenAIDelivery),
+	}
+}
+
+// MarshalJSON mirrors Rust's untagged GatewayOAuthConfig serialization:
+// OAuth settings object, a bare map of named sign-ins, or export plus delivery.
+func (c GatewayOAuthConfig) MarshalJSON() ([]byte, error) {
+	if c.UsesCredentialExport() {
+		return json.Marshal(struct {
+			CredentialExport *GatewayCredentialExportConfig `json:"credential_export"`
+			Delivery         GatewayOAuthDelivery           `json:"delivery"`
+			OpenAIDelivery   *OpenAIDelivery                `json:"openai_delivery,omitempty"`
+		}{
+			CredentialExport: c.CredentialExport,
+			Delivery:         effectiveGatewayOAuthDelivery(c.Delivery),
+			OpenAIDelivery:   c.OpenAIDelivery,
+		})
+	}
+	if c.IsNamed() {
+		names := make([]string, 0, len(c.Named))
+		for name := range c.Named {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		named := make(map[string]gatewayOAuthSettingsWire, len(names))
+		for _, name := range names {
+			if settings := c.Named[name]; settings != nil {
+				named[name] = settings.wire()
+			} else {
+				named[name] = gatewayOAuthSettingsWire{Delivery: GatewayOAuthDelivery{}.Effective()}
+			}
+		}
+		return json.Marshal(named)
+	}
+	settings := c.SingleSettings()
+	if settings == nil {
+		return json.Marshal(gatewayOAuthSettingsWire{Delivery: GatewayOAuthDelivery{}.Effective()})
+	}
+	return json.Marshal(settings.wire())
+}
+
+// MarshalJSON emits Rust's GatewayOAuthSettings shape, including the default
+// delivery when it was omitted (serde default on GatewayOAuthDelivery).
+func (s GatewayOAuthSettings) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.wire())
+}
+
+func cloneOpenAIDelivery(value *OpenAIDelivery) *OpenAIDelivery {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
+}
+
+func effectiveGatewayOAuthDelivery(delivery GatewayOAuthDelivery) GatewayOAuthDelivery {
+	return delivery.Effective()
+}
+
+// GatewayOAuthSettings is one named sign-in's OAuth configuration (Rust #70412).
+type GatewayOAuthSettings struct {
+	AuthorizationURL       string               `json:"authorization_url"`
+	DeviceAuthorizationURL string               `json:"device_authorization_url,omitempty"`
+	TokenURL               string               `json:"token_url"`
+	ClientID               string               `json:"client_id"`
+	Resource               *string              `json:"resource,omitempty"`
+	Scopes                 []string             `json:"scopes,omitempty"`
+	RedirectPort           *uint16              `json:"redirect_port,omitempty"`
+	CredentialsStore       string               `json:"credentials_store,omitempty"`
+	Delivery               GatewayOAuthDelivery `json:"delivery"`
+	OpenAIDelivery         *OpenAIDelivery      `json:"openai_delivery,omitempty"`
+}
+
+// OpenAIDelivery is Rust's tagged OpenAiDelivery enum (currently only Header).
+type OpenAIDelivery struct {
+	Kind string `json:"kind"`
+	Name string `json:"name"`
+}
+
+// GatewayOAuthGatewaySSO is the reserved named sign-in used for usage and
+// telemetry (Rust GatewayOAuthConfig::GATEWAY_SSO).
+const GatewayOAuthGatewaySSO = "gateway_sso"
 
 // GatewayOAuthDelivery is Rust's tagged delivery enum: `{kind: "header", name,
 // scheme}` or `{kind: "cookie", name}`. Scheme defaults to "Bearer" for the
@@ -262,19 +529,138 @@ func (d GatewayOAuthDelivery) EffectiveHeaderName() string {
 	return ""
 }
 
-// RequiresGatewayOrigin reports whether the gateway bearer must only be sent
-// to the configured gateway origin (Rust #57313).
-func (c *GatewayOAuthConfig) RequiresGatewayOrigin() bool {
-	// Rust #59787: an exported gateway token is only sent to the gateway origin.
-	return c != nil && (c.Delivery.IsAuthorizationBearer() || c.UsesCredentialExport())
-}
-
 // HeaderScheme returns the delivery scheme, applying Rust's "Bearer" default.
 func (d GatewayOAuthDelivery) HeaderScheme() string {
 	if d.Kind == "header" && d.Scheme == "" {
 		return "Bearer"
 	}
 	return d.Scheme
+}
+
+// IsNamed reports whether this config is Rust's Named sign-in arm.
+func (c *GatewayOAuthConfig) IsNamed() bool {
+	return c != nil && (c.isNamed || c.Named != nil)
+}
+
+// GatewayOAuthGatewaySSO returns the settings used for usage and telemetry:
+// the single OAuth settings, or the reserved gateway_sso entry of a named map.
+func (c *GatewayOAuthConfig) GatewayOAuthGatewaySSO() *GatewayOAuthSettings {
+	if c == nil {
+		return nil
+	}
+	if c.IsNamed() {
+		return c.Named[GatewayOAuthGatewaySSO]
+	}
+	return c.SingleSettings()
+}
+
+// SingleSettings converts the flat OAuth fields into Rust's settings shape.
+func (c *GatewayOAuthConfig) SingleSettings() *GatewayOAuthSettings {
+	if c == nil || c.CredentialExport != nil || c.IsNamed() {
+		return nil
+	}
+	return &GatewayOAuthSettings{
+		AuthorizationURL:       c.AuthorizationURL,
+		DeviceAuthorizationURL: c.DeviceAuthorizationURL,
+		TokenURL:               c.TokenURL,
+		ClientID:               c.ClientID,
+		Resource:               cloneGatewayStringPtr(c.Resource),
+		Scopes:                 append([]string(nil), c.Scopes...),
+		RedirectPort:           c.RedirectPort,
+		CredentialsStore:       c.CredentialsStore,
+		Delivery:               c.Delivery,
+		OpenAIDelivery:         cloneOpenAIDelivery(c.OpenAIDelivery),
+	}
+}
+
+// OpenAIDelivery returns the first configured OpenAI delivery (Rust #70412).
+func (c *GatewayOAuthConfig) EffectiveOpenAIDelivery() *OpenAIDelivery {
+	if c == nil {
+		return nil
+	}
+	if c.IsNamed() {
+		names := make([]string, 0, len(c.Named))
+		for name := range c.Named {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if settings := c.Named[name]; settings != nil && settings.OpenAIDelivery != nil {
+				return settings.OpenAIDelivery
+			}
+		}
+		return nil
+	}
+	return c.OpenAIDelivery
+}
+
+// ForwardsCredentials reports whether named sign-ins or openai_delivery put
+// credentials in custom headers and need redirects rejected (Rust #70412).
+func (c *GatewayOAuthConfig) ForwardsCredentials() bool {
+	return c != nil && (c.IsNamed() || c.EffectiveOpenAIDelivery() != nil)
+}
+
+// RejectsRedirects reports whether requests using these credentials must reject
+// redirects (Rust GatewayOAuthConfig::rejects_redirects).
+func (c *GatewayOAuthConfig) RejectsRedirects() bool {
+	return c != nil && (c.UsesCredentialExport() || c.ForwardsCredentials())
+}
+
+// RequiresGatewayOrigin reports whether the gateway bearer must only be sent
+// to the configured gateway origin (Rust #57313/#70412).
+func (c *GatewayOAuthConfig) RequiresGatewayOrigin() bool {
+	if c == nil {
+		return false
+	}
+	if c.IsNamed() || c.UsesCredentialExport() {
+		return true
+	}
+	return c.Delivery.IsAuthorizationBearer()
+}
+
+// ForUsage returns a provider copy that sends only gateway_sso for named
+// sign-ins, clearing openai_delivery (Rust read_provider_usage #70412). The
+// returned copy keeps the provider name, base URL, query parameters and gateway
+// credential store but strips all other credentials and headers.
+func (c *GatewayOAuthConfig) ForUsage(provider *ProviderInfo) *ProviderInfo {
+	if c == nil || provider == nil {
+		return provider
+	}
+	if !c.IsNamed() {
+		return provider
+	}
+	sso := c.Named[GatewayOAuthGatewaySSO]
+	if sso == nil {
+		return provider
+	}
+	usage := &ProviderInfo{
+		Name:        provider.Name,
+		BaseURL:     provider.BaseURL,
+		UsageURL:    provider.UsageURL,
+		QueryParams: cloneStringMap(provider.QueryParams),
+		GatewayOAuth: &GatewayOAuthConfig{
+			AuthorizationURL:       sso.AuthorizationURL,
+			DeviceAuthorizationURL: sso.DeviceAuthorizationURL,
+			TokenURL:               sso.TokenURL,
+			ClientID:               sso.ClientID,
+			Resource:               cloneGatewayStringPtr(sso.Resource),
+			Scopes:                 append([]string(nil), sso.Scopes...),
+			RedirectPort:           sso.RedirectPort,
+			CredentialsStore:       sso.CredentialsStore,
+			Delivery:               sso.Delivery,
+		},
+	}
+	return usage
+}
+
+// ForGatewayUsage builds the provider used by a usage request: named sign-ins
+// use only gateway_sso, and non-named providers keep their normal primary auth
+// plus gateway credentials.
+func (c *GatewayOAuthConfig) ForGatewayUsage(provider *ProviderInfo) *ProviderInfo {
+	if provider == nil {
+		return nil
+	}
+	return c.ForUsage(provider)
 }
 
 // reservedGatewayOAuthHeaders are the authentication, routing/framing and
@@ -293,11 +679,12 @@ var reservedGatewayOAuthHeaders = map[string]bool{
 
 var reservedGatewayOAuthHeaderPrefixes = []string{"x-codex-", "x-openai-", "sec-websocket-"}
 
-// Validate mirrors Rust's GatewayOAuthConfig::validate (#46482): the config is
-// rejected when combined with AWS authentication, when an endpoint is not HTTPS
-// (loopback HTTP aside) or carries userinfo or a fragment, when the delivery
-// header/scheme is invalid or reserved, or when the delivery collides with a
-// configured provider header. Error text never echoes the offending URL.
+// Validate mirrors Rust's GatewayOAuthConfig::validate (#46482/#70412): the
+// config is rejected when combined with AWS authentication, when an endpoint is
+// not HTTPS (loopback HTTP aside) or carries userinfo or a fragment, when the
+// delivery header/scheme is invalid or reserved, when deliveries collide, or
+// when named sign-ins share a grant with incompatible login flows. Error text
+// never echoes the offending URL.
 func (c *GatewayOAuthConfig) Validate(provider *ProviderInfo) error {
 	if c == nil {
 		return nil
@@ -308,65 +695,182 @@ func (c *GatewayOAuthConfig) Validate(provider *ProviderInfo) error {
 	if provider.AWS != nil || provider.IsAmazonBedrock() {
 		return errors.New("provider gateway_oauth cannot be combined with AWS authentication")
 	}
-	if c.CredentialExport != nil {
-		// Rust #59787 rejects a mixed configuration instead of guessing which
-		// credential source wins.
-		if strings.TrimSpace(c.AuthorizationURL) != "" || strings.TrimSpace(c.TokenURL) != "" || strings.TrimSpace(c.ClientID) != "" {
-			return errors.New("choose one gateway credential source: credential_export or OAuth settings (authorization_url, token_url, and client_id)")
-		}
-		if !validCredentialExportCommand(strings.TrimSpace(c.CredentialExport.Command)) {
-			return errors.New("gateway_oauth.credential_export command must be an absolute path or a bare executable name")
-		}
-	} else {
-		if err := validateGatewayOAuthURL(c.AuthorizationURL, "gateway_oauth.authorization_url"); err != nil {
-			return err
-		}
-		if err := validateGatewayOAuthURL(c.TokenURL, "gateway_oauth.token_url"); err != nil {
-			return err
-		}
-	}
 	if strings.TrimSpace(provider.BaseURL) == "" {
 		return errors.New("gateway_oauth requires base_url")
 	}
 	if err := validateGatewayOAuthURL(provider.BaseURL, "base_url"); err != nil {
 		return err
 	}
-	if c.RequiresGatewayOrigin() && strings.TrimSpace(provider.ModelCatalogURL) != "" {
-		if err := validateGatewayOAuthURL(provider.ModelCatalogURL, "model_catalog_url"); err != nil {
+	if c.RequiresGatewayOrigin() {
+		for _, target := range []struct {
+			field string
+			value string
+		}{
+			{"model_catalog_url", provider.ModelCatalogURL},
+			{"usage_url", provider.UsageURL},
+		} {
+			if strings.TrimSpace(target.value) == "" {
+				continue
+			}
+			if err := validateGatewayOAuthURL(target.value, target.field); err != nil {
+				return err
+			}
+			if !gatewayOAuthSameOrigin(provider.BaseURL, target.value) {
+				return fmt.Errorf("Codex would send gateway credentials to another origin. Set %s to a URL with the same scheme, host, and port as base_url, or remove %s.", target.field, target.field)
+			}
+		}
+	}
+	claimed := map[string]bool{}
+	if c.CredentialExport != nil {
+		if strings.TrimSpace(c.AuthorizationURL) != "" || strings.TrimSpace(c.TokenURL) != "" ||
+			strings.TrimSpace(c.ClientID) != "" || c.IsNamed() {
+			return errors.New("choose one gateway credential source: credential_export or OAuth settings (authorization_url, token_url, and client_id)")
+		}
+		if !validCredentialExportCommand(strings.TrimSpace(c.CredentialExport.Command)) {
+			return errors.New("gateway_oauth.credential_export command must be an absolute path or a bare executable name")
+		}
+		return validateGatewayOAuthDelivery(provider, c.Delivery, c.OpenAIDelivery, claimed)
+	}
+	if c.IsNamed() {
+		if provider.IsGCP() {
+			return errors.New("Named gateway sign-ins require a custom provider name. Google Cloud Vertex AI uses built-in authentication.")
+		}
+		if len(c.Named) == 0 {
+			return errors.New("gateway_oauth requires at least one sign-in with a nonempty name")
+		}
+		if strings.TrimSpace(provider.UsageURL) != "" && c.GatewayOAuthGatewaySSO() == nil {
+			return errors.New("usage_url requires a gateway_oauth.gateway_sso sign-in")
+		}
+		type loginFlowKey struct {
+			authorizationURL string
+			tokenURL         string
+			clientID         string
+			resource         string
+			scopes           string
+			store            string
+		}
+		type loginFlow struct {
+			redirectPort           *uint16
+			deviceAuthorizationURL string
+		}
+		flows := map[loginFlowKey]loginFlow{}
+		for name, settings := range c.Named {
+			if strings.TrimSpace(name) == "" {
+				return errors.New("gateway_oauth requires at least one sign-in with a nonempty name")
+			}
+			if settings == nil {
+				return fmt.Errorf("gateway_oauth.%s: settings must be a table", name)
+			}
+			if err := settings.validate(provider, claimed); err != nil {
+				return fmt.Errorf("gateway_oauth.%s: %w", name, err)
+			}
+			key := loginFlowKey{
+				authorizationURL: settings.AuthorizationURL,
+				tokenURL:         settings.TokenURL,
+				clientID:         settings.ClientID,
+				resource:         derefOptionalString(settings.Resource),
+				scopes:           strings.Join(settings.Scopes, "\x00"),
+				store:            settings.CredentialsStore,
+			}
+			flow := loginFlow{redirectPort: settings.RedirectPort, deviceAuthorizationURL: settings.DeviceAuthorizationURL}
+			if other, exists := flows[key]; exists && !sameGatewayLoginFlow(other, flow) {
+				return fmt.Errorf("gateway_oauth.%s: sign-ins sharing a credential must use the same redirect_port and device_authorization_url", name)
+			}
+			flows[key] = flow
+		}
+		return nil
+	}
+	settings := c.SingleSettings()
+	if settings == nil {
+		return errors.New("choose one gateway credential source: credential_export, OAuth settings (authorization_url, token_url, and client_id), or a table of named OAuth settings")
+	}
+	return settings.validate(provider, claimed)
+}
+
+func derefOptionalString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+func sameGatewayLoginFlow(left, right struct {
+	redirectPort           *uint16
+	deviceAuthorizationURL string
+}) bool {
+	if left.deviceAuthorizationURL != right.deviceAuthorizationURL {
+		return false
+	}
+	switch {
+	case left.redirectPort == nil && right.redirectPort == nil:
+		return true
+	case left.redirectPort == nil || right.redirectPort == nil:
+		return false
+	default:
+		return *left.redirectPort == *right.redirectPort
+	}
+}
+
+func (s *GatewayOAuthSettings) validate(provider *ProviderInfo, claimed map[string]bool) error {
+	if err := validateGatewayOAuthURL(s.AuthorizationURL, "gateway_oauth.authorization_url"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s.DeviceAuthorizationURL) != "" {
+		if err := validateGatewayOAuthURL(s.DeviceAuthorizationURL, "gateway_oauth.device_authorization_url"); err != nil {
 			return err
 		}
-		if !gatewayOAuthSameOrigin(provider.BaseURL, provider.ModelCatalogURL) {
-			return errors.New("Codex would send gateway credentials to a different model catalog. Set model_catalog_url to a URL with the same scheme, host, and port as base_url, or remove model_catalog_url to use the gateway's catalog.")
-		}
 	}
-	if c.CredentialExport == nil && (strings.TrimSpace(c.ClientID) == "" || (c.RedirectPort != nil && *c.RedirectPort == 0)) {
+	if err := validateGatewayOAuthURL(s.TokenURL, "gateway_oauth.token_url"); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s.ClientID) == "" || (s.RedirectPort != nil && *s.RedirectPort == 0) {
 		return errors.New("gateway_oauth requires a nonempty client_id and a nonzero redirect_port")
 	}
-	delivery := c.Delivery.Effective()
+	return validateGatewayOAuthDelivery(provider, s.Delivery, s.OpenAIDelivery, claimed)
+}
+
+func validateGatewayOAuthDelivery(provider *ProviderInfo, delivery GatewayOAuthDelivery, openaiDelivery *OpenAIDelivery, claimed map[string]bool) error {
+	openaiHeader := ""
+	if openaiDelivery != nil {
+		if strings.TrimSpace(openaiDelivery.Kind) != "header" {
+			return errors.New("gateway_oauth.openai_delivery invalid kind")
+		}
+		name := openaiDelivery.Name
+		if !isGatewayOAuthHeaderName(name) || reservedGatewayOAuthHeaders[strings.ToLower(name)] ||
+			hasGatewayOAuthReservedPrefix(strings.ToLower(name)) {
+			return errors.New("gateway_oauth.openai_delivery uses a reserved or invalid header. Choose a custom header accepted by your gateway")
+		}
+		openaiHeader = strings.ToLower(name)
+	}
+	effective := delivery.Effective()
+	if openaiHeader != "" && !(provider.RequiresOpenAIAuth && effective.IsAuthorizationBearer()) {
+		return errors.New("gateway_oauth.openai_delivery requires requires_openai_auth = true and gateway delivery in Authorization.")
+	}
 	header := ""
-	if delivery.IsAuthorizationBearer() {
-		// The gateway token would share the Authorization slot with the
-		// provider's own credential (Rust #57313).
-		if provider.RequiresOpenAIAuth || strings.TrimSpace(provider.EnvKey) != "" ||
-			strings.TrimSpace(provider.ExperimentalBearerToken) != "" || provider.HasCommandAuth() {
+	if effective.IsAuthorizationBearer() {
+		if provider.IsGCP() {
+			return errors.New("Google Cloud uses the Authorization header for its own token. Remove gateway_oauth to use the built-in Google Cloud provider")
+		}
+		if openaiHeader == "" && (provider.RequiresOpenAIAuth || strings.TrimSpace(provider.EnvKey) != "" ||
+			strings.TrimSpace(provider.ExperimentalBearerToken) != "" || provider.HasCommandAuth()) {
 			return errors.New("Header conflict. Codex is configured to send both the model provider credential and the gateway token in the Authorization header. Set gateway_oauth.delivery to a different header or cookie that your gateway accepts for its token.")
 		}
 		header = "authorization"
 	} else {
-		switch delivery.Kind {
+		switch effective.Kind {
 		case "header":
-			if !isGatewayOAuthHeaderName(delivery.Name) {
-				return errors.New("invalid gateway_oauth header name")
+			if !isGatewayOAuthHeaderName(effective.Name) {
+				return errors.New("gateway_oauth.delivery needs a valid HTTP header name, such as X-Gateway-Auth")
 			}
-			scheme := delivery.HeaderScheme()
-			lowered := strings.ToLower(delivery.Name)
+			scheme := effective.HeaderScheme()
+			lowered := strings.ToLower(effective.Name)
 			if !isGatewayOAuthToken(scheme) || reservedGatewayOAuthHeaders[lowered] ||
 				hasGatewayOAuthReservedPrefix(lowered) {
 				return errors.New("invalid or reserved gateway_oauth delivery header or scheme")
 			}
 			header = lowered
 		case "cookie":
-			if !isGatewayOAuthToken(delivery.Name) {
+			if !isGatewayOAuthToken(effective.Name) {
 				return errors.New("invalid gateway_oauth cookie name")
 			}
 			header = "cookie"
@@ -375,14 +879,23 @@ func (c *GatewayOAuthConfig) Validate(provider *ProviderInfo) error {
 		}
 	}
 	for name := range provider.HTTPHeaders {
-		if strings.EqualFold(name, header) {
-			return fmt.Errorf("The %s header is set in both gateway_oauth.delivery and the provider's http_headers or env_http_headers. Remove the duplicate header from the provider or choose a different gateway delivery.", header)
+		if strings.EqualFold(name, header) || (openaiHeader != "" && strings.EqualFold(name, openaiHeader)) {
+			return fmt.Errorf("The %s header is also set in http_headers or env_http_headers. Remove the duplicate header or choose a different gateway delivery.", name)
 		}
 	}
 	for name := range provider.EnvHTTPHeaders {
-		if strings.EqualFold(name, header) {
-			return fmt.Errorf("The %s header is set in both gateway_oauth.delivery and the provider's http_headers or env_http_headers. Remove the duplicate header from the provider or choose a different gateway delivery.", header)
+		if strings.EqualFold(name, header) || (openaiHeader != "" && strings.EqualFold(name, openaiHeader)) {
+			return fmt.Errorf("The %s header is also set in http_headers or env_http_headers. Remove the duplicate header or choose a different gateway delivery.", name)
 		}
+	}
+	for _, claimedHeader := range []string{header, openaiHeader} {
+		if claimedHeader == "" {
+			continue
+		}
+		if claimed[claimedHeader] {
+			return fmt.Errorf("Multiple credentials use the %s header. Choose a different gateway_oauth delivery for each sign-in.", claimedHeader)
+		}
+		claimed[claimedHeader] = true
 	}
 	return nil
 }
@@ -611,6 +1124,7 @@ type ProviderInfo struct {
 	// (Rust `model_catalog_url`). When unset, OpenAI discovery uses the Codex
 	// backend unless BaseURL overrides the inference endpoint.
 	ModelCatalogURL         string            `json:"model_catalog_url,omitempty"`
+	UsageURL                string            `json:"usage_url,omitempty"`
 	EnvKey                  string            `json:"env_key,omitempty"`
 	EnvKeyInstructions      string            `json:"env_key_instructions,omitempty"`
 	ExperimentalBearerToken string            `json:"experimental_bearer_token,omitempty"`
@@ -712,10 +1226,29 @@ func (p *ProviderInfo) ValidateGCPCredentialFile() error {
 	return nil
 }
 
+func (p *ProviderInfo) usesBuiltinAuth() bool {
+	if p == nil {
+		return false
+	}
+	switch strings.TrimSpace(p.Name) {
+	case OpenAIProviderName, AmazonBedrockProviderName, AmazonBedrockRuntimeProviderName, GCPProviderName:
+		return true
+	default:
+		return false
+	}
+}
 func (p *ProviderInfo) Validate() error {
 	if p.IsGCP() {
 		if err := p.ValidateGCPCredentialFile(); err != nil {
 			return err
+		}
+	}
+	if strings.TrimSpace(p.UsageURL) != "" {
+		if err := validateGatewayOAuthURL(p.UsageURL, "usage_url"); err != nil {
+			return err
+		}
+		if p.usesBuiltinAuth() {
+			return errors.New("usage_url requires a custom provider")
 		}
 	}
 	if p.GatewayOAuth != nil {
@@ -1413,6 +1946,7 @@ func (p *ProviderInfo) isZero() bool {
 	return p.Name == "" &&
 		p.BaseURL == "" &&
 		p.ModelCatalogURL == "" &&
+		p.UsageURL == "" &&
 		p.EnvKey == "" &&
 		p.EnvKeyInstructions == "" &&
 		p.ExperimentalBearerToken == "" &&

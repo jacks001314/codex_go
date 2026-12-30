@@ -69,6 +69,10 @@ type GatewayAuthManager struct {
 	control *gatewayLoginControl
 	// loginAttempt serializes caller-initiated browser sign-ins.
 	loginAttempt atomic.Bool
+	// ownerGeneration invalidates in-flight request bindings when the grant is
+	// removed or replaced by a different authorization ID. Ordinary refresh of
+	// the same grant leaves it unchanged (Rust OAuthSessionManager::binding).
+	ownerGeneration atomic.Uint64
 }
 
 // NewGatewayAuthManager builds a manager with a redirect-free HTTP client: token
@@ -87,6 +91,83 @@ func NewGatewayAuthManager(config GatewayAuthConfig, codexHome string, client *h
 	}
 	manager.control = gatewayLoginControlFor(codexHome, manager)
 	return manager
+}
+
+// Config returns the immutable OAuth configuration of this session.
+func (m *GatewayAuthManager) Config() GatewayAuthConfig {
+	if m == nil {
+		return GatewayAuthConfig{}
+	}
+	return m.config
+}
+
+// SharesCredentialsWith reports whether the session addresses the same stored
+// grant as config (Rust OAuthSessionManager::shares_credentials_with).
+func (m *GatewayAuthManager) SharesCredentialsWith(config GatewayAuthConfig) bool {
+	return m != nil && m.config.SharesCredentials(config)
+}
+
+func (m *GatewayAuthManager) invalidateOwner() {
+	if m != nil {
+		m.ownerGeneration.Add(1)
+	}
+}
+
+// OAuthSessionBinding captures the session generation that supplied a request's
+// credentials. Logout and replacement grants invalidate it; same-grant refresh
+// does not (Rust OAuthSessionBinding).
+type OAuthSessionBinding struct {
+	manager    *GatewayAuthManager
+	generation uint64
+}
+
+// IsCurrent reports whether the session is still on the generation captured by
+// this binding.
+func (b OAuthSessionBinding) IsCurrent() bool {
+	return b.manager != nil && b.manager.ownerGeneration.Load() == b.generation
+}
+
+// Binding captures the current session generation.
+func (m *GatewayAuthManager) Binding() OAuthSessionBinding {
+	if m == nil {
+		return OAuthSessionBinding{}
+	}
+	return OAuthSessionBinding{manager: m, generation: m.ownerGeneration.Load()}
+}
+
+// ResolveBoundAccessToken resolves an access token and captures its session
+// generation coherently with the resolved credential.
+func (m *GatewayAuthManager) ResolveBoundAccessToken(ctx context.Context) (string, OAuthSessionBinding, error) {
+	token, err := m.resolve(ctx, gatewayRefreshPolicy{})
+	if err != nil {
+		return "", OAuthSessionBinding{}, err
+	}
+	return token, m.Binding(), nil
+}
+
+// ResolveBoundAccessTokenWithoutLogin is the non-interactive variant used by
+// background consumers such as catalog refresh and usage reads.
+func (m *GatewayAuthManager) ResolveBoundAccessTokenWithoutLogin(ctx context.Context) (string, OAuthSessionBinding, error) {
+	token, err := m.resolve(ctx, gatewayRefreshPolicy{withoutInteractiveLogin: true})
+	if err != nil {
+		return "", OAuthSessionBinding{}, err
+	}
+	return token, m.Binding(), nil
+}
+
+// NeedsLogin reports whether an explicit sign-in should be prompted. A usable
+// saved token normally means no prompt, but a prior failed/not-ready observation
+// for that same credential forces reconnect (Rust OAuthSessionManager::needs_login).
+func (m *GatewayAuthManager) NeedsLogin(ctx context.Context) (bool, error) {
+	token, err := m.ResolveAccessTokenWithoutLogin(ctx)
+	if err == nil && token != "" {
+		status := m.snapshotStatus()
+		return status.Kind == GatewayAuthStatusFailed || status.Kind == GatewayAuthStatusNotReady, nil
+	}
+	if errors.Is(err, ErrGatewayLoginRequired) {
+		return true, nil
+	}
+	return false, err
 }
 
 // ResolveAccessToken returns a cached access token or refreshes/authorizes when
@@ -131,6 +212,7 @@ func (m *GatewayAuthManager) Logout(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	m.invalidateOwner()
 	m.mu.Lock()
 	m.cache.token = nil
 	m.cache.pending = nil
@@ -188,6 +270,18 @@ func (m *GatewayAuthManager) AuthorizationID(ctx context.Context) (string, error
 	return token.AuthorizationID, nil
 }
 
+// setCachedToken replaces cached.token and invalidates existing bindings when
+// an existing grant is removed or replaced by a different authorization ID.
+// The first load and a refresh of the same grant keep bindings valid (Rust
+// OAuthSessionManager::set_cached_token).
+func (m *GatewayAuthManager) setCachedToken(token *gatewayStoredToken) {
+	previous := m.cache.token
+	if previous != nil && (token == nil || token.AuthorizationID != previous.AuthorizationID) {
+		m.invalidateOwner()
+	}
+	m.cache.token = token
+}
+
 // ResolveCredentialsWithoutLogin resolves a cached or refreshable access token
 // but never opens a browser, returning the grant identity captured with it.
 func (m *GatewayAuthManager) ResolveCredentialsWithoutLogin(ctx context.Context) (GatewayCredentials, error) {
@@ -214,14 +308,22 @@ func (m *GatewayAuthManager) resolve(ctx context.Context, policy gatewayRefreshP
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.cache.token == nil && m.cache.pending == nil {
+	// Rust resolve_credentials_with_browser reloads storage when the cache is
+	// empty or the current credential has a terminal NotReady/Failed observation,
+	// so a persisted replacement can clear a failed-save or rejected-token state.
+	if m.cache.pending == nil && (m.cache.token == nil || m.snapshotTerminalStatus()) {
 		token, err := m.loadToken()
 		if err != nil {
 			return "", err
 		}
-		m.cache.token = token
+		if !gatewayTokensEqual(token, m.cache.token) {
+			m.setCachedToken(token)
+		}
 	}
 	if m.cache.pending == nil && !policy.afterRejection && policy.canReuse(m.cache.token) {
+		if !m.terminalStatusMatchesCredential(m.cache.token) {
+			m.publishStatus(GatewayAuthStatus{Kind: GatewayAuthStatusSucceeded}, gatewayTokenFingerprint(m.cache.token))
+		}
 		return m.cache.token.AccessToken, nil
 	}
 	token, authorize, err := m.refresh(ctx, policy)
@@ -229,6 +331,7 @@ func (m *GatewayAuthManager) resolve(ctx context.Context, policy gatewayRefreshP
 		return "", err
 	}
 	if !authorize {
+		m.publishStatus(GatewayAuthStatus{Kind: GatewayAuthStatusSucceeded}, token)
 		return token, nil
 	}
 	if policy.withoutInteractiveLogin {
@@ -257,7 +360,7 @@ func (m *GatewayAuthManager) persistPending() (string, error) {
 		return "", err
 	}
 	accessToken := token.AccessToken
-	m.cache.token = token
+	m.setCachedToken(token)
 	m.cache.pending = nil
 	return accessToken, nil
 }
@@ -279,7 +382,7 @@ func (m *GatewayAuthManager) refresh(ctx context.Context, policy gatewayRefreshP
 			return "", false, err
 		}
 		if !gatewayTokensEqual(stored, m.cache.token) {
-			m.cache.token = stored
+			m.setCachedToken(stored)
 			m.cache.pending = nil
 		}
 		if m.cache.pending != nil {
@@ -339,7 +442,7 @@ func (m *GatewayAuthManager) refresh(ctx context.Context, policy gatewayRefreshP
 		return "", false, err
 	}
 	if !gatewayTokensEqual(stored, m.cache.token) {
-		m.cache.token = stored
+		m.setCachedToken(stored)
 		m.cache.pending = nil
 		if policy.canReuse(m.cache.token) {
 			return m.cache.token.AccessToken, false, nil
@@ -477,7 +580,7 @@ func (m *GatewayAuthManager) authorizeWithURL(ctx context.Context, onURL func(st
 	if err != nil {
 		return "", err
 	}
-	m.cache.token = stored
+	m.setCachedToken(stored)
 	var response gatewayTokenResponse
 	if oauthErr := m.oauth().exchangeCode(ctx, authorizationCodeGrant{
 		code:        code,

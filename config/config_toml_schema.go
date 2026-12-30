@@ -160,6 +160,7 @@ var configProfileFields = map[string]configFieldKind{
 var configModelProviderFields = map[string]configFieldKind{
 	"name":                           {kind: configKindString},
 	"base_url":                       {kind: configKindString},
+	"usage_url":                      {kind: configKindString},
 	"model_catalog_url":              {kind: configKindString},
 	"env_key":                        {kind: configKindString},
 	"env_key_instructions":           {kind: configKindString},

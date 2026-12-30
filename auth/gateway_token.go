@@ -35,6 +35,44 @@ type GatewayAuthConfig struct {
 	CredentialsStore string
 }
 
+// SharesCredentials reports whether two OAuth configs address the same persisted
+// grant. Rust deliberately ignores callback port and device endpoint here
+// because those do not participate in the credential storage key.
+func (c GatewayAuthConfig) SharesCredentials(other GatewayAuthConfig) bool {
+	if c.AuthorizationURL != other.AuthorizationURL ||
+		c.TokenURL != other.TokenURL ||
+		c.ClientID != other.ClientID ||
+		c.Resource != other.Resource ||
+		c.CredentialsStore != other.CredentialsStore {
+		return false
+	}
+	if len(c.Scopes) != len(other.Scopes) {
+		return false
+	}
+	for i := range c.Scopes {
+		if c.Scopes[i] != other.Scopes[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Equal compares the complete sign-in configuration, including the flow-only
+// callback port and device endpoint (Rust OAuthSessionConfig equality).
+func (c GatewayAuthConfig) Equal(other GatewayAuthConfig) bool {
+	if !c.SharesCredentials(other) || c.DeviceAuthorizationURL != other.DeviceAuthorizationURL {
+		return false
+	}
+	switch {
+	case c.RedirectPort == nil && other.RedirectPort == nil:
+		return true
+	case c.RedirectPort == nil || other.RedirectPort == nil:
+		return false
+	default:
+		return *c.RedirectPort == *other.RedirectPort
+	}
+}
+
 // gatewayStoredToken is the persisted credential shape. A missing expiry means
 // the issuer did not report one.
 type gatewayStoredToken struct {

@@ -56,42 +56,30 @@ func (s GatewayAuthStatus) terminal() bool {
 	return s.Kind == GatewayAuthStatusNotReady || s.Kind == GatewayAuthStatusFailed
 }
 
-// GatewayAuthConfigEqual compares two gateway configurations field by field;
-// the struct carries a slice, so it is not directly comparable.
+// GatewayAuthConfigEqual compares two complete gateway login configurations,
+// including the credential store, callback port, and device endpoint.
 func GatewayAuthConfigEqual(left, right GatewayAuthConfig) bool {
-	if left.AuthorizationURL != right.AuthorizationURL ||
-		left.TokenURL != right.TokenURL ||
-		left.ClientID != right.ClientID ||
-		left.Resource != right.Resource {
-		return false
+	return left.Equal(right)
+}
+
+type gatewayStatusObservation struct {
+	status     GatewayAuthStatus
+	hasStatus  bool
+	credential string
+}
+
+func (m *GatewayAuthManager) statusKey() string {
+	if m == nil {
+		return ""
 	}
-	if len(left.Scopes) != len(right.Scopes) {
-		return false
-	}
-	for i := range left.Scopes {
-		if left.Scopes[i] != right.Scopes[i] {
-			return false
-		}
-	}
-	switch {
-	case left.RedirectPort == nil && right.RedirectPort == nil:
-		return true
-	case left.RedirectPort == nil || right.RedirectPort == nil:
-		return false
-	default:
-		return *left.RedirectPort == *right.RedirectPort
-	}
+	return m.CredentialID() + "|" + m.config.CredentialsStore
 }
 
 type gatewayLoginControl struct {
 	mu sync.Mutex
-	// status is the last observed status; hasStatus distinguishes the initial
-	// (never observed) state from an explicit NotReady.
-	status    GatewayAuthStatus
-	hasStatus bool
-	// credential fingerprints the stored credential the last status refers to,
-	// so a persisted replacement supersedes a failed-save observation.
-	credential string
+	// observations are keyed by credential ID + store so different gateway
+	// sessions in one host do not overwrite each other's status.
+	observations map[string]gatewayStatusObservation
 
 	subscribers    map[int]chan GatewayAuthStatusChange
 	nextSubscriber int
@@ -129,7 +117,7 @@ func gatewayLoginControlFor(codexHome string, manager *GatewayAuthManager) *gate
 			return entry.control
 		}
 	}
-	control := &gatewayLoginControl{subscribers: map[int]chan GatewayAuthStatusChange{}}
+	control := &gatewayLoginControl{observations: map[string]gatewayStatusObservation{}, subscribers: map[int]chan GatewayAuthStatusChange{}}
 	var pointer weak.Pointer[GatewayAuthManager]
 	if manager != nil {
 		pointer = weak.Make(manager)
@@ -159,7 +147,24 @@ func (m *GatewayAuthManager) SubscribeStatus() (<-chan GatewayAuthStatusChange, 
 		close(closed)
 		return closed, func() {}
 	}
-	control := m.control
+	return subscribeGatewayLoginControl(m.control)
+}
+
+// SubscribeGatewayAuthStatus subscribes to every gateway credential status
+// change for codexHome. Like Rust gateway_oauth_notifications::spawn, the
+// subscription is scoped to the home's shared login control and also covers
+// managers created after configuration reloads.
+func SubscribeGatewayAuthStatus(codexHome string) (<-chan GatewayAuthStatusChange, func()) {
+	control := gatewayLoginControlFor(codexHome, nil)
+	return subscribeGatewayLoginControl(control)
+}
+
+func subscribeGatewayLoginControl(control *gatewayLoginControl) (<-chan GatewayAuthStatusChange, func()) {
+	if control == nil {
+		closed := make(chan GatewayAuthStatusChange)
+		close(closed)
+		return closed, func() {}
+	}
 	control.mu.Lock()
 	id := control.nextSubscriber
 	control.nextSubscriber++
@@ -177,25 +182,30 @@ func (m *GatewayAuthManager) SubscribeStatus() (<-chan GatewayAuthStatusChange, 
 }
 
 // publishStatus records a status observation and reports whether it changed.
-// The credential fingerprint lets a persisted replacement supersede a
-// failed-save or rejected-token baseline (Rust publish_status).
+// Rust's deduplicated publisher compares only the status itself; Started clears
+// the observation's credential and other statuses retain it to support terminal
+// credential matching (see terminalStatusMatchesCredential).
 func (m *GatewayAuthManager) publishStatus(status GatewayAuthStatus, credential string) bool {
 	if m == nil || m.control == nil {
 		return false
 	}
 	control := m.control
 	control.mu.Lock()
-	changed := !control.hasStatus || control.status != status
-	control.status = status
-	control.credential = credential
-	control.hasStatus = true
-	if changed {
-		control.mu.Unlock()
-		control.broadcast(GatewayAuthStatusChange{Config: m.config, Status: status})
-		return true
+	if control.observations == nil {
+		control.observations = map[string]gatewayStatusObservation{}
 	}
+	key := m.statusKey()
+	observation, exists := control.observations[key]
+	changed := !exists || !observation.hasStatus || observation.status != status
+	if status.Kind == GatewayAuthStatusStarted {
+		credential = ""
+	}
+	control.observations[key] = gatewayStatusObservation{status: status, credential: credential, hasStatus: true}
 	control.mu.Unlock()
-	return false
+	if changed {
+		control.broadcast(GatewayAuthStatusChange{Config: m.config, Status: status})
+	}
+	return changed
 }
 
 func (c *gatewayLoginControl) broadcast(change GatewayAuthStatusChange) {
@@ -217,12 +227,14 @@ func (m *GatewayAuthManager) snapshotStatus() GatewayAuthStatus {
 		return GatewayAuthStatus{Kind: GatewayAuthStatusNotReady}
 	}
 	control := m.control
+	key := m.statusKey()
 	control.mu.Lock()
-	if !control.hasStatus {
+	observation, exists := control.observations[key]
+	if !exists || !observation.hasStatus {
 		control.mu.Unlock()
 		return GatewayAuthStatus{Kind: GatewayAuthStatusNotReady}
 	}
-	status := control.status
+	status := observation.status
 	expired := false
 	if status.Kind == GatewayAuthStatusSucceeded {
 		usable := false
@@ -231,7 +243,8 @@ func (m *GatewayAuthManager) snapshotStatus() GatewayAuthStatus {
 		}
 		if !usable {
 			status = GatewayAuthStatus{Kind: GatewayAuthStatusNotReady}
-			control.status = status
+			observation.status = status
+			control.observations[key] = observation
 			expired = true
 		}
 	}
@@ -240,6 +253,55 @@ func (m *GatewayAuthManager) snapshotStatus() GatewayAuthStatus {
 		control.broadcast(GatewayAuthStatusChange{Config: m.config, Status: status})
 	}
 	return status
+}
+
+// terminalStatusMatchesCredential reports whether the current credential
+// already has a terminal NotReady/Failed observation. Rust resolve keeps that
+// terminal status instead of overwriting it with Succeeded (OAuthSessionManager).
+func (m *GatewayAuthManager) terminalStatusMatchesCredential(token *gatewayStoredToken) bool {
+	if m == nil || m.control == nil {
+		return false
+	}
+	control := m.control
+	key := m.statusKey()
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	observation, exists := control.observations[key]
+	if !exists || !observation.hasStatus || !observation.status.terminal() {
+		return false
+	}
+	return observation.credential == gatewayTokenFingerprint(token)
+}
+
+// StatusKey identifies this manager's credential observation slot (credential
+// ID + credential store). Hosts use it to keep one status subscription per
+// shared OAuth session.
+func (m *GatewayAuthManager) StatusKey() string {
+	if m == nil {
+		return ""
+	}
+	return m.statusKey()
+}
+
+// SnapshotStatus returns the last observed status, atomically downgrading a
+// previously successful observation whose stored token is no longer usable and
+// notifying subscribers of the transition (Rust OAuthSessionManager::snapshot_status).
+func (m *GatewayAuthManager) SnapshotStatus() GatewayAuthStatus {
+	return m.snapshotStatus()
+}
+
+// snapshotTerminalStatus reports whether the last observation for this
+// credential is NotReady or Failed without publishing anything.
+func (m *GatewayAuthManager) snapshotTerminalStatus() bool {
+	if m == nil || m.control == nil {
+		return false
+	}
+	control := m.control
+	key := m.statusKey()
+	control.mu.Lock()
+	defer control.mu.Unlock()
+	observation, exists := control.observations[key]
+	return exists && observation.hasStatus && observation.status.terminal()
 }
 
 // Status reads credential readiness without refreshing credentials, opening a
@@ -252,13 +314,15 @@ func (m *GatewayAuthManager) Status() (GatewayAuthStatus, error) {
 		return GatewayAuthStatus{Kind: GatewayAuthStatusNotReady}, err
 	}
 	if m.control != nil {
+		key := m.statusKey()
 		m.control.mu.Lock()
-		started := m.control.hasStatus && m.control.status.Kind == GatewayAuthStatusStarted
+		observation, exists := m.control.observations[key]
+		started := exists && observation.hasStatus && observation.status.Kind == GatewayAuthStatusStarted
 		terminal := GatewayAuthStatus{}
-		hasTerminal := m.control.hasStatus && m.control.status.terminal()
-		terminalCredential := m.control.credential
+		hasTerminal := exists && observation.hasStatus && observation.status.terminal()
+		terminalCredential := observation.credential
 		if hasTerminal {
-			terminal = m.control.status
+			terminal = observation.status
 		}
 		m.control.mu.Unlock()
 		if started {
@@ -314,6 +378,13 @@ func (m *GatewayAuthManager) LoginWithBrowser(ctx context.Context, onURL func(st
 	}
 	defer func() { _ = attempt.Close() }()
 	return attempt.LoginWithBrowser(ctx, onURL, GatewayLoginFailureMessage)
+}
+
+// TryStartLogin reserves this credential's sign-in without changing the saved
+// grant (Rust OAuthSessionManager::try_start_login). The caller must Close the
+// returned reservation when done.
+func (m *GatewayAuthManager) TryStartLogin() (*GatewayLoginAttempt, error) {
+	return m.reserveLogin()
 }
 
 // reserveLogin validates the configuration and reserves this credential's

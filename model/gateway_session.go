@@ -31,8 +31,8 @@ func (s gatewayOAuthSession) AccessToken(ctx context.Context, rejected string) (
 
 // SharedGatewayOAuthSession returns the process-shared gateway OAuth session so
 // telemetry observes the same refreshed credentials as inference.
-func SharedGatewayOAuthSession(config *GatewayOAuthConfig, codexHome string) (GatewayOAuthSession, error) {
-	manager, err := sharedGatewayAuthManager(config, codexHome)
+func SharedGatewayOAuthSession(settings *GatewayOAuthSettings, codexHome string) (GatewayOAuthSession, error) {
+	manager, err := sharedGatewayAuthManagerByConfig(gatewayAuthConfigFromSettings(settings), codexHome)
 	if err != nil || manager == nil {
 		return nil, err
 	}

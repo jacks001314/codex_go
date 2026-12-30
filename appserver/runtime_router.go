@@ -643,8 +643,14 @@ type RuntimeRouter struct {
 	// gateway sign-in and the connection that owns it (Rust #47207).
 	gatewayLoginMu sync.Mutex
 	gatewayLogin   *activeGatewayLogin
-	authRevisionMu sync.Mutex
-	authRevision   uint64
+	// gatewayClientsMu guards gatewayClients, the cache of gateway managers
+	// kept alive when clients alternate between providers (Rust gateway_clients).
+	gatewayClientsMu     sync.Mutex
+	gatewayClients       map[string]*model.GatewayAuthManager
+	gatewayOAuthStatusMu sync.Mutex
+	gatewayOAuthStatus   *gatewayOAuthStatusSubscriptionState
+	authRevisionMu       sync.Mutex
+	authRevision         uint64
 	// authOwnerRevision is the ownership half of Rust's AuthChangeState
 	// (#43428): it advances only when the credential owner (auth mode or the
 	// ChatGPT user/workspace pair) changes, unlike authRevision which advances
@@ -1390,6 +1396,7 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 		mcpStandardFormInput:       map[string]bool{},
 		userVerification:           map[string]bool{},
 		mcpRuntimes:                newMCPRuntimeCoordinator(),
+		gatewayClients:             map[string]*model.GatewayAuthManager{},
 		authChanged:                make(chan struct{}),
 		authChangeTracker:          auth.NewAuthChangeTracker(nil),
 		mcpEventStreams:            newMCPEventStreamManager(),
@@ -1513,6 +1520,7 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 	router.configureOAuthStorageTelemetry()
 	threads.SetThreadRetainedHook(router.scheduleThreadIdleUnload)
 	router.installGuardianV3Host()
+	router.ensureGatewayOAuthStatusWatcher()
 	return router
 }
 
@@ -3490,6 +3498,7 @@ func (r *RuntimeRouter) close() error {
 	r.stopThreadIdleLifecycle()
 	r.modelsRefreshWorker.shutdown()
 	r.stopModelListWatch()
+	r.stopGatewayOAuthStatusWatcher()
 	// A managed daemon's recovery snapshot must be taken while its turns are
 	// still live: BeginShutdown below cancels them, and the interrupted turns
 	// only exist before that (Rust app-server/src/lib.rs takes the snapshot on
@@ -18749,6 +18758,10 @@ func (r *RuntimeRouter) handleLogoutAccount(request *Request) (*auth.LogoutAccou
 		}
 	}
 	r.cancelAllAccountLoginRuntimes()
+	r.cancelGatewayLogin()
+	if err := r.logoutGateway(); err != nil {
+		return nil, err
+	}
 	r.requireAccount().CancelActiveLogins()
 	if snapshot := r.requireAccount().AuthSnapshot(); snapshot != nil && snapshot.Mode() == "bedrock-access-keys" {
 		if err := r.clearManagedBedrockProviderConfig(); err != nil {
@@ -19157,6 +19170,26 @@ func (r *RuntimeRouter) handleGetAccountRateLimits(request *Request) (*auth.GetA
 			return nil, err
 		}
 	}
+	threadID, hasThreadID := "", false
+	if params != nil {
+		value, present, valueErr := params.ThreadIDValue()
+		if valueErr != nil {
+			return nil, jsonRPCInvalidRequest("invalid thread id: " + valueErr.Error())
+		}
+		threadID, hasThreadID = value, present
+	}
+	if hasThreadID {
+		if response, scoped, usageErr := r.readThreadScopedUsage(threadID); scoped {
+			return response, usageErr
+		}
+	}
+	// Rust usage::read: a configured provider usage_url answers the request
+	// directly and never redirects the primary ChatGPT account credential.
+	if !hasThreadID {
+		if providerID, info, usageErr := r.currentUsageProvider(); usageErr == nil && info != nil {
+			return r.readGatewayUsage(providerID, info)
+		}
+	}
 	snapshot, err := r.requireCodexBackendAuthForAccountRead("rate limits")
 	if err != nil {
 		return nil, err
@@ -19195,6 +19228,55 @@ func (r *RuntimeRouter) handleGetAccountRateLimits(request *Request) (*auth.GetA
 	ordinary, accountID, upsell := accountBoundRateLimitExtras(response, activeAuth)
 	r.requireAccount().SetRateLimitExtras(ordinary, accountID, upsell)
 	return r.requireAccount().RateLimits(), nil
+}
+
+// readThreadScopedUsage implements account_processor.rs's threadId branch:
+// validate the thread, check its model-provider policy, and return scoped usage
+// only for a configured usage_url. A first-party thread falls through to the
+// ChatGPT account backend, while a non-first-party thread without usage_url is
+// unavailable. The bool reports whether the request was fully handled.
+func (r *RuntimeRouter) readThreadScopedUsage(rawThreadID string) (*auth.GetAccountRateLimitsResponse, bool, error) {
+	threadIDText := strings.TrimSpace(rawThreadID)
+	parsed, err := uuid.Parse(threadIDText)
+	if err != nil || parsed.String() == "" {
+		return nil, true, jsonRPCInvalidRequest("invalid thread id: " + err.Error())
+	}
+	threadID := parsed.String()
+	record, err := r.threadRecord(session.ThreadID(threadID), true, false)
+	if err != nil || record == nil {
+		return nil, true, jsonRPCInvalidRequest("thread not found: " + threadID)
+	}
+	saved := firstNonEmpty(
+		strings.TrimSpace(record.Metadata.ModelProvider),
+		threadConfigStringValueOrEmpty(threadRecordConfigOverrides(record), "model_provider"),
+	)
+	cfg, err := r.configForThreadRecordWithProvider(record, nil, saved)
+	if err != nil {
+		return nil, true, configLoadInvalidRequest(err)
+	}
+	if cfg == nil {
+		return nil, true, nil
+	}
+	providerID := configuredModelProviderID(cfg)
+	info, err := model.ProviderForConfigID(configValues(cfg), providerID, stringConfigValue(cfg, "openai_base_url"))
+	if err != nil || info == nil {
+		return nil, true, configLoadInvalidRequest(err)
+	}
+	if err := r.checkModelProviderRoute(threadModelProviderRoute{
+		providerID:     providerID,
+		provider:       *info,
+		chatgptBaseURL: cfg.ChatGPTBaseURL(),
+	}); err != nil {
+		return nil, true, err
+	}
+	if strings.TrimSpace(info.UsageURL) != "" {
+		response, err := r.readGatewayUsage(providerID, info)
+		return response, true, err
+	}
+	if !info.UsesFirstPartyAuthPath() {
+		return nil, true, gatewayUsageUnavailable(providerID)
+	}
+	return nil, false, nil
 }
 
 // rateLimitsSupportsLunaReserve reports whether the read may opt into Luna

@@ -112,17 +112,47 @@ func CreateRuntimeProviderForID(providerID string, info ProviderInfo, snapshot *
 		// Rust constructs the gateway credential manager eagerly and reports
 		// setup failures when auth is requested, because the factory is
 		// infallible.
-		if err := info.Validate(); err != nil {
-			configured.gatewayAuthErr = err
-		} else if info.GatewayOAuth.UsesCredentialExport() {
-			configured.gatewayExport = newGatewayCredentialExport(info.GatewayOAuth.CredentialExport)
-		} else if manager, err := sharedGatewayAuthManager(info.GatewayOAuth, auth.DefaultCodexHome()); err != nil {
-			configured.gatewayAuthErr = errors.New("failed to create provider OAuth HTTP client")
-		} else {
-			configured.gatewayAuthManager = manager
-		}
+		configured.rebuildGatewayAuth(auth.DefaultCodexHome())
 	}
 	return configured
+}
+
+func (p *ConfiguredProvider) rebuildGatewayAuth(codexHome string) {
+	if p == nil {
+		return
+	}
+	p.codexHome = codexHome
+	p.gatewayAuth = nil
+	p.gatewayExport = nil
+	p.gatewayAuthErr = nil
+	if p.info.GatewayOAuth == nil {
+		return
+	}
+	if err := p.info.Validate(); err != nil {
+		p.gatewayAuthErr = err
+		return
+	}
+	manager, err := NewGatewayAuthManagerForConfig(p.info.GatewayOAuth, codexHome)
+	if err != nil {
+		p.gatewayAuthErr = err
+		return
+	}
+	p.gatewayAuth = manager
+	if p.info.GatewayOAuth.UsesCredentialExport() {
+		p.gatewayExport = manager.export
+	}
+}
+
+// WithCodexHome rebuilds this provider's gateway sessions for a host-specific
+// CODEX_HOME. The runtime constructor uses auth.DefaultCodexHome; the
+// app-server passes its ConfigService home explicitly.
+func (p *ConfiguredProvider) WithCodexHome(codexHome string) *ConfiguredProvider {
+	if p == nil {
+		return nil
+	}
+	clone := *p
+	clone.rebuildGatewayAuth(codexHome)
+	return &clone
 }
 
 // CreateRuntimeProviderWithResidency builds a provider with the managed
@@ -140,12 +170,15 @@ type ConfiguredProvider struct {
 	providerID string
 	info       ProviderInfo
 	auth       *auth.AuthDotJSON
+	// codexHome is the credential-store home this provider's gateway sessions
+	// were built with (Rust process-shared gateway_auth is scoped by home).
+	codexHome string
 	// residency is the managed `enforce_residency` requirement applied to this
 	// provider's requests and catalog identity (Rust Config::enforce_residency).
 	residency string
-	// gatewayAuthManager is the shared gateway credential manager, eagerly
-	// constructed when the provider configures `gateway_oauth` (Rust #46490).
-	gatewayAuthManager *auth.GatewayAuthManager
+	// gatewayAuth is the shared multi-session gateway credential manager,
+	// eagerly constructed when the provider configures `gateway_oauth` (Rust #46490/#70217/#70221).
+	gatewayAuth *GatewayAuthManager
 	// gatewayExport supplies gateway tokens from a configured command instead
 	// of browser OAuth (Rust #59787).
 	gatewayExport *gatewayCredentialExport
@@ -289,13 +322,9 @@ func (p *ConfiguredProvider) APIAuth() (AuthHeaders, error) {
 	if p.gatewayAuthErr != nil {
 		return AuthHeaders{}, p.gatewayAuthErr
 	}
-	var provider gatewayAuthTokenProvider = p.gatewayAuthManager
-	if p.gatewayExport != nil {
-		provider = p.gatewayExport
-	}
 	// Model discovery uses this same composed auth, so gateway tokens refresh
 	// once for inference and discovery alike.
-	return composeGatewayAuth(context.Background(), p.info.GatewayOAuth, provider, primary)
+	return composeGatewayAuthRuntime(context.Background(), p.info.GatewayOAuth, p.gatewayAuth, primary)
 }
 
 // gatewayAuthTokenFunc adapts a bare resolver into the gateway token provider
@@ -304,6 +333,59 @@ type gatewayAuthTokenFunc func(ctx context.Context) (string, error)
 
 func (f gatewayAuthTokenFunc) ResolveAccessToken(ctx context.Context) (string, error) {
 	return f(ctx)
+}
+
+// ProviderUsageAuth resolves the credentials for a usage read. For named
+// sign-ins only gateway_sso is used, with openai_delivery stripped. The read
+// never opens a browser, and named gateway usage does not require the primary
+// provider credential.
+func (p *ConfiguredProvider) ProviderUsageAuth(ctx context.Context) (AuthHeaders, error) {
+	if p == nil {
+		return AuthHeaders{}, errors.New("runtime provider is nil")
+	}
+	info := p.info
+	if info.GatewayOAuth != nil && info.GatewayOAuth.IsNamed() {
+		if info.GatewayOAuth.GatewayOAuthGatewaySSO() == nil {
+			return AuthHeaders{}, errors.New("usage_url requires a gateway_oauth.gateway_sso sign-in")
+		}
+		if err := info.Validate(); err != nil {
+			return AuthHeaders{}, err
+		}
+		usageInfo := info.GatewayOAuth.ForUsage(&info)
+		info = *usageInfo
+		primary := AuthHeaders{Headers: http.Header{}}
+		// Rust read_provider_usage keeps only the gateway_sso sign-in for named
+		// configs. Build a dedicated manager from that reduced config so other
+		// named sessions (for example backend) are never resolved or delivered.
+		manager, err := NewGatewayAuthManagerForConfig(info.GatewayOAuth, p.codexHome)
+		if err != nil {
+			return AuthHeaders{}, err
+		}
+		if manager == nil {
+			return AuthHeaders{}, errors.New("gateway_oauth requires auth runtime configuration")
+		}
+		resolved, err := manager.WithoutInteractiveLogin().ResolveHeaders(ctx)
+		if err != nil {
+			return AuthHeaders{}, err
+		}
+		return combineGatewayHeaders(info.GatewayOAuth, resolved, primary)
+	}
+	primary, err := ResolveProviderAuth(p.auth, info)
+	if err != nil {
+		return AuthHeaders{}, err
+	}
+	if info.GatewayOAuth == nil {
+		return primary, nil
+	}
+	manager := p.gatewayAuth
+	if manager == nil {
+		return AuthHeaders{}, errors.New("gateway_oauth requires auth runtime configuration")
+	}
+	resolved, err := manager.WithoutInteractiveLogin().ResolveHeaders(ctx)
+	if err != nil {
+		return AuthHeaders{}, err
+	}
+	return combineGatewayHeaders(info.GatewayOAuth, resolved, primary)
 }
 
 // catalogAuth mirrors Rust's without_interactive_login gateway manager (Rust
@@ -323,13 +405,11 @@ func (p *ConfiguredProvider) catalogAuth() (AuthHeaders, error) {
 	if p.gatewayAuthErr != nil {
 		return AuthHeaders{}, p.gatewayAuthErr
 	}
-	var provider gatewayAuthTokenProvider = p.gatewayAuthManager
-	if p.gatewayExport != nil {
-		provider = p.gatewayExport
-	} else if p.gatewayAuthManager != nil {
-		provider = gatewayAuthTokenFunc(p.gatewayAuthManager.ResolveAccessTokenWithoutLogin)
+	manager := p.gatewayAuth
+	if manager != nil {
+		manager = manager.WithoutInteractiveLogin()
 	}
-	return composeGatewayAuth(context.Background(), p.info.GatewayOAuth, provider, primary)
+	return composeGatewayAuthRuntime(context.Background(), p.info.GatewayOAuth, manager, primary)
 }
 
 // RecoverFromUnauthorized refreshes provider-owned credentials after a 401
@@ -367,7 +447,28 @@ func (p *ConfiguredProvider) GatewayAuthManager() (*auth.GatewayAuthManager, err
 	if p.gatewayAuthErr != nil {
 		return nil, p.gatewayAuthErr
 	}
-	return p.gatewayAuthManager, nil
+	sessions := p.GatewayOAuthSessions()
+	if len(sessions) == 0 {
+		return nil, nil
+	}
+	return sessions[0], nil
+}
+
+// GatewayOAuthSessions returns every interactive OAuth session for the
+// provider's gateway in prompt order (Rust GatewayAuthManager::oauth_sessions).
+func (p *ConfiguredProvider) GatewayOAuthSessions() []*auth.GatewayAuthManager {
+	if p == nil || p.gatewayAuth == nil || p.gatewayAuthErr != nil {
+		return nil
+	}
+	return p.gatewayAuth.OAuthSessions()
+}
+
+// GatewayAuthRuntime returns the full multi-session gateway manager.
+func (p *ConfiguredProvider) GatewayAuthRuntime() *GatewayAuthManager {
+	if p == nil || p.gatewayAuthErr != nil {
+		return nil
+	}
+	return p.gatewayAuth
 }
 
 func (p *ConfiguredProvider) ModelsManager(configCatalog *ModelsResponse) ModelsManager {
@@ -409,6 +510,9 @@ func (p *ConfiguredProvider) ModelsManager(configCatalog *ModelsResponse) Models
 	}
 	endpoint := NewHTTPModelsEndpoint(&apiProvider, &authHeaders, nil)
 	endpoint.CatalogURL = strings.TrimSpace(p.info.ModelCatalogURL)
+	// Named sign-ins, openai_delivery and credential export must reject
+	// redirects even when a caller supplies its own client.
+	endpoint.RejectRedirects = p.info.GatewayOAuth != nil && p.info.GatewayOAuth.RejectsRedirects()
 	customBaseURL := strings.TrimSpace(p.info.BaseURL) != ""
 	// Rust #46561: a custom inference base URL alone must not opt API-key
 	// sessions into remote catalog discovery; an explicit model_catalog_url is

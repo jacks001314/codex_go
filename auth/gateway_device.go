@@ -144,7 +144,7 @@ func (m *GatewayAuthManager) authorizeDevice(ctx context.Context, onPrompt func(
 	if err != nil {
 		return "", err
 	}
-	m.cache.token = stored
+	m.setCachedToken(stored)
 	pending, err := response.intoStored(nil)
 	if err != nil {
 		return "", err

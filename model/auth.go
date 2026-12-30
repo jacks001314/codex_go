@@ -29,12 +29,29 @@ type AuthHeaders struct {
 	Headers                http.Header
 	SignRequest            RequestSigner
 	AgentIdentityTelemetry *codexapi.AgentIdentityTelemetry
+	// GatewayBindings bind a prepared request to the gateway OAuth sessions
+	// that supplied its headers. Logout/replacement invalidates queued work.
+	GatewayBindings []auth.OAuthSessionBinding
 }
 
 type RequestSigner func(ctx context.Context, request *http.Request, body []byte) (*SignedRequest, error)
 
 type SignedRequest struct {
 	Body []byte
+}
+
+// CheckGatewayBindings rejects a prepared request whose gateway sign-in was
+// removed or replaced after headers were resolved (Rust OAuthSessionBinding).
+func (h *AuthHeaders) CheckGatewayBindings() error {
+	if h == nil {
+		return nil
+	}
+	for _, binding := range h.GatewayBindings {
+		if !binding.IsCurrent() {
+			return errors.New("Gateway sign-in changed. Please retry the request.")
+		}
+	}
+	return nil
 }
 
 func (h *AuthHeaders) Apply(ctx context.Context, request *http.Request, body []byte) error {
@@ -45,6 +62,9 @@ func (h *AuthHeaders) Apply(ctx context.Context, request *http.Request, body []b
 func (h *AuthHeaders) ApplyRequest(ctx context.Context, request *http.Request, body []byte) (*SignedRequest, error) {
 	if h == nil || request == nil {
 		return &SignedRequest{Body: body}, nil
+	}
+	if err := h.CheckGatewayBindings(); err != nil {
+		return nil, err
 	}
 	addHeaders(request.Header, h.Headers)
 	if h.SignRequest != nil {

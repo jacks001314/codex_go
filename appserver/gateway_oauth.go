@@ -8,13 +8,18 @@ package appserver
 // connection that started it.
 
 import (
+	"codex_go/network"
 	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -125,7 +130,8 @@ type activeGatewayLogin struct {
 
 // gatewayOAuthProvider resolves the effective provider's gateway credential
 // manager. A nil manager means the selected provider does not use gateway OAuth.
-func (r *RuntimeRouter) gatewayOAuthProvider(modelProvider string) (string, string, *auth.GatewayAuthManager, error) {
+func (r *RuntimeRouter) gatewayOAuthProvider(modelProvider string) (string, string, []*auth.GatewayAuthManager, error) {
+	r.ensureGatewayOAuthStatusWatcher()
 	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{})
 	if err != nil {
 		return "", "", nil, errors.New("failed to load gateway configuration: " + err.Error())
@@ -144,11 +150,38 @@ func (r *RuntimeRouter) gatewayOAuthProvider(modelProvider string) (string, stri
 		return providerID, "", nil, errors.New("failed to load gateway configuration: unknown model provider")
 	}
 	provider := model.CreateRuntimeProviderWithResidency(providerID, *providerInfo, nil, managedResidencyForConfig(cfg))
-	manager, err := provider.GatewayAuthManager()
-	if err != nil {
+	if configured, ok := provider.(*model.ConfiguredProvider); ok {
+		// App-server sessions own a ConfigService CODEX_HOME, which can differ
+		// from the process environment used by the runtime constructor.
+		configured = configured.WithCodexHome(r.codexHomeForRollout())
+		provider = configured
+	}
+	configured, ok := provider.(*model.ConfiguredProvider)
+	if !ok {
+		if _, err := provider.GatewayAuthManager(); err != nil {
+			return providerID, providerInfo.Name, nil, err
+		}
+		return providerID, providerInfo.Name, nil, nil
+	}
+	if err := configuredGatewayError(configured); err != nil {
 		return providerID, providerInfo.Name, nil, err
 	}
-	return providerID, providerInfo.Name, manager, nil
+	if manager := configured.GatewayAuthRuntime(); manager != nil {
+		r.gatewayClientsMu.Lock()
+		if r.gatewayClients == nil {
+			r.gatewayClients = map[string]*model.GatewayAuthManager{}
+		}
+		r.gatewayClients[providerID] = manager
+		r.gatewayClientsMu.Unlock()
+	}
+	return providerID, providerInfo.Name, configured.GatewayOAuthSessions(), nil
+}
+
+// configuredGatewayError preserves the setup error returned by
+// ConfiguredProvider.GatewayAuthManager without exposing internals.
+func configuredGatewayError(provider *model.ConfiguredProvider) error {
+	_, err := provider.GatewayAuthManager()
+	return err
 }
 
 // validateGatewayOAuthProviderSelection applies the managed provider
@@ -227,9 +260,13 @@ func gatewayOAuthCredentialProviderIDs(values map[string]any, openAIBaseURL stri
 	if !ok || base.GatewayOAuth == nil {
 		return nil
 	}
+	baseSessions := gatewayOAuthShareConfigs(base.GatewayOAuth)
+	if len(baseSessions) == 0 {
+		return nil
+	}
 	ids := make([]string, 0, len(providers))
 	for id, info := range providers {
-		if info.GatewayOAuth == nil || !reflect.DeepEqual(info.GatewayOAuth, base.GatewayOAuth) {
+		if info.GatewayOAuth == nil || !gatewayOAuthSharesAny(info.GatewayOAuth, baseSessions) {
 			continue
 		}
 		ids = append(ids, id)
@@ -238,32 +275,98 @@ func gatewayOAuthCredentialProviderIDs(values map[string]any, openAIBaseURL stri
 	return ids
 }
 
+func gatewayOAuthShareConfigs(config *model.GatewayOAuthConfig) []auth.GatewayAuthConfig {
+	if config == nil {
+		return nil
+	}
+	var out []auth.GatewayAuthConfig
+	if config.IsNamed() {
+		for _, settings := range config.Named {
+			out = append(out, gatewayOAuthSettingsAuthConfig(settings))
+		}
+		return out
+	}
+	if settings := config.SingleSettings(); settings != nil {
+		return []auth.GatewayAuthConfig{gatewayOAuthSettingsAuthConfig(settings)}
+	}
+	if config.CredentialExport != nil {
+		return nil
+	}
+	return out
+}
+
+func gatewayOAuthSettingsAuthConfig(settings *model.GatewayOAuthSettings) auth.GatewayAuthConfig {
+	if settings == nil {
+		return auth.GatewayAuthConfig{}
+	}
+	resource := ""
+	if settings.Resource != nil {
+		resource = strings.TrimSpace(*settings.Resource)
+	}
+	return auth.GatewayAuthConfig{
+		AuthorizationURL:       strings.TrimSpace(settings.AuthorizationURL),
+		DeviceAuthorizationURL: strings.TrimSpace(settings.DeviceAuthorizationURL),
+		TokenURL:               strings.TrimSpace(settings.TokenURL),
+		ClientID:               strings.TrimSpace(settings.ClientID),
+		Resource:               resource,
+		Scopes:                 append([]string(nil), settings.Scopes...),
+		RedirectPort:           settings.RedirectPort,
+		CredentialsStore:       strings.TrimSpace(settings.CredentialsStore),
+	}
+}
+
+func gatewayOAuthSharesAny(config *model.GatewayOAuthConfig, targets []auth.GatewayAuthConfig) bool {
+	for _, candidate := range gatewayOAuthShareConfigs(config) {
+		for _, target := range targets {
+			if candidate.SharesCredentials(target) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (r *RuntimeRouter) handleGatewayOAuthRead(request *Request) (*GatewayOAuthReadResponse, error) {
 	selection, err := gatewayOAuthProviderSelection(request)
 	if err != nil {
 		return nil, err
 	}
-	providerID, providerName, manager, err := r.gatewayOAuthProvider(selection)
+	providerID, providerName, sessions, err := r.gatewayOAuthProvider(selection)
 	if err != nil {
 		return nil, err
 	}
-	if manager == nil {
+	if len(sessions) == 0 {
 		return &GatewayOAuthReadResponse{ProviderID: providerID, ProviderName: providerName}, nil
 	}
-	status, err := manager.Status()
-	if err != nil {
-		return nil, err
+	statuses := make([]auth.GatewayAuthStatus, 0, len(sessions))
+	pending := make([]*auth.GatewayAuthManager, 0, len(sessions))
+	for _, session := range sessions {
+		status, err := session.Status()
+		if err != nil {
+			return nil, err
+		}
+		statuses = append(statuses, status)
+		if status.Kind != auth.GatewayAuthStatusSucceeded {
+			pending = append(pending, session)
+		}
 	}
-	wireStatus := gatewayOAuthWireStatus(status)
+	supportsDevice := false
+	if len(sessions) == 1 {
+		supportsDevice = sessions[0].SupportsDeviceAuthorization()
+	} else if len(pending) == 1 {
+		supportsDevice = pending[0].SupportsDeviceAuthorization()
+	}
+	aggregate, _ := model.GatewayAuthStatusAggregate(statuses)
+	wireStatus := gatewayOAuthWireStatus(aggregate)
 	response := &GatewayOAuthReadResponse{
 		ProviderID:         providerID,
 		ProviderName:       providerName,
 		Required:           true,
-		SupportsDeviceAuth: manager.SupportsDeviceAuthorization(),
+		SupportsDeviceAuth: supportsDevice,
 		Status:             &wireStatus,
 	}
-	if strings.TrimSpace(status.Message) != "" {
-		message := status.Message
+	if strings.TrimSpace(aggregate.Message) != "" {
+		message := aggregate.Message
 		response.Error = &message
 	}
 	return response, nil
@@ -282,6 +385,367 @@ func gatewayOAuthWireStatus(status auth.GatewayAuthStatus) GatewayOAuthStatus {
 	}
 }
 
+func gatewayOAuthAllSignedIn(sessions []*auth.GatewayAuthManager) bool {
+	statuses := make([]auth.GatewayAuthStatus, 0, len(sessions))
+	for _, session := range sessions {
+		status, err := session.Status()
+		if err != nil {
+			return false
+		}
+		statuses = append(statuses, status)
+	}
+	aggregate, ok := model.GatewayAuthStatusAggregate(statuses)
+	return ok && aggregate.Kind == auth.GatewayAuthStatusSucceeded
+}
+
+func gatewayOAuthPendingSignIns(ctx context.Context, sessions []*auth.GatewayAuthManager) ([]*auth.GatewayAuthManager, error) {
+	pending := make([]*auth.GatewayAuthManager, 0, len(sessions))
+	for _, session := range sessions {
+		needsLogin, err := session.NeedsLogin(ctx)
+		if err != nil {
+			return nil, jsonRPCInvalidRequest("Could not check saved Gateway sign-in")
+		}
+		if needsLogin {
+			pending = append(pending, session)
+		}
+	}
+	return pending, nil
+}
+
+// gatewayOAuthBrowserSignIns mirrors Rust browser_sign_ins: if multiple saved
+// sign-ins are not all ready, prompt only those that actually need a login;
+// when all saved credentials are ready, an explicit login reconnect prompts all.
+func gatewayOAuthBrowserSignIns(ctx context.Context, sessions []*auth.GatewayAuthManager) ([]*auth.GatewayAuthManager, error) {
+	if len(sessions) > 1 && !gatewayOAuthAllSignedIn(sessions) {
+		return gatewayOAuthPendingSignIns(ctx, sessions)
+	}
+	return sessions, nil
+}
+
+func gatewayOAuthFinishLogin(sessions []*auth.GatewayAuthManager) (*GatewayOAuthLoginResponse, error) {
+	if len(sessions) > 1 && !gatewayOAuthAllSignedIn(sessions) {
+		return nil, errors.New("Another gateway sign-in is required. Sign in again.")
+	}
+	return &GatewayOAuthLoginResponse{}, nil
+}
+
+// gatewayOAuthProviderSummary resolves the active provider's gateway OAuth
+// sessions and provider metadata for status subscriptions and usage reads.
+// Unlike gatewayOAuthProvider it never validates an explicit provider selector.
+func (r *RuntimeRouter) gatewayOAuthProviderSummary() (string, string, *model.ProviderInfo, []*auth.GatewayAuthManager, error) {
+	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{})
+	if err != nil {
+		return "", "", nil, nil, errors.New("failed to load gateway configuration: " + err.Error())
+	}
+	providerID := firstNonEmpty(stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
+	providerInfo, err := model.ProviderForConfigID(configValues(cfg), providerID, stringConfigValue(cfg, "openai_base_url"))
+	if err != nil || providerInfo == nil {
+		return providerID, "", nil, nil, errors.New("failed to load gateway configuration: unknown model provider")
+	}
+	provider := model.CreateRuntimeProviderWithResidency(providerID, *providerInfo, nil, managedResidencyForConfig(cfg))
+	if configured, ok := provider.(*model.ConfiguredProvider); ok {
+		configured = configured.WithCodexHome(r.codexHomeForRollout())
+		provider = configured
+	}
+	configured, ok := provider.(*model.ConfiguredProvider)
+	if !ok {
+		if _, err := provider.GatewayAuthManager(); err != nil {
+			return providerID, providerInfo.Name, providerInfo, nil, err
+		}
+		return providerID, providerInfo.Name, providerInfo, nil, nil
+	}
+	if err := configuredGatewayError(configured); err != nil {
+		return providerID, providerInfo.Name, providerInfo, nil, err
+	}
+	return providerID, providerInfo.Name, providerInfo, configured.GatewayOAuthSessions(), nil
+}
+
+// logoutGateway clears the selected provider's gateway credentials (Rust
+// AccountRequestProcessor::logout_gateway, #69954). It reserves every unique
+// credential login lock first, so an in-flight sign-in in another process is
+// left alone. Configuration failures only block logout when the startup config
+// selected gateway OAuth or a cached gateway client exists; a broken unrelated
+// config must not prevent a normal primary-account logout.
+func (r *RuntimeRouter) logoutGateway() error {
+	providerID, _, _, sessions, err := r.gatewayOAuthProviderSummary()
+	if err != nil {
+		// Regular account logout must still work with a broken config unless the
+		// startup config or a previously created gateway client selected OAuth.
+		if !r.gatewayOAuthStartupConfigUsesGateway() && !r.hasCachedGatewayOAuthClient() {
+			return nil
+		}
+		return err
+	}
+	if len(sessions) == 0 {
+		return nil
+	}
+	reservations := make([]*auth.GatewayLoginAttempt, 0, len(sessions))
+	seen := map[string]bool{}
+	for _, session := range sessions {
+		credentialID := session.CredentialID()
+		if credentialID == "" || seen[credentialID] {
+			continue
+		}
+		attempt, reserveErr := session.TryStartLogin()
+		if reserveErr != nil {
+			for _, held := range reservations {
+				_ = held.Close()
+			}
+			return fmt.Errorf("gateway logout failed: %w", reserveErr)
+		}
+		reservations = append(reservations, attempt)
+		seen[credentialID] = true
+	}
+	defer func() {
+		for _, held := range reservations {
+			_ = held.Close()
+		}
+	}()
+	// Reserve all sessions before deleting any grant so a locked later session
+	// does not leave the provider partially logged out.
+	for _, session := range sessions {
+		if _, logoutErr := session.Logout(context.Background()); logoutErr != nil {
+			return fmt.Errorf("gateway logout failed: %w", logoutErr)
+		}
+	}
+	_ = providerID
+	return nil
+}
+
+func (r *RuntimeRouter) gatewayOAuthStartupConfigUsesGateway() bool {
+	if r == nil || r.services.Config == nil {
+		return false
+	}
+	values, err := config.Load(r.services.Config.CodexHome())
+	if err != nil || values == nil {
+		return false
+	}
+	info, err := model.ProviderForConfigID(values.Values, firstNonEmpty(stringConfigValue(values, "model_provider"), model.OpenAIProviderID), stringConfigValue(values, "openai_base_url"))
+	return err == nil && info != nil && info.GatewayOAuth != nil
+}
+
+func (r *RuntimeRouter) hasCachedGatewayOAuthClient() bool {
+	if r == nil {
+		return false
+	}
+	r.gatewayClientsMu.Lock()
+	defer r.gatewayClientsMu.Unlock()
+	return len(r.gatewayClients) > 0
+}
+
+// readGatewayUsage implements Rust read_provider_usage + account usage::read.
+// Every failure maps to the exact app-server error text, and the whole read
+// (including credential resolution) is bounded by the 5s usage timeout.
+func (r *RuntimeRouter) readGatewayUsage(providerID string, providerInfo *model.ProviderInfo) (*auth.GetAccountRateLimitsResponse, error) {
+	if providerInfo == nil {
+		return nil, errors.New("missing usage_url")
+	}
+	if strings.TrimSpace(providerInfo.UsageURL) == "" {
+		return nil, errors.New("missing usage_url")
+	}
+	usageInfo := providerInfo
+	if providerInfo.GatewayOAuth != nil && providerInfo.GatewayOAuth.IsNamed() {
+		usageInfo = providerInfo.GatewayOAuth.ForUsage(providerInfo)
+	}
+	if usageInfo == nil {
+		return nil, errors.New("usage_url requires a gateway_oauth.gateway_sso sign-in")
+	}
+	if err := usageInfo.Validate(); err != nil {
+		return nil, err
+	}
+	type usageResult struct {
+		response *auth.GetAccountRateLimitsResponse
+		err      error
+	}
+	result := make(chan usageResult, 1)
+	go func() {
+		response, err := r.readGatewayUsageWithTimeout(providerID, providerInfo, usageInfo)
+		result <- usageResult{response: response, err: err}
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case out := <-result:
+		return out.response, out.err
+	case <-timer.C:
+		return nil, errors.New("Gateway usage request timed out")
+	}
+}
+
+func (r *RuntimeRouter) readGatewayUsageWithTimeout(providerID string, providerInfo, usageInfo *model.ProviderInfo) (*auth.GetAccountRateLimitsResponse, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var primarySnapshot *auth.AuthDotJSON
+	if usageInfo.UsesFirstPartyAuthPath() {
+		resolved, resolveErr := r.resolveAuthWithLoginRestrictions(r.codexHomeForRollout())
+		if resolveErr != nil {
+			return nil, errors.New("Could not resolve provider credentials for usage")
+		}
+		if resolved == nil {
+			return nil, errors.New("Sign in to your primary account to read gateway usage")
+		}
+		primarySnapshot = &resolved.Auth
+	}
+	provider := model.CreateRuntimeProviderWithResidency(providerID, *usageInfo, primarySnapshot, managedResidencyForConfig(r.effectiveConfigForSessionTelemetry()))
+	if primarySnapshot == nil && usageInfo.HasCommandAuth() {
+		provider = model.CreateRuntimeProviderForID(providerID, *usageInfo, nil)
+	}
+	configured, ok := provider.(*model.ConfiguredProvider)
+	if !ok {
+		return nil, errors.New("Could not initialize gateway authentication")
+	}
+	configured = configured.WithCodexHome(r.codexHomeForRollout())
+	if err := configuredGatewayError(configured); err != nil {
+		return nil, errors.New("Could not initialize gateway authentication")
+	}
+	authHeaders, err := configured.ProviderUsageAuth(ctx)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.New("Gateway usage request timed out")
+		}
+		return nil, errors.New("Gateway credentials unavailable. Sign in to the gateway and try again.")
+	}
+	apiProvider, err := configured.APIProvider()
+	if err != nil {
+		return nil, errors.New("Could not resolve the usage provider")
+	}
+	requestURL, err := url.Parse(strings.TrimSpace(usageInfo.UsageURL))
+	if err != nil || requestURL.Scheme == "" || requestURL.Host == "" {
+		return nil, errors.New("Could not fetch gateway usage")
+	}
+	if len(apiProvider.QueryParams) > 0 {
+		query := requestURL.Query()
+		for key, value := range apiProvider.QueryParams {
+			query.Set(key, value)
+		}
+		requestURL.RawQuery = query.Encode()
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL.String(), nil)
+	if err != nil {
+		return nil, errors.New("Could not fetch gateway usage")
+	}
+	request.Header.Set("Accept", "application/json")
+	if err := authHeaders.Apply(ctx, request, nil); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.New("Gateway usage request timed out")
+		}
+		return nil, errors.New("Could not fetch gateway usage")
+	}
+	base := r.accountHTTPClient()
+	if policyDoer, ok := base.(*network.PolicyHTTPDoer); ok {
+		if standard, ok := policyDoer.HTTPClient(); ok {
+			base = standard
+		}
+	}
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if standard, ok := base.(*http.Client); ok {
+		client.Transport = standard.Transport
+		client.Jar = standard.Jar
+	}
+	response, err := client.Do(request)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.New("Gateway usage request timed out")
+		}
+		return nil, errors.New("Could not fetch gateway usage")
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		if r != nil && r.gatewayEnrolledUsageUnavailable(providerID) {
+			return nil, gatewayUsageUnavailable(providerID)
+		}
+		return nil, errors.New("Gateway usage request failed (HTTP 404)")
+	}
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return nil, fmt.Errorf("Gateway usage request failed (HTTP %d)", response.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, 64*1024+1))
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, errors.New("Gateway usage request timed out")
+		}
+		return nil, errors.New("Could not fetch gateway usage")
+	}
+	if len(body) > 64*1024 {
+		return nil, errors.New("Invalid monthly usage response from the gateway")
+	}
+	spend, ok := model.DecodeCurrentUserSpend(body)
+	if !ok {
+		return nil, errors.New("Invalid monthly usage response from the gateway")
+	}
+	return gatewayUsageResponse(providerID, providerInfo.Name, spend), nil
+}
+
+func (r *RuntimeRouter) gatewayEnrolledUsageUnavailable(providerID string) bool {
+	// Rust only synthesizes the managed gateway usage endpoint for an enrolled
+	// provider named "gateway"; explicit usage_url 404s remain request errors.
+	if r == nil || strings.TrimSpace(providerID) != "gateway" {
+		return false
+	}
+	requirements := r.requireConfig().Requirements()
+	return requirements != nil && requirements.Requirements != nil && requirements.Requirements.GatewayEnrolled()
+}
+
+func gatewayUsageUnavailable(providerID string) error {
+	return &gatewayUsageUnavailableError{providerID: providerID}
+}
+
+type gatewayUsageUnavailableError struct{ providerID string }
+
+func (e *gatewayUsageUnavailableError) Error() string {
+	return "usage is unavailable for model provider `" + strings.TrimSpace(e.providerID) + "`"
+}
+func (e *gatewayUsageUnavailableError) Unwrap() error { return ErrJSONRPCInvalidRequest }
+func (e *gatewayUsageUnavailableError) JSONRPCErrorData() map[string]any {
+	return map[string]any{"reason": "usageUnavailable"}
+}
+
+func gatewayUsageResponse(providerID, providerName string, spend model.CurrentUserSpend) *auth.GetAccountRateLimitsResponse {
+	id := strings.TrimSpace(providerID)
+	name := strings.TrimSpace(providerName)
+	limit := spend.LimitUSD
+	if limit == "" {
+		limit = "unlimited"
+	}
+	remaining := int32(100)
+	if spend.UsedPercent != nil {
+		remaining = 100 - *spend.UsedPercent
+	}
+	reached := spend.Reached
+	snapshot := auth.RateLimitSnapshot{
+		LimitID:   &id,
+		LimitName: &name,
+		IndividualLimit: &auth.SpendControlLimitSnapshot{
+			Unit:             auth.SpendControlUnitUSD,
+			Limit:            limit,
+			Used:             spend.UsedUSD,
+			RemainingPercent: remaining,
+			ResetsAt:         spend.ResetsAt,
+		},
+		SpendControlReached: &reached,
+	}
+	return &auth.GetAccountRateLimitsResponse{
+		RateLimits:          snapshot,
+		RateLimitsByLimitID: map[string]auth.RateLimitSnapshot{id: snapshot},
+	}
+}
+
+func (r *RuntimeRouter) currentUsageProvider() (string, *model.ProviderInfo, error) {
+	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{})
+	if err != nil || cfg == nil {
+		return "", nil, errors.New("failed to load gateway configuration")
+	}
+	providerID := firstNonEmpty(stringConfigValue(cfg, "model_provider"), model.OpenAIProviderID)
+	info, err := model.ProviderForConfigID(configValues(cfg), providerID, stringConfigValue(cfg, "openai_base_url"))
+	if err != nil || info == nil {
+		return providerID, nil, errors.New("unknown model provider")
+	}
+	if strings.TrimSpace(info.UsageURL) == "" {
+		return providerID, nil, nil
+	}
+	return providerID, info, nil
+}
+
 func (r *RuntimeRouter) handleGatewayOAuthLogin(request *Request) (*GatewayOAuthLoginResponse, error) {
 	connectionID := ""
 	if request != nil {
@@ -292,8 +756,6 @@ func (r *RuntimeRouter) handleGatewayOAuthLogin(request *Request) (*GatewayOAuth
 		return nil, err
 	}
 	if params.Target != nil {
-		// Rust #62859: explicit targets belong to the dedicated
-		// --startup-oauth connection; the regular handler rejects them.
 		return nil, jsonRPCInvalidRequest("Explicit gateway OAuth targets are available only during startup")
 	}
 	selection := ""
@@ -301,20 +763,28 @@ func (r *RuntimeRouter) handleGatewayOAuthLogin(request *Request) (*GatewayOAuth
 		selection = strings.TrimSpace(*params.ModelProvider)
 	}
 	deviceAuth := params.DeviceAuth
-	providerID, _, manager, err := r.gatewayOAuthProvider(selection)
+	providerID, _, sessions, err := r.gatewayOAuthProvider(selection)
 	if err != nil {
 		return nil, err
 	}
-	if manager == nil {
+	if len(sessions) == 0 {
 		if selection != "" {
 			return nil, jsonRPCInvalidRequest("The selected provider does not use gateway OAuth")
 		}
 		return nil, jsonRPCInvalidRequest("The current provider does not use gateway OAuth")
 	}
-	// Rust #59819 reports readiness for every configured provider sharing this
-	// credential, so a client watching another provider learns it is ready too.
+	// Rust: primary OpenAI auth must exist before starting an explicit gateway login.
+	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{})
+	if err == nil && cfg != nil {
+		if providerInfo, providerErr := model.ProviderForConfigID(configValues(cfg), providerID, stringConfigValue(cfg, "openai_base_url")); providerErr == nil && providerInfo != nil &&
+			providerInfo.RequiresOpenAIAuth && strings.TrimSpace(providerInfo.EnvKey) == "" && strings.TrimSpace(providerInfo.ExperimentalBearerToken) == "" && providerInfo.Auth == nil {
+			if account := r.requireAccount(); account == nil || account.AuthSnapshot() == nil {
+				return nil, jsonRPCInvalidRequest("Sign in to your primary account before signing in to the gateway")
+			}
+		}
+	}
 	credentialProviders := []string{providerID}
-	if cfg, cfgErr := r.effectiveConfigForTurn(&turn.TurnStartParams{}); cfgErr == nil && cfg != nil {
+	if cfg != nil {
 		if shared := gatewayOAuthCredentialProviderIDs(configValues(cfg), stringConfigValue(cfg, "openai_base_url"), providerID); len(shared) > 0 {
 			credentialProviders = shared
 		}
@@ -341,22 +811,37 @@ func (r *RuntimeRouter) handleGatewayOAuthLogin(request *Request) (*GatewayOAuth
 		})
 	}
 	if deviceAuth {
-		// Rust #60486 answers with the device prompt before approval and keeps
-		// the sign-in slot owned until the grant completes.
-		return r.loginGatewayWithDeviceCode(ctx, cancel, release, manager, providerID, connectionID, credentialProviders)
+		return r.loginGatewayWithDeviceCode(ctx, cancel, release, sessions, providerID, connectionID, credentialProviders)
 	}
 	defer release()
-
-	loginErr := manager.LoginWithBrowser(ctx, func(url string) {
-		authURL := url
-		r.notifyToConnection(connectionID, NotificationGatewayOAuthChanged, &GatewayOAuthChangedNotification{
-			AuthURL:    &authURL,
-			ProviderID: providerID,
-			Status:     GatewayOAuthStatusStarted,
+	pending, err := gatewayOAuthBrowserSignIns(ctx, sessions)
+	if err != nil {
+		return nil, err
+	}
+	for _, session := range pending {
+		loginErr := session.LoginWithBrowser(ctx, func(url string) {
+			authURL := url
+			r.notifyToConnection(connectionID, NotificationGatewayOAuthChanged, &GatewayOAuthChangedNotification{
+				AuthURL:    &authURL,
+				ProviderID: providerID,
+				Status:     GatewayOAuthStatusStarted,
+			})
 		})
-	})
-	if loginErr != nil {
-		message := loginErr.Error()
+		if loginErr != nil {
+			message := loginErr.Error()
+			for _, id := range credentialProviders {
+				r.notify(NotificationGatewayOAuthChanged, &GatewayOAuthChangedNotification{
+					ProviderID: id,
+					Status:     GatewayOAuthStatusFailed,
+					Error:      &message,
+				})
+			}
+			return nil, errors.New(message)
+		}
+	}
+	response, finishErr := gatewayOAuthFinishLogin(sessions)
+	if finishErr != nil {
+		message := finishErr.Error()
 		for _, id := range credentialProviders {
 			r.notify(NotificationGatewayOAuthChanged, &GatewayOAuthChangedNotification{
 				ProviderID: id,
@@ -364,7 +849,7 @@ func (r *RuntimeRouter) handleGatewayOAuthLogin(request *Request) (*GatewayOAuth
 				Error:      &message,
 			})
 		}
-		return nil, errors.New(message)
+		return nil, finishErr
 	}
 	for _, id := range credentialProviders {
 		r.notify(NotificationGatewayOAuthChanged, &GatewayOAuthChangedNotification{
@@ -372,46 +857,76 @@ func (r *RuntimeRouter) handleGatewayOAuthLogin(request *Request) (*GatewayOAuth
 			Status:     GatewayOAuthStatusSucceeded,
 		})
 	}
-	return &GatewayOAuthLoginResponse{}, nil
+	return response, nil
 }
 
-// loginGatewayWithDeviceCode starts the device flow, answers with its prompt,
-// and reports the outcome to the initiating connection under the same login id
-// (Rust #60486). Saved credentials are reused before another grant is asked
-// for.
+// loginGatewayWithDeviceCode starts the device flow for exactly one pending
+// session, answers with its prompt, and reports the correlated completion.
 func (r *RuntimeRouter) loginGatewayWithDeviceCode(
 	ctx context.Context,
 	cancel context.CancelFunc,
 	release func(),
-	manager *auth.GatewayAuthManager,
+	sessions []*auth.GatewayAuthManager,
 	providerID string,
 	connectionID string,
 	credentialProviders []string,
 ) (*GatewayOAuthLoginResponse, error) {
-	if !manager.SupportsDeviceAuthorization() {
+	anyDevice := false
+	for _, session := range sessions {
+		if session.SupportsDeviceAuthorization() {
+			anyDevice = true
+			break
+		}
+	}
+	if !anyDevice {
 		cancel()
 		release()
 		return nil, jsonRPCInvalidRequest("The gateway does not support device authorization")
 	}
-	if _, err := manager.ResolveAccessTokenWithoutLogin(ctx); err == nil {
+	pending := make([]*auth.GatewayAuthManager, 0, len(sessions))
+	for _, session := range sessions {
+		needsLogin, err := session.NeedsLogin(ctx)
+		if err != nil {
+			cancel()
+			release()
+			return nil, jsonRPCInvalidRequest("Could not check saved Gateway sign-in")
+		}
+		if needsLogin {
+			pending = append(pending, session)
+		}
+	}
+	if len(pending) == 0 {
 		cancel()
 		release()
-		return &GatewayOAuthLoginResponse{}, nil
-	} else if !errors.Is(err, auth.ErrGatewayLoginRequired) {
+		return gatewayOAuthFinishLogin(sessions)
+	}
+	if len(pending) > 1 {
 		cancel()
 		release()
-		return nil, errors.New(err.Error())
+		return nil, jsonRPCInvalidRequest("Use browser sign-in to authorize multiple gateway credentials")
+	}
+	session := pending[0]
+	if !session.SupportsDeviceAuthorization() {
+		cancel()
+		release()
+		return nil, jsonRPCInvalidRequest("The gateway does not support device authorization")
 	}
 	loginID := uuid.NewString()
 	prompts := make(chan GatewayOAuthPrompt, 1)
 	go func() {
 		defer release()
-		loginErr := manager.LoginWithDeviceCode(ctx, func(prompt auth.GatewayDeviceCodePrompt) {
+		loginErr := session.LoginWithDeviceCode(ctx, func(prompt auth.GatewayDeviceCodePrompt) {
 			select {
 			case prompts <- GatewayOAuthPrompt{LoginID: loginID, VerificationURL: prompt.VerificationURL, UserCode: prompt.UserCode}:
 			default:
 			}
 		})
+		if loginErr == nil {
+			_, finishErr := gatewayOAuthFinishLogin(sessions)
+			if finishErr != nil {
+				loginErr = finishErr
+			}
+		}
 		status := GatewayOAuthStatusSucceeded
 		var message *string
 		if loginErr != nil {
@@ -462,13 +977,178 @@ func (r *RuntimeRouter) handleGatewayOAuthCancel(request *Request) (*GatewayOAut
 	active.cancel()
 	done := active.done
 	r.gatewayLoginMu.Unlock()
-	// Cancellation is acknowledged only after the active login releases its slot.
 	<-done
 	return &GatewayOAuthCancelResponse{}, nil
 }
 
+type gatewayOAuthStatusSubscriptionState struct {
+	mu      sync.Mutex
+	stop    chan struct{}
+	cancel  []func()
+	stopped bool
+}
+
+// ensureGatewayOAuthStatusWatcher starts one status subscription per router
+// (scoped by CODEX_HOME), mirroring Rust gateway_oauth_notifications::spawn.
+// The home-scoped subscription also observes managers created after config
+// reloads, and avoids duplicate notifications when several providers share a
+// credential.
+func (r *RuntimeRouter) ensureGatewayOAuthStatusWatcher() {
+	if r == nil {
+		return
+	}
+	r.gatewayOAuthStatusMu.Lock()
+	if r.gatewayOAuthStatus != nil {
+		r.gatewayOAuthStatusMu.Unlock()
+		return
+	}
+	state := &gatewayOAuthStatusSubscriptionState{stop: make(chan struct{})}
+	r.gatewayOAuthStatus = state
+	r.gatewayOAuthStatusMu.Unlock()
+	home := r.codexHomeForRollout()
+	if strings.TrimSpace(home) == "" {
+		home = auth.DefaultCodexHome()
+	}
+	channel, unsubscribe := auth.SubscribeGatewayAuthStatus(home)
+	state.mu.Lock()
+	if state.stopped {
+		state.mu.Unlock()
+		unsubscribe()
+		return
+	}
+	state.cancel = append(state.cancel, unsubscribe)
+	stop := state.stop
+	state.mu.Unlock()
+	go func() {
+		defer unsubscribe()
+		for {
+			select {
+			case change, ok := <-channel:
+				if !ok {
+					return
+				}
+				r.handleGatewayOAuthStatusChange(change)
+			case <-stop:
+				return
+			}
+		}
+	}()
+}
+
+func (r *RuntimeRouter) stopGatewayOAuthStatusWatcher() {
+	if r == nil {
+		return
+	}
+	r.gatewayOAuthStatusMu.Lock()
+	state := r.gatewayOAuthStatus
+	r.gatewayOAuthStatus = nil
+	r.gatewayOAuthStatusMu.Unlock()
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	if state.stopped {
+		state.mu.Unlock()
+		return
+	}
+	state.stopped = true
+	close(state.stop)
+	cancel := state.cancel
+	state.cancel = nil
+	state.mu.Unlock()
+	for _, fn := range cancel {
+		fn()
+	}
+}
+
+func (r *RuntimeRouter) handleGatewayOAuthStatusChange(change auth.GatewayAuthStatusChange) {
+	if r == nil {
+		return
+	}
+	cfg, err := r.effectiveConfigForTurn(&turn.TurnStartParams{})
+	if err != nil || cfg == nil {
+		return
+	}
+	providers, err := model.ProvidersFromConfigForCWD(configValues(cfg), stringConfigValue(cfg, "openai_base_url"), "")
+	if err != nil {
+		return
+	}
+	ids := make([]string, 0, len(providers))
+	for id := range providers {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		info := providers[id]
+		if info.GatewayOAuth == nil {
+			continue
+		}
+		provider := model.CreateRuntimeProviderWithResidency(id, info, nil, managedResidencyForConfig(cfg))
+		configured, ok := provider.(*model.ConfiguredProvider)
+		if !ok {
+			continue
+		}
+		configured = configured.WithCodexHome(r.codexHomeForRollout())
+		sessions := configured.GatewayOAuthSessions()
+		if len(sessions) == 0 {
+			continue
+		}
+		shares := false
+		for _, session := range sessions {
+			if session.SharesCredentialsWith(change.Config) {
+				shares = true
+				break
+			}
+		}
+		if !shares {
+			continue
+		}
+		statuses := make([]auth.GatewayAuthStatus, 0, len(sessions))
+		for _, session := range sessions {
+			if session.SharesCredentialsWith(change.Config) {
+				statuses = append(statuses, change.Status)
+			} else {
+				statuses = append(statuses, session.SnapshotStatus())
+			}
+		}
+		aggregate, ok := model.GatewayAuthStatusAggregate(statuses)
+		if !ok {
+			continue
+		}
+		wire := gatewayOAuthWireStatus(aggregate)
+		var message *string
+		if strings.TrimSpace(aggregate.Message) != "" {
+			text := aggregate.Message
+			message = &text
+		}
+		r.notify(NotificationGatewayOAuthChanged, &GatewayOAuthChangedNotification{
+			ProviderID: id,
+			Status:     wire,
+			Error:      message,
+		})
+	}
+}
+
 // cancelGatewayLoginForConnection cancels the in-flight sign-in owned by a
 // closed connection (Rust gateway_connection_closed).
+// cancelGatewayLogin cancels any active gateway sign-in and waits until its
+// slot is released, matching Rust AccountRequestProcessor::cancel_gateway_login.
+func (r *RuntimeRouter) cancelGatewayLogin() {
+	if r == nil {
+		return
+	}
+	r.gatewayLoginMu.Lock()
+	active := r.gatewayLogin
+	if active == nil {
+		r.gatewayLoginMu.Unlock()
+		return
+	}
+	active.cancel()
+	done := active.done
+	r.gatewayLoginMu.Unlock()
+	<-done
+}
+
 func (r *RuntimeRouter) cancelGatewayLoginForConnection(connectionID string) {
 	if r == nil {
 		return

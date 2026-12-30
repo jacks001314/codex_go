@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -335,6 +336,7 @@ func providerInfoFromConfig(values map[string]any, validate bool) (*ProviderInfo
 		Name:                    stringConfig(values, "name"),
 		BaseURL:                 stringConfig(values, "base_url"),
 		ModelCatalogURL:         stringConfig(values, "model_catalog_url"),
+		UsageURL:                stringConfig(values, "usage_url"),
 		EnvKey:                  stringConfig(values, "env_key"),
 		EnvKeyInstructions:      stringConfig(values, "env_key_instructions"),
 		ExperimentalBearerToken: stringConfig(values, "experimental_bearer_token"),
@@ -405,12 +407,24 @@ func providerInfoFromConfig(values map[string]any, validate bool) (*ProviderInfo
 			}
 		}
 	}
-	if gatewayConfig, ok := configValue(values, "gateway_oauth").(map[string]any); ok {
-		gateway, err := gatewayOAuthConfigFromConfig(gatewayConfig)
-		if err != nil {
-			return nil, err
+	if rawGateway, exists := values["gateway_oauth"]; exists && rawGateway != nil {
+		gatewayConfig, ok := rawGateway.(map[string]any)
+		if !ok {
+			// A legacy empty gateway_oauth table is treated as absent by the
+			// historical config reader. Preserve that compatibility; a named
+			// gateway with an empty map is validated as an empty sign-in table.
+			if s, isString := rawGateway.(string); isString && strings.TrimSpace(s) == "" {
+				// ignored below
+			} else {
+				return nil, fmt.Errorf("gateway_oauth must be a table")
+			}
+		} else {
+			gateway, err := gatewayOAuthConfigFromConfig(gatewayConfig)
+			if err != nil {
+				return nil, err
+			}
+			provider.GatewayOAuth = gateway
 		}
-		provider.GatewayOAuth = gateway
 	}
 	if validate {
 		if err := provider.Validate(); err != nil {
@@ -421,38 +435,156 @@ func providerInfoFromConfig(values map[string]any, validate bool) (*ProviderInfo
 }
 
 // gatewayOAuthConfigFromConfig parses Rust's GatewayOAuthConfig (#46482) from a
-// model provider configuration table.
+// model provider configuration table. It accepts the flat OAuth settings form,
+// the credential_export form, and Rust #70412's table of named sign-ins.
 func gatewayOAuthConfigFromConfig(values map[string]any) (*GatewayOAuthConfig, error) {
-	gateway := &GatewayOAuthConfig{
-		AuthorizationURL: stringConfig(values, "authorization_url"),
-		// Rust #59822/#60486: the device authorization endpoint enables
-		// device-code sign-in for both the TUI and app-server clients.
-		DeviceAuthorizationURL: stringConfig(values, "device_authorization_url"),
-		TokenURL:               stringConfig(values, "token_url"),
-		ClientID:               stringConfig(values, "client_id"),
-		Scopes:                 stringSliceConfig(values, "scopes"),
+	if len(values) == 0 {
+		return nil, fmt.Errorf("gateway_oauth requires at least one sign-in with a nonempty name")
 	}
-	if resource, ok := configValue(values, "resource").(string); ok {
-		gateway.Resource = &resource
-	}
-	if rawPort := configValue(values, "redirect_port"); rawPort != nil {
-		port, ok := uint64FromAny(rawPort)
-		if !ok {
-			return nil, fmt.Errorf("gateway_oauth.redirect_port must be a positive integer")
+	if _, hasExport := values["credential_export"]; hasExport {
+		// Export is one source. Reject any other flat OAuth field with a stable
+		// message instead of depending on Go's random map iteration order.
+		if other := firstGatewayOAuthNonExportField(values); other != "" {
+			return nil, fmt.Errorf("gateway_oauth.%s: %w", other, errors.New("choose one gateway credential source: credential_export or OAuth settings (authorization_url, token_url, and client_id)"))
 		}
-		if port == 0 {
-			return nil, fmt.Errorf("gateway_oauth requires a nonempty client_id and a nonzero redirect_port")
-		}
-		value := uint16(port)
-		gateway.RedirectPort = &value
+		return gatewayOAuthExportConfigFromConfig(values)
 	}
+	named := map[string]*GatewayOAuthSettings{}
+	for key := range values {
+		if isGatewayOAuthTopLevelField(key) {
+			continue
+		}
+		settings, err := gatewayOAuthSettingsFromConfig(values[key], key)
+		if err != nil {
+			return nil, fmt.Errorf("gateway_oauth.%s: %w", key, err)
+		}
+		if strings.TrimSpace(key) == "" {
+			return nil, fmt.Errorf("gateway_oauth requires at least one sign-in with a nonempty name")
+		}
+		named[key] = settings
+	}
+	if len(named) > 0 {
+		for key := range values {
+			if isGatewayOAuthTopLevelField(key) {
+				return nil, fmt.Errorf("gateway_oauth.%s: choose one gateway credential source: credential_export, OAuth settings (authorization_url, token_url, and client_id), or a table of named OAuth settings", key)
+			}
+		}
+		return &GatewayOAuthConfig{Named: named, isNamed: true}, nil
+	}
+	return gatewayOAuthSingleConfigFromConfig(values)
+}
+
+// firstGatewayOAuthNonExportField returns a deterministic non-export field for
+// the mixed-source diagnostic, or empty when only export fields are present.
+func firstGatewayOAuthNonExportField(values map[string]any) string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		if key == "credential_export" || key == "delivery" || key == "openai_delivery" {
+			continue
+		}
+		keys = append(keys, key)
+	}
+	if len(keys) == 0 {
+		return ""
+	}
+	sort.Strings(keys)
+	return keys[0]
+}
+
+// gatewayOAuthTopLevelKeys are the flat GatewayOAuthSettings / Export fields.
+func isGatewayOAuthTopLevelField(key string) bool {
+	switch key {
+	case "authorization_url", "device_authorization_url", "token_url", "client_id",
+		"resource", "scopes", "redirect_port", "credentials_store", "delivery",
+		"openai_delivery", "credential_export":
+		return true
+	default:
+		return false
+	}
+}
+
+func gatewayOAuthSettingsFromConfig(raw any, name string) (*GatewayOAuthSettings, error) {
+	values, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("gateway_oauth.%s must be a table", name)
+	}
+	for key := range values {
+		if !isGatewayOAuthTopLevelField(key) {
+			return nil, fmt.Errorf("unknown gateway_oauth.%s field `%s`", name, key)
+		}
+	}
+	if _, hasExport := values["credential_export"]; hasExport {
+		return nil, errors.New("choose one gateway credential source: credential_export or OAuth settings (authorization_url, token_url, and client_id)")
+	}
+	settings := &GatewayOAuthConfig{}
+	if err := populateGatewayOAuthConfig(values, settings); err != nil {
+		return nil, err
+	}
+	return &GatewayOAuthSettings{AuthorizationURL: settings.AuthorizationURL, DeviceAuthorizationURL: settings.DeviceAuthorizationURL, TokenURL: settings.TokenURL, ClientID: settings.ClientID, Resource: settings.Resource, Scopes: settings.Scopes, RedirectPort: settings.RedirectPort, CredentialsStore: settings.CredentialsStore, Delivery: settings.Delivery, OpenAIDelivery: settings.OpenAIDelivery}, nil
+}
+
+func gatewayOAuthSingleConfigFromConfig(values map[string]any) (*GatewayOAuthConfig, error) {
+	for key := range values {
+		if !isGatewayOAuthTopLevelField(key) {
+			return nil, fmt.Errorf("unknown gateway_oauth field `%s`", key)
+		}
+	}
+	if _, hasExport := values["credential_export"]; hasExport {
+		return gatewayOAuthExportConfigFromConfig(values)
+	}
+	gateway := &GatewayOAuthConfig{}
+	if err := populateGatewayOAuthConfig(values, gateway); err != nil {
+		return nil, err
+	}
+	return gateway, nil
+}
+
+func gatewayOAuthExportConfigFromConfig(values map[string]any) (*GatewayOAuthConfig, error) {
+	for key := range values {
+		switch key {
+		case "credential_export", "delivery", "openai_delivery":
+		default:
+			return nil, errors.New("choose one gateway credential source: credential_export or OAuth settings (authorization_url, token_url, and client_id)")
+		}
+	}
+	export, ok := values["credential_export"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("gateway_oauth.credential_export must be a table")
+	}
+	for key := range export {
+		switch key {
+		case "command", "args", "timeout_ms":
+		default:
+			return nil, fmt.Errorf("gateway_oauth.credential_export has unknown field `%s`", key)
+		}
+	}
+	timeoutMS := uint64(defaultGatewayCredentialExportTimeoutMS)
+	if raw := configValue(export, "timeout_ms"); raw != nil {
+		value, ok := uint64FromAny(raw)
+		if !ok || value == 0 {
+			return nil, fmt.Errorf("gateway_oauth.credential_export.timeout_ms must be a positive integer")
+		}
+		timeoutMS = value
+	}
+	gateway := &GatewayOAuthConfig{CredentialExport: &GatewayCredentialExportConfig{
+		Command:   stringConfig(export, "command"),
+		Args:      stringSliceConfig(export, "args"),
+		TimeoutMS: &timeoutMS,
+	}}
+	if err := parseGatewayOAuthDelivery(values, gateway); err != nil {
+		return nil, err
+	}
+	if err := parseGatewayOAuthOpenAIDelivery(values, gateway); err != nil {
+		return nil, err
+	}
+	return gateway, nil
+}
+
+func populateGatewayOAuthConfig(values map[string]any, gateway *GatewayOAuthConfig) error {
 	if rawStore := configValue(values, "credentials_store"); rawStore != nil {
-		// Rust #58219: OAuthCredentialsStore accepts only `keyring` (the
-		// default, normalized away so the serialized provider identity is
-		// unchanged) and `file`.
 		store, ok := rawStore.(string)
 		if !ok {
-			return nil, fmt.Errorf("gateway_oauth.credentials_store must be a string")
+			return fmt.Errorf("gateway_oauth.credentials_store must be a string")
 		}
 		switch strings.TrimSpace(store) {
 		case "keyring":
@@ -460,19 +592,50 @@ func gatewayOAuthConfigFromConfig(values map[string]any) (*GatewayOAuthConfig, e
 		case "file":
 			gateway.CredentialsStore = "file"
 		default:
-			return nil, fmt.Errorf("gateway_oauth.credentials_store must be `keyring` or `file`")
+			return fmt.Errorf("gateway_oauth.credentials_store must be `keyring` or `file`")
 		}
 	}
+	gateway.AuthorizationURL = stringConfig(values, "authorization_url")
+	gateway.DeviceAuthorizationURL = stringConfig(values, "device_authorization_url")
+	gateway.TokenURL = stringConfig(values, "token_url")
+	gateway.ClientID = stringConfig(values, "client_id")
+	gateway.Scopes = stringSliceConfig(values, "scopes")
+	if resource, ok := configValue(values, "resource").(string); ok {
+		gateway.Resource = &resource
+	}
+	if rawPort := configValue(values, "redirect_port"); rawPort != nil {
+		port, ok := uint64FromAny(rawPort)
+		if !ok {
+			return fmt.Errorf("gateway_oauth.redirect_port must be a positive integer")
+		}
+		if port == 0 {
+			return fmt.Errorf("gateway_oauth requires a nonempty client_id and a nonzero redirect_port")
+		}
+		value := uint16(port)
+		gateway.RedirectPort = &value
+	}
+	if err := parseGatewayOAuthDelivery(values, gateway); err != nil {
+		return err
+	}
+	return parseGatewayOAuthOpenAIDelivery(values, gateway)
+}
+
+func parseGatewayOAuthDelivery(values map[string]any, gateway *GatewayOAuthConfig) error {
 	rawDelivery := configValue(values, "delivery")
 	if rawDelivery == nil {
-		// Rust #57313: an omitted delivery sends the gateway token as
-		// Authorization: Bearer.
 		gateway.Delivery = GatewayOAuthDelivery{Kind: "header", Name: "Authorization", Scheme: "Bearer"}
-		return gateway, nil
+		return nil
 	}
 	delivery, ok := rawDelivery.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("gateway_oauth.delivery must be a table")
+		return fmt.Errorf("gateway_oauth.delivery must be a table")
+	}
+	for key := range delivery {
+		switch key {
+		case "kind", "name", "scheme":
+		default:
+			return fmt.Errorf("gateway_oauth.delivery has unknown field `%s`", key)
+		}
 	}
 	kind := strings.TrimSpace(stringConfig(delivery, "kind"))
 	switch kind {
@@ -483,13 +646,36 @@ func gatewayOAuthConfigFromConfig(values map[string]any) (*GatewayOAuthConfig, e
 			Scheme: stringConfig(delivery, "scheme"),
 		}
 	case "cookie":
+		if configValue(delivery, "scheme") != nil {
+			return fmt.Errorf("gateway_oauth.delivery cookie has unknown field `scheme`")
+		}
 		gateway.Delivery = GatewayOAuthDelivery{Kind: kind, Name: stringConfig(delivery, "name")}
 	default:
-		return nil, fmt.Errorf("invalid gateway_oauth delivery kind")
+		return fmt.Errorf("invalid gateway_oauth delivery kind")
 	}
-	return gateway, nil
+	return nil
 }
 
+func parseGatewayOAuthOpenAIDelivery(values map[string]any, gateway *GatewayOAuthConfig) error {
+	raw := configValue(values, "openai_delivery")
+	if raw == nil {
+		return nil
+	}
+	delivery, ok := raw.(map[string]any)
+	if !ok {
+		return fmt.Errorf("gateway_oauth.openai_delivery must be a table")
+	}
+	for key := range delivery {
+		if key != "kind" && key != "name" {
+			return fmt.Errorf("gateway_oauth.openai_delivery has unknown field `%s`", key)
+		}
+	}
+	if strings.TrimSpace(stringConfig(delivery, "kind")) != "header" {
+		return fmt.Errorf("invalid gateway_oauth.openai_delivery kind")
+	}
+	gateway.OpenAIDelivery = &OpenAIDelivery{Kind: "header", Name: stringConfig(delivery, "name")}
+	return nil
+}
 func providerAuthRefreshTimeoutMSConfig(values map[string]any) (uint64, error) {
 	raw := configValue(values, "timeout_ms")
 	if raw == nil {

@@ -143,6 +143,9 @@ type HTTPModelsEndpoint struct {
 	// catalog (Rust `model_catalog_url`). It replaces the derived
 	// `<base_url>/models` URL and switches on the bounded, no-redirect fetch.
 	CatalogURL string
+	// RejectRedirects mirrors GatewayOAuthConfig::rejects_redirects for named
+	// sign-ins, openai_delivery, and credential export.
+	RejectRedirects bool
 }
 
 func NewHTTPModelsEndpoint(provider *APIProvider, authHeaders *AuthHeaders, httpClient HTTPDoer) *HTTPModelsEndpoint {
@@ -230,6 +233,12 @@ func (m *RemoteModelsManager) remoteCatalogAuthoritative() bool {
 	return m.explicitProviderCatalog || m.useRemoteCatalogAsSourceOfTruth || m.SupportsAPIKeyDiscovery()
 }
 
+type httpDoerTransport struct{ doer HTTPDoer }
+
+func (t httpDoerTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	return t.doer.Do(request)
+}
+
 func (e *HTTPModelsEndpoint) ListModels(ctx context.Context, etag string) (*ModelsEndpointResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -240,8 +249,9 @@ func (e *HTTPModelsEndpoint) ListModels(ctx context.Context, etag string) (*Mode
 	}
 	catalogURL := strings.TrimSpace(e.CatalogURL)
 	client := e.HTTPClient
+	rejectRedirects := catalogURL != "" || e.RejectRedirects || (e.Auth != nil && len(e.Auth.GatewayBindings) > 0)
 	if client == nil {
-		if catalogURL != "" {
+		if rejectRedirects {
 			// Provider diagnostics may echo URL credentials, so an explicit
 			// catalog never follows redirects (Rust ClientRedirectPolicy::Reject).
 			client = &http.Client{
@@ -251,6 +261,22 @@ func (e *HTTPModelsEndpoint) ListModels(ctx context.Context, etag string) (*Mode
 			}
 		} else {
 			client = http.DefaultClient
+		}
+	} else if rejectRedirects {
+		// A caller-owned client must still reject redirects when this request
+		// carries named/export gateway credentials or uses an explicit catalog.
+		switch standard := client.(type) {
+		case *http.Client:
+			clone := *standard
+			clone.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+			client = &clone
+		default:
+			client = &http.Client{
+				Transport: httpDoerTransport{doer: client},
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
 		}
 	}
 	response, err := client.Do(request)

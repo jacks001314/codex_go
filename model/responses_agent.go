@@ -2667,6 +2667,7 @@ func NewResponsesAgentRunnerFromRuntimeProviderWithAuth(providerID string, runti
 		ProviderCapabilities:         cloneProviderCapabilities(runtimeProvider.Capabilities()),
 		ProviderUnauthorizedRecovery: runtimeProviderUnauthorizedRecovery(runtimeProvider),
 		ProviderRequiresOpenAIAuth:   providerInfo.RequiresOpenAIAuth,
+		RejectRedirects:              providerInfo.GatewayOAuth != nil && providerInfo.GatewayOAuth.RejectsRedirects(),
 		ProviderUsesOwnCredentials:   strings.TrimSpace(providerInfo.EnvKey) != "" || strings.TrimSpace(providerInfo.ExperimentalBearerToken) != "" || providerInfo.Auth != nil,
 		CodexHome:                    codexHome,
 		AuthSnapshot:                 snapshot,
@@ -6505,6 +6506,7 @@ func cloneAuthHeaders(headers *AuthHeaders) *AuthHeaders {
 		Headers:                cloneHTTPHeader(headers.Headers),
 		SignRequest:            headers.SignRequest,
 		AgentIdentityTelemetry: cloneAgentIdentityTelemetry(headers.AgentIdentityTelemetry),
+		GatewayBindings:        append([]auth.OAuthSessionBinding(nil), headers.GatewayBindings...),
 	}
 }
 

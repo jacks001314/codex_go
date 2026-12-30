@@ -155,3 +155,64 @@ func TestGatewayExplicitLoginRejectsConcurrentAndCancellableLikeRust(t *testing.
 		t.Fatalf("status after cancellation = %#v, %v", status, err)
 	}
 }
+
+func TestGatewaySnapshotStatusDowngradesExpiredTokenLikeRust(t *testing.T) {
+	home := t.TempDir()
+	config := GatewayAuthConfig{
+		AuthorizationURL: "https://issuer.example/authorize",
+		TokenURL:         "https://issuer.example/token",
+		ClientID:         "client-1",
+		CredentialsStore: "file",
+	}
+	manager := NewGatewayAuthManager(config, home, nil, newGatewayTestStore())
+	expired := time.Now().Add(-time.Hour).Unix()
+	if err := manager.saveToken(&gatewayStoredToken{AccessToken: "expired-token", AuthorizationID: "grant-1", ExpiresAt: &expired}); err != nil {
+		t.Fatalf("saveToken error = %v", err)
+	}
+	manager.publishStatus(GatewayAuthStatus{Kind: GatewayAuthStatusSucceeded}, "expired-token")
+	changes, unsubscribe := manager.SubscribeStatus()
+	defer unsubscribe()
+	status := manager.SnapshotStatus()
+	if status.Kind != GatewayAuthStatusNotReady {
+		t.Fatalf("SnapshotStatus = %#v, want notReady for expired token", status)
+	}
+	select {
+	case change := <-changes:
+		if change.Status.Kind != GatewayAuthStatusNotReady {
+			t.Fatalf("status change = %#v, want notReady", change)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expired snapshot did not broadcast notReady")
+	}
+	if status := manager.snapshotStatus(); status.Kind != GatewayAuthStatusNotReady {
+		t.Fatalf("second snapshot = %#v, want sticky notReady", status)
+	}
+}
+
+func TestGatewayStatusSubscriptionIsSharedPerHomeLikeRust(t *testing.T) {
+	home := t.TempDir()
+	first := NewGatewayAuthManager(GatewayAuthConfig{
+		AuthorizationURL: "https://issuer.example/authorize", TokenURL: "https://issuer.example/token", ClientID: "first",
+	}, home, nil, newGatewayTestStore())
+	second := NewGatewayAuthManager(GatewayAuthConfig{
+		AuthorizationURL: "https://issuer.example/authorize", TokenURL: "https://issuer.example/token", ClientID: "second",
+	}, home, nil, newGatewayTestStore())
+	changes, unsubscribe := SubscribeGatewayAuthStatus(home)
+	defer unsubscribe()
+	if !first.publishStatus(GatewayAuthStatus{Kind: GatewayAuthStatusStarted}, "") {
+		t.Fatal("first status did not change")
+	}
+	if !second.publishStatus(GatewayAuthStatus{Kind: GatewayAuthStatusStarted}, "") {
+		t.Fatal("second status did not change")
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case change := <-changes:
+			if change.Status.Kind != GatewayAuthStatusStarted {
+				t.Fatalf("change %d = %#v", i, change)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("missing shared status change %d", i)
+		}
+	}
+}

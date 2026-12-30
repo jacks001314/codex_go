@@ -258,7 +258,7 @@ func frozenLegacyFields(path string) string {
 	case "model_providers":
 		return "*"
 	case "model_providers.*":
-		return "auth aws base_url capabilities credential_file env_http_headers env_key env_key_instructions experimental_bearer_token gateway_oauth http_headers location model_catalog_url name project_id query_params request_max_retries requires_openai_auth stream_idle_timeout_ms stream_max_retries supports_standalone_web_search supports_websockets websocket_connect_timeout_ms wire_api"
+		return "auth aws base_url capabilities credential_file env_http_headers env_key env_key_instructions experimental_bearer_token gateway_oauth http_headers location model_catalog_url usage_url name project_id query_params request_max_retries requires_openai_auth stream_idle_timeout_ms stream_max_retries supports_standalone_web_search supports_websockets websocket_connect_timeout_ms wire_api"
 	case "model_providers.*.auth":
 		return "args command cwd refresh_interval_ms timeout_ms"
 	case "model_providers.*.aws":
@@ -272,7 +272,7 @@ func frozenLegacyFields(path string) string {
 	case "model_providers.*.env_http_headers":
 		return "*"
 	case "model_providers.*.gateway_oauth":
-		return "authorization_url client_id credential_export credentials_store delivery device_authorization_url redirect_port resource scopes token_url"
+		return "authorization_url client_id credential_export credentials_store delivery device_authorization_url openai_delivery redirect_port resource scopes token_url"
 	case "model_providers.*.gateway_oauth.credential_export":
 		return "args command timeout_ms"
 	case "model_providers.*.gateway_oauth.delivery":
