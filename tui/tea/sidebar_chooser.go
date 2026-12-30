@@ -448,21 +448,28 @@ func (m *Model) sidebarChooserPanelHeight() int {
 // sidebarChooserListAction resolves one key against the shared `list` bindings,
 // so the chooser carries no private Up/Down/Esc/Enter list of its own.
 func sidebarChooserListAction(msg keymsg.KeyMsg) string {
-	// keymsg spells modifiers as "ctrl+n"/"alt+b" while tui/keymap.go lists them
-	// as "ctrl-n"/"alt-b"; compare in the keymap's spelling.
+	return sidebarChooserListActionWithConfig(nil, msg)
+}
+
+func sidebarChooserListActionWithConfig(config *codextui.KeymapConfig, msg keymsg.KeyMsg) string {
 	name := strings.NewReplacer("ctrl+", "ctrl-", "alt+", "alt-", "super+", "super-").Replace(msg.String())
+	spec := keySpecFromKeyMsg(msg)
 	for _, action := range sidebarChooserListActions {
-		binding, ok := codextui.FindKeymapAction("list", action)
-		if !ok {
-			continue
-		}
-		for _, candidate := range binding.DefaultBindings {
-			if candidate == name {
+		bindings, _, _ := codextui.ResolvedKeymapBindings(config, "list", action)
+		for _, candidate := range bindings {
+			if candidate == name || candidate == spec {
 				return action
 			}
 		}
 	}
 	return ""
+}
+
+func (m *Model) sidebarChooserListAction(msg keymsg.KeyMsg) string {
+	if m == nil {
+		return sidebarChooserListAction(msg)
+	}
+	return sidebarChooserListActionWithConfig(m.keymapConfig, msg)
 }
 
 // updateSidebarChooserKey handles the chooser's own keys while it owns input
@@ -472,7 +479,7 @@ func (m *Model) updateSidebarChooserKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd)
 	if m == nil || !m.sidebarChooserVisible() || !m.sidebarChooserFocused {
 		return false, nil
 	}
-	action := sidebarChooserListAction(msg)
+	action := m.sidebarChooserListAction(msg)
 	if action == "" {
 		// Rust side_focus: `p` toggles the full-path view while a file row is
 		// selected (or while the view is already showing).
@@ -537,6 +544,7 @@ func (m *Model) updateSidebarChooserKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd)
 		}
 		// Rust #60319 guard_chooser_key: a held activation key must not reach
 		// the view the chooser just opened.
+		m.suppressCurrentViewKeyUntilRelease()
 		m.armSelectExitGuard(keySpecFromKeyMsg(msg))
 		return true, m.acceptSidebarChooser()
 	case "cancel":
@@ -549,6 +557,7 @@ func (m *Model) updateSidebarChooserKey(msg keymsg.KeyMsg) (bool, bubbletea.Cmd)
 			return true, nil
 		}
 		m.cancelSideChatOpen()
+		m.suppressCurrentViewKeyUntilRelease()
 		return true, m.closeSidebarChooser()
 	}
 	return false, nil

@@ -1847,6 +1847,9 @@ func (m *Model) openAgentsOverviewThread(threadID string) bubbletea.Cmd {
 	m.rearmActivationKeyGuard()
 	// Rust #67936: snapshot the auto-close decision before the resume replaces
 	// the local settings, and before the dashboard can be reopened.
+	if m.agentsOverview != nil {
+		m.suppressCurrentViewKeyUntilRelease()
+	}
 	selection := m.agentsOverviewDockedSelection(threadID)
 	// Rust #44424: explicitly resuming a task clears its local hide.
 	if m.agentsOverview != nil {

@@ -64,3 +64,59 @@ func TestBaseLayoutShortcutIgnoresOtherPressesLikeRust(t *testing.T) {
 		})
 	}
 }
+
+func TestIsCopyKeyMatchesRustLikeRust(t *testing.T) {
+	ctrlC := Key{Type: KeyCtrlC}
+	if !IsCopyKey(ctrlC) {
+		t.Fatal("ctrl+c should be a copy key")
+	}
+	if !IsCopyKey(Key{Type: KeyCtrlC, Mod: tea.ModCtrl | tea.ModShift}) {
+		t.Fatal("Ctrl+Shift+C should normalize to a copy key")
+	}
+	if IsCopyKey(Key{Type: KeyCtrlC, Mod: tea.ModCtrl | tea.ModAlt}) {
+		t.Fatal("Ctrl+Alt+C must not be a copy key")
+	}
+	baseCmdC := Key{Type: KeyRunes, Runes: []rune{'ㅊ'}, BaseCode: 'c', Mod: tea.ModSuper}
+	if !IsCopyKey(baseCmdC) {
+		t.Fatal("base-layout Command+C should be a copy key")
+	}
+	if IsCopyKey(Key{Type: KeyRunes, Runes: []rune{'ㅊ'}, BaseCode: 'c', Mod: tea.ModSuper | tea.ModShift}) {
+		t.Fatal("shifted active base-layout Command+C must not satisfy exact has_base_command_c")
+	}
+	if IsCopyKey(Key{Type: KeyRunes, Runes: []rune{'C'}, BaseCode: 'c', Mod: tea.ModSuper | tea.ModShift}) {
+		t.Fatal("Super+Shift+C must not be a copy key")
+	}
+	if IsCopyKey(Key{Type: KeyRunes, Runes: []rune{'ㅊ'}, BaseCode: 'c', Mod: tea.ModCtrl | tea.ModSuper}) {
+		t.Fatal("Ctrl+Super+C must not be a copy key")
+	}
+	if !IsBaseCommandCLike(Key{Type: KeyRunes, Runes: []rune{'ㅊ'}, BaseCode: 'c', Mod: tea.ModSuper | tea.ModShift, IsRepeat: true}) {
+		t.Fatal("shifted repeat should remain recognizable as a held base Command+C")
+	}
+	if IsBaseCommandCLike(Key{Type: KeyRunes, Runes: []rune{'ㅊ'}, BaseCode: 'c', Mod: tea.ModCtrl | tea.ModSuper, IsRepeat: true}) {
+		t.Fatal("Ctrl+Super repeat must not be treated as a held base Command+C")
+	}
+	if IsCopyKey(Key{Type: KeyRunes, Runes: []rune{'ㅊ'}, Mod: tea.ModSuper}) {
+		t.Fatal("active-layout Command+C without base code should not be a copy key")
+	}
+	ctrlShiftC := Key{Type: KeyRunes, Runes: []rune{'C'}, Mod: tea.ModCtrl | tea.ModShift}
+	if !IsCopyKey(ctrlShiftC) {
+		t.Fatal("Ctrl+Shift+C should be a copy key")
+	}
+	altC := Key{Type: KeyRunes, Runes: []rune{'c'}, Mod: tea.ModAlt}
+	if IsCopyKey(altC) {
+		t.Fatal("Alt+C must not be a copy key")
+	}
+	insert := Key{Type: KeyInsert, Mod: tea.ModCtrl}
+	if !IsCopyKey(insert) {
+		t.Fatal("Ctrl+Insert should be a copy key")
+	}
+	if IsCopyKey(Key{Type: KeyInsert, Mod: tea.ModCtrl | tea.ModAlt}) {
+		t.Fatal("Ctrl+Alt+Insert must not be a copy key")
+	}
+	if IsCopyKey(Key{Type: KeyCtrlC, IsRelease: true}) {
+		t.Fatal("release event must not be a copy key")
+	}
+	if !IsCopyKey(Key{Type: KeyRunes, Runes: []rune{'c'}, Mod: tea.ModCtrl}) {
+		t.Fatal("Ctrl+C rune should normalize to a copy key")
+	}
+}

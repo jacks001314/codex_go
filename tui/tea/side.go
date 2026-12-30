@@ -129,6 +129,7 @@ func (m *Model) focusMainComposerWithOptions(clearInteraction bool) bubbletea.Cm
 		if clearInteraction {
 			m.clearMainTranscriptFind(false)
 		}
+		m.suppressCurrentViewKeyUntilRelease()
 		m.refreshTranscript()
 		return nil
 	}
@@ -144,6 +145,7 @@ func (m *Model) focusMainComposerWithOptions(clearInteraction bool) bubbletea.Cm
 		m.clearMainTranscriptFind(false)
 		m.refreshTranscript()
 	}
+	m.suppressCurrentViewKeyUntilRelease()
 	return cmd
 }
 

@@ -80,10 +80,16 @@ func (g *activationKeyGuard) isActive() bool {
 // do not matter, and Shift+Tab counts as Tab (Bubble Tea already reports both
 // with the Tab code).
 func samePhysicalActivationKey(a keymsg.KeyMsg, b keymsg.KeyMsg) bool {
+	if a.BaseCode != 0 && b.BaseCode != 0 {
+		return a.BaseCode == b.BaseCode
+	}
 	return activationPhysicalCode(a) == activationPhysicalCode(b)
 }
 
 func activationPhysicalCode(key keymsg.KeyMsg) rune {
+	if key.Type == keymsg.KeyShiftTab || key.Type == keymsg.KeyTab {
+		return '\t'
+	}
 	if key.Code != 0 {
 		return key.Code
 	}

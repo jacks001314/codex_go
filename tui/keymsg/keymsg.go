@@ -29,17 +29,21 @@ type Key struct {
 	Alt   bool
 	Paste bool
 
-	Mod      tea.KeyMod
-	Code     rune
+	Mod  tea.KeyMod
+	Code rune
 	// BaseCode is the key's position on the standard PC-101 layout when the
 	// terminal reports it (Kitty keyboard protocol), which is how Ctrl+C and
 	// Ctrl+D survive a non-ASCII layout (Rust KeyEvent.base_layout, #65162).
 	BaseCode rune
 	// ShiftedCode is the shifted character the terminal reported for this key.
 	ShiftedCode rune
-	Text     string
-	Super    bool
-	Original tea.Msg
+	// IsRepeat marks an auto-repeat press from a terminal with key reporting.
+	IsRepeat bool
+	// IsRelease marks a release event from a terminal with event reporting.
+	IsRelease bool
+	Text      string
+	Super     bool
+	Original  tea.Msg
 }
 
 // String returns a friendly string representation for a key. It's safe (and
@@ -350,28 +354,90 @@ func FromTea(message tea.Msg) (KeyMsg, bool) {
 			Original: message,
 		}, true
 	case tea.KeyPressMsg:
-		key := tea.Key(msg)
-		out := KeyMsg{
-			Mod:      key.Mod,
-			Code:        key.Code,
-			BaseCode:    key.BaseCode,
-			ShiftedCode: key.ShiftedCode,
-			Text:        key.Text,
-			Alt:         key.Mod.Contains(tea.ModAlt),
-			Super:       key.Mod.Contains(tea.ModSuper),
-			Original:    message,
-		}
-		out.Type = keyType(key)
-		if out.Type == KeyRunes {
-			if key.Text != "" {
-				out.Runes = []rune(key.Text)
-			} else if key.Code > 0 {
-				out.Runes = []rune{key.Code}
-			}
-		}
-		return out, true
+		return keyFromTea(message, tea.Key(msg), false), true
+	case tea.KeyReleaseMsg:
+		return keyFromTea(message, tea.Key(msg), true), true
 	}
 	return KeyMsg{}, false
+}
+
+// keyFromTea converts one Bubble Tea key event. Release events are kept in the
+// internal model so the activation guard can match them against the physical
+// base key, including after Shift changes the produced rune.
+func keyFromTea(message tea.Msg, key tea.Key, release bool) KeyMsg {
+	out := KeyMsg{
+		Mod:         key.Mod,
+		Code:        key.Code,
+		BaseCode:    key.BaseCode,
+		ShiftedCode: key.ShiftedCode,
+		IsRepeat:    key.IsRepeat,
+		IsRelease:   release,
+		Text:        key.Text,
+		Alt:         key.Mod.Contains(tea.ModAlt),
+		Super:       key.Mod.Contains(tea.ModSuper),
+		Original:    message,
+	}
+	out.Type = keyType(key)
+	if out.Type == KeyRunes {
+		if key.Text != "" {
+			out.Runes = []rune(key.Text)
+		} else if key.Code > 0 {
+			out.Runes = []rune{key.Code}
+		}
+	}
+	return out
+}
+
+// IsCopyKey mirrors Rust text_selection::is_copy_key (#71421). Release events
+// never copy. Ctrl+C is normalized to KeyCtrlC by keyType; the active Kitty
+// path also accepts Super+C (Command+C) and Ctrl+Shift+C, plus Ctrl+Insert.
+func IsCopyKey(key Key) bool {
+	if key.IsRelease {
+		return false
+	}
+	if key.Type == KeyCtrlC {
+		// Direct KeyMsg callers and legacy C0 decoding use KeyCtrlC with no
+		// modifier bits. FromTea keeps the terminal modifiers, so Ctrl+Alt+C
+		// (which keyType still labels KeyCtrlC) must be rejected, while
+		// Ctrl+Shift+C remains the uppercase-C copy shape Rust accepts.
+		active := key.Mod & (tea.ModShift | tea.ModAlt | tea.ModCtrl | tea.ModMeta | tea.ModHyper | tea.ModSuper)
+		return active == 0 || active == tea.ModCtrl || active == tea.ModCtrl|tea.ModShift
+	}
+	if HasBaseCommandC(key) {
+		return true
+	}
+	switch key.Type {
+	case KeyInsert:
+		return key.IsExactModifier(tea.ModCtrl)
+	case KeyRunes:
+		if len(key.Runes) != 1 || key.Paste {
+			return false
+		}
+		r := key.Runes[0]
+		if r == 'c' || r == 'C' {
+			// Rust normalizes uppercase C to lowercase C plus SHIFT and then
+			// requires exactly CONTROL, SUPER, or CONTROL|SHIFT.
+			active := key.Mod & (tea.ModShift | tea.ModAlt | tea.ModCtrl | tea.ModMeta | tea.ModHyper | tea.ModSuper)
+			if key.Super {
+				active |= tea.ModSuper
+			}
+			if r == 'C' {
+				active |= tea.ModShift
+			}
+			if active == tea.ModCtrl || active == tea.ModSuper || active == tea.ModCtrl|tea.ModShift {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsExactModifier reports whether key carries exactly mods (ignoring no
+// modifier bits). It exists for fixed selection shortcuts whose Rust matches
+// use an exact KeyModifiers equality rather than a subset test.
+func (k Key) IsExactModifier(mods tea.KeyMod) bool {
+	active := k.Mod & (tea.ModShift | tea.ModAlt | tea.ModCtrl | tea.ModMeta | tea.ModHyper | tea.ModSuper)
+	return active == mods
 }
 
 func keyType(k tea.Key) KeyType {

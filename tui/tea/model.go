@@ -2323,6 +2323,10 @@ type Model struct {
 	activationKey          keymsg.KeyMsg
 	activationKeyAt        time.Time
 	activationKeyAvailable bool
+	// baseCommandCopy carries Rust's per-event BaseCommandCopy decision (#71421)
+	// from layout resolution to selection surfaces. It is transient for the
+	// duration of one Update and reset afterwards.
+	baseCommandCopy BaseCommandCopy
 	// keyUpdate is true while the message being handled is a key press, so view
 	// transitions can tell key activations from mouse or async ones.
 	keyUpdate bool
@@ -4863,29 +4867,38 @@ func (m *Model) Init() bubbletea.Cmd {
 // permanently running tick, so every state change re-derives what should be
 // ticking. See frame_demand.go.
 func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
+	m.baseCommandCopy = BaseCommandCopyAllowed
 	if key, ok := keymsg.FromTea(message); ok {
-		// Rust #65162: the focused keymap resolves the keyboard layout before
-		// any shortcut or chord can act on the physical key.
-		message = m.resolveKeyLayout(key)
+		// Rust #65162/#71421: the focused keymap resolves the keyboard layout
+		// before any shortcut or chord can act on the physical key, and reports
+		// whether a base-layout Command+C may be used as selection copy.
+		resolved, baseCommandCopy := m.resolveKeyLayout(key)
+		message = resolved
+		m.baseCommandCopy = baseCommandCopy
+		if keymsg.Key(resolved).IsRelease {
+			// Releases are consumed by the held-key guard only; they never reach
+			// business handlers, shortcuts, or the draft.
+			m.activationKeyGuard.consume(resolved, true, m.currentTime())
+			m.keyUpdate = false
+			m.baseCommandCopy = BaseCommandCopyAllowed
+			return m, nil
+		}
 	} else if mouse, ok := mousemsg.FromTea(message); ok {
 		message = mouse
 	}
 	if key, ok := message.(keymsg.KeyMsg); ok {
 		// Rust route_key_chord_event: the view-transition guard sees the physical
-		// key before any shortcut or modal handler can act on it.
+		// key before any shortcut or modal handler can act on it. This runs
+		// before layout resolution rewrites a fallback on the next view, so a
+		// held Command+C stays guarded across focus/Shift transitions.
 		if m.activationKeyGuard.consume(key, false, m.currentTime()) {
+			m.keyUpdate = false
+			m.baseCommandCopy = BaseCommandCopyAllowed
 			return m, nil
 		}
 		m.activationKey = key
 		m.activationKeyAt = m.currentTime()
 		m.activationKeyAvailable = true
-	} else if release, ok := message.(bubbletea.KeyReleaseMsg); ok {
-		m.activationKeyGuard.consume(keymsg.KeyMsg{
-			Mod:      release.Mod,
-			Code:     release.Code,
-			Text:     release.Text,
-			Original: message,
-		}, true, m.currentTime())
 	}
 	_, keyUpdate := message.(keymsg.KeyMsg)
 	m.keyUpdate = keyUpdate
@@ -4908,6 +4921,7 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 	next, ok := model.(*Model)
 	if !ok || next == nil {
 		m.keyUpdate = false
+		m.baseCommandCopy = BaseCommandCopyAllowed
 		return model, cmd
 	}
 	next.recordMainView()
@@ -4926,6 +4940,7 @@ func (m *Model) Update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 		cmd = bubbletea.Batch(cmd, offerCmd)
 	}
 	next.keyUpdate = false
+	next.baseCommandCopy = BaseCommandCopyAllowed
 	// Frame requests are delivered through the Program (Rust FrameRequester),
 	// so this never rewrites the command the message handler returned.
 	next.syncFrameDemand()
@@ -5065,6 +5080,50 @@ func (m *Model) update(message bubbletea.Msg) (bubbletea.Model, bubbletea.Cmd) {
 		return model, cmd
 	}
 	return model, bubbletea.Batch(cmd, statusCmd, settleCmd, titleCmd, mouseCmd)
+}
+
+// copyActiveSelection copies the currently active surface selection. It
+// mirrors Rust text_selection::is_copy_key precedence and keeps mouse copy
+// clearing semantics for the managed transcript/rendered regions.
+func (m *Model) copyActiveSelection() (bool, bubbletea.Cmd) {
+	if m == nil {
+		return false, nil
+	}
+	if m.composerSelection.active {
+		return true, m.copyComposerSelection(false)
+	}
+	if m.transcriptSelection.active {
+		cmd := m.copyTranscriptSelection(false)
+		m.transcriptSelection.clear()
+		m.refreshTranscript()
+		return true, cmd
+	}
+	if m.renderedSelection.active {
+		cmd := m.copyRenderedSelection(false)
+		m.renderedSelection.clear()
+		m.refreshTranscript()
+		return true, cmd
+	}
+	if m.sidebarDocumentVisible() && m.sidebarChooserFocused {
+		if tab := m.sidebarDocumentActiveTab(); tab != nil && tab.Selection.active {
+			cmd := m.copySidebarDocumentSelection(tab, false)
+			tab.Selection.clear()
+			m.refreshTranscript()
+			return true, cmd
+		}
+	}
+	if m.sidebarReaderFocused && m.sidebarReaderSelection.active {
+		side := m.activeSide
+		if side != nil {
+			text := m.sidebarReaderSelectionText(side)
+			if strings.TrimSpace(text) != "" {
+				m.sidebarReaderSelection.clear()
+				m.refreshTranscript()
+				return true, m.clipboardWriteCmd("selection", text, false, false)
+			}
+		}
+	}
+	return false, nil
 }
 
 // handleCtrlInsertCopy maps Bubble Tea v1's undecoded Ctrl+Insert CSI
@@ -6129,33 +6188,70 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 		if handled, cmd := m.handleShortcutOverlayKey(msg); handled {
 			return m, cmd
 		}
+		if m.transcriptSelection.active || m.renderedSelection.active || m.composerSelection.active {
+			keySpec := keySpecFromKeyMsg(msg)
+			// Pending chords complete before a selection copy is considered.
+			if m.leaderChordPending || m.pendingKeyChordPrefix != "" || m.activeKeyChord != "" {
+				if handled, cmd := m.handleKeyChordKey(keySpec, m.currentTime()); handled {
+					return m, cmd
+				}
+				if handled, cmd := m.handleLeaderChordKey(keySpec, nil); handled {
+					return m, cmd
+				}
+			}
+		}
+		selKey := m.baseCommandCopy.SelectionKey(msg)
+		if m.composerSelection.active {
+			if msg.Type == keymsg.KeyEsc {
+				m.composerSelection.clear()
+				return m, nil
+			}
+			if keymsg.IsCopyKey(keymsg.Key(selKey)) {
+				cmd := m.copyComposerSelection(false)
+				return m, cmd
+			}
+			if handled, cmd := m.triggerConfiguredKeyChord(keySpecFromKeyMsg(msg)); handled {
+				return m, cmd
+			}
+			if m.baseCommandCopy == BaseCommandCopySuppressed {
+				if handled, cmd := m.dispatchActiveLayoutGlobalAction(msg, keySpecFromKeyMsg(msg)); handled {
+					return m, cmd
+				}
+			}
+		}
 		if m.transcriptSelection.active {
-			if msg.Type == keymsg.KeyCtrlC {
+			if keymsg.IsCopyKey(keymsg.Key(selKey)) {
 				cmd := m.copyTranscriptSelection(false)
 				m.transcriptSelection.clear()
 				m.refreshTranscript()
 				return m, cmd
 			}
+			if handled, cmd := m.triggerConfiguredKeyChord(keySpecFromKeyMsg(msg)); handled {
+				return m, cmd
+			}
+			if m.baseCommandCopy == BaseCommandCopySuppressed {
+				if handled, cmd := m.dispatchActiveLayoutGlobalAction(msg, keySpecFromKeyMsg(msg)); handled {
+					return m, cmd
+				}
+			}
 			m.transcriptSelection.clear()
 		}
 		if m.renderedSelection.active {
-			if msg.Type == keymsg.KeyCtrlC {
+			if keymsg.IsCopyKey(keymsg.Key(selKey)) {
 				cmd := m.copyRenderedSelection(false)
 				m.renderedSelection.clear()
 				m.refreshTranscript()
 				return m, cmd
 			}
-			m.renderedSelection.clear()
-		}
-		if m.composerSelection.active {
-			if msg.Type == keymsg.KeyCtrlC {
-				cmd := m.copyComposerSelection(false)
+			if handled, cmd := m.triggerConfiguredKeyChord(keySpecFromKeyMsg(msg)); handled {
 				return m, cmd
 			}
-			if msg.Type == keymsg.KeyEsc {
-				m.composerSelection.clear()
-				return m, nil
+			if m.baseCommandCopy == BaseCommandCopySuppressed {
+				if handled, cmd := m.dispatchActiveLayoutGlobalAction(msg, keySpecFromKeyMsg(msg)); handled {
+					return m, cmd
+				}
 			}
+			m.renderedSelection.clear()
 		}
 		if m.mainFind.active() && msg.Type == keymsg.KeyCtrlC {
 			// Rust #50039: Ctrl+C cancels Find and restores the pre-search
@@ -6175,6 +6271,10 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			// Rust #65162: lists and approval prompts reserve Ctrl+C for
 			// cancellation, even while a background turn keeps running.
 			if m.modal != nil && (m.modal.kind == ModalKindApproval || m.modal.kind == ModalKindElicitation || m.modal.kind == ModalKindPicker) {
+				if m.modalCancelKey(msg) {
+					m.suppressCurrentViewKeyUntilRelease()
+					return m, m.respondModal(true)
+				}
 				return m, m.updateModal(msg)
 			}
 			if m.sidebarDocumentVisible() && m.sidebarChooserFocused {
@@ -6187,6 +6287,7 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			if m.sidebarChooserVisible() && m.sidebarChooserFocused {
 				// Rust #60319: Ctrl+C dismisses the chooser and returns focus to
 				// the main composer, preserving its draft.
+				m.suppressCurrentViewKeyUntilRelease()
 				return m, batchSideCommands(m.closeSidebarChooser(), m.focusMainComposer())
 			}
 			if m.modal != nil && m.modal.kind == ModalKindExperimental {
@@ -6230,6 +6331,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			return m, cmd
 		}
 		if m.sidebarDocumentVisible() && m.sidebarChooserFocused {
+			if keymsg.IsCopyKey(keymsg.Key(selKey)) {
+				if handled, cmd := m.copyActiveSelection(); handled {
+					return m, cmd
+				}
+			}
 			if handled, cmd := m.updateSidebarDocumentKey(msg); handled {
 				return m, cmd
 			}
@@ -6246,6 +6352,11 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 			return m, nil
 		}
 		if m.sidebarReaderFocused {
+			if keymsg.IsCopyKey(keymsg.Key(selKey)) {
+				if handled, cmd := m.copyActiveSelection(); handled {
+					return m, cmd
+				}
+			}
 			if cmd, handled := m.updateSidebarReaderKey(msg); handled {
 				return m, cmd
 			}
@@ -6703,6 +6814,9 @@ func (m *Model) updateMessage(message bubbletea.Msg) (bubbletea.Model, bubbletea
 	}
 	var composerCmd bubbletea.Cmd
 	composerBefore := m.composer.Value()
+	if key, ok := message.(keymsg.KeyMsg); ok {
+		message = m.resolveComposerEditorBinding(key)
+	}
 	m.beginComposerEdit(message)
 	if handled, prefixCmd := m.handleComposerPrefixKey(message); handled {
 		composerCmd = prefixCmd
@@ -15886,8 +16000,9 @@ func (m *Model) updateTranscriptOverlayKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 	}
 	if m.overlay.SelectionActive() {
 		// Rust transcript selection owns every key while active; fixed selection
-		// controls take precedence over remapped pager shortcuts (#57224).
-		return m.updateTranscriptSelectionKey(msg)
+		// controls take precedence over remapped pager shortcuts (#57224), except
+		// an active-layout binding/chord claimed by #71421.
+		return m.updateOverlaySelectionKey(msg)
 	}
 	if m.overlayTranscript {
 		if handled, cmd := m.handleKeyChordKey(keySpec, m.currentTime()); handled {

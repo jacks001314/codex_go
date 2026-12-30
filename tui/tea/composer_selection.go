@@ -242,6 +242,9 @@ func (m *Model) applyComposerSelectionKey(key keymsg.KeyMsg) (bool, bubbletea.Cm
 	if m == nil || !m.composerSelection.active {
 		return false, nil
 	}
+	if key.IsRepeat || key.IsRelease {
+		return true, nil
+	}
 	switch {
 	case key.Type == keymsg.KeyEsc:
 		m.composerSelection.clear()

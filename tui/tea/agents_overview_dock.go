@@ -125,6 +125,7 @@ func (m *Model) focusAgentsOverviewDockConversation() bool {
 		m.clearMainTranscriptFind(false)
 		m.activityFocus.active = false
 		m.clearLeaderChord()
+		m.suppressCurrentViewKeyUntilRelease()
 		m.rearmActivationKeyGuard()
 		m.refreshTranscript()
 	}

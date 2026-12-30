@@ -48,6 +48,14 @@ func (m *Model) updateTranscriptSelectionKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 	if handled, cmd := m.handleLeaderChordKey(keySpec, markMarkdownOnly); handled {
 		return cmd
 	}
+	if handled, cmd := m.handleKeyChordKey(keySpec, m.currentTime()); handled {
+		return cmd
+	}
+	if m.baseCommandCopy == BaseCommandCopySuppressed {
+		if handled, cmd := m.dispatchActiveLayoutGlobalAction(msg, keySpec); handled {
+			return cmd
+		}
+	}
 	if m.keyMatches("global", "find_transcript", keySpec) || m.keyMatches("pager", "find", keySpec) {
 		m.overlay.HandleSelectCommand(chatwidget.SelectCmdBeginFind)
 		return nil
@@ -75,6 +83,9 @@ func (m *Model) updateTranscriptSelectionKey(msg keymsg.KeyMsg) bubbletea.Cmd {
 // overlaySelectCommand resolves a key to a selection command, giving fixed
 // selection controls precedence over remapped pager shortcuts.
 func (m *Model) overlaySelectCommand(msg keymsg.KeyMsg, keySpec string) (chatwidget.SelectCommand, bool) {
+	if keymsg.IsCopyKey(keymsg.Key(m.baseCommandCopy.SelectionKey(msg))) {
+		return chatwidget.SelectCmdCopy, true
+	}
 	// Rust accepts Alt+Up/Alt+Down for Markdown block expansion.
 	if msg.Alt {
 		switch msg.Type {

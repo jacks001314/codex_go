@@ -78,8 +78,10 @@ func (m *Model) keyChordPrefixConfigured(prefix string) bool {
 	if m == nil {
 		return false
 	}
+	contexts := m.layoutKeymapContexts()
 	for _, descriptor := range codextui.KeymapActions(codextui.KeymapActionFilter{FastModeEnabled: m.featureSettings["fast_mode"]}) {
-		if !m.chatScrollActionActive(descriptor.Context, descriptor.Action) ||
+		if !contexts[descriptor.Context] || !m.layoutContextContainsAction(contexts, descriptor) ||
+			!m.chatScrollActionActive(descriptor.Context, descriptor.Action) ||
 			!m.viewNavigationActionActive(descriptor.Context, descriptor.Action) {
 			continue
 		}
@@ -101,8 +103,10 @@ func (m *Model) keyChordConfigured(spec string) bool {
 	if m == nil {
 		return false
 	}
+	contexts := m.layoutKeymapContexts()
 	for _, descriptor := range codextui.KeymapActions(codextui.KeymapActionFilter{FastModeEnabled: m.featureSettings["fast_mode"]}) {
-		if !m.chatScrollActionActive(descriptor.Context, descriptor.Action) ||
+		if !contexts[descriptor.Context] || !m.layoutContextContainsAction(contexts, descriptor) ||
+			!m.chatScrollActionActive(descriptor.Context, descriptor.Action) ||
 			!m.viewNavigationActionActive(descriptor.Context, descriptor.Action) {
 			continue
 		}

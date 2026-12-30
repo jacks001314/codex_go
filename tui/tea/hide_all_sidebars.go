@@ -24,6 +24,7 @@ func (m *Model) hideAllSidebars() bubbletea.Cmd {
 		return nil
 	}
 	var cmds []bubbletea.Cmd
+	m.suppressCurrentViewKeyUntilRelease()
 	if m.agentsOverview != nil {
 		m.closeAgentsOverview()
 	}

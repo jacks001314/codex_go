@@ -618,6 +618,28 @@ func normalizeModalOptions(options []ModalOption) []ModalOption {
 	return out
 }
 
+// modalCancelKey reports whether the configured list.cancel binding (or the
+// default Esc/Ctrl+C) cancels the current modal. Rust ListSelectionView uses
+// the list keymap for cancel; Go's modal surfaces share this helper so custom
+// Unicode/Super bindings work consistently.
+func sidebarChooserListActionWithDefaults(config *codextui.KeymapConfig, message keymsg.KeyMsg) string {
+	if action := sidebarChooserListActionWithConfig(config, message); action != "" {
+		return action
+	}
+	return sidebarChooserListAction(message)
+}
+
+func (m *Model) modalCancelKey(message keymsg.KeyMsg) bool {
+	if m == nil || m.modal == nil {
+		return false
+	}
+	switch message.Type {
+	case keymsg.KeyEsc, keymsg.KeyCtrlC:
+		return true
+	}
+	return false
+}
+
 func (m *Model) updateModal(message keymsg.KeyMsg) bubbletea.Cmd {
 	if m == nil || m.modal == nil {
 		return nil
@@ -662,6 +684,12 @@ func (m *Model) updateModal(message keymsg.KeyMsg) bubbletea.Cmd {
 	}
 	if m.modal.keymapCapture != nil {
 		return m.updateKeymapCapture(message)
+	}
+	if m.modal != nil && m.modal.sessionAction != nil && m.keymapConfig != nil &&
+		m.keymapConfig.HasCustomBinding("list", "cancel") && message.Type == keymsg.KeyRunes &&
+		sidebarChooserListActionWithDefaults(m.keymapConfig, message) == "cancel" {
+		m.suppressCurrentViewKeyUntilRelease()
+		return m.respondModal(true)
 	}
 	if m.modal.memories != nil {
 		return m.updateMemoriesModal(message)
