@@ -2,11 +2,14 @@ package appserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"time"
 
 	"codex_go/audiofiles"
+	"codex_go/audioutil"
 	"codex_go/codexapi"
 	"codex_go/compact"
 	"codex_go/session"
@@ -15,11 +18,35 @@ import (
 
 const maxAudioRetries = 3
 
-// audioRejectionRecovery mirrors Rust compact_audio::Recovery. It owns the
-// exact submitted history snapshot for one sampling attempt, performs at most
-// three combined-limit evictions, and removes a single unambiguous inline
-// recording before returning the original terminal error.
-func (r *RuntimeRouter) audioRejectionRecovery(
+// submittedAudioSnapshot mirrors Rust compact_audio::Recovery::prepare. It owns
+// the exact submitted history, measured durations and projected clips for one
+// sampling attempt; rejection recovery never re-reads live history.
+type submittedAudioSnapshot struct {
+	record     *session.Record
+	history    []compact.Item
+	projected  []compact.Item
+	durations  compact.FileAudioDurations
+	submission []any
+}
+
+// audioRecoveryController keeps core's Recovery state across AgentLoop retries
+// while capturing the exact model submission for terminal attribution.
+type audioRecoveryController struct {
+	r                 *RuntimeRouter
+	threadID          string
+	turnID            string
+	params            *turn.TurnStartParams
+	runConfig         *appTurnRunConfig
+	turnStartSequence uint64
+	liveItems         *session.LiveThreadItems
+	liveRecorder      *appTurnItemRecorder
+	mu                sync.Mutex
+	prepared          *submittedAudioSnapshot
+	retries           int
+	lastSubmission    []any
+}
+
+func (r *RuntimeRouter) newAudioRecoveryController(
 	threadID string,
 	turnID string,
 	params *turn.TurnStartParams,
@@ -27,78 +54,155 @@ func (r *RuntimeRouter) audioRejectionRecovery(
 	turnStartSequence uint64,
 	liveItems *session.LiveThreadItems,
 	liveRecorder *appTurnItemRecorder,
-) turn.AudioRejectionRecovery {
+) *audioRecoveryController {
 	if r == nil || runConfig == nil {
 		return nil
 	}
-	retries := 0
-	return func(ctx context.Context, rejectionErr error, info turn.SamplingAudioRecoveryInfo) (*turn.AudioTrimResult, bool, error) {
-		if rejectionErr == nil || info.OutputStarted || !audiofiles.IsInvalidAudioInput(rejectionErr) {
-			return nil, false, nil
-		}
-		record, err := r.threadRecord(session.ThreadID(threadID), true, true)
-		if err != nil || record == nil {
-			return nil, false, err
-		}
-		snapshot := compactItemsFromSessionItems(record.Items)
-		projected, ok := r.audioTrimProjectionForCheckpoint(threadID, snapshot)
-		if !ok {
-			return nil, false, nil
-		}
-		if audiofiles.IsCombinedAudioTooLarge(rejectionErr) {
-			if !info.CanRetry || retries >= maxAudioRetries {
-				return nil, false, nil
-			}
-			if !r.allowsAutoCompactionForThread(threadID) {
-				return nil, false, codexapi.NewCombinedTooLargeAudioError(compact.CombinedAudioAutomaticCompactionDisabled)
-			}
-			trim, found := audioOldestEvictableClip(snapshot, projected, turnStartSequence)
-			if !found {
-				return nil, false, nil
-			}
-			installed, changed, installErr := r.installAudioCheckpoint(threadID, turnID, params, record.Items, trim)
-			if installErr != nil || !changed {
-				return nil, false, installErr
-			}
-			if liveItems != nil {
-				_ = liveItems.Rebase(nil)
-			}
-			if liveRecorder != nil {
-				liveRecorder.reset()
-			}
-			retries++
-			replacement, replaceErr := r.audioCheckpointReplacement(installed, info, record)
-			return replacement, false, replaceErr
-		}
-		// Inline recording errors are terminal: remove only the unambiguous
-		// occurrence from exact submitted history, install the projection, and
-		// continue to fail with the original provider error.
-		trim, found := audioInlineRejectedClip(snapshot, projected, rejectionErr, info)
-		if !found {
-			return nil, false, nil
-		}
-		_, changed, installErr := r.installAudioCheckpoint(threadID, turnID, params, record.Items, trim)
-		if installErr != nil {
-			return nil, false, installErr
-		}
-		if changed {
-			if liveItems != nil {
-				_ = liveItems.Rebase(nil)
-			}
-			if liveRecorder != nil {
-				liveRecorder.reset()
-			}
-		}
-		return nil, changed, nil
+	return &audioRecoveryController{
+		r: r, threadID: threadID, turnID: turnID, params: params, runConfig: runConfig,
+		turnStartSequence: turnStartSequence, liveItems: liveItems, liveRecorder: liveRecorder,
 	}
 }
 
-func (r *RuntimeRouter) audioCheckpointReplacement(installed []session.Item, info turn.SamplingAudioRecoveryInfo, record *session.Record) (*turn.AudioTrimResult, error) {
+// Prepare captures one exact sampling submission before the provider sees it.
+func (c *audioRecoveryController) Prepare(submission []any) {
+	if c == nil || c.r == nil {
+		return
+	}
+	record, err := c.r.threadRecord(session.ThreadID(c.threadID), true, true)
+	if err != nil || record == nil {
+		c.mu.Lock()
+		c.prepared = nil
+		c.mu.Unlock()
+		return
+	}
+	history := compactItemsFromSessionItems(record.Items)
+	durations := c.r.compactFileAudioDurations(c.threadID)
+	projected, ok := c.r.audioTrimProjectionForCheckpoint(c.threadID, history)
+	if !ok {
+		projected = compact.CloneItems(history)
+	}
+	c.mu.Lock()
+	c.prepared = &submittedAudioSnapshot{
+		record:     cloneRuntimeSessionRecord(record),
+		history:    compact.CloneItems(history),
+		projected:  compact.CloneItems(projected),
+		durations:  cloneFileAudioDurations(durations),
+		submission: cloneInputItems(submission),
+	}
+	c.lastSubmission = cloneInputItems(submission)
+	c.mu.Unlock()
+}
+
+// LastInputItems returns the exact input of the last submitted attempt.
+func (c *audioRecoveryController) LastInputItems() []any {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return cloneInputItems(c.lastSubmission)
+}
+
+// Recover handles an audio rejection against the exact prepared snapshot.
+func (c *audioRecoveryController) Recover(ctx context.Context, rejectionErr error, info turn.SamplingAudioRecoveryInfo) (*turn.AudioTrimResult, bool, error) {
+	if c == nil || c.r == nil || rejectionErr == nil || info.OutputStarted || !audiofiles.IsInvalidAudioInput(rejectionErr) {
+		return nil, false, nil
+	}
+	c.mu.Lock()
+	snapshot := c.prepared
+	c.prepared = nil
+	c.mu.Unlock()
+	if snapshot == nil || snapshot.record == nil {
+		return nil, false, nil
+	}
+	if audiofiles.IsCombinedAudioTooLarge(rejectionErr) {
+		c.mu.Lock()
+		retries := c.retries
+		c.mu.Unlock()
+		if !info.CanRetry || retries >= maxAudioRetries {
+			return nil, false, nil
+		}
+		if !c.r.allowsAutoCompactionForThread(c.threadID) {
+			return nil, false, codexapi.NewCombinedTooLargeAudioError(compact.CombinedAudioAutomaticCompactionDisabled)
+		}
+		trim, found := audioOldestEvictableClip(snapshot.history, snapshot.projected, c.turnStartSequence)
+		if !found {
+			return nil, false, nil
+		}
+		installed, changed, installErr := c.r.installAudioCheckpoint(c.threadID, c.turnID, c.params, snapshot.record.Items, snapshot.durations, trim)
+		if installErr != nil || !changed {
+			return nil, false, installErr
+		}
+		if c.liveItems != nil {
+			_ = c.liveItems.Rebase(nil)
+		}
+		if c.liveRecorder != nil {
+			c.liveRecorder.reset()
+		}
+		c.mu.Lock()
+		c.retries++
+		c.mu.Unlock()
+		replacement, replaceErr := c.r.audioCheckpointReplacement(installed, info, snapshot.record, snapshot.durations)
+		return replacement, false, replaceErr
+	}
+	// Inline recording errors are terminal: remove only the unambiguous exact
+	// occurrence from the submitted history and keep the original error.
+	trim, found := audioInlineRejectedClip(snapshot.history, snapshot.projected, snapshot.durations, rejectionErr, info)
+	if !found {
+		return nil, false, nil
+	}
+	_, changed, installErr := c.r.installAudioCheckpointWithLiveSuffix(c.threadID, c.turnID, c.params, snapshot.record.Items, snapshot.durations, trim, true)
+	if installErr != nil {
+		return nil, false, installErr
+	}
+	if changed {
+		if c.liveItems != nil {
+			_ = c.liveItems.Rebase(nil)
+		}
+		if c.liveRecorder != nil {
+			c.liveRecorder.reset()
+		}
+	}
+	return nil, changed, nil
+}
+
+func cloneFileAudioDurations(durations compact.FileAudioDurations) compact.FileAudioDurations {
+	if durations == nil {
+		return nil
+	}
+	out := make(compact.FileAudioDurations, len(durations))
+	for id, seconds := range durations {
+		out[id] = seconds
+	}
+	return out
+}
+
+func cloneInputItems(items []any) []any {
+	if items == nil {
+		return nil
+	}
+	out := make([]any, 0, len(items))
+	for _, item := range items {
+		if raw, err := json.Marshal(item); err == nil {
+			var decoded any
+			if json.Unmarshal(raw, &decoded) == nil {
+				out = append(out, decoded)
+				continue
+			}
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func (r *RuntimeRouter) audioCheckpointReplacement(installed []session.Item, info turn.SamplingAudioRecoveryInfo, record *session.Record, durations compact.FileAudioDurations) (*turn.AudioTrimResult, error) {
 	history := compactItemsFromSessionItems(installed)
 	historyItems := session.InputItemsFromItems(sessionItemsFromCompactItems(history, time.Now().UTC()), &session.HistoryBuildOptions{
 		IncludeToolOutputs: true,
 		CWD:                strings.TrimSpace(record.Metadata.CWD),
 	})
+	_ = durations
 	return &turn.AudioTrimResult{
 		HistoryOffset:                info.HistoryOffset,
 		HistoryItemCount:             info.HistoryItemCount,
@@ -109,76 +213,47 @@ func (r *RuntimeRouter) audioCheckpointReplacement(installed []session.Item, inf
 }
 
 func audioOldestEvictableClip(history []compact.Item, projected []compact.Item, turnStart uint64) (*compact.AudioTrim, bool) {
-	if countAudioParts(projected) < 2 {
+	clips := audioLocatedClips(history, projected)
+	if len(clips) < 2 {
 		return nil, false
 	}
 	sampled := compact.MaxSampledThrough(projected)
-	for i := range projected {
-		if compact.IsRequiredForTurn(projected[i], turnStart, sampled) {
+	for _, clip := range clips {
+		if clip.sourceIndex < 0 || clip.sourceIndex >= len(history) {
 			continue
 		}
-		parts := compact.AudioPartsForItem(projected[i])
-		if len(parts) == 0 {
+		if compact.IsRequiredForTurn(history[clip.sourceIndex], turnStart, sampled) {
 			continue
 		}
-		sourceIndex := -1
-		if projected[i].HistorySequence != 0 {
-			for j := range history {
-				if history[j].HistorySequence == projected[i].HistorySequence && sameAudioCheckpointItemIdentity(history[j], projected[i]) {
-					sourceIndex = j
-					break
-				}
-			}
-		}
-		if sourceIndex < 0 {
-			return nil, false
-		}
-		sourceParts := compact.AudioPartsForItem(history[sourceIndex])
-		if len(sourceParts) == 0 {
-			return nil, false
-		}
-		part := sourceParts[0]
-		projectedPart, _ := compact.AudioPartAt(projected[i], parts[0])
-		for _, candidate := range sourceParts {
-			sourcePart, _ := compact.AudioPartAt(history[sourceIndex], candidate)
-			if sourcePart.FileID == projectedPart.FileID && sourcePart.AudioURL == projectedPart.AudioURL && sourcePart.Type == projectedPart.Type {
-				part = candidate
-				break
-			}
-		}
-		return &compact.AudioTrim{Edits: compact.AudioEdits{sourceIndex: []int{part}}}, true
+		return &compact.AudioTrim{Edits: compact.AudioEdits{clip.sourceIndex: []int{clip.sourcePart}}}, true
 	}
 	return nil, false
 }
 
-func audioInlineRejectedClip(history []compact.Item, projected []compact.Item, rejectionErr error, info turn.SamplingAudioRecoveryInfo) (*compact.AudioTrim, bool) {
-	kind := audioInputErrorKindForError(rejectionErr)
-	if kind != codexapi.AudioInputRecordingTooLong && !(kind == codexapi.AudioInputRecording && countAudioParts(projected) == 1) {
-		return nil, false
-	}
-	var candidate *compact.AudioTrim
-	candidates := 0
-	sampled := compact.MaxSampledThrough(projected)
+type audioClipLocation struct {
+	sourceIndex int
+	sourcePart  int
+	part        compact.ContentPart
+	sequence    uint64
+}
+
+// audioLocatedClips mirrors Rust locate_clips: map every projected audio part
+// back to the exact source occurrence by history sequence and reference.
+func audioLocatedClips(history []compact.Item, projected []compact.Item) []audioClipLocation {
+	var clips []audioClipLocation
 	for i := range projected {
-		parts := compact.AudioPartsForItem(projected[i])
-		for _, partIndex := range parts {
-			part, _ := compact.AudioPartAt(projected[i], partIndex)
-			if strings.TrimSpace(part.AudioURL) == "" {
+		for _, projectedPartIndex := range compact.AudioPartsForItem(projected[i]) {
+			part, ok := compact.AudioPartAt(projected[i], projectedPartIndex)
+			if !ok {
 				continue
 			}
-			if kind == codexapi.AudioInputRecordingTooLong && part.AudioURL != "" {
-				// Keep duration-based filtering when measured metadata is available.
-				seconds, ok := audioDurationSeconds(projected[i], part)
-				if ok && seconds <= 20*60 {
-					continue
-				}
-			}
-			if projected[i].HistorySequence == 0 || projected[i].HistorySequence <= sampled {
+			seq := projected[i].HistorySequence
+			if seq == 0 {
 				continue
 			}
 			sourceIndex := -1
 			for j := range history {
-				if history[j].HistorySequence == projected[i].HistorySequence && sameAudioCheckpointItemIdentity(history[j], projected[i]) {
+				if history[j].HistorySequence == seq && sameAudioCheckpointItemIdentity(history[j], projected[i]) {
 					sourceIndex = j
 					break
 				}
@@ -186,29 +261,109 @@ func audioInlineRejectedClip(history []compact.Item, projected []compact.Item, r
 			if sourceIndex < 0 {
 				continue
 			}
-			sourceParts := compact.AudioPartsForItem(history[sourceIndex])
-			sourcePart := sourceParts[0]
-			if len(sourceParts) > partIndex && partIndex < len(sourceParts) {
-				sourcePart = sourceParts[partIndex]
+			sourcePart := audioFindMatchingPartIndex(history[sourceIndex], part)
+			if sourcePart < 0 {
+				continue
 			}
-			_ = sourcePart
-			candidates++
-			if candidates > 1 {
-				return nil, false
-			}
-			candidate = &compact.AudioTrim{Edits: compact.AudioEdits{sourceIndex: []int{partIndex}}}
+			clips = append(clips, audioClipLocation{
+				sourceIndex: sourceIndex,
+				sourcePart:  sourcePart,
+				part:        part,
+				sequence:    seq,
+			})
 		}
 	}
-	if candidates != 1 || candidate == nil {
-		return nil, false
-	}
-	return candidate, true
+	return clips
 }
 
-func audioDurationSeconds(item compact.Item, part compact.ContentPart) (int, bool) {
-	_ = item
-	_ = part
-	return 0, false
+func audioFindMatchingPartIndex(item compact.Item, wanted compact.ContentPart) int {
+	for _, index := range compact.AudioPartsForItem(item) {
+		part, ok := compact.AudioPartAt(item, index)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(part.Type), strings.TrimSpace(wanted.Type)) &&
+			strings.TrimSpace(part.FileID) == strings.TrimSpace(wanted.FileID) &&
+			strings.TrimSpace(part.AudioURL) == strings.TrimSpace(wanted.AudioURL) {
+			return index
+		}
+	}
+	return -1
+}
+
+func audioInlineRejectedClip(history []compact.Item, projected []compact.Item, durations compact.FileAudioDurations, rejectionErr error, info turn.SamplingAudioRecoveryInfo) (*compact.AudioTrim, bool) {
+	_ = info
+	kind := audioInputErrorKindForError(rejectionErr)
+	clips := audioLocatedClips(history, projected)
+	only := len(clips) == 1
+	if kind != codexapi.AudioInputRecordingTooLong && !(kind == codexapi.AudioInputRecording && only) {
+		return nil, false
+	}
+	if audioHasOpaqueCheckpoint(history) {
+		return nil, false
+	}
+	sampled := compact.MaxSampledThrough(history)
+	var candidates []audioClipLocation
+	for _, clip := range clips {
+		if !only && audioResponsesSamples(clip.part, durations) <= audioutil.MaxResponsesAudioSamples {
+			continue
+		}
+		candidates = append(candidates, clip)
+	}
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	first := candidates[0]
+	if !audioReferenceIsInline(first.part) || len(candidates) != 1 {
+		return nil, false
+	}
+	if first.sequence == 0 || first.sequence <= sampled {
+		return nil, false
+	}
+	return &compact.AudioTrim{Edits: compact.AudioEdits{first.sourceIndex: []int{first.sourcePart}}}, true
+}
+
+func audioReferenceIsInline(part compact.ContentPart) bool {
+	return strings.TrimSpace(part.AudioURL) != ""
+}
+
+func audioResponsesSamples(part compact.ContentPart, durations compact.FileAudioDurations) uint64 {
+	if audioURL := strings.TrimSpace(part.AudioURL); audioURL != "" {
+		if samples, ok := audioutil.AudioSampleCount(audioURL); ok && samples > 0 {
+			return samples
+		}
+		return audioutil.MaxResponsesAudioSamples
+	}
+	if fileID := strings.TrimSpace(part.FileID); fileID != "" {
+		if seconds, ok := durations[fileID]; ok && seconds > 0 {
+			ticks := seconds * float64(audioutil.ResponsesSampleRate)
+			if ticks < 1 {
+				ticks = 1
+			}
+			samples := uint64(ticks)
+			if float64(samples) < ticks {
+				samples++
+			}
+			return samples
+		}
+	}
+	return audioutil.MaxResponsesAudioSamples
+}
+
+func audioHasOpaqueCheckpoint(items []compact.Item) bool {
+	for i := range items {
+		itemType := strings.ToLower(strings.TrimSpace(items[i].Type))
+		if itemType != "compaction" && itemType != "context_compaction" {
+			continue
+		}
+		if !audiofiles.CompactionWithoutFileErrorSources(items[i].Data["harness_metadata"]) {
+			return true
+		}
+		if itemType == "context_compaction" && compactionEncryptedContent(&items[i]) == "" {
+			return true
+		}
+	}
+	return false
 }
 
 func audioInputErrorKindForError(err error) codexapi.AudioInputErrorKind {

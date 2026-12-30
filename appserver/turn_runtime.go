@@ -2363,8 +2363,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	if params != nil {
 		promptResponseItemID = userInputResponseItemID(userItemUUIDFromTurnStartWithService(params, r.services.Turns))
 	}
-	agentRequest := &turn.AgentLoopRequest{
-		SamplingInterrupt:       samplingInterrupt,
+	audioRecovery := r.newAudioRecoveryController(threadID, turnID, params, runConfig, turnHistoryStart, liveItems, liveRecorder)
+	agentRequest := &turn.AgentLoopRequest{SamplingInterrupt: samplingInterrupt,
 		WorkerSelfStop:          knownRuntimeMultiAgentVersion(runConfig.MultiAgentVersion) == agent.VersionV3,
 		Prompt:                  agentPrompt,
 		PromptResponseItemID:    promptResponseItemID,
@@ -2437,7 +2437,8 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		AudioHistoryOffset:       runConfig.HistoryInputOffset,
 		AudioHistoryItemCount:    runConfig.HistoryInputItemCount,
 		PreSamplingAudioTrim:     r.audioHistoryTrimHook(threadID, turnID, params, runConfig, turnHistoryStart, liveItems, liveRecorder),
-		RecoverAudioRejection:    r.audioRejectionRecovery(threadID, turnID, params, runConfig, turnHistoryStart, liveItems, liveRecorder),
+		PrepareAudioRecovery:     audioRecovery.Prepare,
+		RecoverAudioRejection:    audioRecovery.Recover,
 		SettleBeforeToolDispatch: responseProcessMode == config.ResponseProcessModeAfterCompleteResponse,
 		CheckWorkBudget:          r.guardianPolicyStepCheck(threadID, r.rolloutBudgetCheck(threadID)),
 		SamplingCheckpoint: func() (uint64, bool) {
@@ -2538,6 +2539,9 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		result = mergeAgentLoopAttempts(result, next)
 	}
 	submittedInputItems := append(append([]any(nil), agentRequest.InputItems...), agentRequest.PostPromptInputItems...)
+	if exact := audioRecovery.LastInputItems(); len(exact) > 0 {
+		submittedInputItems = exact
+	}
 	if err == nil {
 		// Rust #59234: a completed request proves these recordings decoded for this
 		// model and provider, and #59268 records the measured durations for future

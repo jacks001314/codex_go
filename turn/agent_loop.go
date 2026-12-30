@@ -383,6 +383,10 @@ type AgentLoopRequest struct {
 	// replace the request history with an audio-trimmed checkpoint before a
 	// sampling request is assembled.
 	PreSamplingAudioTrim PreSamplingAudioTrimCallback
+	// PrepareAudioRecovery captures the exact outbound submission before each
+	// sampling attempt so rejection recovery never reads live history that may
+	// have moved on (Rust compact_audio::Recovery::prepare).
+	PrepareAudioRecovery func(submission []any)
 	// RecoverAudioRejection handles a provider audio rejection before output
 	// starts (Rust #66469 compact_audio::Recovery). canRetry is false when the
 	// step was preempted or mailbox delivery interrupted the attempt.
@@ -1140,6 +1144,9 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			submission := append([]any(nil), inputItems...)
 			if len(postPromptForIteration) > 0 {
 				submission = append(submission, postPromptForIteration...)
+			}
+			if request.PrepareAudioRecovery != nil {
+				request.PrepareAudioRecovery(submission)
 			}
 			response, err = l.agent.Run(sampleCtx, &model.AgentRequest{
 				Prompt:                       prompt,

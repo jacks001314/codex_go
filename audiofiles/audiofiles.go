@@ -97,12 +97,10 @@ func (d *Durations) Snapshot() map[string]float64 {
 
 // ResponsesSamples returns the 24 kHz mono samples reserved for an uploaded
 // recording. Missing or zero metadata reserves the 20-minute Responses maximum.
+// Measured durations are not clamped so over-limit recordings stay measurable.
 func (d *Durations) ResponsesSamples(fileID string) uint64 {
 	if seconds, ok := d.Seconds(fileID); ok && seconds > 0 {
 		samples := uint64(math.Ceil(seconds * float64(audioutil.ResponsesSampleRate)))
-		if samples > audioutil.MaxResponsesAudioSamples {
-			return audioutil.MaxResponsesAudioSamples
-		}
 		return samples
 	}
 	return audioutil.MaxResponsesAudioSamples
@@ -435,20 +433,9 @@ type source struct {
 // walkItemSources visits the file-carrying content of one prompt history:
 // uploaded audio, inline audio, file images, and opaque checkpoints.
 func walkItemSources(items []any, visit func(source)) {
-	for _, value := range items {
-		item, ok := value.(map[string]any)
-		if !ok {
-			continue
-		}
-		switch strings.TrimSpace(stringFromAny(item["type"])) {
-		case "message":
-			walkContentSources(item["content"], false, visit)
-		case "function_call_output", "custom_tool_call_output":
-			walkContentSources(item["output"], true, visit)
-		case "compaction", "context_compaction":
-			visit(source{kind: sourceOpaque})
-		}
-	}
+	walkItemSourcesDetailed(items, func(kind sourceKind, fileID, _ string) {
+		visit(source{kind: kind, fileID: fileID})
+	})
 }
 
 func walkContentSources(value any, toolOutput bool, visit func(source)) {
@@ -566,13 +553,74 @@ func walkItemSourcesDetailed(items []any, visit func(kind sourceKind, fileID, ci
 		}
 		switch strings.TrimSpace(stringFromAny(item["type"])) {
 		case "message":
-			walkContentSourcesDetailed(item["content"], false, visit)
-		case "function_call_output", "custom_tool_call_output":
-			walkContentSourcesDetailed(item["output"], true, visit)
+			walkContentSourcesDetailed(firstNonNil(item["content"], item["content_items"], item["contentItems"]), false, visit)
+		case "function_call_output", "custom_tool_call_output", "tool_output":
+			walkContentSourcesDetailed(firstNonNil(item["output"], item["content_items"], item["contentItems"]), true, visit)
 		case "compaction", "context_compaction":
-			visit(sourceOpaque, "", strings.TrimSpace(stringFromAny(item["encrypted_content"])))
+			ciphertext := strings.TrimSpace(firstNonEmptyString(item["encrypted_content"], item["encryptedContent"]))
+			visit(sourceOpaque, "", ciphertext)
 		}
 	}
+}
+
+func firstNonNil(values ...any) any {
+	for _, value := range values {
+		if value != nil {
+			return value
+		}
+	}
+	return nil
+}
+
+// ClearCheckpointCiphertexts extracts the ciphertexts of compaction and
+// context_compaction items whose harness_metadata proves that the checkpoint
+// had no competing file error sources (Rust clear_checkpoint).
+func ClearCheckpointCiphertexts(items []any) []string {
+	var out []string
+	for _, value := range items {
+		item, ok := value.(map[string]any)
+		if !ok || item == nil {
+			continue
+		}
+		itemType := strings.TrimSpace(stringFromAny(item["type"]))
+		if itemType != "compaction" && itemType != "context_compaction" {
+			continue
+		}
+		if !CompactionWithoutFileErrorSources(item["harness_metadata"]) {
+			continue
+		}
+		ciphertext := strings.TrimSpace(firstNonEmptyString(item["encrypted_content"], item["encryptedContent"]))
+		if ciphertext != "" {
+			out = append(out, ciphertext)
+		}
+	}
+	return out
+}
+
+// CompactionWithoutFileErrorSources reports Rust harness_metadata.compaction_without_file_error_sources.
+func CompactionWithoutFileErrorSources(raw any) bool {
+	var metadata map[string]any
+	switch value := raw.(type) {
+	case map[string]any:
+		metadata = value
+	case json.RawMessage:
+		_ = json.Unmarshal(value, &metadata)
+	case []byte:
+		_ = json.Unmarshal(value, &metadata)
+	case string:
+		if strings.TrimSpace(value) != "" {
+			_ = json.Unmarshal([]byte(value), &metadata)
+		}
+	}
+	if metadata == nil {
+		return false
+	}
+	for _, key := range []string{"compaction_without_file_error_sources", "compactionWithoutFileErrorSources"} {
+		if flag, _ := metadata[key].(bool); flag {
+			return true
+		}
+	}
+	return false
 }
 
 func walkContentSourcesDetailed(value any, toolOutput bool, visit func(kind sourceKind, fileID, ciphertext string)) {
@@ -733,7 +781,18 @@ func ProjectFileAudio(items []any, rejected RejectedSet) []any {
 			out = append(out, value)
 			continue
 		}
-		kept, removed, keepMask := projectRejectedAudioPartsMask(item["content"], rejected)
+		contentKey := "content"
+		contentValue := item["content"]
+		if contentValue == nil {
+			for _, candidate := range []string{"content_items", "contentItems"} {
+				if item[candidate] != nil {
+					contentKey = candidate
+					contentValue = item[candidate]
+					break
+				}
+			}
+		}
+		kept, removed, keepMask := projectRejectedAudioPartsMask(contentValue, rejected)
 		if !removed {
 			out = append(out, value)
 			continue
@@ -742,7 +801,10 @@ func ProjectFileAudio(items []any, rejected RejectedSet) []any {
 			continue
 		}
 		clone := deepCloneProjectedMap(item)
-		clone["content"] = kept
+		clone[contentKey] = kept
+		if _, ok := clone["output"]; ok {
+			clone["output"] = kept
+		}
 		retainAlignedProjectedMetadata(clone, keepMask)
 		retainProjectedFileAudioTranscripts(clone)
 		out = append(out, clone)

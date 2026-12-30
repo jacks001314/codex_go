@@ -212,7 +212,7 @@ func (r *RuntimeRouter) attributeRejectedAudio(ctx context.Context, threadID str
 	if !audiofiles.IsInvalidAudioInput(err) && !audiofiles.IsUnknownFileError(err) {
 		return err
 	}
-	submitted := audiofiles.SubmittedFromRequest(items, r.acceptedFileAudio(threadID), nil)
+	submitted := audiofiles.SubmittedFromRequest(items, r.acceptedFileAudio(threadID), audiofiles.ClearCheckpointCiphertexts(items))
 	ids := submitted.RejectedFileIDs(ctx, r.attachmentStoreForAudio(), err)
 	if len(ids) > 0 {
 		r.recordRejectedAudioFileIDs(threadID, ids)
@@ -273,7 +273,11 @@ func compactHistoryPromptItems(history []compact.Item) []any {
 			continue
 		}
 		if !strings.EqualFold(strings.TrimSpace(item.Type), "message") {
-			out = append(out, map[string]any{"type": item.Type})
+			entry := map[string]any{"type": item.Type}
+			if ciphertext := compactionEncryptedContent(&item); ciphertext != "" {
+				entry["encrypted_content"] = ciphertext
+			}
+			out = append(out, entry)
 			continue
 		}
 		content := contentPartsToWire(parts)
@@ -348,125 +352,71 @@ func compactItemAudioFileIDs(history []compact.Item) []string {
 }
 
 // compactHistoryWithoutFileAudio returns a copy of the history with the given
-// uploaded audio parts removed; an emptied user message is dropped.
+// uploaded audio parts removed from messages; an emptied user message is
+// dropped. Tool outputs keep their file references because Rust's
+// project_file_audio only rewrites messages.
 func compactHistoryWithoutFileAudio(history []compact.Item, rejected audiofiles.RejectedSet) []compact.Item {
 	if len(rejected) == 0 {
 		return history
 	}
-	out := make([]compact.Item, 0, len(history))
-	for _, item := range history {
-		kind := strings.ToLower(strings.TrimSpace(item.Type))
-		isTool := kind == "function_call_output" || kind == "custom_tool_call_output" || kind == "tool_output"
-		isMessage := kind == "message"
-		if !isMessage && !isTool {
-			out = append(out, item)
-			continue
+	rejectedMap := make(map[string]struct{}, len(rejected))
+	for id := range rejected {
+		if id = strings.TrimSpace(id); id != "" {
+			rejectedMap[id] = struct{}{}
 		}
-		clone := item
-		clone.Data = cloneAnyMap(item.Data)
-		if isMessage {
-			if len(item.Content) == 0 {
-				out = append(out, clone)
-				continue
-			}
-			content := make([]compact.ContentPart, 0, len(item.Content))
-			keep := make([]bool, 0, len(item.Content))
-			removed := false
-			for _, part := range item.Content {
-				partKind := strings.ToLower(strings.TrimSpace(part.Type))
-				if (partKind == "input_audio" || partKind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
-					rejected.Has(strings.TrimSpace(part.FileID)) {
-					removed = true
-					keep = append(keep, false)
-					continue
-				}
-				content = append(content, part)
-				keep = append(keep, true)
-			}
-			if !removed {
-				out = append(out, clone)
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(item.Role), "user") && len(content) == 0 {
-				continue
-			}
-			clone.Content = content
-			retainAlignedAudioMetadata(&clone, keep)
-		} else {
-			raw, ok := clone.Data["content_items"]
-			if !ok || raw == nil {
-				out = append(out, clone)
-				continue
-			}
-			encoded, marshalErr := json.Marshal(raw)
-			if marshalErr != nil {
-				out = append(out, clone)
-				continue
-			}
-			var parts []struct {
-				Type     string `json:"type"`
-				FileID   string `json:"file_id"`
-				AudioURL string `json:"audio_url"`
-			}
-			if json.Unmarshal(encoded, &parts) != nil {
-				out = append(out, clone)
-				continue
-			}
-			kept := make([]any, 0, len(parts))
-			removed := false
-			switch list := raw.(type) {
-			case []any:
-				for i := range parts {
-					part := parts[i]
-					partKind := strings.ToLower(strings.TrimSpace(part.Type))
-					if (partKind == "input_audio" || partKind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
-						rejected.Has(strings.TrimSpace(part.FileID)) {
-						removed = true
-						continue
-					}
-					if i < len(list) {
-						kept = append(kept, list[i])
-					}
-				}
-			case []map[string]any:
-				for i := range parts {
-					part := parts[i]
-					partKind := strings.ToLower(strings.TrimSpace(part.Type))
-					if (partKind == "input_audio" || partKind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
-						rejected.Has(strings.TrimSpace(part.FileID)) {
-						removed = true
-						continue
-					}
-					if i < len(list) {
-						kept = append(kept, list[i])
-					}
-				}
-			}
-			if !removed {
-				out = append(out, clone)
-				continue
-			}
-			if len(kept) == 0 {
-				clone.Data["content_items"] = []any{map[string]any{"type": "input_text", "text": compact.AudioOmittedPlaceholder}}
-				clone.Content = nil
-				clone.Text = compact.AudioOmittedPlaceholder
-			} else {
-				clone.Data["content_items"] = kept
-			}
-		}
-		// Rust #65739: transcript evidence follows only the audio that remains
-		// after the rejected upload is projected away.
-		compact.RetainReferencedAudioTranscripts(&clone)
-		out = append(out, clone)
 	}
-	return out
+	if len(rejectedMap) == 0 {
+		return history
+	}
+	projected, _ := projectRejectedAudioFileIDs(compact.CloneItems(history), rejectedMap)
+	return projected
 }
 
 // compactionRejectedAudioID mirrors Rust compact_remote_v2_attempt: retry only
 // an unambiguously rejected recording from this exact submitted history.
 func compactionRejectedAudioID(history []compact.Item, err error) (string, bool) {
-	submitted := audiofiles.SubmittedFromRequest(compactHistoryPromptItems(history), nil, nil)
+	submitted := audiofiles.SubmittedFromRequest(compactHistoryPromptItems(history), nil, compactionClearCheckpointCiphertexts(history))
 	return submitted.RejectedFileID(err)
+}
+
+func compactionEncryptedContent(item *compact.Item) string {
+	if item == nil {
+		return ""
+	}
+	if _, ok := item.Data["encrypted_content"]; ok {
+		if value := strings.TrimSpace(stringFromMap(item.Data, "encrypted_content")); value != "" {
+			return value
+		}
+	}
+	if value := strings.TrimSpace(stringFromMap(item.Data, "encryptedContent")); value != "" {
+		return value
+	}
+	if len(item.Raw) > 0 {
+		var raw map[string]any
+		if json.Unmarshal(item.Raw, &raw) == nil && raw != nil {
+			if value := strings.TrimSpace(firstNonEmpty(stringFromMap(raw, "encrypted_content"), stringFromMap(raw, "encryptedContent"))); value != "" {
+				return value
+			}
+		}
+	}
+	return ""
+}
+
+func compactionClearCheckpointCiphertexts(history []compact.Item) []string {
+	var out []string
+	for i := range history {
+		itemType := strings.ToLower(strings.TrimSpace(history[i].Type))
+		if itemType != "compaction" && itemType != "context_compaction" {
+			continue
+		}
+		if !audiofiles.CompactionWithoutFileErrorSources(history[i].Data["harness_metadata"]) {
+			continue
+		}
+		if ciphertext := compactionEncryptedContent(&history[i]); ciphertext != "" {
+			out = append(out, ciphertext)
+		}
+	}
+	return out
 }
 
 // unavailableAudioLookupForCompaction binds the router's attachment store to

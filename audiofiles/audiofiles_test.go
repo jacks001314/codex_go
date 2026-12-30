@@ -2,6 +2,7 @@ package audiofiles
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"time"
@@ -209,4 +210,59 @@ func TestRejectedSetRoundTripLikeRust(t *testing.T) {
 	if len(ParseRejected(nil)) != 0 {
 		t.Fatal("nil metadata produced rejections")
 	}
+}
+
+func TestDurationsResponsesSamplesDoesNotClampMeasuredDurationLikeRust(t *testing.T) {
+	durations := NewDurations()
+	durations.record("over", 21*time.Minute)
+	if got := durations.ResponsesSamples("over"); got <= 21*24000 {
+		t.Fatalf("samples = %d, want 21 minutes of samples", got)
+	}
+	if got := durations.ResponsesSamples("missing"); got != 20*60*24000 {
+		t.Fatalf("missing allowance = %d, want 20 minutes", got)
+	}
+}
+
+func TestSubmittedClearCheckpointRequiresHarnessMetadataLikeRust(t *testing.T) {
+	perRecording := &codexapi.APIError{
+		Kind:                codexapi.ErrorInvalidAudioInput,
+		Message:             "bad clip",
+		AudioValidationCode: "invalid_audio",
+	}
+	hidden := map[string]any{
+		"type": "compaction", "encrypted_content": "clear",
+		"harness_metadata": map[string]any{"compaction_without_file_error_sources": true},
+	}
+	withoutItem := map[string]any{"type": "compaction", "encrypted_content": "clear"}
+	withoutList := []any{audioMessage("file_a"), withoutItem}
+	withoutMetadata := SubmittedFromRequest(withoutList, nil, ClearCheckpointCiphertexts(withoutList))
+	if _, ok := withoutMetadata.RejectedFileID(perRecording); ok {
+		t.Fatal("compaction without harness metadata must compete for attribution")
+	}
+	_ = hidden
+	for _, raw := range []any{
+		map[string]any{"compaction_without_file_error_sources": true},
+		encoded(t, map[string]any{"compaction_without_file_error_sources": true}),
+		encodedString(t, map[string]any{"compaction_without_file_error_sources": true}),
+	} {
+		item := map[string]any{"type": "compaction", "encrypted_content": "clear", "harness_metadata": raw}
+		withMetadata := SubmittedFromRequest([]any{audioMessage("file_a"), item}, nil, ClearCheckpointCiphertexts([]any{item}))
+		if id, ok := withMetadata.RejectedFileID(perRecording); !ok || id != "file_a" {
+			t.Fatalf("clear checkpoint attribution = %q/%v for metadata %T", id, ok, raw)
+		}
+	}
+}
+
+func encoded(t *testing.T, value any) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func encodedString(t *testing.T, value any) string {
+	t.Helper()
+	return string(encoded(t, value))
 }

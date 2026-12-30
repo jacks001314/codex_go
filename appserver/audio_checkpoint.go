@@ -96,7 +96,7 @@ func (r *RuntimeRouter) audioHistoryTrimHook(threadID string, turnID string, par
 		if !r.allowsAutoCompactionForThread(threadID) {
 			return nil, codexapi.NewCombinedTooLargeAudioError(compact.CombinedAudioAutomaticCompactionDisabled)
 		}
-		installed, changed, err := r.installAudioCheckpoint(threadID, turnID, params, record.Items, trim)
+		installed, changed, err := r.installAudioCheckpoint(threadID, turnID, params, record.Items, durations, trim)
 		if err != nil {
 			return nil, err
 		}
@@ -152,21 +152,22 @@ func projectRejectedAudioFileIDs(items []compact.Item, rejected map[string]struc
 	out := make([]compact.Item, 0, len(items))
 	for i := range items {
 		item := items[i]
-		if !strings.EqualFold(strings.TrimSpace(item.Type), "message") || len(item.Content) == 0 {
+		if !strings.EqualFold(strings.TrimSpace(item.Type), "message") {
 			out = append(out, item)
 			continue
 		}
-		keep := make([]bool, len(item.Content))
+		parts := compact.ContentPartsForItem(item)
+		if len(parts) == 0 {
+			out = append(out, item)
+			continue
+		}
+		keep := make([]bool, len(parts))
 		removed := false
-		for j := range item.Content {
-			part := item.Content[j]
-			kind := strings.ToLower(strings.TrimSpace(part.Type))
-			id := strings.TrimSpace(part.FileID)
-			if (kind == "input_audio" || kind == "audio") && strings.TrimSpace(part.AudioURL) == "" {
-				if _, found := rejected[id]; found && id != "" {
-					removed = true
-					continue
-				}
+		for j := range parts {
+			part := parts[j]
+			if isRejectedFileAudioPart(part, rejected) {
+				removed = true
+				continue
 			}
 			keep[j] = true
 		}
@@ -174,23 +175,119 @@ func projectRejectedAudioFileIDs(items []compact.Item, rejected map[string]struc
 			out = append(out, item)
 			continue
 		}
-		clone := item
-		clone.Data = cloneAnyMap(item.Data)
-		content := make([]compact.ContentPart, 0, len(item.Content))
-		for j := range item.Content {
+		kept := make([]compact.ContentPart, 0, len(parts))
+		for j := range parts {
 			if keep[j] {
-				content = append(content, item.Content[j])
+				kept = append(kept, parts[j])
 			}
 		}
-		clone.Content = content
-		retainAlignedAudioMetadata(&clone, keep)
-		compact.RetainReferencedAudioTranscripts(&clone)
-		if strings.TrimSpace(clone.Role) == "user" && len(clone.Content) == 0 {
+		if strings.EqualFold(strings.TrimSpace(item.Role), "user") && len(kept) == 0 {
 			continue
 		}
+		clone := item
+		if len(item.Content) > 0 {
+			clone.Content = kept
+		}
+		applyRejectedAudioToData(&clone, kept, keep)
+		applyRejectedAudioToRaw(&clone, kept)
+		retainAlignedAudioMetadata(&clone, keep)
+		compact.RetainReferencedAudioTranscripts(&clone)
 		out = append(out, clone)
 	}
 	return out, true
+}
+
+func isRejectedFileAudioPart(part compact.ContentPart, rejected map[string]struct{}) bool {
+	kind := strings.ToLower(strings.TrimSpace(part.Type))
+	id := strings.TrimSpace(part.FileID)
+	if (kind != "input_audio" && kind != "audio") || id == "" || strings.TrimSpace(part.AudioURL) != "" {
+		return false
+	}
+	_, found := rejected[id]
+	return found
+}
+
+func applyRejectedAudioToData(item *compact.Item, kept []compact.ContentPart, keep []bool) {
+	if item == nil || item.Data == nil {
+		return
+	}
+	cloned := cloneAnyMap(item.Data)
+	changed := false
+	for _, key := range []string{"content_items", "contentItems"} {
+		if raw, ok := cloned[key]; ok && raw != nil && len(compact.ContentPartsFromValue(raw)) > 0 {
+			cloned[key] = contentPartsToAny(kept)
+			changed = true
+		}
+	}
+	if changed {
+		item.Data = cloned
+	}
+}
+
+func applyRejectedAudioToRaw(item *compact.Item, kept []compact.ContentPart) {
+	if item == nil || len(item.Raw) == 0 {
+		return
+	}
+	var object map[string]any
+	if json.Unmarshal(item.Raw, &object) != nil || object == nil {
+		return
+	}
+	changed := false
+	for _, key := range []string{"content", "content_items", "contentItems"} {
+		if _, ok := object[key]; ok {
+			object[key] = contentPartsToAny(kept)
+			changed = true
+		}
+	}
+	if changed {
+		if encoded, err := json.Marshal(object); err == nil {
+			item.Raw = encoded
+		}
+	}
+}
+
+func contentPartsToAny(parts []compact.ContentPart) []any {
+	out := make([]any, 0, len(parts))
+	for _, part := range parts {
+		entry := map[string]any{"type": part.Type}
+		if part.Text != "" {
+			entry["text"] = part.Text
+		}
+		if part.ImageURL != "" {
+			entry["image_url"] = part.ImageURL
+		}
+		if part.FileID != "" {
+			entry["file_id"] = part.FileID
+		}
+		if part.AudioURL != "" {
+			entry["audio_url"] = part.AudioURL
+		}
+		if part.Detail != nil {
+			entry["detail"] = *part.Detail
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func sameAudioCheckpointPrefix(current []compact.Item, snapshot []compact.Item) bool {
+	if len(snapshot) > len(current) {
+		return false
+	}
+	return sameAudioCheckpointInput(current[:len(snapshot)], snapshot)
+}
+
+func sameAudioDurations(left compact.FileAudioDurations, right compact.FileAudioDurations) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for id, seconds := range left {
+		other, ok := right[id]
+		if !ok || other != seconds {
+			return false
+		}
+	}
+	return true
 }
 
 // retainAlignedAudioMetadata keeps positional content metadata paired with the
@@ -242,7 +339,15 @@ func retainAlignedAudioMetadata(item *compact.Item, keep []bool) {
 // trimmed audio-only checkpoint and advances the context window. It deliberately
 // emits no contextCompaction item notification and records no compaction
 // summary, response id, or model hash (Rust #70348).
-func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, params *turn.TurnStartParams, snapshot []session.Item, trim *compact.AudioTrim) ([]session.Item, bool, error) {
+func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, params *turn.TurnStartParams, snapshot []session.Item, durations compact.FileAudioDurations, trim *compact.AudioTrim) ([]session.Item, bool, error) {
+	return r.installAudioCheckpointWithLiveSuffix(threadID, turnID, params, snapshot, durations, trim, false)
+}
+
+// installAudioCheckpointWithLiveSuffix is the inline-rejection installation
+// path. Rust's Recovery::handle_rejection verifies the exact source item and
+// sampling checkpoint against the submitted history, then rewrites the live
+// snapshot while keeping any suffix appended after submission.
+func (r *RuntimeRouter) installAudioCheckpointWithLiveSuffix(threadID string, turnID string, params *turn.TurnStartParams, snapshot []session.Item, durations compact.FileAudioDurations, trim *compact.AudioTrim, allowLiveSuffix bool) ([]session.Item, bool, error) {
 	if r == nil || trim == nil {
 		return nil, false, nil
 	}
@@ -252,13 +357,47 @@ func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, p
 	var selectedWindowNumber uint64
 	var selectedWindowIDs autoCompactWindowIDs
 	var replacedRecord *session.Record
+	// Resolve the history-notes configuration before entering the store write
+	// callback: effectiveConfigForTurn reads the thread record and would
+	// self-deadlock while MutateRecord holds the store lock.
+	notesParams := coordsForAudioCheckpoint(&session.Record{ID: session.ThreadID(threadID)}, params)
+	notesCfg, notesErr := r.effectiveConfigForTurn(notesParams)
+	notesEnabled := notesErr == nil && notesCfg != nil && r.historyNotesEnabledForTurn(notesCfg, notesParams)
+	var notesInfo *model.ModelInfo
+	var notesBudget *config.TokenBudgetConfig
+	if notesEnabled {
+		notesInfo = r.modelInfoForRuntimeWithConfig(strings.TrimSpace(notesParams.Model), notesCfg)
+		if budget, budgetErr := notesCfg.TokenBudgetConfig(); budgetErr == nil && budget != nil {
+			notesBudget = budget
+		} else {
+			notesBudget = &config.TokenBudgetConfig{}
+		}
+	}
 	snapshotCompact := compactItemsFromSessionItems(snapshot)
 	_, ok, err := r.runtimeMutateThreadRecord(session.ThreadID(threadID), func(target *session.Record) (bool, error) {
 		current := compactItemsFromSessionItems(target.Items)
-		if !sameAudioCheckpointInput(current, snapshotCompact) {
+		if !sameAudioDurations(r.compactFileAudioDurations(threadID), durations) {
 			return false, nil
 		}
-		trimmed := compact.ApplyAudioEdits(current, trim.Edits)
+		if allowLiveSuffix {
+			if !sameAudioCheckpointPrefix(current, snapshotCompact) ||
+				compact.MaxSampledThrough(current) > compact.MaxSampledThrough(snapshotCompact) {
+				return false, nil
+			}
+		} else if !sameAudioCheckpointInput(current, snapshotCompact) {
+			return false, nil
+		}
+		// Rust Recovery::handle_rejection preserves any live suffix appended while
+		// the provider was validating the request. Only the exact submitted
+		// prefix may be edited; items after it stay untouched.
+		editable := current
+		if allowLiveSuffix && len(snapshotCompact) <= len(current) && sameAudioCheckpointPrefix(current, snapshotCompact) {
+			editable = current[:len(snapshotCompact)]
+		}
+		trimmed := compact.ApplyAudioEdits(editable, trim.Edits)
+		if len(editable) < len(current) {
+			trimmed = append(trimmed, compact.CloneItems(current[len(editable):])...)
+		}
 		if len(trimmed) == 0 {
 			return false, nil
 		}
@@ -272,8 +411,8 @@ func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, p
 		selectedWindowNumber = windowNumber
 		selectedWindowIDs = windowIDs
 		advanced = true
-		if r.audioCheckpointHistoryNotesEnabled(target, params) {
-			installed = r.renderAudioCheckpointWindowHint(installed, target, windowIDs, time.Now().UTC())
+		if notesEnabled && notesInfo != nil && notesBudget != nil {
+			installed = r.renderAudioCheckpointWindowHintWithConfig(installed, target, params, notesCfg, notesInfo, notesBudget, windowIDs, time.Now().UTC())
 		}
 		target.Items = installed
 		target.HistoryBase = nil
@@ -294,9 +433,8 @@ func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, p
 		}
 		target.Metadata.Extra = extra
 		target.UpdatedAt = time.Now().UTC()
-		status := r.recomputeCompactedTokenUsage(target, extra, recordModel(target), params, "")
-		extra["token_status"] = compactTokenStatusMap(status)
-		target.Metadata.Extra = extra
+		// Token-status recomputation reads the effective config; compute it
+		// outside the store write callback after the record is installed.
 		replacedRecord = cloneRuntimeSessionRecord(target)
 		return true, nil
 	})
@@ -316,6 +454,32 @@ func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, p
 	if err != nil || record == nil {
 		return installed, true, err
 	}
+	// Recompute the compacted token baseline after releasing the store lock.
+	// recomputeCompactedTokenUsage reads the effective config, so capture the
+	// values before taking the metadata write lock.
+	latest, readErr := r.threadRecord(session.ThreadID(threadID), true, true)
+	if readErr != nil || latest == nil {
+		return installed, true, readErr
+	}
+	extraForStatus := cloneAnyMap(latest.Metadata.Extra)
+	status := r.recomputeCompactedTokenUsage(latest, extraForStatus, recordModel(latest), params, "")
+	if _, _, updateErr := r.runtimeMutateThreadRecord(session.ThreadID(threadID), func(current *session.Record) (bool, error) {
+		if current == nil {
+			return false, nil
+		}
+		currentExtra := cloneAnyMap(current.Metadata.Extra)
+		if currentExtra == nil {
+			currentExtra = map[string]any{}
+		}
+		currentExtra["token_status"] = compactTokenStatusMap(status)
+		current.Metadata.Extra = currentExtra
+		return true, nil
+	}); updateErr != nil {
+		return installed, true, updateErr
+	}
+	if record, err = r.threadRecord(session.ThreadID(threadID), true, true); err != nil || record == nil {
+		return installed, true, err
+	}
 	now := time.Now().UTC()
 	if rolloutErr := r.appendRuntimeCompactedWithWindow(threadID, turnID, "", installed, "", now, selectedWindowNumber, selectedWindowIDs); rolloutErr != nil {
 		return installed, true, rolloutErr
@@ -332,9 +496,9 @@ func (r *RuntimeRouter) installAudioCheckpoint(threadID string, turnID string, p
 	}
 	r.checkpointThreadSettings(threadID)
 	request := &runtimeCompactRequest{ThreadID: threadID, TurnID: turnID, Trigger: compact.TriggerAuto, Reason: compact.ReasonTokenLimit}
-	info, latest := r.appendCompactedTokenCount(threadID, record, nil, request, now, now)
+	info, latestUsage := r.appendCompactedTokenCount(threadID, record, nil, request, now, now)
 	if rec := r.activeTurnRecorder(threadID, turnID); rec != nil {
-		rec.setTokenState(info, latest)
+		rec.setTokenState(info, latestUsage)
 	}
 	return installed, true, nil
 }
@@ -372,12 +536,54 @@ func coordsForAudioCheckpoint(target *session.Record, params *turn.TurnStartPara
 	return &turn.TurnStartParams{}
 }
 
-func (r *RuntimeRouter) renderAudioCheckpointWindowHint(items []session.Item, target *session.Record, ids autoCompactWindowIDs, now time.Time) []session.Item {
+func (r *RuntimeRouter) renderAudioCheckpointWindowHintWithConfig(items []session.Item, target *session.Record, params *turn.TurnStartParams, cfg *config.Config, info *model.ModelInfo, budget *config.TokenBudgetConfig, ids autoCompactWindowIDs, now time.Time) []session.Item {
+	if len(items) == 0 || cfg == nil || info == nil || budget == nil {
+		return items
+	}
+	compactItems := stripContextWindowHints(compactItemsFromSessionItems(items))
+	params = coordsForAudioCheckpoint(target, params)
+	// prepareContextWindowHintForTurn reads thread metadata; avoid it inside the
+	// store write callback by using the already-resolved agent path and notes
+	// selection.
+	selection := r.historyNotesSelectionForTurn(cfg, params)
+	if !budget.Enabled && !selection.Enabled() {
+		return items
+	}
+	agentName := "/root"
+	if target != nil {
+		if path := strings.TrimSpace(target.Metadata.AgentPath); path != "" {
+			agentName = path
+		}
+	}
+	hints := make([]string, 0, 1)
+	if selection.RecentNotes != config.RecentNotesNone {
+		if hint, ok := r.historyNotesThreadHintText(cfg, params, strings.TrimSpace(params.ThreadID), info); ok {
+			hints = append(hints, hint)
+		}
+	}
+	prepared := &preparedContextWindowHint{
+		agentName:    agentName,
+		asToolOutput: budget.ContextWindowAsToolOutput || selection.Enabled(),
+		hints:        hints,
+	}
+	rendered := prepared.render(ids)
+	if rendered == nil {
+		return items
+	}
+	renderedItems, convErr := compactItemsFromInputItems([]any{rendered}, "", now)
+	if convErr != nil || len(renderedItems) == 0 {
+		return items
+	}
+	compactItems = append(compactItems, renderedItems...)
+	return sessionItemsFromCompactItems(compactItems, now)
+}
+
+func (r *RuntimeRouter) renderAudioCheckpointWindowHint(items []session.Item, target *session.Record, params *turn.TurnStartParams, ids autoCompactWindowIDs, now time.Time) []session.Item {
 	if len(items) == 0 {
 		return items
 	}
 	compactItems := stripContextWindowHints(compactItemsFromSessionItems(items))
-	params := coordsForAudioCheckpoint(target, nil)
+	params = coordsForAudioCheckpoint(target, params)
 	cfg, err := r.effectiveConfigForTurn(params)
 	if err != nil || cfg == nil {
 		return items
@@ -429,63 +635,6 @@ func sameAudioCheckpointInput(left []compact.Item, right []compact.Item) bool {
 		}
 	}
 	return true
-}
-
-// installOldestAudioEviction handles a provider combined-limit rejection before
-// any output has begun (#66469 retry.rs). It permanently evicts the oldest
-// eligible submitted clip and returns the replacement input history.
-func (r *RuntimeRouter) installOldestAudioEviction(threadID string, turnID string, params *turn.TurnStartParams, snapshot []session.Item, turnStartSequence uint64) ([]session.Item, bool, error) {
-	if r == nil {
-		return nil, false, nil
-	}
-	history := compactItemsFromSessionItems(snapshot)
-	projected, ok := r.audioTrimProjectionForCheckpoint(threadID, history)
-	if !ok {
-		return nil, false, nil
-	}
-	if countAudioParts(projected) < 2 {
-		return nil, false, nil
-	}
-	sampled := compactMaxSampled(projected)
-	for i := range projected {
-		if compact.IsRequiredForTurn(projected[i], turnStartSequence, sampled) {
-			continue
-		}
-		parts := compact.AudioPartsForItem(projected[i])
-		if len(parts) == 0 {
-			continue
-		}
-		// Only a clip still visible in the submitted projection can be evicted.
-		// Map back to the source history occurrence by history sequence and part.
-		sourceIndex := -1
-		if projected[i].HistorySequence != 0 {
-			for j := range history {
-				if history[j].HistorySequence == projected[i].HistorySequence && sameAudioCheckpointItemIdentity(history[j], projected[i]) {
-					sourceIndex = j
-					break
-				}
-			}
-		}
-		if sourceIndex < 0 {
-			return nil, false, nil
-		}
-		sourceParts := compact.AudioPartsForItem(history[sourceIndex])
-		if len(sourceParts) == 0 {
-			return nil, false, nil
-		}
-		part := sourceParts[0]
-		projectedPart, _ := compact.AudioPartAt(projected[i], parts[0])
-		for _, candidate := range sourceParts {
-			sourcePart, _ := compact.AudioPartAt(history[sourceIndex], candidate)
-			if sourcePart.FileID == projectedPart.FileID && sourcePart.AudioURL == projectedPart.AudioURL && sourcePart.Type == projectedPart.Type {
-				part = candidate
-				break
-			}
-		}
-		trim := &compact.AudioTrim{Edits: compact.AudioEdits{sourceIndex: []int{part}}}
-		return r.installAudioCheckpoint(threadID, turnID, params, snapshot, trim)
-	}
-	return nil, false, nil
 }
 
 func sameAudioCheckpointItemIdentity(left compact.Item, right compact.Item) bool {

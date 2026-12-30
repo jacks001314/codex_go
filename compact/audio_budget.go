@@ -37,9 +37,17 @@ func (e *AudioBudgetExceededError) Error() string {
 
 // ResponsesSamples returns the decoded 24 kHz mono sample count for audio.
 // Unmeasured or zero-length audio reserves the full 20-minute allowance,
-// matching Rust FileAudioDurations::responses_samples.
+// matching Rust FileAudioDurations::responses_samples. Measured durations are
+// deliberately not clamped: a recording longer than the provider limit must
+// remain identifiable as RecordingTooLong.
 func (d FileAudioDurations) ResponsesSamples(part ContentPart) uint64 {
-	if strings.TrimSpace(part.AudioURL) == "" && strings.TrimSpace(part.FileID) != "" {
+	if strings.TrimSpace(part.AudioURL) != "" {
+		if samples, ok := audioutil.AudioSampleCount(part.AudioURL); ok && samples > 0 {
+			return samples
+		}
+		return audioutil.MaxResponsesAudioSamples
+	}
+	if strings.TrimSpace(part.FileID) != "" {
 		if seconds, ok := d[strings.TrimSpace(part.FileID)]; ok && seconds > 0 {
 			// Rust computes ceil(duration.as_nanos() * 24000 / 1e9) with u128.
 			// Float64 seconds are exact enough through the 20-minute cap; guard
@@ -52,15 +60,9 @@ func (d FileAudioDurations) ResponsesSamples(part ContentPart) uint64 {
 			if float64(samples) < ticks {
 				samples++
 			}
-			if samples > audioutil.MaxResponsesAudioSamples {
-				samples = audioutil.MaxResponsesAudioSamples
-			}
 			return samples
 		}
 		return audioutil.MaxResponsesAudioSamples
-	}
-	if samples, ok := audioutil.AudioSampleCount(part.AudioURL); ok && samples > 0 {
-		return samples
 	}
 	return audioutil.MaxResponsesAudioSamples
 }
@@ -124,6 +126,9 @@ func audioIndicesInParts(parts []ContentPart) []int {
 func audioPartIndices(item Item) []int {
 	return audioIndicesInParts(contentPartsForItem(item))
 }
+
+// ContentPartsFromValue decodes a JSON-like content array into ContentParts.
+func ContentPartsFromValue(value any) []ContentPart { return contentPartsFromValue(value) }
 
 func contentPartsFromValue(value any) []ContentPart {
 	if value == nil {

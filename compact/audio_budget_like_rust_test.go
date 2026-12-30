@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"reflect"
 	"testing"
+
+	"codex_go/audioutil"
 )
 
 func TestAudioBudgetExact64MiBAndOccurrenceOrderLikeRust(t *testing.T) {
@@ -126,5 +128,18 @@ func TestRequestExceedsAudioBudgetLikeRust(t *testing.T) {
 	items := []Item{{Type: "message", Role: "user", Content: parts}}
 	if !RequestExceedsAudioBudget(items, nil) {
 		t.Fatal("two unmeasured clips must exceed 64 MiB")
+	}
+}
+
+func TestResponsesSamplesKeepsMeasuredDurationUnclampedLikeRust(t *testing.T) {
+	durations := FileAudioDurations{"over": 21 * 60}
+	if got := durations.ResponsesSamples(ContentPart{Type: "input_audio", FileID: "over"}); got <= audioutil.MaxResponsesAudioSamples {
+		t.Fatalf("measured 21-minute samples = %d, want greater than %d", got, audioutil.MaxResponsesAudioSamples)
+	}
+	if got := durations.ResponsesSamples(ContentPart{Type: "input_audio", FileID: "missing"}); got != audioutil.MaxResponsesAudioSamples {
+		t.Fatalf("missing file allowance = %d, want %d", got, audioutil.MaxResponsesAudioSamples)
+	}
+	if got := durations.ResponsesSamples(ContentPart{Type: "input_audio", AudioURL: "data:audio/wav;base64,not-audio"}); got != audioutil.MaxResponsesAudioSamples {
+		t.Fatalf("unmeasurable inline allowance = %d, want %d", got, audioutil.MaxResponsesAudioSamples)
 	}
 }

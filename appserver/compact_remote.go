@@ -530,16 +530,34 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 func (r *agentCompactRunner) compactWithAudioRetry(ctx context.Context, request *compact.Request) (*compact.Result, error) {
 	requestCopy := *request
 	history := compactItemsForRemoteRequest(&requestCopy)
-	// Proactive budget trimming operates on a private compaction input and
-	// never changes the durable history (Rust compact_remote_v2_attempt).
-	if r.audioBudgetAppliesForCompaction() && r.proactiveAudioTrimmingEnabled {
-		history = r.projectUnavailableAudio(history)
-		history = r.preTrimCompactionHistory(history, &requestCopy)
-	} else {
-		history = r.projectUnavailableAudio(history)
+	// Rust compact_remote_v2_attempt order: preflight expired uploads, decide
+	// whether the original request exceeded the audio budget, keep that original
+	// pair for a later file retry, and only then apply unavailable projection and
+	// proactive trimming to the private compaction input.
+	unavailable := map[string]struct{}{}
+	if ids := compactItemAudioFileIDs(history); len(ids) > 0 && r.unavailableAudioLookup != nil {
+		for _, id := range r.unavailableAudioLookup(ids) {
+			if id = strings.TrimSpace(id); id != "" {
+				unavailable[id] = struct{}{}
+			}
+		}
+	}
+	budgetAudio := r.audioBudgetAppliesForCompaction()
+	var durations compact.FileAudioDurations
+	if budgetAudio && r.proactiveAudioTrimmingEnabled {
+		durations = r.fileAudioDurations
+	}
+	var overBudget bool
+	if durations != nil {
+		overBudget = compact.RequestExceedsAudioBudget(history, durations)
 	}
 	var untrimmed []compact.Item
 	var untrimmedReady bool
+	if overBudget && historyHasFileAudio(history) {
+		untrimmed = compact.CloneItems(history)
+		untrimmedReady = true
+	}
+	history = projectCompactionAudio(history, unavailable, durations, overBudget)
 	retries := 0
 	fileRetries := 0
 	for {
@@ -547,11 +565,11 @@ func (r *agentCompactRunner) compactWithAudioRetry(ctx context.Context, request 
 		if err == nil {
 			return result, nil
 		}
-		if !r.audioBudgetAppliesForCompaction() {
+		if !budgetAudio {
 			return nil, err
 		}
 		if audiofiles.IsCombinedAudioTooLarge(err) {
-			if !untrimmedReady && fileRetries == 0 && compact.RequestExceedsAudioBudget(history, r.fileAudioDurations) {
+			if !untrimmedReady && fileRetries == 0 && countAudioParts(history) > 0 {
 				untrimmed = compact.CloneItems(history)
 				untrimmedReady = true
 			}
@@ -569,14 +587,12 @@ func (r *agentCompactRunner) compactWithAudioRetry(ctx context.Context, request 
 		if fileRetries == 0 {
 			if rejectedID, ok := compactionRejectedAudioID(history, err); ok {
 				fileRetries++
+				unavailable[strings.TrimSpace(rejectedID)] = struct{}{}
 				if untrimmedReady {
 					history = compact.CloneItems(untrimmed)
 					untrimmedReady = false
 				}
-				history = compactHistoryWithoutFileAudio(history, audiofiles.RejectedSet{rejectedID: {}})
-				if r.proactiveAudioTrimmingEnabled {
-					history = r.preTrimCompactionHistory(history, &requestCopy)
-				}
+				history = projectCompactionAudio(history, unavailable, durations, true)
 				continue
 			}
 		}
@@ -584,34 +600,45 @@ func (r *agentCompactRunner) compactWithAudioRetry(ctx context.Context, request 
 	}
 }
 
-func (r *agentCompactRunner) projectUnavailableAudio(history []compact.Item) []compact.Item {
-	// The caller may have already prepared the attachment store; when no store
-	// is configured this is a no-op. Kept injectable for tests through the
-	// package-level hook below.
-	if r == nil {
-		return history
+func historyHasFileAudio(history []compact.Item) bool {
+	for _, item := range history {
+		for _, part := range compact.ContentPartsForItem(item) {
+			kind := strings.ToLower(strings.TrimSpace(part.Type))
+			if (kind == "input_audio" || kind == "audio") && strings.TrimSpace(part.FileID) != "" && strings.TrimSpace(part.AudioURL) == "" {
+				return true
+			}
+		}
 	}
-	if r.unavailableAudioLookup == nil {
-		return history
+	return false
+}
+
+// projectCompactionAudio mirrors Rust project_compaction_audio: unavailable
+// file projection applies first, then proactive audio trimming over the
+// resulting compaction input.
+func projectCompactionAudio(history []compact.Item, unavailable map[string]struct{}, durations compact.FileAudioDurations, trim bool) []compact.Item {
+	out := history
+	if len(unavailable) > 0 {
+		rejected := audiofiles.RejectedSet{}
+		for id := range unavailable {
+			if id = strings.TrimSpace(id); id != "" {
+				rejected[id] = struct{}{}
+			}
+		}
+		out = compactHistoryWithoutFileAudio(out, rejected)
 	}
-	ids := compactItemAudioFileIDs(history)
-	missing := r.unavailableAudioLookup(ids)
-	if len(missing) == 0 {
-		return history
+	if durations != nil && len(durations) > 0 {
+		edits := compact.ExcessAudio(out, durations, func(int) bool { return false })
+		if len(edits) > 0 {
+			out = compact.ApplyAudioEdits(out, edits)
+		}
 	}
-	rejected := audiofiles.RejectedSet{}
-	for _, id := range missing {
-		rejected[id] = struct{}{}
-	}
-	return compactHistoryWithoutFileAudio(history, rejected)
+	return out
 }
 
 func (r *agentCompactRunner) audioBudgetAppliesForCompaction() bool {
 	return r != nil && r.audioBudgetEnabled
 }
 
-// preTrimCompactionHistory applies the same proactive 64 MiB budget to a
-// private compaction input. The original durable history stays untouched.
 func (r *agentCompactRunner) preTrimCompactionHistory(history []compact.Item, request *compact.Request) []compact.Item {
 	if len(history) == 0 {
 		return history
