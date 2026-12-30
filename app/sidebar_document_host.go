@@ -200,10 +200,12 @@ func sidebarDocumentViewOf(document *sidebarDocument) codextea.SidebarDocumentVi
 	}
 	view := codextea.SidebarDocumentView{
 		Path:       document.path,
+		Cloud:      document.cloudRoot != nil,
 		Image:      document.image,
 		Text:       document.text,
 		Code:       document.code,
 		Language:   document.language,
+		CloudRoot:  encodeCloudRoot(document.cloudRoot),
 		LineStarts: document.lineStarts,
 	}
 	if document.state == sidebarDocumentFailed {

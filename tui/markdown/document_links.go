@@ -22,6 +22,11 @@ func DocumentLinkTarget(destination string) (string, bool) {
 	if original, ok := codextui.ResolveLocalFileLinkMarker(destination); ok {
 		destination = original
 	}
+	if path, ok := cloudSandboxPath(destination); ok {
+		destination = path
+	} else if strings.HasPrefix(destination, "sandbox:") {
+		return "", false
+	}
 	if destination == "" || len(destination) > 8192 || strings.ContainsAny(destination, "#?") {
 		return "", false
 	}
@@ -66,12 +71,48 @@ func DocumentLinkTarget(destination string) (string, bool) {
 	return pathText, true
 }
 
+// cloudSandboxPath recognizes the Cloud reader's sandbox: scheme. A sandbox
+// destination is always root-relative, bounded, and rejects decoded
+// backslashes so a POSIX filename cannot become a nested local path.
+func cloudSandboxPath(destination string) (string, bool) {
+	if CurrentDocumentLinks() != DocumentLinksCloud {
+		return "", false
+	}
+	path, ok := strings.CutPrefix(destination, "sandbox:")
+	if !ok || !strings.HasPrefix(path, "/") || len(path) > 8192 {
+		return "", false
+	}
+	decoded, err := url.PathUnescape(path)
+	if err != nil || strings.Contains(decoded, `\`) {
+		return "", false
+	}
+	return path, true
+}
+
+// CloudSandboxPath parses sandbox: destinations for transcript click
+// handling. Local transcripts intentionally reject them.
+func CloudSandboxPath(destination string) (string, bool) {
+	path, ok := cloudSandboxPath(destination)
+	if !ok {
+		return "", false
+	}
+	if _, ok := SidebarFileLinkForDestination(path); !ok {
+		return "", false
+	}
+	return path, true
+}
+
 // LocalTranscriptFileLink parses any local file link (not only Markdown) for
 // transcript clicks. Source locations remain sidebar targets even for files
 // that otherwise open on the desktop.
 func LocalTranscriptFileLink(destination string) (SidebarFileLink, bool) {
 	if original, ok := codextui.ResolveLocalFileLinkMarker(destination); ok {
 		destination = original
+	}
+	if path, ok := cloudSandboxPath(destination); ok {
+		destination = path
+	} else if strings.HasPrefix(destination, "sandbox:") {
+		return SidebarFileLink{}, false
 	}
 	link, ok := SidebarFileLinkForDestination(destination)
 	if !ok {

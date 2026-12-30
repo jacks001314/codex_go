@@ -23,18 +23,19 @@ type fakeCloud struct {
 	listThreads func(ctx context.Context, query cloudclient.ThreadListQuery) (cloudclient.ThreadPage, error)
 	prewarm     func(ctx context.Context, model string, modelProvider string) (*cloudclient.ThreadActivation, error)
 	// prewarmEnvironment records the environment of the last cloud thread start.
-	prewarmEnvironment *cloudclient.EnvironmentSelection
-	listEnvironments   func(ctx context.Context) ([]cloudclient.SavedEnvironment, error)
-	listTurns          func(ctx context.Context, request cloudclient.ListTurnsRequest) (cloudclient.HistoryPage[cloudclient.HistoryTurn], error)
-	listItems          func(ctx context.Context, request cloudclient.ListItemsRequest) (cloudclient.HistoryPage[cloudclient.HistoryItem], error)
-	addMessage         func(ctx context.Context, request cloudclient.AddUserMessageRequest) (*cloudclient.Admission, error)
-	interrupt          func(ctx context.Context, request cloudclient.InterruptTurnRequest) error
-	archive            func(ctx context.Context, threadID string) error
-	unarchive          func(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, error)
-	setThreadName      func(ctx context.Context, threadID string, name string) error
-	readThreadName     func(ctx context.Context, threadID string) (string, error)
-	discoverThread     func(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, bool, error)
-	closeHook          func()
+	prewarmEnvironment  *cloudclient.EnvironmentSelection
+	listEnvironments    func(ctx context.Context) ([]cloudclient.SavedEnvironment, error)
+	listTurns           func(ctx context.Context, request cloudclient.ListTurnsRequest) (cloudclient.HistoryPage[cloudclient.HistoryTurn], error)
+	listItems           func(ctx context.Context, request cloudclient.ListItemsRequest) (cloudclient.HistoryPage[cloudclient.HistoryItem], error)
+	addMessage          func(ctx context.Context, request cloudclient.AddUserMessageRequest) (*cloudclient.Admission, error)
+	interrupt           func(ctx context.Context, request cloudclient.InterruptTurnRequest) error
+	archive             func(ctx context.Context, threadID string) error
+	unarchive           func(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, error)
+	setThreadName       func(ctx context.Context, threadID string, name string) error
+	readThreadName      func(ctx context.Context, threadID string) (string, error)
+	discoverThread      func(ctx context.Context, threadID string) (cloudclient.ThreadSnapshot, bool, error)
+	readEnvironmentFile func(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error)
+	closeHook           func()
 }
 
 func (f *fakeCloud) Activate(ctx context.Context, threadID string) (*cloudclient.ThreadActivation, error) {
@@ -147,6 +148,14 @@ func (f *fakeCloud) UnarchiveThread(ctx context.Context, threadID string) (cloud
 		return cloudclient.ThreadSnapshot{}, errors.New("no unarchive configured")
 	}
 	return f.unarchive(ctx, threadID)
+}
+
+// ReadEnvironmentFile records the optional #70212 Cloud file preview capability.
+func (f *fakeCloud) ReadEnvironmentFile(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error) {
+	if f.readEnvironmentFile == nil {
+		return nil, errors.New("no file preview configured")
+	}
+	return f.readEnvironmentFile(ctx, environmentID, root, path, maxBytes)
 }
 
 func (f *fakeCloud) Close() error {
@@ -676,5 +685,42 @@ func TestCloudBackendServesAttachedConversationLikeRust(t *testing.T) {
 	unsubscribe, rpcErr := client.Request(ctx, appserver.MethodThreadUnsubscribe, json.RawMessage(`{"threadId":"thread-1"}`))
 	if rpcErr != nil || !strings.Contains(string(unsubscribe), `"status":"unsubscribed"`) {
 		t.Fatalf("thread/unsubscribe = %s, %#v", unsubscribe, rpcErr)
+	}
+}
+
+func TestReadFilePreviewChecksRootAndSignInAndBypassesQueueLikeRust(t *testing.T) {
+	login := true
+	var calls []string
+	fake := &fakeCloud{
+		readEnvironmentFile: func(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error) {
+			calls = append(calls, environmentID+"|"+root+"|"+path)
+			if strings.Contains(path, "denied") {
+				login = false
+				return nil, cloudclient.ErrFilePreviewUnavailable
+			}
+			return []byte("# Guide"), nil
+		},
+	}
+	client := ConnectWithOptions(context.Background(), fake, json.RawMessage("{}"), ConnectOptions{
+		IdleRecovery: IdleRecoveryOptions{LoginCurrent: func() bool { return login }},
+	})
+	defer client.Close()
+	data, err := client.ReadFilePreview(context.Background(), "vm", "file:///ws", "file:///ws/a%20b.md", 128)
+	if err != nil || string(data) != "# Guide" || len(calls) != 1 || calls[0] != "vm|file:///ws|file:///ws/a%20b.md" {
+		t.Fatalf("read = %q, %v calls=%#v", data, err, calls)
+	}
+	for _, target := range []string{"file:///ws2/other", "file:///ws", "file:///ws/../secret"} {
+		if _, err := client.ReadFilePreview(context.Background(), "vm", "file:///ws", target, 128); err == nil {
+			t.Fatalf("outside target %q was accepted", target)
+		}
+	}
+	login = true
+	if _, err := client.ReadFilePreview(context.Background(), "vm", "file:///ws", "file:///ws/denied", 128); err == nil {
+		t.Fatal("denied read succeeded")
+	}
+	_, err = client.ReadFilePreview(context.Background(), "vm", "file:///ws", "file:///ws/a%20b.md", 128)
+	var changed CloudRecoverySignInChanged
+	if !errors.As(err, &changed) {
+		t.Fatalf("post-read login change = %T %v", err, err)
 	}
 }

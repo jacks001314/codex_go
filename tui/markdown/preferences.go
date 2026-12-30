@@ -11,6 +11,57 @@ import (
 // before startup previews, then refresh when resolved session settings become
 // active.
 
+// DocumentLinks mirrors Rust preferences::DocumentLinks. Cloud transcripts
+// recognize sandbox: links, which never name files on the TUI host.
+type DocumentLinks uint8
+
+const (
+	DocumentLinksDisabled DocumentLinks = iota
+	DocumentLinksLocal
+	DocumentLinksCloud
+)
+
+// ForSession mirrors DocumentLinks::for_session.
+func ForSessionDocumentLinks(cloud bool, enabled bool) DocumentLinks {
+	if !enabled {
+		return DocumentLinksDisabled
+	}
+	if cloud {
+		return DocumentLinksCloud
+	}
+	return DocumentLinksLocal
+}
+
+var (
+	documentLinksMu      sync.RWMutex
+	documentLinksCurrent = DocumentLinksDisabled
+)
+
+// DocumentLinksForSession is the single policy for transcript document links.
+func DocumentLinksForSession(cloud bool, enabled bool) DocumentLinks {
+	return ForSessionDocumentLinks(cloud, enabled)
+}
+
+// WithDocumentLinks scopes the session policy used by synchronous rendering.
+func WithDocumentLinks(mode DocumentLinks, render func()) {
+	documentLinksMu.Lock()
+	previous := documentLinksCurrent
+	documentLinksCurrent = mode
+	documentLinksMu.Unlock()
+	defer func() {
+		documentLinksMu.Lock()
+		documentLinksCurrent = previous
+		documentLinksMu.Unlock()
+	}()
+	render()
+}
+
+func CurrentDocumentLinks() DocumentLinks {
+	documentLinksMu.RLock()
+	defer documentLinksMu.RUnlock()
+	return documentLinksCurrent
+}
+
 // Rendering is the resolved rich-rendering preference set (Rust `TuiRendering`).
 // A disabled renderer preserves the original source.
 type Rendering struct {

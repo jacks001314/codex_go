@@ -145,6 +145,12 @@ type cloudAppServerRequester interface {
 	Close()
 }
 
+// cloudEnvironmentFileRequester is the optional file-preview capability a
+// Cloud requester exposes outside the JSON-RPC command queue (Rust #70212).
+type cloudEnvironmentFileRequester interface {
+	ReadFilePreview(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error)
+}
+
 // cloudThreadTitleRequester is the optional title/name capability of a Cloud
 // requester (Rust #61600 AppServerRequestHandle::Cloud).
 type cloudThreadTitleRequester interface {
@@ -230,6 +236,19 @@ func (t *cloudAppServerTransport) SaveThreadName(ctx context.Context, threadID s
 		return false, nil
 	}
 	return requester.SaveThreadName(ctx, threadID, name)
+}
+
+// ReadFilePreview delegates a bounded Cloud file snapshot to the backend
+// without entering handleWrite's conversation command queue.
+func (t *cloudAppServerTransport) ReadFilePreview(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error) {
+	if t == nil || t.client == nil {
+		return nil, errors.New("cloud app-server client is unavailable")
+	}
+	reader, ok := t.client.(cloudEnvironmentFileRequester)
+	if !ok {
+		return nil, errors.New("Cloud file previews are unavailable")
+	}
+	return reader.ReadFilePreview(ctx, environmentID, root, path, maxBytes)
 }
 
 func (t *cloudAppServerTransport) titleRequester() (cloudThreadTitleRequester, bool) {

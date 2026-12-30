@@ -28,6 +28,9 @@ func (m *Model) setAppServerDisconnected(disconnected bool) {
 	if wasDisconnected == disconnected {
 		return
 	}
+	if disconnected {
+		m.retireCloudSidebarDocuments()
+	}
 	// The command popup caches its catalog, so a connection change rebuilds it
 	// while keeping the draft. Rust #63419 keeps the highlighted command when it
 	// survives the new catalog and clears the selection when it disappears, so a

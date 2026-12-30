@@ -41,6 +41,7 @@ func (m *Model) resetThreadScopedState() {
 	m.userTurnPendingStart = false
 	m.persistentTurn = false
 	m.sleepItemID = ""
+	m.assistantFileEnvironments = nil
 	m.cloudStagedSubmissionThreadID = ""
 	// Rust swaps in a freshly built widget per thread; delegated-turn markers
 	// are thread-scoped, so the next thread must not inherit them.

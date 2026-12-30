@@ -39,10 +39,13 @@ type sidebarDocumentTarget struct {
 }
 
 type sidebarDocument struct {
-	source     string
-	path       string
-	link       int
-	location   *markdown.SidebarSourceLocation
+	source   string
+	path     string
+	link     int
+	location *markdown.SidebarSourceLocation
+	// cloudRoot identifies the Cloud computer and workspace root. Cloud
+	// Markdown obeys the source preview size/line guards (Rust #70212).
+	cloudRoot  *cloudDocumentRoot
 	state      sidebarDocumentState
 	readErr    string
 	code       bool
@@ -90,7 +93,7 @@ func (d *sidebarDocument) loaded(text string, err error) {
 	}
 	title := d.title()
 	code := d.location != nil || !sidebarIsMarkdownFile(title)
-	if code && len(text) > sidebarDocumentMaxSourceBytes {
+	if (code || d.cloudRoot != nil) && len(text) > sidebarDocumentMaxSourceBytes {
 		d.state = sidebarDocumentFailed
 		d.readErr = "Source preview limit is 1 MiB"
 		return
@@ -103,7 +106,9 @@ func (d *sidebarDocument) loaded(text string, err error) {
 			offset += len(line) + 1
 		}
 	}
-	if len(starts) > sidebarDocumentMaxSourceLines {
+	cloudMarkdown := d.cloudRoot != nil && !code
+	if len(starts) > sidebarDocumentMaxSourceLines ||
+		(cloudMarkdown && sidebarHasLinePastLimit(text, sidebarDocumentMaxSourceLines)) {
 		d.state = sidebarDocumentFailed
 		d.readErr = fmt.Sprintf("Source preview limit is %d lines", sidebarDocumentMaxSourceLines)
 		return
@@ -149,6 +154,16 @@ func openSidebarDocument(ctx context.Context, client *remoteAppServerTUIClient, 
 	}
 	document.loadedBytes(data)
 	return document
+}
+
+// sidebarHasLinePastLimit reports whether text contains a line at index limit
+// or beyond, matching Rust's source.lines().nth(MAX_SOURCE_LINES).is_some().
+// Rust str::lines does not emit a trailing empty line after a final newline.
+func sidebarHasLinePastLimit(text string, limit int) bool {
+	if limit < 0 || text == "" {
+		return false
+	}
+	return len(sidebarSourceLines(text)) > limit
 }
 
 // sidebarIsMarkdownFile reports whether a basename is rendered as Markdown

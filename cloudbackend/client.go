@@ -18,6 +18,7 @@ import (
 	"codex_go/appserver"
 	"codex_go/cloudclient"
 	"codex_go/turn"
+	"codex_go/utils"
 )
 
 const (
@@ -54,6 +55,27 @@ type cloudSource interface {
 	AddUserMessage(ctx context.Context, request cloudclient.AddUserMessageRequest) (*cloudclient.Admission, error)
 	InterruptTurn(ctx context.Context, request cloudclient.InterruptTurnRequest) error
 	Close() error
+}
+
+// cloudEnvironmentFileReader is an optional native capability for previewing
+// files on a Cloud computer (Rust #70212). It is read directly instead of
+// going through the conversation command queue.
+type cloudEnvironmentFileReader interface {
+	ReadEnvironmentFile(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error)
+}
+
+// cloudPreviewPathURI parses the normalized file URI carried by a Cloud
+// preview request. Only resolved file URIs cross this boundary; native path
+// normalization and workspace selection belong to the app layer.
+func cloudPreviewPathURI(value string) (*utils.PathURI, bool) {
+	if value == "" {
+		return nil, false
+	}
+	uri, err := utils.Parse(value)
+	if err != nil || uri == nil {
+		return nil, false
+	}
+	return uri, true
 }
 
 // RPCError is the JSON-RPC error reported for one request.
@@ -110,6 +132,45 @@ func (c *Client) ListSavedEnvironments(ctx context.Context) ([]cloudclient.Saved
 		return nil, cloudclient.ErrInvalidCredentials
 	}
 	return environments, nil
+}
+
+// ReadFilePreview fetches a bounded snapshot from one Cloud computer without
+// occupying the conversation command queue (Rust #70212). The root and path
+// are normalized file URIs; login is checked before and after the read so a
+// credential change retires cached bytes.
+func (c *Client) ReadFilePreview(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error) {
+	if c == nil || c.source == nil {
+		return nil, cloudclient.ErrClientBuild
+	}
+	reader, ok := c.source.(cloudEnvironmentFileReader)
+	if !ok {
+		return nil, errors.New("Cloud file previews are unavailable")
+	}
+	environmentID = strings.TrimSpace(environmentID)
+	root = strings.TrimSpace(root)
+	path = strings.TrimSpace(path)
+	rootURI, ok := cloudPreviewPathURI(root)
+	if !ok {
+		return nil, errors.New("File is outside this Cloud workspace.")
+	}
+	pathURI, ok := cloudPreviewPathURI(path)
+	if !ok || pathURI.CheckFileLinkTarget() != nil {
+		return nil, errors.New("File is outside this Cloud workspace.")
+	}
+	if _, hasParent := rootURI.Parent(); !hasParent || pathURI.Equal(rootURI) || !pathURI.StartsWith(rootURI) {
+		return nil, errors.New("File is outside this Cloud workspace.")
+	}
+	if c.recoveryOptions.LoginCurrent != nil && !c.recoveryOptions.LoginCurrent() {
+		return nil, CloudRecoverySignInChanged{}
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	data, err := reader.ReadEnvironmentFile(ctx, environmentID, rootURI.String(), pathURI.String(), maxBytes)
+	if c.recoveryOptions.LoginCurrent != nil && !c.recoveryOptions.LoginCurrent() {
+		return nil, CloudRecoverySignInChanged{}
+	}
+	return data, err
 }
 
 func (e *RPCError) Error() string {

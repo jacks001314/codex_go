@@ -2136,6 +2136,9 @@ type Model struct {
 	// serverOwnedSettings is true for native Cloud conversations whose speed is
 	// conversation-scoped rather than persisted as a user default (Rust #61178).
 	serverOwnedSettings bool
+	// cloudDocuments marks native Cloud conversations so sandbox: links and
+	// previews use the Cloud document policy.
+	cloudDocuments bool
 	// threadBackend records which backend serves each thread this model has
 	// displayed (Rust #58457 thread ownership tracking). Recorded ownership wins
 	// over a picker row's stale listing stamp, so an adopted session does not
@@ -2345,7 +2348,14 @@ type Model struct {
 	// rewind or a locked/agents-overview fork (Rust #63193 typeahead drain).
 	threadTransitionGuardUntil time.Time
 	overlay                    *chatwidget.TranscriptOverlay
-	slashPopup                 slashCommandPopup
+	// overlayRenderedMessages retains the message list used to render the
+	// transcript overlay so overlay link activation resolves the environment
+	// of the exact message that painted the link (Rust #70212).
+	overlayRenderedMessages []codextui.Message
+	// assistantFileEnvironments binds a streaming agent_message item to its
+	// originating Cloud computer before completion (Rust #70212).
+	assistantFileEnvironments map[string]*protocol.MessageFileEnvironment
+	slashPopup                slashCommandPopup
 	// slashArgumentDismissed keeps an Esc-dismissed argument popup closed
 	// for the exact draft it was dismissed on (Rust dismissed_argument_token).
 	slashArgumentDismissed string
@@ -4035,6 +4045,7 @@ type transcriptLayoutCacheEntry struct {
 	expandedKey        string
 	cwd                string
 	rawReasoning       bool
+	cloudDocuments     bool
 	disclosureControls bool
 	hideStartupTips    bool
 	generation         uint64
@@ -4230,6 +4241,7 @@ func NewModel(state *codextui.State, options Options) *Model {
 		savedServiceTier:        strings.TrimSpace(state.ServiceTier),
 		serviceTierRequirements: options.ServiceTierRequirements,
 		serverOwnedSettings:     options.ServerOwnedSettings,
+		cloudDocuments:          options.ServerOwnedSettings,
 		sessionItems:            append([]codextui.SessionSummary(nil), options.SessionPickerItems...),
 		sessionCWD:              strings.TrimSpace(options.SessionPickerCWD),
 		backendOverrides:        map[codextui.BackendID]backendRuntimeOverrides{},
@@ -11438,6 +11450,12 @@ func (m *Model) applyItemStarted(item *protocol.ThreadItem, startedAtMS int64) {
 	if !isCommandExecutionItem(item) && !isTranscriptOnlyReasoningItem(item) {
 		m.flushActiveExecCell()
 	}
+	if item.FileEnvironment != nil && strings.TrimSpace(item.ID) != "" {
+		if m.assistantFileEnvironments == nil {
+			m.assistantFileEnvironments = map[string]*protocol.MessageFileEnvironment{}
+		}
+		m.assistantFileEnvironments[strings.TrimSpace(item.ID)] = cloneFileEnvironment(item.FileEnvironment)
+	}
 	switch item.Type {
 	case "command_execution":
 		m.Transcript.finishAssistantPreambleBeforeTool(m.State)
@@ -11657,7 +11675,14 @@ func (m *Model) applyItemCompleted(item *protocol.ThreadItem) bubbletea.Cmd {
 				m.ensureStatusIndicator()
 			}
 		}
-		m.setAssistantMessageFileEnvironment(item.ID, item.FileEnvironment)
+		environment := item.FileEnvironment
+		if environment == nil {
+			environment = m.assistantFileEnvironments[strings.TrimSpace(item.ID)]
+		}
+		m.setAssistantMessageFileEnvironment(item.ID, environment)
+		if strings.TrimSpace(item.ID) != "" {
+			delete(m.assistantFileEnvironments, strings.TrimSpace(item.ID))
+		}
 	case "plan":
 		m.completeProposedPlan(item)
 	case "dynamic_tool_call", "dynamicToolCall":
@@ -15517,6 +15542,22 @@ func (m *Model) syncTranscriptHeight() {
 	m.transcript.Height = m.transcriptHeightForLayout()
 }
 
+func (m *Model) transcriptExpandedCacheVariant(revealViewedImages bool) string {
+	variant := fmt.Sprintf("expanded|%s|%t", m.transcriptImageProtocol(), revealViewedImages)
+	if m != nil && m.cloudDocuments {
+		variant = "cloud-documents:" + variant
+	}
+	return variant
+}
+
+func (m *Model) transcriptCacheVariant() string {
+	variant := fmt.Sprintf("main|%s|%t", m.transcriptImageProtocol(), m.transcriptDisclosureLayoutEnabled())
+	if m != nil && m.cloudDocuments {
+		variant = "cloud-documents:" + variant
+	}
+	return variant
+}
+
 func (m *Model) transcriptRenderCached(state *codextui.State, width int) (string, [][2]int, []string) {
 	if state == nil {
 		return "No messages yet.", nil, []string{"No messages yet."}
@@ -15543,7 +15584,7 @@ func (m *Model) transcriptRenderCached(state *codextui.State, width int) (string
 		m.transcriptImageResolver(width, false),
 		m.transcriptDisclosureLayoutEnabled(),
 		m.ownedScreen && !m.rawOutput,
-		fmt.Sprintf("main|%s|%t", m.transcriptImageProtocol(), m.transcriptDisclosureLayoutEnabled()),
+		m.transcriptCacheVariant(),
 	)
 	m.transcriptImagePlans = plans
 	return content, ranges, lines
@@ -15578,7 +15619,7 @@ func (m *Model) transcriptRenderRowsCached(state *codextui.State, width int) ([]
 		m.transcriptImageResolver(width, false),
 		m.transcriptDisclosureLayoutEnabled(),
 		m.ownedScreen && !m.rawOutput,
-		fmt.Sprintf("main|%s|%t", m.transcriptImageProtocol(), m.transcriptDisclosureLayoutEnabled()),
+		m.transcriptCacheVariant(),
 	)
 	m.transcriptImagePlans = plans
 	return ranges, lines, generation, reused
@@ -15616,7 +15657,7 @@ func (m *Model) renderTranscriptWithExpandedMessages(state *codextui.State, widt
 		m.transcriptImageResolver(width, revealViewedImages),
 		m.transcriptDisclosureLayoutEnabled(),
 		m.ownedScreen && !m.rawOutput,
-		fmt.Sprintf("expanded|%s|%t", m.transcriptImageProtocol(), revealViewedImages),
+		m.transcriptExpandedCacheVariant(revealViewedImages),
 	)
 	m.transcriptImagePlans = plans
 	return content, ranges, lines
@@ -15951,6 +15992,14 @@ func (m *Model) renderTranscriptOverlayRanged() (string, [][2]int) {
 		expandedHistory = m.browsingDetails
 	}
 	view, cache := m.overlayTranscriptView()
+	if m.cloudDocuments {
+		var content string
+		var ranges [][2]int
+		markdown.WithDocumentLinks(markdown.DocumentLinksCloud, func() {
+			content, ranges = renderTranscriptMessagesWithRanges(cache, view, m.rawOutput, m.width, m.activeTUITheme(), expandedHistory, m.sessionCWD, m.showRawReasoning)
+		})
+		return content, ranges
+	}
 	return renderTranscriptMessagesWithRanges(cache, view, m.rawOutput, m.width, m.activeTUITheme(), expandedHistory, m.sessionCWD, m.showRawReasoning)
 }
 
@@ -16133,18 +16182,59 @@ func (m *Model) updateTranscriptOverlayMouse(msg mousemsg.MouseMsg) bubbletea.Cm
 	return cmd
 }
 
-// openTranscriptOverlayLink dispatches a stationary plain click from the Ctrl+T
-// pager to the same thread, document and browser handlers as the owned
-// transcript. chatwidget reports only the painted destination.
-func (m *Model) openTranscriptOverlayLink(destination string) bubbletea.Cmd {
+// overlayMessagesForEnvironment snapshots the message identities that own the
+// rows rendered into the transcript overlay. Collapsed turn details are derived
+// from the live state, so the first occurrence of an ItemID keeps its Message.
+func (m *Model) overlayMessagesForEnvironment() []codextui.Message {
+	if m == nil || m.State == nil {
+		return nil
+	}
+	view, _ := m.overlayTranscriptView()
+	if view == nil {
+		return nil
+	}
+	return append([]codextui.Message(nil), view.Messages...)
+}
+
+func (m *Model) overlayMessageEnvironmentAt(contentRow int) *protocol.MessageFileEnvironment {
+	if m == nil || m.State == nil || contentRow < 0 {
+		return nil
+	}
+	_, ranges := m.renderTranscriptOverlayRanged()
+	messages := m.overlayRenderedMessages
+	if len(messages) == 0 {
+		messages = m.overlayMessagesForEnvironment()
+	}
+	for index, span := range ranges {
+		if contentRow >= span[0] && contentRow < span[1] && index < len(messages) {
+			return cloneFileEnvironment(messages[index].FileEnvironment)
+		}
+	}
+	return nil
+}
+
+func (m *Model) openTranscriptOverlayLinkAt(destination string, contentRow int) bubbletea.Cmd {
 	if m == nil {
 		return nil
 	}
 	if threadID, ok := codextui.ThreadIDFromLink(destination); ok {
 		return m.openThreadLink(threadID)
 	}
-	if link, ok := markdown.LocalTranscriptFileLink(destination); ok {
-		_, cmd := m.openDocumentLinkTarget(regionDocumentLink{Path: link.Path, Location: link.Location})
+	var link markdown.SidebarFileLink
+	var ok bool
+	if m.cloudDocuments {
+		markdown.WithDocumentLinks(markdown.DocumentLinksCloud, func() {
+			link, ok = markdown.LocalTranscriptFileLink(destination)
+		})
+	} else {
+		link, ok = markdown.LocalTranscriptFileLink(destination)
+	}
+	if ok {
+		_, cmd := m.openDocumentLinkTarget(regionDocumentLink{
+			Path:            link.Path,
+			Location:        link.Location,
+			FileEnvironment: m.overlayMessageEnvironmentAt(contentRow),
+		})
 		return cmd
 	}
 	if _, ok := codextui.WebDestination(destination); !ok || m.onOpenURL == nil {
@@ -16154,6 +16244,12 @@ func (m *Model) openTranscriptOverlayLink(destination string) bubbletea.Cmd {
 	return func() bubbletea.Msg {
 		return OpenURLResultMsg{URL: destination, Err: opener(destination)}
 	}
+}
+
+// openTranscriptOverlayLink preserves the destination-only callback for
+// callers that do not have a painted content row.
+func (m *Model) openTranscriptOverlayLink(destination string) bubbletea.Cmd {
+	return m.openTranscriptOverlayLinkAt(destination, -1)
 }
 
 func (m *Model) copyLastAgentResponse() {
@@ -16792,6 +16888,9 @@ func (m *Model) appendAssistantDelta(itemID string, delta string) {
 		m.hideStatusIndicator()
 	}
 	m.Transcript.appendAssistantDelta(m.State, itemID, delta, m.width)
+	if environment := m.assistantFileEnvironments[strings.TrimSpace(itemID)]; environment != nil {
+		m.setAssistantMessageFileEnvironment(itemID, cloneFileEnvironment(environment))
+	}
 }
 
 func (m *Model) mergeAssistantFinal(text string) {
@@ -17159,6 +17258,7 @@ func storeTranscriptSimpleLayout(cache *transcriptMessageCache, variant string, 
 }
 
 func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codextui.State, raw bool, width int, themeID string, expandedHistory bool, expandedMessages map[int]bool, cwd string, showRawReasoning bool, resolveImage func(codextui.Message, bool) *transcript_image.TranscriptImage, disclosureControls bool, hideStartupTips bool, cacheVariant string, materializeContent bool) (string, [][2]int, []transcriptImagePlan, []string, uint64, bool) {
+	cloudDocumentMode := strings.HasPrefix(cacheVariant, "cloud-documents:")
 	if state == nil || len(state.Messages) == 0 {
 		lines := []string{"No messages yet."}
 		if entry, ok := transcriptSimpleLayoutHit(cache, cacheVariant, width, themeID, raw, cwd, showRawReasoning, state); ok {
@@ -17210,6 +17310,7 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 			entry.width == width && entry.themeID == themeID && entry.raw == raw &&
 			entry.expandedHistory == expandedHistory && entry.expandedKey == expandedKey &&
 			entry.cwd == cwd && entry.rawReasoning == showRawReasoning &&
+			entry.cloudDocuments == cloudDocumentMode &&
 			entry.disclosureControls == disclosureControls && entry.hideStartupTips == hideStartupTips &&
 			(resolveImage == nil || cache.transcriptImageFilesCurrent()) &&
 			transcriptCacheRevisionCurrent(cache, state) {
@@ -17238,6 +17339,7 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 		cache.layout.width == width && cache.layout.themeID == themeID && cache.layout.raw == raw &&
 		cache.layout.expandedHistory == expandedHistory && cache.layout.expandedKey == expandedKey &&
 		cache.layout.cwd == cwd && cache.layout.rawReasoning == showRawReasoning &&
+		cache.layout.cloudDocuments == cloudDocumentMode &&
 		cache.layout.disclosureControls == disclosureControls && cache.layout.hideStartupTips == hideStartupTips {
 		// A streamed delta reports which cell it touched, so the prefix check
 		// starts there instead of fingerprinting every message in the thread.
@@ -17316,7 +17418,7 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 		if cache != nil && i < len(cache.messages) && cache.messages[i].valid && cache.messages[i].key == key {
 			lines = cache.messages[i].lines
 		} else {
-			lines = transcriptMessageDisplayLines(message, width, themeID, expanded, cwd, showRawReasoning)
+			lines = transcriptMessageDisplayLinesWithDocumentMode(message, width, themeID, expanded, cwd, showRawReasoning, cloudDocumentMode)
 			lines = flattenTranscriptDisplayLines(lines)
 			if cache != nil {
 				// Entries are addressed by message position, not append order:
@@ -17423,6 +17525,7 @@ func renderTranscriptLayoutInternal(cache *transcriptMessageCache, state *codext
 			expandedKey:        expandedKey,
 			cwd:                cwd,
 			rawReasoning:       showRawReasoning,
+			cloudDocuments:     cloudDocumentMode,
 			disclosureControls: disclosureControls,
 			hideStartupTips:    hideStartupTips,
 			generation:         generation,
@@ -17560,6 +17663,17 @@ func flattenTranscriptDisplayLines(lines []string) []string {
 		out = append(out, strings.Split(line, "\n")...)
 	}
 	return out
+}
+
+func transcriptMessageDisplayLinesWithDocumentMode(message codextui.Message, width int, themeID string, expandedHistory bool, cwd string, showRawReasoning bool, cloud bool) []string {
+	if cloud {
+		var lines []string
+		markdown.WithDocumentLinks(markdown.DocumentLinksCloud, func() {
+			lines = transcriptMessageDisplayLines(message, width, themeID, expandedHistory, cwd, showRawReasoning)
+		})
+		return lines
+	}
+	return transcriptMessageDisplayLines(message, width, themeID, expandedHistory, cwd, showRawReasoning)
 }
 
 func transcriptMessageDisplayLines(message codextui.Message, width int, themeID string, expandedHistory bool, cwd string, showRawReasoning bool) []string {

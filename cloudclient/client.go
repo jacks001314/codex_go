@@ -42,6 +42,12 @@ var (
 	ErrTimeout = errors.New("gRPC request timed out; request outcome may be unknown")
 	// ErrInvalidResponse reports a malformed Attach envelope.
 	ErrInvalidResponse = errors.New("invalid gRPC event envelope")
+	// ErrFilePreviewUnavailable reports a Cloud file preview that could not be
+	// fetched or authorized. It intentionally carries no server error body.
+	ErrFilePreviewUnavailable = errors.New("Check that the Cloud computer is connected and you have access to this file.")
+	// ErrFilePreviewTooLarge reports a Cloud file preview that exceeded the
+	// caller's byte budget.
+	ErrFilePreviewTooLarge = errors.New("This Cloud file is too large to preview.")
 )
 
 // Credentials is the caller-owned ChatGPT bearer token and selected account.

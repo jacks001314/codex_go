@@ -5,6 +5,7 @@ import (
 
 	bubbletea "charm.land/bubbletea/v2"
 
+	"codex_go/protocol"
 	codextui "codex_go/tui"
 	"codex_go/tui/markdown"
 	mousemsg "codex_go/tui/mousemsg"
@@ -30,6 +31,10 @@ type regionLinkTarget struct {
 	column   int
 	hasLoc   bool
 	url      string
+	envID    string
+	envCWD   string
+	envRoots string
+	hasEnv   bool
 }
 
 type regionLinkKind uint8
@@ -86,12 +91,27 @@ func regionThreadTarget(threadID string) regionLinkTarget {
 
 func regionDocumentTarget(link regionDocumentLink) regionLinkTarget {
 	target := regionLinkTarget{kind: regionLinkDocument, path: link.Path}
+	if link.FileEnvironment != nil {
+		target.hasEnv = true
+		target.envID = link.FileEnvironment.EnvironmentID
+		if link.FileEnvironment.CWD != nil {
+			target.envCWD = *link.FileEnvironment.CWD
+		}
+		target.envRoots = strings.Join(link.FileEnvironment.WorkspaceRoots, "\x00")
+	}
 	if link.Location != nil {
 		target.line = link.Location.Line
 		target.column = link.Location.Column
 		target.hasLoc = true
 	}
 	return target
+}
+
+func splitEnvironmentRoots(value string) []string {
+	if value == "" {
+		return nil
+	}
+	return strings.Split(value, "\x00")
 }
 
 func regionWebTarget(destination string) regionLinkTarget {
@@ -196,6 +216,14 @@ func (m *Model) openRegionLinkTarget(target regionLinkTarget) (bool, bubbletea.C
 		return true, m.openThreadLink(target.threadID)
 	case regionLinkDocument:
 		link := regionDocumentLink{Path: target.path}
+		if target.hasEnv {
+			environment := &protocol.MessageFileEnvironment{EnvironmentID: target.envID, WorkspaceRoots: splitEnvironmentRoots(target.envRoots)}
+			if target.envCWD != "" {
+				cwd := target.envCWD
+				environment.CWD = &cwd
+			}
+			link.FileEnvironment = environment
+		}
 		if target.hasLoc {
 			link.Location = &markdown.SidebarSourceLocation{Line: target.line, Column: target.column}
 		}

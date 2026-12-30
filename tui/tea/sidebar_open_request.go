@@ -145,11 +145,13 @@ func (m *Model) openSidebarModelDocumentLive(tab *sidebarDocumentTab) bubbletea.
 	parent, id, source, path := tab.Parent, tab.ID, tab.Source, tab.Path
 	location := tab.Location
 	docRequest := SidebarDocumentRequest{
-		ParentThreadID: parent,
-		SourceThreadID: source,
-		Path:           path,
-		Link:           -1,
-		Location:       location,
+		ParentThreadID:  parent,
+		SourceThreadID:  source,
+		Path:            path,
+		Link:            -1,
+		Location:        location,
+		FileEnvironment: cloneFileEnvironment(tab.FileEnvironment),
+		CloudRoot:       tab.CloudRoot,
 	}
 	return func() bubbletea.Msg {
 		return SidebarDocumentLoadedMsg{ParentThreadID: parent, ID: id, View: open(docRequest)}

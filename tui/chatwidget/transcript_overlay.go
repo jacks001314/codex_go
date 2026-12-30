@@ -96,14 +96,19 @@ type TranscriptOverlay struct {
 	// pressedLink is the link under an unmodified plain press. It survives
 	// same-cell motion and opens only when the pointer stays until release
 	// (Rust #46884/#70404).
-	pressedLink string
-	hasPointer  bool
-	pointerX    int
-	pointerY    int
+	pressedLink    string
+	pressedLinkRow int
+	hasPointer     bool
+	pointerX       int
+	pointerY       int
 	// OnOpenLink receives a link destination activated by a stationary plain
 	// click on the pager. The owning TUI model dispatches thread, document and
 	// web targets so chatwidget stays independent of the app package.
 	OnOpenLink func(destination string) bubbletea.Cmd
+	// OnOpenLinkAt additionally receives the content row of the activated
+	// link. The TUI uses it to bind a Cloud document link to the environment
+	// of the message that rendered that row (Rust #70212).
+	OnOpenLinkAt func(destination string, contentRow int) bubbletea.Cmd
 	// dragOriginRow is the pointer row where the drag started. A horizontal drag
 	// on an edge row must not start autoscroll (Rust #47137).
 	dragOriginRow int
@@ -849,27 +854,43 @@ func (o *TranscriptOverlay) cancelPressedLink() {
 		return
 	}
 	o.pressedLink = ""
+	o.pressedLinkRow = -1
 	o.hasPointer = false
 }
 
 func (o *TranscriptOverlay) linkDestinationAt(x, y int) string {
+	destination, _ := o.linkAt(x, y)
+	return destination
+}
+
+func (o *TranscriptOverlay) linkAt(x, y int) (string, int) {
 	if o == nil || y < 0 || y <= o.headerRows() || o.staticPager {
-		return ""
+		return "", -1
 	}
 	row := o.viewport.YOffset() + y - 1 - o.headerRows()
 	if row < 0 || row >= len(o.plainLines) {
-		return ""
+		return "", -1
 	}
 	rawRows := strings.Split(o.content, "\n")
 	if row >= len(rawRows) {
-		return ""
+		return "", -1
 	}
 	for _, link := range codextui.TerminalLinksInLine(rawRows[row]) {
 		if x >= link.Start && x < link.End {
-			return link.Destination
+			return link.Destination, row
 		}
 	}
-	return ""
+	return "", -1
+}
+
+func (o *TranscriptOverlay) openLink(destination string, contentRow int) bubbletea.Cmd {
+	if o.OnOpenLinkAt != nil {
+		return o.OnOpenLinkAt(destination, contentRow)
+	}
+	if o.OnOpenLink != nil {
+		return o.OnOpenLink(destination)
+	}
+	return nil
 }
 
 // EndPointerDrag drops a live pointer drag (Rust TranscriptView::end_drag). A
@@ -883,6 +904,7 @@ func (o *TranscriptOverlay) EndPointerDrag() {
 	o.dragOriginRow = 0
 	o.dragMovedVertically = false
 	o.pressedLink = ""
+	o.pressedLinkRow = -1
 	o.hasPointer = false
 }
 func (o *TranscriptOverlay) Update(message bubbletea.Msg) bubbletea.Cmd {
@@ -927,11 +949,8 @@ func (o *TranscriptOverlay) handleSelectMouseLink(msg mousemsg.MouseMsg) (bool, 
 			return false, "", nil
 		}
 		if msg.Ctrl {
-			if destination := o.linkDestinationAt(msg.X, msg.Y); destination != "" {
-				if o.OnOpenLink != nil {
-					return true, destination, o.OnOpenLink(destination)
-				}
-				return true, destination, nil
+			if destination, row := o.linkAt(msg.X, msg.Y); destination != "" {
+				return true, destination, o.openLink(destination, row)
 			}
 		}
 		// The pinned prompt header is chrome; a press on it never starts a
@@ -970,10 +989,11 @@ func (o *TranscriptOverlay) handleSelectMouseLink(msg mousemsg.MouseMsg) (bool, 
 		// A pointer gesture always starts a text range; Rust replaces a block
 		// scope with the click's unit range.
 		o.pressedLink = ""
+		o.pressedLinkRow = -1
 		o.hasPointer = true
 		o.pointerX, o.pointerY = msg.X, msg.Y
 		if clicks == 1 && !msg.Ctrl && !msg.Shift && !msg.Alt {
-			o.pressedLink = o.linkDestinationAt(msg.X, msg.Y)
+			o.pressedLink, o.pressedLinkRow = o.linkAt(msg.X, msg.Y)
 		}
 		o.selectMode.blockMark = false
 		o.selectMode.anchorBlock = noBlock
@@ -1027,6 +1047,7 @@ func (o *TranscriptOverlay) handleSelectMouseLink(msg mousemsg.MouseMsg) (bool, 
 				return true, "", nil
 			}
 			o.pressedLink = ""
+			o.pressedLinkRow = -1
 			o.hasPointer = false
 			o.lastClickAt = time.Time{}
 		}
@@ -1045,11 +1066,12 @@ func (o *TranscriptOverlay) handleSelectMouseLink(msg mousemsg.MouseMsg) (bool, 
 			return false, "", nil
 		}
 		link := ""
+		linkRow := -1
 		if o.pressedLink != "" && o.hasPointer &&
 			msg.X == o.pointerX && msg.Y == o.pointerY &&
 			!msg.Ctrl && !msg.Shift && !msg.Alt {
-			if o.linkDestinationAt(msg.X, msg.Y) == o.pressedLink {
-				link = o.pressedLink
+			if destination, row := o.linkAt(msg.X, msg.Y); destination == o.pressedLink && row == o.pressedLinkRow {
+				link, linkRow = o.pressedLink, o.pressedLinkRow
 			}
 		}
 		if o.pressedLink != "" && o.hasPointer &&
@@ -1057,14 +1079,12 @@ func (o *TranscriptOverlay) handleSelectMouseLink(msg mousemsg.MouseMsg) (bool, 
 			o.lastClickAt = time.Time{}
 		}
 		o.pressedLink = ""
+		o.pressedLinkRow = -1
 		o.hasPointer = false
 		o.dragActive = false
 		if link != "" {
 			o.EndSelection()
-			if o.OnOpenLink != nil {
-				return true, link, o.OnOpenLink(link)
-			}
-			return true, link, nil
+			return true, link, o.openLink(link, linkRow)
 		}
 		if !o.hasSelectionRange() {
 			o.EndSelection()

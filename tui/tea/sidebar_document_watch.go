@@ -60,7 +60,7 @@ func (m *Model) sidebarDocumentWatchCmd() bubbletea.Cmd {
 
 func (m *Model) sidebarDocumentHasWatchableTab() bool {
 	for _, tab := range m.sidebarDocumentTabs() {
-		if tab != nil && !tab.Diff {
+		if tab != nil && !tab.Diff && !tab.Cloud {
 			return true
 		}
 	}
@@ -98,7 +98,7 @@ func (m *Model) sidebarDocumentReloadChangedCmds() []bubbletea.Cmd {
 	}
 	cmds := make([]bubbletea.Cmd, 0, 2)
 	for _, tab := range m.sidebarDocumentTabs() {
-		if tab == nil || tab.Diff || tab.Snapshot || tab.AwaitingOpen || tab.Loading || strings.TrimSpace(tab.Path) == "" {
+		if tab == nil || tab.Diff || tab.Cloud || tab.Snapshot || tab.AwaitingOpen || tab.Loading || strings.TrimSpace(tab.Path) == "" {
 			continue
 		}
 		stamp := m.sidebarDocumentStamp(tab.Path)

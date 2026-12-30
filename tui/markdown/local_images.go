@@ -58,6 +58,9 @@ func imageHasExcludedAncestor(image ast.Node) bool {
 }
 
 func localMarkdownImagePath(destination string, cwd string) (string, bool) {
+	if strings.HasPrefix(destination, "sandbox:") {
+		return "", false
+	}
 	link, ok := SidebarFileLinkForDestination(destination)
 	if !ok || link.Location != nil {
 		return "", false

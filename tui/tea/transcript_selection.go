@@ -3,6 +3,7 @@ package tea
 import (
 	"strings"
 
+	"codex_go/tui/markdown"
 	mousemsg "codex_go/tui/mousemsg"
 
 	bubbletea "charm.land/bubbletea/v2"
@@ -67,6 +68,43 @@ func (s *transcriptMouseSelection) clear() {
 // so widths, pinned headers, and padding match what the user sees. A changed
 // transcript invalidates the selection; rows inserted above it shift the
 // recorded anchors so existing selections keep following their cells.
+// documentLinkRangesForTranscriptRegion binds each painted file link to the
+// FileEnvironment of the message that produced its row (Rust #70212).
+func (m *Model) documentLinkRangesForTranscriptRegion(section string, regionTop, height int) map[int][]regionDocumentLink {
+	var links map[int][]regionDocumentLink
+	if m != nil && m.cloudDocuments {
+		markdown.WithDocumentLinks(markdown.DocumentLinksCloud, func() {
+			links = documentLinkRanges(section)
+		})
+	} else {
+		links = documentLinkRanges(section)
+	}
+	if len(links) == 0 || m == nil || !m.cloudDocuments || m.State == nil {
+		return links
+	}
+	for row := range links {
+		absoluteRow := regionTop + row
+		messageIndex := -1
+		for index, span := range m.transcriptMessageRanges {
+			if absoluteRow >= span[0] && absoluteRow < span[1] {
+				messageIndex = index
+				break
+			}
+		}
+		if messageIndex < 0 || messageIndex >= len(m.State.Messages) {
+			continue
+		}
+		environment := m.State.Messages[messageIndex].FileEnvironment
+		if environment == nil {
+			continue
+		}
+		for index := range links[row] {
+			links[row][index].FileEnvironment = cloneFileEnvironment(environment)
+		}
+	}
+	return links
+}
+
 func (m *Model) captureTranscriptSelectionRegion(sections []string, transcriptIndex int) {
 	if m == nil {
 		return
@@ -102,7 +140,7 @@ func (m *Model) captureTranscriptSelectionRegion(sections []string, transcriptIn
 		h:         height,
 		text:      text,
 		links:     filterRegionLinks(threadLinkRanges(sections[transcriptIndex]), height),
-		documents: filterRegionDocuments(documentLinkRanges(sections[transcriptIndex]), height),
+		documents: filterRegionDocuments(m.documentLinkRangesForTranscriptRegion(sections[transcriptIndex], m.transcript.YOffset, height), height),
 		webs:      filterRegionWebLinks(webLinkRanges(sections[transcriptIndex]), height),
 		hash:      hash,
 	}

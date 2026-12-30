@@ -11,11 +11,13 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/mattn/go-runewidth"
 
+	"codex_go/protocol"
 	codextui "codex_go/tui"
 	"codex_go/tui/keymsg"
 	"codex_go/tui/markdown"
 	mousemsg "codex_go/tui/mousemsg"
 	"codex_go/tui/sidebar_image"
+	"codex_go/utils"
 )
 
 // Rust parity: codex-rs/tui/src/app/sidebar_document.rs (#61888/#61889/#61890).
@@ -34,9 +36,49 @@ type SidebarDocumentRequest struct {
 	Path           string
 	Link           int
 	Location       *markdown.SidebarSourceLocation
+	// FileEnvironment binds a Cloud preview to the computer that wrote the
+	// reply (Rust #70212). Local previews leave it nil.
+	FileEnvironment *protocol.MessageFileEnvironment
+	// CloudRoot is the resolved computer/workspace identity returned by the app
+	// layer for an open Cloud tab. Local previews leave it empty.
+	CloudRoot string
 }
 
 // SidebarDocumentTarget is the resolved source position of a link target.
+func cloneFileEnvironment(environment *protocol.MessageFileEnvironment) *protocol.MessageFileEnvironment {
+	if environment == nil {
+		return nil
+	}
+	clone := *environment
+	if environment.CWD != nil {
+		cwd := *environment.CWD
+		clone.CWD = &cwd
+	}
+	clone.WorkspaceRoots = append([]string(nil), environment.WorkspaceRoots...)
+	return &clone
+}
+
+func sameFileEnvironment(left, right *protocol.MessageFileEnvironment) bool {
+	if left == nil || right == nil {
+		return left == right
+	}
+	if strings.TrimSpace(left.EnvironmentID) != strings.TrimSpace(right.EnvironmentID) || len(left.WorkspaceRoots) != len(right.WorkspaceRoots) {
+		return false
+	}
+	if (left.CWD == nil) != (right.CWD == nil) {
+		return false
+	}
+	if left.CWD != nil && strings.TrimSpace(*left.CWD) != strings.TrimSpace(*right.CWD) {
+		return false
+	}
+	for index := range left.WorkspaceRoots {
+		if strings.TrimSpace(left.WorkspaceRoots[index]) != strings.TrimSpace(right.WorkspaceRoots[index]) {
+			return false
+		}
+	}
+	return true
+}
+
 type SidebarDocumentTarget struct {
 	Line   int
 	Column int
@@ -46,8 +88,12 @@ type SidebarDocumentTarget struct {
 // SidebarDocumentView is one loaded preview. Err is the read failure the pane
 // shows; an empty Err with Code false and Text set renders Markdown.
 type SidebarDocumentView struct {
-	Image      *sidebar_image.Image
-	Path       string
+	Image *sidebar_image.Image
+	Path  string
+	// CloudRoot identifies the originating computer and workspace root for a
+	// Cloud preview (Rust #70212 RegisteredPath).
+	CloudRoot  string
+	Cloud      bool
 	Err        string
 	Text       string
 	Code       bool
@@ -69,12 +115,17 @@ type SidebarDocumentLoadedMsg struct {
 
 // sidebarDocumentTab is one open preview tab.
 type sidebarDocumentTab struct {
-	ID      string
-	Parent  string
-	Source  string
-	Path    string
-	View    SidebarDocumentView
-	Loading bool
+	ID     string
+	Parent string
+	Source string
+	Path   string
+	// FileEnvironment and CloudRoot bind reload/watch to the originating Cloud
+	// computer (Rust #70212). Local tabs leave both empty.
+	FileEnvironment *protocol.MessageFileEnvironment
+	CloudRoot       string
+	Cloud           bool
+	View            SidebarDocumentView
+	Loading         bool
 	// Started anchors the loading glyph (Rust State::Loading(Instant)).
 	Started time.Time
 	Scroll  int
@@ -181,6 +232,71 @@ func (m *Model) openSidebarFileDocument(link markdown.SidebarFileLink) bubbletea
 // a failed one; the Go pane re-reads when the coordinate changes so the app
 // side stays the single owner of source_target maths.
 func (m *Model) openSidebarDocumentAt(path string, linkIndex int, location *markdown.SidebarSourceLocation) bubbletea.Cmd {
+	return m.openSidebarDocumentAtEnvironment(path, linkIndex, location, nil, "")
+}
+
+func sameCloudDocumentPath(left, right string) bool {
+	left = strings.TrimSpace(left)
+	right = strings.TrimSpace(right)
+	if left == right {
+		return true
+	}
+	parse := func(value string) (*utils.PathURI, bool) {
+		if uri, err := utils.Parse(value); err == nil && uri != nil {
+			return uri, true
+		}
+		legacy := utils.NewLegacyAppPathString(value)
+		if uri, ok := legacy.ToInferredPathURI(); ok && uri != nil {
+			return uri, true
+		}
+		return nil, false
+	}
+	leftURI, leftOK := parse(left)
+	rightURI, rightOK := parse(right)
+	return leftOK && rightOK && leftURI.Equal(rightURI)
+}
+
+func cloudRootIdentity(cloudRoot string) (string, string) {
+	parts := strings.SplitN(strings.TrimSpace(cloudRoot), "\x00", 2)
+	if len(parts) != 2 {
+		return "", ""
+	}
+	return strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
+}
+
+func (m *Model) sidebarDocumentTabMatches(path string, environment *protocol.MessageFileEnvironment, cloudRoot string) func(*sidebarDocumentTab) bool {
+	return func(tab *sidebarDocumentTab) bool {
+		if tab == nil || !sameCloudDocumentPath(tab.Path, path) {
+			return false
+		}
+		if cloudRoot == "" && environment == nil {
+			return !tab.Cloud && tab.CloudRoot == ""
+		}
+		if !sameFileEnvironment(tab.FileEnvironment, environment) {
+			return false
+		}
+		if cloudRoot == "" {
+			return tab.Cloud
+		}
+		if tab.CloudRoot == cloudRoot {
+			return true
+		}
+		tabEnv, tabRoot := cloudRootIdentity(tab.CloudRoot)
+		reqEnv, reqRoot := cloudRootIdentity(cloudRoot)
+		if reqRoot != "" && tabRoot != "" {
+			if reqRoot != tabRoot {
+				return false
+			}
+			if tabEnv != "" && reqEnv != "" {
+				return tabEnv == reqEnv
+			}
+			return true
+		}
+		return false
+	}
+}
+
+func (m *Model) openSidebarDocumentAtEnvironment(path string, linkIndex int, location *markdown.SidebarSourceLocation, environment *protocol.MessageFileEnvironment, cloudRoot string) bubbletea.Cmd {
 	if m == nil || m.onSidebarDocument == nil {
 		return nil
 	}
@@ -197,8 +313,9 @@ func (m *Model) openSidebarDocumentAt(path string, linkIndex int, location *mark
 	m.sideZoomed = false
 	// Rust reuses a loaded document for the same backend and path, and drops a
 	// failed one so the reopen can retry.
+	matches := m.sidebarDocumentTabMatches(path, environment, cloudRoot)
 	for _, tab := range m.sidebarDocumentsFor(parent) {
-		if tab == nil || strings.TrimSpace(tab.Path) != path {
+		if !matches(tab) {
 			continue
 		}
 		if tab.Loading {
@@ -225,18 +342,23 @@ func (m *Model) openSidebarDocumentAt(path string, linkIndex int, location *mark
 		return nil
 	}
 	m.sidebarDocumentCounter++
-	m.recordSidebarOpenedFile(parent, path)
+	if environment == nil && cloudRoot == "" {
+		m.recordSidebarOpenedFile(parent, path)
+	}
 	id := "document-" + strconv.FormatUint(m.sidebarDocumentCounter, 10)
 	tab := &sidebarDocumentTab{
-		ID:        id,
-		Parent:    parent,
-		Source:    parent,
-		Link:      -1,
-		HoverLink: -1,
-		Path:      path,
-		Location:  location,
-		Loading:   true,
-		Started:   time.Now(),
+		ID:              id,
+		Parent:          parent,
+		Source:          parent,
+		Link:            -1,
+		HoverLink:       -1,
+		Path:            path,
+		Location:        location,
+		FileEnvironment: cloneFileEnvironment(environment),
+		CloudRoot:       cloudRoot,
+		Cloud:           environment != nil || cloudRoot != "",
+		Loading:         true,
+		Started:         time.Now(),
 	}
 	m.sidebarDocuments[parent] = append(m.sidebarDocuments[parent], tab)
 	m.sidebarDocumentActive = id
@@ -246,11 +368,13 @@ func (m *Model) openSidebarDocumentAt(path string, linkIndex int, location *mark
 	m.refreshTranscript()
 	open := m.onSidebarDocument
 	request := SidebarDocumentRequest{
-		ParentThreadID: parent,
-		SourceThreadID: parent,
-		Path:           path,
-		Link:           linkIndex,
-		Location:       location,
+		ParentThreadID:  parent,
+		SourceThreadID:  parent,
+		Path:            path,
+		Link:            linkIndex,
+		Location:        location,
+		FileEnvironment: cloneFileEnvironment(environment),
+		CloudRoot:       cloudRoot,
 	}
 	return func() bubbletea.Msg {
 		return SidebarDocumentLoadedMsg{ParentThreadID: parent, ID: id, View: open(request)}
@@ -280,11 +404,13 @@ func (m *Model) reloadSidebarDocument(tab *sidebarDocumentTab, linkIndex int, lo
 	m.refreshTranscript()
 	open := m.onSidebarDocument
 	request := SidebarDocumentRequest{
-		ParentThreadID: tab.Parent,
-		SourceThreadID: tab.Source,
-		Path:           tab.Path,
-		Link:           linkIndex,
-		Location:       location,
+		ParentThreadID:  tab.Parent,
+		SourceThreadID:  tab.Source,
+		Path:            tab.Path,
+		Link:            linkIndex,
+		Location:        location,
+		FileEnvironment: cloneFileEnvironment(tab.FileEnvironment),
+		CloudRoot:       tab.CloudRoot,
 	}
 	return func() bubbletea.Msg {
 		return SidebarDocumentLoadedMsg{ParentThreadID: tab.Parent, ID: tab.ID, View: open(request)}
@@ -304,14 +430,41 @@ func (m *Model) applySidebarDocumentLoaded(msg SidebarDocumentLoadedMsg) bubblet
 		}
 		tab.Loading = false
 		previousErr := tab.View.Err
+		viewErr := strings.TrimSpace(msg.View.Err)
+		if tab.Cloud && (viewErr == cloudArchiveSignInChanged || viewErr == "cloud sign-in changed") {
+			m.retireCloudSidebarDocuments()
+			tab.View = SidebarDocumentView{
+				Cloud:     true,
+				CloudRoot: tab.CloudRoot,
+				Path:      firstNonEmpty(msg.View.Path, tab.Path),
+				Err:       "Connection changed. Reopen this file to try again.",
+			}
+			tab.Loading = false
+			tab.watchStamp = ""
+			tab.rendered = false
+			tab.renderLines = nil
+			tab.linkRowsSet = false
+			m.refreshTranscript()
+			return nil
+		}
 		tab.View = msg.View
 		if path := strings.TrimSpace(msg.View.Path); path != "" {
 			tab.Path = path
 		}
+		if strings.TrimSpace(msg.View.CloudRoot) != "" {
+			tab.CloudRoot = strings.TrimSpace(msg.View.CloudRoot)
+		}
+		if msg.View.Cloud {
+			tab.Cloud = true
+		}
 		tab.rendered = false
 		tab.renderLines = nil
 		tab.linkRowsSet = false
-		tab.watchStamp = m.sidebarDocumentStamp(tab.Path)
+		if tab.Cloud {
+			tab.watchStamp = ""
+		} else {
+			tab.watchStamp = m.sidebarDocumentStamp(tab.Path)
+		}
 		if msg.View.Err != "" {
 			// A failed read parks the pane at the top but remembers where the
 			// text was, so the position returns with the file (Rust #62583).
@@ -344,6 +497,41 @@ func (m *Model) applySidebarDocumentLoaded(msg SidebarDocumentLoadedMsg) bubblet
 		return nil
 	}
 	return nil
+}
+
+// retireCloudSidebarDocuments fails every Cloud preview after a connection or
+// account change so cached bytes cannot outlive the authorization that read
+// them (Rust #70212 retire_cloud_state).
+func (m *Model) retireCloudSidebarDocuments() bool {
+	if m == nil || len(m.sidebarDocuments) == 0 {
+		return false
+	}
+	changed := false
+	for _, tabs := range m.sidebarDocuments {
+		for _, tab := range tabs {
+			if tab == nil || !tab.Cloud {
+				continue
+			}
+			tab.Loading = false
+			tab.watchStamp = ""
+			tab.Scroll = 0
+			tab.readScroll = 0
+			tab.rendered = false
+			tab.renderLines = nil
+			tab.linkRowsSet = false
+			tab.View = SidebarDocumentView{
+				Cloud:     true,
+				CloudRoot: tab.CloudRoot,
+				Path:      tab.Path,
+				Err:       "Connection changed. Reopen this file to try again.",
+			}
+			changed = true
+		}
+	}
+	if changed {
+		m.refreshTranscript()
+	}
+	return changed
 }
 
 // closeSidebarDocumentTab removes one preview. Closing the visible tab returns
@@ -471,6 +659,13 @@ func sidebarDocumentWebLinkSpans(lines []string) []sidebarDocumentWebLinkSpan {
 func (m *Model) sidebarDocumentLinks(tab *sidebarDocumentTab) []markdown.SidebarFileLink {
 	if tab == nil || tab.Diff || tab.Loading || tab.View.Err != "" || tab.View.Code || tab.View.Image != nil {
 		return nil
+	}
+	if tab.Cloud {
+		var links []markdown.SidebarFileLink
+		markdown.WithDocumentLinks(markdown.DocumentLinksCloud, func() {
+			links = markdown.SidebarFileLinks(tab.View.Text)
+		})
+		return links
 	}
 	return markdown.SidebarFileLinks(tab.View.Text)
 }
@@ -715,12 +910,35 @@ func (m *Model) followSidebarDocumentLinkIndex(tab *sidebarDocumentTab, index in
 		}
 		return m.onAppLinkAction(AppLinkAction{Kind: AppLinkActionOpenURL, URL: target.Path})
 	}
+	if tab.Cloud {
+		return m.openSidebarDocumentAtEnvironment(resolveCloudDocumentLinkPath(tab.Path, target.Path), -1, target.Location, tab.FileEnvironment, tab.CloudRoot)
+	}
 	return m.openSidebarDocumentAt(resolveSidebarDocumentLinkPath(tab.Path, target.Path), -1, target.Location)
 }
 
 // resolveSidebarDocumentLinkPath resolves a document link the way Rust's
 // `LegacyAppPathString::resolve_against` does: absolute targets stay as
 // written and relative ones join the preview's parent directory.
+func resolveCloudDocumentLinkPath(documentPath string, linkPath string) string {
+	linkPath = strings.TrimSpace(linkPath)
+	if linkPath == "" {
+		return linkPath
+	}
+	// Cloud documents are addressed by normalized file URIs. Resolve relative
+	// links against the parent URI using path semantics, keeping the current
+	// document's workspace root when the caller follows the link.
+	if document, err := utils.Parse(documentPath); err == nil && document != nil {
+		base := document
+		if parent, ok := document.Parent(); ok && parent != nil {
+			base = parent
+		}
+		if child, err := base.Join(strings.ReplaceAll(linkPath, `\`, "/")); err == nil && child != nil {
+			return child.String()
+		}
+	}
+	return resolveSidebarDocumentLinkPath(documentPath, linkPath)
+}
+
 func resolveSidebarDocumentLinkPath(documentPath string, linkPath string) string {
 	parent := documentPath
 	if index := strings.LastIndexAny(parent, `/\`); index >= 0 {
@@ -1073,7 +1291,13 @@ func (m *Model) buildSidebarDocumentLines(tab *sidebarDocumentTab, width int) []
 		return m.sidebarDocumentCodeLines(view, width)
 	}
 	theme := m.activeTUITheme()
-	rendered, err := markdown.RenderReaderUniformListsWithThemeCwd(view.Text, width, theme, "")
+	var rendered string
+	var err error
+	if tab.Cloud {
+		rendered, err = markdown.RenderCloudReaderUniformListsWithThemeCwd(view.Text, width, theme, "")
+	} else {
+		rendered, err = markdown.RenderReaderUniformListsWithThemeCwd(view.Text, width, theme, "")
+	}
 	if err != nil || strings.TrimSpace(rendered) == "" {
 		rendered = view.Text
 	}

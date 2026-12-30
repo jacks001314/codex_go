@@ -20,6 +20,7 @@ type fakeCloudRequester struct {
 	environment     *cloudclient.EnvironmentSelection
 	environments    []cloudclient.SavedEnvironment
 	environmentsErr error
+	filePreview     func(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error)
 	submitted       []turn.TurnStartParams
 	submitErr       *cloudbackend.RPCError
 	methods         []appserver.Method
@@ -61,6 +62,13 @@ func (f *fakeCloudRequester) ListSavedEnvironments(context.Context) ([]cloudclie
 		return nil, f.environmentsErr
 	}
 	return append([]cloudclient.SavedEnvironment(nil), f.environments...), nil
+}
+
+func (f *fakeCloudRequester) ReadFilePreview(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error) {
+	if f.filePreview == nil {
+		return nil, cloudclient.ErrFilePreviewUnavailable
+	}
+	return f.filePreview(ctx, environmentID, root, path, maxBytes)
 }
 
 func (f *fakeCloudRequester) Close() { f.closed = true }

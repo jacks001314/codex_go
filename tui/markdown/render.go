@@ -78,6 +78,17 @@ func RenderReaderUniformListsWithThemeCwd(text string, width int, themeID string
 	return renderWithStyleSpacingMode(text, width, themeID, cwd, markdownStyleTranscript, true, true)
 }
 
+// RenderCloudReaderUniformListsWithThemeCwd renders a Cloud document preview
+// with the Cloud document-link policy (sandbox: links are readable there).
+func RenderCloudReaderUniformListsWithThemeCwd(text string, width int, themeID string, cwd string) (string, error) {
+	var rendered string
+	var err error
+	WithDocumentLinks(DocumentLinksCloud, func() {
+		rendered, err = RenderReaderUniformListsWithThemeCwd(text, width, themeID, cwd)
+	})
+	return rendered, err
+}
+
 // RenderReasoningWithThemeCwd renders a completed reasoning block the way Rust's
 // ReasoningSummaryCell does: the summary's markdown with the block's text dimmed
 // and italicized (Rust patches the summary style over every rendered span).
@@ -1097,6 +1108,16 @@ func rewriteLinksWithInfo(source string, cwd string, linkSGR string, occurrenceL
 // destinations are kept verbatim so authored anchors such as #L12 remain
 // visible when their labels differ.
 func localFileLinkDisplay(destination string, cwd string) (string, bool) {
+	if path, ok := cloudSandboxPath(destination); ok {
+		display, ok := renderLocalLinkTarget(path, cwd)
+		if !ok {
+			return path, true
+		}
+		return display, true
+	}
+	if strings.HasPrefix(destination, "sandbox:") {
+		return "", false
+	}
 	if isLocalPathLikeLink(destination) {
 		display, ok := renderLocalLinkTarget(destination, cwd)
 		if !ok {

@@ -256,6 +256,11 @@ func displayLocalLinkPath(pathText string, cwd string) string {
 
 // renderLocalLinkTarget returns the text to display for a local link destination.
 func renderLocalLinkTarget(dest string, cwd string) (string, bool) {
+	if path, ok := cloudSandboxPath(dest); ok {
+		dest = path
+	} else if strings.HasPrefix(dest, "sandbox:") {
+		return "", false
+	}
 	pathText, locationSuffix, ok := parseLocalTarget(dest)
 	if !ok {
 		return "", false
@@ -269,6 +274,11 @@ func renderLocalLinkTarget(dest string, cwd string) (string, bool) {
 // URL for OSC-8 hyperlinks. Relative targets are joined against cwd when
 // available; otherwise no URL is produced so the text stays un-clickable.
 func localLinkFileURL(dest string, cwd string) string {
+	if path, ok := cloudSandboxPath(dest); ok {
+		dest = path
+	} else if strings.HasPrefix(dest, "sandbox:") {
+		return ""
+	}
 	pathText, _, ok := parseLocalTarget(dest)
 	if !ok {
 		return ""

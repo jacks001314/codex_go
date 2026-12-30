@@ -3,10 +3,13 @@ package cloudclient
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newEnvironmentCatalogClient(t *testing.T, handler http.HandlerFunc) (*Client, *httptest.Server) {
@@ -125,4 +128,102 @@ func TestSavedEnvironmentCatalogRejectsBadPagesLikeRust(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestEnvironmentFilePreviewBoundsDownloadAndKeepsFailuresPrivateLikeRust(t *testing.T) {
+	var requests []*http.Request
+	responses := []struct {
+		status int
+		body   string
+	}{
+		{http.StatusOK, "data"},
+		{http.StatusOK, "large"},
+		{http.StatusForbidden, "private error"},
+	}
+	client, server := newEnvironmentCatalogClient(t, func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.Clone(context.Background()))
+		index := len(requests) - 1
+		if index >= len(responses) {
+			http.Error(w, "unexpected", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(responses[index].status)
+		_, _ = w.Write([]byte(responses[index].body))
+	})
+	defer server.Close()
+	defer client.Close()
+	read := func() ([]byte, error) {
+		return client.ReadEnvironmentFile(context.Background(), "vm/A", "file:///workspace", "file:///workspace/test%20%23%3F.md", 4)
+	}
+	if got, err := read(); err != nil || string(got) != "data" {
+		t.Fatalf("first read = %q, %v", got, err)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("requests = %d", len(requests))
+	}
+	request := requests[0]
+	if request.Method != http.MethodGet || request.URL.EscapedPath() != "/v1/environments/vm%2FA/file" {
+		t.Fatalf("request path = %s %s", request.Method, request.URL.EscapedPath())
+	}
+	wantQuery := "root=file%3A%2F%2F%2Fworkspace&path=file%3A%2F%2F%2Fworkspace%2Ftest%2520%2523%253F.md"
+	if request.URL.RawQuery != wantQuery {
+		t.Fatalf("query = %q, want %q", request.URL.RawQuery, wantQuery)
+	}
+	if request.Header.Get("Authorization") != "Bearer token" || request.Header.Get("chatgpt-account-id") != "account" || request.Header.Get("x-openai-product-sku") != "codex" {
+		t.Fatalf("headers = %#v", request.Header)
+	}
+	if _, err := read(); !errors.Is(err, ErrFilePreviewTooLarge) {
+		t.Fatalf("oversized read error = %v", err)
+	}
+	if _, err := read(); !errors.Is(err, ErrFilePreviewUnavailable) {
+		t.Fatalf("failed read error = %v", err)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
+	return f(request)
+}
+
+func TestCloudRESTClientKeepsCatalogTimeoutAndFilePreviewBudgetLikeRust(t *testing.T) {
+	client := newCloudRESTClient()
+	if client.Timeout != environmentCatalogTimeout {
+		t.Fatalf("catalog HTTP timeout = %v, want %v", client.Timeout, environmentCatalogTimeout)
+	}
+	var requestDeadline time.Time
+	transport := roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		requestDeadline, _ = request.Context().Deadline()
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader("preview")),
+			Header:     make(http.Header),
+			Request:    request,
+		}, nil
+	})
+	scoped := *client
+	scoped.Transport = transport
+	cloud := &Client{
+		origin:      mustURL("https://chatgpt.example"),
+		credentials: Credentials{BearerToken: "token", AccountID: "account"},
+		httpClient:  &scoped,
+	}
+	raw, err := cloud.ReadEnvironmentFile(context.Background(), "vm_A", "file:///workspace", "file:///workspace/a.md", 64)
+	if err != nil || string(raw) != "preview" {
+		t.Fatalf("ReadEnvironmentFile() = %q, %v", raw, err)
+	}
+	if requestDeadline.IsZero() || time.Until(requestDeadline) < 20*time.Second {
+		t.Fatalf("file preview deadline was truncated: %v", requestDeadline)
+	}
+	if client.Timeout != environmentCatalogTimeout {
+		t.Fatalf("file preview mutated shared HTTP timeout: %v", client.Timeout)
+	}
+}
+
+func mustURL(raw string) *url.URL {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		panic(err)
+	}
+	return parsed
 }

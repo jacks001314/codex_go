@@ -6,6 +6,7 @@ import (
 
 	bubbletea "charm.land/bubbletea/v2"
 
+	"codex_go/protocol"
 	codextui "codex_go/tui"
 	"codex_go/tui/markdown"
 	mousemsg "codex_go/tui/mousemsg"
@@ -45,10 +46,11 @@ type TranscriptFileOpenResultMsg struct {
 
 // regionDocumentLink records one painted local file target on a rendered row.
 type regionDocumentLink struct {
-	Start    int
-	End      int
-	Path     string
-	Location *markdown.SidebarSourceLocation
+	Start           int
+	End             int
+	Path            string
+	Location        *markdown.SidebarSourceLocation
+	FileEnvironment *protocol.MessageFileEnvironment
 }
 
 // documentLinkRanges maps each painted row to the local transcript file links
@@ -139,6 +141,12 @@ func (m *Model) openDocumentLinkTarget(link regionDocumentLink) (bool, bubbletea
 	// Any new file click supersedes a delayed desktop fallback, including a
 	// click that opens directly in the sidebar reader.
 	m.documentClickRequest++
+	if link.FileEnvironment != nil || m.cloudDocuments {
+		if m.onSidebarDocument == nil {
+			return false, nil
+		}
+		return true, m.openSidebarDocumentAtEnvironment(link.Path, -1, link.Location, link.FileEnvironment, "")
+	}
 	if link.Location == nil && m.onOpenTranscriptFile != nil {
 		imagePreview := runtime.GOOS != "windows" && m.transcriptImageProtocol() != ""
 		if action, classified := codextui.TerminalFileLinkActionFor(link.Path, imagePreview); classified {

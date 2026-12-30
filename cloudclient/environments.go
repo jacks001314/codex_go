@@ -18,6 +18,7 @@ import (
 const (
 	environmentCatalogTimeout  = 10 * time.Second
 	environmentCatalogMaxBytes = 1024 * 1024
+	environmentFileTimeout     = 30 * time.Second
 	environmentCatalogPath     = "/v1/environment-configs"
 	// DefaultEnvironmentConfigID is the hosted service's default managed
 	// environment. It is never offered as a saved choice (Rust #61956).
@@ -30,6 +31,57 @@ const (
 // ErrEnvironmentCatalogUnavailable reports a failed, oversized, or malformed
 // saved environment catalog read. The outcome carries no partial page.
 var ErrEnvironmentCatalogUnavailable = errors.New("saved environment catalog is unavailable")
+
+// ReadEnvironmentFile fetches a bounded preview through the policy-checked
+// endpoint used by the Cloud reader (Rust #70212). environmentID and the root
+// and path file URIs identify the originating computer and workspace; request
+// failures deliberately collapse to ErrFilePreviewUnavailable so server
+// diagnostics cannot leak through the sidebar.
+func (c *Client) ReadEnvironmentFile(ctx context.Context, environmentID, root, path string, maxBytes int) ([]byte, error) {
+	if c == nil || c.origin == nil || c.httpClient == nil {
+		return nil, ErrClientBuild
+	}
+	if environmentID == "" || environmentID == "." || environmentID == ".." {
+		return nil, ErrFilePreviewUnavailable
+	}
+	endpoint := *c.origin
+	escapedEnvironment := url.PathEscape(environmentID)
+	endpoint.Path = "/v1/environments/" + environmentID + "/file"
+	endpoint.RawPath = "/v1/environments/" + escapedEnvironment + "/file"
+	// Match the native query order (root then path) so recorded requests stay
+	// byte-compatible. url.Values.Encode sorts keys alphabetically otherwise.
+	endpoint.RawQuery = "root=" + url.QueryEscape(root) + "&path=" + url.QueryEscape(path)
+	requestCtx, cancel := context.WithTimeout(ctx, environmentFileTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return nil, ErrFilePreviewUnavailable
+	}
+	request.Header.Set("Authorization", "Bearer "+c.credentials.BearerToken)
+	request.Header.Set("chatgpt-account-id", c.credentials.AccountID)
+	request.Header.Set("x-openai-product-sku", "codex")
+	httpClient := *c.httpClient
+	httpClient.Timeout = environmentFileTimeout
+	response, err := httpClient.Do(request)
+	if err != nil {
+		return nil, ErrFilePreviewUnavailable
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, ErrFilePreviewUnavailable
+	}
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(maxBytes)+1))
+	if err != nil {
+		return nil, ErrFilePreviewUnavailable
+	}
+	if len(raw) > maxBytes {
+		return nil, ErrFilePreviewTooLarge
+	}
+	return raw, nil
+}
 
 // SavedEnvironment is one saved environment available to the current Cloud
 // account (Rust #61956 SavedEnvironment).

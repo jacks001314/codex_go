@@ -59,7 +59,7 @@ func SidebarFileLinks(source string) []SidebarFileLink {
 		default:
 			return ast.WalkContinue, nil
 		}
-		if link, ok := SidebarFileLinkForDestination(string(destination)); ok {
+		if link, ok := sidebarFileLink(string(destination)); ok {
 			links = append(links, link)
 		}
 		return ast.WalkContinue, nil
@@ -70,6 +70,17 @@ func SidebarFileLinks(source string) []SidebarFileLink {
 // SidebarFileLinkForDestination parses one link destination, returning false
 // when the destination does not name a local file.
 func SidebarFileLinkForDestination(destination string) (SidebarFileLink, bool) {
+	if path, ok := cloudSandboxPath(destination); ok {
+		return sidebarFileLink(path)
+	}
+	if strings.HasPrefix(destination, "sandbox:") {
+		return SidebarFileLink{}, false
+	}
+	return sidebarFileLink(destination)
+}
+
+// sidebarFileLink parses one already-normalized local destination.
+func sidebarFileLink(destination string) (SidebarFileLink, bool) {
 	if destination == "" || len(destination) > 8192 || strings.Contains(destination, "?") {
 		return SidebarFileLink{}, false
 	}

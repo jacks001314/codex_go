@@ -688,6 +688,10 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		)
 		onSidebarFiles = sidebarFileHost.snapshot
 		onSidebarDocument = newRemoteSidebarDocumentHost(ctx, endpoint).open
+	} else {
+		// Rust #70212: Cloud previews stay on the reply's computer and never
+		// scan this TUI host's local files.
+		onSidebarDocument = newCloudSidebarDocumentHostForEndpoint(ctx, endpoint).open
 	}
 	options := codextea.Options{
 		OnProgramReady:               sidebarOpens.onProgramReady,
@@ -804,7 +808,7 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		// Rust #63184: a remote backend has no in-process permissions reader,
 		// so a model-requested preview asks the user before reading.
 		OnSidebarDocumentNeedsConfirmation: func(codextea.SidebarDocumentRequest) bool {
-			return onSidebarDocument != nil
+			return paramsMode != ThreadParamsModeCloud && onSidebarDocument != nil
 		},
 		OnAcknowledgeSessionRead: interactiveRemoteSessionReadAcknowledgeHandler(ctx, endpoint),
 		OnRenameThread:           renameThreadHandler,
