@@ -259,6 +259,11 @@ type Request struct {
 	WindowNumber     uint64
 	WindowIDs        WindowIDs
 	MaxHistoryTokens int
+	// HistoryStartSequence is the append identity at the start of the turn
+	// that issued this compaction. Audio retry trimming uses it to distinguish
+	// current-turn required input from older evictable history (Rust
+	// turn_context.history_sequence_at_start).
+	HistoryStartSequence uint64
 	// RemoteProtocol carries the selected provider protocol when known. It is
 	// used for request metadata and runner selection, never persisted in history.
 	RemoteProtocol RemoteCompactionProtocol
@@ -3218,18 +3223,19 @@ func markRetainedSourcesIncomplete(item *Item) {
 		return
 	}
 	var metadata retainedctx.HarnessMetadata
+	var unknown map[string]json.RawMessage
 	switch value := raw.(type) {
 	case json.RawMessage:
-		if json.Unmarshal(value, &metadata) != nil {
+		if json.Unmarshal(value, &metadata) != nil || json.Unmarshal(value, &unknown) != nil {
 			return
 		}
 	case string:
-		if strings.TrimSpace(value) == "" || json.Unmarshal([]byte(value), &metadata) != nil {
+		if strings.TrimSpace(value) == "" || json.Unmarshal([]byte(value), &metadata) != nil || json.Unmarshal([]byte(value), &unknown) != nil {
 			return
 		}
 	case map[string]any:
 		encoded, err := json.Marshal(value)
-		if err != nil || json.Unmarshal(encoded, &metadata) != nil {
+		if err != nil || json.Unmarshal(encoded, &metadata) != nil || json.Unmarshal(encoded, &unknown) != nil {
 			return
 		}
 	default:
@@ -3240,7 +3246,29 @@ func markRetainedSourcesIncomplete(item *Item) {
 	if err != nil {
 		return
 	}
-	item.Data["harness_metadata"] = json.RawMessage(encoded)
+	known := map[string]json.RawMessage{}
+	if json.Unmarshal(encoded, &known) != nil {
+		return
+	}
+	// Harness metadata is a shared sidecar: audio transcript slots and other
+	// newer fields must survive a completeness update even when this Go
+	// HarnessMetadata projection does not model them.
+	for key, value := range unknown {
+		switch key {
+		case "retained_source", "guardian_sources", "guardian_sender_source", "guardian_retained_omissions", "guardian_source_order_guidance":
+			// These are owned by HarnessMetadata.MarkRetainedSourcesIncomplete;
+			// an omitted known field means the marker cleared it.
+		default:
+			if _, present := known[key]; !present {
+				known[key] = value
+			}
+		}
+	}
+	merged, err := json.Marshal(known)
+	if err != nil {
+		return
+	}
+	item.Data["harness_metadata"] = json.RawMessage(merged)
 }
 
 // contentItemKinds returns the positional classifications an item was annotated

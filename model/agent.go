@@ -87,6 +87,10 @@ type AgentRequest struct {
 	Originator         string
 	Store              bool
 	PreviousResponseID string
+	// DiscardWebsocketContinuation forces the next WebSocket generation onto a
+	// full-input frame without previous_response_id, matching Rust's
+	// ModelClientSession::discard_websocket_continuation("audio_retry").
+	DiscardWebsocketContinuation bool
 	// PreviousResponseFromPrewarm reports that PreviousResponseID was prepared
 	// by a session startup or idle-history prewarm. Rust #48812 tags the
 	// websocket continuation of that request with after_prewarm.

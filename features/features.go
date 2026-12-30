@@ -519,6 +519,9 @@ var Registry = []Spec{
 	// write_stdin_approval to stable and enabled it by default.
 	{Key: "write_stdin_approval", Stage: StageStable, DefaultEnabled: true},
 	{Key: "compaction_image_budget", Stage: StageStable, DefaultEnabled: true},
+	// Rust #70200: proactively trim historical audio before a request would
+	// exceed Responses' combined decoded-audio limit.
+	{Key: "proactive_audio_history_trimming", Stage: StageStable, DefaultEnabled: true},
 	// Rust (codex-rs/features/src/lib.rs #47375): opt into the local MXC
 	// sandbox as the preferred Windows sandbox backend.
 	{Key: "prefer_mxc", Stage: StageUnderDevelopment, DefaultEnabled: false},

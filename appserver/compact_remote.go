@@ -1,6 +1,7 @@
 package appserver
 
 import (
+	"codex_go/audiofiles"
 	"context"
 	"encoding/json"
 	"errors"
@@ -308,9 +309,19 @@ type agentCompactRunner struct {
 	instructions string
 	// featureSettings is the turn's resolved Features map for V2 retention.
 	featureSettings map[string]bool
+	// audioBudgetEnabled mirrors Rust compact_audio::applies: OpenAI provider
+	// plus an audio-capable selected model.
+	audioBudgetEnabled bool
+	// proactiveAudioTrimmingEnabled mirrors Rust #70200: proactive trimming of
+	// private compaction input is separate from retrying a provider combined
+	// limit rejection.
+	proactiveAudioTrimmingEnabled bool
 	// fileAudioDurations respects measured uploaded-audio durations while
 	// retaining V2 history.
 	fileAudioDurations compact.FileAudioDurations
+	// unavailableAudioLookup returns uploaded audio IDs that can no longer be
+	// resolved. It is set by compactRunnerForRecord from the attachment store.
+	unavailableAudioLookup func([]string) []string
 	// activeContextIDs lists live additional-context response-item IDs. Rust
 	// ActiveInputContext keeps these items whole outside the shared budget.
 	activeContextIDs []string
@@ -513,19 +524,154 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 	if err := request.Validate(); err != nil {
 		return nil, err
 	}
+	return r.compactWithAudioRetry(ctx, request)
+}
+
+func (r *agentCompactRunner) compactWithAudioRetry(ctx context.Context, request *compact.Request) (*compact.Result, error) {
+	requestCopy := *request
+	history := compactItemsForRemoteRequest(&requestCopy)
+	// Proactive budget trimming operates on a private compaction input and
+	// never changes the durable history (Rust compact_remote_v2_attempt).
+	if r.audioBudgetAppliesForCompaction() && r.proactiveAudioTrimmingEnabled {
+		history = r.projectUnavailableAudio(history)
+		history = r.preTrimCompactionHistory(history, &requestCopy)
+	} else {
+		history = r.projectUnavailableAudio(history)
+	}
+	var untrimmed []compact.Item
+	var untrimmedReady bool
+	retries := 0
+	fileRetries := 0
+	for {
+		result, err := r.compactAttempt(ctx, &requestCopy, history, retries > 0)
+		if err == nil {
+			return result, nil
+		}
+		if !r.audioBudgetAppliesForCompaction() {
+			return nil, err
+		}
+		if audiofiles.IsCombinedAudioTooLarge(err) {
+			if !untrimmedReady && fileRetries == 0 && compact.RequestExceedsAudioBudget(history, r.fileAudioDurations) {
+				untrimmed = compact.CloneItems(history)
+				untrimmedReady = true
+			}
+			if retries >= 3 || countAudioParts(history) < 2 {
+				return nil, err
+			}
+			updated, ok := trimOldestAudioForCompaction(history, &requestCopy)
+			if !ok {
+				return nil, err
+			}
+			history = updated
+			retries++
+			continue
+		}
+		if fileRetries == 0 {
+			if rejectedID, ok := compactionRejectedAudioID(history, err); ok {
+				fileRetries++
+				if untrimmedReady {
+					history = compact.CloneItems(untrimmed)
+					untrimmedReady = false
+				}
+				history = compactHistoryWithoutFileAudio(history, audiofiles.RejectedSet{rejectedID: {}})
+				if r.proactiveAudioTrimmingEnabled {
+					history = r.preTrimCompactionHistory(history, &requestCopy)
+				}
+				continue
+			}
+		}
+		return nil, err
+	}
+}
+
+func (r *agentCompactRunner) projectUnavailableAudio(history []compact.Item) []compact.Item {
+	// The caller may have already prepared the attachment store; when no store
+	// is configured this is a no-op. Kept injectable for tests through the
+	// package-level hook below.
+	if r == nil {
+		return history
+	}
+	if r.unavailableAudioLookup == nil {
+		return history
+	}
+	ids := compactItemAudioFileIDs(history)
+	missing := r.unavailableAudioLookup(ids)
+	if len(missing) == 0 {
+		return history
+	}
+	rejected := audiofiles.RejectedSet{}
+	for _, id := range missing {
+		rejected[id] = struct{}{}
+	}
+	return compactHistoryWithoutFileAudio(history, rejected)
+}
+
+func (r *agentCompactRunner) audioBudgetAppliesForCompaction() bool {
+	return r != nil && r.audioBudgetEnabled
+}
+
+// preTrimCompactionHistory applies the same proactive 64 MiB budget to a
+// private compaction input. The original durable history stays untouched.
+func (r *agentCompactRunner) preTrimCompactionHistory(history []compact.Item, request *compact.Request) []compact.Item {
+	if len(history) == 0 {
+		return history
+	}
+	if request != nil && request.MaxHistoryTokens > 0 {
+		history = compact.TrimHistoryToTokenBudget(history, request.MaxHistoryTokens)
+	}
+	if !r.audioBudgetAppliesForCompaction() || !r.proactiveAudioTrimmingEnabled {
+		return history
+	}
+	edits := compact.ExcessAudio(history, r.fileAudioDurations, func(int) bool { return false })
+	if len(edits) == 0 {
+		return history
+	}
+	return compact.ApplyAudioEdits(history, edits)
+}
+
+func countAudioParts(items []compact.Item) int {
+	count := 0
+	for i := range items {
+		count += len(compact.AudioPartsForItem(items[i]))
+	}
+	return count
+}
+
+// trimOldestAudioForCompaction mirrors Rust compact_audio::retry::retry_compaction:
+// find the first submitted item that is not required for the current turn and
+// evict its first audio occurrence.
+func trimOldestAudioForCompaction(items []compact.Item, request *compact.Request) ([]compact.Item, bool) {
+	sampled := compact.MaxSampledThrough(items)
+	turnStart := uint64(0)
+	if request != nil {
+		turnStart = request.HistoryStartSequence
+	}
+	for i := range items {
+		if compact.IsRequiredForTurn(items[i], turnStart, sampled) {
+			continue
+		}
+		parts := compact.AudioPartsForItem(items[i])
+		if len(parts) == 0 {
+			continue
+		}
+		return compact.ApplyAudioEdits(items, compact.AudioEdits{i: []int{parts[0]}}), true
+	}
+	return nil, false
+}
+
+func (r *agentCompactRunner) compactAttempt(ctx context.Context, request *compact.Request, history []compact.Item, discardContinuation bool) (*compact.Result, error) {
+	if len(history) == 0 {
+		history = compactItemsForRemoteRequest(request)
+	}
 	clientMetadata := cloneStringMap(r.clientMetadata)
 	if clientMetadata == nil {
 		clientMetadata = map[string]string{}
 	}
 	if strings.TrimSpace(clientMetadata[codexapi.ClientCodexTurnMetadataHeader]) == "" {
-		// The runner was built without the turn's metadata document, so report
-		// the request kind and identity directly. Rust's compaction request
-		// kind serializes as "compaction" (CodexResponsesRequestKind::Compaction).
 		clientMetadata[codexapi.RequestKindKey] = string(codexapi.ClientRequestCompaction)
 		clientMetadata[codexapi.ThreadIDKey] = strings.TrimSpace(request.ThreadID)
 		clientMetadata[codexapi.TurnIDKey] = strings.TrimSpace(request.TurnID)
 	}
-	history := compactItemsForRemoteRequest(request)
 	inputItems := inputItemsFromCompactItems(history)
 	if r.executedToolCalls != nil {
 		inputItems = r.executedToolCalls.AttachToCompactionPrompt(inputItems, r.executedToolCallMetadataEnabled)
@@ -534,33 +680,16 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 	v2 := strings.EqualFold(strings.TrimSpace(r.remoteProtocol), remoteCompactionProtocolV2)
 	prompt := strings.TrimSpace(request.Prompt)
 	instructions := r.instructions
-	// Compaction base instructions are authoritative: an explicitly empty
-	// history fragment or an incremental window with tool declarations must not
-	// fall back to model.BaseInstructions() inside ResponsesAgentRunner.
 	instructionsSpecified := true
 	if v2 {
-		// Rust compact_remote_v2_attempt.rs removes request-only triggers before
-		// building the checkpoint input and appends exactly one per request.
 		inputItems = filterCompactionTriggerItems(inputItems)
 		inputItems = append(inputItems, map[string]any{"type": "compaction_trigger"})
-		// Responses compaction V2 compacts the conversation input and carries
-		// its own controls. The summarization prompt is the Rust local
-		// compaction path; do not append it as an ordinary user turn to V2.
 		prompt = ""
-		// Rust compact_remote_v2_attempt.rs sets base_instructions to empty
-		// when an incremental window has tool declarations, and client.rs
-		// only prepends a BaseInstructionsFragment when the text is non-empty.
 		if r.incrementalTools && model.WindowHasToolDeclarations(inputItems) {
 			instructions = ""
 		}
-	} else {
-		// Rust compact.rs: when the history already carries a recorded
-		// BaseInstructionsFragment, the request must not prepend a second
-		// copy above it. An incremental window that has recorded tool
-		// declarations likewise omits the request-level base instructions.
-		if _, fragmentFound := baseInstructionsFromCompactHistory(history); fragmentFound || model.WindowHasToolDeclarations(inputItems) {
-			instructions = ""
-		}
+	} else if _, fragmentFound := baseInstructionsFromCompactHistory(history); fragmentFound || model.WindowHasToolDeclarations(inputItems) {
+		instructions = ""
 	}
 	streamHandler := func(event *model.ResponsesStreamEvent) {
 		if event != nil && event.Kind == model.ResponsesStreamEventRateLimits && event.RateLimit != nil && r.onRateLimits != nil {
@@ -568,38 +697,19 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 		}
 	}
 	response, err := r.agent.Run(ctx, &model.AgentRequest{
-		StreamHandler:         streamHandler,
-		Prompt:                prompt,
-		Instructions:          instructions,
-		InstructionsSpecified: instructionsSpecified,
-		InputItems:            inputItems,
-		Tools:                 append([]any(nil), r.hostedTools...),
-		Model:                 requestModel,
-		ProviderID:            strings.TrimSpace(r.providerID),
-		BetaFeaturesHeader:    strings.TrimSpace(r.betaFeaturesHeader),
-		// Rust #59832: compaction only takes the history layout when the
-		// replacement prompt actually carries recorded declarations.
+		StreamHandler: streamHandler, Prompt: prompt, Instructions: instructions,
+		InstructionsSpecified: instructionsSpecified, InputItems: inputItems,
+		Tools: append([]any(nil), r.hostedTools...), Model: requestModel,
+		ProviderID: strings.TrimSpace(r.providerID), BetaFeaturesHeader: strings.TrimSpace(r.betaFeaturesHeader),
 		IncrementalTools: r.incrementalTools && model.WindowHasToolDeclarations(inputItems),
-		TaskKind:         model.AgentTaskRegular,
-		ThreadID:         request.ThreadID,
-		SessionID:        r.sessionID,
-		TurnID:           request.TurnID,
-		Store:            false,
-		ClientMetadata:   clientMetadata,
-		ServiceTier:      r.serviceTier,
-		ReasoningEffort:  strings.TrimSpace(r.effort),
-		// Rust passes the compaction turn's access program into the local prompt
-		// (compact.rs) and therefore into the remote request too; an absent
-		// program must not inherit a different turn's selection (#48224).
-		CyberAccessProgram: strings.TrimSpace(r.cyberAccessProgram),
-		PromptCacheTTL:     strings.TrimSpace(r.promptCacheTTL),
-		RequestCountry:     r.requestCountry,
-		SamplingKind:       r.samplingKind,
-		OnModelRequest:     r.onModelRequest,
-		// Rust #63320: Responses generates the summary independently of this
-		// schema, but sending it keeps the cached prefix aligned with sampling.
-		OutputSchema:       compactionOutputSchemaForModel(requestModel, r.outputSchema),
-		OutputSchemaStrict: r.outputSchemaStrict,
+		TaskKind:         model.AgentTaskRegular, ThreadID: request.ThreadID, SessionID: r.sessionID,
+		TurnID: request.TurnID, Store: false, ClientMetadata: clientMetadata,
+		ServiceTier: r.serviceTier, ReasoningEffort: strings.TrimSpace(r.effort),
+		CyberAccessProgram: strings.TrimSpace(r.cyberAccessProgram), PromptCacheTTL: strings.TrimSpace(r.promptCacheTTL),
+		RequestCountry: r.requestCountry, SamplingKind: r.samplingKind,
+		DiscardWebsocketContinuation: discardContinuation,
+		OnModelRequest:               r.onModelRequest,
+		OutputSchema:                 compactionOutputSchemaForModel(requestModel, r.outputSchema), OutputSchemaStrict: r.outputSchemaStrict,
 	})
 	if err != nil {
 		return nil, err
@@ -614,38 +724,20 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 			return nil, err
 		}
 		checkpoint.TurnID = firstNonEmpty(checkpoint.TurnID, request.TurnID)
-		// Responses compaction V2 returns one opaque encrypted checkpoint; the
-		// summary text and the visible reasoning/assistant outputs are separate.
-		// Keep the assistant message as the compacted summary field so the
-		// rollout carries the same prefixed text as Rust's CompactedItem.
 		responseSummary := compactSummaryFromAgentResponse(response)
 		if strings.TrimSpace(responseSummary) == "" {
 			responseSummary = compactSummaryFromResponseItems(compactResponseItemsFromModel(response.Items))
 		}
 		newHistory := compact.BuildRemoteV2CompactedHistoryWithOptions(history, checkpoint, compact.RemoteV2HistoryOptions{
-			FeatureSettings:    r.featureSettings,
-			FileAudioDurations: r.fileAudioDurations,
-			ActiveContextIDs:   r.activeContextIDs,
+			FeatureSettings: r.featureSettings, FileAudioDurations: r.fileAudioDurations, ActiveContextIDs: r.activeContextIDs,
 		})
 		if len(newHistory) == 0 {
 			return nil, errors.New("remote compaction v2 returned an empty replacement history")
 		}
-		responseItems := compactResponseItemsFromModel(response.Items)
-		return &compact.Result{
-			Status:              compact.StatusCompleted,
-			Request:             *request,
-			Summary:             responseSummary,
-			NewHistory:          newHistory,
-			CompletedAt:         time.Now().UTC(),
-			Source:              compact.SourceRemote,
-			ResponseID:          response.ResponseID,
-			Model:               response.Model,
-			ProviderID:          response.ProviderID,
-			CompactionModelHash: r.modelHash,
-			Usage:               usage,
-			RateLimits:          compactRateLimitsFromModel(response.RateLimits),
-			ResponseItems:       responseItems,
-		}, nil
+		return &compact.Result{Status: compact.StatusCompleted, Request: *request, Summary: responseSummary, NewHistory: newHistory,
+			CompletedAt: time.Now().UTC(), Source: compact.SourceRemote, ResponseID: response.ResponseID, Model: response.Model,
+			ProviderID: response.ProviderID, CompactionModelHash: r.modelHash, Usage: usage,
+			RateLimits: compactRateLimitsFromModel(response.RateLimits), ResponseItems: compactResponseItemsFromModel(response.Items)}, nil
 	}
 	summary := compactSummaryFromAgentResponse(response)
 	if summary == "" {
@@ -653,21 +745,10 @@ func (r *agentCompactRunner) Compact(ctx context.Context, request *compact.Reque
 	}
 	newHistory := compact.BuildCompactedHistory(nil, lastUserCompactItems(history, 1), summary)
 	stampCompactSummaryTurnID(newHistory, request.TurnID)
-	return &compact.Result{
-		Status:              compact.StatusCompleted,
-		Request:             *request,
-		Summary:             summary,
-		NewHistory:          newHistory,
-		CompletedAt:         time.Now().UTC(),
-		Source:              compact.SourceRemote,
-		ResponseID:          response.ResponseID,
-		Model:               response.Model,
-		ProviderID:          response.ProviderID,
-		CompactionModelHash: r.modelHash,
-		Usage:               usage,
-		RateLimits:          compactRateLimitsFromModel(response.RateLimits),
-		ResponseItems:       compactResponseItemsFromModel(response.Items),
-	}, nil
+	return &compact.Result{Status: compact.StatusCompleted, Request: *request, Summary: summary, NewHistory: newHistory,
+		CompletedAt: time.Now().UTC(), Source: compact.SourceRemote, ResponseID: response.ResponseID, Model: response.Model,
+		ProviderID: response.ProviderID, CompactionModelHash: r.modelHash, Usage: usage,
+		RateLimits: compactRateLimitsFromModel(response.RateLimits), ResponseItems: compactResponseItemsFromModel(response.Items)}, nil
 }
 
 // localModelCompactRunner ensures an unsupported-provider compaction still

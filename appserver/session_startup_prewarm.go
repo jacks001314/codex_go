@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"codex_go/codexapi"
+	"codex_go/compact"
 	"codex_go/config"
 	"codex_go/features"
 	"codex_go/model"
@@ -308,16 +309,16 @@ func (r *RuntimeRouter) scheduleHistoryPrewarm(threadID string) {
 	if err != nil || record == nil {
 		return
 	}
+	modelID := strings.TrimSpace(record.Metadata.Model)
 	params := &turn.TurnStartParams{
 		ThreadID: threadID,
 		CWD:      strings.TrimSpace(record.Metadata.CWD),
-		Model:    strings.TrimSpace(record.Metadata.Model),
+		Model:    modelID,
 	}
 	cfg, err := r.effectiveConfigForTurn(params)
 	if err != nil || cfg == nil {
 		return
 	}
-	modelID := strings.TrimSpace(record.Metadata.Model)
 	if modelID == "" {
 		modelID = strings.TrimSpace(stringFromAny(cfg.Values["model"]))
 	}
@@ -325,6 +326,9 @@ func (r *RuntimeRouter) scheduleHistoryPrewarm(threadID string) {
 		return
 	}
 	params.Model = modelID
+	if r.startupPrewarmSkipsAudioBudget(threadID, modelID, historyItems, cfg) {
+		return
+	}
 	providerID := strings.TrimSpace(record.Metadata.ModelProvider)
 	if providerID == "" && record.Metadata.Extra != nil {
 		providerID = firstNonEmpty(
@@ -403,11 +407,15 @@ func (r *RuntimeRouter) scheduleResumePrewarm(threadID string) {
 	modelInfo := r.modelInfoForRuntimeWithConfig(modelID, cfg)
 	if features.Enabled(cfg.FeatureSettings(), "restored_history_prewarm") {
 		historyItems, _ := r.historyInputItemsForTurn(threadID)
-		// Rust projects the history through `for_prompt` before deciding, so a
-		// model without image input never warms the restored images.
-		if restoredHistoryPrewarmCandidate(historyItems, modelInfo) {
-			inputMode = startupPrewarmInputRestoredHistory
-			inputItems = historyItems
+		// Rust #70200: an oversized audio history skips only the history-carrying
+		// restored warmup; the base connection prewarm still runs.
+		if !r.startupPrewarmSkipsAudioBudget(threadID, modelID, historyItems, cfg) {
+			// Rust projects the history through `for_prompt` before deciding, so a
+			// model without image input never warms the restored images.
+			if restoredHistoryPrewarmCandidate(historyItems, modelInfo) {
+				inputMode = startupPrewarmInputRestoredHistory
+				inputItems = historyItems
+			}
 		}
 	}
 	// Rust defers this read until history is ready because the restore can
@@ -735,4 +743,32 @@ func (r *RuntimeRouter) startupPrewarmToolProvider(params *turn.TurnStartParams)
 		prepared, _ := runtime.PrepareToolMode(toolMode, disableFallback)
 		return runtime.ModelVisibleToolDefinitions(prepared, disableFallback)
 	}
+}
+
+// startupPrewarmSkipsAudioBudget mirrors Rust #66469/#70200: when proactive
+// audio trimming applies to the selected OpenAI audio-capable model and the
+// history exceeds the aggregate decoded-audio budget, history prewarm is
+// skipped rather than sending an unprojected oversized request.
+func (r *RuntimeRouter) startupPrewarmSkipsAudioBudget(threadID string, modelID string, historyItems []any, cfg *config.Config) bool {
+	if r == nil || cfg == nil || len(historyItems) == 0 || !proactiveAudioTrimmingEnabled(cfg) {
+		return false
+	}
+	provider := providerInfoForConfig(cfg)
+	if provider == nil || !provider.IsOpenAI() {
+		return false
+	}
+	modelID = firstNonEmpty(strings.TrimSpace(modelID), strings.TrimSpace(stringConfigValue(cfg, "model")))
+	if modelID == "" {
+		return false
+	}
+	info := r.modelInfoForRuntimeWithConfig(modelID, cfg)
+	if !modelSupportsAudioInput(info) {
+		return false
+	}
+	items, err := compactItemsFromInputItems(historyItems, "", time.Now().UTC())
+	if err != nil {
+		return false
+	}
+	r.resolveAudioDurations(threadID, historyItems)
+	return compact.RequestExceedsAudioBudget(items, r.compactFileAudioDurations(threadID))
 }

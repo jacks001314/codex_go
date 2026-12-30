@@ -2,6 +2,7 @@ package appserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 
@@ -93,18 +94,25 @@ func (r *RuntimeRouter) resolveAudioDurationsFromSessionItems(threadID string, i
 func sessionItemAudioFileIDs(items []session.Item) []string {
 	ids := make([]string, 0, 2)
 	seen := map[string]bool{}
+	addPart := func(part compact.ContentPart) {
+		kind := strings.ToLower(strings.TrimSpace(part.Type))
+		if kind != "input_audio" && kind != "audio" {
+			return
+		}
+		id := strings.TrimSpace(part.FileID)
+		if id == "" || strings.TrimSpace(part.AudioURL) != "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
 	for _, item := range items {
+		converted := compact.Item{Type: item.Type, Role: item.Role, Data: item.Data, Raw: item.Raw}
 		for _, part := range item.Content {
-			kind := strings.ToLower(strings.TrimSpace(part.Type))
-			if kind != "input_audio" && kind != "audio" {
-				continue
-			}
-			id := strings.TrimSpace(part.FileID)
-			if id == "" || strings.TrimSpace(part.AudioURL) != "" || seen[id] {
-				continue
-			}
-			seen[id] = true
-			ids = append(ids, id)
+			converted.Content = append(converted.Content, compact.ContentPart{Type: part.Type, Text: part.Text, ImageURL: part.ImageURL, FileID: part.FileID, AudioURL: part.AudioURL, Detail: part.Detail})
+		}
+		for _, part := range compact.ContentPartsForItem(converted) {
+			addPart(part)
 		}
 	}
 	return ids
@@ -209,6 +217,9 @@ func (r *RuntimeRouter) attributeRejectedAudio(ctx context.Context, threadID str
 	if len(ids) > 0 {
 		r.recordRejectedAudioFileIDs(threadID, ids)
 	}
+	if audiofiles.IsCombinedAudioTooLarge(err) {
+		return withAudioCombinedGuidance(err)
+	}
 	if audiofiles.IsInvalidAudioInput(err) || len(ids) > 0 {
 		return withAudioRemovalGuidance(err)
 	}
@@ -217,6 +228,18 @@ func (r *RuntimeRouter) attributeRejectedAudio(ctx context.Context, threadID str
 
 // withAudioRemovalGuidance mirrors Rust #59234: audio failures tell the user
 // how to continue the conversation.
+func withAudioCombinedGuidance(err error) error {
+	var apiErr *codexapi.APIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		clone := *apiErr
+		if !strings.HasSuffix(clone.Message, audiofiles.CombinedGuidance) {
+			clone.Message += audiofiles.CombinedGuidance
+		}
+		return &clone
+	}
+	return err
+}
+
 func withAudioRemovalGuidance(err error) error {
 	var apiErr *codexapi.APIError
 	if errors.As(err, &apiErr) && apiErr != nil {
@@ -234,17 +257,15 @@ func withAudioRemovalGuidance(err error) error {
 func compactHistoryPromptItems(history []compact.Item) []any {
 	out := make([]any, 0, len(history))
 	for _, item := range history {
+		parts := compact.ContentPartsForItem(item)
 		switch strings.ToLower(strings.TrimSpace(item.Type)) {
 		case "function_call_output", "custom_tool_call_output", "tool_output":
-			// File-backed tool audio competes for error attribution exactly like
-			// a live tool result, so the submitted projection keeps the output
-			// content items instead of only its type.
 			entry := map[string]any{
 				"type":    "function_call_output",
-				"call_id": firstNonEmpty(item.CallID, stringFromMap(item.Data, "call_id")),
+				"call_id": firstNonEmpty(item.CallID, stringFromMap(item.Data, "call_id"), stringFromMap(item.Data, "callId")),
 			}
-			if value, ok := item.Data["content_items"]; ok {
-				entry["output"] = value
+			if len(parts) > 0 {
+				entry["output"] = contentPartsToWire(parts)
 			} else if text := compact.ItemText(&item); text != "" {
 				entry["output"] = text
 			}
@@ -255,32 +276,37 @@ func compactHistoryPromptItems(history []compact.Item) []any {
 			out = append(out, map[string]any{"type": item.Type})
 			continue
 		}
-		content := make([]any, 0, len(item.Content))
-		for _, part := range item.Content {
-			entry := map[string]any{"type": part.Type}
-			switch strings.ToLower(strings.TrimSpace(part.Type)) {
-			case "input_text", "output_text", "text":
-				entry["text"] = part.Text
-			case "input_image", "image":
-				if part.FileID != "" {
-					entry["file_id"] = part.FileID
-				}
-				if part.ImageURL != "" {
-					entry["image_url"] = part.ImageURL
-				}
-			case "input_audio", "audio":
-				if part.FileID != "" {
-					entry["file_id"] = part.FileID
-				}
-				if part.AudioURL != "" {
-					entry["audio_url"] = part.AudioURL
-				}
-			}
-			content = append(content, entry)
-		}
+		content := contentPartsToWire(parts)
 		out = append(out, map[string]any{"type": "message", "role": item.Role, "content": content})
 	}
 	return out
+}
+
+func contentPartsToWire(parts []compact.ContentPart) []any {
+	content := make([]any, 0, len(parts))
+	for _, part := range parts {
+		entry := map[string]any{"type": part.Type}
+		switch strings.ToLower(strings.TrimSpace(part.Type)) {
+		case "input_text", "output_text", "text":
+			entry["text"] = part.Text
+		case "input_image", "image":
+			if part.FileID != "" {
+				entry["file_id"] = part.FileID
+			}
+			if part.ImageURL != "" {
+				entry["image_url"] = part.ImageURL
+			}
+		case "input_audio", "audio":
+			if part.FileID != "" {
+				entry["file_id"] = part.FileID
+			}
+			if part.AudioURL != "" {
+				entry["audio_url"] = part.AudioURL
+			}
+		}
+		content = append(content, entry)
+	}
+	return content
 }
 
 // projectUnavailableAudioForCompaction removes uploaded audio the store
@@ -305,7 +331,7 @@ func compactItemAudioFileIDs(history []compact.Item) []string {
 	ids := make([]string, 0, 2)
 	seen := map[string]bool{}
 	for _, item := range history {
-		for _, part := range item.Content {
+		for _, part := range compact.ContentPartsForItem(item) {
 			kind := strings.ToLower(strings.TrimSpace(part.Type))
 			if kind != "input_audio" && kind != "audio" {
 				continue
@@ -329,31 +355,105 @@ func compactHistoryWithoutFileAudio(history []compact.Item, rejected audiofiles.
 	}
 	out := make([]compact.Item, 0, len(history))
 	for _, item := range history {
-		if len(item.Content) == 0 {
+		kind := strings.ToLower(strings.TrimSpace(item.Type))
+		isTool := kind == "function_call_output" || kind == "custom_tool_call_output" || kind == "tool_output"
+		isMessage := kind == "message"
+		if !isMessage && !isTool {
 			out = append(out, item)
-			continue
-		}
-		content := make([]compact.ContentPart, 0, len(item.Content))
-		removed := false
-		for _, part := range item.Content {
-			kind := strings.ToLower(strings.TrimSpace(part.Type))
-			if (kind == "input_audio" || kind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
-				rejected.Has(strings.TrimSpace(part.FileID)) {
-				removed = true
-				continue
-			}
-			content = append(content, part)
-		}
-		if !removed {
-			out = append(out, item)
-			continue
-		}
-		if strings.EqualFold(strings.TrimSpace(item.Role), "user") && len(content) == 0 {
 			continue
 		}
 		clone := item
-		clone.Content = content
 		clone.Data = cloneAnyMap(item.Data)
+		if isMessage {
+			if len(item.Content) == 0 {
+				out = append(out, clone)
+				continue
+			}
+			content := make([]compact.ContentPart, 0, len(item.Content))
+			keep := make([]bool, 0, len(item.Content))
+			removed := false
+			for _, part := range item.Content {
+				partKind := strings.ToLower(strings.TrimSpace(part.Type))
+				if (partKind == "input_audio" || partKind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
+					rejected.Has(strings.TrimSpace(part.FileID)) {
+					removed = true
+					keep = append(keep, false)
+					continue
+				}
+				content = append(content, part)
+				keep = append(keep, true)
+			}
+			if !removed {
+				out = append(out, clone)
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(item.Role), "user") && len(content) == 0 {
+				continue
+			}
+			clone.Content = content
+			retainAlignedAudioMetadata(&clone, keep)
+		} else {
+			raw, ok := clone.Data["content_items"]
+			if !ok || raw == nil {
+				out = append(out, clone)
+				continue
+			}
+			encoded, marshalErr := json.Marshal(raw)
+			if marshalErr != nil {
+				out = append(out, clone)
+				continue
+			}
+			var parts []struct {
+				Type     string `json:"type"`
+				FileID   string `json:"file_id"`
+				AudioURL string `json:"audio_url"`
+			}
+			if json.Unmarshal(encoded, &parts) != nil {
+				out = append(out, clone)
+				continue
+			}
+			kept := make([]any, 0, len(parts))
+			removed := false
+			switch list := raw.(type) {
+			case []any:
+				for i := range parts {
+					part := parts[i]
+					partKind := strings.ToLower(strings.TrimSpace(part.Type))
+					if (partKind == "input_audio" || partKind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
+						rejected.Has(strings.TrimSpace(part.FileID)) {
+						removed = true
+						continue
+					}
+					if i < len(list) {
+						kept = append(kept, list[i])
+					}
+				}
+			case []map[string]any:
+				for i := range parts {
+					part := parts[i]
+					partKind := strings.ToLower(strings.TrimSpace(part.Type))
+					if (partKind == "input_audio" || partKind == "audio") && strings.TrimSpace(part.AudioURL) == "" &&
+						rejected.Has(strings.TrimSpace(part.FileID)) {
+						removed = true
+						continue
+					}
+					if i < len(list) {
+						kept = append(kept, list[i])
+					}
+				}
+			}
+			if !removed {
+				out = append(out, clone)
+				continue
+			}
+			if len(kept) == 0 {
+				clone.Data["content_items"] = []any{map[string]any{"type": "input_text", "text": compact.AudioOmittedPlaceholder}}
+				clone.Content = nil
+				clone.Text = compact.AudioOmittedPlaceholder
+			} else {
+				clone.Data["content_items"] = kept
+			}
+		}
 		// Rust #65739: transcript evidence follows only the audio that remains
 		// after the rejected upload is projected away.
 		compact.RetainReferencedAudioTranscripts(&clone)
@@ -367,4 +467,12 @@ func compactHistoryWithoutFileAudio(history []compact.Item, rejected audiofiles.
 func compactionRejectedAudioID(history []compact.Item, err error) (string, bool) {
 	submitted := audiofiles.SubmittedFromRequest(compactHistoryPromptItems(history), nil, nil)
 	return submitted.RejectedFileID(err)
+}
+
+// unavailableAudioLookupForCompaction binds the router's attachment store to
+// the compaction runner without coupling compact_remote.go to runtime state.
+func (r *RuntimeRouter) unavailableAudioLookupForCompaction() func([]string) []string {
+	return func(ids []string) []string {
+		return audiofiles.UnavailableFileAudio(context.Background(), r.attachmentStoreForAudio(), ids)
+	}
 }

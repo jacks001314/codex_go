@@ -1640,6 +1640,7 @@ func sessionItemsFromCompactItems(items []compact.Item, now time.Time) []session
 				Text:     item.Content[j].Text,
 				ImageURL: item.Content[j].ImageURL,
 				FileID:   item.Content[j].FileID,
+				AudioURL: item.Content[j].AudioURL,
 				Detail:   item.Content[j].Detail,
 			})
 		}

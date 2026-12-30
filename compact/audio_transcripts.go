@@ -2,18 +2,20 @@ package compact
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 )
 
-// FileAudioTranscriptsMetadataKey is the harness-metadata field that pairs
-// uploaded-audio file IDs with host-provided transcripts. The sidecar stays out
-// of model requests (Rust #65739 `CodexHarnessMetadata::file_audio_transcripts`).
-const FileAudioTranscriptsMetadataKey = "file_audio_transcripts"
+const (
+	FileAudioTranscriptsMetadataKey        = "file_audio_transcripts"
+	InlineAudioTranscriptsMetadataKey      = "inline_audio_transcripts"
+	OmittedToolAudioTranscriptsMetadataKey = "omitted_tool_audio_transcripts"
+)
 
 // RetainReferencedAudioTranscripts keeps persisted transcripts paired with the
 // audio that remains after a rewrite (Rust #65739
 // `retain_referenced_audio_transcripts`). An item without transcripts is left
-// untouched.
+// untouched. Tool outputs keep their structured parts in Data["content_items"].
 func RetainReferencedAudioTranscripts(item *Item) {
 	if item == nil {
 		return
@@ -22,16 +24,15 @@ func RetainReferencedAudioTranscripts(item *Item) {
 	if metadata == nil {
 		return
 	}
-	raw, ok := metadata[FileAudioTranscriptsMetadataKey]
-	if !ok {
+	raw, hasTranscripts := metadata[FileAudioTranscriptsMetadataKey]
+	omittedRaw, hasOmitted := metadata[OmittedToolAudioTranscriptsMetadataKey]
+	if !hasTranscripts && !hasOmitted {
 		return
 	}
 	transcripts := fileAudioTranscripts(raw)
-	if len(transcripts) == 0 {
-		return
-	}
+	omitted := fileAudioSet(omittedRaw)
 	keep := map[string]struct{}{}
-	for _, part := range item.Content {
+	for _, part := range contentPartsForItem(*item) {
 		kind := retainedContentPartKind(part)
 		if kind != "input_audio" && kind != "audio" {
 			continue
@@ -48,9 +49,14 @@ func RetainReferencedAudioTranscripts(item *Item) {
 			delete(transcripts, fileID)
 		}
 	}
+	for fileID := range omitted {
+		if _, ok := keep[fileID]; !ok {
+			delete(omitted, fileID)
+		}
+	}
 	updated := make(map[string]any, len(metadata))
 	for key, value := range metadata {
-		if key == FileAudioTranscriptsMetadataKey {
+		if key == FileAudioTranscriptsMetadataKey || key == OmittedToolAudioTranscriptsMetadataKey {
 			continue
 		}
 		updated[key] = value
@@ -58,7 +64,37 @@ func RetainReferencedAudioTranscripts(item *Item) {
 	if len(transcripts) > 0 {
 		updated[FileAudioTranscriptsMetadataKey] = transcripts
 	}
+	if len(omitted) > 0 {
+		updated[OmittedToolAudioTranscriptsMetadataKey] = sortedStringKeys(omitted)
+	}
 	writeItemHarnessMetadata(item, updated)
+}
+
+func fileAudioSet(value any) map[string]struct{} {
+	result := map[string]struct{}{}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return result
+	}
+	var values []string
+	if json.Unmarshal(encoded, &values) != nil {
+		return result
+	}
+	for _, value := range values {
+		if value = strings.TrimSpace(value); value != "" {
+			result[value] = struct{}{}
+		}
+	}
+	return result
+}
+
+func sortedStringKeys(values map[string]struct{}) []string {
+	out := make([]string, 0, len(values))
+	for key := range values {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ClearFileAudioTranscripts drops transcript evidence when compaction rebuilds
@@ -148,17 +184,11 @@ func writeItemHarnessMetadata(item *Item, metadata map[string]any) {
 	item.Data["harness_metadata"] = json.RawMessage(encoded)
 }
 
-// InlineAudioTranscriptsMetadataKey is the harness-metadata field that pairs a
-// message's retained inline recordings, in content order, with their
-// transcripts. A null slot marks a recording without a transcript (Rust #66512
-// `CodexHarnessMetadata::inline_audio_transcripts`).
-const InlineAudioTranscriptsMetadataKey = "inline_audio_transcripts"
-
 // ClearAudioTranscripts drops uploaded and inline transcript evidence together
 // when compaction rebuilds a message without the media it described (Rust #66512
 // `build_compacted_history_with_limit`).
 func ClearAudioTranscripts(item *Item) {
-	removeItemHarnessMetadataKeys(item, FileAudioTranscriptsMetadataKey, InlineAudioTranscriptsMetadataKey)
+	removeItemHarnessMetadataKeys(item, FileAudioTranscriptsMetadataKey, InlineAudioTranscriptsMetadataKey, OmittedToolAudioTranscriptsMetadataKey)
 }
 
 // ItemWithoutAudioTranscripts returns item with both transcript sidecars

@@ -102,6 +102,10 @@ type activeRuntimeTurn struct {
 	// captured, so an in-flight step's model context and skills tools agree.
 	StepCapabilities       *runtimeStepCapabilitySnapshot
 	GuardianModelSelection *guardianModelSelection
+	// HistoryStartSequence is the append identity observed after the accepted
+	// prompt and turn-start context were persisted, before the first sampling
+	// request (Rust history_sequence_at_start, #66469).
+	HistoryStartSequence uint64
 	// Runtime is this turn's assembled runtime. A mid-turn dynamic-tool
 	// replacement publishes the new catalog here so the next sampling step uses
 	// it while calls from the previous step keep their executors (Rust #57553).
@@ -2132,6 +2136,11 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// Turn-context persistence is placed after the developer/user context and
 	// world-state baseline below, matching Rust's rollout order.
 	r.updateActiveRuntimeTurnAnalytics(threadID, turnID, connectionID, runConfig)
+	// Rust #66469: history_sequence_at_start distinguishes the current turn's
+	// inputs from older evictable history. Freeze it after the accepted prompt
+	// and context items are persisted, before the first sampling request.
+	turnHistoryStart := r.turnHistorySequence(threadID)
+	r.threads.UpdateTurn(threadID, turnID, func(active *activeRuntimeTurn) { active.HistoryStartSequence = turnHistoryStart })
 	// Rust #43110: record the trusted reasoning-effort update with this turn so
 	// ordinary rollback removes it too. It is persisted after accepted input.
 	if len(runConfig.OverrideInputItems) > 0 {
@@ -2425,6 +2434,10 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		CompletionHook:           r.turnStopHookCallback(params, runConfig),
 		SamplingSettlement:       r.rolloutBudgetSettlement(threadID, turnID),
 		SamplingCompaction:       samplingCompaction,
+		AudioHistoryOffset:       runConfig.HistoryInputOffset,
+		AudioHistoryItemCount:    runConfig.HistoryInputItemCount,
+		PreSamplingAudioTrim:     r.audioHistoryTrimHook(threadID, turnID, params, runConfig, turnHistoryStart, liveItems, liveRecorder),
+		RecoverAudioRejection:    r.audioRejectionRecovery(threadID, turnID, params, runConfig, turnHistoryStart, liveItems, liveRecorder),
 		SettleBeforeToolDispatch: responseProcessMode == config.ResponseProcessModeAfterCompleteResponse,
 		CheckWorkBudget:          r.guardianPolicyStepCheck(threadID, r.rolloutBudgetCheck(threadID)),
 		SamplingCheckpoint: func() (uint64, bool) {
@@ -9715,15 +9728,16 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 		history = compact.CloneItems(compactItemsFromSessionItems(record.Items))
 	}
 	request := &compact.Request{
-		ThreadID:       strings.TrimSpace(params.ThreadID),
-		TurnID:         strings.TrimSpace(params.TurnID),
-		Trigger:        params.Trigger,
-		Reason:         params.Reason,
-		Phase:          params.Phase,
-		Prompt:         strings.TrimSpace(params.Prompt),
-		History:        history,
-		StartedAt:      startedAt,
-		RemoteProtocol: r.compactProtocolForRecord(record),
+		ThreadID:             strings.TrimSpace(params.ThreadID),
+		TurnID:               strings.TrimSpace(params.TurnID),
+		Trigger:              params.Trigger,
+		Reason:               params.Reason,
+		Phase:                params.Phase,
+		Prompt:               strings.TrimSpace(params.Prompt),
+		History:              history,
+		StartedAt:            startedAt,
+		HistoryStartSequence: r.compactionHistoryStartSequence(params.ThreadID, params.TurnID),
+		RemoteProtocol:       r.compactProtocolForRecord(record),
 	}
 	if request.Trigger == "" {
 		request.Trigger = compact.TriggerManual
@@ -9886,14 +9900,9 @@ func (r *RuntimeRouter) compactThreadWithHistory(ctx context.Context, params *ru
 			defer interrupt.Unregister()
 		}
 		compacted, err = compact.CompactRemotely(ctx, request, remoteOptions)
-		if err != nil {
-			// The file may disappear after the preflight, or the store may defer
-			// validation to Responses: retry once without the unambiguous recording.
-			if fileID, ok := compactionRejectedAudioID(request.History, err); ok {
-				request.History = compactHistoryWithoutFileAudio(request.History, audiofiles.RejectedSet{fileID: {}})
-				compacted, err = compact.CompactRemotely(ctx, request, remoteOptions)
-			}
-		}
+		// Audio rejection retries (combined budget up to three, single file at
+		// most once) are owned by the remote runner's exact submitted snapshot.
+		// Retrying again here would stack a second attempt on the same failure.
 	}
 	if err != nil {
 		// Rust #53670: a terminal response.incomplete from the compaction
@@ -11008,7 +11017,8 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 		CWD:      strings.TrimSpace(record.Metadata.CWD),
 		Model:    compactModel,
 	}
-	if cfg, cfgErr := r.effectiveConfigForTurn(compactionParams); cfgErr == nil && cfg != nil {
+	cfg, _ := r.effectiveConfigForTurn(compactionParams)
+	if cfg != nil {
 		compactionFeatureSettings = cfg.FeatureSettings()
 		compactionBetaFeaturesHeader = features.ModelClientBetaFeaturesHeader(cfg.FeatureSettings())
 		if configured, err := appBaseInstructionsForConfig(cfg); err == nil {
@@ -11077,7 +11087,10 @@ func (r *RuntimeRouter) compactRunnerForRecord(record *session.Record, request *
 		betaFeaturesHeader:              compactionBetaFeaturesHeader,
 		instructions:                    firstNonEmpty(compactionInstructions, strings.TrimSpace(record.Metadata.BaseInstructions)),
 		featureSettings:                 compactionFeatureSettings,
+		audioBudgetEnabled:              audioBudgetAppliesForRecord(r, record, compactInfo, cfg),
+		proactiveAudioTrimmingEnabled:   proactiveAudioTrimmingEnabled(cfg),
 		fileAudioDurations:              r.compactFileAudioDurations(string(record.ID)),
+		unavailableAudioLookup:          r.unavailableAudioLookupForCompaction(),
 		// Rust #63320: the compaction attempt inherits the turn's final-answer
 		// schema, sent non-strict for basic session sources.
 		outputSchema:       compactionOutputSchema,
@@ -12013,6 +12026,15 @@ type appTurnRunConfig struct {
 	CollaborationMode          string
 	Personality                string
 	InputItems                 []any
+	// HistoryInputItemCount is the number of leading conversation history
+	// items in InputItems before the turn-start context, prompt and step items.
+	// Audio trimming replaces only this segment so the assembled request keeps
+	// every other item in place (Rust #66469 for_prompt projection).
+	HistoryInputItemCount int
+	// HistoryInputOffset is the number of model-visible declaration/context
+	// items before the conversation history segment in InputItems. Audio
+	// trimming replaces [offset, offset+count) and keeps every other item.
+	HistoryInputOffset int
 	// InitialContextItems is the window prefix and model-visible context
 	// (instructions, world state, skills, environment, ...) that precedes the
 	// conversation in InputItems. Compaction installs this same context in the
@@ -12626,6 +12648,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 	// declarations (plus removal notices), so the declarations that were already
 	// sent keep their position.
 	declarationItems := []any{}
+	historyInputOffset := 0
 	incrementalActive := false
 	if incrementalToolsEnabledForTurn(cfg, modelInfo, modelProviderConfig.ProviderID) {
 		var execDefinitions *codemode.ExecDefinitions
@@ -12657,6 +12680,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 				if len(declarationItems) > 0 {
 					inputItems = append(append([]any(nil), declarationItems...), inputItems...)
 					initialContextItems = append(append([]any(nil), declarationItems...), initialContextItems...)
+					historyInputOffset += len(declarationItems)
 				}
 			} else if len(incremental.Items) > 0 {
 				inputItems = append(inputItems, incremental.Items...)
@@ -12669,6 +12693,7 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		if len(declarationItems) > 0 {
 			inputItems = append(append([]any(nil), declarationItems...), inputItems...)
 			initialContextItems = append(append([]any(nil), declarationItems...), initialContextItems...)
+			historyInputOffset += len(declarationItems)
 		}
 	}
 	// A compaction replacement window installs fresh initial context from
@@ -12716,6 +12741,8 @@ func (r *RuntimeRouter) appTurnConfigWithOptions(ctx context.Context, threadID s
 		CollaborationMode:             analyticsCollaborationMode(params),
 		Personality:                   analyticsOptionalModeString(personality),
 		InputItems:                    inputItems,
+		HistoryInputItemCount:         historyInputItemCount,
+		HistoryInputOffset:            historyInputOffset,
 		InitialContextItems:           initialContextItems,
 		CommandSessionsItem:           commandSessions.Item,
 		WriteStdinAvailable:           writeStdinAvailable,

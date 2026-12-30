@@ -2,6 +2,8 @@ package codexapi
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -93,6 +95,74 @@ const (
 	SubreasonRequestAuthorizationDenied CodexErrorSubreason = "request_authorization_denied"
 )
 
+// AudioInputErrorKind identifies which audio validation constraint the provider
+// reported (Rust protocol::error::AudioInputErrorKind).
+type AudioInputErrorKind string
+
+const (
+	AudioInputRecording        AudioInputErrorKind = "recording"
+	AudioInputRecordingTooLong AudioInputErrorKind = "recordingTooLong"
+	AudioInputCombinedTooLarge AudioInputErrorKind = "combinedTooLarge"
+	AudioInputUnknownSizeLimit AudioInputErrorKind = "unknownSizeLimit"
+)
+
+// AudioInputErrorKindFor classifies an audio validation failure the way
+// codex-api/src/error.rs does: only audio_too_large can distinguish combined,
+// duration, or recording-size limits, and only its exact messages qualify.
+func AudioInputErrorKindFor(code string, message string) AudioInputErrorKind {
+	if code != "audio_too_large" {
+		return AudioInputRecording
+	}
+	message = strings.TrimSpace(message)
+	switch message {
+	case "The combined audio input is too large.":
+		return AudioInputCombinedTooLarge
+	case "The audio input is too long.":
+		return AudioInputRecordingTooLong
+	case "The audio input is too large.":
+		return AudioInputRecording
+	}
+	if strings.HasPrefix(message, "Audio duration ") && strings.HasSuffix(message, ".") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(message, "Audio duration "), ".")
+		if durationText, limitText, ok := strings.Cut(inner, " exceeds maximum duration of "); ok {
+			duration, okDuration := positiveFiniteFloat(durationText)
+			limit, okLimit := positiveFiniteFloat(limitText)
+			if okDuration && okLimit && duration > limit {
+				return AudioInputRecordingTooLong
+			}
+		}
+	}
+	if strings.HasPrefix(message, "Audio must be less than ") && strings.HasSuffix(message, " MB in size.") {
+		inner := strings.TrimSuffix(strings.TrimPrefix(message, "Audio must be less than "), " MB in size.")
+		if _, ok := positiveFiniteFloat(inner); ok {
+			return AudioInputRecording
+		}
+	}
+	return AudioInputUnknownSizeLimit
+}
+
+func positiveFiniteFloat(text string) (float64, bool) {
+	value, err := strconv.ParseFloat(strings.TrimSpace(text), 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value <= 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// NewCombinedTooLargeAudioError builds the terminal error used when an audio
+// budget trim cannot be installed because automatic compaction is disabled.
+func NewCombinedTooLargeAudioError(message string) *APIError {
+	if strings.TrimSpace(message) == "" {
+		message = "The combined audio input is too large."
+	}
+	return &APIError{
+		Kind:                ErrorInvalidAudioInput,
+		Message:             message,
+		AudioValidationCode: "audio_too_large",
+		AudioInputErrorKind: string(AudioInputCombinedTooLarge),
+	}
+}
+
 type APIError struct {
 	Kind    APIErrorKind `json:"kind"`
 	Status  int          `json:"status,omitempty"`
@@ -122,6 +192,9 @@ type APIError struct {
 	// failure so the host can tell a per-recording rejection from a request-wide
 	// size failure (Rust #59234 per_recording = code != "audio_too_large").
 	AudioValidationCode string `json:"audioValidationCode,omitempty"`
+	// AudioInputErrorKind is the exact scope classified from the code and
+	// message (Rust AudioInputErrorKind).
+	AudioInputErrorKind string `json:"audioInputErrorKind,omitempty"`
 	// Delay is retained for compatibility. New code should use WithRetryDelay
 	// and RetryDelay so retry metadata remains independent from error details.
 	Delay time.Duration `json:"delay,omitempty"`

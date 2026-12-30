@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"codex_go/codexapi"
@@ -179,6 +181,52 @@ type ContinuedSamplingContext struct {
 	HasToolCalls bool
 }
 
+// AudioTrimResult describes the model-visible history rewrite produced for one
+// sampling request. HistoryOffset/HistoryItemCount address the conversation
+// history segment inside the assembled input; Items are its replacement. The
+// loop keeps declarations, initial context, current prompt, post-prompt items
+// and request-scoped step items outside that segment intact.
+type AudioTrimResult struct {
+	HistoryOffset         int
+	HistoryItemCount      int
+	Items                 []any
+	ResetPreviousResponse bool
+	// DiscardWebsocketContinuation requests a full-input WebSocket frame for
+	// the retried request (Rust discard_websocket_continuation("audio_retry")).
+	DiscardWebsocketContinuation bool
+}
+
+// SamplingAudioRecoveryInfo carries the exact outbound request state to an
+// audio rejection handler. HistoryOffset/HistoryItemCount address only the
+// conversation history segment inside Submission; PostPromptItemCount records
+// how many trailing items are request-only post-prompt items.
+type SamplingAudioRecoveryInfo struct {
+	Submission          []any
+	HistoryOffset       int
+	HistoryItemCount    int
+	PostPromptItemCount int
+	PreviousResponseID  string
+	CanRetry            bool
+	OutputStarted       bool
+	RetryCount          int
+	// FinalInputItems is the exact model-visible input of the last submitted
+	// attempt (including any trimmed history and post-prompt items). Hosts use
+	// it to attribute a terminal audio rejection after retries.
+	FinalInputItems []any
+}
+
+// PreSamplingAudioTrimCallback may install an audio-only checkpoint before one
+// sampling request. It receives the assembled input items and may return a
+// history-only replacement for this sampling request.
+type PreSamplingAudioTrimCallback func(context.Context, int, []any) (*AudioTrimResult, error)
+
+// AudioRejectionRecovery installs a recovery checkpoint after a provider audio
+// rejection. A non-nil replacement means another sampling attempt has a
+// smaller input and should be issued. removedRejectedInline is true when a
+// terminal recording rejection deleted the inline occurrence and the turn
+// must still fail.
+type AudioRejectionRecovery func(context.Context, error, SamplingAudioRecoveryInfo) (replacement *AudioTrimResult, removedRejectedInline bool, err error)
+
 type AgentLoopRequest struct {
 	// SamplingInterrupt is installed only for an opted-in V2 child.
 	SamplingInterrupt *SamplingInterrupt
@@ -327,6 +375,18 @@ type AgentLoopRequest struct {
 	CompletionHook     CompletionHook
 	SamplingSettlement SamplingSettlement
 	SamplingCompaction SamplingCompaction
+	// AudioHistoryOffset/Count identify the assembled history segment replaced
+	// by audio-only checkpoints. Count is zero for the full pre-post-prompt input.
+	AudioHistoryOffset    int
+	AudioHistoryItemCount int
+	// PreSamplingAudioTrim is the host audio-budget hook (#66469). It may
+	// replace the request history with an audio-trimmed checkpoint before a
+	// sampling request is assembled.
+	PreSamplingAudioTrim PreSamplingAudioTrimCallback
+	// RecoverAudioRejection handles a provider audio rejection before output
+	// starts (Rust #66469 compact_audio::Recovery). canRetry is false when the
+	// step was preempted or mailbox delivery interrupted the attempt.
+	RecoverAudioRejection AudioRejectionRecovery
 	// WorkerSelfStop enables Rust #65025's V3 worker self-stop: a worker that
 	// targets itself with interrupt_agent finishes its tool batch and skips the
 	// automatic model follow-up unless a send_message call in that batch failed.
@@ -556,6 +616,73 @@ func firstPromptInputSnapshot(inputItems []any, prompt string, promptResponseIte
 	return snapshot
 }
 
+// responseStreamEventAcceptedOutput mirrors Rust sampling_output: created,
+// moderation, guardian, and reasoning-summary-part events are provisional.
+// Content deltas, completed items, completion, and non-empty tool calls mark
+// output as accepted and make audio recovery unsafe.
+func responseStreamEventAcceptedOutput(event *model.ResponsesStreamEvent) bool {
+	if event == nil {
+		return false
+	}
+	switch event.Kind {
+	case model.ResponsesStreamEventServerModel,
+		model.ResponsesStreamEventModelVerify,
+		model.ResponsesStreamEventSafetyBuffer,
+		model.ResponsesStreamEventReasoning,
+		model.ResponsesStreamEventRateLimits,
+		model.ResponsesStreamEventModelsETag,
+		model.ResponsesStreamEventCreated,
+		model.ResponsesStreamEventModeration,
+		model.ResponsesStreamEventGuardianAssessment,
+		model.ResponsesStreamEventReasoningSummaryPartAdded:
+		return false
+	case model.ResponsesStreamEventCompleted, model.ResponsesStreamEventOutputDone:
+		return true
+	case model.ResponsesStreamEventOutputAdded:
+		if event.Item == nil {
+			return false
+		}
+		switch event.Item.Type {
+		case "function_call":
+			return event.Item.Arguments != ""
+		case "custom_tool_call":
+			return event.Item.Input != ""
+		default:
+			return agentItemRecordsTTFT(event.Item)
+		}
+	case model.ResponsesStreamEventOutputText,
+		model.ResponsesStreamEventToolInputDelta,
+		model.ResponsesStreamEventReasoningSummaryTextDelta,
+		model.ResponsesStreamEventReasoningTextDelta:
+		return event.Delta != ""
+	default:
+		return false
+	}
+}
+
+// replaceSamplingHistorySegment rewrites only the conversation history segment
+// of a sampling input. Declarations, context, prompt, post-prompt and step
+// items around that segment keep their exact position and payload.
+func replaceSamplingHistorySegment(inputItems []any, historyOffset int, historyItemCount int, history []any) []any {
+	if historyOffset < 0 {
+		historyOffset = 0
+	}
+	if historyOffset > len(inputItems) {
+		historyOffset = len(inputItems)
+	}
+	if historyItemCount < 0 {
+		historyItemCount = 0
+	}
+	if historyOffset+historyItemCount > len(inputItems) {
+		historyItemCount = len(inputItems) - historyOffset
+	}
+	replacement := make([]any, 0, len(inputItems)-historyItemCount+len(history))
+	replacement = append(replacement, inputItems[:historyOffset]...)
+	replacement = append(replacement, history...)
+	replacement = append(replacement, inputItems[historyOffset+historyItemCount:]...)
+	return replacement
+}
+
 func (r *AgentLoopResult) ModelResponses() []*model.AgentResponse {
 	if r == nil {
 		return nil
@@ -762,10 +889,35 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				result.InputItems = append(result.InputItems, items...)
 			}
 		}
+		discardWebsocketContinuation := false
 		inputItems := append([]any(nil), result.InputItems...)
 		if iteration > 0 && len(inputItems) == 0 {
 			if userMessage := promptUserMessageInputItem(prompt, request.PromptResponseItemID); userMessage != nil {
 				inputItems = append(inputItems, userMessage)
+			}
+		}
+		// Rust #66469: proactive audio trimming runs after the sampling input
+		// has been assembled for this iteration, including drained steer and
+		// request-scoped step context. The host may install an audio-only
+		// checkpoint and return the trimmed input for this sampling request.
+		if request.PreSamplingAudioTrim != nil {
+			trimmed, trimErr := request.PreSamplingAudioTrim(ctx, iteration, append([]any(nil), inputItems...))
+			if trimErr != nil {
+				return nil, trimErr
+			}
+			if trimmed != nil {
+				// Only the outbound sampling request uses the audio-trimmed
+				// history. Context before HistoryOffset, the current prompt,
+				// post-prompt items and step items around it stay intact. The
+				// turn-level result retains the full history prefix plus any
+				// responses/tools recorded afterwards.
+				inputItems = replaceSamplingHistorySegment(inputItems, trimmed.HistoryOffset, trimmed.HistoryItemCount, trimmed.Items)
+				if trimmed.ResetPreviousResponse {
+					previousResponseID = ""
+				}
+				if trimmed.DiscardWebsocketContinuation {
+					discardWebsocketContinuation = true
+				}
 			}
 		}
 		var executedToolCallAttachment *ExecutedToolCallAttachment
@@ -948,6 +1100,11 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 				}
 			}
 		}
+		// Rust #66469: a retryable request holds only provisional events until
+		// content, a completed item, or completion is accepted. Keep that state
+		// per sampling iteration; transport retries share one iteration.
+		var audioOutputStarted atomic.Bool
+		var audioOutputMu sync.Mutex
 		var boundary *sampledItemBoundary
 		var cancelSample context.CancelFunc
 		if request.SamplingInterrupt != nil {
@@ -963,93 +1120,159 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			streamHandler = boundary.handler(streamHandler)
 			toolCtx = context.WithValue(toolCtx, itemBoundaryToolsKey{}, true)
 		}
-		response, err := l.agent.Run(sampleCtx, &model.AgentRequest{
-			Prompt:                       prompt,
-			PromptResponseItemID:         request.PromptResponseItemID,
-			Instructions:                 instructions,
-			InputItems:                   inputItems,
-			PostPromptInputItems:         postPromptForIteration,
-			Tools:                        append([]any(nil), stepTools...),
-			IncrementalTools:             request.IncrementalTools,
-			Model:                        stepModel,
-			UnifiedImageBudget:           unifiedImageBudget,
-			SafeImageDecoder:             request.SafeImageDecoder,
-			IncludeUsageAttribution:      request.IncludeUsageAttribution,
-			ProviderID:                   request.ProviderID,
-			TaskKind:                     request.TaskKind,
-			ThreadID:                     request.ThreadID,
-			SessionID:                    request.SessionID,
-			TurnID:                       request.TurnID,
-			Ephemeral:                    request.Ephemeral,
-			Originator:                   request.Originator,
-			UserAgent:                    request.UserAgent,
-			Store:                        request.Store,
-			PreviousResponseID:           previousResponseID,
-			PreviousResponseFromPrewarm:  iteration == 0 && request.PreviousResponseFromPrewarm,
-			ParallelToolCalls:            request.ParallelToolCalls,
-			ReasoningEffort:              stepReasoningEffort,
-			ReasoningSummary:             stepReasoningSummary,
-			DropReasoningEffortUpdates:   request.DropReasoningEffortUpdates,
-			ConcurrentReasoningSummaries: request.ConcurrentReasoningSummaries,
-			ModelVerbosity:               request.ModelVerbosity,
-			IncludeTimingMetrics:         request.IncludeTimingMetrics,
-			BetaFeaturesHeader:           request.BetaFeaturesHeader,
-			ItemIDsEnabled:               request.ItemIDsEnabled,
-			ServiceTier:                  stepServiceTier,
-			PromptCacheKey:               request.PromptCacheKey,
-			PromptCacheTTL:               request.PromptCacheTTL,
-			CyberAccessProgram:           request.CyberAccessProgram,
-			RequestCountry:               stepRequestCountry,
-			// Rust #61562/#61587: the model runner pairs Pre/PostModelRequest
-			// hooks per opened response stream. One sampling iteration is one
-			// generation, so its request id stays stable across retries.
-			SamplingKind:                model.SamplingKindSampling,
-			RequestID:                   uuid.NewString(),
-			OnModelRequest:              bridgeModelRequestHook(request.OnModelRequest, request.ThreadID, request.TurnID, request.CWD),
-			OnInputPrepared:             request.OnInputPrepared,
-			RequiredCyberAccessPrograms: append([]string(nil), request.RequiredCyberAccessPrograms...),
-			ClientMetadata:              cloneStringMap(clientMetadata),
-			RefreshClientMetadata:       refreshClientMetadata,
-			ToolResultsForInput: func(input []any, owner string) []model.ToolResultAttachment {
-				if l == nil || l.executedToolCalls == nil {
-					return nil
+		if request.RecoverAudioRejection != nil {
+			next := streamHandler
+			streamHandler = func(event *model.ResponsesStreamEvent) {
+				if event != nil && responseStreamEventAcceptedOutput(event) {
+					audioOutputMu.Lock()
+					audioOutputStarted.Store(true)
+					audioOutputMu.Unlock()
 				}
-				return l.executedToolCalls.ResultBodyAttachments(owner, input)
-			},
-			ScopeToolResultsForInput: func(input []any) []any {
-				if l == nil || l.executedToolCalls == nil {
-					return input
+				if next != nil {
+					next(event)
 				}
-				return l.executedToolCalls.ScopeToolResultsForInput(input)
-			},
-			Trace:                        request.Trace,
-			AttestationProvider:          request.AttestationProvider,
-			OutputSchema:                 request.OutputSchema,
-			DisableHostedImageGeneration: request.DisableHostedImageGeneration,
-			StreamHandler:                streamHandler,
-			OnWireInputBounded: func(original, bounded []any) {
-				if l.executedToolCalls != nil {
-					l.executedToolCalls.InvalidateWireInventoryLoss(original, bounded)
+			}
+		}
+		var response *model.AgentResponse
+		var err error
+		audioRetries := 0
+		for {
+			submission := append([]any(nil), inputItems...)
+			if len(postPromptForIteration) > 0 {
+				submission = append(submission, postPromptForIteration...)
+			}
+			response, err = l.agent.Run(sampleCtx, &model.AgentRequest{
+				Prompt:                       prompt,
+				PromptResponseItemID:         request.PromptResponseItemID,
+				Instructions:                 instructions,
+				InputItems:                   inputItems,
+				PostPromptInputItems:         postPromptForIteration,
+				Tools:                        append([]any(nil), stepTools...),
+				IncrementalTools:             request.IncrementalTools,
+				Model:                        stepModel,
+				UnifiedImageBudget:           unifiedImageBudget,
+				SafeImageDecoder:             request.SafeImageDecoder,
+				IncludeUsageAttribution:      request.IncludeUsageAttribution,
+				ProviderID:                   request.ProviderID,
+				TaskKind:                     request.TaskKind,
+				ThreadID:                     request.ThreadID,
+				SessionID:                    request.SessionID,
+				TurnID:                       request.TurnID,
+				Ephemeral:                    request.Ephemeral,
+				Originator:                   request.Originator,
+				UserAgent:                    request.UserAgent,
+				Store:                        request.Store,
+				PreviousResponseID:           previousResponseID,
+				DiscardWebsocketContinuation: discardWebsocketContinuation,
+				PreviousResponseFromPrewarm:  iteration == 0 && request.PreviousResponseFromPrewarm && audioRetries == 0,
+				ParallelToolCalls:            request.ParallelToolCalls,
+				ReasoningEffort:              stepReasoningEffort,
+				ReasoningSummary:             stepReasoningSummary,
+				DropReasoningEffortUpdates:   request.DropReasoningEffortUpdates,
+				ConcurrentReasoningSummaries: request.ConcurrentReasoningSummaries,
+				ModelVerbosity:               request.ModelVerbosity,
+				IncludeTimingMetrics:         request.IncludeTimingMetrics,
+				BetaFeaturesHeader:           request.BetaFeaturesHeader,
+				ItemIDsEnabled:               request.ItemIDsEnabled,
+				ServiceTier:                  stepServiceTier,
+				PromptCacheKey:               request.PromptCacheKey,
+				PromptCacheTTL:               request.PromptCacheTTL,
+				CyberAccessProgram:           request.CyberAccessProgram,
+				RequestCountry:               stepRequestCountry,
+				// Rust #61562/#61587: the model runner pairs Pre/PostModelRequest
+				// hooks per opened response stream. One sampling iteration is one
+				// generation, so its request id stays stable across retries.
+				SamplingKind:                model.SamplingKindSampling,
+				RequestID:                   uuid.NewString(),
+				OnModelRequest:              bridgeModelRequestHook(request.OnModelRequest, request.ThreadID, request.TurnID, request.CWD),
+				OnInputPrepared:             request.OnInputPrepared,
+				RequiredCyberAccessPrograms: append([]string(nil), request.RequiredCyberAccessPrograms...),
+				ClientMetadata:              cloneStringMap(clientMetadata),
+				RefreshClientMetadata:       refreshClientMetadata,
+				ToolResultsForInput: func(input []any, owner string) []model.ToolResultAttachment {
+					if l == nil || l.executedToolCalls == nil {
+						return nil
+					}
+					return l.executedToolCalls.ResultBodyAttachments(owner, input)
+				},
+				ScopeToolResultsForInput: func(input []any) []any {
+					if l == nil || l.executedToolCalls == nil {
+						return input
+					}
+					return l.executedToolCalls.ScopeToolResultsForInput(input)
+				},
+				Trace:                        request.Trace,
+				AttestationProvider:          request.AttestationProvider,
+				OutputSchema:                 request.OutputSchema,
+				DisableHostedImageGeneration: request.DisableHostedImageGeneration,
+				StreamHandler:                streamHandler,
+				OnWireInputBounded: func(original, bounded []any) {
+					if l.executedToolCalls != nil {
+						l.executedToolCalls.InvalidateWireInventoryLoss(original, bounded)
+					}
+				},
+				// Rust #48141: new user input preempts the unfinished sampling
+				// request so the queued input reaches the model without waiting.
+				Preempt: stepPreempt.Done(),
+				// Rust #57864: a cancelled Responses Lite turn interrupts the
+				// upstream response and drains its completed part.
+				InterruptOnCancel: request.InterruptOnCancel,
+				// Rust #49119: a sampling block records its recovery guidance into
+				// the conversation before the retry is issued. The model layer
+				// appends the item to the retried request; recording it here keeps
+				// the turn's input items (and therefore the persisted history and
+				// the next iteration's request) in step.
+				OnConversationItem: func(item any) {
+					if item == nil {
+						return
+					}
+					result.InputItems = append(result.InputItems, item)
+				},
+			})
+			if err == nil || request.RecoverAudioRejection == nil {
+				break
+			}
+			audioOutputMu.Lock()
+			started := audioOutputStarted.Load()
+			audioOutputMu.Unlock()
+			canRetry := !stepPreempt.Cancelled() && !l.steerMailbox.HasPendingMailboxItems(request.ThreadID, request.TurnID)
+			recoveryInfo := SamplingAudioRecoveryInfo{
+				Submission:          submission,
+				HistoryOffset:       request.AudioHistoryOffset,
+				HistoryItemCount:    request.AudioHistoryItemCount,
+				PostPromptItemCount: len(postPromptForIteration),
+				PreviousResponseID:  previousResponseID,
+				CanRetry:            canRetry && !started,
+				OutputStarted:       started,
+				RetryCount:          audioRetries,
+				FinalInputItems:     submission,
+			}
+			if recoveryInfo.HistoryItemCount == 0 && len(inputItems) > 0 {
+				recoveryInfo.HistoryOffset = 0
+				recoveryInfo.HistoryItemCount = len(inputItems) - len(postPromptForIteration)
+				if recoveryInfo.HistoryItemCount < 0 {
+					recoveryInfo.HistoryItemCount = 0
 				}
-			},
-			// Rust #48141: new user input preempts the unfinished sampling
-			// request so the queued input reaches the model without waiting.
-			Preempt: stepPreempt.Done(),
-			// Rust #57864: a cancelled Responses Lite turn interrupts the
-			// upstream response and drains its completed part.
-			InterruptOnCancel: request.InterruptOnCancel,
-			// Rust #49119: a sampling block records its recovery guidance into
-			// the conversation before the retry is issued. The model layer
-			// appends the item to the retried request; recording it here keeps
-			// the turn's input items (and therefore the persisted history and
-			// the next iteration's request) in step.
-			OnConversationItem: func(item any) {
-				if item == nil {
-					return
+			}
+			replacement, removedRejectedInline, recoveryErr := request.RecoverAudioRejection(sampleCtx, err, recoveryInfo)
+			if recoveryErr != nil {
+				err = recoveryErr
+				break
+			}
+			if replacement != nil && !started {
+				inputItems = replaceSamplingHistorySegment(inputItems, replacement.HistoryOffset, replacement.HistoryItemCount, replacement.Items)
+				if replacement.ResetPreviousResponse {
+					previousResponseID = ""
 				}
-				result.InputItems = append(result.InputItems, item)
-			},
-		})
+				discardWebsocketContinuation = replacement.DiscardWebsocketContinuation
+				audioOutputStarted.Store(false)
+				audioRetries++
+				timing.RecordSamplingRetry()
+				continue
+			}
+			_ = removedRejectedInline
+			break
+		}
 		if cancelSample != nil {
 			cancelSample()
 		}

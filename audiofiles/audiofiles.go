@@ -7,6 +7,9 @@ package audiofiles
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +28,9 @@ const (
 	// RemovalGuidance is appended to audio failures so the user knows how to
 	// continue the conversation (Rust #59234).
 	RemovalGuidance = " Please remove or replace the affected audio attachment and try again."
+	// CombinedGuidance is appended to a combined-limit failure where removing or
+	// shortening one recording changes the outcome (Rust compact_audio/retry.rs).
+	CombinedGuidance = " Please shorten the recordings or send fewer recordings together."
 )
 
 // unknownFileMessage is the provider body for an expired uploaded file.
@@ -87,6 +93,47 @@ func (d *Durations) Snapshot() map[string]float64 {
 		out[id] = value.Seconds()
 	}
 	return out
+}
+
+// ResponsesSamples returns the 24 kHz mono samples reserved for an uploaded
+// recording. Missing or zero metadata reserves the 20-minute Responses maximum.
+func (d *Durations) ResponsesSamples(fileID string) uint64 {
+	if seconds, ok := d.Seconds(fileID); ok && seconds > 0 {
+		samples := uint64(math.Ceil(seconds * float64(audioutil.ResponsesSampleRate)))
+		if samples > audioutil.MaxResponsesAudioSamples {
+			return audioutil.MaxResponsesAudioSamples
+		}
+		return samples
+	}
+	return audioutil.MaxResponsesAudioSamples
+}
+
+// audioInputErrorKind resolves the exact provider classification, falling back
+// to the code/message classifier for callers that only populated the legacy
+// validation fields.
+func audioInputErrorKind(apiErr *codexapi.APIError) codexapi.AudioInputErrorKind {
+	if apiErr == nil {
+		return ""
+	}
+	if apiErr.AudioInputErrorKind != "" {
+		return codexapi.AudioInputErrorKind(apiErr.AudioInputErrorKind)
+	}
+	return codexapi.AudioInputErrorKindFor(apiErr.AudioValidationCode, apiErr.Message)
+}
+
+// IsCombinedAudioTooLarge reports the provider's explicit aggregate audio limit.
+func IsCombinedAudioTooLarge(err error) bool {
+	var apiErr *codexapi.APIError
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Kind == codexapi.ErrorInvalidAudioInput &&
+		audioInputErrorKind(apiErr) == codexapi.AudioInputCombinedTooLarge
+}
+
+// IsRecordingTooLong reports an individual recording that exceeded its duration
+// limit (Rust AudioInputErrorKind::RecordingTooLong).
+func IsRecordingTooLong(err error) bool {
+	var apiErr *codexapi.APIError
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Kind == codexapi.ErrorInvalidAudioInput &&
+		audioInputErrorKind(apiErr) == codexapi.AudioInputRecordingTooLong
 }
 
 func (d *Durations) record(fileID string, duration time.Duration) {
@@ -686,7 +733,7 @@ func ProjectFileAudio(items []any, rejected RejectedSet) []any {
 			out = append(out, value)
 			continue
 		}
-		kept, removed := projectRejectedAudioParts(item["content"], rejected)
+		kept, removed, keepMask := projectRejectedAudioPartsMask(item["content"], rejected)
 		if !removed {
 			out = append(out, value)
 			continue
@@ -694,51 +741,240 @@ func ProjectFileAudio(items []any, rejected RejectedSet) []any {
 		if strings.EqualFold(strings.TrimSpace(stringFromAny(item["role"])), "user") && contentPartCount(kept) == 0 {
 			continue
 		}
-		clone := make(map[string]any, len(item))
-		for key, value := range item {
-			clone[key] = value
-		}
+		clone := deepCloneProjectedMap(item)
 		clone["content"] = kept
+		retainAlignedProjectedMetadata(clone, keepMask)
+		retainProjectedFileAudioTranscripts(clone)
 		out = append(out, clone)
 	}
 	return out
+}
+
+// deepCloneProjectedMap copies nested map/list values so projecting audio never
+// mutates the caller's item or its harness metadata.
+func deepCloneProjectedMap(values map[string]any) map[string]any {
+	if values == nil {
+		return nil
+	}
+	cloned := make(map[string]any, len(values))
+	for key, value := range values {
+		cloned[key] = deepCloneProjectedValue(value)
+	}
+	return cloned
+}
+
+func deepCloneProjectedValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		return deepCloneProjectedMap(typed)
+	case map[string]string:
+		cloned := make(map[string]string, len(typed))
+		for key, entry := range typed {
+			cloned[key] = entry
+		}
+		return cloned
+	case []any:
+		cloned := make([]any, len(typed))
+		for i := range typed {
+			cloned[i] = deepCloneProjectedValue(typed[i])
+		}
+		return cloned
+	case []map[string]any:
+		cloned := make([]map[string]any, len(typed))
+		for i := range typed {
+			cloned[i] = deepCloneProjectedMap(typed[i])
+		}
+		return cloned
+	case []string:
+		return append([]string(nil), typed...)
+	default:
+		return value
+	}
+}
+
+// retainAlignedProjectedMetadata keeps positional metadata aligned when an
+// uploaded audio part is projected away. A length-mismatched list is cleared,
+// matching Rust retain_aligned.
+func retainAlignedProjectedMetadata(item map[string]any, keep []bool) {
+	if item == nil || len(keep) == 0 {
+		return
+	}
+	retain := func(object map[string]any) {
+		for _, key := range []string{"content_item_kinds", "content_item_metadata"} {
+			raw, ok := object[key]
+			if !ok {
+				continue
+			}
+			values, ok := raw.([]any)
+			if !ok {
+				if list, ok := raw.([]string); ok {
+					values = make([]any, len(list))
+					for i := range list {
+						values[i] = list[i]
+					}
+				} else {
+					delete(object, key)
+					continue
+				}
+			}
+			if len(values) != len(keep) {
+				delete(object, key)
+				continue
+			}
+			aligned := make([]any, 0, len(values))
+			for i, value := range values {
+				if keep[i] {
+					aligned = append(aligned, value)
+				}
+			}
+			object[key] = aligned
+		}
+	}
+	retain(item)
+	if passthrough, ok := item["internal_chat_message_metadata_passthrough"].(map[string]any); ok {
+		cloned := make(map[string]any, len(passthrough))
+		for key, value := range passthrough {
+			cloned[key] = value
+		}
+		retain(cloned)
+		item["internal_chat_message_metadata_passthrough"] = cloned
+	}
+}
+
+// retainProjectedFileAudioTranscripts keeps persisted transcript evidence
+// paired with the uploaded audio that remains in the projected message.
+func retainProjectedFileAudioTranscripts(item map[string]any) {
+	var metadata map[string]any
+	switch raw := item["harness_metadata"].(type) {
+	case map[string]any:
+		metadata = raw
+	case json.RawMessage:
+		_ = json.Unmarshal(raw, &metadata)
+	case []byte:
+		_ = json.Unmarshal(raw, &metadata)
+	case string:
+		_ = json.Unmarshal([]byte(raw), &metadata)
+	}
+	if metadata == nil {
+		return
+	}
+	remaining := map[string]bool{}
+	if content := item["content"]; content != nil {
+		switch parts := content.(type) {
+		case []any:
+			for _, raw := range parts {
+				part, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if id := firstNonEmptyString(part["file_id"], part["fileId"]); id != "" {
+					remaining[id] = true
+				}
+			}
+		case []map[string]any:
+			for _, part := range parts {
+				if id := firstNonEmptyString(part["file_id"], part["fileId"]); id != "" {
+					remaining[id] = true
+				}
+			}
+		}
+	}
+	for _, key := range []string{"file_audio_transcripts", "omitted_tool_audio_transcripts"} {
+		raw, exists := metadata[key]
+		if !exists {
+			continue
+		}
+		switch values := raw.(type) {
+		case map[string]any:
+			cloned := make(map[string]any, len(values))
+			for id, value := range values {
+				if remaining[id] {
+					cloned[id] = value
+				}
+			}
+			if len(cloned) == 0 {
+				delete(metadata, key)
+			} else {
+				metadata[key] = cloned
+			}
+		case map[string]string:
+			cloned := make(map[string]string, len(values))
+			for id, value := range values {
+				if remaining[id] {
+					cloned[id] = value
+				}
+			}
+			if len(cloned) == 0 {
+				delete(metadata, key)
+			} else {
+				metadata[key] = cloned
+			}
+		case []any:
+			kept := make([]any, 0, len(values))
+			for _, rawID := range values {
+				if id := strings.TrimSpace(stringFromAny(rawID)); id != "" && remaining[id] {
+					kept = append(kept, rawID)
+				}
+			}
+			if len(kept) == 0 {
+				delete(metadata, key)
+			} else {
+				metadata[key] = kept
+			}
+		}
+	}
+	encoded, err := json.Marshal(metadata)
+	if err == nil {
+		item["harness_metadata"] = json.RawMessage(encoded)
+	}
 }
 
 // projectRejectedAudioParts drops rejected audio from either content shape the
 // pipeline produces: the wire form uses []any, while history blocks built from
 // stored session items use []map[string]any.
 func projectRejectedAudioParts(content any, rejected RejectedSet) (any, bool) {
+	kept, removed, _ := projectRejectedAudioPartsMask(content, rejected)
+	return kept, removed
+}
+
+func projectRejectedAudioPartsMask(content any, rejected RejectedSet) (any, bool, []bool) {
 	switch parts := content.(type) {
 	case []any:
 		kept := make([]any, 0, len(parts))
+		keep := make([]bool, 0, len(parts))
 		removed := false
 		for _, raw := range parts {
 			if part, ok := raw.(map[string]any); ok && isRejectedAudioPart(part, rejected) {
 				removed = true
+				keep = append(keep, false)
 				continue
 			}
 			kept = append(kept, raw)
+			keep = append(keep, true)
 		}
 		if !removed {
-			return content, false
+			return content, false, nil
 		}
-		return kept, true
+		return kept, true, keep
 	case []map[string]any:
 		kept := make([]map[string]any, 0, len(parts))
+		keep := make([]bool, 0, len(parts))
 		removed := false
 		for _, part := range parts {
 			if isRejectedAudioPart(part, rejected) {
 				removed = true
+				keep = append(keep, false)
 				continue
 			}
 			kept = append(kept, part)
+			keep = append(keep, true)
 		}
 		if !removed {
-			return content, false
+			return content, false, nil
 		}
-		return kept, true
+		return kept, true, keep
 	default:
-		return content, false
+		return content, false, nil
 	}
 }
 
@@ -765,24 +1001,33 @@ func isRejectedAudioPart(part map[string]any, rejected RejectedSet) bool {
 
 // IsInvalidAudioInput reports the terminal provider audio-validation failure.
 func IsInvalidAudioInput(err error) bool {
-	apiErr, ok := err.(*codexapi.APIError)
-	return ok && apiErr != nil && apiErr.Kind == codexapi.ErrorInvalidAudioInput
+	var apiErr *codexapi.APIError
+	return errors.As(err, &apiErr) && apiErr != nil && apiErr.Kind == codexapi.ErrorInvalidAudioInput
 }
 
 // PerRecordingAudioError reports whether the audio validation applies to one
 // clip rather than the whole request (Rust per_recording = code != "audio_too_large").
 func PerRecordingAudioError(err error) bool {
-	apiErr, ok := err.(*codexapi.APIError)
-	if !ok || apiErr == nil {
+	var apiErr *codexapi.APIError
+	if !errors.As(err, &apiErr) || apiErr == nil || apiErr.Kind != codexapi.ErrorInvalidAudioInput {
 		return false
 	}
-	return !strings.EqualFold(strings.TrimSpace(apiErr.AudioValidationCode), "audio_too_large")
+	if apiErr.AudioInputErrorKind != "" {
+		kind := codexapi.AudioInputErrorKind(apiErr.AudioInputErrorKind)
+		return kind == codexapi.AudioInputRecording || kind == codexapi.AudioInputRecordingTooLong
+	}
+	// Compatibility with callers/tests that only populate the validation code.
+	if !strings.EqualFold(strings.TrimSpace(apiErr.AudioValidationCode), "audio_too_large") {
+		return true
+	}
+	return codexapi.AudioInputErrorKindFor(apiErr.AudioValidationCode, apiErr.Message) == codexapi.AudioInputRecording ||
+		codexapi.AudioInputErrorKindFor(apiErr.AudioValidationCode, apiErr.Message) == codexapi.AudioInputRecordingTooLong
 }
 
 // IsUnknownFileError reports the provider's 404 for an expired uploaded file.
 func IsUnknownFileError(err error) bool {
-	apiErr, ok := err.(*codexapi.APIError)
-	if !ok || apiErr == nil || apiErr.Status != 404 {
+	var apiErr *codexapi.APIError
+	if !errors.As(err, &apiErr) || apiErr == nil || apiErr.Status != 404 {
 		return false
 	}
 	return strings.TrimSpace(apiErr.Message) == unknownFileMessage

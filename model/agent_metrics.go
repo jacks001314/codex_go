@@ -450,6 +450,9 @@ func websocketContinuationFor(request *AgentRequest, connectionReused bool) (pre
 	if request != nil && request.GuardianReplayTool != nil {
 		return "", "full", "guardian_replay"
 	}
+	if request != nil && request.DiscardWebsocketContinuation {
+		return "", "full", "audio_retry"
+	}
 	if request != nil {
 		previousResponseID = request.PreviousResponseID
 	}

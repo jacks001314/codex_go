@@ -223,7 +223,7 @@ func terminalProviderError(body *responsesAgentAPIErrorBody, status int) *codexa
 		if message == "" {
 			message = AudioInputFallbackMessage
 		}
-		return &codexapi.APIError{Kind: codexapi.ErrorInvalidAudioInput, Status: status, Message: message, AudioValidationCode: code}
+		return &codexapi.APIError{Kind: codexapi.ErrorInvalidAudioInput, Status: status, Message: message, AudioValidationCode: code, AudioInputErrorKind: string(codexapi.AudioInputErrorKindFor(code, message))}
 	}
 	switch code {
 	case "api_key_spend_limit_exceeded", "project_spend_limit_exceeded", "organization_spend_limit_exceeded":
@@ -3548,7 +3548,7 @@ func responseFailedError(data []byte) error {
 	if code, message, ok := audioInputErrorBody(rawError); ok {
 		// Rust #58434: audio validation failures are terminal and keep the
 		// provider message (falling back when it is absent or blank).
-		return &codexapi.APIError{Kind: codexapi.ErrorInvalidAudioInput, Message: message, AudioValidationCode: code}
+		return &codexapi.APIError{Kind: codexapi.ErrorInvalidAudioInput, Message: message, AudioValidationCode: code, AudioInputErrorKind: string(codexapi.AudioInputErrorKindFor(code, message))}
 	}
 	if _, message, ok := flexUnavailableErrorBody(rawError); ok {
 		return &codexapi.APIError{
