@@ -1589,13 +1589,17 @@ func commandApprovalPrefixHasLineBreak(prefix []string) bool {
 	return false
 }
 
+// prepareInteractiveLaunchConfig is the deferred launch-owned config
+// preparation (Rust #70168). Target discovery and successful daemon attachment
+// do not need it; only the selected launch path invokes it.
+var prepareInteractiveLaunchConfig = pinInteractiveSearchMCPPreference
+
 func runInteractive(ctx context.Context, root *cli.RootOptions, stdin io.Reader, stdout, stderr io.Writer) error {
 	if root == nil {
 		root = &cli.RootOptions{}
 	}
 	cleanRoot := *root
 	cleanRoot.Prompt = normalizeInteractivePrompt(cleanRoot.Prompt)
-	pinInteractiveSearchMCPPreference(&cleanRoot)
 	root = &cleanRoot
 	// Rust #46088: --no-daemon excludes the shared background server, so the
 	// combination with an explicit remote is rejected up front.
@@ -1668,13 +1672,20 @@ func runInteractive(ctx context.Context, root *cli.RootOptions, stdin io.Reader,
 	}
 	if remoteEndpoint != nil {
 		if strings.TrimSpace(root.Prompt) != "" {
+			prepareInteractiveLaunchConfig(root)
 			return runInteractiveRemotePrompt(ctx, root, remoteEndpoint, stdout, stderr)
 		}
 		if shouldRunInteractiveTUI(stdin, stdout) {
+			prepareInteractiveLaunchConfig(root)
 			return runInteractiveRemoteTUI(ctx, root, remoteEndpoint, stdin, stdout, stderr)
 		}
+		prepareInteractiveLaunchConfig(root)
 		return errors.New("interactive remote app-server TUI requires a real terminal")
 	}
+	// Target selection is complete: this launch runs embedded. Prepare its
+	// launch-owned config now, after daemon discovery/compatibility, instead of
+	// before the shared daemon probe (Rust #70168).
+	prepareInteractiveLaunchConfig(root)
 	if strings.TrimSpace(root.Prompt) != "" {
 		return runInteractivePrompt(ctx, root, stdin, stdout, stderr)
 	}
@@ -7253,6 +7264,22 @@ func nonEmptyStringsApp(values []string) []string {
 		}
 	}
 	return out
+}
+
+func interactiveUIStateWithoutConfig(root *cli.RootOptions) *codextui.State {
+	options := &codextui.Options{}
+	if root != nil {
+		options.Model = strings.TrimSpace(root.Shared.Model)
+		options.ReasoningEffort = strings.TrimSpace(root.Shared.ModelReasoningEffort)
+		options.ApprovalPolicy = strings.TrimSpace(root.Shared.ApprovalPolicy)
+		options.Sandbox = strings.TrimSpace(root.Shared.Sandbox)
+		options.Search = root.Shared.Search
+		options.NoAltScreen = root.Shared.NoAltScreen
+	}
+	options.CWD = interactiveSessionPickerCWD(root)
+	options.Model = firstNonEmptyLocal(options.Model, interactiveDefaultModel())
+	options.ReasoningEffort = firstNonEmptyLocal(options.ReasoningEffort, interactiveDefaultReasoningEffort(options.Model))
+	return codextui.NewState(options)
 }
 
 func interactiveUIState(root *cli.RootOptions) *codextui.State {

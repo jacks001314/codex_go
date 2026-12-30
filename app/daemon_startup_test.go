@@ -218,6 +218,66 @@ func TestLocalDaemonEndpointForLaunchLikeRust(t *testing.T) {
 	}
 }
 
+// Rust #70168: finding and attaching to the shared daemon must not prepare
+// launch-owned config. Missing sockets and an embedded fallback still reach
+// that prep after target selection.
+func TestInteractiveDaemonConfigPreparationIsDeferredLikeRust(t *testing.T) {
+	originalPin := prepareInteractiveLaunchConfig
+	originalFeature := daemonAutoStartFeature
+	originalStart := daemonAutoStartStart
+	originalRead := daemonCompatibilityRead
+	t.Cleanup(func() {
+		prepareInteractiveLaunchConfig = originalPin
+		daemonAutoStartFeature = originalFeature
+		daemonAutoStartStart = originalStart
+		daemonCompatibilityRead = originalRead
+	})
+	home := privateTempHome(t)
+	t.Setenv("CODEX_HOME", home)
+	t.Setenv("TERM", "xterm-256color")
+	prepared := 0
+	prepareInteractiveLaunchConfig = func(*cli.RootOptions) { prepared++ }
+	daemonAutoStartFeature = func(*cli.RootOptions) bool { return true }
+	// A reachable auto-started daemon reaches the remote launch path, where
+	// launch-owned prep is invoked once before opening the TUI.
+	daemonAutoStartStart = func(*cli.RootOptions) (string, error) { return "/tmp/r70168.sock", nil }
+	daemonCompatibilityRead = func(context.Context, *appserverdaemon.RemoteAppServerEndpoint, string, bool) (*daemonCompatibilityReadback, error) {
+		return &daemonCompatibilityReadback{}, nil
+	}
+	var stderr bytes.Buffer
+	err := runInteractive(context.Background(), &cli.RootOptions{}, strings.NewReader(""), io.Discard, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "interactive remote app-server TUI requires a real terminal") {
+		t.Fatalf("remote launch error = %v stderr=%q", err, stderr.String())
+	}
+	if prepared != 1 {
+		t.Fatalf("deferred config preparations = %d, want 1 for remote launch", prepared)
+	}
+	// A missing auto-started daemon fails before any launch-owned config prep.
+	daemonAutoStartStart = func(*cli.RootOptions) (string, error) { return "", errors.New("daemon missing") }
+	prepared = 0
+	err = runInteractive(context.Background(), &cli.RootOptions{}, strings.NewReader("no\n"), io.Discard, &stderr)
+	if err == nil || !strings.Contains(stderr.String(), "daemon missing") {
+		t.Fatalf("missing daemon error = %v stderr=%q", err, stderr.String())
+	}
+	if prepared != 0 {
+		t.Fatalf("missing daemon prepared config %d times", prepared)
+	}
+	// An existing daemon that fails the compatibility handshake likewise must
+	// not run config prep before reporting the daemon failure.
+	daemonAutoStartStart = func(*cli.RootOptions) (string, error) { return "/tmp/r70168.sock", nil }
+	daemonCompatibilityRead = func(context.Context, *appserverdaemon.RemoteAppServerEndpoint, string, bool) (*daemonCompatibilityReadback, error) {
+		return nil, errDaemonCompatibilityConnect
+	}
+	prepared = 0
+	err = runInteractive(context.Background(), &cli.RootOptions{}, strings.NewReader("no\n"), io.Discard, &stderr)
+	if err == nil || !strings.Contains(stderr.String(), "could not connect to check daemon feature settings") {
+		t.Fatalf("failed handshake error = %v stderr=%q", err, stderr.String())
+	}
+	if prepared != 0 {
+		t.Fatalf("failed handshake prepared config %d times", prepared)
+	}
+}
+
 // TestNoDaemonRejectionsLikeRust mirrors Rust #46088's incompatible command
 // combinations.
 func TestNoDaemonRejectionsLikeRust(t *testing.T) {

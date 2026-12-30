@@ -532,18 +532,12 @@ func remoteTUITaskToolsHostForSession(mode ThreadParamsMode, endpoint *appserver
 }
 
 func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoint *appserverdaemon.RemoteAppServerEndpoint, stdin io.Reader, stdout io.Writer, stderr io.Writer) error {
-	launchMode := statsigLaunchLocalTUI
-	if interactiveRemoteEndpointIsExplicitRemote(root) {
-		launchMode = statsigLaunchRemoteTUI
-	}
-	statsigRuntime := startStatsigLaunch(ctx, loadInteractiveStatsigConfig(root), auth.DefaultCodexHome(), launchMode)
-	defer finishStatsigHost(context.Background(), statsigRuntime)
-	state := interactiveUIState(root)
-	// Pin the launch-owned MCP search preference for this TUI lifetime. The
-	// remote server's settings/write replies may update the picker, but they
-	// must not change the preference used by this process's connections.
+	// Rust #70168: a remote daemon target owns the effective server settings;
+	// the client loads its own config only when the connected server cannot
+	// provide them.
+	state := interactiveUIStateWithoutConfig(root)
 	pinInteractiveSearchMCPPreference(root)
-	settings := interactiveTUISettings(root)
+	settings := codextea.SettingsWriteResult{}
 	// Rust #53859: a remote TUI records the same launch observation, tagged with
 	// the actual connection mode.
 	appServerMode := "remote"
@@ -574,6 +568,8 @@ func runInteractiveRemoteTUI(ctx context.Context, root *cli.RootOptions, endpoin
 		settings = remoteSettings
 		restoreSearchMCPFeatureSettings(&settings, root)
 		statuslineFeatureEnabled = codextea.StatuslineFeatureEnabledFromConfig(remoteSettings.FeatureSettings)
+	} else {
+		settings = interactiveTUISettings(root)
 	}
 	settings = interactiveScreenReaderAnimationSettings(settings)
 	keymapConfig := interactiveKeymapConfig(root)
