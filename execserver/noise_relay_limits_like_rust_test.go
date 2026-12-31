@@ -28,8 +28,8 @@ func TestNoiseRelayLimitsMatchRustLikeRust(t *testing.T) {
 // handshake still fits.
 func TestNoiseRelayOutgoingQueueLeavesRoomForLastHandshakeLikeRust(t *testing.T) {
 	outgoing := newNoiseRelayOutgoingQueue()
-	if cap(outgoing) != maxActiveNoiseRelayStreams {
-		t.Fatalf("outgoing queue capacity = %d, want %d", cap(outgoing), maxActiveNoiseRelayStreams)
+	if cap(outgoing.items) != maxActiveNoiseRelayStreams {
+		t.Fatalf("outgoing queue capacity = %d, want %d", cap(outgoing.items), maxActiveNoiseRelayStreams)
 	}
 	for index := 0; index < maxActiveNoiseRelayStreams-1; index++ {
 		if err := queueRelayFrame(outgoing, newRelayDataFrame(strconv.Itoa(index), 0, []byte{1})); err != nil {

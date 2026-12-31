@@ -276,6 +276,37 @@ type remoteRelayClosedStream struct {
 	instanceID uint64
 }
 
+type remoteRelayOutbound struct {
+	frame []byte
+	done  chan struct{}
+}
+
+type remoteRelayOutgoingQueue struct {
+	items chan remoteRelayOutbound
+}
+
+func newNoiseRelayOutgoingQueue() *remoteRelayOutgoingQueue {
+	return &remoteRelayOutgoingQueue{items: make(chan remoteRelayOutbound, maxActiveNoiseRelayStreams)}
+}
+
+func (q *remoteRelayOutgoingQueue) queue(frame []byte) bool {
+	select {
+	case q.items <- remoteRelayOutbound{frame: frame}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (q *remoteRelayOutgoingQueue) queueWait(ctx context.Context, frame []byte) error {
+	select {
+	case q.items <- remoteRelayOutbound{frame: frame}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 func (s *Server) serveNoiseRelayConnection(
 	ctx context.Context,
 	conn *websocket.Conn,
@@ -311,7 +342,7 @@ func (s *Server) serveNoiseRelayConnectionWithAdmission(
 	writerDone := make(chan error, 1)
 	validationDone := make(chan remoteRelayValidationResult, maxPendingHandshakeValidations)
 	closedStreams := make(chan remoteRelayClosedStream, maxActiveNoiseRelayStreams)
-	transportDiag := newRelayTransportDiagnostics(outgoing, incoming)
+	transportDiag := newRelayTransportDiagnostics(outgoing.items, incoming)
 	defer transportDiag.logClosure()
 
 	go runRemoteRelayWriter(connectionCtx, conn, outgoing, writerDone, transportDiag)
@@ -538,7 +569,7 @@ func (s *Server) serveNoiseRelayConnectionWithAdmission(
 // pin the relay writer forever.
 const remoteRelayWriteTimeout = 60 * time.Second
 
-func runRemoteRelayWriter(ctx context.Context, conn *websocket.Conn, outgoing <-chan []byte, done chan<- error, diagnostics *relayTransportDiagnostics) {
+func runRemoteRelayWriter(ctx context.Context, conn *websocket.Conn, outgoing *remoteRelayOutgoingQueue, done chan<- error, diagnostics *relayTransportDiagnostics) {
 	ticker := time.NewTicker(remoteRelayKeepaliveInterval)
 	defer ticker.Stop()
 	for {
@@ -546,13 +577,17 @@ func runRemoteRelayWriter(ctx context.Context, conn *websocket.Conn, outgoing <-
 		case <-ctx.Done():
 			done <- nil
 			return
-		case payload := <-outgoing:
+		case payload := <-outgoing.items:
+			payload.frame = append([]byte(nil), payload.frame...)
+			if payload.done != nil {
+				close(payload.done)
+			}
 			diagnostics.recordMessageDequeued()
 			diagnostics.recordWriteStart("data")
 			// The write budget is independent of pong deadlines: a pong may clear
 			// its own deadline, never the in-flight write.
 			writeCtx, cancelWrite := context.WithTimeout(ctx, remoteRelayWriteTimeout)
-			err := conn.Write(writeCtx, websocket.MessageBinary, payload)
+			err := conn.Write(writeCtx, websocket.MessageBinary, payload.frame)
 			cancelWrite()
 			if err != nil {
 				diagnostics.setExitReason(relayWriteExitReason(err))
@@ -700,36 +735,23 @@ func noiseChannelPrologue(environmentID string, registrationID string, streamID 
 	return prologue
 }
 
-// newNoiseRelayOutgoingQueue builds the shared physical outgoing queue for
-// one relay connection. Rust #70350 sizes it to the active stream limit so
-// 255 busy streams can each queue a frame while still leaving room for the
-// last handshake.
-func newNoiseRelayOutgoingQueue() chan []byte {
-	return make(chan []byte, maxActiveNoiseRelayStreams)
-}
-
-func queueRelayReset(outgoing chan<- []byte, streamID string) {
+func queueRelayReset(outgoing *remoteRelayOutgoingQueue, streamID string) {
 	encoded, err := encodeRelayMessageFrame(newRelayResetFrame(streamID))
 	if err != nil {
 		return
 	}
-	select {
-	case outgoing <- encoded:
-	default:
-	}
+	outgoing.queue(encoded)
 }
 
-func queueRelayFrame(outgoing chan<- []byte, frame relayMessageFrame) error {
+func queueRelayFrame(outgoing *remoteRelayOutgoingQueue, frame relayMessageFrame) error {
 	encoded, err := encodeRelayMessageFrame(frame)
 	if err != nil {
 		return err
 	}
-	select {
-	case outgoing <- encoded:
-		return nil
-	default:
+	if !outgoing.queue(encoded) {
 		return errors.New("Noise relay outgoing queue is full")
 	}
+	return nil
 }
 
 type remoteNoiseVirtualStream struct {
@@ -751,7 +773,7 @@ func newRemoteNoiseVirtualStream(
 	streamID string,
 	instanceID uint64,
 	transport *clatter.TransportState,
-	outgoing chan<- []byte,
+	outgoing *remoteRelayOutgoingQueue,
 	closed chan<- remoteRelayClosedStream,
 ) *remoteNoiseVirtualStream {
 	streamCtx, cancel := context.WithCancel(ctx)
@@ -768,10 +790,23 @@ func newRemoteNoiseVirtualStream(
 			// exec-server WebSocket instead of serving it here.
 			_ = server.serveForwardedStream(streamCtx, serverConn)
 		} else {
+			writer := &synchronizedWriter{w: serverConn}
+			serveCtx := streamCtx
+			if server.supportsBinaryResponses() {
+				streams := newBinaryResponseStreams()
+				serveCtx = withBinaryResponseContext(serveCtx, streams, func(frame *binaryFrame) error {
+					encoded, err := encodeInternalBinaryOutbound(frame)
+					if err != nil {
+						return err
+					}
+					_, err = writer.Write(encoded)
+					return err
+				})
+			}
 			// Rust #39235: when the JSON-RPC processor exits before the writer
 			// task, the physical relay still resets the corresponding harness
 			// stream so the peer does not wait on a dead connection.
-			_ = server.serveConnectionStream(streamCtx, serverConn, serverConn)
+			_ = server.serveConnectionStream(serveCtx, serverConn, writer)
 		}
 		queueRelayReset(outgoing, streamID)
 	}()
@@ -796,13 +831,16 @@ func (s *remoteNoiseVirtualStream) Receive(data relayData) error {
 		if err != nil {
 			return fmt.Errorf("Noise relay decryption failed: %w", err)
 		}
-		messages, err := s.decoder.Push(plaintext[:length])
+		decoded, err := s.decoder.PushFrames(plaintext[:length])
 		if err != nil {
 			return err
 		}
-		for _, message := range messages {
+		for _, inbound := range decoded {
+			if inbound.binary != nil {
+				return errors.New("Noise relay received unexpected binary response frame")
+			}
 			select {
-			case s.incoming <- message:
+			case s.incoming <- inbound.message:
 			default:
 				return errors.New("Noise virtual stream inbound queue is full or closed")
 			}
@@ -827,7 +865,7 @@ func (s *remoteNoiseVirtualStream) runInboundWriter(ctx context.Context) {
 	}
 }
 
-func (s *remoteNoiseVirtualStream) runOutboundReader(ctx context.Context, outgoing chan<- []byte, closed chan<- remoteRelayClosedStream) {
+func (s *remoteNoiseVirtualStream) runOutboundReader(ctx context.Context, outgoing *remoteRelayOutgoingQueue, closed chan<- remoteRelayClosedStream) {
 	defer func() {
 		select {
 		case closed <- remoteRelayClosedStream{streamID: s.streamID, instanceID: s.instanceID}:
@@ -837,13 +875,23 @@ func (s *remoteNoiseVirtualStream) runOutboundReader(ctx context.Context, outgoi
 	reader := bufio.NewReader(s.conn)
 	var nextSeq uint32
 	for {
-		message, err := readRemoteRelayJSONLine(reader)
+		message, err := readRemoteRelayPeerLine(reader)
 		if err != nil {
 			return
 		}
-		framed := make([]byte, 4, len(message)+4)
-		binary.BigEndian.PutUint32(framed, uint32(len(message)))
-		framed = append(framed, message...)
+		framed, isBinary, err := decodeInternalBinaryOutbound(message)
+		if err != nil {
+			return
+		}
+		if !isBinary {
+			if !json.Valid(message) {
+				return
+			}
+			framed, err = frameLengthPrefixed(message)
+			if err != nil {
+				return
+			}
+		}
 		for len(framed) > 0 {
 			chunkLen := min(len(framed), noiseRecordPlaintextLen)
 			ciphertext := make([]byte, chunkLen+clatter.TagLen)
@@ -928,6 +976,43 @@ func (d *remoteJSONRPCDecoder) Push(plaintext []byte) ([][]byte, error) {
 		return nil, errors.New("Noise relay JSON-RPC reassembly buffer exceeds maximum length")
 	}
 	return messages, nil
+}
+
+// PushFrames decodes authenticated application messages that may carry either
+// JSON-RPC text or a negotiated binary response frame.
+func (d *remoteJSONRPCDecoder) PushFrames(plaintext []byte) ([]clientInboundFrame, error) {
+	if len(plaintext) > noiseRecordPlaintextLen {
+		return nil, errors.New("Noise relay plaintext record exceeds maximum length")
+	}
+	d.buffered = append(d.buffered, plaintext...)
+	var frames []clientInboundFrame
+	for len(d.buffered) >= 4 {
+		messageLen := int(binary.BigEndian.Uint32(d.buffered[:4]))
+		if messageLen == 0 || messageLen > maxNoiseJSONRPCMessageLen {
+			return nil, errors.New("Noise relay JSON-RPC message has invalid length")
+		}
+		if len(d.buffered) < 4+messageLen {
+			break
+		}
+		payload := append([]byte(nil), d.buffered[4:4+messageLen]...)
+		d.buffered = d.buffered[4+messageLen:]
+		if len(payload) > 0 && (payload[0] == 0 || payload[0] == 1) {
+			frame, err := decodeBinaryFrame(payload)
+			if err != nil {
+				return nil, err
+			}
+			frames = append(frames, clientInboundFrame{binary: frame})
+			continue
+		}
+		if !json.Valid(payload) {
+			return nil, errors.New("Noise relay JSON-RPC message is invalid")
+		}
+		frames = append(frames, clientInboundFrame{message: payload})
+	}
+	if len(d.buffered) > 4+maxNoiseJSONRPCMessageLen {
+		return nil, errors.New("Noise relay JSON-RPC reassembly buffer exceeds maximum length")
+	}
+	return frames, nil
 }
 
 type remoteOrderedCiphertexts struct {

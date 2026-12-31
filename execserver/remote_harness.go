@@ -285,16 +285,17 @@ func DialNoiseRendezvousClient(
 		return nil, fmt.Errorf("failed to generate Noise harness identity: %w", err)
 	}
 	client := &Client{
-		clientName:   clientName,
-		nextID:       1,
-		nextHTTPID:   1,
-		pending:      map[int64]chan RpcCompletion{},
-		sessions:     map[string]*clientProcessSession{},
-		httpStreams:  map[string]*HTTPBodyStream{},
-		inboundIDs:   map[int64]struct{}{},
-		inboundSlots: make(chan struct{}, MaxInFlightServerRequests),
-		done:         make(chan struct{}),
-		cleanup:      identity.Destroy,
+		clientName:    clientName,
+		nextID:        1,
+		nextHTTPID:    1,
+		pending:       map[int64]chan RpcCompletion{},
+		binaryPending: map[int64]*binaryResponseReceiver{},
+		sessions:      map[string]*clientProcessSession{},
+		httpStreams:   map[string]*HTTPBodyStream{},
+		inboundIDs:    map[int64]struct{}{},
+		inboundSlots:  make(chan struct{}, MaxInFlightServerRequests),
+		done:          make(chan struct{}),
+		cleanup:       identity.Destroy,
 	}
 	// openWithProvisioningDeadline builds the connection opener for one
 	// deadline. Reconnects reuse the client's opener with no provisioning
@@ -447,6 +448,7 @@ func DialNoiseRendezvousClient(
 	client.sessionID = initialized.SessionID
 	client.executorRegistrationID = strings.TrimSpace(metadata.executorRegistrationID)
 	client.executorPublicKey = metadata.executorPublicKey
+	client.setInitializeBinaryCapability(conn, initialized)
 	client.rememberEnvironmentInfo(initialized.EnvironmentInfo)
 	go client.readLoop(conn)
 	return client, nil
@@ -566,7 +568,7 @@ type noiseHarnessClientConnection struct {
 	nextSeq         uint32
 	reorder         remoteOrderedCiphertexts
 	decoder         remoteJSONRPCDecoder
-	pending         [][]byte
+	pending         []clientInboundFrame
 	keepaliveCancel context.CancelFunc
 	closeOnce       sync.Once
 	closeErr        error
@@ -819,23 +821,23 @@ func (c *noiseHarnessClientConnection) Write(ctx context.Context, message []byte
 	return nil
 }
 
-func (c *noiseHarnessClientConnection) Read(ctx context.Context) ([]byte, error) {
+func (c *noiseHarnessClientConnection) readInboundFrame(ctx context.Context) (clientInboundFrame, error) {
 	if len(c.pending) != 0 {
-		message := c.pending[0]
+		frame := c.pending[0]
 		c.pending = c.pending[1:]
-		return message, nil
+		return frame, nil
 	}
 	for {
 		messageType, payload, err := c.conn.Read(ctx)
 		if err != nil {
-			return nil, err
+			return clientInboundFrame{}, err
 		}
 		if messageType != websocket.MessageBinary {
-			return nil, errors.New("Noise relay transport expects binary protobuf frames")
+			return clientInboundFrame{}, errors.New("Noise relay transport expects binary protobuf frames")
 		}
 		frame, err := decodeRelayMessageFrame(payload)
 		if err != nil {
-			return nil, err
+			return clientInboundFrame{}, err
 		}
 		if frame.StreamID != c.streamID {
 			continue
@@ -844,39 +846,54 @@ func (c *noiseHarnessClientConnection) Read(ctx context.Context) ([]byte, error)
 		case relayFrameData:
 			ciphertexts, err := c.reorder.Push(frame.Data.Seq, frame.Data.Payload)
 			if err != nil {
-				return nil, err
+				return clientInboundFrame{}, err
 			}
 			for _, ciphertext := range ciphertexts {
 				if len(ciphertext) < clatter.TagLen {
-					return nil, errors.New("Noise relay ciphertext is too short")
+					return clientInboundFrame{}, errors.New("Noise relay ciphertext is too short")
 				}
 				plaintext := make([]byte, len(ciphertext)-clatter.TagLen)
 				c.transportMu.RLock()
 				plaintextLen, err := c.transport.Receive(ciphertext, plaintext)
 				c.transportMu.RUnlock()
 				if err != nil {
-					return nil, fmt.Errorf("Noise relay decryption failed: %w", err)
+					return clientInboundFrame{}, fmt.Errorf("Noise relay decryption failed: %w", err)
 				}
-				messages, err := c.decoder.Push(plaintext[:plaintextLen])
+				frames, err := c.decoder.PushFrames(plaintext[:plaintextLen])
 				if err != nil {
-					return nil, err
+					return clientInboundFrame{}, err
 				}
-				c.pending = append(c.pending, messages...)
+				c.pending = append(c.pending, frames...)
 			}
 			if len(c.pending) != 0 {
-				message := c.pending[0]
+				frame := c.pending[0]
 				c.pending = c.pending[1:]
-				return message, nil
+				return frame, nil
 			}
 		case relayFrameReset:
-			return nil, errors.New("Noise relay stream reset")
+			return clientInboundFrame{}, errors.New("Noise relay stream reset")
 		case relayFrameAck, relayFrameResume, relayFrameHeartbeat:
 		case relayFrameHandshake:
-			return nil, errors.New("Noise relay received invalid post-handshake frame")
+			return clientInboundFrame{}, errors.New("Noise relay received invalid post-handshake frame")
 		default:
-			return nil, errors.New("Noise relay received invalid post-handshake frame")
+			return clientInboundFrame{}, errors.New("Noise relay received invalid post-handshake frame")
 		}
 	}
+}
+
+func (c *noiseHarnessClientConnection) readClientInboundFrame(ctx context.Context) (clientInboundFrame, error) {
+	return c.readInboundFrame(ctx)
+}
+
+func (c *noiseHarnessClientConnection) Read(ctx context.Context) ([]byte, error) {
+	frame, err := c.readInboundFrame(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if frame.binary != nil {
+		return nil, errors.New("Noise relay binary frame requires negotiated streaming")
+	}
+	return frame.message, nil
 }
 
 func (c *noiseHarnessClientConnection) Close() error {

@@ -70,14 +70,14 @@ func (c *capturedDiagnosticLog) find(message string) *capturedLogRecord {
 // summaries report fixed categories plus local counters only.
 func TestNoiseTransportClosureDiagnosticsLikeRust(t *testing.T) {
 	capture := captureDiagnosticLogs(t)
-	outgoing := make(chan []byte, 4)
+	outgoing := make(chan remoteRelayOutbound, 4)
 	incoming := make(chan remoteRelayIncoming, 8)
 	diagnostics := newRelayTransportDiagnostics(outgoing, incoming)
 	diagnostics.recordMessageDequeued()
 	diagnostics.recordWriteStart("data")
 	diagnostics.recordWriteComplete("data", 3)
 	diagnostics.recordFrameRead()
-	outgoing <- []byte("queued")
+	outgoing <- remoteRelayOutbound{frame: []byte("queued")}
 	diagnostics.setExitReason(relayExitWebsocketWriteTimeout)
 	diagnostics.logClosure()
 

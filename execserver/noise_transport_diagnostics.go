@@ -91,11 +91,11 @@ type relayTransportDiagnostics struct {
 	lastPingAt    time.Time
 	readReason    string
 	exitReason    relayTransportExitReason
-	outgoingQueue chan []byte
+	outgoingQueue chan remoteRelayOutbound
 	incomingQueue chan remoteRelayIncoming
 }
 
-func newRelayTransportDiagnostics(outgoing chan []byte, incoming chan remoteRelayIncoming) *relayTransportDiagnostics {
+func newRelayTransportDiagnostics(outgoing chan remoteRelayOutbound, incoming chan remoteRelayIncoming) *relayTransportDiagnostics {
 	now := time.Now()
 	return &relayTransportDiagnostics{
 		connectedAt: now, lastReadAt: now, lastWriteAt: now,

@@ -72,6 +72,7 @@ const (
 	MethodCapabilitiesDiscover   = MethodCapabilityRootsDiscover
 	MethodCapabilitiesDiscoverV2 = "capabilities/discoverV2"
 	MethodHTTPRequestBodyDelta   = "http/request/bodyDelta"
+	MethodStreamControl          = "rpc/streamControl"
 )
 
 func (s *ProcessSandboxType) UnmarshalJSON(data []byte) error {
@@ -708,6 +709,9 @@ type InitializeParams struct {
 
 type InitializeResponse struct {
 	SessionID string `json:"sessionId"`
+	// CheckedBinaryFileRead advertises negotiated, sandboxed no-follow binary
+	// streaming responses on this physical connection (Rust #71239).
+	CheckedBinaryFileRead bool `json:"checkedBinaryFileRead,omitempty"`
 	// EnvironmentInfo is the executor metadata at initialization, with the same
 	// shape as environment/info (Rust #43513).
 	EnvironmentInfo *EnvironmentInfo `json:"environmentInfo,omitempty"`
@@ -954,6 +958,21 @@ type FSReadFileParams struct {
 	Path           string                    `json:"path"`
 	Sandbox        *FileSystemSandboxContext `json:"sandbox,omitempty"`
 	FollowSymlinks *bool                     `json:"followSymlinks,omitempty"`
+	// StreamResponse opts a Noise request into a binary, checked download.
+	// Legacy readers ignore the unknown option, so callers must first check
+	// InitializeResponse.CheckedBinaryFileRead on the same connection.
+	StreamResponse bool `json:"streamResponse,omitempty"`
+	// CheckConfig asks the executor to resolve paths and local settings before
+	// opening a file. A conditional grant is opened only on the same connection.
+	CheckConfig *EnvironmentConfigReadParams `json:"checkConfig,omitempty"`
+}
+
+// FileReadContext is the policy input returned by a conditional streaming read
+// instead of a file body. The file has not been opened.
+type FileReadContext struct {
+	Path   string                        `json:"path"`
+	Root   string                        `json:"root"`
+	Config EnvironmentConfigReadResponse `json:"config"`
 }
 
 type FSReadFileResponse struct {
@@ -1602,6 +1621,13 @@ func (s *Server) serveConnectionStream(ctx context.Context, stdin io.Reader, std
 	return s.serveStream(ctx, stdin, stdout, false, s.concurrentRequestsLimit())
 }
 
+func (s *Server) supportsBinaryResponses() bool {
+	if s == nil {
+		return false
+	}
+	return s.forwardDestinationURL() == "" && s.concurrentRequestsLimit() > 1
+}
+
 func (s *Server) serveStream(ctx context.Context, stdin io.Reader, stdout io.Writer, shutdownSessions bool, dispatchLimit int) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1777,6 +1803,9 @@ func clientMessageClosesConnection(ctx context.Context, line []byte) bool {
 		if err := json.Unmarshal(methodJSON, &method); err != nil || hasID {
 			return false
 		}
+		if method == MethodStreamControl {
+			return false
+		}
 		if method != MethodInitialized {
 			return true
 		}
@@ -1822,6 +1851,9 @@ func (s *Server) dispatchLine(ctx context.Context, line []byte, connectionLabel 
 		}
 		if req.Method == "" {
 			return malformedRPCResponse(connectionLabel, errors.New("JSON-RPC request is missing method")), true, nil
+		}
+		if req.Method == MethodFSReadFile && binaryResponseFromContext(ctx) != nil {
+			return s.dispatchStreamingFileRead(ctx, &req)
 		}
 		trace := TraceContext{}
 		if req.TraceContext != nil {
@@ -1870,8 +1902,81 @@ func (s *Server) dispatchLine(ctx context.Context, line []byte, connectionLabel 
 			}
 			state.mu.Unlock()
 		}
+		return nil, false, nil
+	}
+	if note.Method == MethodStreamControl {
+		binaryCtx := binaryResponseFromContext(ctx)
+		if binaryCtx == nil {
+			return nil, false, nil
+		}
+		control, controlErr := decodeStreamControl(note.Params)
+		if controlErr != nil {
+			return malformedRPCResponse(connectionLabel, controlErr), true, nil
+		}
+		binaryCtx.streams.control(control)
+		return nil, false, nil
 	}
 	return nil, false, nil
+}
+
+func (s *Server) dispatchStreamingFileRead(ctx context.Context, req *request) (any, bool, *execServerRequestTiming) {
+	receivedAt := time.Now()
+	binaryCtx := binaryResponseFromContext(ctx)
+	if binaryCtx == nil {
+		return malformedRPCResponse("exec-server", errors.New("binary response unavailable")), true, nil
+	}
+	var params FSReadFileParams
+	if err := decodeParams(req.Params, &params); err != nil {
+		return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+	}
+	if !params.StreamResponse {
+		if params.CheckConfig != nil {
+			err := requestError(-32602, "checkConfig requires a streaming read")
+			return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+		}
+		trace := TraceContext{}
+		if req.TraceContext != nil {
+			trace = *req.TraceContext
+		}
+		if trace.IsZero() {
+			trace = NewTraceContext()
+		}
+		result, err := s.handleRequest(withTraceContext(ctx, trace), req)
+		if err != nil {
+			return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+		}
+		return response{ID: req.ID, Result: result, TraceContext: &trace}, true, &execServerRequestTiming{method: MethodFSReadFile, result: "success", receivedAt: receivedAt, startedAt: receivedAt}
+	}
+	if err := requireInitializedFor(ctx, "filesystem"); err != nil {
+		return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+	}
+	var streamID int64
+	switch id := req.ID.value.(type) {
+	case int64:
+		streamID = id
+	case int:
+		streamID = int64(id)
+	default:
+		err := requestError(-32602, "binary response requires a numeric request id")
+		return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+	}
+	stream, err := binaryCtx.streams.reserve(streamID)
+	if err != nil {
+		return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+	}
+	defer binaryCtx.streams.release(stream)
+	if err := validateFSWirePath("path", params.Path, params.Sandbox); err != nil {
+		return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: receivedAt}
+	}
+	s.applyFSSandboxRuntimeOptions(params.Sandbox)
+	result, err := s.streamFile(ctx, &params, stream, binaryCtx.write)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil, false, &execServerRequestTiming{method: MethodFSReadFile, result: "canceled", receivedAt: receivedAt, startedAt: time.Now()}
+		}
+		return errorResponseForRequest(req.ID, err), true, &execServerRequestTiming{method: MethodFSReadFile, result: "error", receivedAt: receivedAt, startedAt: time.Now()}
+	}
+	return response{ID: req.ID, Result: result}, true, &execServerRequestTiming{method: MethodFSReadFile, result: "success", receivedAt: receivedAt, startedAt: time.Now()}
 }
 
 func malformedRPCResponse(connectionLabel string, err error) response {
@@ -1921,10 +2026,11 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 			}
 			return nil, err
 		}
+		binaryCapable := binaryResponseStreamsFromContext(ctx) != nil
 		if entry == nil {
-			return InitializeResponse{SessionID: uuid.NewString(), EnvironmentInfo: s.localEnvironmentInfoForConnection(ctx)}, nil
+			return InitializeResponse{SessionID: uuid.NewString(), CheckedBinaryFileRead: binaryCapable, EnvironmentInfo: s.localEnvironmentInfoForConnection(ctx)}, nil
 		}
-		return InitializeResponse{SessionID: entry.id, EnvironmentInfo: s.localEnvironmentInfoForConnection(ctx)}, nil
+		return InitializeResponse{SessionID: entry.id, CheckedBinaryFileRead: binaryCapable, EnvironmentInfo: s.localEnvironmentInfoForConnection(ctx)}, nil
 	case MethodEnvironmentInfo:
 		logEnvironmentTrace(ctx, MethodEnvironmentInfo)
 		return s.localEnvironmentInfoForConnection(ctx), nil
@@ -1991,6 +2097,9 @@ func (s *Server) handleRequest(ctx context.Context, req *request) (any, error) {
 		var params FSReadFileParams
 		if err := decodeParams(req.Params, &params); err != nil {
 			return nil, err
+		}
+		if params.StreamResponse || params.CheckConfig != nil {
+			return nil, requestError(-32600, "binary responses unavailable on this connection")
 		}
 		if err := validateFSWirePath("path", params.Path, params.Sandbox); err != nil {
 			return nil, err

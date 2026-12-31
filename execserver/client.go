@@ -78,6 +78,11 @@ type Client struct {
 	// consume the RPC capacity other work needs (Rust #66615 file_open_slots).
 	fileOpenSlots     chan struct{}
 	fileOpenSlotsOnce sync.Once
+	// checkedBinaryFileRead is the initialize capability of the current
+	// physical connection (Rust #71239). It is never read from cached
+	// EnvironmentInfo or carried across reconnects.
+	checkedBinaryFileRead bool
+	binaryPending         map[int64]*binaryResponseReceiver
 }
 
 type inFlightMetadataRequest struct {
@@ -590,15 +595,16 @@ func DialClientWithOptions(ctx context.Context, url string, options DialClientOp
 		}
 	}
 	client := &Client{
-		url:          url,
-		clientName:   clientName,
-		nextID:       1,
-		nextHTTPID:   1,
-		pending:      map[int64]chan RpcCompletion{},
-		sessions:     map[string]*clientProcessSession{},
-		httpStreams:  map[string]*HTTPBodyStream{},
-		inboundIDs:   map[int64]struct{}{},
-		inboundSlots: make(chan struct{}, MaxInFlightServerRequests),
+		url:           url,
+		clientName:    clientName,
+		nextID:        1,
+		nextHTTPID:    1,
+		pending:       map[int64]chan RpcCompletion{},
+		binaryPending: map[int64]*binaryResponseReceiver{},
+		sessions:      map[string]*clientProcessSession{},
+		httpStreams:   map[string]*HTTPBodyStream{},
+		inboundIDs:    map[int64]struct{}{},
+		inboundSlots:  make(chan struct{}, MaxInFlightServerRequests),
 		// A stalled open must not hold the RPC capacity other work needs.
 		fileOpenSlots: make(chan struct{}, maxOpenFiles),
 		done:          make(chan struct{}),
@@ -621,6 +627,7 @@ func DialClientWithOptions(ctx context.Context, url string, options DialClientOp
 	}
 	client.conn = conn
 	client.sessionID = initialized.SessionID
+	client.setInitializeBinaryCapability(conn, initialized)
 	client.rememberEnvironmentInfo(initialized.EnvironmentInfo)
 	go client.readLoop(conn)
 	return client, nil
@@ -2876,6 +2883,7 @@ func (c *Client) recoverConnection(ctx context.Context) error {
 			c.conn = conn
 			c.executorRegistrationID = strings.TrimSpace(metadata.executorRegistrationID)
 			c.mu.Unlock()
+			c.setInitializeBinaryCapability(conn, initialized)
 			// Observations verified on the lost connection are no longer covered
 			// until the client re-registers them (Rust #57598).
 			c.invalidateMissingWatches()
@@ -2941,10 +2949,25 @@ func (c *Client) readLoop(conn clientConnection) {
 	connectionDone := make(chan struct{})
 	defer close(connectionDone)
 	for {
-		data, err := conn.Read(context.Background())
-		if err != nil {
-			_ = c.failTransport(conn, err)
-			return
+		var data []byte
+		if binaryConn, ok := conn.(clientBinaryFrameConnection); ok {
+			frame, frameErr := binaryConn.readClientInboundFrame(context.Background())
+			if frameErr != nil {
+				_ = c.failTransport(conn, frameErr)
+				return
+			}
+			if frame.binary != nil {
+				c.deliverBinaryFrame(frame.binary)
+				continue
+			}
+			data = frame.message
+		} else {
+			var err error
+			data, err = conn.Read(context.Background())
+			if err != nil {
+				_ = c.failTransport(conn, err)
+				return
+			}
 		}
 		var envelope struct {
 			ID     json.RawMessage `json:"id"`
@@ -2993,8 +3016,14 @@ func (c *Client) readLoop(conn clientConnection) {
 		c.mu.Lock()
 		responseCh := c.pending[id]
 		delete(c.pending, id)
+		receiver := c.binaryPending[id]
+		if receiver != nil {
+			delete(c.binaryPending, id)
+		}
 		c.mu.Unlock()
-		if responseCh != nil {
+		if receiver != nil {
+			receiver.complete(RpcCompletion{response: response, completedAt: time.Now()})
+		} else if responseCh != nil {
 			responseCh <- RpcCompletion{response: response, completedAt: time.Now()}
 		}
 	}
@@ -3324,13 +3353,19 @@ func (c *Client) failTransport(conn clientConnection, err error) error {
 		return transportErr
 	}
 	c.conn = nil
+	c.checkedBinaryFileRead = false
 	pending := c.pending
 	c.pending = map[int64]chan RpcCompletion{}
 	httpStreams := c.httpStreams
 	c.httpStreams = map[string]*HTTPBodyStream{}
+	binaryPending := c.binaryPending
+	c.binaryPending = map[int64]*binaryResponseReceiver{}
 	c.mu.Unlock()
 	_ = conn.CloseNow()
 	failClientInFlight(pending, nil, httpStreams, transportErr)
+	for _, receiver := range binaryPending {
+		receiver.fail(transportErr)
+	}
 	go func() {
 		startedAt := time.Now()
 		attachCtx, cancelAttach := context.WithDeadline(
@@ -3360,9 +3395,15 @@ func (c *Client) failTerminal(err error) {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
 		pending, sessions, httpStreams := c.takeInFlightLocked()
+		binaryPending := c.binaryPending
+		c.binaryPending = map[int64]*binaryResponseReceiver{}
+		c.checkedBinaryFileRead = false
 		close(c.done)
 		c.mu.Unlock()
 		failClientInFlight(pending, sessions, httpStreams, err)
+		for _, receiver := range binaryPending {
+			receiver.fail(err)
+		}
 	})
 }
 

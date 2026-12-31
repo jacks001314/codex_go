@@ -567,7 +567,7 @@ func TestNoiseVirtualStreamProcessorExitReportsClosedStreamLikeRust(t *testing.T
 	}
 	defer harnessTransport.Destroy()
 
-	outgoing := make(chan []byte, remoteRelayChannelCapacity)
+	outgoing := newNoiseRelayOutgoingQueue()
 	closed := make(chan remoteRelayClosedStream, 1)
 	stream := newRemoteNoiseVirtualStream(context.Background(), NewServer(), "stream-1", 7, executorTransport, outgoing, closed)
 	defer stream.Close()
@@ -594,8 +594,8 @@ func TestNoiseVirtualStreamProcessorExitReportsClosedStreamLikeRust(t *testing.T
 	// Rust #39235: when the processor exits before the writer task, the
 	// physical relay still sends a reset for the harness stream.
 	select {
-	case frame := <-outgoing:
-		parsed, err := decodeRelayMessageFrame(frame)
+	case frame := <-outgoing.items:
+		parsed, err := decodeRelayMessageFrame(frame.frame)
 		if err != nil {
 			t.Fatalf("decode reset frame: %v", err)
 		}
