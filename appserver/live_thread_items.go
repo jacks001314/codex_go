@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"codex_go/model"
+	"codex_go/protocol"
 	"codex_go/session"
 	"codex_go/turn"
 )
@@ -83,7 +84,7 @@ func (r *RuntimeRouter) recordLiveResponseItem(live *session.LiveThreadItems, tu
 		})
 		return
 	}
-	if strings.TrimSpace(item.Text) == "" && itemType != "reasoning" {
+	if strings.TrimSpace(item.Text) == "" && itemType != "reasoning" && item.Rendering == nil {
 		return
 	}
 	role := "assistant"
@@ -92,13 +93,15 @@ func (r *RuntimeRouter) recordLiveResponseItem(live *session.LiveThreadItems, tu
 	}
 	raw, _ := json.Marshal(&item)
 	live.Append(session.Item{
-		ID:       firstNonEmpty(item.ID, item.CallID, "assistant-"+strings.TrimPrefix(turnID, "turn-")),
-		Type:     itemType,
-		Role:     role,
-		Text:     item.Text,
-		Data:     cloneAnyMap(item.Data),
-		Metadata: appTurnMetadata(turnID, nil),
-		Raw:      raw,
+		ID:            firstNonEmpty(item.ID, item.CallID, "assistant-"+strings.TrimPrefix(turnID, "turn-")),
+		Type:          itemType,
+		Role:          role,
+		Text:          item.Text,
+		Data:          cloneAnyMap(item.Data),
+		Metadata:      appTurnMetadata(turnID, nil),
+		Raw:           raw,
+		ContentFormat: protocol.CloneAgentMessageFormat(item.ContentFormat),
+		Rendering:     item.Rendering.Clone(),
 	})
 }
 

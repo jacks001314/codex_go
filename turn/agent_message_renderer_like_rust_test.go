@@ -2,7 +2,9 @@ package turn
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"time"
 
 	"codex_go/model"
 	"codex_go/protocol"
@@ -128,5 +130,148 @@ func TestAgentMessageRendererAbsentLeavesFormatUnsetLikeRust(t *testing.T) {
 		if event.Item != nil && event.Item.ContentFormat != nil {
 			t.Fatalf("%s item format = %#v, want nil", event.Kind, event.Item.ContentFormat)
 		}
+	}
+}
+
+// TestAgentMessageRendererRunsOnCompletionLikeRust mirrors Rust #69546: the
+// selected renderer runs when an agent message completes, its display output
+// reaches the completed stream item and final response, and the source text
+// and renderer format remain unchanged.
+func TestAgentMessageRendererRunsOnCompletionLikeRust(t *testing.T) {
+	markdown := "**hello**"
+	var calls int
+	renderer := &AgentMessageRenderer{
+		Format: protocol.AgentMessageFormatIntelligentUI,
+		Render: func(_ context.Context, item *model.AgentItem) (*protocol.RenderedAgentMessage, error) {
+			calls++
+			if item.Text != "hello" || item.ContentFormat == nil {
+				t.Errorf("renderer input = %#v", item)
+				return nil, errors.New("renderer input mismatch")
+			}
+			return &protocol.RenderedAgentMessage{Markdown: &markdown}, nil
+		},
+	}
+	agent := &rendererLoopAgent{}
+	loop := NewAgentLoop(&AgentLoopOptions{Agent: agent})
+	var done *model.ResponsesStreamEvent
+	result, err := loop.Run(context.Background(), &AgentLoopRequest{
+		Prompt: "say hello",
+		Model:  "gpt-test",
+		SamplingStepContext: func(ctx context.Context, _, _ string) context.Context {
+			return WithAgentMessageRenderer(ctx, renderer)
+		},
+		StreamHandler: func(event *model.ResponsesStreamEvent) {
+			if event.Kind == model.ResponsesStreamEventOutputDone {
+				done = event
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("renderer calls = %d, want 1", calls)
+	}
+	if done == nil || done.Item == nil || done.Item.Rendering == nil || done.Item.Rendering.Markdown == nil || *done.Item.Rendering.Markdown != markdown {
+		t.Fatalf("completed stream item = %#v", done)
+	}
+	if done.Item.Text != "hello" || done.Item.ContentFormat == nil || *done.Item.ContentFormat != protocol.AgentMessageFormatIntelligentUI {
+		t.Fatalf("completed stream source/format = %#v", done.Item)
+	}
+	if result.Response == nil || len(result.Response.Items) != 1 {
+		t.Fatalf("response = %#v", result.Response)
+	}
+	item := result.Response.Items[0]
+	if item.Text != "hello" || item.ContentFormat == nil || *item.ContentFormat != protocol.AgentMessageFormatIntelligentUI {
+		t.Fatalf("final source/format = %#v", item)
+	}
+	if item.Rendering == nil || item.Rendering.Markdown == nil || *item.Rendering.Markdown != markdown {
+		t.Fatalf("final rendering = %#v", item.Rendering)
+	}
+}
+
+// TestAgentMessageRendererFailureAndNilLeaveRenderingUnsetLikeRust mirrors
+// Rust #69546: errors are ignored and leave Rendering unset while preserving
+// the original source and format.
+func TestAgentMessageRendererFailureAndNilLeaveRenderingUnsetLikeRust(t *testing.T) {
+	for name, render := range map[string]func(context.Context, *model.AgentItem) (*protocol.RenderedAgentMessage, error){
+		"error": func(context.Context, *model.AgentItem) (*protocol.RenderedAgentMessage, error) {
+			return nil, errors.New("render failed")
+		},
+		"nil": func(context.Context, *model.AgentItem) (*protocol.RenderedAgentMessage, error) {
+			return nil, nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			renderer := &AgentMessageRenderer{Format: protocol.AgentMessageFormatIntelligentUI, Render: render}
+			agent := &rendererLoopAgent{}
+			result, err := NewAgentLoop(&AgentLoopOptions{Agent: agent}).Run(context.Background(), &AgentLoopRequest{
+				Model: "gpt-test",
+				SamplingStepContext: func(ctx context.Context, _, _ string) context.Context {
+					return WithAgentMessageRenderer(ctx, renderer)
+				},
+			})
+			if err != nil {
+				t.Fatalf("Run() error = %v", err)
+			}
+			item := result.Response.Items[0]
+			if item.Rendering != nil {
+				t.Fatalf("rendering = %#v, want nil", item.Rendering)
+			}
+			if item.Text != "hello" || item.ContentFormat == nil || *item.ContentFormat != protocol.AgentMessageFormatIntelligentUI {
+				t.Fatalf("source/format = %#v", item)
+			}
+		})
+	}
+}
+
+// TestAgentMessageRendererInterruptPreservesCompletedSourceLikeRust mirrors
+// Rust #69546: interrupting during a pending render stops waiting promptly and
+// still emits the original source and format without a rendering.
+func TestAgentMessageRendererInterruptPreservesCompletedSourceLikeRust(t *testing.T) {
+	stop := NewSamplingInterrupt("turn")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	renderer := &AgentMessageRenderer{
+		Format: protocol.AgentMessageFormatIntelligentUI,
+		Render: func(context.Context, *model.AgentItem) (*protocol.RenderedAgentMessage, error) {
+			stop.Request()
+			<-release
+			return &protocol.RenderedAgentMessage{}, nil
+		},
+	}
+	runner := boundaryTestRunner(func(_ context.Context, req *model.AgentRequest) (*model.AgentResponse, error) {
+		item := &model.AgentItem{ID: "answer", Type: "agent_message", Text: "original"}
+		req.StreamHandler(&model.ResponsesStreamEvent{Kind: model.ResponsesStreamEventOutputAdded, ItemID: "answer", Item: item})
+		req.StreamHandler(&model.ResponsesStreamEvent{Kind: model.ResponsesStreamEventOutputDone, ItemID: "answer", Item: item})
+		return &model.AgentResponse{Items: []model.AgentItem{*item}}, nil
+	})
+	done := make(chan *AgentLoopResult, 1)
+	go func() {
+		result, err := NewAgentLoop(&AgentLoopOptions{Agent: runner}).Run(context.Background(), &AgentLoopRequest{
+			TurnID:            "turn",
+			SamplingInterrupt: stop,
+			SamplingStepContext: func(ctx context.Context, _, _ string) context.Context {
+				return WithAgentMessageRenderer(ctx, renderer)
+			},
+		})
+		if err != nil {
+			t.Errorf("Run() error = %v", err)
+			done <- nil
+			return
+		}
+		done <- result
+	}()
+	select {
+	case result := <-done:
+		if result == nil || !result.SamplingInterrupted || result.Response == nil || len(result.Response.Items) != 1 {
+			t.Fatalf("result = %#v", result)
+		}
+		item := result.Response.Items[0]
+		if item.Text != "original" || item.ContentFormat == nil || *item.ContentFormat != protocol.AgentMessageFormatIntelligentUI || item.Rendering != nil {
+			t.Fatalf("interrupted completion = %#v", item)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("interrupt did not stop the pending render")
 	}
 }

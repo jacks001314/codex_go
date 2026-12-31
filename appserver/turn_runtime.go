@@ -1178,7 +1178,7 @@ func (r *RuntimeRouter) notifyAgentMessageStarted(threadID string, turnID string
 		contentFormat: state.agentContentFormat(itemID),
 	}
 	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItemPayload(item),
+		Item:        threadItemStartedPayload(item),
 		ThreadID:    threadID,
 		TurnID:      turnID,
 		StartedAtMS: time.Now().UTC().UnixMilli(),
@@ -1299,7 +1299,7 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 			return
 		}
 		r.notify(NotificationItemStarted, &ItemStartedNotification{
-			Item:        threadItemPayload(item),
+			Item:        threadItemStartedPayload(item),
 			ThreadID:    threadID,
 			TurnID:      turnID,
 			StartedAtMS: time.Now().UTC().UnixMilli(),
@@ -2619,12 +2619,17 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 	// including live tool audio that was prepared before its append. Only
 	// prepare fresh tool audio for candidate items not yet in the record, so a
 	// live-recorded clip is never uploaded twice.
+	candidateItems := items
 	if record, recErr := r.threadRecord(session.ThreadID(threadID), true, true); recErr == nil && record != nil {
-		missingForPrepare := liveRecorder.takeMissing(record.Items, items)
+		missingForPrepare := liveRecorder.takeMissing(record.Items, candidateItems)
 		prepared := r.prepareFileBackedToolAudioForTurn(params, missingForPrepare)
 		items = mergeFinalTurnSessionItems(record, prepared)
+		// The live item may already be durable, so prepared only contains
+		// missing items. Restore in-process renderer fields from the full
+		// final projection onto the durable baseline (Rust #69546).
+		overlayRuntimeSessionRenderFields(items, candidateItems)
 	} else {
-		items = r.prepareFileBackedToolAudioForTurn(params, items)
+		items = r.prepareFileBackedToolAudioForTurn(params, candidateItems)
 	}
 	r.attributeSessionCommandItems(threadID, turnID, items)
 	liveRecorder.applyFinalMetadata(items, result.TimingProfile, result.SampledThroughSequence)
@@ -18930,6 +18935,20 @@ func appTimingMetadata(metadata map[string]any, started time.Time, completed tim
 // BuildThreadItemPayload renders a thread item as the v2 payload map. The
 // persisted transcript projection reads those wire fields (Rust #46710).
 func BuildThreadItemPayload(item ThreadItem) ThreadItemPayload {
+	return threadItemPayload(item)
+}
+
+// threadItemStartedPayload clears the source content and renderer format of a
+// formatted agent message on item/started, so raw control markup is never
+// exposed before the rendered update arrives (Rust #69546).
+func threadItemStartedPayload(item ThreadItem) ThreadItemPayload {
+	if normalized := normalizeThreadItemType(item.Type); normalized == "agentMessage" && item.contentFormat != nil {
+		item.Text = ""
+		item.Content = nil
+		item.contentFormat = nil
+		item.rendering = nil
+		item.intelligentUI = nil
+	}
 	return threadItemPayload(item)
 }
 

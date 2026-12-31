@@ -2,6 +2,7 @@ package turn
 
 import (
 	"context"
+	"strconv"
 
 	"codex_go/model"
 	"codex_go/protocol"
@@ -86,6 +87,120 @@ func formatAgentMessageItems(response *model.AgentResponse, format *protocol.Age
 		}
 		value := *format
 		response.Items[i].ContentFormat = &value
+	}
+}
+
+// renderedAgentMessageResult records the outcome of rendering one completed
+// agent message at the stream boundary. attempted is true even when the
+// renderer fails or returns nil so the post-loop projection does not invoke
+// it a second time.
+type renderedAgentMessageResult struct {
+	attempted bool
+	rendering *protocol.RenderedAgentMessage
+}
+
+// renderAgentMessage mirrors Rust #69546's cancellation-aware renderer call:
+// an absent renderer or an already-cancelled step returns no rendering, and
+// an error or nil result leaves Rendering unset. The renderer receives a
+// shallow copy so it cannot mutate the original source item.
+func renderAgentMessage(ctx context.Context, item *model.AgentItem) *protocol.RenderedAgentMessage {
+	if item == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	item.Rendering = nil
+	renderer := AgentMessageRendererFromContext(ctx)
+	if renderer == nil || renderer.Render == nil || ctx.Err() != nil {
+		return nil
+	}
+	input := *item
+	type renderResult struct {
+		rendered *protocol.RenderedAgentMessage
+		err      error
+	}
+	resultCh := make(chan renderResult, 1)
+	go func() {
+		rendered, err := renderer.Render(ctx, &input)
+		resultCh <- renderResult{rendered: rendered, err: err}
+	}()
+	select {
+	case result := <-resultCh:
+		if result.err != nil || ctx.Err() != nil {
+			return nil
+		}
+		return result.rendered
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// renderCompletedAgentMessage records an attempt even when the renderer
+// returns no output, so the post-loop projection does not render the same
+// message a second time.
+func renderCompletedAgentMessage(ctx context.Context, item *model.AgentItem, result *renderedAgentMessageResult) {
+	if item == nil {
+		return
+	}
+	if result != nil {
+		result.attempted = true
+	}
+	rendered := renderAgentMessage(ctx, item)
+	item.Rendering = rendered.Clone()
+	if result != nil {
+		result.rendering = rendered.Clone()
+	}
+}
+
+// applyRenderedAgentMessage restores a stream-boundary rendering onto the
+// accepted response item without touching its source text or format.
+func applyRenderedAgentMessage(item *model.AgentItem, result renderedAgentMessageResult) {
+	if item == nil || !result.attempted {
+		return
+	}
+	item.Rendering = result.rendering.Clone()
+}
+
+// responseAgentMessageRenderKey identifies a response item for matching the
+// stream-boundary rendering outcome back to the accumulated response.
+func responseAgentMessageRenderKey(item *model.AgentItem, index int) string {
+	if item == nil {
+		return ""
+	}
+	id := item.ID
+	if id == "" {
+		id = item.CallID
+	}
+	if id != "" {
+		return id
+	}
+	return "index:" + strconv.Itoa(index)
+}
+
+// renderResponseAgentMessages applies stream-boundary outcomes to the accepted
+// response and renders messages that arrived only through response.completed.
+func renderResponseAgentMessages(ctx context.Context, response *model.AgentResponse, renderedAtStream map[string]renderedAgentMessageResult) {
+	if response == nil {
+		return
+	}
+	agentIndex := 0
+	for i := range response.Items {
+		item := &response.Items[i]
+		if !agentMessageAgentItem(item) {
+			continue
+		}
+		key := responseAgentMessageRenderKey(item, agentIndex)
+		agentIndex++
+		if result, ok := renderedAtStream[key]; ok {
+			applyRenderedAgentMessage(item, result)
+			continue
+		}
+		if ctx != nil && ctx.Err() != nil {
+			item.Rendering = nil
+			continue
+		}
+		item.Rendering = renderAgentMessage(ctx, item)
 	}
 }
 

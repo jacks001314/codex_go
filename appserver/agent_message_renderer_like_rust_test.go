@@ -107,3 +107,78 @@ func TestAgentMessageThreadItemCarriesRendererFormatInProcessLikeRust(t *testing
 		t.Fatalf("built item rendering = %#v", built.rendering)
 	}
 }
+
+// TestAppServerClearsFormattedAgentMessageStartLikeRust mirrors Rust #69546:
+// a formatted agent message's item/started carries no source content or
+// renderer format, while an unformatted message keeps its text.
+func TestAppServerClearsFormattedAgentMessageStartLikeRust(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		format       *protocol.AgentMessageFormat
+		wantText     string
+		wantNoFormat bool
+	}{
+		{name: "formatted", format: formatPtr(protocol.AgentMessageFormatIntelligentUI), wantText: ""},
+		{name: "unformatted", format: nil, wantText: "<ui>raw</ui>"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			router := NewRuntimeRouter(RuntimeServices{})
+			sink := NewNotificationBuffer()
+			router.SetNotificationSink(sink)
+			state := newResponsesStreamNotificationState(false, "turn-1")
+			item := &model.AgentItem{ID: "msg-1", Type: "agent_message", Text: "<ui>raw</ui>", ContentFormat: tc.format}
+			router.notifyResponsesStreamEvent("thread-1", "turn-1", &model.ResponsesStreamEvent{
+				Kind: model.ResponsesStreamEventOutputAdded, Item: item, ItemID: "msg-1",
+			}, state)
+			notifications := sink.List()
+			if len(notifications) != 1 || notifications[0].Method != NotificationItemStarted {
+				t.Fatalf("notifications = %#v", notifications)
+			}
+			started, ok := notifications[0].Params.(*ItemStartedNotification)
+			if !ok || started == nil {
+				t.Fatalf("params = %#v", notifications[0].Params)
+			}
+			gotText, _ := started.Item["text"].(string)
+			if gotText != tc.wantText {
+				t.Fatalf("start text = %q, want %q", gotText, tc.wantText)
+			}
+			for _, key := range []string{"content", "contentFormat", "content_format", "rendering", "intelligentUi"} {
+				if _, present := started.Item[key]; present {
+					t.Fatalf("start payload leaked %q: %#v", key, started.Item)
+				}
+			}
+			// The original event item remains the source-bearing item.
+			if item.Text != "<ui>raw</ui>" {
+				t.Fatalf("source event text = %q", item.Text)
+			}
+		})
+	}
+}
+
+// TestAppServerStartedHelperClearsFormattedAgentMessageLikeRust covers the
+// plan-mode start helper, which builds the item from remembered format data.
+func TestAppServerStartedHelperClearsFormattedAgentMessageLikeRust(t *testing.T) {
+	router := NewRuntimeRouter(RuntimeServices{})
+	sink := NewNotificationBuffer()
+	router.SetNotificationSink(sink)
+	state := newResponsesStreamNotificationState(false, "turn-1")
+	state.rememberAgentContentFormat("msg-plan", formatPtr(protocol.AgentMessageFormatIntelligentUI))
+	router.notifyAgentMessageStarted("thread-1", "turn-1", "msg-plan", state)
+	notifications := sink.List()
+	if len(notifications) != 1 || notifications[0].Method != NotificationItemStarted {
+		t.Fatalf("notifications = %#v", notifications)
+	}
+	started := notifications[0].Params.(*ItemStartedNotification)
+	if text, _ := started.Item["text"].(string); text != "" {
+		t.Fatalf("started text = %q, want empty for formatted message", text)
+	}
+	for _, key := range []string{"content", "contentFormat", "content_format", "rendering", "intelligentUi"} {
+		if _, present := started.Item[key]; present {
+			t.Fatalf("start payload leaked %q: %#v", key, started.Item)
+		}
+	}
+}
+
+func formatPtr(format protocol.AgentMessageFormat) *protocol.AgentMessageFormat {
+	return &format
+}

@@ -159,7 +159,41 @@ func mergeFinalTurnSessionItems(record *session.Record, candidates []session.Ite
 	if len(missing) > 0 {
 		out = append(out, missing...)
 	}
+	overlayRuntimeSessionRenderFields(out, candidates)
 	return out
+}
+
+// overlayRuntimeSessionRenderFields restores the in-process renderer fields
+// onto durable items. ContentFormat and Rendering are json:"-" and therefore
+// absent from the persisted record even though the final item/completed event
+// must publish both (Rust #69546).
+func overlayRuntimeSessionRenderFields(items []session.Item, candidates []session.Item) {
+	if len(items) == 0 || len(candidates) == 0 {
+		return
+	}
+	byIdentity := make(map[string][]session.Item, len(candidates))
+	for i := range candidates {
+		if candidates[i].ContentFormat == nil && candidates[i].Rendering == nil {
+			continue
+		}
+		key := appTurnItemIdentity(&candidates[i])
+		byIdentity[key] = append(byIdentity[key], candidates[i])
+	}
+	if len(byIdentity) == 0 {
+		return
+	}
+	for i := range items {
+		key := appTurnItemIdentity(&items[i])
+		candidate := byIdentity[key]
+		if len(candidate) == 0 {
+			continue
+		}
+		items[i].ContentFormat = cloneAgentMessageFormat(candidate[0].ContentFormat)
+		items[i].Rendering = candidate[0].Rendering.Clone()
+		if len(candidate) > 1 {
+			byIdentity[key] = candidate[1:]
+		}
+	}
 }
 
 func appMissingTurnItems(existing []session.Item, candidates []session.Item) []session.Item {
@@ -850,7 +884,7 @@ func (rec *appTurnItemRecorder) responseItems(item model.AgentItem, response *mo
 		return []session.Item{call}
 	}
 	text := firstNonEmpty(item.Text, responseMessage(response))
-	if strings.TrimSpace(text) == "" && itemType != "reasoning" {
+	if strings.TrimSpace(text) == "" && itemType != "reasoning" && item.Rendering == nil {
 		return nil
 	}
 	role := "assistant"

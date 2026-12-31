@@ -6,6 +6,7 @@ import (
 
 	"codex_go/mcp"
 	"codex_go/model"
+	"codex_go/protocol"
 	"codex_go/session"
 	"codex_go/tool"
 	"codex_go/turn"
@@ -152,5 +153,107 @@ func TestActiveForkSnapshotPlacesLiveItemsBeforeInterruptMarker(t *testing.T) {
 	}
 	if record.Items[2].ID != "turn-aborted-turn-2" {
 		t.Fatalf("fork interrupt marker = %#v", record.Items[2])
+	}
+}
+
+func TestRuntimeLiveThreadItemsPreserveRendererFieldsLikeRust(t *testing.T) {
+	root := t.TempDir()
+	router := NewRuntimeRouter(RuntimeServices{
+		ThreadRouter: NewRouter(session.NewStore(root)),
+		ThreadStatus: NewThreadStatusManager(),
+	})
+	t.Cleanup(func() { _ = router.Close() })
+	live := router.openLiveThreadItems("thread-live-render", "turn-2")
+	if live == nil {
+		t.Fatal("openLiveThreadItems() = nil")
+	}
+	defer live.Close()
+	format := protocol.AgentMessageFormatIntelligentUI
+	markdown := "**hello**"
+	router.recordLiveResponseItem(live, "turn-2", model.AgentItem{
+		ID: "msg-live-render", Type: "agent_message", Text: "<ui>hello</ui>",
+		ContentFormat: &format,
+		Rendering:     &protocol.RenderedAgentMessage{Markdown: &markdown},
+	})
+	items := live.Snapshot()
+	if len(items) != 1 || items[0].Text != "<ui>hello</ui>" {
+		t.Fatalf("live items = %#v", items)
+	}
+	if items[0].ContentFormat == nil || *items[0].ContentFormat != format {
+		t.Fatalf("live format = %#v", items[0].ContentFormat)
+	}
+	if items[0].Rendering == nil || items[0].Rendering.Markdown == nil || *items[0].Rendering.Markdown != markdown {
+		t.Fatalf("live rendering = %#v", items[0].Rendering)
+	}
+}
+
+func TestRuntimeLiveThreadItemsKeepRenderOnlyMessageLikeRust(t *testing.T) {
+	root := t.TempDir()
+	router := NewRuntimeRouter(RuntimeServices{
+		ThreadRouter: NewRouter(session.NewStore(root)),
+		ThreadStatus: NewThreadStatusManager(),
+	})
+	t.Cleanup(func() { _ = router.Close() })
+	live := router.openLiveThreadItems("thread-live-render-only", "turn-2")
+	if live == nil {
+		t.Fatal("openLiveThreadItems() = nil")
+	}
+	defer live.Close()
+	markdown := "rendered only"
+	router.recordLiveResponseItem(live, "turn-2", model.AgentItem{
+		ID: "msg-render-only", Type: "agent_message",
+		Rendering: &protocol.RenderedAgentMessage{Markdown: &markdown},
+	})
+	items := live.Snapshot()
+	if len(items) != 1 || items[0].ID != "msg-render-only" {
+		t.Fatalf("live items = %#v", items)
+	}
+	if items[0].Rendering == nil || items[0].Rendering.Markdown == nil || *items[0].Rendering.Markdown != markdown {
+		t.Fatalf("live rendering = %#v", items[0].Rendering)
+	}
+}
+
+func TestMergeFinalTurnSessionItemsRestoresInProcessRenderFieldsLikeRust(t *testing.T) {
+	now := time.Now().UTC()
+	format := protocol.AgentMessageFormatIntelligentUI
+	markdown := "**hello**"
+	record := &session.Record{ID: "thread-overlay", Items: []session.Item{{
+		ID: "msg-overlay", Type: "agent_message", Role: "assistant", Text: "<ui>hello</ui>",
+		Metadata: map[string]any{"turnId": "turn-overlay"}, CreatedAt: now,
+	}}}
+	candidate := session.Item{
+		ID: "msg-overlay", Type: "agent_message", Role: "assistant", Text: "<ui>hello</ui>",
+		Metadata: map[string]any{"turnId": "turn-overlay"}, CreatedAt: now,
+		ContentFormat: &format,
+		Rendering:     &protocol.RenderedAgentMessage{Markdown: &markdown},
+	}
+	merged := mergeFinalTurnSessionItems(record, []session.Item{candidate})
+	if len(merged) != 1 {
+		t.Fatalf("merged = %#v", merged)
+	}
+	if merged[0].Text != "<ui>hello</ui>" {
+		t.Fatalf("merged text = %q", merged[0].Text)
+	}
+	if merged[0].ContentFormat == nil || *merged[0].ContentFormat != format {
+		t.Fatalf("merged format = %#v", merged[0].ContentFormat)
+	}
+	if merged[0].Rendering == nil || merged[0].Rendering.Markdown == nil || *merged[0].Rendering.Markdown != markdown {
+		t.Fatalf("merged rendering = %#v", merged[0].Rendering)
+	}
+	threadItem := BuildThreadItem(merged[0])
+	if threadItem.contentFormat == nil || *threadItem.contentFormat != format {
+		t.Fatalf("built format = %#v", threadItem.contentFormat)
+	}
+	if threadItem.rendering == nil || threadItem.rendering.Markdown == nil || *threadItem.rendering.Markdown != markdown {
+		t.Fatalf("built rendering = %#v", threadItem.rendering)
+	}
+	payload := threadItemPayload(threadItem)
+	if payload["text"] != "<ui>hello</ui>" {
+		t.Fatalf("completion payload text = %#v", payload["text"])
+	}
+	for _, key := range []string{"contentFormat", "content_format", "rendering"} {
+		if _, present := payload[key]; present {
+			t.Fatalf("v2 completion payload leaked %q: %#v", key, payload)
+		}
 	}
 }

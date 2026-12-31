@@ -140,13 +140,14 @@ func (b *sampledItemBoundary) handler(next model.ResponsesStreamHandler) model.R
 			b.mu.Unlock()
 			return
 		}
+		var doneItem *model.AgentItem
 		switch event.Kind {
 		case model.ResponsesStreamEventOutputAdded:
 			b.between = false
 		case model.ResponsesStreamEventOutputDone:
-			if event.Item != nil {
-				b.items = append(b.items, *event.Item)
-			}
+			// Copy the completed item after the inner stream handlers run so
+			// host projection, renderer output, and formatting are retained.
+			doneItem = event.Item
 			b.between = true
 		}
 		if event.ResponseID != "" {
@@ -160,6 +161,11 @@ func (b *sampledItemBoundary) handler(next model.ResponsesStreamHandler) model.R
 		// Observers may themselves request a stop. Never call them under our lock.
 		if next != nil {
 			next(event)
+		}
+		if doneItem != nil {
+			b.mu.Lock()
+			b.items = append(b.items, *doneItem)
+			b.mu.Unlock()
 		}
 		if between && b.stop.Requested() {
 			b.interrupt()

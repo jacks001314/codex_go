@@ -15702,6 +15702,8 @@ func cloneRuntimeSessionItem(item session.Item) session.Item {
 	clone.Data = cloneAnyMap(item.Data)
 	clone.Raw = cloneRawMessage(item.Raw)
 	clone.Metadata = cloneAnyMap(item.Metadata)
+	clone.ContentFormat = cloneAgentMessageFormat(item.ContentFormat)
+	clone.Rendering = item.Rendering.Clone()
 	return clone
 }
 

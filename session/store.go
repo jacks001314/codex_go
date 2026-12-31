@@ -3072,6 +3072,8 @@ func cloneItems(items []Item) []Item {
 		if items[i].Metadata != nil {
 			cloned[i].Metadata = cloneAnyMap(items[i].Metadata)
 		}
+		cloned[i].ContentFormat = protocol.CloneAgentMessageFormat(items[i].ContentFormat)
+		cloned[i].Rendering = items[i].Rendering.Clone()
 	}
 	return cloned
 }

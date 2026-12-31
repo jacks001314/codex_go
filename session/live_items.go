@@ -4,6 +4,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"codex_go/protocol"
 )
 
 // LiveThreadItems tracks the conversation items a running turn has completed
@@ -200,6 +202,12 @@ func mergeLiveItem(existing Item, candidate Item) Item {
 	}
 	if len(merged.Raw) == 0 && len(candidate.Raw) > 0 {
 		merged.Raw = candidate.Raw
+	}
+	if candidate.ContentFormat != nil {
+		merged.ContentFormat = protocol.CloneAgentMessageFormat(candidate.ContentFormat)
+	}
+	if candidate.Rendering != nil {
+		merged.Rendering = candidate.Rendering.Clone()
 	}
 	if merged.CreatedAt.IsZero() {
 		merged.CreatedAt = candidate.CreatedAt

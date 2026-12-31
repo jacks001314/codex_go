@@ -1084,11 +1084,34 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		sampleCtx := stepCtx
 		toolCtx := stepCtx
 		streamHandler := combineResponsesStreamHandlers(request.StreamHandler, timingStreamHandler(timing, l.now))
+		// Rust #69546: render a completed agent message before publishing its
+		// completion. The result is retained for the accepted response too.
+		// The wrapper order is boundary -> label -> renderer -> project -> raw
+		// so the renderer sees the step format and the boundary retains the
+		// rendered completion while still suppressing events after an interrupt.
+		renderedAtStream := map[string]renderedAgentMessageResult{}
+		agentRenderIndex := 0
 		if project := request.ProjectModelItem; project != nil {
 			next := streamHandler
 			streamHandler = func(event *model.ResponsesStreamEvent) {
 				if event != nil && (event.Kind == model.ResponsesStreamEventOutputAdded || event.Kind == model.ResponsesStreamEventOutputDone) {
 					project(stepCtx, event.Item)
+				}
+				if next != nil {
+					next(event)
+				}
+			}
+		}
+		if rendererFormat != nil {
+			next := streamHandler
+			streamHandler = func(event *model.ResponsesStreamEvent) {
+				if event != nil && event.Kind == model.ResponsesStreamEventOutputDone && agentMessageAgentItem(event.Item) {
+					rendered := &renderedAgentMessageResult{}
+					renderCompletedAgentMessage(toolCtx, event.Item, rendered)
+					event.Item.Rendering = rendered.rendering.Clone()
+					key := responseAgentMessageRenderKey(event.Item, agentRenderIndex)
+					agentRenderIndex++
+					renderedAtStream[key] = *rendered
 				}
 				if next != nil {
 					next(event)
@@ -1141,6 +1164,8 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 		var err error
 		audioRetries := 0
 		for {
+			renderedAtStream = map[string]renderedAgentMessageResult{}
+			agentRenderIndex = 0
 			submission := append([]any(nil), inputItems...)
 			if len(postPromptForIteration) > 0 {
 				submission = append(submission, postPromptForIteration...)
@@ -1293,6 +1318,15 @@ func (l *AgentLoop) Run(ctx context.Context, request *AgentLoopRequest) (*AgentL
 			}
 		}
 		formatAgentMessageItems(response, rendererFormat)
+		if response != nil {
+			renderCtx := stepCtx
+			if request.SamplingInterrupt.Requested() {
+				var cancelRender context.CancelFunc
+				renderCtx, cancelRender = context.WithCancel(stepCtx)
+				cancelRender()
+			}
+			renderResponseAgentMessages(renderCtx, response, renderedAtStream)
+		}
 		sampling.CloseAt(l.now())
 		if response != nil && sampledThrough != nil {
 			value := *sampledThrough
