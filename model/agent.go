@@ -273,6 +273,9 @@ type AgentItem struct {
 	// original assistant message (Rust #69525 AgentMessageItem.rendering).
 	// It is in-process only and never changes the text sent back to the model.
 	Rendering *protocol.RenderedAgentMessage `json:"-"`
+	// IntelligentUI mirrors Rust ThreadItemPayload::AgentMessage.intelligent_ui;
+	// in-process only and never persisted or serialized on the wire.
+	IntelligentUI *protocol.IntelligentUI `json:"-"`
 
 	// Locally observed metadata is intentionally private so JSON input cannot
 	// forge warehouse-only executed-tool records.

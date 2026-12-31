@@ -130,6 +130,9 @@ type Item struct {
 	// original assistant message (Rust #69525 AgentMessageItem.rendering).
 	// It is in-process only and never persisted.
 	Rendering *protocol.RenderedAgentMessage `json:"-"`
+	// IntelligentUI mirrors Rust ThreadItemPayload::AgentMessage.intelligent_ui.
+	// It is in-process only and never persisted.
+	IntelligentUI *protocol.IntelligentUI `json:"-"`
 }
 
 func (s *Store) ListItems(threadID ThreadID, options ListItemsOptions) (*ItemPage, error) {
@@ -3074,6 +3077,7 @@ func cloneItems(items []Item) []Item {
 		}
 		cloned[i].ContentFormat = protocol.CloneAgentMessageFormat(items[i].ContentFormat)
 		cloned[i].Rendering = items[i].Rendering.Clone()
+		cloned[i].IntelligentUI = cloneIntelligentUI(items[i].IntelligentUI)
 	}
 	return cloned
 }

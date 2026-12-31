@@ -25,6 +25,8 @@ type RemoteControlTransportServer struct {
 	mu               sync.Mutex
 	connections      map[remotecontrol.RemoteClientConnectionID]*remoteControlTransportConnection
 	requests         sync.WaitGroup
+	requestMu        sync.Mutex
+	requestSeq       uint64
 	lastRemoteStatus *remotecontrol.StatusChangedNotification
 	transportCtx     context.Context
 }
@@ -87,6 +89,8 @@ func (s *RemoteControlTransportServer) Serve(ctx context.Context) error {
 	s.setLastRemoteControlStatus(s.Router.requireRemote().StatusChanged())
 	s.Router.SetNotificationSink(remoteControlNotificationSink{server: s, ctx: ctx})
 	s.Router.SetServerRequestSink(remoteControlServerRequestSink{server: s})
+	s.Router.SetDeferredGoalNotifications(true)
+	defer s.Router.SetDeferredGoalNotifications(false)
 	defer s.Router.SetNotificationSink(nil)
 	defer s.Router.SetServerRequestSink(nil)
 
@@ -183,6 +187,11 @@ func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context
 	if request == nil {
 		if response != nil {
 			s.sendValueToRemoteID(ctx, event.ConnectionID, response)
+			if typed, ok := response.(*Response); ok {
+				for _, effect := range typed.SideEffects {
+					effect()
+				}
+			}
 		}
 		return
 	}
@@ -194,6 +203,11 @@ func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context
 		return
 	}
 	request.ConnectionID = conn.connectionID
+	s.requestMu.Lock()
+	s.requestSeq++
+	scopeSeq := s.requestSeq
+	s.requestMu.Unlock()
+	request.deferredNotificationScope = fmt.Sprintf("%s#%d", conn.connectionID, scopeSeq)
 	if conn.ctx != nil {
 		request.hostContext = conn.ctx
 	} else {
@@ -210,6 +224,12 @@ func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context
 		}
 		if response != nil {
 			s.sendValueToRemoteID(ctx, event.ConnectionID, response)
+			for _, effect := range response.SideEffects {
+				effect()
+			}
+			for _, notification := range s.Router.FlushDeferredNotificationsForRequest(request) {
+				s.sendValueToRemoteID(ctx, event.ConnectionID, notification)
+			}
 			if response.Error == nil {
 				// Targeted startup delivery precedes broadcast eligibility
 				// (Rust finish_json_initialize, #65738).
@@ -234,6 +254,12 @@ func (s *RemoteControlTransportServer) handleIncomingMessage(ctx context.Context
 		response := s.Router.Handle(request)
 		if response != nil {
 			s.sendValueToRemoteID(ctx, event.ConnectionID, response)
+			for _, effect := range response.SideEffects {
+				effect()
+			}
+			for _, notification := range s.Router.FlushDeferredNotificationsForRequest(request) {
+				s.sendValueToRemoteID(ctx, event.ConnectionID, notification)
+			}
 		}
 	}()
 }

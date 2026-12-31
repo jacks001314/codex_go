@@ -605,6 +605,10 @@ type Response struct {
 	ID      RequestID      `json:"id"`
 	Result  any            `json:"result,omitempty"`
 	Error   *ResponseError `json:"error,omitempty"`
+	// SideEffects run only after the transport has written this response
+	// (Rust sends resume in-progress replay notifications to the resuming
+	// connection after the resume response). Never serialized.
+	SideEffects []func() `json:"-"`
 }
 
 type ResponseError struct {
@@ -2336,10 +2340,14 @@ func (p *ThreadInitialPageParams) Validate() error {
 }
 
 type ThreadResumeResponse struct {
-	Thread               *Thread    `json:"thread"`
-	InitialTurnsPage     *TurnsPage `json:"initialTurnsPage,omitempty"`
-	TurnsBackwardsCursor *string    `json:"turnsBackwardsCursor,omitempty"`
-	ItemsBackwardsCursor *string    `json:"itemsBackwardsCursor,omitempty"`
+	Thread           *Thread    `json:"thread"`
+	InitialTurnsPage *TurnsPage `json:"initialTurnsPage,omitempty"`
+	// inProgressItemReplays carries unfinished live items that must be sent
+	// only to the resuming connection after the resume response (Rust
+	// thread_lifecycle.rs handle_pending_thread_resume_request). Never wire.
+	inProgressItemReplays []*ItemStartedNotification `json:"-"`
+	TurnsBackwardsCursor  *string                    `json:"turnsBackwardsCursor,omitempty"`
+	ItemsBackwardsCursor  *string                    `json:"itemsBackwardsCursor,omitempty"`
 	// ItemsRevision is the opaque revision of the thread's persisted items,
 	// reported by a paginated resume so item pages fetched before it can be
 	// reused when the revision is unchanged (Rust #66798).
@@ -2477,16 +2485,24 @@ func RedactTurnsPagePayloads(page *TurnsPage) *TurnsPage {
 	return &out
 }
 
+func RedactThreadResumeItem(item ThreadItem) (ThreadItem, bool) {
+	switch normalizedThreadItemType(item.Type) {
+	case "imageGeneration", "image_generation", "image_generation_call":
+		return ThreadItem{}, false
+	case "mcpToolCall", "mcp_tool_call":
+		return redactMCPThreadItem(item), true
+	default:
+		return item, true
+	}
+}
+
 func redactThreadItems(items []ThreadItem) []ThreadItem {
 	out := make([]ThreadItem, 0, len(items))
 	for _, item := range items {
-		switch item.Type {
-		case "imageGeneration", "image_generation", "image_generation_call":
-			continue
-		case "mcpToolCall", "mcp_tool_call":
-			item = redactMCPThreadItem(item)
+		redacted, keep := RedactThreadResumeItem(item)
+		if keep {
+			out = append(out, redacted)
 		}
-		out = append(out, item)
 	}
 	return out
 }
@@ -2501,13 +2517,32 @@ func redactMCPThreadItem(item ThreadItem) ThreadItem {
 			item.Data[key] = RedactedThreadResumePayload
 		}
 	}
+	redactedResult := map[string]any{
+		"content": []any{map[string]any{
+			"type": "text",
+			"text": RedactedThreadResumePayload,
+		}},
+	}
 	if _, ok := item.Data["result"]; ok {
-		item.Data["result"] = map[string]any{
-			"content": []any{map[string]any{
-				"type": "text",
-				"text": RedactedThreadResumePayload,
-			}},
-		}
+		item.Data["result"] = redactedResult
+	}
+	// MCP responses produced by the live executor can retain the top-level
+	// CallToolResult shape until canonical history conversion. Remote mobile
+	// resumes must redact that shape as well and drop structured/meta payloads.
+	if _, ok := item.Data["content"]; ok {
+		item.Data["content"] = redactedResult["content"]
+	}
+	if _, ok := item.Data["structuredContent"]; ok {
+		item.Data["structuredContent"] = nil
+	}
+	if _, ok := item.Data["structured_content"]; ok {
+		item.Data["structured_content"] = nil
+	}
+	if _, ok := item.Data["_meta"]; ok {
+		item.Data["_meta"] = nil
+	}
+	if _, ok := item.Data["meta"]; ok {
+		item.Data["meta"] = nil
 	}
 	if rawError, ok := item.Data["error"].(map[string]any); ok {
 		errorClone := cloneAnyMap(rawError)
@@ -5557,6 +5592,7 @@ func BuildThreadItem(item session.Item) ThreadItem {
 		FileEnvironment: threadItemMessageFileEnvironment(data),
 		contentFormat:   cloneAgentMessageFormat(item.ContentFormat),
 		rendering:       item.Rendering.Clone(),
+		intelligentUI:   cloneIntelligentUI(item.IntelligentUI),
 		StartedAtMS:     startedAtMS,
 		CompletedAtMS:   completedAtMS,
 	}
@@ -6923,7 +6959,10 @@ func threadItemMCPAppUI(item *ThreadItem) any {
 }
 
 func threadItemMCPResult(item *ThreadItem) any {
-	if item == nil || item.Type == "function_call" {
+	if item == nil {
+		return nil
+	}
+	if item.Type == "function_call" && !threadItemMCPMarker(item) {
 		return nil
 	}
 	if result := threadItemAnyFromData(item.Data, "result"); result != nil {
@@ -6934,6 +6973,19 @@ func threadItemMCPResult(item *ThreadItem) any {
 		return nil
 	}
 	return threadItemMCPResultFromParts(content, threadItemAnyFromData(item.Data, "structuredContent", "structured_content"), threadItemAnyFromData(item.Data, "_meta", "meta"))
+}
+
+func threadItemMCPMarker(item *ThreadItem) bool {
+	if item == nil || item.Data == nil {
+		return false
+	}
+	if marker, ok := item.Data["mcpToolCall"].(bool); ok && marker {
+		return true
+	}
+	if marker, ok := item.Data["mcp_tool_call"].(bool); ok && marker {
+		return true
+	}
+	return false
 }
 
 func threadItemMCPResultFromAny(value any) map[string]any {
@@ -8465,4 +8517,12 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+func cloneIntelligentUI(value *protocol.IntelligentUI) *protocol.IntelligentUI {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	return &clone
 }

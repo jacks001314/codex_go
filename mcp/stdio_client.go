@@ -107,6 +107,9 @@ type stdioClient struct {
 	// discovery handshake, so the catalog published on it belongs to the modern
 	// protocol generation (Rust #60037).
 	negotiatedModern bool
+	// connectionClosed is closed when the current transport fails or EOFs so
+	// task waiting loops wake immediately instead of sleeping to their next poll.
+	connectionClosed chan struct{}
 }
 
 // stdioTransport is one live connection to a stdio-protocol server. cmd is nil
@@ -201,6 +204,12 @@ type stdioCallOptions struct {
 	// after initialization and tags the request with the host-owned id, so a
 	// release can cancel exactly this chat's pending requests (Rust #57978).
 	Lease *mcpChatLease
+	// MetaForSession resolves dynamic per-session metadata (for example network
+	// policy) for modern calls, including accepted tasks.
+	MetaForSession func(capabilities json.RawMessage) (any, error)
+	// OnTaskAccepted releases catalog/admission authority as soon as the
+	// server returns a task handle.
+	OnTaskAccepted func()
 }
 
 type stdioRPCResponse struct {
@@ -308,6 +317,17 @@ func listMCPStdioToolsWithContext(ctx context.Context, client *stdioClient, opti
 			}
 			return nil, nil, nil, err
 		}
+		if client != nil && client.protocolModeSnapshot().usesModernMCPLifecycle() {
+			valid := make([]MCPToolInfo, 0, len(response.Tools))
+			for _, tool := range response.Tools {
+				if err := mcpValidateParamHeaderAnnotations(tool.InputSchema); err != nil {
+					continue
+				}
+				valid = append(valid, tool)
+			}
+			client.toolCatalog().cacheListedTools(valid)
+			response.Tools = valid
+		}
 		return response.Tools, response.Meta, response.NextCursor, nil
 	})
 }
@@ -358,9 +378,13 @@ func callMCPStdioToolWithClient(client *stdioClient, serverName string, threadID
 // The host owns the lease metadata, so any caller-supplied value is replaced
 // (Rust #57978).
 func callMCPStdioToolWithLease(client *stdioClient, lease *mcpChatLease, serverName string, threadID string, turnID string, itemID string, roots []MCPRoot, elicitation MCPElicitationHandler, progress MCPProgressHandler, tool string, arguments any, meta any) (*MCPToolCallResponse, error) {
+	return callMCPStdioToolWithLeaseAndTaskAccepted(client, lease, serverName, threadID, turnID, itemID, roots, elicitation, progress, tool, arguments, meta, nil)
+}
+
+func callMCPStdioToolWithLeaseAndTaskAccepted(client *stdioClient, lease *mcpChatLease, serverName string, threadID string, turnID string, itemID string, roots []MCPRoot, elicitation MCPElicitationHandler, progress MCPProgressHandler, tool string, arguments any, meta any, onTaskAccepted func()) (*MCPToolCallResponse, error) {
 	params := mcpToolCallParams(client.config, tool, arguments, meta)
 	var response MCPToolCallResponse
-	if err := client.CallWithOptions(&stdioCallOptions{ServerName: serverName, ThreadID: threadID, TurnID: turnID, ItemID: itemID, Roots: roots, Elicitation: elicitation, Progress: progress, Lease: lease}, "tools/call", params, &response); err != nil {
+	if err := client.CallWithOptions(&stdioCallOptions{ServerName: serverName, ThreadID: threadID, TurnID: turnID, ItemID: itemID, Roots: roots, Elicitation: elicitation, Progress: progress, Lease: lease, OnTaskAccepted: onTaskAccepted}, "tools/call", params, &response); err != nil {
 		return nil, withMCPRequestErrorCode(err)
 	}
 	return &response, nil
@@ -501,9 +525,53 @@ func (c *stdioClient) CallWithOptionsContext(ctx context.Context, options *stdio
 	baseParams := params
 	requestParams := params
 	continuation := &mcpContinuationState{}
+	serverName := serverNameFromStdioOptions(options)
+	elicitation := elicitationFromStdioOptions(options)
+	taskNegotiated := shouldDetachHTTPTaskCall(method, c.protocolModeSnapshot()) && mcpServerSupportsTasks(c.serverCapabilitiesRaw())
+	callFeatures := c.clientFeatures()
+	var taskCaps any
+	rawTaskMeta := any(nil)
+	if taskNegotiated {
+		callFeatures = mcpClientFeaturesWithTasks(callFeatures, true)
+		// Resolve per-session metadata once so task follow-ups retain the same
+		// caller metadata as the accepted tools/call.
+		if options != nil && options.MetaForSession != nil {
+			resolved, metaErr := options.MetaForSession(c.serverCapabilitiesRaw())
+			if metaErr != nil {
+				return metaErr
+			}
+			baseParams = mcpParamsWithReplacedMeta(baseParams, resolved)
+			requestParams = baseParams
+			rawTaskMeta = resolved
+		} else {
+			rawTaskMeta = requestParamsMeta(baseParams)
+		}
+		taskCaps = mcpParamsWithTasksClientCapabilities(baseParams, c.clientFeatures())
+		_ = taskCaps
+	}
 	for round := 0; ; round++ {
+		if c.isClosed() {
+			return io.ErrClosedPipe
+		}
 		requestCtx, cancelRequest := budget.context(ctx)
-		response, err := c.doRequest(requestCtx, options, method, requestParams)
+		attemptParams := requestParams
+		if taskNegotiated && round == 0 {
+			attemptParams = mcpParamsWithTasksClientCapabilities(attemptParams, c.clientFeatures())
+		}
+		prepared := mcpParamsWithProtocolMetadataForFeatures(attemptParams, c.protocolModeSnapshot(), callFeatures)
+		if taskNegotiated && c.protocolModeSnapshot() == MCPProtocol20260728 {
+			prepared = mcpParamsWithTasksClientCapabilities(prepared, c.clientFeatures())
+			prepared = mcpParamsWithProtocolMetadataForFeatures(prepared, c.protocolModeSnapshot(), callFeatures)
+		}
+		if options != nil && options.Lease != nil && mcpMethodUsesConnectionLease(method) {
+			leaseID, leaseErr := options.Lease.ensureOpen(c)
+			if leaseErr != nil {
+				cancelRequest()
+				return decorateMCPStdioError(leaseErr, stderr)
+			}
+			prepared = mcpParamsWithConnectionLease(prepared, leaseID)
+		}
+		response, err := c.doRequestWithFeatures(requestCtx, options, method, prepared, callFeatures)
 		cancelRequest()
 		if err != nil {
 			return decorateMCPStdioError(err, stderr)
@@ -515,13 +583,11 @@ func (c *stdioClient) CallWithOptionsContext(ctx context.Context, options *stdio
 			// The caller's own timeout is paused while the user answers, so the
 			// waiting time is not charged to the request (Rust #57196).
 			inputStarted := time.Now()
-			nextParams, inputRequired, err := nextMCP2026RequestParams(ctx, serverNameFromStdioOptions(options), elicitationFromStdioOptions(options), c.clientFeatures(), continuation, baseParams, response.Result)
+			nextParams, inputRequired, err := nextMCP2026RequestParams(ctx, serverName, elicitation, callFeatures, continuation, baseParams, response.Result)
 			if err != nil {
 				return err
 			}
 			if inputRequired {
-				// Awaiting the caller's answer must not consume the request's
-				// own timeout.
 				budget.pause(time.Since(inputStarted))
 				if round >= maxMCPInputRequiredRounds {
 					return fmt.Errorf("MCP %s exceeded %d input-required rounds", method, maxMCPInputRequiredRounds)
@@ -530,11 +596,63 @@ func (c *stdioClient) CallWithOptionsContext(ctx context.Context, options *stdio
 				continue
 			}
 		}
+		if taskNegotiated && response.Result != nil {
+			if task, taskErr := decodeMCPCreateTaskResult(*response.Result); taskErr == nil {
+				driver := newMCPTaskDriver(ctx, nil, task)
+				driver.stdio = c
+				driver.requestTimeout = c.taskRequestTimeout()
+				driver.features = callFeatures
+				driver.meta = rawTaskMeta
+				driver.metaForSession = nil
+				endTask := func() {}
+				if options != nil {
+					driver.serverName = options.ServerName
+					driver.threadID = options.ThreadID
+					driver.turnID = options.TurnID
+					driver.itemID = options.ItemID
+					driver.roots = cloneMCPRoots(options.Roots)
+					driver.elicitation = options.Elicitation
+					driver.progress = options.Progress
+					driver.progressState.handler = options.Progress
+					driver.lease = options.Lease
+					endTask = options.Lease.beginTask()
+				}
+				if options != nil && options.OnTaskAccepted != nil {
+					options.OnTaskAccepted()
+				}
+				completed, finishErr := driver.finish()
+				endTask()
+				if finishErr != nil {
+					return finishErr
+				}
+				if out == nil || completed == nil {
+					return nil
+				}
+				data, marshalErr := json.Marshal(completed)
+				if marshalErr != nil {
+					return marshalErr
+				}
+				return json.Unmarshal(data, out)
+			}
+		}
 		if out == nil || response.Result == nil {
 			return nil
 		}
+		if method == "tools/call" {
+			if _, ok := out.(*MCPToolCallResponse); ok {
+				return decodeMCPToolCallResultBytes(*response.Result, out)
+			}
+		}
 		return json.Unmarshal(*response.Result, out)
 	}
+}
+
+func requestParamsMeta(params any) any {
+	object, err := mcpParamsObject(params)
+	if err != nil {
+		return nil
+	}
+	return cloneJSONValue(object["_meta"])
 }
 
 // mcpCallBudget hands out a per-attempt deadline while excluding time a call
@@ -578,6 +696,14 @@ func (c *stdioClient) doRequest(ctx context.Context, options *stdioCallOptions, 
 		params = mcpParamsWithConnectionLease(params, leaseID)
 	}
 	params = mcpParamsWithProtocolMetadataForFeatures(params, c.protocolModeSnapshot(), c.clientFeatures())
+	return c.doRequestWithFeatures(ctx, options, method, params, mcpClientFeatures{})
+}
+
+// doRequestWithFeatures sends an already-prepared request. The normal path uses
+// clientFeatures(); task calls pass the tasks-augmented set so modern protocol
+// metadata does not erase io.modelcontextprotocol/tasks.
+func (c *stdioClient) doRequestWithFeatures(ctx context.Context, options *stdioCallOptions, method string, params any, features mcpClientFeatures) (*stdioRPCResponse, error) {
+	_ = features
 	transport := c.currentTransport()
 	id := c.nextRequestID()
 	pending := &stdioPendingCall{
@@ -677,11 +803,22 @@ func (c *stdioClient) openConnectionLease(leaseID string) error {
 // releaseConnectionLease cancels this chat's pending requests before writing
 // the release. MCP cancellation has no acknowledgement: the helper owns any
 // handler still winding down once it receives both writes in this order.
-func (c *stdioClient) releaseConnectionLease(leaseID string) error {
+func (c *stdioClient) releaseConnectionLease(leaseID string, lease *mcpChatLease) error {
 	if c == nil || strings.TrimSpace(leaseID) == "" {
 		return nil
 	}
+	if lease != nil {
+		lease.cancel()
+	}
 	c.cancelPendingForLease(leaseID)
+	if lease != nil {
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), connectionLeaseTimeout)
+		waitErr := lease.waitTasks(waitCtx)
+		waitCancel()
+		if waitErr != nil {
+			return fmt.Errorf("wait for MCP task cancellation: %w", waitErr)
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), connectionLeaseTimeout)
 	defer cancel()
 	if err := c.CallWithOptionsContext(ctx, &stdioCallOptions{}, "codex/connection/release", map[string]any{"leaseId": leaseID}, nil); err != nil {
@@ -702,7 +839,7 @@ func (c *stdioClient) cancelPendingForLease(leaseID string) {
 	released := make([]*stdioPendingCall, 0, len(order))
 	for _, id := range order {
 		call := c.pending[id]
-		if call != nil && call.Options != nil && call.Options.Lease != nil && call.Options.Lease.ID() == leaseID {
+		if call != nil && call.Method != "tasks/cancel" && call.Options != nil && call.Options.Lease != nil && call.Options.Lease.ID() == leaseID {
 			released = append(released, c.removePendingLocked(id))
 		}
 	}
@@ -732,6 +869,16 @@ var errMCPConnectionLeaseReleased = errors.New("MCP connection lease released")
 func isMCPRemoteError(err error) bool {
 	var remoteErr *MCPRemoteError
 	return errors.As(err, &remoteErr)
+}
+
+// taskRequestTimeout is the follow-up request budget for an accepted task.
+// Rust uses the configured tool timeout as the per-follow-up bound; the
+// caller's own context deadline remains separate and covers the whole wait.
+func (c *stdioClient) taskRequestTimeout() time.Duration {
+	if c != nil && c.config != nil && c.config.ToolTimeout > 0 {
+		return c.config.ToolTimeout
+	}
+	return defaultMCPToolTimeout
 }
 
 func (c *stdioClient) ensureInitialized(ctx context.Context, options *stdioCallOptions) error {
@@ -923,6 +1070,7 @@ func (c *stdioClient) startProcess(protocolMode MCPProtocolMode, launchEnv map[s
 	c.messageLimit = messageLimit
 	c.pending = map[int64]*stdioPendingCall{}
 	c.pendingOrder = nil
+	c.connectionClosed = make(chan struct{})
 	// Cancellation state belongs to one connection attempt (Rust #44238).
 	c.elicitationCancellations.reset()
 	c.mu.Unlock()
@@ -957,6 +1105,7 @@ func (c *stdioClient) startParentSocket(socket *parentSocket, protocolMode MCPPr
 	c.messageLimit = messageLimit
 	c.pending = map[int64]*stdioPendingCall{}
 	c.pendingOrder = nil
+	c.connectionClosed = make(chan struct{})
 	c.elicitationCancellations.reset()
 	c.mu.Unlock()
 	go c.readLoop(transport, conn)
@@ -1505,6 +1654,27 @@ func (c *stdioClient) isClosed() bool {
 	return c.closed
 }
 
+// connectionAlive reports whether the currently accepted transport is still
+// usable. A broken transport sets transport=nil and initialized=false even
+// before Close is called, so task waiters must not rely on closed alone.
+func (c *stdioClient) connectionAlive() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && c.transport != nil && c.initialized
+}
+
+func (c *stdioClient) connectionCloseWaiter() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.connectionClosed
+}
+
 // isInitialized reports whether the MCP handshake completed for this
 // connection (Rust #40636 startup_complete). A ready connection can be reused
 // across a startup-timeout config change; a pending startup cannot.
@@ -1570,6 +1740,10 @@ func (c *stdioClient) closeLocked() error {
 	c.started = false
 	c.initialized = false
 	c.initializing = false
+	if c.connectionClosed != nil {
+		close(c.connectionClosed)
+		c.connectionClosed = nil
+	}
 	c.startupInputReceived = false
 	c.pending = map[int64]*stdioPendingCall{}
 	c.pendingOrder = nil
@@ -1677,6 +1851,10 @@ func (c *stdioClient) failTransportFor(owner *stdioTransport, err error) {
 	c.started = false
 	c.initialized = false
 	c.initializing = false
+	if c.connectionClosed != nil {
+		close(c.connectionClosed)
+		c.connectionClosed = nil
+	}
 	c.stopAuthChangeWatcherLocked()
 	if c.initDone != nil {
 		close(c.initDone)

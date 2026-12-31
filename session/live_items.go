@@ -209,6 +209,9 @@ func mergeLiveItem(existing Item, candidate Item) Item {
 	if candidate.Rendering != nil {
 		merged.Rendering = candidate.Rendering.Clone()
 	}
+	if candidate.IntelligentUI != nil {
+		merged.IntelligentUI = cloneIntelligentUI(candidate.IntelligentUI)
+	}
 	if merged.CreatedAt.IsZero() {
 		merged.CreatedAt = candidate.CreatedAt
 	}
@@ -321,4 +324,18 @@ func itemMergeIdentity(item *Item) string {
 		return strings.Join([]string{id, item.Type, item.Role, turnID, item.Text}, "\x00")
 	}
 	return strings.Join([]string{item.Type, item.Role, turnID, item.Text, item.ResponseID}, "\x00")
+}
+
+func cloneIntelligentUI(value *protocol.IntelligentUI) *protocol.IntelligentUI {
+	if value == nil {
+		return nil
+	}
+	clone := *value
+	return &clone
+}
+
+// MergeLiveItemForTest exposes the live item merge semantics to the appserver
+// alignment tests without duplicating the merge rules.
+func MergeLiveItemForTest(existing Item, candidate Item) Item {
+	return mergeLiveItem(existing, candidate)
 }

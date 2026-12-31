@@ -1177,12 +1177,7 @@ func (r *RuntimeRouter) notifyAgentMessageStarted(threadID string, turnID string
 		// renderer format even when the delta was the first event observed.
 		contentFormat: state.agentContentFormat(itemID),
 	}
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItemStartedPayload(item),
-		ThreadID:    threadID,
-		TurnID:      turnID,
-		StartedAtMS: time.Now().UTC().UnixMilli(),
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, time.Now().UTC().UnixMilli()))
 }
 
 func resourceOrHostSkillInvocationID(skill promptctx.InstructionsSkillMetadata, repoURL string, repoRoot string) string {
@@ -1216,12 +1211,7 @@ func (r *RuntimeRouter) notifyPlanItemStarted(threadID string, turnID string, st
 		CreatedAt:  time.Now().UTC().UnixMilli(),
 		ResponseID: strings.TrimSpace(state.activeResponseID),
 	}
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItemPayload(item),
-		ThreadID:    threadID,
-		TurnID:      turnID,
-		StartedAtMS: time.Now().UTC().UnixMilli(),
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, time.Now().UTC().UnixMilli()))
 }
 
 func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID string, event *model.ResponsesStreamEvent, state *responsesStreamNotificationState) {
@@ -1298,12 +1288,7 @@ func (r *RuntimeRouter) notifyResponsesStreamEvent(threadID string, turnID strin
 			}
 			return
 		}
-		r.notify(NotificationItemStarted, &ItemStartedNotification{
-			Item:        threadItemStartedPayload(item),
-			ThreadID:    threadID,
-			TurnID:      turnID,
-			StartedAtMS: time.Now().UTC().UnixMilli(),
-		})
+		r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, time.Now().UTC().UnixMilli()))
 	case model.ResponsesStreamEventOutputDone:
 		r.applyStreamGuardianAssessment(threadID, turnID, event, state)
 		state.rememberOutputItem(event)
@@ -2342,6 +2327,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 		if notifyToolCompleted != nil {
 			notifyToolCompleted(cbCtx, execution)
 		}
+		r.trackLiveMCPCompletedResult(threadID, turnID, execution)
 	}
 	agentResponseLog := r.agentResponseRecorder(ctx, threadID, turnID, runConfig)
 	onCompletedResponseItem := liveRecorder.liveResponseItemRecorder(liveItems, agentResponseLog)
@@ -2715,6 +2701,7 @@ func (r *RuntimeRouter) runTurnRuntime(ctx context.Context, params *turn.TurnSta
 				TurnID:            turnID,
 				ContentTokenCount: contentTokenCounts[item.ID],
 				CompletedAtMS:     item.CreatedAt.UTC().UnixMilli(),
+				inProcessItem:     cloneThreadItemPtr(&threadItem),
 			})
 			r.emitCommandExecutionAnalyticsEvent(ctx, connectionID, threadID, turnID, &threadItem, runConfig)
 			r.emitFileChangeAnalyticsEvent(ctx, connectionID, threadID, turnID, &threadItem, runConfig)
@@ -3614,22 +3601,11 @@ func (r *RuntimeRouter) notifyReviewRuntimeItems(threadID string, turnID string,
 	for i := range items {
 		item := items[i]
 		threadItem := BuildThreadItem(item)
-		payload := threadItemPayload(threadItem)
 		switch threadItemWireType(&threadItem) {
 		case "exitedReviewMode":
 			completedAtMS := item.CreatedAt.UTC().UnixMilli()
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item:        payload,
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				StartedAtMS: completedAtMS,
-			})
-			r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-				Item:          payload,
-				ThreadID:      threadID,
-				TurnID:        turnID,
-				CompletedAtMS: completedAtMS,
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(threadItem, threadID, turnID, completedAtMS))
+			r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, threadID, turnID, completedAtMS, completedAtMS))
 		case "agentMessage":
 			if strings.TrimSpace(threadItem.Text) != "" {
 				r.notify(NotificationAgentMessageDelta, &AgentMessageDeltaNotification{
@@ -3639,12 +3615,7 @@ func (r *RuntimeRouter) notifyReviewRuntimeItems(threadID string, turnID string,
 					Delta:    threadItem.Text,
 				})
 			}
-			r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-				Item:          payload,
-				ThreadID:      threadID,
-				TurnID:        turnID,
-				CompletedAtMS: item.CreatedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, threadID, turnID, 0, item.CreatedAt.UTC().UnixMilli()))
 		}
 	}
 }
@@ -3791,18 +3762,8 @@ func (r *RuntimeRouter) notifyRuntimeTurnItem(threadID string, turnID string, it
 	threadItem := BuildThreadItem(item)
 	atMS := item.CreatedAt.UTC().UnixMilli()
 	r.observeRuntimeMcpToolCallItem(threadID, turnID, threadItem)
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		ThreadID:    strings.TrimSpace(threadID),
-		TurnID:      strings.TrimSpace(turnID),
-		Item:        threadItemPayload(threadItem),
-		StartedAtMS: atMS,
-	})
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		ThreadID:      strings.TrimSpace(threadID),
-		TurnID:        strings.TrimSpace(turnID),
-		Item:          threadItemPayload(threadItem),
-		CompletedAtMS: atMS,
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(threadItem, strings.TrimSpace(threadID), strings.TrimSpace(turnID), atMS))
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, strings.TrimSpace(threadID), strings.TrimSpace(turnID), atMS, atMS))
 }
 
 func (r *RuntimeRouter) deliverRuntimeAgentCompletion(threadID string, status agent.AgentMessageStatus) {
@@ -3878,9 +3839,7 @@ func (r *RuntimeRouter) runtimeToolStartedNotifierForConnection(threadID string,
 		// trace-safe records the call emits attach to it.
 		r.startMCPToolCallSpan(ctx, invocation, threadID, turnID)
 		if item, ok := collaborationStartedThreadItem(invocation, threadID, turnID, startedAt, r.collabTargetOwned(threadID)); ok {
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item: threadItemPayload(item), ThreadID: threadID, TurnID: turnID, StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, startedAt.UTC().UnixMilli()))
 			return
 		}
 		if item, ok := commandExecutionStartedThreadItem(invocation, turnID, cwd, startedAt); ok {
@@ -3895,57 +3854,25 @@ func (r *RuntimeRouter) runtimeToolStartedNotifierForConnection(threadID string,
 			// invoked the command, captured here and kept even if the model
 			// changes before the command finishes.
 			r.rememberToolItemModelContext(threadID, turnID, threadItemExternalID(&item), r.modelInvocationContextForTurn(threadID, turnID))
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item:        threadItemPayload(item),
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, startedAt.UTC().UnixMilli()))
 			return
 		}
 		if item, ok := r.fileChangeStartedThreadItem(threadID, invocation, turnID, cwd, startedAt); ok {
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item:        threadItemPayload(item),
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, startedAt.UTC().UnixMilli()))
 			return
 		}
 		if isWebSearchInvocation(invocation) {
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item: ThreadItemPayload{
-					"id":     firstNonEmpty(invocation.CallID, "web-search-"+safeIdentifier(turnID)),
-					"type":   "webSearch",
-					"query":  "",
-					"action": map[string]any{"type": "other"},
-				},
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			webItem := ThreadItem{ID: firstNonEmpty(invocation.CallID, "web-search-"+safeIdentifier(turnID)), Type: "webSearch", Data: map[string]any{"query": "", "action": map[string]any{"type": "other"}}}
+			r.notify(NotificationItemStarted, itemStartedWithStructured(webItem, threadID, turnID, startedAt.UTC().UnixMilli()))
 			return
 		}
 		if isImageGenerationInvocation(invocation) {
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item: ThreadItemPayload{
-					"id":     firstNonEmpty(invocation.CallID, "image-generation-"+safeIdentifier(turnID)),
-					"type":   "imageGeneration",
-					"status": "in_progress",
-				},
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			imageItem := ThreadItem{ID: firstNonEmpty(invocation.CallID, "image-generation-"+safeIdentifier(turnID)), Type: "imageGeneration", Status: "in_progress"}
+			r.notify(NotificationItemStarted, itemStartedWithStructured(imageItem, threadID, turnID, startedAt.UTC().UnixMilli()))
 			return
 		}
 		if item, ok := mcpToolCallStartedThreadItem(invocation, turnID, startedAt); ok {
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item:        threadItemPayload(item),
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, startedAt.UTC().UnixMilli()))
 			r.emitCUAToolCallStartedAnalyticsEvent(ctx, connectionID, threadID, turnID, &item)
 			return
 		}
@@ -3956,16 +3883,8 @@ func (r *RuntimeRouter) runtimeToolStartedNotifierForConnection(threadID string,
 		if !ok {
 			return
 		}
-		r.notify(NotificationItemStarted, &ItemStartedNotification{
-			Item: ThreadItemPayload{
-				"id":         firstNonEmpty(invocation.CallID, "sleep-"+safeIdentifier(turnID)),
-				"type":       "sleep",
-				"durationMs": durationMS,
-			},
-			ThreadID:    threadID,
-			TurnID:      turnID,
-			StartedAtMS: startedAt.UTC().UnixMilli(),
-		})
+		sleepItem := ThreadItem{ID: firstNonEmpty(invocation.CallID, "sleep-"+safeIdentifier(turnID)), Type: "sleep", Data: map[string]any{"durationMs": durationMS}}
+		r.notify(NotificationItemStarted, itemStartedWithStructured(sleepItem, threadID, turnID, startedAt.UTC().UnixMilli()))
 	}
 }
 
@@ -4020,10 +3939,12 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 			if threadItemWireType(&item) == "subAgentActivity" {
 				r.notify(NotificationItemStarted, &ItemStartedNotification{
 					Item: payload, ThreadID: threadID, TurnID: turnID, StartedAtMS: completedAt.UTC().UnixMilli(),
+					inProcessItem: cloneThreadItemPtr(&item),
 				})
 			}
 			r.notify(NotificationItemCompleted, &ItemCompletedNotification{
 				Item: payload, ThreadID: threadID, TurnID: turnID, CompletedAtMS: completedAt.UTC().UnixMilli(),
+				inProcessItem: cloneThreadItemPtr(&item),
 			})
 			return
 		}
@@ -4086,12 +4007,7 @@ func (r *RuntimeRouter) runtimeToolCompletedNotifier(threadID string, turnID str
 			item.sandboxBackend = sandboxBackendTag(execution.Output.SandboxType)
 		}
 		r.attributeCommandExecutionItem(&item)
-		r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-			Item:          threadItemPayload(item),
-			ThreadID:      threadID,
-			TurnID:        turnID,
-			CompletedAtMS: completedAt.UTC().UnixMilli(),
-		})
+		r.notify(NotificationItemCompleted, itemCompletedWithStructured(item, threadID, turnID, 0, completedAt.UTC().UnixMilli()))
 	}
 }
 
@@ -4406,12 +4322,7 @@ func (r *RuntimeRouter) runtimeUnifiedExecEventSink(threadID string, turnID stri
 			// Rust #45445: unified exec captures the invoking model when the
 			// command starts, next to the connection it reports the event on.
 			r.rememberToolItemModelContext(threadID, turnID, threadItemExternalID(&item), r.modelInvocationContextForTurn(threadID, turnID))
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				ThreadID:    threadID,
-				TurnID:      turnID,
-				Item:        threadItemPayload(item),
-				StartedAtMS: startedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, startedAt.UTC().UnixMilli()))
 		case tool.UnifiedExecEventOutputDelta:
 			if event.Output == "" {
 				return
@@ -4445,12 +4356,7 @@ func (r *RuntimeRouter) runtimeUnifiedExecEventSink(threadID string, turnID stri
 			// the foreground unified-exec collector waits for this sink to return;
 			// doing store/rollout I/O first can deadlock a real app-server turn
 			// after outputDelta and leave the TUI without item/completed.
-			r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-				ThreadID:      threadID,
-				TurnID:        turnID,
-				Item:          threadItemPayload(item),
-				CompletedAtMS: time.Now().UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemCompleted, itemCompletedWithStructured(item, threadID, turnID, 0, time.Now().UTC().UnixMilli()))
 			if analytics, ok := r.takeUnifiedExecAnalytics(threadID, turnID, callID); ok {
 				r.emitCommandExecutionAnalyticsEvent(context.Background(), analytics.ConnectionID, threadID, turnID, &item, analytics.RunConfig)
 			}
@@ -5489,6 +5395,7 @@ func (r *RuntimeRouter) clearActiveRuntimeTurn(threadID string, turnID string) {
 	if _, ok := r.threads.ConsumeTurn(threadID, turnID, true); !ok {
 		return
 	}
+	r.resetLiveMCPResultTracking(threadID, turnID)
 	r.clearTurnPermissionGrants(threadID, turnID)
 	if r.diagnosticsGauges != nil {
 		if v := r.diagnosticsGauges.gauge("app.turns.active"); v.Load() > 0 {
@@ -5614,18 +5521,8 @@ func (r *RuntimeRouter) appendRuntimeUserPromptItem(threadID string, turnID stri
 		return false
 	}
 	threadItem := BuildThreadItem(item)
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItemPayload(threadItem),
-		ThreadID:    threadID,
-		TurnID:      turnID,
-		StartedAtMS: createdAt.UTC().UnixMilli(),
-	})
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		Item:          threadItemPayload(threadItem),
-		ThreadID:      threadID,
-		TurnID:        turnID,
-		CompletedAtMS: createdAt.UTC().UnixMilli(),
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(threadItem, threadID, turnID, createdAt.UTC().UnixMilli()))
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, threadID, turnID, createdAt.UTC().UnixMilli(), createdAt.UTC().UnixMilli()))
 	r.emitTurnItemCompletedLifecycle(threadID, turnID, threadItem, params.UserInputExtensionData)
 	return true
 }
@@ -5688,18 +5585,8 @@ func (r *RuntimeRouter) appendRuntimeToolOutputItem(threadID string, turnID stri
 		return false
 	}
 	threadItem := BuildThreadItem(item)
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItemPayload(threadItem),
-		ThreadID:    threadID,
-		TurnID:      turnID,
-		StartedAtMS: createdAt.UTC().UnixMilli(),
-	})
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		Item:          threadItemPayload(threadItem),
-		ThreadID:      threadID,
-		TurnID:        turnID,
-		CompletedAtMS: createdAt.UTC().UnixMilli(),
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(threadItem, threadID, turnID, createdAt.UTC().UnixMilli()))
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, threadID, turnID, createdAt.UTC().UnixMilli(), createdAt.UTC().UnixMilli()))
 	r.emitTurnItemCompletedLifecycle(threadID, turnID, threadItem, nil)
 	return true
 }
@@ -7609,6 +7496,7 @@ func (r *RuntimeRouter) sessionItemsForTurn(turnID string, params *turn.TurnStar
 							ResponseID:    response.ResponseID,
 							ContentFormat: cloneAgentMessageFormat(item.ContentFormat),
 							Rendering:     item.Rendering.Clone(),
+							IntelligentUI: cloneIntelligentUI(item.IntelligentUI),
 						})
 					}
 					if hasPlan && !planItemAdded {
@@ -7641,6 +7529,7 @@ func (r *RuntimeRouter) sessionItemsForTurn(turnID string, params *turn.TurnStar
 					ResponseID:    response.ResponseID,
 					ContentFormat: cloneAgentMessageFormat(item.ContentFormat),
 					Rendering:     item.Rendering.Clone(),
+					IntelligentUI: cloneIntelligentUI(item.IntelligentUI),
 				})
 			}
 			if len(response.Items) == 0 && strings.TrimSpace(response.Message) != "" {
@@ -10872,12 +10761,7 @@ func (r *RuntimeRouter) appendCompactedTokenCount(threadID string, record *sessi
 
 func (r *RuntimeRouter) notifyContextCompactionItemStarted(threadID string, turnID string, item session.Item) {
 	threadItem := BuildThreadItem(item)
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		ThreadID:    strings.TrimSpace(threadID),
-		TurnID:      strings.TrimSpace(turnID),
-		Item:        threadItemPayload(threadItem),
-		StartedAtMS: item.CreatedAt.UTC().UnixMilli(),
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(threadItem, strings.TrimSpace(threadID), strings.TrimSpace(turnID), item.CreatedAt.UTC().UnixMilli()))
 }
 
 func (r *RuntimeRouter) notifyContextCompactionItemCompleted(threadID string, turnID string, item session.Item, startedAt ...time.Time) {
@@ -10898,12 +10782,7 @@ func (r *RuntimeRouter) notifyContextCompactionItemCompleted(threadID string, tu
 			return recorder.AppendItemCompleted(rawCore, coreTurnID, time.UnixMilli(startedAtMS).UTC(), time.UnixMilli(completedAtMS).UTC())
 		})
 	}
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		ThreadID:      strings.TrimSpace(threadID),
-		TurnID:        strings.TrimSpace(turnID),
-		Item:          threadItemPayload(threadItem),
-		CompletedAtMS: completedAtMS,
-	})
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, strings.TrimSpace(threadID), strings.TrimSpace(turnID), startedAtMS, completedAtMS))
 }
 
 func compactUsageNotificationValue(usage *compact.Usage) any {
@@ -18986,11 +18865,13 @@ func threadItemFromStreamAgentItem(item *model.AgentItem, turnID string, respons
 	if item.Type == "agent_message" {
 		threadItem.Role = "assistant"
 	}
-	if item.ContentFormat != nil || item.Rendering != nil {
-		// Rust #69525: keep the renderer format and display output on the
-		// in-process item; the v2 wire payload does not carry them.
+	if item.ContentFormat != nil || item.Rendering != nil || item.IntelligentUI != nil {
+		// Rust #69525/#69534: keep the renderer format, display output, and
+		// intelligent UI marker on the in-process item; the v2 wire payload
+		// does not carry them.
 		threadItem.contentFormat = cloneAgentMessageFormat(item.ContentFormat)
 		threadItem.rendering = item.Rendering.Clone()
+		threadItem.intelligentUI = cloneIntelligentUI(item.IntelligentUI)
 	}
 	if item.Type == "image_generation_call" {
 		threadItem.Type = "imageGeneration"

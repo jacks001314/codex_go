@@ -215,7 +215,10 @@ func (b *Binding) CallTool(params *MCPToolCallParams) (*MCPToolCallResponse, err
 	if ref, ok := b.catalogs[server]; ok && ref.catalog != nil {
 		// Hold the catalog's read lock for the call so a refresh publishes only
 		// after calls prepared against the current revision finish (Rust #43031).
-		ran, runErr := ref.catalog.runWithRevision(ref.revision, func() error {
+		// An accepted task releases this authority immediately; polling is not
+		// part of catalog admission.
+		ran, runErr := ref.catalog.runWithRevisionUnlock(ref.revision, func(release func()) error {
+			callParams.TaskAccepted = release
 			var callErr error
 			response, callErr = b.service.CallTool(&callParams)
 			return callErr

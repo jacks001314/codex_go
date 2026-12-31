@@ -445,6 +445,11 @@ func serveWebSocketConnectionWithCompression(
 		if request == nil {
 			if response != nil {
 				setWriteErr(writeJSON(response))
+				if typed, ok := response.(*Response); ok {
+					for _, effect := range typed.SideEffects {
+						effect()
+					}
+				}
 			}
 			continue
 		}
@@ -467,6 +472,9 @@ func serveWebSocketConnectionWithCompression(
 			}
 			if response != nil {
 				setWriteErr(writeJSON(response))
+				for _, effect := range response.SideEffects {
+					effect()
+				}
 				for _, notification := range router.FlushDeferredNotificationsForRequest(request) {
 					setWriteErr(writeJSON(notification))
 				}
@@ -490,6 +498,9 @@ func serveWebSocketConnectionWithCompression(
 			response := router.Handle(request)
 			if response != nil {
 				setWriteErr(writeJSON(response))
+				for _, effect := range response.SideEffects {
+					effect()
+				}
 				for _, notification := range router.FlushDeferredNotificationsForRequest(request) {
 					setWriteErr(writeJSON(notification))
 				}

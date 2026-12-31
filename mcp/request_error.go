@@ -51,6 +51,12 @@ func mcpRequestErrorCode(err error) string {
 	if errors.Is(err, context.Canceled) {
 		return "cancelled"
 	}
+	var coder interface{ RequestErrorCode() string }
+	if errors.As(err, &coder) {
+		if code := strings.TrimSpace(coder.RequestErrorCode()); code != "" {
+			return code
+		}
+	}
 	var remote *MCPRemoteError
 	if errors.As(err, &remote) {
 		return "protocol_error"
@@ -78,6 +84,10 @@ func withMCPRequestErrorCode(err error) error {
 	}
 	var existing *requestError
 	if errors.As(err, &existing) {
+		return err
+	}
+	var coder interface{ RequestErrorCode() string }
+	if errors.As(err, &coder) && strings.TrimSpace(coder.RequestErrorCode()) != "" {
 		return err
 	}
 	code := strings.TrimSpace(mcpRequestErrorCode(err))

@@ -764,7 +764,21 @@ func populateCoreMCP(core map[string]any, item *session.Item, values map[string]
 	copyOptional(core, "pluginId", firstAny(values, "pluginId", "plugin_id"))
 	copyOptional(core, "readOnlyHint", firstAny(values, "readOnlyHint", "read_only_hint"))
 	core["status"] = camelEnum(mcpStatus(item, values))
-	copyOptional(core, "result", firstAny(values, "result"))
+	result := firstAny(values, "result")
+	if result == nil {
+		// The runtime MCP executor records the tool response as top-level
+		// content/structuredContent/_meta fields. Rust persists those fields as
+		// McpToolCallItem.result, so synthesize that canonical shape when a live
+		// session item has not already nested a result.
+		if content := firstAny(values, "content"); content != nil {
+			result = map[string]any{
+				"content":           content,
+				"structuredContent": firstAny(values, "structuredContent", "structured_content"),
+				"_meta":             firstAny(values, "_meta", "meta"),
+			}
+		}
+	}
+	copyOptional(core, "result", result)
 	if errValue := firstAny(values, "error"); errValue != nil {
 		core["error"] = map[string]any{"message": errorMessage(errValue)}
 	}

@@ -736,8 +736,10 @@ type RuntimeRouter struct {
 	requestSpans   map[requestSpanKey]*telemetry.Span
 	// mcpCallSpans holds the `mcp.tools.call` span of every in-flight MCP tool
 	// call, keyed by thread, turn, and call id.
-	mcpCallSpansMu sync.Mutex
-	mcpCallSpans   map[mcpToolCallSpanKey]*telemetry.Span
+	mcpCallSpansMu          sync.Mutex
+	mcpCallSpans            map[mcpToolCallSpanKey]*telemetry.Span
+	mcpLiveResultTrackingMu sync.Mutex
+	mcpLiveResultTracking   map[string]*mcpLiveResultTracker
 	// threadSessionSpans holds the thread-lifetime `session_loop` span of every
 	// live session, keyed by thread id. Rust opens it around the session's
 	// submission loop (session/mod.rs), so every turn's spans nest under it.
@@ -1460,6 +1462,13 @@ func NewRuntimeRouter(services RuntimeServices) *RuntimeRouter {
 	router.allowedSymlinkedCodexHome = allowedSymlinkedCodexHomeForConfigService(configService)
 	if router.services.ThreadRouter != nil {
 		router.services.ThreadRouter.SetCreatorIdentity(router.threadCreatorIdentity)
+		router.threads.SetLiveThreadProjectionRolloutResolver(func(threadID string) bool {
+			record, err := router.threadRecord(session.ThreadID(strings.TrimSpace(threadID)), true, false)
+			if err != nil || record == nil {
+				return false
+			}
+			return router.threadHasOwnRolloutPath(record)
+		})
 		// Rust #62879: the thread-start path asks the runtime whether a new root
 		// thread joins Daybreak propagation.
 		router.services.ThreadRouter.daybreakProgramPropagationEnrollment = router.daybreakProgramPropagationEnrollmentForStart
@@ -1619,6 +1628,9 @@ func (r *RuntimeRouter) notifyClaimedCommandItemStarted(params *ItemStartedNotif
 
 func (r *RuntimeRouter) notifyAfterCommandItemDedupe(method NotificationMethod, params any) {
 	params = r.withItemLifecycleTimestamps(method, params)
+	// Rust observes every canonical notification into the thread's live
+	// projection before media omission, opt-outs, or sink delivery.
+	r.threads.liveThreadProjectionObserve(method, params)
 	if r.isInternalMemoryNotification(params) {
 		return
 	}
@@ -3414,9 +3426,21 @@ func (r *RuntimeRouter) Handle(request *Request) *Response {
 	}
 	result, err := r.dispatch(request)
 	if err != nil {
-		return ErrorResponse(request.ID, runtimeErrorCode(err), err.Error(), jsonRPCErrorData(err))
+		return ErrorResponse(request.ID, runtimeErrorCode(err), jsonRPCErrorMessage(err), jsonRPCErrorData(err))
 	}
-	return OK(request.ID, result)
+	response := OK(request.ID, result)
+	if resume, ok := result.(*ThreadResumeResponse); ok && resume != nil && len(resume.inProgressItemReplays) > 0 {
+		response.SideEffects = append(response.SideEffects, func() {
+			connectionID := request.normalizedConnectionID()
+			for _, replay := range resume.inProgressItemReplays {
+				if replay == nil {
+					continue
+				}
+				r.notifyToConnection(connectionID, NotificationItemStarted, replay)
+			}
+		})
+	}
+	return response
 }
 
 func (r *RuntimeRouter) ConnectionClosed(connectionID string) {
@@ -11219,37 +11243,6 @@ func (r *RuntimeRouter) applyRunningThreadResumeSnapshot(result any, request *Re
 	if threadID == "" {
 		return nil
 	}
-	// Rust #46510: only a resume that includes turns or requests an initial page
-	// with items needs the active turn's items; everything else observes turn
-	// metadata alone, so the items are never cloned.
-	activeTurnMetadata := r.activeRuntimeTurnSnapshotMetadata(threadID)
-	if activeTurnMetadata == nil {
-		return nil
-	}
-	r.warnRunningResumeSandboxOverride(&params, activeTurnMetadata.ID)
-	activeTurnFull := activeTurnMetadata
-	if !params.ExcludeTurns {
-		if full := r.activeRuntimeTurnSnapshot(threadID); full != nil {
-			activeTurnFull = full
-		}
-	}
-	activeTurnPage := activeTurnMetadata
-	if params.InitialTurnsPage != nil {
-		view := params.InitialTurnsPage.ItemsView
-		if view == "" {
-			view = TurnItemsSummary
-		}
-		if view != TurnItemsNotLoaded {
-			if projected := r.activeRuntimeTurnSnapshotWithItemsView(threadID, view); projected != nil {
-				activeTurnPage = projected
-			}
-		}
-	}
-	record, err := r.threadRecord(session.ThreadID(threadID), true, params.InitialTurnsPage != nil)
-	if err != nil || record == nil {
-		return err
-	}
-	loadedStatus := r.requireThreadStatus().LoadedStatusForThread(threadID)
 	paginatedResume := false
 	if r.services.ThreadRouter != nil && r.services.StateRuntime != nil {
 		mode, found, modeErr := r.services.ThreadRouter.threadHistoryModeWithRepair(session.ThreadID(threadID))
@@ -11258,6 +11251,66 @@ func (r *RuntimeRouter) applyRunningThreadResumeSnapshot(result any, request *Re
 		}
 		paginatedResume = found && strings.EqualFold(strings.TrimSpace(mode), string(ThreadHistoryPaginated))
 	}
+	// Rust #46510: only a resume that includes turns or requests an initial page
+	// with items needs the active turn's items; everything else observes turn
+	// metadata alone, so the items are never cloned.
+	activeTurnMetadata := r.activeRuntimeTurnSnapshotMetadata(threadID)
+	if activeTurnMetadata == nil {
+		return nil
+	}
+	r.warnRunningResumeSandboxOverride(&params, activeTurnMetadata.ID)
+	itemsView := TurnItemsFull
+	if params.ExcludeTurns {
+		itemsView = TurnItemsNotLoaded
+	}
+	activePageParams := params.InitialTurnsPage
+	if activePageParams != nil {
+		if params.ExcludeTurns {
+			itemsView = activePageParams.ItemsView
+			if itemsView == "" {
+				itemsView = TurnItemsSummary
+			}
+		} else {
+			itemsView = TurnItemsFull
+		}
+	}
+	// Rust includes in-progress replays unless the active turn itself is sent
+	// with full items. A legacy initialTurnsPage can be sliced after the active
+	// turn is selected, so only a paginated initial page suppresses replays here.
+	includesFullActiveTurn := !params.ExcludeTurns || (activePageParams != nil && paginatedResume && itemsView == TurnItemsFull)
+	activeTurnFull := activeTurnMetadata
+	if !params.ExcludeTurns {
+		if full := r.activeRuntimeTurnSnapshot(threadID); full != nil {
+			activeTurnFull = full
+		} else if projected := r.activeRuntimeTurnSnapshotWithItemsView(threadID, TurnItemsFull); projected != nil {
+			activeTurnFull = projected
+		}
+	}
+	activeTurnPage := activeTurnMetadata
+	if activePageParams != nil && itemsView != TurnItemsNotLoaded {
+		if projected := r.activeRuntimeTurnSnapshotWithItemsView(threadID, itemsView); projected != nil {
+			activeTurnPage = projected
+		}
+	} else if !params.ExcludeTurns {
+		activeTurnPage = activeTurnFull
+	}
+	var evictedIDs map[string]struct{}
+	var inProgress []ItemStartedNotification
+	if state := r.threads.liveProjectionForThread(threadID); state != nil {
+		state.mu.Lock()
+		if itemsView == TurnItemsFull {
+			evictedIDs = state.projection.evictedAgentMessageIDs()
+		}
+		if !includesFullActiveTurn {
+			inProgress = state.projection.inProgressItems()
+		}
+		state.mu.Unlock()
+	}
+	record, err := r.threadRecord(session.ThreadID(threadID), true, params.InitialTurnsPage != nil)
+	if err != nil || record == nil {
+		return err
+	}
+	loadedStatus := r.requireThreadStatus().LoadedStatusForThread(threadID)
 	activeParams := r.activeTurnParams(threadID)
 	response.CWD = ""
 	response.Model = ""
@@ -11281,6 +11334,14 @@ func (r *RuntimeRouter) applyRunningThreadResumeSnapshot(result any, request *Re
 			response.Thread.Turns = turns
 		}
 		response.Thread.Turns = mergeTurnHistoryWithActiveTurn(response.Thread.Turns, *activeTurnFull)
+		if activeTurnFull.ItemsView == TurnItemsFull {
+			if restored := findTurnInTurns(response.Thread.Turns, activeTurnFull.ID); restored != nil {
+				if restoreErr := r.restoreEvictedPayloads(threadID, restored, evictedIDs, response.Thread.Turns); restoreErr != nil {
+					return restoreErr
+				}
+				activeTurnFull = restored
+			}
+		}
 	}
 	if params.InitialTurnsPage != nil {
 		if paginatedResume {
@@ -11301,8 +11362,117 @@ func (r *RuntimeRouter) applyRunningThreadResumeSnapshot(result any, request *Re
 			}
 			response.InitialTurnsPage = page
 		}
+		if page := response.InitialTurnsPage; page != nil && activeTurnPage.ItemsView == TurnItemsFull {
+			if restored := findTurnInTurns(page.Data, activeTurnPage.ID); restored != nil {
+				if restoreErr := r.restoreEvictedPayloads(threadID, restored, evictedIDs, page.Data); restoreErr != nil {
+					return restoreErr
+				}
+			}
+		}
+		if page := response.InitialTurnsPage; page != nil && len(inProgress) > 0 {
+			if active := findTurnInTurns(page.Data, activeTurnPage.ID); active != nil {
+				filtered := inProgress[:0]
+				for _, started := range inProgress {
+					if active.ItemsView != TurnItemsFull && !turnContainsItemID(active.Items, itemPayloadID(started.Item)) {
+						filtered = append(filtered, started)
+					}
+				}
+				inProgress = filtered
+			}
+		}
+	}
+	if len(inProgress) > 0 {
+		replays := make([]*ItemStartedNotification, 0, len(inProgress))
+		for i := range inProgress {
+			replay := inProgress[i]
+			if r.notificationMediaFilterEnabled() {
+				if filtered, ok := withoutNotificationMedia(&replay).(*ItemStartedNotification); ok {
+					replay = *filtered
+				}
+			}
+			replays = append(replays, &replay)
+		}
+		response.inProgressItemReplays = replays
+	}
+	if r.runningResumeShouldRedact(threadID, &params, request) {
+		if response.Thread != nil {
+			response.Thread.Turns = RedactThreadResumePayloads(response.Thread.Turns)
+		}
+		if response.InitialTurnsPage != nil {
+			response.InitialTurnsPage = RedactTurnsPagePayloads(response.InitialTurnsPage)
+		}
+		response.inProgressItemReplays = redactResumeItemReplays(response.inProgressItemReplays)
 	}
 	return nil
+}
+
+func (r *RuntimeRouter) runningResumeShouldRedact(threadID string, params *ThreadResumeParams, request *Request) bool {
+	if params == nil {
+		return false
+	}
+	if params.ClientName != nil {
+		return ShouldRedactThreadResumePayloads(params.ClientName)
+	}
+	if r == nil || request == nil {
+		return false
+	}
+	info, ok := r.connectionClientInfo(request.normalizedConnectionID())
+	if !ok {
+		return false
+	}
+	name := strings.TrimSpace(info.Name)
+	if name == "" {
+		return false
+	}
+	return ShouldRedactThreadResumePayloads(&name)
+}
+
+func redactResumeItemReplays(replays []*ItemStartedNotification) []*ItemStartedNotification {
+	if len(replays) == 0 {
+		return replays
+	}
+	out := make([]*ItemStartedNotification, 0, len(replays))
+	for _, replay := range replays {
+		if replay == nil {
+			continue
+		}
+		item := ThreadItem{ID: itemPayloadID(replay.Item), Type: itemPayloadType(replay.Item)}
+		if replay.inProcessItem != nil {
+			item = cloneThreadItem(*replay.inProcessItem)
+		} else if replay.Item != nil {
+			data, err := json.Marshal(map[string]any(replay.Item))
+			if err == nil {
+				_ = json.Unmarshal(data, &item)
+			}
+		}
+		redacted, keep := RedactThreadResumeItem(item)
+		if !keep {
+			continue
+		}
+		clone := *replay
+		clone.Item = threadItemPayload(redacted)
+		clone.inProcessItem = cloneThreadItemPtr(&redacted)
+		out = append(out, &clone)
+	}
+	return out
+}
+
+func findTurnInTurns(turns []Turn, turnID string) *Turn {
+	for i := range turns {
+		if turns[i].ID == turnID {
+			return &turns[i]
+		}
+	}
+	return nil
+}
+
+func turnContainsItemID(items []ThreadItem, id string) bool {
+	for i := range items {
+		if items[i].ID == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *RuntimeRouter) paginatedRunningResumeInitialTurnsPage(threadID string, params *ThreadInitialPageParams, activeTurn Turn, loadedStatus ThreadStatus) (*TurnsPage, error) {
@@ -12288,18 +12458,8 @@ func (r *RuntimeRouter) handleTurnSteer(request *Request) (*turn.TurnSteerRespon
 		}
 		if userItem.ID != "" {
 			threadItem := BuildThreadItem(userItem)
-			r.notify(NotificationItemStarted, &ItemStartedNotification{
-				Item:        threadItemPayload(threadItem),
-				ThreadID:    params.ThreadID,
-				TurnID:      params.ExpectedTurnID,
-				StartedAtMS: userItem.CreatedAt.UTC().UnixMilli(),
-			})
-			r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-				Item:          threadItemPayload(threadItem),
-				ThreadID:      params.ThreadID,
-				TurnID:        params.ExpectedTurnID,
-				CompletedAtMS: userItem.CreatedAt.UTC().UnixMilli(),
-			})
+			r.notify(NotificationItemStarted, itemStartedWithStructured(threadItem, params.ThreadID, params.ExpectedTurnID, userItem.CreatedAt.UTC().UnixMilli()))
+			r.notify(NotificationItemCompleted, itemCompletedWithStructured(threadItem, params.ThreadID, params.ExpectedTurnID, userItem.CreatedAt.UTC().UnixMilli(), userItem.CreatedAt.UTC().UnixMilli()))
 			r.emitTurnItemCompletedLifecycle(params.ThreadID, params.ExpectedTurnID, threadItem, params.UserInputExtensionData)
 		}
 	}
@@ -12789,19 +12949,8 @@ func (r *RuntimeRouter) notifyEnteredReviewMode(params *review.StartParams, resp
 		Type: "enteredReviewMode",
 		Text: review.UserFacingHintForTarget(params.Target.ToTarget()),
 	}
-	payload := threadItemPayload(item)
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        payload,
-		ThreadID:    threadID,
-		TurnID:      turnID,
-		StartedAtMS: nowMS,
-	})
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		Item:          payload,
-		ThreadID:      threadID,
-		TurnID:        turnID,
-		CompletedAtMS: nowMS,
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(item, threadID, turnID, nowMS))
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(item, threadID, turnID, nowMS, nowMS))
 }
 
 func (r *RuntimeRouter) persistEnteredReviewMode(params *review.StartParams, response *review.StartResponse, itemID string) error {
@@ -15016,6 +15165,28 @@ func (r *RuntimeRouter) appendLiveThreadItemsForFork(sourceThreadID session.Thre
 	record.Items = append(record.Items, session.MissingItems(record.Items, live.Snapshot())...)
 }
 
+// threadHasOwnRolloutPath reports whether the thread is a persisted paginated
+// thread with its own rollout path or indexed rollout, matching Rust
+// CodexThread::rollout_path() (which does not require the file to be
+// materialized yet). Inherited parent paths and ephemeral threads do not count.
+func (r *RuntimeRouter) threadHasOwnRolloutPath(record *session.Record) bool {
+	if r == nil || record == nil || threadRecordEphemeral(record) || !threadUsesPaginatedHistory(record) {
+		return false
+	}
+	if recordHasOwnRolloutPath(record) {
+		return true
+	}
+	if r.services.ThreadRouter == nil {
+		return false
+	}
+	path, err := r.services.ThreadRouter.findThreadRolloutPath(record.ID, record.Archived)
+	if err != nil || strings.TrimSpace(path) == "" {
+		return false
+	}
+	parsed, ok := rollout.ParseRolloutFileName(filepath.Base(path))
+	return ok && strings.TrimSpace(parsed.ThreadID) == strings.TrimSpace(string(record.ID))
+}
+
 func (r *RuntimeRouter) threadRecord(threadID session.ThreadID, includeArchived bool, includeHistory bool) (*session.Record, error) {
 	if r == nil || strings.TrimSpace(string(threadID)) == "" {
 		return nil, fmt.Errorf("%w: %s", session.ErrThreadNotFound, threadID)
@@ -15704,6 +15875,7 @@ func cloneRuntimeSessionItem(item session.Item) session.Item {
 	clone.Metadata = cloneAnyMap(item.Metadata)
 	clone.ContentFormat = cloneAgentMessageFormat(item.ContentFormat)
 	clone.Rendering = item.Rendering.Clone()
+	clone.IntelligentUI = cloneIntelligentUI(item.IntelligentUI)
 	return clone
 }
 
@@ -21494,6 +21666,12 @@ func (r *RuntimeRouter) activeRuntimeTurnSnapshotWithItemsView(threadID string, 
 	if active == nil || strings.TrimSpace(active.TurnID) == "" {
 		return nil
 	}
+	// Prefer the live thread projection (Rust LiveThreadProjection). Fall back
+	// to session reconstruction only when no canonical TurnStarted has been
+	// observed yet (unit tests and legacy registration paths).
+	if snapshot := r.threads.liveThreadProjectionSnapshot(threadID, view); snapshot != nil {
+		return snapshot
+	}
 	turnID := strings.TrimSpace(active.TurnID)
 	startedAtMS := active.StartedAtMS
 	params := cloneTurnStartParams(active.Params)
@@ -26701,6 +26879,7 @@ func isRealtimeMethod(method Method) bool {
 func runtimeErrorCode(err error) int {
 	var mcpRemoteErr *mcp.MCPRemoteError
 	var codedErr *jsonRPCCodedError
+	var rpcCoded interface{ RPCErrorCode() (int64, bool) }
 	switch {
 	case errors.As(err, &codedErr) && codedErr != nil:
 		return codedErr.code
@@ -26708,6 +26887,11 @@ func runtimeErrorCode(err error) int {
 		return JSONRPCMethodNotFoundErrorCode
 	case errors.As(err, &mcpRemoteErr) && mcpRemoteErr != nil && mcpRemoteErr.Code != 0:
 		return int(mcpRemoteErr.Code)
+	case errors.As(err, &rpcCoded):
+		if code, ok := rpcCoded.RPCErrorCode(); ok {
+			return int(code)
+		}
+		fallthrough
 	case errors.Is(err, model.ErrInvalidModelRequest),
 		errors.Is(err, mcp.ErrInvalidMCPRequest),
 		errors.Is(err, apps.ErrInvalidAppRequest),

@@ -297,6 +297,11 @@ readLoop:
 			if request == nil {
 				if response != nil {
 					setWriteErr(writeJSONLine(response))
+					if typed, ok := response.(*Response); ok {
+						for _, effect := range typed.SideEffects {
+							effect()
+						}
+					}
 				}
 				continue
 			}
@@ -330,6 +335,9 @@ readLoop:
 				}
 				if response != nil {
 					setWriteErr(writeJSONLine(response))
+					for _, effect := range response.SideEffects {
+						effect()
+					}
 					// Rust writes the thread/goal/* response before the
 					// thread/goal/updated|cleared notification; flush any
 					// notifications the handler deferred so they follow their

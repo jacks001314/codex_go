@@ -5330,7 +5330,8 @@ func (r *Router) threadItemsRead(params *ThreadItemsReadParams) (*ThreadItemsRea
 	if err != nil {
 		return nil, err
 	}
-	return applyThreadItemsReadOutputDeferral(page, params), nil
+	page = applyThreadItemsReadOutputDeferral(page, params)
+	return page, nil
 }
 
 // readThreadItemsPage serves one thread/items/read page with the full saved
@@ -6467,6 +6468,12 @@ func errorCode(err error) int {
 	if errors.As(err, &mcpRemoteErr) {
 		return int(mcpRemoteErr.Code)
 	}
+	var rpcCoded interface{ RPCErrorCode() (int64, bool) }
+	if errors.As(err, &rpcCoded) {
+		if code, ok := rpcCoded.RPCErrorCode(); ok {
+			return int(code)
+		}
+	}
 	var codedErr *jsonRPCCodedError
 	if errors.As(err, &codedErr) {
 		return codedErr.code
@@ -6494,6 +6501,12 @@ func jsonRPCErrorMessage(err error) string {
 	var mcpRemoteErr *mcp.MCPRemoteError
 	if errors.As(err, &mcpRemoteErr) {
 		return strings.TrimSpace(mcpRemoteErr.Message)
+	}
+	var wireMessage interface{ JSONRPCErrorMessage() string }
+	if errors.As(err, &wireMessage) {
+		if message := strings.TrimSpace(wireMessage.JSONRPCErrorMessage()); message != "" {
+			return message
+		}
 	}
 	return err.Error()
 }

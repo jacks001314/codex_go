@@ -97,3 +97,34 @@ func TestAgentMessageIntelligentUIStaysInProcessLikeRust(t *testing.T) {
 		t.Fatalf("built intelligentUI = %#v, want nil", built.intelligentUI)
 	}
 }
+
+// TestAgentMessageIntelligentUIPropagatesInProcessLikeRust verifies the full
+// in-process propagation chain for ThreadItemPayload::AgentMessage.intelligent_ui.
+// Rust carries the marker through AgentMessage conversion, session cloning and
+// merge, and live projection; it is never serialized on the wire.
+func TestAgentMessageIntelligentUIPropagatesInProcessLikeRust(t *testing.T) {
+	ui := &protocol.IntelligentUI{}
+	agentItem := model.AgentItem{ID: "msg-ui", Type: "agent_message", Text: "<ui>hi</ui>", IntelligentUI: ui}
+	threadItem := threadItemFromStreamAgentItem(&agentItem, "turn-1", "resp-1", time.Now().UTC())
+	if threadItem.intelligentUI == nil {
+		t.Fatal("stream conversion dropped IntelligentUI")
+	}
+	built := BuildThreadItem(session.Item{ID: "msg-ui", Type: "agent_message", Role: "assistant", Text: "<ui>hi</ui>", IntelligentUI: ui})
+	if built.intelligentUI == nil {
+		t.Fatal("BuildThreadItem dropped IntelligentUI")
+	}
+	merged := session.MergeLiveItemForTest(session.Item{ID: "msg-ui", Type: "agent_message"}, session.Item{ID: "msg-ui", Type: "agent_message", IntelligentUI: ui})
+	if merged.IntelligentUI == nil {
+		t.Fatal("session live merge dropped IntelligentUI")
+	}
+	note := itemStartedWithStructured(built, "thread-1", "turn-1", 100)
+	projection := liveStartedState()
+	projection.observe(NotificationItemStarted, note)
+	items := projection.inProgressItems()
+	if len(items) != 1 {
+		t.Fatalf("projection items = %#v", items)
+	}
+	if payload := threadItemPayload(built); payload["intelligentUi"] != nil || payload["intelligent_ui"] != nil {
+		t.Fatalf("wire payload leaked IntelligentUI: %#v", payload)
+	}
+}

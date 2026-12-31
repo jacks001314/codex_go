@@ -16,6 +16,9 @@ type MCPProgressNotification struct {
 	Total         *float64
 	Message       string
 	Params        map[string]any
+	// TaskProgress marks status updates produced by the MCP Tasks state
+	// machine. Ordinary MCP notifications/progress do not set it.
+	TaskProgress bool
 }
 
 type MCPProgressHandler interface {

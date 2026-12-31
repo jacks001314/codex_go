@@ -84,7 +84,7 @@ func (r *RuntimeRouter) recordLiveResponseItem(live *session.LiveThreadItems, tu
 		})
 		return
 	}
-	if strings.TrimSpace(item.Text) == "" && itemType != "reasoning" && item.Rendering == nil {
+	if strings.TrimSpace(item.Text) == "" && itemType != "reasoning" && item.Rendering == nil && item.IntelligentUI == nil {
 		return
 	}
 	role := "assistant"
@@ -102,6 +102,7 @@ func (r *RuntimeRouter) recordLiveResponseItem(live *session.LiveThreadItems, tu
 		Raw:           raw,
 		ContentFormat: protocol.CloneAgentMessageFormat(item.ContentFormat),
 		Rendering:     item.Rendering.Clone(),
+		IntelligentUI: cloneIntelligentUI(item.IntelligentUI),
 	})
 }
 

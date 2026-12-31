@@ -16,11 +16,40 @@ func (r *RuntimeRouter) withItemLifecycleTimestamps(method NotificationMethod, p
 		switch notification := params.(type) {
 		case *ItemStartedNotification:
 			if notification != nil {
+				if notification.inProcessItem != nil {
+					if notification.StartedAtMS != 0 {
+						v := notification.StartedAtMS
+						notification.inProcessItem.StartedAtMS = &v
+					}
+					notification.Item = threadItemStartedPayload(*notification.inProcessItem)
+				}
 				notification.Item = itemPayloadWithLifecycleTimes(notification.Item, notification.StartedAtMS, 0)
+				if notification.inProcessItem != nil {
+					notification.inProcessItem.StartedAtMS = cloneInt64(notification.inProcessItem.StartedAtMS)
+					if notification.StartedAtMS != 0 {
+						v := notification.StartedAtMS
+						notification.inProcessItem.StartedAtMS = &v
+					}
+					notification.inProcessItem.CompletedAtMS = nil
+				}
 				r.rememberItemStartedTime(notification.ThreadID, notification.TurnID, notification.Item)
 			}
 		case ItemStartedNotification:
+			if notification.inProcessItem != nil {
+				if notification.StartedAtMS != 0 {
+					v := notification.StartedAtMS
+					notification.inProcessItem.StartedAtMS = &v
+				}
+				notification.Item = threadItemStartedPayload(*notification.inProcessItem)
+			}
 			notification.Item = itemPayloadWithLifecycleTimes(notification.Item, notification.StartedAtMS, 0)
+			if notification.inProcessItem != nil {
+				if notification.StartedAtMS != 0 {
+					v := notification.StartedAtMS
+					notification.inProcessItem.StartedAtMS = &v
+				}
+				notification.inProcessItem.CompletedAtMS = nil
+			}
 			r.rememberItemStartedTime(notification.ThreadID, notification.TurnID, notification.Item)
 			return notification
 		}
@@ -29,9 +58,30 @@ func (r *RuntimeRouter) withItemLifecycleTimestamps(method NotificationMethod, p
 		case *ItemCompletedNotification:
 			if notification != nil {
 				notification.Item = r.itemPayloadForCompletedNotification(notification)
+				if notification.inProcessItem != nil {
+					v := notification.CompletedAtMS
+					if v != 0 {
+						notification.inProcessItem.CompletedAtMS = &v
+					}
+					notification.inProcessItem.StartedAtMS = cloneInt64(notification.inProcessItem.StartedAtMS)
+					if itemLifecycleMilli(notification.Item, "startedAtMs") != 0 {
+						sv := itemLifecycleMilli(notification.Item, "startedAtMs")
+						notification.inProcessItem.StartedAtMS = &sv
+					}
+				}
 			}
 		case ItemCompletedNotification:
 			notification.Item = r.itemPayloadForCompletedNotification(&notification)
+			if notification.inProcessItem != nil {
+				v := notification.CompletedAtMS
+				if v != 0 {
+					notification.inProcessItem.CompletedAtMS = &v
+				}
+				if itemLifecycleMilli(notification.Item, "startedAtMs") != 0 {
+					sv := itemLifecycleMilli(notification.Item, "startedAtMs")
+					notification.inProcessItem.StartedAtMS = &sv
+				}
+			}
 			return notification
 		}
 	case NotificationTurnCompleted:
@@ -47,6 +97,11 @@ func (r *RuntimeRouter) withItemLifecycleTimestamps(method NotificationMethod, p
 // recorded, so a live completion never carries a null start.
 func (r *RuntimeRouter) itemPayloadForCompletedNotification(notification *ItemCompletedNotification) ThreadItemPayload {
 	startedAtMS := r.takeItemStartedTime(notification.ThreadID, notification.TurnID, itemPayloadID(notification.Item))
+	if startedAtMS == 0 {
+		if projected, ok := r.threads.liveProjectionInProgressStartedAtMS(notification.ThreadID, notification.TurnID, itemPayloadID(notification.Item)); ok {
+			startedAtMS = projected
+		}
+	}
 	if startedAtMS == 0 {
 		startedAtMS = itemLifecycleMilli(notification.Item, "startedAtMs")
 	}
@@ -301,7 +356,8 @@ func (r *RuntimeRouter) dropDuplicateCommandItemStarted(method NotificationMetho
 	if itemPayloadType(payload) != "commandExecution" {
 		return false
 	}
-	return r.commandItemStartedAtMS(threadID, turnID, itemPayloadID(payload)) != 0
+	itemID := itemPayloadID(payload)
+	return r.commandItemStartedAtMS(threadID, turnID, itemID) != 0 || r.threads.liveProjectionHasInProgressItem(threadID, turnID, itemID)
 }
 
 func itemPayloadType(payload ThreadItemPayload) string {

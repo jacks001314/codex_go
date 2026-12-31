@@ -771,6 +771,8 @@ type MCPToolCallParams struct {
 	Arguments     any             `json:"arguments,omitempty"`
 	Meta          any             `json:"_meta,omitempty"`
 	CallID        string          `json:"-"`
+	// TaskAccepted releases catalog/admission authority when the server returns a task handle.
+	TaskAccepted func() `json:"-"`
 
 	// SessionID, WindowID and OriginItemID feed the request `_meta` only (Rust
 	// with_mcp_tool_call_ids_meta, #40866/#45409); the tools/call wire params
@@ -830,6 +832,7 @@ func (p MCPToolCallParams) MarshalJSON() ([]byte, error) {
 }
 
 type MCPToolCallResponse struct {
+	ResultType        string               `json:"resultType,omitempty"`
 	Content           []MCPToolCallContent `json:"content"`
 	StructuredContent any                  `json:"structuredContent,omitempty"`
 	IsError           *bool                `json:"isError,omitempty"`
@@ -842,11 +845,13 @@ func (r *MCPToolCallResponse) MarshalJSON() ([]byte, error) {
 		content = []MCPToolCallContent{}
 	}
 	return json.Marshal(struct {
+		ResultType        string               `json:"resultType,omitempty"`
 		Content           []MCPToolCallContent `json:"content"`
 		StructuredContent any                  `json:"structuredContent,omitempty"`
 		IsError           *bool                `json:"isError,omitempty"`
 		Meta              any                  `json:"_meta,omitempty"`
 	}{
+		ResultType:        r.ResultType,
 		Content:           content,
 		StructuredContent: r.StructuredContent,
 		IsError:           r.IsError,
@@ -4144,14 +4149,14 @@ func (s *MCPService) CallTool(params *MCPToolCallParams) (*MCPToolCallResponse, 
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		return callMCPHTTPToolWithClient(ctx, httpTarget, server, effective.ThreadID, effective.TurnID, effective.ItemID, roots, s.elicitationHandlerForServer(server), s.progressHandler(), tool, effective.Arguments, meta, metaForSession)
+		return callMCPHTTPToolWithClientAndTaskAccepted(ctx, httpTarget, server, effective.ThreadID, effective.TurnID, effective.ItemID, roots, s.elicitationHandlerForServer(server), s.progressHandler(), tool, effective.Arguments, meta, metaForSession, params.TaskAccepted)
 	}
 	if stdioTarget != nil {
 		resolvedMeta, err := metaForSession(stdioTarget.serverCapabilitiesRaw())
 		if err != nil {
 			return nil, err
 		}
-		return callMCPStdioToolWithLease(stdioTarget, s.stdioConnectionLease(server), server, effective.ThreadID, effective.TurnID, effective.ItemID, roots, s.elicitationHandlerForServer(server), s.progressHandler(), tool, effective.Arguments, resolvedMeta)
+		return callMCPStdioToolWithLeaseAndTaskAccepted(stdioTarget, s.stdioConnectionLease(server), server, effective.ThreadID, effective.TurnID, effective.ItemID, roots, s.elicitationHandlerForServer(server), s.progressHandler(), tool, effective.Arguments, resolvedMeta, params.TaskAccepted)
 	}
 	encoded, err := json.Marshal(params.Arguments)
 	if err != nil {

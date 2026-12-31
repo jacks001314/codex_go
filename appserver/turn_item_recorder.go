@@ -173,7 +173,7 @@ func overlayRuntimeSessionRenderFields(items []session.Item, candidates []sessio
 	}
 	byIdentity := make(map[string][]session.Item, len(candidates))
 	for i := range candidates {
-		if candidates[i].ContentFormat == nil && candidates[i].Rendering == nil {
+		if candidates[i].ContentFormat == nil && candidates[i].Rendering == nil && candidates[i].IntelligentUI == nil {
 			continue
 		}
 		key := appTurnItemIdentity(&candidates[i])
@@ -190,6 +190,7 @@ func overlayRuntimeSessionRenderFields(items []session.Item, candidates []sessio
 		}
 		items[i].ContentFormat = cloneAgentMessageFormat(candidate[0].ContentFormat)
 		items[i].Rendering = candidate[0].Rendering.Clone()
+		items[i].IntelligentUI = cloneIntelligentUI(candidate[0].IntelligentUI)
 		if len(candidate) > 1 {
 			byIdentity[key] = candidate[1:]
 		}
@@ -884,7 +885,7 @@ func (rec *appTurnItemRecorder) responseItems(item model.AgentItem, response *mo
 		return []session.Item{call}
 	}
 	text := firstNonEmpty(item.Text, responseMessage(response))
-	if strings.TrimSpace(text) == "" && itemType != "reasoning" && item.Rendering == nil {
+	if strings.TrimSpace(text) == "" && itemType != "reasoning" && item.Rendering == nil && item.IntelligentUI == nil {
 		return nil
 	}
 	role := "assistant"
@@ -904,6 +905,7 @@ func (rec *appTurnItemRecorder) responseItems(item model.AgentItem, response *mo
 		ResponseID:    responseID,
 		ContentFormat: cloneAgentMessageFormat(item.ContentFormat),
 		Rendering:     item.Rendering.Clone(),
+		IntelligentUI: cloneIntelligentUI(item.IntelligentUI),
 	}
 	if ctx.SampledThroughSequence != nil {
 		if sess.Metadata == nil {

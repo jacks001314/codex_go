@@ -196,6 +196,14 @@ func mcpClientCapabilitiesForFeatures(features mcpClientFeatures) map[string]any
 	if features.NetworkPolicy {
 		mcpAdvertiseExperimentalCapability(capabilities, MCPNetworkPolicyMetaCapability)
 	}
+	if features.Tasks {
+		extensions, _ := capabilities["extensions"].(map[string]any)
+		if extensions == nil {
+			extensions = map[string]any{}
+		}
+		extensions[MCPTasksExtensionID] = map[string]any{}
+		capabilities["extensions"] = extensions
+	}
 	return capabilities
 }
 

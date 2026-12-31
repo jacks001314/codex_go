@@ -473,12 +473,7 @@ func (r *RuntimeRouter) runThreadShellCommand(ctx context.Context, run *threadSh
 	defer r.requireThreadExtras().RemoveBackgroundTerminal(run.ThreadID, processID)
 	startedAtMS := time.Now().UTC().UnixMilli()
 	started := threadShellCommandItem(run, itemID, processID, CommandExecutionInProgress, "", nil, nil, startedAtMS, nil)
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItemPayload(started),
-		ThreadID:    run.ThreadID,
-		TurnID:      run.TurnID,
-		StartedAtMS: startedAtMS,
-	})
+	r.notify(NotificationItemStarted, itemStartedWithStructured(started, run.ThreadID, run.TurnID, startedAtMS))
 
 	output := &threadShellCommandOutput{
 		router:   r,
@@ -497,12 +492,7 @@ func (r *RuntimeRouter) runThreadShellCommand(ctx context.Context, run *threadSh
 	r.persistThreadShellCommandRecord(run, record)
 	completedAtMS := time.Now().UTC().UnixMilli()
 	completed := threadShellCommandItem(run, itemID, processID, status, outputText, &exitCode, &durationMS, startedAtMS, sandboxBackend)
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		Item:          threadItemPayload(completed),
-		ThreadID:      run.ThreadID,
-		TurnID:        run.TurnID,
-		CompletedAtMS: completedAtMS,
-	})
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(completed, run.ThreadID, run.TurnID, 0, completedAtMS))
 	analyticsConfig := run.RunConfig
 	if analyticsConfig == nil {
 		analyticsConfig = &appTurnRunConfig{}

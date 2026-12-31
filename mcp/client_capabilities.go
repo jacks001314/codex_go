@@ -18,6 +18,7 @@ type mcpClientFeatures struct {
 	UserVerification bool
 	EMAAuth          bool
 	NetworkPolicy    bool
+	Tasks            bool
 }
 
 // mcpIsTrustedChatGPTMCPServer ports Rust is_trusted_chatgpt_mcp_server: only a

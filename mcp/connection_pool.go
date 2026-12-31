@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -50,10 +51,16 @@ var sharedMCPStdioConnections = &mcpStdioConnectionPool{}
 // opened lazily on the chat's first tool call or resource read, after the
 // helper has negotiated its capabilities (Rust #57978).
 type mcpChatLease struct {
-	mu     sync.Mutex
-	id     string
-	opened bool
-	err    error
+	mu         sync.Mutex
+	id         string
+	opened     bool
+	err        error
+	cancelled  chan struct{}
+	cancelOnce sync.Once
+
+	tasksMu     sync.Mutex
+	activeTasks int
+	tasksDone   chan struct{}
 }
 
 // ensureOpen registers this chat with the helper once. Helpers without the
@@ -88,6 +95,100 @@ func (l *mcpChatLease) ID() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.id
+}
+
+// cancelWaiter returns a channel closed when this chat's lease is cancelled.
+// It lets accepted tasks stop sleeping/polling immediately on release.
+func (l *mcpChatLease) cancelWaiter() <-chan struct{} {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cancelled == nil {
+		l.cancelled = make(chan struct{})
+	}
+	return l.cancelled
+}
+
+func (l *mcpChatLease) cancel() {
+	if l == nil {
+		return
+	}
+	l.cancelOnce.Do(func() {
+		l.mu.Lock()
+		if l.cancelled == nil {
+			l.cancelled = make(chan struct{})
+		}
+		ch := l.cancelled
+		l.mu.Unlock()
+		close(ch)
+	})
+}
+
+// beginTask registers an accepted task so lease release waits for its
+// cancellation write before sending codex/connection/release.
+func (l *mcpChatLease) beginTask() func() {
+	if l == nil {
+		return func() {}
+	}
+	l.tasksMu.Lock()
+	if l.activeTasks == 0 || l.tasksDone == nil {
+		l.tasksDone = make(chan struct{})
+	}
+	l.activeTasks++
+	l.tasksMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			l.tasksMu.Lock()
+			l.activeTasks--
+			if l.activeTasks == 0 && l.tasksDone != nil {
+				close(l.tasksDone)
+				l.tasksDone = nil
+			}
+			l.tasksMu.Unlock()
+		})
+	}
+}
+
+// waitTasks blocks until every accepted task for this chat has finished its
+// cancellation write, bounded by ctx.
+func (l *mcpChatLease) waitTasks(ctx context.Context) error {
+	if l == nil {
+		return nil
+	}
+	for {
+		l.tasksMu.Lock()
+		if l.activeTasks == 0 {
+			l.tasksMu.Unlock()
+			return nil
+		}
+		ch := l.tasksDone
+		l.tasksMu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func (l *mcpChatLease) isCancelled() bool {
+	if l == nil {
+		return false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.cancelled == nil {
+		return false
+	}
+	select {
+	case <-l.cancelled:
+		return true
+	default:
+		return false
+	}
 }
 
 // acquire returns a shareable connection for key, creating one when none is
@@ -126,8 +227,11 @@ func (p *mcpStdioConnectionPool) releaseChat(entry *mcpPooledStdioConnection, cl
 	if p == nil || entry == nil {
 		return
 	}
+	if lease != nil {
+		lease.cancel()
+	}
 	if leaseID := lease.ID(); leaseID != "" && client != nil && !client.isClosed() {
-		if err := client.releaseConnectionLease(leaseID); err != nil {
+		if err := client.releaseConnectionLease(leaseID, lease); err != nil {
 			p.retire(entry)
 		}
 	}

@@ -27,6 +27,9 @@ type clientToolCatalog struct {
 	// refresh serializes fetches without blocking calls against the current
 	// catalog.
 	refreshMu sync.Mutex
+	// headerToolSchemas is the SEP-2243 transport cache. It is populated from
+	// tools/list and never changes the business catalog or its revision.
+	headerToolSchemas map[string]map[string]any
 }
 
 type searchListing struct {
@@ -36,7 +39,10 @@ type searchListing struct {
 }
 
 func newClientToolCatalog(tools []MCPToolInfo) *clientToolCatalog {
-	return &clientToolCatalog{tools: cloneMCPToolInfos(tools)}
+	return &clientToolCatalog{
+		tools:             cloneMCPToolInfos(tools),
+		headerToolSchemas: map[string]map[string]any{},
+	}
 }
 
 // read runs read against a consistent snapshot of the catalog.
@@ -158,16 +164,84 @@ func (c *clientToolCatalog) refresh(fetch func() ([]MCPToolInfo, error)) error {
 // runWithRevision rejects a call prepared against another revision before it
 // runs, and holds catalog authority until run returns.
 func (c *clientToolCatalog) runWithRevision(expected uint64, run func() error) (bool, error) {
+	return c.runWithRevisionUnlock(expected, func(func()) error { return run() })
+}
+
+// runWithRevisionUnlock lets an accepted task release catalog authority as
+// soon as the server returns its task handle. The returned release function
+// is idempotent and must be called when the call or its task ends.
+func (c *clientToolCatalog) runWithRevisionUnlock(expected uint64, run func(release func()) error) (bool, error) {
 	if c == nil {
-		return true, run()
+		release := func() {}
+		return true, run(release)
 	}
 	c.mu.RLock()
 	if c.revision != expected {
 		c.mu.RUnlock()
 		return false, nil
 	}
+	var once sync.Once
+	release := func() {
+		once.Do(c.mu.RUnlock)
+	}
+	err := run(release)
+	release()
+	return true, err
+}
+
+// cacheListedTools records a tools/list response in the SEP-2243 header tool
+// cache. Rust keeps this cache on the transport and leaves the business tool
+// catalog untouched, so a listing used for discovery cannot mutate a catalog
+// revision or expose discovered-only tools as callable inventory.
+func (c *clientToolCatalog) cacheListedTools(tools []MCPToolInfo) {
+	if c == nil || len(tools) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.headerToolSchemas == nil {
+		c.headerToolSchemas = map[string]map[string]any{}
+	}
+	for _, tool := range tools {
+		name := strings.TrimSpace(tool.Name)
+		if name == "" || tool.InputSchema == nil {
+			continue
+		}
+		if err := mcpValidateParamHeaderAnnotations(tool.InputSchema); err != nil {
+			continue
+		}
+		c.headerToolSchemas[name] = cloneAnyMap(tool.InputSchema)
+	}
+	c.mu.Unlock()
+}
+
+func (c *clientToolCatalog) headerToolSchema(name string) (map[string]any, bool) {
+	if c == nil {
+		return nil, false
+	}
+	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return true, run()
+	schema, ok := c.headerToolSchemas[strings.TrimSpace(name)]
+	if !ok || schema == nil {
+		return nil, false
+	}
+	return cloneAnyMap(schema), true
+}
+
+func cloneMCPToolInfo(tool MCPToolInfo) MCPToolInfo {
+	clone := tool
+	if tool.InputSchema != nil {
+		clone.InputSchema = cloneAnyMap(tool.InputSchema)
+	}
+	clone.OutputSchema = cloneJSONValue(tool.OutputSchema)
+	clone.Annotations = cloneJSONValue(tool.Annotations)
+	if tool.Icons != nil {
+		clone.Icons = make([]any, len(tool.Icons))
+		for i, icon := range tool.Icons {
+			clone.Icons[i] = cloneJSONValue(icon)
+		}
+	}
+	clone.Meta = cloneJSONValue(tool.Meta)
+	return clone
 }
 
 func cloneMCPToolInfos(tools []MCPToolInfo) []MCPToolInfo {

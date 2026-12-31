@@ -77,6 +77,12 @@ type ItemStartedNotification struct {
 	ThreadID    string            `json:"threadId"`
 	TurnID      string            `json:"turnId"`
 	StartedAtMS int64             `json:"startedAtMs"`
+
+	// inProcessItem preserves the structured ThreadItem (including json:"-"
+	// fields such as intelligentUI) for the live projection before the wire
+	// payload map is produced. Rust stores the structured item directly on the
+	// notification.
+	inProcessItem *ThreadItem
 }
 
 type ItemCompletedNotification struct {
@@ -88,6 +94,9 @@ type ItemCompletedNotification struct {
 	// #59041). Null when unavailable; never part of the stored thread item.
 	ContentTokenCount *uint64 `json:"contentTokenCount"`
 	CompletedAtMS     int64   `json:"completedAtMs"`
+
+	// inProcessItem preserves the structured ThreadItem for the live projection.
+	inProcessItem *ThreadItem
 }
 
 type TurnStartedNotification struct {
@@ -993,15 +1002,10 @@ func cloneMCPServerStartupFailureReasonPtr(value *MCPServerStartupFailureReason)
 }
 
 type MCPToolCallProgressNotification struct {
-	ThreadID      string         `json:"threadId"`
-	TurnID        string         `json:"turnId"`
-	ItemID        string         `json:"itemId"`
-	ServerName    string         `json:"serverName,omitempty"`
-	ProgressToken any            `json:"progressToken,omitempty"`
-	Progress      *float64       `json:"progress,omitempty"`
-	Total         *float64       `json:"total,omitempty"`
-	Message       string         `json:"message"`
-	Params        map[string]any `json:"params,omitempty"`
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
+	ItemID   string `json:"itemId"`
+	Message  string `json:"message"`
 }
 
 type MCPServerOauthLoginCompletedNotification struct {
@@ -1062,5 +1066,37 @@ func (n MCPServerOauthLoginCompletedNotification) MarshalJSON() ([]byte, error) 
 		LoginID:  loginID,
 		Success:  n.Success,
 		Error:    n.Error,
+	})
+}
+
+// MarshalJSON keeps the v2 wire shape while preventing the in-process
+// structured sidecar from leaking onto the wire.
+func (n ItemStartedNotification) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Item        ThreadItemPayload `json:"item"`
+		ThreadID    string            `json:"threadId"`
+		TurnID      string            `json:"turnId"`
+		StartedAtMS int64             `json:"startedAtMs"`
+	}{
+		Item:        n.Item,
+		ThreadID:    n.ThreadID,
+		TurnID:      n.TurnID,
+		StartedAtMS: n.StartedAtMS,
+	})
+}
+
+func (n ItemCompletedNotification) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Item              ThreadItemPayload `json:"item"`
+		ThreadID          string            `json:"threadId"`
+		TurnID            string            `json:"turnId"`
+		ContentTokenCount *uint64           `json:"contentTokenCount"`
+		CompletedAtMS     int64             `json:"completedAtMs"`
+	}{
+		Item:              n.Item,
+		ThreadID:          n.ThreadID,
+		TurnID:            n.TurnID,
+		ContentTokenCount: n.ContentTokenCount,
+		CompletedAtMS:     n.CompletedAtMS,
 	})
 }

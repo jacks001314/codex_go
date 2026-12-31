@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -58,8 +59,13 @@ type ThreadManager struct {
 	subscriptionsMu sync.Mutex
 	subscriptions   map[string]map[string]struct{}
 
-	liveThreadsMu sync.Mutex
-	liveThreads   map[session.ThreadID]*managedLiveThread
+	liveThreadsMu     sync.Mutex
+	liveThreads       map[session.ThreadID]*managedLiveThread
+	liveProjectionsMu sync.Mutex
+	liveProjections   map[string]*liveThreadProjectionState
+	// liveProjectionRolloutResolver answers whether a paginated thread has a
+	// real rollout path, matching Rust ThreadState::set_listener.
+	liveProjectionRolloutResolver func(string) bool
 	// openLiveThreadHook is a test seam for deterministic writer-acquisition
 	// timing. Production managers use the session writer locks.
 	openLiveThreadHook func(store *session.Store, record *session.Record) (*session.LiveThreadInitGuard, error)
@@ -114,6 +120,11 @@ type ThreadManager struct {
 
 	audioTranscriptProviderMu sync.RWMutex
 	audioTranscriptProvider   session.AudioTranscriptProvider
+}
+
+type liveThreadProjectionState struct {
+	mu         sync.Mutex
+	projection *liveThreadProjection
 }
 
 type sharedEphemeralThreads struct {
@@ -175,6 +186,7 @@ func NewThreadManager(status *ThreadStatusManager) *ThreadManager {
 		ephemeral:             map[string]*session.Record{},
 		subscriptions:         map[string]map[string]struct{}{},
 		liveThreads:           map[session.ThreadID]*managedLiveThread{},
+		liveProjections:       map[string]*liveThreadProjectionState{},
 		providerRoutes:        map[session.ThreadID]threadModelProviderRoute{},
 		terminals:             map[string]struct{}{},
 		status:                status,
@@ -330,12 +342,14 @@ func (m *ThreadManager) RetainLiveThreadContext(ctx context.Context, store *sess
 		return writerOwnershipError(err)
 	}
 	defer func() { _ = guard.Discard() }()
+	projectionRetention := m.resolveLiveThreadProjectionRetention(record)
 	m.liveThreadsMu.Lock()
 	if _, ok := m.liveThreads[record.ID]; ok {
 		m.liveThreadsMu.Unlock()
 		return nil
 	}
 	m.liveThreads[record.ID] = &managedLiveThread{persistence: guard.Commit()}
+	m.retainLiveThreadProjectionWithRetention(string(record.ID), projectionRetention)
 	hook := m.retainedHook
 	guardianReady := m.guardianV3Ready
 	m.liveThreadsMu.Unlock()
@@ -526,6 +540,7 @@ func (retention *LiveThreadRetention) Commit() {
 	retention.done = true
 	manager := retention.manager
 	threadID := retention.record.ID
+	projectionRetention := manager.resolveLiveThreadProjectionRetention(retention.record)
 	manager.liveThreadsMu.Lock()
 	if _, ok := manager.liveThreads[threadID]; ok {
 		manager.liveThreadsMu.Unlock()
@@ -533,6 +548,7 @@ func (retention *LiveThreadRetention) Commit() {
 		return
 	}
 	manager.liveThreads[threadID] = &managedLiveThread{persistence: retention.guard.Commit()}
+	manager.retainLiveThreadProjectionWithRetention(string(threadID), projectionRetention)
 	hook := manager.retainedHook
 	guardianReady := manager.guardianV3Ready
 	manager.liveThreadsMu.Unlock()
@@ -630,6 +646,9 @@ func (m *ThreadManager) ReleaseLiveThreads(threadIDs []session.ThreadID) {
 	}
 	m.liveThreadsMu.Unlock()
 	m.clearModelProviderRoutes(threadIDs)
+	for _, threadID := range threadIDs {
+		m.releaseLiveThreadProjection(string(threadID))
+	}
 	for i := len(liveThreads) - 1; i >= 0; i-- {
 		_ = liveThreads[i].Close()
 	}
@@ -664,6 +683,9 @@ func (m *ThreadManager) CloseLiveThreads() error {
 		m.shutdownAsyncCompaction(string(threadID))
 	}
 	m.clearModelProviderRoutes(threadIDs)
+	for _, threadID := range threadIDs {
+		m.releaseLiveThreadProjection(string(threadID))
+	}
 	var closeErr error
 	for _, liveThread := range liveThreads {
 		if err := liveThread.Close(); closeErr == nil && err != nil {
@@ -1687,4 +1709,220 @@ func cloneActiveRuntimeTurn(active *activeRuntimeTurn) *activeRuntimeTurn {
 	clone.RequiredMCPServers = append([]string(nil), active.RequiredMCPServers...)
 	clone.RequiredPlugins = append([]string(nil), active.RequiredPlugins...)
 	return &clone
+}
+
+// recordHasOwnRolloutPath reports whether record carries a rollout path that
+// belongs to this thread. A fork or spawned child may inherit the parent's
+// rollout_path, which must not count as the child's own persistence (Rust
+// CodexThread::rollout_path is Some only for the thread's own recorder).
+func recordHasOwnRolloutPath(record *session.Record) bool {
+	if record == nil || strings.TrimSpace(string(record.ID)) == "" {
+		return false
+	}
+	value := strings.TrimSpace(stringFromMap(record.Metadata.Extra, "rollout_path"))
+	if value == "" {
+		return false
+	}
+	parsed, ok := rollout.ParseRolloutFileName(filepath.Base(value))
+	return ok && strings.TrimSpace(parsed.ThreadID) == strings.TrimSpace(string(record.ID))
+}
+
+// liveThreadProjectionRetention mirrors the listener retention gate in Rust
+// ThreadState::set_listener: paginated threads with their own rollout path use
+// KeepLatestText; legacy, ephemeral, and path-less threads keep all text.
+func liveThreadProjectionRetention(record *session.Record) completedAgentMessageRetention {
+	if record == nil || threadRecordEphemeral(record) || !threadUsesPaginatedHistory(record) {
+		return completedAgentMessageKeepAll
+	}
+	if recordHasOwnRolloutPath(record) {
+		return completedAgentMessageKeepLatestText
+	}
+	return completedAgentMessageKeepAll
+}
+
+// SetLiveThreadProjectionRolloutResolver installs the router-owned rollout lookup
+// used when a live listener decides whether completed agent text may be evicted.
+func (m *ThreadManager) SetLiveThreadProjectionRolloutResolver(resolver func(string) bool) {
+	if m == nil {
+		return
+	}
+	m.liveProjectionsMu.Lock()
+	m.liveProjectionRolloutResolver = resolver
+	m.liveProjectionsMu.Unlock()
+}
+
+// resolveLiveThreadProjectionRetention calculates retention outside the
+// liveThreadsMu and projection locks. The router resolver may inspect the
+// manager's live-thread registry, so holding either lock here would deadlock.
+func (m *ThreadManager) resolveLiveThreadProjectionRetention(record *session.Record) completedAgentMessageRetention {
+	retention := liveThreadProjectionRetention(record)
+	if retention == completedAgentMessageKeepLatestText || record == nil ||
+		threadRecordEphemeral(record) || !threadUsesPaginatedHistory(record) {
+		return retention
+	}
+	m.liveProjectionsMu.Lock()
+	resolver := m.liveProjectionRolloutResolver
+	m.liveProjectionsMu.Unlock()
+	if resolver == nil || strings.TrimSpace(string(record.ID)) == "" {
+		return completedAgentMessageKeepAll
+	}
+	if resolver(strings.TrimSpace(string(record.ID))) {
+		return completedAgentMessageKeepLatestText
+	}
+	return completedAgentMessageKeepAll
+}
+
+func (m *ThreadManager) retainLiveThreadProjectionWithRetention(threadID string, retention completedAgentMessageRetention) {
+	if m == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	threadID = strings.TrimSpace(threadID)
+	m.liveProjectionsMu.Lock()
+	if m.liveProjections == nil {
+		m.liveProjections = map[string]*liveThreadProjectionState{}
+	}
+	state := m.liveProjections[threadID]
+	if state == nil {
+		state = &liveThreadProjectionState{projection: liveAllItemsProjection()}
+		m.liveProjections[threadID] = state
+	}
+	m.liveProjectionsMu.Unlock()
+	state.mu.Lock()
+	state.projection.setCompletedAgentMessageRetention(retention)
+	state.mu.Unlock()
+}
+
+// retainLiveThreadProjection configures the per-thread projection when a live
+// thread listener starts, mirroring Rust ThreadState::set_listener.
+func (m *ThreadManager) retainLiveThreadProjection(threadID string, record *session.Record) {
+	if m == nil || strings.TrimSpace(threadID) == "" {
+		return
+	}
+	retention := m.resolveLiveThreadProjectionRetention(record)
+	m.retainLiveThreadProjectionWithRetention(threadID, retention)
+}
+
+func (m *ThreadManager) liveProjectionForThread(threadID string) *liveThreadProjectionState {
+	if m == nil || strings.TrimSpace(threadID) == "" {
+		return nil
+	}
+	threadID = strings.TrimSpace(threadID)
+	m.liveProjectionsMu.Lock()
+	defer m.liveProjectionsMu.Unlock()
+	if m.liveProjections == nil {
+		m.liveProjections = map[string]*liveThreadProjectionState{}
+	}
+	state := m.liveProjections[threadID]
+	if state == nil {
+		state = &liveThreadProjectionState{projection: liveAllItemsProjection()}
+		m.liveProjections[threadID] = state
+	}
+	return state
+}
+
+func (m *ThreadManager) liveThreadProjectionSnapshot(threadID string, view TurnItemsView) *Turn {
+	state := m.liveProjectionForThread(threadID)
+	if state == nil {
+		return nil
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.projection.currentTurnSnapshot(view)
+}
+
+func (m *ThreadManager) liveThreadProjectionObserve(method NotificationMethod, params any) {
+	if m == nil || params == nil {
+		return
+	}
+	var threadID string
+	switch n := params.(type) {
+	case *TurnStartedNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *TurnCompletedNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *ItemStartedNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *ItemCompletedNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *AgentMessageDeltaNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *DeltaNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *ReasoningTextDeltaNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *ReasoningSummaryTextDeltaNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *ReasoningSummaryPartAddedNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *FileChangePatchUpdatedNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	case *ErrorNotification:
+		if n != nil {
+			threadID = n.ThreadID
+		}
+	}
+	if threadID == "" {
+		return
+	}
+	state := m.liveProjectionForThread(threadID)
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	state.projection.observe(method, params)
+	state.mu.Unlock()
+}
+
+func (m *ThreadManager) releaseLiveThreadProjection(threadID string) {
+	if m == nil {
+		return
+	}
+	m.liveProjectionsMu.Lock()
+	delete(m.liveProjections, strings.TrimSpace(threadID))
+	m.liveProjectionsMu.Unlock()
+}
+
+func (m *ThreadManager) liveProjectionInProgressStartedAtMS(threadID string, turnID string, itemID string) (int64, bool) {
+	state := m.liveProjectionForThread(threadID)
+	if state == nil {
+		return 0, false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.projection.inProgressStartedAtMS(turnID, itemID)
+}
+
+func (m *ThreadManager) liveProjectionHasInProgressItem(threadID string, turnID string, itemID string) bool {
+	_, ok := m.liveProjectionInProgressStartedAtMS(threadID, turnID, itemID)
+	return ok
+}
+
+func (m *ThreadManager) releaseLiveProjectionSavedMCPResults(threadID string, entries []ThreadItemEntry) {
+	state := m.liveProjectionForThread(threadID)
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	state.projection.releaseSavedMCPResults(entries)
+	state.mu.Unlock()
 }

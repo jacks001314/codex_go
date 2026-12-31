@@ -234,8 +234,12 @@ func runMCPLeaseHelper(t *testing.T) {
 	}
 	appendLog("start")
 	capabilities := map[string]any{"tools": map[string]any{}}
-	if mode == "lease" {
-		capabilities["extensions"] = map[string]any{ConnectionLeaseCapability: map[string]any{}}
+	if mode == "lease" || mode == "lease-task" {
+		extensions := map[string]any{ConnectionLeaseCapability: map[string]any{}}
+		if mode == "lease-task" {
+			extensions[testTaskExtensionID] = map[string]any{}
+		}
+		capabilities["extensions"] = extensions
 	}
 	reader := bufio.NewReader(os.Stdin)
 	var mu sync.Mutex
@@ -287,9 +291,20 @@ func runMCPLeaseHelper(t *testing.T) {
 				map[string]any{"name": "lease", "description": "echoes the lease", "inputSchema": map[string]any{"type": "object"}},
 				map[string]any{"name": "slow", "description": "never answers", "inputSchema": map[string]any{"type": "object"}},
 			}})
+		case "tasks/get":
+			reply(taskPayloadJSON("working"))
+		case "tasks/cancel":
+			appendLog("task-cancelled")
+			reply(map[string]any{"resultType": "complete"})
 		case "tools/call":
 			name, _ := message.Params["name"].(string)
 			switch name {
+			case "task":
+				appendLog("task")
+				seed := taskPayloadJSON("working")
+				seed["resultType"] = "task"
+				seed["pollIntervalMs"] = 1000
+				reply(seed)
 			case "slow":
 				appendLog("slow")
 			case "lease":
@@ -302,5 +317,60 @@ func runMCPLeaseHelper(t *testing.T) {
 		default:
 			reply(map[string]any{})
 		}
+	}
+}
+
+func TestMCPConnectionLeaseTaskCancelWaitsForTaskCancellationLikeRust(t *testing.T) {
+	if os.Getenv(leaseHelperEnv) == "1" {
+		runMCPLeaseHelper(t)
+		return
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("Executable() error = %v", err)
+	}
+	logPath := t.TempDir() + "/leases.log"
+	env := map[string]string{
+		leaseHelperEnv:     "1",
+		leaseHelperModeEnv: "lease-task",
+		leaseHelperLogEnv:  logPath,
+	}
+	service := newLeaseService(executable, env)
+	defer service.Close()
+	client := sharingClientFor(t, service, "leased")
+	handle := service.stdioConnectionLease("leased")
+	// Seed a working task through tools/call; the helper returns a task handle.
+	done := make(chan error, 1)
+	go func() {
+		var result MCPToolCallResponse
+		done <- client.CallWithOptions(&stdioCallOptions{ServerName: "leased", Lease: handle},
+			"tools/call", map[string]any{"name": "task", "arguments": map[string]any{}}, &result)
+	}()
+	waitForLeaseLog(t, logPath, "task")
+	// Release while the task is pending. The release path must write
+	// tasks/cancel before codex/connection/release and return promptly.
+	if err := service.Close(); err != nil {
+		t.Fatalf("service Close() error = %v", err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("pending task call should end on release")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pending task call did not end after release")
+	}
+	lines := leaseLogLines(t, logPath)
+	cancelIndex, releaseIndex := -1, -1
+	for i, line := range lines {
+		if line == "task-cancelled" && cancelIndex < 0 {
+			cancelIndex = i
+		}
+		if line == "release:"+handle.ID() && releaseIndex < 0 {
+			releaseIndex = i
+		}
+	}
+	if cancelIndex < 0 || releaseIndex < 0 || cancelIndex > releaseIndex {
+		t.Fatalf("tasks/cancel did not precede release: %#v", lines)
 	}
 }

@@ -1156,19 +1156,9 @@ func (r *RuntimeRouter) appendRealtimeTranscriptRecord(threadID string, record r
 		return nil, err
 	}
 	_ = r.appendRuntimeRollout(threadID, []session.Item{item}, record.now)
-	threadItem := threadItemPayload(BuildThreadItem(item))
-	r.notify(NotificationItemStarted, &ItemStartedNotification{
-		Item:        threadItem,
-		ThreadID:    threadID,
-		TurnID:      record.turnID,
-		StartedAtMS: record.now.UnixMilli(),
-	})
-	r.notify(NotificationItemCompleted, &ItemCompletedNotification{
-		Item:          threadItem,
-		ThreadID:      threadID,
-		TurnID:        record.turnID,
-		CompletedAtMS: record.now.UnixMilli(),
-	})
+	structured := BuildThreadItem(item)
+	r.notify(NotificationItemStarted, itemStartedWithStructured(structured, threadID, record.turnID, record.now.UnixMilli()))
+	r.notify(NotificationItemCompleted, itemCompletedWithStructured(structured, threadID, record.turnID, record.now.UnixMilli(), record.now.UnixMilli()))
 	if record.recordingTurn {
 		_ = r.appendRuntimeTurnComplete(threadID, record.turnID, record.turnID, record.now, 0)
 	}

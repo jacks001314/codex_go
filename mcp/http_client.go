@@ -120,6 +120,7 @@ type mcpHTTPStatusError struct {
 	// Unauthorized response, so callers can surface interactive login hints
 	// (Rust #42552).
 	WWWAuthenticate []string
+	RetryAfter      time.Duration
 }
 
 // mcpAuthenticationRequiredError marks a tool call that must not be sent
@@ -166,8 +167,12 @@ type httpClient struct {
 	// session instead of committing it after shutdown has started (Rust
 	// #64011).
 	closeRequested atomic.Bool
-	nextID         atomic.Int64
-	initialized    bool
+	// connectionClosed is closed by Close so accepted-task waiters wake
+	// immediately, matching Rust's shutdown cancellation token.
+	closeOnce        sync.Once
+	connectionClosed chan struct{}
+	nextID           atomic.Int64
+	initialized      bool
 	// startupComplete mirrors `initialized` without the mutex so connection
 	// reuse can distinguish a ready client from a pending startup (Rust #40636).
 	startupComplete atomic.Bool
@@ -259,6 +264,9 @@ type httpClientCallOptions struct {
 	// each attempt, so a recovery retry resolves policy metadata against the
 	// capabilities it negotiated (Rust #56278).
 	MetaForSession func(capabilities json.RawMessage) (any, error)
+	// OnTaskAccepted releases catalog/admission authority as soon as the
+	// server returns a task handle.
+	OnTaskAccepted func()
 }
 
 type mcpOAuthHeaderTransport struct {
@@ -409,6 +417,17 @@ func listMCPHTTPToolsWithContext(ctx context.Context, client *httpClient, option
 		if options != nil && IsCodexAppsMCPServerName(options.ServerName) {
 			restoreCodexAppsSharedConnectorMetadata(response.Tools, response.Meta)
 		}
+		if client != nil && client.effectiveProtocolVersion() >= modernMCPProtocol {
+			valid := make([]MCPToolInfo, 0, len(response.Tools))
+			for _, tool := range response.Tools {
+				if err := mcpValidateParamHeaderAnnotations(tool.InputSchema); err != nil {
+					continue
+				}
+				valid = append(valid, tool)
+			}
+			client.toolCatalog().cacheListedTools(valid)
+			response.Tools = valid
+		}
 		return response.Tools, response.Meta, response.NextCursor, nil
 	})
 }
@@ -494,6 +513,10 @@ func callMCPHTTPTool(config *ServerConfig, serverName string, threadID string, e
 }
 
 func callMCPHTTPToolWithClient(ctx context.Context, client *httpClient, serverName string, threadID string, turnID string, itemID string, roots []MCPRoot, elicitation MCPElicitationHandler, progress MCPProgressHandler, tool string, arguments any, meta any, metaForSession func(json.RawMessage) (any, error)) (*MCPToolCallResponse, error) {
+	return callMCPHTTPToolWithClientAndTaskAccepted(ctx, client, serverName, threadID, turnID, itemID, roots, elicitation, progress, tool, arguments, meta, metaForSession, nil)
+}
+
+func callMCPHTTPToolWithClientAndTaskAccepted(ctx context.Context, client *httpClient, serverName string, threadID string, turnID string, itemID string, roots []MCPRoot, elicitation MCPElicitationHandler, progress MCPProgressHandler, tool string, arguments any, meta any, metaForSession func(json.RawMessage) (any, error), onTaskAccepted func()) (*MCPToolCallResponse, error) {
 	params := mcpToolCallParams(client.config, tool, arguments, meta)
 	var response MCPToolCallResponse
 	if err := client.CallWithOptionsContext(ctx, &httpClientCallOptions{
@@ -505,6 +528,7 @@ func callMCPHTTPToolWithClient(ctx context.Context, client *httpClient, serverNa
 		Elicitation:    elicitation,
 		Progress:       progress,
 		MetaForSession: metaForSession,
+		OnTaskAccepted: onTaskAccepted,
 	}, "tools/call", params, &response); err != nil {
 		return nil, withMCPRequestErrorCode(err)
 	}
@@ -608,6 +632,7 @@ func newMCPHTTPClientWithCapabilities(config *ServerConfig, features mcpClientFe
 	return &httpClient{
 		config:           config,
 		client:           mcpHTTPClientWithDefaultHeaders(client, config),
+		connectionClosed: make(chan struct{}),
 		openAIForm:       features.OpenAIForm,
 		userVerification: features.UserVerification,
 		emaAuth:          features.EMAAuth,
@@ -748,6 +773,11 @@ func (c *httpClient) Close() error {
 		return nil
 	}
 	c.closeRequested.Store(true)
+	c.closeOnce.Do(func() {
+		if c.connectionClosed != nil {
+			close(c.connectionClosed)
+		}
+	})
 	c.mu.Lock()
 	sessionID := strings.TrimSpace(c.sessionID)
 	c.sessionID = ""
@@ -764,6 +794,15 @@ func (c *httpClient) Close() error {
 	// issuing a second DELETE for the same session.
 	c.waitForSessionDeletions()
 	return err
+}
+
+// connectionCloseWaiter returns a channel closed when shutdown starts. It is
+// used by accepted-task sleep and input waits to wake immediately.
+func (c *httpClient) connectionCloseWaiter() <-chan struct{} {
+	if c == nil {
+		return nil
+	}
+	return c.connectionClosed
 }
 
 func (c *httpClient) isClosed() bool {
@@ -975,39 +1014,240 @@ func (c *httpClient) CallWithOptionsContext(ctx context.Context, options *httpCl
 		ctx = context.Background()
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.closeRequested.Load() || c.closed {
+		c.mu.Unlock()
 		return errHTTPMCPClientShutDown
 	}
 	c.applyCallOptions(options)
 	if !c.initialized {
 		if err := c.reinitialize(ctx); err != nil {
+			c.mu.Unlock()
 			return err
 		}
 	}
 	if c.closeRequested.Load() {
+		c.mu.Unlock()
 		return errHTTPMCPClientShutDown
+	}
+	taskNegotiated := shouldDetachHTTPTaskCall(method, c.protocolMode) &&
+		mcpServerSupportsTasks(c.serverCapabilitiesRaw())
+	if taskNegotiated {
+		// The initial tools/call stays under c.mu so Close cannot race a
+		// half-started request. Task follow-up polling runs after this lock is
+		// released because taskRPC reacquires it to read the accepted session.
+		callOptions := cloneHTTPClientCallOptions(options)
+		seed, err := c.startHTTPTaskCallLocked(ctx, options, method, params)
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if seed.isTask {
+			if callOptions != nil && callOptions.OnTaskAccepted != nil {
+				callOptions.OnTaskAccepted()
+			}
+			return c.finishHTTPTaskCall(ctx, callOptions, seed, out)
+		}
+		if seed.final == nil {
+			return errors.New("unexpected MCP tool result")
+		}
+		if out == nil {
+			return nil
+		}
+		return decodeMCPToolCallResultBytes(seed.final, out)
 	}
 	edits := c.newRequestEditsCache(method)
 	submittedProof, err := c.callWithTransientRetries(ctx, options, method, params, out, edits)
 	if err == nil || !isMCPHTTPSessionInvalidError(err) || strings.TrimSpace(c.sessionID) == "" {
+		c.mu.Unlock()
 		return err
 	}
 	if submittedProof {
-		// Session recovery must not replay the original operation after a
-		// continuation already consumed a signed verification proof
-		// (Rust #44346). Authentication challenges never reach this branch:
-		// a 401 is not a session-invalid status.
+		c.mu.Unlock()
 		return errMCPToolContinuationNotRestarted
 	}
 	if resetErr := c.reinitialize(ctx); resetErr != nil {
+		c.mu.Unlock()
 		return resetErr
 	}
 	if c.closeRequested.Load() {
+		c.mu.Unlock()
 		return errHTTPMCPClientShutDown
 	}
 	_, err = c.callWithTransientRetries(ctx, options, method, params, out, edits)
+	c.mu.Unlock()
 	return err
+}
+
+func cloneHTTPClientCallOptions(options *httpClientCallOptions) *httpClientCallOptions {
+	if options == nil {
+		return nil
+	}
+	clone := *options
+	clone.Roots = cloneMCPRoots(options.Roots)
+	return &clone
+}
+
+type mcpHTTPTaskSeed struct {
+	task        mcpTask
+	isTask      bool
+	meta        any
+	features    mcpClientFeatures
+	final       json.RawMessage
+	sessionID   string
+	serverName  string
+	threadID    string
+	turnID      string
+	itemID      string
+	roots       []MCPRoot
+	elicitation MCPElicitationHandler
+	progress    MCPProgressHandler
+}
+
+// startHTTPTaskCallLocked performs the initial tools/call on a negotiated
+// tasks connection and returns the decoded task seed. The caller holds c.mu.
+func (c *httpClient) startHTTPTaskCallLocked(ctx context.Context, options *httpClientCallOptions, method string, params any) (*mcpHTTPTaskSeed, error) {
+	features := mcpClientFeaturesWithTasks(c.clientFeatures(), true)
+	var taskMeta any
+	if options != nil && options.MetaForSession != nil {
+		resolved, err := options.MetaForSession(c.serverCapabilitiesRaw())
+		if err != nil {
+			return nil, err
+		}
+		taskMeta = cloneJSONValue(resolved)
+		params = mcpParamsWithReplacedMeta(params, resolved)
+	} else {
+		taskMeta = requestParamsMeta(params)
+	}
+	baseParams := params
+	requestParams := params
+	continuation := &mcpContinuationState{}
+	edits := c.newRequestEditsCache(method)
+	for round := 0; ; round++ {
+		attemptParams := mcpParamsWithTasksClientCapabilities(requestParams, c.clientFeatures())
+		attemptParams = mcpParamsWithProtocolMetadataForFeatures(attemptParams, c.protocolMode, features)
+		// Protocol metadata rebuilds clientCapabilities from features; preserve
+		// the negotiated task extension on the exact request that is sent.
+		attemptParams = mcpParamsWithTasksClientCapabilities(attemptParams, c.clientFeatures())
+		attemptParams = mcpParamsWithProtocolMetadataForFeatures(attemptParams, c.protocolMode, mcpClientFeaturesWithTasks(c.clientFeatures(), true))
+		var raw json.RawMessage
+		_, err := c.callWithTransientRetriesFeatures(ctx, options, method, attemptParams, &raw, edits, features)
+		if err != nil {
+			return nil, err
+		}
+		if c.protocolMode == MCPProtocol20260728 {
+			requestCtx := contextWithMCPClientContextAndRoots(ctx, c.threadID, c.turnID, c.itemID, c.roots)
+			nextParams, inputRequired, err := nextMCP2026RequestParams(requestCtx, c.serverName, c.elicitation, features, continuation, baseParams, &raw)
+			if err != nil {
+				return nil, err
+			}
+			if inputRequired {
+				if round >= maxMCPInputRequiredRounds {
+					return nil, fmt.Errorf("MCP %s exceeded %d input-required rounds", method, maxMCPInputRequiredRounds)
+				}
+				requestParams = nextParams
+				continue
+			}
+		}
+		seed := &mcpHTTPTaskSeed{meta: taskMeta, features: features, sessionID: c.sessionID}
+		seed.serverName, seed.threadID, seed.turnID, seed.itemID = c.serverName, c.threadID, c.turnID, c.itemID
+		seed.roots, seed.elicitation, seed.progress = cloneMCPRoots(c.roots), c.elicitation, c.progress
+		if task, taskErr := decodeMCPCreateTaskResult(raw); taskErr == nil {
+			seed.task = task
+			seed.isTask = true
+			return seed, nil
+		}
+		// Rust tool_task::call accepts both CreateTaskResult and an ordinary
+		// final CallToolResult on a task-capable connection.
+		if fields, ok := decodeMCPJSONObject(raw); ok {
+			if rt, ok := fields["resultType"].(string); ok && rt != "complete" {
+				return nil, errors.New("unexpected MCP tool result")
+			}
+		}
+		if _, err := completeMCPToolResult(raw); err != nil {
+			return nil, err
+		}
+		seed.final = append(json.RawMessage(nil), raw...)
+		return seed, nil
+	}
+}
+
+func (c *httpClient) finishHTTPTaskCall(ctx context.Context, options *httpClientCallOptions, seed *mcpHTTPTaskSeed, out any) error {
+	if seed == nil {
+		return errors.New("unexpected MCP task response")
+	}
+	driver := newMCPTaskDriver(ctx, seed.progress, seed.task)
+	driver.client = c
+	driver.requestTimeout = mcpClientTimeout(c.config)
+	driver.serverName = seed.serverName
+	driver.threadID = seed.threadID
+	driver.turnID = seed.turnID
+	driver.itemID = seed.itemID
+	driver.roots = cloneMCPRoots(seed.roots)
+	driver.elicitation = seed.elicitation
+	driver.progress = seed.progress
+	driver.features = seed.features
+	driver.meta = seed.meta
+	driver.progressState.handler = seed.progress
+	completed, err := driver.finish()
+	if err != nil {
+		return err
+	}
+	if out == nil || completed == nil {
+		return nil
+	}
+	data, marshalErr := json.Marshal(completed)
+	if marshalErr != nil {
+		return marshalErr
+	}
+	return json.Unmarshal(data, out)
+}
+
+// callRawWithSessionRecoveryFeatures invokes a task call raw and returns the
+// JSON-RPC result (not the response envelope), preserving session recovery
+// rules from the normal call path.
+func (c *httpClient) callRawWithSessionRecoveryFeatures(ctx context.Context, options *httpClientCallOptions, method string, params any, features mcpClientFeatures) (json.RawMessage, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.initialized {
+		if err := c.reinitialize(ctx); err != nil {
+			return nil, err
+		}
+	}
+	c.applyCallOptions(options)
+	return c.callRawLocked(ctx, options, method, params, features)
+}
+
+func (c *httpClient) callRawLocked(ctx context.Context, options *httpClientCallOptions, method string, params any, features mcpClientFeatures) (json.RawMessage, error) {
+	var raw json.RawMessage
+	edits := c.newRequestEditsCache(method)
+	submittedProof, err := c.callWithTransientRetriesFeatures(ctx, options, method, params, &raw, edits, features)
+	if err == nil || !isMCPHTTPSessionInvalidError(err) || strings.TrimSpace(c.sessionID) == "" {
+		return raw, err
+	}
+	if submittedProof {
+		return nil, errMCPToolContinuationNotRestarted
+	}
+	if resetErr := c.reinitialize(ctx); resetErr != nil {
+		return nil, resetErr
+	}
+	if c.closeRequested.Load() {
+		return nil, errHTTPMCPClientShutDown
+	}
+	_, err = c.callWithTransientRetriesFeatures(ctx, options, method, params, &raw, edits, features)
+	return raw, err
+}
+
+func shouldDetachHTTPTaskCall(method string, mode MCPProtocolMode) bool {
+	return mode == MCPProtocol20260728 && method == "tools/call"
+}
+
+func (c *httpClient) protocolModeSnapshot() MCPProtocolMode {
+	if c == nil {
+		return MCPProtocolLegacy
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.protocolMode
 }
 
 // CallStream performs a long-lived streamable HTTP request (Rust
@@ -1329,14 +1569,22 @@ func (c *httpClient) handshakeRequestTimeout(method string) time.Duration {
 }
 
 func (c *httpClient) callWithTransientRetries(ctx context.Context, options *httpClientCallOptions, method string, params any, out any, edits *mcpRequestEditsCache) (bool, error) {
+	return c.callWithTransientRetriesFeatures(ctx, options, method, params, out, edits, c.clientFeatures())
+}
+
+func (c *httpClient) callWithTransientRetriesFeatures(ctx context.Context, options *httpClientCallOptions, method string, params any, out any, edits *mcpRequestEditsCache, features mcpClientFeatures) (bool, error) {
 	submittedProof := false
 	for attempt := 0; ; attempt++ {
+		if c.closeRequested.Load() {
+			return submittedProof, errHTTPMCPClientShutDown
+		}
 		attemptParams, err := c.paramsWithSessionMeta(options, params)
 		if err != nil {
 			return submittedProof, err
 		}
+		attemptParams = mcpParamsWithProtocolMetadataForFeatures(attemptParams, c.protocolMode, features)
 		var proof bool
-		proof, err = c.callWithSession(ctx, method, attemptParams, out, c.sessionID, edits)
+		proof, err = c.callWithSessionFeatures(ctx, method, attemptParams, out, c.sessionID, edits, features)
 		submittedProof = submittedProof || proof
 		if err == nil {
 			return submittedProof, nil
@@ -1387,11 +1635,15 @@ func (c *httpClient) sleepBeforeRetryContext(ctx context.Context, delay time.Dur
 }
 
 func (c *httpClient) callWithSession(ctx context.Context, method string, params any, out any, sessionID string, edits *mcpRequestEditsCache) (bool, error) {
+	return c.callWithSessionFeatures(ctx, method, params, out, sessionID, edits, c.clientFeatures())
+}
+
+func (c *httpClient) callWithSessionFeatures(ctx context.Context, method string, params any, out any, sessionID string, edits *mcpRequestEditsCache, features mcpClientFeatures) (bool, error) {
 	baseParams := params
 	requestParams := params
 	continuation := &mcpContinuationState{}
 	for round := 0; ; round++ {
-		response, requestID, err := c.doRPCWithEditsCache(ctx, method, requestParams, sessionID, true, edits)
+		response, requestID, err := c.doRPCWithEditsCacheFeatures(ctx, method, requestParams, sessionID, true, edits, features)
 		if err != nil {
 			return continuation.submittedVerificationProof, err
 		}
@@ -1405,7 +1657,7 @@ func (c *httpClient) callWithSession(ctx context.Context, method string, params 
 		}
 		if c.protocolMode == MCPProtocol20260728 {
 			requestCtx := contextWithMCPClientContextAndRoots(ctx, c.threadID, c.turnID, c.itemID, c.roots)
-			nextParams, inputRequired, err := nextMCP2026RequestParams(requestCtx, c.serverName, c.elicitation, c.clientFeatures(), continuation, baseParams, rpc.Result)
+			nextParams, inputRequired, err := nextMCP2026RequestParams(requestCtx, c.serverName, c.elicitation, features, continuation, baseParams, rpc.Result)
 			if err != nil {
 				return continuation.submittedVerificationProof, err
 			}
@@ -1420,8 +1672,42 @@ func (c *httpClient) callWithSession(ctx context.Context, method string, params 
 		if out == nil || rpc.Result == nil {
 			return continuation.submittedVerificationProof, nil
 		}
-		return continuation.submittedVerificationProof, json.Unmarshal(*rpc.Result, out)
+		if rawOut, ok := out.(*json.RawMessage); ok {
+			*rawOut = append(json.RawMessage(nil), (*rpc.Result)...)
+			return continuation.submittedVerificationProof, nil
+		}
+		return continuation.submittedVerificationProof, decodeMCPFinalToolResult(method, *rpc.Result, out)
 	}
+}
+
+// decodeMCPFinalToolResult decodes a final HTTP tool result with Rust's
+// CallToolResult rules. Task-shaped results are rejected when the tasks
+// extension was not negotiated, while an ordinary contentless result is
+// accepted and normalized by completeMCPToolResult.
+func decodeMCPFinalToolResult(method string, raw json.RawMessage, out any) error {
+	if method != "tools/call" {
+		return decodeRegularMCPToolResult(method, raw, out)
+	}
+	if out == nil {
+		return nil
+	}
+	if _, ok := out.(*MCPToolCallResponse); !ok {
+		return decodeRegularMCPToolResult(method, raw, out)
+	}
+	if fields, ok := decodeMCPJSONObject(raw); ok {
+		if rt, ok := fields["resultType"].(string); ok && (rt == "task" || rt == "input_required") {
+			return fmt.Errorf("MCP server returned a response without the negotiated tasks extension")
+		}
+	}
+	response, err := completeMCPToolResult(raw)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(response)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, out)
 }
 
 // requestHookProvider returns the registration's request hook, or nil when the
@@ -1557,6 +1843,10 @@ func (c *httpClient) doRPC(ctx context.Context, method string, params any, sessi
 // hook preparation of one logical call across its retries, while every attempt
 // still applies the edits to that attempt's own request metadata (Rust #65608).
 func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, params any, sessionID string, includeID bool, edits *mcpRequestEditsCache) (*http.Response, int64, error) {
+	return c.doRPCWithEditsCacheFeatures(ctx, method, params, sessionID, includeID, edits, c.clientFeatures())
+}
+
+func (c *httpClient) doRPCWithEditsCacheFeatures(ctx context.Context, method string, params any, sessionID string, includeID bool, edits *mcpRequestEditsCache, features mcpClientFeatures) (*http.Response, int64, error) {
 	if c == nil || c.config == nil {
 		return nil, 0, errors.New("HTTP MCP client is nil")
 	}
@@ -1564,7 +1854,7 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 	if endpoint == "" {
 		return nil, 0, errors.New("HTTP MCP URL is required")
 	}
-	params = mcpParamsWithProtocolMetadataForFeatures(params, c.protocolMode, c.clientFeatures())
+	params = mcpParamsWithProtocolMetadataForFeatures(params, c.protocolMode, features)
 	var hookHeaders http.Header
 	if provider := c.requestHookProvider(); provider != nil {
 		preparedParams, headers, err := c.applyRequestHook(ctx, provider, edits, method, params)
@@ -1587,6 +1877,18 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 	if err != nil {
 		return nil, 0, err
 	}
+	var standardHeaders http.Header
+	if mcpVersionSupportsStandardHeaders(c.effectiveProtocolVersion()) {
+		var toolSchema map[string]any
+		if method == "tools/call" {
+			if object, objectErr := mcpParamsObject(params); objectErr == nil {
+				if toolName, _ := object["name"].(string); strings.TrimSpace(toolName) != "" {
+					toolSchema, _ = c.toolCatalog().headerToolSchema(toolName)
+				}
+			}
+		}
+		standardHeaders = mcpStandardRequestHeaders(method, params, toolSchema)
+	}
 	var handshakeCancel context.CancelFunc
 	if timeout := c.handshakeRequestTimeout(method); timeout > 0 {
 		ctx, handshakeCancel = context.WithTimeout(ctx, timeout)
@@ -1600,7 +1902,7 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 		}
 		return nil, 0, errMCPAuthenticationRequired
 	}
-	response, err := c.doHTTPRequestContextWithHeaders(ctx, endpoint, data, sessionID, token, hookHeaders)
+	response, err := c.doHTTPRequestContextWithHeadersAndStandard(ctx, endpoint, data, sessionID, token, hookHeaders, standardHeaders)
 	if err != nil {
 		if handshakeCancel != nil {
 			handshakeCancel()
@@ -1611,7 +1913,7 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 		retryToken, retryOAuthToken := c.authorizationBearerToken(true)
 		if retryOAuthToken && strings.TrimSpace(retryToken) != "" {
 			_ = response.Body.Close()
-			response, err = c.doHTTPRequestContextWithHeaders(ctx, endpoint, data, sessionID, retryToken, hookHeaders)
+			response, err = c.doHTTPRequestContextWithHeadersAndStandard(ctx, endpoint, data, sessionID, retryToken, hookHeaders, standardHeaders)
 			if err != nil {
 				if handshakeCancel != nil {
 					handshakeCancel()
@@ -1625,11 +1927,22 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		readLimit := int64(4096)
-		if method == "server/discover" {
+		isTaskRPC := method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel"
+		if method == "server/discover" || isTaskRPC {
 			readLimit = maxModernMCPMessageBytes + 1
 		}
 		body, _ := io.ReadAll(io.LimitReader(response.Body, readLimit))
 		_ = response.Body.Close()
+		oversizedBody := int64(len(body)) > maxModernMCPMessageBytes
+		if oversizedBody {
+			return nil, 0, &mcpHTTPResponseTooLargeError{Limit: maxModernMCPMessageBytes}
+		}
+		if isTaskRPC && response.StatusCode != http.StatusUnauthorized && response.StatusCode != http.StatusForbidden {
+			kind, rejection := classifyMCPHTTPRejection(response.StatusCode, body)
+			if kind == mcpHTTPRejectionRPCError && rejection != nil && rejection.matchesID(id) {
+				return nil, id, newMCPRemoteError(method, rejection.Error)
+			}
+		}
 		sessionlessDiscover := method == "server/discover" && strings.TrimSpace(sessionID) == ""
 		challenge := strings.TrimSpace(response.Header.Get("WWW-Authenticate"))
 		statusErr := func() error {
@@ -1637,7 +1950,7 @@ func (c *httpClient) doRPCWithEditsCache(ctx context.Context, method string, par
 			if sessionlessDiscover && response.StatusCode == http.StatusBadRequest && challenge != "" {
 				detail += " (WWW-Authenticate: " + mcpHTTPBodyPreview([]byte(challenge)) + ")"
 			}
-			return &mcpHTTPStatusError{Method: method, Status: response.Status, StatusCode: response.StatusCode, Detail: detail, WWWAuthenticate: response.Header.Values("WWW-Authenticate")}
+			return &mcpHTTPStatusError{Method: method, Status: response.Status, StatusCode: response.StatusCode, Detail: detail, WWWAuthenticate: response.Header.Values("WWW-Authenticate"), RetryAfter: mcpRetryAfter(response.Header.Get("Retry-After"))}
 		}
 		if !sessionlessDiscover {
 			return nil, 0, statusErr()
@@ -1788,6 +2101,13 @@ func (c *httpClient) doHTTPRequestContext(ctx context.Context, endpoint string, 
 // request hook's own headers after Codex's configuration, session and
 // authentication headers are in place (Rust #65608).
 func (c *httpClient) doHTTPRequestContextWithHeaders(ctx context.Context, endpoint string, data []byte, sessionID string, bearerToken string, hookHeaders http.Header) (*http.Response, error) {
+	return c.doHTTPRequestContextWithHeadersAndStandard(ctx, endpoint, data, sessionID, bearerToken, hookHeaders, nil)
+}
+
+// doHTTPRequestContextWithHeadersAndStandard sends a request with optional
+// SEP-2243 standard headers (which intentionally cannot flow through the hook
+// allow-list because they are protocol headers, not x-* hook headers).
+func (c *httpClient) doHTTPRequestContextWithHeadersAndStandard(ctx context.Context, endpoint string, data []byte, sessionID string, bearerToken string, hookHeaders http.Header, standardHeaders http.Header) (*http.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1808,6 +2128,11 @@ func (c *httpClient) doHTTPRequestContextWithHeaders(ctx context.Context, endpoi
 	if c.config != nil && c.config.ApplyHTTPRequest != nil && strings.TrimSpace(c.config.BearerTokenEnvVar) == "" {
 		if err := c.config.ApplyHTTPRequest(request, data); err != nil {
 			return nil, err
+		}
+	}
+	for name, values := range standardHeaders {
+		for _, value := range values {
+			request.Header.Set(name, value)
 		}
 	}
 	if hookHeaders != nil {
@@ -1865,6 +2190,127 @@ func (c *httpClient) trackingToolListNotifications(handler func(envelope *stdioR
 	}
 }
 
+// taskRPC sends one task follow-up on the already accepted connection. The
+// caller must not hold c.mu; tasks/call itself must not be repeated here.
+func (c *httpClient) taskRPC(ctx context.Context, driver *mcpTaskDriver, method string, params any, out any) error {
+	if c == nil {
+		return errHTTPMCPClientShutDown
+	}
+	if c.closeRequested.Load() {
+		return errHTTPMCPClientShutDown
+	}
+	c.mu.Lock()
+	if c.closeRequested.Load() {
+		c.mu.Unlock()
+		return errHTTPMCPClientShutDown
+	}
+	sessionID := c.sessionID
+	baseFeatures := c.clientFeatures()
+	protocolMode := c.protocolMode
+	c.mu.Unlock()
+	if strings.TrimSpace(sessionID) == "" && c.protocolModeSnapshot() != MCPProtocol20260728 {
+		return errHTTPMCPClientShutDown
+	}
+	params = mcpParamsWithTasksClientCapabilities(params, baseFeatures)
+	if driver != nil && driver.meta != nil {
+		if object, err := mcpParamsObject(params); err == nil {
+			meta, _ := object["_meta"].(map[string]any)
+			meta = cloneAnyMap(meta)
+			if meta == nil {
+				meta = map[string]any{}
+			}
+			if base, ok := driver.meta.(map[string]any); ok {
+				for key, value := range base {
+					if _, protected := meta[key]; !protected {
+						meta[key] = value
+					}
+				}
+			}
+			object["_meta"] = meta
+			params = object
+		}
+	}
+	features := mcpClientFeaturesWithTasks(baseFeatures, true)
+	params = mcpParamsWithProtocolMetadataForFeatures(params, protocolMode, features)
+	params = mcpParamsWithTasksClientCapabilities(params, baseFeatures)
+	params = mcpParamsWithProtocolMetadataForFeatures(params, protocolMode, features)
+	var edits *mcpRequestEditsCache
+	if c.requestHookProvider() != nil {
+		edits = c.newRequestEditsCache(method)
+	}
+	response, requestID, err := c.doRPCWithEditsCacheFeatures(ctx, method, params, sessionID, true, edits, features)
+	if err != nil {
+		return err
+	}
+	rpc, readErr := c.readRPCResponseForTask(ctx, response, requestID, sessionID, driver)
+	_ = response.Body.Close()
+	if readErr != nil {
+		return readErr
+	}
+	if rpc == nil {
+		return errors.New("unexpected MCP task response")
+	}
+	if rpc.Error != nil {
+		return newMCPRemoteError(method, rpc.Error)
+	}
+	if rpc.Result == nil {
+		if method == "tasks/get" {
+			return errors.New("unexpected MCP task response")
+		}
+		return errors.New("unexpected MCP task acknowledgement")
+	}
+	if method == "tasks/get" {
+		if err := validateMCPTaskResponse(*rpc.Result); err != nil {
+			return err
+		}
+		if out != nil {
+			return json.Unmarshal(*rpc.Result, out)
+		}
+		return nil
+	}
+	if err := validateMCPTaskAck(*rpc.Result); err != nil {
+		return err
+	}
+	if out != nil {
+		return json.Unmarshal(*rpc.Result, out)
+	}
+	return nil
+}
+
+func (c *httpClient) readRPCResponseForTask(ctx context.Context, response *http.Response, id int64, sessionID string, driver *mcpTaskDriver) (*httpRPCResponse, error) {
+	serverName := c.serverName
+	elicitation := c.elicitation
+	threadID, turnID, itemID, roots := c.threadID, c.turnID, c.itemID, c.roots
+	if driver != nil {
+		if strings.TrimSpace(driver.serverName) != "" {
+			serverName = driver.serverName
+		}
+		if driver.elicitation != nil {
+			elicitation = driver.elicitation
+		}
+		threadID, turnID, itemID, roots = driver.threadID, driver.turnID, driver.itemID, driver.roots
+	}
+	progress := c.progress
+	return readMCPHTTPRPCResponseWithHandlerAndLimit(response, id, modernMCPMessageLimit(c.protocolModeSnapshot()), func(envelope *stdioRPCEnvelope) error {
+		if envelope == nil {
+			return nil
+		}
+		envelopeCtx := contextWithMCPClientContextAndRoots(ctx, threadID, turnID, itemID, roots)
+		if len(envelope.ID) == 0 {
+			recordMCPToolListChangedNotification(&c.toolListChanges, envelope.Method)
+			return handleMCPClientNotification(envelopeCtx, serverName, progress, envelope.Method, envelope.Params)
+		}
+		result, rpcErr := mcpClientRequestResult(envelopeCtx, serverName, elicitation, envelope.Method, envelope.ID, envelope.Params)
+		payload := map[string]any{"jsonrpc": "2.0", "id": envelope.ID}
+		if rpcErr != nil {
+			payload["error"] = rpcErr
+		} else {
+			payload["result"] = result
+		}
+		return c.doClientResponse(envelopeCtx, payload, sessionID)
+	})
+}
+
 func (c *httpClient) readRPCResponse(ctx context.Context, response *http.Response, id int64, sessionID string) (*httpRPCResponse, error) {
 	return readMCPHTTPRPCResponseWithHandlerAndLimit(response, id, modernMCPMessageLimit(c.protocolMode), func(envelope *stdioRPCEnvelope) error {
 		if envelope == nil {
@@ -1918,7 +2364,7 @@ func readMCPHTTPRPCResponseWithHandlerAndLimit(response *http.Response, id int64
 		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, fmt.Errorf("MCP HTTP JSON response exceeds %d bytes", maxBytes)
+		return nil, &mcpHTTPResponseTooLargeError{Limit: maxBytes}
 	}
 	if err := json.Unmarshal(data, &rpc); err != nil {
 		return nil, err
@@ -1963,7 +2409,7 @@ func readMCPHTTPSSEWithLimit(reader io.Reader, id int64, maxBytes int64, request
 		}
 		data.WriteString(value)
 		if maxBytes > 0 && int64(data.Len()) > maxBytes {
-			return nil, fmt.Errorf("MCP HTTP SSE event exceeds %d bytes", maxBytes)
+			return nil, &mcpHTTPResponseTooLargeError{Limit: maxBytes}
 		}
 	}
 	if err := scanner.Err(); err != nil {
