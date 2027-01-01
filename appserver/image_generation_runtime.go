@@ -59,6 +59,7 @@ func (r *RuntimeRouter) imageGenerationOptionsForTurn(cfg *config.Config, params
 		GIFEnabled:        features.Enabled(cfg.FeatureSettings(), "image_generation_animation"),
 		WorkspaceStorage:  cfg.ImageGenerationStorage() == "workspace",
 		DeferExposure:     imageGenerationDeferExposure(cfg),
+		PromptGuidance:    turn.ImageGenerationPromptGuidanceForFeatures(cfg.FeatureSettings()),
 	}, nil
 }
 

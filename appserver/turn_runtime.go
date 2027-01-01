@@ -19321,7 +19321,39 @@ type personalityWorldStateSnapshot struct {
 
 type realtimeWorldStateSnapshot struct {
 	Active bool `json:"active"`
+	// CallStartHash is the SHA-1 of the active call's start instructions
+	// override (Rust #70160 `RealtimeSnapshot::call_start_hash`). It is
+	// cleared when the call ends or when its override matches the default, so
+	// a call that starts with different instructions while the last model turn
+	// only saw the previous call still refreshes the model-visible start text.
+	CallStartHash string `json:"call_start_hash,omitempty"`
 }
+
+// realtimeWorldStateHash mirrors Rust `WorldStateHash::from_text`: lowercase
+// hex SHA-1 of the model-visible text.
+func realtimeWorldStateHash(text string) string {
+	sum := sha1.Sum([]byte(text))
+	return hex.EncodeToString(sum[:])
+}
+
+// realtimeConversationInstructionsFragment renders one realtime world-state
+// transition fragment. Rust keeps the markers and kinds separate per
+// fragment type; the text is wrapped with single newlines.
+func realtimeConversationInstructionsFragment(body string, kind string) *contextfrag.RenderedFragment {
+	return contextfrag.RenderStandalone(contextfrag.NewSimpleFragmentWithKind(
+		contextfrag.RoleDeveloper,
+		"<realtime_conversation>",
+		"</realtime_conversation>",
+		"\n"+body+"\n",
+		kind,
+	))
+}
+
+const (
+	realtimeStartInstructionsKind       = "realtime_conversation.start_instructions"
+	realtimeCustomStartInstructionsKind = "realtime_conversation.custom_start_instructions"
+	realtimeEndInstructionsKind         = "realtime_conversation.end_instructions"
+)
 
 const collaborationModeInstructionsKind = "collaboration_mode"
 
@@ -19591,9 +19623,39 @@ func (r *RuntimeRouter) realtimeWorldStateInputItemWithFreshWindow(threadID stri
 	if err != nil {
 		return nil, err
 	}
-	current := realtimeWorldStateSnapshot{}
-	if realtimeState, ok := r.requireRealtime().State(threadID); ok && realtimeState != nil && realtimeState.ClosedAt == nil {
-		current.Active = true
+	// Mirror Rust `RealtimeState::new` (#36408/#70160): the active call's
+	// per-call start override wins over the configured start instructions; an
+	// override equal to the effective default is treated as omitted; the hash
+	// of the effective override is recorded only while the call is active so
+	// consecutive calls on one thread still refresh the model-visible start.
+	active := false
+	var callStart, callEnd *string
+	if realtimeState, ok := r.requireRealtime().State(threadID); ok && realtimeState != nil {
+		if realtimeState.ClosedAt == nil {
+			active = true
+		}
+		callStart = realtimeState.Config.RealtimeStartInstructions
+		callEnd = realtimeState.Config.RealtimeEndInstructions
+	}
+	var configuredStart *string
+	if configured, ok := configStringValue(cfg, "experimental_realtime_start_instructions"); ok {
+		configuredCopy := configured
+		configuredStart = &configuredCopy
+	}
+	effectiveDefaultStart := defaultRealtimeStartInstructions
+	if configuredStart != nil {
+		effectiveDefaultStart = *configuredStart
+	}
+	if callStart != nil && *callStart == effectiveDefaultStart {
+		callStart = nil
+	}
+	startInstructions := callStart
+	if startInstructions == nil {
+		startInstructions = configuredStart
+	}
+	current := realtimeWorldStateSnapshot{Active: active}
+	if active && callStart != nil {
+		current.CallStartHash = realtimeWorldStateHash(*callStart)
 	}
 	previous := realtimeWorldStateSnapshot{}
 	previousKnown := len(state.RealtimeConversation) > 0
@@ -19605,37 +19667,38 @@ func (r *RuntimeRouter) realtimeWorldStateInputItemWithFreshWindow(threadID stri
 	if previousKnown && !recordHasRetainedRealtimeStart(record) {
 		previousKnown = false
 	}
-
 	if freshWindow {
 		previousKnown = false
 	}
+
+	renderStart := func() *contextfrag.RenderedFragment {
+		if startInstructions != nil {
+			return realtimeConversationInstructionsFragment(*startInstructions, realtimeCustomStartInstructionsKind)
+		}
+		return realtimeConversationInstructionsFragment(defaultRealtimeStartInstructions, realtimeStartInstructionsKind)
+	}
 	var rendered *contextfrag.RenderedFragment
 	switch {
-	case current.Active && (!previousKnown || !previous.Active):
-		instructions := defaultRealtimeStartInstructions
-		if configured, ok := configStringValue(cfg, "experimental_realtime_start_instructions"); ok {
-			instructions = configured
+	case previousKnown && previous == current:
+		// Unchanged state contributes no update.
+	case active:
+		// Rust `render_transition`: an active call renders its start whenever
+		// the snapshot moved, including active->active with new instructions.
+		rendered = renderStart()
+	case previousKnown && previous.Active:
+		end := defaultRealtimeEndInstructions
+		if callEnd != nil {
+			end = *callEnd
 		}
-		rendered = contextfrag.RenderStandalone(contextfrag.NewSimpleFragment(
-			contextfrag.RoleDeveloper,
-			"<realtime_conversation>",
-			"</realtime_conversation>",
-			"\n"+instructions+"\n",
-		))
-	case previousKnown && previous.Active && !current.Active:
-		rendered = contextfrag.RenderStandalone(contextfrag.NewSimpleFragment(
-			contextfrag.RoleDeveloper,
-			"<realtime_conversation>",
-			"</realtime_conversation>",
-			"\n"+defaultRealtimeEndInstructions+"\n\nReason: inactive\n",
-		))
+		rendered = realtimeConversationInstructionsFragment(end, realtimeEndInstructionsKind)
 	}
 
-	snapshot, err := json.Marshal(current)
-	if err != nil {
-		return nil, err
-	}
-	if !sameJSONValue(state.RealtimeConversation, snapshot) {
+	changed := !previousKnown || previous != current
+	if changed {
+		snapshot, err := json.Marshal(current)
+		if err != nil {
+			return nil, err
+		}
 		state.RealtimeConversation = snapshot
 		record.Metadata.WorldState, err = session.EncodeWorldState(state)
 		if err != nil {

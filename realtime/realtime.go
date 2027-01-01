@@ -329,8 +329,16 @@ type StartParams struct {
 	// acknowledgement filler. A nil value preserves the Realtime API default.
 	DelegationAckFiller *bool             `json:"delegationAckFiller,omitempty"`
 	InitialItems        []InitialTextItem `json:"initialItems,omitempty"`
-	Prompt              OptionalString    `json:"prompt,omitempty"`
-	RealtimeSessionID   *string           `json:"realtimeSessionId,omitempty"`
+	// RealtimeStartInstructions overrides the developer instructions the model
+	// sees when this realtime session becomes active (Rust #36408/#70160).
+	// Nil keeps the configured `experimental_realtime_start_instructions` or
+	// the builtin default.
+	RealtimeStartInstructions *string `json:"realtimeStartInstructions,omitempty"`
+	// RealtimeEndInstructions overrides the developer instructions the model
+	// sees when this realtime session ends.
+	RealtimeEndInstructions *string        `json:"realtimeEndInstructions,omitempty"`
+	Prompt                  OptionalString `json:"prompt,omitempty"`
+	RealtimeSessionID       *string        `json:"realtimeSessionId,omitempty"`
 	// VoiceSessionID is a client-generated identifier for the product voice
 	// session. It is distinct from RealtimeSessionID and is forwarded as the
 	// `voice-session-id` header (Rust #53784).
@@ -383,6 +391,8 @@ func (p StartParams) MarshalJSON() ([]byte, error) {
 		IncludeStartupContext               *bool                     `json:"includeStartupContext"`
 		DelegationAckFiller                 *bool                     `json:"delegationAckFiller"`
 		InitialItems                        []InitialTextItem         `json:"initialItems"`
+		RealtimeStartInstructions           *string                   `json:"realtimeStartInstructions,omitempty"`
+		RealtimeEndInstructions             *string                   `json:"realtimeEndInstructions,omitempty"`
 		Prompt                              *OptionalString           `json:"prompt,omitempty"`
 		RealtimeSessionID                   *string                   `json:"realtimeSessionId"`
 		VoiceSessionID                      *string                   `json:"voiceSessionId"`
@@ -402,6 +412,8 @@ func (p StartParams) MarshalJSON() ([]byte, error) {
 		IncludeStartupContext:               p.IncludeStartupContext,
 		DelegationAckFiller:                 p.DelegationAckFiller,
 		InitialItems:                        p.InitialItems,
+		RealtimeStartInstructions:           p.RealtimeStartInstructions,
+		RealtimeEndInstructions:             p.RealtimeEndInstructions,
 		Prompt:                              prompt,
 		RealtimeSessionID:                   p.RealtimeSessionID,
 		VoiceSessionID:                      p.VoiceSessionID,
@@ -506,6 +518,19 @@ func (p *StartParams) Validate() error {
 	if totalTokens > 8192 {
 		return fmt.Errorf("%w: initial realtime items must not exceed 8192 estimated tokens in total", ErrInvalidRealtimeRequest)
 	}
+	// Rust #36408 `build_realtime_session_config`: both per-call transition
+	// instruction overrides share the initial-items budget.
+	for _, field := range []struct {
+		name  string
+		value *string
+	}{
+		{"realtime start instructions", p.RealtimeStartInstructions},
+		{"realtime end instructions", p.RealtimeEndInstructions},
+	} {
+		if field.value != nil && approximateRealtimeTokens(*field.value) > realtimeModeInstructionsMaxTokens {
+			return fmt.Errorf("%w: %s must not exceed %d estimated tokens", ErrInvalidRealtimeRequest, field.name, realtimeModeInstructionsMaxTokens)
+		}
+	}
 	if p.CodexResponseHandoffMode != nil {
 		switch *p.CodexResponseHandoffMode {
 		case HandoffModeThinking, HandoffModeCommentary, HandoffModeBemTags:
@@ -539,6 +564,9 @@ func (p *StartParams) validateVersion(version Version, transport *StartTransport
 	}
 	return nil
 }
+
+// realtimeModeInstructionsMaxTokens mirrors Rust `REALTIME_MODE_INSTRUCTIONS_MAX_TOKENS`.
+const realtimeModeInstructionsMaxTokens = 8192
 
 func approximateRealtimeTokens(text string) int {
 	return (len(text) + 3) / 4
@@ -637,8 +665,18 @@ func (p *StartParams) Normalized(defaultModel string, defaultVersion Version, de
 		BackendReasoningStatus:              p.BackendReasoningStatus,
 		CodexResponseHandoffChannelPrefixes: cloneStringSliceMap(p.CodexResponseHandoffChannelPrefixes),
 		InitialItems:                        append([]InitialTextItem(nil), p.InitialItems...),
+		RealtimeStartInstructions:           cloneStringPointer(p.RealtimeStartInstructions),
+		RealtimeEndInstructions:             cloneStringPointer(p.RealtimeEndInstructions),
 		DelegationAckFiller:                 p.DelegationAckFiller,
 	}, nil
+}
+
+func cloneStringPointer(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
 }
 
 func handoffModeValue(value *CodexResponseHandoffMode) CodexResponseHandoffMode {
@@ -1014,6 +1052,11 @@ type SessionConfig struct {
 	BackendReasoningStatus              bool
 	CodexResponseHandoffChannelPrefixes map[string][]string
 	InitialItems                        []InitialTextItem
+	// RealtimeStartInstructions / RealtimeEndInstructions are this session's
+	// per-call transition instructions (Rust #36408). Nil falls back to the
+	// configured start instructions and the builtin end instructions.
+	RealtimeStartInstructions *string
+	RealtimeEndInstructions   *string
 	// DelegationAckFiller is the resolved acknowledgement filler setting; a nil
 	// value preserves the Realtime API default.
 	DelegationAckFiller *bool

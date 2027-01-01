@@ -3466,14 +3466,31 @@ func (r *Runner) imageGenerationOptionsForRun(cfg *config.Config, resolvedAuth *
 		return nil, err
 	}
 	return &turn.ImageGenerationOptions{
-		SessionID:  threadID,
-		CodexHome:  r.CodexHome,
-		Provider:   apiProvider,
-		Auth:       authHeaders,
-		HTTPClient: r.httpClientForConfig(cfg),
-		InputItems: append([]any(nil), inputItems...),
-		GIFEnabled: features.Enabled(cfg.FeatureSettings(), "image_generation_animation"),
+		SessionID:      threadID,
+		CodexHome:      r.CodexHome,
+		Provider:       apiProvider,
+		Auth:           authHeaders,
+		HTTPClient:     r.httpClientForConfig(cfg),
+		InputItems:     append([]any(nil), inputItems...),
+		GIFEnabled:     features.Enabled(cfg.FeatureSettings(), "image_generation_animation"),
+		DeferExposure:  imageGenerationDeferExposureExec(cfg),
+		PromptGuidance: turn.ImageGenerationPromptGuidanceForFeatures(cfg.FeatureSettings()),
 	}, nil
+}
+
+// imageGenerationDeferExposureExec mirrors Rust's ImageGenerationSettings: the
+// deferred exposure needs features.defer_image_generation and an image_gen
+// namespace that Code Mode has not excluded.
+func imageGenerationDeferExposureExec(cfg *config.Config) bool {
+	if cfg == nil || !features.Enabled(cfg.FeatureSettings(), "defer_image_generation") {
+		return false
+	}
+	for _, namespace := range cfg.CodeModeExcludedToolNamespaces() {
+		if namespace == turn.ImageGenerationNamespace {
+			return false
+		}
+	}
+	return true
 }
 
 // execAllowlistPermitsHostedTool reports whether an explicit tool allowlist keeps

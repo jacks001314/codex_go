@@ -20,8 +20,8 @@ import (
 
 	"codex_go/attachmentstore"
 	"codex_go/codexapi"
-	"codex_go/execserver"
 	"codex_go/eventmap"
+	"codex_go/execserver"
 	"codex_go/model"
 	"codex_go/tool"
 	"codex_go/utils"
@@ -39,7 +39,7 @@ const (
 	// Rust #68998 executor-storage limits for workspace-saved images.
 	imageGenerationMaxExecutorBytes       = 32 * 1024 * 1024
 	imageGenerationMaxExecutorBase64Bytes = ((imageGenerationMaxExecutorBytes + 2) / 3) * 4
-	imageTurnIDHeader              = "x-codex-image-turn-id"
+	imageTurnIDHeader                     = "x-codex-image-turn-id"
 	// imagegenRequestIDHeader carries the nested ImageGen service request id
 	// (Rust #47327). It is retained only for in-process analytics; serialized
 	// items and rollout records must not include it.
@@ -81,6 +81,11 @@ type ImageGenerationOptions struct {
 	// `{ environment_id?, path }` so a reference names the filesystem to read,
 	// even when two environments hold the same path.
 	PerEnvironmentContext bool
+	// PromptGuidance is the resolved Rust `ImageGenerationPromptGuidance`
+	// (#70006): when the tool is deferred, the model-visible description gains
+	// guidance on how to write a self-contained ImageGen prompt. Zero value is
+	// Control, which leaves the description unchanged.
+	PromptGuidance ImageGenerationPromptGuidance
 	// EnvironmentCheck carries the turn readiness facts (Rust #65434) so an
 	// entry's environment_id resolves before its path is read.
 	EnvironmentCheck *tool.UnifiedExecEnvironmentCheck
@@ -238,7 +243,7 @@ func (h *ImageGenerationHandler) Spec() tool.Spec {
 	}
 	return tool.Spec{
 		Name:                 tool.NamespacedName(ImageGenerationNamespace, ImageGenerationToolName),
-		Description:          imageGenerationDescriptionForGIF(h.options.GIFEnabled),
+		Description:          imageGenerationToolDescription(h.options.GIFEnabled, h.options.DeferExposure, h.options.PromptGuidance),
 		InputSchema:          imageGenerationSchema(h.options.GIFEnabled, h.options.PerEnvironmentContext),
 		CodeModeOutputSchema: imageGenerationOutputSchema(),
 		Exposure:             exposure,
@@ -1179,11 +1184,31 @@ const imageGenerationGIFDescription = `GIF guidelines:
 - Set ` + "`gif`" + ` to request GIF output. Use ` + "`{}`" + ` for the defaults (9 frames, 200 ms per frame), or set ` + "`frame_count`" + ` and ` + "`frame_duration_ms`" + `.
 - To edit a previously generated GIF, first inspect its frames, then create a spritesheet with equal-sized cells in a regular grid. Pass that spritesheet through ` + "`referenced_image_paths`" + ` and set ` + "`gif`" + ` to generate the new GIF. Do not pass the GIF itself as an edit input.`
 
+// imageGenerationDescriptionForGIF mirrors Rust `imagegen_tool_spec`. #70006
+// appends prompt guidance between the base description and the GIF suffix, and
+// only for the deferred exposure. Directly exposed tools keep the plain text.
 func imageGenerationDescriptionForGIF(gifEnabled bool) string {
-	if gifEnabled {
-		return imageGenerationDescription + "\n" + imageGenerationGIFDescription
+	return imageGenerationToolDescription(gifEnabled, false, PromptGuidanceControl)
+}
+
+func imageGenerationToolDescription(gifEnabled bool, deferred bool, guidance ImageGenerationPromptGuidance) string {
+	description := imageGenerationDescription
+	if deferred {
+		guidanceText := ""
+		switch guidance {
+		case PromptGuidanceContextual:
+			guidanceText = contextualPromptGuidance
+		case PromptGuidanceMinimalRewrite:
+			guidanceText = minimalRewritePromptGuidance
+		}
+		if guidanceText != "" {
+			description += "- " + guidanceText + "\n\n" + realWorldDetailsGuidance + "\n"
+		}
 	}
-	return imageGenerationDescription
+	if gifEnabled {
+		description += "\n" + imageGenerationGIFDescription
+	}
+	return description
 }
 
 func imageGenerationSchema(gifEnabled bool, perEnvironmentContext bool) map[string]any {
@@ -1246,6 +1271,42 @@ func imageGenerationOutputSchema() map[string]any {
 			"output_hint": map[string]any{"type": "string"},
 		},
 	}
+}
+
+// ImageGenerationPromptGuidance mirrors Rust `ImageGenerationPromptGuidance`
+// (config/src/types.rs, #70006): whether a deferred ImageGen lookup receives
+// prompt-writing guidance, and which variant.
+type ImageGenerationPromptGuidance int
+
+const (
+	// PromptGuidanceControl is the default: no guidance is appended.
+	PromptGuidanceControl ImageGenerationPromptGuidance = iota
+	// PromptGuidanceContextual asks the model to preserve the user's wording and
+	// include just enough context to make the request self-contained.
+	PromptGuidanceContextual
+	// PromptGuidanceMinimalRewrite emphasizes the intended effect and leaves
+	// unspecified creative choices to ImageGen.
+	PromptGuidanceMinimalRewrite
+)
+
+// Rust `ext/image-generation/src/tool.rs` guidance text (#70006).
+const contextualPromptGuidance = `ImageGen sees only the prompt and images you send. Preserve the user's request in their own words. If it depends on earlier context, include just enough to make the request self-contained, including what to change or keep. Leave unspecified creative choices to ImageGen.`
+
+const minimalRewritePromptGuidance = `ImageGen sees only the prompt and images you send. Start with the user's own words. When the request is already self-contained, keep it close to the original. Add only the context needed to understand the request, including what to change or preserve. Describe the intended effect and leave the visual solution open. Avoid prescribing composition, typography, colors, or other creative details the user hasn't specified.`
+
+const realWorldDetailsGuidance = `When the design could introduce real-world details or claims the user hasn't provided, give ImageGen brief, context-specific guidance to avoid inventing them. Use placeholders where missing information would help complete the layout. Leave room for creative copy, fictional details, and other additions that serve the user's intent.`
+
+// ImageGenerationPromptGuidanceForFeatures mirrors Rust `From<&Config> for
+// ImageGenerationSettings` (#70006): the minimal-rewrite flag only applies
+// while prompt guidance is enabled.
+func ImageGenerationPromptGuidanceForFeatures(enabled map[string]bool) ImageGenerationPromptGuidance {
+	if !enabled["image_generation_prompt_guidance"] {
+		return PromptGuidanceControl
+	}
+	if enabled["image_generation_minimal_rewrite"] {
+		return PromptGuidanceMinimalRewrite
+	}
+	return PromptGuidanceContextual
 }
 
 const imageGenerationDescription = `The ` + "`image_gen.imagegen`" + ` tool enables image generation from descriptions and editing of existing images based on specific instructions. Use it when:

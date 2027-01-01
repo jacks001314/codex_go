@@ -687,8 +687,14 @@ func TestRealtimeWorldStateEmitsStartAndEndTransitionsLikeRust(t *testing.T) {
 	if err != nil {
 		t.Fatalf("realtime end world state: %v", err)
 	}
-	if !nestedValueContains(endItem, defaultRealtimeEndInstructions) || !nestedValueContains(endItem, "Reason: inactive") {
+	// Rust #36408: the end fragment carries only the end instructions (the
+	// pre-#36408 "Reason: inactive" suffix is gone) and its own content kind.
+	if !nestedValueContains(endItem, defaultRealtimeEndInstructions) || nestedValueContains(endItem, "Reason: inactive") {
 		t.Fatalf("realtime end world-state item = %#v", endItem)
+	}
+	encodedEnd, _ := json.Marshal(endItem)
+	if !strings.Contains(string(encodedEnd), realtimeEndInstructionsKind) {
+		t.Fatalf("realtime end world-state kind = %s", encodedEnd)
 	}
 	unchanged, err = router.realtimeWorldStateInputItem("thread-world-state", &config.Config{Values: map[string]any{}})
 	if err != nil || unchanged != nil {
@@ -981,4 +987,172 @@ func drainRealtimeOperations(t *testing.T, router *RuntimeRouter, threadID strin
 	case <-time.After(2 * time.Second):
 		t.Fatal("realtime operation queue did not drain")
 	}
+}
+
+// Mirrors Rust #70160: two consecutive realtime calls share a thread, the
+// model turn between them only sees the second call's start instructions, and
+// an explicit override equal to the default is not repeated.
+func TestRealtimeWorldStateRefreshesStartWhenConsecutiveCallsDifferLikeRust(t *testing.T) {
+	newRouter := func(t *testing.T, threadIDs ...string) (*session.Store, *realtime.Manager, *RuntimeRouter) {
+		t.Helper()
+		store := session.NewStore(t.TempDir())
+		for _, threadID := range threadIDs {
+			if err := store.Save(&session.Record{ID: session.ThreadID(threadID), Metadata: session.Metadata{CWD: t.TempDir()}}); err != nil {
+				t.Fatalf("save %s: %v", threadID, err)
+			}
+		}
+		manager := realtime.NewManager()
+		router := NewRuntimeRouter(RuntimeServices{ThreadRouter: NewRouter(store), Realtime: manager})
+		t.Cleanup(func() { _ = router.Close() })
+		return store, manager, router
+	}
+	persist := func(t *testing.T, store *session.Store, threadID, turnID string, item any) {
+		t.Helper()
+		if item == nil {
+			t.Fatalf("%s: expected a realtime world-state item", turnID)
+		}
+		persisted, ok := realtimeWorldStateSessionItemForTurn(turnID, item, time.Now().UTC())
+		if !ok {
+			t.Fatalf("%s: world-state item was not persistable: %#v", turnID, item)
+		}
+		if _, err := store.AppendItem(session.ThreadID(threadID), persisted); err != nil {
+			t.Fatalf("%s: persist retained world-state: %v", turnID, err)
+		}
+	}
+	startCall := func(t *testing.T, manager *realtime.Manager, threadID string, start, end *string) {
+		t.Helper()
+		if _, _, err := manager.Start(&realtime.StartParams{
+			ThreadID:                  threadID,
+			OutputModality:            realtime.OutputText,
+			RealtimeStartInstructions: start,
+			RealtimeEndInstructions:   end,
+		}); err != nil {
+			t.Fatalf("start realtime %s: %v", threadID, err)
+		}
+	}
+
+	t.Run("consecutive calls with different start instructions both reach the model", func(t *testing.T) {
+		const threadID = "thread-realtime-consecutive-calls"
+		store, manager, router := newRouter(t, threadID)
+		cfg := &config.Config{Values: map[string]any{}}
+
+		firstStart := "Voice instructions for call-1"
+		startCall(t, manager, threadID, &firstStart, nil)
+		first, err := router.realtimeWorldStateInputItem(threadID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !nestedValueContains(first, "<realtime_conversation>\n"+firstStart+"\n</realtime_conversation>") {
+			t.Fatalf("first call start item = %#v", first)
+		}
+		if nestedValueContains(first, defaultRealtimeStartInstructions) {
+			t.Fatalf("first call used the default start: %#v", first)
+		}
+		persist(t, store, threadID, "turn-call-1", first)
+
+		secondStart := "Voice instructions for call-2"
+		// Replacing the active call without an intervening inactive model turn.
+		startCall(t, manager, threadID, &secondStart, nil)
+		second, err := router.realtimeWorldStateInputItem(threadID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !nestedValueContains(second, "<realtime_conversation>\n"+secondStart+"\n</realtime_conversation>") {
+			t.Fatalf("second call start item = %#v", second)
+		}
+		if nestedValueContains(second, firstStart) {
+			t.Fatalf("second call replayed the first call's start: %#v", second)
+		}
+	})
+
+	t.Run("clearing the override returns to the configured start", func(t *testing.T) {
+		const threadID = "thread-realtime-cleared-override"
+		store, manager, router := newRouter(t, threadID)
+		cfg := &config.Config{Values: map[string]any{"experimental_realtime_start_instructions": "configured start"}}
+
+		override := "per-call start"
+		startCall(t, manager, threadID, &override, nil)
+		first, err := router.realtimeWorldStateInputItem(threadID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !nestedValueContains(first, override) {
+			t.Fatalf("override start item = %#v", first)
+		}
+		persist(t, store, threadID, "turn-override", first)
+
+		startCall(t, manager, threadID, nil, nil)
+		second, err := router.realtimeWorldStateInputItem(threadID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !nestedValueContains(second, "configured start") || nestedValueContains(second, override) {
+			t.Fatalf("cleared override start item = %#v", second)
+		}
+	})
+
+	t.Run("override matching the default is omitted", func(t *testing.T) {
+		for _, configured := range []*string{nil, func() *string { value := "configured instructions"; return &value }()} {
+			label := "builtin"
+			values := map[string]any{}
+			if configured != nil {
+				label = "configured"
+				values["experimental_realtime_start_instructions"] = *configured
+			}
+			t.Run(label, func(t *testing.T) {
+				const threadID = "thread-realtime-default-override"
+				store, manager, router := newRouter(t, threadID)
+				cfg := &config.Config{Values: values}
+				startCall(t, manager, threadID, nil, nil)
+				first, err := router.realtimeWorldStateInputItem(threadID, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				persist(t, store, threadID, "turn-default", first)
+
+				explicit := defaultRealtimeStartInstructions
+				if configured != nil {
+					explicit = *configured
+				}
+				startCall(t, manager, threadID, &explicit, nil)
+				second, err := router.realtimeWorldStateInputItem(threadID, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if second != nil {
+					t.Fatalf("explicit default override repeated start instructions: %#v", second)
+				}
+			})
+		}
+	})
+
+	t.Run("custom end instructions render on the active to inactive transition", func(t *testing.T) {
+		const threadID = "thread-realtime-custom-end"
+		store, manager, router := newRouter(t, threadID)
+		cfg := &config.Config{Values: map[string]any{}}
+		start := "custom call start"
+		end := "custom call end"
+		startCall(t, manager, threadID, &start, &end)
+		first, err := router.realtimeWorldStateInputItem(threadID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		persist(t, store, threadID, "turn-custom-end-start", first)
+		if _, _, err := manager.Stop(&realtime.StopParams{ThreadID: threadID}, "requested"); err != nil {
+			t.Fatalf("stop realtime: %v", err)
+		}
+		stopped, err := router.realtimeWorldStateInputItem(threadID, cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !nestedValueContains(stopped, "<realtime_conversation>\n"+end+"\n</realtime_conversation>") {
+			t.Fatalf("custom end item = %#v", stopped)
+		}
+		if nestedValueContains(stopped, defaultRealtimeEndInstructions) {
+			t.Fatalf("custom end fell back to the default: %#v", stopped)
+		}
+		if again, err := router.realtimeWorldStateInputItem(threadID, cfg); err != nil || again != nil {
+			t.Fatalf("unchanged inactive state after custom end = %#v, %v", again, err)
+		}
+	})
 }

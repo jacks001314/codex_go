@@ -2153,3 +2153,70 @@ func TestV3PartialAnswersBypassBEMPrefixParsingLikeRust(t *testing.T) {
 	default:
 	}
 }
+
+// Rust #36408: thread/realtime/start accepts per-call transition instruction
+// overrides, each capped at 8,192 estimated tokens.
+func TestStartParamsRealtimeTransitionInstructionsLikeRust(t *testing.T) {
+	start := "Use [analysis] on entry."
+	end := "Resume plain text on exit."
+	params := StartParams{ThreadID: "thread", OutputModality: OutputAudio, RealtimeStartInstructions: &start, RealtimeEndInstructions: &end}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"realtimeStartInstructions":"Use [analysis] on entry."`) || !strings.Contains(string(raw), `"realtimeEndInstructions":"Resume plain text on exit."`) {
+		t.Fatalf("transition instructions were not serialized: %s", raw)
+	}
+	var decoded StartParams
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	if decoded.RealtimeStartInstructions == nil || *decoded.RealtimeStartInstructions != start || decoded.RealtimeEndInstructions == nil || *decoded.RealtimeEndInstructions != end {
+		t.Fatalf("transition instructions did not round-trip: %+v", decoded)
+	}
+	omitted, err := json.Marshal(StartParams{ThreadID: "thread", OutputModality: OutputAudio})
+	if err != nil {
+		t.Fatalf("Marshal without overrides: %v", err)
+	}
+	if strings.Contains(string(omitted), "realtimeStartInstructions") || strings.Contains(string(omitted), "realtimeEndInstructions") {
+		t.Fatalf("absent overrides were serialized: %s", omitted)
+	}
+	config, err := decoded.Normalized("", "", "")
+	if err != nil {
+		t.Fatalf("Normalized: %v", err)
+	}
+	if config.RealtimeStartInstructions == nil || *config.RealtimeStartInstructions != start || config.RealtimeEndInstructions == nil || *config.RealtimeEndInstructions != end {
+		t.Fatalf("normalized session lost transition instructions: %+v", config)
+	}
+	// The config owns its own copies, not pointers into the params.
+	*decoded.RealtimeStartInstructions = "mutated"
+	if *config.RealtimeStartInstructions != start {
+		t.Fatalf("session config aliased the params pointer: %q", *config.RealtimeStartInstructions)
+	}
+
+	okText := strings.Repeat("a", 4*8192)
+	tooLong := strings.Repeat("a", 4*8192+1)
+	for name, value := range map[string]string{"start": okText, "end": okText} {
+		p := StartParams{ThreadID: "thread", OutputModality: OutputAudio}
+		if name == "start" {
+			p.RealtimeStartInstructions = &value
+		} else {
+			p.RealtimeEndInstructions = &value
+		}
+		if err := p.Validate(); err != nil {
+			t.Fatalf("%s at the 8,192 token limit was rejected: %v", name, err)
+		}
+	}
+	for name, value := range map[string]string{"start": tooLong, "end": tooLong} {
+		p := StartParams{ThreadID: "thread", OutputModality: OutputAudio}
+		if name == "start" {
+			p.RealtimeStartInstructions = &value
+		} else {
+			p.RealtimeEndInstructions = &value
+		}
+		err := p.Validate()
+		if !errors.Is(err, ErrInvalidRealtimeRequest) || !strings.Contains(err.Error(), "realtime "+name+" instructions must not exceed 8192 estimated tokens") {
+			t.Fatalf("%s above the limit returned %v", name, err)
+		}
+	}
+}

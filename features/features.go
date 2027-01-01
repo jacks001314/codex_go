@@ -334,6 +334,10 @@ var Registry = []Spec{
 	// Rust #59073: optional animated GIF output for image generation. Disabled
 	// until the Images API accepts GIF requests for every deployment.
 	{Key: "image_generation_animation", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	// Rust #70006: opt-in prompt guidance appended to the deferred image
+	// generation tool description, and its minimal-rewrite variant.
+	{Key: "image_generation_prompt_guidance", Stage: StageUnderDevelopment, DefaultEnabled: false},
+	{Key: "image_generation_minimal_rewrite", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "view_image", Stage: StageStable, DefaultEnabled: true},
 	{Key: "image_resize_notice", Stage: StageUnderDevelopment, DefaultEnabled: false},
 	{Key: "safe_image_decoder", Stage: StageUnderDevelopment, DefaultEnabled: false},
